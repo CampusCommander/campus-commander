@@ -416,15 +416,29 @@ async function runAdminSdkMockIntegration({
 
   const counts = await mock.counts();
   assert.equal(state.deviceCount, counts.devices);
-  // S1-B2 O10: the full device sync refreshed the hierarchy through the lease wrapper.
-  const hierarchy = async () =>
-    (
+  // S1-B2 O10 (slice 7c1): the full sync no longer writes the hierarchy. The manual refresh
+  // route starts `orgUnitSync` through the job model and waits for its execution, so the next
+  // table read holds the row the device and user sync checks inspect.
+  const hierarchy = async () => {
+    const refreshed = await call('/api/access/org-units/refresh', {
+      method: 'POST',
+      headers: headers(),
+      body: {},
+    });
+    assert.equal(refreshed.status, 200, refreshed.text);
+    assert.equal(
+      JSON.parse(refreshed.text).state,
+      'granted',
+      'The orgUnitSync refresh did not complete.',
+    );
+    return (
       await migrator.query(
         `SELECT unit_count,failure,refreshed_at::text AS refreshed_at
          FROM cc.org_unit_hierarchy WHERE customer_id=$1`,
         [mock.customerId],
       )
     ).rows[0];
+  };
   const deviceHierarchy = await hierarchy();
   assert.equal(
     deviceHierarchy.unit_count,

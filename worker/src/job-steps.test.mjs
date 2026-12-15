@@ -33,7 +33,7 @@
  *     held handler still answers 409 `step-busy` (review round 2)
  */
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readdir, readFile, rm, mkdtemp, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -5890,4 +5890,340 @@ test('R3: a later-batch failure leaves the same-round retry able to finish', asy
     ),
     true,
   );
+});
+
+/** RFC 4122 version 5 over the DNS namespace: the derived ID of one follow-up job. */
+function expectedFollowUpId(executionId, type) {
+  const namespace = Buffer.from('6ba7b8109dad11d180b400c04fd430c8', 'hex');
+  const bytes = createHash('sha1')
+    .update(namespace)
+    .update(`${executionId}:${type}`)
+    .digest();
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x50;
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+  const hex = bytes.subarray(0, 16).toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+const FOLLOW_UP_ACTOR = '44444444-4444-4444-8444-444444444444';
+
+/**
+ * The echo scenario with the follow-up SQL of the frame: the requester origin read, the existing
+ * row lookup, and `cc.create_full_sync_job`. A created job enters the jobs map, as the function
+ * inserts the row in the database.
+ */
+async function followUpScenario({ followUps, failCreate = false } = {}) {
+  const run = await scenario({
+    items: [echoItem(1)],
+    batchSize: 1,
+    add: {
+      followUps: followUps ?? (() => [{ type: 'deviceFullSync' }]),
+    },
+  });
+  const calls = [];
+  const originalQuery = run.database.query.bind(run.database);
+  let createdOn = '2026-12-15T10:00:00.000Z';
+  run.database.query = async (text, values = []) => {
+    if (text.includes('JOIN cc.application_principals')) {
+      calls.push({ kind: 'origin', values });
+      return { rows: [{ actor: FOLLOW_UP_ACTOR, version: 2 }] };
+    }
+    if (text.includes('requested_by::text')) {
+      calls.push({ kind: 'lookup', values });
+      const row = run.database.jobs.get(values[0]);
+      if (!row) return { rows: [] };
+      return {
+        rows: [
+          {
+            type: row.type,
+            batchSize: row.batchSize,
+            createdAt: row.createdAt ?? createdOn,
+            requestedBy: row.requestedBy ?? FOLLOW_UP_ACTOR,
+            correlationId: row.correlationId ?? run.correlationId,
+          },
+        ],
+      };
+    }
+    if (/cc\.create_full_sync_job\(/.test(text)) {
+      calls.push({ kind: 'create', fn: 'full', values: [...values] });
+      if (failCreate)
+        throw Object.assign(new Error('refused'), { code: '42501' });
+      run.database.jobs.set(values[3], {
+        jobId: values[3],
+        customerId: values[2],
+        type: values[4],
+        batchSize: 25,
+        createdAt: createdOn,
+        requestedBy: FOLLOW_UP_ACTOR,
+        correlationId: values[6],
+      });
+      return {
+        rows: [
+          {
+            result: {
+              jobId: values[3],
+              displayId: 'REF-701',
+              batchSize: 25,
+              createdAt: createdOn,
+            },
+          },
+        ],
+      };
+    }
+    if (/cc\.create_job\(/.test(text)) {
+      calls.push({ kind: 'create', fn: 'job', values: [...values] });
+      throw new Error('a full sync follow-up uses create_full_sync_job');
+    }
+    return originalQuery(text, values);
+  };
+  return { ...run, followUpCalls: calls };
+}
+
+test('G6 and G7: the followUps hook creates one full sync job with a derived ID and a replay adds none', async () => {
+  const hookContexts = [];
+  const run = await followUpScenario({
+    followUps: async (context) => {
+      hookContexts.push(context);
+      return [{ type: 'deviceFullSync' }];
+    },
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'updateApiData', 0, 0);
+  await batchCall(run, executionId, 'updateEntityCache', 0, 0);
+  const first = await finalizeRun(run, executionId);
+  assert.equal(first.status, 'completed');
+  assert.equal(first.successCount, 1);
+  const derived = expectedFollowUpId(executionId, 'deviceFullSync');
+  assert.deepEqual(first.followUpJobIds, [derived]);
+  const creates = run.followUpCalls.filter((call) => call.kind === 'create');
+  assert.equal(creates.length, 1);
+  assert.equal(creates[0].fn, 'full');
+  assert.deepEqual(creates[0].values, [
+    FOLLOW_UP_ACTOR,
+    2,
+    run.customerId,
+    derived,
+    'deviceFullSync',
+    'job_execution',
+    run.correlationId,
+    null,
+  ]);
+  assert.equal(hookContexts.length, 1);
+  assert.equal(hookContexts[0].status, 'completed');
+  assert.equal(hookContexts[0].jobId, run.jobId);
+  assert.equal(hookContexts[0].executionId, executionId);
+  assert.equal(typeof hookContexts[0].store.exists, 'function');
+  const config = await run.store.readJson(jobConfigPath(derived), 1_000_000);
+  assert.deepEqual(config, {
+    type: 'deviceFullSync',
+    createdBy: FOLLOW_UP_ACTOR,
+    createdOn: '2026-12-15T10:00:00.000Z',
+    options: {},
+    data: {},
+    jobId: derived,
+    customerId: run.customerId,
+    batchSize: 25,
+    correlationId: run.correlationId,
+  });
+  // The repeated finalize runs the hook and finds the existing row. No second job is created.
+  const second = await finalizeRun(run, executionId);
+  assert.deepEqual(second, first);
+  assert.equal(
+    run.followUpCalls.filter((call) => call.kind === 'create').length,
+    1,
+  );
+  assert.equal(hookContexts.length, 2);
+  assert.equal(run.database.jobs.has(derived), true);
+});
+
+test('a refused follow-up create creates nothing and keeps the finalize answer', async () => {
+  const run = await followUpScenario({ failCreate: true });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'updateApiData', 0, 0);
+  await batchCall(run, executionId, 'updateEntityCache', 0, 0);
+  const answer = await finalizeRun(run, executionId);
+  assert.equal(answer.status, 'completed');
+  assert.deepEqual(answer.followUpJobIds, []);
+  assert.equal(
+    await run.store.exists(
+      jobConfigPath(expectedFollowUpId(executionId, 'deviceFullSync')),
+    ),
+    false,
+  );
+});
+
+test('a type without a followUps hook answers no followUpJobIds key', async () => {
+  const run = await scenario({ items: [echoItem(1)], batchSize: 1 });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'updateApiData', 0, 0);
+  await batchCall(run, executionId, 'updateEntityCache', 0, 0);
+  const answer = await finalizeRun(run, executionId);
+  assert.equal(answer.status, 'completed');
+  assert.equal('followUpJobIds' in answer, false);
+});
+
+test('G8: the errors branch of finalize names no follow-up and calls no hook', async () => {
+  let hookCalls = 0;
+  const run = await followUpScenario({
+    followUps: () => {
+      hookCalls += 1;
+      return [{ type: 'deviceFullSync' }];
+    },
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  const answer = await finalizeRun(run, executionId, true);
+  assert.deepEqual(answer.followUpJobIds, []);
+  assert.equal(hookCalls, 0);
+  assert.equal(
+    run.followUpCalls.filter((call) => call.kind === 'create').length,
+    0,
+  );
+});
+
+test('a type with an empty steps list plans no batch and runs its head and tail steps', async () => {
+  const jobId = randomUUID();
+  const correlationId = randomUUID();
+  const store = await createJobFileStore({ location });
+  const database = listDatabase({ jobId, customerId: CUSTOMER });
+  const definition = {
+    type: TYPE,
+    dataKey: 'orgUnits',
+    head: ['listFromApi'],
+    steps: [],
+    tail: ['aggregateDataset', 'updateEntityCacheAggregate'],
+    resultStep: 'aggregateDataset',
+    appliedStep: 'updateEntityCacheAggregate',
+    handlers: {
+      listFromApi: {
+        async read() {
+          return {
+            success: [
+              {
+                'id:01': {
+                  orgUnitPath: '/',
+                  name: 'District',
+                  parentOrgUnitId: null,
+                },
+              },
+            ],
+            failure: [],
+            next: null,
+          };
+        },
+        async summary() {
+          return { success: [], failure: [] };
+        },
+      },
+      aggregateDataset: {
+        async run() {
+          return {
+            success: [
+              {
+                'id:01': {
+                  orgUnitPath: '/',
+                  name: 'District',
+                  parentOrgUnitId: null,
+                },
+              },
+            ],
+            failure: [],
+          };
+        },
+      },
+      updateEntityCacheAggregate: {
+        input: 'aggregateDataset',
+        async apply(success) {
+          return { success, failure: [] };
+        },
+      },
+    },
+    failureCode: () => null,
+  };
+  const frame = new JobStepFrame({
+    database,
+    store,
+    types: new Map([[TYPE, definition]]),
+  });
+  await store.writeJson(
+    jobConfigPath(jobId),
+    {
+      type: TYPE,
+      createdBy: 'fixture',
+      createdOn: new Date().toISOString(),
+      options: {},
+      data: { orgUnits: [] },
+      jobId,
+      customerId: CUSTOMER,
+      batchSize: 2,
+      correlationId,
+    },
+    1_000_000,
+  );
+  const base = { customerId: CUSTOMER, jobId, correlationId };
+  const begun = await frame.run(
+    {
+      step: 'begin',
+      ...base,
+      kestraExecutionId: `kestra-${randomUUID()}`,
+    },
+    signal(),
+  );
+  assert.deepEqual(begun.head, ['listFromApi']);
+  assert.deepEqual(
+    await frame.run(
+      {
+        step: 'listFromApi',
+        ...base,
+        executionId: begun.executionId,
+        attempt: 0,
+      },
+      signal(),
+    ),
+    { outcome: 'succeeded' },
+  );
+  const split = await frame.run(
+    { step: 'split', ...base, executionId: begun.executionId },
+    signal(),
+  );
+  assert.deepEqual(split.batches, []);
+  assert.deepEqual(split.steps, []);
+  assert.deepEqual(split.tail, [
+    'aggregateDataset',
+    'updateEntityCacheAggregate',
+  ]);
+  assert.deepEqual(split.after, []);
+  for (const step of ['aggregateDataset', 'updateEntityCacheAggregate'])
+    assert.deepEqual(
+      await frame.run(
+        { step, ...base, executionId: begun.executionId, attempt: 0 },
+        signal(),
+      ),
+      { outcome: 'succeeded' },
+    );
+  const finalized = await frame.run(
+    { step: 'finalize', ...base, executionId: begun.executionId },
+    signal(),
+  );
+  assert.deepEqual(finalized, {
+    status: 'completed',
+    successCount: 1,
+    failureCount: 0,
+  });
+  const results = await store.readJson(
+    resultsPath(jobId, begun.executionId),
+    1_000_000,
+  );
+  assert.deepEqual(results.success, [
+    {
+      'id:01': {
+        orgUnitPath: '/',
+        name: 'District',
+        parentOrgUnitId: null,
+      },
+    },
+  ]);
 });

@@ -2834,6 +2834,15 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             coverage_action: 'devices:read',
           },
           {
+            type: 'orgUnitSync',
+            kind: 'inventory-refresh',
+            entity_type: 'device',
+            display_prefix: 'REF',
+            start_permissions: ['platform-users:manage', 'devices:read'],
+            cancel_permission: 'jobs:manage',
+            coverage_action: null,
+          },
+          {
             type: 'userFullSync',
             kind: 'inventory-refresh',
             entity_type: 'user',

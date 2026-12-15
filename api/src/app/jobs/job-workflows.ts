@@ -8,6 +8,7 @@
  * `cc.create_job` refuses a type that has no `cc.job_type_kinds` row.
  */
 import { deviceExportWorkflows } from '../devices/device-export-workflows';
+import { directorySyncWorkflows } from './directory-sync-workflows';
 import { deviceSyncWorkflows } from '../devices/device-sync-workflows';
 import { userSyncWorkflows } from '../users/user-sync-workflows';
 
@@ -35,6 +36,7 @@ defineJobWorkflows([
   ...deviceSyncWorkflows,
   ...deviceExportWorkflows,
   ...userSyncWorkflows,
+  ...directorySyncWorkflows,
   // The two full syncs ride the same generic execution flow (slice 7b, ruling 2).
   ['deviceFullSync', 'job_execution'],
   ['userFullSync', 'job_execution'],

@@ -4,17 +4,20 @@ import { registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import esbuild from 'esbuild';
-import {
-  CredentialError,
-  GoogleConnectionError,
-} from '@campus/google-connection';
 import { orgUnitRefreshSchema } from '@campus/application-contracts';
-import {
-  ConflictException,
-  ForbiddenException,
-  HttpException,
-  ServiceUnavailableException,
-} from '@nestjs/common';
+import { ForbiddenException, HttpException } from '@nestjs/common';
+
+/**
+ * The manual hierarchy refresh on the OrgUnit sync job (slice 7c1 Rulings 5, 8, and 9).
+ *
+ * R1  a granted refresh reads the connection, starts or joins the job, and reads the cached tree
+ *     in order. No credential step and no Google step runs in the API.
+ * R2  a refused connection, a refused start, or a failed statement answers its status and reads
+ *     nothing after it.
+ * G5  a failed execution answers denied or unavailable from its failure code.
+ * G12 a refused refresh start answers 403 and reads no tree.
+ * A completed refresh answers the cache and starts no follow-up job (the worker owns FollowUp).
+ */
 
 /**
  * The refresh class loads through the same TypeScript transform as the route test, because the
@@ -42,15 +45,15 @@ registerHooks({
   },
 });
 
-const { OrgUnitRefresh } = await import('./org-unit-refresh.ts');
+const { OrgUnitRefresh, refreshRefusal } = await import(
+  './org-unit-refresh.ts'
+);
 
 const ACTOR = '44444444-4444-4444-8444-444444444444';
 const CUSTOMER = 'C0123456';
 const GENERATION = 7;
 const CORRELATION = '88888888-8888-4888-8888-888888888888';
-const CREDENTIAL_ID = '77777777-7777-4777-8777-777777777777';
-const ENVELOPE = { marker: 'envelope-of-the-double' };
-const TOKEN = 'token-of-the-double';
+const JOB = '99999999-9999-4999-8999-999999999999';
 const HIERARCHY = {
   revision: 4,
   refreshedAt: '2026-12-08T12:00:00+00:00',
@@ -87,7 +90,7 @@ const session = {
 
 /**
  * The port double. Each step appends its name to `log`, and an override makes one step refuse.
- * No test opens a socket.
+ * No test opens a socket and no credential exists in the port.
  */
 function port(overrides = {}) {
   const log = [];
@@ -96,50 +99,28 @@ function port(overrides = {}) {
       log.push(['connection', value.identity.id, correlationId]);
       return { customerId: CUSTOMER, generation: GENERATION, active: true };
     },
-    async credential(value, connection) {
-      log.push(['credential', connection.customerId, connection.generation]);
-      return {
-        customerId: CUSTOMER,
-        generation: GENERATION,
-        credentialId: CREDENTIAL_ID,
-        envelope: ENVELOPE,
-      };
-    },
-    open(claim) {
-      log.push(['open', claim.credentialId]);
-      return { subject: 'owner@example.org', token: TOKEN };
-    },
-    async read(credential, customerId, signal) {
+    async refresh(value, customerId, correlationId, deadlineMilliseconds) {
       log.push([
-        'read',
-        customerId,
-        credential.token,
-        signal instanceof AbortSignal,
-      ]);
-      return UNITS;
-    },
-    async publish(value, connection, units, code, correlationId) {
-      log.push([
-        'publish',
-        connection.customerId,
-        connection.generation,
-        units,
-        code,
-        correlationId,
-      ]);
-      return HIERARCHY;
-    },
-    async units(customerId) {
-      log.push(['units', customerId]);
-      return UNITS;
-    },
-    async startFullSyncs(value, customerId, correlationId) {
-      log.push([
-        'startFullSyncs',
+        'refresh',
         value.identity.id,
         customerId,
         correlationId,
+        deadlineMilliseconds,
       ]);
+      return {
+        status: 'completed',
+        failure: null,
+        timedOut: false,
+        jobId: JOB,
+      };
+    },
+    async tree(customerId) {
+      log.push(['tree', customerId]);
+      return { hierarchy: HIERARCHY, units: UNITS };
+    },
+    // The removed 7b start is absent from the port. A call would be a fault.
+    async startFullSyncs() {
+      log.push(['startFullSyncs']);
     },
   };
   return { log, ...base, ...overrides };
@@ -148,9 +129,9 @@ function port(overrides = {}) {
 const names = (log) => log.map(([name]) => name);
 
 /** Run the class and answer its refusal, so a test reads the status and the response body. */
-async function refusal(port) {
+async function refusal(double) {
   try {
-    await new OrgUnitRefresh(port).refresh(session, CORRELATION);
+    await new OrgUnitRefresh(double).refresh(session, CORRELATION);
   } catch (error) {
     assert.ok(error instanceof HttpException, `HTTP answer: ${error?.message}`);
     return { status: error.getStatus(), body: error.getResponse() };
@@ -164,45 +145,30 @@ const pgError = (code, detail) =>
     ...(detail === undefined ? {} : { detail }),
   });
 
-test('R1: a granted refresh reads the connection, the credential, the tree, and the refresh call in order', async () => {
+test('R1: a granted refresh reads the connection, starts the job, and reads the cache in order', async () => {
   const double = port();
   const answer = await new OrgUnitRefresh(double).refresh(session, CORRELATION);
-
-  assert.deepEqual(names(double.log), [
-    'connection',
-    'credential',
-    'open',
-    'read',
-    'units',
-    'publish',
-    'units',
-  ]);
+  assert.deepEqual(names(double.log), ['connection', 'refresh', 'tree']);
   assert.deepEqual(double.log[0], ['connection', ACTOR, CORRELATION]);
-  assert.deepEqual(double.log[1], ['credential', CUSTOMER, GENERATION]);
-  assert.deepEqual(double.log[2], ['open', CREDENTIAL_ID]);
-  // The read takes the credential, the customer, and a bounded signal.
-  assert.deepEqual(double.log[3], ['read', CUSTOMER, TOKEN, true]);
-  // The stored tree is read before the publication, so the refresh can compare the two.
-  assert.deepEqual(double.log[4], ['units', CUSTOMER]);
-  // The refresh call takes the customer, the generation, the units, no code, and the correlation.
-  const publish = double.log[5];
-  assert.deepEqual(publish, [
-    'publish',
+  assert.deepEqual(double.log[1], [
+    'refresh',
+    ACTOR,
     CUSTOMER,
-    GENERATION,
-    UNITS,
-    null,
     CORRELATION,
+    30_000,
   ]);
-  assert.deepEqual(double.log[6], ['units', CUSTOMER]);
+  assert.deepEqual(double.log[2], ['tree', CUSTOMER]);
   assert.deepEqual(answer, {
     hierarchy: HIERARCHY,
     units: UNITS,
     state: 'granted',
   });
+  assert.equal(orgUnitRefreshSchema.safeParse(answer).success, true);
+  assert.equal(double.credential, undefined);
+  assert.equal(double.read, undefined);
 });
 
-test('R2: a refused connection or credential answers its status and makes no tree read and no refresh call', async () => {
+test('R2: a missing or inactive connection answers 409 and starts nothing', async () => {
   const missing = port({
     connection: async () => {
       missing.log.push(['connection']);
@@ -228,10 +194,12 @@ test('R2: a refused connection or credential answers its status and makes no tre
   assert.equal(inactiveAnswer.status, 409);
   assert.deepEqual(inactiveAnswer.body, { reason: 'connection-required' });
   assert.deepEqual(names(inactive.log), ['connection']);
+});
 
+test('R2: a refused statement maps to its HTTP status and reads nothing after it', async () => {
   const denied = port({
-    credential: async () => {
-      denied.log.push(['credential']);
+    connection: async () => {
+      denied.log.push(['connection']);
       throw pgError('42501');
     },
   });
@@ -242,34 +210,48 @@ test('R2: a refused connection or credential answers its status and makes no tre
     error: 'Forbidden',
     statusCode: 403,
   });
-  assert.deepEqual(names(denied.log), ['connection', 'credential']);
+  assert.deepEqual(names(denied.log), ['connection']);
 
   for (const detail of ['credential-changed', 'connection-disconnected']) {
     const changed = port({
-      credential: async () => {
-        changed.log.push(['credential']);
+      refresh: async () => {
+        changed.log.push(['refresh']);
         throw pgError('P0001', detail);
       },
     });
     const changedAnswer = await refusal(changed);
     assert.equal(changedAnswer.status, 409, detail);
     assert.deepEqual(changedAnswer.body, { reason: detail });
-    assert.deepEqual(names(changed.log), ['connection', 'credential'], detail);
+    assert.deepEqual(names(changed.log), ['connection', 'refresh'], detail);
   }
 
-  const noClaim = port({
-    credential: async () => {
-      noClaim.log.push(['credential']);
-      return null;
+  const failed = port({
+    tree: async () => {
+      failed.log.push(['tree']);
+      throw new Error('store down');
     },
   });
-  const noClaimAnswer = await refusal(noClaim);
-  assert.equal(noClaimAnswer.status, 409);
-  assert.deepEqual(noClaimAnswer.body, { reason: 'connection-required' });
-  assert.deepEqual(names(noClaim.log), ['connection', 'credential']);
+  const failedAnswer = await refusal(failed);
+  assert.equal(failedAnswer.status, 503);
+  assert.deepEqual(failedAnswer.body, { reason: 'access-store-unavailable' });
+  assert.deepEqual(names(failed.log), ['connection', 'refresh', 'tree']);
 });
 
-test('R3: a failed tree read records its code and answers denied or unavailable', async () => {
+test('G12: a refused refresh start answers 403 and reads no tree', async () => {
+  const double = port({
+    refresh: async () => {
+      double.log.push(['refresh']);
+      throw new ForbiddenException(
+        'This action requires additional permission.',
+      );
+    },
+  });
+  const answer = await refusal(double);
+  assert.equal(answer.status, 403);
+  assert.deepEqual(names(double.log), ['connection', 'refresh']);
+});
+
+test('G5: a failed execution answers denied for the two grant codes and unavailable otherwise', async () => {
   for (const [code, state] of [
     ['delegation-not-authorized', 'denied'],
     ['scope-mismatch', 'denied'],
@@ -277,8 +259,13 @@ test('R3: a failed tree read records its code and answers denied or unavailable'
     ['quota', 'unavailable'],
   ]) {
     const double = port({
-      read: async () => {
-        throw new GoogleConnectionError(code);
+      refresh: async () => {
+        double.log.push(['refresh']);
+        return { status: 'failed', failure: code, timedOut: false, jobId: JOB };
+      },
+      tree: async () => {
+        double.log.push(['tree']);
+        return { hierarchy: { ...HIERARCHY, failure: code }, units: UNITS };
       },
     });
     const answer = await new OrgUnitRefresh(double).refresh(
@@ -286,230 +273,83 @@ test('R3: a failed tree read records its code and answers denied or unavailable'
       CORRELATION,
     );
     assert.equal(answer.state, state, code);
-    const publish = double.log.find(([name]) => name === 'publish');
-    assert.deepEqual(
-      publish,
-      ['publish', CUSTOMER, GENERATION, null, code, CORRELATION],
-      code,
-    );
-  }
-
-  // A code outside the accepted list of 039:538-540 reaches the function as `request-failed`.
-  const unknown = port({
-    read: async () => {
-      throw Object.assign(new Error('The read failed.'), {
-        response: {
-          status: 400,
-          data: { error: { errors: [{ reason: 'other' }] } },
-        },
-      });
-    },
-  });
-  const answer = await new OrgUnitRefresh(unknown).refresh(
-    session,
-    CORRELATION,
-  );
-  assert.equal(answer.state, 'unavailable');
-  assert.equal(
-    unknown.log.find(([name]) => name === 'publish')[4],
-    'request-failed',
-  );
-});
-
-test('R4: a key failure answers 503 connection-key-unavailable and calls nothing after the cipher', async () => {
-  for (const error of [
-    new CredentialError('The key is unavailable.'),
-    new ServiceUnavailableException('The key is unavailable.'),
-  ]) {
-    const double = port({
-      open: (claim) => {
-        double.log.push(['open', claim.credentialId]);
-        throw error;
-      },
-    });
-    const answer = await refusal(double);
-    assert.equal(answer.status, 503);
-    assert.deepEqual(answer.body, { reason: 'connection-key-unavailable' });
-    assert.deepEqual(names(double.log), ['connection', 'credential', 'open']);
+    assert.equal(answer.hierarchy.failure, code);
+    assert.equal(orgUnitRefreshSchema.safeParse(answer).success, true);
   }
 });
 
-test('R5: a refresh call that answers 42501 answers 403 and reads no unit list', async () => {
+test('G5: a failed execution without a hierarchy row answers the zero row of Ruling 8', async () => {
   const double = port({
-    publish: async (value, connection, units, code, correlationId) => {
-      double.log.push([
-        'publish',
-        connection.customerId,
-        connection.generation,
-        units,
-        code,
-        correlationId,
-      ]);
-      throw pgError('42501');
+    refresh: async () => {
+      double.log.push(['refresh']);
+      return {
+        status: 'failed',
+        failure: 'delegation-not-authorized',
+        timedOut: false,
+        jobId: JOB,
+      };
+    },
+    tree: async () => {
+      double.log.push(['tree']);
+      return { hierarchy: null, units: [] };
     },
   });
-  const answer = await refusal(double);
-  assert.equal(answer.status, 403);
-  assert.deepEqual(answer.body, {
-    message: 'This action requires additional permission.',
-    error: 'Forbidden',
-    statusCode: 403,
+  const answer = await new OrgUnitRefresh(double).refresh(session, CORRELATION);
+  assert.deepEqual(answer, {
+    hierarchy: {
+      revision: 0,
+      refreshedAt: null,
+      unitCount: 0,
+      failure: 'delegation-not-authorized',
+    },
+    units: [],
+    state: 'denied',
   });
-  assert.deepEqual(names(double.log), [
-    'connection',
-    'credential',
-    'open',
-    'read',
-    'units',
-    'publish',
-  ]);
+});
+
+test('a timeout answers a failed read with network-failure and the job keeps running', async () => {
+  const double = port({
+    refresh: async () => {
+      double.log.push(['refresh']);
+      return {
+        status: 'timeout',
+        failure: 'network-failure',
+        timedOut: true,
+        jobId: JOB,
+      };
+    },
+    tree: async () => {
+      double.log.push(['tree']);
+      return { hierarchy: null, units: [] };
+    },
+  });
+  const answer = await new OrgUnitRefresh(double).refresh(session, CORRELATION);
+  assert.equal(answer.state, 'unavailable');
+  assert.deepEqual(answer.hierarchy, {
+    revision: 0,
+    refreshedAt: null,
+    unitCount: 0,
+    failure: 'network-failure',
+  });
+  assert.equal(orgUnitRefreshSchema.safeParse(answer).success, true);
+});
+
+test('a completed refresh answers the cache and starts no follow-up job', async () => {
+  const double = port();
+  await new OrgUnitRefresh(double).refresh(session, CORRELATION);
+  assert.equal(names(double.log).includes('startFullSyncs'), false);
+  assert.deepEqual(names(double.log), ['connection', 'refresh', 'tree']);
 });
 
 test('R6: the answer passes orgUnitRefreshSchema and holds no envelope, credential ID, or token', async () => {
   const answer = await new OrgUnitRefresh(port()).refresh(session, CORRELATION);
   assert.equal(orgUnitRefreshSchema.safeParse(answer).success, true);
   const text = JSON.stringify(answer);
-  for (const secret of [
-    CREDENTIAL_ID,
-    TOKEN,
-    ENVELOPE.marker,
-    'envelope',
-    'credentialId',
-    'token',
-  ])
+  for (const secret of ['envelope', 'credentialId', 'token'])
     assert.equal(text.includes(secret), false, secret);
   assert.deepEqual(Object.keys(answer).sort(), ['hierarchy', 'state', 'units']);
-});
-
-test('R5 and G12: a committed rename starts one full sync of each type', async () => {
-  // The publisher commits the renamed tree before it returns, as cc.refresh_org_units does.
-  let stored = [...UNITS];
-  const renamed = [
-    UNITS[0],
-    { ...UNITS[1], orgUnitPath: '/Schools/Renamed', name: 'Renamed' },
-  ];
-  const double = port({
-    async publish(value, connection, units, code, correlationId) {
-      double.log.push([
-        'publish',
-        connection.customerId,
-        units,
-        code,
-        correlationId,
-      ]);
-      stored = renamed;
-      return HIERARCHY;
-    },
-    async units(customerId) {
-      double.log.push(['units', customerId]);
-      return stored;
-    },
-  });
-  const answer = await new OrgUnitRefresh(double).refresh(session, CORRELATION);
-  assert.deepEqual(names(double.log), [
-    'connection',
-    'credential',
-    'open',
-    'read',
-    'units',
-    'publish',
-    'units',
-    'startFullSyncs',
-  ]);
-  assert.deepEqual(double.log.at(-1), [
-    'startFullSyncs',
-    ACTOR,
-    CUSTOMER,
-    CORRELATION,
-  ]);
-  assert.equal(orgUnitRefreshSchema.safeParse(answer).success, true);
-  assert.deepEqual(answer.units, renamed);
-});
-
-test('R5: two units that exchange paths still count as a change', async () => {
-  const swapped = [
-    { ...UNITS[0], orgUnitPath: '/Schools/Smith' },
-    { ...UNITS[1], orgUnitPath: '/' },
-  ];
-  let stored = [...UNITS];
-  const double = port({
-    async publish(value, connection, units, code, correlationId) {
-      double.log.push([
-        'publish',
-        connection.customerId,
-        units,
-        code,
-        correlationId,
-      ]);
-      stored = swapped;
-      return HIERARCHY;
-    },
-    async units(customerId) {
-      double.log.push(['units', customerId]);
-      return stored;
-    },
-  });
-  await new OrgUnitRefresh(double).refresh(session, CORRELATION);
-  // The path set is unchanged, so a path-set comparison would start nothing.
-  assert.equal(names(double.log).includes('startFullSyncs'), true);
-});
-
-test('G12: an unchanged tree starts no full sync', async () => {
-  const double = port();
-  await new OrgUnitRefresh(double).refresh(session, CORRELATION);
-  assert.equal(names(double.log).includes('startFullSyncs'), false);
-});
-
-test('G12: a failed start keeps the refresh answer', async () => {
-  let stored = [...UNITS];
-  const renamed = [
-    UNITS[0],
-    { ...UNITS[1], orgUnitPath: '/Schools/Renamed', name: 'Renamed' },
-  ];
-  const double = port({
-    async publish(value, connection, units, code, correlationId) {
-      double.log.push([
-        'publish',
-        connection.customerId,
-        units,
-        code,
-        correlationId,
-      ]);
-      stored = renamed;
-      return HIERARCHY;
-    },
-    async units(customerId) {
-      double.log.push(['units', customerId]);
-      return stored;
-    },
-    startFullSyncs: async () => {
-      throw new ServiceUnavailableException({
-        reason: 'job-store-unavailable',
-      });
-    },
-  });
-  const answer = await new OrgUnitRefresh(double).refresh(session, CORRELATION);
-  assert.equal(answer.state, 'granted');
-  assert.equal(orgUnitRefreshSchema.safeParse(answer).success, true);
-  assert.deepEqual(answer.units, renamed);
-});
-
-test('G12: a failed unit read starts no full sync and answers 503', async () => {
-  const double = port({
-    units: async () => {
-      double.log.push(['units']);
-      throw new Error('store down');
-    },
-  });
-  const answer = await refusal(double);
-  assert.equal(answer.status, 503);
-  assert.deepEqual(names(double.log), [
-    'connection',
-    'credential',
-    'open',
-    'read',
-    'units',
-  ]);
-  assert.equal(names(double.log).includes('publish'), false);
-  assert.equal(names(double.log).includes('startFullSyncs'), false);
+  assert.equal(
+    refreshRefusal(pgError('42501')) instanceof ForbiddenException,
+    true,
+  );
 });

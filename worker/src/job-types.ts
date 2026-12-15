@@ -51,6 +51,12 @@ export interface JobStepArrays {
   success: JobItem[];
   failure: JobItem[];
   issued?: JobItem[];
+  /**
+   * Step metadata that a later step or the follow-up hook of the type reads from the step file.
+   * The frame keeps it across the cache merge and writes it with the two arrays. It never enters
+   * results.json.
+   */
+  meta?: Readonly<Record<string, unknown>>;
 }
 
 /**
@@ -146,6 +152,20 @@ export interface JobFinishedContext {
   readonly success: readonly JobItem[];
   readonly failure: readonly JobItem[];
   log(message: string): void;
+}
+
+/** One follow-up job that `finalize` creates after a completed execution (slice 7c1 Ruling 7). */
+export interface JobFollowUp {
+  /** The registered `cc.jobs.type` of the follow-up. */
+  readonly type: string;
+  readonly options?: Readonly<Record<string, unknown>>;
+  readonly data?: Readonly<Record<string, unknown>>;
+}
+
+/** What the optional `followUps` hook of a type receives, after results.json is written. */
+export interface JobFollowUpsContext extends JobFinishedContext {
+  /** The job file store, for the applied step file of the execution. */
+  readonly store: JobFileStore;
 }
 
 /** One step that sends its items to Google in rounds (design 6.2 step 2). */
@@ -452,6 +472,14 @@ export interface JobTypeDefinition {
    * writes the answer as `outputs`, and an empty answer writes none.
    */
   outputs?(context: JobOutputsContext): Record<string, unknown>;
+  /**
+   * The optional follow-up jobs of a type (slice 7c1 Ruling 7). `finalize` calls this hook after
+   * results.json, derives each job ID from the execution ID and the type, and creates each job as
+   * the requester of the finished job.
+   */
+  followUps?(
+    context: JobFollowUpsContext,
+  ): Promise<readonly JobFollowUp[]> | readonly JobFollowUp[];
   /** Map one result item before `finalize` writes it (slice 9a scope item 1). */
   resultItem?(item: JobItem): JobItem;
   /**

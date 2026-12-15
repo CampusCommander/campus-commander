@@ -912,6 +912,105 @@ test('a failing batch ends the job execution FAILED with one finalize of failed 
   );
 });
 
+test('job_execution starts one follow-up Subflow for one finalize job ID and none for an empty list', async () => {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  const mainJobId = randomUUID();
+  const followUpJobId = randomUUID();
+  const correlationId = randomUUID();
+  await fixture.scenario(mainJobId, {
+    delay: 60,
+    itemsPerBatch: 1,
+    batches: 0,
+    steps: ['updateApiData'],
+    followUpJobIds: [followUpJobId],
+  });
+  await fixture.scenario(followUpJobId, {
+    delay: 60,
+    itemsPerBatch: 1,
+    batches: 0,
+    steps: ['updateApiData'],
+  });
+  const before = (await fixture.records()).length;
+  const mainExecutionId = await fixture.start('job_execution', {
+    customerId: 'C0123456',
+    jobId: mainJobId,
+    correlationId,
+  });
+  await fixture.waitForState(mainExecutionId, 'SUCCESS');
+  let records = [];
+  for (let attempt = 0; attempt < 120; attempt += 1) {
+    records = stepCalls((await fixture.records()).slice(before));
+    if (
+      records.some(
+        (call) =>
+          call.body.jobId === followUpJobId && formOf(call) === 'finalize',
+      )
+    )
+      break;
+    await delay(250);
+  }
+  const mainCalls = records.filter((call) => call.body.jobId === mainJobId);
+  const followUpCalls = records.filter(
+    (call) => call.body.jobId === followUpJobId,
+  );
+  assert.deepEqual(
+    mainCalls.map(formOf),
+    ['begin', 'split', 'finalize'],
+    JSON.stringify(mainCalls.map((call) => call.body)),
+  );
+  assert.deepEqual(mainCalls.at(-1).answer.followUpJobIds, [followUpJobId]);
+  assert.deepEqual(
+    followUpCalls.map(formOf),
+    ['begin', 'split', 'finalize'],
+    JSON.stringify(followUpCalls.map((call) => call.body)),
+  );
+  // The follow-up carries the same customer and correlation, and a new Kestra execution.
+  for (const call of followUpCalls) {
+    assert.equal(call.body.customerId, 'C0123456');
+    assert.equal(call.body.correlationId, correlationId);
+    assert.equal(call.authorized, true);
+  }
+  assert.notEqual(
+    followUpCalls[0].body.kestraExecutionId,
+    mainExecutionId,
+    'the follow-up is a new Kestra execution',
+  );
+  assert.ok(
+    followUpCalls[0].startedAt >= mainCalls.at(-1).endedAt,
+    'the follow-up started after finalize answered',
+  );
+
+  // An empty follow-up list starts no second execution.
+  const emptyJobId = randomUUID();
+  await fixture.scenario(emptyJobId, {
+    delay: 60,
+    itemsPerBatch: 1,
+    batches: 0,
+    steps: ['updateApiData'],
+    followUpJobIds: [],
+  });
+  const emptyBefore = (await fixture.records()).length;
+  const emptyExecutionId = await fixture.start('job_execution', {
+    customerId: 'C0123456',
+    jobId: emptyJobId,
+    correlationId: randomUUID(),
+  });
+  await fixture.waitForState(emptyExecutionId, 'SUCCESS');
+  const emptyCalls = stepCalls((await fixture.records()).slice(emptyBefore));
+  assert.ok(emptyCalls.length > 0);
+  for (const call of emptyCalls)
+    assert.equal(
+      call.body.jobId,
+      emptyJobId,
+      'the empty list started a follow-up',
+    );
+  assert.deepEqual([...new Set(emptyCalls.map(formOf))].sort(), [
+    'begin',
+    'finalize',
+    'split',
+  ]);
+});
+
 test('three jobs of four batches hold the pool of three and the per-job limit of two', async () => {
   assert.ok(fixture, 'The Kestra fixture did not start.');
   const runs = [];

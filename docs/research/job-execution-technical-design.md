@@ -650,6 +650,38 @@ Every read from Google is a job [R1, D]. These inline reads change:
 | Device OU tree for the editor                                          | `api/src/app/devices/device-updates.controller.ts:78,108`                                                                                           | Reads `cc.org_units` with a stale flag, plus an `orgUnitSync` job. |
 | Connection health, write-access probe, school references, Drive picker | `api/src/app/devices/device-write-access.ts:210`, `api/src/app/auth/google-connection.service.ts:433,536`, `api/src/app/drive/drive.service.ts:278` | They stay inline and are no jobs [Answer 3].                       |
 
+Engineering note, 2026-12-15 (slice 7c1): `orgUnitSync` writes the OrgUnit hierarchy and units through `cc.apply_org_unit_sync`.
+The apply function fences on the customer, the job, and the type.
+It checks the job generation and refuses an older read.
+It publishes the complete tree through `cc.publish_org_units` and records `org-units-refreshed`.
+The hierarchy failure comes from the latest failed `orgUnitSync` execution (Ruling 8).
+No new write sets `cc.org_unit_hierarchy.failure`.
+
+Ruling 4: a read answers the cache and starts one job when the cache is stale.
+The route `GET api/access/org-units` applies this rule for the tree.
+The route `GET api/devices/updates/org-units` applies this rule for the device editor tree.
+A cache with no row starts the job and waits.
+A failed start never fails a stale read.
+
+Ruling 5: `POST api/access/org-units/refresh` starts the job and waits up to 30 seconds for its terminal execution.
+The wait reads `cc.job_executions` at 250 ms and then every 1,500 ms.
+A job that does not end keeps running and the route answers `network-failure`.
+
+Ruling 6: one Redis claim per type and customer holds the job ID for 120 seconds.
+A Refresh during a claim waits on the claimed job.
+A stale read during a claim starts no second job.
+
+Ruling 7: a changed OrgUnit path starts one `deviceFullSync` job and one `userFullSync` job.
+The follow-up job ID is a name-based UUID from the execution ID and the type.
+`kestra/job-execution.yaml` runs a `ForEach` `Subflow` of `job_execution` over the follow-up IDs.
+That `ForEach` `Subflow` is the form of the `If` and `Subflow` in row `orgUnitSync` of section 7.2.
+The `ForEach` sets `wait: false` and `allowFailure: true`, and an empty list starts nothing.
+
+Ruling 8: the five refresh and tree answers keep their base schemas with no new key.
+The Access refresh answer `state` is `granted` after a completed job.
+It is `denied` for `delegation-not-authorized` and `scope-mismatch`.
+It is `unavailable` for every other failure.
+
 ## 8. Preview and staleness flow
 
 The grid already follows D: a page read returns stale IDs and starts a refresh job (`api/src/app/devices/devices.service.ts:342-355`).
