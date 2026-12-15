@@ -389,8 +389,21 @@ before(async () => {
   });
   const executeService = new DeviceImportExecuteService(
     database,
-    { storeJsonStreamWithin: async () => {}, discardStaged: async () => {} },
-    { dispatchBatches: async () => {} },
+    {
+      storeJsonStreamWithin: async () => {
+        throw new Error('The import validation flow never stages an artifact.');
+      },
+      discardStaged: async () => {
+        throw new Error(
+          'The import validation flow never discards an artifact.',
+        );
+      },
+    },
+    {
+      dispatchBatches: async () => {
+        throw new Error('The import validation flow never dispatches a batch.');
+      },
+    },
     {},
   );
 

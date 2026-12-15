@@ -312,7 +312,10 @@ test('G10: a Drive source writes upload.csv once, and a retry reads no Drive fil
             },
           };
         },
-        stream: async function* () {},
+        stream: async function* () {
+          yield Buffer.alloc(0);
+          throw new Error('The fake Drive stream is not used.');
+        },
       }),
     });
     const options = {

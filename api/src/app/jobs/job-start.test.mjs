@@ -174,6 +174,7 @@ test('the production registry holds the sync, export, and full sync types', () =
     [
       ['deviceSync', 'job_execution'],
       ['deviceExport', 'job_execution'],
+      ['deviceImportValidate', 'job_execution'],
       ['userSync', 'job_execution'],
       ['deviceFullSync', 'job_execution'],
       ['userFullSync', 'job_execution'],
@@ -236,6 +237,7 @@ test('G17: the entity refresh and the Access follow-up call JobStart.start', asy
       relative.endsWith('entity-kit/entity-refresh.ts') ||
       relative.endsWith('access/org-unit-refresh-port.ts') ||
       relative.endsWith('devices/devices.service.ts') ||
+      relative.endsWith('devices/device-imports.ts') ||
       relative.endsWith('users/users.service.ts');
     assert.equal(
       /new JobStart|JobStart\.start|\.start\(/.test(source) &&
@@ -245,13 +247,15 @@ test('G17: the entity refresh and the Access follow-up call JobStart.start', asy
       `${relative} reaches the start path`,
     );
     callers.push(relative);
-    if (/\.start\(/.test(source)) starters.push(relative);
+    if (/jobStart\.start\(/.test(source)) starters.push(relative);
   }
   assert.deepEqual(callers.sort(), [
     'app/access/access.module.ts',
     'app/access/org-unit-refresh-port.ts',
     'app/devices/device-exports.service.ts',
     'app/devices/device-exports.ts',
+    'app/devices/device-imports.service.ts',
+    'app/devices/device-imports.ts',
     'app/devices/device-write-confirm.ts',
     'app/devices/devices.module.ts',
     'app/devices/devices.service.ts',
