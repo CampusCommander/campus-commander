@@ -147,12 +147,8 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
       [principals.length ? principals : [randomUUID()]],
     );
     await migrator.query(
-      `UPDATE cc.device_sync_state SET failure=NULL,failure_requested_by=NULL,telemetry_failure=NULL,
+      `UPDATE cc.device_sync_state SET telemetry_failure=NULL,
         telemetry_failure_requested_by=NULL WHERE customer_id=$1`,
-      [customer],
-    );
-    await migrator.query(
-      `UPDATE cc.user_sync_state SET failure=NULL,failure_requested_by=NULL,checked_at=NULL WHERE customer_id=$1`,
       [customer],
     );
     await migrator.query(
@@ -2077,7 +2073,6 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         // Step 1 of section 2.1: B's Refresh all read the Directory and its telemetry read failed.
         await admin(
           `UPDATE cc.device_sync_state SET observed_at=clock_timestamp(),device_count=2,
-          failure=NULL,failure_requested_by=NULL,
           telemetry_failure='quota',telemetry_failure_requested_by=$2 WHERE customer_id=$1`,
           [customer, b],
         );
@@ -2139,11 +2134,32 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
             'type',
           ]);
 
-          // Step 3: A's Directory read fails. B keeps the telemetry failure it owns.
+          // Step 3: A's Directory read fails. B keeps the telemetry failure it owns. The full
+          // sync job names A as the failure requester, as the job model answers it.
+          const failedSync = await header({
+            kind: 'inventory-refresh',
+            scope: 'all-devices',
+            status: 'running',
+            requestedBy: a,
+          });
           await admin(
-            `UPDATE cc.device_sync_state SET failure='network-failure',failure_requested_by=$2
-            WHERE customer_id=$1`,
-            [customer, a],
+            `UPDATE cc.jobs SET type='deviceFullSync',workflow='job_execution',
+               config_path=job_id::text||'/jobConfig.json',entity_type='device'
+             WHERE job_id=$1`,
+            [failedSync.job_id],
+          );
+          const failedExecution = randomUUID();
+          await admin(
+            `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
+               status,folder_path,started_at,finished_at,failure,failure_count)
+             VALUES($1,$2,1,'start',$3,'failed',$4,clock_timestamp(),clock_timestamp(),
+               'network-failure',1)`,
+            [
+              failedExecution,
+              failedSync.job_id,
+              `kestra-${failedExecution}`,
+              `${failedSync.job_id}/${failedExecution}`,
+            ],
           );
           const stepThree = (
             await adminRow('SELECT cc.device_sync_projection($1) AS sync', [
@@ -2312,7 +2328,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         ]);
         await admin(
           `UPDATE cc.device_sync_state SET observed_at=clock_timestamp(),device_count=0,
-          failure=NULL,failure_requested_by=NULL,telemetry_failure=NULL,
+          telemetry_failure=NULL,
           telemetry_failure_requested_by=NULL WHERE customer_id=$1`,
           [customer],
         );
@@ -2377,7 +2393,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         ).permission_version;
         await admin(
           `UPDATE cc.device_sync_state SET observed_at=clock_timestamp(),device_count=0,
-          failure=NULL,failure_requested_by=NULL,telemetry_failure=NULL,
+          telemetry_failure=NULL,
           telemetry_failure_requested_by=NULL WHERE customer_id=$1`,
           [customer],
         );
@@ -2511,7 +2527,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         ]);
         await admin(
           `UPDATE cc.device_sync_state SET observed_at=clock_timestamp(),device_count=0,
-          failure=NULL,failure_requested_by=NULL,telemetry_failure=NULL,
+          telemetry_failure=NULL,
           telemetry_failure_requested_by=NULL WHERE customer_id=$1`,
           [customer],
         );
