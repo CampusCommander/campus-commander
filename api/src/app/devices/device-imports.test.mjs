@@ -138,6 +138,7 @@ let abandoned;
 let started;
 let startFails;
 let storageFault;
+let createRefuses;
 let writeCap;
 let writeMaxBytes;
 let headers;
@@ -162,6 +163,10 @@ const statusGrant = (action) => ({
 
 function answer(text, values) {
   if (text.includes('SELECT cc.create_job(')) {
+    if (createRefuses)
+      throw Object.assign(new Error('Job start authority is required.'), {
+        code: '42501',
+      });
     const displayId = `IMP-${String(++sequence).padStart(3, '0')}`;
     created.push({ jobId: values[3], displayId, values });
     return {
@@ -465,6 +470,7 @@ async function reset(options = {}) {
   started = [];
   startFails = null;
   storageFault = false;
+  createRefuses = false;
   writeCap = null;
   writeMaxBytes = [];
   headers = new Map();
@@ -943,6 +949,17 @@ test('G8: authority runs before the body is stored', async () => {
     'devices:write',
     'devices:bulk-actions',
   ]);
+  assert.equal(created.length, 0);
+  assert.equal(started.length, 0);
+  assert.deepEqual(await listFiles(), []);
+});
+
+test('G8: an admission refusal writes no upload file before the body streams', async () => {
+  await reset();
+  createRefuses = true;
+  const answer = await upload(uploadQuery, csv);
+  assert.equal(answer.status, 403, JSON.stringify(answer.body));
+  assert.deepEqual(answer.body, { reason: 'forbidden' });
   assert.equal(created.length, 0);
   assert.equal(started.length, 0);
   assert.deepEqual(await listFiles(), []);
