@@ -43,7 +43,7 @@ import type {
   JobItem,
   JobItemValue,
   JobOutputsContext,
-  JobSingleStep,
+  JobBatchSingleStep,
   JobStepArrays,
   JobStepContext,
   JobStepFiles,
@@ -541,7 +541,7 @@ async function splitItems(files: JobStepFiles): Promise<readonly JobItem[]> {
  * section 6, steps 1 to 7). The upload route writes `{jobId}/upload.csv` before the start; a Drive
  * job writes the same path here. A retry that finds the file reads no Drive file.
  */
-class ReadSourceStep implements JobSingleStep {
+class ReadSourceStep implements JobBatchSingleStep {
   private readonly dependencies: ImportJobDependencies;
 
   constructor(dependencies: ImportJobDependencies) {

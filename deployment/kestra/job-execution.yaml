@@ -5,9 +5,10 @@ namespace: campus.application
 # endpoint of the worker holds every decision (decision B).
 #
 # The API starts this flow with the three identities of design 6.4, and `begin` answers the
-# application execution ID that every later call carries. The `begin` answer names the `before`
-# single steps and the `split` answer names the `after` single steps, so the flow holds no step
-# name (decision B, slice 9a ruling 3).
+# application execution ID that every later call carries. The `begin` answer names the `head` steps
+# and the `before` single steps, and the `split` answer names the `after` single steps and the
+# `tail` steps, so the flow holds no step name (decision B, slice 9a ruling 3 and eng-lead
+# ruling 2).
 inputs:
   - id: customerId
     type: STRING
@@ -41,6 +42,40 @@ tasks:
       interval: PT5S
       maxAttempts: 3
       warningOnRetry: false
+  - id: head
+    type: io.kestra.plugin.core.flow.ForEach
+    # The steps before `split`, from the `begin` answer (eng-lead ruling 2). An empty list runs
+    # no task, so a batch-mode type pays nothing for this list.
+    values: '{{ fromJson(outputs.begin.body).head }}'
+    # One step runs at a time, so the steps run in the order of the list.
+    concurrencyLimit: 1
+    tasks:
+      - id: headStep
+        type: io.kestra.plugin.core.http.Request
+        uri: '{{ envs.cc_worker_base_url }}/dispatch/job-step'
+        method: POST
+        contentType: application/json
+        headers:
+          Authorization: "Bearer {{ secret('CC_WORKER_DISPATCH_TOKEN') }}"
+        body: |
+          {{ {
+            "step": taskrun.value,
+            "customerId": inputs.customerId,
+            "jobId": inputs.jobId,
+            "correlationId": inputs.correlationId,
+            "executionId": fromJson(outputs.begin.body).executionId,
+            "attempt": taskrun.attemptsCount
+          } | json }}
+        timeout: PT1H
+        options:
+          timeout:
+            connectTimeout: PT3S
+            readIdleTimeout: PT1H
+        retry:
+          type: constant
+          interval: PT5S
+          maxAttempts: 3
+          warningOnRetry: false
   - id: befores
     type: io.kestra.plugin.core.flow.ForEach
     values: '{{ fromJson(outputs.begin.body).before }}'
@@ -123,6 +158,39 @@ tasks:
           executionId: '{{ fromJson(outputs.begin.body).executionId }}'
           batch: 0
           steps: '{{ [taskrun.value] | json }}'
+  - id: tail
+    type: io.kestra.plugin.core.flow.ForEach
+    # The steps after the last batch, from the `split` answer (eng-lead ruling 2). The list runs
+    # after the batch ForEach, so the aggregate and the cache write see every batch.
+    values: '{{ fromJson(outputs.split.body).tail }}'
+    concurrencyLimit: 1
+    tasks:
+      - id: tailStep
+        type: io.kestra.plugin.core.http.Request
+        uri: '{{ envs.cc_worker_base_url }}/dispatch/job-step'
+        method: POST
+        contentType: application/json
+        headers:
+          Authorization: "Bearer {{ secret('CC_WORKER_DISPATCH_TOKEN') }}"
+        body: |
+          {{ {
+            "step": taskrun.value,
+            "customerId": inputs.customerId,
+            "jobId": inputs.jobId,
+            "correlationId": inputs.correlationId,
+            "executionId": fromJson(outputs.begin.body).executionId,
+            "attempt": taskrun.attemptsCount
+          } | json }}
+        timeout: PT1H
+        options:
+          timeout:
+            connectTimeout: PT3S
+            readIdleTimeout: PT1H
+        retry:
+          type: constant
+          interval: PT5S
+          maxAttempts: 3
+          warningOnRetry: false
   - id: finalize
     type: io.kestra.plugin.core.http.Request
     uri: '{{ envs.cc_worker_base_url }}/dispatch/job-step'

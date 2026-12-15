@@ -146,6 +146,7 @@ export async function loadMigrations() {
       '045-device-command-jobs',
       '046-export-jobs',
       '046-job-schedules',
+      '046-full-sync-jobs',
       '047-import-validation-jobs',
     ].map(async (id) => {
       const sql = await readFile(
@@ -588,6 +589,24 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.request_job_execution_cancel(uuid,integer,text,text,uuid),
         cc.release_job_execution_batch(text,uuid,text,integer,integer),
         cc.recover_job_execution_batch(text,uuid,text,integer,integer) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '046-full-sync-jobs')) {
+      // Design 7.2. The API starts a full sync through its admission function, and the worker
+      // records the cache state row, pages the cached entity IDs for the removal aggregate, and
+      // reads the two state answers. The projections replace the released definitions.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.create_full_sync_job(uuid,integer,text,uuid,text,text,uuid,integer),
+        cc.begin_job_execution(text,uuid,text,text,text[]),
+        cc.claim_job_execution_single(text,uuid,text,integer,uuid),
+        cc.release_job_execution_single(text,uuid,text,integer,uuid),
+        cc.record_full_sync(text,uuid,timestamptz,text),
+        cc.page_cached_entity_ids(text,text,timestamptz,text,integer),
+        cc.apply_full_sync_removals(text,uuid,text,integer,text,jsonb,timestamptz,integer),
+        cc.apply_full_sync_batteries(text,uuid,text,integer,jsonb,jsonb),
+        cc.read_device_batteries(text,jsonb),
+        cc.read_job_execution_slices(text,uuid,text),
+        cc.device_sync_projection(text),
+        cc.user_sync_projection(text) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '043-sync-by-id-jobs')) {
       // Design 7.2. The API filters a refresh selection by read coverage before it starts a job, and

@@ -2767,7 +2767,8 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         );
         assert.equal(rows[0].n, 0, 'no other type reaches a job row');
         // The rows are those that the API registers: the device write and command types of slice
-        // 6, the sync types of slice 7a, and the export type of slice 9a.
+        // 6, the sync types of slice 7a, the export type of slice 9a, and the full sync types of
+        // slice 7b.
         const kinds = await admin(
           'SELECT type,kind,entity_type,display_prefix,start_permissions,cancel_permission,coverage_action FROM cc.job_type_kinds ORDER BY type',
         );
@@ -2791,6 +2792,15 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             start_permissions: ['devices:export'],
             cancel_permission: 'jobs:manage',
             coverage_action: 'devices:export',
+          },
+          {
+            type: 'deviceFullSync',
+            kind: 'inventory-refresh',
+            entity_type: 'device',
+            display_prefix: 'REF',
+            start_permissions: ['devices:read'],
+            cancel_permission: 'jobs:manage',
+            coverage_action: 'devices:read',
           },
           {
             type: 'deviceStatus',
@@ -2822,6 +2832,15 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             start_permissions: ['devices:bulk-actions', 'devices:write'],
             cancel_permission: 'jobs:manage',
             coverage_action: 'devices:read',
+          },
+          {
+            type: 'userFullSync',
+            kind: 'inventory-refresh',
+            entity_type: 'user',
+            display_prefix: 'REF',
+            start_permissions: ['users:read'],
+            cancel_permission: 'jobs:manage',
+            coverage_action: 'users:read',
           },
           {
             type: 'userSync',

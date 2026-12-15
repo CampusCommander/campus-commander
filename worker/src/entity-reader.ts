@@ -12,9 +12,12 @@ import type { EntityReader } from './sync-job-types';
 export function createEntityReader(
   devices: Pick<
     GoogleDeviceReader,
-    'deviceBatch' | 'batteryBatch'
+    'deviceBatch' | 'batteryBatch' | 'readDevicePage' | 'readBatteryPage'
   > = new GoogleDeviceReader(),
-  users: Pick<GoogleUserReader, 'users'> = new GoogleUserReader(),
+  users: Pick<
+    GoogleUserReader,
+    'users' | 'readUserPage'
+  > = new GoogleUserReader(),
 ): EntityReader {
   return {
     deviceBatch: (credential, customerId, ids, signal, onRound) =>
@@ -23,5 +26,35 @@ export function createEntityReader(
       devices.batteryBatch(credential, customerId, ids, signal),
     userBatch: (credential, customerId, ids, signal, onRound) =>
       users.users(credential, customerId, ids, signal, onRound),
+    devicePage: async (credential, customerId, pageToken, signal, quota) => {
+      const page = await devices.readDevicePage(
+        credential,
+        customerId,
+        pageToken,
+        signal,
+        quota,
+      );
+      return { devices: page.items, next: page.nextPageToken };
+    },
+    batteryPage: async (credential, customerId, pageToken, signal, quota) => {
+      const page = await devices.readBatteryPage(
+        credential,
+        customerId,
+        pageToken,
+        signal,
+        quota,
+      );
+      return { batteries: page.items, next: page.nextPageToken };
+    },
+    userPage: async (credential, customerId, pageToken, signal, quota) => {
+      const page = await users.readUserPage(
+        credential,
+        customerId,
+        pageToken,
+        signal,
+        quota,
+      );
+      return { users: page.items, next: page.nextPageToken };
+    },
   };
 }

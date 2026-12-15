@@ -146,6 +146,7 @@ test('the release identifies its SQL migration by content checksum', async () =>
       '045-device-command-jobs',
       '046-export-jobs',
       '046-job-schedules',
+      '046-full-sync-jobs',
       '047-import-validation-jobs',
     ],
   );

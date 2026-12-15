@@ -526,6 +526,7 @@ test(
     assert.deepEqual(Object.keys(begin).sort(), [
       'before',
       'executionId',
+      'head',
       'number',
     ]);
     assert.equal(begin.number, 1);
@@ -539,6 +540,7 @@ test(
     assert.deepEqual(split.body, {
       batches: [0, 1, 2],
       steps: ['updateApiData', 'updateEntityCache'],
+      tail: [],
       after: [],
     });
     assert.equal(
@@ -677,6 +679,7 @@ test(
     assert.deepEqual(split.body, {
       batches: [0, 1],
       steps: ['updateApiData', 'updateEntityCache'],
+      tail: [],
       after: [],
     });
     assert.deepEqual(await batchOf(job, executionId, 'updateApiData', 0, 0), {
@@ -781,6 +784,7 @@ test(
     assert.deepEqual(split.body, {
       batches: [0],
       steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
+      tail: [],
       after: [],
     });
     assert.deepEqual(await batchOf(job, executionId, 'updateApiData', 0, 0), {
@@ -885,6 +889,7 @@ test(
     assert.deepEqual(split.body, {
       batches: [0, 1, 2],
       steps: ['updateApiData', 'updateEntityCache'],
+      tail: [],
       after: [],
     });
     const claim = (batch, attempt) =>
@@ -1242,6 +1247,7 @@ test(
     assert.deepEqual((await splitJob(job, executionId)).body, {
       batches: [],
       steps: ['updateApiData', 'updateEntityCache'],
+      tail: [],
       after: [],
     });
     assert.deepEqual(await finalizeJob(job, executionId), {
@@ -1969,6 +1975,7 @@ test('G1: a retried issue attempt sends no device of a round whose file exists',
   assert.deepEqual(split.body, {
     batches: [0],
     steps: ['issueCommands'],
+    tail: [],
     after: [],
     pollStep: 'pollCommands',
   });

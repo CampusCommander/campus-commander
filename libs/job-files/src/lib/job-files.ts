@@ -34,9 +34,9 @@ const EXPORT_FILE = 'export.csv';
 const UPLOAD_FILE = 'upload.csv';
 
 /**
- * The step names of design section 7.1, plus `selectStale`, which card 9b added for the stale
- * selection of an import validation (design 7.2 row `deviceImportValidate`, dated note). One fixed
- * list refuses every other folder name.
+ * The step names of design section 7.1, including `selectStale` for the stale selection of an
+ * import validation (design 7.2 row `deviceImportValidate`, dated note). One fixed list refuses
+ * every other folder name.
  */
 export const JOB_STEP_NAMES = [
   'split',
@@ -52,6 +52,7 @@ export const JOB_STEP_NAMES = [
   'buildExport',
   'aggregateDataset',
   'updateEntityCache',
+  'updateEntityCacheAggregate',
   'writeSheet',
   'finalize',
 ] as const;

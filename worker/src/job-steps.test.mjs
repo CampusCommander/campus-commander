@@ -49,10 +49,11 @@ import {
   batchPath,
   batchResultsPath,
   batchResultsRoundPath,
+  jobConfigPath,
   resultsPath,
 } from '@campus/job-files';
 import { JobStepError, JobStepFrame } from './job-steps.ts';
-import { JOB_TYPES } from './job-types.ts';
+import { JOB_TYPES, JobListFailure } from './job-types.ts';
 import { deviceJobTypes } from './device-job-types.ts';
 import { BatchServiceError } from '@campus/google-connection';
 import {
@@ -126,6 +127,7 @@ function fakeDatabase(rows) {
     if (refusals.has(name)) throw refuse();
     if (failures.has(name)) throw new Error('database-unavailable');
     switch (name) {
+      case 'begin_job_execution':
       case 'create_job_execution': {
         const [customerId, jobId, trigger, kestraExecutionId, steps] = values;
         const existing = kestraIds.get(kestraExecutionId);
@@ -156,6 +158,8 @@ function fakeDatabase(rows) {
             status: 'pending',
             batchCount: null,
             batchesDone: null,
+            attempt: null,
+            releasedAttempt: null,
           })),
           batches: new Map(),
         };
@@ -209,6 +213,18 @@ function fakeDatabase(rows) {
         const step = stepOf(execution, stepName);
         if (!step) throw refuse();
         if (step.status === 'running') {
+          // An unbatched step answers a repeat of its own start only (040 start rule). The
+          // stored batch_count of null tells an unbatched start from an empty batch list.
+          if (step.batchCount === null) {
+            if (counts === null)
+              return {
+                outcome: 'running',
+                statusChanged: false,
+                publication: null,
+              };
+            throw refuse();
+          }
+          if (counts === null) throw refuse();
           const stored = [...execution.batches.values()]
             .filter((entry) => entry.step === stepName)
             .sort((left, right) => left.batch - right.batch)
@@ -230,20 +246,21 @@ function fakeDatabase(rows) {
           execution.startedAt ??= new Date().toISOString();
         }
         step.status = 'running';
-        step.batchCount = counts.length;
-        step.batchesDone = 0;
-        counts.forEach((itemCount, batch) =>
-          execution.batches.set(`${stepName}:${batch}`, {
-            step: stepName,
-            batch,
-            itemCount,
-            status: 'pending',
-            attempt: null,
-            releasedAttempt: null,
-            successCount: 0,
-            failureCount: 0,
-          }),
-        );
+        step.batchCount = counts === null ? null : counts.length;
+        step.batchesDone = counts === null ? null : 0;
+        if (counts !== null)
+          counts.forEach((itemCount, batch) =>
+            execution.batches.set(`${stepName}:${batch}`, {
+              step: stepName,
+              batch,
+              itemCount,
+              status: 'pending',
+              attempt: null,
+              releasedAttempt: null,
+              successCount: 0,
+              failureCount: 0,
+            }),
+          );
         writes += 1;
         return {
           outcome: 'running',
@@ -674,13 +691,14 @@ test('begin answers the execution and a repeat answers the same row', async () =
   assert.deepEqual(Object.keys(first).sort(), [
     'before',
     'executionId',
+    'head',
     'number',
   ]);
   assert.equal(first.number, 1);
   assert.deepEqual(first.before, []);
   const second = await beginRun(run, 'kestra-begin-1');
   assert.deepEqual(second, first);
-  assert.equal(run.database.countOf('create_job_execution'), 2);
+  assert.equal(run.database.countOf('begin_job_execution'), 2);
   assert.equal(run.database.executions.size, 1);
 });
 
@@ -713,6 +731,7 @@ test('R4: the frame loads a jobConfig above 64 MiB under the shared contract cap
   assert.deepEqual(await splitRun(run, began.executionId), {
     batches: [0],
     steps: ['updateApiData', 'updateEntityCache'],
+    tail: [],
     after: [],
   });
 });
@@ -750,6 +769,7 @@ test('R4b: a schema-valid batch above 64 MiB splits and loads under the shared b
   assert.deepEqual(await splitRun(run, began.executionId), {
     batches: [0],
     steps: ['updateApiData', 'updateEntityCache'],
+    tail: [],
     after: [],
   });
   // The batch file itself is above the old frame cap.
@@ -782,7 +802,7 @@ test('begin refuses an unregistered type without creating an execution', async (
   const refused = await refusal(beginRun(run, 'kestra-unregistered'));
   assert.deepEqual(refused, { statusCode: 409, code: 'job-type-unavailable' });
   assert.equal(run.database.executions.size, 0);
-  assert.equal(run.database.countOf('create_job_execution'), 0);
+  assert.equal(run.database.countOf('begin_job_execution'), 0);
 });
 
 test('begin refuses a job of another customer, a mismatched config, and a missing config', async () => {
@@ -824,6 +844,7 @@ test('split writes one batch file per slice and starts every step with the item 
   assert.deepEqual(await splitRun(run, executionId), {
     batches: [0, 1],
     steps: ['updateApiData', 'updateEntityCache'],
+    tail: [],
     after: [],
   });
   for (const [batch, items] of [
@@ -858,6 +879,7 @@ test('split of an empty job answers no batch and starts the steps with no batch 
   assert.deepEqual(await splitRun(run, executionId), {
     batches: [],
     steps: ['updateApiData', 'updateEntityCache'],
+    tail: [],
     after: [],
   });
   const steps = run.database.stateOf(executionId).steps;
@@ -2012,6 +2034,7 @@ test('G11: the run writes one row per state change and a replay writes none', as
   assert.deepEqual(await beginRun(run, kestraExecutionId), {
     executionId,
     number: 1,
+    head: [],
     before: [],
   });
   assert.equal(run.database.writes, settled, 'a repeated begin writes nothing');
@@ -2067,6 +2090,1256 @@ test('the production step names hold no frame step in a type definition', () => 
   assert.deepEqual(run.steps, ['updateApiData', 'updateEntityCache']);
   assert.equal(run.resultStep, 'updateApiData');
   assert.equal(ECHO_WORKFLOW, 'test-echo');
+});
+
+const listingSignal = () => AbortSignal.timeout(5_000);
+
+const TYPE = 'deviceFullSync';
+const CUSTOMER = 'C0stepfixture01';
+
+/** The pages of the fixture listing. Each page is a list of `{ "<id>": {...} }` entries. */
+const pagesOf = (count) =>
+  Array.from({ length: count }, (_, page) => [
+    { [`page-${page + 1}-a`]: { name: 'a' } },
+    { [`page-${page + 1}-b`]: { name: 'b' } },
+  ]);
+
+/**
+ * One listing type of the fixture. The reader answers the pages in order, and `readFault` throws
+ * on one round: an `Error` is an infrastructure fault, and `JobListFailure` is a listing failure.
+ */
+function listingType(over = {}) {
+  const pages = over.pages ?? pagesOf(2);
+  const spy = { reads: [], applied: [], tails: [], summaries: 0 };
+  let faults = over.faults ?? {};
+  const list = {
+    async read(context) {
+      const index = context.token === null ? 0 : Number(context.token);
+      spy.reads.push(index);
+      const fault = faults[index];
+      if (fault === 'infrastructure') throw new Error('google-unavailable');
+      if (typeof fault === 'string') throw new JobListFailure(fault);
+      const page = pages[index] ?? [];
+      const next = index + 1 < pages.length ? String(index + 1) : null;
+      return { success: page, failure: [], next };
+    },
+    async summary() {
+      spy.summaries += 1;
+      return { success: [], failure: [] };
+    },
+  };
+  const cache = {
+    input: 'listFromApi',
+    async inputPath(context) {
+      return batchResultsRoundPath(
+        context.jobId,
+        context.executionId,
+        'listFromApi',
+        0,
+        context.batch + 1,
+      );
+    },
+    async apply(success) {
+      spy.applied.push(success.map((entry) => Object.keys(entry)[0]));
+      return {
+        success: success.map((entry) => ({
+          [Object.keys(entry)[0]]: { cached: true },
+        })),
+        failure: [],
+      };
+    },
+  };
+  const aggregate = {
+    async run(context) {
+      spy.tails.push('aggregateDataset');
+      return { success: [{ 'gone-1': { removed: true } }], failure: [] };
+    },
+  };
+  const removals = {
+    input: 'aggregateDataset',
+    async apply(success) {
+      spy.tails.push('updateEntityCacheAggregate');
+      return { success, failure: [] };
+    },
+    // Review round 3, R11: a step that keeps slice evidence composes its applied outcomes when the
+    // final file never landed. The frame reads this hook in the errors branch.
+    async recoverApplied() {
+      if (over.recoverable !== true) return undefined;
+      spy.tails.push('recoverApplied');
+      return { success: [{ 'gone-1': { removed: true } }], failure: [] };
+    },
+  };
+  const definition = {
+    type: TYPE,
+    head: ['listFromApi'],
+    steps: ['updateEntityCache'],
+    tail: ['aggregateDataset', 'updateEntityCacheAggregate'],
+    resultStep: 'updateEntityCache',
+    // Review round 1, R7 and R8: the cache write after the aggregate reports the applied outcomes,
+    // and a missing batch recovers its entities from the listing page that named it.
+    appliedStep: 'updateEntityCacheAggregate',
+    async failedBatchItems(context) {
+      const path = batchResultsRoundPath(
+        context.jobId,
+        context.executionId,
+        'listFromApi',
+        0,
+        context.batch + 1,
+      );
+      if (!(await context.store.exists(path))) return [];
+      const file = await context.store.readJson(path, 1_000_000);
+      return file.success;
+    },
+    handlers: {
+      listFromApi: list,
+      updateEntityCache: cache,
+      aggregateDataset: aggregate,
+      updateEntityCacheAggregate: removals,
+    },
+    async plan(context) {
+      const final = batchResultsPath(
+        context.jobId,
+        context.executionId,
+        'listFromApi',
+        0,
+      );
+      if (!(await context.store.exists(final)))
+        return { counts: [], groups: null };
+      const file = await context.store.readJson(final, 1_000_000);
+      if (file.failure.length > 0) return { counts: [], groups: null };
+      const counts = [];
+      for (let round = 1; ; round += 1) {
+        const path = batchResultsRoundPath(
+          context.jobId,
+          context.executionId,
+          'listFromApi',
+          0,
+          round,
+        );
+        if (!(await context.store.exists(path))) break;
+        const page = await context.store.readJson(path, 1_000_000);
+        // One batch per non-empty page, in page order (eng-lead ruling 4).
+        if (page.success.length > 0) counts.push(page.success.length);
+      }
+      return { counts, groups: null };
+    },
+    failureCode(status, failure) {
+      if (status === 'completed') return null;
+      if (status === 'cancelled') return 'interrupted';
+      const codes = new Set(
+        failure.map((entry) => Object.values(entry)[0]?.error),
+      );
+      const [one] = [...codes];
+      return codes.size === 1 && typeof one === 'string'
+        ? one
+        : 'request-failed';
+    },
+  };
+  return { definition, spy, faults: (next) => (faults = next) };
+}
+
+function listDatabase(row) {
+  const calls = [];
+  const executions = new Map();
+  const kestraIds = new Map();
+  let writes = 0;
+  const refuse = () => {
+    const error = new Error('refused');
+    error.code = '22023';
+    return error;
+  };
+  const executionOf = (customerId, executionId) => {
+    const execution = executions.get(executionId);
+    if (!execution || customerId !== execution.customerId) throw refuse();
+    return execution;
+  };
+  const stepOf = (execution, step) =>
+    execution.steps.find((entry) => entry.name === step);
+  const run = (name, values) => {
+    switch (name) {
+      case 'begin_job_execution':
+      case 'create_job_execution': {
+        const [customerId, jobId, , kestraExecutionId, steps] = values;
+        const existing = kestraIds.get(kestraExecutionId);
+        if (existing) {
+          if (existing.jobId !== jobId) throw refuse();
+          return {
+            executionId: existing.executionId,
+            number: existing.number,
+            folderPath: existing.folderPath,
+            publication: null,
+          };
+        }
+        if (customerId !== row.customerId) throw refuse();
+        const executionId = randomUUID();
+        const execution = {
+          executionId,
+          jobId,
+          customerId,
+          number: 1,
+          folderPath: `${jobId}/${executionId}`,
+          status: 'queued',
+          startedAt: null,
+          cancelRequested: false,
+          steps: steps.map((step, position) => ({
+            name: step,
+            position,
+            status: 'pending',
+            batchCount: null,
+            batchesDone: null,
+            attempt: null,
+            releasedAttempt: null,
+          })),
+          batches: new Map(),
+        };
+        executions.set(executionId, execution);
+        kestraIds.set(kestraExecutionId, execution);
+        writes += 1;
+        return {
+          executionId,
+          number: 1,
+          folderPath: execution.folderPath,
+          publication: { revision: writes },
+        };
+      }
+      case 'read_job_execution': {
+        const [customerId, executionId] = values;
+        const execution = executionOf(customerId, executionId);
+        return {
+          executionId,
+          jobId: execution.jobId,
+          status: execution.status,
+          startedAt: execution.startedAt,
+          cancelRequested: execution.cancelRequested,
+          steps: execution.steps.map((entry) => ({ ...entry })),
+        };
+      }
+      case 'start_job_execution_step': {
+        const [customerId, executionId, stepName, counts] = values;
+        const execution = executionOf(customerId, executionId);
+        if (execution.status === 'cancelled' || execution.status === 'failed')
+          throw refuse();
+        const step = stepOf(execution, stepName);
+        if (!step) throw refuse();
+        if (step.status === 'running') {
+          if (step.batchCount === null && counts === null)
+            return {
+              outcome: 'running',
+              statusChanged: false,
+              publication: null,
+            };
+          if (step.batchCount === null || counts === null) throw refuse();
+          const stored = [...execution.batches.values()]
+            .filter((entry) => entry.step === stepName)
+            .map((entry) => entry.itemCount);
+          if (
+            stored.length === counts.length &&
+            stored.every((count, index) => count === counts[index])
+          )
+            return {
+              outcome: 'running',
+              statusChanged: false,
+              publication: null,
+            };
+          throw refuse();
+        }
+        if (step.status !== 'pending') throw refuse();
+        if (execution.status === 'queued') {
+          execution.status = 'running';
+          execution.startedAt ??= new Date().toISOString();
+        }
+        step.status = 'running';
+        step.batchCount = counts === null ? null : counts.length;
+        step.batchesDone = counts === null ? null : 0;
+        if (counts !== null)
+          counts.forEach((itemCount, batch) =>
+            execution.batches.set(`${stepName}:${batch}`, {
+              step: stepName,
+              batch,
+              itemCount,
+              status: 'pending',
+              attempt: null,
+              successCount: 0,
+              failureCount: 0,
+            }),
+          );
+        writes += 1;
+        return { outcome: 'running', statusChanged: true, publication: writes };
+      }
+      case 'claim_job_execution_single': {
+        const [customerId, executionId, stepName, attempt, token] = values;
+        const execution = executionOf(customerId, executionId);
+        if (terminalExecution.has(execution.status))
+          return { outcome: 'ended' };
+        const step = stepOf(execution, stepName);
+        if (!step || step.batchCount !== null) throw refuse();
+        if (step.status === 'running') {
+          if (
+            step.releasedAttempt !== null &&
+            step.releasedAttempt !== undefined &&
+            attempt >= step.attempt
+          ) {
+            step.attempt = attempt;
+            step.releasedAttempt = null;
+            step.claimToken = token;
+            writes += 1;
+            return { outcome: 'recovered' };
+          }
+          return { outcome: 'busy' };
+        }
+        if (step.status !== 'pending') return { outcome: 'done' };
+        if (execution.status === 'queued') {
+          execution.status = 'running';
+          execution.startedAt ??= new Date().toISOString();
+        }
+        step.status = 'running';
+        step.attempt = attempt;
+        step.releasedAttempt = null;
+        step.claimToken = token;
+        writes += 1;
+        return { outcome: 'started', publication: writes };
+      }
+      case 'release_job_execution_single': {
+        const [customerId, executionId, stepName, attempt, token] = values;
+        const execution = executionOf(customerId, executionId);
+        if (terminalExecution.has(execution.status))
+          return { outcome: 'ended' };
+        const step = stepOf(execution, stepName);
+        if (!step) throw refuse();
+        if (
+          step.status === 'running' &&
+          step.batchCount === null &&
+          step.attempt === attempt &&
+          step.claimToken === token
+        ) {
+          step.releasedAttempt = attempt;
+          writes += 1;
+          return { outcome: 'released' };
+        }
+        return { outcome: 'stale' };
+      }
+      case 'claim_job_execution_batch': {
+        const [customerId, executionId, stepName, batch, attempt] = values;
+        const execution = executionOf(customerId, executionId);
+        const entry = [...execution.batches.values()].find(
+          (candidate) =>
+            candidate.step === stepName && candidate.batch === batch,
+        );
+        if (!entry) throw refuse();
+        if (['succeeded', 'failed', 'cancelled'].includes(entry.status))
+          return {
+            outcome: 'done',
+            successCount: entry.successCount,
+            failureCount: entry.failureCount,
+            cancelRequested: execution.cancelRequested,
+          };
+        if (entry.status === 'running' && entry.attempt === attempt)
+          return {
+            outcome: 'running',
+            cancelRequested: execution.cancelRequested,
+          };
+        entry.status = 'running';
+        entry.attempt = attempt;
+        writes += 1;
+        return {
+          outcome: 'running',
+          cancelRequested: execution.cancelRequested,
+          publication: writes,
+        };
+      }
+      case 'release_job_execution_batch': {
+        const [customerId, executionId, stepName, batch, attempt] = values;
+        const execution = executionOf(customerId, executionId);
+        const entry = [...execution.batches.values()].find(
+          (candidate) =>
+            candidate.step === stepName && candidate.batch === batch,
+        );
+        if (!entry) throw refuse();
+        if (entry.status === 'running' && entry.attempt === attempt) {
+          entry.status = 'pending';
+          entry.attempt = null;
+          writes += 1;
+          return { outcome: 'released' };
+        }
+        return { outcome: 'stale' };
+      }
+      case 'recover_job_execution_batch': {
+        const [customerId, executionId, stepName, batch, attempt] = values;
+        const execution = executionOf(customerId, executionId);
+        const entry = [...execution.batches.values()].find(
+          (candidate) =>
+            candidate.step === stepName && candidate.batch === batch,
+        );
+        if (!entry) throw refuse();
+        if (entry.status === 'running' && entry.attempt === attempt)
+          return { outcome: 'busy' };
+        return { outcome: 'stale' };
+      }
+      case 'finish_job_execution_batch': {
+        const [
+          customerId,
+          executionId,
+          stepName,
+          batch,
+          attempt,
+          status,
+          successCount,
+          failureCount,
+        ] = values;
+        const execution = executionOf(customerId, executionId);
+        const entry = [...execution.batches.values()].find(
+          (candidate) =>
+            candidate.step === stepName && candidate.batch === batch,
+        );
+        if (!entry || entry.attempt !== attempt) throw refuse();
+        entry.status = status;
+        entry.successCount = successCount;
+        entry.failureCount = failureCount;
+        stepOf(execution, stepName).batchesDone += 1;
+        writes += 1;
+        return {
+          outcome: status,
+          successCount,
+          failureCount,
+          cancelRequested: execution.cancelRequested,
+          publication: writes,
+        };
+      }
+      case 'finish_job_execution_step': {
+        const [customerId, executionId, stepName, status] = values;
+        const execution = executionOf(customerId, executionId);
+        const step = stepOf(execution, stepName);
+        if (!step) throw refuse();
+        const legal =
+          (step.status === 'running' &&
+            ['succeeded', 'failed', 'cancelled'].includes(status)) ||
+          (step.status === 'pending' &&
+            ['skipped', 'cancelled'].includes(status));
+        if (!legal) throw refuse();
+        step.status = status;
+        writes += 1;
+        return { outcome: status, publication: writes };
+      }
+      case 'finalize_job_execution': {
+        const [
+          customerId,
+          executionId,
+          status,
+          successCount,
+          failureCount,
+          code,
+        ] = values;
+        const execution = executionOf(customerId, executionId);
+        if (status === 'cancelled' && !execution.cancelRequested)
+          throw refuse();
+        if (
+          (status === 'completed' || status === 'completed-with-errors') &&
+          execution.steps.some(
+            (entry) =>
+              !['succeeded', 'failed', 'cancelled', 'skipped'].includes(
+                entry.status,
+              ),
+          )
+        )
+          throw refuse();
+        execution.status = status;
+        execution.successCount = successCount;
+        execution.failureCount = failureCount;
+        execution.failure = code;
+        writes += 1;
+        return { outcome: 'done', status, publication: writes };
+      }
+      default:
+        throw new Error(`unexpected function ${name}`);
+    }
+  };
+  return {
+    calls,
+    get writes() {
+      return writes;
+    },
+    cancel(executionId) {
+      executions.get(executionId).cancelRequested = true;
+    },
+    stateOf(executionId) {
+      return executions.get(executionId);
+    },
+    async query(text, values = []) {
+      if (text.includes('SET LOCAL idle_in_transaction_session_timeout')) {
+        calls.push({ name: 'idle-deadline-exempt', values });
+        return { rows: [] };
+      }
+      if (text.includes('FROM cc.jobs')) {
+        if (values[0] !== row.jobId || values[1] !== row.customerId)
+          return { rows: [] };
+        return {
+          rows: [
+            {
+              jobId: row.jobId,
+              customerId: row.customerId,
+              type: TYPE,
+              configPath: jobConfigPath(row.jobId),
+              batchSize: 2,
+            },
+          ],
+        };
+      }
+      const name = /cc\.([a-z_]+)\(/.exec(text)?.[1];
+      if (!name) throw new Error(`unexpected query ${text}`);
+      calls.push({ name, values });
+      return { rows: [{ result: run(name, values) }] };
+    },
+    async transaction(work) {
+      return await work(this);
+    },
+    countOf(name) {
+      return calls.filter((call) => call.name === name).length;
+    },
+  };
+}
+
+async function listingScenario(over = {}) {
+  const jobId = randomUUID();
+  const correlationId = randomUUID();
+  const fixture = listingType(over);
+  const database = listDatabase({ jobId, customerId: CUSTOMER });
+  const baseStore = await createJobFileStore({ location });
+  let failAppliedFinal = over.failAppliedFinal === true;
+  // Review round 2, R11: the final publication of the applied tail step can fail after the handler
+  // committed its writes. The durable outcome file must survive that fault.
+  const store = {
+    ...baseStore,
+    async writeJson(path, value, maxBytes) {
+      if (
+        failAppliedFinal &&
+        path.endsWith('/updateEntityCacheAggregate/batchResults0.json')
+      ) {
+        failAppliedFinal = false;
+        throw new Error('final publication unavailable');
+      }
+      return await baseStore.writeJson(path, value, maxBytes);
+    },
+  };
+  const frame = new JobStepFrame({
+    database,
+    store,
+    types: new Map([[TYPE, fixture.definition]]),
+  });
+  await store.writeJson(
+    jobConfigPath(jobId),
+    {
+      type: TYPE,
+      createdBy: 'fixture',
+      createdOn: new Date().toISOString(),
+      options: {},
+      data: {},
+      jobId,
+      customerId: CUSTOMER,
+      batchSize: 2,
+      correlationId,
+    },
+    1_000_000,
+  );
+  const base = { customerId: CUSTOMER, jobId, correlationId };
+  return {
+    jobId,
+    correlationId,
+    store,
+    database,
+    frame,
+    fixture,
+    base,
+    async begin() {
+      return await frame.run(
+        { step: 'begin', ...base, kestraExecutionId: `kestra-${randomUUID()}` },
+        listingSignal(),
+      );
+    },
+    async split(executionId) {
+      return await frame.run({ step: 'split', ...base, executionId }, signal());
+    },
+    async single(step, executionId, attempt = 0) {
+      return await frame.run(
+        { step, ...base, executionId, attempt },
+        listingSignal(),
+      );
+    },
+    async batch(step, executionId, batch, attempt = 0) {
+      return await frame.run(
+        { step, ...base, executionId, batch, attempt },
+        listingSignal(),
+      );
+    },
+    async finalize(executionId, failed = false) {
+      return await frame.run(
+        {
+          step: 'finalize',
+          ...base,
+          executionId,
+          ...(failed ? { failed: true } : {}),
+        },
+        signal(),
+      );
+    },
+  };
+}
+
+const listingRoundPath = (run, executionId, round) =>
+  batchResultsRoundPath(run.jobId, executionId, 'listFromApi', 0, round);
+
+test('begin names the head steps and the split answer names the tail steps', async () => {
+  const run = await listingScenario();
+  const begun = await run.begin();
+  assert.deepEqual(begun.head, ['listFromApi']);
+  const started = await run.single('listFromApi', begun.executionId);
+  assert.deepEqual(started, { outcome: 'succeeded' });
+  const split = await run.split(begun.executionId);
+  assert.deepEqual(split.tail, [
+    'aggregateDataset',
+    'updateEntityCacheAggregate',
+  ]);
+  // One batch per non-empty page, and no batch file is written (eng-lead ruling 4).
+  assert.deepEqual(split.batches, [0, 1]);
+  assert.deepEqual(split.steps, ['updateEntityCache']);
+  const steps = run.database.stateOf(begun.executionId).steps;
+  assert.deepEqual(
+    steps.map((step) => [step.name, step.status, step.batchCount]),
+    [
+      ['listFromApi', 'succeeded', null],
+      ['updateEntityCache', 'running', 2],
+      ['aggregateDataset', 'pending', null],
+      ['updateEntityCacheAggregate', 'pending', null],
+    ],
+  );
+});
+
+test('a listing writes one round file per page with its next token', async () => {
+  const run = await listingScenario();
+  const { executionId } = await run.begin();
+  await run.single('listFromApi', executionId);
+  const first = await run.store.readJson(
+    listingRoundPath(run, executionId, 1),
+    1_000_000,
+  );
+  const second = await run.store.readJson(
+    listingRoundPath(run, executionId, 2),
+    1_000_000,
+  );
+  assert.deepEqual(first, {
+    round: 1,
+    success: [{ 'page-1-a': { name: 'a' } }, { 'page-1-b': { name: 'b' } }],
+    failure: [],
+    next: '1',
+    continues: false,
+  });
+  assert.equal(second.next, null);
+  const final = await run.store.readJson(
+    batchResultsPath(run.jobId, executionId, 'listFromApi', 0),
+    1_000_000,
+  );
+  assert.deepEqual(final, { success: [], failure: [] });
+});
+
+test('G5: a repeated listing call resumes after its last round file', async () => {
+  const run = await listingScenario({ faults: { 1: 'infrastructure' } });
+  const { executionId } = await run.begin();
+  await assert.rejects(
+    run.single('listFromApi', executionId),
+    (error) => error instanceof JobStepError && error.statusCode === 503,
+  );
+  assert.deepEqual(run.fixture.spy.reads, [0, 1]);
+  assert.equal(run.database.stateOf(executionId).steps[0].status, 'running');
+  run.fixture.faults({});
+  // The repeat reads the written page no second time, and it asks page 2 only.
+  await run.single('listFromApi', executionId);
+  assert.deepEqual(run.fixture.spy.reads, [0, 1, 1]);
+  assert.equal(run.database.stateOf(executionId).steps[0].status, 'succeeded');
+});
+
+test('R1: a higher Kestra retry takes a released listing step', async () => {
+  const run = await listingScenario({ faults: { 1: 'infrastructure' } });
+  const { executionId } = await run.begin();
+  await assert.rejects(
+    run.single('listFromApi', executionId, 0),
+    (error) => error instanceof JobStepError && error.statusCode === 503,
+  );
+  assert.equal(run.database.stateOf(executionId).steps[0].releasedAttempt, 0);
+  run.fixture.faults({});
+  // The pinned runtime clears its attempt list before the first retry, so the next call of this
+  // task can arrive with attempt 1. A released step takes that higher attempt, not a busy answer.
+  await run.single('listFromApi', executionId, 1);
+  assert.deepEqual(run.fixture.spy.reads, [0, 1, 1]);
+  assert.equal(run.database.stateOf(executionId).steps[0].status, 'succeeded');
+  assert.equal(run.database.stateOf(executionId).steps[0].attempt, 1);
+});
+
+test('a repeated listing call answers the recorded outcome and writes nothing', async () => {
+  const run = await listingScenario();
+  const { executionId } = await run.begin();
+  await run.single('listFromApi', executionId);
+  const settled = run.database.writes;
+  assert.deepEqual(await run.single('listFromApi', executionId), {
+    outcome: 'succeeded',
+  });
+  assert.equal(run.database.writes, settled);
+  assert.deepEqual(run.fixture.spy.reads, [0, 1]);
+});
+
+test('G1 and R5: a failed listing plans no batch, applies no cache, and skips both tail steps', async () => {
+  const run = await listingScenario({ faults: { 1: 'quota' } });
+  const { executionId } = await run.begin();
+  const listed = await run.single('listFromApi', executionId);
+  assert.deepEqual(listed, { outcome: 'failed' });
+  const final = await run.store.readJson(
+    batchResultsPath(run.jobId, executionId, 'listFromApi', 0),
+    1_000_000,
+  );
+  // The failure entry is keyed by the customer ID (eng-lead ruling 4).
+  assert.deepEqual(final, {
+    success: [],
+    failure: [{ [CUSTOMER]: { error: 'quota' } }],
+  });
+  const split = await run.split(executionId);
+  assert.deepEqual(split.batches, []);
+  for (const step of ['aggregateDataset', 'updateEntityCacheAggregate'])
+    assert.deepEqual(await run.single(step, executionId), {
+      outcome: 'skipped',
+    });
+  const steps = run.database.stateOf(executionId).steps;
+  assert.deepEqual(
+    steps.map((step) => [step.name, step.status]),
+    [
+      ['listFromApi', 'failed'],
+      ['updateEntityCache', 'running'],
+      ['aggregateDataset', 'skipped'],
+      ['updateEntityCacheAggregate', 'skipped'],
+    ],
+  );
+  assert.deepEqual(run.fixture.spy.applied, []);
+  assert.deepEqual(run.fixture.spy.tails, []);
+  const finalized = await run.finalize(executionId);
+  assert.equal(finalized.status, 'failed');
+  assert.equal(finalized.failureCount, 1);
+  // The hook of Ruling 6 names the listing code on the execution row.
+  assert.deepEqual(run.database.calls.at(-1).values.slice(2), [
+    'failed',
+    0,
+    1,
+    'quota',
+  ]);
+  const results = await run.store.readJson(
+    resultsPath(run.jobId, executionId),
+    1_000_000,
+  );
+  assert.deepEqual(results.failure, [{ [CUSTOMER]: { error: 'quota' } }]);
+  assert.deepEqual(results.success, []);
+});
+
+test('R5: a cancelled listing ends the execution cancelled', async () => {
+  const run = await listingScenario();
+  const { executionId } = await run.begin();
+  run.database.cancel(executionId);
+  // The cancel is read before the first page, so no page is requested.
+  assert.deepEqual(await run.single('listFromApi', executionId), {
+    outcome: 'cancelled',
+  });
+  assert.deepEqual(run.fixture.spy.reads, []);
+  await run.split(executionId);
+  await run.single('aggregateDataset', executionId);
+  await run.single('updateEntityCacheAggregate', executionId);
+  const finalized = await run.finalize(executionId);
+  assert.equal(finalized.status, 'cancelled');
+  assert.equal(run.fixture.spy.applied.length, 0);
+});
+
+test('a cancel request read before a page ends the listing cancelled and skips the tails', async () => {
+  const run = await listingScenario();
+  const { executionId } = await run.begin();
+  // The first page lands, and the request arrives before the second.
+  run.fixture.faults({});
+  run.database.cancel(executionId);
+  const listed = await run.single('listFromApi', executionId);
+  assert.deepEqual(listed, { outcome: 'cancelled' });
+  const final = await run.store.readJson(
+    batchResultsPath(run.jobId, executionId, 'listFromApi', 0),
+    1_000_000,
+  );
+  assert.deepEqual(final.failure, [{ [CUSTOMER]: { error: 'cancelled' } }]);
+  assert.deepEqual((await run.split(executionId)).batches, []);
+  assert.deepEqual(await run.single('aggregateDataset', executionId), {
+    outcome: 'skipped',
+  });
+  assert.deepEqual(
+    await run.single('updateEntityCacheAggregate', executionId),
+    {
+      outcome: 'skipped',
+    },
+  );
+  const finalized = await run.finalize(executionId);
+  assert.equal(finalized.status, 'cancelled');
+  assert.deepEqual(run.database.calls.at(-1).values.slice(2), [
+    'cancelled',
+    0,
+    1,
+    'interrupted',
+  ]);
+  assert.deepEqual(run.fixture.spy.applied, []);
+});
+
+test('R7: finalize joins the tail successes to the cache results in workflow order', async () => {
+  const run = await listingScenario();
+  const { executionId } = await run.begin();
+  await run.single('listFromApi', executionId);
+  const split = await run.split(executionId);
+  for (const batch of split.batches)
+    await run.batch('updateEntityCache', executionId, batch);
+  assert.deepEqual(await run.single('aggregateDataset', executionId), {
+    outcome: 'succeeded',
+  });
+  assert.deepEqual(
+    await run.single('updateEntityCacheAggregate', executionId),
+    { outcome: 'succeeded' },
+  );
+  assert.deepEqual(run.fixture.spy.tails, [
+    'aggregateDataset',
+    'updateEntityCacheAggregate',
+  ]);
+  assert.deepEqual(run.fixture.spy.applied, [
+    ['page-1-a', 'page-1-b'],
+    ['page-2-a', 'page-2-b'],
+  ]);
+  const finalized = await run.finalize(executionId);
+  assert.deepEqual(finalized, {
+    status: 'completed',
+    successCount: 5,
+    failureCount: 0,
+  });
+  const results = await run.store.readJson(
+    resultsPath(run.jobId, executionId),
+    1_000_000,
+  );
+  assert.deepEqual(
+    results.success.map((entry) => Object.keys(entry)[0]),
+    ['page-1-a', 'page-1-b', 'page-2-a', 'page-2-b', 'gone-1'],
+  );
+});
+
+test('R8: finalize of a file-planned type needs no jobConfig item list', async () => {
+  // The API start writes `data: {}` for a full sync, and the listing pages are the batch source.
+  const run = await listingScenario();
+  const { executionId } = await run.begin();
+  await run.single('listFromApi', executionId);
+  const split = await run.split(executionId);
+  for (const batch of split.batches)
+    await run.batch('updateEntityCache', executionId, batch);
+  await run.single('aggregateDataset', executionId);
+  await run.single('updateEntityCacheAggregate', executionId);
+  assert.deepEqual(await run.finalize(executionId), {
+    status: 'completed',
+    successCount: 5,
+    failureCount: 0,
+  });
+
+  // The errors branch calls the same finalize, so a failed listing must end its execution too.
+  const failed = await listingScenario({ faults: { 1: 'quota' } });
+  const begun = await failed.begin();
+  assert.deepEqual(await failed.single('listFromApi', begun.executionId), {
+    outcome: 'failed',
+  });
+  await failed.split(begun.executionId);
+  for (const step of ['aggregateDataset', 'updateEntityCacheAggregate'])
+    await failed.single(step, begun.executionId);
+  const finalized = await failed.finalize(begun.executionId);
+  assert.deepEqual(finalized, {
+    status: 'failed',
+    successCount: 0,
+    failureCount: 1,
+  });
+  // The listing code reaches the execution row through the failure code hook of ruling 6.
+  assert.deepEqual(failed.database.calls.at(-1).values.slice(2), [
+    'failed',
+    0,
+    1,
+    'quota',
+  ]);
+});
+
+test('R8: a batch-mode type still refuses a jobConfig without its item list', async () => {
+  const jobId = randomUUID();
+  const run = await scenario({
+    jobId,
+    config: {
+      type: ECHO_TYPE,
+      jobId,
+      customerId: 'C0stepfixture01',
+      batchSize: 2,
+      options: {},
+      data: {},
+    },
+  });
+  const { executionId } = await beginRun(run, `kestra-${randomUUID()}`);
+  assert.deepEqual(await refusal(splitRun(run, executionId)), {
+    statusCode: 409,
+    code: 'job-config-mismatch',
+  });
+});
+
+test('R1: a second unbatched call while the owner runs answers busy and reads no page', async () => {
+  const run = await listingScenario();
+  const { executionId } = await run.begin();
+  const handler = run.fixture.definition.handlers.listFromApi;
+  const original = handler.read.bind(handler);
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  let entered = 0;
+  handler.read = async (context) => {
+    entered += 1;
+    await held;
+    return await original(context);
+  };
+  const owner = run.single('listFromApi', executionId);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(entered, 1);
+  const second = run.single('listFromApi', executionId);
+  second.catch(() => undefined);
+  const answer = await Promise.race([
+    second,
+    new Promise((resolve) => setTimeout(() => resolve('held'), 250)),
+  ]);
+  release();
+  assert.deepEqual(await owner, { outcome: 'succeeded' });
+  // The step row is running under attempt 0 of this owner, so the second call is not its start.
+  assert.notEqual(answer, 'held', 'the second call entered the handler');
+  assert.deepEqual(answer, { outcome: 'busy' });
+  // The two page reads below belong to the owner: no second request read a page.
+  assert.deepEqual(run.fixture.spy.reads, [0, 1]);
+});
+
+test('R1: a retry whose final file exists records the file and ends the stale owner', async () => {
+  const run = await listingScenario();
+  const { executionId } = await run.begin();
+  await run.single('listFromApi', executionId);
+  // An owner that wrote the final file and stopped before it ended its step row.
+  const state = run.database.stateOf(executionId);
+  state.steps[0].status = 'running';
+  state.steps[0].attempt = 0;
+  assert.deepEqual(await run.single('listFromApi', executionId), {
+    outcome: 'succeeded',
+  });
+  assert.equal(state.steps[0].status, 'succeeded');
+  assert.deepEqual(run.fixture.spy.reads, [0, 1]);
+});
+
+test('R1a: a committed claim whose answer is lost recovers on the retry', async () => {
+  const run = await listingScenario();
+  const { executionId } = await run.begin();
+  const original = run.database.query.bind(run.database);
+  let lost = true;
+  run.database.query = async (text, values = []) => {
+    if (lost && text.includes('cc.claim_job_execution_single')) {
+      // PostgreSQL commits the claim, then its answer is lost on the way back.
+      await original(text, values);
+      lost = false;
+      throw new Error('claim answer lost');
+    }
+    return await original(text, values);
+  };
+  await assert.rejects(
+    run.single('listFromApi', executionId),
+    (error) => error instanceof JobStepError && error.statusCode === 503,
+  );
+  // The uncertain claim went back with the fault, so the retry takes the step and reads its pages.
+  assert.deepEqual(await run.single('listFromApi', executionId, 1), {
+    outcome: 'succeeded',
+  });
+  assert.deepEqual(run.fixture.spy.reads, [0, 1]);
+  assert.equal(run.database.stateOf(executionId).steps[0].status, 'succeeded');
+});
+
+test('R1b: a duplicate that loses a busy answer keeps the live owner', async () => {
+  const run = await listingScenario();
+  const { executionId } = await run.begin();
+  const handler = run.fixture.definition.handlers.listFromApi;
+  const original = handler.read.bind(handler);
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  let entered = 0;
+  handler.read = async (context) => {
+    entered += 1;
+    await held;
+    return await original(context);
+  };
+  const owner = run.single('listFromApi', executionId);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(entered, 1);
+  // The duplicate claim answers busy, then that answer is lost on the way back.
+  const originalQuery = run.database.query.bind(run.database);
+  let lost = true;
+  run.database.query = async (text, values = []) => {
+    if (lost && text.includes('cc.claim_job_execution_single')) {
+      await originalQuery(text, values);
+      lost = false;
+      throw new Error('busy answer lost');
+    }
+    return await originalQuery(text, values);
+  };
+  await assert.rejects(
+    run.single('listFromApi', executionId),
+    (error) => error instanceof JobStepError && error.statusCode === 503,
+  );
+  try {
+    // The duplicate's release names its own token, so the live owner keeps the step.
+    assert.equal(
+      run.database.stateOf(executionId).steps[0].releasedAttempt,
+      null,
+      'the duplicate released the live owner',
+    );
+    assert.deepEqual(await run.single('listFromApi', executionId), {
+      outcome: 'busy',
+    });
+    assert.equal(entered, 1, 'a duplicate entered the handler');
+  } finally {
+    // A failure above still gives the held handler its release, so no promise outlives the test.
+    release();
+    await owner.catch(() => undefined);
+  }
+  assert.deepEqual(await owner, { outcome: 'succeeded' });
+  assert.deepEqual(run.fixture.spy.reads, [0, 1]);
+});
+
+test('R11: a failed tail publication keeps the applied removal and the retry reuses it', async () => {
+  const run = await listingScenario({ failAppliedFinal: true });
+  const { executionId } = await run.begin();
+  await run.single('listFromApi', executionId);
+  for (const batch of (await run.split(executionId)).batches)
+    await run.batch('updateEntityCache', executionId, batch);
+  await run.single('aggregateDataset', executionId);
+  const applies = () =>
+    run.fixture.spy.tails.filter(
+      (step) => step === 'updateEntityCacheAggregate',
+    ).length;
+  const before = applies();
+  const finalPath = batchResultsPath(
+    run.jobId,
+    executionId,
+    'updateEntityCacheAggregate',
+    0,
+  );
+  await assert.rejects(
+    run.single('updateEntityCacheAggregate', executionId),
+    (error) => error instanceof JobStepError && error.statusCode === 503,
+  );
+  assert.equal(applies(), before + 1);
+  assert.equal(await run.store.exists(finalPath), false);
+  // The retry publishes the durable outcome and never runs the applied handler again.
+  assert.deepEqual(
+    await run.single('updateEntityCacheAggregate', executionId, 1),
+    { outcome: 'succeeded' },
+  );
+  assert.equal(applies(), before + 1);
+  const file = await run.store.readJson(finalPath, 1_000_000);
+  assert.deepEqual(file.success, [{ 'gone-1': { removed: true } }]);
+});
+
+test('R11: errors-branch finalization keeps the committed applied outcome', async () => {
+  const run = await listingScenario({ failAppliedFinal: true });
+  const { executionId } = await run.begin();
+  await run.single('listFromApi', executionId);
+  for (const batch of (await run.split(executionId)).batches)
+    await run.batch('updateEntityCache', executionId, batch);
+  await run.single('aggregateDataset', executionId);
+  await assert.rejects(
+    run.single('updateEntityCacheAggregate', executionId),
+    (error) => error instanceof JobStepError && error.statusCode === 503,
+  );
+  // The errors branch finalizes without the retry. The committed removal is still a result.
+  const finalized = await run.finalize(executionId, true);
+  assert.equal(finalized.status, 'failed');
+  const results = await run.store.readJson(
+    resultsPath(run.jobId, executionId),
+    1_000_000,
+  );
+  assert.deepEqual(
+    results.success.filter((entry) => 'gone-1' in entry),
+    [{ 'gone-1': { removed: true } }],
+  );
+});
+
+test('R11: errors-branch finalization reads the slice evidence when no applied file exists', async () => {
+  const run = await listingScenario({ recoverable: true });
+  const { executionId } = await run.begin();
+  await run.single('listFromApi', executionId);
+  for (const batch of (await run.split(executionId)).batches)
+    await run.batch('updateEntityCache', executionId, batch);
+  await run.single('aggregateDataset', executionId);
+  // The applied step wrote neither its final file nor its applied file: only slice evidence exists.
+  const finalized = await run.finalize(executionId, true);
+  assert.equal(finalized.status, 'failed');
+  assert.deepEqual(run.fixture.spy.tails, [
+    'aggregateDataset',
+    'recoverApplied',
+  ]);
+  const results = await run.store.readJson(
+    resultsPath(run.jobId, executionId),
+    1_000_000,
+  );
+  assert.deepEqual(
+    results.success.filter((entry) => 'gone-1' in entry),
+    [{ 'gone-1': { removed: true } }],
+  );
+});
+
+test('R11: a recorded applied outcome never turns a proposal into a removal', async () => {
+  const run = await listingScenario({ failAppliedFinal: true });
+  // Review round 1, R7 control: the aggregate proposes `gone-1`, but the applied step reports it
+  // as unchanged (a newer presence). The failed publication must not restore the proposal.
+  run.fixture.definition.handlers.updateEntityCacheAggregate = {
+    input: 'aggregateDataset',
+    async apply(success) {
+      return {
+        success: success.map((entry) => ({ [Object.keys(entry)[0]]: {} })),
+        failure: [],
+      };
+    },
+  };
+  const { executionId } = await run.begin();
+  await run.single('listFromApi', executionId);
+  for (const batch of (await run.split(executionId)).batches)
+    await run.batch('updateEntityCache', executionId, batch);
+  await run.single('aggregateDataset', executionId);
+  await assert.rejects(
+    run.single('updateEntityCacheAggregate', executionId),
+    (error) => error instanceof JobStepError && error.statusCode === 503,
+  );
+  await run.single('updateEntityCacheAggregate', executionId, 1);
+  const file = await run.store.readJson(
+    batchResultsPath(run.jobId, executionId, 'updateEntityCacheAggregate', 0),
+    1_000_000,
+  );
+  assert.deepEqual(file.success, [{ 'gone-1': {} }]);
+});
+
+test('R6: a retry after the terminal round summarizes without reading a page again', async () => {
+  const run = await listingScenario();
+  const { executionId } = await run.begin();
+  const list = run.fixture.definition.handlers.listFromApi;
+  const original = list.summary.bind(list);
+  let interruptions = 1;
+  list.summary = async (context) => {
+    if (interruptions > 0) {
+      interruptions -= 1;
+      throw new Error('summary interrupted');
+    }
+    return await original(context);
+  };
+  await assert.rejects(
+    run.single('listFromApi', executionId),
+    (error) => error instanceof JobStepError && error.statusCode === 503,
+  );
+  assert.deepEqual(run.fixture.spy.reads, [0, 1]);
+  assert.deepEqual(await run.single('listFromApi', executionId), {
+    outcome: 'succeeded',
+  });
+  // The durable last round names itself terminal, so the retry does not read page one again.
+  assert.deepEqual(run.fixture.spy.reads, [0, 1]);
+  assert.equal(run.database.stateOf(executionId).steps[0].status, 'succeeded');
+});
+
+test('R7: a removal that the cache write did not apply is not a final removal', async () => {
+  const run = await listingScenario();
+  run.fixture.definition.handlers.updateEntityCacheAggregate = {
+    input: 'aggregateDataset',
+    async apply(success) {
+      return {
+        success: success.map((entry) => ({ [Object.keys(entry)[0]]: {} })),
+        failure: [],
+      };
+    },
+  };
+  const { executionId } = await run.begin();
+  await run.single('listFromApi', executionId);
+  for (const batch of (await run.split(executionId)).batches)
+    await run.batch('updateEntityCache', executionId, batch);
+  await run.single('aggregateDataset', executionId);
+  await run.single('updateEntityCacheAggregate', executionId);
+  const finalized = await run.finalize(executionId);
+  assert.deepEqual(finalized, {
+    status: 'completed',
+    successCount: 5,
+    failureCount: 0,
+  });
+  const results = await run.store.readJson(
+    resultsPath(run.jobId, executionId),
+    1_000_000,
+  );
+  assert.deepEqual(
+    results.success.find((entry) => 'gone-1' in entry),
+    { 'gone-1': {} },
+  );
+});
+
+test('R8: the errors branch records the interrupted batch IDs of the listing plan', async () => {
+  const run = await listingScenario();
+  const { executionId } = await run.begin();
+  await run.single('listFromApi', executionId);
+  const split = await run.split(executionId);
+  await run.batch('updateEntityCache', executionId, split.batches[0]);
+  // Batch 1 fails before it writes its own result file, so only the listing page names its items.
+  const finalized = await run.finalize(executionId, true);
+  assert.deepEqual(finalized, {
+    status: 'failed',
+    successCount: 2,
+    failureCount: 2,
+  });
+  const results = await run.store.readJson(
+    resultsPath(run.jobId, executionId),
+    1_000_000,
+  );
+  assert.deepEqual(results.failure, [
+    { 'page-2-a': { error: 'interrupted' } },
+    { 'page-2-b': { error: 'interrupted' } },
+  ]);
+  assert.deepEqual(
+    results.success.map((entry) => Object.keys(entry)[0]),
+    ['page-1-a', 'page-1-b'],
+  );
+});
+
+test('R9: an applied battery change joins the entry of its device and counts once', async () => {
+  const run = await listingScenario();
+  run.fixture.definition.handlers.updateEntityCacheAggregate = {
+    input: 'aggregateDataset',
+    async apply() {
+      return {
+        success: [
+          {
+            'page-1-a': {
+              battery: { status: 'reported', capacityPercent: 40 },
+            },
+          },
+        ],
+        failure: [],
+      };
+    },
+  };
+  const { executionId } = await run.begin();
+  await run.single('listFromApi', executionId);
+  for (const batch of (await run.split(executionId)).batches)
+    await run.batch('updateEntityCache', executionId, batch);
+  await run.single('aggregateDataset', executionId);
+  await run.single('updateEntityCacheAggregate', executionId);
+  const finalized = await run.finalize(executionId);
+  assert.equal(finalized.successCount, 4);
+  const results = await run.store.readJson(
+    resultsPath(run.jobId, executionId),
+    1_000_000,
+  );
+  const entries = results.success.filter((entry) => 'page-1-a' in entry);
+  assert.equal(entries.length, 1);
+  assert.deepEqual(entries[0]['page-1-a'], {
+    cached: true,
+    battery: { status: 'reported', capacityPercent: 40 },
+  });
 });
 
 /**
@@ -2844,6 +4117,7 @@ test('S5: a single step runs as batch 0 with one item and a replay answers its f
   // The flow runs the before step before split; split starts the batched steps.
   assert.deepEqual(await splitRun(run, executionId), {
     batches: [0],
+    tail: [],
     steps: ['updateApiData', 'updateEntityCache'],
     after: [],
   });
@@ -2891,6 +4165,7 @@ test('S6: afterFor selects the after steps and an unselected step ends skipped',
   assert.deepEqual(await splitRun(csv, csvRun.executionId), {
     batches: [0],
     steps: ['updateApiData', 'updateEntityCache'],
+    tail: [],
     after: ['aggregateDataset'],
   });
   for (const step of ['updateApiData', 'updateEntityCache'])
@@ -2923,6 +4198,7 @@ test('S6: afterFor selects the after steps and an unselected step ends skipped',
   const sheetRun = await beginRun(sheet);
   assert.deepEqual(await splitRun(sheet, sheetRun.executionId), {
     batches: [0],
+    tail: [],
     steps: ['updateApiData', 'updateEntityCache'],
     after: ['aggregateDataset', 'writeSheet'],
   });
@@ -3211,6 +4487,52 @@ test('R5: a cancelled single step whose finish was lost stays cancelled on the r
 });
 
 /**
+ * Follow-up P3 guard G2: the R5 rule keeps every single-step answer after finalize. An empty
+ * single-step file under a cancel request still answers cancelled, and a data batch file keeps
+ * its recorded outcome.
+ */
+test('G2: a cancelled single step replay after finalize stays cancelled', async () => {
+  const run = await scenario({
+    singles: {
+      after: ['aggregateDataset'],
+      singles: {
+        aggregateDataset: {
+          answer: () => ({
+            success: [{ 'export.csv': { rows: 1, columns: 2, sizeBytes: 32 } }],
+            failure: [],
+          }),
+        },
+      },
+    },
+    items: [echoItem(1)],
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  for (const step of ['updateApiData', 'updateEntityCache'])
+    await batchCall(run, executionId, step, 0, 0);
+  run.database.cancel(executionId);
+  await batchCall(run, executionId, 'aggregateDataset', 0, 0);
+  assert.deepEqual(await finalizeRun(run, executionId), {
+    status: 'cancelled',
+    successCount: 1,
+    failureCount: 0,
+  });
+  assert.deepEqual(
+    await batchCall(run, executionId, 'aggregateDataset', 0, 1),
+    {
+      outcome: 'cancelled',
+      successCount: 0,
+      failureCount: 0,
+    },
+  );
+  assert.deepEqual(await batchCall(run, executionId, 'updateApiData', 0, 1), {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 0,
+  });
+});
+
+/**
  * Review R1: the export route persists one keyed object per kept device. This is the production
  * splitter reading that exact shape, and refusing the string array of the round-1 route.
  */
@@ -3240,6 +4562,7 @@ test('R1: the route item shape splits and a string array refuses', async () => {
   assert.deepEqual(await splitRun(run, began.executionId), {
     batches: [0, 1],
     steps: ['updateApiData', 'updateEntityCache'],
+    tail: [],
     after: [],
   });
 
@@ -3404,6 +4727,7 @@ test('split answers pollStep beside the batched steps only', async () => {
   assert.deepEqual(await splitRun(run, executionId), {
     batches: [0, 1],
     steps: ['issueCommands'],
+    tail: [],
     after: [],
     pollStep: 'pollCommands',
   });
@@ -4222,6 +5546,44 @@ test('R2: a cancel settles a waiting command interrupted, not cancelled', async 
   );
 });
 
+/**
+ * Follow-up P3 guard G1: an issue batch file holds no success and no failure, only issued
+ * commands, and the batch row counts those commands as successes. A replay after a cancelled
+ * finalize answers the stored batch outcome and sends nothing again.
+ */
+test('G1: an issued-only issue batch replay after a cancel answers succeeded', async () => {
+  const run = await pollScenario({ script: { pollCommands: settleAll } });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  assert.deepEqual(await batchCall(run, executionId, 'issueCommands', 0, 0), {
+    outcome: 'succeeded',
+    successCount: 2,
+    failureCount: 0,
+  });
+  run.database.cancel(executionId);
+  // Batch 1 was never sent, so the cancel settles its one item.
+  assert.deepEqual(await batchCall(run, executionId, 'issueCommands', 1, 0), {
+    outcome: 'cancelled',
+    successCount: 0,
+    failureCount: 1,
+  });
+  assert.deepEqual(await pollRun(run, executionId, 0, 0), {
+    done: true,
+    waitSeconds: 0,
+  });
+  assert.deepEqual(await finalizeRun(run, executionId), {
+    status: 'cancelled',
+    successCount: 2,
+    failureCount: 1,
+  });
+  const row = run.database.batchOf(executionId, 'issueCommands', 0);
+  assert.equal(row.status, 'succeeded');
+  assert.equal(row.successCount, 2);
+  const replay = await batchCall(run, executionId, 'issueCommands', 0, 0);
+  assert.equal(replay.outcome, 'succeeded');
+  assert.equal(run.calls.issue.length, 1, 'the replay sends nothing again');
+});
+
 test('R2: error finalization keeps a journal-only accepted command and marks a sent-unanswered item ambiguous', async () => {
   for (const cancelRequested of [false, true]) {
     const reader = {
@@ -4867,7 +6229,7 @@ test('F4: a refused before step writes no batch and ends the execution failed', 
     failureCount: 1,
   });
   const answer = await splitRun(run, executionId);
-  assert.deepEqual(answer, { batches: [], steps: [], after: [] });
+  assert.deepEqual(answer, { batches: [], steps: [], tail: [], after: [] });
   assert.equal(
     await run.store.exists(batchPath(run.jobId, executionId, 'selectStale', 0)),
     false,

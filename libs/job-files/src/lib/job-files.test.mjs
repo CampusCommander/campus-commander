@@ -61,6 +61,7 @@ test('the step names are the names of design section 7.1 and the import select s
     'split',
     'updateApiData',
     'updateEntityCache',
+    'updateEntityCacheAggregate',
     'validateRows',
     'verifyApiData',
     'writeSheet',

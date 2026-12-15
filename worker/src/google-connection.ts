@@ -11,12 +11,10 @@ import {
   loadCredentialCipher,
   GoogleConnectionProvider,
   GoogleDeviceReader,
-  GoogleUserReader,
   personDriveClient,
   type GoogleReadRequest,
 } from '@campus/google-connection';
 import { createJobFileStore } from '@campus/job-files';
-import { DeviceSync, type DeviceSyncRequest } from './device-sync';
 import { protectSecretValue } from './error-log';
 import {
   JobStepFrame,
@@ -25,7 +23,6 @@ import {
 } from './job-steps';
 import { JOB_TYPES, defineJobTypes } from './job-types';
 import { deviceJobTypes } from './device-job-types';
-import { UserSync, type UserSyncRequest } from './user-sync';
 import { createEntityReader } from './entity-reader';
 import {
   WorkerRedis,
@@ -290,45 +287,6 @@ export class GoogleWorker {
   async read(input: GoogleReadRequest, signal: AbortSignal) {
     const { pool, cipher } = this.resources();
     return new GoogleConnectionProvider(pool, cipher).read(input, signal);
-  }
-
-  /** Postgres publishes a full sync. A missing Redis configuration or secret only skips the cache fill. */
-  async syncDevices(input: DeviceSyncRequest, signal: AbortSignal) {
-    const { pool, cipher } = this.resources();
-    let cache: EntityCache;
-    try {
-      cache = this.cache();
-    } catch {
-      cache = noEntityCache;
-    }
-    return new DeviceSync(pool, cipher, new GoogleDeviceReader(), cache).run(
-      input,
-      signal,
-    );
-  }
-
-  /** Postgres publishes a full user sync. A missing cache only skips the Redis fill (K7). */
-  async syncUsers(input: UserSyncRequest, signal: AbortSignal) {
-    const { pool, cipher } = this.resources();
-    let cache: EntityCache;
-    try {
-      cache = this.cache();
-    } catch {
-      cache = noEntityCache;
-    }
-    // The user sync reads users, and refreshes the OrgUnit hierarchy with the device reader's
-    // one tree read (S1-B2). Each method is bound to its own object.
-    const users = new GoogleUserReader();
-    const tree = new GoogleDeviceReader();
-    return new UserSync(
-      pool,
-      cipher,
-      {
-        userPages: users.userPages.bind(users),
-        readOrgUnitTree: tree.readOrgUnitTree.bind(tree),
-      },
-      cache,
-    ).run(input, signal);
   }
 
   /** The one call of a category job (design card K16, document B section 7.1). */

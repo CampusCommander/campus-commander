@@ -24,9 +24,9 @@ import {
 import { GOOGLE_SHEET_TAB_TITLE } from '@campus/google-connection';
 import { z } from 'zod';
 import type {
+  JobBatchSingleStep,
   JobExternalStep,
   JobItem,
-  JobSingleStep,
   JobStepArrays,
   JobStepContext,
   JobStepFiles,
@@ -318,7 +318,7 @@ class BuildExportStep implements JobExternalStep {
 }
 
 /** `aggregateDataset`: join every buildExport batch file into `export.csv` (design 5.7). */
-class AggregateDatasetStep implements JobSingleStep {
+class AggregateDatasetStep implements JobBatchSingleStep {
   private readonly dependencies: ExportJobDependencies;
 
   constructor(dependencies: ExportJobDependencies) {
@@ -396,7 +396,7 @@ class AggregateDatasetStep implements JobSingleStep {
 }
 
 /** `writeSheet`: create and fill the one Sheet of a Sheet export (design section 6). */
-class WriteSheetStep implements JobSingleStep {
+class WriteSheetStep implements JobBatchSingleStep {
   private readonly dependencies: ExportJobDependencies;
 
   constructor(dependencies: ExportJobDependencies) {

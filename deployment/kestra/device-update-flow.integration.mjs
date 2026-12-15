@@ -676,6 +676,67 @@ test('job_execution runs an empty job through begin, split, and finalize only', 
   );
 });
 
+test('job_execution runs the head list before split and the tail list after the batches', async () => {
+  const { calls } = await runJob({
+    batches: 2,
+    steps: ['updateEntityCache'],
+    head: ['listFromApi'],
+    tail: ['aggregateDataset', 'updateEntityCacheAggregate'],
+  });
+  // The flow holds no step name: the head and tail lists arrive in the begin and split answers.
+  assert.deepEqual(
+    calls.map((call) => call.body.step),
+    [
+      'begin',
+      'listFromApi',
+      'split',
+      'updateEntityCache',
+      'updateEntityCache',
+      'aggregateDataset',
+      'updateEntityCacheAggregate',
+      'finalize',
+    ],
+    JSON.stringify(calls.map((call) => call.body)),
+  );
+  const head = calls[1];
+  const tail = calls.slice(-3, -1);
+  // A head or tail body holds the six unbatched keys and no batch number (eng-lead ruling 3).
+  for (const call of [head, ...tail]) {
+    assert.deepEqual(Object.keys(call.body).sort(), [
+      'attempt',
+      'correlationId',
+      'customerId',
+      'executionId',
+      'jobId',
+      'step',
+    ]);
+    assert.equal('batch' in call.body, false);
+    assert.equal(typeof call.body.attempt, 'number');
+    assert.equal(call.authorized, true);
+  }
+  // The order holds on the clock too: head before split, tail after the last batch, finalize last.
+  assert.ok(
+    head.endedAt <= calls[2].startedAt,
+    'split started before the head list ended',
+  );
+  const batches = calls.filter(
+    (call) => call.body.step === 'updateEntityCache',
+  );
+  const lastBatchEnd = Math.max(...batches.map((call) => call.endedAt));
+  assert.ok(
+    tail[0].startedAt >= lastBatchEnd,
+    'the tail started before the last batch ended',
+  );
+  assert.ok(
+    tail[0].endedAt <= tail[1].startedAt,
+    'the two tail steps ran together',
+  );
+  assert.ok(
+    calls.at(-1).startedAt >= tail[1].endedAt,
+    'finalize started before the tail ended',
+  );
+});
+
 test('job_execution runs a before step before split and both after steps in order', async () => {
   const { calls } = await runJob({
     batches: 2,
