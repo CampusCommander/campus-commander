@@ -234,7 +234,7 @@ function entryOf(value: unknown, kind: ResultEntry['kind']): ResultEntry {
   const [deviceId, ...rest] = Object.keys(value);
   if (deviceId === undefined || rest.length !== 0)
     return invalid('The job result entry names no single device.');
-  if (!/^[A-Za-z0-9_-]{1,128}$/.test(deviceId))
+  if (deviceId.length < 1 || deviceId.length > 128)
     return invalid('The job result entry names an invalid device.');
   const inner = value[deviceId];
   if (!isRecord(inner)) return invalid('The job result entry holds no value object.');
@@ -341,7 +341,7 @@ function configItemOf(value: unknown, kind: JobExecutionItemKind): ConfigItem {
   const [deviceId, ...rest] = Object.keys(value);
   if (deviceId === undefined || rest.length !== 0)
     return invalid('The job config item names no single device.');
-  if (!/^[A-Za-z0-9_-]{1,128}$/.test(deviceId))
+  if (deviceId.length < 1 || deviceId.length > 128)
     return invalid('The job config item names an invalid device.');
   const inner = value[deviceId];
   if (!isRecord(inner))
@@ -449,7 +449,8 @@ export class JobExecutionItemLoader {
    */
   readOf(job: Record<string, unknown>): JobExecutionItemRead | undefined {
     if (job['type'] === null || job['type'] === undefined) return undefined;
-    return this.reads[String(job['type'])];
+    const type = String(job['type']);
+    return Object.hasOwn(this.reads, type) ? this.reads[type] : undefined;
   }
 
   /**

@@ -230,6 +230,22 @@ test('the detail counts one row per operation and repeats the pending formula', 
   assert.equal(answer.latestActivity.failed.count, 1);
   assert.equal(answer.latestActivity.unknown.count, 1);
   assert.equal(answer.latestActivity.at, AT);
+  // Every sample statement joins cc.jobs and applies the customer and visibility rules.
+  const samples = db.calls.filter((call) =>
+    call.text.includes('DISTINCT ON (i.operation_number)'),
+  );
+  assert.deepEqual(
+    samples.map((call) => call.values),
+    [
+      [ACTOR, 7, CUSTOMER, 'UPD-006', 'failed'],
+      [ACTOR, 7, CUSTOMER, 'UPD-006', 'unknown'],
+    ],
+  );
+  for (const call of samples) {
+    assert.match(call.text, /JOIN cc\.jobs j ON j\.job_id=i\.job_id/);
+    assert.match(call.text, /cc\.job_visible\(\$1,\$2,\$3,j\.requested_by\)/);
+    assert.match(call.text, /j\.customer_id=\$3 AND j\.display_id=\$4/);
+  }
 });
 
 test('a status sample names its status action and a field sample names none', async () => {

@@ -114,7 +114,10 @@ const samplesSql = `SELECT s.operation_number,s.device_id,s.serial_number,s.outc
       i.entity_id AS device_id,i.serial_number,i.reason AS outcome_reason,
       i.google_status,i.google_reason,i.field,i.requested_value,i.updated_at,i.field_position
     FROM cc.job_detail_items i
-    WHERE i.job_id=$1 AND i.outcome=$2
+    JOIN cc.jobs j ON j.job_id=i.job_id
+    WHERE j.customer_id=$3 AND j.display_id=$4
+      AND cc.job_visible($1,$2,$3,j.requested_by)
+      AND i.outcome=$5
     ORDER BY i.operation_number,i.field_position) s
   ORDER BY s.updated_at DESC, s.operation_number ASC LIMIT 3`;
 
@@ -174,11 +177,10 @@ export class JobExecutionItemReads {
       displayId,
       query,
     );
-    const jobId = String(job['job_id']);
     const [counts, failed, unknown] = await Promise.all([
       this.counts(session, customerId, displayId),
-      this.samples(jobId, 'failed'),
-      this.samples(jobId, 'unknown'),
+      this.samples(session, customerId, displayId, 'failed'),
+      this.samples(session, customerId, displayId, 'unknown'),
     ]);
     return jobDetailSchema.parse({
       ...answer,
@@ -355,10 +357,17 @@ export class JobExecutionItemReads {
 
   /** The three samples of one outcome, newest first, one row per operation. */
   private async samples(
-    jobId: string,
+    session: SessionResponse,
+    customerId: string,
+    displayId: string,
     outcome: 'failed' | 'unknown',
   ): Promise<Record<string, unknown>[]> {
-    return this.rows(samplesSql, [jobId, outcome]);
+    return this.rows(samplesSql, [
+      ...this.actor(session),
+      customerId,
+      displayId,
+      outcome,
+    ]);
   }
 
   private actor(session: SessionResponse): [string, number] {

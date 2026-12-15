@@ -170,11 +170,9 @@ export class JobRouteSwitch {
 
   /** True when the header names a new-model job whose type holds an item map entry. */
   private itemJob(job: Record<string, unknown> | undefined): boolean {
-    return (
-      this.executions !== undefined &&
-      executionJob(job) &&
-      this.itemReads[String(job?.['type'])] !== undefined
-    );
+    if (this.executions === undefined || !executionJob(job)) return false;
+    const type = String(job?.['type'] ?? '');
+    return Object.hasOwn(this.itemReads, type);
   }
 
   /** The detail of one job: the table for a pipeline job, today's read for another. */
