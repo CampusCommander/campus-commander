@@ -1086,7 +1086,7 @@ export class DeviceExportImportStore {
     // A reentry reconciles the retained results page, even without an IMP revision change (R5).
     this.resultsReconcile = true;
     this.startFeed();
-    void this.reader.request();
+    this.requestRead();
   }
 
   /** Closing keeps the job for the Bulk Actions entry (behavior 6). */
@@ -1236,7 +1236,7 @@ export class DeviceExportImportStore {
       this.job.set(null);
       this.error.set('');
       this.startFeed();
-      void this.reader.request();
+      this.requestRead();
       return true;
     } catch {
       if (sameEntry())
@@ -1827,7 +1827,7 @@ export class DeviceExportImportStore {
       this.typedPhrase.set('');
       this.activeImport.set(displayId);
       // The jobs and the counts of the executed plan come with the next detail read.
-      void this.reader.request();
+      this.requestRead();
       return true;
     } catch {
       if (owned()) {
@@ -1836,7 +1836,7 @@ export class DeviceExportImportStore {
         this.executeError.set(
           'Cannot reach Campus Commander. The plan may have run. Check this import before you execute again.',
         );
-        void this.reader.request();
+        this.requestRead();
       }
       return false;
     } finally {
@@ -2114,7 +2114,7 @@ export class DeviceExportImportStore {
       this.loading.set(false);
       this.step.set('validation');
       this.startFeed();
-      void this.reader.request();
+      this.requestRead();
     }
     // The person asked to stop before the job existed (design section 9, td:760). The intent
     // survives a close, so the job that this upload created is the one that it cancels.
@@ -2150,7 +2150,7 @@ export class DeviceExportImportStore {
         if (showing()) this.actionError.set(message);
         return false;
       }
-      if (showing()) void this.reader.request();
+      if (showing()) this.requestRead();
       return true;
     } catch {
       if (showing())
@@ -2469,6 +2469,12 @@ export class DeviceExportImportStore {
     this.clearMonitorRead();
   }
 
+  /** Starts a read unless the root injector is destroyed. A late receipt starts no retry. */
+  private requestRead(): void {
+    if (this.destroyed) return;
+    void this.reader.request();
+  }
+
   /**
    * A monitor that waits for its file reads the job again after 5 s, the wait of a failed
    * read. A lost `job-changed` message must not leave the running snapshot on screen after
@@ -2479,7 +2485,7 @@ export class DeviceExportImportStore {
     if (this.destroyed || !this.monitorWaiting()) return;
     this.monitorRead = setTimeout(() => {
       this.monitorRead = undefined;
-      void this.reader.request();
+      this.requestRead();
     }, MONITOR_READ_MS);
   }
 
@@ -2504,6 +2510,7 @@ export class DeviceExportImportStore {
       open: () => this.eventSource('/api/events'),
       events: ['job-changed'],
       opened: () => {
+        if (this.destroyed) return;
         // Every open, first or after a reconnect, reconciles the retained results page (R5).
         this.resultsReconcile = true;
         this.reader.opened();
@@ -2756,6 +2763,7 @@ export class DeviceExportImportStore {
   }
 
   private onEvent(data: string): void {
+    if (this.destroyed) return;
     let parsed: unknown;
     try {
       parsed = JSON.parse(data);
