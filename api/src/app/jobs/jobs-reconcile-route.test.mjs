@@ -228,6 +228,9 @@ let startedFlows;
 /** The pipeline reconcile calls of the current test, and the operation row they answer. */
 let pipelineReconcileCalls;
 let pipelineOperation;
+/** The execution reconcile calls of the current test, and the grants it passed. */
+let executionReconcileCalls;
+let executionGrants;
 let jobOperation;
 
 before(async () => {
@@ -272,6 +275,8 @@ before(async () => {
   auditEvents = [];
   startedFlows = [];
   pipelineReconcileCalls = [];
+  executionReconcileCalls = [];
+  executionGrants = [];
   const jobs = new JobsService({
     // The production service decides; each test names the rows that PostgreSQL answers.
     connection: {
@@ -304,6 +309,26 @@ before(async () => {
       reconcile: async (...args) => {
         pipelineReconcileCalls.push(args);
         return pipelineOperation;
+      },
+    },
+    // The new-model reads of a job with an item map entry (slice 10b). The double runs the real
+    // authorizer, so a caller without the action grant answers 403 on this route too.
+    executionReads: {
+      detail: async () => {
+        throw new Error('The reconcile route read a new-model detail.');
+      },
+      operations: async () => {
+        throw new Error('The reconcile route read new-model operations.');
+      },
+      reconcile: async (...args) => {
+        executionReconcileCalls.push(args);
+        // The route passes the real authorizer. The double runs it for the two checks of a
+        // status operation, as JobExecutionItemReads does.
+        await args[5]('read');
+        executionGrants.push('read');
+        await args[5]('status');
+        executionGrants.push('status');
+        return jobOperation(pipelineRow(), 'STS-007');
       },
     },
   });
@@ -391,6 +416,8 @@ function arrange(db, actions) {
   auditEvents = [];
   startedFlows = [];
   pipelineReconcileCalls = [];
+  executionReconcileCalls = [];
+  executionGrants = [];
   pipelineOperation = jobOperation(pipelineRow(), 'UPD-007');
 }
 
@@ -458,6 +485,71 @@ test('a pipeline job reconciles through the batch reconcile and claims on no old
   assert.equal(call[3], 1);
   assert.equal(call[4], answer.correlationId);
   assert.deepEqual(startedFlows, [], 'The old flow starter is not called.');
+});
+
+test('a new-model job with an item map entry reconciles through the execution read', async () => {
+  const db = database([
+    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    [
+      'p.display_name AS requested_by_name',
+      [
+        jobRow({
+          display_id: 'STS-007',
+          type: 'deviceStatus',
+          batch_count: null,
+          action: 'disable',
+        }),
+      ],
+    ],
+  ]);
+  arrange(db, ['jobs:read', 'devices:status']);
+
+  const answer = await reconcile('STS-007');
+
+  assert.equal(answer.status, 202);
+  jobOperationSchema.parse(answer.body);
+  assert.equal(executionReconcileCalls.length, 1);
+  const [call] = executionReconcileCalls;
+  assert.equal(call[2], 'STS-007');
+  assert.equal(call[3], 1);
+  assert.equal(call[4], answer.correlationId);
+  // The real authorizer passed both grants of a status operation.
+  assert.deepEqual(executionGrants, ['read', 'status']);
+  assert.equal(pipelineReconcileCalls.length, 0);
+  assert.deepEqual(startedFlows, []);
+  assert.equal(
+    db.calls.some(([text]) =>
+      text.includes('claim_device_update_verification'),
+    ),
+    false,
+    'A new-model job claims on no old row.',
+  );
+});
+
+test('a new-model job reconciles no operation without the action grant', async () => {
+  const db = database([
+    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    [
+      'p.display_name AS requested_by_name',
+      [
+        jobRow({
+          display_id: 'STS-007',
+          type: 'deviceStatus',
+          batch_count: null,
+          action: 'disable',
+        }),
+      ],
+    ],
+  ]);
+  arrange(db, ['jobs:read']);
+
+  const answer = await reconcile('STS-007');
+
+  assert.equal(answer.status, 403);
+  assert.deepEqual(startedFlows, []);
+  assert.equal(executionReconcileCalls.length, 1);
+  // The real authorizer refused the status grant, so no flow started.
+  assert.deepEqual(executionGrants, ['read']);
 });
 
 test('the reconcile route answers 403 without jobs:read before it reads the job', async () => {
