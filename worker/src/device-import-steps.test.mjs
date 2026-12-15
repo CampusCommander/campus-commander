@@ -82,7 +82,17 @@ function database({ devices = [], holders = [], calls = { value: 0 } } = {}) {
             },
           ],
         };
-      if (sql.includes('asset_tag=ANY')) return { rows: holders };
+      if (sql.includes('asset_tag=ANY')) {
+        const liveOnly = sql.includes('removed_at IS NULL');
+        return {
+          rows: liveOnly
+            ? holders.filter(
+                (holder) =>
+                  holder.removed_at === null || holder.removed_at === undefined,
+              )
+            : holders,
+        };
+      }
       if (sql.includes('removed_at,last_entity_sync'))
         return {
           rows: devices.map((device) => ({
@@ -496,6 +506,41 @@ test('G4: validateRows warns when another live device holds the asset tag', asyn
         deviceImportDuplicateTagWarning('TAG-1'),
       ),
     );
+});
+
+test('duplicate Asset tag ignores a removed holder device', async () => {
+  const definition = type({
+    database: database({
+      devices: [{ deviceId: 'dev-a', assetTag: null }],
+      holders: [
+        {
+          device_id: 'dev-removed',
+          asset_tag: 'TAG-1',
+          removed_at: '2026-12-01T00:00:00.000Z',
+        },
+      ],
+    }),
+  });
+  const answer = await definition.handlers.validateRows.sendRound(
+    [
+      {
+        'dev-a': {
+          row: 1,
+          cells: cellRow({ deviceId: 'dev-a', annotatedAssetId: 'TAG-1' }),
+        },
+      },
+    ],
+    context(
+      {},
+      {
+        step: 'validateRows',
+        result: async () => ({ success: [], failure: [] }),
+      },
+    ),
+  );
+  const entry = answer.success[0]['dev-a'];
+  assert.equal(entry.lines[0].newValue, 'TAG-1');
+  assert.deepEqual(entry.warnings, []);
 });
 
 test('G6/G12: outputs count every row once and the status hook answers the file status', async () => {
