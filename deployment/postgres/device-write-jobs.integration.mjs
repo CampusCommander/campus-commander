@@ -546,6 +546,12 @@ export async function qualifyDeviceWriteJobs({
             clock_timestamp()-interval '1 hour')`,
           [customer, write.jobId],
         );
+        await admin(
+          `INSERT INTO cc.device_write_overlays(customer_id,device_id,field,value,observed_at,source,job_id,expires_at)
+          VALUES($1,'a1','notes','Keep me',clock_timestamp(),'write-response',$2,
+            clock_timestamp()+interval '1 hour')`,
+          [customer, write.jobId],
+        );
         await result('SELECT cc.purge_jobs($1,$2) AS result', [customer, 100]);
         assert.equal(await countJobs('cc.jobs', write.jobId), 1);
         assert.equal(await countJobs('cc.jobs', refresh), 1);
@@ -557,6 +563,7 @@ export async function qualifyDeviceWriteJobs({
           0,
         );
         assert.equal(await overlay('a1'), undefined);
+        assert.equal((await overlayOf('a1', 'notes')).value, 'Keep me');
       },
     );
 
