@@ -177,6 +177,28 @@ abstract class CategoryStep {
   protected deadline(signal: AbortSignal, milliseconds: number): AbortSignal {
     return AbortSignal.any([signal, AbortSignal.timeout(milliseconds)]);
   }
+
+  /**
+   * Read the connection and open its credential. Each Google call reads the connection first
+   * (A2); a non-ready answer returns the refusal value and sends nothing.
+   */
+  protected async readyCredential(
+    context: JobStepContext,
+  ): Promise<
+    | { readonly credential: DelegatedCredential }
+    | { readonly refusal: JobItemValue }
+  > {
+    const connection = await this.connection(context);
+    if (connection.outcome !== 'ready')
+      return {
+        refusal: connectionChanged(connection.outcome, this.now()),
+      };
+    try {
+      return { credential: this.open(connection, context.customerId) };
+    } catch {
+      return { refusal: connectionChanged('connection-changed', this.now()) };
+    }
+  }
 }
 
 /** `updateApiData` of the category job: the guard read and the one write (Ruling 4). */
@@ -230,32 +252,12 @@ class CategoryUpdateStep extends CategoryStep implements JobExternalStep {
     if (toSend.length === 0) return arraysOf(group, values);
 
     // Each Google call reads the connection first. A changed connection sends nothing.
-    const connection = await this.connection(context);
-    if (connection.outcome !== 'ready') {
-      const stamp = this.now();
-      for (const item of toSend)
-        values.set(entityIdOf(item), {
-          error: 'connection-changed',
-          outcome: 'failed',
-          connection: connection.outcome,
-          observedAt: stamp.toISOString(),
-        });
+    const first = await this.readyCredential(context);
+    if ('refusal' in first) {
+      for (const item of toSend) values.set(entityIdOf(item), first.refusal);
       return arraysOf(group, values);
     }
-    let credential: DelegatedCredential;
-    try {
-      credential = this.open(connection, context.customerId);
-    } catch {
-      const stamp = this.now();
-      for (const item of toSend)
-        values.set(entityIdOf(item), {
-          error: 'connection-changed',
-          outcome: 'failed',
-          connection: 'connection-changed',
-          observedAt: stamp.toISOString(),
-        });
-      return arraysOf(group, values);
-    }
+    let credential = first.credential;
 
     // Guard read of an edit or a delete. A changed etag sends nothing (guard G2).
     let observed: UserAttributeCategoryObservation | null | undefined;
@@ -302,6 +304,17 @@ class CategoryUpdateStep extends CategoryStep implements JobExternalStep {
     if (options.action === 'create-category' && options.body === null) {
       values.set(key, unknownValue('invalid-response', this.now(), null, null));
       return arraysOf(group, values);
+    }
+
+    // The guard read and the write are two Google calls. Read the connection again between them
+    // (A2, review round 1 R1): a connection change during the guard sends nothing.
+    if (options.action !== 'create-category') {
+      const second = await this.readyCredential(context);
+      if ('refusal' in second) {
+        values.set(key, second.refusal);
+        return arraysOf(group, values);
+      }
+      credential = second.credential;
     }
 
     // The writer gate answers true: the frame cancel probe and exit fence replace the old gate
