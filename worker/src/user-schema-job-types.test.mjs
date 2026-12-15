@@ -314,6 +314,35 @@ test('create sends one insert and reports the answered schema', async () => {
   assert.deepEqual(arrays.failure, []);
 });
 
+test('G3: a retried create whose journal records the send sends no second insert', async () => {
+  const writer = writerOf();
+  const sent = [];
+  const answered = [];
+  const journal = {
+    async read() {
+      return { sent: new Set([schemaName]), answers: new Map() };
+    },
+    async sent(ids) {
+      sent.push(...ids);
+    },
+    async answered(key, value) {
+      answered.push({ key, value });
+    },
+  };
+  const [definition] = userSchemaJobTypes(dependenciesOf({ writer }));
+  const arrays = await definition.handlers.updateApiData.sendRound(
+    [{ [schemaName]: { before: null } }],
+    contextOf({ options: createOptions(), journal }),
+  );
+  assert.equal(writer.calls.length, 0, 'the retry sends no second POST');
+  assert.deepEqual(sent, []);
+  assert.deepEqual(answered, []);
+  assert.deepEqual(arrays.success, []);
+  assert.equal(arrays.failure.length, 1);
+  assert.equal(arrays.failure[0][schemaName].error, 'unknown');
+  assert.equal(arrays.failure[0][schemaName].fallback, 'network-failure');
+});
+
 test('G9: a connection that is not ready sends nothing to Google', async () => {
   for (const outcome of ['connection-changed', 'execution-ended']) {
     const writer = writerOf();
@@ -355,6 +384,27 @@ test('G2: the guard read compares the etag and sends nothing on a change', async
   assert.equal(value.error, 'category-changed');
   assert.equal(value.guard, true);
   assert.equal(value.schema.etag, 'etag-2');
+});
+
+test('G2: the guard read of a delete compares the etag and sends nothing on a change', async () => {
+  const writer = writerOf({ category: category({ etag: 'etag-2' }) });
+  const [definition] = userSchemaJobTypes(dependenciesOf({ writer }));
+  const options = editOptions({
+    action: 'delete-category',
+    body: null,
+    changes: [],
+  });
+  const arrays = await definition.handlers.updateApiData.sendRound(
+    [item()],
+    contextOf({ options }),
+  );
+  assert.deepEqual(
+    writer.calls.map((call) => call.name),
+    ['category'],
+  );
+  assert.deepEqual(arrays.success, []);
+  assert.equal(arrays.failure[0][schemaId].error, 'category-changed');
+  assert.equal(arrays.failure[0][schemaId].guard, true);
 });
 
 test('the guard read refuses a delete of a missing category and no write follows', async () => {
@@ -615,6 +665,40 @@ test('G4: verify waits when the first read-back is not the requested value', asy
   assert.deepEqual(sleeps, [250]);
   assert.equal(reads, 2);
   assert.equal(verified.success.length, 1);
+});
+
+test('G4: a delete read-back settles success on a missing category', async () => {
+  const writer = writerOf({ category: null });
+  const [definition] = userSchemaJobTypes(dependenciesOf({ writer }));
+  const options = editOptions({
+    action: 'delete-category',
+    body: null,
+    changes: [],
+  });
+  const verified = await definition.handlers.verifyApiData.verify(
+    {
+      success: [],
+      failure: [
+        {
+          [schemaId]: {
+            error: 'unknown',
+            outcome: 'unknown',
+            fallback: 'network-failure',
+          },
+        },
+      ],
+    },
+    [item()],
+    contextOf({ step: 'verifyApiData', options }),
+  );
+  assert.deepEqual(
+    writer.calls.map((call) => call.name),
+    ['category'],
+  );
+  assert.equal(verified.failure.length, 0);
+  assert.equal(verified.success.length, 1);
+  assert.equal(verified.success[0][schemaId].outcome, 'succeeded');
+  assert.equal(verified.success[0][schemaId].schema, null);
 });
 
 test('verify keeps an unknown entry unknown when the read-back cannot run', async () => {
