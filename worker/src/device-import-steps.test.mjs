@@ -13,11 +13,12 @@ import {
   deviceImportUnitRejectionText,
   freshnessCutoff,
 } from '@campus/application-contracts';
-import { createJobFileStore, uploadPath } from '@campus/job-files';
+import { batchPath, createJobFileStore, uploadPath } from '@campus/job-files';
 import {
   DEVICE_IMPORT_TYPE,
   IMPORT_FILE_NAME,
   importJobType,
+  readSourceRecords,
 } from './device-import-steps.ts';
 
 /**
@@ -75,6 +76,18 @@ function database({ devices = [], holders = [], calls = { value: 0 } } = {}) {
             {
               result: {
                 outcome: 'ready',
+                generation: 7,
+                credentialId: credential.credentialId,
+                envelope: credential.envelope,
+              },
+            },
+          ],
+        };
+      if (sql.includes('job_google_credential'))
+        return {
+          rows: [
+            {
+              result: {
                 generation: 7,
                 credentialId: credential.credentialId,
                 envelope: credential.envelope,
@@ -146,8 +159,8 @@ const type = (deps) =>
         { orgUnitId: 'ou-1', orgUnitPath: '/School A', parentOrgUnitId: null },
       ],
     },
-    reader: {},
-    cache: {},
+    reader: deps.reader ?? {},
+    cache: deps.cache ?? {},
     now: () => now,
     drive: deps.drive,
   });
@@ -161,6 +174,29 @@ const filesOf = (store) => ({
   result: async () => null,
   batches: () => 1,
 });
+
+const recordsOf = async (store, entry) => {
+  const records = [];
+  for await (const record of readSourceRecords(store, entry.records))
+    records.push(record);
+  return records;
+};
+
+const writeRecords = async (store, records) => {
+  const text =
+    [
+      '[',
+      ...records.map(
+        (record, index) => `${index === 0 ? '' : ','}${JSON.stringify(record)}`,
+      ),
+      ']',
+    ].join('\n') + '\n';
+  await store.write(
+    batchPath(jobId, executionId, 'readSource', 0),
+    [Buffer.from(text, 'utf8')],
+    1 << 20,
+  );
+};
 
 const tests = [];
 const test = (name, body) => tests.push({ name, body });
@@ -225,15 +261,21 @@ test('readSource parses candidates, the unchanged checksum row, and a cell rejec
     assert.equal(answer.failure.length, 0);
     assert.equal(entry.rows, 3);
     assert.equal(entry.unchanged, 1);
+    assert.equal(entry.candidates, 1);
+    assert.equal(entry.rejected, 1);
+    assert.equal(entry.rejectedReasons, 1);
+    const records = await recordsOf(store, entry);
+    const candidates = records.filter((record) => record.k === 'candidate');
+    const rejected = records.filter((record) => record.k === 'rejected');
     assert.deepEqual(
-      entry.candidates.map((candidate) => candidate.deviceId),
+      candidates.map((candidate) => candidate.deviceId),
       ['dev-a'],
     );
-    assert.equal(entry.candidates[0].row, 2);
-    assert.equal(entry.rejected.length, 1);
-    assert.equal(entry.rejected[0].row, 4);
+    assert.equal(candidates[0].row, 2);
+    assert.equal(rejected.length, 1);
+    assert.equal(rejected[0].row, 4);
     assert.equal(
-      entry.rejected[0].reasons[0].reason,
+      rejected[0].reasons[0].reason,
       deviceImportPermissionRejectionText('disable'),
     );
   } finally {
@@ -261,16 +303,17 @@ test('readSource rejects every occurrence of a duplicated device id', async () =
       filesOf(store),
     );
     const entry = answer.success[0][IMPORT_FILE_NAME];
-    assert.equal(entry.candidates.length, 0);
+    assert.equal(entry.candidates, 0);
+    assert.equal(entry.rejected, 2);
+    const rejected = (await recordsOf(store, entry)).filter(
+      (record) => record.k === 'rejected',
+    );
     assert.deepEqual(
-      entry.rejected.map((rejected) => rejected.row),
+      rejected.map((row) => row.row),
       [2, 3],
     );
-    for (const rejected of entry.rejected)
-      assert.equal(
-        rejected.reasons[0].reason,
-        'Another row uses this Device ID.',
-      );
+    for (const row of rejected)
+      assert.equal(row.reasons[0].reason, 'Another row uses this Device ID.');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -291,9 +334,13 @@ test('readSource rejects a unit path outside the OrgUnit tree', async () => {
       filesOf(store),
     );
     const entry = answer.success[0][IMPORT_FILE_NAME];
-    assert.equal(entry.candidates.length, 0);
+    assert.equal(entry.candidates, 0);
+    assert.equal(entry.rejected, 1);
+    const rejected = (await recordsOf(store, entry)).find(
+      (record) => record.k === 'rejected',
+    );
     assert.equal(
-      entry.rejected[0].reasons[0].reason,
+      rejected.reasons[0].reason,
       deviceImportUnitRejectionText('/Missing'),
     );
   } finally {
@@ -345,8 +392,13 @@ test('G10: a Drive source writes upload.csv once, and a retry reads no Drive fil
     );
     assert.equal(first.failure.length, 0);
     assert.equal(reads, 1);
+    assert.equal(first.success[0][IMPORT_FILE_NAME].candidates, 1);
+    const firstRecords = await recordsOf(
+      store,
+      first.success[0][IMPORT_FILE_NAME],
+    );
     assert.equal(
-      first.success[0][IMPORT_FILE_NAME].candidates[0].deviceId,
+      firstRecords.find((record) => record.k === 'candidate').deviceId,
       'dev-a',
     );
     const second = await definition.handlers.readSource.run(
@@ -355,35 +407,55 @@ test('G10: a Drive source writes upload.csv once, and a retry reads no Drive fil
     );
     assert.equal(second.failure.length, 0);
     assert.equal(reads, 1);
+    assert.deepEqual(
+      second.success[0][IMPORT_FILE_NAME],
+      first.success[0][IMPORT_FILE_NAME],
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
 
 test('splitItems answers one item per candidate row in file order', async () => {
-  const definition = type({ database: database() });
-  const items = await definition.splitItems(
-    {
-      result: async () => ({
-        success: [
-          {
-            [IMPORT_FILE_NAME]: {
-              candidates: [
-                { deviceId: 'dev-a', row: 4, cells: ['a'] },
-                { deviceId: 'dev-b', row: 9, cells: ['b'] },
-              ],
+  const dir = await mkdtemp(join(tmpdir(), 'cc-import-'));
+  try {
+    const store = await run(dir);
+    const cellsA = cellRow({ deviceId: 'dev-a' });
+    const cellsB = cellRow({ deviceId: 'dev-b' });
+    await writeRecords(store, [
+      { k: 'candidate', deviceId: 'dev-a', row: 4, cells: cellsA },
+      { k: 'candidate', deviceId: 'dev-b', row: 9, cells: cellsB },
+    ]);
+    const definition = type({ database: database() });
+    const items = await definition.splitItems(
+      {
+        store,
+        result: async () => ({
+          success: [
+            {
+              [IMPORT_FILE_NAME]: {
+                rows: 2,
+                unchanged: 0,
+                candidates: 2,
+                rejected: 0,
+                rejectedReasons: 0,
+                warnings: 0,
+                records: batchPath(jobId, executionId, 'readSource', 0),
+              },
             },
-          },
-        ],
-        failure: [],
-      }),
-    },
-    {},
-  );
-  assert.deepEqual(items, [
-    { 'dev-a': { row: 4, cells: ['a'] } },
-    { 'dev-b': { row: 9, cells: ['b'] } },
-  ]);
+          ],
+          failure: [],
+        }),
+      },
+      {},
+    );
+    assert.deepEqual(items, [
+      { 'dev-a': { row: 4, cells: cellsA } },
+      { 'dev-b': { row: 9, cells: cellsB } },
+    ]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test('G1/G2: selectStale marks a device stale by its age and not by a Google call', async () => {
@@ -543,95 +615,217 @@ test('duplicate Asset tag ignores a removed holder device', async () => {
   assert.deepEqual(entry.warnings, []);
 });
 
-test('G6/G12: outputs count every row once and the status hook answers the file status', async () => {
-  const definition = type({ database: database() });
-  const source = {
-    rows: 5,
-    unchanged: 1,
-    candidates: [],
-    rejected: [{ row: 2, deviceIdCell: 'dev-b', reasons: [] }],
-    warnings: [{ row: null, deviceId: null, warning: 'A warning.' }],
-  };
-  const result = {
-    success: [
+test('G6/G12: real handlers produce the counts, refresh, and status of the file', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'cc-import-'));
+  try {
+    const store = await run(dir);
+    const observedAt = '2026-12-14T11:00:00.000Z';
+    const devices = [
       {
-        'dev-a': {
-          row: 1,
-          lines: [
-            {
-              changeType: 'field',
-              field: 'annotatedAssetId',
-              mode: 'replace',
-              currentValue: null,
-              newValue: 'TAG-1',
-            },
-          ],
-          warnings: [],
-          read: true,
-          observedAt: '2026-12-14T11:00:00.000Z',
-        },
+        deviceId: 'dev-a',
+        assetTag: null,
+        notes: 'Old note',
+        orgUnitPath: '/School A',
+        lastEntitySync: new Date(observedAt),
       },
       {
-        'dev-c': {
-          row: 3,
-          lines: [],
-          warnings: ['One warning.'],
-          read: false,
-          observedAt: '2026-12-14T10:00:00.000Z',
-        },
+        deviceId: 'dev-fail',
+        assetTag: null,
+        notes: 'Old note',
+        orgUnitPath: '/School A',
+        lastEntitySync: new Date(observedAt),
       },
-    ],
-    failure: [
       {
-        'dev-d': {
-          error: 'row-rejected',
-          row: 4,
-          reasons: [],
-          read: true,
-        },
+        deviceId: 'dev-c',
+        assetTag: null,
+        notes: '',
+        orgUnitPath: '/School A',
+        lastEntitySync: new Date(observedAt),
       },
-    ],
-  };
-  const outputs = definition.outputs({
-    jobId,
-    executionId,
-    displayId: 'IMP-001',
-    options: {
-      mode: 'sync-changes',
-      source: { type: 'csv', name: 'a.csv', sizeBytes: 100 },
-    },
-    stepResults: new Map([
+    ];
+    const holders = [{ device_id: 'dev-x', asset_tag: 'TAG-9' }];
+    const definition = type({ database: database({ devices, holders }) });
+    await store.write(
+      uploadPath(jobId),
       [
-        'readSource',
-        { success: [{ [IMPORT_FILE_NAME]: source }], failure: [] },
+        await csv([
+          {
+            deviceId: 'dev-a',
+            annotatedAssetId: 'TAG-9',
+            notes: 'New note',
+            orgUnitPath: '/School A',
+          },
+          {
+            deviceId: 'dev-fail',
+            notes: 'New note',
+            orgUnitPath: '/School A',
+          },
+          {
+            deviceId: 'dev-c',
+            orgUnitPath: '/School A',
+            checksum: await checksumOf({
+              deviceId: 'dev-c',
+              orgUnitPath: '/School A',
+            }),
+          },
+          { deviceId: 'dev-d', orgUnitPath: '/Missing' },
+        ]),
       ],
-      ['validateRows', result],
-    ]),
-  });
-  assert.deepEqual(outputs.counts, {
-    rows: 5,
-    unchanged: 1,
-    noChangeNeeded: 1,
-    proposed: 1,
-    rejected: 2,
-  });
-  assert.equal(
-    outputs.counts.rows,
-    outputs.counts.unchanged +
-      outputs.counts.noChangeNeeded +
-      outputs.counts.proposed +
-      outputs.counts.rejected,
-  );
-  assert.deepEqual(outputs.refresh, {
-    staleDevicesRead: 2,
-    oldestObservedAt: '2026-12-14T10:00:00.000Z',
-  });
-  assert.equal(outputs.changes.fieldChanges, 1);
-  assert.equal(outputs.changes.fieldChangeDevices, 1);
-  assert.equal(outputs.warnings, 2);
-  assert.equal(outputs.refusal, null);
-  assert.equal(outputs.source.name, 'a.csv');
-  assert.equal(definition.status(result, outputs), 'completed');
+      1 << 20,
+    );
+    const options = {
+      mode: 'sync-changes',
+      statusPermissions: [],
+      source: { type: 'csv', name: 'a.csv', sizeBytes: 100 },
+    };
+    const read = await definition.handlers.readSource.run(
+      context(options),
+      filesOf(store),
+    );
+    assert.equal(read.failure.length, 0);
+    const source = { success: read.success, failure: [] };
+    const items = await definition.splitItems(
+      { ...filesOf(store), result: async () => source },
+      options,
+    );
+    const fetched = {
+      success: [{ 'dev-a': { observedAt } }],
+      failure: [{ 'dev-fail': { error: 'permission-denied' } }],
+    };
+    const result = await definition.handlers.validateRows.sendRound(
+      items,
+      context(options, {
+        step: 'validateRows',
+        result: async (step) => (step === 'fetchFromApi' ? fetched : null),
+      }),
+    );
+    assert.equal(result.success.length, 1);
+    assert.equal(result.failure.length, 1);
+    const failure = result.failure[0]['dev-fail'];
+    assert.equal(failure.read, true);
+    assert.equal(failure.observedAt, null);
+    const outputs = definition.outputs({
+      jobId,
+      executionId,
+      displayId: 'IMP-001',
+      options,
+      stepResults: new Map([
+        ['readSource', source],
+        ['validateRows', result],
+      ]),
+    });
+    assert.deepEqual(outputs.counts, {
+      rows: 4,
+      unchanged: 1,
+      noChangeNeeded: 0,
+      proposed: 1,
+      rejected: 2,
+    });
+    assert.equal(
+      outputs.counts.rows,
+      outputs.counts.unchanged +
+        outputs.counts.noChangeNeeded +
+        outputs.counts.proposed +
+        outputs.counts.rejected,
+    );
+    assert.deepEqual(outputs.refresh, {
+      staleDevicesRead: 2,
+      oldestObservedAt: observedAt,
+    });
+    assert.equal(outputs.changes.fieldChanges, 2);
+    assert.equal(outputs.changes.fieldChangeDevices, 1);
+    assert.equal(outputs.warnings, 1);
+    assert.equal(outputs.refusal, null);
+    assert.equal(outputs.source.name, 'a.csv');
+    assert.equal(definition.status(result, outputs), 'completed');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('R7: a rejected comparison row keeps its read and observation metadata', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'cc-import-'));
+  try {
+    const store = await run(dir);
+    const observedAt = '2026-12-14T09:00:00.000Z';
+    const definition = type({
+      database: database({
+        devices: [
+          {
+            deviceId: 'dev-compare',
+            status: 'ACTIVE',
+            assetTag: null,
+            notes: 'Old note',
+            orgUnitPath: '/School A',
+            lastEntitySync: new Date(observedAt),
+          },
+        ],
+      }),
+    });
+    await store.write(
+      uploadPath(jobId),
+      [
+        await csv([
+          {
+            deviceId: 'dev-compare',
+            status: 'DEPROVISION:RETIRING_DEVICE',
+            notes: 'New note',
+            orgUnitPath: '/School A',
+          },
+        ]),
+      ],
+      1 << 20,
+    );
+    const options = {
+      mode: 'sync-changes',
+      statusPermissions: ['deprovision'],
+      source: { type: 'csv', name: 'a.csv', sizeBytes: 100 },
+    };
+    const read = await definition.handlers.readSource.run(
+      context(options),
+      filesOf(store),
+    );
+    assert.equal(read.failure.length, 0);
+    const source = { success: read.success, failure: [] };
+    const items = await definition.splitItems(
+      { ...filesOf(store), result: async () => source },
+      options,
+    );
+    const fetched = {
+      success: [{ 'dev-compare': { observedAt } }],
+      failure: [],
+    };
+    const result = await definition.handlers.validateRows.sendRound(
+      items,
+      context(options, {
+        step: 'validateRows',
+        result: async (step) => (step === 'fetchFromApi' ? fetched : null),
+      }),
+    );
+    assert.equal(result.success.length, 0);
+    assert.equal(result.failure.length, 1);
+    const failure = result.failure[0]['dev-compare'];
+    assert.equal(failure.read, true);
+    assert.equal(failure.observedAt, observedAt);
+    const outputs = definition.outputs({
+      jobId,
+      executionId,
+      displayId: 'IMP-001',
+      options,
+      stepResults: new Map([
+        ['readSource', source],
+        ['validateRows', result],
+      ]),
+    });
+    assert.deepEqual(outputs.refresh, {
+      staleDevicesRead: 1,
+      oldestObservedAt: observedAt,
+    });
+    assert.equal(outputs.counts.rejected, 1);
+    assert.equal(outputs.counts.proposed, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test('G12: a file with a proposed row and a rejected row ends completed', async () => {
@@ -827,7 +1021,6 @@ test('G19: the resultItem projection keeps a 50,000-row results.json under 8 MiB
     success: projected,
     failure: [],
     outputs: {
-      mode: 'sync-changes',
       counts: {
         rows: 50_000,
         unchanged: 0,
@@ -852,6 +1045,362 @@ test('G19: the resultItem projection keeps a 50,000-row results.json under 8 MiB
     Buffer.byteLength(JSON.stringify(document), 'utf8') < 8 * 1024 * 1024,
     'results.json stays under 8 MiB.',
   );
+});
+
+test('R3: CSV parser refusals answer the refusal code and text, and a valid file stays valid', async () => {
+  const writer = createCsvWriter();
+  const headerText = writer.start() + writer.row(header);
+  const cases = [
+    { code: 'ragged-record', body: 'dev-a\n' },
+    { code: 'malformed-quote', body: 'dev-a,b"ad\n' },
+    { code: 'unterminated-quote', body: '"dev-a\n' },
+    { code: 'cell-too-long', body: `dev-a,${'x'.repeat(16385)}\n` },
+  ];
+  for (const entry of cases) {
+    const dir = await mkdtemp(join(tmpdir(), 'cc-import-'));
+    try {
+      const store = await run(dir);
+      await store.write(
+        uploadPath(jobId),
+        [Buffer.from(headerText + entry.body, 'utf8')],
+        1 << 20,
+      );
+      const definition = type({ database: database() });
+      const answer = await definition.handlers.readSource.run(
+        context({
+          mode: 'sync-changes',
+          statusPermissions: [],
+          source: { type: 'csv', name: 'a.csv' },
+        }),
+        filesOf(store),
+      );
+      assert.equal(answer.success.length, 0);
+      assert.equal(answer.failure.length, 1);
+      const refusal = answer.failure[0][IMPORT_FILE_NAME];
+      assert.equal(refusal.error, entry.code);
+      assert.equal(refusal.code, entry.code);
+      assert.equal(refusal.text, deviceImportRefusalText(entry.code));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+  const dir = await mkdtemp(join(tmpdir(), 'cc-import-'));
+  try {
+    const store = await run(dir);
+    await store.write(
+      uploadPath(jobId),
+      [await csv([{ deviceId: 'dev-a', orgUnitPath: '/School A' }])],
+      1 << 20,
+    );
+    const definition = type({ database: database() });
+    const answer = await definition.handlers.readSource.run(
+      context({
+        mode: 'sync-changes',
+        statusPermissions: [],
+        source: { type: 'csv', name: 'a.csv' },
+      }),
+      filesOf(store),
+    );
+    assert.equal(answer.failure.length, 0);
+    assert.equal(answer.success[0][IMPORT_FILE_NAME].candidates, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('R10: a 6,000-candidate source with 16,384-NUL cells streams bounded chunks', async () => {
+  const writer = createCsvWriter();
+  const headerLine = writer.start() + writer.row(header);
+  const deviceIdColumn = column('deviceId');
+  const modelColumn = column('model');
+  const sourceChunks = async function* () {
+    yield Buffer.from(headerLine, 'utf8');
+    let chunk = '';
+    for (let index = 0; index < 6_000; index += 1) {
+      const cells = DEVICE_EDIT_TEMPLATE_COLUMNS.map(() => '');
+      cells[deviceIdColumn] = `dev-${index}`;
+      cells[modelColumn] = '\0'.repeat(16_384);
+      chunk += writer.row(cells);
+      if (chunk.length >= 1_000_000) {
+        yield Buffer.from(chunk, 'utf8');
+        chunk = '';
+      }
+    }
+    if (chunk.length > 0) yield Buffer.from(chunk, 'utf8');
+  };
+  let writtenBytes = 0;
+  let largestChunk = 0;
+  let chunks = 0;
+  const streamingStore = {
+    exists: async (path) => path === uploadPath(jobId),
+    openRead: async () => sourceChunks(),
+    write: async (_path, source) => {
+      assert.equal(typeof source, 'object');
+      assert.notEqual(source[Symbol.asyncIterator], undefined);
+      for await (const chunk of source) {
+        assert.ok(Buffer.isBuffer(chunk));
+        writtenBytes += chunk.length;
+        largestChunk = Math.max(largestChunk, chunk.length);
+        chunks += 1;
+      }
+      return { bytes: writtenBytes };
+    },
+  };
+  const definition = type({
+    database: database(),
+    reader: { deviceStates: async () => [] },
+  });
+  const answer = await definition.handlers.readSource.run(
+    context({
+      mode: 'sync-changes',
+      statusPermissions: [],
+      source: { type: 'csv', name: 'a.csv', sizeBytes: 98_435_008 },
+    }),
+    filesOf(streamingStore),
+  );
+  assert.equal(answer.failure.length, 0);
+  const entry = answer.success[0][IMPORT_FILE_NAME];
+  assert.equal(entry.rows, 6_000);
+  assert.equal(entry.candidates, 6_000);
+  // The escaped NUL Model cells make one whole JSON document about 590 million string units. The
+  // record file keeps only the checked columns in bounded chunks, so no whole-document string
+  // exists and the accepted source parses.
+  assert.ok(writtenBytes > 100_000, String(writtenBytes));
+  assert.ok(writtenBytes < 20_000_000, String(writtenBytes));
+  assert.ok(chunks > 1, String(chunks));
+  assert.ok(largestChunk < 200_000, String(largestChunk));
+});
+
+test('R6: fetchFromApi keeps a found observation, a missing device, and one failed read apart', async () => {
+  const observedAt = '2026-12-14T12:00:00.000Z';
+  const definition = type({
+    database: database(),
+    reader: {
+      deviceStates: async () => [
+        {
+          deviceId: 'dev-a',
+          status: 'found',
+          device: {
+            deviceId: 'dev-a',
+            status: 'ACTIVE',
+            orgUnitPath: '/School A',
+          },
+        },
+        { deviceId: 'dev-b', status: 'missing' },
+        {
+          deviceId: 'dev-fail',
+          status: 'failed',
+          failure: {
+            kind: 'rejected',
+            status: 403,
+            reason: 'forbidden',
+            attempts: { quota: 0, transient: 0 },
+            body: null,
+          },
+        },
+      ],
+    },
+    cache: { removeMembers: async () => undefined },
+  });
+  const answer = await definition.handlers.fetchFromApi.sendRound(
+    [{ 'dev-a': {} }, { 'dev-b': {} }, { 'dev-fail': {} }],
+    context(
+      { mode: 'sync-changes', source: { type: 'csv', name: 'a.csv' } },
+      { step: 'fetchFromApi' },
+    ),
+  );
+  assert.deepEqual(answer.failure, [
+    { 'dev-fail': { error: 'permission-denied' } },
+  ]);
+  const found = answer.success.find((entry) => 'dev-a' in entry)['dev-a'];
+  assert.equal(found.deviceId, 'dev-a');
+  assert.equal(found.status, 'ACTIVE');
+  assert.equal(found.observedAt, observedAt);
+  const missing = answer.success.find((entry) => 'dev-b' in entry)['dev-b'];
+  assert.deepEqual(missing, { removed: true, observedAt });
+});
+
+test('R8: same-file duplicate Asset tags warn in one batch and across a batch boundary', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'cc-import-'));
+  try {
+    const store = await run(dir);
+    await writeRecords(store, [
+      {
+        k: 'candidate',
+        deviceId: 'dev-a',
+        row: 2,
+        cells: cellRow({
+          deviceId: 'dev-a',
+          annotatedAssetId: 'TAG-7',
+          orgUnitPath: '/School A',
+        }),
+      },
+      {
+        k: 'candidate',
+        deviceId: 'dev-b',
+        row: 3,
+        cells: cellRow({
+          deviceId: 'dev-b',
+          annotatedAssetId: 'TAG-7',
+          orgUnitPath: '/School A',
+        }),
+      },
+    ]);
+    const definition = type({
+      database: database({
+        devices: [
+          { deviceId: 'dev-a', assetTag: null },
+          { deviceId: 'dev-b', assetTag: null },
+        ],
+      }),
+    });
+    const items = await definition.splitItems(
+      {
+        store,
+        result: async () => ({
+          success: [
+            {
+              [IMPORT_FILE_NAME]: {
+                rows: 2,
+                unchanged: 0,
+                candidates: 2,
+                rejected: 0,
+                rejectedReasons: 0,
+                warnings: 0,
+                records: batchPath(jobId, executionId, 'readSource', 0),
+              },
+            },
+          ],
+          failure: [],
+        }),
+      },
+      {},
+    );
+    assert.deepEqual(items[0]['dev-a'].duplicateTags, ['TAG-7']);
+    assert.deepEqual(items[1]['dev-b'].duplicateTags, ['TAG-7']);
+    const options = {
+      mode: 'sync-changes',
+      statusPermissions: [],
+      source: { type: 'csv', name: 'a.csv', sizeBytes: 100 },
+    };
+    const send = (group, batch) =>
+      definition.handlers.validateRows.sendRound(
+        group,
+        context(options, {
+          step: 'validateRows',
+          batch,
+          result: async () => ({ success: [], failure: [] }),
+        }),
+      );
+    const oneBatch = await send(items, 0);
+    assert.equal(oneBatch.failure.length, 0);
+    for (const entry of oneBatch.success)
+      assert.ok(
+        Object.values(entry)[0].warnings.includes(
+          deviceImportDuplicateTagWarning('TAG-7'),
+        ),
+      );
+    const first = await send([items[0]], 0);
+    const second = await send([items[1]], 1);
+    for (const answer of [first, second]) {
+      assert.equal(answer.failure.length, 0);
+      assert.ok(
+        Object.values(answer.success[0])[0].warnings.includes(
+          deviceImportDuplicateTagWarning('TAG-7'),
+        ),
+      );
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('R11: the row limit stops at the first excess record before the tail is read', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'cc-import-'));
+  try {
+    const store = await run(dir);
+    const writer = createCsvWriter();
+    let text = writer.start() + writer.row(header);
+    for (let index = 0; index <= 50_000; index += 1)
+      text += writer.row(
+        cellRow({ deviceId: `dev-${index}`, orgUnitPath: '/School A' }),
+      );
+    const chunk = Buffer.from(text, 'utf8');
+    let tailRead = false;
+    const streamingStore = {
+      ...store,
+      exists: async (path) =>
+        path === uploadPath(jobId) ? true : store.exists(path),
+      openRead: async (path) => {
+        if (path !== uploadPath(jobId)) return store.openRead(path);
+        return (async function* () {
+          yield chunk;
+          tailRead = true;
+          throw new Error('The tail of the source must stay unread.');
+        })();
+      },
+    };
+    const definition = type({ database: database() });
+    const answer = await definition.handlers.readSource.run(
+      context({
+        mode: 'sync-changes',
+        statusPermissions: [],
+        source: { type: 'csv', name: 'a.csv' },
+      }),
+      filesOf(streamingStore),
+    );
+    assert.equal(tailRead, false);
+    assert.equal(answer.failure.length, 1);
+    assert.equal(answer.failure[0][IMPORT_FILE_NAME].code, 'too-many-rows');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('R11: a file at the exact row limit parses through', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'cc-import-'));
+  try {
+    const store = await run(dir);
+    const writer = createCsvWriter();
+    const chunks = [];
+    let text = writer.start() + writer.row(header);
+    for (let index = 0; index < 50_000; index += 1) {
+      text += writer.row(
+        cellRow({ deviceId: `dev-${index}`, orgUnitPath: '/School A' }),
+      );
+      if ((index + 1) % 1000 === 0) {
+        chunks.push(Buffer.from(text, 'utf8'));
+        text = '';
+      }
+    }
+    if (text.length > 0) chunks.push(Buffer.from(text, 'utf8'));
+    const streamingStore = {
+      ...store,
+      exists: async (path) =>
+        path === uploadPath(jobId) ? true : store.exists(path),
+      openRead: async (path) => {
+        if (path !== uploadPath(jobId)) return store.openRead(path);
+        return (async function* () {
+          for (const chunk of chunks) yield chunk;
+        })();
+      },
+    };
+    const definition = type({ database: database() });
+    const answer = await definition.handlers.readSource.run(
+      context({
+        mode: 'sync-changes',
+        statusPermissions: [],
+        source: { type: 'csv', name: 'a.csv' },
+      }),
+      filesOf(streamingStore),
+    );
+    assert.equal(answer.failure.length, 0);
+    const entry = answer.success[0][IMPORT_FILE_NAME];
+    assert.equal(entry.rows, 50_000);
+    assert.equal(entry.candidates, 50_000);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 let failed = 0;

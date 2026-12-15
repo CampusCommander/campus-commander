@@ -39,8 +39,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import {
+  DEVICE_EDIT_TEMPLATE_COLUMNS,
   JOB_RESULT_FILE_LIMITS,
   JOB_RESULTS_MAX_BYTES,
+  createCsvWriter,
+  deviceImportRefusalText,
   jobResultsUpperBound,
 } from '@campus/application-contracts';
 import {
@@ -51,8 +54,10 @@ import {
   batchResultsRoundPath,
   jobConfigPath,
   resultsPath,
+  uploadPath,
 } from '@campus/job-files';
 import { JobStepError, JobStepFrame } from './job-steps.ts';
+import { importJobType } from './device-import-steps.ts';
 import { JOB_TYPES, JobListFailure } from './job-types.ts';
 import { deviceJobTypes } from './device-job-types.ts';
 import { BatchServiceError } from '@campus/google-connection';
@@ -6044,7 +6049,7 @@ async function importScenario(over = {}) {
       type: FRAME_IMPORT_TYPE,
       createdBy: 'import-fixture',
       createdOn: new Date().toISOString(),
-      options: { mode: 'sync-changes' },
+      options: over.options ?? { mode: 'sync-changes' },
       data: { devices: [] },
       jobId,
       customerId,
@@ -6243,6 +6248,61 @@ test('F4: a refused before step writes no batch and ends the execution failed', 
   );
   assert.equal(file.outputs.refusal, 'header-refused');
   assert.equal(file.failureCode, 'interrupted');
+});
+
+test('R3: a real parser refusal keeps its code and text through frame finalization', async () => {
+  const definition = importJobType({
+    database: {
+      async query() {
+        throw new Error('The parser refusal must not reach the database.');
+      },
+    },
+    cipher: {
+      open: () => {
+        throw new Error('The parser refusal must not open a credential.');
+      },
+    },
+    orgUnits: { readOrgUnitTree: async () => [] },
+    reader: { deviceStates: async () => [] },
+    cache: {
+      setRecords: async () => undefined,
+      remove: async () => undefined,
+      increment: async () => undefined,
+      publish: async () => undefined,
+    },
+  });
+  const run = await importScenario({
+    type: { definition },
+    options: {
+      mode: 'sync-changes',
+      statusPermissions: [],
+      source: { type: 'csv', name: 'upload.csv' },
+    },
+  });
+  const writer = createCsvWriter();
+  const text =
+    writer.start() +
+    writer.row(DEVICE_EDIT_TEMPLATE_COLUMNS.map((column) => column.header)) +
+    'dev-a\n';
+  await run.store.write(
+    uploadPath(run.jobId),
+    [Buffer.from(text, 'utf8')],
+    1 << 20,
+  );
+  const { executionId } = await beginRun(run);
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  const split = await splitRun(run, executionId);
+  assert.deepEqual(split, { batches: [], steps: [], tail: [], after: [] });
+  const done = await finalizeRun(run, executionId);
+  assert.equal(done.status, 'failed');
+  const file = await run.store.readJson(
+    resultsPath(run.jobId, executionId),
+    1_000_000,
+  );
+  assert.deepEqual(file.outputs.refusal, {
+    code: 'ragged-record',
+    text: deviceImportRefusalText('ragged-record'),
+  });
 });
 
 test('F5: outputs hold the batchResults of the before step', async () => {

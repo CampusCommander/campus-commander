@@ -40,9 +40,21 @@ BEGIN
 END;
 $$;
 
+-- Owner-approved 2026-12-14 and review ruling R2 of 2026-12-15. The batch table keeps the
+-- `success+failure<=item_count` rule as the named constraint above. The two unnamed count CHECKs
+-- of `cc.job_executions` are replaced: `completed` keeps only `failure IS NULL`, and no count
+-- CHECK remains for `completed-with-errors`. `cc.finalize_job_execution` carries the per-type
+-- count rule because a table CHECK cannot read the job type.
 DO $$
 DECLARE constraint_name text;
 BEGIN
+  SELECT c.conname INTO constraint_name FROM pg_constraint c
+    WHERE c.conrelid='cc.job_executions'::regclass AND c.contype='c' AND
+      pg_get_constraintdef(c.oid) LIKE '%completed%failure_count = 0%';
+  IF constraint_name IS NULL THEN
+    RAISE EXCEPTION 'The completed count constraint of 040 is missing.';
+  END IF;
+  EXECUTE format('ALTER TABLE cc.job_executions DROP CONSTRAINT %I', constraint_name);
   SELECT c.conname INTO constraint_name FROM pg_constraint c
     WHERE c.conrelid='cc.job_executions'::regclass AND c.contype='c' AND
       pg_get_constraintdef(c.oid) LIKE '%completed-with-errors%success_count > 0%failure_count > 0%';
@@ -50,8 +62,8 @@ BEGIN
     RAISE EXCEPTION 'The execution status count constraint of 040 is missing.';
   END IF;
   EXECUTE format('ALTER TABLE cc.job_executions DROP CONSTRAINT %I', constraint_name);
-  ALTER TABLE cc.job_executions ADD CONSTRAINT job_executions_status_counts
-    CHECK(status<>'completed-with-errors' OR failure_count>0);
+  ALTER TABLE cc.job_executions ADD CONSTRAINT job_executions_completed_counts
+    CHECK(status<>'completed' OR failure IS NULL);
 END;
 $$;
 
@@ -111,9 +123,12 @@ BEGIN
 END;
 $$;
 
--- The body of `cc.finalize_job_execution` of 040:645-709, with one change:
--- `completed-with-errors` needs `p_failure>0` and holds success 0 when every candidate row rejects
--- (owner-approved 2026-12-14). Every other rule stays.
+-- The body of `cc.finalize_job_execution` of 040:645-709, with the two count rules of the
+-- owner-approved 2026-12-14 ruling and the per-type scope of review ruling R2 (2026-12-15):
+-- `deviceImportValidate` accepts `completed` with `p_failure>0` and no failure code, and
+-- `completed-with-errors` with any failure count. Every other type keeps the 040 refusals:
+-- `completed` needs failure 0, and `completed-with-errors` needs failure above 0. Every other
+-- rule stays.
 CREATE OR REPLACE FUNCTION cc.finalize_job_execution(p_customer text,p_execution uuid,p_status text,
   p_success integer,p_failure integer,p_failure_code text) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
@@ -163,10 +178,15 @@ BEGIN
     UPDATE cc.job_execution_steps st SET status='failed',finished_at=clock_timestamp()
       WHERE st.execution_id=p_execution AND st.status='running';
   END IF;
-  IF p_status='completed' AND (p_failure<>0 OR p_failure_code IS NOT NULL) THEN
+  IF p_status='completed' AND p_failure_code IS NOT NULL THEN
     RAISE EXCEPTION 'A completed execution holds no failure.' USING ERRCODE='22023';
   END IF;
-  IF p_status='completed-with-errors' AND p_failure=0 THEN
+  IF p_status='completed' AND p_failure<>0 AND
+      job.type IS DISTINCT FROM 'deviceImportValidate' THEN
+    RAISE EXCEPTION 'A completed execution holds no failure.' USING ERRCODE='22023';
+  END IF;
+  IF p_status='completed-with-errors' AND p_failure=0 AND
+      job.type IS DISTINCT FROM 'deviceImportValidate' THEN
     RAISE EXCEPTION 'A completed-with-errors execution holds both counts.' USING ERRCODE='22023';
   END IF;
   IF p_status='cancelled' AND NOT requested THEN
@@ -323,17 +343,20 @@ BEGIN
   -- The clock reads after every lock and every authority check, so a plan that expires during a wait
   -- answers expired.
   now_at:=clock_timestamp();
+  -- A plan exists only after a finished successful execution, and its ID is that execution's ID
+  -- (ruling 4, review R5). Another state or ID answers the existing no-plan conflict without a
+  -- fabricated plan object.
+  IF execution.execution_id IS NULL OR execution.finished_at IS NULL OR
+      execution.status NOT IN ('completed','completed-with-errors') OR
+      execution.execution_id<>p_plan_id THEN
+    RETURN jsonb_build_object('outcome','conflict');
+  END IF;
   answer:=jsonb_build_object('planId',p_plan_id,
     'revision',COALESCE(plan.revision,1),'state',COALESCE(plan.state,'open'),
-    'expiresAt',CASE WHEN execution.finished_at IS NULL THEN NULL ELSE
-      to_char((execution.finished_at+interval '1 hour') AT TIME ZONE 'UTC',
-        'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') END,
+    'expiresAt',to_char((execution.finished_at+interval '1 hour') AT TIME ZONE 'UTC',
+      'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
     'changedBy',plan.changed_by,'changedAt',CASE WHEN plan.changed_at IS NULL THEN NULL ELSE
       to_char(plan.changed_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') END);
-  IF execution.execution_id IS NULL OR execution.execution_id<>p_plan_id OR
-      execution.finished_at IS NULL THEN
-    RETURN jsonb_build_object('outcome','conflict','plan',answer);
-  END IF;
   IF plan.job_id IS NOT NULL AND plan.state='cancelled' THEN
     RETURN jsonb_build_object('outcome','cancelled','plan',answer);
   END IF;

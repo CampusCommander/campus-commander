@@ -18,8 +18,10 @@ import {
   BATCH_DEFAULTS,
   CredentialError,
   GoogleConnectionError,
+  type BatchFailure,
   type CredentialCipher,
   type DelegatedCredential,
+  type DeviceState,
   type QuotaWaitOptions,
 } from '@campus/google-connection';
 import {
@@ -519,6 +521,114 @@ export function deviceFetch(
       for (const id of read.value.devices.missing)
         success.push({ [id]: { removed: true, observedAt: stamp } });
       return { success, failure: [] };
+    },
+  };
+}
+
+/** The per-device state reader of the import validation refresh. */
+export interface DeviceStatesReader {
+  deviceStates(
+    credential: DelegatedCredential,
+    customerId: string,
+    deviceIds: readonly string[],
+    signal: AbortSignal,
+  ): Promise<DeviceState[]>;
+}
+
+/** Map one failed part of a per-device read to the error code of its item failure. */
+function deviceStateFailureCode(failure: BatchFailure): string {
+  if (failure.kind === 'invalid-response') return 'invalid-response';
+  if (failure.kind === 'aborted' || failure.status === 0)
+    return 'network-failure';
+  if (failure.kind === 'quota' || failure.status === 429) return 'quota';
+  const reason = failure.reason ?? '';
+  if (reason === 'unauthorized_client') return 'delegation-not-authorized';
+  if (
+    ['invalid_grant', 'invalid_client', 'deleted_client'].includes(reason) ||
+    failure.status === 401
+  )
+    return 'credential-rejected';
+  if (reason === 'accessNotConfigured') return 'api-not-enabled';
+  if (
+    ['domainPolicy', 'access_denied', 'admin_policy_enforced'].includes(reason)
+  )
+    return 'policy-restricted';
+  if (reason === 'invalid_scope') return 'scope-mismatch';
+  if (
+    ['rateLimitExceeded', 'userRateLimitExceeded', 'quotaExceeded'].includes(
+      reason,
+    )
+  )
+    return 'quota';
+  if (failure.status === 403) return 'permission-denied';
+  if (failure.status >= 500) return 'provider-unavailable';
+  return 'request-failed';
+}
+
+/**
+ * The device read of the import validation job (review ruling R6): one `deviceStates` call keeps
+ * each found observation, each missing device, and each per-device read failure separate. A whole
+ * round failure still fails every item with the mapped code.
+ */
+export function deviceStatesFetch(
+  dependencies: SyncJobDependencies,
+  reader: DeviceStatesReader,
+): JobExternalStep {
+  return {
+    rounds: (items) => [items],
+    async sendRound(group, context) {
+      const ids = idsOf(group);
+      const stamp = await observationStamp(dependencies);
+      const read = await readRound(
+        dependencies,
+        context,
+        'device',
+        ids,
+        async () => {
+          const credential = await openCredential(dependencies, context);
+          return await reader.deviceStates(
+            credential,
+            context.customerId,
+            ids,
+            context.signal,
+          );
+        },
+      );
+      if ('failure' in read) {
+        await releaseClaims(dependencies, context.customerId, 'device', ids);
+        return failureArrays(ids, read.failure);
+      }
+      const success: JobItem[] = [];
+      const failure: JobItem[] = [];
+      const failedIds: string[] = [];
+      for (const state of read.value) {
+        if (state.status === 'found')
+          success.push({
+            [state.deviceId]: {
+              ...state.device,
+              observedAt: stamp,
+            },
+          });
+        else if (state.status === 'missing')
+          success.push({
+            [state.deviceId]: { removed: true, observedAt: stamp },
+          });
+        else {
+          failedIds.push(state.deviceId);
+          failure.push({
+            [state.deviceId]: {
+              error: deviceStateFailureCode(state.failure),
+            },
+          });
+        }
+      }
+      await releaseClaims(
+        dependencies,
+        context.customerId,
+        'device',
+        failedIds,
+      );
+      return { success, failure };
     },
   };
 }

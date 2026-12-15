@@ -251,7 +251,6 @@ export function executionPhase(
 
 /** The `outputs` block that `results.json` holds for a validation job (design 5.7, slice 9b). */
 export const executionImportOutputsSchema = z.strictObject({
-  mode: deviceImportModeSchema,
   counts: deviceImportCountsSchema,
   refresh: deviceImportRefreshSchema,
   changes: deviceImportChangeSummarySchema,
@@ -452,14 +451,22 @@ export async function attachExecutionExportPurposes(
   }
 }
 
+/** The source facts of one validation job, from jobConfig `options.source` (slice 9b scope item 8). */
+export interface ExecutionImportSource {
+  type: string;
+  name: string | null;
+  sizeBytes: number | null;
+  tabTitle: string | null;
+}
+
 /**
- * Read the source type of one validation job from its jobConfig (slice 9b scope item 8). A
+ * Read the source facts of one validation job from its jobConfig (slice 9b scope item 8). A
  * missing file answers null; another fault answers 503.
  */
-export async function readExecutionImportSourceType(
+export async function readExecutionImportSource(
   store: Pick<JobFileStore, 'readJson'>,
   jobId: string,
-): Promise<string | null> {
+): Promise<ExecutionImportSource | null> {
   let document: unknown;
   try {
     document = await store.readJson(
@@ -475,10 +482,36 @@ export async function readExecutionImportSourceType(
   }
   const block = z
     .object({
-      options: z.object({ source: z.object({ type: z.string().min(1) }) }),
+      options: z.object({
+        source: z.object({
+          type: z.string().min(1),
+          name: z.string().min(1).max(255).optional(),
+          sizeBytes: z.number().int().min(0).nullable().optional(),
+          tabTitle: z.string().min(1).max(255).nullable().optional(),
+        }),
+      }),
     })
     .safeParse(document);
-  return block.success ? block.data.options.source.type : null;
+  if (!block.success) return null;
+  const source = block.data.options.source;
+  return {
+    type: source.type,
+    name: source.name ?? null,
+    sizeBytes: source.sizeBytes ?? null,
+    tabTitle: source.tabTitle ?? null,
+  };
+}
+
+/**
+ * Read the source type of one validation job from its jobConfig (slice 9b scope item 8). A
+ * missing file answers null; another fault answers 503.
+ */
+export async function readExecutionImportSourceType(
+  store: Pick<JobFileStore, 'readJson'>,
+  jobId: string,
+): Promise<string | null> {
+  const source = await readExecutionImportSource(store, jobId);
+  return source === null ? null : source.type;
 }
 
 /**
@@ -535,13 +568,16 @@ export async function attachExecutionImportFacts(
   for (const row of rows) {
     if (row['type'] !== 'deviceImportValidate') continue;
     try {
-      const sourceType = await readExecutionImportSourceType(
+      const source = await readExecutionImportSource(
         store,
         String(row['job_id']),
       );
-      if (sourceType !== null) row['import_source_type'] = sourceType;
+      if (source !== null) {
+        row['import_source_type'] = source.type;
+        row['import_source'] = source;
+      }
     } catch {
-      // A row without source type keeps the header-check phase in this answer.
+      // A row without source facts keeps the header-check phase and no source blocks.
     }
     const executionId = row['execution_id'];
     const status = String(row['execution_status'] ?? '');

@@ -387,12 +387,22 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           insert({ status: 'running', started_at: null }),
           '23514',
         );
+        // Review ruling R2: the table keeps the failure-code rule for completed; the per-type
+        // count rules live in cc.finalize_job_execution because a table CHECK cannot see the type.
+        const completedWithFailure = await insert({
+          status: 'completed',
+          started_at: new Date(),
+          finished_at: new Date(),
+          failure_count: 1,
+        });
+        assert.ok(completedWithFailure);
         await rejectCode(
           insert({
             status: 'completed',
             started_at: new Date(),
             finished_at: new Date(),
             failure_count: 1,
+            failure: 'request-failed',
           }),
           '23514',
         );
@@ -404,6 +414,14 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           failure_count: 1,
         });
         assert.ok(allRejected);
+        const zeroFailure = await insert({
+          status: 'completed-with-errors',
+          started_at: new Date(),
+          finished_at: new Date(),
+          success_count: 0,
+          failure_count: 0,
+        });
+        assert.ok(zeroFailure);
         await rejectCode(
           insert({ status: 'cancelled', finished_at: new Date() }),
           '23514',

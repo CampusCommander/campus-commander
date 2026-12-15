@@ -13,6 +13,7 @@ import {
   jobConfigPath,
   resultsPath,
 } from '@campus/job-files';
+import { deviceImportRefusalText } from '@campus/application-contracts';
 import {
   decodeCursor,
   encodeCursor,
@@ -2878,7 +2879,6 @@ test('a list of export rows carries the purpose from each jobConfig', async (t) 
 });
 
 const validationOutputs = {
-  mode: 'sync-changes',
   counts: {
     rows: 4,
     unchanged: 1,
@@ -3057,5 +3057,186 @@ test('a list of validation rows carries the import facts from the job files', as
     proposed: 2,
     rejected: 1,
     refusal: null,
+  });
+});
+
+test('a validation detail names a Drive source and a failed source refusal', async () => {
+  for (const variant of [
+    {
+      status: 'completed',
+      source: {
+        type: 'drive-sheet',
+        name: 'devices-for-editing',
+        sizeBytes: null,
+        tabTitle: 'Devices',
+      },
+      error: null,
+    },
+    {
+      status: 'failed',
+      source: {
+        type: 'csv',
+        name: 'devices.csv',
+        sizeBytes: 2048,
+        path: '44444444-4444-4444-8444-444444444444/upload.csv',
+      },
+      error: 'request-failed',
+    },
+  ]) {
+    const location = await mkdtemp(
+      join(tmpdir(), 'jobs-detail-import-variant-'),
+    );
+    try {
+      const factory = () => createJobFileStore({ location });
+      const store = await factory();
+      const jobId = '44444444-4444-4444-8444-444444444444';
+      const executionId = '55555555-5555-4555-8555-555555555555';
+      await store.writeJson(
+        jobConfigPath(jobId),
+        {
+          type: 'deviceImportValidate',
+          options: { mode: 'sync-changes', source: variant.source },
+          data: { devices: [] },
+        },
+        1024 * 1024,
+      );
+      const outputs =
+        variant.status === 'failed'
+          ? {
+              ...validationOutputs,
+              counts: {
+                rows: 0,
+                unchanged: 0,
+                noChangeNeeded: 0,
+                proposed: 0,
+                rejected: 0,
+              },
+              refresh: { staleDevicesRead: 0, oldestObservedAt: null },
+              changes: {
+                fieldChanges: 0,
+                fieldChangeDevices: 0,
+                disable: 0,
+                reenable: 0,
+                deprovision: [],
+              },
+              warnings: 0,
+              refusal: {
+                code: 'ragged-record',
+                text: deviceImportRefusalText('ragged-record'),
+              },
+            }
+          : validationOutputs;
+      await store.writeJson(
+        resultsPath(jobId, executionId),
+        { outputs },
+        1024 * 1024,
+      );
+      const stored = validationJobRow({
+        job_id: jobId,
+        execution_id: executionId,
+        execution_current_step: null,
+        execution_status: variant.status,
+        execution_failure: variant.error,
+        execution_failure_count: variant.status === 'failed' ? 1 : 1,
+        execution_success_count: variant.status === 'failed' ? 0 : 2,
+      });
+      const db = database([
+        ['SELECT cc.read_import_job', [{ result: { plan: null } }]],
+        ['FROM cc.job_execution_steps s', []],
+        [
+          'p.display_name AS requested_by_name',
+          (values, text) => [headerRow(text, stored)],
+        ],
+      ]);
+      const jobs = new Jobs(db, { location, store: factory });
+      const detail = await jobs.detail(session(), 'C0123456', 'IMP-500');
+      assert.equal(detail.importSource.name, variant.source.name);
+      assert.equal(detail.importSource.sourceType, variant.source.type);
+      assert.equal(
+        detail.importSource.tabTitle,
+        'tabTitle' in variant.source ? variant.source.tabTitle : null,
+      );
+      assert.equal(
+        detail.importSource.refusalText,
+        variant.status === 'failed'
+          ? deviceImportRefusalText('ragged-record')
+          : null,
+      );
+      assert.equal(detail.plan, null);
+    } finally {
+      await rm(location, { recursive: true, force: true });
+    }
+  }
+});
+
+test('a validation detail hydrates its source and plan from jobConfig, results, and the import read', async (t) => {
+  const location = await mkdtemp(join(tmpdir(), 'jobs-detail-import-'));
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const factory = () => createJobFileStore({ location });
+  const store = await factory();
+  const jobId = '11111111-1111-4111-8111-111111111111';
+  const executionId = '55555555-5555-4555-8555-555555555555';
+  await store.writeJson(
+    jobConfigPath(jobId),
+    {
+      type: 'deviceImportValidate',
+      options: {
+        mode: 'sync-changes',
+        source: {
+          type: 'csv',
+          name: 'devices.csv',
+          path: `${jobId}/upload.csv`,
+          sizeBytes: 2048,
+        },
+      },
+      data: { devices: [] },
+    },
+    1024 * 1024,
+  );
+  await store.writeJson(
+    resultsPath(jobId, executionId),
+    { outputs: validationOutputs },
+    1024 * 1024,
+  );
+  const stored = validationJobRow({
+    job_id: jobId,
+    execution_id: executionId,
+    execution_current_step: null,
+  });
+  const plan = {
+    planId: executionId,
+    revision: 1,
+    state: 'open',
+    expiresAt: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+    changedBy: null,
+    changedByDisplayName: null,
+    changedAt: null,
+  };
+  const db = database([
+    ['SELECT cc.read_import_job', [{ result: { plan } }]],
+    ['FROM cc.job_execution_steps s', []],
+    [
+      'p.display_name AS requested_by_name',
+      (values, text) => [headerRow(text, stored)],
+    ],
+  ]);
+  const jobs = new Jobs(db, { location, store: factory });
+  const detail = await jobs.detail(session(), 'C0123456', 'IMP-500');
+  assert.deepEqual(detail.importSource, {
+    name: 'devices.csv',
+    sourceType: 'csv',
+    sizeBytes: 2048,
+    rowsRead: 4,
+    candidateRows: 3,
+    tabTitle: null,
+    refusalText: null,
+  });
+  assert.deepEqual(detail.plan, {
+    planId: executionId,
+    revision: 1,
+    state: 'open',
+    expiresAt: plan.expiresAt,
+    changedBy: null,
+    changedAt: null,
   });
 });

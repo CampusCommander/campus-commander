@@ -4,6 +4,7 @@ import {
   DEVICE_IMPORT_NOT_RUN_TEXTS,
   DEVICE_IMPORT_REJECTION_TEXTS,
   DEVICE_IMPORT_ROW_LIMIT,
+  CsvError,
   createCsvReader,
   createCsvWriter,
   deviceEditCanonicalFieldValue,
@@ -35,8 +36,9 @@ import {
   GoogleConnectionError,
   GoogleDriveError,
   type DelegatedCredential,
+  type DeviceState,
 } from '@campus/google-connection';
-import { uploadPath, type JobFileStore } from '@campus/job-files';
+import { batchPath, uploadPath, type JobFileStore } from '@campus/job-files';
 import type {
   JobCacheStep,
   JobExternalStep,
@@ -51,7 +53,7 @@ import type {
 } from './job-types';
 import {
   deviceCache,
-  deviceFetch,
+  deviceStatesFetch,
   type SyncJobDependencies,
 } from './sync-job-types';
 
@@ -159,8 +161,20 @@ export interface ImportCipher {
   ): DelegatedCredential;
 }
 
+/** The reader of the import type: the sync reader plus per-device states (review ruling R6). */
+export type ImportJobReader = SyncJobDependencies['reader'] & {
+  deviceStates(
+    credential: DelegatedCredential,
+    customerId: string,
+    deviceIds: readonly string[],
+    signal: AbortSignal,
+  ): Promise<DeviceState[]>;
+};
+
 /** The dependencies of the import type. Tests pass doubles; no production source imports one. */
-export interface ImportJobDependencies extends SyncJobDependencies {
+export interface ImportJobDependencies
+  extends Omit<SyncJobDependencies, 'reader'> {
+  readonly reader: ImportJobReader;
   readonly cipher: ImportCipher;
   readonly orgUnits: ImportOrgUnitReader;
   /** The Drive client of a Drive source. A test supplies the real client over a fake transport. */
@@ -178,11 +192,30 @@ interface RejectionReason {
   reason: string;
 }
 
+/** The accepted source domain bounds the streamed intermediate record file (review R10). */
+const SOURCE_RECORDS_MAX_BYTES = 256 * 1024 ** 3;
+
 /** One row of the file, in template order. */
 interface FileRow {
   sourceRow: number;
   cells: string[];
 }
+
+/** The streamed records of one parsed source (review R10). */
+export type SourceRecord =
+  | {
+      k: 'warning';
+      row: number | null;
+      deviceId: string | null;
+      warning: string;
+    }
+  | {
+      k: 'rejected';
+      row: number;
+      deviceIdCell: string;
+      reasons: RejectionReason[];
+    }
+  | { k: 'candidate'; deviceId: string; row: number; cells: string[] };
 
 /** The source facts of one job, from jobConfig `options.source`. */
 interface ImportSource {
@@ -196,17 +229,66 @@ interface ImportSource {
   driveSubject: string | null;
 }
 
-/** The parsed facts of one file: the `readSource` answer. */
+/** The parsed facts of one file: the `readSource` answer. The rows live in the record file. */
 interface SourceEntry {
   rows: number;
   unchanged: number;
-  candidates: { deviceId: string; row: number; cells: string[] }[];
-  rejected: {
-    row: number;
-    deviceIdCell: string;
-    reasons: RejectionReason[];
-  }[];
-  warnings: { row: number | null; deviceId: string | null; warning: string }[];
+  candidates: number;
+  rejected: number;
+  rejectedReasons: number;
+  warnings: number;
+  records: string;
+}
+
+/** The records of one parsed source, streamed from its JSON array file. */
+export async function* readSourceRecords(
+  store: Pick<JobFileStore, 'openRead'>,
+  path: string,
+): AsyncGenerator<SourceRecord> {
+  const stream = await store.openRead(path);
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let buffer = '';
+  const parseLine = (line: string): SourceRecord | null => {
+    const text = line.trim();
+    if (text === '' || text === '[' || text === ']') return null;
+    const value = JSON.parse(
+      text.startsWith(',') ? text.slice(1) : text,
+    ) as SourceRecord;
+    return value;
+  };
+  for await (const chunk of stream) {
+    buffer += decoder.decode(chunk, { stream: true });
+    let index = buffer.indexOf('\n');
+    while (index >= 0) {
+      const record = parseLine(buffer.slice(0, index));
+      buffer = buffer.slice(index + 1);
+      if (record !== null) yield record;
+      index = buffer.indexOf('\n');
+    }
+  }
+  buffer += decoder.decode();
+  for (const line of buffer.split('\n')) {
+    const record = parseLine(line);
+    if (record !== null) yield record;
+  }
+}
+
+/** Wrap streamed records in one valid JSON array of one record per line. */
+async function* sourceRecordChunks(
+  records: AsyncIterable<SourceRecord>,
+): AsyncGenerator<Buffer> {
+  let chunk = '[\n';
+  let first = true;
+  for await (const record of records) {
+    chunk += `${first ? '' : ','}${JSON.stringify(record)}\n`;
+    first = false;
+    if (chunk.length >= 64 * 1024) {
+      yield Buffer.from(chunk, 'utf8');
+      chunk = '';
+    }
+  }
+  chunk += ']\n';
+  yield Buffer.from(chunk, 'utf8');
 }
 
 /** The answer row of `cc.read_job_step_connection`. */
@@ -493,7 +575,7 @@ export function importJobType(
 ): JobTypeDefinition {
   const now = (): Date => dependencies.now?.() ?? new Date();
   const readSource = new ReadSourceStep(dependencies);
-  const fetch = deviceFetch(dependencies);
+  const fetch = deviceStatesFetch(dependencies, dependencies.reader);
   const cache = deviceCache(dependencies);
   return {
     type: DEVICE_IMPORT_TYPE,
@@ -545,22 +627,45 @@ export function importJobType(
   };
 }
 
+/** The Asset tag that one candidate row intends to assign, or null when it changes none. */
+function intendedAssetTag(cells: readonly string[]): string | null {
+  const cell = deviceEditUnescapeCell(cells[ASSET_TAG_COLUMN] ?? '');
+  const answer = deviceEditFieldChange('annotatedAssetId', cell);
+  if (!answer.ok || answer.change === null || answer.change.mode !== 'replace')
+    return null;
+  return answer.change.value ?? '';
+}
+
 /** The items of the type: one item per candidate row, in file order (F1). */
 async function splitItems(files: JobStepFiles): Promise<readonly JobItem[]> {
   const file = await files.result(READ_SOURCE, 0);
-  const entry = file?.success[0]?.[IMPORT_FILE_NAME];
-  const candidates =
-    entry !== null && typeof entry === 'object' && 'candidates' in entry
-      ? (entry as { candidates?: unknown }).candidates
-      : null;
-  if (!Array.isArray(candidates)) return [];
+  const entry = file?.success[0]?.[IMPORT_FILE_NAME] as
+    | { records?: unknown }
+    | undefined;
+  if (entry === undefined || typeof entry.records !== 'string') return [];
+  const candidates: {
+    deviceId: string;
+    row: number;
+    cells: string[];
+  }[] = [];
+  const tagCounts = new Map<string, number>();
+  for await (const record of readSourceRecords(files.store, entry.records)) {
+    if (record.k !== 'candidate') continue;
+    candidates.push(record);
+    const tag = intendedAssetTag(record.cells);
+    if (tag !== null) tagCounts.set(tag, (tagCounts.get(tag) ?? 0) + 1);
+  }
   return candidates.map((candidate) => {
-    const row = candidate as {
-      deviceId: string;
-      row: number;
-      cells: string[];
+    const tag = intendedAssetTag(candidate.cells);
+    const duplicateTags =
+      tag !== null && (tagCounts.get(tag) ?? 0) > 1 ? [tag] : undefined;
+    return {
+      [candidate.deviceId]: {
+        row: candidate.row,
+        cells: candidate.cells,
+        ...(duplicateTags === undefined ? {} : { duplicateTags }),
+      },
     };
-    return { [row.deviceId]: { row: row.row, cells: row.cells } };
   });
 }
 
@@ -591,7 +696,7 @@ class ReadSourceStep implements JobBatchSingleStep {
           );
         await this.writeDrive(context, files, source, path);
       }
-      const entry = await this.parse(context, files.store, path, source);
+      const entry = await this.parse(context, files.store, path);
       return {
         success: [{ [IMPORT_FILE_NAME]: entry as unknown as JobItemValue }],
         failure: [],
@@ -599,6 +704,8 @@ class ReadSourceStep implements JobBatchSingleStep {
     } catch (error) {
       if (error instanceof ImportRefusal)
         return refusalAnswer(error.code, error.text);
+      if (error instanceof CsvError)
+        return refusalAnswer(error.code, deviceImportRefusalText(error.code));
       throw error;
     }
   }
@@ -688,36 +795,25 @@ class ReadSourceStep implements JobBatchSingleStep {
     }
   }
 
-  /** Parse one stored file into the `readSource` answer (design section 6, steps 5 to 7). */
-  private async parse(
+  /**
+   * Stream the data rows of one source, checking the header on the first record and enforcing the
+   * row limit as records arrive (review R11). No caller holds more than one source row.
+   */
+  private async *sourceRows(
     context: JobStepContext,
     store: JobFileStore,
     path: string,
-    source: ImportSource,
-  ): Promise<SourceEntry> {
-    const mode = modeOf(context.options);
-    const permissions = permissionsOf(context.options);
-    const entry: SourceEntry = {
-      rows: 0,
-      unchanged: 0,
-      candidates: [],
-      rejected: [],
-      warnings: [],
-    };
-    const occurrences = new Map<string, number[]>();
-    const unchangedRows = new Set<number>();
-    const units = new UnitTree(async () => {
-      const connection = await connectionOf(
-        this.dependencies.database,
-        context,
-      );
-      return await this.dependencies.orgUnits.readOrgUnitTree(
-        credentialOf(this.dependencies, connection, context),
-        context.customerId,
-        context.signal,
-      );
-    });
+    mode: DeviceImportMode,
+  ): AsyncGenerator<
+    | {
+        header: true;
+        warnings: string[];
+        mapping: Map<DeviceEditColumnKey, number>;
+      }
+    | { header: false; row: FileRow; mapping: Map<DeviceEditColumnKey, number> }
+  > {
     let mapping: Map<DeviceEditColumnKey, number> | null = null;
+    let dataRows = 0;
     const sourceStream = await store.openRead(path);
     const decoder = new TextDecoder('utf-8', { fatal: true });
     const reader = createCsvReader();
@@ -733,8 +829,18 @@ class ReadSourceStep implements JobBatchSingleStep {
         );
       }
     };
-    const rows: FileRow[] = [];
-    const feed = (records: readonly CsvRecord[]): void => {
+    const process = function* (records: readonly CsvRecord[]): Generator<
+      | {
+          header: true;
+          warnings: string[];
+          mapping: Map<DeviceEditColumnKey, number>;
+        }
+      | {
+          header: false;
+          row: FileRow;
+          mapping: Map<DeviceEditColumnKey, number>;
+        }
+    > {
       for (const record of records) {
         if (mapping === null) {
           const match = matchDeviceEditHeaders(record.cells, mode);
@@ -746,17 +852,31 @@ class ReadSourceStep implements JobBatchSingleStep {
           mapping = new Map(
             match.match.columns.map((column) => [column.key, column.index]),
           );
-          for (const warning of match.match.warnings)
-            entry.warnings.push({ row: null, deviceId: null, warning });
+          yield {
+            header: true,
+            warnings: [...match.match.warnings],
+            mapping,
+          };
           continue;
         }
-        rows.push({ sourceRow: record.row, cells: cellsOf(record, mapping) });
+        dataRows += 1;
+        if (dataRows > DEVICE_IMPORT_ROW_LIMIT)
+          throw new ImportRefusal(
+            'too-many-rows',
+            deviceImportRefusalText('too-many-rows'),
+          );
+        yield {
+          header: false,
+          row: { sourceRow: record.row, cells: cellsOf(record, mapping) },
+          mapping,
+        };
       }
     };
     for await (const chunk of sourceStream) {
-      feed(reader.push(decode(chunk)));
+      if (context.signal.aborted) throw new Error('aborted');
+      yield* process(reader.push(decode(chunk)));
     }
-    feed([...reader.push(decode(undefined)), ...reader.end()]);
+    yield* process([...reader.push(decode(undefined)), ...reader.end()]);
     if (mapping === null)
       throw new ImportRefusal(
         'header-refused',
@@ -765,102 +885,179 @@ class ReadSourceStep implements JobBatchSingleStep {
           'The file holds no header row.',
         ),
       );
-    for (const row of rows) {
-      entry.rows += 1;
-      if (entry.rows > DEVICE_IMPORT_ROW_LIMIT)
-        throw new ImportRefusal(
-          'too-many-rows',
-          deviceImportRefusalText('too-many-rows'),
-        );
-      if (context.signal.aborted) throw new Error('aborted');
-      const deviceIdCell = deviceEditUnescapeCell(row.cells[DEVICE_ID_COLUMN]);
-      const identity =
-        deviceIdCell !== '' && PLAIN_DEVICE_ID.test(deviceIdCell);
-      if (identity) {
-        const found = occurrences.get(deviceIdCell);
-        if (found === undefined) occurrences.set(deviceIdCell, [row.sourceRow]);
-        else found.push(row.sourceRow);
-      }
-      // The unchanged partition of `td:8.3`. Only Sync changes reads the checksum, and only a row
-      // with a device identity holds one. The duplicate scan stays the one check that can still
-      // reject it.
-      if (identity && mode === 'sync-changes') {
-        const checksumCell = deviceEditUnescapeCell(
-          row.cells[CHECKSUM_COLUMN],
-        ).trim();
-        if (
-          checksumCell !== '' &&
-          !deviceEditChecksumIsWellFormed(checksumCell)
-        )
-          entry.warnings.push({
-            row: row.sourceRow,
-            deviceId: deviceIdCell,
-            warning:
-              'The Checksum cell is not a well-formed checksum. The row is checked, and no change is applied from the checksum.',
-          });
-        else if (
-          checksumCell !== '' &&
-          (await this.rowChecksum(row.cells)) === checksumCell
-        ) {
-          entry.unchanged += 1;
-          unchangedRows.add(row.sourceRow);
-          continue;
-        }
-      }
-      const reasons = await this.cellReasons(
-        row,
-        deviceIdCell,
-        permissions,
-        units,
-        context.signal,
-      );
-      if (reasons.length > 0) {
-        entry.rejected.push({
-          row: row.sourceRow,
-          deviceIdCell,
-          reasons,
-        });
+  }
+
+  /**
+   * Parse one stored file into the `readSource` answer (design section 6, steps 5 to 7). The rows
+   * stream into one record file so the accepted source domain stays bounded in memory (review R10).
+   */
+  private async parse(
+    context: JobStepContext,
+    store: JobFileStore,
+    path: string,
+  ): Promise<SourceEntry> {
+    const mode = modeOf(context.options);
+    const permissions = permissionsOf(context.options);
+    const sourceRows = this.sourceRows.bind(this);
+    const rowChecksum = this.rowChecksum.bind(this);
+    const cellReasons = this.cellReasons.bind(this);
+    const occurrences = new Map<string, number[]>();
+    let headerSeen = false;
+    for await (const item of this.sourceRows(context, store, path, mode)) {
+      if (item.header) {
+        headerSeen = true;
         continue;
       }
-      entry.candidates.push({
-        deviceId: deviceIdCell,
-        row: row.sourceRow,
-        cells: row.cells,
-      });
+      const deviceIdCell = deviceEditUnescapeCell(
+        item.row.cells[DEVICE_ID_COLUMN],
+      );
+      if (deviceIdCell !== '' && PLAIN_DEVICE_ID.test(deviceIdCell)) {
+        const found = occurrences.get(deviceIdCell);
+        if (found === undefined)
+          occurrences.set(deviceIdCell, [item.row.sourceRow]);
+        else found.push(item.row.sourceRow);
+      }
     }
+    if (!headerSeen)
+      throw new ImportRefusal(
+        'header-refused',
+        deviceImportRefusalText(
+          'header-refused',
+          'The file holds no header row.',
+        ),
+      );
     // Every occurrence of a duplicated Device ID rejects (design section 6, step 5).
     const duplicateOf = new Map<number, string>();
     for (const [deviceId, sourceRows] of occurrences) {
       if (sourceRows.length < 2) continue;
       for (const sourceRow of sourceRows) duplicateOf.set(sourceRow, deviceId);
     }
-    if (duplicateOf.size > 0) {
-      const duplicateReason = (deviceId: string): RejectionReason => ({
-        column: DEVICE_ID_HEADER,
-        submittedValue: deviceId,
-        reason: DEVICE_IMPORT_REJECTION_TEXTS['device-id-duplicate'],
-      });
-      const rejectedRows = new Map(
-        entry.rejected.map((rejected) => [rejected.row, rejected]),
+    const entry: SourceEntry = {
+      rows: 0,
+      unchanged: 0,
+      candidates: 0,
+      rejected: 0,
+      rejectedReasons: 0,
+      warnings: 0,
+      records: '',
+    };
+    const recordsPath = batchPath(
+      context.jobId,
+      context.executionId,
+      READ_SOURCE,
+      0,
+    );
+    entry.records = recordsPath;
+    const units = new UnitTree(async () => {
+      const connection = await connectionOf(
+        this.dependencies.database,
+        context,
       );
-      for (const [row, deviceId] of duplicateOf) {
-        const rejected = rejectedRows.get(row);
-        if (rejected !== undefined) {
-          rejected.reasons.push(duplicateReason(deviceId));
+      return await this.dependencies.orgUnits.readOrgUnitTree(
+        credentialOf(this.dependencies, connection, context),
+        context.customerId,
+        context.signal,
+      );
+    });
+    const neededColumns = new Set<number>([
+      STATUS_COLUMN,
+      ...FIELD_COLUMNS.map((column) => column.column),
+    ]);
+    const duplicateReason = (deviceId: string): RejectionReason => ({
+      column: DEVICE_ID_HEADER,
+      submittedValue: deviceId,
+      reason: DEVICE_IMPORT_REJECTION_TEXTS['device-id-duplicate'],
+    });
+    async function* generate(): AsyncGenerator<SourceRecord> {
+      for await (const item of sourceRows(context, store, path, mode)) {
+        if (item.header) {
+          for (const warning of item.warnings) {
+            entry.warnings += 1;
+            yield { k: 'warning', row: null, deviceId: null, warning };
+          }
           continue;
         }
-        if (unchangedRows.delete(row)) entry.unchanged -= 1;
-        rejectedRows.set(row, {
-          row,
-          deviceIdCell: deviceId,
-          reasons: [duplicateReason(deviceId)],
-        });
+        entry.rows += 1;
+        if (context.signal.aborted) throw new Error('aborted');
+        const row = item.row;
+        const { cells } = row;
+        const deviceIdCell = deviceEditUnescapeCell(cells[DEVICE_ID_COLUMN]);
+        const identity =
+          deviceIdCell !== '' && PLAIN_DEVICE_ID.test(deviceIdCell);
+        const duplicate = duplicateOf.has(row.sourceRow);
+        let checksumMatch = false;
+        if (identity && mode === 'sync-changes') {
+          const checksumCell = deviceEditUnescapeCell(
+            cells[CHECKSUM_COLUMN],
+          ).trim();
+          if (
+            checksumCell !== '' &&
+            !deviceEditChecksumIsWellFormed(checksumCell)
+          ) {
+            entry.warnings += 1;
+            yield {
+              k: 'warning',
+              row: row.sourceRow,
+              deviceId: deviceIdCell,
+              warning:
+                'The Checksum cell is not a well-formed checksum. The row is checked, and no change is applied from the checksum.',
+            };
+          } else if (
+            checksumCell !== '' &&
+            (await rowChecksum(cells)) === checksumCell
+          )
+            checksumMatch = true;
+        }
+        if (checksumMatch && !duplicate) {
+          entry.unchanged += 1;
+          continue;
+        }
+        let reasons: RejectionReason[];
+        if (checksumMatch) {
+          reasons = [duplicateReason(duplicateOf.get(row.sourceRow) as string)];
+        } else {
+          reasons = await cellReasons(
+            row,
+            deviceIdCell,
+            permissions,
+            units,
+            context.signal,
+          );
+          if (duplicate)
+            reasons.push(
+              duplicateReason(duplicateOf.get(row.sourceRow) as string),
+            );
+        }
+        if (reasons.length > 0) {
+          entry.rejected += 1;
+          entry.rejectedReasons += reasons.length;
+          yield {
+            k: 'rejected',
+            row: row.sourceRow,
+            deviceIdCell,
+            reasons,
+          };
+          continue;
+        }
+        entry.candidates += 1;
+        yield {
+          k: 'candidate',
+          deviceId: deviceIdCell,
+          row: row.sourceRow,
+          cells: cells.map((cell, index) =>
+            neededColumns.has(index) ? cell : '',
+          ),
+        };
       }
-      entry.candidates = entry.candidates.filter(
-        (candidate) => !duplicateOf.has(candidate.row),
-      );
-      entry.rejected = [...rejectedRows.values()].sort(
-        (left, right) => left.row - right.row,
+    }
+    if (await store.exists(recordsPath)) {
+      // A retry finds its complete records file and recomputes the same small counts.
+      for await (const record of generate()) void record;
+    } else {
+      await store.write(
+        recordsPath,
+        sourceRecordChunks(generate()),
+        SOURCE_RECORDS_MAX_BYTES,
       );
     }
     return entry;
@@ -1029,12 +1226,20 @@ class ValidateRowsStep implements JobExternalStep {
       const cells = Array.isArray(value['cells'])
         ? (value['cells'] as string[])
         : [];
+      const duplicateTags = new Set(
+        Array.isArray(value['duplicateTags'])
+          ? (value['duplicateTags'] as unknown[]).filter(
+              (tag): tag is string => typeof tag === 'string',
+            )
+          : [],
+      );
       const wasRead = readIds.has(id);
       if (failedReads.has(id))
         return {
           id,
           sourceRow,
           wasRead,
+          duplicateTags,
           failure: {
             error: 'row-rejected',
             row: sourceRow,
@@ -1046,6 +1251,8 @@ class ValidateRowsStep implements JobExternalStep {
                   DEVICE_IMPORT_REJECTION_TEXTS['current-values-unavailable'],
               },
             ],
+            read: wasRead,
+            observedAt: null,
           },
           success: null,
           observedAt: null,
@@ -1056,6 +1263,7 @@ class ValidateRowsStep implements JobExternalStep {
           id,
           sourceRow,
           wasRead,
+          duplicateTags,
           failure: {
             error: 'row-rejected',
             row: sourceRow,
@@ -1066,6 +1274,8 @@ class ValidateRowsStep implements JobExternalStep {
                 reason: DEVICE_IMPORT_REJECTION_TEXTS['device-unknown'],
               },
             ],
+            read: wasRead,
+            observedAt: null,
           },
           success: null,
           observedAt: null,
@@ -1077,6 +1287,7 @@ class ValidateRowsStep implements JobExternalStep {
           id,
           sourceRow,
           wasRead,
+          duplicateTags,
           failure: {
             error: 'row-rejected',
             row: sourceRow,
@@ -1087,6 +1298,8 @@ class ValidateRowsStep implements JobExternalStep {
                 reason: DEVICE_IMPORT_REJECTION_TEXTS['device-removed'],
               },
             ],
+            read: wasRead,
+            observedAt: null,
           },
           success: null,
           observedAt: null,
@@ -1098,10 +1311,13 @@ class ValidateRowsStep implements JobExternalStep {
           id,
           sourceRow,
           wasRead,
+          duplicateTags,
           failure: {
             error: 'row-rejected',
             row: sourceRow,
             reasons: compared.reasons,
+            read: wasRead,
+            observedAt,
           },
           success: null,
           observedAt,
@@ -1110,6 +1326,7 @@ class ValidateRowsStep implements JobExternalStep {
         id,
         sourceRow,
         wasRead,
+        duplicateTags,
         failure: null,
         success: {
           row: sourceRow,
@@ -1121,8 +1338,8 @@ class ValidateRowsStep implements JobExternalStep {
         observedAt,
       };
     });
-    // The duplicate Asset tag warning reads the fresh tags of the same batch. A holder device that
-    // is removed does not count (eng-lead ruling 2026-12-14, guard of the duplicate tag rule).
+    // The duplicate Asset tag warning reads the fresh tags of the same batch, and the file-wide
+    // duplicate tags that splitItems marked (review R8). A removed holder counts none.
     const tags = outcomes.flatMap((outcome) =>
       (outcome.success?.lines ?? []).flatMap((line) =>
         line.changeType === 'field' &&
@@ -1140,7 +1357,8 @@ class ValidateRowsStep implements JobExternalStep {
           line.changeType === 'field' &&
           line.field === 'annotatedAssetId' &&
           line.newValue !== null &&
-          (holders.get(line.newValue) ?? []).some((id) => id !== outcome.id)
+          ((holders.get(line.newValue) ?? []).some((id) => id !== outcome.id) ||
+            outcome.duplicateTags.has(line.newValue))
         )
           outcome.success.warnings.push(
             deviceImportDuplicateTagWarning(line.newValue),
@@ -1308,12 +1526,12 @@ function importOutputs(context: JobOutputsContext): Record<string, unknown> {
   const success = result?.success ?? [];
   const failure = result?.failure ?? [];
   const source = sourceOf(context.options);
-  const rejectedSource = sourceEntry?.rejected.length ?? 0;
+  const rejectedSource = sourceEntry?.rejected ?? 0;
   let proposed = 0;
   let noChangeNeeded = 0;
   let staleDevicesRead = 0;
   let oldest: string | null = null;
-  let warnings = sourceEntry?.warnings.length ?? 0;
+  let warnings = sourceEntry?.warnings ?? 0;
   const fieldLines: (ChangeLine & { deviceId: string })[] = [];
   for (const item of success) {
     const id = deviceIdOf(item);
@@ -1336,6 +1554,9 @@ function importOutputs(context: JobOutputsContext): Record<string, unknown> {
   for (const item of failure) {
     const value = valueOf(item);
     staleDevicesRead += value['read'] === true ? 1 : 0;
+    const observedAt = timestampText(value['observedAt']);
+    if (observedAt !== null && (oldest === null || observedAt < oldest))
+      oldest = observedAt;
   }
   const rows = sourceEntry?.rows ?? 0;
   const unchanged = sourceEntry?.unchanged ?? 0;

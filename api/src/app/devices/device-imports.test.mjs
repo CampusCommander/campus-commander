@@ -15,6 +15,7 @@ import {
   deviceEditEscapeCell,
 } from '@campus/application-contracts';
 import {
+  batchPath,
   batchResultsPath,
   createJobFileStore,
   jobConfigPath,
@@ -606,6 +607,18 @@ async function writeJson(relative, value) {
   await activeStore.writeJson(relative, value, MAX);
 }
 
+async function writeSourceRecords(relative, records) {
+  const text =
+    [
+      '[',
+      ...records.map(
+        (record, index) => `${index === 0 ? '' : ','}${JSON.stringify(record)}`,
+      ),
+      ']',
+    ].join('\n') + '\n';
+  await activeStore.write(relative, [Buffer.from(text, 'utf8')], MAX);
+}
+
 const plan = (overrides = {}) => ({
   planId: '66666666-6666-4666-8666-666666666666',
   revision: 1,
@@ -681,7 +694,6 @@ const counts = {
 };
 const observedAt = at(-HOUR).toISOString();
 const outputs = {
-  mode: 'sync-changes',
   counts,
   refresh: { staleDevicesRead: 2, oldestObservedAt: observedAt },
   changes: {
@@ -698,28 +710,11 @@ const outputs = {
 const sourceEntry = {
   rows: 4,
   unchanged: 1,
-  candidates: [],
-  rejected: [
-    {
-      row: 4,
-      deviceIdCell: 'bad-4',
-      reasons: [
-        {
-          column: 'Device ID',
-          submittedValue: 'bad-4',
-          reason: 'Device ID must identify one device.',
-        },
-        {
-          column: 'Device ID',
-          submittedValue: 'bad-4',
-          reason: 'The Device ID is unknown.',
-        },
-      ],
-    },
-  ],
-  warnings: [
-    { row: null, deviceId: null, warning: 'A header column was ignored.' },
-  ],
+  candidates: 0,
+  rejected: 1,
+  rejectedReasons: 2,
+  warnings: 1,
+  records: '',
 };
 const validateBatch = {
   success: [
@@ -779,10 +774,41 @@ async function seedCompleted(options = {}) {
     MAX,
   );
   await writeJson(resultsPath(seeded.jobId, seeded.executionId), { outputs });
+  const recordsPath = batchPath(
+    seeded.jobId,
+    seeded.executionId,
+    'readSource',
+    0,
+  );
+  await writeSourceRecords(recordsPath, [
+    {
+      k: 'warning',
+      row: null,
+      deviceId: null,
+      warning: 'A header column was ignored.',
+    },
+    {
+      k: 'rejected',
+      row: 4,
+      deviceIdCell: 'bad-4',
+      reasons: [
+        {
+          column: 'Device ID',
+          submittedValue: 'bad-4',
+          reason: 'Device ID must identify one device.',
+        },
+        {
+          column: 'Device ID',
+          submittedValue: 'bad-4',
+          reason: 'The Device ID is unknown.',
+        },
+      ],
+    },
+  ]);
   await writeJson(
     batchResultsPath(seeded.jobId, seeded.executionId, 'readSource', 0),
     {
-      success: [{ 'upload.csv': sourceEntry }],
+      success: [{ 'upload.csv': { ...sourceEntry, records: recordsPath } }],
       failure: [],
     },
   );
@@ -1231,7 +1257,7 @@ test('G13: the new-model report views, counts, refresh, and changes equal the st
     warnings.body.lines.map((line) => [line.row, line.deviceId, line.reason]),
     [
       [null, null, 'A header column was ignored.'],
-      [3, null, 'A change was ignored.'],
+      [3, 'dev3', 'A change was ignored.'],
     ],
   );
 
@@ -1247,6 +1273,99 @@ test('G13: the new-model report views, counts, refresh, and changes equal the st
   );
   assert.equal(pastEnd.status, 200);
   assert.equal(pastEnd.body.page, 0);
+});
+
+test('R9: source and comparison warnings merge in row order across a page boundary', async () => {
+  const seeded = await seedCompleted();
+  const recordsPath = batchPath(
+    seeded.jobId,
+    seeded.executionId,
+    'readSource',
+    0,
+  );
+  await rm(path.join(dir, 'jobs', recordsPath), { force: true });
+  const sourceWarnings = [
+    { row: null, deviceId: null, warning: 'header warning' },
+    { row: 2, deviceId: 'src-2', warning: 'source warning 2' },
+    { row: 5, deviceId: 'src-5', warning: 'source warning 5' },
+    { row: 8, deviceId: 'src-8', warning: 'source warning 8' },
+    { row: 11, deviceId: 'src-11', warning: 'source warning 11' },
+    { row: 14, deviceId: 'src-14', warning: 'source warning 14' },
+  ];
+  await writeSourceRecords(
+    recordsPath,
+    sourceWarnings.map((warning) => ({ k: 'warning', ...warning })),
+  );
+  await writeJsonReplace(
+    batchResultsPath(seeded.jobId, seeded.executionId, 'readSource', 0),
+    {
+      success: [
+        {
+          'upload.csv': {
+            ...sourceEntry,
+            rows: 14,
+            candidates: 12,
+            warnings: sourceWarnings.length,
+            records: recordsPath,
+          },
+        },
+      ],
+      failure: [],
+    },
+  );
+  const compareRows = [3, 4, 6, 9, 12, 13];
+  await writeJsonReplace(
+    batchResultsPath(seeded.jobId, seeded.executionId, 'validateRows', 0),
+    {
+      success: compareRows.map((row) => ({
+        [`dev-${row}`]: {
+          row,
+          lines: [],
+          warnings: [`comparison warning ${row}`],
+        },
+      })),
+      failure: [],
+    },
+  );
+  await writeJsonReplace(resultsPath(seeded.jobId, seeded.executionId), {
+    outputs: {
+      ...outputs,
+      warnings: sourceWarnings.length + compareRows.length,
+    },
+  });
+  const page0 = await request(
+    '/api/devices/imports/IMP-500/report?view=warnings&page=0',
+  );
+  assert.equal(page0.status, 200, JSON.stringify(page0.body));
+  assert.equal(page0.body.total, 12);
+  assert.equal(page0.body.pageCount, 2);
+  assert.deepEqual(
+    page0.body.lines.map((line) => [line.row, line.deviceId, line.reason]),
+    [
+      [null, null, 'header warning'],
+      [2, 'src-2', 'source warning 2'],
+      [3, 'dev-3', 'comparison warning 3'],
+      [4, 'dev-4', 'comparison warning 4'],
+      [5, 'src-5', 'source warning 5'],
+      [6, 'dev-6', 'comparison warning 6'],
+      [8, 'src-8', 'source warning 8'],
+      [9, 'dev-9', 'comparison warning 9'],
+      [11, 'src-11', 'source warning 11'],
+      [12, 'dev-12', 'comparison warning 12'],
+    ],
+  );
+  const page1 = await request(
+    '/api/devices/imports/IMP-500/report?view=warnings&page=1',
+  );
+  assert.equal(page1.status, 200, JSON.stringify(page1.body));
+  assert.equal(page1.body.page, 1);
+  assert.deepEqual(
+    page1.body.lines.map((line) => [line.row, line.deviceId, line.reason]),
+    [
+      [13, 'dev-13', 'comparison warning 13'],
+      [14, 'src-14', 'source warning 14'],
+    ],
+  );
 });
 
 test('the rejected view sorts parse and compare rejections by source row', async () => {
@@ -1433,6 +1552,74 @@ test('G15: a new-model plan cancels to revision 2 and answers conflict and expir
     planRevision: 1,
   });
   assert.equal(forbidden.status, 403);
+});
+
+test('R5: accepted, running, and zero-proposal jobs refuse cancel without a plan', async () => {
+  const planId = '66666666-6666-4666-8666-666666666666';
+  cancelNewResult = { outcome: 'conflict' };
+  await seedNew({ status: 'accepted', planValue: null });
+  const accepted = await post('/api/devices/imports/IMP-500/cancel', {
+    planId,
+    planRevision: 1,
+  });
+  assert.equal(accepted.status, 409, JSON.stringify(accepted.body));
+  assert.equal(accepted.body.reason, 'plan-conflict');
+  assert.equal(accepted.body.plan, null);
+  assert.equal(
+    statements.some(({ text }) => text.includes('cc.cancel_import_plan')),
+    true,
+  );
+
+  await seedNew({
+    jobId: '44444444-4444-4444-8444-444444444445',
+    displayId: 'IMP-501',
+    executionId: '55555555-5555-4555-8555-555555555556',
+    status: 'running',
+    planValue: null,
+  });
+  const running = await post('/api/devices/imports/IMP-501/cancel', {
+    planId,
+    planRevision: 1,
+  });
+  assert.equal(running.status, 409, JSON.stringify(running.body));
+  assert.equal(running.body.reason, 'plan-conflict');
+  assert.equal(running.body.plan, null);
+
+  const seeded = await seedCompleted({
+    jobId: '44444444-4444-4444-8444-444444444446',
+    displayId: 'IMP-502',
+    executionId: '55555555-5555-4555-8555-555555555557',
+    status: 'completed-with-errors',
+    planValue: null,
+  });
+  await writeJsonReplace(resultsPath(seeded.jobId, seeded.executionId), {
+    outputs: {
+      ...outputs,
+      counts: {
+        rows: 1,
+        unchanged: 0,
+        noChangeNeeded: 0,
+        proposed: 0,
+        rejected: 1,
+      },
+    },
+  });
+  statements.length = 0;
+  const zero = await post('/api/devices/imports/IMP-502/cancel', {
+    planId,
+    planRevision: 1,
+  });
+  assert.equal(zero.status, 409, JSON.stringify(zero.body));
+  assert.equal(zero.body.reason, 'plan-conflict');
+  assert.equal(zero.body.plan, null);
+  const cancelStatement = statements.find(({ text }) =>
+    text.includes('cc.cancel_import_plan'),
+  );
+  assert.ok(cancelStatement !== undefined);
+  assert.equal(
+    cancelStatement.values[4],
+    '00000000-0000-0000-0000-000000000000',
+  );
 });
 
 test('G17: revalidate names the old source path and the requester current status permissions', async () => {
@@ -1735,7 +1922,7 @@ test('G13: the new-model report equals the old-model report for the same file', 
         device_id: null,
         warning: 'A header column was ignored.',
       },
-      { source_row: 3, device_id: null, warning: 'A change was ignored.' },
+      { source_row: 3, device_id: 'dev3', warning: 'A change was ignored.' },
     ],
     fileRows: [],
   };

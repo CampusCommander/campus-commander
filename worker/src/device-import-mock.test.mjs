@@ -23,7 +23,7 @@ import {
   createCsvWriter,
   deviceEditRowChecksum,
 } from '@campus/application-contracts';
-import { importJobType } from './device-import-steps.ts';
+import { importJobType, readSourceRecords } from './device-import-steps.ts';
 
 const scopes = ['device-inventory', 'school-ou-references', 'drive-files'].map(
   (id) => GOOGLE_CAPABILITIES.find((capability) => capability.id === id).scope,
@@ -251,12 +251,19 @@ test('the parse, the stale read, the Google refresh, and the compare round trip'
   const entry = source.success[0]['upload.csv'];
   assert.equal(entry.rows, 3);
   assert.equal(entry.unchanged, 1);
+  assert.equal(entry.candidates, 1);
+  assert.equal(entry.rejected, 1);
+  assert.equal(entry.rejectedReasons, 1);
+  const records = [];
+  for await (const record of readSourceRecords(store, entry.records))
+    records.push(record);
   assert.deepEqual(
-    entry.candidates.map((candidate) => candidate.deviceId),
+    records
+      .filter((record) => record.k === 'candidate')
+      .map((record) => record.deviceId),
     [changed.deviceId],
   );
-  assert.equal(entry.rejected.length, 1);
-  assert.equal(entry.rejected[0].row, 3);
+  assert.equal(records.find((record) => record.k === 'rejected').row, 3);
 
   const items = await definition.splitItems(
     { ...files, result: async () => source },
@@ -304,4 +311,107 @@ test('the parse, the stale read, the Google refresh, and the compare round trip'
     [],
   );
   assert.equal(row.read, true);
+});
+
+test('R6: the registered import type keeps found, missing, and failed devices apart on mixed batch parts', async () => {
+  const group = [
+    { 'dev-a': { row: 2 } },
+    { 'dev-b': { row: 3 } },
+    { 'dev-fail': { row: 4 } },
+  ];
+  const readerWithBatch = new GoogleDeviceReader({
+    batch: {
+      async execute(call) {
+        assert.deepEqual(
+          call.requests.map((request) => request.id),
+          ['dev-a', 'dev-b', 'dev-fail'],
+        );
+        return {
+          succeeded: new Map([
+            [
+              'dev-a',
+              [
+                {
+                  deviceId: 'dev-a',
+                  status: 'ACTIVE',
+                  orgUnitPath: '/School A',
+                },
+              ],
+            ],
+          ]),
+          failed: new Map([
+            [
+              'dev-b',
+              {
+                kind: 'not-found',
+                status: 404,
+                reason: null,
+                attempts: { quota: 0, transient: 0 },
+                body: null,
+              },
+            ],
+            [
+              'dev-fail',
+              {
+                kind: 'rejected',
+                status: 403,
+                reason: null,
+                attempts: { quota: 0, transient: 0 },
+                body: null,
+              },
+            ],
+          ]),
+        };
+      },
+    },
+  });
+  const dependencyDatabase = {
+    async query(sql) {
+      if (sql.includes('job_google_credential'))
+        return {
+          rows: [
+            {
+              result: {
+                generation: 1,
+                credentialId: randomUUID(),
+                envelope: { ciphertext: 'fixture' },
+              },
+            },
+          ],
+        };
+      throw new Error(`Unexpected call: ${sql}`);
+    },
+  };
+  const definition = importJobType({
+    database: dependencyDatabase,
+    cipher: { open: () => credential },
+    orgUnits: { readOrgUnitTree: async () => [] },
+    reader: readerWithBatch,
+    cache: nullCache,
+    now: () => new Date('2026-12-14T12:00:00.000Z'),
+  });
+  const answer = await definition.handlers.fetchFromApi.sendRound(group, {
+    jobId,
+    executionId,
+    customerId: domain.customerId,
+    correlationId,
+    displayId: 'IMP-001',
+    step: 'fetchFromApi',
+    batch: 0,
+    attempt: 0,
+    batchCount: 1,
+    options: { mode: 'sync-changes', statusPermissions: [] },
+    signal: signal(),
+  });
+  assert.equal(answer.success.length, 2);
+  assert.equal(answer.failure.length, 1);
+  const found = answer.success.find((item) => item['dev-a'])?.['dev-a'];
+  assert.equal(found?.deviceId, 'dev-a');
+  assert.equal(found?.observedAt, '2026-12-14T12:00:00.000Z');
+  const missing = answer.success.find((item) => item['dev-b'])?.['dev-b'];
+  assert.equal(missing?.removed, true);
+  assert.equal(missing?.observedAt, '2026-12-14T12:00:00.000Z');
+  assert.deepEqual(answer.failure[0], {
+    'dev-fail': { error: 'permission-denied' },
+  });
 });

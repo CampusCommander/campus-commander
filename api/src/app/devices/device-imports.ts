@@ -428,26 +428,40 @@ const changeLineSchema = z.object({
 });
 type ChangeLineValue = z.infer<typeof changeLineSchema>;
 
-/** The parse-pass entry of `readSource` (worker/src/device-import-steps.ts). */
+/** The parse-pass counts of `readSource`; the rows stream in its record file (review R10). */
 const sourceEntrySchema = z.object({
   rows: z.number().int().min(0),
   unchanged: z.number().int().min(0),
-  rejected: z.array(
-    z.object({
-      row: z.number().int().min(2),
-      deviceIdCell: z.string(),
-      reasons: z.array(rejectionReasonSchema),
-    }),
-  ),
-  warnings: z.array(
-    z.object({
-      row: z.number().int().nullable(),
-      deviceId: z.string().nullable(),
-      warning: z.string(),
-    }),
-  ),
+  candidates: z.number().int().min(0),
+  rejected: z.number().int().min(0),
+  rejectedReasons: z.number().int().min(0),
+  warnings: z.number().int().min(0),
+  records: z.string().min(1).max(1024),
 });
 type SourceEntryValue = z.infer<typeof sourceEntrySchema>;
+
+/** One streamed record of the parse pass. */
+const sourceRecordSchema = z.discriminatedUnion('k', [
+  z.object({
+    k: z.literal('warning'),
+    row: z.number().int().nullable(),
+    deviceId: z.string().nullable(),
+    warning: z.string(),
+  }),
+  z.object({
+    k: z.literal('rejected'),
+    row: z.number().int().min(2),
+    deviceIdCell: z.string(),
+    reasons: z.array(rejectionReasonSchema),
+  }),
+  z.object({
+    k: z.literal('candidate'),
+    deviceId: z.string(),
+    row: z.number().int().min(2),
+    cells: z.array(z.string()).length(10),
+  }),
+]);
+type SourceRecordValue = z.infer<typeof sourceRecordSchema>;
 
 /** One success item of `validateRows` batchResults. */
 const validateSuccessSchema = z.object({
@@ -824,6 +838,96 @@ export class DeviceImports {
     if (entry === undefined)
       throw this.storeFault(new Error('missing readSource entry'));
     return entry;
+  }
+
+  /** Stream the parse-pass records of one job from its readSource record file (review R10). */
+  private async *sourceRecordsOf(
+    entry: SourceEntryValue,
+  ): AsyncGenerator<SourceRecordValue> {
+    let stream: AsyncIterable<Buffer>;
+    try {
+      stream = await this.files.openRead(entry.records);
+    } catch (error) {
+      throw this.storeFault(error);
+    }
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    let buffer = '';
+    const parseLine = (line: string): SourceRecordValue | null => {
+      const text = line.trim();
+      if (text === '' || text === '[' || text === ']') return null;
+      const parsed = sourceRecordSchema.safeParse(
+        JSON.parse(text.startsWith(',') ? text.slice(1) : text),
+      );
+      if (!parsed.success) throw parsed.error;
+      return parsed.data;
+    };
+    try {
+      for await (const chunk of stream) {
+        buffer += decoder.decode(chunk, { stream: true });
+        let index = buffer.indexOf('\n');
+        while (index >= 0) {
+          const record = parseLine(buffer.slice(0, index));
+          buffer = buffer.slice(index + 1);
+          if (record !== null) yield record;
+          index = buffer.indexOf('\n');
+        }
+      }
+      buffer += decoder.decode();
+      for (const line of buffer.split('\n')) {
+        const record = parseLine(line);
+        if (record !== null) yield record;
+      }
+    } catch (error) {
+      if (error instanceof ServiceUnavailableException) throw error;
+      throw this.storeFault(error);
+    }
+  }
+
+  /** The parse-pass warnings in file order. */
+  private async *sourceWarningsOf(entry: SourceEntryValue): AsyncGenerator<{
+    row: number | null;
+    deviceId: string | null;
+    warning: string;
+  }> {
+    for await (const record of this.sourceRecordsOf(entry))
+      if (record.k === 'warning')
+        yield {
+          row: record.row,
+          deviceId: record.deviceId,
+          warning: record.warning,
+        };
+  }
+
+  /** The parse-pass rejections in source-row order. */
+  private async *sourceRejectionsOf(entry: SourceEntryValue): AsyncGenerator<{
+    row: number;
+    deviceIdCell: string;
+    reasons: RejectionReasonValue[];
+  }> {
+    for await (const record of this.sourceRecordsOf(entry))
+      if (record.k === 'rejected')
+        yield {
+          row: record.row,
+          deviceIdCell: record.deviceIdCell,
+          reasons: record.reasons,
+        };
+  }
+
+  /** The compare-pass warnings, keyed by device ID, in source-row order. */
+  private async *validateWarnings(
+    jobId: string,
+    executionId: string,
+  ): AsyncGenerator<{ row: number; deviceId: string; warning: string }> {
+    for (let batch = 0; ; batch++) {
+      const document = await this.validateBatchOf(jobId, executionId, batch);
+      if (document === null) return;
+      for (const item of document.success) {
+        for (const [deviceId, value] of Object.entries(item)) {
+          for (const warning of value.warnings)
+            yield { row: value.row, deviceId, warning };
+        }
+      }
+    }
   }
 
   /** One batchResults file of `validateRows`, or null when the batch wrote none. */
@@ -1414,35 +1518,22 @@ export class DeviceImports {
     }
   }
 
-  /**
-   * The rejections of both passes in source-row and reason order, starting at one line offset.
-   * The parse pass holds its rows sorted and the validate pass streams its batches in order.
-   */
-  private async rejectionLines(
+  /** Merge the parse-pass and validate-pass rejections in source-row and reason order. */
+  private async *mergedRejections(
     jobId: string,
     executionId: string,
     sourceEntry: SourceEntryValue,
-    offset: number,
-    limit: number | null,
-  ): Promise<
-    {
-      row: number;
-      deviceId: string | null;
-      reason: RejectionReasonValue;
-    }[]
-  > {
-    const sourceRejected = sourceEntry.rejected;
-    let sourceIndex = 0;
+  ): AsyncGenerator<{
+    row: number;
+    deviceId: string | null;
+    reason: RejectionReasonValue;
+  }> {
+    const sourceRejected = this.sourceRejectionsOf(sourceEntry);
+    let nextSource = await sourceRejected.next();
     const failures = this.validateFailures(jobId, executionId);
     let nextFailure = await failures.next();
-    const lines: {
-      row: number;
-      deviceId: string | null;
-      reason: RejectionReasonValue;
-    }[] = [];
-    let index = 0;
-    while (sourceIndex < sourceRejected.length || !nextFailure.done) {
-      const sourceRow = sourceRejected[sourceIndex];
+    while (!nextSource.done || !nextFailure.done) {
+      const sourceRow = nextSource.done ? undefined : nextSource.value;
       const failureRow = nextFailure.done ? undefined : nextFailure.value;
       let pick:
         | {
@@ -1463,7 +1554,7 @@ export class DeviceImports {
               : sourceRow.deviceIdCell.slice(0, 128),
           reasons: sourceRow.reasons,
         };
-        sourceIndex += 1;
+        nextSource = await sourceRejected.next();
       } else if (failureRow !== undefined) {
         pick = {
           row: failureRow.row,
@@ -1473,12 +1564,42 @@ export class DeviceImports {
         nextFailure = await failures.next();
       }
       if (pick === undefined) continue;
-      for (const reason of pick.reasons) {
-        if (index >= offset && (limit === null || lines.length < limit))
-          lines.push({ row: pick.row, deviceId: pick.deviceId, reason });
-        index += 1;
-        if (limit !== null && lines.length >= limit) return lines;
-      }
+      for (const reason of pick.reasons)
+        yield { row: pick.row, deviceId: pick.deviceId, reason };
+    }
+  }
+
+  /**
+   * The rejections of both passes in source-row and reason order, starting at one line offset.
+   * Both passes stream, so a page reads only the leading rows it needs.
+   */
+  private async rejectionLines(
+    jobId: string,
+    executionId: string,
+    sourceEntry: SourceEntryValue,
+    offset: number,
+    limit: number | null,
+  ): Promise<
+    {
+      row: number;
+      deviceId: string | null;
+      reason: RejectionReasonValue;
+    }[]
+  > {
+    const lines: {
+      row: number;
+      deviceId: string | null;
+      reason: RejectionReasonValue;
+    }[] = [];
+    let index = 0;
+    for await (const entry of this.mergedRejections(
+      jobId,
+      executionId,
+      sourceEntry,
+    )) {
+      if (index >= offset) lines.push(entry);
+      index += 1;
+      if (limit !== null && lines.length >= limit) break;
     }
     return lines;
   }
@@ -1489,9 +1610,7 @@ export class DeviceImports {
     executionId: string,
     sourceEntry: SourceEntryValue,
   ): Promise<number> {
-    let total = 0;
-    for (const rejected of sourceEntry.rejected)
-      total += rejected.reasons.length;
+    let total = sourceEntry.rejectedReasons;
     for (let batch = 0; ; batch++) {
       const document = await this.validateBatchOf(jobId, executionId, batch);
       if (document === null) return total;
@@ -1536,7 +1655,39 @@ export class DeviceImports {
     );
   }
 
-  /** One page of the warnings view, from the parse pass and the compare pass. */
+  /** Merge the parse-pass and compare-pass warnings in source-row order (review R9). */
+  private async *mergedWarnings(
+    jobId: string,
+    executionId: string,
+    sourceEntry: SourceEntryValue,
+  ): AsyncGenerator<{
+    row: number | null;
+    deviceId: string | null;
+    warning: string;
+  }> {
+    const sourceWarnings = this.sourceWarningsOf(sourceEntry);
+    let nextSource = await sourceWarnings.next();
+    const validateWarnings = this.validateWarnings(jobId, executionId);
+    let nextValidate = await validateWarnings.next();
+    while (!nextSource.done || !nextValidate.done) {
+      const source = nextSource.done ? undefined : nextSource.value;
+      const compare = nextValidate.done ? undefined : nextValidate.value;
+      if (
+        source !== undefined &&
+        (compare === undefined ||
+          source.row === null ||
+          source.row <= compare.row)
+      ) {
+        yield source;
+        nextSource = await sourceWarnings.next();
+      } else if (compare !== undefined) {
+        yield compare;
+        nextValidate = await validateWarnings.next();
+      }
+    }
+  }
+
+  /** One page of the warnings view, merged in source-row order before paging. */
   private async newWarningLines(
     jobId: string,
     executionId: string,
@@ -1549,31 +1700,15 @@ export class DeviceImports {
       warning: string;
     }[] = [];
     let index = 0;
-    const take = (entry: (typeof wanted)[number]): boolean => {
+    for await (const warning of this.mergedWarnings(
+      jobId,
+      executionId,
+      sourceEntry,
+    )) {
       if (index >= offset && wanted.length < DEVICE_IMPORT_REPORT_PAGE_SIZE)
-        wanted.push(entry);
+        wanted.push(warning);
       index += 1;
-      return wanted.length >= DEVICE_IMPORT_REPORT_PAGE_SIZE;
-    };
-    for (const warning of sourceEntry.warnings)
-      if (take(warning)) return this.warningReportLines(wanted);
-    for (let batch = 0; ; batch++) {
-      const document = await this.validateBatchOf(jobId, executionId, batch);
-      if (document === null) break;
-      for (const item of document.success) {
-        for (const value of Object.values(item)) {
-          for (const warning of value.warnings) {
-            if (
-              take({
-                row: value.row,
-                deviceId: null,
-                warning,
-              })
-            )
-              return this.warningReportLines(wanted);
-          }
-        }
-      }
+      if (wanted.length >= DEVICE_IMPORT_REPORT_PAGE_SIZE) break;
     }
     return this.warningReportLines(wanted);
   }
@@ -1829,21 +1964,28 @@ export class DeviceImports {
     };
   }
 
-  /** The rejected rows of one new-model job, read from the upload file and both passes. */
+  /** The rejected rows of one new-model job, streamed from the upload file and both passes. */
   private async *rejectedCsvNew(
     jobId: string,
     executionId: string,
   ): AsyncIterable<Buffer> {
     const sourceEntry = await this.sourceEntryOf(jobId, executionId);
-    const entries = await this.allRejections(jobId, executionId, sourceEntry);
+    const rejections = this.mergedRejections(jobId, executionId, sourceEntry);
+    let next = await rejections.next();
     const writer = createCsvWriter();
     yield Buffer.from(writer.start());
     yield Buffer.from(
       writer.row([...DEVICE_EDIT_TEMPLATE_HEADERS, 'Row', 'Reason']),
     );
     for await (const row of this.uploadRows(jobId)) {
-      const entry = entries.get(row.row);
-      if (entry === undefined) continue;
+      while (!next.done && next.value.row < row.row)
+        next = await rejections.next();
+      const reasons: string[] = [];
+      while (!next.done && next.value.row === row.row) {
+        reasons.push(next.value.reason.reason);
+        next = await rejections.next();
+      }
+      if (reasons.length === 0) continue;
       const cells = row.cells
         .slice(0, DEVICE_EDIT_TEMPLATE_HEADERS.length)
         .map((cell) => deviceEditUnescapeCell(String(cell)));
@@ -1852,36 +1994,12 @@ export class DeviceImports {
       // text in a spreadsheet (design section 6.4). Every template column takes the same rule.
       yield Buffer.from(
         writer.row(
-          [...cells, String(row.row), entry].map((cell) =>
+          [...cells, String(row.row), reasons.join('; ')].map((cell) =>
             deviceEditEscapeCell(cell),
           ),
         ),
       );
     }
-  }
-
-  /** Every rejected row of one new-model job, with its reasons joined for the CSV. */
-  private async allRejections(
-    jobId: string,
-    executionId: string,
-    sourceEntry: SourceEntryValue,
-  ): Promise<Map<number, string>> {
-    const lines = await this.rejectionLines(
-      jobId,
-      executionId,
-      sourceEntry,
-      0,
-      null,
-    );
-    const byRow = new Map<number, string[]>();
-    for (const line of lines) {
-      const reasons = byRow.get(line.row);
-      if (reasons === undefined) byRow.set(line.row, [line.reason.reason]);
-      else reasons.push(line.reason.reason);
-    }
-    return new Map(
-      [...byRow.entries()].map(([row, reasons]) => [row, reasons.join('; ')]),
-    );
   }
 
   private async *rejectedCsv(jobId: string): AsyncIterable<Buffer> {
@@ -1971,13 +2089,31 @@ export class DeviceImports {
     const header = await this.jobHeader(session, current, displayId);
     let result: Record<string, unknown> | undefined;
     if (String(header['type']) === IMPORT_JOB_TYPE) {
+      const job = await this.readImportJob(session, current, displayId);
+      let planId = input.planId;
+      const status = job.execution?.status;
+      if (
+        job.execution !== null &&
+        (status === 'completed' || status === 'completed-with-errors')
+      ) {
+        const outputs = await this.outputsOf(
+          job.jobId,
+          job.execution.executionId,
+          status,
+        );
+        // Ruling 4 and review R5: a validation with no proposed row has no plan. The SQL guard
+        // answers the no-plan conflict without a write; a non-matching ID keeps every authority
+        // check and the lock order of the function while it returns that conflict.
+        if (outputs.counts.proposed === 0)
+          planId = '00000000-0000-0000-0000-000000000000';
+      }
       result = (
         await this.database.connection.query(cancelImportPlanSql, [
           session.identity.id,
           session.identity.permissionVersion,
           current.customerId,
           header['job_id'],
-          input.planId,
+          planId,
           input.planRevision,
         ])
       ).rows[0]?.['result'] as Record<string, unknown> | undefined;

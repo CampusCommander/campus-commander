@@ -1,5 +1,16 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  DEVICE_EDIT_TEMPLATE_COLUMNS,
+  createCsvWriter,
+} from '@campus/application-contracts';
+import { createJobFileStore, resultsPath, uploadPath } from '@campus/job-files';
+import { JobStepFrame } from '../../worker/src/job-steps.ts';
+import { importJobType } from '../../worker/src/device-import-steps.ts';
+import { readExecutionImportOutputs } from '../../api/src/app/jobs/job-execution-reads.ts';
 
 /**
  * The import validation family of design section 14 slice 9b (sections 4.1, 5.1, 5.6, 7.1, 7.2, 8,
@@ -100,7 +111,11 @@ export async function qualifyImportValidationJobs({
       ],
     );
     assert.equal(answer?.displayId !== undefined, true, JSON.stringify(answer));
-    return { jobId, displayId: answer.displayId };
+    return {
+      jobId,
+      displayId: answer.displayId,
+      batchSize: answer.batchSize,
+    };
   };
   const execution = async (
     jobId,
@@ -154,6 +169,161 @@ export async function qualifyImportValidationJobs({
       null,
     ]);
     return executionId;
+  };
+
+  const frameDirectories = [];
+  const csvOf = (rows) => {
+    const writer = createCsvWriter();
+    let text =
+      writer.start() +
+      writer.row(DEVICE_EDIT_TEMPLATE_COLUMNS.map((column) => column.header));
+    for (const values of rows)
+      text += writer.row(
+        DEVICE_EDIT_TEMPLATE_COLUMNS.map((column) => values[column.key] ?? ''),
+      );
+    return text;
+  };
+  const addFreshDevice = async (deviceId) => {
+    await admin('SELECT cc.upsert_devices($1,$2,$3,$4)', [
+      customer,
+      JSON.stringify([
+        {
+          deviceId,
+          serialNumber: `SN-${deviceId}`,
+          orgUnitPath: '/School A',
+          status: 'ACTIVE',
+          notes: 'Old note',
+          annotatedLocation: null,
+          annotatedUser: null,
+          assetTag: null,
+        },
+      ]),
+      new Date().toISOString(),
+      'read',
+    ]);
+  };
+  /**
+   * One validation job through the production frame and handlers, the real runtime database, and a
+   * real temporary job root. The Google reader, the credential cipher, and the org unit tree return
+   * fixed answers, so no live Google call runs.
+   */
+  const runImportFrame = async (created, csvText) => {
+    const directory = await mkdtemp(join(tmpdir(), 'cc-imp9b-'));
+    frameDirectories.push(directory);
+    const store = await createJobFileStore({ location: directory });
+    const bytes = Buffer.from(csvText, 'utf8');
+    await store.write(uploadPath(created.jobId), [bytes], 1 << 30);
+    await store.writeJson(
+      `${created.jobId}/jobConfig.json`,
+      {
+        type: 'deviceImportValidate',
+        jobId: created.jobId,
+        customerId: customer,
+        batchSize: created.batchSize ?? 1000,
+        options: {
+          mode: 'sync-changes',
+          statusPermissions: [],
+          source: {
+            type: 'csv',
+            name: 'upload.csv',
+            path: uploadPath(created.jobId),
+            sizeBytes: bytes.length,
+          },
+        },
+        data: { devices: [] },
+      },
+      1_000_000,
+    );
+    const credential = {
+      generation: 1,
+      credentialId: 'cred-9b',
+      envelope: { sealed: true },
+    };
+    const database = {
+      async query(text, values) {
+        if (text.includes('cc.read_job_step_connection'))
+          return { rows: [{ result: { outcome: 'ready', ...credential } }] };
+        if (text.includes('cc.job_google_credential'))
+          return { rows: [{ result: credential }] };
+        return await runtime.query(text, values ?? []);
+      },
+      async transaction(work) {
+        await runtime.query('BEGIN');
+        try {
+          const value = await work(database);
+          await runtime.query('COMMIT');
+          return value;
+        } catch (error) {
+          await runtime.query('ROLLBACK');
+          throw error;
+        }
+      },
+    };
+    const definition = importJobType({
+      database,
+      cipher: {
+        open: () => ({
+          customerId: customer,
+          credentialId: 'cred-9b',
+          generation: 1,
+          envelope: { sealed: true },
+        }),
+      },
+      orgUnits: {
+        readOrgUnitTree: async () => [
+          {
+            orgUnitId: 'ou-1',
+            orgUnitPath: '/School A',
+            parentOrgUnitId: null,
+          },
+        ],
+      },
+      reader: { deviceStates: async () => [] },
+      cache: {
+        setRecords: async () => undefined,
+        remove: async () => undefined,
+        increment: async () => undefined,
+        publish: async () => undefined,
+      },
+      now: () => new Date(),
+    });
+    const frame = new JobStepFrame({
+      database,
+      store,
+      types: new Map([[definition.type, definition]]),
+      now: () => new Date(),
+    });
+    const identity = {
+      customerId: customer,
+      jobId: created.jobId,
+      correlationId: randomUUID(),
+    };
+    const signal = new AbortController().signal;
+    const begun = await frame.run(
+      {
+        step: 'begin',
+        ...identity,
+        kestraExecutionId: `kestra-${randomUUID()}`,
+      },
+      signal,
+    );
+    const invoke = async (step, extra = {}) =>
+      await frame.run(
+        {
+          step,
+          ...identity,
+          executionId: begun.executionId,
+          ...(['split', 'finalize'].includes(step) ? {} : { attempt: 0 }),
+          ...extra,
+        },
+        signal,
+      );
+    await invoke('readSource', { batch: 0 });
+    const split = await invoke('split');
+    for (const batch of split.batches)
+      for (const step of split.steps) await invoke(step, { batch });
+    const finalized = await invoke('finalize');
+    return { executionId: begun.executionId, invoke, store, finalized };
   };
 
   const actor = { id: await principal('IMP suite actor') };
@@ -304,23 +474,256 @@ export async function qualifyImportValidationJobs({
   });
 
   await check(
-    'an all-reject file finalizes completed-with-errors with success 0',
+    'frame-to-SQL: a proposed row and a rejected row finalize completed 1/1 and replay',
     async () => {
       const created = await create(actor);
-      const executionId = await execution(
-        created.jobId,
-        ['validateRows'],
-        0,
-        1,
+      const fresh = `imp-ok-${randomUUID().slice(0, 8)}`;
+      const unknown = `imp-missing-${randomUUID().slice(0, 8)}`;
+      await addFreshDevice(fresh);
+      const result = await runImportFrame(
+        created,
+        csvOf([
+          { deviceId: fresh, notes: 'New note', orgUnitPath: '/School A' },
+          { deviceId: unknown, notes: 'Other', orgUnitPath: '/School A' },
+        ]),
+      );
+      assert.deepEqual(result.finalized, {
+        status: 'completed',
+        successCount: 1,
+        failureCount: 1,
+      });
+      const row = await adminRow(
+        'SELECT status,success_count,failure_count,failure FROM cc.job_executions WHERE execution_id=$1',
+        [result.executionId],
+      );
+      assert.deepEqual(row, {
+        status: 'completed',
+        success_count: 1,
+        failure_count: 1,
+        failure: null,
+      });
+      const path = resultsPath(created.jobId, result.executionId);
+      const written = await result.store.readJson(path, 1_000_000);
+      assert.equal(written.status, 'completed');
+      assert.equal(written.success.length, 1);
+      assert.equal(written.failure.length, 1);
+      const before = JSON.stringify(
+        await result.store.readJson(path, 1_000_000),
+      );
+      const replay = await result.invoke('finalize');
+      assert.deepEqual(replay, {
+        status: 'completed',
+        successCount: 1,
+        failureCount: 1,
+      });
+      assert.equal(
+        JSON.stringify(await result.store.readJson(path, 1_000_000)),
+        before,
+      );
+      const again = await adminRow(
+        'SELECT cc.finalize_job_execution($1,$2,$3,$4,$5,$6) AS result',
+        [customer, result.executionId, 'completed', 1, 1, null],
+      );
+      assert.equal(again.result.outcome, 'done');
+      assert.equal(again.result.publication, null);
+    },
+  );
+
+  await check(
+    'frame-to-SQL: an all-reject file finalizes completed-with-errors 0/0',
+    async () => {
+      const created = await create(actor);
+      const result = await runImportFrame(
+        created,
+        csvOf([
+          {
+            deviceId: `imp-bad-${randomUUID().slice(0, 8)}`,
+            status: 'NOT-A-STATUS',
+            orgUnitPath: '/School A',
+          },
+        ]),
+      );
+      assert.deepEqual(result.finalized, {
+        status: 'completed-with-errors',
+        successCount: 0,
+        failureCount: 0,
+      });
+      const row = await adminRow(
+        'SELECT status,success_count,failure_count,failure FROM cc.job_executions WHERE execution_id=$1',
+        [result.executionId],
+      );
+      assert.deepEqual(row, {
+        status: 'completed-with-errors',
+        success_count: 0,
+        failure_count: 0,
+        failure: 'request-failed',
+      });
+      const written = await result.store.readJson(
+        resultsPath(created.jobId, result.executionId),
+        1_000_000,
+      );
+      assert.equal(written.status, 'completed-with-errors');
+      assert.equal(written.success.length, 0);
+      assert.equal(written.failure.length, 0);
+      assert.equal(written.outputs.counts.proposed, 0);
+      assert.equal(written.outputs.counts.rejected, 1);
+    },
+  );
+
+  await check(
+    'frame-to-SQL: a file with no proposed or rejected row finalizes completed 0/0',
+    async () => {
+      const created = await create(actor);
+      const result = await runImportFrame(created, csvOf([]));
+      assert.deepEqual(result.finalized, {
+        status: 'completed',
+        successCount: 0,
+        failureCount: 0,
+      });
+      const row = await adminRow(
+        'SELECT status,success_count,failure_count,failure FROM cc.job_executions WHERE execution_id=$1',
+        [result.executionId],
+      );
+      assert.deepEqual(row, {
+        status: 'completed',
+        success_count: 0,
+        failure_count: 0,
+        failure: null,
+      });
+      const written = await result.store.readJson(
+        resultsPath(created.jobId, result.executionId),
+        1_000_000,
+      );
+      assert.equal(written.status, 'completed');
+      assert.equal(written.outputs.counts.proposed, 0);
+      assert.equal(written.outputs.counts.rejected, 0);
+    },
+  );
+
+  await check(
+    'R1: real frame outputs pass the API import outputs reader for completed, all-reject, and failed',
+    async () => {
+      const fresh = `imp-r1-${randomUUID().slice(0, 8)}`;
+      await addFreshDevice(fresh);
+      const completedCreated = await create(actor);
+      const completed = await runImportFrame(
+        completedCreated,
+        csvOf([
+          { deviceId: fresh, notes: 'New note', orgUnitPath: '/School A' },
+        ]),
+      );
+      const completedOutputs = await readExecutionImportOutputs(
+        completed.store,
+        completedCreated.jobId,
+        completed.executionId,
+        'completed',
+      );
+      assert.equal(completedOutputs.counts.rows, 1);
+      assert.equal(completedOutputs.counts.proposed, 1);
+      assert.equal(completedOutputs.source.mode, 'sync-changes');
+      assert.equal(completedOutputs.source.name, 'upload.csv');
+
+      const rejectedCreated = await create(actor);
+      const rejected = await runImportFrame(
+        rejectedCreated,
+        csvOf([
+          {
+            deviceId: `imp-r1-missing-${randomUUID().slice(0, 8)}`,
+            notes: 'Other',
+            orgUnitPath: '/School A',
+          },
+        ]),
+      );
+      const rejectedOutputs = await readExecutionImportOutputs(
+        rejected.store,
+        rejectedCreated.jobId,
+        rejected.executionId,
         'completed-with-errors',
       );
-      const row = await adminRow(
-        'SELECT status,success_count,failure_count FROM cc.job_executions WHERE execution_id=$1',
-        [executionId],
+      assert.equal(rejectedOutputs.counts.proposed, 0);
+      assert.equal(rejectedOutputs.counts.rejected, 1);
+
+      const failedCreated = await create(actor);
+      const failed = await runImportFrame(failedCreated, 'Wrong,Header\n1,2\n');
+      assert.equal(failed.finalized.status, 'failed');
+      const failedOutputs = await readExecutionImportOutputs(
+        failed.store,
+        failedCreated.jobId,
+        failed.executionId,
+        failed.finalized.status,
       );
-      assert.equal(row.status, 'completed-with-errors');
-      assert.equal(row.success_count, 0);
-      assert.equal(row.failure_count, 1);
+      assert.equal(failedOutputs.refusal.code, 'header-refused');
+    },
+  );
+
+  await check(
+    'R5: accepted, running, and no-proposal cancels write no plan row or publication',
+    async () => {
+      const publicationCount = async (jobId) =>
+        (
+          await adminRow(
+            'SELECT count(*)::integer AS n FROM cc.job_publications WHERE job_id=$1',
+            [jobId],
+          )
+        ).n;
+      const planCount = async (jobId) =>
+        (
+          await adminRow(
+            'SELECT count(*)::integer AS n FROM cc.import_plans WHERE job_id=$1',
+            [jobId],
+          )
+        ).n;
+      const accepted = await create(actor);
+      const beforeAccepted = await publicationCount(accepted.jobId);
+      const acceptedAnswer = await call(
+        'SELECT cc.cancel_import_plan($1,$2,$3,$4,$5,$6) AS result',
+        [actor.id, actor.version, customer, accepted.jobId, randomUUID(), 1],
+      );
+      assert.equal(acceptedAnswer.outcome, 'conflict');
+      assert.equal(acceptedAnswer.plan, undefined);
+      assert.equal(await planCount(accepted.jobId), 0);
+      assert.equal(await publicationCount(accepted.jobId), beforeAccepted);
+
+      const running = await create(actor);
+      const runningRow = await adminRow(
+        'SELECT cc.create_job_execution($1,$2,$3,$4,$5) AS result',
+        [customer, running.jobId, 'start', randomUUID(), ['validateRows']],
+      );
+      const runningExecution = runningRow.result.executionId;
+      await admin('SELECT cc.start_job_execution_step($1,$2,$3,$4)', [
+        customer,
+        runningExecution,
+        'validateRows',
+        [1],
+      ]);
+      const beforeRunning = await publicationCount(running.jobId);
+      const runningAnswer = await call(
+        'SELECT cc.cancel_import_plan($1,$2,$3,$4,$5,$6) AS result',
+        [actor.id, actor.version, customer, running.jobId, runningExecution, 1],
+      );
+      assert.equal(runningAnswer.outcome, 'conflict');
+      assert.equal(runningAnswer.plan, undefined);
+      assert.equal(await planCount(running.jobId), 0);
+      assert.equal(await publicationCount(running.jobId), beforeRunning);
+
+      const zero = await create(actor);
+      await execution(zero.jobId, ['validateRows'], 1, 0);
+      const beforeZero = await publicationCount(zero.jobId);
+      const zeroAnswer = await call(
+        'SELECT cc.cancel_import_plan($1,$2,$3,$4,$5,$6) AS result',
+        [
+          actor.id,
+          actor.version,
+          customer,
+          zero.jobId,
+          '00000000-0000-0000-0000-000000000000',
+          1,
+        ],
+      );
+      assert.equal(zeroAnswer.outcome, 'conflict');
+      assert.equal(zeroAnswer.plan, undefined);
+      assert.equal(await planCount(zero.jobId), 0);
+      assert.equal(await publicationCount(zero.jobId), beforeZero);
     },
   );
 
@@ -627,6 +1030,11 @@ export async function qualifyImportValidationJobs({
       );
     },
   );
+
+  for (const directory of frameDirectories)
+    await rm(directory, { recursive: true, force: true }).catch(
+      () => undefined,
+    );
 
   // The fixture cleanup, as the other suites of the lane do.
   await admin('DELETE FROM cc.jobs WHERE job_id=ANY($1::uuid[])', [jobs]).catch(

@@ -242,7 +242,8 @@ export class GoogleWorker {
       );
       // The import validation type of the new model (slice 9b scope item 3). The org unit tree read
       // of the unit check stays the reader call of design section 6, and the Drive read mints the
-      // person token from the step credential.
+      // person token from the step credential. The refresh reads per-device states (ruling R6).
+      const importDeviceReader = new GoogleDeviceReader();
       defineJobTypes(
         importJobType({
           database: this.importDatabase(pool),
@@ -250,7 +251,10 @@ export class GoogleWorker {
             open: (envelope, claim) =>
               this.resources().cipher.open(envelope, claim),
           },
-          reader: createEntityReader(),
+          reader: {
+            ...createEntityReader(),
+            deviceStates: (...args) => importDeviceReader.deviceStates(...args),
+          },
           cache: (() => {
             try {
               return this.cache();
@@ -258,7 +262,7 @@ export class GoogleWorker {
               return noEntityCache;
             }
           })(),
-          orgUnits: new GoogleDeviceReader(),
+          orgUnits: importDeviceReader,
           drive: (credential, subject, runSignal) =>
             personDriveClient(credential, subject, runSignal),
         }),
