@@ -73,6 +73,20 @@ export interface JobStepJournalSnapshot {
   readonly answers: ReadonlyMap<string, JobItemValue>;
 }
 
+/**
+ * A Google or credential fault of one listing page (eng-lead ruling 4). The frame writes one
+ * failure entry keyed by the customer ID and ends the step failed. Every other fault is an
+ * infrastructure fault, and the frame answers 503 so Kestra repeats the step.
+ */
+export class JobListFailure extends Error {
+  readonly code: string;
+  constructor(code: string) {
+    super(code);
+    this.name = 'JobListFailure';
+    this.code = code;
+  }
+}
+
 /** What one handler call receives. Each log line of the step carries the correlation ID. */
 export interface JobStepContext {
   readonly jobId: string;
@@ -94,6 +108,14 @@ export interface JobStepContext {
   readonly cancelRequested?: boolean;
   /** The jobConfig `options` of the type. A batch file never copies them (design 5.4). */
   readonly options: Readonly<Record<string, unknown>>;
+  /**
+   * The job file store. A step without batches reads the files of an earlier step through it:
+   * `aggregateDataset` reads the listing pages, and `updateEntityCacheAggregate` reads the listing
+   * summary and the battery pages (eng-lead ruling 4).
+   */
+  readonly store?: JobFileStore;
+  /** The batch size of the job row. `updateEntityCacheAggregate` slices its writes by it. */
+  readonly batchSize?: number;
   /**
    * The write-ahead journal of this round, for a step whose send is not idempotent (review round
    * 1, R1). A step without a journal sends through the frame's after-the-fact round file only.
@@ -147,10 +169,119 @@ export interface JobExternalStep {
 export interface JobCacheStep {
   /** The step whose batchResults file holds the items to apply. */
   readonly input: JobStepName;
+  /**
+   * The result file of one batch, when the input is not `batchResults[batch]` of `input`. A full
+   * sync reads one Google page per batch, so its input is a round file of the listing step.
+   */
+  inputPath?(context: JobStepContext): Promise<string>;
   apply(
     success: readonly JobItem[],
     context: JobStepContext,
   ): Promise<JobStepArrays>;
+  /**
+   * The applied outcomes of this step when its final file never landed (review round 3, R11). A
+   * step that keeps per-slice evidence composes its confirmed removals and changed fields from
+   * those files. An undefined answer keeps the missing-file refusal of the frame.
+   */
+  recoverApplied?(
+    context: JobAppliedRecoveryContext,
+  ): Promise<JobStepArrays | undefined>;
+}
+
+/** What the recovery of one applied step reads: its files and its batch size. */
+export interface JobAppliedRecoveryContext {
+  readonly jobId: string;
+  readonly executionId: string;
+  readonly customerId: string;
+  readonly step: JobStepName;
+  readonly batchSize: number;
+  readonly store: JobFileStore;
+}
+
+/** One Google page of a full listing (design 6.2 step 1, design 5.5, ruling Q8). */
+export interface JobListPage {
+  /** The page entries, one object keyed by the entity ID (design 5.5). */
+  readonly success: JobItem[];
+  readonly failure?: JobItem[];
+  /** The token of the next page of this listing part, or null at its end. */
+  readonly next: string | null;
+  /** The state that the next read needs, for example the listing phase. */
+  readonly cursor?: Readonly<Record<string, unknown>>;
+  /** True when this page ends one listing part and the next part starts at a null token. */
+  readonly continues?: boolean;
+}
+
+/** One page read of a list step. */
+export interface JobListReadContext extends JobStepContext {
+  /** The next-page token of the last written round file. */
+  readonly token: string | null;
+  /** The cursor of the last written round file. */
+  readonly cursor: Readonly<Record<string, unknown>> | undefined;
+  /** The round number of this page, from 1. */
+  readonly round: number;
+}
+
+/** The summary of a finished listing: the final file of the step (ruling 4). */
+export interface JobListSummaryContext extends JobStepContext {
+  readonly pages: readonly JobListItemPage[];
+}
+
+/** One written round file of a list step. */
+export interface JobListItemPage {
+  readonly round: number;
+  readonly success: readonly JobItem[];
+  readonly failure: readonly JobItem[];
+  readonly next: string | null;
+  readonly cursor: Readonly<Record<string, unknown>> | undefined;
+  readonly continues: boolean;
+}
+
+/** One step that reads a Google collection page by page (`listFromApi`, design 7.2). */
+export interface JobListStep {
+  /** Read one Google page. A page token is the resume point of a repeated call (guard G5). */
+  read(context: JobListReadContext): Promise<JobListPage>;
+  /** The final file of the listing, with the entries that the execution summary reads. */
+  summary(context: JobListSummaryContext): Promise<JobStepArrays>;
+}
+
+/** One step without batches (`updateEntityCacheAggregate`, `aggregateDataset`). */
+export interface JobSingleStep {
+  run(context: JobStepContext): Promise<JobStepArrays>;
+}
+
+/** The plan of `split` for a type whose batches do not follow its jobConfig data. */
+export interface JobPlanContext {
+  readonly jobId: string;
+  readonly executionId: string;
+  readonly customerId: string;
+  readonly correlationId: string;
+  readonly batchSize: number;
+  readonly options: Readonly<Record<string, unknown>>;
+  readonly data: Readonly<Record<string, unknown>>;
+  /** The job file store, so a plan reads the listing file that holds the page counts. */
+  readonly store: JobFileStore;
+  readonly signal: AbortSignal;
+  log(message: string): void;
+}
+
+/** The batch plan of one execution. */
+export interface JobBatchPlan {
+  /** The item count of each batch, in batch order. */
+  readonly counts: readonly number[];
+  /** The items of each batch when `split` writes the batch files. Null writes none. */
+  readonly groups?: readonly (readonly JobItem[])[] | null;
+}
+
+/**
+ * The entity items of one result batch that wrote no file, for a type whose items come from its own
+ * files (review round 1, R8). The frame records one failure entry per item of the batch.
+ */
+export interface JobFailedBatchContext {
+  readonly jobId: string;
+  readonly executionId: string;
+  readonly customerId: string;
+  readonly batch: number;
+  readonly store: JobFileStore;
 }
 
 /**
@@ -176,9 +307,10 @@ export interface JobVerifyStep {
  * One step that runs once for the whole execution, after every batch (design 6.2 steps 3 and 3a,
  * slice 9a scope item 1). It receives the step context and the job files, and it answers the two
  * arrays of design 5.5. The step runs as batch 0 with one item, so the attempt fence of design 4.3
- * covers it.
+ * covers it. This is the single-step form of the `before` and `after` lists; `JobSingleStep` is the
+ * form of the `head` and `tail` lists, which runs without a batch number.
  */
-export interface JobSingleStep {
+export interface JobBatchSingleStep {
   run(context: JobStepContext, files: JobStepFiles): Promise<JobStepArrays>;
 }
 
@@ -239,8 +371,10 @@ export type JobStepHandler =
   | JobExternalStep
   | JobCacheStep
   | JobVerifyStep
+  | JobPollStep
+  | JobListStep
   | JobSingleStep
-  | JobPollStep;
+  | JobBatchSingleStep;
 
 /**
  * One job type of the frame. `steps` holds the batched steps, not `begin`, `split`, or `finalize`.
@@ -249,10 +383,17 @@ export type JobStepHandler =
 export interface JobTypeDefinition {
   /** A `cc.jobs.type` value. */
   readonly type: string;
-  /** The array key of the jobConfig `data` object. */
-  readonly dataKey: string;
+  /**
+   * The array key of the jobConfig `data` object. A type that reads its items from its own files
+   * (`listFromApi`) holds none: its jobConfig data stays empty (eng-lead ruling 4).
+   */
+  readonly dataKey?: string;
   /** The batched steps in workflow order. The first entry is the data step. */
   readonly steps: readonly JobStepName[];
+  /** The steps before `split`, in workflow order. A batch-mode type answers none. */
+  readonly head?: readonly JobStepName[];
+  /** The steps after the last batch, in workflow order. A batch-mode type answers none. */
+  readonly tail?: readonly JobStepName[];
   /**
    * The single steps that run before `split`, in workflow order. Each runs as batch 0 of its step
    * with one item, and the job flow calls it before the batch `ForEach` (ruling 3).
@@ -278,6 +419,12 @@ export interface JobTypeDefinition {
   /** The step whose batchResults files `finalize` concatenates into results.json. */
   readonly resultStep: JobStepName;
   /**
+   * The tail step whose success entries join results.json as applied outcomes (review round 1,
+   * R7). An earlier tail step is an input of this one, so its entries never become final results.
+   * A type without the field joins every tail success entry in workflow order.
+   */
+  readonly appliedStep?: JobStepName;
+  /**
    * The step whose batchResults files hold the recorded item outcomes that stand in for the
    * result step when the result step wrote no file for a batch (review round 3, R7). A write type
    * sets it to its data step, so a confirmed Google success stays a success and an unresolved
@@ -286,6 +433,20 @@ export interface JobTypeDefinition {
    */
   readonly recordedOutcomeStep?: JobStepName;
   readonly handlers: Readonly<Partial<Record<JobStepName, JobStepHandler>>>;
+  /** The batch plan of `split`. The default slices the jobConfig data by the batch size. */
+  plan?(context: JobPlanContext): Promise<JobBatchPlan>;
+  /**
+   * The items of one result batch with no file, for a type whose items live in its own files rather
+   * than a batch file or the jobConfig data (review round 1, R8).
+   */
+  failedBatchItems?(
+    context: JobFailedBatchContext,
+  ): Promise<readonly JobItem[]>;
+  /**
+   * The execution failure code from the failure entries (eng-lead ruling 6). A type without the
+   * hook keeps the one-code rule of `finishedFailure`.
+   */
+  failureCode?(status: string, failure: readonly JobItem[]): string | null;
   /**
    * The optional `outputs` object of results.json (design 5.6, slice 9a scope item 1). `finalize`
    * writes the answer as `outputs`, and an empty answer writes none.

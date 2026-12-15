@@ -272,6 +272,12 @@ function batchFailure(failed: BatchFailure): GoogleConnectionError {
   return failure({ response: { status: failed.status, data: failed.body } });
 }
 
+/** The client and its issue time of one paged read. */
+interface PageSession {
+  client: OAuth2Client | undefined;
+  issuedAt: number;
+}
+
 export interface GoogleUserReaderOptions {
   batch?: GoogleBatchService;
   sleep?(milliseconds: number, signal: AbortSignal): Promise<void>;
@@ -305,10 +311,62 @@ export class GoogleUserReader {
   }
 
   /**
-   * Follow page tokens. Without quota options a quota answer retries the same page up to 25
-   * times. With them the page follows Retry-After and stops at the Quota wait limit (FSQA),
+   * Read one page from its token. Without quota options a quota answer retries the same page up
+   * to 25 times. With them the page follows Retry-After and stops at the Quota wait limit (FSQA),
    * and a loaded page ends the stall.
    */
+  private async readPage<T>(
+    session: PageSession,
+    credential: DelegatedCredential,
+    scope: string,
+    signal: AbortSignal,
+    limit: number | undefined,
+    load: (
+      client: OAuth2Client,
+      pageToken: string | undefined,
+    ) => Promise<{
+      items: T[];
+      nextPageToken: string | undefined;
+    }>,
+    pageToken: string | undefined,
+    quota?: QuotaWaitOptions,
+  ): Promise<{ items: T[]; nextPageToken: string | undefined }> {
+    // A loaded page stops the stall clock, so every page starts without one.
+    let stalledAt: number | null = null;
+    for (let attempt = 0; ; attempt++) {
+      if (
+        session.client === undefined ||
+        Date.now() - session.issuedAt > tokenRenewalMilliseconds
+      ) {
+        session.client = await scopedClient(credential, scope, signal, limit);
+        session.issuedAt = Date.now();
+      }
+      try {
+        return await load(session.client, pageToken);
+      } catch (error) {
+        const classified = failure(error);
+        if (classified.code !== 'quota') throw classified;
+        if (quota === undefined) {
+          if (attempt >= BATCH_DEFAULTS.maxQuotaRetries) throw classified;
+          await this.sleep(this.backoff(attempt), signal);
+          if (signal.aborted) throw new GoogleConnectionError('quota');
+          continue;
+        }
+        const wait = quotaWaitAfter(
+          error,
+          { stalledAt, attempts: attempt + 1 },
+          { now: this.now, random: this.random },
+          quota,
+        );
+        if (wait === null) throw new GoogleConnectionError('quota');
+        stalledAt = wait.stalledAt;
+        await this.sleep(wait.delayMs, signal);
+        if (signal.aborted) throw new GoogleConnectionError('quota');
+      }
+    }
+  }
+
+  /** Follow page tokens, one page at a time. */
   private async *pages<T>(
     credential: DelegatedCredential,
     scope: string,
@@ -323,42 +381,19 @@ export class GoogleUserReader {
     }>,
     quota?: QuotaWaitOptions,
   ): AsyncGenerator<T[]> {
-    let client = await scopedClient(credential, scope, signal, limit);
-    let issuedAt = Date.now();
+    const session: PageSession = { client: undefined, issuedAt: 0 };
     let pageToken: string | undefined;
     for (let page = 0; page < maximumPages; page++) {
-      let result;
-      // A loaded page stops the stall clock, so every page starts without one.
-      let stalledAt: number | null = null;
-      for (let attempt = 0; ; attempt++) {
-        if (Date.now() - issuedAt > tokenRenewalMilliseconds) {
-          client = await scopedClient(credential, scope, signal, limit);
-          issuedAt = Date.now();
-        }
-        try {
-          result = await load(client, pageToken);
-          break;
-        } catch (error) {
-          const classified = failure(error);
-          if (classified.code !== 'quota') throw classified;
-          if (quota === undefined) {
-            if (attempt >= BATCH_DEFAULTS.maxQuotaRetries) throw classified;
-            await this.sleep(this.backoff(attempt), signal);
-            if (signal.aborted) throw new GoogleConnectionError('quota');
-            continue;
-          }
-          const wait = quotaWaitAfter(
-            error,
-            { stalledAt, attempts: attempt + 1 },
-            { now: this.now, random: this.random },
-            quota,
-          );
-          if (wait === null) throw new GoogleConnectionError('quota');
-          stalledAt = wait.stalledAt;
-          await this.sleep(wait.delayMs, signal);
-          if (signal.aborted) throw new GoogleConnectionError('quota');
-        }
-      }
+      const result = await this.readPage(
+        session,
+        credential,
+        scope,
+        signal,
+        limit,
+        load,
+        pageToken,
+        quota,
+      );
       yield result.items;
       if (!result.nextPageToken) return;
       pageToken = result.nextPageToken;
@@ -382,29 +417,57 @@ export class GoogleUserReader {
       scopeFor('user-inventory'),
       signal,
       userPageLimit,
-      async (client, pageToken) => {
-        const data = userPage.parse(
-          (
-            await client.request({
-              url: `${directory}/users`,
-              method: 'GET',
-              params: {
-                customer: customerId,
-                projection: 'full',
-                maxResults: 500,
-                fields: userListFields,
-                ...(pageToken ? { pageToken } : {}),
-              },
-            })
-          ).data,
-        );
-        return {
-          items: (data.users ?? []).map(userObservation),
-          nextPageToken: data.nextPageToken,
-        };
-      },
+      this.userLoader(customerId),
       quota,
     );
+  }
+
+  /**
+   * Read one user page from its token (design 7.2 `listFromApi`). The listing step stores the
+   * token with its round file, so a repeated call reads no written page again (guard G5).
+   */
+  async readUserPage(
+    credential: DelegatedCredential,
+    customerId: string,
+    pageToken: string | undefined,
+    signal: AbortSignal,
+    quota?: QuotaWaitOptions,
+  ): Promise<{ items: UserObservation[]; nextPageToken: string | undefined }> {
+    googleCustomerIdSchema.parse(customerId);
+    return await this.readPage(
+      { client: undefined, issuedAt: 0 },
+      credential,
+      scopeFor('user-inventory'),
+      signal,
+      userPageLimit,
+      this.userLoader(customerId),
+      pageToken,
+      quota,
+    );
+  }
+
+  private userLoader(customerId: string) {
+    return async (client: OAuth2Client, pageToken: string | undefined) => {
+      const data = userPage.parse(
+        (
+          await client.request({
+            url: `${directory}/users`,
+            method: 'GET',
+            params: {
+              customer: customerId,
+              projection: 'full',
+              maxResults: 500,
+              fields: userListFields,
+              ...(pageToken ? { pageToken } : {}),
+            },
+          })
+        ).data,
+      );
+      return {
+        items: (data.users ?? []).map(userObservation),
+        nextPageToken: data.nextPageToken,
+      };
+    };
   }
 
   /**

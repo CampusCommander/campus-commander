@@ -1,10 +1,10 @@
 import type { JobStepName } from '@campus/job-files';
 import type {
+  JobBatchSingleStep,
   JobCacheStep,
   JobExternalStep,
   JobItem,
   JobItemValue,
-  JobSingleStep,
   JobStepArrays,
   JobStepContext,
   JobStepFiles,
@@ -146,7 +146,7 @@ export function createEchoJobType(
       return { success: applied, failure: [] } satisfies JobStepArrays;
     },
   };
-  const singleHandlers: Partial<Record<JobStepName, JobSingleStep>> = {};
+  const singleHandlers: Partial<Record<JobStepName, JobBatchSingleStep>> = {};
   for (const [name, singleStep] of Object.entries(single?.singles ?? {}))
     singleHandlers[name as JobStepName] = {
       async run(context, files) {
