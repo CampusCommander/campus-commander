@@ -340,7 +340,8 @@ BEGIN
   END IF;
   DELETE FROM cc.job_schedules s WHERE s.schedule_id=schedule.schedule_id;
   RETURN jsonb_build_object('jobId',job.job_id,'correlationId',p_correlation,
-    'schedule',NULL,'settings',cc.job_settings(p_customer));
+    'deletedScheduleId',schedule.schedule_id,'schedule',NULL,
+    'settings',cc.job_settings(p_customer));
 END;
 $$;
 

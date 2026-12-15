@@ -111,7 +111,7 @@ test('monthly-day first and last use their cron windows and last-day condition',
   assert.equal(lastDay.type, 'io.kestra.plugin.core.condition.Expression');
   assert.match(
     lastDay.expression,
-    /dateAdd\(1, 'DAYS', 'dd', 'America\/New_York'\)/,
+    /date\('yyyy-MM-dd', timeZone='America\/New_York'\) \| dateAdd\(1, 'DAYS', 'dd', 'UTC', existingFormat='yyyy-MM-dd'\)/,
   );
   assert.match(lastDay.expression, /== '01'/);
 });
@@ -145,7 +145,7 @@ test('monthly-weekday position N and last pin the local weekday and month', () =
   assert.equal(month.type, 'io.kestra.plugin.core.condition.Expression');
   assert.match(
     month.expression,
-    /dateAdd\(7, 'DAYS', 'yyyy-MM', 'America\/New_York'\)/,
+    /date\('yyyy-MM-dd', timeZone='America\/New_York'\) \| dateAdd\(7, 'DAYS', 'yyyy-MM', 'UTC', existingFormat='yyyy-MM-dd'\)/,
   );
   assert.match(
     month.expression,

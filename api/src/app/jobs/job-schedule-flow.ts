@@ -176,8 +176,10 @@ function conditionsOf(schedule: ScheduleFlowSchedule): string[] {
     );
   }
   if (schedule.frequency === 'monthly-day' && schedule.monthEdge === 'last') {
+    // Add the day to the local calendar date parsed as UTC midnight. Adding to the trigger
+    // timestamp adds elapsed hours, which crosses a month end wrong across a DST change.
     conditions.push(
-      `(trigger.date | dateAdd(1, 'DAYS', 'dd', '${zone}')) == '01'`,
+      `(${localDate(zone)} | dateAdd(1, 'DAYS', 'dd', 'UTC', existingFormat='yyyy-MM-dd')) == '01'`,
     );
   }
   if (schedule.frequency === 'monthly-weekday') {
@@ -191,7 +193,7 @@ function conditionsOf(schedule: ScheduleFlowSchedule): string[] {
     conditions.push(weekdayCondition(zone, weekday as number));
     if (schedule.monthWeekdayPosition === 'last') {
       conditions.push(
-        `(trigger.date | dateAdd(7, 'DAYS', 'yyyy-MM', '${zone}')) != (${localMonth(zone)})`,
+        `(${localDate(zone)} | dateAdd(7, 'DAYS', 'yyyy-MM', 'UTC', existingFormat='yyyy-MM-dd')) != (${localMonth(zone)})`,
       );
     }
   }

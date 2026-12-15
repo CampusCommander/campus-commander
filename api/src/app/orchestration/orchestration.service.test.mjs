@@ -61,7 +61,7 @@ async function packagedLayout() {
 }
 
 /** Records every request and answers like Kestra does. */
-async function kestraStub() {
+async function kestraStub({ flows = new Map() } = {}) {
   const requests = [];
   const server = http.createServer((request, response) => {
     const chunks = [];
@@ -75,6 +75,43 @@ async function kestraStub() {
         body,
       };
       requests.push(entry);
+      const flowPath = '/api/v1/main/flows/campus.application/';
+      if (request.method === 'GET' && request.url?.startsWith(flowPath)) {
+        const id = decodeURIComponent(
+          request.url.split('?')[0].slice(flowPath.length),
+        );
+        if (flows.has(id)) {
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(
+            JSON.stringify({
+              id,
+              namespace: 'campus.application',
+              revision: 1,
+              source: flows.get(id),
+            }),
+          );
+        } else {
+          response.writeHead(404, { 'content-type': 'application/json' });
+          response.end('{}');
+        }
+        return;
+      }
+      if (request.method === 'DELETE' && request.url?.startsWith(flowPath)) {
+        if (request.url.includes('delete-fail')) {
+          response.writeHead(500);
+          response.end();
+          return;
+        }
+        const id = decodeURIComponent(request.url.slice(flowPath.length));
+        if (flows.delete(id)) {
+          response.writeHead(204);
+          response.end();
+        } else {
+          response.writeHead(404, { 'content-type': 'application/json' });
+          response.end('{}');
+        }
+        return;
+      }
       if (request.method === 'GET' || request.method === 'DELETE') {
         if (request.url?.includes('delete-fail')) {
           response.writeHead(500);
@@ -633,6 +670,55 @@ test('deleteScheduleFlow deletes the flow and counts a 404 as deleted', async ()
     await assert.rejects(() => orchestration.deleteScheduleFlow('Bad'));
     await assert.rejects(() =>
       orchestration.deleteScheduleFlow('schedule-delete-fail'),
+    );
+  } finally {
+    await stub.close();
+  }
+});
+
+test('deleteScheduleFlowIfUnchanged deletes only the exact uploaded source', async () => {
+  const id = 'schedule-11111111-1111-4111-8111-111111111111';
+  const document = JSON.stringify({
+    id,
+    namespace: 'campus.application',
+    tasks: [{ id: 'first' }],
+  });
+  const flows = new Map([[id, document]]);
+  const stub = await kestraStub({ flows });
+  try {
+    const orchestration = await starter(stub);
+    await orchestration.deleteScheduleFlowIfUnchanged(id, document);
+    assert.equal(stub.requests.length, 2);
+    assert.equal(stub.requests[0].method, 'GET');
+    assert.equal(
+      stub.requests[0].url,
+      `/api/v1/main/flows/campus.application/${id}?source=true`,
+    );
+    assert.equal(stub.requests[1].method, 'DELETE');
+    assert.equal(flows.has(id), false);
+
+    const replacement = JSON.stringify({
+      id,
+      namespace: 'campus.application',
+      tasks: [{ id: 'replacement' }],
+    });
+    flows.set(id, replacement);
+    const before = stub.requests.length;
+    await orchestration.deleteScheduleFlowIfUnchanged(id, document);
+    assert.equal(stub.requests.length, before + 1);
+    assert.equal(stub.requests.at(-1).method, 'GET');
+    assert.equal(flows.get(id), replacement);
+
+    await orchestration.deleteScheduleFlowIfUnchanged(
+      'schedule-22222222-2222-4222-8222-222222222222',
+      document,
+    );
+    assert.equal(stub.requests.at(-1).method, 'GET');
+    await assert.rejects(() =>
+      orchestration.deleteScheduleFlowIfUnchanged('Bad', document),
+    );
+    await assert.rejects(() =>
+      orchestration.deleteScheduleFlowIfUnchanged(id, ''),
     );
   } finally {
     await stub.close();

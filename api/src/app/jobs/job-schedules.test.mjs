@@ -80,6 +80,8 @@ function database(routes, state = {}) {
         throw Object.assign(new Error('bind count differs'), {
           code: '08P01',
         });
+      if (text === 'SET LOCAL idle_in_transaction_session_timeout = 0')
+        return { rows: [{ result: null }] };
       for (const [needle, answer] of routes) {
         if (
           needle instanceof RegExp ? needle.test(text) : text.includes(needle)
@@ -222,6 +224,11 @@ before(async () => {
     deleteScheduleFlow: async (id) => {
       orchestrationCalls.push(['deleteScheduleFlow', id]);
       if (orchestrationFailAt === 'deleteScheduleFlow')
+        throw new Error('Kestra failed.');
+    },
+    deleteScheduleFlowIfUnchanged: async (id, document) => {
+      orchestrationCalls.push(['deleteScheduleFlowIfUnchanged', id, document]);
+      if (orchestrationFailAt === 'deleteScheduleFlowIfUnchanged')
         throw new Error('Kestra failed.');
     },
   };
@@ -514,7 +521,11 @@ test('change replaces the rule and pause and resume set the enabled flag (G16)',
 
 test('delete answers { schedule: null } and carries the correlation ID (G15)', async () => {
   activeDb = scheduleDatabase({
-    result: { jobId: '55555555-5555-4555-8555-555555555555', schedule: null },
+    result: {
+      jobId: '55555555-5555-4555-8555-555555555555',
+      schedule: null,
+      deletedScheduleId: scheduleRow().scheduleId,
+    },
   });
   const answer = await request(
     'POST',
@@ -712,11 +723,18 @@ test('a commit fault after upload deletes the uploaded flow once and rolls back 
   assert.deepEqual(activeDb.events, ['begin', 'commit-failed', 'rollback']);
   assert.deepEqual(
     orchestrationCalls.map(([name]) => name),
-    ['deployJobFlows', 'putScheduleFlow', 'deleteScheduleFlow'],
+    ['deployJobFlows', 'putScheduleFlow', 'deleteScheduleFlowIfUnchanged'],
   );
   assert.equal(
-    orchestrationCalls.filter(([name]) => name === 'deleteScheduleFlow').length,
+    orchestrationCalls.filter(
+      ([name]) => name === 'deleteScheduleFlowIfUnchanged',
+    ).length,
     1,
+  );
+  assert.equal(
+    orchestrationCalls[2][2],
+    orchestrationCalls[1][2],
+    'The cleanup names the exact uploaded document.',
   );
 
   resetActivity();
@@ -735,7 +753,7 @@ test('a commit fault after upload deletes the uploaded flow once and rolls back 
   assert.equal(resumed.status, 503);
   assert.deepEqual(
     orchestrationCalls.map(([name]) => name),
-    ['deleteScheduleFlow', 'putScheduleFlow', 'deleteScheduleFlow'],
+    ['deleteScheduleFlow', 'putScheduleFlow', 'deleteScheduleFlowIfUnchanged'],
   );
 });
 
@@ -812,12 +830,11 @@ test('change deletes the old flow then posts the new flow; pause deletes only; r
   assert.deepEqual(activeDb.events, ['begin', 'commit']);
 });
 
-test('delete removes the schedule flow before the commit and returns { schedule: null } (G5)', async () => {
+test('delete takes the flow identity from the locked writer, not a pre-read (G5, R1)', async () => {
   resetActivity();
   const schedule = scheduleRow();
   activeDb = database([
     ['cc.job_schedule_customer', [{ result: CUSTOMER }]],
-    ['cc.read_job_schedule', [{ result: schedule }]],
     [
       'cc.delete_job_schedule',
       [
@@ -825,6 +842,7 @@ test('delete removes the schedule flow before the commit and returns { schedule:
           result: {
             jobId: '55555555-5555-4555-8555-555555555555',
             schedule: null,
+            deletedScheduleId: schedule.scheduleId,
           },
         },
       ],
@@ -837,6 +855,14 @@ test('delete removes the schedule flow before the commit and returns { schedule:
   );
   assert.deepEqual(answer, { status: 200, body: { schedule: null } });
   assert.equal(statements('cc.delete_job_schedule').length, 1);
+  assert.equal(statements('cc.read_job_schedule').length, 0);
+  const setIndex = activeDb.calls.findIndex(
+    ([text]) => text === 'SET LOCAL idle_in_transaction_session_timeout = 0',
+  );
+  const deleteIndex = activeDb.calls.findIndex(([text]) =>
+    text.includes('cc.delete_job_schedule'),
+  );
+  assert.ok(setIndex >= 0 && setIndex < deleteIndex);
   assert.deepEqual(
     orchestrationCalls.map(([name]) => name),
     ['deleteScheduleFlow'],
@@ -848,9 +874,9 @@ test('delete removes the schedule flow before the commit and returns { schedule:
 test('delete rolls back and answers 503 when the flow DELETE faults (G3, G5)', async () => {
   resetActivity();
   orchestrationFailAt = 'deleteScheduleFlow';
+  const schedule = scheduleRow();
   activeDb = database([
     ['cc.job_schedule_customer', [{ result: CUSTOMER }]],
-    ['cc.read_job_schedule', [{ result: scheduleRow() }]],
     [
       'cc.delete_job_schedule',
       [
@@ -858,6 +884,7 @@ test('delete rolls back and answers 503 when the flow DELETE faults (G3, G5)', a
           result: {
             jobId: '55555555-5555-4555-8555-555555555555',
             schedule: null,
+            deletedScheduleId: schedule.scheduleId,
           },
         },
       ],
@@ -1011,12 +1038,13 @@ test('ensureSystemSchedules deletes each uploaded flow once after a commit fault
   assert.deepEqual(activeDb.events, ['begin', 'commit-failed', 'rollback']);
   assert.deepEqual(
     orchestrationCalls.map(([name]) => name),
-    ['deployJobFlows', 'putScheduleFlow', 'deleteScheduleFlow'],
+    ['deployJobFlows', 'putScheduleFlow', 'deleteScheduleFlowIfUnchanged'],
   );
   assert.equal(
     orchestrationCalls[2][1],
     `schedule-${entry.schedule.scheduleId}`,
   );
+  assert.equal(orchestrationCalls[2][2], orchestrationCalls[1][2]);
 });
 
 test('onApplicationBootstrap logs an ensure fault and does not stop startup (Ruling 11)', async () => {

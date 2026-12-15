@@ -53,8 +53,14 @@ export const DEFAULT_CUSTOMER_TIME_ZONE = 'America/New_York';
 /** The Kestra methods of the schedule and job flows. */
 export type ScheduleOrchestration = Pick<
   OrchestrationService,
-  'putScheduleFlow' | 'deleteScheduleFlow' | 'deployJobFlows'
+  | 'putScheduleFlow'
+  | 'deleteScheduleFlow'
+  | 'deleteScheduleFlowIfUnchanged'
+  | 'deployJobFlows'
 >;
+
+/** One schedule flow that this request uploaded, with the exact document for cleanup. */
+type UploadedFlow = { id: string; document: string };
 
 /** The one creation answer of `cc.ensure_system_schedules`. */
 const seededEntrySchema = z.object({
@@ -238,10 +244,30 @@ export class JobSchedulesService implements OnApplicationBootstrap {
     };
   }
 
-  /** Delete one uploaded flow once after a commit fault. A delete fault stays swallowed. */
-  private async removeUploaded(flowId: string | undefined): Promise<void> {
-    if (flowId === undefined) return;
-    await this.orchestration.deleteScheduleFlow(flowId).catch(() => undefined);
+  /**
+   * Delete one uploaded flow once after a commit fault, only while Kestra still serves this
+   * exact document. A newer successful operation replaces the flow source, and this cleanup
+   * must leave the replacement in place. A cleanup fault stays swallowed.
+   */
+  private async removeUploaded(flow: UploadedFlow | undefined): Promise<void> {
+    if (flow === undefined) return;
+    await this.orchestration
+      .deleteScheduleFlowIfUnchanged(flow.id, flow.document)
+      .catch(() => undefined);
+  }
+
+  /**
+   * One schedule write transaction. The transaction holds the job row lock across Kestra calls
+   * that can each take seconds, so it turns off the pool idle-in-transaction deadline locally.
+   * The pool default stays in force for every other transaction and after COMMIT or ROLLBACK.
+   */
+  private async writeTransaction<T>(
+    run: (client: DatabaseClient) => Promise<T>,
+  ): Promise<T> {
+    return await this.database.transaction(async (client) => {
+      await client.query('SET LOCAL idle_in_transaction_session_timeout = 0');
+      return await run(client);
+    });
   }
 
   /**
@@ -321,9 +347,9 @@ export class JobSchedulesService implements OnApplicationBootstrap {
     correlationId: string,
   ): Promise<JobSchedule> {
     const rule = await this.rule(session, body);
-    let uploadedFlowId: string | undefined;
+    let uploadedFlow: UploadedFlow | undefined;
     try {
-      return await this.database.transaction(async (client) => {
+      return await this.writeTransaction(async (client) => {
         const result = await this.result(
           client,
           'SELECT cc.create_job_schedule($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AS result',
@@ -347,17 +373,17 @@ export class JobSchedulesService implements OnApplicationBootstrap {
           this.orchestration.deployJobFlows(batchConcurrency),
         );
         const flowId = scheduleFlowId(schedule.scheduleId);
-        await this.kestra(() =>
-          this.orchestration.putScheduleFlow(
-            flowId,
-            scheduleFlowDocument(this.flowInput(result, schedule, customerId)),
-          ),
+        const document = scheduleFlowDocument(
+          this.flowInput(result, schedule, customerId),
         );
-        uploadedFlowId = flowId;
+        await this.kestra(() =>
+          this.orchestration.putScheduleFlow(flowId, document),
+        );
+        uploadedFlow = { id: flowId, document };
         return schedule;
       });
     } catch (error) {
-      await this.removeUploaded(uploadedFlowId);
+      await this.removeUploaded(uploadedFlow);
       this.translate(error);
     }
   }
@@ -370,9 +396,9 @@ export class JobSchedulesService implements OnApplicationBootstrap {
     correlationId: string,
   ): Promise<JobSchedule> {
     const rule = await this.rule(session, body);
-    let uploadedFlowId: string | undefined;
+    let uploadedFlow: UploadedFlow | undefined;
     try {
-      return await this.database.transaction(async (client) => {
+      return await this.writeTransaction(async (client) => {
         const result = await this.result(
           client,
           'SELECT cc.change_job_schedule($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AS result',
@@ -391,17 +417,17 @@ export class JobSchedulesService implements OnApplicationBootstrap {
         // Ruling 4 change order: the SQL update, the DELETE of the old flow, the POST of the new
         // flow, then the commit.
         await this.kestra(() => this.orchestration.deleteScheduleFlow(flowId));
-        await this.kestra(() =>
-          this.orchestration.putScheduleFlow(
-            flowId,
-            scheduleFlowDocument(this.flowInput(result, schedule, customerId)),
-          ),
+        const document = scheduleFlowDocument(
+          this.flowInput(result, schedule, customerId),
         );
-        uploadedFlowId = flowId;
+        await this.kestra(() =>
+          this.orchestration.putScheduleFlow(flowId, document),
+        );
+        uploadedFlow = { id: flowId, document };
         return schedule;
       });
     } catch (error) {
-      await this.removeUploaded(uploadedFlowId);
+      await this.removeUploaded(uploadedFlow);
       this.translate(error);
     }
   }
@@ -413,9 +439,9 @@ export class JobSchedulesService implements OnApplicationBootstrap {
     enabled: boolean,
     correlationId: string,
   ): Promise<JobSchedule> {
-    let uploadedFlowId: string | undefined;
+    let uploadedFlow: UploadedFlow | undefined;
     try {
-      return await this.database.transaction(async (client) => {
+      return await this.writeTransaction(async (client) => {
         const result = await this.result(
           client,
           'SELECT cc.set_job_schedule_enabled($1,$2,$3,$4,$5,$6) AS result',
@@ -436,20 +462,18 @@ export class JobSchedulesService implements OnApplicationBootstrap {
         // flow before the commit sets `enabled` true.
         await this.kestra(() => this.orchestration.deleteScheduleFlow(flowId));
         if (enabled) {
-          await this.kestra(() =>
-            this.orchestration.putScheduleFlow(
-              flowId,
-              scheduleFlowDocument(
-                this.flowInput(result, schedule, customerId),
-              ),
-            ),
+          const document = scheduleFlowDocument(
+            this.flowInput(result, schedule, customerId),
           );
-          uploadedFlowId = flowId;
+          await this.kestra(() =>
+            this.orchestration.putScheduleFlow(flowId, document),
+          );
+          uploadedFlow = { id: flowId, document };
         }
         return schedule;
       });
     } catch (error) {
-      await this.removeUploaded(uploadedFlowId);
+      await this.removeUploaded(uploadedFlow);
       this.translate(error);
     }
   }
@@ -461,31 +485,19 @@ export class JobSchedulesService implements OnApplicationBootstrap {
     correlationId: string,
   ): Promise<null> {
     try {
-      return await this.database.transaction(async (client) => {
-        // Ruling 4 keeps the part a answer of the SQL writer unchanged. The read before the
-        // writer names the schedule ID and therefore the deterministic flow ID; the writer then
-        // holds the job row lock across the Kestra DELETE, and the commit removes the row.
-        const existing = await this.raw(
-          client,
-          'SELECT cc.read_job_schedule($1,$2,$3,$4) AS result',
-          [...this.actor(session), customerId, displayId],
-        );
-        const scheduleId =
-          existing !== null &&
-          typeof existing === 'object' &&
-          typeof (existing as Record<string, unknown>)['scheduleId'] ===
-            'string'
-            ? String((existing as Record<string, unknown>)['scheduleId'])
-            : undefined;
-        await this.result(
+      return await this.writeTransaction(async (client) => {
+        // Ruling 4 keeps the part a answer of the SQL writer unchanged. The writer holds the job
+        // row lock, deletes the row, and answers the deleted schedule ID, so the flow identity
+        // comes from the same locked row as the deletion.
+        const result = await this.result(
           client,
           'SELECT cc.delete_job_schedule($1,$2,$3,$4,$5) AS result',
           [...this.actor(session), customerId, displayId, correlationId],
         );
-        if (scheduleId !== undefined)
-          await this.kestra(() =>
-            this.orchestration.deleteScheduleFlow(scheduleFlowId(scheduleId)),
-          );
+        const scheduleId = z.uuid().parse(result['deletedScheduleId']);
+        await this.kestra(() =>
+          this.orchestration.deleteScheduleFlow(scheduleFlowId(scheduleId)),
+        );
         return null;
       });
     } catch (error) {
@@ -503,9 +515,9 @@ export class JobSchedulesService implements OnApplicationBootstrap {
   async ensureSystemSchedules(): Promise<void> {
     const location = this.configuration.deployment?.artifacts?.location;
     if (location === undefined || location.length === 0) return;
-    const uploadedFlowIds: string[] = [];
+    const uploadedFlows: UploadedFlow[] = [];
     try {
-      await this.database.transaction(async (client) => {
+      await this.writeTransaction(async (client) => {
         const result = await this.result(
           client,
           'SELECT cc.ensure_system_schedules($1) AS result',
@@ -538,19 +550,17 @@ export class JobSchedulesService implements OnApplicationBootstrap {
             nextRunAt: null,
           });
           const flowId = scheduleFlowId(schedule.scheduleId);
-          await this.kestra(() =>
-            this.orchestration.putScheduleFlow(
-              flowId,
-              scheduleFlowDocument(
-                this.flowInput(entry, schedule, entry.customerId),
-              ),
-            ),
+          const document = scheduleFlowDocument(
+            this.flowInput(entry, schedule, entry.customerId),
           );
-          uploadedFlowIds.push(flowId);
+          await this.kestra(() =>
+            this.orchestration.putScheduleFlow(flowId, document),
+          );
+          uploadedFlows.push({ id: flowId, document });
         }
       });
     } catch (error) {
-      for (const flowId of uploadedFlowIds) await this.removeUploaded(flowId);
+      for (const flow of uploadedFlows) await this.removeUploaded(flow);
       throw error;
     }
   }

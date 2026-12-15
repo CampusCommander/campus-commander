@@ -870,7 +870,9 @@ export async function qualifyJobSchedules({
            VALUES($1,$2,1,'schedule',$3,'completed',$4,clock_timestamp(),clock_timestamp(),1,0)`,
           [executionId, job.jobId, randomUUID(), `${job.jobId}/${executionId}`],
         );
-        await remove(requester, job);
+        const removed = await remove(requester, job);
+        assert.equal(removed.schedule, null);
+        assert.equal(removed.deletedScheduleId, changed.schedule.scheduleId);
         assert.equal(await scheduleCount(job.jobId), 0);
         assert.equal(
           (

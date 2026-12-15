@@ -1861,6 +1861,69 @@ test('the Kestra lane measures every schedule rule at 23:30 and 00:30 with Expre
   );
 });
 
+test('the Kestra lane measures monthly rules across a daylight-saving change', async () => {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  const lastDayBerlin = {
+    frequency: 'monthly-day',
+    monthEdge: 'last',
+    runTime: '00:30',
+    timeZone: 'Europe/Berlin',
+    startDate: '2021-01-01',
+  };
+  await measureScheduleWindow(
+    lastDayBerlin,
+    '2021-10-30T00:00:00+02:00',
+    '2021-10-31T00:00:00+02:00',
+    [],
+    'last day 00:30 Europe/Berlin day before month end skips',
+  );
+  await measureScheduleWindow(
+    lastDayBerlin,
+    '2021-10-31T00:00:00+02:00',
+    '2021-11-01T00:00:00+01:00',
+    ['2021-10-31T00:30:00+02:00'],
+    'last day 00:30 Europe/Berlin across fall back',
+  );
+  const lastWednesdayBerlin = {
+    frequency: 'monthly-weekday',
+    monthWeekday: 3,
+    monthWeekdayPosition: 'last',
+    runTime: '23:30',
+    timeZone: 'Europe/Berlin',
+    startDate: '2021-01-01',
+  };
+  await measureScheduleWindow(
+    lastWednesdayBerlin,
+    '2021-03-24T00:00:00+01:00',
+    '2021-03-25T00:00:00+01:00',
+    [],
+    'last Wednesday 23:30 Europe/Berlin fourth Wednesday skips',
+  );
+  await measureScheduleWindow(
+    lastWednesdayBerlin,
+    '2021-03-31T00:00:00+02:00',
+    '2021-04-01T00:00:00+02:00',
+    ['2021-03-31T23:30:00+02:00'],
+    'last Wednesday 23:30 Europe/Berlin across spring forward',
+  );
+});
+
+test('the Kestra flow GET source equals the uploaded schedule document', async () => {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  const flow = scheduleFixture();
+  await fixture.uploadSchedule(flow.document);
+  const response = await fetch(
+    `${fixture.origin}/api/v1/main/flows/campus.application/${flow.flowId}?source=true`,
+    {
+      headers: { authorization: fixture.authorization },
+      signal: AbortSignal.timeout(5000),
+    },
+  );
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.source, flow.document);
+});
+
 test('the Kestra lane starts no run for a passed run time, a pause, or a resume', async () => {
   assert.ok(fixture, 'The Kestra fixture did not start.');
   const now = new Date();

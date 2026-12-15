@@ -132,6 +132,30 @@ export class OrchestrationService {
     }
   }
 
+  /**
+   * Delete one schedule flow only while Kestra serves the exact document this operation
+   * uploaded. A newer successful operation replaces the source; the older cleanup leaves it.
+   */
+  async deleteScheduleFlowIfUnchanged(id: string, document: string) {
+    const flowId = OrchestrationService.flowId(id);
+    if (typeof document !== 'string' || document.length === 0)
+      throw new Error('The flow document is required.');
+    let source: string;
+    try {
+      const answer = await this.request(
+        `/api/v1/main/flows/campus.application/${flowId}?source=true`,
+      );
+      source = z
+        .object({ source: z.string() })
+        .parse(JSON.parse(answer)).source;
+    } catch (error) {
+      if (error instanceof ServiceResponseError && error.status === 404) return;
+      throw error;
+    }
+    if (source !== document) return;
+    await this.deleteScheduleFlow(flowId);
+  }
+
   /** Upload both generic job flows with the effective "Parallel batches" setting. */
   async deployJobFlows(batchConcurrency: number) {
     const limit = z.number().int().min(1).max(64).parse(batchConcurrency);
