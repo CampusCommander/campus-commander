@@ -48,10 +48,9 @@
 #   in daemon-global tags. The shim rewrites those three tags to cc-6-r<run id> and the
 #   application-integration job passes the matching CC_AUTH_*_IMAGE references, so a
 #   concurrent run cannot replace the images under test.
-# - The phase-3 operator CLI container uses a bridge network with
-#   `--add-host host.docker.internal:host-gateway`, because Docker Desktop host-network
-#   containers cannot reach published ports. The PostgreSQL port is published on all
-#   interfaces for that target so the bridge gateway works on Linux runners too.
+# - The phase-3 operator CLI container joins the fixture's own bridge network and reaches
+#   PostgreSQL by its network alias, because Docker Desktop host-network containers
+#   cannot reach loopback-published ports. PostgreSQL stays published on 127.0.0.1 only.
 # - The fixture registry image starts an unused debug server on port 5001. A Firebase
 #   emulator owns 127.0.0.1:5001 on this PC, so a host-network registry exits. The shim
 #   disables that listener for the registry image only; api-e2e/registry-fixture.mjs stays

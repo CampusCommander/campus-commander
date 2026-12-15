@@ -16,13 +16,24 @@ const postgresImage = JSON.parse(
   ),
 ).image;
 
+/** Return a deployment config copy with both database endpoints on one origin. */
+export function withDatabaseEndpoint(configuration, { host, port }) {
+  const copy = structuredClone(configuration);
+  for (const key of ['applicationDatabase', 'kestraDatabase'])
+    copy.services[key].endpoint = {
+      url: `postgresql://${host}:${port}`,
+      tls: { mode: 'disabled' },
+    };
+  return copy;
+}
+
 /** Exercise the operator CLI with private serialized inputs and native tools. */
 export async function createOperationsCliFixture(
   directory,
   resolveSecret,
   {
     container = false,
-    containerHost,
+    containerNetwork,
     mountedSecrets = false,
     mountDirectories = [directory],
     googlePreload,
@@ -75,8 +86,8 @@ export async function createOperationsCliFixture(
               '--rm',
               '--name',
               containerName,
-              ...(containerHost
-                ? ['--add-host', `${containerHost}:host-gateway`]
+              ...(containerNetwork
+                ? ['--network', containerNetwork]
                 : ['--network', 'host']),
               '--user',
               `${process.getuid()}:${process.getgid()}`,

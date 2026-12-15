@@ -21,7 +21,10 @@ import pg from 'pg';
 import { migrate, provision } from '../postgres/index.mjs';
 import { createArtifactStore } from '../storage/index.mjs';
 import { changeApplicationAccess } from '../bootstrap/application-access.mjs';
-import { createOperationsCliFixture } from './cli-fixture.mjs';
+import {
+  createOperationsCliFixture,
+  withDatabaseEndpoint,
+} from './cli-fixture.mjs';
 import { noOtherConnections } from './quiescence.mjs';
 import {
   seedInvitationRecovery,
@@ -35,7 +38,9 @@ import {
 } from './index.mjs';
 
 const startedAt = Date.now();
-const name = `cc-restore-${randomUUID()}`,
+const id = randomUUID();
+const name = `cc-restore-${id}`,
+  network = `cc-restore-net-${id}`,
   root = await mkdtemp(join(tmpdir(), 'cc-restore-'));
 const phase3 = process.env.CC_OPERATIONS_PHASE === '3';
 let sourcePhase3,
@@ -44,13 +49,7 @@ let sourcePhase3,
   omitGoogleKey = false;
 const cli = process.env.CC_OPERATIONS_CLI === '1';
 const cliContainer = cli && process.env.CC_OPERATIONS_CLI_CONTAINER === '1';
-/**
- * Docker Desktop cannot reach a published port from a host-network container. The container
- * path therefore uses the bridge gateway alias, on Linux and on Docker Desktop.
- */
-const containerConnectHost = cliContainer
-  ? 'host.docker.internal'
-  : '127.0.0.1';
+const cliDatabaseAlias = 'restore-database';
 const native = cli || process.env.CC_OPERATIONS_NATIVE === '1';
 const password = randomUUID();
 let encryptionKey = randomBytes(32);
@@ -89,6 +88,7 @@ const resolveSecret = async (reference) =>
 let admin, pool, store, operatorCli;
 const clients = [];
 try {
+  if (cliContainer) docker('network', 'create', network);
   if (cli) {
     const googlePreload = phase3
       ? join(root, 'operator-cli', 'google-connection-preload.cjs')
@@ -98,7 +98,7 @@ try {
       resolveSecret,
       {
         container: cliContainer,
-        containerHost: cliContainer ? containerConnectHost : undefined,
+        containerNetwork: cliContainer ? network : undefined,
         googlePreload,
         async beforeInvoke({ command, secretDirectory }) {
           if (command === 'revalidate-google' && omitGoogleKey)
@@ -130,10 +130,13 @@ try {
     name,
     '--label',
     'campus-commander.test=restore',
+    ...(cliContainer
+      ? ['--network', network, '--network-alias', cliDatabaseAlias]
+      : []),
     '--env-file',
     join(root, 'postgres.env'),
     '-p',
-    cliContainer ? '5432' : '127.0.0.1::5432',
+    '127.0.0.1::5432',
     '-v',
     `${name}:/var/lib/postgresql`,
     pin.image,
@@ -266,21 +269,25 @@ try {
     "CREATE TABLE synthetic_execution(id text PRIMARY KEY,state text NOT NULL); INSERT INTO synthetic_execution VALUES ('synthetic-1','SUCCESS')",
   );
   await kestra.end();
-  const config = JSON.parse(
-    await readFile(
-      new URL('../examples/all-docker.json', import.meta.url),
-      'utf8',
+  const operatorDatabase = cliContainer
+    ? { host: cliDatabaseAlias, port: 5432 }
+    : { host: '127.0.0.1', port };
+  const hostConfig = (configuration) =>
+    withDatabaseEndpoint(configuration, { host: '127.0.0.1', port });
+  const config = withDatabaseEndpoint(
+    JSON.parse(
+      await readFile(
+        new URL('../examples/all-docker.json', import.meta.url),
+        'utf8',
+      ),
     ),
+    operatorDatabase,
   );
   for (const [key, database, role] of [
     ['applicationDatabase', 'app-source', 'app-source'],
     ['kestraDatabase', 'kestra-source', 'kestra-source'],
   ])
     Object.assign(config.services[key], {
-      endpoint: {
-        url: `postgresql://${containerConnectHost}:${port}`,
-        tls: { mode: 'disabled' },
-      },
       database,
       role,
     });
@@ -424,7 +431,7 @@ try {
   await busy.connect();
   await assert.rejects(
     backupFoundation({
-      config,
+      config: hostConfig(config),
       release,
       backupDirectory,
       sourceRoots,
@@ -451,7 +458,7 @@ try {
   await busy.end();
   await assert.rejects(
     backupFoundation({
-      config,
+      config: hostConfig(config),
       release,
       backupDirectory,
       sourceRoots: {
@@ -485,7 +492,7 @@ try {
   const manifest = cli
     ? await verifyBackup({ backupDirectory, keyRecovery, resolveSecret })
     : await backupFoundation({
-        config,
+        config: hostConfig(config),
         release,
         backupDirectory,
         sourceRoots,
@@ -541,7 +548,7 @@ try {
   );
   await assert.rejects(
     backupFoundation({
-      config,
+      config: hostConfig(config),
       release,
       backupDirectory: join(sourceRoots.artifacts, 'backup'),
       sourceRoots,
@@ -582,7 +589,7 @@ try {
   await assert.rejects(
     restoreFoundation({
       backupDirectory,
-      targetConfig: failedConfig,
+      targetConfig: hostConfig(failedConfig),
       targetDirectory: failedDirectory,
       keyRecovery,
       resolveSecret,
@@ -616,7 +623,7 @@ try {
       )
     : await restoreFoundation({
         backupDirectory,
-        targetConfig,
+        targetConfig: hostConfig(targetConfig),
         targetDirectory,
         keyRecovery,
         resolveSecret,
@@ -741,7 +748,7 @@ try {
   await assert.rejects(
     restoreFoundation({
       backupDirectory,
-      targetConfig,
+      targetConfig: hostConfig(targetConfig),
       targetDirectory,
       keyRecovery,
       resolveSecret,
@@ -849,6 +856,11 @@ try {
     docker('volume', 'rm', name);
   } catch {
     /* The volume was not created. */
+  }
+  try {
+    if (cliContainer) docker('network', 'rm', network);
+  } catch {
+    /* The network was not created. */
   }
   await rm(root, { recursive: true, force: true });
   encryptionKey.fill(0);
