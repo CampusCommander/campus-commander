@@ -1,4 +1,5 @@
 import {
+  DestroyRef,
   Injectable,
   computed,
   effect,
@@ -153,6 +154,8 @@ interface ReportRead {
 @Injectable({ providedIn: 'root' })
 export class DeviceExportImportStore {
   private readonly auth = inject(AuthStore);
+  /** The root injector's lifetime: its destroy clears the monitor wait, reader, and feed. */
+  private readonly destroyRef = inject(DestroyRef);
   /** The Google Picker and the browser header reads of the Drive import (states 05 to 08). */
   private readonly picker = inject(GoogleDrivePicker);
   private readonly driveReader = inject(GoogleDriveRead);
@@ -390,6 +393,8 @@ export class DeviceExportImportStore {
    * live updates).
    */
   private monitorRead: ReturnType<typeof setTimeout> | undefined;
+  /** The root injector was destroyed, so a late continuation arms no timer or feed. */
+  private destroyed = false;
   /** The header check of the last chosen file, so a mode change rechecks the same file. */
   private chosenFile: File | null = null;
   /** Each file choice invalidates the header check of the earlier one. */
@@ -445,6 +450,11 @@ export class DeviceExportImportStore {
   private acceptedPlan: { planId: string; revision: number } | null = null;
 
   constructor() {
+    // The root injector owns the monitor wait, the reader, and the feed of this tab.
+    this.destroyRef.onDestroy(() => {
+      this.destroyed = true;
+      this.stop();
+    });
     effect(() => {
       const identity = this.auth.session()?.identity.id ?? null;
       untracked(() => {
@@ -2466,7 +2476,7 @@ export class DeviceExportImportStore {
    */
   private armMonitorRead(): void {
     this.clearMonitorRead();
-    if (!this.monitorWaiting()) return;
+    if (this.destroyed || !this.monitorWaiting()) return;
     this.monitorRead = setTimeout(() => {
       this.monitorRead = undefined;
       void this.reader.request();
@@ -2489,7 +2499,7 @@ export class DeviceExportImportStore {
 
   /** The one shared feed of this tab. The dialog opens no connection of its own (finding 7). */
   private startFeed(): void {
-    if (this.subscription) return;
+    if (this.destroyed || this.subscription) return;
     this.subscription = this.feeds.subscribe('/api/events', {
       open: () => this.eventSource('/api/events'),
       events: ['job-changed'],
