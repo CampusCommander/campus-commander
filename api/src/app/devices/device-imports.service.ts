@@ -1,20 +1,18 @@
-import { Injectable } from '@nestjs/common';
-import { DriveService } from '../drive/drive.service';
 import { DatabaseService } from '../database/database.service';
+import { DriveService } from '../drive/drive.service';
 import { JobDetailReads } from '../jobs/job-detail-reads';
-import { OrchestrationService } from '../orchestration/orchestration.service';
-import { StorageService } from '../storage/storage.service';
-import { DeviceImports } from './device-imports';
+import { JobStart } from '../jobs/job-start';
+import { DeviceImports, type ImportFiles } from './device-imports';
 
-@Injectable()
+/** The Nest provider of the import routes, built by the devices module factory. */
 export class DeviceImportsService extends DeviceImports {
   constructor(
     database: DatabaseService,
-    storage: StorageService,
-    orchestration: OrchestrationService,
+    files: ImportFiles,
+    jobStart: JobStart,
     drive: DriveService,
     reportReads: JobDetailReads,
   ) {
-    super(database, storage, orchestration, drive, reportReads);
+    super(database, files, jobStart, drive, reportReads);
   }
 }

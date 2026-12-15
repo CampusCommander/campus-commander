@@ -195,8 +195,8 @@ test('the API image copies every flow that the service deploys', async () => {
   const flows = await deployedFlows();
   // The service holds one single-line and one multi-line deployFlow call.
   assert.ok(
-    flows.includes('device-import.yaml') &&
-      flows.includes('device-update-reconcile.yaml'),
+    flows.includes('device-update-reconcile.yaml') &&
+      flows.includes('job-execution.yaml'),
     `The flow reader found both call shapes: ${flows.join(', ')}`,
   );
   const layout = await packagedLayout();

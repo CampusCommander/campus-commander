@@ -24,6 +24,7 @@ import { DeviceExportsService } from './device-exports.service';
 import { exportFiles } from './device-exports';
 import { DeviceImportExecuteService } from './device-import-execute.service';
 import { DeviceImportsController } from './device-imports.controller';
+import { importFiles } from './device-imports';
 import { DeviceImportsService } from './device-imports.service';
 import { DeviceFreshReadService } from './device-fresh-read.service';
 import {
@@ -91,7 +92,33 @@ import { DevicesService } from './devices.service';
         ConfigurationService,
       ],
     },
-    DeviceImportsService,
+    {
+      provide: DeviceImportsService,
+      useFactory: (
+        database: DatabaseService,
+        jobStart: JobStart,
+        drive: DriveService,
+        reportReads: JobDetailReads,
+        configuration: ConfigurationService,
+      ) =>
+        new DeviceImportsService(
+          database,
+          importFiles(
+            configuration.deployment?.artifacts.location ?? '',
+            (location) => createJobFileStore({ location }),
+          ),
+          jobStart,
+          drive,
+          reportReads,
+        ),
+      inject: [
+        DatabaseService,
+        JobStart,
+        DriveService,
+        JobDetailReads,
+        ConfigurationService,
+      ],
+    },
     DeviceImportExecuteService,
     DeviceUpdatesService,
     DeviceActionsService,

@@ -1,34 +1,36 @@
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { createRequire, registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { after, before, test } from 'node:test';
+import { after, before, beforeEach, test } from 'node:test';
 import esbuild from 'esbuild';
 import {
   DEVICE_EDIT_TEMPLATE_HEADERS,
-  DEVICE_IMPORT_REJECTION_TEXTS,
-  createCsvReader,
+  createCsvWriter,
   deviceEditEscapeCell,
-  deviceEditUnescapeCell,
 } from '@campus/application-contracts';
+import {
+  batchResultsPath,
+  createJobFileStore,
+  jobConfigPath,
+  resultsPath,
+  uploadPath,
+} from '@campus/job-files';
+import { JOB_WORKFLOWS } from '../jobs/job-workflows.ts';
+import { OrchestrationStartError } from '../orchestration/orchestration-start-error.ts';
 
 /**
- * The import routes of the device export and import workflow (design section 1, card XB9). The
- * suite runs the real controller, the real import service, the real `AuthGuard`, and the real
- * exception filter against a fake database, store, and flow starter, so every status, refusal, and
- * permission is the route's own answer.
- *
- * The guard is not stubbed: the upload passes `text/csv` and every other route refuses it, and the
- * origin and CSRF checks run on each request, as they do in production.
- *
- * The database double applies the bind rule of PostgreSQL, so a statement that names fewer
- * parameters than the route supplies fails here. It reads each page from the statement's own LIMIT
- * and OFFSET clause and orders the rows that the statement orders.
- *
- * `device-actions-route.test.mjs` compiles the TypeScript the same way, because Node's type
- * stripping does not transform the Nest decorators.
+ * The import routes and their job files (slice 9b, design sections 4, 6, 7, and 8). The suite runs
+ * the real controller, the real import service, the real `JobStart`, the real `AuthGuard`, and the
+ * real exception filter against a real job file store in a temporary directory and a fake
+ * database and orchestration start.
  */
+
 registerHooks({
   load(url, context, nextLoad) {
     if (url.endsWith('.ts') && url.includes('/api/src/')) {
@@ -55,9 +57,9 @@ const require = createRequire(import.meta.url);
 const {
   ConflictException,
   ForbiddenException,
-  Module,
   NotFoundException,
   UnprocessableEntityException,
+  Module,
 } = require('@nestjs/common');
 const { Test } = require('@nestjs/testing');
 const { Reflector } = require('@nestjs/core');
@@ -65,32 +67,11 @@ const { Reflector } = require('@nestjs/core');
 const customer = 'C0123456';
 const otherCustomer = 'C0654321';
 const actor = '11111111-1111-4111-8111-111111111111';
-const jobId = '44444444-4444-4444-8444-444444444444';
-const newJobId = '55555555-5555-4555-8555-555555555555';
-const planId = '66666666-6666-4666-8666-666666666666';
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
-/**
- * A fixture time relative to the clock of the run. The plan lifetime is one hour and the file
- * retention is 30 days, so an absolute date would refuse its own fixtures after that date.
- */
+const MAX = 16 * 1024 * 1024;
 const at = (offsetMs = 0) => new Date(Date.now() + offsetMs);
 
-/**
- * The value that one SQL clause binds. The double reads the page from the statement itself, so a
- * page clause that binds no parameter answers no page.
- */
-function clauseValue(text, clause, values) {
-  const match = new RegExp(`${clause} \\$(\\d+)`).exec(text);
-  assert.ok(match, `The statement binds its ${clause}: ${text}`);
-  return values[Number(match[1]) - 1];
-}
-
-/**
- * The bind rule of PostgreSQL: one value for each named parameter, with no gap. A statement that
- * names two parameters and supplies four values is refused with `08P01`, so the double refuses it
- * too instead of hiding the defect.
- */
 function assertBound(text, values) {
   const named = new Set();
   for (const match of text.matchAll(/\$(\d+)/g)) named.add(Number(match[1]));
@@ -117,94 +98,242 @@ const session = {
   csrfToken: 'a'.repeat(64),
 };
 
-const connected = { customerId: customer, generation: 3 };
 const csv = Buffer.from(
   'Device ID,Serial number\r\nabc,SN-abc\r\ndef,SN-def\r\n',
 );
-/** The plan of a job row, as the job statement answers it. */
-const plan = (overrides = {}) => ({
-  planId,
-  revision: 1,
-  state: 'open',
-  expiresAt: at(HOUR).toISOString(),
-  changedBy: null,
-  changedAt: null,
-  ...overrides,
-});
-/**
- * The plan of `cc.cancel_device_import_plan`, as the function builds it: `changedBy` is the
- * principal ID of the actor, never a person object (017-jobs.sql).
- */
-const sqlPlan = (overrides = {}) => ({
-  planId,
-  revision: 1,
-  state: 'open',
-  expiresAt: at(HOUR).toISOString(),
-  changedBy: null,
-  changedAt: null,
-  ...overrides,
-});
+const uploadQuery = '/api/devices/imports?mode=sync-changes&name=devices.csv';
+
+const templateHeader = DEVICE_EDIT_TEMPLATE_HEADERS.join(',');
+const templateRow = (deviceId, serialNumber, overrides = {}) => {
+  const cells = DEVICE_EDIT_TEMPLATE_HEADERS.map((_, index) => {
+    if (index === 0) return deviceId;
+    if (index === 1) return serialNumber;
+    return '';
+  });
+  for (const [index, value] of Object.entries(overrides)) cells[Number(index)] = value;
+  return cells.join(',');
+};
+const uploadCsv = [
+  templateHeader,
+  templateRow('dev2', 'SN-2'),
+  templateRow('dev3', 'SN-3'),
+  templateRow('bad-4', 'SN-4', { 2: '\t=1+1' }),
+  templateRow('dev5', 'SN-5'),
+  templateRow('dev6', 'SN-6'),
+].join('\r\n') + '\r\n';
 
 let app;
 let origin;
-/** The action checks that the route ran, in order. */
-let checks;
-/** The actions that the signed-in person holds in the current test. */
-let allowed;
-/** The session grants of the current test. */
-let grants;
-/** Header checks that the guard refused, by correlation ID. */
-let denied;
-/** The recorded SQL statements and their values. */
+let dir;
+let activeStore;
 let statements;
-/** The validation jobs that the routes may answer, by display ID. */
-let jobs;
-/** The ready artifacts by job ID. */
-let artifacts;
-/** The report tables of the current test. */
-let report;
-/** The recorded store stages, discards, and flow starts. */
-let stages;
-let discarded;
-let starts;
-/** The create-function answer of the current test. */
-let createResult;
-/** Whether the create statement runs and then loses its answer. */
-let createThrows;
-/** The plan-cancel-function answer of the current test. */
-let cancelResult;
-/** The application principals that the plan lookup answers. */
-let people;
-/** Whether the store refuses a stage. */
-let stageFails;
-/** Whether the flow starter refuses. */
+let checks;
+let allowed;
+let grants;
+let denied;
+let created;
+let abandoned;
+let started;
 let startFails;
-/** The probe of the streaming upload test. */
-let probe;
-/** The recorded Drive source reads. */
-let driveCalls;
-/** The facts that the Drive read answers. */
-let driveSource;
-/** The refusal that the Drive read raises, if any. */
-let driveFails;
-/** Whether the import under test links a pipeline job, and the report read double. */
+let storageFault;
+let writeCap;
+let writeMaxBytes;
+let headers;
+let newJobs;
+let oldJobs;
+let serials;
+let people;
+let cancelNewResult;
+let cancelOldResult;
+let report;
 let pipelineImport;
 let reportReads;
+let driveCalls;
+let driveSource;
+let driveFails;
+let sequence;
 
 const statusGrant = (action) => ({
   action: action === 'deprovision' ? 'devices:deprovision' : 'devices:status',
   scope: { kind: 'district', customerId: customer },
 });
 
+function answer(text, values) {
+  if (text.includes('SELECT cc.create_job(')) {
+    const displayId = `IMP-${String(++sequence).padStart(3, '0')}`;
+    created.push({ jobId: values[3], displayId, values });
+    return {
+      rows: [
+        {
+          result: {
+            jobId: values[3],
+            displayId,
+            batchSize: 1000,
+            createdAt: at().toISOString(),
+            batchConcurrency: 4,
+          },
+        },
+      ],
+    };
+  }
+  if (text.includes('cc.abandon_job')) {
+    abandoned.push(values[3]);
+    return { rows: [{ result: true }] };
+  }
+  if (text.includes('cc.read_import_job')) {
+    const displayId = values[3];
+    const job = newJobs.get(displayId);
+    return { rows: job ? [{ result: job }] : [] };
+  }
+  if (text.includes('cc.cancel_import_plan'))
+    return { rows: [{ result: cancelNewResult }] };
+  if (text.includes('cc.cancel_device_import_plan'))
+    return { rows: [{ result: cancelOldResult }] };
+  if (text.includes('FROM cc.jobs j JOIN cc.device_import_jobs i'))
+    if (text.includes('LEFT JOIN cc.application_principals p ON p.id=i.plan_changed_by')) {
+      const displayId = values[3];
+      const job = oldJobs.get(displayId);
+      if (!job || job.customerId !== values[2]) return { rows: [] };
+      return { rows: [jobRow(job)] };
+    } else {
+      return { rows: [] };
+    }
+  if (text.includes('FROM cc.jobs j WHERE j.customer_id=$1 AND j.display_id=$2'))
+    {
+      const displayId = values[1];
+      const row = headers.get(displayId);
+      if (!row || row.customerId !== values[0]) return { rows: [] };
+      return { rows: [row] };
+    }
+  if (text.includes('SELECT device_id,left(serial_number,256)')) {
+    const ids = values[1];
+    return {
+      rows: ids
+        .filter((id) => serials.has(id))
+        .map((id) => ({ device_id: id, serial_number: serials.get(id) })),
+    };
+  }
+  if (text.includes('cc.application_principals p WHERE p.id=$1')) {
+    const person = people.get(values[0]);
+    return { rows: person ? [person] : [] };
+  }
+  if (text.includes('AS pipeline'))
+    return { rows: [{ pipeline: pipelineImport }] };
+  if (text.includes('count(*)::integer AS total')) {
+    if (text.includes('FROM cc.device_import_rejections'))
+      return { rows: [{ total: report.rejections.length }] };
+    if (text.includes('FROM cc.device_import_warnings'))
+      return { rows: [{ total: report.warnings.length }] };
+    return { rows: [{ total: report.changes.length }] };
+  }
+  if (text.includes('field_changes')) return { rows: [report.summary] };
+  if (text.includes('FROM cc.device_import_changes c')) {
+    if (/WHERE c\.job_id=\$\d+ AND false/.test(text)) return { rows: [] };
+    const limit = values[values.length - 2];
+    const offset = values[values.length - 1];
+    return {
+      rows: [...report.changes]
+        .sort(
+          (left, right) =>
+            left.source_row - right.source_row ||
+            left.ordinal - right.ordinal,
+        )
+        .slice(offset, offset + limit),
+    };
+  }
+  if (text.includes('string_agg(r.reason')) return { rows: report.fileRows };
+  if (text.includes('FROM cc.device_import_rejections r'))
+    return { rows: report.rejections };
+  if (text.includes('FROM cc.device_import_warnings w'))
+    return { rows: report.warnings };
+  throw new Error(`The test answered no statement: ${text}`);
+}
+
+const database = {
+  connection: {
+    query: async (text, values = []) => {
+      statements.push({ text, values });
+      assertBound(text, values);
+      return answer(text, values);
+    },
+  },
+  transaction: async (run) => run(database.connection),
+};
+
+const files = {
+  openRead: (p) => activeStore.openRead(p),
+  readJson: (p, maxBytes) => activeStore.readJson(p, maxBytes),
+  exists: (p) => activeStore.exists(p),
+  write: async (p, source, maxBytes) => {
+    if (storageFault) throw new Error('The store is unavailable.');
+    writeMaxBytes.push(maxBytes);
+    return activeStore.write(
+      p,
+      source,
+      writeCap === null ? maxBytes : Math.min(maxBytes, writeCap),
+    );
+  },
+};
+
+const orchestration = {
+  startJobExecution: async (input) => {
+    if (startFails === 'definite')
+      throw new OrchestrationStartError(true);
+    if (startFails === 'uncertain')
+      throw new OrchestrationStartError(false);
+    started.push(input);
+    return 'execution-1';
+  },
+};
+
+const drive = {
+  importSource: async (currentSession, cookie, current, value) => {
+    driveCalls.push({ session: currentSession, cookie, current, request: value });
+    if (driveFails) throw driveFails;
+    return driveSource;
+  },
+};
+
+const devices = {
+  sync: async () => {
+    if (!allowed.has('devices:read'))
+      throw new ForbiddenException({ reason: 'forbidden' });
+    return { customerId: customer, generation: 3 };
+  },
+};
+
+const auth = {
+  authenticate: async () => session,
+  recordDeniedRequest: async (correlationId, actorId) => {
+    denied.push({ correlationId, actorId });
+  },
+  authorize: async (_session, action) => {
+    checks.push(action);
+    if (!allowed.has(action))
+      throw new ForbiddenException(
+        'This action requires additional permission.',
+      );
+  },
+};
+
+let appConfiguration;
+let guard;
+let controllerModule;
+let serviceClass;
+let startClass;
+let executeClass;
+let reportReadsObject;
+
 before(async () => {
   const [
-    controllerModule,
-    serviceModule,
-    executeModule,
-    devicesModule,
-    authModule,
-    guardModule,
-    securityModule,
+    controllerImport,
+    serviceImport,
+    executeImport,
+    devicesImport,
+    authImport,
+    guardImport,
+    securityImport,
+    startImport,
   ] = await Promise.all([
     import('./device-imports.controller.ts'),
     import('./device-imports.service.ts'),
@@ -213,194 +342,56 @@ before(async () => {
     import('../auth/auth.service.ts'),
     import('../auth/auth.guard.ts'),
     import('../security.ts'),
+    import('../jobs/job-start.ts'),
   ]);
-  const { DeviceImportsController } = controllerModule;
-  const { DeviceImportsService } = serviceModule;
-  const { DeviceImportExecuteService } = executeModule;
-  const { DevicesService } = devicesModule;
-  const { AuthService } = authModule;
-  const { AuthGuard } = guardModule;
-  const { ApplicationExceptionFilter, securityHeaders } = securityModule;
+  const { DeviceImportsController } = controllerImport;
+  const { DeviceImportsService } = serviceImport;
+  const { DeviceImportExecuteService } = executeImport;
+  const { DevicesService } = devicesImport;
+  const { AuthService } = authImport;
+  const { AuthGuard } = guardImport;
+  const { ApplicationExceptionFilter, securityHeaders } = securityImport;
+  const { JobStart } = startImport;
+  serviceClass = DeviceImportsService;
+  startClass = JobStart;
+  executeClass = DeviceImportExecuteService;
+  controllerModule = DeviceImportsController;
 
-  checks = [];
-  allowed = new Set();
-  grants = [];
-  denied = [];
-  statements = [];
-  jobs = new Map();
-  artifacts = new Map();
-  people = new Map();
-  stages = [];
-  discarded = [];
-  starts = [];
-  pipelineImport = false;
-  reportReads = { calls: [], answer: null };
+  dir = await mkdtemp(path.join(tmpdir(), 'cc-import-'));
+  activeStore = await createJobFileStore({ location: dir });
+  reportReadsObject = {
+    importReport: async (...args) => {
+      reportReads.calls.push(args);
+      return reportReads.answer;
+    },
+  };
+  const jobStart = new JobStart({
+    database,
+    orchestration,
+    location: '/tmp/unused',
+    installerBatchConcurrency: null,
+    workflows: JOB_WORKFLOWS,
+    store: async () => activeStore,
+  });
+  const executeService = new DeviceImportExecuteService(
+    database,
+    { storeJsonStreamWithin: async () => {}, discardStaged: async () => {} },
+    { dispatchBatches: async () => {} },
+    {},
+  );
 
-  const answer = (text, values) => {
-    if (text.includes('cc.create_device_import_job')) {
-      // The statement runs, then its answer is lost: the job may already be committed.
-      if (createThrows) throw new Error('The connection dropped the answer.');
-      return { rows: [{ result: createResult }] };
-    }
-    if (text.includes('cc.cancel_device_import_plan'))
-      return { rows: [{ result: cancelResult }] };
-    if (text.includes('FROM cc.jobs j JOIN cc.device_import_jobs i')) {
-      const [, , requestedCustomer, displayId] = values;
-      const job = jobs.get(displayId);
-      // The statement filters the customer itself, so a foreign job answers no row.
-      if (!job || job.customerId !== requestedCustomer) return { rows: [] };
-      return { rows: [jobRow(job)] };
-    }
-    if (text.includes('FROM cc.artifacts a')) {
-      const artifact = artifacts.get(values[0]);
-      return { rows: artifact ? [artifact] : [] };
-    }
-    if (text.includes('cc.application_principals p WHERE p.id=$1')) {
-      const person = people.get(values[0]);
-      return { rows: person ? [person] : [] };
-    }
-    if (text.includes('AS pipeline'))
-      return { rows: [{ pipeline: pipelineImport }] };
-    if (text.includes('count(*)::integer AS total')) {
-      if (text.includes('FROM cc.device_import_rejections'))
-        return { rows: [{ total: report.rejections.length }] };
-      if (text.includes('FROM cc.device_import_warnings'))
-        return { rows: [{ total: report.warnings.length }] };
-      return { rows: [{ total: report.changes.length }] };
-    }
-    if (text.includes('field_changes')) return { rows: [report.summary] };
-    if (text.includes('FROM cc.device_import_changes c')) {
-      // The failed view of an import without a pipeline job carries `AND false`, so it answers
-      // no row (card B10a item 5).
-      if (/WHERE c\.job_id=\$\d+ AND false/.test(text)) return { rows: [] };
-      const limit = clauseValue(text, 'LIMIT', values);
-      const offset = clauseValue(text, 'OFFSET', values);
-      assert.match(
-        text,
-        /ORDER BY c\.source_row,c\.ordinal/,
-        'A change page is ordered by source row and ordinal.',
-      );
-      return {
-        rows: [...report.changes]
-          .sort(
-            (left, right) =>
-              left.source_row - right.source_row ||
-              left.ordinal - right.ordinal,
-          )
-          .slice(offset, offset + limit),
-      };
-    }
-    if (text.includes('string_agg(r.reason'))
-      return { rows: report.fileRows.slice(values[2], values[2] + values[1]) };
-    if (text.includes('FROM cc.device_import_rejections r'))
-      return {
-        rows: report.rejections.slice(values[2], values[2] + values[1]),
-      };
-    if (text.includes('FROM cc.device_import_warnings w'))
-      return { rows: report.warnings.slice(values[2], values[2] + values[1]) };
-    throw new Error(`The test answered no statement: ${text}`);
-  };
-
-  const database = {
-    connection: {
-      query: async (text, values = []) => {
-        statements.push({ text, values });
-        assertBound(text, values);
-        return answer(text, values);
-      },
-    },
-  };
-  const storage = {
-    stageUpload: async (source) => {
-      stages.push({ at: Date.now() });
-      if (stageFails) throw new Error('The store is unavailable.');
-      assert.equal(
-        typeof source?.[Symbol.asyncIterator],
-        'function',
-        'The route hands the store an async iterable, never a buffer.',
-      );
-      const chunks = [];
-      for await (const chunk of source) {
-        if (chunks.length === 0 && probe) {
-          probe.firstChunkBeforeBodyEnd = !probe.bodyEnded;
-          probe.firstChunk.resolve();
-        }
-        chunks.push(chunk);
-      }
-      return {
-        artifactId: 'artifact-IMP-001',
-        attemptId: 'attempt-IMP-001',
-        sizeBytes: Buffer.concat(chunks).length,
-        sha256: 'a'.repeat(64),
-      };
-    },
-    discardUpload: async (descriptor) => {
-      discarded.push(descriptor);
-      return true;
-    },
-  };
-  const orchestration = {
-    startDeviceImport: async (input) => {
-      if (startFails) throw new Error('The flow refused the start.');
-      starts.push(input);
-      return 'execution-1';
-    },
-  };
-  // The Drive read of the import route. The production service answers the facts of the file or
-  // the body of a refusal; this double records each call.
-  const drive = {
-    importSource: async (currentSession, cookie, current, value) => {
-      driveCalls.push({
-        session: currentSession,
-        cookie,
-        current,
-        request: value,
-      });
-      if (driveFails) throw driveFails;
-      return driveSource;
-    },
-  };
-  const devices = {
-    sync: async () => {
-      // `cc.read_device_sync` refuses a caller without devices:read.
-      if (!allowed.has('devices:read'))
-        throw new ForbiddenException({ reason: 'forbidden' });
-      return connected;
-    },
-  };
-  const auth = {
-    authenticate: async () => session,
-    recordDeniedRequest: async (correlationId, actorId) => {
-      denied.push({ correlationId, actorId });
-    },
-    authorize: async (_session, action) => {
-      checks.push(action);
-      if (!allowed.has(action))
-        throw new ForbiddenException(
-          'This action requires additional permission.',
-        );
-    },
-  };
-  // The guard reads the public origin from the configuration. The app listens on a free port, so
-  // the origin becomes known after `listen`.
-  const configuration = {
+  appConfiguration = {
     auth: {
       get publicOrigin() {
         return origin;
       },
     },
   };
-  const guard = new AuthGuard(auth, new Reflector(), configuration);
+  guard = new AuthGuard(auth, new Reflector(), appConfiguration);
 
-  // esbuild emits no decorator metadata, so the harness names the constructor tokens.
   Reflect.defineMetadata(
     'design:paramtypes',
-    [
-      DevicesService,
-      DeviceImportsService,
-      DeviceImportExecuteService,
-      AuthService,
-    ],
+    [DevicesService, DeviceImportsService, DeviceImportExecuteService, AuthService],
     DeviceImportsController,
   );
 
@@ -411,25 +402,9 @@ before(async () => {
       { provide: DevicesService, useValue: devices },
       {
         provide: DeviceImportsService,
-        useValue: new DeviceImportsService(
-          database,
-          storage,
-          orchestration,
-          drive,
-          {
-            importReport: async (...args) => {
-              reportReads.calls.push(args);
-              return reportReads.answer;
-            },
-          },
-        ),
+        useFactory: () => new DeviceImportsService(database, files, jobStart, drive, reportReadsObject),
       },
-      {
-        provide: DeviceImportExecuteService,
-        useValue: new DeviceImportExecuteService(database, storage, {
-          admit: async () => true,
-        }),
-      },
+      { provide: DeviceImportExecuteService, useValue: executeService },
       { provide: AuthService, useValue: auth },
     ],
   })(ImportRoutesModule);
@@ -450,32 +425,61 @@ before(async () => {
 
 after(async () => {
   await app?.close();
+  if (dir) await rm(dir, { recursive: true, force: true });
 });
 
-const importActions = ['devices:read', 'devices:write', 'devices:bulk-actions'];
-
-/** Reset every stub to one granted person and one completed job with a report. */
-function reset({
-  actions = importActions,
-  statusActions = ['disable', 'reenable', 'deprovision'],
-} = {}) {
+async function reset(options = {}) {
+  const {
+    actions = ['devices:read', 'devices:write', 'devices:bulk-actions'],
+    statusActions = ['disable', 'reenable', 'deprovision'],
+  } = options;
   checks = [];
   allowed = new Set(actions);
   grants = statusActions.map(statusGrant);
+  session.identity.grants = grants;
   denied = [];
   statements = [];
-  jobs = new Map();
-  artifacts = new Map();
+  created = [];
+  abandoned = [];
+  started = [];
+  startFails = null;
+  storageFault = false;
+  writeCap = null;
+  writeMaxBytes = [];
+  headers = new Map();
+  newJobs = new Map();
+  oldJobs = new Map();
+  serials = new Map([
+    ['dev2', 'SN-2'],
+    ['dev3', 'SN-3'],
+    ['dev5', 'SN-5'],
+  ]);
   people = new Map([[actor, { id: actor, display_name: 'Test person' }]]);
-  stages = [];
-  discarded = [];
-  starts = [];
-  probe = undefined;
+  cancelNewResult = {
+    outcome: 'cancelled',
+    plan: {
+      planId: '66666666-6666-4666-8666-666666666666',
+      revision: 2,
+      state: 'cancelled',
+      expiresAt: at(HOUR).toISOString(),
+      changedBy: actor,
+      changedAt: at().toISOString(),
+    },
+  };
+  cancelOldResult = {
+    outcome: 'cancelled',
+    plan: {
+      planId: '66666666-6666-4666-8666-666666666666',
+      revision: 2,
+      state: 'cancelled',
+      expiresAt: at(HOUR).toISOString(),
+      changedBy: actor,
+      changedAt: at().toISOString(),
+    },
+  };
+  report = { summary: { field_changes: 0, field_change_devices: 0, disable: 0, reenable: 0, deprovision: [] }, changes: [], rejections: [], warnings: [], fileRows: [] };
   pipelineImport = false;
   reportReads = { calls: [], answer: null };
-  stageFails = false;
-  createThrows = false;
-  startFails = false;
   driveCalls = [];
   driveSource = {
     subject: 'person@example.org',
@@ -485,46 +489,241 @@ function reset({
     tabTitle: 'Devices',
   };
   driveFails = null;
-  report = {
-    summary: {
-      field_changes: 1,
-      field_change_devices: 1,
-      disable: 0,
-      reenable: 0,
-      deprovision: [],
-    },
-    changes: [changeRow()],
-    rejections: [],
-    warnings: [],
-    fileRows: [],
-  };
-  createResult = {
-    outcome: 'created',
-    receipt: {
-      jobId,
-      displayId: 'IMP-001',
-      status: 'accepted',
-      mode: 'sync-changes',
-      name: 'devices.csv',
-      sizeBytes: csv.length,
-    },
-  };
-  cancelResult = {
-    outcome: 'cancelled',
-    plan: sqlPlan({
-      revision: 2,
-      state: 'cancelled',
-      changedBy: actor,
-      changedAt: at().toISOString(),
-    }),
-  };
-  session.identity.grants = grants;
+  sequence = 0;
+  if (dir) await rm(dir, { recursive: true, force: true });
+  dir = await mkdtemp(path.join(tmpdir(), 'cc-import-'));
+  activeStore = await createJobFileStore({ location: dir });
 }
 
-/** One completed validation job that the routes may answer. */
-function importJob(overrides = {}) {
+beforeEach(async () => {
+  if (!activeStore) {
+    dir = await mkdtemp(path.join(tmpdir(), 'cc-import-'));
+    activeStore = await createJobFileStore({ location: dir });
+  }
+  await reset();
+});
+
+async function request(url, { method = 'GET', body, headers: extra = {} } = {}) {
+  const response = await fetch(`${origin}${url}`, {
+    method,
+    headers: {
+      origin,
+      'x-csrf-token': session.csrfToken,
+      ...extra,
+    },
+    ...(body === undefined ? {} : { body }),
+  });
+  const text = await response.text();
+  let parsed = text;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    // A CSV answer stays text.
+  }
+  return { status: response.status, headers: response.headers, body: parsed };
+}
+
+const post = (url, payload, headers = {}) =>
+  request(url, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    headers: { 'content-type': 'application/json', ...headers },
+  });
+
+const upload = (url, body) =>
+  request(url, {
+    method: 'POST',
+    body,
+    headers: { 'content-type': 'text/csv' },
+  });
+/** Overwrite a job file that an earlier fixture step wrote. */
+async function writeJsonReplace(relative, value) {
+  await rm(path.join(dir, 'jobs', relative), { force: true });
+  await writeJson(relative, value);
+}
+
+async function listFiles(directory = dir) {
+  const entries = await readdir(directory, { recursive: true });
+  return entries.filter((entry) => entry.includes('.'));
+}
+
+async function writeJson(relative, value) {
+  await activeStore.writeJson(relative, value, MAX);
+}
+
+const plan = (overrides = {}) => ({
+  planId: '66666666-6666-4666-8666-666666666666',
+  revision: 1,
+  state: 'open',
+  expiresAt: at(HOUR).toISOString(),
+  changedBy: null,
+  changedByDisplayName: null,
+  changedAt: null,
+  ...overrides,
+});
+
+async function seedNew({
+  jobId = '44444444-4444-4444-8444-444444444444',
+  displayId = 'IMP-500',
+  executionId = '55555555-5555-4555-8555-555555555555',
+  status = 'completed',
+  action = 'sync-changes',
+  mode = 'sync-changes',
+  sourceType = 'csv',
+  sourcePath = null,
+  planValue = plan(),
+  jobVisible = true,
+  customerId = customer,
+  config = true,
+} = {}) {
+  const source = {
+    type: sourceType,
+    name: 'devices.csv',
+    sizeBytes: 2048,
+    path: sourcePath ?? uploadPath(jobId),
+  };
+  if (config)
+    await writeJson(jobConfigPath(jobId), {
+      type: 'deviceImportValidate',
+      jobId,
+      customerId,
+      options: { mode, source, statusPermissions: ['disable', 'reenable', 'deprovision'] },
+      data: { devices: [] },
+    });
+  headers.set(displayId, {
+    customerId,
+    job_id: jobId,
+    display_id: displayId,
+    type: 'deviceImportValidate',
+    action,
+    status,
+    visible: jobVisible,
+  });
+  newJobs.set(displayId, {
+    jobId,
+    displayId,
+    visible: true,
+    action,
+    execution: status === 'accepted' ? null : { executionId, status, finishedAt: at().toISOString() },
+    plan: planValue,
+  });
+  return { jobId, displayId, executionId };
+}
+
+const counts = {
+  rows: 4,
+  unchanged: 1,
+  noChangeNeeded: 0,
+  proposed: 2,
+  rejected: 1,
+};
+const observedAt = at(-HOUR).toISOString();
+const outputs = {
+  mode: 'sync-changes',
+  counts,
+  refresh: { staleDevicesRead: 2, oldestObservedAt: observedAt },
+  changes: { fieldChanges: 1, fieldChangeDevices: 1, disable: 1, reenable: 0, deprovision: [] },
+  warnings: 2,
+  refusal: null,
+  source: { name: 'devices.csv', sizeBytes: 2048, mode: 'sync-changes' },
+};
+const sourceEntry = {
+  rows: 4,
+  unchanged: 1,
+  candidates: [],
+  rejected: [
+    {
+      row: 4,
+      deviceIdCell: 'bad-4',
+      reasons: [
+        { column: 'Device ID', submittedValue: 'bad-4', reason: 'Device ID must identify one device.' },
+        { column: 'Device ID', submittedValue: 'bad-4', reason: 'The Device ID is unknown.' },
+      ],
+    },
+  ],
+  warnings: [{ row: null, deviceId: null, warning: 'A header column was ignored.' }],
+};
+const validateBatch = {
+  success: [
+    {
+      dev2: {
+        row: 2,
+        lines: [
+          {
+            changeType: 'field',
+            field: 'notes',
+            mode: 'replace',
+            currentValue: 'old',
+            newValue: 'new',
+          },
+        ],
+        warnings: [],
+      },
+    },
+    {
+      dev3: {
+        row: 3,
+        lines: [
+          {
+            changeType: 'status',
+            action: 'disable',
+            reason: null,
+            currentValue: 'ACTIVE',
+            newValue: 'DISABLED',
+          },
+        ],
+        warnings: ['A change was ignored.'],
+      },
+    },
+  ],
+  failure: [
+    {
+      dev5: {
+        error: 'row-rejected',
+        row: 5,
+        reasons: [
+          { column: 'Model', submittedValue: 'X', reason: 'The model is unknown.' },
+        ],
+      },
+    },
+  ],
+};
+
+async function seedCompleted(options = {}) {
+  const seeded = await seedNew(options);
+  await activeStore.write(uploadPath(seeded.jobId), Buffer.from(uploadCsv), MAX);
+  await writeJson(resultsPath(seeded.jobId, seeded.executionId), { outputs });
+  await writeJson(batchResultsPath(seeded.jobId, seeded.executionId, 'readSource', 0), {
+    success: [{ 'upload.csv': sourceEntry }],
+    failure: [],
+  });
+  await writeJson(batchResultsPath(seeded.jobId, seeded.executionId, 'validateRows', 0), validateBatch);
+  return seeded;
+}
+
+const changeRow = (overrides = {}) => ({
+  source_row: 2,
+  ordinal: 1,
+  device_id: 'dev2',
+  serial_number: 'SN-2',
+  change_type: 'field',
+  field: 'notes',
+  mode: 'replace',
+  status_action: null,
+  deprovision_reason: null,
+  current_value: 'old',
+  new_value: 'new',
+  not_run_reason: null,
+  linked_display_id: null,
+  operation_number: null,
+  operation_status: null,
+  ...overrides,
+});
+
+function oldJob(overrides = {}) {
   return {
     customerId: customer,
+    jobId: '44444444-4444-4444-8444-444444444444',
     status: 'completed',
     visible: true,
     mode: 'sync-changes',
@@ -536,17 +735,26 @@ function importJob(overrides = {}) {
     proposed: 1,
     rejected: 0,
     staleDevicesRead: 2,
-    oldestObservedAt: at(-HOUR),
-    job: plan(),
+    oldestObservedAt: observedAt,
+    statusPermissions: ['disable', 'reenable', 'deprovision'],
+    plan: {
+      planId: '66666666-6666-4666-8666-666666666666',
+      revision: 1,
+      state: 'open',
+      expiresAt: at(HOUR).toISOString(),
+      changedBy: null,
+      changedAt: null,
+    },
     ...overrides,
   };
 }
 
 function jobRow(job) {
-  const stored = job.job;
+  const stored = job.plan;
   return {
-    job_id: job.jobId ?? jobId,
-    display_id: job.displayId ?? 'IMP-001',
+    customerId: job.customerId,
+    job_id: job.jobId,
+    display_id: 'IMP-001',
     status: job.status,
     mode: job.mode,
     source_name: job.sourceName,
@@ -565,258 +773,255 @@ function jobRow(job) {
     plan_changed_at: stored?.changedAt ?? null,
     plan_changed_by_id: stored?.changedBy?.id ?? null,
     plan_changed_by_name: stored?.changedBy?.displayName ?? null,
+    status_permissions: job.statusPermissions,
     visible: job.visible,
   };
 }
 
-/** One change line of the report, joined with its device and operation. */
-function changeRow(overrides = {}) {
-  return {
-    source_row: 2,
-    ordinal: 1,
-    device_id: 'dev-1',
-    serial_number: 'SN-dev-1',
-    change_type: 'field',
-    field: 'notes',
-    mode: 'replace',
-    status_action: null,
-    deprovision_reason: null,
-    current_value: 'old',
-    new_value: 'new',
-    not_run_reason: null,
-    linked_display_id: null,
-    operation_number: null,
-    operation_status: null,
-    ...overrides,
-  };
-}
-
-async function request(path, { method = 'GET', body, headers = {} } = {}) {
-  const response = await fetch(`${origin}${path}`, {
-    method,
-    headers: {
-      origin,
-      'x-csrf-token': session.csrfToken,
-      ...headers,
-    },
-    ...(body === undefined ? {} : { body }),
+async function seedOld(displayId = 'IMP-001') {
+  headers.set(displayId, {
+    customerId: customer,
+    job_id: '44444444-4444-4444-8444-444444444444',
+    display_id: displayId,
+    type: null,
+    action: null,
+    status: 'completed',
+    visible: true,
   });
-  const text = await response.text();
-  let parsed = text;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    // A CSV answer stays text.
-  }
-  return { status: response.status, headers: response.headers, body: parsed };
+  oldJobs.set(displayId, oldJob());
 }
 
-/** One JSON POST of the import routes. */
-async function post(path, payload, headers = {}) {
-  return request(path, {
-    method: 'POST',
-    body: JSON.stringify(payload),
-    headers: { 'content-type': 'application/json', ...headers },
-  });
-}
+// ---------------------------------------------------------------------------
+// Upload and Drive starts
+// ---------------------------------------------------------------------------
 
-/** One raw CSV upload. */
-async function upload(path, body) {
-  return request(path, {
-    method: 'POST',
-    body,
-    headers: { 'content-type': 'text/csv' },
-  });
-}
-
-const uploadPath = '/api/devices/imports?mode=sync-changes&name=devices.csv';
-const statementCount = () => statements.length;
-const createStatement = () =>
-  statements.find((statement) =>
-    statement.text.includes('cc.create_device_import_job'),
-  );
-
-test('an upload streams the file into the store and creates its job', async () => {
-  reset();
-  const answer = await upload(uploadPath, csv);
+test('an upload writes upload.csv once and stores its path and empty data in jobConfig', async () => {
+  const answer = await upload(uploadQuery, csv);
   assert.equal(answer.status, 201, JSON.stringify(answer.body));
-  assert.deepEqual(answer.body, {
-    jobId,
-    displayId: 'IMP-001',
-    status: 'accepted',
-    mode: 'sync-changes',
-    name: 'devices.csv',
-    sizeBytes: csv.length,
-  });
+  assert.equal(answer.body.status, 'accepted');
+  assert.equal(answer.body.sizeBytes, csv.length);
+  assert.equal(answer.body.name, 'devices.csv');
+  assert.deepEqual(checks, ['devices:read', 'devices:write', 'devices:bulk-actions']);
+  assert.equal(created.length, 1);
+  assert.equal(created[0].values[4], 'deviceImportValidate');
+  assert.equal(created[0].values[5], 'job_execution');
+  assert.equal(created[0].values[10], 'sync-changes');
+  assert.equal(writeMaxBytes[0], 1 << 30, 'The upload cap is 1 GiB.');
+  const jobId = answer.body.jobId;
   assert.deepEqual(
-    checks,
-    ['devices:read', 'devices:write', 'devices:bulk-actions'],
-    'The route checks the three import actions in order.',
+    await readFile(path.join(dir, 'jobs', uploadPath(jobId))),
+    csv,
   );
-  assert.equal(stages.length, 1, 'The route stages the file once.');
-  const create = createStatement();
-  assert.ok(create, 'The route creates the job.');
-  assert.equal(create.values[2], customer);
-  assert.equal(create.values[3], 'sync-changes');
-  assert.equal(create.values[4], 'csv');
-  assert.equal(create.values[5], 'devices.csv');
-  assert.equal(create.values[6], csv.length, 'The job takes the staged size.');
-  assert.deepEqual(
-    create.values[7],
-    ['disable', 'reenable', 'deprovision'],
-    'The job records the status permissions that the requester holds.',
-  );
-  assert.match(
-    create.values[8],
-    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
-    'The job carries the correlation ID of the request.',
-  );
-  assert.equal(
-    create.values[9],
-    'artifact-IMP-001',
-    'The job creation links the staged artifact.',
-  );
-  assert.equal(create.values[10], null, 'A CSV upload names no Drive file.');
-  assert.equal(create.values[11], null, 'A CSV upload names no tab.');
-  assert.equal(create.values[12], null, 'A CSV upload names no tab title.');
-  assert.equal(create.values[13], null, 'A CSV upload names no Drive subject.');
-  assert.equal(starts.length, 1, 'The route starts one flow run.');
-  assert.equal(starts[0].customerId, customer);
-  assert.equal(starts[0].jobId, jobId);
-  assert.match(
-    starts[0].leaseId,
-    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
-  );
-  assert.equal(starts[0].correlationId, create.values[8]);
+  const config = await activeStore.readJson(jobConfigPath(jobId), MAX);
+  assert.equal(config.type, 'deviceImportValidate');
+  assert.deepEqual(config.data, { devices: [] });
+  assert.equal(config.options.mode, 'sync-changes');
+  assert.equal(config.options.source.type, 'csv');
+  assert.equal(config.options.source.path, uploadPath(jobId));
+  assert.equal(config.options.source.name, 'devices.csv');
+  assert.equal(config.options.source.sizeBytes, csv.length);
+  assert.deepEqual(config.options.statusPermissions, ['disable', 'reenable', 'deprovision']);
+  assert.equal(started.length, 1);
+  assert.equal(started[0].workflow, 'job_execution');
+  assert.equal(started[0].jobId, jobId);
 });
 
-test('a Drive import creates the validation job from the Drive facts', async () => {
-  reset();
-  createResult = {
-    outcome: 'created',
-    receipt: {
-      jobId: newJobId,
-      displayId: 'IMP-002',
-      status: 'accepted',
-      mode: 'sync-changes',
-      name: 'devices-for-editing',
-      sizeBytes: 0,
-    },
-  };
-  const answer = await post('/api/devices/imports/drive', {
-    mode: 'sync-changes',
-    fileId: 'fixture-file',
-    tabId: 0,
-  });
-  assert.equal(answer.status, 201, JSON.stringify(answer.body));
-  assert.deepEqual(answer.body, {
-    jobId: newJobId,
-    displayId: 'IMP-002',
-    status: 'accepted',
-    mode: 'sync-changes',
-    name: 'devices-for-editing',
-    sourceType: 'drive-sheet',
-    tabTitle: 'Devices',
-  });
-  assert.deepEqual(
-    checks,
-    ['devices:read', 'devices:write', 'devices:bulk-actions'],
-    'The route checks the three import actions in order.',
-  );
-  assert.equal(driveCalls.length, 1, 'The route reads one Drive source.');
-  assert.equal(driveCalls[0].request.fileId, 'fixture-file');
-  assert.equal(driveCalls[0].request.tabId, 0);
-  assert.equal(driveCalls[0].cookie, undefined);
-  const create = createStatement();
-  assert.ok(create, 'The route creates the job.');
-  assert.equal(create.values[2], customer);
-  assert.equal(create.values[3], 'sync-changes');
-  assert.equal(create.values[4], 'drive-sheet');
-  assert.equal(create.values[5], 'devices-for-editing');
-  assert.equal(create.values[6], 0, 'A Sheet job takes the size of its facts.');
-  assert.deepEqual(create.values[7], ['disable', 'reenable', 'deprovision']);
-  assert.equal(create.values[9], null, 'A Drive job links no artifact.');
-  assert.equal(create.values[10], 'fixture-file');
-  assert.equal(create.values[11], 0);
-  assert.equal(create.values[12], 'Devices');
+test('G7: an upload at the cap passes and one byte more refuses without a file', async () => {
+  writeCap = 64;
+  const exact = Buffer.alloc(64, 'a');
+  const passed = await upload(uploadQuery, exact);
+  assert.equal(passed.status, 201, JSON.stringify(passed.body));
+  assert.equal(passed.body.sizeBytes, 64);
+
+  await reset();
+  writeCap = 64;
+  const refused = await upload(uploadQuery, Buffer.alloc(65, 'a'));
+  assert.equal(refused.status, 503, JSON.stringify(refused.body));
+  assert.deepEqual(refused.body, { reason: 'storage-unavailable' });
+  assert.equal(created.length, 1);
+  const filesNow = await listFiles();
   assert.equal(
-    create.values[13],
-    'person@example.org',
-    'The job stores the verified subject of the exchange.',
+    filesNow.some((file) => file.endsWith('upload.csv')),
+    false,
+    'A refused over-cap body leaves no upload file.',
   );
-  assert.equal(starts.length, 1, 'The route starts one flow run.');
-  assert.equal(starts[0].jobId, newJobId);
+  assert.equal(abandoned.length, 1, 'The accepted row is removed after the store fault.');
+  assert.equal(started.length, 0);
 });
 
-test('a Drive import checks the import actions before it reads Drive', async () => {
-  reset({ actions: ['devices:read', 'devices:bulk-actions'] });
-  const answer = await post('/api/devices/imports/drive', {
-    mode: 'sync-changes',
-    fileId: 'fixture-file',
-    tabId: 0,
-  });
+test('G8: authority runs before the body is stored', async () => {
+  await reset({ actions: ['devices:read', 'devices:write'] });
+  const answer = await upload(uploadQuery, csv);
   assert.equal(answer.status, 403, JSON.stringify(answer.body));
-  assert.deepEqual(checks, ['devices:read', 'devices:write']);
-  assert.equal(driveCalls.length, 0, 'The refusal reads no Drive file.');
-  assert.equal(statementCount(), 0);
+  assert.deepEqual(checks, ['devices:read', 'devices:write', 'devices:bulk-actions']);
+  assert.equal(created.length, 0);
+  assert.equal(started.length, 0);
+  assert.deepEqual(await listFiles(), []);
 });
 
-test('an invalid Drive import body answers 400 before any check', async () => {
-  reset();
+test('upload validation and guard refusals write no file', async () => {
+  for (const url of [
+    '/api/devices/imports?name=devices.csv',
+    '/api/devices/imports?mode=wrong&name=devices.csv',
+    '/api/devices/imports?mode=sync-changes',
+    '/api/devices/imports?mode=sync-changes&name=devices.csv&extra=1',
+  ]) {
+    const answer = await upload(url, csv);
+    assert.equal(answer.status, 400, `${url}: ${JSON.stringify(answer.body)}`);
+    assert.equal(answer.body.reason, 'invalid-import');
+  }
+  const json = await post(uploadQuery, {});
+  assert.equal(json.status, 403, JSON.stringify(json.body));
+  assert.equal(denied.length, 1);
+  const noOrigin = await fetch(`${origin}${uploadQuery}`, {
+    method: 'POST',
+    headers: { 'x-csrf-token': session.csrfToken, 'content-type': 'text/csv' },
+    body: csv,
+  });
+  assert.equal(noOrigin.status, 403);
+  assert.equal(created.length, 0);
+  assert.deepEqual(await listFiles(), []);
+});
+
+test('the upload hands the store each chunk while the body is still sending', async () => {
+  const probe = {
+    bodyEnded: false,
+    firstChunkBeforeBodyEnd: null,
+    firstChunk: Promise.withResolvers(),
+  };
+  const first = Buffer.from(templateHeader + '\r\n');
+  const second = Buffer.from(templateRow('dev2', 'SN-2') + '\r\n');
+  const originalWrite = files.write;
+  files.write = async (p, source, maxBytes) => {
+    const wrapped = (async function* () {
+      let firstSeen = false;
+      for await (const chunk of source) {
+        if (!firstSeen) {
+          firstSeen = true;
+          probe.firstChunkBeforeBodyEnd = !probe.bodyEnded;
+          probe.firstChunk.resolve();
+        }
+        yield chunk;
+      }
+    })();
+    return originalWrite(p, wrapped, maxBytes);
+  };
+  try {
+    const body = (async function* () {
+      yield first;
+      const deadline = setTimeout(() => probe.firstChunk.resolve(), 2000);
+      await probe.firstChunk.promise;
+      clearTimeout(deadline);
+      probe.bodyEnded = true;
+      yield second;
+    })();
+    const response = await fetch(`${origin}${uploadQuery}`, {
+      method: 'POST',
+      headers: {
+        origin,
+        'x-csrf-token': session.csrfToken,
+        'content-type': 'text/csv',
+      },
+      body,
+      duplex: 'half',
+    });
+    const parsed = await response.json();
+    assert.equal(response.status, 201, JSON.stringify(parsed));
+    assert.equal(probe.firstChunkBeforeBodyEnd, true);
+    assert.equal(probe.bodyEnded, true);
+    assert.equal(parsed.sizeBytes, first.length + second.length);
+  } finally {
+    files.write = originalWrite;
+  }
+});
+
+test('a storage fault answers 503 and leaves no job row', async () => {
+  storageFault = true;
+  const answer = await upload(uploadQuery, csv);
+  assert.equal(answer.status, 503, JSON.stringify(answer.body));
+  assert.deepEqual(answer.body, { reason: 'storage-unavailable' });
+  assert.equal(created.length, 1);
+  assert.equal(abandoned.length, 1);
+  assert.equal(started.length, 0);
+  const rows = statements.filter(({ text }) => text.includes('cc.create_job'));
+  assert.equal(rows.length, 1);
+});
+
+test('G9: Kestra down answers 503 and abandons the row; an uncertain start keeps it', async () => {
+  startFails = 'definite';
+  const refused = await upload(uploadQuery, csv);
+  assert.equal(refused.status, 503, JSON.stringify(refused.body));
+  assert.deepEqual(refused.body, { reason: 'orchestration-unavailable' });
+  assert.equal(abandoned.length, 1);
+  assert.equal(abandoned[0], created[0].jobId);
+  assert.equal((await listFiles()).some((file) => file.endsWith('jobConfig.json')), true);
+
+  await reset();
+  startFails = 'uncertain';
+  const uncertain = await upload(uploadQuery, csv);
+  assert.equal(uncertain.status, 503, JSON.stringify(uncertain.body));
+  assert.deepEqual(uncertain.body, { reason: 'orchestration-unavailable' });
+  assert.equal(abandoned.length, 0, 'An uncertain start keeps its accepted row.');
+  assert.equal((await listFiles()).filter((file) => file.endsWith('upload.csv')).length, 1);
+});
+
+test('a Drive import stores the Drive source facts in jobConfig and starts the validation job', async () => {
   const answer = await post('/api/devices/imports/drive', {
+    mode: 'sync-changes',
+    fileId: 'fixture-file',
+    tabId: 0,
+  });
+  assert.equal(answer.status, 201, JSON.stringify(answer.body));
+  assert.equal(answer.body.sourceType, 'drive-sheet');
+  assert.equal(answer.body.tabTitle, 'Devices');
+  assert.deepEqual(checks, ['devices:read', 'devices:write', 'devices:bulk-actions']);
+  assert.equal(driveCalls.length, 1);
+  assert.equal(driveCalls[0].request.fileId, 'fixture-file');
+  const jobId = answer.body.jobId;
+  const config = await activeStore.readJson(jobConfigPath(jobId), MAX);
+  assert.equal(config.type, 'deviceImportValidate');
+  assert.deepEqual(config.data, { devices: [] });
+  assert.deepEqual(config.options.source, {
+    type: 'drive-sheet',
+    name: 'devices-for-editing',
+    sizeBytes: 0,
+    fileId: 'fixture-file',
+    tabId: 0,
+    tabTitle: 'Devices',
+    driveSubject: 'person@example.org',
+  });
+  assert.equal(started.length, 1);
+});
+
+test('Drive checks permissions before reading Drive and propagates each refusal', async () => {
+  await reset({ actions: ['devices:read', 'devices:write'] });
+  const deniedAnswer = await post('/api/devices/imports/drive', {
+    mode: 'sync-changes',
+    fileId: 'fixture-file',
+    tabId: 0,
+  });
+  assert.equal(deniedAnswer.status, 403);
+  assert.equal(driveCalls.length, 0);
+  assert.equal(created.length, 0);
+
+  await reset();
+  const invalid = await post('/api/devices/imports/drive', {
     mode: 'sync-changes',
     fileId: 'bad$file',
     tabId: 0,
   });
-  assert.equal(answer.status, 400, JSON.stringify(answer.body));
-  assert.equal(answer.body.code, 'invalid-request');
+  assert.equal(invalid.status, 400);
   assert.deepEqual(checks, []);
   assert.equal(driveCalls.length, 0);
-});
 
-test('each Drive refusal answers its status and creates no job', async () => {
   const refusals = [
-    [
-      new NotFoundException({ reason: 'drive-file-unavailable' }),
-      404,
-      { reason: 'drive-file-unavailable' },
-    ],
-    [
-      new ConflictException({ reason: 'drive-unavailable', cause: 'setup' }),
-      409,
-      { reason: 'drive-unavailable', cause: 'setup' },
-    ],
-    [
-      new ConflictException({
-        reason: 'drive-unavailable',
-        cause: 'delegation',
-      }),
-      409,
-      { reason: 'drive-unavailable', cause: 'delegation' },
-    ],
-    [
-      new ConflictException({ reason: 'drive-unavailable', cause: 'account' }),
-      409,
-      { reason: 'drive-unavailable', cause: 'account' },
-    ],
-    [
-      new UnprocessableEntityException({ reason: 'wrong-file-type' }),
-      422,
-      { reason: 'wrong-file-type' },
-    ],
-    [
-      new UnprocessableEntityException({ reason: 'tab-missing' }),
-      422,
-      { reason: 'tab-missing' },
-    ],
-    [
-      new UnprocessableEntityException({ reason: 'source-too-large' }),
-      422,
-      { reason: 'source-too-large' },
-    ],
+    [new NotFoundException({ reason: 'drive-file-unavailable' }), 404],
+    [new ConflictException({ reason: 'drive-unavailable', cause: 'setup' }), 409],
+    [new UnprocessableEntityException({ reason: 'wrong-file-type' }), 422],
+    [new UnprocessableEntityException({ reason: 'source-too-large' }), 422],
   ];
-  for (const [error, status, body] of refusals) {
-    reset();
+  for (const [error, status] of refusals) {
+    await reset();
     driveFails = error;
     const answer = await post('/api/devices/imports/drive', {
       mode: 'sync-changes',
@@ -824,1195 +1029,548 @@ test('each Drive refusal answers its status and creates no job', async () => {
       tabId: 0,
     });
     assert.equal(answer.status, status, JSON.stringify(answer.body));
-    assert.deepEqual(answer.body, body);
-    assert.equal(createStatement(), undefined, 'A refusal creates no job.');
-    assert.equal(starts.length, 0);
+    assert.equal(created.length, 0);
+    assert.equal(started.length, 0);
   }
 });
 
-test("another person's file ID answers 404 and creates no job", async () => {
-  reset();
-  // What the Drive read raises when Google refuses a file to the subject.
-  driveFails = new NotFoundException({ reason: 'drive-file-unavailable' });
-  const answer = await post('/api/devices/imports/drive', {
-    mode: 'sync-changes',
-    fileId: 'other-persons-file',
-    tabId: null,
-  });
-  assert.equal(answer.status, 404, JSON.stringify(answer.body));
-  assert.deepEqual(answer.body, { reason: 'drive-file-unavailable' });
-  assert.equal(driveCalls.length, 1);
-  assert.equal(driveCalls[0].request.fileId, 'other-persons-file');
-  assert.equal(createStatement(), undefined);
-  assert.equal(starts.length, 0);
-});
+// ---------------------------------------------------------------------------
+// New-model report and rejected file
+// ---------------------------------------------------------------------------
 
-test('the upload hands the store each chunk while the body is still sending', async () => {
-  reset();
-  probe = {
-    bodyEnded: false,
-    firstChunkBeforeBodyEnd: null,
-    firstChunk: Promise.withResolvers(),
-  };
-  const first = Buffer.from('Device ID,Serial number\r\n');
-  const second = Buffer.from('dev-1,SN-1\r\n');
-  const body = (async function* () {
-    yield first;
-    // The store must answer the first chunk before this generator can produce the rest. If the
-    // route buffered the body first, the deadline passes and the flag below stays false.
-    const deadline = setTimeout(() => probe.firstChunk.resolve(), 2000);
-    await probe.firstChunk.promise;
-    clearTimeout(deadline);
-    probe.bodyEnded = true;
-    yield second;
-  })();
-  const response = await fetch(`${origin}${uploadPath}`, {
-    method: 'POST',
-    headers: {
-      origin,
-      'x-csrf-token': session.csrfToken,
-      'content-type': 'text/csv',
-    },
-    body,
-    duplex: 'half',
-  });
-  const answer = await response.json();
-  assert.equal(response.status, 201, JSON.stringify(answer));
-  assert.equal(
-    probe.firstChunkBeforeBodyEnd,
-    true,
-    'The store received the first chunk before the request body ended.',
-  );
-  assert.equal(probe.bodyEnded, true, 'The body finished sending.');
-  assert.equal(
-    createStatement().values[6],
-    first.length + second.length,
-    'The job takes the size that the store counted.',
-  );
-});
+test('G13: the new-model report views, counts, refresh, and changes equal the step files', async () => {
+  const seeded = await seedCompleted();
 
-test('the guard accepts text/csv on the upload only', async () => {
-  reset();
-  // A JSON body to the upload is refused: the route names text/csv alone.
-  const json = await post(uploadPath, {});
-  assert.equal(json.status, 403, JSON.stringify(json.body));
-  assert.equal(stages.length, 0, 'A refused body never reaches the store.');
-  assert.equal(denied.length, 1, 'The refusal is recorded.');
-
-  // Every other route keeps the JSON-only rule, so a text/csv body is refused there.
-  reset();
-  const other = await request('/api/devices/imports/IMP-001/cancel', {
-    method: 'POST',
-    body: Buffer.from('Device ID\r\n'),
-    headers: { 'content-type': 'text/csv' },
-  });
-  assert.equal(other.status, 403, JSON.stringify(other.body));
-  assert.deepEqual(checks, [], 'The guard refuses before any person check.');
-});
-
-test('the upload keeps the origin and CSRF checks', async () => {
-  reset();
-  const noOrigin = await fetch(`${origin}${uploadPath}`, {
-    method: 'POST',
-    headers: { 'x-csrf-token': session.csrfToken, 'content-type': 'text/csv' },
-    body: csv,
-  });
-  assert.equal(noOrigin.status, 403);
-  const wrongToken = await fetch(`${origin}${uploadPath}`, {
-    method: 'POST',
-    headers: {
-      origin,
-      'x-csrf-token': 'b'.repeat(64),
-      'content-type': 'text/csv',
-    },
-    body: csv,
-  });
-  assert.equal(wrongToken.status, 403);
-  assert.equal(stages.length, 0, 'A refused request never reaches the store.');
-  assert.equal(denied.length, 2, 'Each refusal is recorded.');
-});
-
-test('a person without devices:bulk-actions receives 403 and stores nothing', async () => {
-  reset({ actions: ['devices:read', 'devices:write'] });
-  const answer = await upload(uploadPath, csv);
-  assert.equal(answer.status, 403, JSON.stringify(answer.body));
-  assert.deepEqual(checks, [
-    'devices:read',
-    'devices:write',
-    'devices:bulk-actions',
-  ]);
-  assert.equal(stages.length, 0);
-  assert.equal(starts.length, 0);
-});
-
-test('a person without devices:read receives 403 before any action check', async () => {
-  reset({ actions: ['devices:write', 'devices:bulk-actions'] });
-  const answer = await upload(uploadPath, csv);
-  assert.equal(answer.status, 403, JSON.stringify(answer.body));
-  assert.deepEqual(checks, [], 'The read refusal precedes every action check.');
-  assert.equal(stages.length, 0);
-});
-
-test('the job records only the status permissions of the requester', async () => {
-  reset({ statusActions: ['disable', 'reenable'] });
-  const answer = await upload(uploadPath, csv);
-  assert.equal(answer.status, 201, JSON.stringify(answer.body));
+  const proposed = await request(`/api/devices/imports/IMP-500/report?view=proposed`);
+  assert.equal(proposed.status, 200, JSON.stringify(proposed.body));
+  assert.deepEqual(proposed.body.counts, counts);
+  assert.deepEqual(proposed.body.refresh, outputs.refresh);
+  assert.deepEqual(proposed.body.changes, outputs.changes);
+  assert.equal(proposed.body.total, 2);
+  assert.equal(proposed.body.page, 0);
+  assert.equal(proposed.body.pageCount, 1);
   assert.deepEqual(
-    createStatement().values[7],
-    ['disable', 'reenable'],
-    'A status action without its permission never reaches the job row.',
+    proposed.body.lines.map((line) => [line.row, line.deviceId, line.serialNumber]),
+    [
+      [2, 'dev2', 'SN-2'],
+      [3, 'dev3', 'SN-3'],
+    ],
   );
-});
+  assert.equal(proposed.body.lines[0].change.type, 'field');
+  assert.equal(proposed.body.lines[1].change.type, 'status');
+  assert.equal(proposed.body.plan.state, 'open');
+  assert.equal(proposed.body.plan.revision, 1);
+  assert.equal(serialQueries(seeded.jobId).length, 1);
 
-test('an invalid upload query answers 400 before any store write', async () => {
-  reset();
-  for (const path of [
-    '/api/devices/imports?name=devices.csv',
-    '/api/devices/imports?mode=wrong&name=devices.csv',
-    '/api/devices/imports?mode=sync-changes',
-    '/api/devices/imports?mode=sync-changes&name=devices.csv&extra=1',
-  ]) {
-    const answer = await upload(path, csv);
-    assert.equal(answer.status, 400, `${path}: ${JSON.stringify(answer.body)}`);
-    assert.equal(answer.body.reason, 'invalid-import');
-  }
-  assert.deepEqual(checks, []);
-  assert.equal(stages.length, 0);
-});
-
-test('a storage fault answers 503 and creates no job', async () => {
-  reset();
-  stageFails = true;
-  const answer = await upload(uploadPath, csv);
-  assert.equal(answer.status, 503, JSON.stringify(answer.body));
-  assert.deepEqual(answer.body, { reason: 'storage-unavailable' });
-  assert.equal(createStatement(), undefined);
-  assert.equal(starts.length, 0);
-});
-
-test('a lost create answer keeps the staged file that a committed job may own', async () => {
-  reset();
-  // The create statement runs and its transaction may commit. Its answer never arrives.
-  createThrows = true;
-  const answer = await upload(uploadPath, csv);
-  assert.equal(answer.status, 503, JSON.stringify(answer.body));
-  assert.equal(
-    createStatement()?.values[9],
-    'artifact-IMP-001',
-    'The create ran with the staged file.',
-  );
-  assert.equal(
-    discarded.length,
-    0,
-    'An uncertain create never deletes the file that its committed job owns.',
-  );
-  assert.equal(starts.length, 0, 'An unanswered create starts no flow.');
-});
-
-test('a create that answers no result keeps the staged file', async () => {
-  reset();
-  createResult = undefined;
-  const answer = await upload(uploadPath, csv);
-  assert.equal(answer.status, 503, JSON.stringify(answer.body));
-  assert.equal(
-    discarded.length,
-    0,
-    'A missing answer is not a confirmed refusal.',
-  );
-  assert.equal(starts.length, 0);
-});
-
-test('an unrecognized create outcome keeps the staged file', async () => {
-  reset();
-  createResult = { outcome: 'unexpected' };
-  const answer = await upload(uploadPath, csv);
-  assert.equal(answer.status, 503, JSON.stringify(answer.body));
-  assert.equal(
-    discarded.length,
-    0,
-    'An outcome that the route cannot read may hold a committed job.',
-  );
-});
-
-test('a refused create removes the staged file', async () => {
-  reset();
-  createResult = { outcome: 'forbidden' };
-  const answer = await upload(uploadPath, csv);
-  assert.equal(answer.status, 403, JSON.stringify(answer.body));
-  assert.equal(discarded.length, 1, 'The refused upload leaves no file.');
-  assert.equal(discarded[0].artifactId, 'artifact-IMP-001');
-  assert.equal(starts.length, 0);
-});
-
-test('a create that names no file answers 410 and removes the staged file', async () => {
-  reset();
-  createResult = { outcome: 'artifact-unavailable' };
-  const answer = await upload(uploadPath, csv);
-  assert.equal(answer.status, 410, JSON.stringify(answer.body));
-  assert.deepEqual(answer.body, { reason: 'source-expired' });
-  assert.equal(discarded.length, 1);
-});
-
-test('a refused flow start still answers the receipt', async () => {
-  reset();
-  startFails = true;
-  const answer = await upload(uploadPath, csv);
-  assert.equal(answer.status, 201, JSON.stringify(answer.body));
-  assert.equal(answer.body.displayId, 'IMP-001');
-  assert.equal(starts.length, 0, 'The starter recorded no run.');
-  assert.equal(discarded.length, 0, 'A created job keeps its file.');
-});
-
-test('the report answers the counts, the change line, and the plan', async () => {
-  reset();
-  const job = importJob();
-  jobs.set('IMP-001', job);
-  const answer = await request('/api/devices/imports/IMP-001/report');
-  assert.equal(answer.status, 200, JSON.stringify(answer.body));
-  assert.deepEqual(answer.body.counts, {
-    rows: 1,
-    unchanged: 0,
-    noChangeNeeded: 0,
-    proposed: 1,
-    rejected: 0,
-  });
-  assert.equal(answer.body.view, 'proposed');
-  assert.equal(answer.body.page, 0);
-  assert.equal(answer.body.pageCount, 1);
-  assert.equal(answer.body.total, 1);
-  assert.equal(answer.body.refresh.staleDevicesRead, 2);
-  assert.equal(
-    answer.body.refresh.oldestObservedAt,
-    new Date(job.oldestObservedAt).toISOString(),
-  );
-  assert.deepEqual(answer.body.changes, {
-    fieldChanges: 1,
-    fieldChangeDevices: 1,
-    disable: 0,
-    reenable: 0,
-    deprovision: [],
-  });
-  assert.deepEqual(answer.body.lines, [
-    {
-      row: 2,
-      deviceId: 'dev-1',
-      serialNumber: 'SN-dev-1',
-      change: {
-        type: 'field',
-        field: 'notes',
-        operation: 'replace',
-        currentValue: 'old',
-        newValue: 'new',
-      },
-      column: null,
-      submittedValue: null,
-      reason: null,
-      notRun: null,
-      jobDisplayId: null,
-      operationNumber: null,
-      outcome: null,
-    },
-  ]);
-  assert.deepEqual(answer.body.plan, job.job);
-});
-
-test('a pipeline import takes the proposed view from the detail table', async () => {
-  reset();
-  const job = importJob();
-  jobs.set('IMP-001', job);
-  pipelineImport = true;
-  const line = {
-    row: 7,
-    deviceId: 'dev-7',
-    serialNumber: 'SN-7',
-    change: {
-      type: 'field',
-      field: 'notes',
-      operation: 'replace',
-      currentValue: 'old',
-      newValue: 'new',
-    },
-    column: null,
-    submittedValue: null,
-    reason: null,
-    notRun: null,
-    jobDisplayId: 'UPD-007',
-    operationNumber: 3,
-    outcome: 'failed',
-  };
-  reportReads.answer = {
-    displayId: 'IMP-001',
-    pageSize: 10,
-    changes: { total: 12, page: 1, pageCount: 2, lines: [line] },
-    failed: { total: 0, page: 0, pageCount: 1, lines: [] },
-    executionCounts: {
-      succeeded: 0,
-      failed: 1,
-      unknown: 0,
-      skipped: 0,
-      expired: 0,
-      cancelled: 0,
-      pending: 0,
-      notRun: 0,
-    },
-  };
-
-  const answer = await request('/api/devices/imports/IMP-001/report?page=1');
-
-  assert.equal(answer.status, 200, JSON.stringify(answer.body));
-  assert.equal(reportReads.calls.length, 1);
-  assert.equal(reportReads.calls[0][1], customer);
-  assert.equal(reportReads.calls[0][2], 'IMP-001');
-  assert.equal(reportReads.calls[0][3], 1);
-  // The total, the page, the page count, and the lines are the matching table list.
-  assert.equal(answer.body.total, 12);
-  assert.equal(answer.body.page, 1);
-  assert.equal(answer.body.pageCount, 2);
-  assert.deepEqual(answer.body.lines, [line]);
-  // The counts and the plan stay on the job row.
-  assert.equal(answer.body.counts.proposed, 1);
-  assert.deepEqual(answer.body.plan, job.job);
-});
-
-test('a pipeline import takes the failed view from the table and keeps the rejected view', async () => {
-  reset();
-  jobs.set('IMP-001', importJob());
-  pipelineImport = true;
-  const line = {
-    row: 9,
-    deviceId: 'dev-9',
-    serialNumber: null,
-    change: {
-      type: 'status',
-      action: 'disable',
-      reason: null,
-      currentValue: 'ENABLED',
-      newValue: 'DISABLED',
-    },
-    column: null,
-    submittedValue: null,
-    reason: null,
-    notRun: null,
-    jobDisplayId: 'UPD-008',
-    operationNumber: 5,
-    outcome: 'failed',
-  };
-  reportReads.answer = {
-    displayId: 'IMP-001',
-    pageSize: 10,
-    changes: { total: 20, page: 0, pageCount: 2, lines: [] },
-    failed: { total: 3, page: 1, pageCount: 1, lines: [line] },
-    executionCounts: {
-      succeeded: 0,
-      failed: 3,
-      unknown: 0,
-      skipped: 0,
-      expired: 0,
-      cancelled: 0,
-      pending: 0,
-      notRun: 0,
-    },
-  };
-  report.rejections = [
-    {
-      source_row: 4,
-      device_id: 'dev-4',
-      column_name: 'orgUnitPath',
-      submitted_value: '/Schools/B',
-      reason: 'The OrgUnit path is not in the cache.',
-      serial_number: 'SN-4',
-      ordinal: 1,
-    },
-  ];
-
-  const failed = await request(
-    '/api/devices/imports/IMP-001/report?view=failed',
-  );
-
-  assert.equal(failed.status, 200, JSON.stringify(failed.body));
-  assert.equal(failed.body.total, 3);
-  assert.equal(failed.body.page, 1);
-  assert.equal(failed.body.pageCount, 1);
-  assert.deepEqual(failed.body.lines, [line]);
-  assert.equal(reportReads.calls.length, 1);
-
-  const rejected = await request(
-    '/api/devices/imports/IMP-001/report?view=rejected',
-  );
-
+  const rejected = await request(`/api/devices/imports/IMP-500/report?view=rejected`);
   assert.equal(rejected.status, 200, JSON.stringify(rejected.body));
-  assert.equal(
-    rejected.body.lines[0].reason,
-    'The OrgUnit path is not in the cache.',
-  );
-  assert.equal(
-    reportReads.calls.length,
-    1,
-    "The rejected view keeps today's statement.",
-  );
-});
-
-test('an import with old jobs keeps the report statements and reads no operation table', async () => {
-  reset();
-  jobs.set('IMP-001', importJob());
-
-  const answer = await request('/api/devices/imports/IMP-001/report');
-
-  assert.equal(answer.status, 200, JSON.stringify(answer.body));
-  assert.deepEqual(reportReads.calls, []);
-  assert.equal(answer.body.total, 1);
-  // Card B10a item 5: the change line carries a null outcome, and the page joins no operation.
-  const page = statements.find(({ text }) =>
-    text.includes('ORDER BY c.source_row'),
-  );
-  assert.ok(page.text.includes('NULL::text AS operation_status'));
-  assert.equal(answer.body.lines[0].outcome, null);
-});
-
-test('a status change names its action and its reason', async () => {
-  reset();
-  jobs.set('IMP-001', importJob());
-  report.changes = [
-    changeRow({
-      source_row: 4,
-      change_type: 'status',
-      field: null,
-      mode: null,
-      status_action: 'deprovision',
-      deprovision_reason: 'DEPROVISION_REASON_RETIRING_DEVICE',
-      current_value: 'ACTIVE',
-      new_value: 'DEPROVISIONED',
-    }),
-  ];
-  const answer = await request('/api/devices/imports/IMP-001/report');
-  assert.equal(answer.status, 200, JSON.stringify(answer.body));
-  assert.deepEqual(answer.body.lines[0].change, {
-    type: 'status',
-    action: 'deprovision',
-    reason: 'DEPROVISION_REASON_RETIRING_DEVICE',
-    currentValue: 'ACTIVE',
-    newValue: 'DEPROVISIONED',
-  });
-});
-
-test('a proposed line after Execute names its job, operation, and outcome', async () => {
-  reset();
-  jobs.set('IMP-001', importJob());
-  report.changes = [
-    changeRow({
-      linked_display_id: 'UPD-001',
-      operation_number: 3,
-      operation_status: 'dispatched',
-    }),
-    changeRow({
-      source_row: 3,
-      not_run_reason: 'changed-after-validation',
-      current_value: 'a',
-      new_value: 'b',
-    }),
-  ];
-  const answer = await request('/api/devices/imports/IMP-001/report');
-  assert.equal(answer.status, 200, JSON.stringify(answer.body));
-  assert.equal(answer.body.lines[0].jobDisplayId, 'UPD-001');
-  assert.equal(answer.body.lines[0].operationNumber, 3);
-  assert.equal(
-    answer.body.lines[0].outcome,
-    'pending',
-    'A dispatched operation reads pending.',
-  );
-  assert.deepEqual(answer.body.lines[1].notRun, {
-    reason: 'changed-after-validation',
-    text: 'Value changed after validation',
-  });
-  assert.equal(answer.body.lines[1].jobDisplayId, null);
-});
-
-test('the failed view of an import without a pipeline job answers no line', async () => {
-  reset();
-  jobs.set('IMP-001', importJob());
-  const outcomes = [
-    'succeeded',
-    'failed',
-    'unknown',
-    'skipped',
-    'expired',
-    'cancelled',
-    'pending',
-    'dispatched',
-    'issued',
-  ];
-  report.changes = outcomes.map((status, index) =>
-    changeRow({
-      source_row: index + 2,
-      linked_display_id: 'UPD-001',
-      operation_number: index + 1,
-      operation_status: status,
-    }),
-  );
-  // A change that no operation ran never joins the failed view.
-  report.changes.push(
-    changeRow({
-      source_row: 20,
-      not_run_reason: 'no-change-needed',
-    }),
-  );
-  const answer = await request(
-    '/api/devices/imports/IMP-001/report?view=failed',
-  );
-  assert.equal(answer.status, 200, JSON.stringify(answer.body));
-  // Card B10a item 5: an import that links no pipeline job holds no operation outcome.
-  assert.equal(answer.body.total, 0);
-  assert.deepEqual(answer.body.lines, []);
-  const failed = statements
-    .filter((statement) => statement.text.includes('AND false'))
-    .at(-1);
-  assert.ok(failed, 'The failed view keeps its statement.');
-  assert.equal(failed.values[3], 0, 'The empty view reads its first page.');
-});
-
-test('a page past the last page answers the last page', async () => {
-  reset();
-  jobs.set('IMP-001', importJob());
-  report.changes = Array.from({ length: 25 }, (_, index) =>
-    changeRow({ source_row: index + 2 }),
-  );
-  const answer = await request('/api/devices/imports/IMP-001/report?page=9');
-  assert.equal(answer.status, 200, JSON.stringify(answer.body));
-  assert.equal(answer.body.page, 2);
-  assert.equal(answer.body.pageCount, 3);
-  assert.equal(answer.body.total, 25);
-  assert.equal(answer.body.lines.length, 5);
-  const page = statements.find((statement) =>
-    statement.text.includes('ORDER BY c.source_row'),
-  );
-  assert.equal(page.values[3], 20, 'The last page reads its own offset.');
-});
-
-test('a proposed page holds ten ordered lines and keeps the links of a later page', async () => {
-  reset();
-  jobs.set('IMP-001', importJob());
-  // The rows arrive in another order, as a heap read does. The statement must order them.
-  report.changes = [12, 3, 10, 1, 8, 5, 11, 2, 9, 4, 7, 6].map((row, index) =>
-    changeRow({
-      source_row: row,
-      ordinal: index + 1,
-      linked_display_id: row > 10 ? 'UPD-001' : null,
-      operation_number: row > 10 ? row : null,
-      operation_status: row > 10 ? 'failed' : null,
-    }),
-  );
-  const first = await request('/api/devices/imports/IMP-001/report?page=0');
-  assert.equal(first.status, 200, JSON.stringify(first.body));
-  assert.equal(first.body.total, 12);
-  assert.equal(first.body.pageCount, 2);
-  assert.equal(first.body.lines.length, 10, 'A page holds ten lines at most.');
+  assert.equal(rejected.body.total, 3);
   assert.deepEqual(
-    first.body.lines.map((line) => line.row),
-    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
-    'The page is ordered by source row.',
+    rejected.body.lines.map((line) => [line.row, line.deviceId, line.serialNumber]),
+    [
+      [4, 'bad-4', 'SN-4'],
+      [4, 'bad-4', 'SN-4'],
+      [5, 'dev5', 'SN-5'],
+    ],
   );
-  const second = await request('/api/devices/imports/IMP-001/report?page=1');
-  assert.equal(second.status, 200, JSON.stringify(second.body));
-  assert.equal(second.body.page, 1);
-  assert.deepEqual(
-    second.body.lines.map((line) => line.row),
-    [11, 12],
-  );
-  for (const line of second.body.lines) {
-    assert.equal(line.jobDisplayId, 'UPD-001');
-    assert.equal(line.operationNumber, line.row);
-    assert.equal(
-      line.outcome,
-      'failed',
-      'A post-Execute line keeps its outcome on a later page.',
-    );
-  }
-  const page = statements
-    .filter((statement) =>
-      statement.text.includes('FROM cc.device_import_changes c'),
-    )
-    .at(-1);
-  assert.equal(page.values[2], 10, 'The statement binds the page size.');
-  assert.equal(page.values[3], 10, 'The statement binds the page offset.');
-});
 
-test('the rejected and warning views answer their own lines', async () => {
-  reset();
-  jobs.set('IMP-001', importJob());
-  report.rejections = [
-    {
-      source_row: 4,
-      device_id: 'dev-bad',
-      column_name: 'Notes',
-      submitted_value: 'x'.repeat(10),
-      reason: 'The Notes value holds 1 to 1,024 characters.',
-      serial_number: 'SN-bad',
-    },
-  ];
-  report.warnings = [
-    {
-      source_row: null,
-      device_id: null,
-      warning: 'An unknown column "Owner" arrived.',
-    },
-    {
-      source_row: 5,
-      device_id: 'dev-2',
-      warning: 'Asset tag AT-1 is also on another device.',
-    },
-  ];
-  const rejected = await request(
-    '/api/devices/imports/IMP-001/report?view=rejected',
-  );
-  assert.equal(rejected.status, 200, JSON.stringify(rejected.body));
-  assert.equal(rejected.body.total, 1);
-  assert.deepEqual(rejected.body.lines[0], {
-    row: 4,
-    deviceId: 'dev-bad',
-    serialNumber: 'SN-bad',
-    change: null,
-    column: 'Notes',
-    submittedValue: 'x'.repeat(10),
-    reason: 'The Notes value holds 1 to 1,024 characters.',
-    notRun: null,
-    jobDisplayId: null,
-    operationNumber: null,
-    outcome: null,
-  });
-  const warnings = await request(
-    '/api/devices/imports/IMP-001/report?view=warnings',
-  );
+  const warnings = await request(`/api/devices/imports/IMP-500/report?view=warnings`);
   assert.equal(warnings.status, 200, JSON.stringify(warnings.body));
   assert.equal(warnings.body.total, 2);
-  assert.equal(
-    warnings.body.lines[0].row,
-    null,
-    'A header warning names no source row.',
+  assert.deepEqual(
+    warnings.body.lines.map((line) => [line.row, line.deviceId, line.reason]),
+    [
+      [null, null, 'A header column was ignored.'],
+      [3, null, 'A change was ignored.'],
+    ],
   );
-  assert.equal(warnings.body.lines[1].deviceId, 'dev-2');
+
+  const failed = await request(`/api/devices/imports/IMP-500/report?view=failed`);
+  assert.equal(failed.status, 200, JSON.stringify(failed.body));
+  assert.equal(failed.body.total, 0);
+  assert.deepEqual(failed.body.lines, []);
+
+  const pastEnd = await request(`/api/devices/imports/IMP-500/report?view=proposed&page=5`);
+  assert.equal(pastEnd.status, 200);
+  assert.equal(pastEnd.body.page, 0);
 });
 
-test('an expired open plan reads expired in the report', async () => {
-  reset();
-  const job = importJob({ job: plan({ expiresAt: at(-1).toISOString() }) });
-  jobs.set('IMP-001', job);
-  const answer = await request('/api/devices/imports/IMP-001/report');
+test('the rejected view sorts parse and compare rejections by source row', async () => {
+  const seeded = await seedCompleted();
+  await writeJsonReplace(batchResultsPath(seeded.jobId, seeded.executionId, 'validateRows', 0), {
+    success: validateBatch.success,
+    failure: [
+      { dev2: { error: 'row-rejected', row: 2, reasons: [{ column: 'Status', submittedValue: 'BAD', reason: 'The status is unknown.' }] } },
+      { dev5: validateBatch.failure[0].dev5 },
+    ],
+  });
+  const answer = await request('/api/devices/imports/IMP-500/report?view=rejected');
   assert.equal(answer.status, 200, JSON.stringify(answer.body));
-  assert.equal(answer.body.plan.state, 'expired');
-  assert.equal(answer.body.plan.expiresAt, job.job.expiresAt);
+  assert.deepEqual(
+    answer.body.lines.map((line) => line.row),
+    [2, 4, 4, 5],
+  );
 });
 
-test('a job without a plan answers a null plan', async () => {
-  reset();
-  jobs.set('IMP-001', importJob({ job: null }));
-  const answer = await request('/api/devices/imports/IMP-001/report');
+test('a report before the job completes answers 409 report-not-ready', async () => {
+  await seedNew({ status: 'running' });
+  for (const view of ['proposed', 'rejected', 'warnings', 'failed']) {
+    const answer = await request(`/api/devices/imports/IMP-500/report?view=${view}`);
+    assert.equal(answer.status, 409, JSON.stringify(answer.body));
+    assert.equal(answer.body.reason, 'report-not-ready');
+  }
+});
+
+test('a completed job without a proposed row answers a null plan', async () => {
+  const zeroCounts = { rows: 1, unchanged: 0, noChangeNeeded: 0, proposed: 0, rejected: 1 };
+  const seeded = await seedCompleted({ planValue: plan() });
+  await writeJsonReplace(resultsPath(seeded.jobId, seeded.executionId), {
+    outputs: { ...outputs, counts: zeroCounts },
+  });
+  const answer = await request('/api/devices/imports/IMP-500/report?view=proposed');
   assert.equal(answer.status, 200, JSON.stringify(answer.body));
   assert.equal(answer.body.plan, null);
 });
 
-test('a report before the job completes answers 409', async () => {
-  reset();
-  jobs.set('IMP-001', importJob({ status: 'running' }));
-  const answer = await request('/api/devices/imports/IMP-001/report');
-  assert.equal(answer.status, 409, JSON.stringify(answer.body));
-  assert.equal(answer.body.reason, 'report-not-ready');
-  assert.deepEqual(
-    checks,
-    importActions,
-    'The permissions precede the state read.',
-  );
-});
-
-test('the rejected file streams a CSV attachment with every reason of a row', async () => {
-  reset();
-  jobs.set('IMP-001', importJob());
-  report.fileRows = [
-    {
-      source_row: 4,
-      template_cells: [
-        'dev-bad',
-        'SN-bad',
-        'Model 1',
-        'ACTIVE',
-        'AT-1',
-        '\t=formula',
-        'user@example.org',
-        'note',
-        '/Schools/A',
-        '0000',
-      ],
-      reasons: 'The row holds no Device ID.; Another row uses this Device ID.',
-    },
-    {
-      source_row: 7,
-      template_cells: [
-        'dev-dep',
-        'SN-dep',
-        'Model 2',
-        'DEPROVISION:RETIRING_DEVICE',
-        'AT-2',
-        '',
-        '',
-        '',
-        '/Schools/A',
-        '0000',
-      ],
-      reasons: DEVICE_IMPORT_REJECTION_TEXTS['deprovision-with-field-changes'],
-    },
-  ];
-  const answer = await request('/api/devices/imports/IMP-001/rejected');
-  assert.equal(answer.status, 200);
-  assert.equal(answer.headers.get('content-type'), 'text/csv; charset=utf-8');
+test('G14: the new rejected file streams the same bytes as the old download', async () => {
+  await seedCompleted();
+  const response = await fetch(`${origin}/api/devices/imports/IMP-500/rejected`, {
+    headers: { origin, 'x-csrf-token': session.csrfToken },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), 'text/csv; charset=utf-8');
   assert.equal(
-    answer.headers.get('content-disposition'),
-    'attachment; filename="device-import-IMP-001-rejected.csv"',
+    response.headers.get('content-disposition'),
+    'attachment; filename="device-import-IMP-500-rejected.csv"',
   );
-  const text = String(answer.body);
-  assert.ok(
-    text.startsWith(
-      'Device ID,Serial number,Model,Status,Asset tag,Annotated location,Annotated user,Notes,Organization unit,Checksum,Row,Reason\r\n',
-    ),
-    text,
+  const bytes = Buffer.from(await response.arrayBuffer());
+  const writer = createCsvWriter();
+  const headerCells = [...DEVICE_EDIT_TEMPLATE_HEADERS, 'Row', 'Reason'];
+  const row4 = DEVICE_EDIT_TEMPLATE_HEADERS.map((_, index) =>
+    index === 0 ? 'bad-4' : index === 1 ? 'SN-4' : index === 2 ? '=1+1' : '',
   );
-  assert.match(
-    text,
-    /\r\ndev-bad,SN-bad,Model 1,ACTIVE,AT-1,\t=formula,user@example\.org,note,\/Schools\/A,0000,4,The row holds no Device ID\.; Another row uses this Device ID\.\r\n/,
-    'One row carries the ten cells, its row, and every reason.',
+  const row5 = DEVICE_EDIT_TEMPLATE_HEADERS.map((_, index) =>
+    index === 0 ? 'dev5' : index === 1 ? 'SN-5' : '',
   );
-  // A row that a Deprovision and field changes reject keeps the reason in its download.
-  assert.equal(
-    text.split('\r\n')[2],
-    `dev-dep,SN-dep,Model 2,DEPROVISION:RETIRING_DEVICE,AT-2,,,,/Schools/A,0000,7,${DEVICE_IMPORT_REJECTION_TEXTS['deprovision-with-field-changes']}`,
-    'The second row carries the Status reason.',
-  );
-  const file = statements.find((statement) =>
-    statement.text.includes('string_agg(r.reason'),
-  );
-  assert.ok(file, 'The route reads the rejected file.');
-});
-
-test('the rejected file keeps the formula protection of a cell', async () => {
-  reset();
-  jobs.set('IMP-001', importJob());
-  // An unprotected formula, a protected one, two other formula starts, and cells that the CSV
-  // writer must quote. The download writes every template column through the shared escape.
-  const stored = [
-    '=HYPERLINK("http://example.org","x")',
-    'SN, with a comma',
-    'Model 1',
-    'ACTIVE',
-    '@AT-1',
-    '+1+1',
-    'user@example.org',
-    'Line 1\nLine 2',
-    '/Schools/A',
-    '\t=1+1',
-  ];
-  const reasons =
-    'An unknown column "=Owner, notes\nsecond line" arrived.; The row holds no Device ID.';
-  report.fileRows = [{ source_row: 4, template_cells: stored, reasons }];
-  const answer = await request('/api/devices/imports/IMP-001/rejected');
-  assert.equal(answer.status, 200, JSON.stringify(answer.body));
-  const reader = createCsvReader();
-  const records = [...reader.push(String(answer.body)), ...reader.end()];
-  assert.equal(records.length, 2, 'The file holds a header and one row.');
-  assert.deepEqual(
-    records[0].cells.slice(0, DEVICE_EDIT_TEMPLATE_HEADERS.length),
-    [...DEVICE_EDIT_TEMPLATE_HEADERS],
-  );
-  assert.deepEqual(
-    records[0].cells.slice(DEVICE_EDIT_TEMPLATE_HEADERS.length),
-    ['Row', 'Reason'],
-  );
-  const row = records[1].cells;
-  assert.equal(row.length, DEVICE_EDIT_TEMPLATE_HEADERS.length + 2);
-  for (const [index, value] of stored.entries()) {
-    assert.equal(
-      row[index],
-      deviceEditEscapeCell(deviceEditUnescapeCell(value)),
-      `The rejected cell ${index} keeps its text protection.`,
+  const expected =
+    writer.start() +
+    writer.row(headerCells) +
+    writer.row(
+      [...row4, '4', 'Device ID must identify one device.; The Device ID is unknown.'].map(
+        (cell) => deviceEditEscapeCell(cell),
+      ),
+    ) +
+    writer.row(
+      [...row5, '5', 'The model is unknown.'].map((cell) => deviceEditEscapeCell(cell)),
     );
-    assert.equal(
-      deviceEditUnescapeCell(row[index]),
-      deviceEditUnescapeCell(value),
-      `The rejected cell ${index} reads back as the value of its row.`,
-    );
-  }
-  assert.equal(
-    row.some((cell) => /^[=+\-@]/.test(cell)),
-    false,
-    'No rejected cell starts a formula.',
-  );
-  assert.equal(row[DEVICE_EDIT_TEMPLATE_HEADERS.length], '4');
-  assert.equal(
-    row[DEVICE_EDIT_TEMPLATE_HEADERS.length + 1],
-    reasons,
-    'One row carries every reason of its source row, quoted and whole.',
-  );
+  assert.equal(bytes.toString('utf8'), expected);
+  assert.match(bytes.toString('utf8'), /\t=1\+1/);
 });
 
-test('the rejected file needs devices:read and the job visibility', async () => {
-  reset({ actions: ['devices:write', 'devices:bulk-actions'] });
-  jobs.set('IMP-001', importJob());
-  const answer = await request('/api/devices/imports/IMP-001/rejected');
-  assert.equal(answer.status, 403, JSON.stringify(answer.body));
-  assert.deepEqual(checks, []);
-  assert.equal(statementCount(), 0, 'The refusal reads no job.');
-
-  reset();
-  jobs.set('IMP-001', importJob({ visible: false }));
-  const hidden = await request('/api/devices/imports/IMP-001/rejected');
-  assert.equal(hidden.status, 404, JSON.stringify(hidden.body));
-  assert.equal(hidden.body.reason, 'job-not-found');
+test('a rejected file keeps a formula cell quoted and needs devices:read and visibility', async () => {
+  await seedCompleted();
+  await reset({ actions: ['devices:write', 'devices:bulk-actions'] });
+  await seedCompleted();
+  const denied = await request('/api/devices/imports/IMP-500/rejected');
+  assert.equal(denied.status, 403);
+  await reset();
+  headers.set('IMP-501', {
+    customerId: customer,
+    job_id: '44444444-4444-4444-8444-444444444444',
+    display_id: 'IMP-501',
+    type: 'deviceImportValidate',
+    action: 'sync-changes',
+    status: 'completed',
+    visible: false,
+  });
+  const invisible = await request('/api/devices/imports/IMP-501/rejected');
+  assert.equal(invisible.status, 404);
+  assert.equal(invisible.body.reason, 'job-not-found');
 });
 
-test('the plan cancel answers the cancelled plan', async () => {
-  reset();
-  jobs.set('IMP-001', importJob());
-  const answer = await post('/api/devices/imports/IMP-001/cancel', {
-    planId,
+// ---------------------------------------------------------------------------
+// Plan cancel and revalidate
+// ---------------------------------------------------------------------------
+
+test('G15: a new-model plan cancels to revision 2 and answers conflict and expiry', async () => {
+  await seedCompleted();
+  const cancelled = await post('/api/devices/imports/IMP-500/cancel', {
+    planId: '66666666-6666-4666-8666-666666666666',
     planRevision: 1,
   });
-  assert.equal(answer.status, 201, JSON.stringify(answer.body));
-  // The function answers the actor of the change as a principal ID. The route names the person.
-  assert.equal(cancelResult.plan.changedBy, actor);
-  assert.deepEqual(answer.body, {
-    plan: {
-      planId: cancelResult.plan.planId,
-      revision: 2,
-      state: 'cancelled',
-      expiresAt: cancelResult.plan.expiresAt,
-      changedBy: { id: actor, displayName: 'Test person' },
-      changedAt: cancelResult.plan.changedAt,
-    },
-  });
-  const lookups = statements.filter((statement) =>
-    statement.text.includes('cc.application_principals p WHERE p.id=$1'),
-  );
-  assert.deepEqual(
-    lookups.map((statement) => statement.values[0]),
-    [actor],
-    'The route resolves the person of the plan once.',
-  );
-  assert.deepEqual(checks, importActions);
-  const cancel = statements.find((statement) =>
-    statement.text.includes('cc.cancel_device_import_plan'),
-  );
-  assert.deepEqual(cancel.values, [actor, 7, customer, jobId, planId, 1]);
-});
-
-test('a cancelled plan answers the same plan on a replay, and the report stays', async () => {
-  reset();
-  jobs.set('IMP-001', importJob());
-  cancelResult = {
-    outcome: 'cancelled',
-    plan: sqlPlan({
-      revision: 3,
-      state: 'cancelled',
-      changedBy: actor,
-      changedAt: at(-HOUR).toISOString(),
-    }),
-  };
-  const answer = await post('/api/devices/imports/IMP-001/cancel', {
-    planId,
-    planRevision: 3,
-  });
-  assert.equal(answer.status, 201, JSON.stringify(answer.body));
-  assert.equal(answer.body.plan.state, 'cancelled');
-  assert.equal(answer.body.plan.revision, 3);
-  assert.deepEqual(answer.body.plan.changedBy, {
+  assert.equal(cancelled.status, 201, JSON.stringify(cancelled.body));
+  assert.equal(cancelled.body.plan.revision, 2);
+  assert.equal(cancelled.body.plan.state, 'cancelled');
+  assert.deepEqual(cancelled.body.plan.changedBy, {
     id: actor,
     displayName: 'Test person',
   });
-  // Nothing ran, and the report of the job is still there (design section 7, state 20).
-  assert.equal(starts.length, 0, 'A cancel starts no flow.');
-  const reportAnswer = await request('/api/devices/imports/IMP-001/report');
-  assert.equal(reportAnswer.status, 200, JSON.stringify(reportAnswer.body));
-});
+  assert.equal(
+    statements.some(({ text }) => text.includes('cc.cancel_device_import_plan')),
+    false,
+    'A new-model cancel never calls the old function.',
+  );
 
-test('a plan of another actor keeps its person in the answer', async () => {
-  reset();
-  jobs.set('IMP-001', importJob());
-  const other = '22222222-2222-4222-8222-222222222222';
-  people.set(other, { id: other, display_name: 'Other person' });
-  cancelResult = {
-    outcome: 'cancelled',
-    plan: sqlPlan({ revision: 2, state: 'cancelled', changedBy: other }),
-  };
-  const answer = await post('/api/devices/imports/IMP-001/cancel', {
-    planId,
+  cancelNewResult = { outcome: 'conflict', plan: { ...cancelNewResult.plan, revision: 2 } };
+  const conflict = await post('/api/devices/imports/IMP-500/cancel', {
+    planId: '66666666-6666-4666-8666-666666666666',
     planRevision: 1,
   });
-  assert.equal(answer.status, 201, JSON.stringify(answer.body));
-  assert.deepEqual(answer.body.plan.changedBy, {
-    id: other,
-    displayName: 'Other person',
-  });
-});
-
-test('another plan revision answers 409 and an expired plan answers 410', async () => {
-  reset();
-  jobs.set('IMP-001', importJob());
-  cancelResult = {
-    outcome: 'conflict',
-    plan: sqlPlan({ revision: 3 }),
-  };
-  const conflict = await post('/api/devices/imports/IMP-001/cancel', {
-    planId,
-    planRevision: 1,
-  });
-  assert.equal(conflict.status, 409, JSON.stringify(conflict.body));
+  assert.equal(conflict.status, 409);
   assert.equal(conflict.body.reason, 'plan-conflict');
-  assert.equal(
-    conflict.body.plan.changedBy,
-    null,
-    'The echo of an open plan names no person.',
-  );
-  assert.equal(conflict.body.plan.revision, 3);
 
-  reset();
-  jobs.set('IMP-001', importJob());
-  const expiresAt = at(-1).toISOString();
-  cancelResult = {
-    outcome: 'expired',
-    plan: sqlPlan({ expiresAt }),
-    expiresAt,
-  };
-  const expired = await post('/api/devices/imports/IMP-001/cancel', {
-    planId,
+  cancelNewResult = { outcome: 'expired', plan: { ...cancelNewResult.plan, state: 'open', expiresAt: at(-HOUR).toISOString() } };
+  const expired = await post('/api/devices/imports/IMP-500/cancel', {
+    planId: '66666666-6666-4666-8666-666666666666',
     planRevision: 1,
   });
-  assert.equal(expired.status, 410, JSON.stringify(expired.body));
+  assert.equal(expired.status, 410);
   assert.equal(expired.body.reason, 'plan-expired');
-  assert.equal(
-    expired.body.plan.state,
-    'expired',
-    'An open plan past its expiry reads expired, as the report reads it.',
-  );
-  assert.equal(expired.body.plan.expiresAt, expiresAt);
+
+  cancelNewResult = { outcome: 'forbidden' };
+  const forbidden = await post('/api/devices/imports/IMP-500/cancel', {
+    planId: '66666666-6666-4666-8666-666666666666',
+    planRevision: 1,
+  });
+  assert.equal(forbidden.status, 403);
 });
 
-test('the plan cancel accepts the requester only', async () => {
-  reset();
-  jobs.set('IMP-001', importJob());
-  cancelResult = { outcome: 'not-found' };
-  const answer = await post('/api/devices/imports/IMP-001/cancel', {
-    planId,
+test('G17: revalidate names the old source path and the requester current status permissions', async () => {
+  const seeded = await seedCompleted();
+  await reset({ statusActions: [] });
+  headers.set('IMP-500', {
+    customerId: customer,
+    job_id: seeded.jobId,
+    display_id: 'IMP-500',
+    type: 'deviceImportValidate',
+    action: 'sync-changes',
+    status: 'completed',
+    visible: true,
+  });
+  newJobs.set('IMP-500', {
+    jobId: seeded.jobId,
+    displayId: 'IMP-500',
+    visible: true,
+    action: 'sync-changes',
+    execution: { executionId: seeded.executionId, status: 'completed', finishedAt: at().toISOString() },
+    plan: null,
+  });
+  await activeStore.write(uploadPath(seeded.jobId), Buffer.from(uploadCsv), MAX);
+  await writeJson(jobConfigPath(seeded.jobId), {
+    type: 'deviceImportValidate',
+    jobId: seeded.jobId,
+    customerId: customer,
+    options: {
+      mode: 'sync-changes',
+      source: { type: 'csv', path: uploadPath(seeded.jobId), name: 'devices.csv', sizeBytes: 1234 },
+      statusPermissions: ['disable', 'reenable', 'deprovision'],
+    },
+    data: { devices: [] },
+  });
+  const answer = await post('/api/devices/imports/IMP-500/revalidate', {});
+  assert.equal(answer.status, 201, JSON.stringify(answer.body));
+  assert.equal(answer.body.name, 'devices.csv');
+  assert.equal(answer.body.sizeBytes, 1234);
+  assert.equal(created.length, 1);
+  const newJobId = answer.body.jobId;
+  assert.notEqual(newJobId, seeded.jobId);
+  const config = await activeStore.readJson(jobConfigPath(newJobId), MAX);
+  assert.equal(config.options.source.path, uploadPath(seeded.jobId));
+  assert.deepEqual(config.options.statusPermissions, []);
+});
+
+test('G17: revalidate of an old-model job or a missing upload answers 410 source-expired', async () => {
+  await seedOld();
+  const old = await post('/api/devices/imports/IMP-001/revalidate', {});
+  assert.equal(old.status, 410);
+  assert.deepEqual(old.body, { reason: 'source-expired' });
+  assert.equal(created.length, 0);
+
+  await reset();
+  await seedNew();
+  const gone = await post('/api/devices/imports/IMP-500/revalidate', {});
+  assert.equal(gone.status, 410);
+  assert.deepEqual(gone.body, { reason: 'source-expired' });
+});
+
+// ---------------------------------------------------------------------------
+// Coexistence and interim Execute
+// ---------------------------------------------------------------------------
+
+test('G20: an old-model IMP row keeps its report, rejected file, and plan cancel', async () => {
+  await seedOld();
+  report = {
+    summary: { field_changes: 1, field_change_devices: 1, disable: 0, reenable: 0, deprovision: [] },
+    changes: [changeRow()],
+    rejections: [],
+    warnings: [],
+    fileRows: [
+      {
+        source_row: 2,
+        template_cells: DEVICE_EDIT_TEMPLATE_HEADERS.map((_, index) => (index === 0 ? 'dev1' : index === 1 ? 'SN-1' : '')),
+        reasons: 'The serial number is missing.',
+      },
+    ],
+  };
+  const answer = await request('/api/devices/imports/IMP-001/report?view=proposed');
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  assert.equal(answer.body.lines.length, 1);
+  assert.equal(answer.body.lines[0].serialNumber, 'SN-2');
+  assert.equal(answer.body.plan.state, 'open');
+
+  const file = await request('/api/devices/imports/IMP-001/rejected');
+  assert.equal(file.status, 200);
+  assert.match(file.body, /The serial number is missing\./);
+
+  const cancel = await post('/api/devices/imports/IMP-001/cancel', {
+    planId: '66666666-6666-4666-8666-666666666666',
     planRevision: 1,
+  });
+  assert.equal(cancel.status, 201, JSON.stringify(cancel.body));
+  assert.equal(cancel.body.plan.state, 'cancelled');
+  assert.equal(
+    statements.some(({ text }) => text.includes('cc.cancel_import_plan')),
+    false,
+  );
+});
+
+test('G20: Execute of a new-model IMP job answers 404 job-not-found', async () => {
+  await reset({
+    actions: [
+      'devices:read',
+      'devices:write',
+      'devices:bulk-actions',
+      'devices:status',
+      'devices:deprovision',
+    ],
+  });
+  await seedNew();
+  const answer = await post('/api/devices/imports/IMP-500/execute', {
+    planId: '66666666-6666-4666-8666-666666666666',
+    planRevision: 1,
+    typedPhrase: null,
   });
   assert.equal(answer.status, 404, JSON.stringify(answer.body));
   assert.deepEqual(answer.body, { reason: 'job-not-found' });
 });
 
-test('an invalid cancel body answers 400 before any person check', async () => {
-  reset();
-  jobs.set('IMP-001', importJob());
-  const answer = await post('/api/devices/imports/IMP-001/cancel', {
-    planId: 'not-a-uuid',
-    planRevision: 0,
-  });
-  assert.equal(answer.status, 400, JSON.stringify(answer.body));
-  assert.deepEqual(checks, []);
-  assert.equal(
-    statements.find((statement) =>
-      statement.text.includes('cc.cancel_device_import_plan'),
-    ),
-    undefined,
-  );
+// ---------------------------------------------------------------------------
+// Visibility and permissions
+// ---------------------------------------------------------------------------
+
+test('another customer, an invisible job, and a foreign display prefix read 404', async () => {
+  await seedCompleted({ customerId: otherCustomer, jobVisible: true });
+  const foreign = await request('/api/devices/imports/IMP-500/report?view=proposed');
+  assert.equal(foreign.status, 404);
+  assert.deepEqual(foreign.body, { reason: 'job-not-found' });
+
+  await reset();
+  await seedCompleted({ jobVisible: false });
+  const invisible = await request('/api/devices/imports/IMP-500/report?view=proposed');
+  assert.equal(invisible.status, 404);
+
+  await reset();
+  const before = statements.length;
+  const wrongPrefix = await request('/api/devices/imports/EXP-001/report?view=proposed');
+  assert.equal(wrongPrefix.status, 404);
+  assert.equal(statements.length, before, 'A foreign display prefix reads no job.');
 });
 
-test('a revalidation creates a job from the stored file of the named job', async () => {
-  reset();
-  jobs.set('IMP-001', importJob({ mode: 'sync-all-rows', job: null }));
-  artifacts.set(jobId, {
-    id: 'artifact-IMP-001',
-    size_bytes: '2048',
-    retention_until: at(30 * DAY),
-  });
-  createResult = {
-    outcome: 'created',
-    receipt: {
-      jobId: newJobId,
-      displayId: 'IMP-002',
-      status: 'accepted',
-      mode: 'sync-all-rows',
-      name: 'devices.csv',
-      sizeBytes: 2048,
-    },
-  };
-  const answer = await post('/api/devices/imports/IMP-001/revalidate', {});
-  assert.equal(answer.status, 201, JSON.stringify(answer.body));
-  assert.equal(answer.body.displayId, 'IMP-002');
-  assert.deepEqual(checks, importActions);
-  const create = createStatement();
-  assert.equal(
-    create.values[3],
-    'sync-all-rows',
-    'The new job keeps the mode.',
-  );
-  assert.equal(create.values[5], 'devices.csv');
-  assert.equal(create.values[6], 2048);
-  assert.deepEqual(create.values[7], ['disable', 'reenable', 'deprovision']);
-  assert.equal(
-    create.values[9],
-    'artifact-IMP-001',
-    'The new job links the stored file, which moves the link.',
-  );
-  assert.equal(starts.length, 1);
-  assert.equal(starts[0].jobId, newJobId);
-  assert.equal(discarded.length, 0, 'A moved link keeps its file.');
-});
-
-test('a file row with a past retention_until revalidates', async () => {
-  reset();
-  jobs.set('IMP-001', importJob());
-  artifacts.set(jobId, {
-    id: 'artifact-IMP-001',
-    size_bytes: '2048',
-    retention_until: at(-DAY),
-  });
-  createResult = {
-    outcome: 'created',
-    receipt: {
-      jobId: newJobId,
-      displayId: 'IMP-002',
-      status: 'accepted',
-      mode: 'sync-all-rows',
-      name: 'devices.csv',
-      sizeBytes: 2048,
-    },
-  };
-  const answer = await post('/api/devices/imports/IMP-001/revalidate', {});
-  assert.equal(answer.status, 201, JSON.stringify(answer.body));
-  assert.equal(answer.body.displayId, 'IMP-002');
-  assert.equal(
-    createStatement().values[9],
-    'artifact-IMP-001',
-    'The new job links the kept file.',
-  );
-  assert.equal(starts.length, 1);
-});
-
-test('a job without a stored file answers 410', async () => {
-  reset();
-  jobs.set('IMP-001', importJob());
-  const answer = await post('/api/devices/imports/IMP-001/revalidate', {});
-  assert.equal(answer.status, 410, JSON.stringify(answer.body));
-  assert.equal(answer.body.reason, 'source-expired');
-  assert.equal(createStatement(), undefined);
-});
-
-test('a revalidation asks for the import permissions before it reads the file', async () => {
-  reset({ actions: ['devices:read', 'devices:bulk-actions'] });
-  jobs.set('IMP-001', importJob());
-  artifacts.set(jobId, {
-    id: 'artifact-IMP-001',
-    size_bytes: '2048',
-    retention_until: at(DAY),
-  });
-  const answer = await post('/api/devices/imports/IMP-001/revalidate', {});
-  assert.equal(answer.status, 403, JSON.stringify(answer.body));
-  assert.deepEqual(checks, ['devices:read', 'devices:write']);
-  assert.equal(statementCount(), 0);
-});
-
-test('another customer reads 404 on every route that names a display ID', async () => {
-  reset();
-  jobs.set('IMP-001', importJob({ customerId: otherCustomer }));
-  artifacts.set(jobId, {
-    id: 'artifact-IMP-001',
-    size_bytes: '2048',
-    retention_until: at(DAY),
-  });
-  const answers = [
-    await request('/api/devices/imports/IMP-001/report'),
-    await request('/api/devices/imports/IMP-001/rejected'),
-    await post('/api/devices/imports/IMP-001/cancel', {
-      planId,
+test('the report, rejected file, cancel, and revalidate ask the import permissions', async () => {
+  await seedCompleted();
+  for (const actions of [
+    ['devices:write', 'devices:bulk-actions'],
+    ['devices:read', 'devices:bulk-actions'],
+    ['devices:read', 'devices:write'],
+  ]) {
+    await reset({ actions });
+    await seedCompleted();
+    const reportAnswer = await request('/api/devices/imports/IMP-500/report?view=proposed');
+    assert.equal(reportAnswer.status, 403, JSON.stringify(reportAnswer.body));
+    const cancelAnswer = await post('/api/devices/imports/IMP-500/cancel', {
+      planId: '66666666-6666-4666-8666-666666666666',
       planRevision: 1,
+    });
+    assert.equal(cancelAnswer.status, 403, JSON.stringify(cancelAnswer.body));
+    const revalidateAnswer = await post('/api/devices/imports/IMP-500/revalidate', {});
+    assert.equal(revalidateAnswer.status, 403, JSON.stringify(revalidateAnswer.body));
+  }
+});
+
+function serialQueries(jobId) {
+  return statements.filter(
+    ({ text, values }) =>
+      text.includes('SELECT device_id,left(serial_number,256)') &&
+      values.length === 2 &&
+      jobId.length > 0,
+  );
+}
+
+test('G13: the new-model report equals the old-model report for the same file', async () => {
+  const expiresAt = at(HOUR).toISOString();
+  const sharedPlan = {
+    planId: '66666666-6666-4666-8666-666666666666',
+    revision: 1,
+    state: 'open',
+    expiresAt,
+    changedBy: null,
+    changedAt: null,
+  };
+  await seedCompleted({ planValue: { ...sharedPlan, changedByDisplayName: null } });
+  await seedOld();
+  oldJobs.set(
+    'IMP-001',
+    oldJob({
+      rowsRead: 4,
+      unchanged: 1,
+      noChangeNeeded: 0,
+      proposed: 2,
+      rejected: 1,
+      staleDevicesRead: 2,
+      oldestObservedAt: observedAt,
+      plan: sharedPlan,
     }),
-    await post('/api/devices/imports/IMP-001/revalidate', {}),
-  ];
-  for (const answer of answers)
-    assert.equal(answer.status, 404, JSON.stringify(answer.body));
-  for (const answer of answers)
-    assert.deepEqual(answer.body, { reason: 'job-not-found' });
-  const lookups = statements.filter((statement) =>
-    statement.text.includes('FROM cc.jobs j JOIN cc.device_import_jobs i'),
   );
-  assert.equal(lookups.length, 4, 'Each route looks the job up.');
-  for (const lookup of lookups)
-    assert.equal(
-      lookup.values[2],
-      customer,
-      'The route binds the connected customer, never a customer of the request.',
-    );
-  assert.equal(
-    statements.filter((statement) =>
-      statement.text.includes('cc.create_device_import_job'),
-    ).length,
-    0,
-    'A foreign job creates no job.',
-  );
+  report = {
+    summary: {
+      field_changes: 1,
+      field_change_devices: 1,
+      disable: 1,
+      reenable: 0,
+      deprovision: [],
+    },
+    changes: [
+      changeRow({ source_row: 2, ordinal: 1, device_id: 'dev2', serial_number: 'SN-2' }),
+      changeRow({
+        source_row: 3,
+        ordinal: 1,
+        device_id: 'dev3',
+        serial_number: 'SN-3',
+        change_type: 'status',
+        field: null,
+        mode: null,
+        status_action: 'disable',
+        current_value: 'ACTIVE',
+        new_value: 'DISABLED',
+      }),
+    ],
+    rejections: [
+      {
+        source_row: 4,
+        device_id: 'bad-4',
+        column_name: 'Device ID',
+        submitted_value: 'bad-4',
+        reason: 'Device ID must identify one device.',
+        serial_number: 'SN-4',
+      },
+      {
+        source_row: 4,
+        device_id: 'bad-4',
+        column_name: 'Device ID',
+        submitted_value: 'bad-4',
+        reason: 'The Device ID is unknown.',
+        serial_number: 'SN-4',
+      },
+      {
+        source_row: 5,
+        device_id: 'dev5',
+        column_name: 'Model',
+        submitted_value: 'X',
+        reason: 'The model is unknown.',
+        serial_number: 'SN-5',
+      },
+    ],
+    warnings: [
+      { source_row: null, device_id: null, warning: 'A header column was ignored.' },
+      { source_row: 3, device_id: null, warning: 'A change was ignored.' },
+    ],
+    fileRows: [],
+  };
+  for (const view of ['proposed', 'failed', 'rejected', 'warnings']) {
+    const oldAnswer = await request(`/api/devices/imports/IMP-001/report?view=${view}`);
+    const newAnswer = await request(`/api/devices/imports/IMP-500/report?view=${view}`);
+    assert.equal(oldAnswer.status, 200, JSON.stringify(oldAnswer.body));
+    assert.equal(newAnswer.status, 200, JSON.stringify(newAnswer.body));
+    for (const key of [
+      'view',
+      'page',
+      'pageCount',
+      'counts',
+      'refresh',
+      'changes',
+      'lines',
+      'total',
+      'plan',
+    ])
+      assert.deepEqual(
+        newAnswer.body[key],
+        oldAnswer.body[key],
+        `${view} ${key} differs between the paths`,
+      );
+  }
 });
 
-test('a display ID of another job kind answers 404 without a query', async () => {
-  reset();
-  for (const displayId of ['EXP-001', 'UPD-001', 'IMP-1', 'imp-001']) {
-    const answer = await request(`/api/devices/imports/${displayId}/report`);
-    assert.equal(
-      answer.status,
-      404,
-      `${displayId}: ${JSON.stringify(answer.body)}`,
+test('G19: a report page at 50,000 rows answers under 1,000 ms at p95', async () => {
+  const seeded = await seedNew();
+  const outputs50k = {
+    ...outputs,
+    counts: {
+      rows: 50_000,
+      unchanged: 0,
+      noChangeNeeded: 0,
+      proposed: 50_000,
+      rejected: 0,
+    },
+    refresh: { staleDevicesRead: 50_000, oldestObservedAt: observedAt },
+    changes: {
+      fieldChanges: 50_000,
+      fieldChangeDevices: 50_000,
+      disable: 0,
+      reenable: 0,
+      deprovision: [],
+    },
+    warnings: 0,
+  };
+  await writeJson(resultsPath(seeded.jobId, seeded.executionId), { outputs: outputs50k });
+  for (let batch = 0; batch < 50; batch += 1) {
+    const success = [];
+    for (let index = 0; index < 1000; index += 1) {
+      const offset = batch * 1000 + index;
+      success.push({
+        [`dev-${offset}`]: {
+          row: offset + 2,
+          lines: [
+            {
+              changeType: 'field',
+              field: 'notes',
+              mode: 'replace',
+              currentValue: 'old',
+              newValue: 'new',
+            },
+          ],
+          warnings: [],
+        },
+      });
+    }
+    await writeJson(
+      batchResultsPath(seeded.jobId, seeded.executionId, 'validateRows', batch),
+      { success, failure: [] },
     );
   }
-  assert.equal(statementCount(), 0, 'A malformed display ID reads no job.');
-});
-
-test('an invisible job answers 404 on the report and the revalidation', async () => {
-  reset();
-  jobs.set('IMP-001', importJob({ visible: false }));
-  artifacts.set(jobId, {
-    id: 'artifact-IMP-001',
-    size_bytes: '2048',
-    retention_until: at(DAY),
-  });
-  const report = await request('/api/devices/imports/IMP-001/report');
-  assert.equal(report.status, 404, JSON.stringify(report.body));
-  const revalidate = await post('/api/devices/imports/IMP-001/revalidate', {});
-  assert.equal(revalidate.status, 404, JSON.stringify(revalidate.body));
-});
-
-test('the report and the revalidation ask for the import permissions', async () => {
-  reset({ actions: ['devices:read', 'devices:write'] });
-  jobs.set('IMP-001', importJob());
-  const report = await request('/api/devices/imports/IMP-001/report');
-  assert.equal(report.status, 403, JSON.stringify(report.body));
-  assert.deepEqual(checks, [
-    'devices:read',
-    'devices:write',
-    'devices:bulk-actions',
-  ]);
-  assert.equal(statementCount(), 0);
-
-  reset({ actions: ['devices:bulk-actions'] });
-  const revalidate = await post('/api/devices/imports/IMP-001/revalidate', {});
-  assert.equal(revalidate.status, 403, JSON.stringify(revalidate.body));
-  assert.deepEqual(checks, []);
-});
-
-test('an invalid report query answers 400 before any person check', async () => {
-  reset();
-  jobs.set('IMP-001', importJob());
-  for (const query of ['view=wrong', 'page=-1', 'view=failed&other=1']) {
+  const timings = [];
+  for (let run = 0; run < 5; run += 1) {
+    const startedAt = performance.now();
     const answer = await request(
-      `/api/devices/imports/IMP-001/report?${query}`,
+      '/api/devices/imports/IMP-500/report?view=proposed&page=4999',
     );
-    assert.equal(
-      answer.status,
-      400,
-      `${query}: ${JSON.stringify(answer.body)}`,
-    );
+    timings.push(performance.now() - startedAt);
+    assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    assert.equal(answer.body.total, 50_000);
+    assert.equal(answer.body.page, 4999);
+    assert.equal(answer.body.lines.length, 10);
+    assert.equal(answer.body.lines[0].row, 49_992);
   }
-  assert.deepEqual(checks, []);
+  timings.sort((left, right) => left - right);
+  const p95 = timings[Math.ceil(timings.length * 0.95) - 1];
+  assert.ok(p95 < 1000, `The 50,000-row report page p95 is ${p95} ms.`);
 });

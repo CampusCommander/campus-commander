@@ -639,6 +639,131 @@ test('the type keeps the design names of the frame', () => {
   assert.deepEqual(definition.handlers.fetchFromApi.pick({ stale: false }), false);
 });
 
+test('G18: validateRows writes no per-row row to PostgreSQL', async () => {
+  const queries = [];
+  const definition = type({
+    database: {
+      async query(sql, values = []) {
+        queries.push({ sql, values });
+        if (sql.includes('FROM cc.devices'))
+          return {
+            rows: [
+              {
+                device_id: 'dev-1',
+                status: 'ACTIVE',
+                asset_tag: null,
+                annotated_location: null,
+                annotated_user: null,
+                notes: null,
+                org_unit_path: '/School A',
+                last_entity_sync: now,
+                removed_at: null,
+              },
+            ],
+          };
+        return { rows: [] };
+      },
+    },
+  });
+  const handler = definition.handlers.validateRows;
+  assert.equal(typeof handler.sendRound, 'function');
+  const cells = cellRow({ deviceId: 'dev-1', status: 'ACTIVE' });
+  const answer = await handler.sendRound(
+    [{ 'dev-1': { row: 2, cells } }],
+    context(
+      {
+        mode: 'sync-changes',
+        source: { type: 'csv', name: 'a.csv', sizeBytes: 100 },
+      },
+      {
+        step: 'validateRows',
+        result: async (step) =>
+          step === 'fetchFromApi'
+            ? {
+                success: [
+                  { 'dev-1': { status: 'ACTIVE', last_entity_sync: now.toISOString() } },
+                ],
+                failure: [],
+              }
+            : null,
+      },
+    ),
+  );
+  assert.equal(answer.success.length + answer.failure.length, 1);
+  const forbidden = [
+    'store_device_import_lines',
+    'device_import_jobs',
+    'device_import_changes',
+    'device_import_rejections',
+    'device_import_warnings',
+    'cc.artifacts',
+  ];
+  for (const query of queries) {
+    assert.match(query.sql.trim(), /^SELECT/i, query.sql);
+    for (const table of forbidden)
+      assert.equal(query.sql.includes(table), false, query.sql);
+  }
+});
+
+test('G19: the resultItem projection keeps a 50,000-row results.json under 8 MiB', async () => {
+  const definition = type({ database: database() });
+  assert.equal(
+    typeof definition.resultItem,
+    'function',
+    'The type projects every result item before finalize writes results.json.',
+  );
+  const projected = [];
+  for (let index = 0; index < 50_000; index += 1) {
+    projected.push(
+      definition.resultItem({
+        [`dev-${index}`]: {
+          row: index + 2,
+          lines: [
+            {
+              changeType: 'field',
+              field: 'notes',
+              mode: 'replace',
+              currentValue: 'a long current value',
+              newValue: 'a long new value '.repeat(20),
+            },
+          ],
+          warnings: [],
+        },
+      }),
+    );
+  }
+  const document = {
+    status: 'completed',
+    success: projected,
+    failure: [],
+    outputs: {
+      mode: 'sync-changes',
+      counts: {
+        rows: 50_000,
+        unchanged: 0,
+        noChangeNeeded: 0,
+        proposed: 50_000,
+        rejected: 0,
+      },
+      refresh: { staleDevicesRead: 0, oldestObservedAt: null },
+      changes: {
+        fieldChanges: 50_000,
+        fieldChangeDevices: 50_000,
+        disable: 0,
+        reenable: 0,
+        deprovision: [],
+      },
+      warnings: 0,
+      refusal: null,
+      source: { name: 'a.csv', sizeBytes: 100, mode: 'sync-changes' },
+    },
+  };
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(document), 'utf8') < 8 * 1024 * 1024,
+    'results.json stays under 8 MiB.',
+  );
+});
+
 let failed = 0;
 for (const { name, body } of tests) {
   try {

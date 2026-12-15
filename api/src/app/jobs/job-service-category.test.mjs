@@ -241,7 +241,6 @@ for (const [label, failure] of [
 test('a recovery start of a category job starts its own flow', async () => {
   const database = databaseOf([
     ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
-    ['SELECT cc.recover_device_file_jobs', () => [{ result: { failed: [] } }]],
     [
       'SELECT cc.recover_user_schema_change_jobs',
       () => [{ result: { starts: [admitted()] } }],

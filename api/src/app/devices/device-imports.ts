@@ -6,13 +6,14 @@ import {
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
 import * as z from 'zod';
 import {
   DEVICE_ACTION_PERMISSIONS,
+  DEVICE_EDIT_TEMPLATE_COLUMNS,
   DEVICE_EDIT_TEMPLATE_HEADERS,
   DEVICE_IMPORT_NOT_RUN_TEXTS,
   DEVICE_IMPORT_REPORT_PAGE_SIZE,
+  createCsvReader,
   createCsvWriter,
   deprovisionReasonSchema,
   deviceEditEscapeCell,
@@ -25,14 +26,20 @@ import {
   deviceImportReceiptSchema,
   deviceImportReportLineSchema,
   deviceImportReportSchema,
+  deviceStatusActionSchema,
+  deviceUpdateFieldSchema,
   googleDriveImportReceiptSchema,
   isAuthorized,
   jobImportPlanSchema,
+  matchDeviceEditHeaders,
   type Action,
+  type CsvRecord,
   type DeviceDriveSourceType,
+  type DeviceEditColumnKey,
   type DeviceImportChange,
   type DeviceImportChangeSummary,
   type DeviceImportCounts,
+  type DeviceImportMode,
   type DeviceImportPlanCancelAnswer,
   type DeviceImportPlanCancelRequest,
   type DeviceImportReceipt,
@@ -50,10 +57,27 @@ import {
   type JobPerson,
   type SessionResponse,
 } from '@campus/application-contracts';
-import type { StagedUpload } from '../storage/storage.service';
 import type { JobDetailReads } from '../jobs/job-detail-reads';
-import { logSwallowedError } from '../error-log';
 import { measuredAt } from './device-updates';
+import {
+  JobFileNotFoundError,
+  batchResultsPath,
+  jobConfigPath,
+  uploadPath,
+  type JobFileStore,
+} from '@campus/job-files';
+import {
+  DefiniteOrchestrationUnavailable,
+  MAXIMUM_JOB_RESULTS_BYTES,
+  type JobCreation,
+  type JobStart,
+  type JobStartInput,
+} from '../jobs/job-start';
+import {
+  maximumJobConfigBytes,
+  readExecutionImportOutputs,
+  type ExecutionImportOutputs,
+} from '../jobs/job-execution-reads';
 
 /**
  * The API side of one validation job
@@ -114,13 +138,46 @@ export interface ImportsDatabase {
   /** One transaction of the import routes. Execute runs every step of section 7 in it. */
   transaction<T>(run: (client: QueryClient) => Promise<T>): Promise<T>;
 }
-export interface ImportsStorage {
-  stageUpload(source: AsyncIterable<Buffer>): Promise<StagedUpload>;
-  discardUpload(descriptor: {
-    artifactId: string;
-    attemptId: string;
-  }): Promise<unknown>;
+/** The job file store calls of the import routes (design 5.1 and 5.6). */
+export type ImportFiles = Pick<
+  JobFileStore,
+  'openRead' | 'readJson' | 'exists' | 'write'
+>;
+
+/**
+ * The production job file store, built on demand. The store opens its root on the first call, so an
+ * API instance without a configured artifacts location still starts, and only the import call that
+ * needs the store fails (503 `storage-unavailable`).
+ */
+export function importFiles(
+  location: string,
+  store: (location: string) => Promise<JobFileStore>,
+): ImportFiles {
+  let opened: Promise<JobFileStore> | undefined;
+  const current = (): Promise<JobFileStore> => {
+    opened ??= store(location).catch((error: unknown) => {
+      opened = undefined;
+      throw error;
+    });
+    return opened;
+  };
+  return {
+    openRead: async (path) => (await current()).openRead(path),
+    readJson: async (path, maxBytes) => (await current()).readJson(path, maxBytes),
+    exists: async (path) => (await current()).exists(path),
+    write: async (path, source, maxBytes) =>
+      (await current()).write(path, source, maxBytes),
+  };
 }
+
+/** The start seam of the import routes: the job row, the jobConfig, and the Kestra start. */
+export type ImportsStart = Pick<JobStart, 'create' | 'launch'>;
+
+/** The import type of the job execution pattern (design 7.2 row `deviceImportValidate`). */
+export const IMPORT_JOB_TYPE = 'deviceImportValidate';
+
+/** The upload cap that the card keeps (owner answer 1). The route enforces it on the stream. */
+export const MAXIMUM_IMPORT_BYTES = 1 << 30;
 
 /** The facts of one Drive import source, as the route stores them (design section 7). */
 export interface DeviceImportDriveSource {
@@ -143,14 +200,6 @@ export interface ImportsDrive {
     current: DeviceSyncState,
     request: GoogleDriveImportRequest,
   ): Promise<DeviceImportDriveSource>;
-}
-export interface ImportsOrchestration {
-  startDeviceImport(input: {
-    customerId: string;
-    jobId: string;
-    leaseId: string;
-    correlationId: string;
-  }): Promise<string>;
 }
 
 /** One rejected-rows CSV file, ready to stream. */
@@ -177,14 +226,24 @@ const jobSql = `SELECT j.job_id,j.display_id,j.status,i.mode,i.source_name,i.sou
   LEFT JOIN cc.application_principals p ON p.id=i.plan_changed_by
   WHERE j.customer_id=$3 AND j.display_id=$4 AND j.kind='device-import'`;
 
-/** The newest ready artifact of one job. The upload links it there; a revalidation moves it. */
-const sourceArtifactSql = `SELECT a.id,a.size_bytes FROM cc.artifacts a
-  WHERE a.job_id=$1::text AND a.publication_state='ready' ORDER BY a.created_at DESC LIMIT 1`;
+/**
+ * The header of one visible job of the connected customer in the job execution pattern (040). The
+ * type tells the new-model path from the old one.
+ */
+const jobHeaderSql = `SELECT j.job_id,j.display_id,j.type,j.action,j.status,
+  cc.job_visible($3,$4,$1,j.requested_by) AS visible
+  FROM cc.jobs j WHERE j.customer_id=$1 AND j.display_id=$2 AND j.kind='device-import'`;
 
-/** One job and the uploaded file that the same transaction links to it (design section 6). A Drive
- * source names its file, its tab, and its subject instead of an artifact. */
-const createImportSql =
-  'SELECT cc.create_device_import_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) AS result';
+/** The report, plan, and execution facts of one new-model validation job (migration 047). */
+const readImportJobSql = 'SELECT cc.read_import_job($1,$2,$3,$4) AS result';
+
+/** The plan cancel of one new-model validation job (migration 047). */
+const cancelImportPlanSql =
+  'SELECT cc.cancel_import_plan($1,$2,$3,$4,$5,$6) AS result';
+
+/** The serial numbers of the devices on one page of the proposed view. */
+const importDeviceSerialSql = `SELECT device_id,left(serial_number,256) AS serial_number
+  FROM cc.devices WHERE customer_id=$1 AND device_id=ANY($2::text[])`;
 
 const cancelPlanSql =
   'SELECT cc.cancel_device_import_plan($1,$2,$3,$4,$5,$6) AS result';
@@ -296,25 +355,171 @@ export function deviceImportUploadInput(
   return parsed.data;
 }
 
-/** The outcomes of `cc.create_device_import_job` that create no job (017-jobs.sql). */
-const CREATE_REFUSALS: readonly string[] = [
-  'forbidden',
-  'connection-changed',
-  'artifact-unavailable',
-];
+/** The jobConfig source of a new-model job, as the routes read it. */
+interface ImportSourceOptions {
+  type: string;
+  path?: string;
+  name: string;
+  sizeBytes: number | null;
+}
 
-/** Map one create-function outcome to the status and code of the route. */
-export function deviceImportFunctionError(
-  result: Record<string, unknown>,
-): never {
-  const outcome = String(result['outcome']);
-  if (outcome === 'forbidden')
-    throw new ForbiddenException('This action requires additional permission.');
-  if (outcome === 'connection-changed')
-    throw new ConflictException({ reason: 'connection-changed' });
-  if (outcome === 'artifact-unavailable')
-    throw new GoneException({ reason: 'source-expired' });
-  throw new Error(`The device import function returned ${outcome}.`);
+/** Parse the source block of a new-model jobConfig. A malformed source answers 503. */
+function sourceOf(options: Readonly<Record<string, unknown>>): ImportSourceOptions {
+  const parsed = z
+    .object({
+      type: z.string().min(1),
+      path: z.string().min(1).optional(),
+      name: z.string().min(1),
+      sizeBytes: z.number().int().min(0).nullable(),
+    })
+    .safeParse(options['source']);
+  if (!parsed.success)
+    throw new ServiceUnavailableException({ reason: 'job-store-unavailable' });
+  return parsed.data;
+}
+
+/** The stored facts of one new-model import job as `cc.read_import_job` answers them. */
+const readImportJobSchema = z.object({
+  jobId: z.uuid(),
+  displayId: z.string(),
+  visible: z.literal(true),
+  action: z.string(),
+  execution: z
+    .object({
+      executionId: z.uuid(),
+      status: z.string(),
+      finishedAt: z.unknown(),
+    })
+    .nullable(),
+  plan: z
+    .object({
+      planId: z.uuid(),
+      revision: z.number().int(),
+      state: z.string(),
+      expiresAt: z.unknown(),
+      changedBy: z.uuid().nullable(),
+      changedByDisplayName: z.string().nullable(),
+      changedAt: z.unknown(),
+    })
+    .nullable(),
+});
+type StoredImportJob = z.infer<typeof readImportJobSchema>;
+
+/** One rejection reason of the parse or compare pass. */
+const rejectionReasonSchema = z.object({
+  column: z.string().min(1).nullable(),
+  submittedValue: z.string().nullable(),
+  reason: z.string().min(1),
+});
+type RejectionReasonValue = z.infer<typeof rejectionReasonSchema>;
+
+/** One change line of a compared row, as `validateRows` writes it. */
+const changeLineSchema = z.object({
+  changeType: z.enum(['field', 'status']),
+  field: deviceUpdateFieldSchema.optional(),
+  mode: z.enum(['replace', 'clear', 'move']).optional(),
+  action: deviceStatusActionSchema.optional(),
+  reason: z.string().nullable().optional(),
+  currentValue: z.string().nullable(),
+  newValue: z.string().nullable(),
+});
+type ChangeLineValue = z.infer<typeof changeLineSchema>;
+
+/** The parse-pass entry of `readSource` (worker/src/device-import-steps.ts). */
+const sourceEntrySchema = z.object({
+  rows: z.number().int().min(0),
+  unchanged: z.number().int().min(0),
+  rejected: z.array(
+    z.object({
+      row: z.number().int().min(2),
+      deviceIdCell: z.string(),
+      reasons: z.array(rejectionReasonSchema),
+    }),
+  ),
+  warnings: z.array(
+    z.object({
+      row: z.number().int().nullable(),
+      deviceId: z.string().nullable(),
+      warning: z.string(),
+    }),
+  ),
+});
+type SourceEntryValue = z.infer<typeof sourceEntrySchema>;
+
+/** One success item of `validateRows` batchResults. */
+const validateSuccessSchema = z.object({
+  row: z.number().int().min(2),
+  lines: z.array(changeLineSchema),
+  warnings: z.array(z.string()),
+  read: z.boolean().optional(),
+  observedAt: z.string().nullable().optional(),
+});
+
+/** One failure item of `validateRows` batchResults. */
+const validateFailureSchema = z.object({
+  error: z.literal('row-rejected'),
+  row: z.number().int().min(2),
+  reasons: z.array(rejectionReasonSchema),
+  read: z.boolean().optional(),
+  observedAt: z.string().nullable().optional(),
+});
+
+/** One batchResults file of `validateRows`. */
+const validateBatchSchema = z.object({
+  success: z.array(z.record(z.string(), validateSuccessSchema)),
+  failure: z.array(z.record(z.string(), validateFailureSchema)),
+});
+
+/** One compared change line, as the report schema shows it. */
+function changeOfLine(line: ChangeLineValue): DeviceImportChange {
+  if (line.changeType === 'field') {
+    if (line.field === undefined)
+      throw new Error('A field change line names no field.');
+    return {
+      type: 'field',
+      field: line.field,
+      operation: line.mode ?? 'replace',
+      currentValue: line.currentValue,
+      newValue: line.newValue,
+    };
+  }
+  if (line.action === undefined)
+    throw new Error('A status change line names no action.');
+  const reason = line.reason ?? null;
+  return {
+    type: 'status',
+    action: line.action,
+    reason: reason === null ? null : deprovisionReasonSchema.parse(reason),
+    currentValue: line.currentValue,
+    newValue: line.newValue,
+  };
+}
+
+/** The ten template cells of one source row from the stored upload file. */
+function templateCellsOf(
+  record: CsvRecord,
+  mapping: ReadonlyMap<DeviceEditColumnKey, number>,
+): string[] {
+  return DEVICE_EDIT_TEMPLATE_COLUMNS.map((column) => {
+    const index = mapping.get(column.key);
+    return index === undefined ? '' : (record.cells[index] ?? '');
+  });
+}
+
+/** The serial number of one rejected row, from its stored template cells (old SQL `[2]`). */
+function serialNumberOf(cells: readonly string[] | undefined): string | null {
+  if (cells === undefined || cells.length < 2) return null;
+  return deviceEditUnescapeCell(String(cells[1] ?? '').slice(0, 256));
+}
+
+/** The count of proposed change lines in a change summary. */
+function changeLineCount(summary: DeviceImportChangeSummary): number {
+  return (
+    summary.fieldChanges +
+    summary.disable +
+    summary.reenable +
+    summary.deprovision.reduce((sum, entry) => sum + entry.devices, 0)
+  );
 }
 
 /** One proposed change of a report line (design section 1). */
@@ -408,23 +613,23 @@ export async function importPlanAnswer(
 
 export class DeviceImports {
   private readonly database: ImportsDatabase;
-  private readonly storage: ImportsStorage;
-  private readonly orchestration: ImportsOrchestration;
+  private readonly files: ImportFiles;
+  private readonly start: ImportsStart;
   private readonly drive: ImportsDrive;
   private readonly reportReads: DeviceImportReportReads;
   private readonly clock: () => number;
 
   constructor(
     database: ImportsDatabase,
-    storage: ImportsStorage,
-    orchestration: ImportsOrchestration,
+    files: ImportFiles,
+    start: ImportsStart,
     drive: ImportsDrive,
     reportReads: DeviceImportReportReads,
     clock: () => number = () => Date.now(),
   ) {
     this.database = database;
-    this.storage = storage;
-    this.orchestration = orchestration;
+    this.files = files;
+    this.start = start;
     this.drive = drive;
     this.reportReads = reportReads;
     this.clock = clock;
@@ -452,6 +657,31 @@ export class DeviceImports {
    * Resolve the named job of the connected customer that the caller may see. Another customer's
    * display ID, an invisible job, and a display ID of another kind all read as a missing job.
    */
+  /**
+   * The row of one visible job in the job execution pattern (040). The type tells the new-model
+   * path from the old one, and `config_path` names the jobConfig of a new-model job.
+   */
+  private async jobHeader(
+    session: SessionResponse,
+    current: DeviceSyncState,
+    displayId: string,
+  ): Promise<Record<string, unknown>> {
+    if (!importDisplayId.test(displayId))
+      throw new NotFoundException({ reason: 'job-not-found' });
+    const row = (
+      await this.database.connection.query(jobHeaderSql, [
+        current.customerId,
+        displayId,
+        session.identity.id,
+        session.identity.permissionVersion,
+      ])
+    ).rows[0];
+    if (!row || row['visible'] === false)
+      throw new NotFoundException({ reason: 'job-not-found' });
+    return row;
+  }
+
+  /** The old-model detail row of one visible import job. */
   private async namedJob(
     session: SessionResponse,
     current: DeviceSyncState,
@@ -479,11 +709,225 @@ export class DeviceImports {
       throw new ConflictException({ reason: 'report-not-ready', status });
   }
 
+  /** The jobConfig options of one new-model job. */
+  private async optionsOf(
+    jobId: string,
+  ): Promise<Readonly<Record<string, unknown>>> {
+    let config: unknown;
+    try {
+      config = await this.files.readJson(
+        jobConfigPath(jobId),
+        maximumJobConfigBytes,
+      );
+    } catch (error) {
+      throw this.storeFault(error);
+    }
+    if (typeof config !== 'object' || config === null)
+      throw new ServiceUnavailableException({ reason: 'job-store-unavailable' });
+    const options = (config as Record<string, unknown>)['options'];
+    return typeof options === 'object' && options !== null
+      ? (options as Record<string, unknown>)
+      : {};
+  }
+
+  /** Map a job file read fault to the 503 of the routes. */
+  private storeFault(error: unknown): ServiceUnavailableException {
+    if (error instanceof ServiceUnavailableException) return error;
+    return new ServiceUnavailableException(
+      { reason: 'job-store-unavailable' },
+      { cause: error },
+    );
+  }
+
+  /** The stored facts of one new-model validation job, with the visibility check. */
+  private async readImportJob(
+    session: SessionResponse,
+    current: DeviceSyncState,
+    displayId: string,
+  ): Promise<StoredImportJob> {
+    const raw = (
+      await this.database.connection.query(readImportJobSql, [
+        session.identity.id,
+        session.identity.permissionVersion,
+        current.customerId,
+        displayId,
+      ])
+    ).rows[0]?.['result'];
+    if (raw === null || raw === undefined)
+      throw new NotFoundException({ reason: 'job-not-found' });
+    const parsed = readImportJobSchema.safeParse(raw);
+    if (!parsed.success) throw this.storeFault(parsed.error);
+    return parsed.data;
+  }
+
+  /** The report status of one new-model validation job, or 409 before the report exists. */
+  private newReportStatus(job: StoredImportJob): {
+    status: string;
+    executionId: string;
+  } {
+    const status = job.execution?.status ?? 'accepted';
+    if (!REPORT_STATUSES.includes(status))
+      throw new ConflictException({ reason: 'report-not-ready', status });
+    if (!job.execution) throw new ConflictException({ reason: 'report-not-ready', status });
+    return { status, executionId: job.execution.executionId };
+  }
+
+  /** The `outputs` block of one completed execution. */
+  private async outputsOf(
+    jobId: string,
+    executionId: string,
+    status: string,
+  ): Promise<ExecutionImportOutputs> {
+    try {
+      const outputs = await readExecutionImportOutputs(
+        this.files,
+        jobId,
+        executionId,
+        status,
+      );
+      if (outputs === null) throw new Error('The results file holds no outputs.');
+      return outputs;
+    } catch (error) {
+      throw this.storeFault(error);
+    }
+  }
+
+  /** The parse-pass entry of `readSource`. */
+  private async sourceEntryOf(
+    jobId: string,
+    executionId: string,
+  ): Promise<SourceEntryValue> {
+    let document: unknown;
+    try {
+      document = await this.files.readJson(
+        batchResultsPath(jobId, executionId, 'readSource', 0),
+        MAXIMUM_JOB_RESULTS_BYTES,
+      );
+    } catch (error) {
+      throw this.storeFault(error);
+    }
+    const parsed = z
+      .object({
+        success: z.array(z.record(z.string(), sourceEntrySchema)),
+      })
+      .safeParse(document);
+    const entry = parsed.success
+      ? parsed.data.success.map((item) => item['upload.csv'])[0]
+      : undefined;
+    if (entry === undefined) throw this.storeFault(new Error('missing readSource entry'));
+    return entry;
+  }
+
+  /** One batchResults file of `validateRows`, or null when the batch wrote none. */
+  private async validateBatchOf(
+    jobId: string,
+    executionId: string,
+    batch: number,
+  ): Promise<z.infer<typeof validateBatchSchema> | null> {
+    let document: unknown;
+    try {
+      document = await this.files.readJson(
+        batchResultsPath(jobId, executionId, 'validateRows', batch),
+        MAXIMUM_JOB_RESULTS_BYTES,
+      );
+    } catch (error) {
+      if (error instanceof JobFileNotFoundError) return null;
+      throw this.storeFault(error);
+    }
+    const parsed = validateBatchSchema.safeParse(document);
+    if (!parsed.success) throw this.storeFault(parsed.error);
+    return parsed.data;
+  }
+
+  /** The mode and the stored upload path of one new-model job. */
+  private async sourceInfoOf(jobId: string): Promise<{
+    mode: DeviceImportMode;
+    path: string;
+  }> {
+    const options = await this.optionsOf(jobId);
+    const source = sourceOf(options);
+    return {
+      mode: deviceImportModeSchema.parse(options['mode']),
+      path: source.path ?? uploadPath(jobId),
+    };
+  }
+
   /**
-   * Stream the uploaded file into the store and create the job (design sections 4 and 6). The store
-   * computes the size and the SHA-256 while it writes, so the body is never held. The create
-   * function links the staged artifact to the new job in its own transaction, and the flow starts
-   * after the commit.
+   * Stream the stored upload file and yield either the requested rows (with their ten template
+   * cells) or every row. A missing file or an unreadable body answers 503.
+   */
+  private async *uploadRows(
+    jobId: string,
+    wanted?: ReadonlySet<number>,
+  ): AsyncGenerator<{ row: number; cells: string[] }> {
+    const info = await this.sourceInfoOf(jobId);
+    let stream: AsyncIterable<Buffer>;
+    try {
+      stream = await this.files.openRead(info.path);
+    } catch (error) {
+      throw this.storeFault(error);
+    }
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    const reader = createCsvReader();
+    let mapping: Map<DeviceEditColumnKey, number> | null = null;
+    const decode = (chunk: Uint8Array | undefined): string => {
+      try {
+        return chunk === undefined
+          ? decoder.decode()
+          : decoder.decode(chunk, { stream: true });
+      } catch (error) {
+        throw this.storeFault(error);
+      }
+    };
+    const out: { row: number; cells: string[] }[] = [];
+    const feed = (records: readonly CsvRecord[]): void => {
+      for (const record of records) {
+        if (mapping === null) {
+          const match = matchDeviceEditHeaders(record.cells, info.mode);
+          if (!match.ok)
+            throw this.storeFault(new Error('The stored upload header is invalid.'));
+          mapping = new Map(
+            match.match.columns.map((column) => [column.key, column.index]),
+          );
+          continue;
+        }
+        if (wanted !== undefined && !wanted.has(record.row)) continue;
+        out.push({ row: record.row, cells: templateCellsOf(record, mapping) });
+      }
+    };
+    for await (const chunk of stream) {
+      feed(reader.push(decode(chunk)));
+      for (const row of out.splice(0)) yield row;
+    }
+    feed([...reader.push(decode(undefined)), ...reader.end()]);
+    for (const row of out.splice(0)) yield row;
+  }
+
+  /** The serial numbers of the devices on one page, keyed by device ID. */
+  private async serialNumbersOf(
+    customerId: string,
+    deviceIds: readonly string[],
+  ): Promise<Map<string, string | null>> {
+    if (deviceIds.length === 0) return new Map();
+    const rows = (
+      await this.database.connection.query(importDeviceSerialSql, [
+        customerId,
+        [...new Set(deviceIds)],
+      ])
+    ).rows;
+    return new Map(
+      rows.map((row) => [
+        String(row['device_id']),
+        typeof row['serial_number'] === 'string' ? row['serial_number'] : null,
+      ]),
+    );
+  }
+
+  /**
+   * Create the job row, stream the upload to its own file, and start the flow (owner answer 1 and
+   * scope item 1). The row comes first, so a refused person writes no file. A store fault removes
+   * the accepted row and answers 503. A definite start refusal removes it too (owner answer 3). An
+   * uncertain start keeps the row, and the flow tick fails it with `interrupted`.
    */
   async upload(
     session: SessionResponse,
@@ -492,30 +936,66 @@ export class DeviceImports {
     body: AsyncIterable<Buffer>,
     correlationId: string,
   ): Promise<DeviceImportReceipt> {
-    let staged: StagedUpload;
-    try {
-      staged = await this.storage.stageUpload(body);
-    } catch {
-      throw new ServiceUnavailableException({ reason: 'storage-unavailable' });
-    }
-    return this.createImport(
+    const source = {
+      type: 'csv' as const,
+      name: input.name,
+      sizeBytes: null as number | null,
+    };
+    const start = this.startInput(
       session,
       current,
-      {
-        mode: input.mode,
-        name: input.name,
-        sizeBytes: staged.sizeBytes,
-        artifactId: staged.artifactId,
-      },
+      input.mode,
+      { ...source },
       correlationId,
-      staged,
     );
+    const creation = await this.start.create(this.database.connection, start);
+    let sizeBytes: number;
+    try {
+      const written = await this.files.write(
+        uploadPath(creation.jobId),
+        body,
+        MAXIMUM_IMPORT_BYTES,
+      );
+      sizeBytes = written.sizeBytes;
+    } catch {
+      await this.abandon(
+        creation.jobId,
+        session.identity.id,
+        session.identity.permissionVersion,
+        current.customerId,
+      );
+      throw new ServiceUnavailableException({ reason: 'storage-unavailable' });
+    }
+    await this.launchJob(
+      creation,
+      {
+        ...start,
+        options: {
+          ...start.options,
+          source: {
+            ...source,
+            path: uploadPath(creation.jobId),
+            sizeBytes,
+          },
+        },
+      },
+      session,
+      current,
+    );
+    return deviceImportReceiptSchema.parse({
+      jobId: creation.jobId,
+      displayId: creation.displayId,
+      status: 'accepted',
+      mode: input.mode,
+      name: input.name,
+      sizeBytes,
+    });
   }
 
   /**
-   * Revalidate the stored file of a named job (state 19). The new job carries the requester of the
-   * request, the mode and the file of the named job, and the status permissions that the requester
-   * holds now. A job whose file row is gone answers 410.
+   * Revalidate the stored file of a named job (state 19). A new-model job points the new
+   * jobConfig at the old source path; its file stays where the first job wrote it. A job of the
+   * old model, or a new-model job without its upload, answers 410 `source-expired`.
    */
   async revalidate(
     session: SessionResponse,
@@ -523,30 +1003,39 @@ export class DeviceImports {
     displayId: string,
     correlationId: string,
   ): Promise<DeviceImportReceipt> {
-    const job = await this.namedJob(session, current, displayId);
-    const artifact = (
-      await this.database.connection.query(sourceArtifactSql, [
-        String(job['job_id']),
-      ])
-    ).rows[0];
-    if (!artifact) throw new GoneException({ reason: 'source-expired' });
-    return this.createImport(
-      session,
-      current,
-      {
-        mode: deviceImportModeSchema.parse(job['mode']),
-        name: String(job['source_name']),
-        sizeBytes: Number(job['source_size_bytes']),
-        artifactId: String(artifact['id']),
-      },
-      correlationId,
-    );
+    const job = await this.jobHeader(session, current, displayId);
+    if (String(job['type']) !== IMPORT_JOB_TYPE)
+      throw new GoneException({ reason: 'source-expired' });
+    const jobId = String(job['job_id']);
+    const options = await this.optionsOf(jobId);
+    const stored = sourceOf(options);
+    const path = stored.path ?? uploadPath(jobId);
+    if (!(await this.files.exists(path)))
+      throw new GoneException({ reason: 'source-expired' });
+    const mode = deviceImportModeSchema.parse(options['mode']);
+    const source = {
+      type: 'csv' as const,
+      path,
+      name: stored.name,
+      sizeBytes: stored.sizeBytes,
+    };
+    const start = this.startInput(session, current, mode, source, correlationId);
+    const creation = await this.start.create(this.database.connection, start);
+    await this.launchJob(creation, start, session, current);
+    return deviceImportReceiptSchema.parse({
+      jobId: creation.jobId,
+      displayId: creation.displayId,
+      status: 'accepted',
+      mode,
+      name: stored.name,
+      sizeBytes: stored.sizeBytes,
+    });
   }
 
   /**
-   * Create one validation job from a Drive source (design section 7). The route has already checked
-   * the import permissions and read the source facts. The job takes the file name and the size from
-   * Drive, and it links no artifact.
+   * Create one validation job from a Drive source (design section 7). The route read the source
+   * facts first. The jobConfig names the Drive file, the tab, and the subject; the worker writes the
+   * rows to `upload.csv` in the job folder.
    */
   async driveImport(
     session: SessionResponse,
@@ -561,118 +1050,101 @@ export class DeviceImports {
       current,
       input,
     );
-    const receipt = await this.createJob(
-      current.customerId,
-      [
-        session.identity.id,
-        session.identity.permissionVersion,
-        current.customerId,
-        input.mode,
-        source.sourceType,
-        source.name,
-        source.sizeBytes,
-        this.statusPermissions(session, current),
-        correlationId,
-        null,
-        input.fileId,
-        input.tabId,
-        source.tabTitle,
-        source.subject,
-      ],
+    const start = this.startInput(
+      session,
+      current,
+      input.mode,
+      {
+        type: source.sourceType,
+        name: source.name,
+        sizeBytes: source.sizeBytes,
+        fileId: input.fileId,
+        tabId: input.tabId,
+        tabTitle: source.tabTitle,
+        driveSubject: source.subject,
+      },
       correlationId,
     );
+    const creation = await this.start.create(this.database.connection, start);
+    await this.launchJob(creation, start, session, current);
     return googleDriveImportReceiptSchema.parse({
-      jobId: receipt['jobId'],
-      displayId: receipt['displayId'],
-      status: receipt['status'],
-      mode: receipt['mode'],
-      name: receipt['name'],
+      jobId: creation.jobId,
+      displayId: creation.displayId,
+      status: 'accepted',
+      mode: input.mode,
+      name: source.name,
       sourceType: source.sourceType,
       tabTitle: source.tabTitle,
     });
   }
 
-  /** Create one job from one stored file and start its flow. */
-  private async createImport(
+  /** The one start input of the three import routes. The job data stays empty. */
+  private startInput(
     session: SessionResponse,
     current: DeviceSyncState,
-    source: {
-      mode: string;
-      name: string;
-      sizeBytes: number;
-      artifactId: string;
-    },
+    mode: string,
+    source: Readonly<Record<string, unknown>>,
     correlationId: string,
-    discard?: StagedUpload,
-  ): Promise<DeviceImportReceipt> {
-    return deviceImportReceiptSchema.parse(
-      await this.createJob(
-        current.customerId,
-        [
-          session.identity.id,
-          session.identity.permissionVersion,
-          current.customerId,
-          source.mode,
-          'csv',
-          source.name,
-          source.sizeBytes,
-          this.statusPermissions(session, current),
-          correlationId,
-          source.artifactId,
-          null,
-          null,
-          null,
-          null,
-        ],
-        correlationId,
-        discard,
-      ),
-    );
+  ): JobStartInput {
+    return {
+      session,
+      customerId: current.customerId,
+      type: IMPORT_JOB_TYPE,
+      options: {
+        mode,
+        source,
+        statusPermissions: this.statusPermissions(session, current),
+      },
+      data: { devices: [] },
+      targetCount: null,
+      action: mode,
+      targetOrgUnitPaths: null,
+      correlationId,
+    };
   }
 
   /**
-   * Run the create function, map a refusal, and start the flow of the created job. A known refusal
-   * creates no job, so a staged upload goes with it. An outcome that the route cannot read may hide
-   * a committed job, and that file stays.
+   * Write the jobConfig and start the flow (scope item 6, as 9a does). A definite refusal removes
+   * the row; an uncertain start keeps it and answers its 503 so the flow tick fails it later.
    */
-  private async createJob(
-    customerId: string,
-    values: unknown[],
-    correlationId: string,
-    discard?: StagedUpload,
-  ): Promise<Record<string, unknown>> {
-    const result = (
-      await this.database.connection.query(createImportSql, values)
-    ).rows[0]?.['result'] as Record<string, unknown> | undefined;
-    // A lost or unrecognized answer is not a refusal: the create transaction may have committed,
-    // and the job then owns the file. The link sets no reference count. A file that no job linked
-    // stays, because every file is kept indefinitely (design section 5.2).
-    if (!result)
-      throw new Error('The device import function returned no result.');
-    if (result['outcome'] !== 'created') {
-      if (CREATE_REFUSALS.includes(String(result['outcome'])))
-        await this.discard(discard);
-      deviceImportFunctionError(result);
+  private async launchJob(
+    creation: JobCreation,
+    start: JobStartInput,
+    session: SessionResponse,
+    current: DeviceSyncState,
+  ): Promise<void> {
+    try {
+      await this.start.launch(creation, start);
+    } catch (error) {
+      if (error instanceof DefiniteOrchestrationUnavailable)
+        await this.abandon(
+          creation.jobId,
+          session.identity.id,
+          session.identity.permissionVersion,
+          current.customerId,
+        );
+      throw error;
     }
-    const receipt = result['receipt'] as Record<string, unknown>;
-    // A lost start is a lost run, which `cc.recover_device_file_jobs` fails with `interrupted`
-    // (design section 5). The job stands either way, so the person still reaches its page.
-    await this.orchestration
-      .startDeviceImport({
-        customerId,
-        jobId: String(receipt['jobId']),
-        leaseId: randomUUID(),
-        correlationId,
-      })
-      .catch((failure: unknown) =>
-        logSwallowedError('DeviceImports', failure, correlationId),
-      );
-    return receipt;
   }
 
-  /** Remove one staged upload that a refused request leaves behind. */
-  private async discard(staged: StagedUpload | undefined): Promise<void> {
-    if (staged) await this.storage.discardUpload(staged).catch(() => undefined);
+  /**
+   * Remove the accepted row of a definite start refusal (owner answer 3). The call keeps the
+   * original 503 when the cleanup itself fails.
+   */
+  private async abandon(
+    jobId: string,
+    actorId: string,
+    permissionVersion: number,
+    customerId: string,
+  ): Promise<void> {
+    try {
+      await this.database.connection.query(
+        'SELECT cc.abandon_job($1::uuid,$2::integer,$3::text,$4::uuid) AS result',
+        [actorId, permissionVersion, customerId, jobId],
+      );
+    } catch {
+      // The start fault is the answer. A kept row still names the job that failed to start.
+    }
   }
 
   /** The report of one view and page (design sections 1 and 8). */
@@ -682,6 +1154,9 @@ export class DeviceImports {
     displayId: string,
     query: DeviceImportReportQuery,
   ): Promise<DeviceImportReport> {
+    const header = await this.jobHeader(session, current, displayId);
+    if (String(header['type']) === IMPORT_JOB_TYPE)
+      return await this.newReport(session, current, displayId, query);
     const job = await this.namedJob(session, current, displayId);
     this.requireReport(job);
     const jobId = String(job['job_id']);
@@ -743,6 +1218,370 @@ export class DeviceImports {
       total,
       plan: this.plan(job),
     });
+  }
+
+  /** The report of one new-model validation job, from its results and step files. */
+  private async newReport(
+    session: SessionResponse,
+    current: DeviceSyncState,
+    displayId: string,
+    query: DeviceImportReportQuery,
+  ): Promise<DeviceImportReport> {
+    const job = await this.readImportJob(session, current, displayId);
+    const { status, executionId } = this.newReportStatus(job);
+    const outputs = await this.outputsOf(job.jobId, executionId, status);
+    const sourceEntry =
+      query.view === 'rejected' || query.view === 'warnings'
+        ? await this.sourceEntryOf(job.jobId, executionId)
+        : null;
+    const totals: Record<DeviceImportReportView, number> = {
+      proposed: changeLineCount(outputs.changes),
+      failed: 0,
+      rejected: 0,
+      warnings: outputs.warnings,
+    };
+    if (query.view === 'rejected' && sourceEntry !== null)
+      totals.rejected = await this.rejectionTotal(
+        job.jobId,
+        executionId,
+        sourceEntry,
+      );
+    const total = totals[query.view];
+    const pageCount = Math.max(
+      1,
+      Math.ceil(total / DEVICE_IMPORT_REPORT_PAGE_SIZE),
+    );
+    const page = Math.min(query.page, pageCount - 1);
+    const offset = page * DEVICE_IMPORT_REPORT_PAGE_SIZE;
+    let lines: DeviceImportReportLine[];
+    switch (query.view) {
+      case 'proposed':
+        lines = await this.newProposedLines(
+          current.customerId,
+          job.jobId,
+          executionId,
+          offset,
+        );
+        break;
+      case 'rejected':
+        lines = await this.newRejectedLines(
+          job.jobId,
+          executionId,
+          sourceEntry!,
+          offset,
+        );
+        break;
+      case 'warnings':
+        lines = await this.newWarningLines(
+          job.jobId,
+          executionId,
+          sourceEntry!,
+          offset,
+        );
+        break;
+      case 'failed':
+        lines = [];
+        break;
+      default:
+        throw new Error(`The report view ${String(query.view)} is unknown.`);
+    }
+    return deviceImportReportSchema.parse({
+      jobId: job.jobId,
+      displayId: job.displayId,
+      view: query.view,
+      page,
+      pageCount,
+      counts: outputs.counts,
+      refresh: outputs.refresh,
+      changes: outputs.changes,
+      lines,
+      total,
+      plan:
+        outputs.counts.proposed > 0
+          ? this.storedImportPlan(job.plan)
+          : null,
+    });
+  }
+
+  /** The stored plan of one new-model job in the wire shape. */
+  private storedImportPlan(
+    plan: StoredImportJob['plan'],
+  ): JobImportPlan | null {
+    if (plan === null) return null;
+    return wirePlan(
+      plan.planId,
+      plan.revision,
+      plan.state,
+      measuredAt(plan.expiresAt),
+      plan.changedBy === null
+        ? null
+        : {
+            id: plan.changedBy,
+            displayName: String(plan.changedByDisplayName ?? ''),
+          },
+      measuredAt(plan.changedAt),
+      this.clock(),
+    );
+  }
+
+  /** One page of the proposed view, from the validateRows batchResults files. */
+  private async newProposedLines(
+    customerId: string,
+    jobId: string,
+    executionId: string,
+    offset: number,
+  ): Promise<DeviceImportReportLine[]> {
+    const picked: {
+      row: number;
+      deviceId: string;
+      line: ChangeLineValue;
+    }[] = [];
+    let index = 0;
+    for (let batch = 0; picked.length < DEVICE_IMPORT_REPORT_PAGE_SIZE; batch++) {
+      const document = await this.validateBatchOf(jobId, executionId, batch);
+      if (document === null) break;
+      for (const item of document.success) {
+        for (const [deviceId, value] of Object.entries(item)) {
+          for (const line of value.lines) {
+            if (
+              index >= offset &&
+              picked.length < DEVICE_IMPORT_REPORT_PAGE_SIZE
+            )
+              picked.push({ row: value.row, deviceId, line });
+            index += 1;
+            if (picked.length >= DEVICE_IMPORT_REPORT_PAGE_SIZE) break;
+          }
+          if (picked.length >= DEVICE_IMPORT_REPORT_PAGE_SIZE) break;
+        }
+        if (picked.length >= DEVICE_IMPORT_REPORT_PAGE_SIZE) break;
+      }
+    }
+    const serials = await this.serialNumbersOf(
+      customerId,
+      picked.map((entry) => entry.deviceId),
+    );
+    return picked.map((entry) =>
+      deviceImportReportLineSchema.parse({
+        row: entry.row,
+        deviceId: entry.deviceId,
+        serialNumber: serials.get(entry.deviceId) ?? null,
+        change: changeOfLine(entry.line),
+        column: null,
+        submittedValue: null,
+        reason: null,
+        notRun: null,
+        jobDisplayId: null,
+        operationNumber: null,
+        outcome: null,
+      }),
+    );
+  }
+
+  /** The validateRows failure entries in source-row order. */
+  private async *validateFailures(
+    jobId: string,
+    executionId: string,
+  ): AsyncGenerator<{
+    row: number;
+    deviceId: string;
+    reasons: RejectionReasonValue[];
+  }> {
+    for (let batch = 0; ; batch++) {
+      const document = await this.validateBatchOf(jobId, executionId, batch);
+      if (document === null) return;
+      for (const item of document.failure) {
+        for (const [deviceId, value] of Object.entries(item))
+          yield { row: value.row, deviceId, reasons: value.reasons };
+      }
+    }
+  }
+
+  /**
+   * The rejections of both passes in source-row and reason order, starting at one line offset.
+   * The parse pass holds its rows sorted and the validate pass streams its batches in order.
+   */
+  private async rejectionLines(
+    jobId: string,
+    executionId: string,
+    sourceEntry: SourceEntryValue,
+    offset: number,
+    limit: number | null,
+  ): Promise<
+    {
+      row: number;
+      deviceId: string | null;
+      reason: RejectionReasonValue;
+    }[]
+  > {
+    const sourceRejected = sourceEntry.rejected;
+    let sourceIndex = 0;
+    const failures = this.validateFailures(jobId, executionId);
+    let nextFailure = await failures.next();
+    const lines: {
+      row: number;
+      deviceId: string | null;
+      reason: RejectionReasonValue;
+    }[] = [];
+    let index = 0;
+    while (sourceIndex < sourceRejected.length || !nextFailure.done) {
+      const sourceRow = sourceRejected[sourceIndex];
+      const failureRow = nextFailure.done ? undefined : nextFailure.value;
+      let pick:
+        | { row: number; deviceId: string | null; reasons: RejectionReasonValue[] }
+        | undefined;
+      if (
+        sourceRow !== undefined &&
+        (failureRow === undefined || sourceRow.row <= failureRow.row)
+      ) {
+        pick = {
+          row: sourceRow.row,
+          deviceId:
+            sourceRow.deviceIdCell === ''
+              ? null
+              : sourceRow.deviceIdCell.slice(0, 128),
+          reasons: sourceRow.reasons,
+        };
+        sourceIndex += 1;
+      } else if (failureRow !== undefined) {
+        pick = {
+          row: failureRow.row,
+          deviceId: failureRow.deviceId.slice(0, 128),
+          reasons: failureRow.reasons,
+        };
+        nextFailure = await failures.next();
+      }
+      if (pick === undefined) continue;
+      for (const reason of pick.reasons) {
+        if (
+          index >= offset &&
+          (limit === null || lines.length < limit)
+        )
+          lines.push({ row: pick.row, deviceId: pick.deviceId, reason });
+        index += 1;
+        if (limit !== null && lines.length >= limit) return lines;
+      }
+    }
+    return lines;
+  }
+
+  /** The number of rejection lines of a new-model job, across both passes. */
+  private async rejectionTotal(
+    jobId: string,
+    executionId: string,
+    sourceEntry: SourceEntryValue,
+  ): Promise<number> {
+    let total = 0;
+    for (const rejected of sourceEntry.rejected) total += rejected.reasons.length;
+    for (let batch = 0; ; batch++) {
+      const document = await this.validateBatchOf(jobId, executionId, batch);
+      if (document === null) return total;
+      for (const item of document.failure)
+        for (const value of Object.values(item)) total += value.reasons.length;
+    }
+  }
+
+  /** One page of the rejected view, with the serial number of each row. */
+  private async newRejectedLines(
+    jobId: string,
+    executionId: string,
+    sourceEntry: SourceEntryValue,
+    offset: number,
+  ): Promise<DeviceImportReportLine[]> {
+    const picked = await this.rejectionLines(
+      jobId,
+      executionId,
+      sourceEntry,
+      offset,
+      DEVICE_IMPORT_REPORT_PAGE_SIZE,
+    );
+    const wanted = new Set(picked.map((entry) => entry.row));
+    const serials = new Map<number, string | null>();
+    if (wanted.size > 0)
+      for await (const row of this.uploadRows(jobId, wanted))
+        serials.set(row.row, serialNumberOf(row.cells));
+    return picked.map((entry) =>
+      deviceImportReportLineSchema.parse({
+        row: entry.row,
+        deviceId: entry.deviceId,
+        serialNumber: serials.get(entry.row) ?? null,
+        change: null,
+        column: entry.reason.column,
+        submittedValue: entry.reason.submittedValue,
+        reason: entry.reason.reason,
+        notRun: null,
+        jobDisplayId: null,
+        operationNumber: null,
+        outcome: null,
+      }),
+    );
+  }
+
+  /** One page of the warnings view, from the parse pass and the compare pass. */
+  private async newWarningLines(
+    jobId: string,
+    executionId: string,
+    sourceEntry: SourceEntryValue,
+    offset: number,
+  ): Promise<DeviceImportReportLine[]> {
+    const wanted: {
+      row: number | null;
+      deviceId: string | null;
+      warning: string;
+    }[] = [];
+    let index = 0;
+    const take = (entry: (typeof wanted)[number]): boolean => {
+      if (index >= offset && wanted.length < DEVICE_IMPORT_REPORT_PAGE_SIZE)
+        wanted.push(entry);
+      index += 1;
+      return wanted.length >= DEVICE_IMPORT_REPORT_PAGE_SIZE;
+    };
+    for (const warning of sourceEntry.warnings)
+      if (take(warning)) return this.warningReportLines(wanted);
+    for (let batch = 0; ; batch++) {
+      const document = await this.validateBatchOf(jobId, executionId, batch);
+      if (document === null) break;
+      for (const item of document.success) {
+        for (const value of Object.values(item)) {
+          for (const warning of value.warnings) {
+            if (
+              take({
+                row: value.row,
+                deviceId: null,
+                warning,
+              })
+            )
+              return this.warningReportLines(wanted);
+          }
+        }
+      }
+    }
+    return this.warningReportLines(wanted);
+  }
+
+  /** Map the picked warning entries to report lines. */
+  private warningReportLines(
+    entries: readonly {
+      row: number | null;
+      deviceId: string | null;
+      warning: string;
+    }[],
+  ): DeviceImportReportLine[] {
+    return entries.map((entry) =>
+      deviceImportReportLineSchema.parse({
+        row: entry.row,
+        deviceId:
+          entry.deviceId === null ? null : entry.deviceId.slice(0, 128),
+        serialNumber: null,
+        change: null,
+        column: null,
+        submittedValue: null,
+        reason: entry.warning,
+        notRun: null,
+        jobDisplayId: null,
+        operationNumber: null,
+        outcome: null,
+      }),
+    );
   }
 
   /** True when one import links a job that runs through the batch pipeline. */
@@ -954,12 +1793,76 @@ export class DeviceImports {
     current: DeviceSyncState,
     displayId: string,
   ): Promise<DeviceImportRejectedFile> {
+    const header = await this.jobHeader(session, current, displayId);
+    if (String(header['type']) === IMPORT_JOB_TYPE) {
+      const job = await this.readImportJob(session, current, displayId);
+      const { executionId } = this.newReportStatus(job);
+      return {
+        name: `device-import-${displayId}-rejected.csv`,
+        chunks: this.rejectedCsvNew(job.jobId, executionId),
+      };
+    }
     const job = await this.namedJob(session, current, displayId);
     this.requireReport(job);
     return {
       name: `device-import-${displayId}-rejected.csv`,
       chunks: this.rejectedCsv(String(job['job_id'])),
     };
+  }
+
+  /** The rejected rows of one new-model job, read from the upload file and both passes. */
+  private async *rejectedCsvNew(
+    jobId: string,
+    executionId: string,
+  ): AsyncIterable<Buffer> {
+    const sourceEntry = await this.sourceEntryOf(jobId, executionId);
+    const entries = await this.allRejections(jobId, executionId, sourceEntry);
+    const writer = createCsvWriter();
+    yield Buffer.from(writer.start());
+    yield Buffer.from(
+      writer.row([...DEVICE_EDIT_TEMPLATE_HEADERS, 'Row', 'Reason']),
+    );
+    for await (const row of this.uploadRows(jobId)) {
+      const entry = entries.get(row.row);
+      if (entry === undefined) continue;
+      const cells = row.cells
+        .slice(0, DEVICE_EDIT_TEMPLATE_HEADERS.length)
+        .map((cell) => deviceEditUnescapeCell(String(cell)));
+      while (cells.length < DEVICE_EDIT_TEMPLATE_HEADERS.length) cells.push('');
+      // The download escapes every cell again, so a stored value that starts a formula stays
+      // text in a spreadsheet (design section 6.4). Every template column takes the same rule.
+      yield Buffer.from(
+        writer.row(
+          [...cells, String(row.row), entry].map((cell) =>
+            deviceEditEscapeCell(cell),
+          ),
+        ),
+      );
+    }
+  }
+
+  /** Every rejected row of one new-model job, with its reasons joined for the CSV. */
+  private async allRejections(
+    jobId: string,
+    executionId: string,
+    sourceEntry: SourceEntryValue,
+  ): Promise<Map<number, string>> {
+    const lines = await this.rejectionLines(
+      jobId,
+      executionId,
+      sourceEntry,
+      0,
+      null,
+    );
+    const byRow = new Map<number, string[]>();
+    for (const line of lines) {
+      const reasons = byRow.get(line.row);
+      if (reasons === undefined) byRow.set(line.row, [line.reason.reason]);
+      else reasons.push(line.reason.reason);
+    }
+    return new Map(
+      [...byRow.entries()].map(([row, reasons]) => [row, reasons.join('; ')]),
+    );
   }
 
   private async *rejectedCsv(jobId: string): AsyncIterable<Buffer> {
@@ -1009,8 +1912,30 @@ export class DeviceImports {
     current: DeviceSyncState,
     displayId: string,
   ): Promise<DeviceStatusAction[]> {
-    const job = await this.namedJob(session, current, displayId);
-    const stored = job['status_permissions'];
+    let stored: unknown;
+    if (importDisplayId.test(displayId)) {
+      const old = (
+        await this.database.connection.query(jobSql, [
+          session.identity.id,
+          session.identity.permissionVersion,
+          current.customerId,
+          displayId,
+        ])
+      ).rows[0];
+      if (old) {
+        if (old['visible'] !== true)
+          throw new NotFoundException({ reason: 'job-not-found' });
+        stored = old['status_permissions'];
+      } else {
+        const header = await this.jobHeader(session, current, displayId);
+        if (String(header['type']) !== IMPORT_JOB_TYPE)
+          throw new NotFoundException({ reason: 'job-not-found' });
+        const options = await this.optionsOf(String(header['job_id']));
+        stored = options['statusPermissions'];
+      }
+    } else {
+      throw new NotFoundException({ reason: 'job-not-found' });
+    }
     if (!Array.isArray(stored)) return [];
     return DEVICE_IMPORT_STATUS_ACTIONS.filter((action) =>
       stored.includes(action),
@@ -1024,19 +1949,41 @@ export class DeviceImports {
     displayId: string,
     input: DeviceImportPlanCancelRequest,
   ): Promise<DeviceImportPlanCancelAnswer> {
-    const job = await this.namedJob(session, current, displayId);
-    const result = (
-      await this.database.connection.query(cancelPlanSql, [
-        session.identity.id,
-        session.identity.permissionVersion,
-        current.customerId,
-        job['job_id'],
-        input.planId,
-        input.planRevision,
-      ])
-    ).rows[0]?.['result'] as Record<string, unknown> | undefined;
+    const header = await this.jobHeader(session, current, displayId);
+    let result: Record<string, unknown> | undefined;
+    if (String(header['type']) === IMPORT_JOB_TYPE) {
+      result = (
+        await this.database.connection.query(cancelImportPlanSql, [
+          session.identity.id,
+          session.identity.permissionVersion,
+          current.customerId,
+          header['job_id'],
+          input.planId,
+          input.planRevision,
+        ])
+      ).rows[0]?.['result'] as Record<string, unknown> | undefined;
+    } else {
+      const job = await this.namedJob(session, current, displayId);
+      result = (
+        await this.database.connection.query(cancelPlanSql, [
+          session.identity.id,
+          session.identity.permissionVersion,
+          current.customerId,
+          job['job_id'],
+          input.planId,
+          input.planRevision,
+        ])
+      ).rows[0]?.['result'] as Record<string, unknown> | undefined;
+    }
     if (!result)
       throw new Error('The plan cancel function returned no result.');
+    return await this.cancelAnswer(result);
+  }
+
+  /** Map one plan cancel outcome to the route answer or refusal. */
+  private async cancelAnswer(
+    result: Record<string, unknown>,
+  ): Promise<DeviceImportPlanCancelAnswer> {
     switch (String(result['outcome'])) {
       case 'cancelled':
         return deviceImportPlanCancelAnswerSchema.parse({

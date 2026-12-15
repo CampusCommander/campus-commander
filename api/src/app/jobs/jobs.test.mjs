@@ -2876,3 +2876,173 @@ test('a list of export rows carries the purpose from each jobConfig', async (t) 
   const page = await jobs.list(session(), 'C0123456', {}, undefined, 50);
   assert.deepEqual(page.jobs[0].exportSummary, { purpose: 'report' });
 });
+
+const validationOutputs = {
+  mode: 'sync-changes',
+  counts: {
+    rows: 4,
+    unchanged: 1,
+    noChangeNeeded: 0,
+    proposed: 2,
+    rejected: 1,
+  },
+  refresh: {
+    staleDevicesRead: 2,
+    oldestObservedAt: '2026-10-06T12:00:00.000Z',
+  },
+  changes: {
+    fieldChanges: 1,
+    fieldChangeDevices: 1,
+    disable: 1,
+    reenable: 0,
+    deprovision: [],
+  },
+  warnings: 2,
+  refusal: null,
+  source: { name: 'devices.csv', sizeBytes: 2048, mode: 'sync-changes' },
+};
+
+const validationJobRow = (overrides = {}) =>
+  executionJobRow({
+    type: 'deviceImportValidate',
+    display_id: 'IMP-500',
+    kind: 'device-import',
+    action: 'sync-changes',
+    scope_kind: 'rows',
+    target_count: null,
+    execution_status: 'completed',
+    execution_finished_at: new Date('2026-10-06T12:05:00.000Z'),
+    ...overrides,
+  });
+
+test('a new-model validation summary reads its mode, counts, refusal, and plan state', () => {
+  const now = Date.parse('2026-10-06T13:06:00.000Z');
+  const summary = jobSummary(
+    validationJobRow({ import_outputs: validationOutputs }),
+    now,
+  );
+  assert.equal(summary.action, 'validate-device-import');
+  assert.deepEqual(summary.importSummary, {
+    mode: 'sync-changes',
+    planState: 'expired',
+    proposed: 2,
+    rejected: 1,
+    refusal: null,
+  });
+
+  const open = jobSummary(
+    validationJobRow({
+      execution_finished_at: new Date('2026-10-06T12:30:00.000Z'),
+      import_outputs: validationOutputs,
+    }),
+    now,
+  );
+  assert.equal(open.importSummary.planState, 'open');
+
+  const cancelled = jobSummary(
+    validationJobRow({
+      import_plan_state: 'cancelled',
+      import_outputs: validationOutputs,
+    }),
+    now,
+  );
+  assert.equal(cancelled.importSummary.planState, 'cancelled');
+
+  const noProposal = jobSummary(
+    validationJobRow({
+      import_outputs: {
+        ...validationOutputs,
+        counts: {
+          rows: 1,
+          unchanged: 0,
+          noChangeNeeded: 0,
+          proposed: 0,
+          rejected: 1,
+        },
+      },
+    }),
+    now,
+  );
+  assert.equal(noProposal.importSummary.planState, null);
+  assert.equal(noProposal.importSummary.rejected, 1);
+
+  const refused = jobSummary(
+    validationJobRow({
+      execution_status: 'failed',
+      execution_finished_at: null,
+      import_outputs: {
+        ...validationOutputs,
+        counts: {
+          rows: 0,
+          unchanged: 0,
+          noChangeNeeded: 0,
+          proposed: 0,
+          rejected: 0,
+        },
+        refusal: { code: 'header-refused', text: 'The header is wrong.' },
+      },
+    }),
+    now,
+  );
+  assert.equal(refused.importSummary.planState, null);
+  assert.equal(refused.importSummary.refusal, 'header-refused');
+
+  const pending = jobSummary(validationJobRow({ execution_status: 'running', execution_finished_at: null }));
+  assert.deepEqual(pending.importSummary, {
+    mode: 'sync-changes',
+    planState: null,
+    proposed: 0,
+    rejected: 0,
+    refusal: null,
+  });
+});
+
+test('a list of validation rows carries the import facts from the job files', async (t) => {
+  const location = await mkdtemp(join(tmpdir(), 'jobs-list-import-'));
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const factory = () => createJobFileStore({ location });
+  const store = await factory();
+  const jobId = '11111111-1111-4111-8111-111111111111';
+  const executionId = '55555555-5555-4555-8555-555555555555';
+  await store.writeJson(
+    jobConfigPath(jobId),
+    {
+      type: 'deviceImportValidate',
+      options: {
+        mode: 'sync-changes',
+        source: { type: 'csv', name: 'devices.csv', path: `${jobId}/upload.csv` },
+      },
+      data: { devices: [] },
+    },
+    1024 * 1024,
+  );
+  await store.writeJson(
+    resultsPath(jobId, executionId),
+    { outputs: validationOutputs },
+    1024 * 1024,
+  );
+  const db = database([
+    ['AS matching', [{ matching: 1, observed_at: new Date('2026-10-06T12:10:00.000Z') }]],
+    [
+      'ORDER BY j.created_at DESC',
+      [
+        validationJobRow({
+          job_id: jobId,
+          execution_id: executionId,
+          execution_current_step: null,
+          execution_finished_at: new Date(Date.now() - 30 * 60 * 1000),
+        }),
+      ],
+    ],
+    ['FROM cc.job_execution_steps s', []],
+  ]);
+  const jobs = new Jobs(db, { location, store: factory });
+  const page = await jobs.list(session(), 'C0123456', {}, undefined, 50);
+  assert.deepEqual(page.jobs[0].importSummary, {
+    mode: 'sync-changes',
+    planState: 'open',
+    proposed: 2,
+    rejected: 1,
+    refusal: null,
+  });
+});

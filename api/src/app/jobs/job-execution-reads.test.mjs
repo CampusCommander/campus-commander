@@ -54,6 +54,7 @@ const EXPORT_READS = Object.freeze({
 test('the read map names the result step of every family', () => {
   assert.deepEqual(Object.keys(JOB_TYPE_READS).sort(), [
     'deviceExport',
+    'deviceImportValidate',
     'deviceStatus',
     'deviceSync',
     'deviceUpdate',
@@ -73,8 +74,18 @@ test('the read map names the result step of every family', () => {
     writeSheet: 'create-sheet',
   });
   assert.equal(JOB_TYPE_READS.deviceExport.exportOutputs, true);
-  // No validation entry before slice 9b.
-  assert.ok(!('deviceImportValidate' in JOB_TYPE_READS));
+  // Slice 9b: the validation type reads its phases from its five steps and its source kind.
+  assert.equal(JOB_TYPE_READS.deviceImportValidate.resultStep, 'validateRows');
+  assert.deepEqual(JOB_TYPE_READS.deviceImportValidate.singleSteps, [
+    'readSource',
+  ]);
+  assert.deepEqual(JOB_TYPE_READS.deviceImportValidate.phases, {
+    readSource: 'header-check',
+    selectStale: 'refresh',
+    fetchFromApi: 'refresh',
+    updateEntityCache: 'refresh',
+    validateRows: 'compare',
+  });
 });
 
 test('the five terminal statuses and the results file cap are the design values', () => {
@@ -274,6 +285,132 @@ test('a step that the map does not name answers no phase, and a step without bat
       EXPORT_READS,
     ),
     { name: 'write-rows', done: 0, total: null },
+  );
+});
+
+test('a validation job answers its four phase kinds', () => {
+  const base = {
+    type: 'deviceImportValidate',
+    action: 'validate-device-import',
+    status: 'running',
+  };
+  // readSource: header-check for an upload, drive-read for a Drive source; no total.
+  assert.deepEqual(
+    executionPhase(
+      {
+        ...base,
+        currentStep: 'readSource',
+        steps: [
+          step({
+            step_name: 'readSource',
+            batch_count: null,
+            item_total: 0,
+            items_finished: 0,
+          }),
+        ],
+        sourceType: 'csv',
+      },
+      JOB_TYPE_READS,
+    ),
+    { name: 'header-check', done: 0, total: null },
+  );
+  assert.deepEqual(
+    executionPhase(
+      {
+        ...base,
+        currentStep: 'readSource',
+        steps: [
+          step({
+            step_name: 'readSource',
+            batch_count: null,
+            item_total: 0,
+            items_finished: 0,
+          }),
+        ],
+        sourceType: 'drive-sheet',
+      },
+      JOB_TYPE_READS,
+    ),
+    { name: 'drive-read', done: 0, total: null },
+  );
+  // Refresh: done counts the devices of finished fetchFromApi batches, total waits for selectStale.
+  assert.deepEqual(
+    executionPhase(
+      {
+        ...base,
+        currentStep: 'selectStale',
+        steps: [
+          step({
+            step_name: 'selectStale',
+            status: 'running',
+            item_total: 5,
+            items_finished: 0,
+            success_sum: 0,
+            failure_sum: 0,
+          }),
+          step({
+            step_name: 'fetchFromApi',
+            status: 'pending',
+            batch_count: 1,
+            item_total: 5,
+            items_finished: 0,
+            success_sum: 0,
+            failure_sum: 0,
+          }),
+        ],
+      },
+      JOB_TYPE_READS,
+    ),
+    { name: 'refresh', done: 0, total: null },
+  );
+  assert.deepEqual(
+    executionPhase(
+      {
+        ...base,
+        currentStep: 'fetchFromApi',
+        steps: [
+          step({
+            step_name: 'selectStale',
+            status: 'succeeded',
+            item_total: 5,
+            items_finished: 5,
+            success_sum: 5,
+            failure_sum: 0,
+          }),
+          step({
+            step_name: 'fetchFromApi',
+            status: 'running',
+            batch_count: 1,
+            item_total: 5,
+            items_finished: 0,
+            success_sum: 2,
+            failure_sum: 1,
+          }),
+        ],
+      },
+      JOB_TYPE_READS,
+    ),
+    { name: 'refresh', done: 3, total: 5 },
+  );
+  // Compare: rows of finished batches, total the candidate count.
+  assert.deepEqual(
+    executionPhase(
+      {
+        ...base,
+        currentStep: 'validateRows',
+        steps: [
+          step({
+            step_name: 'validateRows',
+            status: 'running',
+            batch_count: 2,
+            item_total: 5,
+            items_finished: 3,
+          }),
+        ],
+      },
+      JOB_TYPE_READS,
+    ),
+    { name: 'compare', done: 3, total: 5 },
   );
 });
 

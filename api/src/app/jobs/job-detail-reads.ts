@@ -334,7 +334,8 @@ export class JobDetailReads {
         catp.action AS plan_action,
         COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
         e.purpose AS export_purpose,
-        i.mode AS import_mode, i.plan_state, i.plan_expires_at, i.proposed, i.rejected, i.refusal
+        i.mode AS import_mode, i.plan_state, i.plan_expires_at, i.proposed, i.rejected, i.refusal,
+        ip.state AS import_plan_state
         FROM cc.jobs j ${EXECUTION_JOIN_SQL}
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
@@ -344,6 +345,7 @@ export class JobDetailReads {
         LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
         LEFT JOIN cc.device_export_jobs e ON e.job_id=j.job_id
         LEFT JOIN cc.device_import_jobs i ON i.job_id=j.job_id
+        LEFT JOIN cc.import_plans ip ON ip.job_id=j.job_id
         WHERE ${visible} AND ${runningRule}
         ORDER BY j.created_at DESC, j.display_id DESC LIMIT ${ACTIVITY_RUNNING_ROWS}`,
       [...actor, customerId],
@@ -362,7 +364,8 @@ export class JobDetailReads {
         catp.action AS plan_action,
         COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
         e.purpose AS export_purpose,
-        i.mode AS import_mode, i.plan_state, i.plan_expires_at, i.proposed, i.rejected, i.refusal
+        i.mode AS import_mode, i.plan_state, i.plan_expires_at, i.proposed, i.rejected, i.refusal,
+        ip.state AS import_plan_state
         FROM cc.jobs j ${EXECUTION_JOIN_SQL}
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
@@ -372,6 +375,7 @@ export class JobDetailReads {
         LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
         LEFT JOIN cc.device_export_jobs e ON e.job_id=j.job_id
         LEFT JOIN cc.device_import_jobs i ON i.job_id=j.job_id
+        LEFT JOIN cc.import_plans ip ON ip.job_id=j.job_id
         WHERE ${visible} AND ${waitingRule}
         ORDER BY j.created_at ASC, j.display_id ASC
         LIMIT ${ACTIVITY_WAITING_ROWS}`,
@@ -394,7 +398,8 @@ export class JobDetailReads {
         catp.action AS plan_action,
         COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
         e.purpose AS export_purpose,
-        i.mode AS import_mode, i.plan_state, i.plan_expires_at, i.proposed, i.rejected, i.refusal
+        i.mode AS import_mode, i.plan_state, i.plan_expires_at, i.proposed, i.rejected, i.refusal,
+        ip.state AS import_plan_state
         FROM cc.jobs j ${EXECUTION_JOIN_SQL}
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
@@ -404,6 +409,7 @@ export class JobDetailReads {
         LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
         LEFT JOIN cc.device_export_jobs e ON e.job_id=j.job_id
         LEFT JOIN cc.device_import_jobs i ON i.job_id=j.job_id
+        LEFT JOIN cc.import_plans ip ON ip.job_id=j.job_id
         WHERE ${visible} AND ${finished} IS NOT NULL
           AND ${finished} >= clock_timestamp() - interval '${ACTIVITY_WINDOW}'
         ORDER BY ${finished} DESC LIMIT ${ACTIVITY_RECENT_ROWS}`,
@@ -437,6 +443,7 @@ export class JobDetailReads {
     // before `jobSummary` runs. The attach skips a page with no export row and keeps a storage
     // fault from failing the panel, as the list and the header do.
     await this.jobs.attachExportPurposes(page);
+    await this.jobs.attachImportFacts(page);
     return jobActivitySchema.parse({
       running: {
         count: counted(runningCount?.['count']),

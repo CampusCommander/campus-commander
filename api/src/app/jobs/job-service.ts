@@ -477,9 +477,9 @@ export class JobService {
 
   /**
    * Run the recovery functions and start what they ask for (design sections 5.3, 5.10, and 5).
-   * `cc.recover_device_file_jobs` fails a lost export or validation run with `interrupted`.
    * `cc.recover_user_schema_change_jobs` restarts a category start and ends a lost category runner.
    * `cc.recover_user_attribute_jobs` restarts a value start and ends a lost value runner.
+   * The old device file recovery stays out of the tick (slice 9b scope item 9).
    */
   async recover(customerId: string): Promise<boolean> {
     return this.exclusive(() => this.recoverLocked(customerId));
@@ -487,15 +487,6 @@ export class JobService {
 
   private async recoverLocked(customerId: string): Promise<boolean> {
     const after = await this.maxPublication(customerId);
-    const files =
-      (await this.step(() =>
-        this.result<{ failed?: unknown[] } | null>(
-          'SELECT cc.recover_device_file_jobs($1) AS result',
-          [customerId],
-        ),
-      )) ?? {};
-    // A recovered file run needs no start and no reconcile: it ends Failed or Cancelled.
-    const failedFiles = Array.isArray(files.failed) ? files.failed : [];
     // A category start that never claimed and a lost category runner need the same tick.
     const schema =
       (await this.step(() =>
@@ -519,11 +510,7 @@ export class JobService {
     // The recovery result is committed. A publication failure leaves its rows for the relay and
     // never drops a committed start (R1-F1).
     await this.publishCommittedRows(customerId, after);
-    return (
-      schemaStarts.length > 0 ||
-      valueStarts.length > 0 ||
-      failedFiles.length > 0
-    );
+    return schemaStarts.length > 0 || valueStarts.length > 0;
   }
 
   private async maxPublication(customerId: string): Promise<string> {

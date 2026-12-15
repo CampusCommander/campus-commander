@@ -109,7 +109,6 @@ const batchDependencies = () => ({
 const tickDatabase = (
   {
     publications = [],
-    files = [],
     schemaStarts = [],
     valueStarts = [],
     expire = () => [{ result: 0 }],
@@ -122,10 +121,6 @@ const tickDatabase = (
       () => [{ customer_id: CUSTOMER }],
     ],
     ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
-    [
-      'SELECT cc.recover_device_file_jobs',
-      () => [{ result: { failed: files } }],
-    ],
     [
       'SELECT cc.recover_user_schema_change_jobs',
       () => [{ result: { starts: schemaStarts } }],
@@ -156,7 +151,6 @@ test('a tick runs the recovery, one admission, the batch steps, and the expiry p
   const statements = database.calls.map((call) => call.text);
   const at = (match) => statements.findIndex((text) => text.includes(match));
   const order = [
-    'cc.recover_device_file_jobs',
     'cc.recover_user_schema_change_jobs',
     'cc.recover_user_attribute_jobs',
     'cc.admit_device_update_job',
@@ -222,37 +216,39 @@ test('the customers query keeps every kind and status and reads no hold', async 
   );
 });
 
-test('the recovery fails a lost export and a lost validation run', async () => {
-  const database = tickDatabase({
-    files: [
-      { jobId: JOB, displayId: 'EXP-001', status: 'failed' },
-      { jobId: OTHER_JOB, displayId: 'IMP-001', status: 'cancelled' },
-    ],
-  });
+test('the tick no longer calls the old device file recovery', async () => {
+  const database = tickDatabase();
   const orchestration = orchestrationOf();
   const service = serviceOf({
     database,
     cache: cacheOf(),
     orchestration,
   });
-  assert.equal(await service.recover(CUSTOMER), true);
-  const call = database.calls.find(({ text }) =>
-    text.includes('cc.recover_device_file_jobs'),
+  await service.tick();
+  assert.equal(
+    database.calls.some(({ text }) =>
+      text.includes('cc.recover_device_file_jobs'),
+    ),
+    false,
   );
-  assert.deepEqual(call.values, [CUSTOMER]);
-  // A recovered file run starts no flow. The function ends it in Failed or Cancelled.
+  assert.equal(
+    database.calls.some(({ text }) =>
+      text.includes('cc.recover_user_schema_change_jobs'),
+    ),
+    true,
+  );
+  assert.equal(
+    database.calls.some(({ text }) =>
+      text.includes('cc.recover_user_attribute_jobs'),
+    ),
+    true,
+  );
   assert.deepEqual(orchestration.calls, []);
 });
 
-test('a failed file recovery never blocks the category recovery', async () => {
+test('a category recovery runs in the recover call without the file recovery', async () => {
   const database = databaseOf([
     ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
-    [
-      'SELECT cc.recover_device_file_jobs',
-      () => {
-        throw new Error('permission denied');
-      },
-    ],
     [
       'SELECT cc.recover_user_schema_change_jobs',
       () => [
@@ -273,6 +269,12 @@ test('a failed file recovery never blocks the category recovery', async () => {
   });
   assert.equal(await service.recover(CUSTOMER), true);
   assert.equal(orchestration.calls[0].name, 'startUserSchemaChange');
+  assert.equal(
+    database.calls.some(({ text }) =>
+      text.includes('cc.recover_device_file_jobs'),
+    ),
+    false,
+  );
 });
 
 test('the recovery starts each category and value start with its own flow', async () => {
@@ -734,7 +736,6 @@ const closingTick = (batchRow, claim = { outcome: 'claimed' }) =>
       () => [{ customer_id: CUSTOMER }],
     ],
     ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
-    ['SELECT cc.recover_device_file_jobs', () => [{ result: { failed: [] } }]],
     [
       'SELECT cc.recover_user_schema_change_jobs',
       () => [{ result: { starts: [] } }],

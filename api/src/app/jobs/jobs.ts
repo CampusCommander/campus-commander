@@ -9,6 +9,7 @@ import {
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
+  deviceImportModeSchema,
   isAuthorized,
   jobAttributeRowsPageSchema,
   jobCancelRefusalSchema,
@@ -51,6 +52,7 @@ import { wireValue } from '../users/user-attribute-previews';
 import { createJobFileStore, type JobFileStore } from '@campus/job-files';
 import {
   attachExecutionExportPurposes as loadExecutionExportPurposes,
+  attachExecutionImportFacts as loadExecutionImportFacts,
   attachExecutionSteps as loadExecutionSteps,
   JOB_TYPE_READS,
   TERMINAL_EXECUTION_STATUSES,
@@ -60,6 +62,7 @@ import {
   readExecutionExportFile,
   readExecutionExportOptions,
   type ExecutionExportFile,
+  type ExecutionImportOutputs,
   type ExecutionStepState,
   type JobTypeRead,
 } from './job-execution-reads';
@@ -618,6 +621,7 @@ function progressOf(
 export function executionJobSummary(
   row: Record<string, unknown>,
   reads: Readonly<Record<string, JobTypeRead>> = JOB_TYPE_READS,
+  now: number = Date.now(),
 ): JobSummary {
   const type = row['type'] == null ? null : String(row['type']);
   const status = String(row['execution_status'] ?? 'accepted') as JobStatus;
@@ -670,16 +674,21 @@ export function executionJobSummary(
             ? null
             : String(row['execution_current_step']),
         steps,
+        sourceType:
+          row['import_source_type'] == null
+            ? null
+            : String(row['import_source_type']),
       },
       reads,
     ),
-    // A new-model job holds no export or import detail row. The export purpose comes from its
-    // jobConfig, which the read attaches as the row's `export_purpose` (review R6).
+    // A new-model job holds no export or import detail row. The export purpose and the import
+    // facts come from its job files, which the read attaches as `export_purpose` and
+    // `import_outputs` (review R6, slice 9b scope item 8).
     exportSummary:
       row['export_purpose'] == null
         ? null
         : { purpose: row['export_purpose'] as JobExportPurpose },
-    importSummary: null,
+    importSummary: executionImportSummaryOf(row, status, now),
     failure: (row['execution_failure'] as JobSummary['failure']) ?? null,
     cancelRequest:
       cancelAt == null
@@ -694,13 +703,52 @@ export function executionJobSummary(
   });
 }
 
+/**
+ * The import summary of a new-model validation job (slice 9b scope item 8). The mode is the job's
+ * stored action; the counts and the refusal code come from the `outputs` block of its results
+ * file. The plan exists only after a completed execution with a proposed row (ruling 4).
+ */
+function executionImportSummaryOf(
+  row: Record<string, unknown>,
+  status: JobStatus,
+  now: number,
+): JobImportSummary | null {
+  if (row['type'] !== 'deviceImportValidate') return null;
+  const outputs =
+    row['import_outputs'] == null
+      ? null
+      : (row['import_outputs'] as ExecutionImportOutputs);
+  const finished = status === 'completed' || status === 'completed-with-errors';
+  let planState: JobImportSummary['planState'] = null;
+  const proposed = outputs?.counts.proposed ?? 0;
+  if (finished && proposed > 0) {
+    const stored = row['import_plan_state'];
+    if (stored === 'cancelled' || stored === 'executed' || stored === 'expired') {
+      planState = stored;
+    } else {
+      const finishedAt = row['execution_finished_at'];
+      const expired =
+        finishedAt != null &&
+        Date.parse(measuredAt(finishedAt)) + 60 * 60 * 1000 <= now;
+      planState = expired ? 'expired' : 'open';
+    }
+  }
+  return {
+    mode: deviceImportModeSchema.parse(row['action']),
+    planState,
+    proposed,
+    rejected: outputs?.counts.rejected ?? 0,
+    refusal: outputs?.refusal?.code ?? null,
+  };
+}
+
 /** One job header row as a summary of section 2.5. A new-model row takes its own branch. */
 export function jobSummary(
   row: Record<string, unknown>,
   now: number = Date.now(),
 ): JobSummary {
   if (row['type'] !== null && row['type'] !== undefined)
-    return executionJobSummary(row);
+    return executionJobSummary(row, JOB_TYPE_READS, now);
   return pipelineJobSummary(row, now);
 }
 
@@ -1308,6 +1356,7 @@ export class Jobs {
         COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
         e.purpose AS export_purpose,
         i.mode AS import_mode, i.plan_state, i.plan_expires_at, i.proposed, i.rejected, i.refusal,
+        ip.state AS import_plan_state,
         to_char(j.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at_cursor
         FROM cc.jobs j ${EXECUTION_JOIN_SQL}
         JOIN cc.application_principals p ON p.id=j.requested_by
@@ -1318,6 +1367,7 @@ export class Jobs {
         LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
         LEFT JOIN cc.device_export_jobs e ON e.job_id=j.job_id
         LEFT JOIN cc.device_import_jobs i ON i.job_id=j.job_id
+        LEFT JOIN cc.import_plans ip ON ip.job_id=j.job_id
         WHERE ${pageQuery.where}
         ORDER BY j.created_at DESC, j.display_id DESC
         LIMIT $${pageQuery.values.length + 1}`,
@@ -1326,6 +1376,7 @@ export class Jobs {
     const page = rows.slice(0, pageSize);
     await this.attachExecutionSteps(actor, customerId, page);
     await this.attachExportPurposes(page);
+    await this.attachImportFacts(page);
     // One clock read gives every row of the page one plan-expiry decision.
     const now = Date.now();
     return jobListSchema.parse({
@@ -1382,7 +1433,8 @@ export class Jobs {
           i.proposed, i.rejected,
           i.refusal, i.refusal_text, i.plan_id, i.plan_revision, i.plan_state, i.plan_expires_at,
           i.plan_changed_by, i.plan_changed_at, pc.display_name AS plan_changed_by_name,
-          impj.display_id AS import_display_id
+          impj.display_id AS import_display_id,
+          ip.state AS import_plan_state
         FROM cc.jobs j ${EXECUTION_JOIN_SQL}
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
@@ -1394,6 +1446,7 @@ export class Jobs {
         LEFT JOIN cc.device_import_jobs i ON i.job_id=j.job_id
         LEFT JOIN cc.application_principals pc ON pc.id=i.plan_changed_by
         LEFT JOIN cc.jobs impj ON impj.job_id=u.import_job_id
+        LEFT JOIN cc.import_plans ip ON ip.job_id=j.job_id
         LEFT JOIN LATERAL (
           SELECT jsonb_agg(
             jsonb_strip_nulls(jsonb_build_object('field',ch.field,'mode',ch.mode,'value',ch.value))
@@ -1409,6 +1462,7 @@ export class Jobs {
     if (row !== undefined) {
       await this.attachExecutionSteps(this.actor(session), customerId, [row]);
       await this.attachExportPurposes([row]);
+      await this.attachImportFacts([row]);
     }
     return row;
   }
@@ -1627,6 +1681,20 @@ export class Jobs {
       await loadExecutionExportPurposes(await this.store(this.location), rows);
     } catch {
       // A row without purpose keeps a null export summary in this answer.
+    }
+  }
+
+  /**
+   * Attach the source type and terminal outputs of each new-model validation row of one answer
+   * (slice 9b scope item 8). The list, the header, and the activity panel call it before they map
+   * a row. A storage fault leaves the import facts absent, because the answers still open.
+   */
+  async attachImportFacts(rows: Record<string, unknown>[]): Promise<void> {
+    if (!rows.some((row) => row['type'] === 'deviceImportValidate')) return;
+    try {
+      await loadExecutionImportFacts(await this.store(this.location), rows);
+    } catch {
+      // A row without import facts keeps the zero summary in this answer.
     }
   }
 
