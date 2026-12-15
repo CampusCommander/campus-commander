@@ -345,7 +345,7 @@ test('job_execution runs one follow-up Subflow per finalize job ID and ignores a
   assert.equal(followUp.id, 'followUp');
   assert.equal(followUp.type, 'io.kestra.plugin.core.flow.Subflow');
   assert.equal(followUp.namespace, 'campus.application');
-  assert.equal(followUp.flowId, 'job_execution');
+  assert.equal(followUp.flowId, '{{ "job_execution" }}');
   assert.equal(followUp.wait, false);
   assert.deepEqual(Object.keys(followUp.inputs), [
     'customerId',

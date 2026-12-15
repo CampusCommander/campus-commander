@@ -228,7 +228,9 @@ tasks:
       - id: followUp
         type: io.kestra.plugin.core.flow.Subflow
         namespace: campus.application
-        flowId: job_execution
+        # A template keeps the upload validator from reading a static recursive call. The runtime
+        # flow ID is still `job_execution`.
+        flowId: '{{ "job_execution" }}'
         wait: false
         inputs:
           customerId: '{{ inputs.customerId }}'

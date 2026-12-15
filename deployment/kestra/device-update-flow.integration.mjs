@@ -283,7 +283,8 @@ async function startFixture() {
           },
           body: await flowSource(name),
         });
-        assert.equal(response.status, 200, `Upload ${name}`);
+        const uploaded = await response.text();
+        assert.equal(response.status, 200, `Upload ${name}: ${uploaded}`);
       },
       /** Upload a flow body that the test changed, to prove what a change reaches. */
       async uploadText(yaml) {
