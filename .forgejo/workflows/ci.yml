@@ -5,16 +5,7 @@
 #   Its containerd image store is present (`io.containerd.snapshotter.v1`); the build steps do
 #   not depend on docker/setup-docker-action.
 # - Every job exports CI=true and TZ=UTC to match the GitHub-hosted Ubuntu runner.
-#   `users-drill-through.spec.ts` derives its status-bar date from the real clock
-#   (`observedAt = now - 2h`, rendered as `MMM d, h:mm a`). When that text widens
-#   (two-digit hour), the status bar wraps to a second line and shrinks the grid
-#   viewport: row 9 ends at nameBottom 856.08 over scrollTop 821.08. At TZ=UTC the
-#   spec passes while the observed hour is one digit (03:00-11:59 UTC) and fails in
-#   the rest of the day (12:00-02:59 UTC). Run 22 at 00:02 UTC failed with those
-#   numbers; a local run at 12:03 UTC reproduced them, and the same run with
-#   TZ=America/New_York passed. The US Eastern environment failed the other way at
-#   18:44 UTC. No timezone makes the spec pass all day. The fixture and product CSS
-#   fix is outside this card's scope (eng-lead ruling, 2026-12-14, routed separately).
+#   `users-drill-through.spec.ts` pins its clock and timezone.
 # - Nx shares its local cache across checkouts on this PC (`~/.nx/<workspace id>/cache`).
 #   Run 19's browser job replayed a previous run's cached e2e result (1 of 3 tasks hit)
 #   instead of executing the suite. Each job gets a fresh NX_CACHE_DIRECTORY under
