@@ -172,11 +172,13 @@ export interface JobExecutionItemLoadResult {
 interface ConfigItem {
   deviceId: string;
   /** The field rows of an update item, in contract order. Another kind holds null. */
-  fields: readonly {
-    field: string;
-    before: string | null;
-    requested: string | null;
-  }[] | null;
+  fields:
+    | readonly {
+        field: string;
+        before: string | null;
+        requested: string | null;
+      }[]
+    | null;
   /** The cached status of a status item. Another kind holds null. */
   statusBefore: string | null;
 }
@@ -230,14 +232,16 @@ const timestampSchema = z.iso.datetime({ offset: true });
 
 /** One entry of a result file, exactly one device and one value object. */
 function entryOf(value: unknown, kind: ResultEntry['kind']): ResultEntry {
-  if (!isRecord(value)) return invalid('The job result entry is not an object.');
+  if (!isRecord(value))
+    return invalid('The job result entry is not an object.');
   const [deviceId, ...rest] = Object.keys(value);
   if (deviceId === undefined || rest.length !== 0)
     return invalid('The job result entry names no single device.');
   if (deviceId.length < 1 || deviceId.length > 128)
     return invalid('The job result entry names an invalid device.');
   const inner = value[deviceId];
-  if (!isRecord(inner)) return invalid('The job result entry holds no value object.');
+  if (!isRecord(inner))
+    return invalid('The job result entry holds no value object.');
   if (kind === 'failure') {
     const error = inner['error'];
     if (typeof error !== 'string' || error.length < 1 || error.length > 1024)
@@ -303,7 +307,10 @@ function indexOf(document: unknown): ResultIndex {
       index.set(parsed.deviceId, parsed);
     }
   }
-  if (!Array.isArray(document['success']) || !Array.isArray(document['failure']))
+  if (
+    !Array.isArray(document['success']) ||
+    !Array.isArray(document['failure'])
+  )
     return invalid('The job result file holds no success and failure arrays.');
   return index;
 }
@@ -331,7 +338,9 @@ function fieldPositionOf(field: string): number {
     field as (typeof operationFieldOrder)[number],
   );
   if (position < 0)
-    return invalid(`The job config field ${field} is outside the contract order.`);
+    return invalid(
+      `The job config field ${field} is outside the contract order.`,
+    );
   return position + 1;
 }
 
@@ -361,8 +370,11 @@ function configItemOf(value: unknown, kind: JobExecutionItemKind): ConfigItem {
       statusBefore: parsed.data.status.before,
     };
   }
-  const fields: { field: string; before: string | null; requested: string | null }[] =
-    [];
+  const fields: {
+    field: string;
+    before: string | null;
+    requested: string | null;
+  }[] = [];
   for (const [field, entry] of Object.entries(inner)) {
     fields.push({ field, ...fieldValueSchema.parse(entry) });
     fieldPositionOf(field);
@@ -370,7 +382,9 @@ function configItemOf(value: unknown, kind: JobExecutionItemKind): ConfigItem {
   if (fields.length === 0)
     return invalid('The job config update item holds no field value.');
   // The rows of one item answer at their contract order, whatever the file order.
-  fields.sort((left, right) => fieldPositionOf(left.field) - fieldPositionOf(right.field));
+  fields.sort(
+    (left, right) => fieldPositionOf(left.field) - fieldPositionOf(right.field),
+  );
   return { deviceId, fields, statusBefore: null };
 }
 
@@ -383,8 +397,7 @@ function jobConfigItemsOf(
   kind: JobExecutionItemKind,
 ): JobConfigItems {
   const parsed = configSchema.safeParse(document);
-  if (!parsed.success)
-    return invalid('The job config is outside its schema.');
+  if (!parsed.success) return invalid('The job config is outside its schema.');
   if (
     parsed.data.type !== type ||
     parsed.data.jobId !== jobId ||
@@ -420,10 +433,7 @@ function outcomeOf(
 }
 
 /** A string value of one entry, or null. */
-function textOf(
-  entry: ResultEntry | undefined,
-  key: string,
-): string | null {
+function textOf(entry: ResultEntry | undefined, key: string): string | null {
   const value = entry?.values[key];
   return typeof value === 'string' ? value : null;
 }
@@ -468,12 +478,7 @@ export class JobExecutionItemLoader {
       return { jobId, executionId: null, batches: 0, rows: 0 };
     try {
       return await this.transaction(async (client) => {
-        const changed = await this.begin(
-          client,
-          customerId,
-          jobId,
-          read.steps,
-        );
+        const changed = await this.begin(client, customerId, jobId, read.steps);
         // No changed batch reads no file. The read time still moves, so an open page keeps its
         // rows from the 30-minute expiry.
         if (changed.length === 0) {

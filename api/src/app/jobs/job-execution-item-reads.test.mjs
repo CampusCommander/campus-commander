@@ -5,7 +5,10 @@ import {
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
-import { jobDetailSchema, jobOperationIdSchema } from '@campus/application-contracts';
+import {
+  jobDetailSchema,
+  jobOperationIdSchema,
+} from '@campus/application-contracts';
 import { JobExecutionItemReads } from './job-execution-item-reads.ts';
 
 /**
@@ -108,16 +111,22 @@ function database(answers = {}) {
         if (text.includes('AND d.operation_number=$5')) {
           return { rows: answers.operation ?? [] };
         }
-        if (text.includes('ORDER BY d.operation_number,d.field_position LIMIT')) {
+        if (
+          text.includes('ORDER BY d.operation_number,d.field_position LIMIT')
+        ) {
           // One page as the statement answers it: the page size plus the extra row.
           const limit = Number(values[values.length - 1]);
           const rows = [];
           for (let index = 1; index <= limit; index += 1)
             rows.push(operationRow(index, 1));
-          return { rows: answers.operations === undefined ? rows : answers.operations };
+          return {
+            rows: answers.operations === undefined ? rows : answers.operations,
+          };
         }
         if (text.includes('j.type,j.action')) {
-          return { rows: answers.job === undefined ? [visibleJob()] : answers.job };
+          return {
+            rows: answers.job === undefined ? [visibleJob()] : answers.job,
+          };
         }
         throw new Error(`Unexpected statement: ${text}`);
       },
@@ -178,7 +187,11 @@ function baseDetail(overrides = {}) {
 }
 
 /** One reads service over the doubles. Every call records its own order. */
-function reads({ db = database(), detail = async () => baseDetail(), refresh = async () => null } = {}) {
+function reads({
+  db = database(),
+  detail = async () => baseDetail(),
+  refresh = async () => null,
+} = {}) {
   const order = [];
   const refreshes = [];
   const service = new JobExecutionItemReads({
@@ -251,7 +264,11 @@ test('the detail counts one row per operation and repeats the pending formula', 
 test('a status sample names its status action and a field sample names none', async () => {
   const db = database({
     samples: [
-      sampleRow(2, { field: null, requested_value: 'DISABLED', outcome_reason: null }),
+      sampleRow(2, {
+        field: null,
+        requested_value: 'DISABLED',
+        outcome_reason: null,
+      }),
       sampleRow(3, { field: 'notes', requested_value: 'x' }),
     ],
   });
@@ -264,9 +281,18 @@ test('a status sample names its status action and a field sample names none', as
 });
 
 test('the operations page answers one page with a cursor of the last kept row', async () => {
-  const db = database({ operations: [operationRow(1, 1), operationRow(2, 1), operationRow(3, 1)] });
+  const db = database({
+    operations: [operationRow(1, 1), operationRow(2, 1), operationRow(3, 1)],
+  });
   const { service } = reads({ db });
-  const page = await service.operations(session(), CUSTOMER, 'UPD-006', false, undefined, 2);
+  const page = await service.operations(
+    session(),
+    CUSTOMER,
+    'UPD-006',
+    false,
+    undefined,
+    2,
+  );
   assert.deepEqual(
     page.operations.map((row) => row.operationId),
     ['UPD-006-1-annotatedLocation', 'UPD-006-2-annotatedLocation'],
@@ -278,22 +304,51 @@ test('the operations page answers one page with a cursor of the last kept row', 
     call.text.includes('ORDER BY d.operation_number,d.field_position LIMIT'),
   );
   // The actor, the customer, the display ID, the filters, the decoded cursor, and the extra row.
-  assert.deepEqual(statement.values, [ACTOR, 7, CUSTOMER, 'UPD-006', false, null, null, null, 3]);
+  assert.deepEqual(statement.values, [
+    ACTOR,
+    7,
+    CUSTOMER,
+    'UPD-006',
+    false,
+    null,
+    null,
+    null,
+    3,
+  ]);
 });
 
 test('the operations page passes the attention filter, the numbers filter, and the default page size', async () => {
   const db = database({ operations: [] });
   const { service } = reads({ db });
-  const page = await service.operations(session(), CUSTOMER, 'UPD-006', true, undefined, 100, [4, 5]);
+  const page = await service.operations(
+    session(),
+    CUSTOMER,
+    'UPD-006',
+    true,
+    undefined,
+    100,
+    [4, 5],
+  );
   assert.equal(page.nextCursor, null);
   const [statement] = db.calls.filter((call) =>
     call.text.includes('ORDER BY d.operation_number,d.field_position LIMIT'),
   );
-  assert.deepEqual(statement.values, [ACTOR, 7, CUSTOMER, 'UPD-006', true, [4, 5], null, null, 101]);
+  assert.deepEqual(statement.values, [
+    ACTOR,
+    7,
+    CUSTOMER,
+    'UPD-006',
+    true,
+    [4, 5],
+    null,
+    null,
+    101,
+  ]);
   // A cursor outside the form answers job-not-found, as the pipeline page does.
   await assert.rejects(
     service.operations(session(), CUSTOMER, 'UPD-006', false, 'seven:one'),
-    (error) => error instanceof NotFoundException &&
+    (error) =>
+      error instanceof NotFoundException &&
       error.getResponse()['reason'] === 'job-not-found',
   );
 });
@@ -303,7 +358,8 @@ test('a refused caller writes no load row and reads no J17 row', async () => {
   const { service, order } = reads({ db });
   await assert.rejects(
     service.detail(session(), CUSTOMER, 'UPD-006'),
-    (error) => error instanceof NotFoundException &&
+    (error) =>
+      error instanceof NotFoundException &&
       error.getResponse()['reason'] === 'job-not-found',
   );
   await assert.rejects(
@@ -337,12 +393,19 @@ test('Reconcile starts one deviceSync job for the one device of an unknown opera
   assert.equal(answer.outcome, 'unknown');
   assert.deepEqual(granted, ['read', 'update']);
   assert.equal(refreshes.length, 1);
-  assert.deepEqual(refreshes[0], [session(), CUSTOMER, ['device-7'], CORRELATION]);
+  assert.deepEqual(refreshes[0], [
+    session(),
+    CUSTOMER,
+    ['device-7'],
+    CORRELATION,
+  ]);
 });
 
 test('Reconcile answers even when the device is already claimed', async () => {
   const db = database({
-    operation: [operationRow(7, 1, { status: 'unknown', field: null, action: 'reboot' })],
+    operation: [
+      operationRow(7, 1, { status: 'unknown', field: null, action: 'reboot' }),
+    ],
   });
   const { service, refreshes } = reads({ db });
   // A command operation refuses before the claim, so the case uses a status row.
@@ -369,8 +432,16 @@ test('Reconcile answers even when the device is already claimed', async () => {
   assert.equal(answer.operation, 'disable');
   assert.equal(second.refreshes.length, 1);
   await assert.rejects(
-    service.reconcile(session(), CUSTOMER, 'UPD-006', 7, CORRELATION, async () => undefined),
-    (error) => error instanceof ConflictException &&
+    service.reconcile(
+      session(),
+      CUSTOMER,
+      'UPD-006',
+      7,
+      CORRELATION,
+      async () => undefined,
+    ),
+    (error) =>
+      error instanceof ConflictException &&
       error.getResponse()['reason'] === 'reconcile-unsupported',
   );
   // The command refusal starts no job.
@@ -392,10 +463,16 @@ test('Reconcile refuses a command row, a settled row, and a missing row in order
   const granted = [];
   const { service, refreshes } = reads({ db: command });
   await assert.rejects(
-    service.reconcile(session(), CUSTOMER, 'UPD-006', 7, CORRELATION, async (action) =>
-      granted.push(action),
+    service.reconcile(
+      session(),
+      CUSTOMER,
+      'UPD-006',
+      7,
+      CORRELATION,
+      async (action) => granted.push(action),
     ),
-    (error) => error instanceof ConflictException &&
+    (error) =>
+      error instanceof ConflictException &&
       error.getResponse()['reason'] === 'reconcile-unsupported',
   );
   assert.deepEqual(granted, ['read']);
@@ -404,8 +481,16 @@ test('Reconcile refuses a command row, a settled row, and a missing row in order
   const settled = database({ operation: [operationRow(7, 1)] });
   const second = reads({ db: settled });
   await assert.rejects(
-    second.service.reconcile(session(), CUSTOMER, 'UPD-006', 7, CORRELATION, async () => undefined),
-    (error) => error instanceof ConflictException &&
+    second.service.reconcile(
+      session(),
+      CUSTOMER,
+      'UPD-006',
+      7,
+      CORRELATION,
+      async () => undefined,
+    ),
+    (error) =>
+      error instanceof ConflictException &&
       error.getResponse()['reason'] === 'operation-settled',
   );
   assert.equal(second.refreshes.length, 0);
@@ -413,8 +498,16 @@ test('Reconcile refuses a command row, a settled row, and a missing row in order
   const missing = database({ operation: [] });
   const third = reads({ db: missing });
   await assert.rejects(
-    third.service.reconcile(session(), CUSTOMER, 'UPD-006', 7, CORRELATION, async () => undefined),
-    (error) => error instanceof NotFoundException &&
+    third.service.reconcile(
+      session(),
+      CUSTOMER,
+      'UPD-006',
+      7,
+      CORRELATION,
+      async () => undefined,
+    ),
+    (error) =>
+      error instanceof NotFoundException &&
       error.getResponse()['reason'] === 'operation-not-found',
   );
   assert.equal(third.refreshes.length, 0);
@@ -433,9 +526,17 @@ test('Reconcile refuses a status action without its own grant', async () => {
   });
   const { service, refreshes } = reads({ db });
   await assert.rejects(
-    service.reconcile(session(), CUSTOMER, 'UPD-006', 7, CORRELATION, async (action) => {
-      if (action === 'status') throw new ForbiddenException({ reason: 'forbidden' });
-    }),
+    service.reconcile(
+      session(),
+      CUSTOMER,
+      'UPD-006',
+      7,
+      CORRELATION,
+      async (action) => {
+        if (action === 'status')
+          throw new ForbiddenException({ reason: 'forbidden' });
+      },
+    ),
     (error) => error instanceof ForbiddenException,
   );
   assert.equal(refreshes.length, 0);
@@ -452,7 +553,14 @@ test('Reconcile keeps the refusal of the scope filter and maps another start fau
     },
   });
   await assert.rejects(
-    denied.service.reconcile(session(), CUSTOMER, 'UPD-006', 7, CORRELATION, async () => undefined),
+    denied.service.reconcile(
+      session(),
+      CUSTOMER,
+      'UPD-006',
+      7,
+      CORRELATION,
+      async () => undefined,
+    ),
     (error) => error instanceof ForbiddenException,
   );
 
@@ -463,16 +571,33 @@ test('Reconcile keeps the refusal of the scope filter and maps another start fau
     },
   });
   await assert.rejects(
-    failed.service.reconcile(session(), CUSTOMER, 'UPD-006', 7, CORRELATION, async () => undefined),
-    (error) => error.getStatus() === 503 &&
+    failed.service.reconcile(
+      session(),
+      CUSTOMER,
+      'UPD-006',
+      7,
+      CORRELATION,
+      async () => undefined,
+    ),
+    (error) =>
+      error.getStatus() === 503 &&
       error.getResponse()['reason'] === 'reconcile-unavailable',
   );
 });
 
 test('Reconcile keeps the original job and its rows unchanged', async () => {
-  const db = database({ operation: [operationRow(7, 1, { status: 'unknown' })] });
+  const db = database({
+    operation: [operationRow(7, 1, { status: 'unknown' })],
+  });
   const { service } = reads({ db });
-  await service.reconcile(session(), CUSTOMER, 'UPD-006', 7, CORRELATION, async () => undefined);
+  await service.reconcile(
+    session(),
+    CUSTOMER,
+    'UPD-006',
+    7,
+    CORRELATION,
+    async () => undefined,
+  );
   // The only statements are the visibility read, the page-row read, and the load statements.
   const writes = db.calls.filter(
     (call) =>

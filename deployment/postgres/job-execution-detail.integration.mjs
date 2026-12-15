@@ -40,7 +40,8 @@ export async function qualifyJobExecutionDetail({
   issuer,
 }) {
   const workspace = resolve(import.meta.dirname, '../..');
-  const loadModule = (path) => import(pathToFileURL(resolve(workspace, path)).href);
+  const loadModule = (path) =>
+    import(pathToFileURL(resolve(workspace, path)).href);
   const [connection] = (
     await migrator.query(
       'SELECT customer_id,active,generation FROM cc.google_connection',
@@ -95,7 +96,12 @@ export async function qualifyJobExecutionDetail({
     const id = randomUUID();
     await admin(
       'INSERT INTO cc.application_principals(id,issuer,subject,display_name) VALUES($1,$2,$3,$4)',
-      [id, issuer ?? 'https://jobs-execution-detail.example.test', id, `Detail ${label}`],
+      [
+        id,
+        issuer ?? 'https://jobs-execution-detail.example.test',
+        id,
+        `Detail ${label}`,
+      ],
     );
     principals.push(id);
     return id;
@@ -140,7 +146,11 @@ export async function qualifyJobExecutionDetail({
     const jobId = randomUUID();
     display += 1;
     const prefix =
-      type === 'deviceStatus' ? 'STS' : type === 'deviceCommand' ? 'CMD' : 'UPD';
+      type === 'deviceStatus'
+        ? 'STS'
+        : type === 'deviceCommand'
+          ? 'CMD'
+          : 'UPD';
     const displayId = `${prefix}-${display}`;
     await admin(
       `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
@@ -201,8 +211,8 @@ export async function qualifyJobExecutionDetail({
   const makeStep = (executionId, step, position, batchCount) =>
     admin(
       `INSERT INTO cc.job_execution_steps(execution_id,step_name,position,status,batch_count,
-        started_at)
-       VALUES($1,$2,$3,'running',$4,clock_timestamp())`,
+        batches_done,started_at)
+       VALUES($1,$2,$3,'running',$4,0,clock_timestamp())`,
       [executionId, step, position, batchCount],
     );
   const makeBatch = (executionId, step, batch, attempt, itemCount) =>
@@ -219,7 +229,9 @@ export async function qualifyJobExecutionDetail({
     try {
       await client.query('BEGIN');
       await client.query('SET LOCAL statement_timeout=5000');
-      const answer = await run({ query: (text, values) => client.query(text, values) });
+      const answer = await run({
+        query: (text, values) => client.query(text, values),
+      });
       await client.query('COMMIT');
       return answer;
     } catch (error) {
@@ -305,7 +317,9 @@ export async function qualifyJobExecutionDetail({
   }
   const makeReads = ({ loader, base, refresh }) =>
     new Reads.JobExecutionItemReads({
-      database: { connection: { query: (text, values) => runtime.query(text, values) } },
+      database: {
+        connection: { query: (text, values) => runtime.query(text, values) },
+      },
       jobs: { detail: async () => base },
       loader,
       refresh: refresh ?? {
@@ -322,7 +336,9 @@ export async function qualifyJobExecutionDetail({
     options: {},
     data: {
       devices: [
-        { 'device-1': { annotatedLocation: { before: '/A', requested: '/B' } } },
+        {
+          'device-1': { annotatedLocation: { before: '/A', requested: '/B' } },
+        },
         { 'device-2': { notes: { before: 'old', requested: 'new' } } },
         {
           'device-3': {
@@ -330,9 +346,17 @@ export async function qualifyJobExecutionDetail({
             annotatedLocation: { before: '/A', requested: '/C' },
           },
         },
-        { 'device-4': { annotatedLocation: { before: '/A', requested: '/D' } } },
-        { 'device-5': { annotatedLocation: { before: '/A', requested: '/E' } } },
-        { 'device-missing': { annotatedLocation: { before: '/A', requested: '/F' } } },
+        {
+          'device-4': { annotatedLocation: { before: '/A', requested: '/D' } },
+        },
+        {
+          'device-5': { annotatedLocation: { before: '/A', requested: '/E' } },
+        },
+        {
+          'device-missing': {
+            annotatedLocation: { before: '/A', requested: '/F' },
+          },
+        },
       ],
     },
     jobId,
@@ -413,7 +437,9 @@ export async function qualifyJobExecutionDetail({
           '42501',
         );
         await rejectCode(
-          runtime.query('SELECT * FROM cc.begin_execution_detail_load(NULL,NULL,NULL)'),
+          runtime.query(
+            'SELECT * FROM cc.begin_execution_detail_load(NULL,NULL,NULL)',
+          ),
           '22023',
         );
       },
@@ -474,15 +500,18 @@ export async function qualifyJobExecutionDetail({
           replace(
             executionId,
             0,
-            JSON.stringify(Array.from({ length: 5_001 }, () => JSON.parse(row(1))[0])),
+            JSON.stringify(
+              Array.from({ length: 5_001 }, () => JSON.parse(row(1))[0]),
+            ),
           ),
           '22023',
         );
         // Nothing of a refusal reached the table.
         assert.equal(
-          await count('SELECT count(*) AS count FROM cc.job_detail_items WHERE job_id=$1', [
-            jobId,
-          ]),
+          await count(
+            'SELECT count(*) AS count FROM cc.job_detail_items WHERE job_id=$1',
+            [jobId],
+          ),
           0,
         );
         assert.equal(
@@ -495,9 +524,10 @@ export async function qualifyJobExecutionDetail({
         // The valid call writes the rows and the load row.
         await replace(executionId, 0, row(1));
         assert.equal(
-          await count('SELECT count(*) AS count FROM cc.job_detail_items WHERE job_id=$1', [
-            jobId,
-          ]),
+          await count(
+            'SELECT count(*) AS count FROM cc.job_detail_items WHERE job_id=$1',
+            [jobId],
+          ),
           1,
         );
         assert.equal(
@@ -558,9 +588,10 @@ export async function qualifyJobExecutionDetail({
           [jobId, first, 0, 'final', rowsOf([1, 2])],
         );
         assert.equal(
-          await count('SELECT count(*) AS count FROM cc.job_detail_items WHERE job_id=$1', [
-            jobId,
-          ]),
+          await count(
+            'SELECT count(*) AS count FROM cc.job_detail_items WHERE job_id=$1',
+            [jobId],
+          ),
           2,
         );
         const second = await makeExecution(jobId, { number: 2 });
@@ -572,12 +603,12 @@ export async function qualifyJobExecutionDetail({
         ).rows;
         // A newer execution clears the rows and the load rows of the older one before it answers.
         assert.equal(beginSecond.length, 3);
-        for (const row of beginSecond)
-          assert.equal(row.execution_id, second);
+        for (const row of beginSecond) assert.equal(row.execution_id, second);
         assert.equal(
-          await count('SELECT count(*) AS count FROM cc.job_detail_items WHERE job_id=$1', [
-            jobId,
-          ]),
+          await count(
+            'SELECT count(*) AS count FROM cc.job_detail_items WHERE job_id=$1',
+            [jobId],
+          ),
           0,
         );
         assert.equal(
@@ -608,7 +639,11 @@ export async function qualifyJobExecutionDetail({
             batch === 2 ? 1 : 2,
           );
         const { root, store } = await makeRoot();
-        await store.writeJson(jobConfigPath(jobId), updateConfig(jobId), maxBytes);
+        await store.writeJson(
+          jobConfigPath(jobId),
+          updateConfig(jobId),
+          maxBytes,
+        );
         for (const batch of [0, 1, 2]) {
           const items = batch === 2 ? [5] : [batch * 2 + 1, batch * 2 + 2];
           await store.writeJson(
@@ -633,20 +668,28 @@ export async function qualifyJobExecutionDetail({
           },
         };
         const loader = makeLoader({ store: spy, root });
-        const job = { job_id: jobId, type: 'deviceUpdate', action: 'annotated-location' };
+        const job = {
+          job_id: jobId,
+          type: 'deviceUpdate',
+          action: 'annotated-location',
+        };
         const first = await loader.load(customer, job);
         assert.equal(first.batches, 3);
-        assert.equal(first.rows, 5);
-        // One jobConfig read and one batch file per changed batch.
+        // Item 3 holds two fields, so the five loaded items answer six rows.
+        assert.equal(first.rows, 6);
+        // One jobConfig read, then the verify probe and the update file of each changed batch.
         assert.deepEqual(reads, [
           jobConfigPath(jobId),
+          batchResultsPath(jobId, executionId, 'verifyApiData', 0),
           batchResultsPath(jobId, executionId, 'updateApiData', 0),
+          batchResultsPath(jobId, executionId, 'verifyApiData', 1),
           batchResultsPath(jobId, executionId, 'updateApiData', 1),
+          batchResultsPath(jobId, executionId, 'verifyApiData', 2),
           batchResultsPath(jobId, executionId, 'updateApiData', 2),
         ]);
         const second = await loader.load(customer, job);
         assert.equal(second.batches, 0);
-        assert.equal(reads.length, 4);
+        assert.equal(reads.length, 7);
         // One changed batch reloads alone.
         await admin(
           `UPDATE cc.job_execution_batches SET attempt=4
@@ -655,8 +698,9 @@ export async function qualifyJobExecutionDetail({
         );
         const third = await loader.load(customer, job);
         assert.equal(third.batches, 1);
-        assert.deepEqual(reads.slice(4), [
+        assert.deepEqual(reads.slice(7), [
           jobConfigPath(jobId),
+          batchResultsPath(jobId, executionId, 'verifyApiData', 1),
           batchResultsPath(jobId, executionId, 'updateApiData', 1),
         ]);
         const state = (
@@ -670,7 +714,7 @@ export async function qualifyJobExecutionDetail({
         const base = baseDetail(displayId, 'update-device-annotations', 5);
         const readsApi = makeReads({ loader, base });
         const page = await readsApi.operations(session, customer, displayId);
-        assert.equal(page.operations.length, 5);
+        assert.equal(page.operations.length, 6);
       },
     );
 
@@ -688,7 +732,11 @@ export async function qualifyJobExecutionDetail({
         });
         await makeStep(executionId, 'updateApiData', 0, 3);
         const { root, store } = await makeRoot();
-        await store.writeJson(jobConfigPath(jobId), updateConfig(jobId), maxBytes);
+        await store.writeJson(
+          jobConfigPath(jobId),
+          updateConfig(jobId),
+          maxBytes,
+        );
         await store.writeJson(
           resultsPath(jobId, executionId),
           {
@@ -736,8 +784,8 @@ export async function qualifyJobExecutionDetail({
         };
         const answer = await loader.load(customer, job);
         assert.equal(answer.batches, 3);
-        // Item 3 holds two fields, so the execution answers six rows.
-        assert.equal(answer.rows, 6);
+        // Item 3 holds two fields, so the execution answers seven rows.
+        assert.equal(answer.rows, 7);
         const rows = (
           await runtime.query(
             `SELECT operation_number,field_position,batch,field,outcome,reason,google_status,
@@ -794,7 +842,14 @@ export async function qualifyJobExecutionDetail({
         // The operations page answers the same rows, and its cursor pages them.
         const base = baseDetail(displayId, 'update-device-annotations', 6);
         const readsApi = makeReads({ loader, base });
-        const first = await readsApi.operations(session, customer, displayId, false, undefined, 2);
+        const first = await readsApi.operations(
+          session,
+          customer,
+          displayId,
+          false,
+          undefined,
+          2,
+        );
         assert.deepEqual(
           first.operations.map((row) => row.operationId),
           [`${displayId}-1-annotatedLocation`, `${displayId}-2-notes`],
@@ -827,7 +882,12 @@ export async function qualifyJobExecutionDetail({
           ],
         );
         // The attention filter keeps the failed, unknown, and expired outcomes.
-        const attention = await readsApi.operations(session, customer, displayId, true);
+        const attention = await readsApi.operations(
+          session,
+          customer,
+          displayId,
+          true,
+        );
         assert.deepEqual(
           attention.operations.map((row) => row.outcome),
           ['unknown', 'expired', 'failed'],
@@ -861,12 +921,17 @@ export async function qualifyJobExecutionDetail({
         assert.equal(detail.latestActivity.failed.count, 1);
         assert.deepEqual(
           detail.latestActivity.failed.operations.map((row) => row.operationId),
-          [`${displayId}-6-annotatedLocation`],
+          [`${displayId}-6`],
         );
-        assert.equal(detail.latestActivity.failed.operations[0].outcomeReason, 'device-not-found');
+        assert.equal(
+          detail.latestActivity.failed.operations[0].outcomeReason,
+          'device-not-found',
+        );
         assert.deepEqual(
-          detail.latestActivity.unknown.operations.map((row) => row.operationId),
-          [`${displayId}-4-annotatedLocation`],
+          detail.latestActivity.unknown.operations.map(
+            (row) => row.operationId,
+          ),
+          [`${displayId}-4`],
         );
         // A second load reads no changed batch, because the terminal state key stays `final`.
         const again = await loader.load(customer, job);
@@ -885,7 +950,11 @@ export async function qualifyJobExecutionDetail({
         await makeStep(executionId, 'updateApiData', 0, 1);
         await makeBatch(executionId, 'updateApiData', 0, 2, 5);
         const { root, store } = await makeRoot();
-        await store.writeJson(jobConfigPath(jobId), updateConfig(jobId), maxBytes);
+        await store.writeJson(
+          jobConfigPath(jobId),
+          updateConfig(jobId),
+          maxBytes,
+        );
         await store.writeJson(
           batchResultsPath(jobId, executionId, 'updateApiData', 0),
           {
@@ -903,32 +972,37 @@ export async function qualifyJobExecutionDetail({
           action: 'annotated-location',
         });
         assert.equal(
-          await count('SELECT count(*) AS count FROM cc.job_detail_items WHERE job_id=$1', [
-            jobId,
-          ]),
-          5,
+          await count(
+            'SELECT count(*) AS count FROM cc.job_detail_items WHERE job_id=$1',
+            [jobId],
+          ),
+          6,
         );
         assert.equal(
           await count(
             'SELECT count(*) AS count FROM cc.job_execution_detail_loads WHERE job_id=$1',
             [jobId],
           ),
-          1,
+          3,
         );
         assert.equal(
-          await count('SELECT count(*) AS count FROM cc.job_detail_reads WHERE job_id=$1', [
-            jobId,
-          ]),
+          await count(
+            'SELECT count(*) AS count FROM cc.job_detail_reads WHERE job_id=$1',
+            [jobId],
+          ),
           1,
         );
         // A job read inside the window keeps its rows.
-        const removedFresh = Number(await call('SELECT cc.expire_job_details() AS result'));
+        const removedFresh = Number(
+          await call('SELECT cc.expire_job_details() AS result'),
+        );
         assert.ok(removedFresh >= 0);
         assert.equal(
-          await count('SELECT count(*) AS count FROM cc.job_detail_items WHERE job_id=$1', [
-            jobId,
-          ]),
-          5,
+          await count(
+            'SELECT count(*) AS count FROM cc.job_detail_items WHERE job_id=$1',
+            [jobId],
+          ),
+          6,
         );
         await admin(
           `UPDATE cc.job_detail_reads SET last_read_at=clock_timestamp()-interval '31 minutes'
@@ -970,7 +1044,11 @@ export async function qualifyJobExecutionDetail({
             batch === 2 ? 1 : 2,
           );
         const { root, store } = await makeRoot();
-        await store.writeJson(jobConfigPath(jobId), updateConfig(jobId), maxBytes);
+        await store.writeJson(
+          jobConfigPath(jobId),
+          updateConfig(jobId),
+          maxBytes,
+        );
         for (const batch of [0, 1, 2]) {
           const items = batch === 2 ? [5] : [batch * 2 + 1, batch * 2 + 2];
           await store.writeJson(
@@ -999,10 +1077,11 @@ export async function qualifyJobExecutionDetail({
           [0, 3],
         );
         assert.equal(
-          await count('SELECT count(*) AS count FROM cc.job_detail_items WHERE job_id=$1', [
-            jobId,
-          ]),
-          5,
+          await count(
+            'SELECT count(*) AS count FROM cc.job_detail_items WHERE job_id=$1',
+            [jobId],
+          ),
+          6,
         );
         const perBatch = await admin(
           `SELECT batch,count(*)::int AS count FROM cc.job_detail_items WHERE job_id=$1
@@ -1013,7 +1092,7 @@ export async function qualifyJobExecutionDetail({
           perBatch.map((row) => [row.batch, row.count]),
           [
             [0, 2],
-            [1, 2],
+            [1, 3],
             [2, 1],
           ],
         );
@@ -1039,7 +1118,14 @@ export async function qualifyJobExecutionDetail({
             error.getResponse()['reason'] === 'job-not-found',
         );
         await assert.rejects(
-          readsApi.reconcile(session, customer, displayId, 1, randomUUID(), async () => undefined),
+          readsApi.reconcile(
+            session,
+            customer,
+            displayId,
+            1,
+            randomUUID(),
+            async () => undefined,
+          ),
           (error) => error.getStatus() === 404,
         );
         assert.equal(
@@ -1051,30 +1137,29 @@ export async function qualifyJobExecutionDetail({
         );
       },
     );
-
-    return results;
   } finally {
     await clean();
     for (const deviceId of devices)
-      await admin('DELETE FROM cc.devices WHERE customer_id=$1 AND device_id=$2', [
-        customer,
-        deviceId,
-      ]).catch(() => undefined);
+      await admin(
+        'DELETE FROM cc.devices WHERE customer_id=$1 AND device_id=$2',
+        [customer, deviceId],
+      ).catch(() => undefined);
     if (wasActive !== true)
-      await admin('UPDATE cc.google_connection SET active=false WHERE singleton').catch(
-        () => undefined,
-      );
+      await admin(
+        'UPDATE cc.google_connection SET active=false WHERE singleton',
+      ).catch(() => undefined);
     for (const id of principals.splice(0).reverse()) {
-      await admin('DELETE FROM cc.application_grants WHERE principal_id=$1', [id]).catch(
-        () => undefined,
-      );
-      await admin('DELETE FROM cc.application_principals WHERE id=$1', [id]).catch(
-        () => undefined,
-      );
+      await admin('DELETE FROM cc.application_grants WHERE principal_id=$1', [
+        id,
+      ]).catch(() => undefined);
+      await admin('DELETE FROM cc.application_principals WHERE id=$1', [
+        id,
+      ]).catch(() => undefined);
     }
-    if (failures.length > 0)
-      process.stderr.write(
-        `job execution detail: ${failures.length} failing checks\n`,
-      );
   }
+  if (failures.length > 0)
+    throw new Error(
+      `Job execution detail checks failed: ${failures.join(' | ')}`,
+    );
+  return results;
 }
