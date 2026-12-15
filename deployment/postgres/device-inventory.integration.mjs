@@ -179,6 +179,42 @@ export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
     assert.equal((await read()).status, 'never');
     await assert.rejects(read(outsider), (error) => error.code === '42501');
 
+    await check(
+      'a running device full sync answers running with no failure',
+      async () => {
+        const jobId = randomUUID();
+        await result(
+          'SELECT cc.create_full_sync_job($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+          [
+            reader,
+            1,
+            customer,
+            jobId,
+            'deviceFullSync',
+            'job_execution',
+            randomUUID(),
+            null,
+          ],
+        );
+        const executionId = randomUUID();
+        await migrator.query(
+          `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
+             status,folder_path,started_at)
+           VALUES($1,$2,1,'start',$3,'running',$4,clock_timestamp())`,
+          [
+            executionId,
+            jobId,
+            `kestra-${executionId}`,
+            `${jobId}/${executionId}`,
+          ],
+        );
+        const running = await read();
+        assert.equal(running.status, 'running', JSON.stringify(running));
+        assert.equal(running.failure, null, JSON.stringify(running));
+        await migrator.query('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]);
+      },
+    );
+
     // Full sync: upsert, battery, publication.
     const ready = await fullSync([
       device('d1'),
