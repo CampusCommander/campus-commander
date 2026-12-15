@@ -25,7 +25,9 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
-const shimPath = join(scriptDir, 'docker-shim.sh');
+const shimPath = existsSync(join(scriptDir, 'docker-shim.sh'))
+  ? join(scriptDir, 'docker-shim.sh')
+  : join(scriptDir, 'docker');
 const cleanupPath = join(scriptDir, 'cleanup.sh');
 const stubPath = join(scriptDir, 'selftest-stub.mjs');
 const root = mkdtempSync(
