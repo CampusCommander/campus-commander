@@ -391,6 +391,19 @@ const bodyOf = (jobId, attempt) => ({
   correlationId: randomUUID(),
 });
 
+/** Wait for one promise, and fail with `message` when it does not settle within `milliseconds`. */
+async function withBound(promise, milliseconds, message) {
+  let timer;
+  const bound = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), milliseconds);
+  });
+  try {
+    await Promise.race([promise, bound]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** Set the annotated location of one mock device through the production writer. */
 async function setLocation(deviceId, value) {
   const result = await reader.patchDevices(
@@ -991,14 +1004,16 @@ test(
         clearInterval(handle);
       },
     };
-    let release;
-    const waited = new Promise((resolve) => {
-      release = resolve;
+    let markEntered;
+    const entered = new Promise((resolve) => (markEntered = resolve));
+    let releaseRead;
+    const readGate = new Promise((resolve) => {
+      releaseRead = resolve;
     });
     const slowReader = {
       async deviceStates() {
-        release();
-        await new Promise((resolve) => setTimeout(resolve, 400));
+        markEntered();
+        await readGate;
         return [
           {
             deviceId: device,
@@ -1008,23 +1023,44 @@ test(
         ];
       },
     };
-    const running = reconcile({ reader: slowReader, timers }).run(
-      bodyOf(batch.jobId, batch.attempt),
-      AbortSignal.timeout(120_000),
-    );
-    // Read the lease while the read still waits: the renewal statement must extend it.
-    await waited;
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    const during = await one(
-      `SELECT verify_lease_expires_at,verify_attempt FROM cc.job_batches
-       WHERE job_id=$1 AND batch=0`,
-      [batch.jobId],
-    );
-    assert.equal(during.verify_attempt, batch.attempt);
-    assert.ok(
-      during.verify_lease_expires_at > before.verify_lease_expires_at,
-      'the renewal extended the lease during the wait',
-    );
+    let markRenewed;
+    const renewed = new Promise((resolve) => (markRenewed = resolve));
+    // The renewal statement runs through this database port; the test waits for it instead of
+    // a fixed delay.
+    const counted = {
+      async query(sql, values) {
+        const answer = await database.query(sql, values);
+        if (sql.includes('cc.renew_job_batch_verification')) markRenewed();
+        return answer;
+      },
+      transaction: (run) => database.transaction(run),
+    };
+    const running = reconcile({
+      database: counted,
+      reader: slowReader,
+      timers,
+    }).run(bodyOf(batch.jobId, batch.attempt), AbortSignal.timeout(120_000));
+    try {
+      // Read the lease while the read still waits: the renewal statement must extend it.
+      await entered;
+      await withBound(
+        renewed,
+        5_000,
+        'the renewal statement did not run within 5 s while the read waited',
+      );
+      const during = await one(
+        `SELECT verify_lease_expires_at,verify_attempt FROM cc.job_batches
+         WHERE job_id=$1 AND batch=0`,
+        [batch.jobId],
+      );
+      assert.equal(during.verify_attempt, batch.attempt);
+      assert.ok(
+        during.verify_lease_expires_at > before.verify_lease_expires_at,
+        'the renewal extended the lease during the wait',
+      );
+    } finally {
+      releaseRead();
+    }
     const answer = await running;
     assert.deepEqual(answer, { outcome: 'settled', verified: 1, settled: 1 });
     const row = await one(
