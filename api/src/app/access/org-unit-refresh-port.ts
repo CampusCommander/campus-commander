@@ -11,6 +11,8 @@ import {
 } from '@campus/google-connection';
 import type { SecretReference } from 'deployment';
 import type { ConfigurationService } from '../configuration/configuration.service';
+import type { JobStart } from '../jobs/job-start';
+import { logSwallowedError } from '../error-log';
 import type { DatabaseService } from '../database/database.service';
 import {
   ACCESS_CONNECTION_SQL,
@@ -52,6 +54,7 @@ interface CipherConfig {
 export function createOrgUnitRefreshPort(
   database: DatabaseService,
   configuration: ConfigurationService,
+  jobStart: Pick<JobStart, 'start'>,
 ): OrgUnitRefreshPort {
   const reader = new GoogleDeviceReader();
   // Every open builds its own cipher from a fresh key read (device-write-access-store.ts:114-133).
@@ -146,6 +149,25 @@ export function createOrgUnitRefreshPort(
       } catch (error) {
         throw refreshRefusal(error);
       }
+    },
+    async startFullSyncs(session, customerId, correlationId): Promise<void> {
+      // One job of each full sync type. A refusal or a failed start is logged, and the refresh
+      // answer stays unchanged (ruling 9).
+      for (const type of ['deviceFullSync', 'userFullSync'])
+        try {
+          await jobStart.start({
+            session,
+            customerId,
+            type,
+            options: {},
+            data: {},
+            targetCount: null,
+            targetOrgUnitPaths: null,
+            correlationId,
+          });
+        } catch (error) {
+          logSwallowedError('OrgUnitRefresh', error, correlationId);
+        }
     },
     async units(customerId: string): Promise<AccessOrgUnit[]> {
       try {

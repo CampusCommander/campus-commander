@@ -27,16 +27,28 @@ export const JOBS_PAGE_SIZE = 50;
 export type { JobEventSource } from './job-stream';
 
 /**
- * The Jobs entry and route need coverage of `jobs:read`, `jobs:manage`, or `devices:read`
- * (design 2.1, S1 design :283). A scoped person reads the jobs inside the scope; no gate reads
- * `grants`.
+ * The Jobs activity menu needs coverage of `jobs:read`, `jobs:manage`, or `devices:read`. Its seen
+ * marker writes through `cc.record_job_activity_seen`, which reads the Jobs gate, so a Users
+ * reader stays out of that menu.
  */
-export function jobsReadable(auth: InstanceType<typeof AuthStore>): boolean {
+export function jobsActivityReadable(
+  auth: InstanceType<typeof AuthStore>,
+): boolean {
   return (
     covered(auth, 'jobs:read') ||
     covered(auth, 'jobs:manage') ||
     covered(auth, 'devices:read')
   );
+}
+
+/**
+ * The Jobs entry and both routes open for that coverage and for `users:read` (owner ruling
+ * 2026-12-13: a Users reader sees its own jobs). Every read applies `cc.job_visible`, so the
+ * caller sees no job of another requester. A scoped person reads the jobs inside the scope; no
+ * gate reads `grants`.
+ */
+export function jobsReadable(auth: InstanceType<typeof AuthStore>): boolean {
+  return jobsActivityReadable(auth) || covered(auth, 'users:read');
 }
 
 /**

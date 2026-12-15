@@ -2239,13 +2239,14 @@ test('shows the user part alone to a person without Device Read', async ({
   await expect(
     page.getByRole('link', { name: 'Fleet Status', exact: true }),
   ).toBeVisible();
-  // Frame 06: User Read alone keeps Users, Fleet Status, and Your account.
+  // Frame 06: User Read alone keeps Users, Fleet Status, Jobs, and Your account.
+  // The owner approved the Jobs menu entry for this person on 2026-12-14.
   const navLabels = await page
     .locator('nav a[aria-label]')
     .evaluateAll((links) =>
       links.map((link) => link.getAttribute('aria-label')),
     );
-  expect(navLabels).toEqual(['Users', 'Fleet Status', 'Your account']);
+  expect(navLabels).toEqual(['Users', 'Fleet Status', 'Jobs', 'Your account']);
   const headings = page.locator('section.sec h2');
   await expect(headings).toHaveText([
     'Users status',

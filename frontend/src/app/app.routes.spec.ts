@@ -89,6 +89,20 @@ it('declares the Jobs page beside Devices', () => {
   expect(paths).toContain('devices');
 });
 
+it('allows the Jobs list and the job detail with users:read alone', () => {
+  // Owner ruling 2026-12-13: a Users reader opens the Jobs page and its own job page.
+  expect(guardResult(['users:read'], 'jobs')).toBe(true);
+  expect(guardResult(['users:read'], 'jobs/:displayId')).toBe(true);
+});
+
+it('sends a person without a read action from Jobs to the account page', () => {
+  for (const path of ['jobs', 'jobs/:displayId']) {
+    const result = guardResult(['schools:read'], path);
+    expect(result).toBeInstanceOf(UrlTree);
+    expect(result instanceof UrlTree ? result.toString() : '').toBe('/account');
+  }
+});
+
 it('keeps the job detail route without the receipt page', () => {
   const paths = shellPaths();
   expect(paths).toContain('jobs/:displayId');

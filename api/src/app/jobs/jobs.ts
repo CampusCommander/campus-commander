@@ -31,6 +31,7 @@ import {
   type JobCategoryRow,
   type JobCategorySummary,
   type JobDetail,
+  type JobExportPurpose,
   type JobFailedActivityOperation,
   type JobImportSummary,
   type JobLatestActivity,
@@ -49,6 +50,7 @@ import type { ReconcileCheck } from '../devices/device-updates-actions';
 import { wireValue } from '../users/user-attribute-previews';
 import { createJobFileStore, type JobFileStore } from '@campus/job-files';
 import {
+  attachExecutionExportPurposes as loadExecutionExportPurposes,
   attachExecutionSteps as loadExecutionSteps,
   JOB_TYPE_READS,
   TERMINAL_EXECUTION_STATUSES,
@@ -56,6 +58,7 @@ import {
   executionProgressCounts,
   readExecutionDeprovisionReason,
   readExecutionExportFile,
+  readExecutionExportOptions,
   type ExecutionExportFile,
   type ExecutionStepState,
   type JobTypeRead,
@@ -123,7 +126,7 @@ const cancelRefusalStatuses: Readonly<Record<JobCancelRefusal, number>> = {
 };
 
 /**
- * The cancel call raises one reason per refusal as DETAIL, as `cc.request_device_sync` raises its
+ * The cancel call raises one reason per refusal as DETAIL, as the released sync start did.
  * conflicts (016). The route maps that reason to its status of design section 1.
  */
 export function translateCancel(error: unknown): never {
@@ -670,8 +673,12 @@ export function executionJobSummary(
       },
       reads,
     ),
-    // A new-model job holds no export or import detail row, so both blocks stay null.
-    exportSummary: null,
+    // A new-model job holds no export or import detail row. The export purpose comes from its
+    // jobConfig, which the read attaches as the row's `export_purpose` (review R6).
+    exportSummary:
+      row['export_purpose'] == null
+        ? null
+        : { purpose: row['export_purpose'] as JobExportPurpose },
     importSummary: null,
     failure: (row['execution_failure'] as JobSummary['failure']) ?? null,
     cancelRequest:
@@ -1158,6 +1165,31 @@ export class Jobs {
     return customerId;
   }
 
+  /**
+   * The customer of one Jobs read. The Jobs gate admits jobs:read, jobs:manage, and devices:read.
+   * A caller that reads users alone opens the read of its own jobs (owner ruling 2026-12-13), so
+   * the Users gate names the customer. Every read applies `cc.job_visible`, which keeps the job of
+   * another requester out. A write route keeps `customer`, so no read admission widens a write.
+   */
+  async readCustomer(session: SessionResponse): Promise<string> {
+    try {
+      return await this.customer(session);
+    } catch (error) {
+      // The Users gate answers the refusal of a caller without users:read unchanged.
+      if (!(error instanceof ForbiddenException)) throw error;
+      const rows = await this.rows(
+        "SELECT r.customer_id FROM cc.entity_job_reader($1,$2,'user') r",
+        this.actor(session),
+      );
+      const customerId = rows[0]?.['customer_id'];
+      if (typeof customerId !== 'string')
+        throw new ServiceUnavailableException({
+          reason: 'connection-required',
+        });
+      return customerId;
+    }
+  }
+
   /** True when `cc.job_visible` passes for one requested-by principal (the Jobs stream). */
   async visible(
     session: SessionResponse,
@@ -1293,6 +1325,7 @@ export class Jobs {
     );
     const page = rows.slice(0, pageSize);
     await this.attachExecutionSteps(actor, customerId, page);
+    await this.attachExportPurposes(page);
     // One clock read gives every row of the page one plan-expiry decision.
     const now = Date.now();
     return jobListSchema.parse({
@@ -1373,8 +1406,10 @@ export class Jobs {
         [...this.actor(session), customerId, displayId, operationFieldOrder],
       )
     )[0];
-    if (row !== undefined)
+    if (row !== undefined) {
       await this.attachExecutionSteps(this.actor(session), customerId, [row]);
+      await this.attachExportPurposes([row]);
+    }
     return row;
   }
 
@@ -1549,10 +1584,10 @@ export class Jobs {
   }
 
   /**
-   * The export file of one new-model job (ruling 6). Only the detail reads a file, and only for a
-   * terminal execution whose type entry sets `exportOutputs`. The list and the activity panel
-   * read no file, and no count comes from a file. A failed store or read answers 503
-   * `job-store-unavailable`.
+   * The export file of one new-model job (ruling 6). Only the detail reads `results.json`, and only
+   * for a terminal execution whose type entry sets `exportOutputs`. The list, the header, and the
+   * activity panel read `jobConfig.json` alone for the purpose (review R6), and no count comes from
+   * a file. A failed store or read answers 503 `job-store-unavailable`.
    */
   private async executionExportFile(
     job: Record<string, unknown>,
@@ -1562,10 +1597,15 @@ export class Jobs {
     if (!TERMINAL_EXECUTION_STATUSES.has(status)) return null;
     try {
       const store = await this.store(this.location);
+      const jobId = String(job['job_id']);
+      const options = await readExecutionExportOptions(store, jobId);
       return await readExecutionExportFile(
         store,
-        String(job['job_id']),
+        jobId,
         String(job['execution_id']),
+        status,
+        options,
+        String(job['display_id']),
       );
     } catch (error) {
       if (error instanceof ServiceUnavailableException) throw error;
@@ -1573,6 +1613,20 @@ export class Jobs {
         { reason: 'job-store-unavailable' },
         { cause: error },
       );
+    }
+  }
+
+  /**
+   * Attach the exported purpose of each new-model export row of one answer (review R6). The list,
+   * the header, and the activity panel call it before they map a row. A storage fault leaves the
+   * summary null, because each answer still opens and no file fact comes from it.
+   */
+  async attachExportPurposes(rows: Record<string, unknown>[]): Promise<void> {
+    if (!rows.some((row) => row['type'] === 'deviceExport')) return;
+    try {
+      await loadExecutionExportPurposes(await this.store(this.location), rows);
+    } catch {
+      // A row without purpose keeps a null export summary in this answer.
     }
   }
 

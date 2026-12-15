@@ -406,7 +406,7 @@ test('R3: a preferences save of one row commits once and answers 200', async () 
   );
 });
 
-test('R2: both sync requests keep 503 when the abandon is refused', async () => {
+test('R2: both full sync requests answer 503 when the job store refuses', async () => {
   const { UsersService } = await import('./users/users.service.ts');
   const { DevicesService } = await import('./devices/devices.service.ts');
   const { ServiceUnavailableException } = await import('@nestjs/common');
@@ -423,9 +423,6 @@ test('R2: both sync requests keep 503 when the abandon is refused', async () => 
     checkedAt: new Date(Date.now() - 60_000).toISOString(),
     stale: false,
   };
-  const refused = () => {
-    throw Object.assign(new Error('abandon-refused'), { code: '42501' });
-  };
   const userState = {
     customerId: CUSTOMER,
     generation: 1,
@@ -437,50 +434,54 @@ test('R2: both sync requests keep 503 when the abandon is refused', async () => 
     checkedAt: new Date(Date.now() - 60_000).toISOString(),
     stale: false,
   };
-  const store = (requestFunction, abandonFunction, result) => ({
+  const statements = [];
+  const store = (readFunction, result) => ({
     connection: {
       async query(text) {
-        if (text.includes(requestFunction))
+        statements.push(text);
+        if (text.includes(readFunction))
           return { rows: [{ result }], rowCount: 1 };
-        if (text.includes(abandonFunction)) refused();
         throw new Error(`unexpected statement ${text}`);
       },
     },
   });
-  const orchestration = {
-    startDeviceSync: async () => {
-      throw new Error('orchestration-unavailable');
-    },
-    startUserSync: async () => {
-      throw new Error('orchestration-unavailable');
+  // The start path owns the row of the full sync, so a refusal writes nothing here.
+  const jobStart = {
+    async start() {
+      throw new ServiceUnavailableException({
+        reason: 'job-store-unavailable',
+      });
     },
   };
+  const refused = (error) =>
+    error instanceof ServiceUnavailableException &&
+    error.getResponse().reason === 'job-store-unavailable';
 
   const devices = new DevicesService(
-    store('cc.request_device_sync', 'cc.abandon_device_sync', syncState),
-    orchestration,
+    store('cc.read_device_sync', syncState),
     {},
+    {},
+    jobStart,
   );
   await assert.rejects(
     devices.requestSync(session(), syncState, CORRELATION),
-    (error) =>
-      error instanceof ServiceUnavailableException &&
-      error.getResponse().reason === 'orchestration-unavailable',
+    refused,
   );
 
-  const users = new (await import('./users/users.service.ts')).UsersService(
-    store('cc.request_user_sync', 'cc.abandon_user_sync', userState),
-    orchestration,
+  const users = new UsersService(
+    store('cc.read_user_sync', userState),
     {},
     {},
     {},
+    {},
+    jobStart,
   );
   await assert.rejects(
     users.requestSync(session(), { ...syncState, userCount: 4 }, CORRELATION),
-    (error) =>
-      error instanceof ServiceUnavailableException &&
-      error.getResponse().reason === 'orchestration-unavailable',
+    refused,
   );
+  // Neither request, neither abandon, and neither read ran: the start path refused first.
+  assert.deepEqual(statements, []);
 });
 
 // ---------------------------------------------------------------------------

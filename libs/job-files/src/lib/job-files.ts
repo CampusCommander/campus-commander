@@ -31,7 +31,7 @@ const JOB_CONFIG_FILE = 'jobConfig.json';
 const RESULTS_FILE = 'results.json';
 const EXPORT_FILE = 'export.csv';
 
-/** The 14 step names of design section 7.1. One fixed list refuses every other folder name. */
+/** The 15 step names of design section 7.1. One fixed list refuses every other folder name. */
 export const JOB_STEP_NAMES = [
   'split',
   'updateApiData',
@@ -45,6 +45,7 @@ export const JOB_STEP_NAMES = [
   'buildExport',
   'aggregateDataset',
   'updateEntityCache',
+  'updateEntityCacheAggregate',
   'writeSheet',
   'finalize',
 ] as const;

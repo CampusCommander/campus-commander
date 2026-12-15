@@ -23,6 +23,10 @@ const baseURL = process.env['BASE_URL'] || 'http://localhost:4200';
  */
 export default defineConfig({
   ...nxE2EPreset(import.meta.dirname, { testDir: './src' }),
+  /* The preset sets one CI worker. Each CI shard runs two workers because a
+     GitHub runner has four vCPUs and each worker drives one browser against
+     one dev server. Local runs keep Playwright's default worker count. */
+  workers: process.env['CI'] ? 2 : undefined,
   /* Shared settings for all the projects below. See https://playwright.dev/docs/api/class-testoptions. */
   use: {
     baseURL,

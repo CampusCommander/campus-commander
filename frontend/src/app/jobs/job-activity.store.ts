@@ -1,4 +1,5 @@
 import {
+  DestroyRef,
   Injectable,
   computed,
   effect,
@@ -14,7 +15,7 @@ import {
   type JobEvent,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
-import { jobsReadable } from './jobs.store';
+import { jobsActivityReadable } from './jobs.store';
 import { JobReader, type JobRevisions } from './job-reader';
 import { LiveFeeds, type LiveFeedSubscription } from './live-feeds';
 import { type JobEventSource } from './job-stream';
@@ -34,6 +35,8 @@ export const ACTIVITY_EXPIRY_FLOOR_MS = 60_000;
 export class JobActivityStore {
   private readonly auth = inject(AuthStore);
   private readonly feeds = inject(LiveFeeds);
+  /** The root injector's lifetime: its destroy clears the stream and the timers. */
+  private readonly destroyRef = inject(DestroyRef);
   /** Opens the one live stream of the tab. Tests replace it. */
   eventSource: (url: string) => JobEventSource = (url) => new EventSource(url);
 
@@ -61,12 +64,19 @@ export class JobActivityStore {
   private epoch = 0;
   /** The single scheduled reread at `recent.nextExpiryAt`. */
   private expiryTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The root injector was destroyed, so a late continuation arms no timer. */
+  private destroyed = false;
 
   constructor() {
+    // The root injector owns the stream and the expiry wait of this tab.
+    this.destroyRef.onDestroy(() => {
+      this.destroyed = true;
+      this.stop();
+    });
     // The summary, reader, stream, timers, and pending requests belong to one person.
     effect(() => {
       const identity = this.auth.session()?.identity.id ?? null;
-      const readable = jobsReadable(this.auth);
+      const readable = jobsActivityReadable(this.auth);
       untracked(() => {
         if (!readable || identity === null) {
           // A sign-out, a session interruption, or lost access clears this person's state.
@@ -127,6 +137,7 @@ export class JobActivityStore {
   }
 
   private start(): void {
+    if (this.destroyed) return;
     this.started = true;
     this.follow();
     if (!this.loaded()) this.loading.set(true);
@@ -135,12 +146,13 @@ export class JobActivityStore {
 
   /** Subscribes to the tab's one live connection. The subscription is shared with every store. */
   private follow(): void {
-    if (this.subscription) return;
+    if (this.destroyed || this.subscription) return;
     this.subscription = this.feeds.subscribe('/api/events', {
       open: () => this.eventSource('/api/events'),
       events: ['job-changed'],
       // Every stream open marks the reader dirty (section 3.4).
       opened: () => {
+        if (this.destroyed) return;
         this.live.set(true);
         this.reader.opened();
       },
@@ -151,6 +163,7 @@ export class JobActivityStore {
 
   /** Clears the previous person's state before the next person's answers arrive. */
   private reset(): void {
+    if (this.destroyed) return;
     this.epoch++;
     this.reader.clear();
     this.clearExpiry();
@@ -240,6 +253,7 @@ export class JobActivityStore {
    */
   private scheduleExpiry(activity: JobActivity): void {
     this.clearExpiry();
+    if (this.destroyed) return;
     const next = activity.recent.nextExpiryAt;
     if (!next) return;
     const observed = Date.parse(activity.observedAt);
@@ -249,7 +263,7 @@ export class JobActivityStore {
     const epoch = this.epoch;
     this.expiryTimer = setTimeout(() => {
       this.expiryTimer = undefined;
-      if (!this.started || epoch !== this.epoch) return;
+      if (this.destroyed || !this.started || epoch !== this.epoch) return;
       void this.reader.request();
     }, delay);
   }
@@ -260,6 +274,7 @@ export class JobActivityStore {
   }
 
   private onEvent(data: string): void {
+    if (this.destroyed) return;
     let parsed: unknown;
     try {
       parsed = JSON.parse(data);

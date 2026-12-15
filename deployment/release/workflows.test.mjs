@@ -96,15 +96,22 @@ test('the executed workflow plan keeps lab checks focused and retains the comple
 
 test('pull requests and focused authorization runs avoid duplicate qualification', async () => {
   const ci = await workflow('ci');
+  const fullGate =
+    "inputs.phase3Release == '' && inputs.phase3Only != true && (github.event_name == 'schedule' || inputs.full == true)";
   for (const name of [
     'foundation-integration',
     'browser',
-    'application-integration',
+    'application-auth-integration',
+    'application-docker-integration',
   ])
-    assert.equal(
-      ci.jobs[name].if,
-      "inputs.phase3Release == '' && inputs.phase3Only != true && (github.event_name == 'push' || inputs.full == true)",
-    );
+    assert.equal(ci.jobs[name].if, fullGate, name);
+  assert.equal(
+    ci.jobs['application-restore-integration'].if,
+    "inputs.phase3Release == '' && inputs.phase3Only != true && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.phase3Restore == true))",
+  );
+  // A push to main runs the main job as information only.
+  for (const [name, job] of Object.entries(ci.jobs))
+    assert.doesNotMatch(job.if ?? '', /github\.event_name == 'push'/, name);
   assert.equal(
     ci.jobs['phase3-authorization'].if,
     "inputs.phase3Release == '' && inputs.phase3Only == true",
@@ -118,6 +125,98 @@ test('pull requests and focused authorization runs avoid duplicate qualification
   assert.ok(
     ci.jobs.main.steps.some((step) => step.run?.includes('nx affected')),
   );
+});
+
+test('the deferred infrastructure check runs on the daily schedule without joining pull requests', async () => {
+  const ci = await workflow('ci');
+  const step = ci.jobs.main.steps.find(
+    (candidate) => candidate.name === 'Deferred infrastructure checks',
+  );
+  assert.ok(step, 'main keeps the deferred infrastructure check');
+  assert.equal(
+    step.run,
+    'npm exec nx run api-e2e:all-docker-faults-fixture-test',
+  );
+  // Evaluate the step admission over the event names and dispatch inputs it
+  // names, so a retained gate cannot silently drop the scheduled run.
+  const admits = (event, full = false) =>
+    step.if
+      .split('||')
+      .map((term) => term.trim())
+      .some((term) => {
+        const namedEvent = /^github\.event_name == '([^']+)'$/.exec(term);
+        if (namedEvent) return namedEvent[1] === event;
+        if (term === 'inputs.full == true') return full;
+        assert.fail(`unexpected admission term: ${term}`);
+      });
+  assert.equal(admits('push'), true, 'push to main');
+  assert.equal(admits('schedule'), true, 'daily schedule');
+  assert.equal(admits('workflow_dispatch', true), true, 'full dispatch');
+  assert.equal(admits('workflow_dispatch', false), false, 'focused dispatch');
+  assert.equal(admits('pull_request'), false, 'pull request');
+});
+
+test('CI shards the browser suite and splits application integration without losing evidence', async () => {
+  const ci = await workflow('ci');
+  assert.deepEqual(ci.on.schedule, [{ cron: '0 7 * * *' }]);
+  assert.deepEqual(ci.jobs.browser.strategy, {
+    'fail-fast': false,
+    matrix: { shard: [1, 2, 3, 4] },
+  });
+  assert.equal(
+    ci.jobs.browser.steps.find((step) => step.run?.includes('frontend-e2e:e2e'))
+      .run,
+    'npm exec nx run frontend-e2e:e2e -- --args="--project=chromium --shard=${{ matrix.shard }}/4"',
+  );
+  const commands = (name) =>
+    ci.jobs[name].steps.filter((step) => step.run).map((step) => step.run);
+  const targets = (name) =>
+    commands(name).filter((run) => run.startsWith('npm exec nx run api-e2e:'));
+  assert.deepEqual(targets('application-auth-integration'), [
+    'npm exec nx run api-e2e:auth-image-integration',
+    'npm exec nx run api-e2e:phase3-auth-integration',
+  ]);
+  assert.deepEqual(targets('application-docker-integration'), [
+    'npm exec nx run api-e2e:all-docker-integration',
+  ]);
+  assert.deepEqual(targets('application-restore-integration'), [
+    'npm exec nx run api-e2e:phase3-restore-integration',
+  ]);
+  for (const name of [
+    'application-auth-integration',
+    'application-docker-integration',
+    'application-restore-integration',
+  ])
+    assert.ok(
+      commands(name).some((run) =>
+        run.startsWith('npm exec nx run-many -- -t image'),
+      ),
+      name,
+    );
+  const auditJobs = Object.entries(ci.jobs)
+    .filter(([, job]) =>
+      job.steps?.some((step) => step.run === 'npm audit --omit=dev'),
+    )
+    .map(([name]) => name);
+  assert.deepEqual(auditJobs, ['application-auth-integration']);
+  const uploads = {};
+  for (const [name, job] of Object.entries(ci.jobs))
+    for (const step of job.steps ?? [])
+      if (step.uses?.startsWith('actions/upload-artifact@'))
+        (uploads[step.with.name] ??= []).push([name, step.with.path]);
+  assert.deepEqual(uploads['phase-2-application-evidence'], [
+    ['application-auth-integration', 'dist/phase-2-evidence/'],
+  ]);
+  assert.deepEqual(uploads['phase-3-authorization-evidence'], [
+    ['application-auth-integration', 'dist/phase-3-evidence/'],
+    ['phase3-authorization', 'dist/phase-3-evidence/'],
+  ]);
+  assert.deepEqual(uploads['phase-2-docker-application-evidence'], [
+    ['application-docker-integration', 'dist/phase-2-evidence/'],
+  ]);
+  assert.deepEqual(uploads['phase-3-application-restore-evidence'], [
+    ['application-restore-integration', 'dist/phase-3-recovery/'],
+  ]);
 });
 
 test('workflow shell steps remain valid and image pulls have bounded retries', async () => {

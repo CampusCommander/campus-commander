@@ -11,12 +11,35 @@ import {
   ServiceTimeoutError,
 } from '../configuration/service-http';
 import { protectSecretValue } from '../error-log';
+import { OrchestrationStartError } from './orchestration-start-error';
+
+export { OrchestrationStartError };
 
 /** The flow-level pool of `deployment/kestra/job-execution-batch.yaml`. */
 const batchPool = /^(concurrency:\n {2}limit: )\d+$/m;
 
 /** The per-job batch limit of `deployment/kestra/job-execution.yaml`. */
 const jobBatchLimit = /^( {4}concurrencyLimit: )\d+$/m;
+
+/** The system code of one failed request, or undefined. */
+function systemCode(error: unknown): string | undefined {
+  if (error !== null && typeof error === 'object' && 'code' in error) {
+    const code = (error as { code?: unknown }).code;
+    return typeof code === 'string' ? code : undefined;
+  }
+  return undefined;
+}
+
+/** True when one failed execution request proves that no execution started. */
+function definiteExecuteRefusal(error: unknown): boolean {
+  // A 4xx answer is a refusal. A 5xx answer is uncertain: Kestra may have started the run.
+  if (error instanceof ServiceResponseError)
+    return error.status >= 400 && error.status < 500;
+  // A closed connection refused the request before Kestra read it.
+  return ['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'ENETUNREACH'].includes(
+    systemCode(error) ?? '',
+  );
+}
 
 /**
  * Write the effective "Parallel batches" setting into one of the two job flows (design section 12
@@ -130,39 +153,6 @@ export class OrchestrationService {
       ).id;
   }
 
-  async startDeviceSync(input: {
-    customerId: string;
-    syncId: string;
-    correlationId: string;
-  }): Promise<string> {
-    const values = z
-      .strictObject({
-        customerId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
-        syncId: z.uuid(),
-        correlationId: z.uuid(),
-      })
-      .parse(input);
-    await this.deployFlow('device-sync.yaml', 'device_sync');
-    return this.execute('device_sync', values);
-  }
-
-  /** Start one full user sync (design card K7). Card K8 builds the route that calls it. */
-  async startUserSync(input: {
-    customerId: string;
-    syncId: string;
-    correlationId: string;
-  }): Promise<string> {
-    const values = z
-      .strictObject({
-        customerId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
-        syncId: z.uuid(),
-        correlationId: z.uuid(),
-      })
-      .parse(input);
-    await this.deployFlow('user-sync.yaml', 'user_sync');
-    return this.execute('user_sync', values);
-  }
-
   /**
    * Start one job batch. The flow carries identities and file references only (addendum section 5,
    * rule J8). The dispatcher counts the batch slots, so the flow sets no concurrency limit.
@@ -226,55 +216,39 @@ export class OrchestrationService {
         workflow: z.enum(['job_execution', 'job_execution_poll']),
       })
       .parse(input);
-    await this.deployFlow(
-      'job-execution-batch.yaml',
-      'job_execution_batch',
-      values.batchConcurrency,
-    );
-    if (values.workflow === 'job_execution_poll')
+    try {
       await this.deployFlow(
-        'job-execution-poll.yaml',
-        'job_execution_poll',
+        'job-execution-batch.yaml',
+        'job_execution_batch',
         values.batchConcurrency,
       );
-    else
-      await this.deployFlow(
-        'job-execution.yaml',
-        'job_execution',
-        values.batchConcurrency,
-      );
-    return this.execute(values.workflow, {
-      customerId: values.customerId,
-      jobId: values.jobId,
-      correlationId: values.correlationId,
-    });
-  }
-
-  /**
-   * Start one export job. The flow claims the job with this lease and ends it with `interrupted`
-   * from its `errors` block when the run is lost (design section 5).
-   */
-  async startDeviceExport(input: {
-    customerId: string;
-    jobId: string;
-    leaseId: string;
-    correlationId: string;
-  }): Promise<string> {
-    const values = z
-      .strictObject({
-        customerId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
-        jobId: z.uuid(),
-        leaseId: z.uuid(),
-        correlationId: z.uuid(),
-      })
-      .parse(input);
-    await this.deployFlow('device-export.yaml', 'device_export');
-    return this.execute('device_export', {
-      customerId: values.customerId,
-      jobId: values.jobId,
-      leaseId: values.leaseId,
-      correlationId: values.correlationId,
-    });
+      if (values.workflow === 'job_execution_poll')
+        await this.deployFlow(
+          'job-execution-poll.yaml',
+          'job_execution_poll',
+          values.batchConcurrency,
+        );
+      else
+        await this.deployFlow(
+          'job-execution.yaml',
+          'job_execution',
+          values.batchConcurrency,
+        );
+    } catch (error) {
+      // Neither flow deployed, so the execution was never requested.
+      throw new OrchestrationStartError(true, { cause: error });
+    }
+    try {
+      return await this.execute(values.workflow, {
+        customerId: values.customerId,
+        jobId: values.jobId,
+        correlationId: values.correlationId,
+      });
+    } catch (error) {
+      throw new OrchestrationStartError(definiteExecuteRefusal(error), {
+        cause: error,
+      });
+    }
   }
 
   /**

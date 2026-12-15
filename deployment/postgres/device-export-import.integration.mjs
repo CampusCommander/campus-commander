@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
+import { mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   DEVICE_REPORT_FIELD_IDS,
   createCsvReader,
 } from '@campus/application-contracts';
-import { DeviceExportJobs } from '../../worker/src/device-export.ts';
+import { createJobFileStore, exportPath } from '@campus/job-files';
+import { exportJobTypes } from '../../worker/src/device-export-steps.ts';
 
 // The S1 checks of the export and import schema (design card XB2). Each check reports its own name and
 // result. The module runs on the fresh database of `deployment/postgres/integration.mjs`, after the
@@ -734,46 +738,59 @@ export async function qualifyDeviceExportImport({
         });
         jobs.push(created.receipt.jobId);
         assert.equal(created.outcome, 'created');
-        // The store double keeps the staged file; the database, the claim, the row read, and the
-        // finish are the production PostgreSQL functions.
-        const staged = [];
-        const store = {
-          async stageStream(manifest, source) {
-            const chunks = [];
-            for await (const chunk of source) chunks.push(chunk);
-            staged.push(Buffer.concat(chunks));
-            return {
-              artifactId: randomUUID(),
-              attemptId: randomUUID(),
-              schemaVersion: manifest.schemaVersion,
-              sizeBytes: staged.at(-1).length,
-              sha256: 'e'.repeat(64),
-              expiresAt: null,
-            };
+        // The new export type reads the real PostgreSQL rows and writes the CSV of the job folder
+        // (`exportPath`, decision F). The database is the production one; the handlers take a temporary
+        // job root and no Google client (scope items 3 and 4).
+        const root = await mkdtemp(join(tmpdir(), 'cc-export-'));
+        const store = await createJobFileStore({ location: root });
+        const jobId = randomUUID();
+        const executionId = randomUUID();
+        const [definition] = exportJobTypes({
+          database: {
+            query: (text, values) => runtime.query(text, values ?? []),
           },
-          async publish() {
-            return undefined;
+          drive: async () => {
+            throw new Error('no Google call');
           },
-          async remove() {
-            return true;
-          },
-          async close() {
-            return undefined;
-          },
-        };
-        const worker = new DeviceExportJobs(runtime, store, {
-          timers: { setInterval: () => 0, clearInterval: () => undefined },
         });
-        const answer = await worker.run(
-          {
-            customerId: customer,
-            jobId: created.receipt.jobId,
-            leaseId: randomUUID(),
-            correlationId: randomUUID(),
-          },
-          new AbortController().signal,
+        const options = {
+          purpose: 'report',
+          format: 'csv',
+          columns: ['model', 'autoUpdateThrough', 'serialNumber'],
+          sort: { field: 'autoUpdateThrough', direction: 'desc' },
+        };
+        const context = {
+          jobId,
+          executionId,
+          customerId: customer,
+          displayId: created.receipt.displayId,
+          options,
+          signal: new AbortController().signal,
+          log: () => undefined,
+          store,
+        };
+        const built = await definition.handlers.buildExport.sendRound(
+          ids.map((id) => ({ [id]: {} })),
+          context,
         );
-        assert.equal(answer.outcome, 'completed');
+        assert.equal(built.failure.length, 0, JSON.stringify(built.failure));
+        const files = {
+          store,
+          own: async () => built,
+          result: async () => built,
+          batches: () => 1,
+        };
+        const answer = await definition.handlers.aggregateDataset.run(
+          context,
+          files,
+        );
+        assert.equal(answer.failure.length, 0, JSON.stringify(answer.failure));
+        const chunks = [];
+        for await (const chunk of await store.openRead(
+          exportPath(jobId, executionId),
+        ))
+          chunks.push(chunk);
+        const staged = [Buffer.concat(chunks)];
         assert.equal(staged.length, 1);
         const reader = createCsvReader();
         const records = [

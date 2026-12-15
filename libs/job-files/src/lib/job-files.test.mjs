@@ -46,7 +46,7 @@ async function withRoot(run) {
   }
 }
 
-test('the 14 step names are the names of design section 7.1', () => {
+test('the 15 step names are the names of design section 7.1 and slice 7', () => {
   assert.deepEqual([...JOB_STEP_NAMES].sort(), [
     'aggregateDataset',
     'buildExport',
@@ -59,6 +59,7 @@ test('the 14 step names are the names of design section 7.1', () => {
     'split',
     'updateApiData',
     'updateEntityCache',
+    'updateEntityCacheAggregate',
     'validateRows',
     'verifyApiData',
     'writeSheet',

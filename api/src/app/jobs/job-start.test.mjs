@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import esbuild from 'esbuild';
+import { OrchestrationStartError } from '../orchestration/orchestration-start-error.ts';
 import {
   JOB_RESULT_FILE_LIMITS,
   JOB_RESULTS_MAX_BYTES,
@@ -167,12 +168,15 @@ async function jobConfig(location, jobId) {
   }
 }
 
-test('the production registry holds the two sync types', () => {
+test('the production registry holds the sync, export, and full sync types', () => {
   assert.deepEqual(
     [...registry.JOB_WORKFLOWS],
     [
       ['deviceSync', 'job_execution'],
+      ['deviceExport', 'job_execution'],
       ['userSync', 'job_execution'],
+      ['deviceFullSync', 'job_execution'],
+      ['userFullSync', 'job_execution'],
     ],
   );
 });
@@ -198,11 +202,11 @@ test('the registry is a list that one family module extends', async () => {
   assert.equal(registry.JOB_WORKFLOWS.size, before);
 });
 
-test('G17: only the entity refresh calls JobStart.start', async () => {
-  // Slice 7a makes the sync-by-ID path live. EntityRefresh is the one caller of the start path;
-  // every other holder names the class for injection only. The device write confirmation runs
-  // `create` inside its own transaction and `launch` after the commit (slice 6a), so it does not
-  // call the start composition.
+test('G17: the entity refresh and the Access follow-up call JobStart.start', async () => {
+  // Slice 7a makes the sync-by-ID path live, and slice 7b adds the Access follow-up that starts
+  // one job of each full sync type. Every other holder names the class for injection only. The
+  // device write confirmation runs `create` inside its own transaction and `launch` after the
+  // commit (slice 6a), so it does not call the start composition.
   const root = fileURLToPath(new URL('../../', import.meta.url));
   const files = [];
   const walk = async (folder) => {
@@ -214,28 +218,40 @@ test('G17: only the entity refresh calls JobStart.start', async () => {
   };
   await walk(root);
   const callers = [];
+  const starters = [];
   for (const file of files) {
     const source = await readFile(file, 'utf8');
     if (!source.includes('JobStart')) continue;
     const relative = file.slice(root.length);
     if (relative.endsWith('jobs/job-start.ts')) continue;
-    // The modules register the provider, and the confirmation switch holds its instance. The
-    // refresh calls the start; every other holder only names the class for injection.
+    // The modules register the provider, and the confirmation switch holds its instance. The refresh,
+    // the Access follow-up, and the two sync routes call the start; every other holder only names
+    // the class for injection.
     const isModule =
       relative.endsWith('jobs/jobs.module.ts') ||
       relative.endsWith('jobs/job-start.module.ts') ||
-      relative.endsWith('devices/devices.module.ts');
-    const isRefresh = relative.endsWith('entity-kit/entity-refresh.ts');
+      relative.endsWith('devices/devices.module.ts') ||
+      relative.endsWith('access/access.module.ts');
+    const isCaller =
+      relative.endsWith('entity-kit/entity-refresh.ts') ||
+      relative.endsWith('access/org-unit-refresh-port.ts') ||
+      relative.endsWith('devices/devices.service.ts') ||
+      relative.endsWith('users/users.service.ts');
     assert.equal(
       /new JobStart|JobStart\.start|\.start\(/.test(source) &&
         !isModule &&
-        !isRefresh,
+        !isCaller,
       false,
       `${relative} reaches the start path`,
     );
     callers.push(relative);
+    if (/\.start\(/.test(source)) starters.push(relative);
   }
   assert.deepEqual(callers.sort(), [
+    'app/access/access.module.ts',
+    'app/access/org-unit-refresh-port.ts',
+    'app/devices/device-exports.service.ts',
+    'app/devices/device-exports.ts',
     'app/devices/device-write-confirm.ts',
     'app/devices/devices.module.ts',
     'app/devices/devices.service.ts',
@@ -243,6 +259,12 @@ test('G17: only the entity refresh calls JobStart.start', async () => {
     'app/jobs/job-start.module.ts',
     'app/jobs/jobs.module.ts',
     'app/users/users.module.ts',
+    'app/users/users.service.ts',
+  ]);
+  assert.deepEqual(starters.sort(), [
+    'app/access/org-unit-refresh-port.ts',
+    'app/devices/devices.service.ts',
+    'app/entity-kit/entity-refresh.ts',
     'app/users/users.service.ts',
   ]);
 });
@@ -552,6 +574,46 @@ test('a failed Kestra start answers 503 orchestration-unavailable', async () => 
   assert.equal(jobs.calls.length, 1);
   const jobId = jobs.calls[0].values[3];
   assert.ok(await jobConfig(location, jobId), 'The start wrote jobConfig.');
+});
+
+test('a definite orchestration refusal marks the row abandonable and keeps 503', async () => {
+  const failure = new OrchestrationStartError(true);
+  const { service, input, jobs } = await start({
+    database: database((jobId) => created(jobId), []),
+    orchestration: orchestration([], failure),
+  });
+  await assert.rejects(service.start(input), (error) => {
+    assert.equal(error.getStatus(), 503);
+    assert.deepEqual(error.getResponse(), {
+      reason: 'orchestration-unavailable',
+    });
+    assert.equal(
+      error instanceof module.DefiniteOrchestrationUnavailable,
+      true,
+    );
+    return true;
+  });
+  assert.equal(jobs.calls.length, 1);
+});
+
+test('an uncertain orchestration answer keeps 503 without the definite marker', async () => {
+  const failure = new OrchestrationStartError(false);
+  const { service, input } = await start({
+    database: database((jobId) => created(jobId), []),
+    orchestration: orchestration([], failure),
+  });
+  await assert.rejects(service.start(input), (error) => {
+    assert.equal(error.getStatus(), 503);
+    assert.deepEqual(error.getResponse(), {
+      reason: 'orchestration-unavailable',
+    });
+    assert.equal(
+      error instanceof module.DefiniteOrchestrationUnavailable,
+      false,
+      'a timeout or a 5xx answer keeps the accepted row (owner answer 3)',
+    );
+    return true;
+  });
 });
 
 test('a malformed target count answers 400 before any call', async () => {

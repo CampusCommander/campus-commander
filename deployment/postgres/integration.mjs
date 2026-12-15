@@ -20,12 +20,14 @@ import { qualifyEntityEntries } from './entity-entries.integration.mjs';
 import { qualifyJobsApi } from './jobs-api.integration.mjs';
 import { qualifyJobService } from './job-service.integration.mjs';
 import { qualifyDeviceExportImport } from './device-export-import.integration.mjs';
+import { qualifyExportJobs } from './export-jobs.integration.mjs';
 import { qualifyJobBatches } from './job-batches.integration.mjs';
 import { qualifyJobPlanner } from './job-planner.integration.mjs';
 import { qualifyJobBatchDispatch } from './job-batch-dispatch.integration.mjs';
 import { qualifyJobBatchRunner } from './job-batch-runner.integration.mjs';
 import { qualifyJobSettings } from './job-settings.integration.mjs';
 import { qualifyJobDetail } from './job-detail.integration.mjs';
+import { qualifyJobExecutionDetail } from './job-execution-detail.integration.mjs';
 import { qualifyJobBatchCancelReconcile } from './job-batch-cancel-reconcile.integration.mjs';
 import { qualifyJobRouteSwitch } from './job-route-switch.integration.mjs';
 import { qualifyDeviceWriteSwitch } from './device-write-switch.integration.mjs';
@@ -49,6 +51,7 @@ import { qualifyJobExecutions } from './job-executions.integration.mjs';
 import { qualifyDeviceJobSteps } from './device-job-steps.integration.mjs';
 import { qualifyJobSyncById } from './job-sync-by-id.integration.mjs';
 import { qualifyJobSyncStream } from './job-sync-stream.integration.mjs';
+import { qualifyFullSyncJobs } from './full-sync-jobs.integration.mjs';
 import { qualifyJobSchedules } from './job-schedules.integration.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -792,6 +795,14 @@ try {
     })),
   );
   results.push(
+    ...(await qualifyExportJobs({
+      runtime,
+      migrator: migrators[0],
+      issuer,
+      connect,
+    })),
+  );
+  results.push(
     ...(await qualifyJobBatches({
       runtime,
       migrator: migrators[0],
@@ -841,6 +852,17 @@ try {
       connect,
       close,
       password,
+    })),
+  );
+  // The item load of the new execution model (slice 10b). It runs after the pipeline detail suite
+  // and uses its own jobs and files.
+  results.push(
+    ...(await qualifyJobExecutionDetail({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+      issuer,
     })),
   );
   results.push(
@@ -1009,6 +1031,16 @@ try {
   // credential, and the running-state read.
   results.push(
     ...(await qualifyJobSyncById({
+      runtime,
+      migrator: migrators[0],
+      second: migrators[1],
+      issuer,
+    })),
+  );
+  // The full sync functions of design slice 7b: the two type rows, the start admission, the
+  // cached ID page, the cache state row, and the two projections.
+  results.push(
+    ...(await qualifyFullSyncJobs({
       runtime,
       migrator: migrators[0],
       second: migrators[1],

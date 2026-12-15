@@ -175,11 +175,7 @@ before(async () => {
       return true;
     },
   };
-  const orchestration = {
-    async startDeviceSync() {
-      return 'execution-1';
-    },
-  };
+  const orchestration = {};
   const auth = {
     async authorize(_session, action) {
       checks.push(action);

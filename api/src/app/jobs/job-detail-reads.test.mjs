@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { jobBatchInputFileSchema } from '@campus/application-contracts';
+import { createJobFileStore, jobConfigPath } from '@campus/job-files';
 import { JobDetailLoader } from './job-detail-loader.ts';
 import { JobDetailReads } from './job-detail-reads.ts';
 import { JobPlanner } from './job-planner.ts';
@@ -782,6 +786,125 @@ test('a running pipeline job without a claim waits, and every waiting job shares
   assert.ok(
     !waitingList[0].includes('j.batch_count IS NULL THEN'),
     'A waiting job is never ordered by the engine that runs it.',
+  );
+});
+
+test('the activity panel attaches the export purpose in every bucket', async (t) => {
+  // Review R6: the panel reads its own SQL rows and maps each bucket, so the purpose must come
+  // from jobConfig before the mapping. A helper over an already hydrated row does not cover it.
+  const location = await mkdtemp(join(tmpdir(), 'jobs-activity-export-'));
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const store = await createJobFileStore({ location });
+  const config = (purpose) => ({ options: { purpose, format: 'csv' } });
+  const runningJob = '81111111-1111-4111-8111-111111111111';
+  const waitingJob = '82222222-2222-4222-8222-222222222222';
+  const recentJob = '83333333-3333-4333-8333-333333333333';
+  await store.writeJson(
+    jobConfigPath(runningJob),
+    config('report'),
+    1024 * 1024,
+  );
+  await store.writeJson(jobConfigPath(waitingJob), config('edit'), 1024 * 1024);
+  await store.writeJson(
+    jobConfigPath(recentJob),
+    config('report'),
+    1024 * 1024,
+  );
+  const exportRow = (jobId, displayId, overrides = {}) =>
+    jobRow({
+      job_id: jobId,
+      display_id: displayId,
+      kind: 'device-export',
+      scope_kind: 'rows',
+      type: 'deviceExport',
+      action: 'export-devices',
+      workflow: 'job_execution',
+      status: 'accepted',
+      target_count: 2,
+      batch_count: null,
+      started_at: null,
+      finished_at: null,
+      export_purpose: null,
+      ...overrides,
+    });
+  const running = exportRow(runningJob, 'EXP-001', {
+    execution_id: '91111111-1111-4111-9111-111111111111',
+    execution_number: 1,
+    execution_status: 'running',
+    execution_current_step: 'buildExport',
+    execution_success_count: 0,
+    execution_failure_count: 0,
+    execution_failure: null,
+    execution_started_at: new Date('2026-12-01T12:00:00.000Z'),
+    execution_finished_at: null,
+    execution_cancel_requested_at: null,
+    execution_cancel_requested_by: null,
+  });
+  const waiting = exportRow(waitingJob, 'EXP-002', { execution_id: null });
+  const recent = exportRow(recentJob, 'EXP-003', {
+    execution_id: '93333333-3333-4333-8333-333333333333',
+    execution_number: 1,
+    execution_status: 'completed',
+    execution_success_count: 2,
+    execution_failure_count: 0,
+    execution_failure: null,
+    execution_started_at: new Date('2026-12-01T12:00:00.000Z'),
+    execution_finished_at: new Date('2026-12-01T12:04:00.000Z'),
+    execution_cancel_requested_at: null,
+    execution_cancel_requested_by: null,
+  });
+  const db = database([
+    [
+      'SELECT clock_timestamp() AS now',
+      [{ now: new Date('2026-12-01T12:05:00.000Z') }],
+    ],
+    ['SELECT seen_at FROM cc.job_activity_seen', []],
+    [
+      "j.status IN ('running','awaiting-devices')",
+      (values, text) =>
+        text.includes('count(*)::int AS count')
+          ? [{ count: 1 }]
+          : [headerRow(text, running)],
+    ],
+    [
+      "j.status IN ('accepted','queued','held')",
+      (values, text) =>
+        text.includes('count(*)::int AS count')
+          ? [{ count: 1 }]
+          : [headerRow(text, waiting)],
+    ],
+    [
+      'min(COALESCE(x.execution_finished_at, j.finished_at))',
+      [{ count: 1, next_expiry_at: new Date('2026-12-02T12:04:00.000Z') }],
+    ],
+    [
+      'ORDER BY COALESCE(x.execution_finished_at, j.finished_at) DESC',
+      (values, text) => [headerRow(text, recent)],
+    ],
+    ['SELECT EXISTS(SELECT 1 FROM cc.jobs j', [{ attention: false }]],
+    ['FROM cc.job_execution_steps s', []],
+  ]);
+  const reads = new JobDetailReads({
+    database: db,
+    loader: loaderOf(db),
+    location,
+    store: () => createJobFileStore({ location }),
+  });
+  const activity = await reads.activity(session(), CUSTOMER);
+  assert.deepEqual(
+    activity.running.jobs.map((job) => job.exportSummary),
+    [{ purpose: 'report' }],
+    'The running bucket keeps the report purpose.',
+  );
+  assert.deepEqual(
+    activity.waiting.jobs.map((job) => job.exportSummary),
+    [{ purpose: 'edit' }],
+    'The waiting bucket keeps the edit purpose.',
+  );
+  assert.deepEqual(
+    activity.recent.jobs.map((job) => job.exportSummary),
+    [{ purpose: 'report' }],
+    'The recent bucket keeps the report purpose.',
   );
 });
 

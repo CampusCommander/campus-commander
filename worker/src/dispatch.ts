@@ -6,9 +6,7 @@ import {
 } from '@campus/google-connection';
 import { googleCustomerIdSchema } from '@campus/application-contracts';
 import type { GoogleWorker } from './google-connection';
-import { DeviceSyncError, deviceSyncRequestSchema } from './device-sync';
-import { userSyncRequestSchema } from './user-sync';
-import { DeviceExportError, deviceExportRequestSchema } from './device-export';
+import { DeviceSyncError } from './device-sync';
 import { DeviceImportError, deviceImportRequestSchema } from './device-import';
 import { userSchemaChangeRequestSchema } from './user-schema-change';
 import { jobBatchRequestSchema } from './job-batch-runner';
@@ -172,79 +170,6 @@ function rejected(
   return false;
 }
 
-const deviceSyncDispatchSchema = deviceSyncRequestSchema.extend({
-  executionId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
-});
-
-export async function handleDeviceSyncDispatch(
-  request: IncomingMessage,
-  response: ServerResponse,
-  context: DispatchContext,
-  google: GoogleWorker,
-): Promise<boolean> {
-  if (request.method !== 'POST' || request.url !== '/dispatch/device-sync')
-    return false;
-  if (rejected(request, response, context)) return true;
-  try {
-    const { executionId, ...input } = deviceSyncDispatchSchema.parse(
-      await readJson(request),
-    );
-    const sync = await google.syncDevices(input, context.signal);
-    respond(response, 200, {
-      executionId,
-      correlationId: input.correlationId,
-      status: 'completed',
-      sync,
-    });
-  } catch (error) {
-    if (error instanceof DispatchError)
-      respond(response, error.statusCode, { error: error.code });
-    else if (error instanceof z.ZodError)
-      respond(response, 400, { error: 'invalid-payload' });
-    else if (error instanceof DeviceSyncError)
-      respond(response, 409, { error: error.code });
-    else respond(response, 503, { error: 'device-sync-unavailable' });
-  }
-  return true;
-}
-
-const userSyncDispatchSchema = userSyncRequestSchema.extend({
-  executionId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
-});
-
-/** One full user sync. A lease rejection answers 409, as the device sync does. */
-export async function handleUserSyncDispatch(
-  request: IncomingMessage,
-  response: ServerResponse,
-  context: DispatchContext,
-  google: GoogleWorker,
-): Promise<boolean> {
-  if (request.method !== 'POST' || request.url !== '/dispatch/user-sync')
-    return false;
-  if (rejected(request, response, context)) return true;
-  try {
-    const { executionId, ...input } = userSyncDispatchSchema.parse(
-      await readJson(request),
-    );
-    const sync = await google.syncUsers(input, context.signal);
-    respond(response, 200, {
-      executionId,
-      correlationId: input.correlationId,
-      status: 'completed',
-      sync,
-    });
-  } catch (error) {
-    if (error instanceof DispatchError)
-      respond(response, error.statusCode, { error: error.code });
-    else if (error instanceof z.ZodError)
-      respond(response, 400, { error: 'invalid-payload' });
-    else if (error instanceof DeviceSyncError)
-      respond(response, 409, { error: error.code });
-    else respond(response, 503, { error: 'user-sync-unavailable' });
-  }
-  return true;
-}
-
 const userSchemaChangeDispatchSchema = userSchemaChangeRequestSchema.extend({
   executionId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
 });
@@ -355,52 +280,9 @@ export async function handleUserAttributeReconcileDispatch(
 
 const executionIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
 
-const deviceExportDispatchSchema = deviceExportRequestSchema.extend({
-  executionId: executionIdSchema,
-});
-
 const deviceImportDispatchSchema = deviceImportRequestSchema.extend({
   executionId: executionIdSchema,
 });
-
-/**
- * One export run, or the failure of a lost run (design section 5). Every outcome of the job
- * answers 200, so only a failed request retries.
- */
-export async function handleDeviceExportDispatch(
-  request: IncomingMessage,
-  response: ServerResponse,
-  context: DispatchContext,
-  google: GoogleWorker,
-): Promise<boolean> {
-  if (request.method !== 'POST' || request.url !== '/dispatch/device-export')
-    return false;
-  if (rejected(request, response, context)) return true;
-  try {
-    const { executionId, ...input } = deviceExportDispatchSchema.parse(
-      await readJson(request),
-    );
-    const answer = await google.exportDevices(input, context.signal);
-    respond(response, 200, {
-      executionId,
-      correlationId: input.correlationId,
-      status: answer.outcome,
-      ...answer,
-    });
-  } catch (error) {
-    if (error instanceof DispatchError)
-      respond(response, error.statusCode, { error: error.code });
-    else if (error instanceof z.ZodError)
-      respond(response, 400, { error: 'invalid-payload' });
-    else if (
-      error instanceof DeviceExportError ||
-      error instanceof DeviceSyncError
-    )
-      respond(response, 503, { error: error.code });
-    else respond(response, 503, { error: 'device-export-unavailable' });
-  }
-  return true;
-}
 
 /**
  * One validation run, or the failure of a lost run (design section 6). Every outcome of the job
@@ -537,11 +419,15 @@ const jobStepFinalizeSchema = z.strictObject({
   failed: z.literal(true).optional(),
 });
 
+/**
+ * A batched step passes `batch`. A head or tail step passes no batch, so `batch` is optional and
+ * the frame reads the body as one step without batches (eng-lead ruling 3).
+ */
 const jobStepBatchSchema = z.strictObject({
   step: z.enum(jobBatchedStepNames),
   ...jobStepIdentity,
   executionId: z.uuid(),
-  batch: z.number().int().min(0),
+  batch: z.number().int().min(0).optional(),
   attempt: z.number().int().min(0),
 });
 

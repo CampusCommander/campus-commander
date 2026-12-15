@@ -2,11 +2,14 @@ import { Module } from '@nestjs/common';
 import { createJobFileStore } from '@campus/job-files';
 import { AuthModule } from '../auth/auth.module';
 import { CacheModule } from '../cache/cache.module';
+import { CacheService } from '../cache/cache.service';
 import { ConfigurationModule } from '../configuration/configuration.module';
 import { ConfigurationService } from '../configuration/configuration.service';
 import { DatabaseService } from '../database/database.service';
 import { DatabaseModule } from '../database/database.module';
+import { deviceDescriptor } from '../devices/device-query';
 import { DevicesModule } from '../devices/devices.module';
+import { EntityRefresh } from '../entity-kit/entity-refresh';
 import { OrchestrationService } from '../orchestration/orchestration.service';
 import { OrchestrationModule } from '../orchestration/orchestration.module';
 import { StorageService } from '../storage/storage.service';
@@ -16,7 +19,10 @@ import { JobBatchReconcile } from './job-batch-reconcile';
 import { JobDetailLoader } from './job-detail-loader';
 import { JobDetailReads } from './job-detail-reads';
 import { JobExecutionCancel } from './job-execution-cancel';
+import { JobExecutionItemReads } from './job-execution-item-reads';
+import { JobExecutionItemLoader } from './job-execution-items';
 import { JobRouteSwitch } from './job-route-switch';
+import { JobStart } from './job-start';
 import { JobStartModule } from './job-start.module';
 import { JobServiceModule } from './job-service.module';
 import { JobServiceProcess } from './job-service.process';
@@ -26,6 +32,7 @@ import { JobSchedulesController } from './job-schedules.controller';
 import { JobSchedulesService } from './job-schedules';
 import { JobsController } from './jobs.controller';
 import { JobsService } from './jobs.service';
+import { translate } from './jobs';
 
 @Module({
   // DevicesModule exports the one DeviceEventsService subscriber connection of the API instance.
@@ -83,9 +90,76 @@ import { JobsService } from './jobs.service';
     },
     {
       provide: JobDetailReads,
-      useFactory: (database: DatabaseService, loader: JobDetailLoader) =>
-        new JobDetailReads({ database, loader }),
-      inject: [DatabaseService, JobDetailLoader],
+      useFactory: (
+        database: DatabaseService,
+        loader: JobDetailLoader,
+        configuration: ConfigurationService,
+      ) =>
+        new JobDetailReads({
+          database,
+          loader,
+          // The activity panel attaches the export purpose from jobConfig, so it reads the same
+          // store as the JobsService factory above (review R6).
+          location: configuration.deployment?.artifacts.location ?? '',
+          store: (location) => createJobFileStore({ location }),
+        }),
+      inject: [DatabaseService, JobDetailLoader, ConfigurationService],
+    },
+    // The item load of a new-model job (slice 10b). The store opens on first use, not at boot.
+    {
+      provide: JobExecutionItemLoader,
+      useFactory: (
+        database: DatabaseService,
+        configuration: ConfigurationService,
+      ) =>
+        new JobExecutionItemLoader({
+          transaction: (run) => database.transaction((client) => run(client)),
+          location: configuration.deployment?.artifacts.location ?? '',
+          store: (location) => createJobFileStore({ location }),
+        }),
+      inject: [DatabaseService, ConfigurationService],
+    },
+    // The detail, operations page, and Reconcile of a new-model job with an item map entry.
+    {
+      provide: JobExecutionItemReads,
+      useFactory: (
+        database: DatabaseService,
+        jobs: JobsService,
+        loader: JobExecutionItemLoader,
+        cache: CacheService,
+        jobStart: JobStart,
+      ) =>
+        new JobExecutionItemReads({
+          database,
+          jobs,
+          loader,
+          // The latest-execution check and the J17 rows share one repeatable-read snapshot
+          // (review R4). A new execution after the load cannot mix with the older rows.
+          transaction: (run) =>
+            database.transaction(async (client) => {
+              await client.query(
+                'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ',
+              );
+              return run(client);
+            }),
+          refresh: new EntityRefresh(
+            deviceDescriptor,
+            cache,
+            jobStart,
+            (sql, values) =>
+              database.connection
+                .query(sql, values)
+                .then((answer) => answer.rows[0]?.['result'])
+                .catch((error: unknown) => translate(error)),
+          ),
+        }),
+      inject: [
+        DatabaseService,
+        JobsService,
+        JobExecutionItemLoader,
+        CacheService,
+        JobStart,
+      ],
     },
     {
       provide: JobBatchCancel,
@@ -124,6 +198,7 @@ import { JobsService } from './jobs.service';
         batchCancel: JobBatchCancel,
         executionCancel: JobExecutionCancel,
         batchReconcile: JobBatchReconcile,
+        executionReads: JobExecutionItemReads,
       ) =>
         new JobRouteSwitch({
           jobs,
@@ -131,6 +206,7 @@ import { JobsService } from './jobs.service';
           batchCancel,
           executionCancel,
           batchReconcile,
+          executionReads,
         }),
       inject: [
         JobsService,
@@ -138,6 +214,7 @@ import { JobsService } from './jobs.service';
         JobBatchCancel,
         JobExecutionCancel,
         JobBatchReconcile,
+        JobExecutionItemReads,
       ],
     },
   ],

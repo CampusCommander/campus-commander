@@ -284,11 +284,7 @@ before(async () => {
       return keys.map(() => null);
     },
   };
-  const orchestration = {
-    async startUserSync() {
-      return 'execution-1';
-    },
-  };
+  const orchestration = {};
   const auth = {
     async authorize(_session, action) {
       checks.push(action);

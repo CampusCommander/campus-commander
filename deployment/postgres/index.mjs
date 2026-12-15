@@ -144,7 +144,10 @@ export async function loadMigrations() {
       '043-sync-by-id-jobs',
       '044-device-job-steps',
       '045-device-command-jobs',
+      '046-export-jobs',
       '046-job-schedules',
+      '046-full-sync-jobs',
+      '047-job-execution-detail',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -587,6 +590,24 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.release_job_execution_batch(text,uuid,text,integer,integer),
         cc.recover_job_execution_batch(text,uuid,text,integer,integer) TO ${role}`);
     }
+    if (migrations.some(({ id }) => id === '046-full-sync-jobs')) {
+      // Design 7.2. The API starts a full sync through its admission function, and the worker
+      // records the cache state row, pages the cached entity IDs for the removal aggregate, and
+      // reads the two state answers. The projections replace the released definitions.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.create_full_sync_job(uuid,integer,text,uuid,text,text,uuid,integer),
+        cc.begin_job_execution(text,uuid,text,text,text[]),
+        cc.claim_job_execution_single(text,uuid,text,integer,uuid),
+        cc.release_job_execution_single(text,uuid,text,integer,uuid),
+        cc.record_full_sync(text,uuid,timestamptz,text),
+        cc.page_cached_entity_ids(text,text,timestamptz,text,integer),
+        cc.apply_full_sync_removals(text,uuid,text,integer,text,jsonb,timestamptz,integer),
+        cc.apply_full_sync_batteries(text,uuid,text,integer,jsonb,jsonb),
+        cc.read_device_batteries(text,jsonb),
+        cc.read_job_execution_slices(text,uuid,text),
+        cc.device_sync_projection(text),
+        cc.user_sync_projection(text) TO ${role}`);
+    }
     if (migrations.some(({ id }) => id === '043-sync-by-id-jobs')) {
       // Design 7.2. The API filters a refresh selection by read coverage before it starts a job, and
       // the worker opens the Google credential of its execution generation. The grid banner reads
@@ -606,6 +627,24 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.read_job_step_connection(text,uuid),
         cc.apply_device_job_values(text,uuid,integer,jsonb),
         cc.link_device_write_job(uuid,uuid) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '046-export-jobs')) {
+      // Design 6.2 step 0, slice 9a scope items 5 and 7. The runtime role admits one export job,
+      // records its cancel (with the Sheet refusal), reads one execution for the file route, and
+      // removes an accepted row that a definite start refusal left (owner answer 3). The export
+      // type row is data, so the runtime role holds no grant on `cc.job_type_kinds`.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.create_export_job(uuid,integer,text,uuid,text,text,text,text,text[],jsonb,uuid,text,integer),
+        cc.read_export_execution(uuid,integer,text,text,integer),
+        cc.abandon_job(uuid,integer,text,uuid) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '047-job-execution-detail')) {
+      // The item load of the new execution model (design section 9, rule J17, slice 10b). Only the
+      // two SECURITY DEFINER functions write the load rows and the item rows, so the runtime role
+      // takes no table grant. `cc.expire_job_details` keeps the 036 grant through CREATE OR REPLACE.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.begin_execution_detail_load(text,uuid,text[]),
+        cc.replace_execution_detail_batch(uuid,uuid,integer,text,jsonb) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '046-job-schedules')) {
       // Design section 14 slice 11a. The runtime role reads the customer time zone, saves it as a

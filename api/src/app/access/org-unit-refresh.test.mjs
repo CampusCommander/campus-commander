@@ -133,6 +133,14 @@ function port(overrides = {}) {
       log.push(['units', customerId]);
       return UNITS;
     },
+    async startFullSyncs(value, customerId, correlationId) {
+      log.push([
+        'startFullSyncs',
+        value.identity.id,
+        customerId,
+        correlationId,
+      ]);
+    },
   };
   return { log, ...base, ...overrides };
 }
@@ -165,6 +173,7 @@ test('R1: a granted refresh reads the connection, the credential, the tree, and 
     'credential',
     'open',
     'read',
+    'units',
     'publish',
     'units',
   ]);
@@ -173,8 +182,10 @@ test('R1: a granted refresh reads the connection, the credential, the tree, and 
   assert.deepEqual(double.log[2], ['open', CREDENTIAL_ID]);
   // The read takes the credential, the customer, and a bounded signal.
   assert.deepEqual(double.log[3], ['read', CUSTOMER, TOKEN, true]);
+  // The stored tree is read before the publication, so the refresh can compare the two.
+  assert.deepEqual(double.log[4], ['units', CUSTOMER]);
   // The refresh call takes the customer, the generation, the units, no code, and the correlation.
-  const publish = double.log[4];
+  const publish = double.log[5];
   assert.deepEqual(publish, [
     'publish',
     CUSTOMER,
@@ -183,7 +194,7 @@ test('R1: a granted refresh reads the connection, the credential, the tree, and 
     null,
     CORRELATION,
   ]);
-  assert.deepEqual(double.log[5], ['units', CUSTOMER]);
+  assert.deepEqual(double.log[6], ['units', CUSTOMER]);
   assert.deepEqual(answer, {
     hierarchy: HIERARCHY,
     units: UNITS,
@@ -349,6 +360,7 @@ test('R5: a refresh call that answers 42501 answers 403 and reads no unit list',
     'credential',
     'open',
     'read',
+    'units',
     'publish',
   ]);
 });
@@ -367,4 +379,137 @@ test('R6: the answer passes orgUnitRefreshSchema and holds no envelope, credenti
   ])
     assert.equal(text.includes(secret), false, secret);
   assert.deepEqual(Object.keys(answer).sort(), ['hierarchy', 'state', 'units']);
+});
+
+test('R5 and G12: a committed rename starts one full sync of each type', async () => {
+  // The publisher commits the renamed tree before it returns, as cc.refresh_org_units does.
+  let stored = [...UNITS];
+  const renamed = [
+    UNITS[0],
+    { ...UNITS[1], orgUnitPath: '/Schools/Renamed', name: 'Renamed' },
+  ];
+  const double = port({
+    async publish(value, connection, units, code, correlationId) {
+      double.log.push([
+        'publish',
+        connection.customerId,
+        units,
+        code,
+        correlationId,
+      ]);
+      stored = renamed;
+      return HIERARCHY;
+    },
+    async units(customerId) {
+      double.log.push(['units', customerId]);
+      return stored;
+    },
+  });
+  const answer = await new OrgUnitRefresh(double).refresh(session, CORRELATION);
+  assert.deepEqual(names(double.log), [
+    'connection',
+    'credential',
+    'open',
+    'read',
+    'units',
+    'publish',
+    'units',
+    'startFullSyncs',
+  ]);
+  assert.deepEqual(double.log.at(-1), [
+    'startFullSyncs',
+    ACTOR,
+    CUSTOMER,
+    CORRELATION,
+  ]);
+  assert.equal(orgUnitRefreshSchema.safeParse(answer).success, true);
+  assert.deepEqual(answer.units, renamed);
+});
+
+test('R5: two units that exchange paths still count as a change', async () => {
+  const swapped = [
+    { ...UNITS[0], orgUnitPath: '/Schools/Smith' },
+    { ...UNITS[1], orgUnitPath: '/' },
+  ];
+  let stored = [...UNITS];
+  const double = port({
+    async publish(value, connection, units, code, correlationId) {
+      double.log.push([
+        'publish',
+        connection.customerId,
+        units,
+        code,
+        correlationId,
+      ]);
+      stored = swapped;
+      return HIERARCHY;
+    },
+    async units(customerId) {
+      double.log.push(['units', customerId]);
+      return stored;
+    },
+  });
+  await new OrgUnitRefresh(double).refresh(session, CORRELATION);
+  // The path set is unchanged, so a path-set comparison would start nothing.
+  assert.equal(names(double.log).includes('startFullSyncs'), true);
+});
+
+test('G12: an unchanged tree starts no full sync', async () => {
+  const double = port();
+  await new OrgUnitRefresh(double).refresh(session, CORRELATION);
+  assert.equal(names(double.log).includes('startFullSyncs'), false);
+});
+
+test('G12: a failed start keeps the refresh answer', async () => {
+  let stored = [...UNITS];
+  const renamed = [
+    UNITS[0],
+    { ...UNITS[1], orgUnitPath: '/Schools/Renamed', name: 'Renamed' },
+  ];
+  const double = port({
+    async publish(value, connection, units, code, correlationId) {
+      double.log.push([
+        'publish',
+        connection.customerId,
+        units,
+        code,
+        correlationId,
+      ]);
+      stored = renamed;
+      return HIERARCHY;
+    },
+    async units(customerId) {
+      double.log.push(['units', customerId]);
+      return stored;
+    },
+    startFullSyncs: async () => {
+      throw new ServiceUnavailableException({
+        reason: 'job-store-unavailable',
+      });
+    },
+  });
+  const answer = await new OrgUnitRefresh(double).refresh(session, CORRELATION);
+  assert.equal(answer.state, 'granted');
+  assert.equal(orgUnitRefreshSchema.safeParse(answer).success, true);
+  assert.deepEqual(answer.units, renamed);
+});
+
+test('G12: a failed unit read starts no full sync and answers 503', async () => {
+  const double = port({
+    units: async () => {
+      double.log.push(['units']);
+      throw new Error('store down');
+    },
+  });
+  const answer = await refusal(double);
+  assert.equal(answer.status, 503);
+  assert.deepEqual(names(double.log), [
+    'connection',
+    'credential',
+    'open',
+    'read',
+    'units',
+  ]);
+  assert.equal(names(double.log).includes('publish'), false);
+  assert.equal(names(double.log).includes('startFullSyncs'), false);
 });

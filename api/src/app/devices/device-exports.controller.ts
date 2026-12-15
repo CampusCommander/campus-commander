@@ -1,10 +1,12 @@
 import {
+  BadRequestException,
   Body,
   ConflictException,
   Controller,
   Get,
   Param,
   Post,
+  Query,
   Req,
   Res,
   UseGuards,
@@ -88,10 +90,24 @@ export class DeviceExportsController {
   async file(
     @Req() request: AuthenticatedRequest,
     @Param('displayId') displayId: string,
+    @Query('execution') execution: string | undefined,
     @Res() response: Response,
   ): Promise<void> {
+    let number: number | undefined;
+    if (execution !== undefined) {
+      // The optional query names an earlier execution (design 5.7, Q14). Another value names no
+      // execution, so the route answers the body refusal of the export.
+      if (!/^[1-9]\d{0,8}$/.test(execution))
+        throw new BadRequestException({ reason: 'invalid-export' });
+      number = Number(execution);
+    }
     const current = await this.current(request, DEVICE_EXPORT_FILE_ACTIONS);
-    const file = await this.exports.file(request.session, current, displayId);
+    const file = await this.exports.file(
+      request.session,
+      current,
+      displayId,
+      number,
+    );
     response.writeHead(200, {
       'content-type': 'text/csv; charset=utf-8',
       'content-disposition': `attachment; filename="${file.name}"`,

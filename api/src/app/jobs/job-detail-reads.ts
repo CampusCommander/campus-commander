@@ -19,6 +19,7 @@ import {
   operationCursor,
   translate,
   type JobsDatabase,
+  type JobsOptions,
 } from './jobs';
 import type { JobDetailLoader } from './job-detail-loader';
 import {
@@ -54,7 +55,7 @@ import {
  * No route calls these services before card B9, so today's job routes keep their answers.
  */
 
-export interface JobDetailReadsOptions {
+export interface JobDetailReadsOptions extends JobsOptions {
   database: JobsDatabase;
   loader: JobDetailLoader;
 }
@@ -182,7 +183,14 @@ export class JobDetailReads {
 
   constructor(options: JobDetailReadsOptions) {
     this.database = options.database;
-    this.jobs = new Jobs(options.database);
+    // The file-backed reads of a new-model export use the same store as the Jobs reads (review
+    // R6). The activity panel maps its own SQL rows, so it needs this instance to attach the
+    // purpose from jobConfig before mapping them.
+    this.jobs = new Jobs(options.database, {
+      location: options.location,
+      store: options.store,
+      reads: options.reads,
+    });
     this.loader = options.loader;
   }
 
@@ -425,6 +433,10 @@ export class JobDetailReads {
       customerId,
       page,
     );
+    // Review R6: each bucket maps its own rows, so the file-backed purpose must be attached
+    // before `jobSummary` runs. The attach skips a page with no export row and keeps a storage
+    // fault from failing the panel, as the list and the header do.
+    await this.jobs.attachExportPurposes(page);
     return jobActivitySchema.parse({
       running: {
         count: counted(runningCount?.['count']),

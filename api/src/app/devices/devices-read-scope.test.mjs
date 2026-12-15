@@ -41,6 +41,9 @@ const { DevicesService } = await import('./devices.service.ts');
 const { authorizeCoverage } = await import('../auth/authorize-action.ts');
 const { FULL_ACCESS } = await import('../entity-kit/entity-scope.ts');
 const { deviceDescriptor } = await import('./device-query.ts');
+const { ConflictException, ServiceUnavailableException } = await import(
+  '@nestjs/common'
+);
 
 const customer = 'C0123456';
 const principal = 'f1e2d3c4-0000-4000-8000-000000000001';
@@ -120,10 +123,6 @@ function databaseOf({ row = gate(), count = scopedCount } = {}) {
           statements.push({ text, values });
           if (text.startsWith('SELECT cc.read_device_sync'))
             return { rows: [{ result: globalSync }] };
-          if (text.startsWith('SELECT cc.request_device_sync'))
-            return { rows: [{ result: { ...globalSync, status: 'running' } }] };
-          if (text.startsWith('SELECT cc.abandon_device_sync'))
-            return { rows: [{ result: globalSync }] };
           throw new Error(`Unexpected statement: ${text}`);
         },
       },
@@ -141,15 +140,15 @@ const serviceOf = (
     },
   },
 ) =>
-  new DevicesService(
-    fixture.database,
-    {
-      async startDeviceSync() {
-        return 'flow-1';
-      },
+  new DevicesService(fixture.database, {}, cache, {
+    async start() {
+      return {
+        jobId: 'job-1',
+        displayId: 'REF-001',
+        kestraExecutionId: 'flow-1',
+      };
     },
-    cache,
-  );
+  });
 const controllerOf = (service) =>
   new DevicesController(
     service,
@@ -337,7 +336,15 @@ test('C3 the selection refresh runs the scoped device statement', async () => {
       return true;
     },
   };
-  const service = new DevicesService(database, {}, cache);
+  const service = new DevicesService(database, {}, cache, {
+    async start() {
+      return {
+        jobId: 'job-1',
+        displayId: 'REF-001',
+        kestraExecutionId: 'flow-1',
+      };
+    },
+  });
   const dispatched = [];
   service.selectionRefresh.refresh = {
     async request(actor, customerId, ids) {
@@ -436,4 +443,48 @@ test('C4 coverage all keeps the base sync and runs no count', async () => {
   assert.deepEqual(answer.sync, globalSync, 'GET fleet-status');
   assert.equal(answer.devices.total, 2);
   assert.equal(counts(fleet), 0);
+});
+
+test('C5 the full sync start answers 409 while one runs and 503 when the store refuses', async () => {
+  const cache = {
+    async get() {
+      return null;
+    },
+  };
+  const answers = [
+    [new ConflictException({ reason: 'device-sync-running' }), 409],
+    [new ServiceUnavailableException({ reason: 'job-store-unavailable' }), 503],
+  ];
+  for (const [error, status] of answers) {
+    const service = new DevicesService(databaseOf().database, {}, cache, {
+      async start() {
+        throw error;
+      },
+    });
+    await assert.rejects(
+      controllerOf(service).requestSync(request()),
+      (thrown) => {
+        assert.equal(thrown.getStatus(), status);
+        assert.deepEqual(thrown.getResponse(), error.getResponse());
+        return true;
+      },
+    );
+  }
+  // A started job answers the projection of the stored sync.
+  const starts = [];
+  const service = new DevicesService(databaseOf().database, {}, cache, {
+    async start(input) {
+      starts.push(input);
+      return {
+        jobId: '33333333-3333-4333-8333-333333333333',
+        displayId: 'REF-001',
+        kestraExecutionId: 'flow-1',
+      };
+    },
+  });
+  const answer = await controllerOf(service).requestSync(request());
+  assert.equal(answer.sync.deviceCount, scopedCount);
+  assert.equal(starts[0].type, 'deviceFullSync');
+  assert.equal(starts[0].customerId, customer);
+  assert.equal(starts[0].targetCount, null);
 });

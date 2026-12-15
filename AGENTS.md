@@ -58,6 +58,8 @@ The owner stated that a container or image started for a test or development wor
 - Record empty output from `docker ps -a --filter label=cc.card=<task id>` and `docker volume ls --filter label=cc.card=<task id>`.
 - Do not remove resources that another running task owns.
 - Reviewers run the same two commands and report leftovers as a finding.
+- When the command guard refuses a cleanup command, do not stop or block. Record each remaining resource name in the hand-off.
+- The hourly Docker janitor removes the recorded leftovers of finished tasks. A leftover that the guard kept is not a blocking finding.
 
 # General Guidelines for communication and writing
 
