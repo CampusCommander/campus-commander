@@ -1,0 +1,1338 @@
+import * as z from 'zod';
+import {
+  DEVICE_EDIT_TEMPLATE_COLUMNS,
+  DEVICE_IMPORT_NOT_RUN_TEXTS,
+  DEVICE_IMPORT_REJECTION_TEXTS,
+  DEVICE_IMPORT_ROW_LIMIT,
+  createCsvReader,
+  createCsvWriter,
+  deviceEditCanonicalFieldValue,
+  deviceEditCanonicalStatusCell,
+  deviceEditChecksumIsWellFormed,
+  deviceEditFieldCellIntent,
+  deviceEditFieldChange,
+  deviceEditRowChecksum,
+  deviceEditStatusCellIntent,
+  deviceEditUnescapeCell,
+  deviceImportDuplicateTagWarning,
+  deviceImportExportOnlyStatusWarning,
+  deviceImportPermissionRejectionText,
+  deviceImportRefusalText,
+  deviceImportUnitRejectionText,
+  freshnessCutoff,
+  matchDeviceEditHeaders,
+  type CsvRecord,
+  type DeviceEditColumnKey,
+  type DeviceImportMode,
+  type DeviceImportNotRunReason,
+  type DeviceImportRefusal,
+  type DeviceOrgUnitTreeEntry,
+  type DeviceStatusAction,
+  type DeviceUpdateField,
+} from '@campus/application-contracts';
+import {
+  GOOGLE_DRIVE_SOURCE_BYTES,
+  GoogleConnectionError,
+  GoogleDriveError,
+  type DelegatedCredential,
+} from '@campus/google-connection';
+import { uploadPath, type JobFileStore } from '@campus/job-files';
+import type {
+  JobCacheStep,
+  JobExternalStep,
+  JobItem,
+  JobItemValue,
+  JobOutputsContext,
+  JobSingleStep,
+  JobStepArrays,
+  JobStepContext,
+  JobStepFiles,
+  JobTypeDefinition,
+} from './job-types';
+import { deviceCache, deviceFetch, type SyncJobDependencies } from './sync-job-types';
+
+/**
+ * The import validation job type of the job execution design (sections 2.3 A, B, D, E, 5.1 to 5.6,
+ * 6.2, 6.5, 7.1, 7.2 row `deviceImportValidate`, 8, 10, and slice 9b).
+ *
+ * Every step has one purpose (owner decision E):
+ *   readSource        parse the uploaded file or the Drive source, check the header and the cells,
+ *                     mark the unchanged rows, reject by cell and duplicate, write `upload.csv`.
+ *   selectStale       mark each candidate device stale or fresh from the EntityCache, no Google.
+ *   fetchFromApi      read the stale devices only (slice 7a `deviceFetch`).
+ *   updateEntityCache write the fresh devices (slice 7a `deviceCache`).
+ *   validateRows      compare each candidate row with the now-fresh cache, no Google.
+ *
+ * The rows live in the job files: `upload.csv`, the `readSource` answer, the `validateRows` batch
+ * files, and `results.json` (owner rules of design section 1). No table holds a row.
+ */
+
+/** The type key of the import validation job (design 7.2). */
+export const DEVICE_IMPORT_TYPE = 'deviceImportValidate';
+/** The one name of the uploaded source in the store and in the `readSource` answer. */
+export const IMPORT_FILE_NAME = 'upload.csv';
+/** The step that parses the source (single, before split). */
+const READ_SOURCE = 'readSource';
+/** The step that marks each candidate stale or fresh (batched, no Google). */
+const SELECT_STALE = 'selectStale';
+/** The step that writes the fresh devices to the EntityCache (batched). */
+const UPDATE_CACHE = 'updateEntityCache';
+/** The step that compares each row with the fresh cache (batched, no Google). */
+const VALIDATE_ROWS = 'validateRows';
+/** The rows and the devices of one read (design section 6). */
+export const DEVICE_IMPORT_BATCH_SIZE = 1_000;
+
+const columnIndex = (key: DeviceEditColumnKey) =>
+  DEVICE_EDIT_TEMPLATE_COLUMNS.findIndex((column) => column.key === key);
+const DEVICE_ID_COLUMN = columnIndex('deviceId');
+const STATUS_COLUMN = columnIndex('status');
+const ORG_UNIT_COLUMN = columnIndex('orgUnitPath');
+const CHECKSUM_COLUMN = columnIndex('checksum');
+const ASSET_TAG_COLUMN = columnIndex('annotatedAssetId');
+
+/** The five editable field columns, in template order. */
+const FIELD_COLUMNS: readonly {
+  field: DeviceUpdateField;
+  column: number;
+  header: string;
+}[] = DEVICE_EDIT_TEMPLATE_COLUMNS.flatMap((column, index) =>
+  column.field === undefined
+    ? []
+    : [{ field: column.field, column: index, header: column.header }],
+);
+
+/** Device IDs travel into Google request paths. Only plain identifiers enter a job. */
+const PLAIN_DEVICE_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+/** The status that each status action asks Google for (design section 6, step 16). */
+const STATUS_RESULT: Readonly<Record<DeviceStatusAction, string>> = Object.freeze({
+  disable: 'DISABLED',
+  reenable: 'ACTIVE',
+  deprovision: 'DEPROVISIONED',
+});
+
+const columnHeader = (key: DeviceEditColumnKey): string =>
+  DEVICE_EDIT_TEMPLATE_COLUMNS.find((column) => column.key === key)?.header ?? key;
+const STATUS_HEADER = columnHeader('status');
+const DEVICE_ID_HEADER = columnHeader('deviceId');
+const UNIT_HEADER = columnHeader('orgUnitPath');
+
+/** One Sheet tab and its rows, as the Drive read consumes them. */
+export interface ImportDriveTab {
+  readonly title: string;
+  rows(): AsyncIterable<string[]>;
+}
+
+/** The Drive calls of one import. A Sheet reads one tab by its ID; a CSV streams its bytes. */
+export interface ImportDriveClient {
+  readTab(fileId: string, tabId: number): Promise<ImportDriveTab>;
+  stream(fileId: string): AsyncIterable<Uint8Array>;
+}
+
+/** Mint the Drive client of one import for the person of the job. */
+export type ImportDriveFactory = (
+  credential: DelegatedCredential,
+  subject: string,
+  signal: AbortSignal,
+) => Promise<ImportDriveClient>;
+
+/** The OrgUnit tree read that the unit check keeps (design section 6, step 13). */
+export interface ImportOrgUnitReader {
+  readOrgUnitTree(
+    credential: DelegatedCredential,
+    customerId: string,
+    signal: AbortSignal,
+  ): Promise<DeviceOrgUnitTreeEntry[]>;
+}
+
+/** The credential decoder of a step. */
+export interface ImportCipher {
+  open(
+    envelope: unknown,
+    context: { recordId: string; customerId: string; generation: number },
+  ): DelegatedCredential;
+}
+
+/** The dependencies of the import type. Tests pass doubles; no production source imports one. */
+export interface ImportJobDependencies extends SyncJobDependencies {
+  readonly cipher: ImportCipher;
+  readonly orgUnits: ImportOrgUnitReader;
+  /** The Drive client of a Drive source. A test supplies the real client over a fake transport. */
+  readonly drive?: ImportDriveFactory;
+  /** The clock of the freshness cut-off. A test pins it. */
+  readonly now?: () => Date;
+  /** The cap of one uploaded or Drive source (owner answer 1). A test lowers it. */
+  readonly maxBytes?: number;
+}
+
+/** One reason of a rejected row, with the text that the report shows. */
+interface RejectionReason {
+  column: string | null;
+  submittedValue: string | null;
+  reason: string;
+}
+
+/** One row of the file, in template order. */
+interface FileRow {
+  sourceRow: number;
+  cells: string[];
+}
+
+/** The source facts of one job, from jobConfig `options.source`. */
+interface ImportSource {
+  type: 'csv' | 'drive-sheet' | 'drive-csv';
+  path: string | null;
+  name: string;
+  sizeBytes: number | null;
+  fileId: string | null;
+  tabId: number | null;
+  tabTitle: string | null;
+  driveSubject: string | null;
+}
+
+/** The parsed facts of one file: the `readSource` answer. */
+interface SourceEntry {
+  rows: number;
+  unchanged: number;
+  candidates: { deviceId: string; row: number; cells: string[] }[];
+  rejected: {
+    row: number;
+    deviceIdCell: string;
+    reasons: RejectionReason[];
+  }[];
+  warnings: { row: number | null; deviceId: string | null; warning: string }[];
+}
+
+/** The answer row of `cc.read_job_step_connection`. */
+interface JobStepConnection {
+  readonly outcome: 'ready' | 'connection-changed' | 'execution-ended';
+  readonly generation?: number;
+  readonly credentialId?: string;
+  readonly envelope?: unknown;
+}
+
+/** The source object of one job. A missing or malformed source is a jobConfig fault. */
+function sourceOf(options: Readonly<Record<string, unknown>>): ImportSource {
+  const parsed = z
+    .object({
+      type: z.enum(['csv', 'drive-sheet', 'drive-csv']),
+      path: z.string().min(1).max(512).nullable().optional(),
+      name: z.string().min(1).max(255),
+      sizeBytes: z.number().int().min(0).max(GOOGLE_DRIVE_SOURCE_BYTES).nullable().optional(),
+      fileId: z.string().min(1).max(128).nullable().optional(),
+      tabId: z.number().int().min(0).nullable().optional(),
+      tabTitle: z.string().min(1).max(255).nullable().optional(),
+      driveSubject: z.string().min(3).max(254).nullable().optional(),
+    })
+    .strict()
+    .safeParse(options['source']);
+  if (!parsed.success) throw new Error('The import source is invalid.');
+  return {
+    type: parsed.data.type,
+    path: parsed.data.path ?? null,
+    name: parsed.data.name,
+    sizeBytes: parsed.data.sizeBytes ?? null,
+    fileId: parsed.data.fileId ?? null,
+    tabId: parsed.data.tabId ?? null,
+    tabTitle: parsed.data.tabTitle ?? null,
+    driveSubject: parsed.data.driveSubject ?? null,
+  };
+}
+
+/** The mode of one job, from jobConfig `options.mode`. */
+function modeOf(options: Readonly<Record<string, unknown>>): DeviceImportMode {
+  const value = options['mode'];
+  return value === 'sync-all-rows' ? 'sync-all-rows' : 'sync-changes';
+}
+
+/** The status permissions that the job recorded at submission. */
+function permissionsOf(
+  options: Readonly<Record<string, unknown>>,
+): readonly DeviceStatusAction[] {
+  const value = options['statusPermissions'];
+  if (!Array.isArray(value)) return [];
+  return value.filter(
+    (entry): entry is DeviceStatusAction =>
+      entry === 'disable' || entry === 'reenable' || entry === 'deprovision',
+  );
+}
+
+/** The entity ID of one item. An item holds exactly one entity. */
+function deviceIdOf(item: JobItem): string {
+  const keys = Object.keys(item);
+  const [id] = keys;
+  if (keys.length !== 1 || id === undefined)
+    throw new Error('The job item holds exactly one entity ID.');
+  return id;
+}
+
+/** The value of one item, or undefined when it holds no single keyed value. */
+function valueOf(item: JobItem): JobItemValue {
+  return item[deviceIdOf(item)];
+}
+
+/** One failure answer of a single step, keyed by the source file name. */
+function refusalAnswer(code: string, text: string): JobStepArrays {
+  return {
+    success: [],
+    failure: [{ [IMPORT_FILE_NAME]: { error: code, code, text } }],
+  };
+}
+
+/** A timestamp of a device row as ISO 8601 UTC text, or null. */
+function timestampText(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  const stamp = value instanceof Date ? value : new Date(String(value));
+  if (Number.isNaN(stamp.getTime())) return null;
+  return stamp.toISOString();
+}
+
+/** The fresh value of one field, as the device row stores it. */
+function observedValue(
+  row: Record<string, unknown>,
+  field: DeviceUpdateField,
+): string | null {
+  const column = {
+    annotatedLocation: 'annotated_location',
+    annotatedAssetId: 'asset_tag',
+    annotatedUser: 'annotated_user',
+    notes: 'notes',
+    orgUnitPath: 'org_unit_path',
+  }[field];
+  const value = row[column];
+  return typeof value === 'string' ? value : null;
+}
+
+/** The exclusion reason of one fresh Google status (design section 3). */
+function statusExclusionReason(
+  action: DeviceStatusAction,
+  status: string | null,
+): DeviceImportNotRunReason | null {
+  if (status !== 'ACTIVE' && status !== 'DISABLED' && status !== 'DEPROVISIONED')
+    return 'status-unknown';
+  if (status === 'DEPROVISIONED') return 'device-deprovisioned';
+  if (action === 'deprovision') return null;
+  if (action === 'reenable') return status === 'DISABLED' ? null : 'device-active';
+  return status === 'ACTIVE' ? null : 'device-disabled';
+}
+
+/** The cells of one record in template order. A missing optional column is empty text. */
+function cellsOf(
+  record: CsvRecord,
+  mapping: ReadonlyMap<DeviceEditColumnKey, number>,
+): string[] {
+  return DEVICE_EDIT_TEMPLATE_COLUMNS.map((column) => {
+    const index = mapping.get(column.key);
+    return index === undefined ? '' : (record.cells[index] ?? '');
+  });
+}
+
+/** A file fault that stops validation before any row check (design section 6). */
+class ImportRefusal extends Error {
+  readonly code: DeviceImportRefusal;
+  readonly text: string;
+  constructor(code: DeviceImportRefusal, text: string) {
+    super(text);
+    this.name = 'ImportRefusal';
+    this.code = code;
+    this.text = text;
+  }
+}
+
+/** The fault of one Drive read, as the refusal that ends the run, or null. */
+function driveFaultOf(error: unknown, sourceName: string): ImportRefusal | null {
+  const name = sourceName;
+  if (error instanceof GoogleDriveError) {
+    if (
+      error.code === 'drive-file-unavailable' ||
+      error.code === 'tab-missing' ||
+      error.code === 'not-a-sheet'
+    )
+      return new ImportRefusal(
+        'drive-source-unavailable',
+        deviceImportRefusalText('drive-source-unavailable', undefined, name),
+      );
+    if (
+      error.code === 'source-too-large' ||
+      error.code === 'rows-too-large' ||
+      error.code === 'too-many-rows' ||
+      error.code === 'ragged-record'
+    )
+      return new ImportRefusal(error.code, deviceImportRefusalText(error.code));
+    return null;
+  }
+  if (error instanceof GoogleConnectionError) {
+    if (
+      error.code === 'credential-rejected' ||
+      error.code === 'delegation-not-authorized' ||
+      error.code === 'scope-mismatch'
+    )
+      return new ImportRefusal(
+        'drive-source-unavailable',
+        deviceImportRefusalText('drive-source-unavailable', undefined, name),
+      );
+  }
+  return null;
+}
+
+/**
+ * The organization unit tree of one run (design section 6, step 13). One read serves the job, and a
+ * failed read rejects each unit change. A path compares without case and in NFC.
+ */
+class UnitTree {
+  private readonly load: () => Promise<readonly DeviceOrgUnitTreeEntry[]>;
+  private paths: ReadonlySet<string> | null = null;
+  private failed = false;
+
+  constructor(load: () => Promise<readonly DeviceOrgUnitTreeEntry[]>) {
+    this.load = load;
+  }
+
+  /** The reason of one unit cell, or null when the row may assign it. */
+  async reason(cell: string, signal: AbortSignal): Promise<RejectionReason | null> {
+    if (deviceEditFieldCellIntent(cell).intent !== 'assign') return null;
+    if (this.paths === null && !this.failed) {
+      try {
+        const units = await this.load();
+        this.paths = new Set(
+          units.map((unit) =>
+            deviceEditCanonicalFieldValue('orgUnitPath', unit.orgUnitPath),
+          ),
+        );
+      } catch (error) {
+        if (signal.aborted) throw error;
+        this.failed = true;
+      }
+    }
+    if (this.failed)
+      return {
+        column: UNIT_HEADER,
+        submittedValue: cell,
+        reason: DEVICE_IMPORT_REJECTION_TEXTS['org-unit-unavailable'],
+      };
+    if (
+      !(this.paths as ReadonlySet<string>).has(
+        deviceEditCanonicalFieldValue('orgUnitPath', cell),
+      )
+    )
+      return {
+        column: UNIT_HEADER,
+        submittedValue: cell,
+        reason: deviceImportUnitRejectionText(cell),
+      };
+    return null;
+  }
+}
+
+/** The step credential of one execution, read through the 6a seam. */
+async function connectionOf(
+  database: { query(text: string, values?: unknown[]): Promise<{ rows: Record<string, unknown>[] }> },
+  context: JobStepContext,
+): Promise<JobStepConnection> {
+  const rows = await database.query(
+    'SELECT cc.read_job_step_connection($1,$2) AS result',
+    [context.customerId, context.executionId],
+  );
+  const result = rows.rows[0]?.['result'];
+  if (result === null || typeof result !== 'object' || Array.isArray(result))
+    throw new Error('The job step connection read answered no result.');
+  const connection = result as JobStepConnection;
+  if (
+    connection.outcome !== 'ready' ||
+    connection.credentialId === undefined ||
+    connection.generation === undefined
+  )
+    throw new Error('The job step connection is not ready.');
+  return connection;
+}
+
+/** Open the person credential of one step. The cipher stays closed until a Google call needs it. */
+function credentialOf(
+  dependencies: ImportJobDependencies,
+  connection: JobStepConnection,
+  context: JobStepContext,
+): DelegatedCredential {
+  return dependencies.cipher.open(connection.envelope, {
+    recordId: connection.credentialId as string,
+    customerId: context.customerId,
+    generation: connection.generation as number,
+  });
+}
+
+/** The import validation type of the production frame. */
+export function importJobType(
+  dependencies: ImportJobDependencies,
+): JobTypeDefinition {
+  const now = (): Date => dependencies.now?.() ?? new Date();
+  const readSource = new ReadSourceStep(dependencies);
+  const fetch = deviceFetch(dependencies);
+  const cache = deviceCache(dependencies);
+  return {
+    type: DEVICE_IMPORT_TYPE,
+    dataKey: 'devices',
+    before: [READ_SOURCE],
+    steps: [SELECT_STALE, 'fetchFromApi', UPDATE_CACHE, VALIDATE_ROWS],
+    resultStep: VALIDATE_ROWS,
+    handlers: {
+      [READ_SOURCE]: readSource,
+      [SELECT_STALE]: new SelectStaleStep(dependencies, now),
+      fetchFromApi: {
+        ...fetch,
+        input: SELECT_STALE,
+        pick: (value) => value['stale'] === true,
+      } satisfies JobExternalStep,
+      [UPDATE_CACHE]: {
+        ...cache,
+        input: 'fetchFromApi',
+      } satisfies JobCacheStep,
+      [VALIDATE_ROWS]: new ValidateRowsStep(dependencies),
+    },
+    splitItems: splitItems,
+    outputs: importOutputs,
+    status: (arrays, outputs) => {
+      const counts = outputs['counts'];
+      const proposed =
+        typeof counts === 'object' && counts !== null
+          ? Number((counts as Record<string, unknown>)['proposed'] ?? 0)
+          : 0;
+      const rejected =
+        typeof counts === 'object' && counts !== null
+          ? Number((counts as Record<string, unknown>)['rejected'] ?? 0)
+          : 0;
+      return proposed === 0 && rejected > 0
+        ? 'completed-with-errors'
+        : 'completed';
+    },
+    // The row lines stay in the validateRows batchResults files, so results.json holds one small
+    // entry per row (design 5.5, guard G19).
+    resultItem: (item) => {
+      const value = valueOf(item);
+      return {
+        [deviceIdOf(item)]: {
+          row: value['row'],
+          proposes: Array.isArray(value['lines']) && value['lines'].length > 0,
+        },
+      };
+    },
+  };
+}
+
+/** The items of the type: one item per candidate row, in file order (F1). */
+async function splitItems(files: JobStepFiles): Promise<readonly JobItem[]> {
+  const file = await files.result(READ_SOURCE, 0);
+  const entry = file?.success[0]?.[IMPORT_FILE_NAME];
+  const candidates =
+    entry !== null && typeof entry === 'object' && 'candidates' in entry
+      ? (entry as { candidates?: unknown }).candidates
+      : null;
+  if (!Array.isArray(candidates)) return [];
+  return candidates.map((candidate) => {
+    const row = candidate as {
+      deviceId: string;
+      row: number;
+      cells: string[];
+    };
+    return { [row.deviceId]: { row: row.row, cells: row.cells } };
+  });
+}
+
+/**
+ * `readSource`: read the uploaded file, or the Drive source, and answer the parsed rows (design
+ * section 6, steps 1 to 7). The upload route writes `{jobId}/upload.csv` before the start; a Drive
+ * job writes the same path here. A retry that finds the file reads no Drive file.
+ */
+class ReadSourceStep implements JobSingleStep {
+  private readonly dependencies: ImportJobDependencies;
+
+  constructor(dependencies: ImportJobDependencies) {
+    this.dependencies = dependencies;
+  }
+
+  async run(context: JobStepContext, files: JobStepFiles): Promise<JobStepArrays> {
+    const source = sourceOf(context.options);
+    const path = source.path ?? uploadPath(context.jobId);
+    try {
+      if (!(await files.store.exists(path))) {
+        if (source.type === 'csv')
+          return refusalAnswer(
+            'source-expired',
+            'The uploaded file is no longer stored. Import the file again.',
+          );
+        await this.writeDrive(context, files, source, path);
+      }
+      const entry = await this.parse(context, files.store, path, source);
+      return {
+        success: [{ [IMPORT_FILE_NAME]: entry as unknown as JobItemValue }],
+        failure: [],
+      };
+    } catch (error) {
+      if (error instanceof ImportRefusal)
+        return refusalAnswer(error.code, error.text);
+      throw error;
+    }
+  }
+
+  /** Write the Drive source to the one upload path, once (F2, guard G10). */
+  private async writeDrive(
+    context: JobStepContext,
+    files: JobStepFiles,
+    source: ImportSource,
+    path: string,
+  ): Promise<void> {
+    const { client } = await this.driveClient(context, source);
+    const maxBytes = this.dependencies.maxBytes ?? GOOGLE_DRIVE_SOURCE_BYTES;
+    const produce = (): AsyncIterable<Buffer> => this.driveBytes(client, source);
+    try {
+      await files.store.write(path, produce(), maxBytes);
+    } catch (error) {
+      const refused = driveFaultOf(error, source.name);
+      if (refused !== null) throw refused;
+      throw error;
+    }
+  }
+
+  /** The bytes of one Drive source, with the client's faults named as refusals. */
+  private async *driveBytes(
+    client: ImportDriveClient,
+    source: ImportSource,
+  ): AsyncIterable<Buffer> {
+    if (source.type === 'drive-csv') {
+      for await (const chunk of client.stream(source.fileId as string))
+        yield Buffer.from(chunk);
+      return;
+    }
+    // A Sheet source is a generated CSV file, so it carries the byte order mark of an export.
+    const writer = createCsvWriter();
+    yield Buffer.from(writer.start(), 'utf8');
+    const tab = await client.readTab(source.fileId as string, source.tabId as number);
+    for await (const row of tab.rows()) {
+      const text = writer.row(row);
+      if (writer.bytes > GOOGLE_DRIVE_SOURCE_BYTES)
+        throw new ImportRefusal(
+          'source-too-large',
+          deviceImportRefusalText('source-too-large'),
+        );
+      yield Buffer.from(text, 'utf8');
+    }
+  }
+
+  /** Mint the Drive client of the person from the step credential (guard G10). */
+  private async driveClient(
+    context: JobStepContext,
+    source: ImportSource,
+  ): Promise<{ client: ImportDriveClient }> {
+    if (
+      this.dependencies.drive === undefined ||
+      source.fileId === null ||
+      source.driveSubject === null ||
+      (source.type === 'drive-sheet' && source.tabId === null)
+    )
+      throw new ImportRefusal(
+        'drive-source-unavailable',
+        deviceImportRefusalText(
+          'drive-source-unavailable',
+          undefined,
+          source.name,
+        ),
+      );
+    const { connection } = { connection: await connectionOf(this.dependencies.database, context) };
+    const opened = credentialOf(this.dependencies, connection, context);
+    try {
+      const client = await this.dependencies.drive(
+        opened,
+        source.driveSubject,
+        context.signal,
+      );
+      return { client };
+    } catch (error) {
+      const refused = driveFaultOf(error, source.name);
+      if (refused !== null) throw refused;
+      throw error;
+    }
+  }
+
+  /** Parse one stored file into the `readSource` answer (design section 6, steps 5 to 7). */
+  private async parse(
+    context: JobStepContext,
+    store: JobFileStore,
+    path: string,
+    source: ImportSource,
+  ): Promise<SourceEntry> {
+    const mode = modeOf(context.options);
+    const permissions = permissionsOf(context.options);
+    const entry: SourceEntry = {
+      rows: 0,
+      unchanged: 0,
+      candidates: [],
+      rejected: [],
+      warnings: [],
+    };
+    const occurrences = new Map<string, number[]>();
+    const unchangedRows = new Set<number>();
+    const units = new UnitTree(async () => {
+      const connection = await connectionOf(this.dependencies.database, context);
+      return await this.dependencies.orgUnits.readOrgUnitTree(
+        credentialOf(this.dependencies, connection, context),
+        context.customerId,
+        context.signal,
+      );
+    });
+    let mapping: Map<DeviceEditColumnKey, number> | null = null;
+    const sourceStream = await store.openRead(path);
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    const reader = createCsvReader();
+    const decode = (chunk: Uint8Array | undefined): string => {
+      try {
+        return chunk === undefined
+          ? decoder.decode()
+          : decoder.decode(chunk, { stream: true });
+      } catch {
+        throw new ImportRefusal(
+          'unreadable-file',
+          deviceImportRefusalText('unreadable-file'),
+        );
+      }
+    };
+    const rows: FileRow[] = [];
+    const feed = (records: readonly CsvRecord[]): void => {
+      for (const record of records) {
+        if (mapping === null) {
+          const match = matchDeviceEditHeaders(record.cells, mode);
+          if (!match.ok)
+            throw new ImportRefusal(
+              'header-refused',
+              deviceImportRefusalText('header-refused', match.reason),
+            );
+          mapping = new Map(
+            match.match.columns.map((column) => [column.key, column.index]),
+          );
+          for (const warning of match.match.warnings)
+            entry.warnings.push({ row: null, deviceId: null, warning });
+          continue;
+        }
+        rows.push({ sourceRow: record.row, cells: cellsOf(record, mapping) });
+      }
+    };
+    for await (const chunk of sourceStream) {
+      feed(reader.push(decode(chunk)));
+    }
+    feed([...reader.push(decode(undefined)), ...reader.end()]);
+    if (mapping === null)
+      throw new ImportRefusal(
+        'header-refused',
+        deviceImportRefusalText('header-refused', 'The file holds no header row.'),
+      );
+    for (const row of rows) {
+      entry.rows += 1;
+      if (entry.rows > DEVICE_IMPORT_ROW_LIMIT)
+        throw new ImportRefusal(
+          'too-many-rows',
+          deviceImportRefusalText('too-many-rows'),
+        );
+      if (context.signal.aborted) throw new Error('aborted');
+      const deviceIdCell = deviceEditUnescapeCell(row.cells[DEVICE_ID_COLUMN]);
+      const identity = deviceIdCell !== '' && PLAIN_DEVICE_ID.test(deviceIdCell);
+      if (identity) {
+        const found = occurrences.get(deviceIdCell);
+        if (found === undefined) occurrences.set(deviceIdCell, [row.sourceRow]);
+        else found.push(row.sourceRow);
+      }
+      // The unchanged partition of `td:8.3`. Only Sync changes reads the checksum, and only a row
+      // with a device identity holds one. The duplicate scan stays the one check that can still
+      // reject it.
+      if (identity && mode === 'sync-changes') {
+        const checksumCell = deviceEditUnescapeCell(row.cells[CHECKSUM_COLUMN]).trim();
+        if (
+          checksumCell !== '' &&
+          !deviceEditChecksumIsWellFormed(checksumCell)
+        )
+          entry.warnings.push({
+            row: row.sourceRow,
+            deviceId: deviceIdCell,
+            warning:
+              'The Checksum cell is not a well-formed checksum. The row is checked, and no change is applied from the checksum.',
+          });
+        else if (
+          checksumCell !== '' &&
+          (await this.rowChecksum(row.cells)) === checksumCell
+        ) {
+          entry.unchanged += 1;
+          unchangedRows.add(row.sourceRow);
+          continue;
+        }
+      }
+      const reasons = await this.cellReasons(
+        row,
+        deviceIdCell,
+        permissions,
+        units,
+        context.signal,
+      );
+      if (reasons.length > 0) {
+        entry.rejected.push({
+          row: row.sourceRow,
+          deviceIdCell,
+          reasons,
+        });
+        continue;
+      }
+      entry.candidates.push({
+        deviceId: deviceIdCell,
+        row: row.sourceRow,
+        cells: row.cells,
+      });
+    }
+    // Every occurrence of a duplicated Device ID rejects (design section 6, step 5).
+    const duplicateOf = new Map<number, string>();
+    for (const [deviceId, sourceRows] of occurrences) {
+      if (sourceRows.length < 2) continue;
+      for (const sourceRow of sourceRows) duplicateOf.set(sourceRow, deviceId);
+    }
+    if (duplicateOf.size > 0) {
+      const duplicateReason = (deviceId: string): RejectionReason => ({
+        column: DEVICE_ID_HEADER,
+        submittedValue: deviceId,
+        reason: DEVICE_IMPORT_REJECTION_TEXTS['device-id-duplicate'],
+      });
+      const rejectedRows = new Map(
+        entry.rejected.map((rejected) => [rejected.row, rejected]),
+      );
+      for (const [row, deviceId] of duplicateOf) {
+        const rejected = rejectedRows.get(row);
+        if (rejected !== undefined) {
+          rejected.reasons.push(duplicateReason(deviceId));
+          continue;
+        }
+        if (unchangedRows.delete(row)) entry.unchanged -= 1;
+        rejectedRows.set(row, {
+          row,
+          deviceIdCell: deviceId,
+          reasons: [duplicateReason(deviceId)],
+        });
+      }
+      entry.candidates = entry.candidates.filter(
+        (candidate) => !duplicateOf.has(candidate.row),
+      );
+      entry.rejected = [...rejectedRows.values()].sort(
+        (left, right) => left.row - right.row,
+      );
+    }
+    return entry;
+  }
+
+  /** The reasons of one row, from every check that its own cells decide. */
+  private async cellReasons(
+    row: FileRow,
+    deviceIdCell: string,
+    permissions: readonly DeviceStatusAction[],
+    units: UnitTree,
+    signal: AbortSignal,
+  ): Promise<RejectionReason[]> {
+    const { cells } = row;
+    const reasons: RejectionReason[] = [];
+    if (deviceIdCell === '')
+      reasons.push({
+        column: DEVICE_ID_HEADER,
+        submittedValue: null,
+        reason: DEVICE_IMPORT_REJECTION_TEXTS['device-id-missing'],
+      });
+    else if (!PLAIN_DEVICE_ID.test(deviceIdCell))
+      reasons.push({
+        column: DEVICE_ID_HEADER,
+        submittedValue: deviceIdCell,
+        reason: DEVICE_IMPORT_REJECTION_TEXTS['device-id-malformed'],
+      });
+    const unitReason = await units.reason(
+      deviceEditUnescapeCell(cells[ORG_UNIT_COLUMN]),
+      signal,
+    );
+    if (unitReason !== null) reasons.push(unitReason);
+    const statusCell = deviceEditUnescapeCell(cells[STATUS_COLUMN]);
+    const intent = deviceEditStatusCellIntent(statusCell);
+    if (!intent.ok)
+      reasons.push({
+        column: STATUS_HEADER,
+        submittedValue: statusCell,
+        reason: intent.reason,
+      });
+    else if (
+      intent.intent.intent !== 'none' &&
+      !permissions.includes(intent.intent.intent)
+    )
+      reasons.push({
+        column: STATUS_HEADER,
+        submittedValue: statusCell,
+        reason: deviceImportPermissionRejectionText(intent.intent.intent),
+      });
+    for (const column of FIELD_COLUMNS) {
+      const cell = deviceEditUnescapeCell(cells[column.column]);
+      const answer = deviceEditFieldChange(column.field, cell);
+      if (!answer.ok)
+        reasons.push({
+          column: column.header,
+          submittedValue: cell,
+          reason: answer.reason,
+        });
+    }
+    return reasons;
+  }
+
+  /** The checksum of one row of the file (design section 8.1). */
+  private rowChecksum(cells: readonly string[]): Promise<string> {
+    const cell = (column: number) => deviceEditUnescapeCell(cells[column]);
+    return deviceEditRowChecksum({
+      deviceId: cell(DEVICE_ID_COLUMN),
+      status: cell(STATUS_COLUMN),
+      annotatedAssetId: cell(ASSET_TAG_COLUMN),
+      annotatedLocation: cell(columnIndex('annotatedLocation')),
+      annotatedUser: cell(columnIndex('annotatedUser')),
+      notes: cell(columnIndex('notes')),
+      orgUnitPath: cell(ORG_UNIT_COLUMN),
+    });
+  }
+}
+
+/** `selectStale`: mark each candidate device stale or fresh from the EntityCache, no Google. */
+class SelectStaleStep implements JobExternalStep {
+  private readonly dependencies: ImportJobDependencies;
+  private readonly now: () => Date;
+
+  constructor(dependencies: ImportJobDependencies, now: () => Date) {
+    this.dependencies = dependencies;
+    this.now = now;
+  }
+
+  rounds(items: readonly JobItem[]): readonly (readonly JobItem[])[] {
+    return items.length === 0 ? [] : [items];
+  }
+
+  async sendRound(
+    group: readonly JobItem[],
+    context: JobStepContext,
+  ): Promise<JobStepArrays> {
+    const ids = group.map(deviceIdOf);
+    const rows = (
+      await this.dependencies.database.query(
+        `SELECT device_id,removed_at,last_entity_sync FROM cc.devices
+          WHERE customer_id=$1 AND device_id=ANY($2::text[])`,
+        [context.customerId, ids],
+      )
+    ).rows;
+    const stored = new Map(
+      rows.map((row) => [
+        String(row['device_id']),
+        {
+          removed: row['removed_at'] !== null && row['removed_at'] !== undefined,
+          syncedAt: timestampText(row['last_entity_sync']),
+        },
+      ]),
+    );
+    const cutoff = freshnessCutoff('device', this.now().getTime()).getTime();
+    const success = group.map((item) => {
+      const id = deviceIdOf(item);
+      const device = stored.get(id);
+      const stale =
+        device !== undefined &&
+        !device.removed &&
+        (device.syncedAt === null || Date.parse(device.syncedAt) < cutoff);
+      return { [id]: { stale } };
+    });
+    return { success, failure: [] };
+  }
+}
+
+/** `validateRows`: compare each candidate row with the now-fresh cache, no Google. */
+class ValidateRowsStep implements JobExternalStep {
+  private readonly dependencies: ImportJobDependencies;
+
+  constructor(dependencies: ImportJobDependencies) {
+    this.dependencies = dependencies;
+  }
+
+  rounds(items: readonly JobItem[]): readonly (readonly JobItem[])[] {
+    return items.length === 0 ? [] : [items];
+  }
+
+  async sendRound(
+    group: readonly JobItem[],
+    context: JobStepContext,
+  ): Promise<JobStepArrays> {
+    const ids = group.map(deviceIdOf);
+    const read = await context.result('fetchFromApi');
+    const failedReads = new Set(
+      (read?.failure ?? []).map((entry) => Object.keys(entry)[0] as string),
+    );
+    const readIds = new Set([
+      ...(read?.success ?? []).map((entry) => Object.keys(entry)[0] as string),
+      ...failedReads,
+    ]);
+    const rows = (
+      await this.dependencies.database.query(
+        `SELECT device_id,status,asset_tag,annotated_location,annotated_user,notes,
+          org_unit_path,last_entity_sync,removed_at FROM cc.devices
+          WHERE customer_id=$1 AND device_id=ANY($2::text[])`,
+        [context.customerId, ids],
+      )
+    ).rows;
+    const stored = new Map(
+      rows.map((row) => [String(row['device_id']), row]),
+    );
+    const outcomes = group.map((item) => {
+      const id = deviceIdOf(item);
+      const value = valueOf(item);
+      const sourceRow = Number(value['row']);
+      const cells = Array.isArray(value['cells'])
+        ? (value['cells'] as string[])
+        : [];
+      const wasRead = readIds.has(id);
+      if (failedReads.has(id))
+        return {
+          id,
+          sourceRow,
+          wasRead,
+          failure: {
+            error: 'row-rejected',
+            row: sourceRow,
+            reasons: [
+              {
+                column: null,
+                submittedValue: null,
+                reason:
+                  DEVICE_IMPORT_REJECTION_TEXTS['current-values-unavailable'],
+              },
+            ],
+          },
+          success: null,
+          observedAt: null,
+        };
+      const device = stored.get(id);
+      if (device === undefined)
+        return {
+          id,
+          sourceRow,
+          wasRead,
+          failure: {
+            error: 'row-rejected',
+            row: sourceRow,
+            reasons: [
+              {
+                column: DEVICE_ID_HEADER,
+                submittedValue: id,
+                reason: DEVICE_IMPORT_REJECTION_TEXTS['device-unknown'],
+              },
+            ],
+          },
+          success: null,
+          observedAt: null,
+        };
+      const removed =
+        device['removed_at'] !== null && device['removed_at'] !== undefined;
+      if (removed)
+        return {
+          id,
+          sourceRow,
+          wasRead,
+          failure: {
+            error: 'row-rejected',
+            row: sourceRow,
+            reasons: [
+              {
+                column: DEVICE_ID_HEADER,
+                submittedValue: id,
+                reason: DEVICE_IMPORT_REJECTION_TEXTS['device-removed'],
+              },
+            ],
+          },
+          success: null,
+          observedAt: null,
+        };
+      const compared = compareRow({ sourceRow, deviceId: id, cells }, device);
+      const observedAt = timestampText(device['last_entity_sync']);
+      if (compared.reasons.length > 0)
+        return {
+          id,
+          sourceRow,
+          wasRead,
+          failure: {
+            error: 'row-rejected',
+            row: sourceRow,
+            reasons: compared.reasons,
+          },
+          success: null,
+          observedAt,
+        };
+      return {
+        id,
+        sourceRow,
+        wasRead,
+        failure: null,
+        success: {
+          row: sourceRow,
+          lines: compared.lines,
+          warnings: compared.warnings,
+          read: wasRead,
+          observedAt,
+        },
+        observedAt,
+      };
+    });
+    // The duplicate Asset tag warning reads the fresh tags of the same batch. A holder device that
+    // is removed does not count (eng-lead ruling 2026-12-14, guard of the duplicate tag rule).
+    const tags = outcomes.flatMap((outcome) =>
+      (outcome.success?.lines ?? []).flatMap((line) =>
+        line.changeType === 'field' &&
+        line.field === 'annotatedAssetId' &&
+        line.newValue !== null
+          ? [line.newValue]
+          : [],
+      ),
+    );
+    const holders = await this.tagHolders(context.customerId, tags);
+    for (const outcome of outcomes) {
+      if (outcome.success === null) continue;
+      for (const line of outcome.success.lines)
+        if (
+          line.changeType === 'field' &&
+          line.field === 'annotatedAssetId' &&
+          line.newValue !== null &&
+          (holders.get(line.newValue) ?? []).some((id) => id !== outcome.id)
+        )
+          outcome.success.warnings.push(
+            deviceImportDuplicateTagWarning(line.newValue),
+          );
+    }
+    return {
+      success: outcomes.flatMap((outcome) =>
+        outcome.success === null
+          ? []
+          : [{ [outcome.id]: outcome.success }],
+      ),
+      failure: outcomes.flatMap((outcome) =>
+        outcome.failure === null
+          ? []
+          : [{ [outcome.id]: outcome.failure }],
+      ),
+    };
+  }
+
+  /** The devices that hold each of these asset tags. A removed holder counts none. */
+  private async tagHolders(
+    customerId: string,
+    tags: readonly string[],
+  ): Promise<Map<string, string[]>> {
+    if (tags.length === 0) return new Map();
+    const rows = (
+      await this.dependencies.database.query(
+        `SELECT device_id,asset_tag FROM cc.devices
+          WHERE customer_id=$1 AND asset_tag=ANY($2::text[]) AND removed_at IS NULL`,
+        [customerId, [...new Set(tags)]],
+      )
+    ).rows;
+    const holders = new Map<string, string[]>();
+    for (const row of rows) {
+      const tag = row['asset_tag'];
+      if (typeof tag !== 'string') continue;
+      const ids = holders.get(tag) ?? [];
+      ids.push(String(row['device_id']));
+      holders.set(tag, ids);
+    }
+    return holders;
+  }
+}
+
+/** One change line of a compared row (design section 6, steps 15 to 18). */
+interface ChangeLine {
+  changeType: 'field' | 'status';
+  field?: DeviceUpdateField;
+  mode?: 'replace' | 'clear' | 'move';
+  action?: DeviceStatusAction;
+  reason?: string | null;
+  currentValue: string | null;
+  newValue: string | null;
+}
+
+/** The changes and the reasons of one candidate row (design section 6, steps 15 to 18). */
+function compareRow(
+  row: { sourceRow: number; deviceId: string; cells: readonly string[] },
+  stored: Record<string, unknown>,
+): { lines: ChangeLine[]; warnings: string[]; reasons: RejectionReason[] } {
+  const lines: ChangeLine[] = [];
+  const warnings: string[] = [];
+  const reasons: RejectionReason[] = [];
+  const cellOf = (column: number) => deviceEditUnescapeCell(row.cells[column]);
+
+  for (const column of FIELD_COLUMNS) {
+    const cell = cellOf(column.column);
+    const answer = deviceEditFieldChange(column.field, cell);
+    if (!answer.ok) {
+      reasons.push({
+        column: column.header,
+        submittedValue: cell,
+        reason: answer.reason,
+      });
+      continue;
+    }
+    if (answer.change === null) continue;
+    const fresh = observedValue(stored, column.field);
+    if (answer.change.mode === 'clear') {
+      if (deviceEditCanonicalFieldValue(column.field, fresh) === '') continue;
+      lines.push({
+        changeType: 'field',
+        field: column.field,
+        mode: 'clear',
+        currentValue: fresh,
+        newValue: null,
+      });
+      continue;
+    }
+    const value = answer.change.value ?? '';
+    if (
+      deviceEditCanonicalFieldValue(column.field, value) ===
+      deviceEditCanonicalFieldValue(column.field, fresh)
+    )
+      continue;
+    lines.push({
+      changeType: 'field',
+      field: column.field,
+      mode: answer.change.mode,
+      currentValue: fresh,
+      newValue: value,
+    });
+  }
+
+  const statusCell = cellOf(STATUS_COLUMN);
+  const freshStatus =
+    typeof stored['status'] === 'string' ? stored['status'] : null;
+  const intent = deviceEditStatusCellIntent(statusCell);
+  if (!intent.ok) {
+    reasons.push({
+      column: STATUS_HEADER,
+      submittedValue: statusCell,
+      reason: intent.reason,
+    });
+    return { lines, warnings, reasons };
+  }
+  if (intent.intent.intent === 'none') {
+    const value = intent.intent.status;
+    if (
+      value !== null &&
+      freshStatus !== null &&
+      value !== deviceEditCanonicalStatusCell(freshStatus)
+    )
+      warnings.push(deviceImportExportOnlyStatusWarning(statusCell, freshStatus));
+    return { lines, warnings, reasons };
+  }
+  const action = intent.intent.intent;
+  if (freshStatus === STATUS_RESULT[action]) return { lines, warnings, reasons };
+  const exclusion = statusExclusionReason(action, freshStatus);
+  if (exclusion !== null) {
+    reasons.push({
+      column: STATUS_HEADER,
+      submittedValue: statusCell,
+      reason: DEVICE_IMPORT_NOT_RUN_TEXTS[exclusion],
+    });
+    return { lines, warnings, reasons };
+  }
+  if (
+    action === 'deprovision' &&
+    lines.some((line) => line.changeType === 'field')
+  ) {
+    reasons.push({
+      column: STATUS_HEADER,
+      submittedValue: statusCell,
+      reason: DEVICE_IMPORT_REJECTION_TEXTS['deprovision-with-field-changes'],
+    });
+    return { lines: [], warnings, reasons };
+  }
+  lines.push({
+    changeType: 'status',
+    action,
+    reason: intent.intent.intent === 'deprovision' ? intent.intent.reason : null,
+    currentValue: freshStatus,
+    newValue: STATUS_RESULT[action],
+  });
+  return { lines, warnings, reasons };
+}
+
+/** The `outputs` block of the import type (design 5.6, slice 9b scope item 3). */
+function importOutputs(context: JobOutputsContext): Record<string, unknown> {
+  const sourceEntry = context.stepResults.get(READ_SOURCE)?.success[0]?.[
+    IMPORT_FILE_NAME
+  ] as SourceEntry | undefined;
+  const result = context.stepResults.get(VALIDATE_ROWS);
+  const success = result?.success ?? [];
+  const failure = result?.failure ?? [];
+  const source = sourceOf(context.options);
+  const rejectedSource = sourceEntry?.rejected.length ?? 0;
+  let proposed = 0;
+  let noChangeNeeded = 0;
+  let staleDevicesRead = 0;
+  let oldest: string | null = null;
+  let warnings = sourceEntry?.warnings.length ?? 0;
+  const fieldLines: (ChangeLine & { deviceId: string })[] = [];
+  for (const item of success) {
+    const id = deviceIdOf(item);
+    const value = valueOf(item);
+    const lines = Array.isArray(value['lines']) ? (value['lines'] as ChangeLine[]) : [];
+    const itemWarnings = Array.isArray(value['warnings'])
+      ? (value['warnings'] as string[])
+      : [];
+    warnings += itemWarnings.length;
+    staleDevicesRead += value['read'] === true ? 1 : 0;
+    const observedAt = timestampText(value['observedAt']);
+    if (observedAt !== null && (oldest === null || observedAt < oldest))
+      oldest = observedAt;
+    if (lines.length > 0) proposed += 1;
+    else noChangeNeeded += 1;
+    for (const line of lines) fieldLines.push({ ...line, deviceId: id });
+  }
+  for (const item of failure) {
+    const value = valueOf(item);
+    staleDevicesRead += value['read'] === true ? 1 : 0;
+  }
+  const rows = sourceEntry?.rows ?? 0;
+  const unchanged = sourceEntry?.unchanged ?? 0;
+  const rejected = rejectedSource + failure.length;
+  const fields = fieldLines.filter((line) => line.changeType === 'field');
+  const status = fieldLines.filter((line) => line.changeType === 'status');
+  const deprovision = new Map<string, number>();
+  for (const line of status)
+    if (line.action === 'deprovision' && typeof line.reason === 'string')
+      deprovision.set(line.reason, (deprovision.get(line.reason) ?? 0) + 1);
+  const refusalEntry = context.stepResults.get(READ_SOURCE)?.failure[0]?.[
+    IMPORT_FILE_NAME
+  ] as { code?: unknown; text?: unknown } | undefined;
+  return {
+    counts: {
+      rows,
+      unchanged,
+      noChangeNeeded,
+      proposed,
+      rejected,
+    },
+    refresh: { staleDevicesRead, oldestObservedAt: oldest },
+    changes: {
+      fieldChanges: fields.length,
+      fieldChangeDevices: new Set(fields.map((line) => line.deviceId)).size,
+      disable: status.filter((line) => line.action === 'disable').length,
+      reenable: status.filter((line) => line.action === 'reenable').length,
+      deprovision: [...deprovision.entries()]
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([reason, devices]) => ({ reason, devices })),
+    },
+    warnings,
+    refusal:
+      typeof refusalEntry?.code === 'string'
+        ? {
+            code: refusalEntry.code,
+            text:
+              typeof refusalEntry.text === 'string' ? refusalEntry.text : '',
+          }
+        : null,
+    source: {
+      name: source.name,
+      sizeBytes: source.sizeBytes,
+      mode: modeOf(context.options),
+    },
+  };
+}

@@ -351,7 +351,7 @@ async function batteriesWithRetry(
 }
 
 /** The device read: the Directory batch, then the telemetry batch of the present IDs. */
-function deviceFetch(dependencies: SyncJobDependencies): JobExternalStep {
+export function deviceFetch(dependencies: SyncJobDependencies): JobExternalStep {
   return {
     rounds: (items) => [items],
     async sendRound(group, context) {
@@ -669,7 +669,7 @@ async function publishBatch(
 }
 
 /** The device cache write: the upsert, the batteries, the removals, Redis, and the event. */
-function deviceCache(dependencies: SyncJobDependencies): JobCacheStep {
+export function deviceCache(dependencies: SyncJobDependencies): JobCacheStep {
   return {
     input: 'fetchFromApi',
     async apply(success, context) {

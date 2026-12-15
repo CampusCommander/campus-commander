@@ -3,7 +3,6 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import {
   handleJobStepDispatch,
-  handleDeviceImportDispatch,
   handleDeviceSyncDispatch,
   handleDeviceUpdateReconcileDispatch,
   handleGoogleDispatch,
@@ -625,7 +624,6 @@ const handlers = [
   handleUserSchemaChangeDispatch,
   handleUserAttributeUpdateDispatch,
   handleUserAttributeReconcileDispatch,
-  handleDeviceImportDispatch,
   handleJobBatchDispatch,
   handleJobStepDispatch,
   handleDeviceUpdateReconcileDispatch,
