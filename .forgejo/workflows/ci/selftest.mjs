@@ -540,6 +540,40 @@ try {
     },
   );
 
+  check('Container teardown retries a transient volume removal failure', () => {
+    clearLog();
+    let result = runShim([
+      'run',
+      '-d',
+      '--name',
+      'authdb-retry',
+      'stub/withvolumes:1',
+    ]);
+    assert.equal(result.status, 0, result.stderr);
+    const owned = readLog().find(
+      (call) => call.args[0] === 'volume' && call.args[1] === 'create',
+    ).name;
+    clearLog();
+    result = runShim(['rm', '-f', 'authdb-retry'], {
+      STUB_VOLUME_RM_FAIL_ONCE: owned,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const calls = readLog();
+    const volumeRmCalls = calls.filter(
+      (call) =>
+        call.args[0] === 'volume' &&
+        call.args[1] === 'rm' &&
+        call.args.includes(owned),
+    );
+    assert.ok(
+      volumeRmCalls.length >= 2,
+      `volume rm was not retried: ${JSON.stringify(volumeRmCalls)}`,
+    );
+    const state = readStubState();
+    assert.equal(state.volumes[owned], undefined);
+    assert.equal(state.containers['authdb-retry'], undefined);
+  });
+
   check(
     'Interrupted-fixture cleanup removes captured owned volumes by label',
     () => {

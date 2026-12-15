@@ -158,7 +158,14 @@ if (command === 'image' && subcommand === 'inspect') {
   const state = readState();
   const names = args.slice(2).filter((token) => !token.startsWith('-'));
   const removed = [];
+  const failOnce = process.env.STUB_VOLUME_RM_FAIL_ONCE ?? '';
+  const flag = `${statePath}.volrmfail`;
   for (const name of names) {
+    if (failOnce && name.includes(failOnce) && !existsSync(flag)) {
+      writeFileSync(flag, '1');
+      log({ failedOnce: name });
+      finish(1);
+    }
     if (state.volumes[name]) {
       delete state.volumes[name];
       removed.push(name);

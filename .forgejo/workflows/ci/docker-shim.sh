@@ -145,7 +145,27 @@ rewrite_and_exec() {
 
 # Remove containers, then remove the exact owned anonymous volumes those
 # containers mounted. The volume list is collected before removal and removed
-# with the real binary after the containers are gone.
+# with the real binary after the containers are gone. Docker Desktop can hold a
+# just-removed container briefly; a bounded retry keeps that volume from waiting
+# for the fallback cleanup step.
+remove_owned_volume() {
+  local volume="$1" attempt=0
+  while :; do
+    if "$real" volume rm "$volume" >/dev/null 2>&1; then
+      return 0
+    fi
+    if ! "$real" volume inspect "$volume" >/dev/null 2>&1; then
+      return 0
+    fi
+    attempt=$((attempt + 1))
+    if [ "$attempt" -ge 25 ]; then
+      echo "cc docker shim: could not remove owned volume $volume" >&2
+      return 1
+    fi
+    sleep 0.2
+  done
+}
+
 run_rm() {
   local volume_file owned_volume rm_status
   collect_published_ports "$@"
@@ -163,8 +183,7 @@ run_rm() {
   if [ -n "$volume_file" ]; then
     while IFS= read -r owned_volume; do
       [ -n "$owned_volume" ] || continue
-      "$real" volume rm "$owned_volume" >/dev/null 2>&1 ||
-        echo "cc docker shim: could not remove owned volume $owned_volume" >&2
+      remove_owned_volume "$owned_volume" || true
     done < "$volume_file"
     rm -f "$volume_file" 2>/dev/null || true
   fi
