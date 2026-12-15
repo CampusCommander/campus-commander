@@ -422,7 +422,7 @@ test('a terminal execution answers its status and failure', async () => {
   });
 });
 
-test('readOrgUnitTreeCache derives the failure and maps an unknown code to request-failed', async () => {
+test('readOrgUnitCache derives the failure and maps an unknown code to request-failed', async () => {
   const row = {
     hierarchy: {
       revision: 2,
@@ -440,7 +440,7 @@ test('readOrgUnitTreeCache derives the failure and maps an unknown code to reque
     ],
   };
   const database = databaseDouble({ treeRows: [row] });
-  const parsed = await module.readOrgUnitTreeCache(database, CUSTOMER);
+  const parsed = await module.readOrgUnitCache(database, CUSTOMER);
   assert.deepEqual(parsed.hierarchy, row.hierarchy);
   assert.equal(parsed.units.length, 1);
   assert.equal(database.queries[0].values[0], CUSTOMER);
@@ -449,10 +449,7 @@ test('readOrgUnitTreeCache derives the failure and maps an unknown code to reque
   const noHierarchyFailed = databaseDouble({
     failureRows: [{ failure: 'request-failed' }],
   });
-  const synthetic = await module.readOrgUnitTreeCache(
-    noHierarchyFailed,
-    CUSTOMER,
-  );
+  const synthetic = await module.readOrgUnitCache(noHierarchyFailed, CUSTOMER);
   assert.deepEqual(synthetic, {
     hierarchy: {
       revision: 0,
@@ -464,7 +461,7 @@ test('readOrgUnitTreeCache derives the failure and maps an unknown code to reque
   });
 
   const empty = databaseDouble();
-  assert.deepEqual(await module.readOrgUnitTreeCache(empty, CUSTOMER), {
+  assert.deepEqual(await module.readOrgUnitCache(empty, CUSTOMER), {
     hierarchy: null,
     units: [],
   });

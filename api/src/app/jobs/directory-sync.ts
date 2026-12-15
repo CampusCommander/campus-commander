@@ -150,7 +150,7 @@ const ORG_UNIT_FAILURE_SQL = `SELECT
   ORDER BY e.finished_at DESC,e.number DESC LIMIT 1`;
 
 /** Read the cached hierarchy and units of one customer (Ruling 8). */
-export async function readOrgUnitTreeCache(
+export async function readOrgUnitCache(
   database: DirectorySyncDatabase,
   customerId: string,
 ): Promise<OrgUnitTreeCache> {

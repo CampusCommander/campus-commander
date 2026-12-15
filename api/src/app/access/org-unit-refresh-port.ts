@@ -9,7 +9,7 @@
 import type { SessionResponse } from '@campus/application-contracts';
 import type { DatabaseService } from '../database/database.service';
 import type { DirectorySync } from '../jobs/directory-sync';
-import { readOrgUnitTreeCache } from '../jobs/directory-sync';
+import { readOrgUnitCache } from '../jobs/directory-sync';
 import {
   ACCESS_CONNECTION_SQL,
   parseAccessConnection,
@@ -61,7 +61,7 @@ export function createOrgUnitRefreshPort(
     },
     async tree(customerId: string) {
       try {
-        return await readOrgUnitTreeCache(
+        return await readOrgUnitCache(
           { connection: database.connection },
           customerId,
         );

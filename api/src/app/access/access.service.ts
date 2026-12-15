@@ -56,7 +56,7 @@ import {
   DIRECTORY_SYNC_DEADLINE_MILLISECONDS,
   hierarchyFailureCode,
   orgUnitCacheState,
-  readOrgUnitTreeCache,
+  readOrgUnitCache,
   type DirectorySync,
 } from '../jobs/directory-sync';
 
@@ -502,7 +502,7 @@ export class AccessService {
     if (!connection)
       return accessOrgUnitsSchema.parse({ hierarchy: null, units: [] });
     try {
-      const cached = await readOrgUnitTreeCache(
+      const cached = await readOrgUnitCache(
         { connection: this.database.connection },
         connection.customerId,
       );
@@ -531,7 +531,7 @@ export class AccessService {
         randomUUID(),
         DIRECTORY_SYNC_DEADLINE_MILLISECONDS,
       );
-      const after = await readOrgUnitTreeCache(
+      const after = await readOrgUnitCache(
         { connection: this.database.connection },
         connection.customerId,
       );

@@ -17,7 +17,7 @@ import { AuthGuard, type AuthenticatedRequest } from '../auth/auth.guard';
 import { AuthService } from '../auth/auth.service';
 import { CacheService } from '../cache/cache.service';
 import { DatabaseService } from '../database/database.service';
-import { DirectorySync, readOrgUnitTreeCache } from '../jobs/directory-sync';
+import { DirectorySync, readOrgUnitCache } from '../jobs/directory-sync';
 import { JobStart } from '../jobs/job-start';
 import { requireDeviceUpdateActions } from './device-updates-actions';
 import { DeviceFreshReadService } from './device-fresh-read.service';
@@ -76,7 +76,7 @@ export class DeviceUpdatesController {
           correlationId,
         ),
       tree: (customerId) =>
-        readOrgUnitTreeCache({ connection: database.connection }, customerId),
+        readOrgUnitCache({ connection: database.connection }, customerId),
       refresh: (session, customerId, correlationId, deadlineMilliseconds) =>
         directory.refresh(
           session,
