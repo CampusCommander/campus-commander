@@ -12,8 +12,9 @@ CREATE UNLOGGED TABLE cc.job_execution_detail_loads (
 );
 
 -- Ruling 7 and scope item 1. `ceil(target_count/batch_size)` batches of the latest execution; a
--- terminal execution has key `final`, a running batch the status and step attempts. Null arguments
--- refuse 22023, another customer 42501; a job without an execution answers no row.
+-- terminal execution has key `final`, a running batch the execution status and each state-key
+-- step's attempt and batch status (review R1). Null arguments refuse 22023, another customer
+-- 42501; a job without an execution answers no row.
 CREATE FUNCTION cc.begin_execution_detail_load(p_customer text,p_job uuid,p_steps text[])
 RETURNS TABLE(execution_id uuid,execution_status text,batch integer,first_item integer,
   item_count integer,state text,batch_at text)
@@ -56,7 +57,8 @@ BEGIN
     ), keyed AS (
       SELECT p.batch,p.first_item,p.item_count,
         CASE WHEN terminal THEN 'final' ELSE exec_row.status||'|'||COALESCE((
-          SELECT string_agg(s.step_name||'='||COALESCE(b.attempt::text,'-'),',' ORDER BY s.ord)
+          SELECT string_agg(s.step_name||'='||COALESCE(b.attempt::text,'-')||':'||
+            COALESCE(b.status,'-'),',' ORDER BY s.ord)
           FROM unnest(p_steps) WITH ORDINALITY AS s(step_name,ord)
           LEFT JOIN cc.job_execution_batches b ON b.execution_id=exec_row.execution_id
             AND b.step_name=s.step_name AND b.batch=p.batch),'') END AS state,

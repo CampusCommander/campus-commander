@@ -697,3 +697,148 @@ test('a file outside its schema answers 503 job-store-unavailable', async (t) =>
     (error) => error.getStatus() === 503,
   );
 });
+
+test('the state key decodes attempts beside the batch status', () => {
+  const running = 'running|updateApiData=4:running,verifyApiData=0:succeeded';
+  assert.equal(attemptOf(running, 'updateApiData'), 4);
+  assert.equal(attemptOf(running, 'verifyApiData'), 0);
+  const commands = 'running|issueCommands=1:succeeded,pollCommands=21:running';
+  assert.equal(attemptOf(commands, 'issueCommands'), 1);
+  assert.equal(attemptOf(commands, 'pollCommands'), 21);
+  assert.equal(
+    attemptOf(
+      'running|updateApiData=-:-,verifyApiData=0:running',
+      'updateApiData',
+    ),
+    null,
+  );
+  assert.equal(
+    attemptOf(
+      'running|updateApiData=0:running,verifyApiData=-:-',
+      'verifyApiData',
+    ),
+    null,
+  );
+});
+
+test('R2: malformed update and status success values refuse 503 and replace no batch', async (t) => {
+  const cap = 64 * 1024 * 1024;
+  const updateRoot = await root(t);
+  await updateRoot.store.writeJson(
+    jobConfigPath(JOB),
+    updateConfig({
+      batchSize: 1,
+      data: {
+        devices: [
+          {
+            'device-1': {
+              annotatedLocation: { before: '/A', requested: '/B' },
+            },
+          },
+        ],
+      },
+    }),
+    cap,
+  );
+  await updateRoot.store.writeJson(
+    resultsPath(JOB, EXECUTION),
+    {
+      jobId: JOB,
+      executionId: EXECUTION,
+      success: [{ 'device-1': { annotatedLocation: 7 } }],
+      failure: [],
+    },
+    cap,
+  );
+  const updateDb = database([changed({ item_count: 1 })]);
+  await assert.rejects(
+    loader(updateRoot.store, updateDb).load(CUSTOMER, updateJob),
+    (error) => {
+      assert.equal(error.getStatus(), 503);
+      assert.deepEqual(error.getResponse(), {
+        reason: 'job-store-unavailable',
+      });
+      return true;
+    },
+  );
+  assert.equal(updateDb.replaced.length, 0);
+
+  const statusRoot = await root(t);
+  await statusRoot.store.writeJson(
+    jobConfigPath(JOB),
+    {
+      type: 'deviceStatus',
+      createdBy: '33333333-3333-4333-8333-333333333333',
+      createdOn: '2026-12-01T11:00:00Z',
+      options: {},
+      data: { devices: [{ 'device-1': { status: { before: 'ACTIVE' } } }] },
+      jobId: JOB,
+      customerId: CUSTOMER,
+      batchSize: 1,
+      correlationId: '44444444-4444-4444-8444-444444444444',
+    },
+    cap,
+  );
+  await statusRoot.store.writeJson(
+    resultsPath(JOB, EXECUTION),
+    {
+      jobId: JOB,
+      executionId: EXECUTION,
+      success: [{ 'device-1': { status: 7 } }],
+      failure: [],
+    },
+    cap,
+  );
+  const statusDb = database([changed({ item_count: 1 })]);
+  const statusJob = {
+    job_id: JOB,
+    type: 'deviceStatus',
+    action: 'disable',
+  };
+  await assert.rejects(
+    loader(statusRoot.store, statusDb).load(CUSTOMER, statusJob),
+    (error) => {
+      assert.equal(error.getStatus(), 503);
+      assert.deepEqual(error.getResponse(), {
+        reason: 'job-store-unavailable',
+      });
+      return true;
+    },
+  );
+  assert.equal(statusDb.replaced.length, 0);
+
+  // A success without the applied field is also refused, not read as null.
+  const missingRoot = await root(t);
+  await missingRoot.store.writeJson(
+    jobConfigPath(JOB),
+    updateConfig({
+      batchSize: 1,
+      data: {
+        devices: [
+          {
+            'device-1': {
+              annotatedLocation: { before: '/A', requested: '/B' },
+            },
+          },
+        ],
+      },
+    }),
+    cap,
+  );
+  await missingRoot.store.writeJson(
+    resultsPath(JOB, EXECUTION),
+    {
+      jobId: JOB,
+      executionId: EXECUTION,
+      success: [{ 'device-1': {} }],
+      failure: [],
+    },
+    cap,
+  );
+  const missingDb = database([changed({ item_count: 1 })]);
+  await assert.rejects(
+    loader(missingRoot.store, missingDb).load(CUSTOMER, updateJob),
+    (error) => error.getStatus() === 503,
+  );
+  assert.equal(missingDb.replaced.length, 0);
+});

@@ -133,6 +133,15 @@ import { translate } from './jobs';
           database,
           jobs,
           loader,
+          // The latest-execution check and the J17 rows share one repeatable-read snapshot
+          // (review R4). A new execution after the load cannot mix with the older rows.
+          transaction: (run) =>
+            database.transaction(async (client) => {
+              await client.query(
+                'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ',
+              );
+              return run(client);
+            }),
           refresh: new EntityRefresh(
             deviceDescriptor,
             cache,

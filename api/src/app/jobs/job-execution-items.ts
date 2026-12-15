@@ -263,15 +263,21 @@ function indexOf(document: unknown): ResultIndex {
   return index;
 }
 
-/** The attempt of one step in a state key such as `running|updateApiData=3,verifyApiData=-`. */
+/**
+ * The attempt of one step in a state key such as
+ * `running|updateApiData=3:running,verifyApiData=-:-`. The status after `:` is ignored here, so a
+ * key without a status still decodes its attempt.
+ */
 export function attemptOf(state: string, step: string): number | null {
   const separator = state.indexOf('|');
   if (separator < 0) return null;
   for (const part of state.slice(separator + 1).split(',')) {
     const [name, value] = part.split('=');
     if (name !== step) continue;
-    if (value === undefined || value === '-') return null;
-    const attempt = Number(value);
+    if (value === undefined) return null;
+    const attemptText = value.split(':', 1)[0];
+    if (attemptText === undefined || attemptText === '-') return null;
+    const attempt = Number(attemptText);
     return Number.isInteger(attempt) && attempt >= 0 ? attempt : null;
   }
   return null;
@@ -377,6 +383,27 @@ function outcomeOf(
 function textOf(entry: ResultEntry | undefined, key: string): string | null {
   const value = entry?.values[key];
   return typeof value === 'string' ? value : null;
+}
+
+/**
+ * One applied value of a success entry (review R2). An update success names every field of its
+ * item and a status success names `status`; each value is a string or null (a Clear). A missing
+ * or non-string value is outside the file schema and refuses the load instead of becoming null.
+ */
+function successValueOf(
+  entry: ResultEntry | undefined,
+  key: string,
+): string | null {
+  if (entry?.kind !== 'success') return null;
+  if (!Object.hasOwn(entry.values, key))
+    return invalid(`The job result success entry holds no ${key} value.`);
+  const value = entry.values[key];
+  if (value === null) return null;
+  if (typeof value !== 'string')
+    return invalid(
+      `The job result success entry holds an invalid ${key} value.`,
+    );
+  return value;
 }
 
 export class JobExecutionItemLoader {
@@ -656,11 +683,7 @@ export class JobExecutionItemLoader {
             field: field.field,
             baselineValue: field.before,
             requestedValue: field.requested,
-            observedValue:
-              entry?.kind === 'success' &&
-              typeof entry.values[field.field] === 'string'
-                ? (entry.values[field.field] as string)
-                : null,
+            observedValue: successValueOf(entry, field.field),
           });
         }
         continue;
@@ -673,11 +696,7 @@ export class JobExecutionItemLoader {
           field: null,
           baselineValue: item.statusBefore,
           requestedValue: STATUS_REQUESTS[action] ?? null,
-          observedValue:
-            entry?.kind === 'success' &&
-            typeof entry.values['status'] === 'string'
-              ? (entry.values['status'] as string)
-              : null,
+          observedValue: successValueOf(entry, 'status'),
         });
         continue;
       }

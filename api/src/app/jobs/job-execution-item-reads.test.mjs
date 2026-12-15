@@ -8,6 +8,7 @@ import {
 import {
   jobDetailSchema,
   jobOperationIdSchema,
+  jobOperationSchema,
 } from '@campus/application-contracts';
 import { JobExecutionItemReads } from './job-execution-item-reads.ts';
 
@@ -18,6 +19,7 @@ import { JobExecutionItemReads } from './job-execution-item-reads.ts';
  */
 
 const JOB = '11111111-1111-4111-8111-111111111111';
+const EXECUTION = '22222222-2222-4222-8222-222222222222';
 const REQUESTER = '33333333-3333-4333-8333-333333333333';
 const ACTOR = '44444444-4444-4444-8444-444444444444';
 const CUSTOMER = 'C0123456';
@@ -97,11 +99,27 @@ const sampleRow = (operationNumber, overrides = {}) => ({
 /** The database double of one reads test. */
 function database(answers = {}) {
   const calls = [];
+  let executionQueries = 0;
   return {
     calls,
     connection: {
       async query(text, values = []) {
         calls.push({ text, values });
+        if (text.includes('FROM cc.job_executions e')) {
+          executionQueries += 1;
+          const execution =
+            typeof answers.execution === 'function'
+              ? answers.execution(executionQueries)
+              : answers.execution;
+          return {
+            rows:
+              execution === undefined
+                ? [{ execution_id: EXECUTION }]
+                : execution === null
+                  ? []
+                  : [{ execution_id: execution }],
+          };
+        }
         if (text.includes('count(DISTINCT d.operation_number)')) {
           return { rows: [answers.counts ?? counts()] };
         }
@@ -109,7 +127,11 @@ function database(answers = {}) {
           return { rows: answers.samples ?? [] };
         }
         if (text.includes('AND d.operation_number=$5')) {
-          return { rows: answers.operation ?? [] };
+          const operation =
+            typeof answers.operation === 'function'
+              ? answers.operation()
+              : answers.operation;
+          return { rows: operation ?? [] };
         }
         if (
           text.includes('ORDER BY d.operation_number,d.field_position LIMIT')
@@ -191,6 +213,8 @@ function reads({
   db = database(),
   detail = async () => baseDetail(),
   refresh = async () => null,
+  loader,
+  onDetail,
 } = {}) {
   const order = [];
   const refreshes = [];
@@ -199,10 +223,11 @@ function reads({
     jobs: {
       async detail(...args) {
         order.push('detail');
+        if (onDetail) await onDetail();
         return detail(...args);
       },
     },
-    loader: {
+    loader: loader ?? {
       async load(...args) {
         order.push('load');
         return { jobId: JOB, executionId: null, batches: 0, rows: 0 };
@@ -606,4 +631,261 @@ test('Reconcile keeps the original job and its rows unchanged', async () => {
       call.text.includes('DELETE'),
   );
   assert.deepEqual(writes, []);
+});
+
+test('R3: detail samples bound outcomeReason and googleReason independently within the wire limits', async () => {
+  const db = database({
+    counts: counts({ failed: 3, unknown: 0 }),
+    samples: [
+      sampleRow(2, { outcome_reason: 'r'.repeat(65), google_reason: null }),
+      sampleRow(3, { outcome_reason: null, google_reason: 'g'.repeat(257) }),
+      sampleRow(4, {
+        outcome_reason: 'quota',
+        google_reason: 'denied',
+      }),
+    ],
+  });
+  const { service } = reads({ db });
+  const answer = await service.detail(session(), CUSTOMER, 'UPD-006');
+  const rows = answer.latestActivity.failed.operations;
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0].outcomeReason, 'r'.repeat(64));
+  assert.equal(rows[0].googleReason, null);
+  assert.equal(rows[1].outcomeReason, null);
+  assert.equal(rows[1].googleReason, 'g'.repeat(256));
+  assert.equal(rows[2].outcomeReason, 'quota');
+  assert.equal(rows[2].googleReason, 'denied');
+});
+
+test('R3: operations rows keep the exact bounds and an ordinary row verbatim', async () => {
+  const db = database({
+    operations: [
+      operationRow(1, 1, {
+        outcome_reason: 'r'.repeat(65),
+        google_reason: null,
+      }),
+      operationRow(2, 1, {
+        outcome_reason: null,
+        google_reason: 'g'.repeat(257),
+      }),
+      operationRow(3, 1, {
+        outcome_reason: 'r'.repeat(64),
+        google_reason: 'g'.repeat(256),
+      }),
+      operationRow(4, 1, {
+        outcome_reason: 'quota',
+        google_reason: 'denied',
+      }),
+    ],
+  });
+  const { service } = reads({ db });
+  const page = await service.operations(
+    session(),
+    CUSTOMER,
+    'UPD-006',
+    false,
+    undefined,
+    100,
+  );
+  assert.equal(page.operations[0].outcomeReason, 'r'.repeat(64));
+  assert.equal(page.operations[0].googleReason, null);
+  assert.equal(page.operations[1].outcomeReason, null);
+  assert.equal(page.operations[1].googleReason, 'g'.repeat(256));
+  assert.equal(page.operations[2].outcomeReason, 'r'.repeat(64));
+  assert.equal(page.operations[2].googleReason, 'g'.repeat(256));
+  assert.equal(page.operations[3].outcomeReason, 'quota');
+  assert.equal(page.operations[3].googleReason, 'denied');
+});
+
+test('R3: Reconcile bounds a long Google reason inside the unchanged wire schema', async () => {
+  const db = database({
+    operation: [
+      operationRow(7, 1, {
+        status: 'unknown',
+        outcome_reason: 'unknown',
+        google_reason: 'g'.repeat(257),
+      }),
+    ],
+  });
+  const { service } = reads({ db });
+  const answer = await service.reconcile(
+    session(),
+    CUSTOMER,
+    'UPD-006',
+    7,
+    CORRELATION,
+    async () => undefined,
+  );
+  assert.equal(answer.outcomeReason, 'unknown');
+  assert.equal(answer.googleReason, 'g'.repeat(256));
+  assert.equal(jobOperationSchema.safeParse(answer).success, true);
+});
+
+test('R4: detail retries when a new execution appears before and during the reads', async () => {
+  const E1 = EXECUTION;
+  const E2 = '66666666-6666-4666-8666-666666666666';
+  const db = database({
+    // Attempt 1: pre-load E1, then the new execution appears before any count.
+    execution: (call) => (call === 1 ? E1 : E2),
+    counts: counts({ unknown: 0 }),
+  });
+  const loads = [];
+  let detailCalls = 0;
+  const loader = {
+    async load() {
+      loads.push('load');
+      return {
+        jobId: JOB,
+        executionId: loads.length === 1 ? null : E2,
+        batches: loads.length === 1 ? 0 : 1,
+        rows: loads.length === 1 ? 0 : 1,
+      };
+    },
+  };
+  const { service } = reads({
+    db,
+    loader,
+    detail: async () => {
+      detailCalls += 1;
+      return baseDetail({
+        status: detailCalls === 1 ? 'completed-with-errors' : 'queued',
+      });
+    },
+  });
+  const answer = await service.detail(session(), CUSTOMER, 'UPD-006');
+  assert.equal(answer.status, 'queued');
+  assert.equal(answer.progress.unknown, 0);
+  assert.equal(loads.length, 2);
+  assert.equal(detailCalls, 2);
+  // The mismatch refuses before any count or sample statement runs.
+  assert.equal(
+    db.calls.filter((call) =>
+      call.text.includes('count(DISTINCT d.operation_number)'),
+    ).length,
+    1,
+  );
+});
+
+test('R4: operations retries when a new execution appears after the load', async () => {
+  const E1 = EXECUTION;
+  const E2 = '66666666-6666-4666-8666-666666666666';
+  const db = database({
+    // Attempt 1: pre-load E1, then the new execution appears before the page query.
+    execution: (call) => (call === 1 ? E1 : E2),
+    operations: [operationRow(1, 1, { status: 'pending' })],
+  });
+  let loads = 0;
+  const loader = {
+    async load() {
+      loads += 1;
+      return {
+        jobId: JOB,
+        executionId: loads === 1 ? null : E2,
+        batches: loads === 1 ? 0 : 1,
+        rows: loads === 1 ? 0 : 1,
+      };
+    },
+  };
+  const { service } = reads({ db, loader });
+  const page = await service.operations(
+    session(),
+    CUSTOMER,
+    'UPD-006',
+    false,
+    undefined,
+    100,
+  );
+  assert.equal(loads, 2);
+  assert.deepEqual(
+    page.operations.map((operation) => operation.outcome),
+    ['pending'],
+  );
+  assert.equal(
+    db.calls.filter((call) =>
+      call.text.includes('ORDER BY d.operation_number,d.field_position LIMIT'),
+    ).length,
+    1,
+  );
+});
+
+test('R4: Reconcile retries when a new execution appears after the load', async () => {
+  const E1 = EXECUTION;
+  const E2 = '66666666-6666-4666-8666-666666666666';
+  const db = database({
+    execution: (call) => (call <= 2 ? E1 : E2),
+    operation: [operationRow(7, 1, { status: 'pending' })],
+  });
+  let loads = 0;
+  const loader = {
+    async load() {
+      loads += 1;
+      return {
+        jobId: JOB,
+        executionId: loads === 1 ? null : E2,
+        batches: loads === 1 ? 0 : 1,
+        rows: loads === 1 ? 0 : 1,
+      };
+    },
+  };
+  const { service, refreshes } = reads({ db, loader });
+  await assert.rejects(
+    service.reconcile(
+      session(),
+      CUSTOMER,
+      'UPD-006',
+      7,
+      CORRELATION,
+      async () => undefined,
+    ),
+    (error) =>
+      error instanceof ConflictException &&
+      error.getResponse()['reason'] === 'operation-settled',
+  );
+  assert.equal(loads, 2);
+  assert.equal(refreshes.length, 0);
+});
+
+test('R4: Reconcile retries when a new execution appears before the refresh callback', async () => {
+  const E1 = EXECUTION;
+  const E2 = '66666666-6666-4666-8666-666666666666';
+  let operationCalls = 0;
+  const db = database({
+    // Attempt 1: three checks see E1, then the pre-refresh check sees E2.
+    execution: (call) => (call <= 3 ? E1 : E2),
+    operation: () => {
+      operationCalls += 1;
+      return operationCalls === 1
+        ? [operationRow(7, 1, { status: 'unknown' })]
+        : [operationRow(7, 1, { status: 'pending' })];
+    },
+  });
+  let loads = 0;
+  const loader = {
+    async load() {
+      loads += 1;
+      return {
+        jobId: JOB,
+        executionId: loads === 1 ? null : E2,
+        batches: loads === 1 ? 0 : 1,
+        rows: loads === 1 ? 0 : 1,
+      };
+    },
+  };
+  const { service, refreshes } = reads({ db, loader });
+  await assert.rejects(
+    service.reconcile(
+      session(),
+      CUSTOMER,
+      'UPD-006',
+      7,
+      CORRELATION,
+      async () => undefined,
+    ),
+    (error) =>
+      error instanceof ConflictException &&
+      error.getResponse()['reason'] === 'operation-settled',
+  );
+  assert.equal(loads, 2);
+  assert.equal(operationCalls, 2);
+  assert.equal(refreshes.length, 0);
 });

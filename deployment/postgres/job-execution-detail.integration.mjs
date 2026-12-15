@@ -13,6 +13,7 @@ import {
 import {
   jobDetailSchema,
   jobOperationIdSchema,
+  jobOperationSchema,
 } from '@campus/application-contracts';
 
 /**
@@ -242,6 +243,24 @@ export async function qualifyJobExecutionDetail({
     }
   };
 
+  const snapshotTransaction = async (run) => {
+    const client = await connect('cc-app', 'cc-app');
+    try {
+      await client.query('BEGIN');
+      await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+      const answer = await run({
+        query: (text, values) => client.query(text, values),
+      });
+      await client.query('COMMIT');
+      return answer;
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      await close(client);
+    }
+  };
+
   const [Loader, Reads] = await Promise.all([
     loadModule('api/src/app/jobs/job-execution-items.ts'),
     loadModule('api/src/app/jobs/job-execution-item-reads.ts'),
@@ -315,19 +334,49 @@ export async function qualifyJobExecutionDetail({
   function clockText() {
     return new Date().toISOString();
   }
-  const makeReads = ({ loader, base, refresh }) =>
-    new Reads.JobExecutionItemReads({
+  const makeReads = ({ loader, base, refresh, hooks = {} }) => {
+    const refreshPort =
+      refresh === undefined
+        ? {
+            request: async () => {
+              throw new Error('This check reads only.');
+            },
+          }
+        : typeof refresh === 'function'
+          ? { request: refresh }
+          : refresh;
+    let firstLoad = true;
+    let firstDetail = true;
+    const wrappedLoader = hooks.afterLoad
+      ? {
+          load: async (...args) => {
+            const answer = await loader.load(...args);
+            if (firstLoad) {
+              firstLoad = false;
+              await hooks.afterLoad();
+            }
+            return answer;
+          },
+        }
+      : loader;
+    return new Reads.JobExecutionItemReads({
       database: {
         connection: { query: (text, values) => runtime.query(text, values) },
       },
-      jobs: { detail: async () => base },
-      loader,
-      refresh: refresh ?? {
-        request: async () => {
-          throw new Error('This check reads only.');
+      jobs: {
+        detail: async (...args) => {
+          if (hooks.beforeDetail && firstDetail) {
+            firstDetail = false;
+            await hooks.beforeDetail();
+          }
+          return typeof base === 'function' ? base(...args) : base;
         },
       },
+      loader: wrappedLoader,
+      refresh: refreshPort,
+      transaction: snapshotTransaction,
     });
+  };
 
   const updateConfig = (jobId, overrides = {}) => ({
     type: 'deviceUpdate',
@@ -650,10 +699,16 @@ export async function qualifyJobExecutionDetail({
             batchResultsPath(jobId, executionId, 'updateApiData', batch),
             {
               success: items.map((operation) => ({
-                [`device-${operation}`]: {
-                  annotatedLocation: '/B',
-                  observedAt: clockText(),
-                },
+                [`device-${operation}`]:
+                  operation === 2
+                    ? { notes: 'q', observedAt: clockText() }
+                    : operation === 3
+                      ? {
+                          notes: 'q',
+                          annotatedLocation: '/B',
+                          observedAt: clockText(),
+                        }
+                      : { annotatedLocation: '/B', observedAt: clockText() },
               })),
               failure: [],
             },
@@ -709,12 +764,695 @@ export async function qualifyJobExecutionDetail({
             [jobId],
           )
         ).state;
-        assert.equal(state, 'running|updateApiData=4,verifyApiData=-');
+        assert.equal(
+          state,
+          'running|updateApiData=4:running,verifyApiData=-:-',
+        );
         // The operations read answers the loaded rows of the job of this test.
         const base = baseDetail(displayId, 'update-device-annotations', 5);
         const readsApi = makeReads({ loader, base });
         const page = await readsApi.operations(session, customer, displayId);
         assert.equal(page.operations.length, 6);
+      },
+    );
+
+    // -----------------------------------------------------------------------------------------
+    // R1: same-attempt batch completion invalidates a warm cache.
+    // -----------------------------------------------------------------------------------------
+    await check(
+      'R1: finishing a running batch on the same attempt reloads only that batch',
+      async () => {
+        const { jobId } = await makeJob({ target: 2, batchSize: 1 });
+        const executionId = await makeExecution(jobId, { number: 1 });
+        await makeStep(executionId, 'updateApiData', 0, 2);
+        await makeStep(executionId, 'verifyApiData', 1, 2);
+        for (const step of ['updateApiData', 'verifyApiData'])
+          for (const batch of [0, 1])
+            await makeBatch(executionId, step, batch, 0, 1);
+        const { root, store } = await makeRoot();
+        await store.writeJson(
+          jobConfigPath(jobId),
+          updateConfig(jobId),
+          maxBytes,
+        );
+        const reads = [];
+        const spy = {
+          async readJson(path, cap) {
+            reads.push(path);
+            return store.readJson(path, cap);
+          },
+        };
+        const loader = makeLoader({ store: spy, root });
+        const job = {
+          job_id: jobId,
+          type: 'deviceUpdate',
+          action: 'annotated-location',
+        };
+        const first = await loader.load(customer, job);
+        assert.equal(first.batches, 2);
+        assert.deepEqual(
+          (
+            await admin(
+              'SELECT DISTINCT outcome FROM cc.job_detail_items WHERE job_id=$1',
+              [jobId],
+            )
+          ).map((row) => row.outcome),
+          ['pending'],
+        );
+        const statesBefore = await admin(
+          'SELECT batch,state FROM cc.job_execution_detail_loads WHERE job_id=$1 ORDER BY batch',
+          [jobId],
+        );
+        assert.deepEqual(
+          statesBefore.map((row) => row.state),
+          [
+            'running|updateApiData=0:running,verifyApiData=0:running',
+            'running|updateApiData=0:running,verifyApiData=0:running',
+          ],
+        );
+        await store.writeJson(
+          batchResultsPath(jobId, executionId, 'verifyApiData', 0),
+          {
+            success: [
+              {
+                'device-1': {
+                  annotatedLocation: '/B',
+                  observedAt: clockText(),
+                },
+              },
+            ],
+            failure: [],
+          },
+          maxBytes,
+        );
+        const finish = await runtimeRow(
+          `SELECT cc.finish_job_execution_batch($1,$2,'verifyApiData',0,0,'succeeded',1,0) AS result`,
+          [customer, executionId],
+        );
+        assert.equal(finish.result.outcome, 'succeeded');
+        const changed = await adminRow(
+          `SELECT attempt,status FROM cc.job_execution_batches
+            WHERE execution_id=$1 AND step_name='verifyApiData' AND batch=0`,
+          [executionId],
+        );
+        assert.deepEqual([changed.attempt, changed.status], [0, 'succeeded']);
+        reads.length = 0;
+        const second = await loader.load(customer, job);
+        assert.equal(second.batches, 1);
+        assert.deepEqual(reads, [
+          jobConfigPath(jobId),
+          batchResultsPath(jobId, executionId, 'verifyApiData', 0),
+        ]);
+        assert.deepEqual(
+          (
+            await admin(
+              `SELECT operation_number,outcome,observed_value FROM cc.job_detail_items
+                WHERE job_id=$1 ORDER BY operation_number`,
+              [jobId],
+            )
+          ).map((row) => [
+            row.operation_number,
+            row.outcome,
+            row.observed_value,
+          ]),
+          [
+            [1, 'succeeded', '/B'],
+            [2, 'pending', null],
+          ],
+        );
+        const statesAfter = await admin(
+          'SELECT batch,state FROM cc.job_execution_detail_loads WHERE job_id=$1 ORDER BY batch',
+          [jobId],
+        );
+        assert.equal(
+          statesAfter[0].state,
+          'running|updateApiData=0:running,verifyApiData=0:succeeded',
+        );
+        assert.equal(
+          statesAfter[1].state,
+          statesBefore[1].state,
+          'the unchanged sibling keeps its load state',
+        );
+        reads.length = 0;
+        const third = await loader.load(customer, job);
+        assert.equal(third.batches, 0);
+        assert.deepEqual(
+          reads,
+          [],
+          'a repeat read with no change reads no file',
+        );
+      },
+    );
+
+    // -----------------------------------------------------------------------------------------
+    // R2: malformed applied values refuse the load and roll back the cache.
+    // -----------------------------------------------------------------------------------------
+    await check(
+      'R2: a non-string applied value in an update or status success refuses 503 and writes no row',
+      async () => {
+        for (const type of ['deviceUpdate', 'deviceStatus']) {
+          const action =
+            type === 'deviceStatus' ? 'disable' : 'annotated-location';
+          const { jobId, displayId } = await makeJob({
+            type,
+            action,
+            target: 1,
+            batchSize: 1,
+          });
+          const executionId = await makeExecution(jobId, {
+            number: 1,
+            status: 'completed',
+            success: 1,
+          });
+          await makeStep(executionId, 'updateApiData', 0, 1);
+          const { root, store } = await makeRoot();
+          const config =
+            type === 'deviceStatus'
+              ? {
+                  ...updateConfig(jobId),
+                  type: 'deviceStatus',
+                  data: {
+                    devices: [{ 'device-1': { status: { before: 'ACTIVE' } } }],
+                  },
+                  batchSize: 1,
+                }
+              : {
+                  ...updateConfig(jobId),
+                  data: {
+                    devices: [
+                      {
+                        'device-1': {
+                          notes: { before: 'old', requested: 'new' },
+                        },
+                      },
+                    ],
+                  },
+                  batchSize: 1,
+                };
+          await store.writeJson(jobConfigPath(jobId), config, maxBytes);
+          const field = type === 'deviceStatus' ? 'status' : 'notes';
+          await store.writeJson(
+            resultsPath(jobId, executionId),
+            {
+              jobId,
+              executionId,
+              status: 'completed',
+              startedAt: clockText(),
+              finishedAt: clockText(),
+              success: [{ 'device-1': { [field]: 7 } }],
+              failure: [],
+            },
+            maxBytes,
+          );
+          const readsApi = makeReads({
+            loader: makeLoader({ store, root }),
+            base: baseDetail(
+              displayId,
+              type === 'deviceStatus'
+                ? 'disable-devices'
+                : 'update-device-annotations',
+              1,
+            ),
+          });
+          await assert.rejects(
+            readsApi.operations(session, customer, displayId),
+            (error) =>
+              error.getStatus() === 503 &&
+              error.getResponse()['reason'] === 'job-store-unavailable',
+          );
+          assert.equal(
+            await count(
+              'SELECT count(*) AS count FROM cc.job_detail_items WHERE job_id=$1',
+              [jobId],
+            ),
+            0,
+          );
+          assert.equal(
+            await count(
+              'SELECT count(*) AS count FROM cc.job_execution_detail_loads WHERE job_id=$1',
+              [jobId],
+            ),
+            0,
+          );
+        }
+      },
+    );
+
+    await check(
+      'R2: valid string and nullable applied values load, and a malformed later batch keeps the previous cache state',
+      async () => {
+        const { jobId, displayId } = await makeJob({
+          target: 2,
+          batchSize: 1,
+        });
+        const executionId = await makeExecution(jobId, {
+          number: 1,
+          status: 'completed',
+          success: 2,
+        });
+        await makeStep(executionId, 'updateApiData', 0, 2);
+        const { root, store } = await makeRoot();
+        const config = {
+          ...updateConfig(jobId),
+          data: {
+            devices: [
+              { 'device-1': { notes: { before: 'old', requested: 'new' } } },
+              { 'device-2': { notes: { before: 'x', requested: null } } },
+            ],
+          },
+          batchSize: 1,
+        };
+        await store.writeJson(jobConfigPath(jobId), config, maxBytes);
+        await store.writeJson(
+          resultsPath(jobId, executionId),
+          {
+            jobId,
+            executionId,
+            status: 'completed',
+            startedAt: clockText(),
+            finishedAt: clockText(),
+            success: [
+              { 'device-1': { notes: 'new', observedAt: clockText() } },
+              { 'device-2': { notes: null, observedAt: clockText() } },
+            ],
+            failure: [],
+          },
+          maxBytes,
+        );
+        const loader = makeLoader({ store, root });
+        const job = {
+          job_id: jobId,
+          type: 'deviceUpdate',
+          action: 'annotated-location',
+        };
+        const first = await loader.load(customer, job);
+        assert.equal(first.rows, 2);
+        const itemsBefore = await admin(
+          `SELECT operation_number,outcome,observed_value FROM cc.job_detail_items
+            WHERE job_id=$1 ORDER BY operation_number`,
+          [jobId],
+        );
+        assert.deepEqual(
+          itemsBefore.map((row) => [
+            row.operation_number,
+            row.outcome,
+            row.observed_value,
+          ]),
+          [
+            [1, 'succeeded', 'new'],
+            [2, 'succeeded', null],
+          ],
+        );
+        const loadsBefore = await admin(
+          'SELECT batch,state FROM cc.job_execution_detail_loads WHERE job_id=$1 ORDER BY batch',
+          [jobId],
+        );
+        // A later execution loads a valid first batch, then refuses a malformed second batch.
+        const laterExecution = await makeExecution(jobId, { number: 2 });
+        await makeStep(laterExecution, 'updateApiData', 0, 2);
+        for (const batch of [0, 1])
+          await makeBatch(laterExecution, 'updateApiData', batch, 0, 1);
+        await store.writeJson(
+          batchResultsPath(jobId, laterExecution, 'updateApiData', 0),
+          {
+            success: [
+              { 'device-1': { notes: 'later', observedAt: clockText() } },
+            ],
+            failure: [],
+          },
+          maxBytes,
+        );
+        await store.writeJson(
+          batchResultsPath(jobId, laterExecution, 'updateApiData', 1),
+          {
+            success: [{ 'device-2': { notes: 7, observedAt: clockText() } }],
+            failure: [],
+          },
+          maxBytes,
+        );
+        await assert.rejects(
+          loader.load(customer, job),
+          (error) =>
+            error.getStatus() === 503 &&
+            error.getResponse()['reason'] === 'job-store-unavailable',
+        );
+        assert.deepEqual(
+          await admin(
+            `SELECT operation_number,outcome,observed_value FROM cc.job_detail_items
+              WHERE job_id=$1 ORDER BY operation_number`,
+            [jobId],
+          ),
+          itemsBefore,
+        );
+        assert.deepEqual(
+          await admin(
+            'SELECT batch,state FROM cc.job_execution_detail_loads WHERE job_id=$1 ORDER BY batch',
+            [jobId],
+          ),
+          loadsBefore,
+        );
+        // A valid status success still answers its observed status.
+        const statusJob = await makeJob({
+          type: 'deviceStatus',
+          action: 'disable',
+          target: 1,
+          batchSize: 1,
+        });
+        const statusExecution = await makeExecution(statusJob.jobId, {
+          number: 1,
+          status: 'completed',
+          success: 1,
+        });
+        await makeStep(statusExecution, 'updateApiData', 0, 1);
+        const statusRoot = await makeRoot();
+        await statusRoot.store.writeJson(
+          jobConfigPath(statusJob.jobId),
+          {
+            ...updateConfig(statusJob.jobId),
+            type: 'deviceStatus',
+            data: {
+              devices: [{ 'device-1': { status: { before: 'ACTIVE' } } }],
+            },
+            batchSize: 1,
+          },
+          maxBytes,
+        );
+        await statusRoot.store.writeJson(
+          resultsPath(statusJob.jobId, statusExecution),
+          {
+            jobId: statusJob.jobId,
+            executionId: statusExecution,
+            status: 'completed',
+            startedAt: clockText(),
+            finishedAt: clockText(),
+            success: [
+              { 'device-1': { status: 'DISABLED', observedAt: clockText() } },
+            ],
+            failure: [],
+          },
+          maxBytes,
+        );
+        await makeLoader({
+          store: statusRoot.store,
+          root: statusRoot.root,
+        }).load(customer, {
+          job_id: statusJob.jobId,
+          type: 'deviceStatus',
+          action: 'disable',
+        });
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT observed_value FROM cc.job_detail_items WHERE job_id=$1 AND operation_number=1',
+              [statusJob.jobId],
+            )
+          ).observed_value,
+          'DISABLED',
+        );
+        assert.ok(displayId.includes('UPD-'));
+      },
+    );
+
+    // -----------------------------------------------------------------------------------------
+    // R3: producer-valid reason strings are bounded only on the response.
+    // -----------------------------------------------------------------------------------------
+    await check(
+      'R3: long reason and Google reason stay raw in J17 and bounded on operations and detail',
+      async () => {
+        const { jobId, displayId } = await makeJob({
+          target: 1,
+          batchSize: 1,
+        });
+        const executionId = await makeExecution(jobId, {
+          number: 1,
+          status: 'failed',
+          failure: 1,
+        });
+        await makeStep(executionId, 'updateApiData', 0, 1);
+        const { root, store } = await makeRoot();
+        await store.writeJson(
+          jobConfigPath(jobId),
+          updateConfig(jobId),
+          maxBytes,
+        );
+        const reason = 'r'.repeat(1024);
+        const googleReason = 'g'.repeat(1024);
+        await store.writeJson(
+          resultsPath(jobId, executionId),
+          {
+            jobId,
+            executionId,
+            status: 'failed',
+            startedAt: clockText(),
+            finishedAt: clockText(),
+            success: [],
+            failure: [
+              {
+                'device-1': {
+                  error: reason,
+                  googleStatus: 400,
+                  googleReason,
+                },
+              },
+            ],
+          },
+          maxBytes,
+        );
+        const readsApi = makeReads({
+          loader: makeLoader({ store, root }),
+          base: baseDetail(displayId, 'update-device-annotations', 1),
+        });
+        const page = await readsApi.operations(session, customer, displayId);
+        assert.equal(page.operations[0].outcome, 'failed');
+        assert.equal(page.operations[0].outcomeReason.length, 64);
+        assert.equal(page.operations[0].googleReason.length, 256);
+        const raw = await adminRow(
+          `SELECT reason,google_reason FROM cc.job_detail_items
+            WHERE job_id=$1 AND operation_number=1`,
+          [jobId],
+        );
+        assert.equal(raw.reason, reason);
+        assert.equal(raw.google_reason, googleReason);
+        const detail = await readsApi.detail(session, customer, displayId);
+        assert.equal(
+          detail.latestActivity.failed.operations[0].outcomeReason.length,
+          64,
+        );
+        assert.equal(
+          detail.latestActivity.failed.operations[0].googleReason.length,
+          256,
+        );
+      },
+    );
+
+    await check(
+      'R3: a long Google reason stays inside the Reconcile wire shape',
+      async () => {
+        const { jobId, displayId } = await makeJob({
+          target: 1,
+          batchSize: 1,
+        });
+        const executionId = await makeExecution(jobId, {
+          number: 1,
+          status: 'failed',
+          failure: 1,
+        });
+        await makeStep(executionId, 'updateApiData', 0, 1);
+        const { root, store } = await makeRoot();
+        await store.writeJson(
+          jobConfigPath(jobId),
+          updateConfig(jobId),
+          maxBytes,
+        );
+        await store.writeJson(
+          resultsPath(jobId, executionId),
+          {
+            jobId,
+            executionId,
+            status: 'failed',
+            startedAt: clockText(),
+            finishedAt: clockText(),
+            success: [],
+            failure: [
+              {
+                'device-1': {
+                  error: 'unknown',
+                  googleStatus: 503,
+                  googleReason: 'g'.repeat(1024),
+                },
+              },
+            ],
+          },
+          maxBytes,
+        );
+        const refreshes = [];
+        const readsApi = makeReads({
+          loader: makeLoader({ store, root }),
+          base: baseDetail(displayId, 'update-device-annotations', 1),
+          refresh: async (...args) => {
+            refreshes.push(args);
+            return null;
+          },
+        });
+        const operation = await readsApi.reconcile(
+          session,
+          customer,
+          displayId,
+          1,
+          randomUUID(),
+          async () => undefined,
+        );
+        assert.equal(operation.outcome, 'unknown');
+        assert.equal(operation.googleReason.length, 256);
+        assert.equal(jobOperationSchema.safeParse(operation).success, true);
+        assert.equal(refreshes.length, 1);
+      },
+    );
+
+    // -----------------------------------------------------------------------------------------
+    // R4: a new execution after the load retries instead of mixing executions.
+    // -----------------------------------------------------------------------------------------
+    const unknownJob = async () => {
+      const fixture = await makeJob({ target: 1, batchSize: 1 });
+      const executionId = await makeExecution(fixture.jobId, {
+        number: 1,
+        status: 'failed',
+        failure: 1,
+      });
+      await makeStep(executionId, 'updateApiData', 0, 1);
+      const { root, store } = await makeRoot();
+      await store.writeJson(
+        jobConfigPath(fixture.jobId),
+        updateConfig(fixture.jobId),
+        maxBytes,
+      );
+      await store.writeJson(
+        resultsPath(fixture.jobId, executionId),
+        {
+          jobId: fixture.jobId,
+          executionId,
+          status: 'failed',
+          startedAt: clockText(),
+          finishedAt: clockText(),
+          success: [],
+          failure: [{ 'device-1': { error: 'unknown' } }],
+        },
+        maxBytes,
+      );
+      return { ...fixture, executionId, root, store };
+    };
+
+    await check(
+      'R4: detail retries a new execution between load and the header read',
+      async () => {
+        const fixture = await unknownJob();
+        const base = jobDetailSchema.parse({
+          ...baseDetail(fixture.displayId, 'update-device-annotations', 1),
+          status: 'queued',
+        });
+        const hooks = {
+          beforeDetail: async () => {
+            await makeExecution(fixture.jobId, { number: 2, status: 'queued' });
+          },
+        };
+        const readsApi = makeReads({
+          loader: makeLoader({ store: fixture.store, root: fixture.root }),
+          base,
+          hooks,
+        });
+        const detail = await readsApi.detail(
+          session,
+          customer,
+          fixture.displayId,
+        );
+        assert.equal(detail.status, 'queued');
+        assert.equal(detail.progress.unknown, 0);
+        assert.equal(detail.progress.pending, 1);
+        const loads = await admin(
+          'SELECT DISTINCT execution_id FROM cc.job_execution_detail_loads WHERE job_id=$1',
+          [fixture.jobId],
+        );
+        assert.equal(loads.length, 1);
+        assert.notEqual(loads[0].execution_id, fixture.executionId);
+      },
+    );
+
+    await check(
+      'R4: operations retries a new execution after the loader returns',
+      async () => {
+        const fixture = await unknownJob();
+        let newer;
+        const hooks = {
+          afterLoad: async () => {
+            newer = await makeExecution(fixture.jobId, {
+              number: 2,
+              status: 'queued',
+            });
+          },
+        };
+        const readsApi = makeReads({
+          loader: makeLoader({ store: fixture.store, root: fixture.root }),
+          base: baseDetail(fixture.displayId, 'update-device-annotations', 1),
+          hooks,
+        });
+        const page = await readsApi.operations(
+          session,
+          customer,
+          fixture.displayId,
+        );
+        assert.deepEqual(
+          page.operations.map((operation) => operation.outcome),
+          ['pending'],
+        );
+        const loads = await admin(
+          'SELECT DISTINCT execution_id FROM cc.job_execution_detail_loads WHERE job_id=$1',
+          [fixture.jobId],
+        );
+        assert.deepEqual(
+          loads.map((row) => row.execution_id),
+          [newer],
+        );
+      },
+    );
+
+    await check(
+      'R4: Reconcile retries a new execution and refuses the settled newer row without a sync',
+      async () => {
+        const fixture = await unknownJob();
+        const refreshes = [];
+        const hooks = {
+          afterLoad: async () => {
+            await makeExecution(fixture.jobId, { number: 2, status: 'queued' });
+          },
+        };
+        const readsApi = makeReads({
+          loader: makeLoader({ store: fixture.store, root: fixture.root }),
+          base: baseDetail(fixture.displayId, 'update-device-annotations', 1),
+          refresh: async (...args) => {
+            refreshes.push(args);
+            return null;
+          },
+          hooks,
+        });
+        await assert.rejects(
+          readsApi.reconcile(
+            session,
+            customer,
+            fixture.displayId,
+            1,
+            randomUUID(),
+            async () => undefined,
+          ),
+          (error) =>
+            error.getStatus() === 409 &&
+            error.getResponse()['reason'] === 'operation-settled',
+        );
+        assert.equal(refreshes.length, 0);
+        const loads = await admin(
+          'SELECT DISTINCT execution_id FROM cc.job_execution_detail_loads WHERE job_id=$1',
+          [fixture.jobId],
+        );
+        assert.notEqual(loads[0].execution_id, fixture.executionId);
       },
     );
 
@@ -959,7 +1697,12 @@ export async function qualifyJobExecutionDetail({
           batchResultsPath(jobId, executionId, 'updateApiData', 0),
           {
             success: [1, 2, 3, 4, 5].map((operation) => ({
-              [`device-${operation}`]: { annotatedLocation: '/B' },
+              [`device-${operation}`]:
+                operation === 2
+                  ? { notes: 'q' }
+                  : operation === 3
+                    ? { notes: 'q', annotatedLocation: '/B' }
+                    : { annotatedLocation: '/B' },
             })),
             failure: [],
           },
@@ -1055,7 +1798,12 @@ export async function qualifyJobExecutionDetail({
             batchResultsPath(jobId, executionId, 'updateApiData', batch),
             {
               success: items.map((operation) => ({
-                [`device-${operation}`]: { annotatedLocation: '/B' },
+                [`device-${operation}`]:
+                  operation === 2
+                    ? { notes: 'q' }
+                    : operation === 3
+                      ? { notes: 'q', annotatedLocation: '/B' }
+                      : { annotatedLocation: '/B' },
               })),
               failure: [],
             },
