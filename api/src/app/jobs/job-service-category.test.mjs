@@ -48,8 +48,12 @@ function serviceOf(database, orchestration) {
   return new JobService({
     database,
     cache: {
-      async publish() {},
-      async increment() {},
+      async publish() {
+        return undefined;
+      },
+      async increment() {
+        return undefined;
+      },
     },
     orchestration,
     storage: {

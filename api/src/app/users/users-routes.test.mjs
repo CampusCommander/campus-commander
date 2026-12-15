@@ -107,7 +107,6 @@ let defaultRoute;
 let swaps;
 let selectionValue;
 let jobStart;
-let orchestrationFake;
 let previewFiles;
 let previewRoot;
 let userCategoryJobId;
@@ -238,7 +237,6 @@ before(async () => {
       return 'execution-2';
     },
   };
-  orchestrationFake = orchestration;
   // The full sync start of slice 7b. Every case records the input and answers one job.
   jobStart = {
     async start(input) {
