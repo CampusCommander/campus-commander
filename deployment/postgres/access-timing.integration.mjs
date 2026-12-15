@@ -252,6 +252,20 @@ export async function qualifyAccessTiming({
             )
           ).rows
         : [],
+      deviceCache:
+        (
+          await sql(
+            'SELECT to_jsonb(s) AS row FROM cc.device_sync_state s WHERE s.customer_id=$1',
+            [customer],
+          )
+        ).rows[0]?.row ?? null,
+      userCache:
+        (
+          await sql(
+            'SELECT to_jsonb(s) AS row FROM cc.user_sync_state s WHERE s.customer_id=$1',
+            [customer],
+          )
+        ).rows[0]?.row ?? null,
     };
   };
   const saved = await shared();
@@ -735,12 +749,28 @@ export async function qualifyAccessTiming({
         'DELETE FROM cc.application_access_changes WHERE actor_id=ANY($1::uuid[])',
         [principals],
       );
-      // The saves above no longer request a follow-up sync, so no mark names a person and the state
-      // rows of the earlier suites stay as they are.
+      // The publish above marks both cache rows with the requester. Remove the rows before the
+      // fixture persons go, then restore the snapshot rows after every fixture person is gone.
+      await sql('DELETE FROM cc.device_sync_state WHERE customer_id=$1', [
+        customer,
+      ]);
+      await sql('DELETE FROM cc.user_sync_state WHERE customer_id=$1', [
+        customer,
+      ]);
       await sql(
         'DELETE FROM cc.application_principals WHERE id=ANY($1::uuid[])',
         [principals],
       );
+      for (const [table, state] of [
+        ['device_sync_state', saved.deviceCache],
+        ['user_sync_state', saved.userCache],
+      ]) {
+        if (!state) continue;
+        await sql(
+          `INSERT INTO cc.${table} SELECT * FROM jsonb_populate_record(NULL::cc.${table}, $1::jsonb)`,
+          [JSON.stringify(state)],
+        );
+      }
       // The tree and its hierarchy, with the timestamps that the snapshot read as text.
       await sql('DELETE FROM cc.org_units WHERE customer_id=$1', [customer]);
       for (const item of saved.units)
