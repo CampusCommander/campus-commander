@@ -280,7 +280,7 @@ test('a cached tree with a later failed execution still answers granted (Ruling 
   const { route, calls } = createRoute({
     trees: [
       {
-        hierarchy: hierarchy('2026-12-08T12:00:00+00:00', 'quota'),
+        hierarchy: hierarchy(FRESH_AT, 'quota'),
         units: tree,
       },
     ],
