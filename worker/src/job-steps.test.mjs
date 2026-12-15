@@ -5922,7 +5922,7 @@ async function followUpScenario({ followUps, failCreate = false } = {}) {
   });
   const calls = [];
   const originalQuery = run.database.query.bind(run.database);
-  let createdOn = '2026-12-15T10:00:00.000Z';
+  const createdOn = '2026-12-15T10:00:00.000Z';
   run.database.query = async (text, values = []) => {
     if (text.includes('JOIN cc.application_principals')) {
       calls.push({ kind: 'origin', values });

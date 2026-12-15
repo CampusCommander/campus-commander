@@ -235,7 +235,7 @@ function expectedFollowUpId(executionId, type) {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
-function fakeDirectory({ reader, open, cipher, definitionOptions } = {}) {
+function fakeDirectory({ reader, cipher, definitionOptions } = {}) {
   const readerCalls = [];
   const openCalls = [];
   const cipherCalls = [];
@@ -259,7 +259,7 @@ function fakeDirectory({ reader, open, cipher, definitionOptions } = {}) {
           return TREE;
         },
       },
-      log: () => {},
+      log: () => undefined,
     }).map((entry) => [entry.type, entry]),
   );
   return { types, database, readerCalls, openCalls, cipherCalls };
@@ -284,7 +284,7 @@ function directContext(store, overrides = {}) {
     data: { orgUnits: [] },
     store,
     signal: new AbortController().signal,
-    log: () => {},
+    log: () => undefined,
     cancelRequested: false,
     round: 1,
     attempt: 0,
@@ -323,7 +323,7 @@ test('the orgUnitSync definition has one listing head, no batched step, and the 
     database: { query: async () => ({ rows: [] }) },
     cipher: { open: async () => ({}) },
     reader: { readOrgUnitTree: async () => [] },
-    log: () => {},
+    log: () => undefined,
   });
   assert.deepEqual(
     types.map((entry) => entry.type),
@@ -667,7 +667,7 @@ test('the follow-ups answer both full syncs only when the applied meta says path
     database: { query: async () => ({ rows: [] }) },
     cipher: { open: async () => ({}) },
     reader: { readOrgUnitTree: async () => [] },
-    log: () => {},
+    log: () => undefined,
   });
   const definition = definitionFor(types);
   const context = {
@@ -725,7 +725,7 @@ test('the failure code maps interrupted, known failures and the request-failed f
     database: { query: async () => ({ rows: [] }) },
     cipher: { open: async () => ({}) },
     reader: { readOrgUnitTree: async () => [] },
-    log: () => {},
+    log: () => undefined,
   });
   const code = definitionFor(types).failureCode;
   assert.equal(code('completed', []), null);
