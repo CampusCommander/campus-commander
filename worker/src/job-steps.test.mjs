@@ -105,6 +105,9 @@ function fakeDatabase(rows) {
   let inTransaction = false;
   // One lost summary write, to replay the cancel answer of a single step (review R5).
   let failNextFinish = false;
+  let beginRefusal = false;
+  let claimHandler = () => ({ run: true });
+  let claimCode = null;
 
   const refuse = () => {
     const error = new Error('refused');
@@ -127,6 +130,14 @@ function fakeDatabase(rows) {
     if (refusals.has(name)) throw refuse();
     if (failures.has(name)) throw new Error('database-unavailable');
     switch (name) {
+      case 'claim_job_schedule_run': {
+        if (claimCode !== null) {
+          const error = new Error('refused');
+          error.code = claimCode;
+          throw error;
+        }
+        return claimHandler(values);
+      }
       case 'begin_job_execution':
       case 'create_job_execution': {
         const [customerId, jobId, trigger, kestraExecutionId, steps] = values;
@@ -138,6 +149,9 @@ function fakeDatabase(rows) {
             number: existing.number,
             folderPath: existing.folderPath,
             publication: null,
+            ...(existing.failure === 'permission-changed'
+              ? { failure: 'permission-changed' }
+              : {}),
           };
         }
         if (customerId !== jobs.get(jobId)?.customerId) throw refuse();
@@ -171,6 +185,7 @@ function fakeDatabase(rows) {
           number: execution.number,
           folderPath: execution.folderPath,
           publication: { revision: writes },
+          ...(beginRefusal ? { failure: 'permission-changed' } : {}),
         };
       }
       case 'read_job_execution': {
@@ -498,6 +513,15 @@ function fakeDatabase(rows) {
     },
     failFinishOnce() {
       failNextFinish = true;
+    },
+    refuseBeginPermission() {
+      beginRefusal = true;
+    },
+    onClaim(handler) {
+      claimHandler = handler;
+    },
+    claimError(code) {
+      claimCode = code;
     },
     stateOf(executionId) {
       return executions.get(executionId);
@@ -2043,7 +2067,13 @@ test('G11: the run writes one row per state change and a replay writes none', as
     before: [],
   });
   assert.equal(run.database.writes, settled, 'a repeated begin writes nothing');
-  await refusal(splitRun(run, executionId));
+  assert.deepEqual(await splitRun(run, executionId), {
+    batches: [],
+    steps: [],
+    tail: [],
+    after: [],
+  });
+  assert.equal(run.database.writes, settled, 'a terminal split adds no row');
   await batchCall(run, executionId, 'updateApiData', 0, 0);
   await finalizeRun(run, executionId, true);
   assert.equal(run.database.writes, settled, 'a replay adds no row');
@@ -5889,5 +5919,164 @@ test('R3: a later-batch failure leaves the same-round retry able to finish', asy
       batchResultsRoundPath(run.jobId, executionId, 'pollCommands', 1, 1),
     ),
     true,
+  );
+});
+
+test('begin passes the request trigger to cc.begin_job_execution, default start', async () => {
+  const run = await scenario();
+  await beginRun(run, 'kestra-trigger-default');
+  const [call] = run.database.calls.filter(
+    (entry) => entry.name === 'begin_job_execution',
+  );
+  assert.equal(call.values[2], 'start');
+
+  const scheduled = await scenario();
+  const answer = await scheduled.frame.run(
+    {
+      step: 'begin',
+      ...scheduled.base,
+      kestraExecutionId: 'kestra-trigger-schedule',
+      trigger: 'schedule',
+    },
+    signal(),
+  );
+  assert.equal(answer.number, 1);
+  const [scheduledCall] = scheduled.database.calls.filter(
+    (entry) => entry.name === 'begin_job_execution',
+  );
+  assert.equal(scheduledCall.values[2], 'schedule');
+});
+
+test('Ruling 7: a refused begin writes failed results, records the summary, and runs no step', async () => {
+  const run = await scenario();
+  run.database.refuseBeginPermission();
+  const kestraExecutionId = 'kestra-refused-1';
+  const first = await beginRun(run, kestraExecutionId);
+  assert.deepEqual(first, {
+    executionId: first.executionId,
+    number: 1,
+    head: [],
+    before: [],
+  });
+  assert.equal(run.database.countOf('start_job_execution_step'), 0);
+  assert.equal(run.database.countOf('finalize_job_execution'), 1);
+  const finalizeCall = run.database.calls.find(
+    (entry) => entry.name === 'finalize_job_execution',
+  );
+  assert.deepEqual(finalizeCall.values, [
+    run.customerId,
+    first.executionId,
+    'failed',
+    0,
+    run.items.length,
+    'permission-changed',
+  ]);
+  const state = run.database.stateOf(first.executionId);
+  assert.equal(state.status, 'failed');
+  assert.equal(state.failure, 'permission-changed');
+  assert.equal(state.failureCount, run.items.length);
+  assert.deepEqual(run.spy.sent, []);
+  assert.deepEqual(run.spy.applied, []);
+  const file = await run.store.readJson(
+    resultsPath(run.jobId, first.executionId),
+    JOB_RESULTS_MAX_BYTES,
+  );
+  assert.equal(file.status, 'failed');
+  assert.equal(file.failureCode, 'permission-changed');
+  assert.deepEqual(file.success, []);
+  assert.deepEqual(
+    file.failure,
+    run.ids.map((id) => ({ [id]: { error: 'permission-changed' } })),
+  );
+  const dataStep = run.definition.steps[0];
+  assert.equal(
+    await run.store.exists(
+      batchPath(run.jobId, first.executionId, dataStep, 0),
+    ),
+    false,
+  );
+
+  const retry = await beginRun(run, kestraExecutionId);
+  assert.deepEqual(retry, first);
+  assert.equal(run.database.countOf('start_job_execution_step'), 0);
+  assert.equal(run.database.countOf('finalize_job_execution'), 2);
+  assert.deepEqual(
+    await run.store.readJson(
+      resultsPath(run.jobId, first.executionId),
+      JOB_RESULTS_MAX_BYTES,
+    ),
+    file,
+  );
+});
+
+test('Ruling 2: scheduleClaim calls cc.claim_job_schedule_run and maps the answer and refusal', async () => {
+  const run = await scenario();
+  const scheduleId = '11111111-1111-4111-8111-111111111111';
+  let received;
+  run.database.onClaim((values) => {
+    received = values;
+    return { run: false, reason: 'overlap' };
+  });
+  const claim = {
+    step: 'scheduleClaim',
+    customerId: run.customerId,
+    jobId: run.jobId,
+    scheduleId,
+    kestraExecutionId: 'kestra-claim-1',
+    dueAt: '2026-12-15T02:00:00-05:00',
+  };
+  assert.deepEqual(await run.frame.run(claim, new AbortController().signal), {
+    run: false,
+    reason: 'overlap',
+  });
+  assert.deepEqual(received, [
+    run.customerId,
+    run.jobId,
+    scheduleId,
+    'kestra-claim-1',
+    '2026-12-15T02:00:00-05:00',
+  ]);
+
+  run.database.onClaim(() => ({ run: true }));
+  assert.deepEqual(await run.frame.run(claim, new AbortController().signal), {
+    run: true,
+  });
+
+  run.database.claimError('22023');
+  assert.deepEqual(
+    await refusal(run.frame.run(claim, new AbortController().signal)),
+    {
+      statusCode: 409,
+      code: 'job-state-refused',
+    },
+  );
+  run.database.claimError('22007');
+  assert.deepEqual(
+    await refusal(run.frame.run(claim, new AbortController().signal)),
+    {
+      statusCode: 400,
+      code: 'invalid-payload',
+    },
+  );
+  run.database.claimError(null);
+});
+
+test('Ruling 7: split of a terminal execution answers an empty plan and writes no file', async () => {
+  const run = await scenario();
+  const { executionId } = await beginRun(run);
+  run.database.stateOf(executionId).status = 'failed';
+  const batchesBefore = run.database.countOf('start_job_execution_step');
+  assert.deepEqual(await splitRun(run, executionId), {
+    batches: [],
+    steps: [],
+    tail: [],
+    after: [],
+  });
+  assert.equal(run.database.countOf('start_job_execution_step'), batchesBefore);
+  assert.equal(
+    await run.store.exists(
+      batchPath(run.jobId, executionId, run.definition.steps[0], 0),
+    ),
+    false,
   );
 });

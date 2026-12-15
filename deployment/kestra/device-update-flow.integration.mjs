@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import {
   copyFile,
   mkdir,
@@ -9,10 +10,32 @@ import {
   rm,
   writeFile,
 } from 'node:fs/promises';
+import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import esbuild from 'esbuild';
 import { kestraImage, postgresImage } from '../profiles/all-docker/render.mjs';
+
+registerHooks({
+  load(url, context, nextLoad) {
+    if (url.endsWith('/api/src/app/jobs/job-schedule-flow.ts')) {
+      const file = fileURLToPath(url);
+      const { code } = esbuild.transformSync(readFileSync(file, 'utf8'), {
+        loader: 'ts',
+        format: 'esm',
+        target: 'node22',
+        sourcefile: file,
+      });
+      return { format: 'module', shortCircuit: true, source: code };
+    }
+    return nextLoad(url, context);
+  },
+});
+const { scheduleFlowDocument, scheduleFlowId } = await import(
+  '../../api/src/app/jobs/job-schedule-flow.ts'
+);
 
 /**
  * Runs the device update flows on the pinned Kestra version against a stub
@@ -82,6 +105,7 @@ async function startFixture() {
     }
   }
   const runId = `ccp1-${randomBytes(4).toString('hex')}`;
+  const card = process.env.HERMES_KANBAN_TASK ?? 'cc-card-unset';
   const directory = await mkdtemp(join(tmpdir(), 'ccp1-device-update-'));
   const runtime = join(directory, 'kestra-runtime');
   const storage = join(directory, 'kestra-storage');
@@ -132,12 +156,15 @@ async function startFixture() {
     await rm(directory, { recursive: true, force: true });
   };
   try {
-    docker('network', 'create', network);
+    docker('network', 'create', '--label', `cc.card=${card}`, network);
     docker(
       'run',
       '-d',
+      '--rm',
       '--name',
       postgres,
+      '--label',
+      `cc.card=${card}`,
       '--network',
       network,
       '-e',
@@ -195,8 +222,11 @@ async function startFixture() {
     docker(
       'run',
       '-d',
+      '--rm',
       '--name',
       stub,
+      '--label',
+      `cc.card=${card}`,
       '--network',
       network,
       '--network-alias',
@@ -223,8 +253,11 @@ async function startFixture() {
     docker(
       'run',
       '-d',
+      '--rm',
       '--name',
       kestra,
+      '--label',
+      `cc.card=${card}`,
       '--network',
       network,
       '--user',
@@ -273,6 +306,7 @@ async function startFixture() {
     return {
       ...live,
       stubName: stub,
+      kestraName: kestra,
       stop,
       async upload(name) {
         const response = await fetch(`${origin}/api/v1/main/flows`, {
@@ -300,6 +334,140 @@ async function startFixture() {
           },
         );
         assert.equal(response.status, 200, 'Upload the changed flow');
+      },
+      /** Upload one API-built schedule flow document as application/x-yaml. */
+      async uploadSchedule(document) {
+        const response = await fetch(`${origin}/api/v1/main/flows`, {
+          method: 'POST',
+          headers: {
+            authorization,
+            'content-type': 'application/x-yaml',
+          },
+          body: document,
+        });
+        if (response.status !== 200)
+          assert.fail(
+            `Upload schedule flow: ${response.status} ${await response.text()}`,
+          );
+        return await response.json();
+      },
+      async deleteFlow(flowId) {
+        const response = await fetch(
+          `${origin}/api/v1/main/flows/campus.application/${flowId}`,
+          { method: 'DELETE', headers: { authorization } },
+        );
+        assert.ok(
+          [200, 204, 404].includes(response.status),
+          `Delete ${flowId}: ${response.status}`,
+        );
+      },
+      async triggers(flowId) {
+        const response = await fetch(
+          `${origin}/api/v1/main/triggers/campus.application/${flowId}?size=10`,
+          {
+            headers: { authorization },
+            signal: AbortSignal.timeout(5000),
+          },
+        );
+        assert.equal(response.status, 200, `Triggers of ${flowId}`);
+        return (await response.json()).results ?? [];
+      },
+      async firstTrigger(flowId) {
+        for (let attempt = 0; attempt < 60; attempt += 1) {
+          const [trigger] = await this.triggers(flowId);
+          if (trigger) return trigger;
+          await delay(500);
+        }
+        assert.fail(`The schedule trigger of ${flowId} did not appear.`);
+      },
+      async executionsOf(flowId) {
+        const response = await fetch(
+          `${origin}/api/v1/main/executions?namespace=campus.application&flowId=${encodeURIComponent(flowId)}&size=100`,
+          {
+            headers: { authorization },
+            signal: AbortSignal.timeout(5000),
+          },
+        );
+        assert.equal(response.status, 200, `Executions of ${flowId}`);
+        const body = await response.json();
+        const items = Array.isArray(body)
+          ? body
+          : (body.results ?? body.content ?? []);
+        return items.filter((item) => item.flowId === flowId);
+      },
+      /**
+       * Backfill one schedule trigger and answer its executions.
+       * Under `recoverMissedSchedules: NONE`, Kestra advances the trigger to its next future
+       * date when the first backfill execution ends. A window must hold one run (`runs: true`)
+       * or no run (`runs: false`). A window with many runs measures only its first run.
+       */
+      async backfill(flowId, start, end, { runs = true } = {}) {
+        const trigger = await this.firstTrigger(flowId);
+        const response = await fetch(`${origin}/api/v1/main/triggers`, {
+          method: 'PUT',
+          headers: {
+            authorization,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            ...trigger,
+            backfill: { start, end, paused: false },
+          }),
+        });
+        assert.equal(
+          response.status,
+          200,
+          `Backfill ${flowId}: ${await response.text()}`,
+        );
+        if (!runs) {
+          let cleared = false;
+          for (let attempt = 0; attempt < 120; attempt += 1) {
+            const [current] = await this.triggers(flowId);
+            if (current && current.backfill == null) {
+              cleared = true;
+              break;
+            }
+            await delay(250);
+          }
+          assert.ok(cleared, `The empty backfill of ${flowId} did not finish.`);
+          await delay(500);
+          return await this.triggered(flowId);
+        }
+        let rows = [];
+        for (let attempt = 0; attempt < 120; attempt += 1) {
+          rows = await this.triggered(flowId);
+          if (
+            rows.length >= 1 &&
+            rows.every(
+              (row) =>
+                row.state !== null &&
+                row.state !== 'RUNNING' &&
+                row.state !== 'CREATED',
+            )
+          )
+            break;
+          await delay(250);
+        }
+        await delay(500);
+        return await this.triggered(flowId);
+      },
+      /** Every execution of one flow with its trigger date, trigger ID, and end state. */
+      async triggered(flowId) {
+        const list = await this.executionsOf(flowId);
+        const details = await Promise.all(
+          list.map((item) => this.execution(item.id).catch(() => null)),
+        );
+        return details
+          .filter(Boolean)
+          .map((item) => ({
+            id: item.id,
+            state: item.state?.current ?? null,
+            triggerDate: item.trigger?.variables?.date ?? null,
+            triggerId: item.trigger?.id ?? item.trigger?.triggerId ?? null,
+          }))
+          .sort((left, right) =>
+            String(left.triggerDate).localeCompare(String(right.triggerDate)),
+          );
       },
       async start(flowId, inputs) {
         const form = new FormData();
@@ -550,7 +718,14 @@ const stepCalls = (records) =>
 
 /** The keys of one step form of the frame (slice 4 names). */
 const STEP_KEYS = {
-  begin: ['correlationId', 'customerId', 'jobId', 'kestraExecutionId', 'step'],
+  begin: [
+    'correlationId',
+    'customerId',
+    'jobId',
+    'kestraExecutionId',
+    'step',
+    'trigger',
+  ],
   split: ['correlationId', 'customerId', 'executionId', 'jobId', 'step'],
   step: [
     'attempt',
@@ -639,6 +814,8 @@ test('job_execution runs five batches of two steps in order with the bearer toke
   // G4: the begin answer reaches every later call, and its Kestra ID is the execution itself.
   const [begin] = calls;
   assert.equal(begin.body.kestraExecutionId, executionId);
+  // G6: a start of job_execution without the trigger input stays `start`.
+  assert.equal(begin.body.trigger, 'start');
   const execution = calls[1].body.executionId;
   assert.match(execution, /^execution-\d{3}$/);
   for (const call of calls.slice(1))
@@ -1327,4 +1504,502 @@ test('a polling job holds no batch slot while a second job runs in a pool of one
   } finally {
     await fixture.uploadText(original);
   }
+});
+
+/** One API-built schedule flow with its own schedule and job identity. */
+function scheduleFixture(overrides = {}) {
+  const scheduleId = overrides.scheduleId ?? randomUUID();
+  const jobId = overrides.jobId ?? randomUUID();
+  const input = {
+    customerId: 'C0123456',
+    jobId,
+    correlationId: randomUUID(),
+    schedule: {
+      scheduleId,
+      frequency: overrides.frequency ?? 'daily',
+      weekdays: overrides.weekdays ?? null,
+      weekInterval: overrides.weekInterval ?? null,
+      monthEdge: overrides.monthEdge ?? null,
+      monthWeekday: overrides.monthWeekday ?? null,
+      monthWeekdayPosition: overrides.monthWeekdayPosition ?? null,
+      runTime: overrides.runTime ?? '09:30',
+      timeZone: overrides.timeZone ?? 'America/New_York',
+      startDate: overrides.startDate ?? '2026-11-01',
+      endDate: overrides.endDate ?? null,
+    },
+  };
+  return {
+    scheduleId,
+    jobId,
+    flowId: scheduleFlowId(scheduleId),
+    document: scheduleFlowDocument(input),
+  };
+}
+
+const datesOf = (rows) => rows.map((row) => row.triggerDate);
+
+/** Backfill one single-run window of one fresh schedule flow and check its trigger dates. */
+async function measureScheduleWindow(overrides, start, end, expected, label) {
+  const flow = scheduleFixture(overrides);
+  await fixture.scenario(flow.jobId, {
+    delay: 0,
+    claim: { run: false, reason: 'overlap' },
+  });
+  await fixture.uploadSchedule(flow.document);
+  const rows = await fixture.backfill(flow.flowId, start, end, {
+    runs: expected.length > 0,
+  });
+  if (expected.length > 0)
+    assert.ok(
+      rows.every((row) => row.state === 'SUCCESS'),
+      `${label}: ${JSON.stringify(rows)}`,
+    );
+  process.stdout.write(
+    `${JSON.stringify({
+      scheduleMeasurement: label,
+      measured: datesOf(rows),
+      expected,
+    })}\n`,
+  );
+  assert.deepEqual(datesOf(rows), expected, label);
+}
+
+test('the Kestra lane measures the daylight-saving trigger dates of daily rules', async () => {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  const dailyNewYork = (runTime) => ({
+    frequency: 'daily',
+    runTime,
+    timeZone: 'America/New_York',
+    startDate: '2026-01-01',
+  });
+  const cases = [
+    [
+      '02:30',
+      '2026-03-07',
+      '2026-03-07T00:00:00-05:00',
+      '2026-03-08T00:00:00-05:00',
+      ['2026-03-07T02:30:00-05:00'],
+    ],
+    [
+      '02:30',
+      '2026-03-08 spring forward',
+      '2026-03-08T00:00:00-05:00',
+      '2026-03-09T00:00:00-04:00',
+      [],
+    ],
+    [
+      '02:30',
+      '2026-03-09',
+      '2026-03-09T00:00:00-04:00',
+      '2026-03-10T00:00:00-04:00',
+      ['2026-03-09T02:30:00-04:00'],
+    ],
+    [
+      '01:30',
+      '2026-03-07',
+      '2026-03-07T00:00:00-05:00',
+      '2026-03-08T00:00:00-05:00',
+      ['2026-03-07T01:30:00-05:00'],
+    ],
+    [
+      '01:30',
+      '2026-03-08 spring forward',
+      '2026-03-08T00:00:00-05:00',
+      '2026-03-09T00:00:00-04:00',
+      ['2026-03-08T01:30:00-05:00'],
+    ],
+    [
+      '01:30',
+      '2026-03-09',
+      '2026-03-09T00:00:00-04:00',
+      '2026-03-10T00:00:00-04:00',
+      ['2026-03-09T01:30:00-04:00'],
+    ],
+    [
+      '02:30',
+      '2026-10-31',
+      '2026-10-31T00:00:00-04:00',
+      '2026-11-01T00:00:00-04:00',
+      ['2026-10-31T02:30:00-04:00'],
+    ],
+    [
+      '02:30',
+      '2026-11-01 fall back',
+      '2026-11-01T00:00:00-04:00',
+      '2026-11-02T00:00:00-05:00',
+      ['2026-11-01T02:30:00-05:00'],
+    ],
+    [
+      '02:30',
+      '2026-11-02',
+      '2026-11-02T00:00:00-05:00',
+      '2026-11-03T00:00:00-05:00',
+      ['2026-11-02T02:30:00-05:00'],
+    ],
+    [
+      '01:30',
+      '2026-10-31',
+      '2026-10-31T00:00:00-04:00',
+      '2026-11-01T00:00:00-04:00',
+      ['2026-10-31T01:30:00-04:00'],
+    ],
+    [
+      '01:30',
+      '2026-11-01 fall back',
+      '2026-11-01T00:00:00-04:00',
+      '2026-11-02T00:00:00-05:00',
+      ['2026-11-01T01:30:00-04:00'],
+    ],
+    [
+      '01:30',
+      '2026-11-02',
+      '2026-11-02T00:00:00-05:00',
+      '2026-11-03T00:00:00-05:00',
+      ['2026-11-02T01:30:00-05:00'],
+    ],
+  ];
+  for (const [runTime, day, start, end, expected] of cases)
+    await measureScheduleWindow(
+      dailyNewYork(runTime),
+      start,
+      end,
+      expected,
+      `daily ${runTime} America/New_York ${day}`,
+    );
+});
+
+test('the Kestra lane measures every schedule rule at 23:30 and 00:30 with Expression conditions', async () => {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  const everyOtherFridayNewYork = {
+    frequency: 'weekly',
+    weekdays: [5],
+    weekInterval: 2,
+    runTime: '23:30',
+    timeZone: 'America/New_York',
+    startDate: '2026-11-06',
+  };
+  const everyOtherFridayAuckland = {
+    ...everyOtherFridayNewYork,
+    runTime: '00:30',
+    timeZone: 'Pacific/Auckland',
+  };
+  await measureScheduleWindow(
+    everyOtherFridayNewYork,
+    '2026-11-06T00:00:00-05:00',
+    '2026-11-07T00:00:00-05:00',
+    ['2026-11-06T23:30:00-05:00'],
+    'every other Friday 23:30 America/New_York first Friday',
+  );
+  await measureScheduleWindow(
+    everyOtherFridayNewYork,
+    '2026-11-13T00:00:00-05:00',
+    '2026-11-14T00:00:00-05:00',
+    [],
+    'every other Friday 23:30 America/New_York middle Friday skips',
+  );
+  await measureScheduleWindow(
+    everyOtherFridayNewYork,
+    '2026-11-20T00:00:00-05:00',
+    '2026-11-21T00:00:00-05:00',
+    ['2026-11-20T23:30:00-05:00'],
+    'every other Friday 23:30 America/New_York second Friday',
+  );
+  await measureScheduleWindow(
+    everyOtherFridayAuckland,
+    '2026-11-06T00:00:00+13:00',
+    '2026-11-07T00:00:00+13:00',
+    ['2026-11-06T00:30:00+13:00'],
+    'every other Friday 00:30 Pacific/Auckland first Friday',
+  );
+  await measureScheduleWindow(
+    everyOtherFridayAuckland,
+    '2026-11-13T00:00:00+13:00',
+    '2026-11-14T00:00:00+13:00',
+    [],
+    'every other Friday 00:30 Pacific/Auckland middle Friday skips',
+  );
+  await measureScheduleWindow(
+    everyOtherFridayAuckland,
+    '2026-11-20T00:00:00+13:00',
+    '2026-11-21T00:00:00+13:00',
+    ['2026-11-20T00:30:00+13:00'],
+    'every other Friday 00:30 Pacific/Auckland second Friday',
+  );
+
+  const lastDayNewYork = {
+    frequency: 'monthly-day',
+    monthEdge: 'last',
+    runTime: '23:30',
+    timeZone: 'America/New_York',
+    startDate: '2026-01-01',
+  };
+  const lastDayAuckland = {
+    ...lastDayNewYork,
+    runTime: '00:30',
+    timeZone: 'Pacific/Auckland',
+  };
+  await measureScheduleWindow(
+    lastDayNewYork,
+    '2026-11-30T00:00:00-05:00',
+    '2026-12-01T00:00:00-05:00',
+    ['2026-11-30T23:30:00-05:00'],
+    'last day of month 23:30 America/New_York',
+  );
+  await measureScheduleWindow(
+    lastDayNewYork,
+    '2026-11-29T00:00:00-05:00',
+    '2026-11-30T00:00:00-05:00',
+    [],
+    'day before month end 23:30 America/New_York skips',
+  );
+  await measureScheduleWindow(
+    lastDayAuckland,
+    '2026-11-30T00:00:00+13:00',
+    '2026-12-01T00:00:00+13:00',
+    ['2026-11-30T00:30:00+13:00'],
+    'last day of month 00:30 Pacific/Auckland',
+  );
+  await measureScheduleWindow(
+    lastDayAuckland,
+    '2026-11-29T00:00:00+13:00',
+    '2026-11-30T00:00:00+13:00',
+    [],
+    'day before month end 00:30 Pacific/Auckland skips',
+  );
+
+  const secondWednesdayNewYork = {
+    frequency: 'monthly-weekday',
+    monthWeekday: 3,
+    monthWeekdayPosition: '2',
+    runTime: '23:30',
+    timeZone: 'America/New_York',
+    startDate: '2026-01-01',
+  };
+  const secondWednesdayAuckland = {
+    ...secondWednesdayNewYork,
+    runTime: '00:30',
+    timeZone: 'Pacific/Auckland',
+  };
+  await measureScheduleWindow(
+    secondWednesdayNewYork,
+    '2026-11-11T00:00:00-05:00',
+    '2026-11-12T00:00:00-05:00',
+    ['2026-11-11T23:30:00-05:00'],
+    'second Wednesday 23:30 America/New_York',
+  );
+  await measureScheduleWindow(
+    secondWednesdayNewYork,
+    '2026-11-04T00:00:00-05:00',
+    '2026-11-05T00:00:00-05:00',
+    [],
+    'first Wednesday 23:30 America/New_York skips',
+  );
+  await measureScheduleWindow(
+    secondWednesdayNewYork,
+    '2026-11-18T00:00:00-05:00',
+    '2026-11-19T00:00:00-05:00',
+    [],
+    'third Wednesday 23:30 America/New_York skips',
+  );
+  await measureScheduleWindow(
+    secondWednesdayAuckland,
+    '2026-11-11T00:00:00+13:00',
+    '2026-11-12T00:00:00+13:00',
+    ['2026-11-11T00:30:00+13:00'],
+    'second Wednesday 00:30 Pacific/Auckland',
+  );
+  await measureScheduleWindow(
+    secondWednesdayAuckland,
+    '2026-11-04T00:00:00+13:00',
+    '2026-11-05T00:00:00+13:00',
+    [],
+    'first Wednesday 00:30 Pacific/Auckland skips',
+  );
+  await measureScheduleWindow(
+    secondWednesdayAuckland,
+    '2026-11-18T00:00:00+13:00',
+    '2026-11-19T00:00:00+13:00',
+    [],
+    'third Wednesday 00:30 Pacific/Auckland skips',
+  );
+
+  const fifthSundayNewYork = {
+    frequency: 'monthly-weekday',
+    monthWeekday: 7,
+    monthWeekdayPosition: '5',
+    runTime: '23:30',
+    timeZone: 'America/New_York',
+    startDate: '2026-01-01',
+  };
+  await measureScheduleWindow(
+    fifthSundayNewYork,
+    '2026-05-28T00:00:00-04:00',
+    '2026-06-01T00:00:00-04:00',
+    ['2026-05-31T23:30:00-04:00'],
+    'fifth Sunday present 23:30 America/New_York',
+  );
+  await measureScheduleWindow(
+    fifthSundayNewYork,
+    '2026-10-28T00:00:00-04:00',
+    '2026-11-01T00:00:00-04:00',
+    [],
+    'fifth Sunday absent 23:30 America/New_York',
+  );
+  await measureScheduleWindow(
+    { ...fifthSundayNewYork, runTime: '00:30', timeZone: 'Pacific/Auckland' },
+    '2026-05-31T00:00:00+12:00',
+    '2026-06-01T00:00:00+12:00',
+    ['2026-05-31T00:30:00+12:00'],
+    'fifth Sunday present 00:30 Pacific/Auckland',
+  );
+  await measureScheduleWindow(
+    { ...fifthSundayNewYork, runTime: '00:30', timeZone: 'Pacific/Auckland' },
+    '2026-10-28T00:00:00+13:00',
+    '2026-11-01T00:00:00+13:00',
+    [],
+    'fifth Sunday absent 00:30 Pacific/Auckland',
+  );
+});
+
+test('the Kestra lane starts no run for a passed run time, a pause, or a resume', async () => {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  const now = new Date();
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/New_York',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    })
+      .formatToParts(now)
+      .map((part) => [part.type, part.value]),
+  );
+  const localMinutes = Number(parts.hour) * 60 + Number(parts.minute) - 10;
+  const runMinutes = (localMinutes + 1440) % 1440;
+  const runTime = `${String(Math.floor(runMinutes / 60)).padStart(2, '0')}:${String(runMinutes % 60).padStart(2, '0')}`;
+  const startDate = `${parts.year}-${parts.month}-${parts.day}`;
+  const flow = scheduleFixture({
+    frequency: 'daily',
+    runTime,
+    timeZone: 'America/New_York',
+    startDate,
+  });
+  await fixture.scenario(flow.jobId, {
+    delay: 0,
+    claim: { run: false, reason: 'overlap' },
+  });
+  await fixture.uploadSchedule(flow.document);
+  await delay(4000);
+  assert.deepEqual(
+    await fixture.triggered(flow.flowId),
+    [],
+    'A passed run time starts no run.',
+  );
+  await fixture.deleteFlow(flow.flowId);
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    if ((await fixture.triggers(flow.flowId)).length === 0) break;
+    await delay(500);
+  }
+  assert.deepEqual(await fixture.triggers(flow.flowId), []);
+  assert.deepEqual(await fixture.triggered(flow.flowId), []);
+  await fixture.uploadSchedule(flow.document);
+  await delay(4000);
+  assert.deepEqual(
+    await fixture.triggered(flow.flowId),
+    [],
+    'A resume after a passed run time starts no run.',
+  );
+});
+
+test('the Kestra lane skips the Subflow on an overlap claim', async () => {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  const flow = scheduleFixture({
+    frequency: 'daily',
+    runTime: '23:30',
+    timeZone: 'America/New_York',
+    startDate: '2026-01-01',
+  });
+  await fixture.scenario(flow.jobId, {
+    delay: 0,
+    claim: { run: false, reason: 'overlap' },
+  });
+  const recordsBefore = (await fixture.records()).length;
+  await fixture.uploadSchedule(flow.document);
+  const rows = await fixture.backfill(
+    flow.flowId,
+    '2026-11-05T00:00:00-05:00',
+    '2026-11-07T00:00:00-05:00',
+  );
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].state, 'SUCCESS');
+  const records = (await fixture.records()).slice(recordsBefore);
+  const calls = records.filter(
+    (record) =>
+      record.path === '/dispatch/job-step' && record.body?.jobId === flow.jobId,
+  );
+  assert.equal(
+    calls.some((record) => record.body?.step === 'scheduleClaim'),
+    true,
+  );
+  assert.equal(
+    calls.some((record) => record.body?.step === 'begin'),
+    false,
+    'The if skipped the job_execution Subflow.',
+  );
+});
+
+test('the Kestra lane passes trigger schedule from a scheduled run to begin', async () => {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  const flow = scheduleFixture({
+    frequency: 'daily',
+    runTime: '23:30',
+    timeZone: 'America/New_York',
+    startDate: '2026-01-01',
+  });
+  await fixture.scenario(flow.jobId, {
+    delay: 0,
+    claim: { run: true },
+    batches: 0,
+    steps: [],
+    head: [],
+    before: [],
+    tail: [],
+    after: [],
+  });
+  const recordsBefore = (await fixture.records()).length;
+  await fixture.uploadSchedule(flow.document);
+  const rows = await fixture.backfill(
+    flow.flowId,
+    '2026-11-09T00:00:00-05:00',
+    '2026-11-11T00:00:00-05:00',
+  );
+  assert.equal(rows.length, 1);
+  await fixture.waitForState(rows[0].id, 'SUCCESS');
+  const records = (await fixture.records()).slice(recordsBefore);
+  const claim = records.find(
+    (record) =>
+      record.path === '/dispatch/job-step' &&
+      record.body?.jobId === flow.jobId &&
+      record.body?.step === 'scheduleClaim',
+  );
+  assert.ok(claim, 'The schedule trigger called the claim gate.');
+  assert.equal(claim.body.customerId, 'C0123456');
+  assert.equal(claim.body.scheduleId, flow.scheduleId);
+  assert.equal(claim.body.kestraExecutionId, rows[0].id);
+  assert.equal(
+    claim.body.dueAt.startsWith(rows[0].triggerDate),
+    true,
+    `${claim.body.dueAt} starts with ${rows[0].triggerDate}`,
+  );
+  const begin = records.find(
+    (record) =>
+      record.path === '/dispatch/job-step' &&
+      record.body?.jobId === flow.jobId &&
+      record.body?.step === 'begin',
+  );
+  assert.ok(begin, 'The Subflow started job_execution.');
+  assert.equal(begin.body.trigger, 'schedule');
 });

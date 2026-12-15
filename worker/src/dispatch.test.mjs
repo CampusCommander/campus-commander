@@ -537,6 +537,109 @@ test('the job step dispatch refuses another route and another method', async () 
   );
 });
 
+const jobStepScheduleClaimBody = () => ({
+  step: 'scheduleClaim',
+  customerId,
+  jobId: randomUUID(),
+  scheduleId: randomUUID(),
+  kestraExecutionId: 'kestra-claim-1',
+  dueAt: '2026-12-15T02:00:00-05:00',
+});
+
+test('scheduleClaim reaches its runner outside the job step name list and strips the zoned bracket', async () => {
+  const answer = response();
+  const body = {
+    ...jobStepScheduleClaimBody(),
+    dueAt: '2026-12-15T02:00:00-05:00[America/New_York]',
+  };
+  let received;
+  const handled = await handleJobStepDispatch(
+    request('/dispatch/job-step', body),
+    answer,
+    { secret, signal: AbortSignal.timeout(5000) },
+    {
+      async run(claim) {
+        received = claim;
+        return { run: false, reason: 'overlap' };
+      },
+    },
+  );
+  assert.equal(handled, true);
+  assert.equal(answer.status, 200);
+  assert.deepEqual(JSON.parse(answer.body), { run: false, reason: 'overlap' });
+  assert.deepEqual(received, {
+    ...body,
+    dueAt: '2026-12-15T02:00:00-05:00',
+  });
+});
+
+test('a bad scheduleClaim body answers 400 and reaches no runner', async () => {
+  for (const body of [
+    { ...jobStepScheduleClaimBody(), extra: true },
+    { ...jobStepScheduleClaimBody(), scheduleId: 'not-a-uuid' },
+    { ...jobStepScheduleClaimBody(), kestraExecutionId: 'bad id!' },
+    { ...jobStepScheduleClaimBody(), dueAt: 'not-a-date' },
+  ]) {
+    const answer = response();
+    let called = false;
+    const handled = await handleJobStepDispatch(
+      request('/dispatch/job-step', body),
+      answer,
+      { secret, signal: AbortSignal.timeout(5000) },
+      {
+        async run() {
+          called = true;
+          return {};
+        },
+      },
+    );
+    assert.equal(handled, true);
+    assert.equal(answer.status, 400);
+    assert.deepEqual(JSON.parse(answer.body), { error: 'invalid-payload' });
+    assert.equal(called, false);
+  }
+});
+
+test('a begin trigger accepts start and schedule and refuses any other value', async () => {
+  for (const trigger of ['start', 'schedule']) {
+    const body = { ...jobStepBeginBody(), trigger };
+    const answer = response();
+    let received;
+    await handleJobStepDispatch(
+      request('/dispatch/job-step', body),
+      answer,
+      { secret, signal: AbortSignal.timeout(5000) },
+      {
+        async run(input) {
+          received = input;
+          return { executionId: randomUUID(), number: 1, head: [], before: [] };
+        },
+      },
+    );
+    assert.equal(answer.status, 200);
+    assert.equal(received.trigger, trigger);
+  }
+  const answer = response();
+  let called = false;
+  await handleJobStepDispatch(
+    request('/dispatch/job-step', {
+      ...jobStepBeginBody(),
+      trigger: 'cron',
+    }),
+    answer,
+    { secret, signal: AbortSignal.timeout(5000) },
+    {
+      async run() {
+        called = true;
+        return {};
+      },
+    },
+  );
+  assert.equal(answer.status, 400);
+  assert.deepEqual(JSON.parse(answer.body), { error: 'invalid-payload' });
+  assert.equal(called, false);
+});
+
 /** Every dispatch handler of the worker. The removed routes must find none of them. */
 const handlers = [
   handleSyntheticDispatch,

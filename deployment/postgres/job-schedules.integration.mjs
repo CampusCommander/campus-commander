@@ -322,6 +322,39 @@ export async function qualifyJobSchedules({
         [jobId],
       )
     ).count;
+  const claim = (
+    job,
+    scheduleId,
+    kestraExecutionId = `kestra-${randomUUID()}`,
+    dueAt = '2026-12-15T14:30:00Z',
+  ) =>
+    call('SELECT cc.claim_job_schedule_run($1,$2,$3,$4,$5) AS result', [
+      customerId,
+      job.jobId,
+      scheduleId,
+      kestraExecutionId,
+      dueAt,
+    ]);
+  const begin = (
+    job,
+    trigger,
+    kestraExecutionId = `kestra-${randomUUID()}`,
+    steps = ['updateApiData'],
+  ) =>
+    call('SELECT cc.begin_job_execution($1,$2,$3,$4,$5) AS result', [
+      customerId,
+      job.jobId,
+      trigger,
+      kestraExecutionId,
+      steps,
+    ]);
+  const executionCount = async (jobId) =>
+    (
+      await adminRow(
+        'SELECT count(*)::int AS count FROM cc.job_executions WHERE job_id=$1',
+        [jobId],
+      )
+    ).count;
 
   async function clean() {
     await admin(
@@ -932,6 +965,9 @@ export async function qualifyJobSchedules({
           'cc.change_job_schedule(uuid,integer,text,text,uuid,text,smallint[],integer,text,smallint,text,time,text,date,date)',
           'cc.set_job_schedule_enabled(uuid,integer,text,text,boolean,uuid)',
           'cc.delete_job_schedule(uuid,integer,text,text,uuid)',
+          'cc.claim_job_schedule_run(text,uuid,uuid,text,timestamptz)',
+          'cc.ensure_system_schedules(integer)',
+          'cc.begin_job_execution(text,uuid,text,text,text[])',
         ];
         for (const signature of granted) {
           assert.equal(
@@ -1179,6 +1215,526 @@ export async function qualifyJobSchedules({
         }
         const answer = (await pending).rows[0].result;
         assert.equal(answer.schedule.runTime, '11:00');
+      },
+    );
+    await check(
+      'the claim gate answers gone, paused, ended, and one overlap skip for a repeated execution ID (Ruling 2, G11)',
+      async () => {
+        const job = await makeJob();
+        const created = await create(requester, job);
+        const scheduleId = created.schedule.scheduleId;
+
+        assert.deepEqual(await claim(job, scheduleId, 'kestra-claim-first'), {
+          run: true,
+        });
+        assert.deepEqual(
+          await claim(job, randomUUID(), 'kestra-claim-wrong-schedule'),
+          { run: false, reason: 'gone' },
+        );
+        const withoutSchedule = await makeJob();
+        assert.deepEqual(
+          await claim(withoutSchedule, scheduleId, 'kestra-claim-no-schedule'),
+          { run: false, reason: 'gone' },
+        );
+        assert.equal(await scheduleCount(withoutSchedule.jobId), 0);
+
+        const executionId = randomUUID();
+        await admin(
+          `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
+            folder_path)
+           VALUES($1,$2,1,'start',$3,$4)`,
+          [
+            executionId,
+            job.jobId,
+            `kestra-running-${randomUUID()}`,
+            `${job.jobId}/${executionId}`,
+          ],
+        );
+        const overlapId = `kestra-overlap-${randomUUID()}`;
+        assert.deepEqual(await claim(job, scheduleId, overlapId), {
+          run: false,
+          reason: 'overlap',
+        });
+        assert.deepEqual(await claim(job, scheduleId, overlapId), {
+          run: false,
+          reason: 'overlap',
+        });
+        const skips = await admin(
+          `SELECT schedule_id,reason,due_at FROM cc.job_schedule_skips
+           WHERE schedule_id=$1`,
+          [scheduleId],
+        );
+        assert.equal(skips.length, 1);
+        assert.equal(skips[0].reason, 'overlap');
+        assert.equal(skips[0].schedule_id, scheduleId);
+        assert.equal(skips[0].due_at.toISOString(), '2026-12-15T14:30:00.000Z');
+
+        await call(
+          'SELECT cc.finalize_job_execution($1,$2,$3,$4,$5,$6) AS result',
+          [customerId, executionId, 'failed', 0, 0, 'permission-changed'],
+        );
+        assert.deepEqual(
+          await claim(job, scheduleId, `kestra-after-${randomUUID()}`),
+          { run: true },
+        );
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT count(*)::int AS count FROM cc.job_schedule_skips WHERE schedule_id=$1',
+              [scheduleId],
+            )
+          ).count,
+          1,
+        );
+
+        await setEnabled(requester, job, false);
+        assert.deepEqual(
+          await claim(job, scheduleId, `kestra-paused-${randomUUID()}`),
+          { run: false, reason: 'paused' },
+        );
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT count(*)::int AS count FROM cc.job_schedule_skips WHERE schedule_id=$1',
+              [scheduleId],
+            )
+          ).count,
+          1,
+        );
+
+        await setEnabled(requester, job, true);
+        await admin(
+          `UPDATE cc.job_schedules SET
+            start_date=(clock_timestamp() AT TIME ZONE timezone)::date - 10,
+            end_date=(clock_timestamp() AT TIME ZONE timezone)::date - 1
+           WHERE schedule_id=$1`,
+          [scheduleId],
+        );
+        assert.deepEqual(
+          await claim(job, scheduleId, `kestra-ended-${randomUUID()}`),
+          { run: false, reason: 'ended' },
+        );
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT count(*)::int AS count FROM cc.job_schedule_skips WHERE schedule_id=$1',
+              [scheduleId],
+            )
+          ).count,
+          1,
+        );
+      },
+    );
+
+    await check(
+      'a schedule trigger creates one schedule execution; a schedule trigger without a schedule row creates none (Rulings 3, 5, G6)',
+      async () => {
+        const job = await makeJob();
+        const created = await create(requester, job);
+        const first = await begin(job, 'schedule', 'kestra-schedule-1');
+        assert.equal(first.failure, undefined);
+        assert.equal(first.number, 1);
+        assert.match(first.executionId, /^[a-f0-9-]{36}$/);
+        const row = await adminRow(
+          `SELECT trigger,status,failure,folder_path FROM cc.job_executions
+           WHERE execution_id=$1`,
+          [first.executionId],
+        );
+        assert.equal(row.trigger, 'schedule');
+        assert.equal(row.status, 'queued');
+        assert.equal(row.failure, null);
+        assert.equal(row.folder_path, `${job.jobId}/${first.executionId}`);
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT count(*)::int AS count FROM cc.job_execution_steps WHERE execution_id=$1',
+              [first.executionId],
+            )
+          ).count,
+          1,
+        );
+        assert.equal(
+          (await read(requester, job)).scheduleId,
+          created.schedule.scheduleId,
+        );
+
+        const noSchedule = await makeJob();
+        await assert.rejects(
+          begin(noSchedule, 'schedule', 'kestra-no-schedule'),
+          (error) => error.code === '22023',
+        );
+        assert.equal(await executionCount(noSchedule.jobId), 0);
+      },
+    );
+
+    await check(
+      'scheduled full sync runs ignore a newer one-off job while a one-off start of the older job stays superseded (Ruling 3, G12)',
+      async () => {
+        for (const type of ['deviceFullSync', 'userFullSync']) {
+          const older = await makeJob({ type });
+          await create(requester, older);
+          await makeJob({ type });
+          const scheduled = await begin(
+            older,
+            'schedule',
+            `kestra-${type}-schedule`,
+          );
+          assert.equal(scheduled.failure, undefined, type);
+          assert.ok(scheduled.executionId, type);
+          await rejectDetail(
+            begin(older, 'start', `kestra-${type}-start`),
+            'job-superseded',
+          );
+        }
+      },
+    );
+
+    await check(
+      'revalidation refuses a revoked grant and a disabled principal, creates the failed row, and pauses the schedule (Rulings 6, 7, 8, G7, G8)',
+      async () => {
+        const revoked = await principal('revoked-schedule', ['devices:read']);
+        const job = await makeJob({ requestedBy: revoked });
+        const created = await create(revoked, job);
+        const scheduleId = created.schedule.scheduleId;
+        await admin(
+          'UPDATE cc.job_schedules SET changed_by=$2 WHERE schedule_id=$1',
+          [scheduleId, platformAdmin],
+        );
+        await admin(
+          "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='devices:read'",
+          [revoked],
+        );
+        const refused = await begin(job, 'schedule', 'kestra-revoked-1');
+        assert.equal(refused.failure, 'permission-changed');
+        const row = await adminRow(
+          `SELECT trigger,status,failure,success_count,failure_count,folder_path
+           FROM cc.job_executions WHERE execution_id=$1`,
+          [refused.executionId],
+        );
+        assert.equal(row.trigger, 'schedule');
+        assert.equal(row.status, 'queued');
+        assert.equal(row.failure, 'permission-changed');
+        assert.equal(row.success_count, 0);
+        assert.equal(row.failure_count, 0);
+        assert.equal(row.folder_path, `${job.jobId}/${refused.executionId}`);
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT count(*)::int AS count FROM cc.job_execution_steps WHERE execution_id=$1',
+              [refused.executionId],
+            )
+          ).count,
+          1,
+        );
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT count(*)::int AS count FROM cc.job_execution_batches WHERE execution_id=$1',
+              [refused.executionId],
+            )
+          ).count,
+          0,
+        );
+        const paused = await adminRow(
+          'SELECT enabled,paused_reason,changed_by FROM cc.job_schedules WHERE schedule_id=$1',
+          [scheduleId],
+        );
+        assert.deepEqual(paused, {
+          enabled: false,
+          paused_reason: 'permission-changed',
+          changed_by: platformAdmin,
+        });
+        assert.deepEqual(await claim(job, scheduleId, 'kestra-after-pause'), {
+          run: false,
+          reason: 'paused',
+        });
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT count(*)::int AS count FROM cc.job_schedule_skips WHERE schedule_id=$1',
+              [scheduleId],
+            )
+          ).count,
+          0,
+        );
+        const replay = await begin(job, 'schedule', 'kestra-revoked-1');
+        assert.equal(replay.failure, 'permission-changed');
+        assert.equal(replay.executionId, refused.executionId);
+        assert.equal(await executionCount(job.jobId), 1);
+
+        const disabled = await principal('disabled-schedule', ['devices:read']);
+        const disabledJob = await makeJob({ requestedBy: disabled });
+        const disabledSchedule = await create(disabled, disabledJob);
+        await admin(
+          'UPDATE cc.application_principals SET enabled=false WHERE id=$1',
+          [disabled],
+        );
+        const disabledRefused = await begin(
+          disabledJob,
+          'schedule',
+          'kestra-disabled-1',
+        );
+        assert.equal(disabledRefused.failure, 'permission-changed');
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT enabled,paused_reason FROM cc.job_schedules WHERE job_id=$1',
+              [disabledJob.jobId],
+            )
+          ).paused_reason,
+          'permission-changed',
+        );
+        assert.deepEqual(
+          await claim(
+            disabledJob,
+            disabledSchedule.schedule.scheduleId,
+            'kestra-disabled-claim',
+          ),
+          { run: false, reason: 'paused' },
+        );
+
+        const starter = await principal('refused-start', ['devices:read']);
+        const startJob = await makeJob({ requestedBy: starter });
+        await admin(
+          "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='devices:read'",
+          [starter],
+        );
+        const startRefused = await begin(
+          startJob,
+          'start',
+          'kestra-refused-start',
+        );
+        assert.equal(startRefused.failure, 'permission-changed');
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT trigger,failure FROM cc.job_executions WHERE execution_id=$1',
+              [startRefused.executionId],
+            )
+          ).trigger,
+          'start',
+        );
+        assert.equal(await scheduleCount(startJob.jobId), 0);
+      },
+    );
+
+    await check(
+      'revalidation reads a scoped target path, the current permission version, and the schedule creator (Rulings 6, 9, 10, G7, G9, G10)',
+      async () => {
+        const roleId = randomUUID();
+        const collectionId = randomUUID();
+        const assignmentId = randomUUID();
+        const path = '/OrgUnits/fixture-scope';
+        const scoped = await principal('scoped-schedule');
+        await admin('INSERT INTO cc.access_roles(role_id,name) VALUES($1,$2)', [
+          roleId,
+          `schedule-scope-${roleId}`,
+        ]);
+        await admin(
+          "INSERT INTO cc.access_role_actions(role_id,action) VALUES($1,'devices:read')",
+          [roleId],
+        );
+        await admin(
+          'INSERT INTO cc.org_unit_collections(collection_id,customer_id,name) VALUES($1,$2,$3)',
+          [collectionId, customerId, `schedule-scope-${collectionId}`],
+        );
+        await admin(
+          'INSERT INTO cc.access_assignments(assignment_id,principal_id,role_id,collection_id) VALUES($1,$2,$3,$4)',
+          [assignmentId, scoped, roleId, collectionId],
+        );
+        try {
+          await admin(
+            "INSERT INTO cc.access_scope_paths(principal_id,action,org_unit_path,assignment_id) VALUES($1,'devices:read',$2,$3)",
+            [scoped, path, assignmentId],
+          );
+          const job = await makeJob({
+            type: 'deviceFullSync',
+            requestedBy: scoped,
+          });
+          await admin(
+            'UPDATE cc.jobs SET target_org_unit_paths=ARRAY[$1]::text[] WHERE job_id=$2',
+            [path, job.jobId],
+          );
+          await create(scoped, job);
+          const admitted = await begin(job, 'schedule', 'kestra-scope-ok');
+          assert.equal(admitted.failure, undefined);
+          await admin(
+            'DELETE FROM cc.access_scope_paths WHERE principal_id=$1 AND org_unit_path=$2',
+            [scoped, path],
+          );
+          const refused = await begin(job, 'schedule', 'kestra-scope-refused');
+          assert.equal(refused.failure, 'permission-changed');
+          assert.equal(
+            (
+              await adminRow(
+                'SELECT paused_reason FROM cc.job_schedules WHERE job_id=$1',
+                [job.jobId],
+              )
+            ).paused_reason,
+            'permission-changed',
+          );
+        } finally {
+          await admin(
+            'DELETE FROM cc.access_assignments WHERE assignment_id=$1',
+            [assignmentId],
+          ).catch(() => undefined);
+          await admin(
+            'DELETE FROM cc.org_unit_collections WHERE collection_id=$1',
+            [collectionId],
+          ).catch(() => undefined);
+          await admin('DELETE FROM cc.access_roles WHERE role_id=$1', [
+            roleId,
+          ]).catch(() => undefined);
+        }
+
+        const versioned = await principal('versioned-schedule', [
+          'devices:read',
+        ]);
+        const versionJob = await makeJob({ requestedBy: versioned });
+        await create(versioned, versionJob);
+        await admin(
+          'UPDATE cc.application_principals SET permission_version=2 WHERE id=$1',
+          [versioned],
+        );
+        const versionRun = await begin(
+          versionJob,
+          'schedule',
+          'kestra-version-2',
+        );
+        assert.equal(versionRun.failure, undefined);
+        assert.ok(versionRun.executionId);
+
+        const owner = await principal('job-owner', ['devices:read']);
+        const creator = await principal('schedule-creator', [
+          'devices:read',
+          'jobs:manage',
+        ]);
+        const creatorJob = await makeJob({ requestedBy: owner });
+        await create(creator, creatorJob);
+        await admin(
+          "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='devices:read'",
+          [owner],
+        );
+        const creatorRun = await begin(
+          creatorJob,
+          'schedule',
+          'kestra-creator-ok',
+        );
+        assert.equal(creatorRun.failure, undefined);
+        await admin(
+          "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='devices:read'",
+          [creator],
+        );
+        const creatorRefused = await begin(
+          creatorJob,
+          'schedule',
+          'kestra-creator-refused',
+        );
+        assert.equal(creatorRefused.failure, 'permission-changed');
+      },
+    );
+
+    await check(
+      'the system schedules seed once, reject delete and end dates, pause and resume, and skip the run-time check (Ruling 11)',
+      async () => {
+        const seeded = await call(
+          'SELECT cc.ensure_system_schedules(NULL) AS result',
+        );
+        assert.equal(seeded.ready, true);
+        assert.equal(seeded.created.length, 2);
+        const entries = seeded.created.sort((left, right) =>
+          left.type.localeCompare(right.type),
+        );
+        assert.deepEqual(
+          entries.map((entry) => entry.type),
+          ['deviceFullSync', 'userFullSync'],
+        );
+        for (const entry of entries) jobs.push(entry.jobId);
+        const rows = await admin(
+          `SELECT j.type,s.system,s.end_date,to_char(s.run_time,'HH24:MI') AS run_time,
+            s.timezone,s.enabled,s.start_date
+           FROM cc.job_schedules s JOIN cc.jobs j ON j.job_id=s.job_id
+           WHERE s.system ORDER BY j.type`,
+        );
+        assert.equal(rows.length, 2);
+        assert.equal(rows[0].type, 'deviceFullSync');
+        assert.equal(rows[0].system, true);
+        assert.equal(rows[0].end_date, null);
+        assert.equal(rows[0].run_time, '02:00');
+        assert.equal(rows[0].timezone, 'America/New_York');
+        assert.equal(rows[0].enabled, true);
+        assert.equal(rows[1].type, 'userFullSync');
+        assert.equal(rows[1].system, true);
+        assert.equal(rows[1].end_date, null);
+        assert.equal(rows[1].run_time, '03:00');
+        assert.equal(rows[1].timezone, 'America/New_York');
+        assert.equal(rows[1].enabled, true);
+        const today = await adminRow(
+          "SELECT (clock_timestamp() AT TIME ZONE 'America/New_York')::date AS date",
+        );
+        for (const row of rows)
+          assert.ok(
+            row.start_date.getTime() === today.date.getTime() ||
+              row.start_date.getTime() === today.date.getTime() - 86_400_000,
+            'the seed starts on the local install date',
+          );
+
+        const again = await call(
+          'SELECT cc.ensure_system_schedules(NULL) AS result',
+        );
+        assert.deepEqual(again, { ready: true, created: [] });
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT count(*)::int AS count FROM cc.job_schedules WHERE system',
+            )
+          ).count,
+          2,
+        );
+
+        const deviceEntry = entries.find(
+          (entry) => entry.type === 'deviceFullSync',
+        );
+        const deviceJob = { displayId: deviceEntry.displayId };
+        await rejectDetail(
+          remove(platformAdmin, deviceJob),
+          'schedule-protected',
+        );
+        await rejectDetail(remove(manager, deviceJob), 'schedule-protected');
+        await rejectDetail(remove(reader, deviceJob), 'schedule-protected');
+        await rejectDetail(change(reader, deviceJob), 'forbidden');
+        await rejectDetail(setEnabled(reader, deviceJob, false), 'forbidden');
+        await rejectCode(
+          change(platformAdmin, deviceJob, { endDate: '2030-01-01' }),
+          '22023',
+        );
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT end_date,enabled FROM cc.job_schedules WHERE job_id=$1',
+              [deviceEntry.jobId],
+            )
+          ).end_date,
+          null,
+        );
+
+        await setEnabled(platformAdmin, deviceJob, false);
+        assert.deepEqual(
+          await claim(
+            { jobId: deviceEntry.jobId },
+            deviceEntry.schedule.scheduleId,
+            'kestra-system-paused',
+          ),
+          { run: false, reason: 'paused' },
+        );
+        await setEnabled(platformAdmin, deviceJob, true);
+        const admitted = await begin(
+          { jobId: deviceEntry.jobId },
+          'schedule',
+          'kestra-system-device',
+        );
+        assert.equal(admitted.failure, undefined);
+        assert.ok(admitted.executionId);
       },
     );
   } finally {

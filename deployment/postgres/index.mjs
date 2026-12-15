@@ -147,6 +147,7 @@ export async function loadMigrations() {
       '046-export-jobs',
       '046-job-schedules',
       '046-full-sync-jobs',
+      '047-job-schedule-runs',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -648,6 +649,19 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.job_schedule_time_zone(uuid,integer),
         cc.read_job_schedule(uuid,integer,text,text),
         cc.create_job_schedule(uuid,integer,text,text,uuid,text,smallint[],integer,text,smallint,text,time,text,date,date),
+        cc.change_job_schedule(uuid,integer,text,text,uuid,text,smallint[],integer,text,smallint,text,time,text,date,date),
+        cc.set_job_schedule_enabled(uuid,integer,text,text,boolean,uuid),
+        cc.delete_job_schedule(uuid,integer,text,text,uuid) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '047-job-schedule-runs')) {
+      // Slice 11b Rulings 1, 2, 4, 7, 8, and 11. The worker gate claims one schedule trigger, the
+      // worker `begin` reads the revalidated run, and the API startup ensures the two system
+      // schedules. The runtime role holds no direct grant on `cc.job_schedules` or the reserved
+      // principal, and every function is SECURITY DEFINER with the fixed search path.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.claim_job_schedule_run(text,uuid,uuid,text,timestamptz),
+        cc.ensure_system_schedules(integer),
+        cc.begin_job_execution(text,uuid,text,text,text[]),
         cc.change_job_schedule(uuid,integer,text,text,uuid,text,smallint[],integer,text,smallint,text,time,text,date,date),
         cc.set_job_schedule_enabled(uuid,integer,text,text,boolean,uuid),
         cc.delete_job_schedule(uuid,integer,text,text,uuid) TO ${role}`);
