@@ -1467,18 +1467,12 @@ export async function qualifyExportScope({
     ]).catch(() => undefined);
     if (savedDeviceState)
       await sql(
-        'UPDATE cc.device_sync_state SET failure=$2,failure_requested_by=$3,checked_at=$4,sync_id=$5,sync_actor=$6,sync_generation=$7,sync_attempt=$8,sync_started_at=$9,sync_expires_at=$10,correlation_id=$11,telemetry_failure=$12,telemetry_failure_requested_by=$13 WHERE customer_id=$1',
+        'UPDATE cc.device_sync_state SET failure=$2,failure_requested_by=$3,checked_at=$4,correlation_id=$5,telemetry_failure=$6,telemetry_failure_requested_by=$7 WHERE customer_id=$1',
         [
           customer,
           savedDeviceState.failure,
           savedDeviceState.failure_requested_by,
           savedDeviceState.checked_at,
-          savedDeviceState.sync_id,
-          savedDeviceState.sync_actor,
-          savedDeviceState.sync_generation,
-          savedDeviceState.sync_attempt,
-          savedDeviceState.sync_started_at,
-          savedDeviceState.sync_expires_at,
           savedDeviceState.correlation_id,
           savedDeviceState.telemetry_failure,
           savedDeviceState.telemetry_failure_requested_by,
@@ -1490,18 +1484,12 @@ export async function qualifyExportScope({
       ]).catch(() => undefined);
     if (savedUserState)
       await sql(
-        'UPDATE cc.user_sync_state SET failure=$2,failure_requested_by=$3,checked_at=$4,sync_id=$5,sync_actor=$6,sync_generation=$7,sync_attempt=$8,sync_started_at=$9,sync_expires_at=$10,correlation_id=$11 WHERE customer_id=$1',
+        'UPDATE cc.user_sync_state SET failure=$2,failure_requested_by=$3,checked_at=$4,correlation_id=$5 WHERE customer_id=$1',
         [
           customer,
           savedUserState.failure,
           savedUserState.failure_requested_by,
           savedUserState.checked_at,
-          savedUserState.sync_id,
-          savedUserState.sync_actor,
-          savedUserState.sync_generation,
-          savedUserState.sync_attempt,
-          savedUserState.sync_started_at,
-          savedUserState.sync_expires_at,
           savedUserState.correlation_id,
         ],
       ).catch(() => undefined);
