@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Regression checks for the Forgejo gate Docker shim.
+// Regression checks for the Forgejo gate helpers.
 //
 // Runs against a controlled Docker CLI stub (selftest-stub.mjs) so it needs no
 // Docker daemon. It covers:
@@ -8,6 +8,9 @@
 //   interrupted leftovers by label filter.
 // - R6: caller cc.card/cc.ci_run/cc.ci_job labels cannot replace the gate's.
 // - R7: Compose refuses creation when the ownership override cannot be built.
+// - Base selection: a branch push compares from the merge base with main, a
+//   main push keeps the push previous tip with the HEAD^ fallback, and a
+//   branch without a merge base fails the step.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
@@ -29,6 +32,11 @@ const shimPath = existsSync(join(scriptDir, 'docker-shim.sh'))
   ? join(scriptDir, 'docker-shim.sh')
   : join(scriptDir, 'docker');
 const cleanupPath = join(scriptDir, 'cleanup.sh');
+const selectBasePath = join(scriptDir, 'select-base.sh');
+const workflowPath = [
+  join(scriptDir, '..', 'ci.yml'),
+  join(process.cwd(), '.forgejo/workflows/ci.yml'),
+].find((path) => existsSync(path));
 const stubPath = join(scriptDir, 'selftest-stub.mjs');
 const root = mkdtempSync(
   join(process.env.RUNNER_TEMP || tmpdir(), 'cc-ci-selftest-'),
@@ -38,6 +46,96 @@ const nodeBinDir = dirname(process.execPath);
 const writeExecutable = (path, text) => {
   writeFileSync(path, text);
   chmodSync(path, 0o755);
+};
+
+const gitIdentityEnv = {
+  GIT_AUTHOR_NAME: 'Forgejo CI Selftest',
+  GIT_AUTHOR_EMAIL: 'selftest@example.org',
+  GIT_COMMITTER_NAME: 'Forgejo CI Selftest',
+  GIT_COMMITTER_EMAIL: 'selftest@example.org',
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_SYSTEM: '/dev/null',
+};
+
+const git = (cwd, args) => {
+  const result = spawnSync('git', ['-c', 'commit.gpgsign=false', ...args], {
+    cwd,
+    encoding: 'utf8',
+    env: { ...process.env, ...gitIdentityEnv },
+  });
+  assert.equal(
+    result.status,
+    0,
+    `git ${args.join(' ')} failed: ${result.stderr}`,
+  );
+  return result.stdout.trim();
+};
+
+const makeGitRepo = (name) => {
+  const repo = join(root, name);
+  mkdirSync(repo);
+  git(repo, ['init', '--quiet', '--initial-branch=main']);
+  return repo;
+};
+
+const commitFile = (repo, name, content, message) => {
+  writeFileSync(join(repo, name), content);
+  git(repo, ['add', name]);
+  git(repo, ['commit', '--quiet', '-m', message]);
+  return git(repo, ['rev-parse', 'HEAD']);
+};
+
+const runSelectBase = (repo, { ref, before }) => {
+  const envFile = join(repo, 'github-env');
+  writeFileSync(envFile, '');
+  const result = spawnSync('bash', [selectBasePath], {
+    cwd: repo,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      ...gitIdentityEnv,
+      GITHUB_REF: ref,
+      BASE_REVISION: before,
+      GITHUB_ENV: envFile,
+    },
+  });
+  const output = existsSync(envFile) ? readFileSync(envFile, 'utf8') : '';
+  const nxBases = output
+    .split('\n')
+    .filter((line) => line.startsWith('NX_BASE='))
+    .map((line) => line.slice('NX_BASE='.length));
+  return { result, nxBases };
+};
+
+// A release head: one card commit on a branch, then a merge of an advanced main.
+const buildReleaseHeadRepo = (name) => {
+  const repo = makeGitRepo(name);
+  const rootCommit = commitFile(repo, 'root.txt', 'root\n', 'root');
+  git(repo, ['checkout', '--quiet', '-b', 'codex/card']);
+  const cardCommit = commitFile(repo, 'card.txt', 'card\n', 'card change');
+  git(repo, ['checkout', '--quiet', 'main']);
+  const mainCommit = commitFile(
+    repo,
+    'main.txt',
+    'main\n',
+    'main advance after the card commit',
+  );
+  git(repo, ['checkout', '--quiet', 'codex/card']);
+  git(repo, ['merge', '--quiet', '--no-ff', 'main', '-m', 'merge main']);
+  const headCommit = git(repo, ['rev-parse', 'HEAD']);
+  assert.equal(git(repo, ['rev-parse', 'HEAD^']), cardCommit);
+  assert.equal(git(repo, ['merge-base', 'HEAD', mainCommit]), mainCommit);
+  git(repo, ['update-ref', 'refs/remotes/origin/main', mainCommit]);
+  return { repo, rootCommit, cardCommit, mainCommit, headCommit };
+};
+
+const buildMainPushRepo = (name) => {
+  const repo = makeGitRepo(name);
+  const rootCommit = commitFile(repo, 'root.txt', 'root\n', 'root');
+  const firstMain = commitFile(repo, 'main-a.txt', 'a\n', 'main commit one');
+  const secondMain = commitFile(repo, 'main-b.txt', 'b\n', 'main commit two');
+  git(repo, ['update-ref', 'refs/remotes/origin/main', secondMain]);
+  return { repo, rootCommit, firstMain, secondMain };
 };
 
 const stubWrapper = join(root, 'stub-docker');
@@ -655,6 +753,89 @@ try {
           `captured volume ${captured} still exists`,
         );
       }
+    },
+  );
+
+  check(
+    'Base selection on a branch first push uses the merge base with main',
+    () => {
+      const fixture = buildReleaseHeadRepo('base-first-push');
+      const { result, nxBases } = runSelectBase(fixture.repo, {
+        ref: 'refs/heads/codex/card',
+        before: '0000000000000000000000000000000000000000',
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(nxBases, [fixture.mainCommit]);
+    },
+  );
+
+  check(
+    'Base selection on a branch re-push uses the merge base with main',
+    () => {
+      const fixture = buildReleaseHeadRepo('base-re-push');
+      const { result, nxBases } = runSelectBase(fixture.repo, {
+        ref: 'refs/heads/codex/card',
+        before: fixture.cardCommit,
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(nxBases, [fixture.mainCommit]);
+    },
+  );
+
+  check(
+    'Base selection on a main push keeps the push previous tip and HEAD^ fallback',
+    () => {
+      const fixture = buildMainPushRepo('base-main-push');
+      let run = runSelectBase(fixture.repo, {
+        ref: 'refs/heads/main',
+        before: fixture.rootCommit,
+      });
+      assert.equal(run.result.status, 0, run.result.stderr);
+      assert.deepEqual(run.nxBases, [fixture.rootCommit]);
+      run = runSelectBase(fixture.repo, {
+        ref: 'refs/heads/main',
+        before: '0000000000000000000000000000000000000000',
+      });
+      assert.equal(run.result.status, 0, run.result.stderr);
+      assert.deepEqual(run.nxBases, [fixture.firstMain]);
+    },
+  );
+
+  check(
+    'Base selection on a branch fails without a merge base with main',
+    () => {
+      const fixture = buildReleaseHeadRepo('base-no-merge-base');
+      const tree = git(fixture.repo, ['rev-parse', 'HEAD^{tree}']);
+      const unrelated = git(fixture.repo, [
+        'commit-tree',
+        tree,
+        '-m',
+        'unrelated main history',
+      ]);
+      git(fixture.repo, ['update-ref', 'refs/remotes/origin/main', unrelated]);
+      const { result, nxBases } = runSelectBase(fixture.repo, {
+        ref: 'refs/heads/codex/card',
+        before: '0000000000000000000000000000000000000000',
+      });
+      assert.notEqual(result.status, 0);
+      assert.match(
+        result.stderr,
+        /merge base of HEAD with origin\/main not found/,
+      );
+      assert.deepEqual(nxBases, []);
+    },
+  );
+
+  check(
+    'Workflow fetches main and selects the base through select-base.sh',
+    () => {
+      assert.ok(workflowPath, 'ci.yml was not found');
+      const workflow = readFileSync(workflowPath, 'utf8');
+      assert.match(workflow, /\+refs\/heads\/main:refs\/remotes\/origin\/main/);
+      assert.match(
+        workflow,
+        /run: bash "\$RUNNER_TEMP\/cc-bin\/select-base\.sh"/,
+      );
     },
   );
 
