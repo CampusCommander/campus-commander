@@ -226,29 +226,6 @@ export async function qualifyAccessScope({
         [customer],
       )
     ).rows[0].count;
-  const clearMarks = async () => {
-    await sql(
-      'UPDATE cc.device_sync_state SET follow_up_by=NULL,follow_up_after=NULL WHERE customer_id=$1',
-      [customer],
-    );
-    await sql(
-      'UPDATE cc.user_sync_state SET follow_up_by=NULL,follow_up_after=NULL WHERE customer_id=$1',
-      [customer],
-    );
-  };
-  const marks = async () =>
-    (
-      await sql(
-        `SELECT 'device' AS kind,follow_up_by,follow_up_after::text AS at FROM cc.device_sync_state WHERE customer_id=$1
-         UNION ALL
-         SELECT 'user',follow_up_by,follow_up_after::text FROM cc.user_sync_state WHERE customer_id=$1
-         ORDER BY kind`,
-        [customer],
-      )
-    ).rows;
-  const stateRow = async (table) =>
-    (await sql(`SELECT * FROM cc.${table} WHERE customer_id=$1`, [customer]))
-      .rows[0] ?? null;
   const restoreRow = async (
     table,
     row,
@@ -647,10 +624,9 @@ export async function qualifyAccessScope({
     await check(
       'P1: another generation and a disconnected connection both refuse and change nothing',
       async () => {
-        // Preconditions: principal P1 as requester; revision 0 with 11 units; 0 expected rows; no marks.
+        // Preconditions: principal P1 as requester; revision 0 with 11 units; 0 expected rows.
         const requester = await principal('p1');
         await publish(smithTree(), requester);
-        await clearMarks();
         const before = await hierarchy();
         const units = await unitCount();
         const paths = (
@@ -686,10 +662,6 @@ export async function qualifyAccessScope({
             )
           ).rows[0].count,
           paths,
-        );
-        assert.deepEqual(
-          (await marks()).map((row) => row.follow_up_by),
-          [null, null],
         );
       },
     );
@@ -831,9 +803,9 @@ export async function qualifyAccessScope({
 
     // P5: the unchanged tree.
     await check(
-      'P5: a second publish of the same tree keeps the revision, the scope revision, and the marks, and moves refreshed_at',
+      'P5: a second publish of the same tree keeps the revision and the scope revision, and moves refreshed_at',
       async () => {
-        // Preconditions: principal P5 (Device Reader at P5 Same: Smith); revision 5 to 6 with 10 then 11 units; 1 expected row; no marks.
+        // Preconditions: principal P5 (Device Reader at P5 Same: Smith); revision 5 to 6 with 10 then 11 units; 1 expected row.
         const reader = await roleOf('P5 Reader', ['devices:read']);
         const collection = await collectionOf('P5 Same', [
           ['03ph8a2z1smith', false],
@@ -841,7 +813,6 @@ export async function qualifyAccessScope({
         const actor = await principal('p5');
         await assignmentOf(actor, reader, collection);
         await publish(smithTree(), actor);
-        await clearMarks();
         const before = await hierarchy();
         const beforeVersion = await versionOf(actor);
         const beforeText = (
@@ -856,10 +827,6 @@ export async function qualifyAccessScope({
           (await versionOf(actor)).scope_revision,
           beforeVersion.scope_revision,
         );
-        assert.deepEqual(
-          (await marks()).map((row) => row.follow_up_by),
-          [null, null],
-        );
         assert.equal(
           (
             await sql(
@@ -872,88 +839,13 @@ export async function qualifyAccessScope({
       },
     );
 
-    // P6: the follow-up mark (E9).
-    await check(
-      'P6: a changed path marks both state rows with the requester and the time, and creates a missing row',
-      async () => {
-        // Preconditions: principal P6 as requester; revision 6, then 0 to 5 after the reset, with 11 units; 0 expected rows; marks cleared.
-        const requester = await principal('p6');
-        const other = await principal('p6-other');
-        await sql('DELETE FROM cc.org_units WHERE customer_id=$1', [customer]);
-        await sql('DELETE FROM cc.org_unit_hierarchy WHERE customer_id=$1', [
-          customer,
-        ]);
-        await clearMarks();
-        // The first publish sets no mark.
-        await publish(smithTree(), requester);
-        assert.deepEqual(
-          (await marks()).map((row) => row.follow_up_by),
-          [null, null],
-        );
-        // An added unit sets no mark.
-        await publish([...smithTree(), extraUnit], requester);
-        assert.deepEqual(
-          (await marks()).map((row) => row.follow_up_by),
-          [null, null],
-        );
-        // A deleted unit sets no mark.
-        await publish(smithTree(), requester);
-        assert.deepEqual(
-          (await marks()).map((row) => row.follow_up_by),
-          [null, null],
-        );
-        // A changed path marks both rows with the requester and a time inside the window.
-        const before = await now();
-        await publish(
-          renamedTree('/Schools/Smith', '/Schools/Smith Elementary'),
-          requester,
-        );
-        const after = await now();
-        const marked = await marks();
-        assert.deepEqual(
-          marked.map((row) => row.follow_up_by),
-          [requester, requester],
-        );
-        for (const row of marked) {
-          assert.equal(
-            (
-              await sql(
-                'SELECT $1::timestamptz >= $2::timestamptz AND $1::timestamptz <= $3::timestamptz AS inside',
-                [row.at, before, after],
-              )
-            ).rows[0].inside,
-            true,
-          );
-        }
-        assert.notEqual(requester, other);
-        // A missing state row is created first, and it carries the mark.
-        const savedUser = await stateRow('user_sync_state');
-        await sql('DELETE FROM cc.user_sync_state WHERE customer_id=$1', [
-          customer,
-        ]);
-        try {
-          await publish(
-            renamedTree('/Schools/Smith Elementary', '/Schools/Smith'),
-            requester,
-          );
-          const created = await stateRow('user_sync_state');
-          assert.equal(created.follow_up_by, requester);
-          assert.notEqual(created.follow_up_after, null);
-          assert.equal(created.user_count, 0);
-        } finally {
-          await restoreRow('user_sync_state', savedUser);
-        }
-      },
-    );
-
     // P7: the tree shape.
     await check(
       'P7: each invalid tree raises 22023 and changes nothing, and a path swap succeeds',
       async () => {
-        // Preconditions: principal P7 as requester; revision 5 to 7 with 11 units; 0 expected rows; no marks.
+        // Preconditions: principal P7 as requester; revision 5 to 7 with 11 units; 0 expected rows.
         const requester = await principal('p7');
         await publish(smithTree(), requester);
-        await clearMarks();
         const before = await hierarchy();
         const units = await unitCount();
         const paths = (
@@ -1143,273 +1035,11 @@ export async function qualifyAccessScope({
         assert.equal(await unitCount(), units);
         assert.equal(await scopePathCount(), paths);
 
-        // The sync wrapper failure writes the failure and the time only, and the next sync success
-        // clears it (E8).
-        const savedDevice = await stateRow('device_sync_state');
-        const jobId = randomUUID();
-        const attempt = randomUUID();
-        try {
-          await sql(
-            `UPDATE cc.device_sync_state SET sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,
-              sync_started_at=NULL,sync_expires_at=NULL WHERE customer_id=$1`,
-            [customer],
-          );
-          await answer(
-            migrator,
-            'SELECT cc.request_device_sync($1,$2,$3,$4,$5,$6) AS result',
-            [admin, 1, customer, generation, jobId, randomUUID()],
-          );
-          await answer(
-            migrator,
-            'SELECT cc.claim_device_sync($1,$2,$3) AS result',
-            [customer, jobId, attempt],
-          );
-          const syncBefore = await hierarchy();
-          const syncRefreshed = await refreshedText();
-          const syncPaths = await scopePathCount();
-          const syncFailure = await answer(
-            migrator,
-            'SELECT cc.publish_sync_org_units($1,$2,$3,$4,$5,$6) AS result',
-            [customer, 'device', jobId, attempt, null, 'quota'],
-          );
-          assert.equal(syncFailure.failure, 'quota');
-          assert.equal(syncFailure.revision, syncBefore.revision);
-          assert.equal(syncFailure.unitCount, syncBefore.unit_count);
-          const syncStored = await hierarchy();
-          assert.equal(syncStored.failure, 'quota');
-          assert.notEqual(syncStored.failed_at, null);
-          assert.equal(syncStored.revision, syncBefore.revision);
-          assert.equal(syncStored.unit_count, syncBefore.unit_count);
-          assert.equal(await refreshedText(), syncRefreshed);
-          assert.equal(await scopePathCount(), syncPaths);
-          const syncSuccess = await answer(
-            migrator,
-            'SELECT cc.publish_sync_org_units($1,$2,$3,$4,$5,$6) AS result',
-            [
-              customer,
-              'device',
-              jobId,
-              attempt,
-              JSON.stringify(smithTree()),
-              null,
-            ],
-          );
-          assert.equal(syncSuccess.failure, null);
-          assert.equal((await hierarchy()).failed_at, null);
-        } finally {
-          await restoreRow('device_sync_state', savedDevice);
-          await sql('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]);
-        }
-
         const successCorrelation = randomUUID();
         const success = await refresh(smithTree(), null, successCorrelation);
         added.events.push(successCorrelation);
         assert.equal(success.failure, null);
         assert.equal((await hierarchy()).failed_at, null);
-      },
-    );
-
-    // L1: the live lease of both sync types (EC17).
-    await check(
-      'L1: another attempt, an expired lease, a finished sync, and another sync ID each refuse and change nothing',
-      async () => {
-        // Preconditions: principal L1 as requester with platform devices:read and users:read; revision 0 with 11 units; 0 expected rows.
-        const requester = await principal('l1');
-        await grant(requester, 'devices:read');
-        await grant(requester, 'users:read');
-        await publish(smithTree(), requester);
-        const savedDevice = await stateRow('device_sync_state');
-        const savedUser = await stateRow('user_sync_state');
-        const jobs = [];
-        try {
-          for (const type of ['device', 'user']) {
-            const table = `${type}_sync_state`;
-            await sql(
-              `UPDATE cc.${table} SET sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,
-                sync_started_at=NULL,sync_expires_at=NULL WHERE customer_id=$1`,
-              [customer],
-            );
-            const request =
-              type === 'device'
-                ? 'cc.request_device_sync'
-                : 'cc.request_user_sync';
-            const claim =
-              type === 'device' ? 'cc.claim_device_sync' : 'cc.claim_user_sync';
-            const jobId = randomUUID();
-            const attempt = randomUUID();
-            jobs.push(jobId);
-            await answer(
-              migrator,
-              `SELECT ${request}($1,$2,$3,$4,$5,$6) AS result`,
-              [requester, 1, customer, generation, jobId, randomUUID()],
-            );
-            await answer(migrator, `SELECT ${claim}($1,$2,$3) AS result`, [
-              customer,
-              jobId,
-              attempt,
-            ]);
-            const revision = (await hierarchy()).revision;
-            const detail = `${type}-sync-changed`;
-            // The live lease publishes.
-            const published = await answer(
-              migrator,
-              'SELECT cc.publish_sync_org_units($1,$2,$3,$4,$5,$6) AS result',
-              [
-                customer,
-                type,
-                jobId,
-                attempt,
-                JSON.stringify(smithTree()),
-                null,
-              ],
-            );
-            assert.equal(published.failure, null);
-            // Another attempt refuses.
-            await rejects(
-              answer(
-                migrator,
-                'SELECT cc.publish_sync_org_units($1,$2,$3,$4,$5,$6) AS result',
-                [
-                  customer,
-                  type,
-                  jobId,
-                  randomUUID(),
-                  JSON.stringify(smithTree()),
-                  null,
-                ],
-              ),
-              { code: 'P0001', detail },
-            );
-            // An expired lease refuses.
-            await sql(
-              `UPDATE cc.${table} SET sync_expires_at=clock_timestamp()-interval '1 second' WHERE customer_id=$1`,
-              [customer],
-            );
-            await rejects(
-              answer(
-                migrator,
-                'SELECT cc.publish_sync_org_units($1,$2,$3,$4,$5,$6) AS result',
-                [
-                  customer,
-                  type,
-                  jobId,
-                  attempt,
-                  JSON.stringify(smithTree()),
-                  null,
-                ],
-              ),
-              { code: 'P0001', detail },
-            );
-            // A finished sync refuses.
-            await sql(
-              `UPDATE cc.${table} SET sync_expires_at=clock_timestamp()+interval '10 minutes' WHERE customer_id=$1`,
-              [customer],
-            );
-            await sql(
-              "UPDATE cc.jobs SET status='completed',finished_at=clock_timestamp() WHERE job_id=$1",
-              [jobId],
-            );
-            await rejects(
-              answer(
-                migrator,
-                'SELECT cc.publish_sync_org_units($1,$2,$3,$4,$5,$6) AS result',
-                [
-                  customer,
-                  type,
-                  jobId,
-                  attempt,
-                  JSON.stringify(smithTree()),
-                  null,
-                ],
-              ),
-              { code: 'P0001', detail },
-            );
-            // Another sync ID refuses.
-            await sql(
-              "UPDATE cc.jobs SET status='running',finished_at=NULL WHERE job_id=$1",
-              [jobId],
-            );
-            await rejects(
-              answer(
-                migrator,
-                'SELECT cc.publish_sync_org_units($1,$2,$3,$4,$5,$6) AS result',
-                [
-                  customer,
-                  type,
-                  randomUUID(),
-                  attempt,
-                  JSON.stringify(smithTree()),
-                  null,
-                ],
-              ),
-              { code: 'P0001', detail },
-            );
-            // The failed calls changed nothing.
-            assert.equal((await hierarchy()).revision, revision);
-            assert.equal(await unitCount(), UNITS.length);
-          }
-        } finally {
-          await restoreRow('device_sync_state', savedDevice);
-          await restoreRow('user_sync_state', savedUser);
-          for (const jobId of jobs)
-            await sql('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]);
-        }
-      },
-    );
-
-    // L2: the mark person on the sync path (EC17).
-    await check(
-      'L2: a successful sync publish marks the sync requester, not another principal',
-      async () => {
-        // Preconditions: principal L2 as requester with a platform devices:read grant; revision 0 to 1 with 11 units; marks cleared.
-        const requester = await principal('l2');
-        const other = await principal('l2-other');
-        await grant(requester, 'devices:read');
-        await publish(smithTree(), requester);
-        await clearMarks();
-        const savedDevice = await stateRow('device_sync_state');
-        const jobId = randomUUID();
-        const attempt = randomUUID();
-        try {
-          await sql(
-            `UPDATE cc.device_sync_state SET sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,
-              sync_started_at=NULL,sync_expires_at=NULL WHERE customer_id=$1`,
-            [customer],
-          );
-          await answer(
-            migrator,
-            'SELECT cc.request_device_sync($1,$2,$3,$4,$5,$6) AS result',
-            [requester, 1, customer, generation, jobId, randomUUID()],
-          );
-          await answer(
-            migrator,
-            'SELECT cc.claim_device_sync($1,$2,$3) AS result',
-            [customer, jobId, attempt],
-          );
-          await answer(
-            migrator,
-            'SELECT cc.publish_sync_org_units($1,$2,$3,$4,$5,$6) AS result',
-            [
-              customer,
-              'device',
-              jobId,
-              attempt,
-              JSON.stringify(
-                renamedTree('/Schools/Smith', '/Schools/Smith Elementary'),
-              ),
-              null,
-            ],
-          );
-          const marked = await marks();
-          assert.deepEqual(
-            marked.map((row) => row.follow_up_by),
-            [requester, requester],
-          );
-          assert.notEqual(requester, other);
-        } finally {
-          await restoreRow('device_sync_state', savedDevice);
-          await sql('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]);
-        }
       },
     );
 
@@ -1643,14 +1273,13 @@ export async function qualifyAccessScope({
       },
     );
 
-    // M3: the event and the mark person of a manual refresh.
+    // M3: the event of a manual refresh.
     await check(
-      'M3: each manual refresh writes one org-units-refreshed row with the actor and the correlation, and a changed path marks the caller',
+      'M3: each manual refresh writes one org-units-refreshed row with the actor and the correlation',
       async () => {
-        // Preconditions: platform administrator M3 admin; revision 2 to 3 with 11 units; marks cleared.
+        // Preconditions: platform administrator M3 admin; revision 2 to 3 with 11 units.
         const admin = await platformAdmin('m3-admin');
         await publish(smithTree(), admin);
-        await clearMarks();
         const successCorrelation = randomUUID();
         await answer(
           migrator,
@@ -1683,10 +1312,6 @@ export async function qualifyAccessScope({
           assert.deepEqual(rows[0].resource_scope, { kind: 'platform' });
           added.events.push(correlation);
         }
-        assert.deepEqual(
-          (await marks()).map((row) => row.follow_up_by),
-          [admin, admin],
-        );
       },
     );
 
@@ -1789,7 +1414,7 @@ export async function qualifyAccessScope({
     await check(
       'A2: an unrelated role with schema usage is refused by each runtime SECURITY DEFINER call',
       async () => {
-        // Preconditions: principal A2 as a valid actor and the shipped lease and generation values; the runtime role cc-app; revision 3; 0 expected rows.
+        // Preconditions: principal A2 as a valid actor and the shipped generation value; the runtime role cc-app; revision 3; 0 expected rows.
         const actor = await principal('a2');
         const roleName = `cc-s1b1-outsider-${randomUUID().slice(0, 8)}`;
         const adminSession = await connect('postgres', 'cc-app');
@@ -1817,18 +1442,6 @@ export async function qualifyAccessScope({
               'asset_covers_domain',
               'SELECT cc.asset_covers_domain($1,$2,$3) AS result',
               [actor, 1, 'devices:read'],
-            ],
-            [
-              'publish_sync_org_units',
-              'SELECT cc.publish_sync_org_units($1,$2,$3,$4,$5,$6) AS result',
-              [
-                customer,
-                'device',
-                randomUUID(),
-                randomUUID(),
-                JSON.stringify(smithTree()),
-                null,
-              ],
             ],
             [
               'org_unit_refresh_credential',

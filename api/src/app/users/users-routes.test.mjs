@@ -140,10 +140,6 @@ before(async () => {
   defaultRoute = async (text) => {
     if (text.includes('cc.read_user_sync'))
       return { rows: [{ result: state }] };
-    if (text.includes('cc.request_user_sync'))
-      return { rows: [{ result: state }] };
-    if (text.includes('cc.abandon_user_sync'))
-      return { rows: [{ result: null }] };
     if (text.includes('cc.read_user_attribute_categories'))
       return { rows: [{ result: categories }] };
     if (text.includes('count(*)::integer AS matching'))
@@ -396,9 +392,7 @@ test('a customer without a connection answers connection-required', async () => 
 test('Refresh Users starts one user full sync and answers its state', async () => {
   allowed = new Set(['users:read']);
   checks = [];
-  const statements = [];
   routeRespond = async (text) => {
-    statements.push(text);
     if (text.includes('cc.read_user_sync'))
       return { rows: [{ result: state }] };
     return { rows: [] };
@@ -421,22 +415,11 @@ test('Refresh Users starts one user full sync and answers its state', async () =
     },
   ]);
   assert.equal(started[1].session.identity.id, actor);
-  // The model holds no sync row: no request and no abandon statement runs.
-  assert.equal(
-    statements.filter(
-      (text) =>
-        text.includes('cc.request_user_sync') ||
-        text.includes('cc.abandon_user_sync'),
-    ).length,
-    0,
-  );
 });
 
-test('a refused job store answers 503 and abandons nothing', async () => {
+test('a refused job store answers 503', async () => {
   allowed = new Set(['users:read']);
-  const statements = [];
   routeRespond = async (text) => {
-    statements.push(text);
     if (text.includes('cc.read_user_sync'))
       return { rows: [{ result: state }] };
     return { rows: [] };
@@ -449,10 +432,6 @@ test('a refused job store answers 503 and abandons nothing', async () => {
   jobStart.start = original;
   assert.equal(answer.status, 503, JSON.stringify(answer.body));
   assert.deepEqual(answer.body, { reason: 'job-store-unavailable' });
-  assert.equal(
-    statements.filter((text) => text.includes('cc.abandon_user_sync')).length,
-    0,
-  );
 });
 
 test('a page read answers the rows and the inventory total', async () => {

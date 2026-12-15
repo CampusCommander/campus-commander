@@ -800,7 +800,7 @@ export async function qualifyFullSyncJobs({
       ]);
       assert.deepEqual(
         await admin(
-          'SELECT customer_id,observed_at::text,sync_id::text,failure FROM cc.device_sync_state WHERE customer_id=$1',
+          'SELECT customer_id,observed_at::text,failure FROM cc.device_sync_state WHERE customer_id=$1',
           [customer],
         ),
         [],

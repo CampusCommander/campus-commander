@@ -7,7 +7,6 @@ export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
     await migrator.query('SELECT * FROM cc.google_connection')
   ).rows[0];
   const customer = connection.customer_id;
-  const generation = connection.generation;
   const wasActive = connection.active;
   await migrator.query('UPDATE cc.google_connection SET active=true');
   const reader = randomUUID();
@@ -47,22 +46,6 @@ export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
     };
     const read = (who = reader) =>
       result('SELECT cc.read_device_sync($1,1) AS result', [who]);
-    const request = (id = randomUUID()) =>
-      result('SELECT cc.request_device_sync($1,1,$2,$3,$4,$5) AS result', [
-        reader,
-        customer,
-        generation,
-        id,
-        randomUUID(),
-      ]).then((state) => ({ id, state }));
-    const requestAs = (actor, id = randomUUID()) =>
-      result('SELECT cc.request_device_sync($1,1,$2,$3,$4,$5) AS result', [
-        actor,
-        customer,
-        generation,
-        id,
-        randomUUID(),
-      ]).then((state) => ({ id, state }));
     // to_jsonb reads a missing version column as null, so this helper also runs on the parent revision.
     const versions = async (deviceId) => {
       const row = (
@@ -89,18 +72,6 @@ export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
         ? current.record + current.telemetry
         : null;
     };
-    const claim = (id, attempt) =>
-      result('SELECT cc.claim_device_sync($1,$2,$3) AS result', [
-        customer,
-        id,
-        attempt,
-      ]);
-    const renew = (id, attempt) =>
-      result('SELECT cc.device_sync_lease($1,$2,$3) AS result', [
-        customer,
-        id,
-        attempt,
-      ]);
     const device = (deviceId, extra = {}) => ({
       deviceId,
       serialNumber: `SN-${deviceId}`,
@@ -113,28 +84,6 @@ export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
       status: 'ACTIVE',
       ...extra,
     });
-    const stage = (id, attempt, devices) =>
-      result('SELECT cc.stage_devices($1,$2,$3,$4) AS result', [
-        customer,
-        id,
-        attempt,
-        JSON.stringify(devices),
-      ]);
-    const batteries = (id, attempt, values) =>
-      result('SELECT cc.stage_device_batteries($1,$2,$3,$4) AS result', [
-        customer,
-        id,
-        attempt,
-        JSON.stringify(values),
-      ]);
-    const finish = (id, attempt, failure = null, telemetry = null) =>
-      result('SELECT cc.finish_device_sync($1,$2,$3,$4,$5) AS result', [
-        customer,
-        id,
-        attempt,
-        failure,
-        telemetry,
-      ]);
     const rows = async () =>
       (
         await runtime.query(
@@ -143,62 +92,163 @@ export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
         )
       ).rows;
     const detail = (code) => (error) => error.detail === code;
-    const fullSync = async (devices, failure = null) => {
-      const { id } = await request();
-      const attempt = randomUUID();
-      await claim(id, attempt);
-      await stage(id, attempt, devices);
-      return finish(id, attempt, failure);
+    const now = async () =>
+      (await migrator.query('SELECT clock_timestamp()::text AS now')).rows[0]
+        .now;
+    const completedExecution = async (jobId) => {
+      const executionId = randomUUID();
+      await migrator.query(
+        `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
+           status,folder_path,started_at,finished_at)
+         VALUES($1,$2,1,'start',$3,'completed',$4,clock_timestamp(),clock_timestamp())`,
+        [
+          executionId,
+          jobId,
+          `kestra-${executionId}`,
+          `${jobId}/${executionId}`,
+        ],
+      );
+    };
+    const fullSync = async (
+      devices,
+      failure = null,
+      telemetryFailure = null,
+      principal = reader,
+    ) => {
+      const jobId = randomUUID();
+      await result(
+        'SELECT cc.create_full_sync_job($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+        [
+          principal,
+          1,
+          customer,
+          jobId,
+          'deviceFullSync',
+          'job_execution',
+          randomUUID(),
+          null,
+        ],
+      );
+      let removed = [];
+      if (failure === null) {
+        const at = await now();
+        if (devices.length)
+          await result('SELECT cc.upsert_devices($1,$2,$3,$4) AS result', [
+            customer,
+            JSON.stringify(devices),
+            at,
+            'list',
+          ]);
+        const listed = devices.map((item) => item.deviceId);
+        const pageIds = await result(
+          'SELECT cc.page_cached_entity_ids($1,$2,$3,$4,$5) AS result',
+          [customer, 'device', at, '', 1000],
+        );
+        const absent = pageIds.filter((id) => !listed.includes(id));
+        if (absent.length)
+          removed = await result(
+            'SELECT cc.soft_delete_devices($1,$2,$3) AS result',
+            [customer, JSON.stringify(absent), at],
+          );
+        await result('SELECT cc.record_full_sync($1,$2,$3,$4) AS result', [
+          customer,
+          jobId,
+          at,
+          telemetryFailure,
+        ]);
+        await completedExecution(jobId);
+      } else {
+        const executionId = randomUUID();
+        await migrator.query(
+          `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
+             status,folder_path,started_at,finished_at,failure,failure_count)
+           VALUES($1,$2,1,'start',$3,'failed',$4,clock_timestamp(),clock_timestamp(),$5,1)`,
+          [
+            executionId,
+            jobId,
+            `kestra-${executionId}`,
+            `${jobId}/${executionId}`,
+            failure,
+          ],
+        );
+      }
+      const projection = await read();
+      return { ...projection, removed };
     };
 
     assert.equal((await read()).status, 'never');
     await assert.rejects(read(outsider), (error) => error.code === '42501');
 
-    // Full sync: upsert, battery, publication.
-    const first = await request();
-    assert.equal(first.state.status, 'running');
-    await assert.rejects(request(), detail('device-sync-running'));
-    const attempt = randomUUID();
-    const claimed = await claim(first.id, attempt);
-    assert.equal(claimed.generation, generation);
-    await assert.rejects(
-      claim(first.id, randomUUID()),
-      detail('device-sync-claimed'),
-    );
-    assert.equal(
-      await stage(first.id, attempt, [
-        device('d1'),
-        device('d2'),
-        device('d2', { model: 'HP' }),
-      ]),
-      2,
-      'The last page entry for a device wins and the count is distinct devices.',
-    );
-    assert.equal(
-      await batteries(first.id, attempt, [
-        {
-          deviceId: 'd1',
-          battery: {
-            status: 'reported',
-            health: 'replace-soon',
-            capacityPercent: 78,
-            reportedAt: '2026-10-05T13:50:00.000Z',
-          },
-          reports: [
-            {
-              reportedAt: '2026-10-05T13:50:00.000Z',
-              health: 'replace-soon',
-              capacityPercent: 78,
-            },
+    await check(
+      'a running device full sync answers running with no failure',
+      async () => {
+        const jobId = randomUUID();
+        await result(
+          'SELECT cc.create_full_sync_job($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+          [
+            reader,
+            1,
+            customer,
+            jobId,
+            'deviceFullSync',
+            'job_execution',
+            randomUUID(),
+            null,
           ],
-        },
-      ]),
-      1,
+        );
+        const executionId = randomUUID();
+        await migrator.query(
+          `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
+             status,folder_path,started_at)
+           VALUES($1,$2,1,'start',$3,'running',$4,clock_timestamp())`,
+          [
+            executionId,
+            jobId,
+            `kestra-${executionId}`,
+            `${jobId}/${executionId}`,
+          ],
+        );
+        const running = await read();
+        assert.equal(running.status, 'running', JSON.stringify(running));
+        assert.equal(running.failure, null, JSON.stringify(running));
+        await migrator.query('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]);
+      },
     );
-    const ready = await finish(first.id, attempt);
+
+    // Full sync: upsert, battery, publication.
+    const ready = await fullSync([
+      device('d1'),
+      device('d2'),
+      device('d2', { model: 'HP' }),
+    ]);
     assert.equal(ready.status, 'ready');
     assert.equal(ready.deviceCount, 2);
     assert.equal(ready.stale, false);
+    assert.equal(
+      await result('SELECT cc.upsert_device_batteries($1,$2) AS result', [
+        customer,
+        JSON.stringify([
+          {
+            deviceId: 'd1',
+            battery: {
+              status: 'reported',
+              health: 'replace-soon',
+              capacityPercent: 78,
+              reportedAt: '2026-10-05T13:50:00.000Z',
+            },
+            reports: [
+              {
+                reportedAt: '2026-10-05T13:50:00.000Z',
+                health: 'replace-soon',
+                capacityPercent: 78,
+              },
+            ],
+          },
+        ]),
+      ]),
+      1,
+      'The last page entry for a device wins and the count is distinct devices.',
+    );
     let current = await rows();
     assert.deepEqual(
       current.map((row) => [
@@ -226,21 +276,14 @@ export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
         ['d3', false],
       ],
     );
-    const lastRemoved = (after = '') =>
-      result('SELECT cc.page_last_removed_device_ids($1,$2,$3) AS result', [
-        customer,
-        after,
-        1000,
-      ]);
     assert.deepEqual(
-      await lastRemoved(),
+      second.removed,
       ['d2'],
       'The last full sync names the devices it removed.',
     );
-    assert.deepEqual(await lastRemoved('d2'), []);
-    await fullSync([device('d1'), device('d3')]);
+    const again = await fullSync([device('d1'), device('d3')]);
     assert.deepEqual(
-      await lastRemoved(),
+      again.removed,
       ['d2'],
       'A repeated full sync names the absence it confirms again and moves the tombstone.',
     );
@@ -255,51 +298,7 @@ export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
       [false, true, false],
     );
 
-    // Entity sync job: slices, upsert with an explicit read time, soft delete, idempotent finish.
-    const jobId = randomUUID();
-    const job = await result(
-      'SELECT cc.create_entity_sync_job($1,1,$2,$3,$4,$5,$6,$7) AS result',
-      [
-        reader,
-        customer,
-        'device',
-        JSON.stringify(['d1', 'd2', 'd3']),
-        2,
-        jobId,
-        randomUUID(),
-      ],
-    );
-    assert.equal(job.batchCount, 2);
-    assert.equal(job.entityType, 'device');
-    assert.equal(job.finishedAt, null);
-    await assert.rejects(
-      result(
-        'SELECT cc.create_entity_sync_job($1,1,$2,$3,$4,$5,$6,$7) AS result',
-        [outsider, customer, 'device', '["d1"]', 2, randomUUID(), randomUUID()],
-      ),
-      (error) => error.code === '42501',
-    );
-    const batch0 = await result(
-      'SELECT cc.read_entity_sync_batch($1,$2,$3) AS result',
-      [customer, jobId, 0],
-    );
-    assert.deepEqual(batch0.ids, ['d1', 'd2']);
-    assert.equal(batch0.batchCount, 2);
-    assert.equal(batch0.generation, generation);
-    assert.ok(batch0.credentialId);
-    const batch1 = await result(
-      'SELECT cc.read_entity_sync_batch($1,$2,$3) AS result',
-      [customer, jobId, 1],
-    );
-    assert.deepEqual(batch1.ids, ['d3']);
-    await assert.rejects(
-      result('SELECT cc.read_entity_sync_batch($1,$2,$3) AS result', [
-        customer,
-        jobId,
-        2,
-      ]),
-      detail('entity-sync-changed'),
-    );
+    // Entity sync job: upsert with an explicit read time and soft delete.
     const syncedAt = new Date(Date.now() + 60_000).toISOString();
     const olderAt = new Date(Date.now() - 60_000).toISOString();
     assert.equal(
@@ -368,392 +367,6 @@ export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
         ])
       ).map((entry) => elementRecord(entry)?.deviceId),
       ['d2'],
-    );
-    const once = await result(
-      'SELECT cc.finish_entity_sync_batch($1,$2,$3,$4) AS result',
-      [customer, jobId, 0, null],
-    );
-    assert.equal(once.completedBatches, 1);
-    assert.equal(once.finishedAt, null);
-    const twice = await result(
-      'SELECT cc.finish_entity_sync_batch($1,$2,$3,$4) AS result',
-      [customer, jobId, 0, null],
-    );
-    assert.equal(
-      twice.completedBatches,
-      1,
-      'Finishing a batch twice counts once.',
-    );
-    const done = await result(
-      'SELECT cc.finish_entity_sync_batch($1,$2,$3,$4) AS result',
-      [customer, jobId, 1, 'quota'],
-    );
-    assert.equal(done.failedBatches, 1);
-    assert.equal(done.failure, 'quota');
-    assert.ok(done.finishedAt);
-    await assert.rejects(
-      result('SELECT cc.read_entity_sync_batch($1,$2,$3) AS result', [
-        customer,
-        jobId,
-        0,
-      ]),
-      detail('entity-sync-changed'),
-    );
-    await check(
-      'the purge keeps an abandoned refresh job after 7 days',
-      async () => {
-        const abandonedId = randomUUID();
-        await result(
-          'SELECT cc.create_entity_sync_job($1,1,$2,$3,$4,$5,$6,$7) AS result',
-          [
-            reader,
-            customer,
-            'device',
-            '["d1"]',
-            100,
-            abandonedId,
-            randomUUID(),
-          ],
-        );
-        const abandoned = await result(
-          'SELECT cc.abandon_entity_sync_job($1,1,$2,$3) AS result',
-          [reader, customer, abandonedId],
-        );
-        assert.equal(abandoned.failure, 'orchestration-unavailable');
-        assert.ok(abandoned.finishedAt);
-        await migrator.query(
-          "UPDATE cc.jobs SET finished_at=finished_at-interval '8 days' WHERE job_id=$1",
-          [abandonedId],
-        );
-        await result('SELECT cc.purge_jobs($1,$2) AS result', [customer, 100]);
-        assert.equal(
-          await result(
-            'SELECT count(*)::int AS result FROM cc.jobs WHERE job_id=$1',
-            [abandonedId],
-          ),
-          1,
-          'Job metadata stays indefinitely (design section 5.2).',
-        );
-      },
-    );
-
-    // A job that no batch finishes ends as interrupted after two hours, and its row stays.
-    await check(
-      'the purge ends jobs unfinished after two hours and keeps them a week later',
-      async () => {
-        const stuckId = randomUUID();
-        await result(
-          'SELECT cc.create_entity_sync_job($1,1,$2,$3,$4,$5,$6,$7) AS result',
-          [reader, customer, 'device', '["d1"]', 100, stuckId, randomUUID()],
-        );
-        const stuck = async () =>
-          (
-            await migrator.query(
-              'SELECT failure,finished_at FROM cc.entity_sync_jobs WHERE job_id=$1',
-              [stuckId],
-            )
-          ).rows[0];
-        await result('SELECT cc.purge_jobs($1,$2) AS result', [customer, 100]);
-        assert.equal(
-          (await stuck()).finished_at,
-          null,
-          'A young unfinished job stays open.',
-        );
-        await migrator.query(
-          "UPDATE cc.jobs SET created_at=created_at-interval '3 hours' WHERE job_id=$1",
-          [stuckId],
-        );
-        await result('SELECT cc.purge_jobs($1,$2) AS result', [customer, 100]);
-        assert.equal((await stuck()).failure, 'interrupted');
-        assert.ok((await stuck()).finished_at instanceof Date);
-        await migrator.query(
-          "UPDATE cc.jobs SET finished_at=finished_at-interval '8 days' WHERE job_id=$1",
-          [stuckId],
-        );
-        await result('SELECT cc.purge_jobs($1,$2) AS result', [customer, 100]);
-        assert.equal((await stuck()).failure, 'interrupted');
-        assert.ok(
-          (await stuck()).finished_at instanceof Date,
-          'The row stays eight days after it ended.',
-        );
-      },
-    );
-
-    // Job creation accepts only plain device identifiers and a bounded batch size.
-    await check(
-      'job creation rejects a malformed ID, an empty list, a non-string, an over-long ID, and a batch size outside 1 to 1000',
-      async () => {
-        const create = (ids, size = 100) =>
-          result(
-            'SELECT cc.create_entity_sync_job($1,1,$2,$3,$4,$5,$6,$7) AS result',
-            [
-              reader,
-              customer,
-              'device',
-              JSON.stringify(ids),
-              size,
-              randomUUID(),
-              randomUUID(),
-            ],
-          );
-        for (const [ids, size] of [
-          [['d1', 'd>2'], 100],
-          [['d1\r'], 100],
-          [[], 100],
-          [[1], 100],
-          [['x'.repeat(129)], 100],
-          [['d1'], 0],
-          [['d1'], 1001],
-        ])
-          await assert.rejects(
-            create(ids, size),
-            (error) => error.code === '22023',
-          );
-        // The rewrite records the header first and one target row per ID.
-        const createdId = randomUUID();
-        await result(
-          'SELECT cc.create_entity_sync_job($1,1,$2,$3,$4,$5,$6,$7) AS result',
-          [
-            reader,
-            customer,
-            'device',
-            '["jobs-d1","jobs-d2"]',
-            100,
-            createdId,
-            randomUUID(),
-          ],
-        );
-        assert.deepEqual(
-          (
-            await migrator.query(
-              'SELECT target_count,scope_kind,status FROM cc.jobs WHERE job_id=$1',
-              [createdId],
-            )
-          ).rows[0],
-          {
-            target_count: 2,
-            scope_kind: 'devices',
-            status: 'running',
-          },
-        );
-        assert.match(
-          (
-            await migrator.query(
-              'SELECT display_id FROM cc.jobs WHERE job_id=$1',
-              [createdId],
-            )
-          ).rows[0].display_id,
-          /^REF-[0-9]{3,}$/,
-        );
-        assert.equal(
-          (
-            await migrator.query(
-              'SELECT count(*)::int AS targets FROM cc.job_targets WHERE job_id=$1',
-              [createdId],
-            )
-          ).rows[0].targets,
-          2,
-        );
-      },
-    );
-
-    // Expired leases still report interruption.
-    const lost = await request();
-    const lostAttempt = randomUUID();
-    await claim(lost.id, lostAttempt);
-    await migrator.query(
-      "UPDATE cc.device_sync_state SET sync_expires_at=clock_timestamp()-interval '1 second' WHERE customer_id=$1",
-      [customer],
-    );
-    const interrupted = await read();
-    assert.equal(interrupted.status, 'failed');
-    assert.equal(interrupted.failure, 'interrupted');
-    await assert.rejects(
-      stage(lost.id, lostAttempt, [device('d5')]),
-      detail('device-sync-changed'),
-    );
-    await assert.rejects(
-      finish(lost.id, lostAttempt),
-      detail('device-sync-changed'),
-    );
-    const next = await request();
-    const abandonedSync = await result(
-      'SELECT cc.abandon_device_sync($1,1,$2,$3,$4) AS result',
-      [reader, customer, next.id, 'orchestration-unavailable'],
-    );
-    assert.equal(abandonedSync.failure, 'orchestration-unavailable');
-
-    // FS1 fix SYNCL: a renewal keeps the lease of a running full sync through a quota wait.
-    await check('the runtime executes the device lease function', async () => {
-      const granted = await migrator.query(
-        'SELECT has_function_privilege($1,$2,$3) AS allowed',
-        [role, 'cc.device_sync_lease(text,uuid,uuid)', 'EXECUTE'],
-      );
-      assert.equal(
-        granted.rows[0].allowed,
-        true,
-        'The runtime calls the device lease.',
-      );
-    });
-
-    await check(
-      'a device renewal extends the lease past one claim three times and keeps the sync running',
-      async () => {
-        const live = await request();
-        const liveAttempt = randomUUID();
-        await claim(live.id, liveAttempt);
-        for (let round = 0; round < 3; round++) {
-          await migrator.query(
-            "UPDATE cc.device_sync_state SET sync_expires_at=clock_timestamp()+interval '2 seconds' WHERE customer_id=$1",
-            [customer],
-          );
-          await renew(live.id, liveAttempt);
-          const lease = (
-            await migrator.query(
-              "SELECT sync_expires_at>clock_timestamp()+interval '9 minutes' AS renewed FROM cc.device_sync_state WHERE customer_id=$1",
-              [customer],
-            )
-          ).rows[0];
-          assert.equal(
-            lease.renewed,
-            true,
-            `Round ${round} renews to more than nine minutes.`,
-          );
-          assert.equal(
-            (await read()).status,
-            'running',
-            `Round ${round} keeps the state running.`,
-          );
-          await assert.rejects(request(), detail('device-sync-running'));
-          await result('SELECT cc.purge_jobs($1,$2) AS result', [
-            customer,
-            1000,
-          ]);
-          const header = (
-            await migrator.query(
-              'SELECT status,failure,finished_at FROM cc.jobs WHERE job_id=$1',
-              [live.id],
-            )
-          ).rows[0];
-          assert.equal(
-            header.status,
-            'running',
-            `Round ${round} keeps the job running.`,
-          );
-          assert.equal(header.failure, null);
-          assert.equal(header.finished_at, null);
-        }
-        await finish(live.id, liveAttempt, 'provider-unavailable');
-      },
-    );
-
-    await check(
-      'a lapsed device lease refuses its renewal and the next request replaces it',
-      async () => {
-        const lapsed = await request();
-        const lapsedAttempt = randomUUID();
-        await claim(lapsed.id, lapsedAttempt);
-        await migrator.query(
-          "UPDATE cc.device_sync_state SET sync_expires_at=clock_timestamp()-interval '1 second' WHERE customer_id=$1",
-          [customer],
-        );
-        const projected = await read();
-        assert.equal(projected.status, 'failed');
-        assert.equal(projected.failure, 'interrupted');
-        await assert.rejects(
-          renew(lapsed.id, lapsedAttempt),
-          detail('device-sync-changed'),
-        );
-        const replacement = await request();
-        const old = (
-          await migrator.query(
-            'SELECT status,failure FROM cc.jobs WHERE job_id=$1',
-            [lapsed.id],
-          )
-        ).rows[0];
-        assert.equal(old.status, 'failed');
-        assert.equal(old.failure, 'interrupted');
-        await result('SELECT cc.abandon_device_sync($1,1,$2,$3,$4) AS result', [
-          reader,
-          customer,
-          replacement.id,
-          'orchestration-unavailable',
-        ]);
-      },
-    );
-
-    await check(
-      'a device renewal is refused for a replaced sync, another attempt, a finished sync, and a closed job',
-      async () => {
-        // A replaced sync: the request that replaces a lapsed sync closes its header.
-        const replaced = await request();
-        const replacedAttempt = randomUUID();
-        await claim(replaced.id, replacedAttempt);
-        await migrator.query(
-          "UPDATE cc.device_sync_state SET sync_expires_at=clock_timestamp()-interval '1 second' WHERE customer_id=$1",
-          [customer],
-        );
-        const successor = await request();
-        await assert.rejects(
-          renew(replaced.id, replacedAttempt),
-          detail('device-sync-changed'),
-        );
-        // Another attempt of the same sync.
-        const attempt = randomUUID();
-        await claim(successor.id, attempt);
-        await assert.rejects(
-          renew(successor.id, randomUUID()),
-          detail('device-sync-changed'),
-        );
-        // A finished sync.
-        await finish(successor.id, attempt);
-        await assert.rejects(
-          renew(successor.id, attempt),
-          detail('device-sync-changed'),
-        );
-        // A closed job that the state still names.
-        const closed = await request();
-        const closedAttempt = randomUUID();
-        await claim(closed.id, closedAttempt);
-        await migrator.query(
-          "UPDATE cc.jobs SET status='failed',failure='interrupted',finished_at=clock_timestamp() WHERE job_id=$1",
-          [closed.id],
-        );
-        await assert.rejects(
-          renew(closed.id, closedAttempt),
-          detail('device-sync-changed'),
-        );
-        await migrator.query(
-          'UPDATE cc.device_sync_state SET sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,sync_expires_at=NULL WHERE customer_id=$1',
-          [customer],
-        );
-      },
-    );
-
-    await check(
-      'a device finish with quota after a renewal stores quota',
-      async () => {
-        const quota = await request();
-        const quotaAttempt = randomUUID();
-        await claim(quota.id, quotaAttempt);
-        await migrator.query(
-          "UPDATE cc.device_sync_state SET sync_expires_at=clock_timestamp()+interval '2 seconds' WHERE customer_id=$1",
-          [customer],
-        );
-        await renew(quota.id, quotaAttempt);
-        const finished = await finish(quota.id, quotaAttempt, 'quota');
-        assert.equal(finished.status, 'failed');
-        assert.equal(finished.failure, 'quota');
-        const header = (
-          await migrator.query(
-            'SELECT status,failure,finished_at FROM cc.jobs WHERE job_id=$1',
-            [quota.id],
-          )
-        ).rows[0];
-        assert.equal(header.status, 'failed');
-        assert.equal(header.failure, 'quota');
-        assert.ok(header.finished_at instanceof Date);
-      },
     );
 
     // P3: the entry versions of section 1.8 and the versioned elements of section 5.11.
@@ -845,13 +458,8 @@ export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
       'a telemetry failure raises telemetry_version and a new requester keeps it',
       async () => {
         const id = 'p3tel-a';
-        const sync = async (who, telemetry) => {
-          const { id: syncId } = await requestAs(who);
-          const attempt = randomUUID();
-          await claim(syncId, attempt);
-          await stage(syncId, attempt, [device(id)]);
-          return finish(syncId, attempt, null, telemetry);
-        };
+        const sync = async (who, telemetry) =>
+          fullSync([device(id)], null, telemetry, who);
         await sync(reader, null);
         const before = (await versions(id)).telemetry;
         assert.ok(
@@ -965,191 +573,18 @@ export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
       },
     );
 
-    // The cancel of section 2 on a full sync. The runner stages, the cancel clears the lease, and the
-    // finish raises before it removes any device.
-    await check(
-      'a cancel after the last stage ends the full sync cancelled (S9)',
-      async () => {
-        const jobId = randomUUID();
-        await migrator.query(
-          `UPDATE cc.device_sync_state SET sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,
-            sync_expires_at=NULL WHERE customer_id=$1`,
-          [customer],
-        );
-        const state = await result(
-          'SELECT cc.request_device_sync($1,1,$2,$3,$4,$5) AS result',
-          [reader, customer, generation, jobId, randomUUID()],
-        );
-        assert.equal(state.status, 'running');
-        const attempt = randomUUID();
-        await claim(jobId, attempt);
-        await stage(jobId, attempt, [device('cnref1'), device('cnref2')]);
-        const before = (
-          await migrator.query(
-            'SELECT generation FROM cc.device_sync_state WHERE customer_id=$1',
-            [customer],
-          )
-        ).rows[0];
-        const display = (
-          await migrator.query(
-            'SELECT display_id FROM cc.jobs WHERE job_id=$1',
-            [jobId],
-          )
-        ).rows[0].display_id;
-        assert.deepEqual(
-          await result(
-            'SELECT cc.request_job_cancel($1,$2,$3,$4,$5) AS result',
-            [reader, 1, customer, display, randomUUID()],
-          ),
-          { outcome: 'requested' },
-        );
-        const job = (
-          await migrator.query(
-            'SELECT status,finished_at,failure,succeeded,cancelled FROM cc.jobs WHERE job_id=$1',
-            [jobId],
-          )
-        ).rows[0];
-        assert.equal(job.status, 'cancelled');
-        assert.notEqual(job.finished_at, null);
-        assert.equal(job.failure, null);
-        assert.equal(job.succeeded, 2);
-        assert.equal(job.cancelled, 0);
-        const after = (
-          await migrator.query(
-            'SELECT generation,sync_id FROM cc.device_sync_state WHERE customer_id=$1',
-            [customer],
-          )
-        ).rows[0];
-        assert.equal(after.sync_id, null, 'The cancel clears the sync lease.');
-        assert.equal(after.generation, before.generation);
-        await assert.rejects(
-          finish(jobId, attempt),
-          detail('device-sync-changed'),
-        );
-        assert.equal(
-          (
-            await migrator.query(
-              'SELECT count(*)::int AS n FROM cc.devices WHERE customer_id=$1 AND device_id=ANY($2::text[]) AND removed_at IS NOT NULL',
-              [customer, ['cnref1', 'cnref2']],
-            )
-          ).rows[0].n,
-          0,
-          'A cancelled full sync removes no device.',
-        );
-      },
-    );
-
-    await check(
-      'a selected-device refresh cancel keeps its batch and fences a late batch (S10, S11)',
-      async () => {
-        const jobId = randomUUID();
-        const ids = ['cns1', 'cns2', 'cns3'];
-        const created = await result(
-          'SELECT cc.create_entity_sync_job($1,1,$2,$3,$4,$5,$6,$7) AS result',
-          [
-            reader,
-            customer,
-            'device',
-            JSON.stringify(ids),
-            1,
-            jobId,
-            randomUUID(),
-          ],
-        );
-        assert.equal(created.batchCount, 3);
-        const first = await result(
-          'SELECT cc.finish_entity_sync_batch($1,$2,$3,$4) AS result',
-          [customer, jobId, 0, null],
-        );
-        assert.equal(first.completedBatches, 1);
-        const display = (
-          await migrator.query(
-            'SELECT display_id FROM cc.jobs WHERE job_id=$1',
-            [jobId],
-          )
-        ).rows[0].display_id;
-        assert.deepEqual(
-          await result(
-            'SELECT cc.request_job_cancel($1,$2,$3,$4,$5) AS result',
-            [reader, 1, customer, display, randomUUID()],
-          ),
-          { outcome: 'requested' },
-        );
-        const job = (
-          await migrator.query(
-            'SELECT status,succeeded,cancelled FROM cc.jobs WHERE job_id=$1',
-            [jobId],
-          )
-        ).rows[0];
-        assert.equal(job.status, 'cancelled');
-        assert.equal(job.succeeded, 1, 'The recorded batch keeps its count.');
-        assert.equal(
-          job.cancelled,
-          2,
-          'The unrecorded batches count as cancelled.',
-        );
-        assert.notEqual(
-          (
-            await migrator.query(
-              'SELECT finished_at FROM cc.entity_sync_jobs WHERE job_id=$1',
-              [jobId],
-            )
-          ).rows[0].finished_at,
-          null,
-        );
-        assert.deepEqual(
-          (
-            await migrator.query(
-              'SELECT batch FROM cc.entity_sync_batches WHERE job_id=$1 ORDER BY batch',
-              [jobId],
-            )
-          ).rows,
-          [{ batch: 0 }],
-          'The recorded batch row stays.',
-        );
-        await assert.rejects(
-          result('SELECT cc.read_entity_sync_batch($1,$2,$3) AS result', [
-            customer,
-            jobId,
-            1,
-          ]),
-          detail('entity-sync-changed'),
-        );
-        await result(
-          'SELECT cc.finish_entity_sync_batch($1,$2,$3,$4) AS result',
-          [customer, jobId, 1, null],
-        );
-        assert.deepEqual(
-          (
-            await migrator.query(
-              'SELECT batch FROM cc.entity_sync_batches WHERE job_id=$1 ORDER BY batch',
-              [jobId],
-            )
-          ).rows,
-          [{ batch: 0 }],
-          'A late batch finish records nothing.',
-        );
-        const unchanged = (
-          await migrator.query(
-            'SELECT status,cancelled FROM cc.jobs WHERE job_id=$1',
-            [jobId],
-          )
-        ).rows[0];
-        assert.equal(unchanged.status, 'cancelled');
-        assert.equal(unchanged.cancelled, 2);
-      },
-    );
-
-    // The removal fence of 023-device-removal-fence.sql. Presence and absence observations order by
-    // their observation time, for all four writers of cc.devices.removed_at.
-    const removalOf = async (deviceId) =>
-      (
-        await migrator.query(
+    const removalOf = async (id) => {
+      const row = (
+        await runtime.query(
           'SELECT removed_at FROM cc.devices WHERE customer_id=$1 AND device_id=$2',
-          [customer, deviceId],
+          [customer, id],
         )
-      ).rows[0]?.removed_at ?? null;
-    const stampOf = (value) => value?.toISOString() ?? null;
+      ).rows[0];
+      return row === undefined || row.removed_at === null
+        ? null
+        : row.removed_at;
+    };
+    const stampOf = (stamp) => stamp.toISOString();
     const upsertAt = (devices, at, kind = 'read') =>
       result('SELECT cc.upsert_devices($1,$2,$3,$4) AS result', [
         customer,
@@ -1359,7 +794,7 @@ export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
 
     // FS2b (review R1): a support date follows every newer observation, whether a full sync or a
     // by-id read, and a full sync that omits the key clears it. The review's three-row table runs
-    // through the production parser and repeated `cc.stage_devices` calls.
+    // through the production parser and repeated `cc.upsert_devices` calls.
     await check(
       'a full sync stores, replaces, and clears the support date, and an older observation keeps it',
       async () => {
@@ -1450,12 +885,9 @@ export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
     return [
       ...results,
       'device inventory reads require current devices:read authority: pass',
-      'one worker attempt claims a device sync and duplicate dispatch is rejected: pass',
       'a full sync soft-deletes devices Google no longer returns and a failed sync removes nothing: pass',
       'the last full sync names the devices it removed: pass',
-      'entity sync jobs slice IDs into batches and count each batch once: pass',
       'upserts stamp last_entity_sync and clear removed_at: pass',
-      'expired leases report interruption and reject late publication: pass',
     ];
   } finally {
     await migrator.query('UPDATE cc.google_connection SET active=$1', [
