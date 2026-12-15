@@ -279,7 +279,7 @@ export async function qualifyJobSyncById({
             1,
             customer,
             randomUUID(),
-            'deviceFullSync',
+            'orgUnitSync',
             'job_execution',
             1,
             null,

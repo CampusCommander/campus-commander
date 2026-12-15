@@ -33,7 +33,11 @@ registerHooks({
 });
 
 const require = createRequire(import.meta.url);
-const { ForbiddenException, Module } = require('@nestjs/common');
+const {
+  ForbiddenException,
+  Module,
+  ServiceUnavailableException,
+} = require('@nestjs/common');
 const { Test } = require('@nestjs/testing');
 
 const customer = 'C0123456';
@@ -98,6 +102,7 @@ let routeRespond;
 let defaultRoute;
 let swaps;
 let selectionValue;
+let jobStart;
 let orchestrationFake;
 
 before(async () => {
@@ -219,6 +224,17 @@ before(async () => {
     },
   };
   orchestrationFake = orchestration;
+  // The full sync start of slice 7b. Every case records the input and answers one job.
+  jobStart = {
+    async start(input) {
+      checks.push(['startFullSync', input]);
+      return {
+        jobId: '33333333-3333-4333-8333-333333333333',
+        displayId: 'REF-001',
+        kestraExecutionId: 'execution-1',
+      };
+    },
+  };
   const auth = {
     async authorize(_session, action) {
       checks.push(action);
@@ -257,6 +273,7 @@ before(async () => {
       tasks.CacheService,
       tasks.AuthService,
       tasks.GoogleConnectionService,
+      class JobStart {},
     ],
     UsersService,
   );
@@ -268,7 +285,14 @@ before(async () => {
       {
         provide: UsersService,
         useFactory: () =>
-          new UsersService(database, orchestration, cache, auth, connection),
+          new UsersService(
+            database,
+            orchestration,
+            cache,
+            auth,
+            connection,
+            jobStart,
+          ),
       },
       { provide: tasks.AuthService, useValue: auth },
     ],
@@ -369,59 +393,66 @@ test('a customer without a connection answers connection-required', async () => 
   assert.equal(refresh.status, 409, JSON.stringify(refresh.body));
 });
 
-test('Refresh Users starts one sync and answers its state', async () => {
+test('Refresh Users starts one user full sync and answers its state', async () => {
   allowed = new Set(['users:read']);
   checks = [];
-  let requested;
-  routeRespond = async (text, values) => {
+  const statements = [];
+  routeRespond = async (text) => {
+    statements.push(text);
     if (text.includes('cc.read_user_sync'))
       return { rows: [{ result: state }] };
-    if (text.includes('cc.request_user_sync')) {
-      requested = values;
-      return { rows: [{ result: state }] };
-    }
     return { rows: [] };
   };
   const answer = await post('/api/users/sync', {});
   assert.equal(answer.status, 201, JSON.stringify(answer.body));
   assert.equal(answer.body.sync.customerId, customer);
-  assert.equal(requested[0], actor);
-  assert.equal(requested[1], 1);
-  assert.equal(requested[2], customer);
-  assert.equal(requested[3], 1);
-  assert.match(requested[4], /^[0-9a-f-]{36}$/);
-  assert.equal(requested[5], correlationId);
   const started = checks.find((entry) => Array.isArray(entry));
   assert.deepEqual(started, [
-    'startUserSync',
-    { customerId: customer, syncId: requested[4], correlationId },
+    'startFullSync',
+    {
+      session: started[1].session,
+      customerId: customer,
+      type: 'userFullSync',
+      options: {},
+      data: {},
+      targetCount: null,
+      targetOrgUnitPaths: null,
+      correlationId,
+    },
   ]);
+  assert.equal(started[1].session.identity.id, actor);
+  // The model holds no sync row: no request and no abandon statement runs.
+  assert.equal(
+    statements.filter(
+      (text) =>
+        text.includes('cc.request_user_sync') ||
+        text.includes('cc.abandon_user_sync'),
+    ).length,
+    0,
+  );
 });
 
-test('a failed flow start abandons the sync and answers 503', async () => {
+test('a refused job store answers 503 and abandons nothing', async () => {
   allowed = new Set(['users:read']);
-  const abandoned = [];
-  routeRespond = async (text, values) => {
+  const statements = [];
+  routeRespond = async (text) => {
+    statements.push(text);
     if (text.includes('cc.read_user_sync'))
       return { rows: [{ result: state }] };
-    if (text.includes('cc.request_user_sync'))
-      return { rows: [{ result: state }] };
-    if (text.includes('cc.abandon_user_sync')) {
-      abandoned.push(values);
-      return { rows: [{ result: null }] };
-    }
     return { rows: [] };
   };
-  const original = orchestrationFake.startUserSync;
-  orchestrationFake.startUserSync = async () => {
-    throw new Error('kestra down');
+  const original = jobStart.start;
+  jobStart.start = async () => {
+    throw new ServiceUnavailableException({ reason: 'job-store-unavailable' });
   };
   const answer = await post('/api/users/sync', {});
-  orchestrationFake.startUserSync = original;
+  jobStart.start = original;
   assert.equal(answer.status, 503, JSON.stringify(answer.body));
-  assert.deepEqual(answer.body, { reason: 'orchestration-unavailable' });
-  assert.equal(abandoned.length, 1);
-  assert.equal(abandoned[0][2], customer);
+  assert.deepEqual(answer.body, { reason: 'job-store-unavailable' });
+  assert.equal(
+    statements.filter((text) => text.includes('cc.abandon_user_sync')).length,
+    0,
+  );
 });
 
 test('a page read answers the rows and the inventory total', async () => {

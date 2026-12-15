@@ -35,4 +35,7 @@ defineJobWorkflows([
   ...deviceSyncWorkflows,
   ...deviceExportWorkflows,
   ...userSyncWorkflows,
+  // The two full syncs ride the same generic execution flow (slice 7b, ruling 2).
+  ['deviceFullSync', 'job_execution'],
+  ['userFullSync', 'job_execution'],
 ]);

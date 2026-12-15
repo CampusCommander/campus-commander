@@ -50,6 +50,7 @@ import { qualifyJobExecutions } from './job-executions.integration.mjs';
 import { qualifyDeviceJobSteps } from './device-job-steps.integration.mjs';
 import { qualifyJobSyncById } from './job-sync-by-id.integration.mjs';
 import { qualifyJobSyncStream } from './job-sync-stream.integration.mjs';
+import { qualifyFullSyncJobs } from './full-sync-jobs.integration.mjs';
 import { qualifyJobSchedules } from './job-schedules.integration.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -1018,6 +1019,16 @@ try {
   // credential, and the running-state read.
   results.push(
     ...(await qualifyJobSyncById({
+      runtime,
+      migrator: migrators[0],
+      second: migrators[1],
+      issuer,
+    })),
+  );
+  // The full sync functions of design slice 7b: the two type rows, the start admission, the
+  // cached ID page, the cache state row, and the two projections.
+  results.push(
+    ...(await qualifyFullSyncJobs({
       runtime,
       migrator: migrators[0],
       second: migrators[1],

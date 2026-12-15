@@ -7,11 +7,10 @@ import test from 'node:test';
 import esbuild from 'esbuild';
 
 /**
- * The user sync answer of OU slice S1 (the user sync row of the 3.9 table).
+ * The user sync answer of slice 7b (design 7.2 row `userFullSync`).
  *
- * `cc.request_user_sync` answers the visible projection, so the request sends one statement and
- * answers its parsed result. The read that followed the request is gone, and with it the
- * `user-store-unavailable` answer.
+ * The request starts one `userFullSync` job through `JobStart` and answers the visible projection.
+ * The released `cc.request_user_sync` and `cc.abandon_user_sync` finds no caller.
  */
 registerHooks({
   load(url, context, nextLoad) {
@@ -40,7 +39,7 @@ const { ServiceUnavailableException } = await import('@nestjs/common');
 
 const CUSTOMER = 'C0123456';
 const ACTOR = '44444444-4444-4444-8444-444444444444';
-const CORRELATION = 'correlation-1';
+const CORRELATION = '11111111-1111-4111-8111-111111111111';
 
 const session = () => ({
   identity: {
@@ -72,83 +71,76 @@ const visible = {
 
 const current = { ...visible, generation: 1, status: 'ready' };
 
-/** The store records every statement and answers the request function. */
-function storeWith(answers = {}) {
+/** The store records every statement and answers the visible projection. */
+function storeWith() {
   const statements = [];
   return {
     statements,
     connection: {
       async query(text) {
         statements.push(text);
-        if (text.includes('cc.request_user_sync'))
-          return {
-            rows: [{ result: answers.visible ?? visible }],
-            rowCount: 1,
-          };
         if (text.includes('cc.read_user_sync'))
-          return { rows: [{ result: { answer: 'read' } }], rowCount: 1 };
+          return { rows: [{ result: visible }], rowCount: 1 };
         throw new Error(`unexpected statement ${text}`);
       },
     },
   };
 }
 
-test('U1: the request answers the parsed projection of its one statement', async () => {
+test('U1: the request starts one user full sync and answers the projection', async () => {
   const store = storeWith();
+  const starts = [];
   const service = new UsersService(
     store,
-    { startUserSync: async () => undefined },
     {},
     {},
     {},
+    {},
+    {
+      async start(input) {
+        starts.push(input);
+        return {
+          jobId: '22222222-2222-4222-8222-222222222222',
+          displayId: 'REF-001',
+          kestraExecutionId: 'execution-1',
+        };
+      },
+    },
   );
   const answer = await service.requestSync(session(), current, CORRELATION);
   assert.deepEqual(answer, visible);
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].type, 'userFullSync');
+  assert.equal(starts[0].customerId, CUSTOMER);
+  assert.equal(starts[0].correlationId, CORRELATION);
+  assert.equal(starts[0].targetCount, null);
+  // The model holds no sync row: one read answers the state, and no request or abandon runs.
   assert.equal(store.statements.length, 1);
-  assert.match(store.statements[0], /cc\.request_user_sync/);
-  // The read after the request is gone, so no `cc.read_user_sync` reaches the store.
-  assert.equal(
-    store.statements.filter((text) => text.includes('cc.read_user_sync'))
-      .length,
-    0,
-  );
+  assert.match(store.statements[0], /cc\.read_user_sync/);
 });
 
-test('U1: a refused start keeps 503 when the abandon also rejects', async () => {
-  const statements = [];
-  const store = {
-    async query(text) {
-      statements.push(text);
-      if (text.includes('cc.request_user_sync'))
-        return { rows: [{ result: visible }], rowCount: 1 };
-      if (text.includes('cc.abandon_user_sync'))
-        throw Object.assign(new Error('abandon-refused'), { code: '42501' });
-      throw new Error(`unexpected statement ${text}`);
-    },
-  };
+test('U1: a refused start answers 503 and writes no abandon', async () => {
+  const store = storeWith();
   const service = new UsersService(
+    store,
+    {},
+    {},
+    {},
+    {},
     {
-      connection: {
-        query: (text) => store.query(text),
+      async start() {
+        throw new ServiceUnavailableException({
+          reason: 'job-store-unavailable',
+        });
       },
     },
-    {
-      startUserSync: async () => {
-        throw new Error('orchestration-unavailable');
-      },
-    },
-    {},
-    {},
-    {},
   );
   await assert.rejects(
     service.requestSync(session(), current, CORRELATION),
     (error) =>
       error instanceof ServiceUnavailableException &&
-      error.getResponse().reason === 'orchestration-unavailable',
+      error.getResponse().reason === 'job-store-unavailable',
   );
-  assert.equal(
-    statements.filter((text) => text.includes('cc.abandon_user_sync')).length,
-    1,
-  );
+  // No statement ran: the start path owns the row, and the released abandon has no caller.
+  assert.deepEqual(store.statements, []);
 });

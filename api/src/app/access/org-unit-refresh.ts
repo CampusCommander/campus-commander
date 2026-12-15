@@ -17,6 +17,7 @@ import {
   failure,
   type DelegatedCredential,
 } from '@campus/google-connection';
+import { logSwallowedError } from '../error-log';
 
 export type AccessOrgUnit = z.infer<typeof accessOrgUnitSchema>;
 export type OrgUnitHierarchy = z.infer<typeof orgUnitHierarchySchema>;
@@ -92,6 +93,15 @@ export interface OrgUnitRefreshPort {
   ): Promise<OrgUnitHierarchy>;
   /** Read the units of the customer (scope item 3). */
   units(customerId: string): Promise<AccessOrgUnit[]>;
+  /**
+   * Start one `deviceFullSync` and one `userFullSync` job after a changed path (eng-lead ruling
+   * 9). The refresh logs a refused or failed start and keeps its answer.
+   */
+  startFullSyncs(
+    session: SessionResponse,
+    customerId: string,
+    correlationId: string,
+  ): Promise<void>;
 }
 
 /** The manual hierarchy refresh of the collection editor (S1 design :238, E10). */
@@ -158,6 +168,12 @@ export class OrgUnitRefresh {
       const read = failure(error, 'read').code;
       code = failureCodes.includes(read) ? read : 'request-failed';
     }
+    // Review round 1, R5: the stored units before the publication. The write replaces the stored
+    // paths, so only this read can prove that the publication changed a unit.
+    const before =
+      units !== null
+        ? await this.guarded(() => this.port.units(connection.customerId))
+        : null;
     // Step 6: the one write of the route. A refusal of the claim answers as step 3 does.
     const hierarchy = await this.guarded(() =>
       this.port.publish(session, connection, units, code, correlationId),
@@ -169,12 +185,45 @@ export class OrgUnitRefresh {
         : deniedCodes.includes(code ?? '')
           ? 'denied'
           : 'unavailable';
-    return this.answer(
-      hierarchy,
-      await this.port.units(connection.customerId),
-      state,
+    const stored = await this.guarded(() =>
+      this.port.units(connection.customerId),
     );
+    // Step 8: a publication that changed a unit path starts both full syncs once (ruling 9, guard
+    // G12). The comparison is keyed by OrgUnit ID, so a rename and two units that exchange paths
+    // both count, and an unchanged tree starts nothing. The refresh keeps its answer.
+    if (before !== null && changedUnits(before, stored))
+      try {
+        await this.port.startFullSyncs(
+          session,
+          connection.customerId,
+          correlationId,
+        );
+      } catch (error) {
+        // A refused or failed start never changes the refresh answer (ruling 9).
+        logSwallowedError('OrgUnitRefresh', error, correlationId);
+      }
+    return this.answer(hierarchy, stored, state);
   }
+}
+
+/**
+ * True when the committed publication changed a unit path. The map is keyed by the OrgUnit ID, so
+ * a rename and two units that exchange paths both count (review round 1, R5).
+ */
+function changedUnits(
+  before: readonly AccessOrgUnit[],
+  after: readonly AccessOrgUnit[],
+): boolean {
+  const left = new Map(
+    before.map((unit) => [unit.orgUnitId, unit.orgUnitPath]),
+  );
+  const right = new Map(
+    after.map((unit) => [unit.orgUnitId, unit.orgUnitPath]),
+  );
+  if (left.size !== right.size) return true;
+  for (const [id, path] of left)
+    if (!right.has(id) || right.get(id) !== path) return true;
+  return false;
 }
 
 /** A refusal of a statement of the refresh, in the form of the tree route (device-org-unit-tree). */
