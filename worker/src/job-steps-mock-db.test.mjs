@@ -128,7 +128,7 @@ before(async () => {
     '--label',
     'campus-commander.test=CC-JOB-STEPS',
     '--label',
-    'cc.card=t_3d8e5aab',
+    `cc.card=${process.env.HERMES_KANBAN_TASK ?? 'cc-card-unset'}`,
     '-e',
     ['POSTGRES_PASSWORD', secret].join('='),
     '-p',
