@@ -518,6 +518,11 @@ export async function qualifyImportValidationJobs({
         [other.id],
       )
     ).permission_version;
+    // The other principal sees the job (jobs:read) but did not request it.
+    await admin(
+      'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
+      [other.id, 'jobs:read', JSON.stringify({ kind: 'platform' })],
+    );
     const answer = await call(
       'SELECT cc.cancel_import_plan($1,$2,$3,$4,$5,$6) AS result',
       [other.id, other.version, customer, created.jobId, executionId, 1],
