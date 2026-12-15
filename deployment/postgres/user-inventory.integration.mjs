@@ -805,7 +805,7 @@ export async function qualifyUserInventory({
           `SELECT p.proacl IS NOT NULL AS acl_set,
             NOT EXISTS(SELECT 1 FROM aclexplode(p.proacl) a WHERE a.grantee=0) AS no_public_grant
            FROM pg_proc p
-           WHERE p.oid=to_regprocedure('cc.user_sync_projection(text)')`,
+           WHERE p.oid=to_regprocedure('cc.upsert_users(text,jsonb,timestamp with time zone)')`,
         );
         assert.equal(acl.acl_set, true);
         assert.equal(acl.no_public_grant, true);
@@ -824,14 +824,15 @@ export async function qualifyUserInventory({
           await adminSession.query(`GRANT USAGE ON SCHEMA cc TO "${name}"`);
           outsider = await connect(name, 'cc-app');
           const denied = await rejects(
-            outsider.query('SELECT cc.user_sync_projection($1) AS result', [
-              customer,
-            ]),
+            outsider.query(
+              'SELECT cc.upsert_users($1,$2::jsonb,clock_timestamp()) AS result',
+              [customer, '[]'],
+            ),
             '42501',
           );
           assert.match(
             denied.message,
-            /permission denied for function user_sync_projection/,
+            /permission denied for function upsert_users/,
           );
         } finally {
           if (outsider !== undefined) await close(outsider);
