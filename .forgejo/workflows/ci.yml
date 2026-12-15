@@ -20,6 +20,8 @@
 #   instead of executing the suite. Each job gets a fresh NX_CACHE_DIRECTORY under
 #   RUNNER_TEMP, so every job executes its targets as on a fresh GitHub runner.
 # - Checkout fetches the triggered branch, then detaches at the event SHA (`GITHUB_SHA`).
+#   The main job's checkout also fetches `main`, so its base selection finds the merge
+#   base of a release head with `main`.
 #   A queued run on a branch that has since moved forward still builds its own event commit.
 #   Forgejo refuses `git fetch <sha>`, so the branch fetch supplies the history and the
 #   checkout selects the immutable commit. A force-push that drops the event commit fails
@@ -120,6 +122,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/cc-bin" "$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}"
           install -m 700 .forgejo/workflows/ci/docker-shim.sh "$RUNNER_TEMP/cc-bin/docker"
           install -m 700 .forgejo/workflows/ci/cleanup.sh "$RUNNER_TEMP/cc-bin/cleanup.sh"
+          install -m 700 .forgejo/workflows/ci/select-base.sh "$RUNNER_TEMP/cc-bin/select-base.sh"
           install -m 600 .forgejo/workflows/ci/compose-labels.mjs "$RUNNER_TEMP/cc-bin/compose-labels.mjs"
           install -m 600 .forgejo/workflows/ci/docker-args.mjs "$RUNNER_TEMP/cc-bin/docker-args.mjs"
           install -m 600 .forgejo/workflows/ci/selftest.mjs "$RUNNER_TEMP/cc-bin/selftest.mjs"
@@ -222,6 +225,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/cc-bin" "$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}"
           install -m 700 .forgejo/workflows/ci/docker-shim.sh "$RUNNER_TEMP/cc-bin/docker"
           install -m 700 .forgejo/workflows/ci/cleanup.sh "$RUNNER_TEMP/cc-bin/cleanup.sh"
+          install -m 700 .forgejo/workflows/ci/select-base.sh "$RUNNER_TEMP/cc-bin/select-base.sh"
           install -m 600 .forgejo/workflows/ci/compose-labels.mjs "$RUNNER_TEMP/cc-bin/compose-labels.mjs"
           install -m 600 .forgejo/workflows/ci/docker-args.mjs "$RUNNER_TEMP/cc-bin/docker-args.mjs"
           install -m 600 .forgejo/workflows/ci/selftest.mjs "$RUNNER_TEMP/cc-bin/selftest.mjs"
@@ -305,7 +309,9 @@ jobs:
           export GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0
           git init --quiet .
           git remote add origin "https://oauth2@192.168.86.22:3000/${GITHUB_REPOSITORY}.git"
-          git -c http.sslVerify=false fetch --quiet --no-tags origin "+${GITHUB_REF}:refs/remotes/origin/ci"
+          git -c http.sslVerify=false fetch --quiet --no-tags origin \
+            "+${GITHUB_REF}:refs/remotes/origin/ci" \
+            "+refs/heads/main:refs/remotes/origin/main"
           if ! git cat-file -e "${GITHUB_SHA}^{commit}" 2>/dev/null; then
             echo "event commit ${GITHUB_SHA} is not reachable from ${GITHUB_REF}" >&2
             exit 1
@@ -324,6 +330,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/cc-bin" "$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}"
           install -m 700 .forgejo/workflows/ci/docker-shim.sh "$RUNNER_TEMP/cc-bin/docker"
           install -m 700 .forgejo/workflows/ci/cleanup.sh "$RUNNER_TEMP/cc-bin/cleanup.sh"
+          install -m 700 .forgejo/workflows/ci/select-base.sh "$RUNNER_TEMP/cc-bin/select-base.sh"
           install -m 600 .forgejo/workflows/ci/compose-labels.mjs "$RUNNER_TEMP/cc-bin/compose-labels.mjs"
           install -m 600 .forgejo/workflows/ci/docker-args.mjs "$RUNNER_TEMP/cc-bin/docker-args.mjs"
           install -m 600 .forgejo/workflows/ci/selftest.mjs "$RUNNER_TEMP/cc-bin/selftest.mjs"
@@ -339,12 +346,7 @@ jobs:
       - name: Select comparison revision
         env:
           BASE_REVISION: ${{ github.event.before }}
-        run: |
-          if [ -n "${BASE_REVISION:-}" ] && git cat-file -e "${BASE_REVISION}^{commit}" 2>/dev/null; then
-            echo "NX_BASE=$BASE_REVISION" >> "$GITHUB_ENV"
-          else
-            echo "NX_BASE=$(git rev-parse HEAD^)" >> "$GITHUB_ENV"
-          fi
+        run: bash "$RUNNER_TEMP/cc-bin/select-base.sh"
 
       - name: Format check
         run: npm exec nx format:check -- --base="$NX_BASE"
@@ -425,6 +427,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/cc-bin" "$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}"
           install -m 700 .forgejo/workflows/ci/docker-shim.sh "$RUNNER_TEMP/cc-bin/docker"
           install -m 700 .forgejo/workflows/ci/cleanup.sh "$RUNNER_TEMP/cc-bin/cleanup.sh"
+          install -m 700 .forgejo/workflows/ci/select-base.sh "$RUNNER_TEMP/cc-bin/select-base.sh"
           install -m 600 .forgejo/workflows/ci/compose-labels.mjs "$RUNNER_TEMP/cc-bin/compose-labels.mjs"
           install -m 600 .forgejo/workflows/ci/docker-args.mjs "$RUNNER_TEMP/cc-bin/docker-args.mjs"
           install -m 600 .forgejo/workflows/ci/selftest.mjs "$RUNNER_TEMP/cc-bin/selftest.mjs"
