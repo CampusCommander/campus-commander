@@ -1356,7 +1356,6 @@ export class Jobs {
         COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
         e.purpose AS export_purpose,
         i.mode AS import_mode, i.plan_state, i.plan_expires_at, i.proposed, i.rejected, i.refusal,
-        ip.state AS import_plan_state,
         to_char(j.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at_cursor
         FROM cc.jobs j ${EXECUTION_JOIN_SQL}
         JOIN cc.application_principals p ON p.id=j.requested_by
@@ -1367,7 +1366,6 @@ export class Jobs {
         LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
         LEFT JOIN cc.device_export_jobs e ON e.job_id=j.job_id
         LEFT JOIN cc.device_import_jobs i ON i.job_id=j.job_id
-        LEFT JOIN cc.import_plans ip ON ip.job_id=j.job_id
         WHERE ${pageQuery.where}
         ORDER BY j.created_at DESC, j.display_id DESC
         LIMIT $${pageQuery.values.length + 1}`,
@@ -1376,7 +1374,7 @@ export class Jobs {
     const page = rows.slice(0, pageSize);
     await this.attachExecutionSteps(actor, customerId, page);
     await this.attachExportPurposes(page);
-    await this.attachImportFacts(page);
+    await this.attachImportFacts(page, actor, customerId);
     // One clock read gives every row of the page one plan-expiry decision.
     const now = Date.now();
     return jobListSchema.parse({
@@ -1433,8 +1431,7 @@ export class Jobs {
           i.proposed, i.rejected,
           i.refusal, i.refusal_text, i.plan_id, i.plan_revision, i.plan_state, i.plan_expires_at,
           i.plan_changed_by, i.plan_changed_at, pc.display_name AS plan_changed_by_name,
-          impj.display_id AS import_display_id,
-          ip.state AS import_plan_state
+          impj.display_id AS import_display_id
         FROM cc.jobs j ${EXECUTION_JOIN_SQL}
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
@@ -1446,7 +1443,6 @@ export class Jobs {
         LEFT JOIN cc.device_import_jobs i ON i.job_id=j.job_id
         LEFT JOIN cc.application_principals pc ON pc.id=i.plan_changed_by
         LEFT JOIN cc.jobs impj ON impj.job_id=u.import_job_id
-        LEFT JOIN cc.import_plans ip ON ip.job_id=j.job_id
         LEFT JOIN LATERAL (
           SELECT jsonb_agg(
             jsonb_strip_nulls(jsonb_build_object('field',ch.field,'mode',ch.mode,'value',ch.value))
@@ -1462,7 +1458,7 @@ export class Jobs {
     if (row !== undefined) {
       await this.attachExecutionSteps(this.actor(session), customerId, [row]);
       await this.attachExportPurposes([row]);
-      await this.attachImportFacts([row]);
+      await this.attachImportFacts([row], this.actor(session), customerId);
     }
     return row;
   }
@@ -1689,12 +1685,41 @@ export class Jobs {
    * (slice 9b scope item 8). The list, the header, and the activity panel call it before they map
    * a row. A storage fault leaves the import facts absent, because the answers still open.
    */
-  async attachImportFacts(rows: Record<string, unknown>[]): Promise<void> {
-    if (!rows.some((row) => row['type'] === 'deviceImportValidate')) return;
+  async attachImportFacts(
+    rows: Record<string, unknown>[],
+    actor?: [string, number],
+    customerId?: string,
+  ): Promise<void> {
+    const imports = rows.filter(
+      (row) => row['type'] === 'deviceImportValidate',
+    );
+    if (imports.length === 0) return;
     try {
       await loadExecutionImportFacts(await this.store(this.location), rows);
     } catch {
       // A row without import facts keeps the zero summary in this answer.
+    }
+    if (!actor || !customerId) return;
+    for (const row of imports) {
+      const displayId = row['display_id'];
+      if (typeof displayId !== 'string') continue;
+      try {
+        const result = (
+          await this.rows('SELECT cc.read_import_job($1,$2,$3,$4) AS result', [
+            actor[0],
+            actor[1],
+            customerId,
+            displayId,
+          ])
+        )[0]?.['result'] as
+          | { plan?: { state?: unknown } | null }
+          | null
+          | undefined;
+        const state = result?.plan?.state;
+        if (typeof state === 'string') row['import_plan_state'] = state;
+      } catch {
+        // A row without a plan state keeps the plan absent in this answer.
+      }
     }
   }
 

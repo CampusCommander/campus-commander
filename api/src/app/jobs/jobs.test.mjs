@@ -3022,6 +3022,7 @@ test('a list of validation rows carries the import facts from the job files', as
     1024 * 1024,
   );
   const db = database([
+    ['SELECT cc.read_import_job', [{ result: { plan: { state: 'open' } } }]],
     ['AS matching', [{ matching: 1, observed_at: new Date('2026-10-06T12:10:00.000Z') }]],
     [
       'ORDER BY j.created_at DESC',
