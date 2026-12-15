@@ -127,12 +127,12 @@ export async function qualifyUserInventory({
             'SELECT id FROM cc.schema_migrations ORDER BY id',
           )
         ).rows.map((row) => row.id);
-        assert.equal(ids.at(-7), '043-sync-by-id-jobs');
-        assert.equal(ids.at(-6), '044-device-job-steps');
-        assert.equal(ids.at(-5), '045-device-command-jobs');
-        assert.equal(ids.at(-4), '046-export-jobs');
-        assert.equal(ids.at(-3), '046-full-sync-jobs');
-        assert.equal(ids.at(-2), '046-job-schedules');
+        assert.equal(ids.at(-8), '043-sync-by-id-jobs');
+        assert.equal(ids.at(-7), '044-device-job-steps');
+        assert.equal(ids.at(-6), '045-device-command-jobs');
+        assert.equal(ids.at(-5), '046-export-jobs');
+        assert.equal(ids.at(-4), '046-full-sync-jobs');
+        assert.equal(ids.at(-3), '046-job-schedules');
         assert.equal(ids.at(-2), '047-job-execution-detail');
         assert.equal(ids.at(-1), '048-user-write-jobs');
         assert.equal(ids.length, 52);
