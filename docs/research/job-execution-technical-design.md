@@ -674,6 +674,29 @@ Today the edit preview reads each device from Google first (`api/src/app/devices
 That read leaves the preview [D].
 No guard step runs. The last write that reaches Google wins [Answer 2, J2].
 
+### 8.2 Engineering note, 2026-12-15
+
+Ruling 7 sets the preview file store. A value preview writes `previews/{previewId}/summary.json` and
+`previews/{previewId}/targets[N].json`.
+
+`N` starts at 0. Each target file holds 1,000 targets in ordinal order. A category plan writes
+`previews/{planId}/summary.json` only. Every file is written once and kept.
+
+PostgreSQL holds no preview row. The category plan summary holds the creator, the frozen permission
+version, the customer, and the generation. It holds the expiry from the database clock, the digest,
+the counts, and the projection answer fields.
+
+The confirm request uses these values. The API derives the job ID as a name-based UUID of the plan
+ID. A repeated confirm finds that job row and answers the same receipt.
+
+Ruling 2 sets the category job steps. The `userSchemaChange` type runs `updateApiData`,
+`verifyApiData`, and `updateEntityCache` in this order. This step list adds `verifyApiData` to the
+section 7.2 row. Only `updateEntityCache` calls `cc.apply_user_category_job`.
+
+Ruling 5 sets the category read-back. `verifyApiData` reads back only an `unknown` entry. A
+`name-in-use` or `category-changed` refusal runs one `schemas.list` read and passes the listing to
+the cache step. A failed listing leaves the cached categories unchanged.
+
 ## 9. Live status to the client
 
 - PostgreSQL execution, step, and batch rows are the source of status [R9].
