@@ -683,8 +683,7 @@ Ruling 8: the five refresh and tree answers keep their base schemas with no new 
 The Access refresh answer `state` is `granted` after a completed job.
 It is `denied` for `delegation-not-authorized` and `scope-mismatch`.
 It is `unavailable` for every other failure.
-A failed execution after the cached read answers its failure state.
-The device tree answers null `orgUnits` for that failure state.
+The device tree answers the cached tree with `granted` while a tree exists.
 
 ## 8. Preview and staleness flow
 
