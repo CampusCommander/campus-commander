@@ -706,6 +706,61 @@ describe('DeviceExportImportDialog', () => {
     expect(detailReads).toBe(2);
   });
 
+  it('clears its monitor timer when the injector is destroyed', async () => {
+    vi.useFakeTimers();
+    const request = vi.fn(async () => response(exportDetail()));
+    TestBed.configureTestingModule({
+      providers: [
+        {
+          provide: AuthStore,
+          useValue: { session: () => null, can: () => true, request },
+        },
+      ],
+    });
+    const store = TestBed.inject(DeviceExportImportStore);
+    // The store reads the job through the request stub, and no stream reaches a server.
+    store.eventSource = () =>
+      ({
+        addEventListener: () => undefined,
+        close: () => undefined,
+      }) as never;
+    store.openJob('EXP-001');
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    expect(store.step()).toBe('monitor');
+    // The running job has no file, so the 5 s monitor wait is armed.
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    // A test file ends and destroys the root injector while the monitor waits.
+    TestBed.resetTestingModule();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not arm a monitor timer from a read that lands after the injector is destroyed', async () => {
+    vi.useFakeTimers();
+    const held = deferred<Response>();
+    const request = vi.fn(() => held.promise);
+    TestBed.configureTestingModule({
+      providers: [
+        {
+          provide: AuthStore,
+          useValue: { session: () => null, can: () => true, request },
+        },
+      ],
+    });
+    const store = TestBed.inject(DeviceExportImportStore);
+    store.eventSource = () =>
+      ({
+        addEventListener: () => undefined,
+        close: () => undefined,
+      }) as never;
+    store.openJob('EXP-001');
+    expect(request).toHaveBeenCalledTimes(1);
+    // The injector is destroyed while the detail read of the monitor step is held.
+    TestBed.resetTestingModule();
+    held.resolve(response(exportDetail()));
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('marks a failure in Write rows and leaves Prepare download untouched', async () => {
     const { store, render, panel } = setup(
       exportDetail({
