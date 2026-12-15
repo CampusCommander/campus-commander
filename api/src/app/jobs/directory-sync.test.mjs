@@ -325,6 +325,44 @@ test('a Refresh answers within its deadline and leaves the job running (G11)', a
     database.queries.length <= Math.ceil(10_000 / 1_500) + 2,
     'the wait stops at the deadline',
   );
+  // A job that keeps running keeps its claim.
+  assert.equal(
+    cache.values.get(`cc:entity-inflight:orgUnitSync:${CUSTOMER}`),
+    JOB,
+  );
+  assert.equal(cache.releaseCalls.length, 0);
+});
+
+test('a Refresh releases the claim after its job ends (Ruling 6)', async () => {
+  const clock = fakeClock();
+  const cache = cacheDouble();
+  const database = databaseDouble({
+    executions: [
+      { status: 'completed', failure: null },
+      { status: 'completed', failure: null },
+    ],
+  });
+  const sync = new module.DirectorySync({
+    database,
+    cache,
+    jobStart: jobStartDouble(),
+    now: clock.now,
+    sleep: clock.sleep,
+  });
+  const outcome = await sync.refresh(SESSION, CUSTOMER, CORRELATION, 30_000);
+  assert.equal(outcome.status, 'completed');
+  assert.equal(outcome.timedOut, false);
+  assert.equal(
+    cache.values.has(`cc:entity-inflight:orgUnitSync:${CUSTOMER}`),
+    false,
+  );
+  assert.deepEqual(cache.releaseCalls, [
+    { key: `cc:entity-inflight:orgUnitSync:${CUSTOMER}`, expected: JOB },
+  ]);
+  // A second Refresh starts a new job after the claim ended.
+  const second = await sync.refresh(SESSION, CUSTOMER, CORRELATION, 30_000);
+  assert.equal(second.status, 'completed');
+  assert.equal(database.queries.length, 2);
 });
 
 test('the wait reads after 250 ms and then every 1,500 ms', async () => {

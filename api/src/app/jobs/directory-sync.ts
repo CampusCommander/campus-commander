@@ -325,7 +325,17 @@ export class DirectorySync {
       // The claim is free again: a failed start released it. Reserve and start our own job.
     }
     if (jobId === null) return timeoutOutcome(null);
-    return await this.waitFor(jobId, deadline);
+    const outcome = await this.waitFor(jobId, deadline);
+    // The claim ends with the terminal execution. The key TTL still bounds a crashed refresh,
+    // and a timeout keeps the claim because the job is still in flight (Ruling 6).
+    if (!outcome.timedOut) {
+      try {
+        await this.cache.release(key, jobId);
+      } catch (error) {
+        logSwallowedError('DirectorySync', error, correlationId);
+      }
+    }
+    return outcome;
   }
 
   /** The claimed job ID, or null when the claim is free again, or `expired` at the deadline. */
