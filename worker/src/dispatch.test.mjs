@@ -10,7 +10,6 @@ import {
   handleSyntheticDispatch,
   handleUserAttributeReconcileDispatch,
   handleUserAttributeUpdateDispatch,
-  handleUserSchemaChangeDispatch,
 } from './dispatch.ts';
 import { DeviceSyncError } from './device-sync.ts';
 import { JobStepError } from './job-steps.ts';
@@ -541,7 +540,6 @@ test('the job step dispatch refuses another route and another method', async () 
 const handlers = [
   handleSyntheticDispatch,
   handleGoogleDispatch,
-  handleUserSchemaChangeDispatch,
   handleUserAttributeUpdateDispatch,
   handleUserAttributeReconcileDispatch,
   handleDeviceImportDispatch,
@@ -549,6 +547,26 @@ const handlers = [
   handleJobStepDispatch,
   handleDeviceUpdateReconcileDispatch,
 ];
+
+test('the removed category dispatch route answers as any unknown path does (T5)', async () => {
+  const body = {
+    customerId,
+    jobId: randomUUID(),
+    dispatchToken: randomUUID(),
+    correlationId: randomUUID(),
+  };
+  for (const handler of handlers) {
+    const answer = response();
+    const handled = await handler(
+      request('/dispatch/user-' + 'schema-change', body),
+      answer,
+      { secret, signal: AbortSignal.timeout(5000) },
+      {},
+    );
+    assert.equal(handled, false, 'No worker handler claims the removed route.');
+    assert.equal(answer.status, 0);
+  }
+});
 
 test('an unclaimed dispatch path answers as any unknown path does', async () => {
   // The removed batch and finish routes are gone from the router, so no handler claims their

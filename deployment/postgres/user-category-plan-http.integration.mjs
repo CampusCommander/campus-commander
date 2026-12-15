@@ -1,7 +1,10 @@
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { chmod, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   userAttributeCategoryJobReceiptSchema,
   userAttributeCategoryPlanSchema,
@@ -10,10 +13,11 @@ import {
 const require = createRequire(import.meta.url);
 
 /**
- * K15 round 1: the database-backed HTTP regressions of the category plan routes (R1-R3). The real
- * Nest controller, service, guard boundary, and exception filter answer real requests over the
- * restricted runtime role. Session authentication, the route-level authorization service, and the
- * Google connection service are controlled here; the database and its SQL are real.
+ * Slice 8a: the database-backed HTTP regressions of the category plan routes. Plans are files
+ * under the artifacts location, and confirm creates one typed userSchemaChange job and writes its
+ * jobConfig through the production JobStart. Session authentication and the route authorization
+ * service are controlled here; the controller, service, SQL, file store, and job config write are
+ * real. No check calls Google.
  */
 export async function qualifyUserCategoryPlanHttp({
   runtime,
@@ -27,11 +31,19 @@ export async function qualifyUserCategoryPlanHttp({
     { UsersService },
     { ApplicationExceptionFilter, securityHeaders },
     { AuthGuard },
+    { UserPreviewFiles },
+    { userCategoryJobId },
+    { JobStart },
+    { createJobFileStore },
   ] = await Promise.all([
     import('../../api/src/app/users/users.controller.ts'),
     import('../../api/src/app/users/users.service.ts'),
     import('../../api/src/app/security.ts'),
     import('../../api/src/app/auth/auth.guard.ts'),
+    import('../../api/src/app/users/user-preview-files.ts'),
+    import('../../api/src/app/users/user-category-plans.ts'),
+    import('../../api/src/app/jobs/job-start.ts'),
+    import('../../libs/job-files/src/index.ts'),
   ]);
 
   const connection = (
@@ -53,6 +65,8 @@ export async function qualifyUserCategoryPlanHttp({
   };
   const one = (text, values = []) =>
     migrator.query(text, values).then((rows) => rows.rows[0]);
+  const all = (text, values = []) =>
+    migrator.query(text, values).then((rows) => rows.rows);
 
   await migrator.query(
     'INSERT INTO cc.application_principals(id,issuer,subject,display_name,permission_version,enabled) VALUES($1,$2,$3,$4,$5,$6)',
@@ -119,7 +133,37 @@ export async function qualifyUserCategoryPlanHttp({
       [customer, schemaIds],
     );
 
-  const database = { connection: runtime };
+  const artifactDirectory = await mkdtemp(join(tmpdir(), 'cc-cat-http-'));
+  await chmod(artifactDirectory, 0o700);
+  const previewFiles = new UserPreviewFiles(artifactDirectory);
+  const database = {
+    connection: runtime,
+    async transaction(run) {
+      await runtime.query('BEGIN');
+      try {
+        const value = await run(runtime);
+        await runtime.query('COMMIT');
+        return value;
+      } catch (error) {
+        await runtime.query('ROLLBACK');
+        throw error;
+      }
+    },
+  };
+  const starts = [];
+  const jobStart = new JobStart({
+    database,
+    orchestration: {
+      async startJobExecution(input) {
+        starts.push(input);
+        return `kestra-${randomUUID()}`;
+      },
+    },
+    location: artifactDirectory,
+    installerBatchConcurrency: null,
+    workflows: new Map([['userSchemaChange', 'job_execution']]),
+    store: async (location) => createJobFileStore({ location }),
+  });
   const orchestration = {
     async startUserSync() {
       return 'execution-1';
@@ -184,6 +228,8 @@ export async function qualifyUserCategoryPlanHttp({
           cache,
           auth,
           google,
+          jobStart,
+          previewFiles,
         ),
       },
       { provide: tokens.AuthService, useValue: auth },
@@ -233,13 +279,21 @@ export async function qualifyUserCategoryPlanHttp({
     );
     return { status: response.status, body: await response.json() };
   };
-  const jobCount = async (planId) =>
-    (
-      await one(
-        'SELECT count(*)::integer AS jobs FROM cc.user_schema_change_jobs WHERE plan_id=$1',
-        [planId],
-      )
-    ).jobs;
+  const planJobs = (planId) =>
+    all(
+      `SELECT j.* FROM cc.jobs j WHERE j.job_id=$1 AND j.type='userSchemaChange'`,
+      [userCategoryJobId(planId)],
+    );
+  const jobCount = async (planId) => (await planJobs(planId)).length;
+  const jobConfigOf = async (jobId) =>
+    JSON.parse(
+      await readFile(
+        join(artifactDirectory, 'jobs', jobId, 'jobConfig.json'),
+        'utf8',
+      ),
+    );
+  const summaryPath = (planId) =>
+    join(artifactDirectory, 'previews', planId, 'summary.json');
 
   const schemaId = 'schema=StudentInfo';
   const etag = '"etag-1"';
@@ -251,7 +305,7 @@ export async function qualifyUserCategoryPlanHttp({
     ]);
 
     await check(
-      'K15 a delete plan answers a valid after-save plan from POST and GET',
+      'K15 a delete plan answers a valid after-save plan from POST and GET, and stores one plan file',
       async () => {
         const before = await counts();
         const answer = await request('POST', '', {
@@ -267,6 +321,24 @@ export async function qualifyUserCategoryPlanHttp({
           attributes: before.attributes - 3,
           attributeLimit: 100,
         });
+        const summary = JSON.parse(
+          await readFile(summaryPath(plan.planId), 'utf8'),
+        );
+        assert.equal(summary.planId, plan.planId);
+        assert.equal(summary.createdBy, actor);
+        assert.equal(summary.permissionVersion, 1);
+        assert.equal(summary.customerId, customer);
+        assert.equal(summary.generation, connection.generation);
+        assert.equal(summary.kind, 'delete-category');
+        assert.equal(summary.displayName, 'Student info');
+        assert.equal(summary.phrase, 'Student info');
+        assert.equal(summary.digest, plan.digest);
+        assert.equal(await jobCount(plan.planId), 0);
+        const legacy = await one(
+          'SELECT count(*)::integer AS n FROM cc.user_category_plans WHERE created_by=$1',
+          [actor],
+        );
+        assert.equal(legacy.n, 0);
         const read = await request('GET', `/${plan.planId}`);
         assert.equal(read.status, 200, JSON.stringify(read.body));
         assert.equal(
@@ -278,7 +350,7 @@ export async function qualifyUserCategoryPlanHttp({
     );
 
     await check(
-      'K15 a first confirmation refuses an edit or delete whose cached etag moved',
+      'K15 a first confirmation refuses an edit or delete whose cached etag moved, writing no job or file',
       async () => {
         const edit = await request('POST', '', {
           kind: 'edit-category',
@@ -301,6 +373,7 @@ export async function qualifyUserCategoryPlanHttp({
            WHERE customer_id=$1 AND schema_id=$2`,
           [customer, schemaId],
         );
+        const startsBefore = starts.length;
         for (const plan of [edit.body, deletion.body]) {
           const answer = await request('POST', `/${plan.planId}/confirm`, {
             digest: plan.digest,
@@ -310,7 +383,18 @@ export async function qualifyUserCategoryPlanHttp({
           assert.equal(answer.status, 412, JSON.stringify(answer.body));
           assert.deepEqual(answer.body, { reason: 'category-changed' });
           assert.equal(await jobCount(plan.planId), 0);
+          await assert.rejects(() =>
+            readFile(
+              join(
+                artifactDirectory,
+                'jobs',
+                userCategoryJobId(plan.planId),
+                'jobConfig.json',
+              ),
+            ),
+          );
         }
+        assert.equal(starts.length, startsBefore);
         await migrator.query(
           `UPDATE cc.user_attribute_categories SET etag=$3
            WHERE customer_id=$1 AND schema_id=$2`,
@@ -339,6 +423,7 @@ export async function qualifyUserCategoryPlanHttp({
           },
         );
         assert.equal(answer.status, 412, JSON.stringify(answer.body));
+        assert.deepEqual(answer.body, { reason: 'category-changed' });
         assert.equal(await jobCount(deletion.body.planId), 0);
         await seed(schemaId, 'StudentInfo', 'Student info', etag, [
           field(1, 'First'),
@@ -349,7 +434,7 @@ export async function qualifyUserCategoryPlanHttp({
     );
 
     await check(
-      'K15 a repeated confirmation answers its receipt after the cached etag moved',
+      'K15 a confirmation creates one typed CAT job with its jobConfig, and a repeated confirmation answers its receipt after the cached etag moved',
       async () => {
         const deletion = await request('POST', '', {
           kind: 'delete-category',
@@ -357,6 +442,8 @@ export async function qualifyUserCategoryPlanHttp({
           baseEtag: etag,
         });
         assert.equal(deletion.status, 201, JSON.stringify(deletion.body));
+        const plan = userAttributeCategoryPlanSchema.parse(deletion.body);
+        const startsBefore = starts.length;
         const first = await request(
           'POST',
           `/${deletion.body.planId}/confirm`,
@@ -367,10 +454,43 @@ export async function qualifyUserCategoryPlanHttp({
           },
         );
         assert.equal(first.status, 201, JSON.stringify(first.body));
-        assert.equal(
-          userAttributeCategoryJobReceiptSchema.parse(first.body).displayId,
-          first.body.displayId,
+        const receipt = userAttributeCategoryJobReceiptSchema.parse(first.body);
+        assert.equal(receipt.displayId, first.body.displayId);
+        assert.match(receipt.displayId, /^CAT-\d+$/);
+        const jobs = await planJobs(deletion.body.planId);
+        assert.equal(jobs.length, 1);
+        const row = jobs[0];
+        assert.equal(row.job_id, receipt.jobId);
+        assert.equal(row.job_id, userCategoryJobId(deletion.body.planId));
+        assert.equal(row.type, 'userSchemaChange');
+        assert.equal(row.kind, 'user-schema-change');
+        assert.equal(row.entity_type, 'user');
+        assert.equal(row.status, 'accepted');
+        assert.equal(row.action, 'delete-category');
+        assert.equal(row.requested_by, actor);
+        assert.equal(row.customer_id, customer);
+        assert.equal(row.target_count, 1);
+        assert.equal(row.workflow, 'job_execution');
+        const legacy = await one(
+          'SELECT count(*)::integer AS n FROM cc.user_schema_change_jobs WHERE job_id=$1',
+          [receipt.jobId],
         );
+        assert.equal(legacy.n, 0);
+        const config = await jobConfigOf(receipt.jobId);
+        assert.equal(config.jobId, receipt.jobId);
+        assert.equal(config.customerId, customer);
+        assert.equal(config.createdBy, actor);
+        assert.equal(config.options.action, 'delete-category');
+        assert.equal(config.options.schemaId, schemaId);
+        assert.equal(config.options.displayName, 'Student info');
+        assert.equal(starts.length, startsBefore + 1);
+        const start = starts.at(-1);
+        assert.equal(start.customerId, customer);
+        assert.equal(start.jobId, receipt.jobId);
+        assert.equal(start.workflow, 'job_execution');
+        assert.match(String(start.correlationId), /^[0-9a-f-]{36}$/);
+        assert.equal(Number.isInteger(start.batchConcurrency), true);
+        assert.equal(plan.phrase, 'Student info');
         await migrator.query(
           `UPDATE cc.user_attribute_categories SET etag='"etag-3"'
            WHERE customer_id=$1 AND schema_id=$2`,
@@ -388,6 +508,7 @@ export async function qualifyUserCategoryPlanHttp({
         assert.equal(replay.status, 200, JSON.stringify(replay.body));
         assert.deepEqual(replay.body, first.body);
         assert.equal(await jobCount(deletion.body.planId), 1);
+        assert.equal(starts.length, startsBefore + 1);
         await migrator.query(
           `UPDATE cc.user_attribute_categories SET etag=$3
            WHERE customer_id=$1 AND schema_id=$2`,
@@ -399,9 +520,6 @@ export async function qualifyUserCategoryPlanHttp({
     await check(
       'K15 a padded category label passes the trimmed confirmation for each whitespace class and refuses a wrong case',
       async () => {
-        // Every character that JavaScript String.prototype.trim removes: ASCII space, nonbreaking
-        // space, vertical tab, em space, and the byte-order mark. The route trims the typed phrase
-        // with trim(), so the SQL comparison must remove the same characters from the frozen label.
         const pads = ['  ', '\u00a0', '\u000b', '\u2003', '\ufeff'];
         for (const [index, pad] of pads.entries()) {
           const label = `${pad}Student info${pad}`;
@@ -417,7 +535,6 @@ export async function qualifyUserCategoryPlanHttp({
             baseEtag: etag,
           });
           assert.equal(deletion.status, 201, JSON.stringify(deletion.body));
-          // The plan answer keeps the cached label and phrase with their padding.
           assert.equal(deletion.body.phrase, label);
           assert.equal(deletion.body.displayName, label);
           const confirmed = await request(
@@ -457,21 +574,27 @@ export async function qualifyUserCategoryPlanHttp({
             `${JSON.stringify(pad)} ${JSON.stringify(refused.body)}`,
           );
           assert.deepEqual(refused.body, { reason: 'phrase-mismatch' });
+          assert.equal(await jobCount(second.body.planId), 0);
         }
       },
     );
   } finally {
     await app.close();
-    await migrator.query(
-      `DELETE FROM cc.jobs WHERE job_id IN (SELECT d.job_id FROM cc.user_schema_change_jobs d
-        JOIN cc.user_category_plans p ON p.plan_id=d.plan_id WHERE p.created_by=$1)`,
-      [actor],
-    );
-    await migrator.query(
-      'DELETE FROM cc.user_category_plans WHERE created_by=$1',
-      [actor],
-    );
-    await removeSeed([schemaId, 'schema=StaffInfo', 'schema=PaddedInfo']);
+    const jobIds = (
+      await migrator.query(
+        `SELECT job_id FROM cc.jobs WHERE requested_by=$1 AND type='userSchemaChange'`,
+        [actor],
+      )
+    ).rows.map((row) => row.job_id);
+    if (jobIds.length > 0) {
+      await migrator.query(
+        'DELETE FROM cc.job_publications WHERE job_id=ANY($1::uuid[])',
+        [jobIds],
+      );
+      await migrator.query('DELETE FROM cc.jobs WHERE job_id=ANY($1::uuid[])', [
+        jobIds,
+      ]);
+    }
     await migrator.query(
       'DELETE FROM cc.application_grants WHERE principal_id=$1',
       [actor],
@@ -479,6 +602,8 @@ export async function qualifyUserCategoryPlanHttp({
     await migrator.query('DELETE FROM cc.application_principals WHERE id=$1', [
       actor,
     ]);
+    await removeSeed([schemaId, 'schema=StaffInfo', 'schema=PaddedInfo']);
+    await rm(artifactDirectory, { recursive: true, force: true });
   }
 
   if (failures.length)

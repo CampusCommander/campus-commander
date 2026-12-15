@@ -52,6 +52,7 @@ import { qualifyJobSyncById } from './job-sync-by-id.integration.mjs';
 import { qualifyJobSyncStream } from './job-sync-stream.integration.mjs';
 import { qualifyFullSyncJobs } from './full-sync-jobs.integration.mjs';
 import { qualifySyncCleanup } from './sync-cleanup.integration.mjs';
+import { qualifyUserWriteJobs } from './user-write-jobs.integration.mjs';
 import { qualifyJobSchedules } from './job-schedules.integration.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -721,6 +722,14 @@ try {
       issuer,
       connect,
       close,
+    })),
+  );
+  results.push(
+    ...(await qualifyUserWriteJobs({
+      runtime,
+      migrator: migrators[0],
+      second: migrators[1],
+      issuer,
     })),
   );
   results.push(
