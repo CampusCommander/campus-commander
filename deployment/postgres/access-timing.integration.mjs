@@ -255,17 +255,22 @@ export async function qualifyAccessTiming({
       deviceCache:
         (
           await sql(
-            'SELECT to_jsonb(s) AS row FROM cc.device_sync_state s WHERE s.customer_id=$1',
+            `SELECT customer_id,generation,observed_at::text AS observed_at,device_count,
+                    telemetry_failure,telemetry_failure_requested_by,telemetry_version,
+                    failure,failure_requested_by,checked_at::text AS checked_at,correlation_id
+               FROM cc.device_sync_state WHERE customer_id=$1`,
             [customer],
           )
-        ).rows[0]?.row ?? null,
+        ).rows[0] ?? null,
       userCache:
         (
           await sql(
-            'SELECT to_jsonb(s) AS row FROM cc.user_sync_state s WHERE s.customer_id=$1',
+            `SELECT customer_id,generation,observed_at::text AS observed_at,user_count,
+                    failure,failure_requested_by,checked_at::text AS checked_at,correlation_id
+               FROM cc.user_sync_state WHERE customer_id=$1`,
             [customer],
           )
-        ).rows[0]?.row ?? null,
+        ).rows[0] ?? null,
     };
   };
   const saved = await shared();
@@ -750,7 +755,7 @@ export async function qualifyAccessTiming({
         [principals],
       );
       // The publish above marks both cache rows with the requester. Remove the rows before the
-      // fixture persons go, then restore the snapshot rows after every fixture person is gone.
+      // fixture persons go, then restore the kept cache and failure columns after they are gone.
       await sql('DELETE FROM cc.device_sync_state WHERE customer_id=$1', [
         customer,
       ]);
@@ -761,14 +766,44 @@ export async function qualifyAccessTiming({
         'DELETE FROM cc.application_principals WHERE id=ANY($1::uuid[])',
         [principals],
       );
-      for (const [table, state] of [
-        ['device_sync_state', saved.deviceCache],
-        ['user_sync_state', saved.userCache],
-      ]) {
-        if (!state) continue;
+      if (saved.deviceCache) {
+        const state = saved.deviceCache;
         await sql(
-          `INSERT INTO cc.${table} SELECT * FROM jsonb_populate_record(NULL::cc.${table}, $1::jsonb)`,
-          [JSON.stringify(state)],
+          `INSERT INTO cc.device_sync_state(customer_id,generation,observed_at,device_count,
+             telemetry_failure,telemetry_failure_requested_by,telemetry_version,failure,
+             failure_requested_by,checked_at,correlation_id)
+           VALUES($1,$2,$3::timestamptz,$4,$5,$6,$7,$8,$9,$10::timestamptz,$11)`,
+          [
+            state.customer_id,
+            state.generation,
+            state.observed_at,
+            state.device_count,
+            state.telemetry_failure,
+            state.telemetry_failure_requested_by,
+            state.telemetry_version,
+            state.failure,
+            state.failure_requested_by,
+            state.checked_at,
+            state.correlation_id,
+          ],
+        );
+      }
+      if (saved.userCache) {
+        const state = saved.userCache;
+        await sql(
+          `INSERT INTO cc.user_sync_state(customer_id,generation,observed_at,user_count,
+             failure,failure_requested_by,checked_at,correlation_id)
+           VALUES($1,$2,$3::timestamptz,$4,$5,$6,$7::timestamptz,$8)`,
+          [
+            state.customer_id,
+            state.generation,
+            state.observed_at,
+            state.user_count,
+            state.failure,
+            state.failure_requested_by,
+            state.checked_at,
+            state.correlation_id,
+          ],
         );
       }
       // The tree and its hierarchy, with the timestamps that the snapshot read as text.
