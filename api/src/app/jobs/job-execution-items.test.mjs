@@ -10,9 +10,7 @@ import {
   jobConfigPath,
   resultsPath,
 } from '@campus/job-files';
-import {
-  jobOperationIdSchema,
-} from '@campus/application-contracts';
+import { jobOperationIdSchema } from '@campus/application-contracts';
 import { jobOperation } from './jobs.ts';
 import {
   JOB_EXECUTION_ITEM_READS,
@@ -98,7 +96,11 @@ const updateConfig = (overrides = {}) => ({
   ...overrides,
 });
 
-const updateJob = { job_id: JOB, type: 'deviceUpdate', action: 'annotated-location' };
+const updateJob = {
+  job_id: JOB,
+  type: 'deviceUpdate',
+  action: 'annotated-location',
+};
 
 /** One temporary job root with its store. */
 async function root(t) {
@@ -170,7 +172,10 @@ test('the state key names the attempt of each state-key step', () => {
   assert.equal(attemptOf(state, 'issueCommands'), 1);
   assert.equal(attemptOf(state, 'pollCommands'), 21);
   assert.equal(attemptOf(state, 'updateApiData'), null);
-  assert.equal(attemptOf('running|updateApiData=-,verifyApiData=3', 'updateApiData'), null);
+  assert.equal(
+    attemptOf('running|updateApiData=-,verifyApiData=3', 'updateApiData'),
+    null,
+  );
   assert.equal(attemptOf('final', 'pollCommands'), null);
 });
 
@@ -269,7 +274,11 @@ test('the operation numbering follows the jobConfig position across a batch boun
     updateConfig({
       data: {
         devices: [
-          { 'device-1': { annotatedLocation: { before: '/A', requested: '/B' } } },
+          {
+            'device-1': {
+              annotatedLocation: { before: '/A', requested: '/B' },
+            },
+          },
           { 'device-2': { notes: { before: 'old', requested: 'new' } } },
           {
             'device-3': {
@@ -278,7 +287,11 @@ test('the operation numbering follows the jobConfig position across a batch boun
             },
           },
           { 'device-4': { notes: { before: 'x', requested: null } } },
-          { 'device-5': { annotatedLocation: { before: '/A', requested: '/D' } } },
+          {
+            'device-5': {
+              annotatedLocation: { before: '/A', requested: '/D' },
+            },
+          },
         ],
       },
     }),
@@ -291,7 +304,11 @@ test('the operation numbering follows the jobConfig position across a batch boun
       executionId: EXECUTION,
       success: [
         {
-          'device-3': { annotatedLocation: '/C', notes: 'q', observedAt: '2026-12-01T11:59:30Z' },
+          'device-3': {
+            annotatedLocation: '/C',
+            notes: 'q',
+            observedAt: '2026-12-01T11:59:30Z',
+          },
         },
         { 'device-4': { notes: null, observedAt: '2026-12-01T11:59:31Z' } },
       ],
@@ -316,7 +333,11 @@ test('the operation numbering follows the jobConfig position across a batch boun
   );
   assert.equal(rows[1].observedValue, 'q');
   assert.equal(rows[2].observedValue, null);
-  assert.ok(jobOperationIdSchema.safeParse(`UPD-007-${rows[0].operationNumber}-${rows[0].field}`).success);
+  assert.ok(
+    jobOperationIdSchema.safeParse(
+      `UPD-007-${rows[0].operationNumber}-${rows[0].field}`,
+    ).success,
+  );
   const mapped = jobOperation(
     {
       ...rows[0],
@@ -353,7 +374,12 @@ test('a running batch reads the verify file first, then the update file, then pe
     batchResultsPath(JOB, EXECUTION, 'verifyApiData', 0),
     {
       success: [
-        { 'device-1': { annotatedLocation: '/B', observedAt: '2026-12-01T11:59:00Z' } },
+        {
+          'device-1': {
+            annotatedLocation: '/B',
+            observedAt: '2026-12-01T11:59:00Z',
+          },
+        },
       ],
       failure: [{ 'device-2': { error: 'device-not-found' } }],
     },
@@ -458,7 +484,10 @@ test('a command batch reads the final poll file, then the newest round, then the
       ['issued', '222'],
     ],
   );
-  assert.equal(db.replaced[0].rows[0].commandExecutedAt, '2026-12-01T12:01:00Z');
+  assert.equal(
+    db.replaced[0].rows[0].commandExecutedAt,
+    '2026-12-01T12:01:00Z',
+  );
   assert.equal(db.replaced[0].rows[1].commandState, 'sent');
   assert.equal(db.replaced[0].rows[1].verifiedBy, null);
 
@@ -475,7 +504,14 @@ test('a command batch reads the final poll file, then the newest round, then the
           },
         },
       ],
-      failure: [{ 'device-2': { error: 'cancelled', observedAt: '2026-12-01T12:02:00Z' } }],
+      failure: [
+        {
+          'device-2': {
+            error: 'cancelled',
+            observedAt: '2026-12-01T12:02:00Z',
+          },
+        },
+      ],
     },
     64 * 1024 * 1024,
   );
@@ -504,7 +540,14 @@ test('a status item reads its baseline, its requested status, and its observed s
   await store.writeJson(
     resultsPath(JOB, EXECUTION),
     {
-      success: [{ 'device-1': { status: 'DISABLED', observedAt: '2026-12-01T11:59:00Z' } }],
+      success: [
+        {
+          'device-1': {
+            status: 'DISABLED',
+            observedAt: '2026-12-01T11:59:00Z',
+          },
+        },
+      ],
       failure: [{ 'device-2': { error: 'unknown' } }],
     },
     64 * 1024 * 1024,
@@ -517,7 +560,11 @@ test('a status item reads its baseline, its requested status, and its observed s
   });
   const rows = db.replaced[0].rows;
   assert.deepEqual(
-    rows.map((row) => [row.baselineValue, row.requestedValue, row.observedValue]),
+    rows.map((row) => [
+      row.baselineValue,
+      row.requestedValue,
+      row.observedValue,
+    ]),
     [
       ['ACTIVE', 'DISABLED', 'DISABLED'],
       ['DISABLED', 'DISABLED', null],
@@ -584,7 +631,10 @@ test('only the changed batch of two reads its files and writes its rows', async 
     [1],
   );
   // One jobConfig read and one results.json read, whatever the batch count.
-  assert.deepEqual(spy.reads, [jobConfigPath(JOB), resultsPath(JOB, EXECUTION)]);
+  assert.deepEqual(spy.reads, [
+    jobConfigPath(JOB),
+    resultsPath(JOB, EXECUTION),
+  ]);
 });
 
 test('a file outside its schema answers 503 job-store-unavailable', async (t) => {
@@ -596,12 +646,20 @@ test('a file outside its schema answers 503 job-store-unavailable', async (t) =>
     64 * 1024 * 1024,
   );
   await assert.rejects(
-    loader(store, database([
-      changed({ execution_status: 'running', state: 'running|updateApiData=1,verifyApiData=-' }),
-    ])).load(CUSTOMER, updateJob),
+    loader(
+      store,
+      database([
+        changed({
+          execution_status: 'running',
+          state: 'running|updateApiData=1,verifyApiData=-',
+        }),
+      ]),
+    ).load(CUSTOMER, updateJob),
     (error) => {
       assert.equal(error.getStatus(), 503);
-      assert.deepEqual(error.getResponse(), { reason: 'job-store-unavailable' });
+      assert.deepEqual(error.getResponse(), {
+        reason: 'job-store-unavailable',
+      });
       return true;
     },
   );
@@ -623,12 +681,19 @@ test('a file outside its schema answers 503 job-store-unavailable', async (t) =>
   await third.store.writeJson(
     jobConfigPath(JOB),
     updateConfig({
-      data: { devices: [{ 'device-1': { unknownField: { before: 'a', requested: 'b' } } }] },
+      data: {
+        devices: [
+          { 'device-1': { unknownField: { before: 'a', requested: 'b' } } },
+        ],
+      },
     }),
     64 * 1024 * 1024,
   );
   await assert.rejects(
-    loader(third.store, database([changed({ item_count: 1 })])).load(CUSTOMER, updateJob),
+    loader(third.store, database([changed({ item_count: 1 })])).load(
+      CUSTOMER,
+      updateJob,
+    ),
     (error) => error.getStatus() === 503,
   );
 });

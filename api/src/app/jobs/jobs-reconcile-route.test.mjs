@@ -492,7 +492,14 @@ test('a new-model job with an item map entry reconciles through the execution re
     ['cc.job_reader', [{ customer_id: CUSTOMER }]],
     [
       'p.display_name AS requested_by_name',
-      [jobRow({ display_id: 'STS-007', type: 'deviceStatus', batch_count: null, action: 'disable' })],
+      [
+        jobRow({
+          display_id: 'STS-007',
+          type: 'deviceStatus',
+          batch_count: null,
+          action: 'disable',
+        }),
+      ],
     ],
   ]);
   arrange(db, ['jobs:read', 'devices:status']);
@@ -511,7 +518,9 @@ test('a new-model job with an item map entry reconciles through the execution re
   assert.equal(pipelineReconcileCalls.length, 0);
   assert.deepEqual(startedFlows, []);
   assert.equal(
-    db.calls.some(([text]) => text.includes('claim_device_update_verification')),
+    db.calls.some(([text]) =>
+      text.includes('claim_device_update_verification'),
+    ),
     false,
     'A new-model job claims on no old row.',
   );
@@ -522,7 +531,14 @@ test('a new-model job reconciles no operation without the action grant', async (
     ['cc.job_reader', [{ customer_id: CUSTOMER }]],
     [
       'p.display_name AS requested_by_name',
-      [jobRow({ display_id: 'STS-007', type: 'deviceStatus', batch_count: null, action: 'disable' })],
+      [
+        jobRow({
+          display_id: 'STS-007',
+          type: 'deviceStatus',
+          batch_count: null,
+          action: 'disable',
+        }),
+      ],
     ],
   ]);
   arrange(db, ['jobs:read']);

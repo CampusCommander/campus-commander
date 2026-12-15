@@ -564,7 +564,15 @@ test('a new-model job with an item map entry sends the detail and the page to th
 
   const answer = await routes.detail(session, CUSTOMER, DISPLAY, {});
   assert.deepEqual(answer, detail);
-  const page = await routes.operations(session, CUSTOMER, DISPLAY, true, '1:1', 10, [2, 3]);
+  const page = await routes.operations(
+    session,
+    CUSTOMER,
+    DISPLAY,
+    true,
+    '1:1',
+    10,
+    [2, 3],
+  );
   assert.deepEqual(page, { operations: [], nextCursor: null });
 
   assert.deepEqual(executionCalls, [
