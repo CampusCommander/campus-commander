@@ -810,50 +810,29 @@ export async function qualifyReadScopeSwitch({
               message: 'Device read authority is required.',
             },
           );
-          await rejects(
-            answer(
-              runtime,
-              'SELECT cc.request_device_sync($1,$2,$3,$4,$5,$6) AS result',
-              [
-                actor,
-                ver(actor),
-                customer,
-                generation,
-                randomUUID(),
-                correlation(),
-              ],
-            ),
-            {
-              code: '42501',
-              message: 'Device read authority is required.',
-            },
-          );
-          await rejects(
-            answer(
-              runtime,
-              'SELECT cc.abandon_device_sync($1,$2,$3,$4,$5) AS result',
-              [actor, 1, customer, randomUUID(), 'orchestration-unavailable'],
-            ),
-            {
-              code: '42501',
-              message: 'Device read authority is required.',
-            },
-          );
         }
       },
     );
 
     await check(
-      'P4 the four domain sync functions refuse a scoped person without the root unit',
+      'P4 the two full sync starts refuse a scoped person without the root unit',
       async () => {
         const deviceJob = randomUUID();
         const userJob = randomUUID();
-        jobs.push(deviceJob, userJob);
         await rejects(
           answer(
             runtime,
-            'SELECT cc.request_device_sync($1,$2,$3,$4,$5,$6) AS result',
-            [tech, ver(tech), customer, generation, deviceJob, correlation()],
+            'SELECT cc.create_full_sync_job($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+            [
+              tech,
+              ver(tech),
+              customer,
+              deviceJob,
+              'deviceFullSync',
+              'job_execution',
+              correlation(),
+              null,
+            ],
           ),
           {
             code: '42501',
@@ -864,32 +843,17 @@ export async function qualifyReadScopeSwitch({
         await rejects(
           answer(
             runtime,
-            'SELECT cc.abandon_device_sync($1,$2,$3,$4,$5) AS result',
-            [tech, ver(tech), customer, deviceJob, 'orchestration-unavailable'],
-          ),
-          {
-            code: '42501',
-            message: 'Device read authority is required.',
-            detail: 'domain-scope-required',
-          },
-        );
-        await rejects(
-          answer(
-            runtime,
-            'SELECT cc.request_user_sync($1,$2,$3,$4,$5,$6) AS result',
-            [tech, ver(tech), customer, generation, userJob, correlation()],
-          ),
-          {
-            code: '42501',
-            message: 'User read authority is required.',
-            detail: 'domain-scope-required',
-          },
-        );
-        await rejects(
-          answer(
-            runtime,
-            'SELECT cc.abandon_user_sync($1,$2,$3,$4,$5) AS result',
-            [tech, ver(tech), customer, userJob, 'orchestration-unavailable'],
+            'SELECT cc.create_full_sync_job($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+            [
+              tech,
+              ver(tech),
+              customer,
+              userJob,
+              'userFullSync',
+              'job_execution',
+              correlation(),
+              null,
+            ],
           ),
           {
             code: '42501',
@@ -904,117 +868,89 @@ export async function qualifyReadScopeSwitch({
       'P4 a root collection and coverage all pass the domain gate',
       async () => {
         for (const actor of [rootReader, assetAdmin]) {
-          const deviceJob = randomUUID();
-          const userJob = randomUUID();
-          jobs.push(deviceJob, userJob);
-          const started = await answer(
-            runtime,
-            'SELECT cc.request_device_sync($1,$2,$3,$4,$5,$6) AS result',
-            [actor, ver(actor), customer, generation, deviceJob, correlation()],
-          );
-          assert.ok(started, 'The device sync request answers a state.');
-          const abandoned = await answer(
-            runtime,
-            'SELECT cc.abandon_device_sync($1,$2,$3,$4,$5) AS result',
-            [
-              actor,
-              ver(actor),
-              customer,
-              deviceJob,
-              'orchestration-unavailable',
-            ],
-          );
-          assert.ok(abandoned !== undefined, 'The abandon answers a state.');
-          const users = await answer(
-            runtime,
-            'SELECT cc.request_user_sync($1,$2,$3,$4,$5,$6) AS result',
-            [actor, ver(actor), customer, generation, userJob, correlation()],
-          );
-          assert.ok(users, 'The user sync request answers a state.');
-          await answer(
-            runtime,
-            'SELECT cc.abandon_user_sync($1,$2,$3,$4,$5) AS result',
-            [actor, ver(actor), customer, userJob, 'orchestration-unavailable'],
-          );
+          for (const [type, jobId] of [
+            ['deviceFullSync', randomUUID()],
+            ['userFullSync', randomUUID()],
+          ]) {
+            const started = await answer(
+              runtime,
+              'SELECT cc.create_full_sync_job($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+              [
+                actor,
+                ver(actor),
+                customer,
+                jobId,
+                type,
+                'job_execution',
+                correlation(),
+                null,
+              ],
+            );
+            assert.ok(started, 'The full sync start answers a job.');
+            await sql('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]);
+          }
         }
       },
     );
 
-    const refreshDevice = async (actor, ids, batchSize = 100) => {
+    // The API refresh path: the scope filter answers the kept IDs in input order and their
+    // distinct paths, then the start stores the filtered count and paths in the job header
+    // (S1 design 3.1 row 4).
+    const refresh = async (actor, type, ids) => {
+      const targets = await answer(
+        runtime,
+        'SELECT cc.sync_job_targets($1,$2,$3,$4,$5) AS result',
+        [actor, ver(actor), customer, type, JSON.stringify(ids)],
+      );
       const job = randomUUID();
       jobs.push(job);
-      return answer(
+      await answer(
         runtime,
-        'SELECT cc.create_entity_sync_job($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+        'SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS result',
         [
           actor,
           ver(actor),
           customer,
-          'device',
-          JSON.stringify(ids),
-          batchSize,
           job,
+          type === 'device' ? 'deviceSync' : 'userSync',
+          'job_execution',
+          targets.ids.length,
+          targets.paths,
           correlation(),
+          null,
+          null,
         ],
-      ).then((projection) => ({ job, projection }));
+      );
+      return { job, targets };
     };
-    const refreshUser = async (actor, ids, batchSize = 100) => {
-      const job = randomUUID();
-      jobs.push(job);
-      return answer(
-        runtime,
-        'SELECT cc.create_entity_sync_job($1,$2,$3,$4,$5,$6,$7,$8) AS result',
-        [
-          actor,
-          ver(actor),
-          customer,
-          'user',
-          JSON.stringify(ids),
-          batchSize,
-          job,
-          correlation(),
-        ],
-      ).then((projection) => ({ job, projection }));
-    };
-    // The header count and the detail row are separate statements, so both are read
-    // (S1 design 3.1 row 4). A batch boundary separates the filtered and unfiltered counts.
-    const storedJob = async (job) =>
+    const storedHeader = async (job) =>
       (
         await sql(
-          'SELECT ids,batch_count FROM cc.entity_sync_jobs WHERE job_id=$1',
+          'SELECT target_count,target_org_unit_paths FROM cc.jobs WHERE job_id=$1',
           [job],
         )
       ).rows[0];
-    const storedHeader = async (job) =>
-      (await sql('SELECT target_count FROM cc.jobs WHERE job_id=$1', [job]))
-        .rows[0];
-    const storedTargets = async (job) =>
-      (
-        await sql(
-          'SELECT device_id FROM cc.job_targets WHERE job_id=$1 ORDER BY device_id',
-          [job],
-        )
-      ).rows.map((row) => row.device_id);
 
     await check(
       'P5 the refresh keeps only in-scope IDs in order for both types',
       async () => {
-        // The retained IDs are not in lexical order, and a batch size of one makes the
-        // filtered and unfiltered batch counts differ (S1 design 3.1 row 4).
+        // The retained IDs are not in lexical order (S1 design 3.1 row 4).
         const input = [
           's1b7-dev-students',
           's1b7-dev-jones',
           's1b7-dev-smith',
           's1b7-dev-root',
         ];
-        const { job } = await refreshDevice(tech, input, 1);
-        const stored = await storedJob(job);
-        assert.deepEqual(stored.ids, ['s1b7-dev-students', 's1b7-dev-smith']);
-        assert.equal((await storedHeader(job)).target_count, 2);
-        assert.equal(stored.batch_count, 2);
-        assert.deepEqual(await storedTargets(job), [
-          's1b7-dev-smith',
+        const devices = await refresh(tech, 'device', input);
+        assert.deepEqual(devices.targets.ids, [
           's1b7-dev-students',
+          's1b7-dev-smith',
+        ]);
+        const deviceHeader = await storedHeader(devices.job);
+        assert.equal(deviceHeader.target_count, 2);
+        assert.deepEqual(deviceHeader.target_org_unit_paths, [
+          '/Schools/Smith',
+          '/Schools/Smith/Students',
         ]);
         const users = [
           's1b7-user-students',
@@ -1022,17 +958,16 @@ export async function qualifyReadScopeSwitch({
           's1b7-user-smith',
           's1b7-user-root',
         ];
-        const { job: userJob } = await refreshUser(tech, users, 1);
-        const storedUsers = await storedJob(userJob);
-        assert.deepEqual(storedUsers.ids, [
+        const userSync = await refresh(tech, 'user', users);
+        assert.deepEqual(userSync.targets.ids, [
           's1b7-user-students',
           's1b7-user-smith',
         ]);
-        assert.equal((await storedHeader(userJob)).target_count, 2);
-        assert.equal(storedUsers.batch_count, 2);
-        assert.deepEqual(await storedTargets(userJob), [
-          's1b7-user-smith',
-          's1b7-user-students',
+        const userHeader = await storedHeader(userSync.job);
+        assert.equal(userHeader.target_count, 2);
+        assert.deepEqual(userHeader.target_org_unit_paths, [
+          '/Schools/Smith',
+          '/Schools/Smith/Students',
         ]);
       },
     );
@@ -1042,19 +977,17 @@ export async function qualifyReadScopeSwitch({
       async () => {
         // The split reader holds devices:read on Smith and users:read on Jones
         // (S1 design 3.1 row 4). Each type keeps the IDs of its own action alone.
-        const devices = await refreshDevice(split, [
+        const devices = await refresh(split, 'device', [
           's1b7-dev-jones',
           's1b7-dev-smith',
         ]);
-        assert.deepEqual((await storedJob(devices.job)).ids, [
-          's1b7-dev-smith',
-        ]);
+        assert.deepEqual(devices.targets.ids, ['s1b7-dev-smith']);
         assert.equal((await storedHeader(devices.job)).target_count, 1);
-        const users = await refreshUser(split, [
+        const users = await refresh(split, 'user', [
           's1b7-user-jones',
           's1b7-user-smith',
         ]);
-        assert.deepEqual((await storedJob(users.job)).ids, ['s1b7-user-jones']);
+        assert.deepEqual(users.targets.ids, ['s1b7-user-jones']);
         assert.equal((await storedHeader(users.job)).target_count, 1);
       },
     );
@@ -1063,15 +996,14 @@ export async function qualifyReadScopeSwitch({
       'P5 an all-out-of-scope list refuses and coverage all keeps every ID',
       async () => {
         const out = ['s1b7-dev-jones', 's1b7-dev-root'];
-        await rejects(refreshDevice(tech, out), {
+        await rejects(refresh(tech, 'device', out), {
           code: '42501',
           message: 'Device read authority is required.',
         });
         const all = ['s1b7-dev-jones', 's1b7-dev-smith', 's1b7-dev-root'];
-        const { job } = await refreshDevice(assetAdmin, all, 1);
-        assert.deepEqual((await storedJob(job)).ids, all);
+        const { job, targets } = await refresh(assetAdmin, 'device', all);
+        assert.deepEqual(targets.ids, all);
         assert.equal((await storedHeader(job)).target_count, all.length);
-        assert.equal((await storedJob(job)).batch_count, all.length);
       },
     );
 
@@ -1996,18 +1928,12 @@ export async function qualifyReadScopeSwitch({
     ]).catch(() => undefined);
     if (savedDeviceState)
       await sql(
-        'UPDATE cc.device_sync_state SET failure=$2,failure_requested_by=$3,checked_at=$4,sync_id=$5,sync_actor=$6,sync_generation=$7,sync_attempt=$8,sync_started_at=$9,sync_expires_at=$10,correlation_id=$11,telemetry_failure=$12,telemetry_failure_requested_by=$13 WHERE customer_id=$1',
+        'UPDATE cc.device_sync_state SET failure=$2,failure_requested_by=$3,checked_at=$4,correlation_id=$5,telemetry_failure=$6,telemetry_failure_requested_by=$7 WHERE customer_id=$1',
         [
           customer,
           savedDeviceState.failure,
           savedDeviceState.failure_requested_by,
           savedDeviceState.checked_at,
-          savedDeviceState.sync_id,
-          savedDeviceState.sync_actor,
-          savedDeviceState.sync_generation,
-          savedDeviceState.sync_attempt,
-          savedDeviceState.sync_started_at,
-          savedDeviceState.sync_expires_at,
           savedDeviceState.correlation_id,
           savedDeviceState.telemetry_failure,
           savedDeviceState.telemetry_failure_requested_by,
@@ -2019,18 +1945,12 @@ export async function qualifyReadScopeSwitch({
       ]).catch(() => undefined);
     if (savedUserState)
       await sql(
-        'UPDATE cc.user_sync_state SET failure=$2,failure_requested_by=$3,checked_at=$4,sync_id=$5,sync_actor=$6,sync_generation=$7,sync_attempt=$8,sync_started_at=$9,sync_expires_at=$10,correlation_id=$11 WHERE customer_id=$1',
+        'UPDATE cc.user_sync_state SET failure=$2,failure_requested_by=$3,checked_at=$4,correlation_id=$5 WHERE customer_id=$1',
         [
           customer,
           savedUserState.failure,
           savedUserState.failure_requested_by,
           savedUserState.checked_at,
-          savedUserState.sync_id,
-          savedUserState.sync_actor,
-          savedUserState.sync_generation,
-          savedUserState.sync_attempt,
-          savedUserState.sync_started_at,
-          savedUserState.sync_expires_at,
           savedUserState.correlation_id,
         ],
       ).catch(() => undefined);

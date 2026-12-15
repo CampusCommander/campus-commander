@@ -32,7 +32,6 @@ export async function qualifyEntityEntries({ runtime, migrator, issuer }) {
     await migrator.query('SELECT * FROM cc.google_connection')
   ).rows[0];
   const customer = connection.customer_id;
-  const generation = connection.generation;
   const wasActive = connection.active;
   await migrator.query('UPDATE cc.google_connection SET active=true');
   const actor = randomUUID();
@@ -237,39 +236,66 @@ export async function qualifyEntityEntries({ runtime, migrator, issuer }) {
         await migrator.query('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]);
       }
     };
-    const request = async (principal = actor) => {
-      const id = randomUUID();
-      const state = await result(
-        'SELECT cc.request_device_sync($1,1,$2,$3,$4,$5) AS result',
-        [principal, customer, generation, id, randomUUID()],
-      );
-      return { id, state };
-    };
     const fullSync = async (
       devices,
       telemetryFailure = null,
       principal = actor,
     ) => {
-      const { id } = await request(principal);
-      const attempt = randomUUID();
-      await result('SELECT cc.claim_device_sync($1,$2,$3) AS result', [
+      const jobId = randomUUID();
+      await result(
+        'SELECT cc.create_full_sync_job($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+        [
+          principal,
+          1,
+          customer,
+          jobId,
+          'deviceFullSync',
+          'job_execution',
+          randomUUID(),
+          null,
+        ],
+      );
+      const listed = new Set(devices.map((item) => item.deviceId));
+      const at = await result('SELECT clock_timestamp()::text AS result');
+      if (devices.length)
+        await result('SELECT cc.upsert_devices($1,$2,$3,$4) AS result', [
+          customer,
+          JSON.stringify(devices),
+          at,
+          'list',
+        ]);
+      const absent = (
+        await migrator.query(
+          'SELECT device_id FROM cc.devices WHERE customer_id=$1 AND removed_at IS NULL ORDER BY device_id',
+          [customer],
+        )
+      ).rows
+        .map((row) => row.device_id)
+        .filter((id) => !listed.has(id));
+      if (absent.length)
+        await result('SELECT cc.soft_delete_devices($1,$2,$3) AS result', [
+          customer,
+          JSON.stringify(absent),
+          at,
+        ]);
+      await result('SELECT cc.record_full_sync($1,$2,$3,$4) AS result', [
         customer,
-        id,
-        attempt,
-      ]);
-      await result('SELECT cc.stage_devices($1,$2,$3,$4) AS result', [
-        customer,
-        id,
-        attempt,
-        JSON.stringify(devices),
-      ]);
-      return result('SELECT cc.finish_device_sync($1,$2,$3,$4,$5) AS result', [
-        customer,
-        id,
-        attempt,
-        null,
+        jobId,
+        at,
         telemetryFailure,
       ]);
+      const executionId = randomUUID();
+      await migrator.query(
+        `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
+           status,folder_path,started_at,finished_at)
+         VALUES($1,$2,1,'start',$3,'completed',$4,clock_timestamp(),clock_timestamp())`,
+        [
+          executionId,
+          jobId,
+          `kestra-${executionId}`,
+          `${jobId}/${executionId}`,
+        ],
+      );
     };
     const hydrate = async (ids, options = {}) => {
       const tracked = [];
@@ -550,32 +576,18 @@ export async function qualifyEntityEntries({ runtime, migrator, issuer }) {
     });
 
     await check('a telemetry failure rejects the waiting entry', async () => {
-      const { id } = await request();
-      const attempt = randomUUID();
-      await result('SELECT cc.claim_device_sync($1,$2,$3) AS result', [
+      const at = new Date().toISOString();
+      await result('SELECT cc.upsert_devices($1,$2,$3,$4) AS result', [
         customer,
-        id,
-        attempt,
-      ]);
-      await result('SELECT cc.stage_devices($1,$2,$3,$4) AS result', [
-        customer,
-        id,
-        attempt,
         JSON.stringify([observation('p3e-telemetry', 'telemetry-value')]),
+        at,
+        'list',
       ]);
-      await result('SELECT cc.stage_device_batteries($1,$2,$3,$4) AS result', [
+      await result('SELECT cc.upsert_device_batteries($1,$2) AS result', [
         customer,
-        id,
-        attempt,
         JSON.stringify([battery('p3e-telemetry')]),
       ]);
-      await result('SELECT cc.finish_device_sync($1,$2,$3,$4,$5) AS result', [
-        customer,
-        id,
-        attempt,
-        null,
-        null,
-      ]);
+      await fullSync([observation('p3e-telemetry', 'telemetry-value')], null);
       await refresh('p3e-telemetry', 'telemetry-value');
       const waiting = await storedEntry('p3e-telemetry');
       assert.equal(waiting.record.battery.status, 'reported');
@@ -783,7 +795,7 @@ export async function qualifyEntityEntries({ runtime, migrator, issuer }) {
     }
     try {
       await migrator.query(
-        'UPDATE cc.device_sync_state SET sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,sync_expires_at=NULL,failure=NULL,failure_requested_by=NULL,telemetry_failure_requested_by=NULL WHERE customer_id=$1',
+        'UPDATE cc.device_sync_state SET failure=NULL,failure_requested_by=NULL,telemetry_failure_requested_by=NULL WHERE customer_id=$1',
         [customer],
       );
       await migrator.query(

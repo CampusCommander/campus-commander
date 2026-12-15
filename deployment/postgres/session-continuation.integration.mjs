@@ -306,41 +306,37 @@ export async function qualifySessionContinuation({
     }
     return id;
   };
-  const userSyncState = async () =>
-    (
-      await sql('SELECT * FROM cc.user_sync_state WHERE customer_id=$1', [
-        customer,
-      ])
-    ).rows[0];
-  const requestUserSync = (actor, version) => {
-    const syncId = randomUUID();
-    jobs.push(syncId);
-    return answer(
-      runtime,
-      'SELECT cc.request_user_sync($1,$2,$3,$4,$5,$6) AS result',
-      [actor, version, customer, generation, syncId, randomUUID()],
-    );
-  };
-  /** A failed sync of the named person, through the request, claim, and finish functions. */
-  const failedSync = async (actor, version) => {
-    const syncId = randomUUID();
-    jobs.push(syncId);
-    const attempt = randomUUID();
+  /** One full user sync job, as the Refresh Users route starts it. */
+  const startUserSync = async (actor, version) => {
+    const jobId = randomUUID();
+    jobs.push(jobId);
     await answer(
       runtime,
-      'SELECT cc.request_user_sync($1,$2,$3,$4,$5,$6) AS result',
-      [actor, version, customer, generation, syncId, randomUUID()],
+      'SELECT cc.create_full_sync_job($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+      [
+        actor,
+        version,
+        customer,
+        jobId,
+        'userFullSync',
+        'job_execution',
+        randomUUID(),
+        null,
+      ],
     );
-    await answer(runtime, 'SELECT cc.claim_user_sync($1,$2,$3) AS result', [
-      customer,
-      syncId,
-      attempt,
-    ]);
-    return answer(
-      runtime,
-      'SELECT cc.finish_user_sync($1,$2,$3,$4) AS result',
-      [customer, syncId, attempt, 'network-failure'],
+    return jobId;
+  };
+  /** A failed full sync of the named person: one job with a failed execution. */
+  const failedSync = async (actor, version) => {
+    const jobId = await startUserSync(actor, version);
+    const executionId = randomUUID();
+    await sql(
+      `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,status,
+         folder_path,started_at,finished_at,failure,failure_count)
+       VALUES($1,$2,1,'start',$3,'failed',$4,clock_timestamp(),clock_timestamp(),'network-failure',1)`,
+      [executionId, jobId, `kestra-${executionId}`, `${jobId}/${executionId}`],
     );
+    return jobId;
   };
   const readUserSync = (actor, version) =>
     answer(runtime, 'SELECT cc.read_user_sync($1,$2) AS result', [
@@ -439,14 +435,18 @@ export async function qualifySessionContinuation({
         ]);
         // The base job rule of `cc.job_visible` reads the platform grants: the holder takes one.
         await grant(reader, 'jobs:read');
-        const failed = await failedSync(
-          b,
-          (await versionOf(b)).permission_version,
-        );
+        const bVersion = (await versionOf(b)).permission_version;
+        const failedJob = await failedSync(b, bVersion);
+        const failed = await readUserSync(b, bVersion);
         assert.equal(failed.failure, 'network-failure', JSON.stringify(failed));
-        const stored = await userSyncState();
-        assert.equal(stored.failure_requested_by, b);
-        assert.equal(stored.sync_id, null);
+        assert.equal(
+          (
+            await sql('SELECT requested_by FROM cc.jobs WHERE job_id=$1', [
+              failedJob,
+            ])
+          ).rows[0].requested_by,
+          b,
+        );
         // The state read hides the failure of B from a person without Job Read, and it keeps the
         // failure for a Job Read holder.
         const aVersion = (await versionOf(a)).permission_version;
@@ -457,30 +457,24 @@ export async function qualifySessionContinuation({
         const shown = await readUserSync(reader, readerVersion);
         assert.equal(shown.status, 'failed');
         assert.equal(shown.failure, 'network-failure', JSON.stringify(shown));
-        // The request of A answers the visible projection: the running sync holds no failure, and
-        // the request starts it.
-        const started = await requestUserSync(a, aVersion);
+        // The start of A answers the visible projection: the running sync holds no failure.
+        await startUserSync(a, aVersion);
+        const started = await readUserSync(a, aVersion);
         assert.equal(started.status, 'running', JSON.stringify(started));
         assert.equal(started.failure, null, JSON.stringify(started));
         assert.equal(started.customerId, customer);
         assert.equal(started.generation, generation);
-        // The stored failure of B stays until the new sync finishes, so the visible answer is the
-        // filter and not a cleared row.
-        assert.equal((await userSyncState()).failure, 'network-failure');
-        // A running sync answers a null failure under both projections, so the answer alone
-        // cannot tell the delivered RETURN from the unfiltered one. The function body is the
-        // guard: the request must return the visible projection of its actor.
-        const definition = (
-          await sql(
-            "SELECT pg_get_functiondef('cc.request_user_sync(uuid,integer,text,integer,uuid,uuid)'::regprocedure) AS body",
-          )
-        ).rows[0].body;
-        assert.match(
-          definition,
-          /RETURN cc\.visible_user_sync\(p_actor,p_version,p_customer\);\s*END;/,
+        // The failed execution of B stays until the new sync finishes, so the visible answer is
+        // the newest execution and not a cleared failure.
+        assert.equal(
+          (
+            await sql('SELECT failure FROM cc.job_executions WHERE job_id=$1', [
+              failedJob,
+            ])
+          ).rows[0].failure,
+          'network-failure',
         );
-        assert.doesNotMatch(definition, /RETURN cc\.user_sync_projection\(/);
-        return 'A and the reader read one failed state; A holds no failure; the request returns the visible projection';
+        return 'A and the reader read one failed state; A holds no failure; the start returns the visible state';
       },
     );
 

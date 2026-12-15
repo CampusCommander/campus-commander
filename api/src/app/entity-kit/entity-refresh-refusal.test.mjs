@@ -1,6 +1,7 @@
 /**
- * Review round 1, R9. The released `cc.create_entity_sync_job` and `cc.sync_job_targets` refused a
- * changed connection with SQLSTATE P0001 and DETAIL `connection-changed`, and the device and user
+ * Review round 1, R9. The released entity sync job function
+ * (`deployment/postgres/migrations/039-ou-scoped-access.sql:1684`) and `cc.sync_job_targets` refused
+ * a changed connection with SQLSTATE P0001 and DETAIL `connection-changed`, and the device and user
  * translators answer that pair 409 `connection-changed`. This file pins both translators at the
  * route-visible service boundary, so a later SQLSTATE change fails here.
  */
