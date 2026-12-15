@@ -667,8 +667,10 @@ Ruling 5: `POST api/access/org-units/refresh` starts the job and waits up to 30 
 The wait reads `cc.job_executions` at 250 ms and then every 1,500 ms.
 A job that does not end keeps running and the route answers `network-failure`.
 
-Ruling 6: one Redis claim per type and customer holds the job ID for 120 seconds.
+Ruling 6: one Redis claim per type and customer holds the job ID up to 120 seconds.
 A Refresh during a claim waits on the claimed job.
+A Refresh releases the claim when the execution ends.
+A timeout keeps the claim because the job is in flight.
 A stale read during a claim starts no second job.
 
 Ruling 7: a changed OrgUnit path starts one `deviceFullSync` job and one `userFullSync` job.
@@ -681,6 +683,8 @@ Ruling 8: the five refresh and tree answers keep their base schemas with no new 
 The Access refresh answer `state` is `granted` after a completed job.
 It is `denied` for `delegation-not-authorized` and `scope-mismatch`.
 It is `unavailable` for every other failure.
+A failed execution after the cached read answers its failure state.
+The device tree answers null `orgUnits` for that failure state.
 
 ## 8. Preview and staleness flow
 
