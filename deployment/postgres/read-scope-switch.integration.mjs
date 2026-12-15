@@ -139,6 +139,7 @@ export async function qualifyReadScopeSwitch({
   const collections = [];
   const assignments = [];
   const correlations = [];
+  const jobs = [];
   const categories = [];
   const quote = (name) => `"${String(name).replaceAll('"', '""')}"`;
   const sql = (text, values = []) => migrator.query(text, values);
@@ -889,6 +890,120 @@ export async function qualifyReadScopeSwitch({
             await sql('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]);
           }
         }
+      },
+    );
+
+    // The API refresh path: the scope filter answers the kept IDs in input order and their
+    // distinct paths, then the start stores the filtered count and paths in the job header
+    // (S1 design 3.1 row 4).
+    const refresh = async (actor, type, ids) => {
+      const targets = await answer(
+        runtime,
+        'SELECT cc.sync_job_targets($1,$2,$3,$4,$5) AS result',
+        [actor, ver(actor), customer, type, JSON.stringify(ids)],
+      );
+      const job = randomUUID();
+      jobs.push(job);
+      await answer(
+        runtime,
+        'SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS result',
+        [
+          actor,
+          ver(actor),
+          customer,
+          job,
+          type === 'device' ? 'deviceSync' : 'userSync',
+          'job_execution',
+          targets.ids.length,
+          targets.paths,
+          correlation(),
+          null,
+          null,
+        ],
+      );
+      return { job, targets };
+    };
+    const storedHeader = async (job) =>
+      (
+        await sql(
+          'SELECT target_count,target_org_unit_paths FROM cc.jobs WHERE job_id=$1',
+          [job],
+        )
+      ).rows[0];
+
+    await check(
+      'P5 the refresh keeps only in-scope IDs in order for both types',
+      async () => {
+        // The retained IDs are not in lexical order (S1 design 3.1 row 4).
+        const input = [
+          's1b7-dev-students',
+          's1b7-dev-jones',
+          's1b7-dev-smith',
+          's1b7-dev-root',
+        ];
+        const devices = await refresh(tech, 'device', input);
+        assert.deepEqual(devices.targets.ids, [
+          's1b7-dev-students',
+          's1b7-dev-smith',
+        ]);
+        const deviceHeader = await storedHeader(devices.job);
+        assert.equal(deviceHeader.target_count, 2);
+        assert.deepEqual(deviceHeader.target_org_unit_paths, [
+          '/Schools/Smith',
+          '/Schools/Smith/Students',
+        ]);
+        const users = [
+          's1b7-user-students',
+          's1b7-user-jones',
+          's1b7-user-smith',
+          's1b7-user-root',
+        ];
+        const userSync = await refresh(tech, 'user', users);
+        assert.deepEqual(userSync.targets.ids, [
+          's1b7-user-students',
+          's1b7-user-smith',
+        ]);
+        const userHeader = await storedHeader(userSync.job);
+        assert.equal(userHeader.target_count, 2);
+        assert.deepEqual(userHeader.target_org_unit_paths, [
+          '/Schools/Smith',
+          '/Schools/Smith/Students',
+        ]);
+      },
+    );
+
+    await check(
+      'P5 the refresh keeps only the IDs on the path of its own read action',
+      async () => {
+        // The split reader holds devices:read on Smith and users:read on Jones
+        // (S1 design 3.1 row 4). Each type keeps the IDs of its own action alone.
+        const devices = await refresh(split, 'device', [
+          's1b7-dev-jones',
+          's1b7-dev-smith',
+        ]);
+        assert.deepEqual(devices.targets.ids, ['s1b7-dev-smith']);
+        assert.equal((await storedHeader(devices.job)).target_count, 1);
+        const users = await refresh(split, 'user', [
+          's1b7-user-jones',
+          's1b7-user-smith',
+        ]);
+        assert.deepEqual(users.targets.ids, ['s1b7-user-jones']);
+        assert.equal((await storedHeader(users.job)).target_count, 1);
+      },
+    );
+
+    await check(
+      'P5 an all-out-of-scope list refuses and coverage all keeps every ID',
+      async () => {
+        const out = ['s1b7-dev-jones', 's1b7-dev-root'];
+        await rejects(refresh(tech, 'device', out), {
+          code: '42501',
+          message: 'Device read authority is required.',
+        });
+        const all = ['s1b7-dev-jones', 's1b7-dev-smith', 's1b7-dev-root'];
+        const { job, targets } = await refresh(assetAdmin, 'device', all);
+        assert.deepEqual(targets.ids, all);
+        assert.equal((await storedHeader(job)).target_count, all.length);
       },
     );
 
@@ -1743,6 +1858,10 @@ export async function qualifyReadScopeSwitch({
       },
     );
   } finally {
+    for (const job of jobs)
+      await sql('DELETE FROM cc.jobs WHERE job_id=$1', [job]).catch(
+        () => undefined,
+      );
     if (assignments.length)
       await sql(
         'DELETE FROM cc.access_assignments WHERE assignment_id=ANY($1::uuid[])',
