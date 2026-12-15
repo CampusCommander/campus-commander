@@ -396,16 +396,14 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           }),
           '23514',
         );
-        await rejectCode(
-          insert({
+        const allRejected = await insert({
             status: 'completed-with-errors',
             started_at: new Date(),
             finished_at: new Date(),
             success_count: 0,
             failure_count: 1,
-          }),
-          '23514',
-        );
+          });
+        assert.ok(allRejected);
         await rejectCode(
           insert({ status: 'cancelled', finished_at: new Date() }),
           '23514',
@@ -486,29 +484,33 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         await batch();
         await rejectCode(batch({ batch: -1 }), '23514');
         await rejectCode(batch({ batch: 1, item_count: 0 }), '23514');
-        await rejectCode(
-          batch({
-            batch: 1,
-            status: 'succeeded',
-            attempt: 0,
-            success_count: 1,
-          }),
-          '23514',
-        );
-        await rejectCode(
-          batch({ batch: 1, success_count: 2, failure_count: 1 }),
-          '23514',
-        );
-        await rejectCode(batch({ batch: 1, status: 'running' }), '23514');
         await batch({
           batch: 1,
+          status: 'succeeded',
+          attempt: 0,
+          success_count: 1,
+        });
+        await batch({
+          batch: 2,
+          status: 'succeeded',
+          attempt: 0,
+          success_count: 0,
+          failure_count: 0,
+        });
+        await rejectCode(
+          batch({ batch: 3, success_count: 2, failure_count: 1 }),
+          '23514',
+        );
+        await rejectCode(batch({ batch: 3, status: 'running' }), '23514');
+        await batch({
+          batch: 3,
           status: 'succeeded',
           attempt: 0,
           success_count: 2,
           failure_count: 0,
         });
         await rejectCode(
-          batch({ batch: 2, step_name: 'no-such-step' }),
+          batch({ batch: 4, step_name: 'no-such-step' }),
           '23503',
         );
       },
@@ -1927,15 +1929,41 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           '22023',
         );
         await rejectCode(
-          finalizeExecution(third.executionId, 'completed-with-errors', 0, 2),
-          '22023',
-        );
-        await rejectCode(
           finalizeExecution(third.executionId, 'completed-with-errors', 2, 0),
           '22023',
         );
+        const allRejectedJob = await makeJob();
+        const allRejected = await createExecution(allRejectedJob, {
+          kestra: `kestra-${randomUUID()}`,
+          steps: ['split'],
+        });
+        await startStep(allRejected.executionId, 'split');
+        await finishStep(allRejected.executionId, 'split', 'failed');
+        const rejectedAnswer = await finalizeExecution(
+          allRejected.executionId,
+          'completed-with-errors',
+          0,
+          2,
+        );
+        assert.equal(rejectedAnswer.outcome, 'done');
+        const storedRejected = await adminRow(
+          'SELECT status,success_count,failure_count FROM cc.job_executions WHERE execution_id=$1',
+          [allRejected.executionId],
+        );
+        assert.deepEqual(storedRejected, {
+          status: 'completed-with-errors',
+          success_count: 0,
+          failure_count: 2,
+        });
+        const fourthJob = await makeJob();
+        const fourth = await createExecution(fourthJob, {
+          kestra: `kestra-${randomUUID()}`,
+          steps: ['split'],
+        });
+        await startStep(fourth.executionId, 'split');
+        await finishStep(fourth.executionId, 'split', 'succeeded');
         await rejectCode(
-          finalizeExecution(third.executionId, 'failed', 0, 1, 'not-a-code'),
+          finalizeExecution(fourth.executionId, 'failed', 0, 1, 'not-a-code'),
           '22023',
         );
       },
@@ -2801,6 +2829,19 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             start_permissions: ['devices:read'],
             cancel_permission: 'jobs:manage',
             coverage_action: 'devices:read',
+          },
+          {
+            type: 'deviceImportValidate',
+            kind: 'device-import',
+            entity_type: 'device',
+            display_prefix: 'IMP',
+            start_permissions: [
+              'devices:read',
+              'devices:write',
+              'devices:bulk-actions',
+            ],
+            cancel_permission: 'jobs:manage',
+            coverage_action: null,
           },
           {
             type: 'deviceStatus',
