@@ -164,9 +164,11 @@ function arrange({
   header,
   jobsAnswer = detail,
   counts: countsAnswer = null,
+  itemReads,
 } = {}) {
   const calls = [];
   const jobsCalls = [];
+  const executionCalls = [];
   const jobs = {
     header: async (...args) => {
       jobsCalls.push(['header', ...args]);
@@ -219,10 +221,34 @@ function arrange({
       return operation;
     },
   };
+  // The new-model reads of a job with an item map entry (slice 10b). They record in their own
+  // list, so the released-read assertions of the tests above stay exact.
+  const executionReads = {
+    detail: async (...args) => {
+      executionCalls.push(['detail', ...args]);
+      return detail;
+    },
+    operations: async (...args) => {
+      executionCalls.push(['operations', ...args]);
+      return { operations: [], nextCursor: null };
+    },
+    reconcile: async (...args) => {
+      executionCalls.push(['reconcile', ...args]);
+      return operation;
+    },
+  };
   return {
-    switch: new JobRouteSwitch({ jobs, reads, batchCancel, batchReconcile }),
+    switch: new JobRouteSwitch({
+      jobs,
+      reads,
+      batchCancel,
+      batchReconcile,
+      executionReads,
+      ...(itemReads === undefined ? {} : { itemReads }),
+    }),
     calls,
     jobsCalls,
+    executionCalls,
   };
 }
 
@@ -523,4 +549,133 @@ test('the activity route reads one list for every job', async () => {
   assert.deepEqual(answer, activity);
   assert.deepEqual(calls, [['activity', session, CUSTOMER]]);
   assert.deepEqual(jobsCalls, []);
+});
+
+test('a new-model job with an item map entry sends the detail and the page to the execution reads', async () => {
+  const {
+    switch: routes,
+    calls,
+    jobsCalls,
+    executionCalls,
+  } = arrange({
+    // A new-model job holds a type and no batch count.
+    header: { type: 'deviceUpdate', batch_count: null },
+  });
+
+  const answer = await routes.detail(session, CUSTOMER, DISPLAY, {});
+  assert.deepEqual(answer, detail);
+  const page = await routes.operations(
+    session,
+    CUSTOMER,
+    DISPLAY,
+    true,
+    '1:1',
+    10,
+    [2, 3],
+  );
+  assert.deepEqual(page, { operations: [], nextCursor: null });
+
+  assert.deepEqual(executionCalls, [
+    ['detail', session, CUSTOMER, DISPLAY, {}],
+    ['operations', session, CUSTOMER, DISPLAY, true, '1:1', 10, [2, 3]],
+  ]);
+  assert.deepEqual(calls, []);
+  // The released read answers neither route for this job.
+  assert.deepEqual(
+    jobsCalls.map(([name]) => name),
+    ['header', 'header'],
+  );
+});
+
+test('a new-model job without an item map entry keeps the released detail and page', async () => {
+  const {
+    switch: routes,
+    jobsCalls,
+    executionCalls,
+  } = arrange({
+    header: { type: 'deviceExport', batch_count: null },
+  });
+
+  await routes.detail(session, CUSTOMER, DISPLAY, {});
+  const page = await routes.operations(session, CUSTOMER, DISPLAY);
+  assert.deepEqual(page, { operations: [], nextCursor: null });
+  assert.deepEqual(executionCalls, []);
+  assert.deepEqual(
+    jobsCalls.map(([name]) => name),
+    // A new-model job without an entry answers the empty page of slice 10a.
+    ['header', 'detail', 'header'],
+  );
+});
+
+test('a pipeline job of an item type keeps the pipeline table', async () => {
+  const {
+    switch: routes,
+    calls,
+    executionCalls,
+  } = arrange({
+    header: { type: 'deviceUpdate', batch_count: 2 },
+  });
+
+  await routes.detail(session, CUSTOMER, DISPLAY, {});
+  assert.deepEqual(
+    calls.map(([name]) => name),
+    ['detail'],
+  );
+  assert.deepEqual(executionCalls, []);
+});
+
+test('the item map is a parameter, so another family routes its own type', async () => {
+  const {
+    switch: routes,
+    jobsCalls,
+    executionCalls,
+  } = arrange({
+    header: { type: 'deviceImport' },
+    itemReads: {
+      deviceImport: { kind: 'command', steps: ['issueCommands'], evidence: [] },
+    },
+  });
+
+  await routes.detail(session, CUSTOMER, DISPLAY, {});
+  await routes.operations(session, CUSTOMER, DISPLAY);
+  assert.deepEqual(
+    executionCalls.map(([name]) => name),
+    ['detail', 'operations'],
+  );
+  assert.deepEqual(
+    jobsCalls.map(([name]) => name),
+    ['header', 'header'],
+  );
+});
+
+test('a new-model job with an item map entry hands Reconcile to the execution read', async () => {
+  const {
+    switch: routes,
+    calls,
+    jobsCalls,
+    executionCalls,
+  } = arrange({
+    header: { type: 'deviceUpdate', batch_count: null },
+  });
+  const authorize = async () => undefined;
+  const orchestration = { startDeviceUpdateReconcile: async () => 'flow' };
+
+  await routes.reconcile(
+    session,
+    CUSTOMER,
+    DISPLAY,
+    7,
+    CORRELATION,
+    orchestration,
+    authorize,
+  );
+
+  assert.deepEqual(executionCalls, [
+    ['reconcile', session, CUSTOMER, DISPLAY, 7, CORRELATION, authorize],
+  ]);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(
+    jobsCalls.map(([name]) => name),
+    ['header'],
+  );
 });

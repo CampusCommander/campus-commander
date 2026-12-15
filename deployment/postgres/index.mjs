@@ -147,7 +147,8 @@ export async function loadMigrations() {
       '046-export-jobs',
       '046-job-schedules',
       '046-full-sync-jobs',
-      '047-job-schedule-runs',
+      '047-job-execution-detail',
+      '048-job-schedule-runs',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -638,6 +639,14 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.read_export_execution(uuid,integer,text,text,integer),
         cc.abandon_job(uuid,integer,text,uuid) TO ${role}`);
     }
+    if (migrations.some(({ id }) => id === '047-job-execution-detail')) {
+      // The item load of the new execution model (design section 9, rule J17, slice 10b). Only the
+      // two SECURITY DEFINER functions write the load rows and the item rows, so the runtime role
+      // takes no table grant. `cc.expire_job_details` keeps the 036 grant through CREATE OR REPLACE.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.begin_execution_detail_load(text,uuid,text[]),
+        cc.replace_execution_detail_batch(uuid,uuid,integer,text,jsonb) TO ${role}`);
+    }
     if (migrations.some(({ id }) => id === '046-job-schedules')) {
       // Design section 14 slice 11a. The runtime role reads the customer time zone, saves it as a
       // platform administrator, and reads and writes one job schedule through the functions. It
@@ -653,7 +662,7 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.set_job_schedule_enabled(uuid,integer,text,text,boolean,uuid),
         cc.delete_job_schedule(uuid,integer,text,text,uuid) TO ${role}`);
     }
-    if (migrations.some(({ id }) => id === '047-job-schedule-runs')) {
+    if (migrations.some(({ id }) => id === '048-job-schedule-runs')) {
       // Slice 11b Rulings 1, 2, 4, 7, 8, and 11. The worker gate claims one schedule trigger, the
       // worker `begin` reads the revalidated run, and the API startup ensures the two system
       // schedules. The runtime role holds no direct grant on `cc.job_schedules` or the reserved
