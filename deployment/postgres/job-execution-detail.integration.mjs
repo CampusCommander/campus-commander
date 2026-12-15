@@ -331,7 +331,8 @@ export async function qualifyJobExecutionDetail({
           },
         },
         { 'device-4': { annotatedLocation: { before: '/A', requested: '/D' } } },
-        { 'device-missing': { annotatedLocation: { before: '/A', requested: '/E' } } },
+        { 'device-5': { annotatedLocation: { before: '/A', requested: '/E' } } },
+        { 'device-missing': { annotatedLocation: { before: '/A', requested: '/F' } } },
       ],
     },
     jobId,
@@ -679,11 +680,11 @@ export async function qualifyJobExecutionDetail({
     await check(
       'G2 and G3: a terminal execution loads results.json with the contract rows across a batch boundary',
       async () => {
-        const { jobId, displayId } = await makeJob();
+        const { jobId, displayId } = await makeJob({ target: 6 });
         const executionId = await makeExecution(jobId, {
           status: 'completed-with-errors',
           success: 3,
-          failure: 2,
+          failure: 3,
         });
         await makeStep(executionId, 'updateApiData', 0, 3);
         const { root, store } = await makeRoot();
@@ -715,6 +716,7 @@ export async function qualifyJobExecutionDetail({
             ],
             failure: [
               { 'device-4': { error: 'unknown' } },
+              { 'device-5': { error: 'expired' } },
               {
                 'device-missing': {
                   error: 'device-not-found',
@@ -759,7 +761,8 @@ export async function qualifyJobExecutionDetail({
             [3, 1, 1, 'annotatedLocation', 'succeeded'],
             [3, 4, 1, 'notes', 'succeeded'],
             [4, 1, 1, 'annotatedLocation', 'unknown'],
-            [5, 1, 2, 'annotatedLocation', 'failed'],
+            [5, 1, 2, 'annotatedLocation', 'expired'],
+            [6, 1, 2, 'annotatedLocation', 'failed'],
           ],
         );
         // The current device row supplies the serial number and the OrgUnit path (Ruling 5).
@@ -768,12 +771,13 @@ export async function qualifyJobExecutionDetail({
         assert.equal(rows[0].observed_value, '/B');
         assert.equal(rows[0].verified_by, 'read-back');
         assert.equal(rows[4].reason, 'unknown');
-        assert.equal(rows[5].reason, 'device-not-found');
-        assert.equal(rows[5].google_status, 404);
-        assert.equal(rows[5].google_reason, 'notFound');
+        assert.equal(rows[5].reason, 'expired');
+        assert.equal(rows[6].reason, 'device-not-found');
+        assert.equal(rows[6].google_status, 404);
+        assert.equal(rows[6].google_reason, 'notFound');
         // A device that holds no row answers the empty serial number and the root path.
-        assert.equal(rows[5].serial_number, '');
-        assert.equal(rows[5].org_unit_path, '/');
+        assert.equal(rows[6].serial_number, '');
+        assert.equal(rows[6].org_unit_path, '/');
 
         // The operation IDs of the contract hold the jobConfig position and the field.
         for (const row of rows) {
@@ -788,33 +792,30 @@ export async function qualifyJobExecutionDetail({
         }
 
         // The operations page answers the same rows, and its cursor pages them.
-        const base = baseDetail(displayId, 'update-device-annotations', 5);
+        const base = baseDetail(displayId, 'update-device-annotations', 6);
         const readsApi = makeReads({ loader, base });
         const first = await readsApi.operations(session, customer, displayId, false, undefined, 2);
         assert.deepEqual(
           first.operations.map((row) => row.operationId),
           [`${displayId}-1-annotatedLocation`, `${displayId}-2-notes`],
         );
-        const second = await readsApi.operations(
-          session,
-          customer,
-          displayId,
-          false,
-          first.nextCursor,
-          2,
-        );
-        const third = await readsApi.operations(
-          session,
-          customer,
-          displayId,
-          false,
-          second.nextCursor,
-          2,
-        );
+        const paged = [...first.operations];
+        let cursor = first.nextCursor;
+        while (cursor !== null) {
+          const page = await readsApi.operations(
+            session,
+            customer,
+            displayId,
+            false,
+            cursor,
+            2,
+          );
+          paged.push(...page.operations);
+          cursor = page.nextCursor;
+          assert.ok(paged.length <= 20, 'the cursor pages once per row');
+        }
         assert.deepEqual(
-          [...first.operations, ...second.operations, ...third.operations].map(
-            (row) => row.operationId,
-          ),
+          paged.map((row) => row.operationId),
           [
             `${displayId}-1-annotatedLocation`,
             `${displayId}-2-notes`,
@@ -822,14 +823,14 @@ export async function qualifyJobExecutionDetail({
             `${displayId}-3-notes`,
             `${displayId}-4-annotatedLocation`,
             `${displayId}-5-annotatedLocation`,
+            `${displayId}-6-annotatedLocation`,
           ],
         );
-        assert.equal(third.nextCursor, null);
         // The attention filter keeps the failed, unknown, and expired outcomes.
         const attention = await readsApi.operations(session, customer, displayId, true);
         assert.deepEqual(
           attention.operations.map((row) => row.outcome),
-          ['unknown', 'failed'],
+          ['unknown', 'expired', 'failed'],
         );
         // The numbers filter keeps one operation and all of its field rows.
         const numbered = await readsApi.operations(
@@ -855,12 +856,12 @@ export async function qualifyJobExecutionDetail({
             detail.progress.unknown,
             detail.progress.pending,
           ],
-          [5, 3, 1, 1, 0],
+          [6, 3, 1, 1, 0],
         );
         assert.equal(detail.latestActivity.failed.count, 1);
         assert.deepEqual(
           detail.latestActivity.failed.operations.map((row) => row.operationId),
-          [`${displayId}-5-annotatedLocation`],
+          [`${displayId}-6-annotatedLocation`],
         );
         assert.equal(detail.latestActivity.failed.operations[0].outcomeReason, 'device-not-found');
         assert.deepEqual(
