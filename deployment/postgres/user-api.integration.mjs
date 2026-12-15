@@ -97,6 +97,11 @@ export async function qualifyUserApi({
   const platform = await createPrincipal('platform', [
     ['users:read', { kind: 'platform' }],
   ]);
+  await migrator.query(
+    `INSERT INTO cc.user_sync_state(customer_id,generation,observed_at,user_count)
+     VALUES($1,$2,clock_timestamp(),0) ON CONFLICT(customer_id) DO NOTHING`,
+    [customer, generation],
+  );
   const waitForLock = async (pid) => {
     let blockers = [];
     for (let attempt = 0; attempt < 400; attempt++) {
