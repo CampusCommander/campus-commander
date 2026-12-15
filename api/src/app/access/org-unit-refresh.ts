@@ -103,13 +103,16 @@ export class OrgUnitRefresh {
             outcome.failure ?? (outcome.timedOut ? 'network-failure' : null),
           );
     const hierarchy: OrgUnitHierarchy =
-      cached.hierarchy ??
-      ({
-        revision: 0,
-        refreshedAt: null,
-        unitCount: 0,
-        failure: failureCode,
-      } as OrgUnitHierarchy);
+      cached.hierarchy === null
+        ? ({
+            revision: 0,
+            refreshedAt: null,
+            unitCount: 0,
+            failure: failureCode,
+          } as OrgUnitHierarchy)
+        : failureCode === null
+          ? cached.hierarchy
+          : { ...cached.hierarchy, failure: failureCode };
     // Step 5: granted after a completed job, denied for the two grant failures, else unavailable.
     const state =
       outcome.status === 'completed'

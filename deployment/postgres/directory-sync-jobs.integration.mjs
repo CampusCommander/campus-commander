@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 
 /**
- * Job execution slice 7c1: the `orgUnitSync` job type of migration 047, the multi-action admission
+ * Job execution slice 7c1: the `orgUnitSync` job type of migration 048, the multi-action admission
  * column `cc.coverage_any_actions` of `cc.create_job` (eng-lead ruling of 2026-12-15), and
  * `cc.apply_org_unit_sync`.
  *
@@ -14,6 +14,7 @@ import { randomUUID } from 'node:crypto';
  * D5  a replaced connection refuses the apply and writes nothing
  * D6  an invalid request or tree raises 22023 and writes nothing
  * D7  the runtime role executes the function and PUBLIC and another role hold no grant
+ * D8  a changed baseline is refused and a retried job read replays its accepted decision
  */
 export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
   const results = [];
@@ -261,13 +262,26 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
       )
     ).now;
 
-  const apply = async (jobId, units, when, customerId = customer) =>
-    call('SELECT cc.apply_org_unit_sync($1,$2,$3,$4::timestamptz) AS result', [
-      customerId,
-      jobId,
-      JSON.stringify(units),
-      when,
-    ]);
+  const apply = async (
+    jobId,
+    units,
+    when,
+    customerId = customer,
+    baselineFingerprint,
+  ) => {
+    const fingerprint =
+      baselineFingerprint ??
+      (
+        await adminRow(
+          'SELECT cc.org_unit_tree_fingerprint($1) AS fingerprint',
+          [customerId],
+        )
+      ).fingerprint;
+    return call(
+      'SELECT cc.apply_org_unit_sync($1,$2,$3,$4::timestamptz,$5) AS result',
+      [customerId, jobId, JSON.stringify(units), when, fingerprint],
+    );
+  };
 
   const unit = (orgUnitId, name, orgUnitPath, parentOrgUnitId) => ({
     orgUnitId,
@@ -599,11 +613,12 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
       await grant(actor, 'platform-users:manage');
       const job = await start(actor);
       await rejectCode(
-        call('SELECT cc.apply_org_unit_sync($1,$2,$3,$4) AS result', [
+        call('SELECT cc.apply_org_unit_sync($1,$2,$3,$4,$5) AS result', [
           customer,
           job.jobId,
           JSON.stringify(tree),
           null,
+          'missing',
         ]),
         '22023',
       );
@@ -625,18 +640,105 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
   );
 
   await check(
+    'D8: a changed baseline is refused and a retried job read replays its accepted decision',
+    async () => {
+      const actor = await principal('replay');
+      await grant(actor, 'platform-users:manage');
+      const job = await start(actor);
+      const at = await readAt(2000);
+      const baseline = (
+        await adminRow(
+          'SELECT cc.org_unit_tree_fingerprint($1) AS fingerprint',
+          [customer],
+        )
+      ).fingerprint;
+      assert.match(baseline, /^[0-9a-f]{64}$/);
+      const stale = await apply(job.jobId, tree, at, customer, '0'.repeat(64));
+      assert.equal(stale.applied, false);
+      assert.equal(stale.baselineChanged, true);
+      const noUnits = await adminRow(
+        'SELECT count(*)::int AS n FROM cc.org_units WHERE customer_id=$1 AND org_unit_id=ANY($2::text[])',
+        [customer, [rootId, childId]],
+      );
+      assert.equal(noUnits.n, 0);
+      const none = await adminRow(
+        'SELECT count(*)::int AS n FROM cc.org_unit_sync_applies WHERE job_id=$1',
+        [job.jobId],
+      );
+      assert.equal(none.n, 0);
+      const accepted = await apply(job.jobId, tree, at, customer, baseline);
+      assert.equal(accepted.applied, true);
+      assert.equal(accepted.baselineFingerprint, baseline);
+      // A newer read advances the stored tree; the retried old job read still replays its decision.
+      const other = await start(actor);
+      const later = await readAt(9000);
+      const otherAnswer = await apply(other.jobId, tree, later);
+      assert.equal(otherAnswer.applied, true);
+      const retry = await apply(job.jobId, tree, at, customer, '0'.repeat(64));
+      assert.equal(retry.applied, true);
+      assert.equal(retry.pathChanged, accepted.pathChanged);
+      assert.equal(retry.baselineFingerprint, baseline);
+      const applies = await admin(
+        'SELECT job_id,baseline_fingerprint,path_changed FROM cc.org_unit_sync_applies WHERE job_id=$1',
+        [job.jobId],
+      );
+      assert.deepEqual(applies, [
+        {
+          job_id: job.jobId,
+          baseline_fingerprint: baseline,
+          path_changed: accepted.pathChanged,
+        },
+      ]);
+      const columns = await admin(
+        `SELECT column_name FROM information_schema.columns
+          WHERE table_schema='cc' AND table_name='org_unit_sync_applies' ORDER BY column_name`,
+      );
+      assert.deepEqual(
+        columns.map((column) => column.column_name),
+        [
+          'applied_at',
+          'baseline_fingerprint',
+          'customer_id',
+          'job_id',
+          'path_changed',
+          'read_at',
+        ],
+      );
+      // The hash covers a path change.
+      await admin(
+        'UPDATE cc.org_units SET org_unit_path=$3 WHERE customer_id=$1 AND org_unit_id=$2',
+        [customer, rootId, `${rootPath}-moved`],
+      );
+      const changed = (
+        await adminRow(
+          'SELECT cc.org_unit_tree_fingerprint($1) AS fingerprint',
+          [customer],
+        )
+      ).fingerprint;
+      assert.notEqual(changed, baseline);
+    },
+  );
+
+  await check(
     'D7: the runtime role executes the function and PUBLIC and another role hold no grant',
     async () => {
       for (const [role, signature, allowed] of [
-        ['cc-app', 'cc.apply_org_unit_sync(text,uuid,jsonb,timestamptz)', true],
+        ['cc-app', 'cc.org_unit_tree_fingerprint(text)', true],
+        ['public', 'cc.org_unit_tree_fingerprint(text)', false],
+        ['cc-kestra', 'cc.org_unit_tree_fingerprint(text)', false],
+        [
+          'cc-app',
+          'cc.apply_org_unit_sync(text,uuid,jsonb,timestamptz,text)',
+          true,
+        ],
         [
           'public',
-          'cc.apply_org_unit_sync(text,uuid,jsonb,timestamptz)',
+          'cc.apply_org_unit_sync(text,uuid,jsonb,timestamptz,text)',
           false,
         ],
         [
           'cc-kestra',
-          'cc.apply_org_unit_sync(text,uuid,jsonb,timestamptz)',
+          'cc.apply_org_unit_sync(text,uuid,jsonb,timestamptz,text)',
           false,
         ],
         [
@@ -651,6 +753,10 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
         );
         assert.equal(row.allowed, allowed, `${role} on ${signature}`);
       }
+      const table = await adminRow(
+        "SELECT has_table_privilege('cc-app','cc.org_unit_sync_applies','SELECT') AS allowed",
+      );
+      assert.equal(table.allowed, false, 'cc-app holds no table grant');
       const column = await adminRow(
         `SELECT 1 AS present FROM information_schema.columns
           WHERE table_schema='cc' AND table_name='job_type_kinds' AND column_name='coverage_any_actions'`,

@@ -6081,6 +6081,235 @@ test('a refused follow-up create creates nothing and keeps the finalize answer',
   );
 });
 
+test('a config write failure propagates from finalize and the retry repairs the follow-up configs (R2)', async () => {
+  const run = await followUpScenario({
+    followUps: () => [{ type: 'deviceFullSync' }, { type: 'userFullSync' }],
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'updateApiData', 0, 0);
+  await batchCall(run, executionId, 'updateEntityCache', 0, 0);
+  const deviceId = expectedFollowUpId(executionId, 'deviceFullSync');
+  const userId = expectedFollowUpId(executionId, 'userFullSync');
+  const originalWrite = run.store.writeJson.bind(run.store);
+  let configFaults = 0;
+  run.store.writeJson = async (path, value, cap) => {
+    if (
+      path.endsWith('/jobConfig.json') &&
+      value &&
+      value.type === 'deviceFullSync' &&
+      configFaults++ === 0
+    )
+      throw Object.assign(new Error('one config storage failure'), {
+        code: 'EIO',
+      });
+    return originalWrite(path, value, cap);
+  };
+  const firstError = await refusal(finalizeRun(run, executionId));
+  assert.equal(firstError.statusCode, 503);
+  // The parent's stored terminal result exists and stays unchanged across the retry.
+  const resultsBefore = await run.store.readJson(
+    resultsPath(run.jobId, executionId),
+    1_000_000,
+  );
+  assert.equal(resultsBefore.status, 'completed');
+  assert.equal(run.database.executions.get(executionId).status, 'completed');
+  assert.equal(run.database.jobs.has(deviceId), true);
+  assert.equal(await run.store.exists(jobConfigPath(deviceId)), false);
+  const answer = await finalizeRun(run, executionId);
+  assert.equal(answer.status, 'completed');
+  assert.deepEqual(answer.followUpJobIds, [deviceId, userId]);
+  assert.equal(await run.store.exists(jobConfigPath(deviceId)), true);
+  assert.equal(await run.store.exists(jobConfigPath(userId)), true);
+  const resultsAfter = await run.store.readJson(
+    resultsPath(run.jobId, executionId),
+    1_000_000,
+  );
+  assert.deepEqual(resultsAfter, resultsBefore);
+  const creates = run.followUpCalls.filter((call) => call.kind === 'create');
+  assert.equal(
+    creates.filter((call) => call.values[4] === 'deviceFullSync').length,
+    1,
+  );
+  assert.equal(
+    creates.filter((call) => call.values[4] === 'userFullSync').length,
+    1,
+  );
+});
+
+test('a lost create answer reconciles by deterministic ID and verifies the config (R2)', async () => {
+  const run = await followUpScenario({
+    followUps: () => [{ type: 'deviceFullSync' }, { type: 'userFullSync' }],
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'updateApiData', 0, 0);
+  await batchCall(run, executionId, 'updateEntityCache', 0, 0);
+  const deviceId = expectedFollowUpId(executionId, 'deviceFullSync');
+  const userId = expectedFollowUpId(executionId, 'userFullSync');
+  const originalQuery = run.database.query.bind(run.database);
+  let createFaults = 0;
+  run.database.query = async (text, values = []) => {
+    const answer = await originalQuery(text, values);
+    if (
+      /cc\.create_full_sync_job\(/.test(text) &&
+      values[4] === 'deviceFullSync' &&
+      createFaults++ === 0
+    )
+      throw Object.assign(new Error('accepted create answer lost'), {
+        code: 'ECONNRESET',
+      });
+    return answer;
+  };
+  const answer = await finalizeRun(run, executionId);
+  assert.equal(answer.status, 'completed');
+  assert.deepEqual(answer.followUpJobIds, [deviceId, userId]);
+  assert.equal(run.database.jobs.has(deviceId), true);
+  assert.equal(await run.store.exists(jobConfigPath(deviceId)), true);
+  assert.equal(await run.store.exists(jobConfigPath(userId)), true);
+  const config = await run.store.readJson(jobConfigPath(deviceId), 1_000_000);
+  assert.equal(config.type, 'deviceFullSync');
+  assert.equal(config.jobId, deviceId);
+  assert.equal(config.customerId, run.customerId);
+});
+
+test('a unique violation recovers only with an existing verified child row (R2)', async () => {
+  const recovered = await followUpScenario();
+  const { executionId } = await beginRun(recovered);
+  await splitRun(recovered, executionId);
+  await batchCall(recovered, executionId, 'updateApiData', 0, 0);
+  await batchCall(recovered, executionId, 'updateEntityCache', 0, 0);
+  const deviceId = expectedFollowUpId(executionId, 'deviceFullSync');
+  const originalQuery = recovered.database.query.bind(recovered.database);
+  let fault = 0;
+  recovered.database.query = async (text, values = []) => {
+    const answer = await originalQuery(text, values);
+    if (/cc\.create_full_sync_job\(/.test(text) && fault++ === 0)
+      throw Object.assign(new Error('duplicate'), { code: '23505' });
+    return answer;
+  };
+  const answer = await finalizeRun(recovered, executionId);
+  assert.deepEqual(answer.followUpJobIds, [deviceId]);
+  assert.equal(await recovered.store.exists(jobConfigPath(deviceId)), true);
+
+  const missing = await followUpScenario();
+  const second = await beginRun(missing);
+  await splitRun(missing, second.executionId);
+  await batchCall(missing, second.executionId, 'updateApiData', 0, 0);
+  await batchCall(missing, second.executionId, 'updateEntityCache', 0, 0);
+  const before = missing.database.query.bind(missing.database);
+  missing.database.query = async (text, values = []) => {
+    if (/cc\.create_full_sync_job\(/.test(text))
+      throw Object.assign(new Error('duplicate without row'), {
+        code: '23505',
+      });
+    return before(text, values);
+  };
+  const refused = await refusal(finalizeRun(missing, second.executionId));
+  assert.equal(refused.statusCode, 503);
+});
+
+test('a follow-up hook read failure propagates and a retry keeps the parent result (R2)', async () => {
+  let fail = true;
+  const run = await followUpScenario({
+    followUps: async () => {
+      if (fail)
+        throw Object.assign(new Error('hook read failed'), { code: 'EIO' });
+      return [];
+    },
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'updateApiData', 0, 0);
+  await batchCall(run, executionId, 'updateEntityCache', 0, 0);
+  const refused = await refusal(finalizeRun(run, executionId));
+  assert.equal(refused.statusCode, 503);
+  const results = await run.store.readJson(
+    resultsPath(run.jobId, executionId),
+    1_000_000,
+  );
+  assert.equal(results.status, 'completed');
+  fail = false;
+  const answer = await finalizeRun(run, executionId);
+  assert.equal(answer.status, 'completed');
+  assert.deepEqual(answer.followUpJobIds, []);
+  assert.equal(
+    run.followUpCalls.filter((call) => call.kind === 'create').length,
+    0,
+  );
+});
+
+test('row and origin read failures propagate from finalize without dropping follow-ups (R2)', async () => {
+  for (const selector of [
+    'requested_by::text',
+    'JOIN cc.application_principals',
+  ]) {
+    const run = await followUpScenario();
+    const { executionId } = await beginRun(run);
+    await splitRun(run, executionId);
+    await batchCall(run, executionId, 'updateApiData', 0, 0);
+    await batchCall(run, executionId, 'updateEntityCache', 0, 0);
+    const derived = expectedFollowUpId(executionId, 'deviceFullSync');
+    const originalQuery = run.database.query.bind(run.database);
+    let faults = 0;
+    run.database.query = async (text, values = []) => {
+      if (text.includes(selector) && faults++ === 0)
+        throw Object.assign(new Error('read failure'), { code: 'EIO' });
+      return originalQuery(text, values);
+    };
+    const refused = await refusal(finalizeRun(run, executionId));
+    assert.equal(refused.statusCode, 503, selector);
+    const results = await run.store.readJson(
+      resultsPath(run.jobId, executionId),
+      1_000_000,
+    );
+    assert.equal(results.status, 'completed', selector);
+    const answer = await finalizeRun(run, executionId);
+    assert.equal(answer.status, 'completed', selector);
+    assert.deepEqual(answer.followUpJobIds, [derived], selector);
+    assert.equal(
+      await run.store.exists(jobConfigPath(derived)),
+      true,
+      selector,
+    );
+  }
+});
+
+test('an existing-row config failure propagates and retry repairs and verifies it (R2)', async () => {
+  const run = await followUpScenario();
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'updateApiData', 0, 0);
+  await batchCall(run, executionId, 'updateEntityCache', 0, 0);
+  const derived = expectedFollowUpId(executionId, 'deviceFullSync');
+  run.database.jobs.set(derived, {
+    jobId: derived,
+    customerId: run.customerId,
+    type: 'deviceFullSync',
+    batchSize: 25,
+    createdAt: '2026-12-15T10:00:00.000Z',
+    requestedBy: FOLLOW_UP_ACTOR,
+    correlationId: run.correlationId,
+  });
+  const originalWrite = run.store.writeJson.bind(run.store);
+  let faults = 0;
+  run.store.writeJson = async (path, value, cap) => {
+    if (path === jobConfigPath(derived) && faults++ === 0)
+      throw Object.assign(new Error('config write failure'), { code: 'EIO' });
+    return originalWrite(path, value, cap);
+  };
+  const refused = await refusal(finalizeRun(run, executionId));
+  assert.equal(refused.statusCode, 503);
+  assert.equal(await run.store.exists(jobConfigPath(derived)), false);
+  const answer = await finalizeRun(run, executionId);
+  assert.deepEqual(answer.followUpJobIds, [derived]);
+  assert.equal(await run.store.exists(jobConfigPath(derived)), true);
+  assert.equal(
+    run.followUpCalls.filter((call) => call.kind === 'create').length,
+    0,
+  );
+});
+
 test('a type without a followUps hook answers no followUpJobIds key', async () => {
   const run = await scenario({ items: [echoItem(1)], batchSize: 1 });
   const { executionId } = await beginRun(run);

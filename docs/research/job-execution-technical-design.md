@@ -653,6 +653,11 @@ Every read from Google is a job [R1, D]. These inline reads change:
 Engineering note, 2026-12-15 (slice 7c1): `orgUnitSync` writes the OrgUnit hierarchy and units through `cc.apply_org_unit_sync`.
 The apply function fences on the customer, the job, and the type.
 It checks the job generation and refuses an older read.
+The worker passes the tree baseline hash that it compared against.
+The function records one metadata row per accepted job read in `cc.org_unit_sync_applies`: the job, read time, customer, baseline hash, path-change decision, and apply time.
+No entity field enters that table. Entity evidence stays in job files.
+A retried read of the same job replays its accepted decision.
+A listing with a changed baseline answers `baselineChanged` so the worker recomputes the changed fields.
 It publishes the complete tree through `cc.publish_org_units` and records `org-units-refreshed`.
 The hierarchy failure comes from the latest failed `orgUnitSync` execution (Ruling 8).
 No new write sets `cc.org_unit_hierarchy.failure`.
@@ -665,13 +670,19 @@ A failed start never fails a stale read.
 
 Ruling 5: `POST api/access/org-units/refresh` starts the job and waits up to 30 seconds for its terminal execution.
 The wait reads `cc.job_executions` at 250 ms and then every 1,500 ms.
+One absolute deadline bounds every awaited step of the wait.
+A refused start releases its claim. An accepted job keeps its claim after the response answers a timeout.
 A job that does not end keeps running and the route answers `network-failure`.
+The response projects `network-failure` onto an existing cached hierarchy and keeps its units and timestamps.
 
 Ruling 6: one Redis claim per type and customer holds the job ID up to 120 seconds.
 A Refresh during a claim waits on the claimed job.
 A Refresh releases the claim when the execution ends.
+It writes the terminal job ID to a handover key before the release.
+A joiner keeps that job identity when the release happens before its first claim read.
 A timeout keeps the claim because the job is in flight.
 A stale read during a claim starts no second job.
+Both stale read callers return the cache before their background start finishes.
 
 Ruling 7: a changed OrgUnit path starts one `deviceFullSync` job and one `userFullSync` job.
 The follow-up job ID is a name-based UUID from the execution ID and the type.

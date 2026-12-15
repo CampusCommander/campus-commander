@@ -509,16 +509,14 @@ export class AccessService {
       const state = orgUnitCacheState(cached.hierarchy, Date.now());
       if (state !== 'empty') {
         if (state === 'stale') {
-          try {
-            await this.directorySync.startStale(
-              session,
-              connection.customerId,
-              randomUUID(),
+          const correlationId = randomUUID();
+          // Ruling 4: the cached answer does not wait for job creation, files, or Kestra.
+          // A start failure or a refused start never fails a stale read.
+          void this.directorySync
+            .startStale(session, connection.customerId, correlationId)
+            .catch((error) =>
+              logSwallowedError('AccessService', error, correlationId),
             );
-          } catch (error) {
-            // Ruling 4: a start failure or a refused start never fails a stale read.
-            logSwallowedError('AccessService', error, randomUUID());
-          }
         }
         return accessOrgUnitsSchema.parse({
           hierarchy: cached.hierarchy,

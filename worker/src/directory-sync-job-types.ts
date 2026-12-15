@@ -11,6 +11,7 @@ import {
   type DelegatedCredential,
 } from '@campus/google-connection';
 import {
+  JobFileExistsError,
   batchResultsPath,
   batchResultsRoundPath,
   type JobFileStore,
@@ -60,6 +61,9 @@ const listingStep = 'listFromApi';
 const aggregateStepName = 'aggregateDataset';
 const applyStepName = 'updateEntityCacheAggregate';
 const maximumListingFileBytes = JOB_BATCH_INPUT_MAX_BYTES;
+/** Round 1 of the applied step belongs to the frame; the apply evidence starts at round 2. */
+const firstEvidenceRound = 2;
+const lastEvidenceRound = 64;
 
 interface JobCredential {
   readonly generation: number;
@@ -295,20 +299,142 @@ const cachedUnitsSchema = {
   },
 };
 
-async function cachedUnits(
+interface CachedBaseline {
+  readonly units: ListedUnit[];
+  readonly fingerprint: string;
+}
+
+async function cachedBaseline(
   dependencies: DirectorySyncDependencies,
   customerId: string,
-): Promise<ListedUnit[]> {
-  const result = (
+): Promise<CachedBaseline> {
+  const row = (
     await dependencies.database.query(
       `SELECT COALESCE(jsonb_agg(jsonb_build_object(
           'orgUnitId',u.org_unit_id,'orgUnitPath',u.org_unit_path,'name',u.name,
-          'parentOrgUnitId',u.parent_org_unit_id) ORDER BY u.org_unit_id),'[]'::jsonb) AS result
+          'parentOrgUnitId',u.parent_org_unit_id) ORDER BY u.org_unit_id),'[]'::jsonb) AS result,
+        cc.org_unit_tree_fingerprint($1) AS fingerprint
         FROM cc.org_units u WHERE u.customer_id=$1`,
       [customerId],
     )
-  ).rows[0]?.['result'];
-  return cachedUnitsSchema.parse(result);
+  ).rows[0];
+  const fingerprint = row?.['fingerprint'];
+  if (typeof fingerprint !== 'string' || fingerprint.length === 0)
+    throw new Error('The cached tree fingerprint is invalid.');
+  return {
+    units: cachedUnitsSchema.parse(row?.['result']),
+    fingerprint,
+  };
+}
+
+/** The changed fields of one listing against the cached tree (Ruling 2). */
+function unitDiff(
+  cached: readonly ListedUnit[],
+  units: readonly ListedUnit[],
+): JobItem[] {
+  const cachedById = new Map(cached.map((unit) => [unit.orgUnitId, unit]));
+  const listed = new Set(units.map((unit) => unit.orgUnitId));
+  const success: JobItem[] = [];
+  for (const unit of units) {
+    const prior = cachedById.get(unit.orgUnitId);
+    if (prior === undefined) {
+      success.push({
+        [unit.orgUnitId]: {
+          orgUnitPath: unit.orgUnitPath,
+          name: unit.name,
+          parentOrgUnitId: unit.parentOrgUnitId,
+        },
+      });
+      continue;
+    }
+    const changed: Record<string, unknown> = {};
+    if (prior.orgUnitPath !== unit.orgUnitPath)
+      changed['orgUnitPath'] = unit.orgUnitPath;
+    if (prior.name !== unit.name) changed['name'] = unit.name;
+    if (prior.parentOrgUnitId !== unit.parentOrgUnitId)
+      changed['parentOrgUnitId'] = unit.parentOrgUnitId;
+    if (Object.keys(changed).length > 0)
+      success.push({ [unit.orgUnitId]: changed });
+  }
+  const removed = [...cachedById.keys()].filter((id) => !listed.has(id)).sort();
+  for (const id of removed) success.push({ [id]: { removed: true } });
+  return success;
+}
+
+function evidencePath(
+  jobId: string,
+  executionId: string,
+  round: number,
+): string {
+  return batchResultsRoundPath(jobId, executionId, applyStepName, 0, round);
+}
+
+function evidenceEntries(file: unknown): JobItem[] | null {
+  if (!isRecord(file) || !Array.isArray(file['success'])) return null;
+  const success: JobItem[] = [];
+  for (const entry of file['success']) {
+    if (!isRecord(entry) || Object.keys(entry).length !== 1) return null;
+    success.push({ ...entry } as JobItem);
+  }
+  return success;
+}
+
+/** Find the durable applied evidence written for one exact cache baseline. */
+async function readApplyEvidence(
+  store: JobFileStore,
+  jobId: string,
+  executionId: string,
+  fingerprint: string,
+): Promise<JobItem[] | null> {
+  for (let round = firstEvidenceRound; round <= lastEvidenceRound; round += 1) {
+    const path = evidencePath(jobId, executionId, round);
+    if (!(await store.exists(path))) return null;
+    const file = await store.readJson(path, maximumListingFileBytes);
+    if (!isRecord(file) || file['baselineFingerprint'] !== fingerprint)
+      continue;
+    const entries = evidenceEntries(file);
+    if (entries === null)
+      throw new DirectorySyncStepInputError('The apply evidence is invalid.');
+    return entries;
+  }
+  return null;
+}
+
+/**
+ * Write the changed fields against one baseline before the SQL call, so a lost SQL answer keeps
+ * the original accepted diff. Rounds are write-once; a retry reuses the file of its baseline
+ * (review round 1, R1 and R3).
+ */
+async function ensureApplyEvidence(
+  store: JobFileStore,
+  jobId: string,
+  executionId: string,
+  fingerprint: string,
+  observedAt: string,
+  success: readonly JobItem[],
+): Promise<JobItem[]> {
+  const existing = await readApplyEvidence(
+    store,
+    jobId,
+    executionId,
+    fingerprint,
+  );
+  if (existing !== null) return existing;
+  for (let round = firstEvidenceRound; round <= lastEvidenceRound; round += 1) {
+    const path = evidencePath(jobId, executionId, round);
+    if (await store.exists(path)) continue;
+    try {
+      await store.writeJson(
+        path,
+        { baselineFingerprint: fingerprint, observedAt, success },
+        maximumListingFileBytes,
+      );
+      return success.map((entry) => ({ ...entry }));
+    } catch (error) {
+      if (!(error instanceof JobFileExistsError)) throw error;
+    }
+  }
+  throw new Error('The OrgUnit apply evidence files are full.');
 }
 
 /**
@@ -327,97 +453,111 @@ function aggregateDataset(
         context.jobId,
         context.executionId,
       );
-      const cached = new Map(
-        (await cachedUnits(dependencies, context.customerId)).map((unit) => [
-          unit.orgUnitId,
-          unit,
-        ]),
+      const { units: cached } = await cachedBaseline(
+        dependencies,
+        context.customerId,
       );
-      const listed = new Set(units.map((unit) => unit.orgUnitId));
-      const success: JobItem[] = [];
-      for (const unit of units) {
-        const prior = cached.get(unit.orgUnitId);
-        if (prior === undefined) {
-          success.push({
-            [unit.orgUnitId]: {
-              orgUnitPath: unit.orgUnitPath,
-              name: unit.name,
-              parentOrgUnitId: unit.parentOrgUnitId,
-            },
-          });
-          continue;
-        }
-        const changed: Record<string, unknown> = {};
-        if (prior.orgUnitPath !== unit.orgUnitPath)
-          changed['orgUnitPath'] = unit.orgUnitPath;
-        if (prior.name !== unit.name) changed['name'] = unit.name;
-        if (prior.parentOrgUnitId !== unit.parentOrgUnitId)
-          changed['parentOrgUnitId'] = unit.parentOrgUnitId;
-        if (Object.keys(changed).length > 0)
-          success.push({ [unit.orgUnitId]: changed });
-      }
-      const removed = [...cached.keys()].filter((id) => !listed.has(id)).sort();
-      for (const id of removed) success.push({ [id]: { removed: true } });
-      return { success, failure: [] };
+      return { success: unitDiff(cached, units), failure: [] };
     },
   };
 }
 
 /**
- * The cache write (Ruling 2, decision E). It calls `cc.apply_org_unit_sync` once with the complete
- * listing and writes the applied aggregate entries, or none when the store refuses an older read.
- * The `pathChanged` flag stays in the step file metadata for the follow-up hook.
+ * The cache write (Ruling 2, decision E). It calls `cc.apply_org_unit_sync` with the complete
+ * listing, the exact cache baseline it compared against, and the database read time. The SQL
+ * replays its original accepted decision for this job and refuses a changed baseline, so the
+ * reported changed fields and `pathChanged` flag describe only the accepted write (review round
+ * 1, R1 and R3). The flag stays in the step file metadata for the follow-up hook.
  */
 function updateEntityCacheAggregate(
   dependencies: DirectorySyncDependencies,
 ): JobCacheStep {
   return {
     input: aggregateStepName,
-    async apply(success, context) {
+    async apply(_success, context) {
       const store = requireStore(context);
       const { units, observedAt } = await readListing(
         store,
         context.jobId,
         context.executionId,
       );
-      let rows: Record<string, unknown>[];
-      try {
-        rows = (
-          await dependencies.database.query(
-            'SELECT cc.apply_org_unit_sync($1,$2,$3::jsonb,$4::timestamptz) AS result',
-            [
-              context.customerId,
-              context.jobId,
-              JSON.stringify(units),
-              observedAt,
-            ],
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        const baseline = await cachedBaseline(dependencies, context.customerId);
+        const success = await ensureApplyEvidence(
+          store,
+          context.jobId,
+          context.executionId,
+          baseline.fingerprint,
+          observedAt,
+          unitDiff(baseline.units, units),
+        );
+        let rows: Record<string, unknown>[];
+        try {
+          rows = (
+            await dependencies.database.query(
+              'SELECT cc.apply_org_unit_sync($1,$2,$3::jsonb,$4::timestamptz,$5) AS result',
+              [
+                context.customerId,
+                context.jobId,
+                JSON.stringify(units),
+                observedAt,
+                baseline.fingerprint,
+              ],
+            )
+          ).rows;
+        } catch (error) {
+          const detail = isRecord(error) ? error['detail'] : undefined;
+          if (
+            detail === 'credential-changed' ||
+            detail === 'connection-disconnected'
           )
-        ).rows;
-      } catch (error) {
-        const detail = isRecord(error) ? error['detail'] : undefined;
+            throw new JobListFailure('connection-changed');
+          const code = isRecord(error) ? error['code'] : undefined;
+          if (code === '22023') throw new JobListFailure('invalid-response');
+          throw error;
+        }
+        const answer = rows[0]?.['result'];
         if (
-          detail === 'credential-changed' ||
-          detail === 'connection-disconnected'
+          !isRecord(answer) ||
+          typeof answer['applied'] !== 'boolean' ||
+          typeof answer['pathChanged'] !== 'boolean' ||
+          (answer['baselineChanged'] !== undefined &&
+            typeof answer['baselineChanged'] !== 'boolean') ||
+          (answer['baselineFingerprint'] !== undefined &&
+            typeof answer['baselineFingerprint'] !== 'string')
         )
-          throw new JobListFailure('connection-changed');
-        const code = isRecord(error) ? error['code'] : undefined;
-        if (code === '22023') throw new JobListFailure('invalid-response');
-        throw error;
+          throw new Error('The OrgUnit apply answer is invalid.');
+        if (answer['baselineChanged'] === true) {
+          // Another publish changed the tree after our baseline read. Compare again.
+          continue;
+        }
+        if (!answer['applied'])
+          return { success: [], failure: [], meta: { pathChanged: false } };
+        let applied = success;
+        const acceptedBaseline = answer['baselineFingerprint'];
+        if (
+          typeof acceptedBaseline === 'string' &&
+          acceptedBaseline !== baseline.fingerprint
+        ) {
+          const prior = await readApplyEvidence(
+            store,
+            context.jobId,
+            context.executionId,
+            acceptedBaseline,
+          );
+          if (prior === null)
+            throw new Error('The accepted OrgUnit apply evidence is missing.');
+          applied = prior;
+        }
+        return {
+          success: applied.map((entry) => ({ ...entry })),
+          failure: [],
+          meta: { pathChanged: answer['pathChanged'] },
+        };
       }
-      const answer = rows[0]?.['result'];
-      if (
-        !isRecord(answer) ||
-        typeof answer['applied'] !== 'boolean' ||
-        typeof answer['pathChanged'] !== 'boolean'
-      )
-        throw new Error('The OrgUnit apply answer is invalid.');
-      if (!answer['applied'])
-        return { success: [], failure: [], meta: { pathChanged: false } };
-      return {
-        success: success.map((entry) => ({ ...entry })),
-        failure: [],
-        meta: { pathChanged: answer['pathChanged'] },
-      };
+      throw new Error(
+        'The OrgUnit cache tree changed while this step applied it.',
+      );
     },
   };
 }

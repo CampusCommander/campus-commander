@@ -79,8 +79,30 @@ function followUpJobId(executionId: string, type: string): string {
 }
 /** The full sync types enter through their admission wrapper, as in `JobStart` (slice 7b). */
 const fullSyncFollowUpTypes = new Set(['deviceFullSync', 'userFullSync']);
-function isUniqueViolation(error: unknown): boolean {
-  return isRecord(error) && error['code'] === '23505';
+const definitiveFollowUpRefusalDetails = new Set([
+  'permission-changed',
+  'connection-changed',
+  'job-type-unavailable',
+  'domain-scope-required',
+  'device-sync-running',
+  'user-sync-running',
+]);
+/**
+ * True only when the admission function refused the follow-up before any row insert. Any other
+ * create error can hide an accepted row, so the caller reconciles its deterministic job ID
+ * (review round 1, R2).
+ */
+function isDefinitiveFollowUpRefusal(error: unknown): boolean {
+  if (!isRecord(error)) return false;
+  const code = error['code'];
+  if (code === '22023' || code === '42501') return true;
+  if (code === 'P0001' || code === undefined) {
+    const detail = error['detail'];
+    return (
+      typeof detail === 'string' && definitiveFollowUpRefusalDetails.has(detail)
+    );
+  }
+  return false;
 }
 /**
  * The batch-file cap. Review round 2 R4b: the whole-job input bound admits a jobConfig whose
@@ -2256,9 +2278,9 @@ export class JobStepFrame implements JobStepRunner {
     } catch (error) {
       this.log(
         request,
-        `follow-up hook refused cause=${systemCode(error) ?? (error instanceof Error ? error.name : 'unknown')}`,
+        `follow-up hook failed cause=${systemCode(error) ?? (error instanceof Error ? error.name : 'unknown')}`,
       );
-      return [];
+      throw error;
     }
     if (!Array.isArray(named)) return [];
     const ids: string[] = [];
@@ -2283,22 +2305,15 @@ export class JobStepFrame implements JobStepRunner {
             this.log(request, `follow-up existing type-mismatch type=${type}`);
             continue;
           }
-          try {
-            await this.writeFollowUpConfig(
-              namedFollowUp,
-              request.customerId,
-              jobId,
-              existing.createdAt,
-              existing.batchSize,
-              existing.requestedBy,
-              existing.correlationId,
-            );
-          } catch (error) {
-            this.log(
-              request,
-              `follow-up config refused type=${type} cause=${systemCode(error) ?? 'unknown'}`,
-            );
-          }
+          await this.writeFollowUpConfig(
+            namedFollowUp,
+            request.customerId,
+            jobId,
+            existing.createdAt,
+            existing.batchSize,
+            existing.requestedBy,
+            existing.correlationId,
+          );
           ids.push(jobId);
           continue;
         }
@@ -2334,14 +2349,31 @@ export class JobStepFrame implements JobStepRunner {
                 null,
               ]);
         } catch (error) {
-          if (isUniqueViolation(error)) {
-            ids.push(jobId);
+          if (isDefinitiveFollowUpRefusal(error)) {
+            this.log(
+              request,
+              `follow-up create refused type=${type} cause=${systemCode(error) ?? 'unknown'}`,
+            );
             continue;
           }
-          this.log(
-            request,
-            `follow-up create refused type=${type} cause=${systemCode(error) ?? 'unknown'}`,
+          // The create outcome is unknown: lose, reset, or a unique conflict may hide an accepted
+          // row. Reconcile by the deterministic ID and verify its config before returning the ID.
+          const reconciled = await this.followUpRow(jobId, request.customerId);
+          if (reconciled === null) throw error;
+          if (reconciled.type !== type) {
+            this.log(request, `follow-up existing type-mismatch type=${type}`);
+            continue;
+          }
+          await this.writeFollowUpConfig(
+            namedFollowUp,
+            request.customerId,
+            jobId,
+            reconciled.createdAt,
+            reconciled.batchSize,
+            reconciled.requestedBy,
+            reconciled.correlationId,
           );
+          ids.push(jobId);
           continue;
         }
         const batchSize = Number(created['batchSize']);
@@ -2349,28 +2381,22 @@ export class JobStepFrame implements JobStepRunner {
           typeof created['createdAt'] === 'string'
             ? created['createdAt']
             : file.finishedAt;
-        try {
-          await this.writeFollowUpConfig(
-            namedFollowUp,
-            request.customerId,
-            jobId,
-            createdAt,
-            Number.isFinite(batchSize) ? batchSize : 4,
-            origin.actor,
-            request.correlationId,
-          );
-        } catch (error) {
-          this.log(
-            request,
-            `follow-up config refused type=${type} cause=${systemCode(error) ?? 'unknown'}`,
-          );
-        }
+        await this.writeFollowUpConfig(
+          namedFollowUp,
+          request.customerId,
+          jobId,
+          createdAt,
+          Number.isFinite(batchSize) ? batchSize : 4,
+          origin.actor,
+          request.correlationId,
+        );
         ids.push(jobId);
       } catch (error) {
         this.log(
           request,
           `follow-up failed type=${type} cause=${systemCode(error) ?? 'unknown'}`,
         );
+        throw error;
       }
     }
     return ids;
@@ -2432,7 +2458,7 @@ export class JobStepFrame implements JobStepRunner {
     };
   }
 
-  /** Write the follow-up jobConfig in the design 5.3 shape of the 7b full sync start. */
+  /** Write and verify the follow-up jobConfig in the design 5.3 shape of the 7b full sync start. */
   private async writeFollowUpConfig(
     followUp: JobFollowUp,
     customerId: string,
@@ -2443,7 +2469,6 @@ export class JobStepFrame implements JobStepRunner {
     correlationId: string,
   ): Promise<void> {
     const path = jobConfigPath(jobId);
-    if (await this.options.store.exists(path)) return;
     const config = {
       type: followUp.type,
       createdBy,
@@ -2460,6 +2485,12 @@ export class JobStepFrame implements JobStepRunner {
     } catch (error) {
       if (!(error instanceof JobFileExistsError)) throw error;
     }
+    const stored = await this.options.store.readJson(
+      path,
+      maximumJobConfigBytes,
+    );
+    if (!sameJson(stored, config))
+      throw new Error('The follow-up jobConfig does not match the job.');
   }
 
   /**

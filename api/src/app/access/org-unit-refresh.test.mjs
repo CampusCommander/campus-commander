@@ -334,6 +334,32 @@ test('a timeout answers a failed read with network-failure and the job keeps run
   assert.equal(orgUnitRefreshSchema.safeParse(answer).success, true);
 });
 
+test('a timeout with an existing hierarchy keeps its units and timestamps and answers network-failure (R7)', async () => {
+  const double = port({
+    refresh: async () => {
+      double.log.push(['refresh']);
+      return {
+        status: 'timeout',
+        failure: 'network-failure',
+        timedOut: true,
+        jobId: JOB,
+      };
+    },
+    tree: async () => {
+      double.log.push(['tree']);
+      return { hierarchy: HIERARCHY, units: UNITS };
+    },
+  });
+  const answer = await new OrgUnitRefresh(double).refresh(session, CORRELATION);
+  assert.equal(answer.state, 'unavailable');
+  assert.deepEqual(answer.hierarchy, {
+    ...HIERARCHY,
+    failure: 'network-failure',
+  });
+  assert.deepEqual(answer.units, UNITS);
+  assert.equal(orgUnitRefreshSchema.safeParse(answer).success, true);
+});
+
 test('a completed refresh answers the cache and starts no follow-up job', async () => {
   const double = port();
   await new OrgUnitRefresh(double).refresh(session, CORRELATION);

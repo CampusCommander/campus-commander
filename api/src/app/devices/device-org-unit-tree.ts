@@ -145,16 +145,13 @@ export class DeviceOrgUnitTreeRoute {
       : 'empty';
     if (state !== 'empty') {
       if (state === 'stale') {
-        try {
-          await this.port.startStale(
-            session,
-            context.customerId,
-            correlationId,
+        // Ruling 4: the cached answer does not wait for job creation, files, or Kestra.
+        // A start failure or a refused start never fails a stale read.
+        void this.port
+          .startStale(session, context.customerId, correlationId)
+          .catch((error) =>
+            logSwallowedError('DeviceOrgUnitTreeRoute', error, correlationId),
           );
-        } catch (error) {
-          // Ruling 4: a start failure or a refused start never fails a stale read.
-          logSwallowedError('DeviceOrgUnitTreeRoute', error, correlationId);
-        }
       }
       return this.granted(cached);
     }

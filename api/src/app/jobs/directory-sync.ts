@@ -37,6 +37,10 @@ const terminalExecutionStatuses = new Set([
   'cancelled',
 ]);
 
+const EXPIRED: unique symbol = Symbol('expired');
+type Expired = typeof EXPIRED;
+type Observe = <T>(run: () => Promise<T>) => Promise<T | Expired>;
+
 /** The hierarchy failure codes of `cc.org_unit_hierarchy.failure` (039:27-29). */
 const hierarchyFailureCodes = [
   'credential-rejected',
@@ -67,6 +71,18 @@ export function directorySyncClaimKey(
   customerId: string,
 ): string {
   return `cc:entity-inflight:${type}:${customerId}`;
+}
+
+/**
+ * The completed-job handover key of one type and customer. An owner writes the terminal job ID
+ * before it releases the claim, so a refresh that already joined the claim keeps that job identity
+ * even when the release happens before its first claim read (review round 1, R5).
+ */
+export function directorySyncHandoverKey(
+  type: string,
+  customerId: string,
+): string {
+  return `cc:entity-inflight-completed:${type}:${customerId}`;
 }
 
 /** True when a hierarchy answer exists and its read time is older than 24 hours. */
@@ -243,6 +259,70 @@ export class DirectorySync {
   }
 
   /**
+   * Clear the completed-job handover of an older job once a new start owns the claim. A cache
+   * failure logs and keeps the read path alive.
+   */
+  private async clearHandover(
+    handoverKey: string,
+    correlationId: string,
+  ): Promise<void> {
+    try {
+      const current = await this.cache.get(handoverKey);
+      if (current !== null) await this.cache.release(handoverKey, current);
+    } catch (error) {
+      logSwallowedError('DirectorySync', error, correlationId);
+    }
+  }
+
+  /**
+   * Record the completed job ID on the handover key. It is written before the claim is released,
+   * so a joiner that reads the claim after the release still keeps the joined job identity. A
+   * failed write keeps the claim in place until its TTL ends.
+   */
+  private async recordHandover(
+    handoverKey: string,
+    jobId: string,
+    correlationId: string,
+  ): Promise<boolean> {
+    try {
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        if (
+          await this.cache.reserve(handoverKey, jobId, ENTITY_INFLIGHT_SECONDS)
+        )
+          return true;
+        const current = await this.cache.get(handoverKey);
+        if (current === jobId) return true;
+        if (current === null) continue;
+        await this.cache.replace(handoverKey, current, jobId);
+        if ((await this.cache.get(handoverKey)) === jobId) return true;
+      }
+    } catch (error) {
+      logSwallowedError('DirectorySync', error, correlationId);
+    }
+    return false;
+  }
+
+  /** Hand the terminal job identity over and then release the claim. */
+  private async finishClaim(
+    key: string,
+    handoverKey: string,
+    jobId: string,
+    correlationId: string,
+  ): Promise<void> {
+    const recorded = await this.recordHandover(
+      handoverKey,
+      jobId,
+      correlationId,
+    );
+    if (!recorded) return;
+    try {
+      await this.cache.release(key, jobId);
+    } catch (error) {
+      logSwallowedError('DirectorySync', error, correlationId);
+    }
+  }
+
+  /**
    * Start one job in the background for a stale read (Rulings 4 and 6). A start failure or a
    * refused start logs and frees the claim; the call never throws.
    */
@@ -252,6 +332,10 @@ export class DirectorySync {
     correlationId: string,
   ): Promise<void> {
     const key = directorySyncClaimKey(DIRECTORY_SYNC_TYPE, customerId);
+    const handoverKey = directorySyncHandoverKey(
+      DIRECTORY_SYNC_TYPE,
+      customerId,
+    );
     const token = `starting:${randomUUID()}`;
     let reserved: unknown;
     try {
@@ -261,6 +345,7 @@ export class DirectorySync {
       return;
     }
     if (!reserved) return;
+    await this.clearHandover(handoverKey, correlationId);
     try {
       const jobId = await this.startJob(session, customerId, correlationId);
       try {
@@ -280,7 +365,10 @@ export class DirectorySync {
 
   /**
    * Start one job or join the claimed one, then wait for its latest execution to end (Rulings 5
-   * and 6). A start failure frees the claim and answers the refusal of the start.
+   * and 6). A start failure frees the claim and answers the refusal of the start. The response
+   * deadline bounds the answer, not the accepted background work: an accepted start keeps its
+   * claim and finishes its handover after the response has answered the timeout (review round 1,
+   * R6).
    */
   async refresh(
     session: SessionResponse,
@@ -290,17 +378,86 @@ export class DirectorySync {
   ): Promise<DirectorySyncOutcome> {
     const deadline = this.now() + deadlineMilliseconds;
     const key = directorySyncClaimKey(DIRECTORY_SYNC_TYPE, customerId);
+    const handoverKey = directorySyncHandoverKey(
+      DIRECTORY_SYNC_TYPE,
+      customerId,
+    );
+    const progress: { jobId: string | null } = { jobId: null };
+    const flow = this.refreshFlow(
+      session,
+      customerId,
+      correlationId,
+      key,
+      handoverKey,
+      deadline,
+      progress,
+    );
+    const duration = Math.max(0, deadline - this.now());
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const winner = await Promise.race([
+        flow,
+        new Promise<'timeout'>((resolve) => {
+          timer = setTimeout(() => resolve('timeout'), duration);
+        }),
+      ]);
+      if (winner === 'timeout') {
+        void flow.catch((error) =>
+          logSwallowedError('DirectorySync', error, correlationId),
+        );
+        return timeoutOutcome(progress.jobId);
+      }
+      return winner;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  /** The claim reservation, start or join, and bounded wait of one Refresh. */
+  private async refreshFlow(
+    session: SessionResponse,
+    customerId: string,
+    correlationId: string,
+    key: string,
+    handoverKey: string,
+    deadline: number,
+    progress: { jobId: string | null },
+  ): Promise<DirectorySyncOutcome> {
+    let longestOperation = 0;
+    const observe: Observe = async (run) => {
+      const remaining = deadline - this.now();
+      if (remaining <= 0) return EXPIRED;
+      // A completed awaited operation already consumed most of the remaining budget. Stop
+      // before the next operation that could overrun the deadline (review round 1, R6).
+      if (longestOperation > 0 && remaining <= longestOperation) return EXPIRED;
+      const startedAt = this.now();
+      const value = await run();
+      const spent = this.now() - startedAt;
+      if (spent > longestOperation) longestOperation = spent;
+      if (this.now() > deadline) return EXPIRED;
+      return value;
+    };
     let jobId: string | null = null;
     for (;;) {
       const token = `starting:${randomUUID()}`;
-      const reserved = await this.cache.reserve(
-        key,
-        token,
-        ENTITY_INFLIGHT_SECONDS,
+      const reserved = await observe(() =>
+        this.cache.reserve(key, token, ENTITY_INFLIGHT_SECONDS),
       );
+      if (reserved === EXPIRED) return timeoutOutcome(progress.jobId);
       if (reserved) {
+        await this.clearHandover(handoverKey, correlationId);
+        if (this.now() >= deadline) {
+          await this.cache
+            .release(key, token)
+            .catch((error) =>
+              logSwallowedError('DirectorySync', error, correlationId),
+            );
+          return timeoutOutcome(progress.jobId);
+        }
+        const startedAt = this.now();
+        let started: string;
         try {
-          jobId = await this.startJob(session, customerId, correlationId);
+          started = await this.startJob(session, customerId, correlationId);
         } catch (error) {
           await this.cache
             .release(key, token)
@@ -309,31 +466,32 @@ export class DirectorySync {
             );
           throw error;
         }
-        await this.cache.replace(key, token, jobId).catch((error) => {
+        const spent = this.now() - startedAt;
+        if (spent > longestOperation) longestOperation = spent;
+        jobId = started;
+        progress.jobId = started;
+        await this.cache.replace(key, token, started).catch((error) => {
           logSwallowedError('DirectorySync', error, correlationId);
         });
+        // An accepted start keeps its claim even when the response deadline has passed.
+        if (this.now() >= deadline) return timeoutOutcome(jobId);
         break;
       }
-      const claimed = await this.claimed(key, deadline);
-      if (claimed === 'expired') {
-        return timeoutOutcome(null);
-      }
+      const claimed = await this.claimed(key, handoverKey, deadline, observe);
+      if (claimed === EXPIRED) return timeoutOutcome(progress.jobId);
       if (claimed !== null) {
         jobId = claimed;
+        progress.jobId = claimed;
         break;
       }
       // The claim is free again: a failed start released it. Reserve and start our own job.
     }
     if (jobId === null) return timeoutOutcome(null);
-    const outcome = await this.waitFor(jobId, deadline);
+    const outcome = await this.waitFor(jobId, deadline, observe);
     // The claim ends with the terminal execution. The key TTL still bounds a crashed refresh,
     // and a timeout keeps the claim because the job is still in flight (Ruling 6).
     if (!outcome.timedOut) {
-      try {
-        await this.cache.release(key, jobId);
-      } catch (error) {
-        logSwallowedError('DirectorySync', error, correlationId);
-      }
+      await this.finishClaim(key, handoverKey, jobId, correlationId);
     }
     return outcome;
   }
@@ -341,16 +499,32 @@ export class DirectorySync {
   /** The claimed job ID, or null when the claim is free again, or `expired` at the deadline. */
   private async claimed(
     key: string,
+    handoverKey: string,
     deadline: number,
-  ): Promise<string | null | 'expired'> {
+    observe: Observe,
+  ): Promise<string | null | Expired> {
     let delay = DIRECTORY_SYNC_FIRST_READ_MILLISECONDS;
+    const first = await observe(() => this.cache.get(key));
+    if (first === EXPIRED) return EXPIRED;
+    let value: unknown = first;
     for (;;) {
+      if (value === null) {
+        // The owner may have released the claim after terminal completion before this read.
+        const handed = await observe(() => this.cache.get(handoverKey));
+        if (handed === EXPIRED) return EXPIRED;
+        if (typeof handed === 'string' && z.uuid().safeParse(handed).success)
+          return handed;
+        return null;
+      }
+      if (typeof value === 'string' && z.uuid().safeParse(value).success)
+        return value;
       const remaining = deadline - this.now();
-      if (remaining <= 0) return 'expired';
+      if (remaining <= 0) return EXPIRED;
       await this.sleep(Math.min(delay, remaining));
-      const value = await this.cache.get(key);
-      if (value === null) return null;
-      if (z.uuid().safeParse(value).success) return value;
+      if (this.now() >= deadline) return EXPIRED;
+      const next = await observe(() => this.cache.get(key));
+      if (next === EXPIRED) return EXPIRED;
+      value = next;
       delay = DIRECTORY_SYNC_POLL_MILLISECONDS;
     }
   }
@@ -359,13 +533,16 @@ export class DirectorySync {
   private async waitFor(
     jobId: string,
     deadline: number,
+    observe: Observe,
   ): Promise<DirectorySyncOutcome> {
     let delay = DIRECTORY_SYNC_FIRST_READ_MILLISECONDS;
     for (;;) {
       const remaining = deadline - this.now();
       if (remaining <= 0) return timeoutOutcome(jobId);
       await this.sleep(Math.min(delay, remaining));
-      const execution = await this.latestExecution(jobId);
+      if (this.now() >= deadline) return timeoutOutcome(jobId);
+      const execution = await observe(() => this.latestExecution(jobId));
+      if (execution === EXPIRED) return timeoutOutcome(jobId);
       if (execution !== null && terminalExecutionStatuses.has(execution.status))
         return {
           status: execution.status,

@@ -14,7 +14,10 @@
 --
 -- The listing travels in files under the job root, so no table holds a job entity ID or value. The
 -- apply function refuses an older read and a changed connection before it writes, and publishes
--- through `cc.publish_org_units`. The column `cc.org_unit_hierarchy.failure` gets no new write.
+-- through `cc.publish_org_units`. It fences every comparison to the cache baseline hash supplied
+-- by the worker and keeps one metadata row per accepted job read, so a retried call after a lost
+-- answer replays the original path-change decision (review round 1, R1 and R3). The column
+-- `cc.org_unit_hierarchy.failure` gets no new write.
 --
 -- Conventions follow 039, 042, 043, and 046: SECURITY DEFINER with a fixed search path, the job
 -- fence before every other data read, errors raise SQLSTATE 22023, and the access lock order is
@@ -124,22 +127,56 @@ BEGIN
 END;
 $$;
 
+-- The baseline fingerprint of one customer's cached tree. It covers every compared unit field with
+-- length prefixes, so a changed path, name, parent, addition, or removal changes the hash. The
+-- apply function and the worker read query call the same function.
+CREATE FUNCTION cc.org_unit_tree_fingerprint(p_customer text) RETURNS text
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+  SELECT encode(sha256(convert_to(COALESCE(
+    (SELECT string_agg(
+        octet_length(u.org_unit_id)::text||':'||u.org_unit_id||'|'||
+        octet_length(u.org_unit_path)::text||':'||u.org_unit_path||'|'||
+        octet_length(u.name)::text||':'||u.name||'|'||
+        CASE WHEN u.parent_org_unit_id IS NULL THEN 'n'
+          ELSE 's'||octet_length(u.parent_org_unit_id)::text||':'||u.parent_org_unit_id END||';',
+        '' ORDER BY u.org_unit_id)
+      FROM cc.org_units u WHERE u.customer_id=p_customer),''),'UTF8')),'hex')
+$$;
+
+-- One metadata row per accepted job read: the job identity, customer, read time, baseline hash,
+-- and path-change decision. No unit ID, path, or name is stored here (review round 1, R1).
+CREATE TABLE cc.org_unit_sync_applies (
+  job_id uuid NOT NULL REFERENCES cc.jobs(job_id) ON DELETE CASCADE,
+  read_at timestamptz NOT NULL,
+  customer_id text NOT NULL,
+  baseline_fingerprint text NOT NULL,
+  path_changed boolean NOT NULL,
+  applied_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (job_id,read_at)
+);
+
 -- Applies one complete OrgUnit tree listing through the released publish. The worker passes the
--- database read time that it stamped before the Google call.
+-- database read time that it stamped before the Google call and the baseline hash of the tree it
+-- compared against.
 --   * The fence checks the customer, the job row, and the type before every other data read.
 --   * A replaced connection raises the 008 `credential-changed` refusal and writes nothing.
+--   * A retried call of the same job read replays its accepted decision even after a newer read.
 --   * A listing older than the stored read time changes nothing and answers applied false.
+--   * A different current tree than the passed baseline answers applied false and
+--     baselineChanged true, so the worker recomputes the changed fields and calls again.
 --   * `pathChanged` follows the rename rule of `cc.publish_org_units`: a kept unit with another
 --     path. An added unit, a removed unit, or a name change alone is no changed path.
 --   * The stored read time of the hierarchy is the listing read time, not the publish time.
 --   * The security event is the one `cc.refresh_org_units` records, as the job requester.
-CREATE FUNCTION cc.apply_org_unit_sync(p_customer text,p_job uuid,p_units jsonb,p_read_at timestamptz)
+CREATE FUNCTION cc.apply_org_unit_sync(p_customer text,p_job uuid,p_units jsonb,p_read_at timestamptz,
+  p_baseline_fingerprint text)
 RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
-DECLARE job cc.jobs; stored_read timestamptz; before_paths jsonb; path_changed boolean;
-  hierarchy jsonb;
+DECLARE job cc.jobs; stored_read timestamptz; prior cc.org_unit_sync_applies;
+  before_paths jsonb; path_changed boolean; hierarchy jsonb;
 BEGIN
-  IF p_customer IS NULL OR p_job IS NULL OR p_units IS NULL OR p_read_at IS NULL THEN
+  IF p_customer IS NULL OR p_job IS NULL OR p_units IS NULL OR p_read_at IS NULL OR
+      p_baseline_fingerprint IS NULL THEN
     RAISE EXCEPTION 'The OrgUnit sync request is invalid.' USING ERRCODE='22023';
   END IF;
   -- Rule G: the global access lock comes first, as cc.publish_org_units takes it. The job fence
@@ -153,10 +190,23 @@ BEGIN
   -- The lock order of cc.publish_org_units: the principal row, then the connection row.
   PERFORM 1 FROM cc.application_principals p WHERE p.id=job.requested_by FOR KEY SHARE;
   PERFORM cc.google_current_generation(p_customer,job.generation);
+  -- Replay the accepted decision of this job read before any newer read can hide it.
+  SELECT * INTO prior FROM cc.org_unit_sync_applies a
+    WHERE a.job_id=p_job AND a.read_at=p_read_at AND a.customer_id=p_customer;
+  IF FOUND THEN
+    RETURN jsonb_build_object('applied',true,'pathChanged',prior.path_changed,
+      'baselineFingerprint',prior.baseline_fingerprint,
+      'hierarchy',cc.org_unit_hierarchy_answer(p_customer));
+  END IF;
   -- The stored read time. An older listing writes nothing: no tree row, no event, no mark.
   SELECT h.refreshed_at INTO stored_read FROM cc.org_unit_hierarchy h WHERE h.customer_id=p_customer;
   IF stored_read IS NOT NULL AND p_read_at<stored_read THEN
     RETURN jsonb_build_object('applied',false,'pathChanged',false,
+      'hierarchy',cc.org_unit_hierarchy_answer(p_customer));
+  END IF;
+  -- The comparison the worker made is stale when another publish changed the tree.
+  IF p_baseline_fingerprint IS DISTINCT FROM cc.org_unit_tree_fingerprint(p_customer) THEN
+    RETURN jsonb_build_object('applied',false,'pathChanged',false,'baselineChanged',true,
       'hierarchy',cc.org_unit_hierarchy_answer(p_customer));
   END IF;
   -- The paths before the publish. The comparison after it proves a kept unit with another path,
@@ -171,12 +221,17 @@ BEGIN
   ) INTO path_changed;
   -- The hierarchy stores the read time of the listing that produced it (Ruling 3).
   UPDATE cc.org_unit_hierarchy SET refreshed_at=p_read_at WHERE customer_id=p_customer;
+  INSERT INTO cc.org_unit_sync_applies(job_id,read_at,customer_id,baseline_fingerprint,path_changed)
+    VALUES(p_job,p_read_at,p_customer,p_baseline_fingerprint,path_changed);
   -- The event of cc.refresh_org_units, recorded as the job requester.
   INSERT INTO cc.security_events(id,event,actor_id,correlation_id,resource_scope)
     VALUES(gen_random_uuid(),'org-units-refreshed',job.requested_by,job.correlation_id,
       '{"kind":"platform"}');
   RETURN jsonb_build_object('applied',true,'pathChanged',path_changed,
+    'baselineFingerprint',p_baseline_fingerprint,
     'hierarchy',cc.org_unit_hierarchy_answer(p_customer));
 END;
 $$;
-REVOKE ALL ON FUNCTION cc.apply_org_unit_sync(text,uuid,jsonb,timestamptz) FROM PUBLIC;
+REVOKE ALL ON FUNCTION cc.org_unit_tree_fingerprint(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION cc.apply_org_unit_sync(text,uuid,jsonb,timestamptz,text) FROM PUBLIC;
+REVOKE ALL ON TABLE cc.org_unit_sync_applies FROM PUBLIC;

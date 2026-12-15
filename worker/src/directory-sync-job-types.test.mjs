@@ -59,6 +59,22 @@ async function freshStore() {
   return createJobFileStore({ location: root });
 }
 
+function testFingerprint(units) {
+  return createHash('sha256')
+    .update(
+      JSON.stringify(
+        [...units].sort((left, right) =>
+          left.orgUnitId < right.orgUnitId
+            ? -1
+            : left.orgUnitId > right.orgUnitId
+              ? 1
+              : 0,
+        ),
+      ),
+    )
+    .digest('hex');
+}
+
 function fakeDatabase({
   jobId,
   customerId = CUSTOMER_ID,
@@ -82,7 +98,7 @@ function fakeDatabase({
       createdJobs.set(values[3], {
         type: values[4],
         batchSize: 25,
-        createdAt: STAMP,
+        createdAt: STAMP.replace('+00:00', 'Z'),
         requestedBy: values[0],
         correlationId: values[6],
       });
@@ -93,7 +109,7 @@ function fakeDatabase({
               jobId: values[3],
               displayId: values[4] === 'deviceFullSync' ? 'DEV-701' : 'USR-701',
               batchSize: 25,
-              createdAt: STAMP,
+              createdAt: STAMP.replace('+00:00', 'Z'),
             },
           },
         ],
@@ -133,7 +149,9 @@ function fakeDatabase({
     if (text.includes('clock_timestamp()::text AS "now"'))
       return { rows: [{ now: clock }] };
     if (text.includes('FROM cc.org_units u WHERE u.customer_id=$1'))
-      return { rows: [{ result: cached }] };
+      return {
+        rows: [{ result: cached, fingerprint: testFingerprint(cached) }],
+      };
     if (text.includes('cc.apply_org_unit_sync(')) {
       if (applyError) throw applyError;
       return { rows: [{ result: applyAnswer }] };
@@ -511,18 +529,18 @@ test('updateEntityCacheAggregate applies through cc.apply_org_unit_sync and hono
   await writeListing(store, jobId, executionId, TREE, STAMP);
   const context = directContext(store, { jobId, executionId });
   const handler = definitionFor(types).handlers.updateEntityCacheAggregate;
-  const answer = await handler.apply(
-    [
-      {
-        'id:01': { orgUnitPath: '/', name: 'District', parentOrgUnitId: null },
-      },
-    ],
-    context,
-  );
+  const answer = await handler.apply([], context);
   assert.deepEqual(answer, {
     success: [
       {
         'id:01': { orgUnitPath: '/', name: 'District', parentOrgUnitId: null },
+      },
+      {
+        'id:02': {
+          orgUnitPath: '/School',
+          name: 'School',
+          parentOrgUnitId: 'id:01',
+        },
       },
     ],
     failure: [],
@@ -533,6 +551,7 @@ test('updateEntityCacheAggregate applies through cc.apply_org_unit_sync and hono
   );
   assert.equal(call.values[3], STAMP);
   assert.deepEqual(JSON.parse(call.values[2]), TREE);
+  assert.equal(call.values[4], testFingerprint([]));
 
   const staleDatabase = fakeDatabase({
     jobId,
@@ -543,19 +562,348 @@ test('updateEntityCacheAggregate applies through cc.apply_org_unit_sync and hono
   });
   const staleAnswer = await definitionFor(
     stale.types,
-  ).handlers.updateEntityCacheAggregate.apply(
-    [
-      {
-        'id:01': { orgUnitPath: '/', name: 'District', parentOrgUnitId: null },
-      },
-    ],
-    context,
-  );
+  ).handlers.updateEntityCacheAggregate.apply([], context);
   assert.deepEqual(staleAnswer, {
     success: [],
     failure: [],
     meta: { pathChanged: false },
   });
+});
+
+test('updateEntityCacheAggregate replays the accepted change after a lost SQL answer (R1)', async () => {
+  const store = await freshStore();
+  const jobId = '11111111-1111-4111-8111-111111111111';
+  const prior = structuredClone(TREE);
+  prior[1].orgUnitPath = '/Old';
+  let storedTree = structuredClone(prior);
+  const committed = new Map();
+  let applyCalls = 0;
+  const database = fakeDatabase({ jobId, cached: prior });
+  const originalQuery = database.query.bind(database);
+  database.query = async (text, values = []) => {
+    if (text.includes('cc.org_unit_tree_fingerprint(')) {
+      return {
+        rows: [
+          {
+            result: structuredClone(storedTree),
+            fingerprint: testFingerprint(storedTree),
+          },
+        ],
+      };
+    }
+    if (text.includes('cc.apply_org_unit_sync(')) {
+      applyCalls += 1;
+      const key = `${values[1]}:${values[3]}`;
+      if (committed.has(key)) return { rows: [{ result: committed.get(key) }] };
+      const baselineFingerprint = testFingerprint(storedTree);
+      if (values[4] !== baselineFingerprint)
+        return {
+          rows: [
+            {
+              result: {
+                applied: false,
+                pathChanged: false,
+                baselineChanged: true,
+              },
+            },
+          ],
+        };
+      const before = new Map(
+        storedTree.map((unit) => [unit.orgUnitId, unit.orgUnitPath]),
+      );
+      const listed = JSON.parse(values[2]);
+      const pathChanged = listed.some(
+        (unit) =>
+          before.has(unit.orgUnitId) &&
+          before.get(unit.orgUnitId) !== unit.orgUnitPath,
+      );
+      storedTree = structuredClone(listed);
+      const answer = {
+        applied: true,
+        pathChanged,
+        baselineFingerprint,
+      };
+      committed.set(key, answer);
+      if (applyCalls === 1)
+        throw Object.assign(new Error('accepted apply answer lost'), {
+          code: 'ECONNRESET',
+        });
+      return { rows: [{ result: answer }] };
+    }
+    return originalQuery(text, values);
+  };
+  const { types } = fakeDirectory({
+    definitionOptions: { database, jobId },
+  });
+  await store.writeJson(
+    `${jobId}/jobConfig.json`,
+    {
+      type: 'orgUnitSync',
+      createdBy: ACTOR_ID,
+      createdOn: '2026-12-15T09:59:00.000Z',
+      options: {},
+      data: { orgUnits: [] },
+      jobId,
+      customerId: CUSTOMER_ID,
+      batchSize: 10,
+      correlationId: '33333333-3333-4333-8333-333333333333',
+    },
+    1_000_000,
+  );
+  const frame = new JobStepFrame({ database, store, types });
+  const base = {
+    jobId,
+    customerId: CUSTOMER_ID,
+    correlationId: '33333333-3333-4333-8333-333333333333',
+  };
+  const begun = await frame.run(
+    { step: 'begin', ...base, kestraExecutionId: 'kestra-1' },
+    new AbortController().signal,
+  );
+  const { executionId } = begun;
+  for (const step of ['listFromApi']) {
+    await frame.run(
+      { step, ...base, executionId, attempt: 0 },
+      new AbortController().signal,
+    );
+  }
+  await frame.run(
+    { step: 'split', ...base, executionId },
+    new AbortController().signal,
+  );
+  await frame.run(
+    { step: 'aggregateDataset', ...base, executionId, attempt: 0 },
+    new AbortController().signal,
+  );
+  await assert.rejects(
+    () =>
+      frame.run(
+        {
+          step: 'updateEntityCacheAggregate',
+          ...base,
+          executionId,
+          attempt: 0,
+        },
+        new AbortController().signal,
+      ),
+    (error) => error instanceof Error && error.statusCode === 503,
+  );
+  assert.equal(storedTree[1].orgUnitPath, '/School');
+  assert.equal(
+    await store.exists(
+      batchResultsPath(jobId, executionId, 'updateEntityCacheAggregate', 0),
+    ),
+    false,
+  );
+  // The durable evidence for the accepted baseline survived the lost answer.
+  const evidence = await store.readJson(
+    batchResultsRoundPath(
+      jobId,
+      executionId,
+      'updateEntityCacheAggregate',
+      0,
+      2,
+    ),
+    1_000_000,
+  );
+  assert.equal(evidence.baselineFingerprint, testFingerprint(prior));
+  assert.deepEqual(evidence.success, [{ 'id:02': { orgUnitPath: '/School' } }]);
+  await frame.run(
+    { step: 'updateEntityCacheAggregate', ...base, executionId, attempt: 1 },
+    new AbortController().signal,
+  );
+  const finalized = await frame.run(
+    { step: 'finalize', ...base, executionId },
+    new AbortController().signal,
+  );
+  assert.equal(finalized.status, 'completed');
+  assert.equal(finalized.successCount, 1);
+  assert.equal(finalized.followUpJobIds.length, 2);
+  const result = await store.readJson(
+    batchResultsPath(jobId, executionId, 'updateEntityCacheAggregate', 0),
+    1_000_000,
+  );
+  assert.equal(result.meta.pathChanged, true);
+  assert.deepEqual(result.success, [{ 'id:02': { orgUnitPath: '/School' } }]);
+});
+
+test('updateEntityCacheAggregate diffs from the apply-time baseline after an interleaved publish (R3)', async () => {
+  const store = await freshStore();
+  const jobId = randomUUID();
+  const executionId = randomUUID();
+  const prior = structuredClone(TREE);
+  prior[1].orgUnitPath = '/Old';
+  const database = fakeDatabase({ jobId, cached: TREE });
+  const originalQuery = database.query.bind(database);
+  let baselineUnits = structuredClone(TREE);
+  database.query = async (text, values = []) => {
+    if (text.includes('cc.org_unit_tree_fingerprint(')) {
+      return {
+        rows: [
+          {
+            result: structuredClone(baselineUnits),
+            fingerprint: testFingerprint(baselineUnits),
+          },
+        ],
+      };
+    }
+    if (text.includes('cc.apply_org_unit_sync(')) {
+      assert.equal(values[4], testFingerprint(prior));
+      return {
+        rows: [
+          {
+            result: {
+              applied: true,
+              pathChanged: true,
+              baselineFingerprint: testFingerprint(prior),
+            },
+          },
+        ],
+      };
+    }
+    return originalQuery(text, values);
+  };
+  const { types } = fakeDirectory({
+    definitionOptions: { database, jobId },
+  });
+  await writeListing(store, jobId, executionId, TREE, STAMP);
+  const aggregate = await definitionFor(types).handlers.aggregateDataset.run(
+    directContext(store, { jobId, executionId }),
+  );
+  assert.deepEqual(aggregate, { success: [], failure: [] });
+  // Another older listing publishes /Old between aggregateDataset and the cache write.
+  baselineUnits = structuredClone(prior);
+  const answer = await definitionFor(
+    types,
+  ).handlers.updateEntityCacheAggregate.apply(
+    aggregate.success,
+    directContext(store, { jobId, executionId }),
+  );
+  assert.deepEqual(answer, {
+    success: [{ 'id:02': { orgUnitPath: '/School' } }],
+    failure: [],
+    meta: { pathChanged: true },
+  });
+  const evidence = await store.readJson(
+    batchResultsRoundPath(
+      jobId,
+      executionId,
+      'updateEntityCacheAggregate',
+      0,
+      2,
+    ),
+    1_000_000,
+  );
+  assert.equal(evidence.baselineFingerprint, testFingerprint(prior));
+  assert.deepEqual(evidence.success, [{ 'id:02': { orgUnitPath: '/School' } }]);
+});
+
+test('updateEntityCacheAggregate recomputes when the baseline changes after aggregate (R3)', async () => {
+  const store = await freshStore();
+  const jobId = randomUUID();
+  const executionId = randomUUID();
+  const prior = structuredClone(TREE);
+  prior[1].orgUnitPath = '/Old';
+  let storedTree = structuredClone(TREE);
+  let applyCalls = 0;
+  const database = fakeDatabase({ jobId, cached: TREE });
+  const originalQuery = database.query.bind(database);
+  database.query = async (text, values = []) => {
+    if (text.includes('cc.org_unit_tree_fingerprint(')) {
+      return {
+        rows: [
+          {
+            result: structuredClone(storedTree),
+            fingerprint: testFingerprint(storedTree),
+          },
+        ],
+      };
+    }
+    if (text.includes('cc.apply_org_unit_sync(')) {
+      applyCalls += 1;
+      if (applyCalls === 1) {
+        storedTree = structuredClone(prior);
+        return {
+          rows: [
+            {
+              result: {
+                applied: false,
+                pathChanged: false,
+                baselineChanged: true,
+              },
+            },
+          ],
+        };
+      }
+      const baselineFingerprint = testFingerprint(storedTree);
+      if (values[4] !== baselineFingerprint)
+        return {
+          rows: [
+            {
+              result: {
+                applied: false,
+                pathChanged: false,
+                baselineChanged: true,
+              },
+            },
+          ],
+        };
+      storedTree = structuredClone(TREE);
+      return {
+        rows: [
+          {
+            result: {
+              applied: true,
+              pathChanged: true,
+              baselineFingerprint,
+            },
+          },
+        ],
+      };
+    }
+    return originalQuery(text, values);
+  };
+  const { types } = fakeDirectory({
+    definitionOptions: { database, jobId },
+  });
+  await writeListing(store, jobId, executionId, TREE, STAMP);
+  const answer = await definitionFor(
+    types,
+  ).handlers.updateEntityCacheAggregate.apply(
+    [],
+    directContext(store, { jobId, executionId }),
+  );
+  assert.equal(applyCalls, 2);
+  assert.deepEqual(answer, {
+    success: [{ 'id:02': { orgUnitPath: '/School' } }],
+    failure: [],
+    meta: { pathChanged: true },
+  });
+  // Both baseline comparisons have their own write-once evidence round.
+  assert.equal(
+    await store.exists(
+      batchResultsRoundPath(
+        jobId,
+        executionId,
+        'updateEntityCacheAggregate',
+        0,
+        2,
+      ),
+    ),
+    true,
+  );
+  assert.equal(
+    await store.exists(
+      batchResultsRoundPath(
+        jobId,
+        executionId,
+        'updateEntityCacheAggregate',
+        0,
+        3,
+      ),
+    ),
+    true,
+  );
 });
 
 test('the listing maps connection faults to the job failure codes', async () => {
