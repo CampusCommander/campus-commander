@@ -63,25 +63,6 @@ export interface SyncTimers {
   clearInterval(handle: unknown): void;
 }
 
-/** Read the cancel request of one job. A malformed answer stays a store failure. */
-export async function readCancelRequested(
-  database: DeviceSyncDatabase,
-  customerId: string,
-  jobId: string,
-): Promise<boolean> {
-  const answer = z
-    .boolean()
-    .safeParse(
-      await callStore(
-        database,
-        'SELECT cc.job_cancel_requested($1,$2) AS result',
-        [customerId, jobId],
-      ),
-    );
-  if (!answer.success) throw new DeviceSyncError('store-unavailable');
-  return answer.data;
-}
-
 /**
  * The quota wait of one listing page (FSQA). A failed call or a malformed answer stops the step
  * with `store-unavailable`, before it requests a page.

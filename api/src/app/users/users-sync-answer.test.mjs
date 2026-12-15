@@ -10,7 +10,8 @@ import esbuild from 'esbuild';
  * The user sync answer of slice 7b (design 7.2 row `userFullSync`).
  *
  * The request starts one `userFullSync` job through `JobStart` and answers the visible projection.
- * The released `cc.request_user_sync` and `cc.abandon_user_sync` finds no caller.
+ * The released user sync functions of `deployment/postgres/migrations/020-user-sync.sql:92,131` find
+ * no caller.
  */
 registerHooks({
   load(url, context, nextLoad) {
