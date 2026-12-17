@@ -632,6 +632,71 @@ export async function qualifyImportApplyJobs({
   );
 
   await check(
+    'G10 execute_import_plan takes the job row lock before the plan row',
+    async () => {
+      const imp = await importJob();
+      const applyJob = await createJob(
+        actor,
+        'deviceImportApply',
+        'apply-device-import',
+        4,
+      );
+      const holder = await connect('cc-migrator', 'cc-app');
+      const waiter = await connect('cc-app', 'cc-app');
+      try {
+        await holder.query('BEGIN');
+        await holder.query('SELECT 1 FROM cc.jobs WHERE job_id=$1 FOR UPDATE', [
+          imp.jobId,
+        ]);
+        await waiter.query('BEGIN');
+        const holderPid = await backendPid(holder);
+        const waiterPid = await backendPid(waiter);
+        const pending = waiter.query(
+          'SELECT cc.execute_import_plan($1::uuid,$2::integer,$3::text,$4::uuid,$5::uuid,$6::integer,$7::text[],$8::uuid) AS result',
+          [
+            actor.id,
+            actor.version,
+            customer,
+            imp.jobId,
+            imp.executionId,
+            1,
+            [],
+            applyJob.jobId,
+          ],
+        );
+        await waitBlocked(waiterPid, holderPid);
+        await holder.query('COMMIT');
+        const answer = (await pending).rows[0].result;
+        await waiter.query('COMMIT');
+        assert.equal(answer.outcome, 'executed');
+        assert.equal(answer.plan.state, 'executed');
+        const repeated = await execute(
+          actor,
+          imp.jobId,
+          imp.executionId,
+          1,
+          [],
+          applyJob.jobId,
+        );
+        assert.equal(repeated.outcome, 'executed');
+        assert.equal(repeated.applyJob.jobId, applyJob.jobId);
+        const count = (
+          await adminRow(
+            'SELECT count(*)::integer AS count FROM cc.import_plans WHERE job_id=$1',
+            [imp.jobId],
+          )
+        ).count;
+        assert.equal(count, 1);
+      } finally {
+        await holder.query('ROLLBACK').catch(() => undefined);
+        await waiter.query('ROLLBACK').catch(() => undefined);
+        await holder.end().catch(() => undefined);
+        await waiter.end().catch(() => undefined);
+      }
+    },
+  );
+
+  await check(
     'G20 deleting the CHG row cascades the plan back to open at revision 1',
     async () => {
       const imp = await importJob();
