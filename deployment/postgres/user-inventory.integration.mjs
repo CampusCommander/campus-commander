@@ -117,26 +117,27 @@ export async function qualifyUserInventory({
     ]);
 
     await check(
-      'a fresh database runs every migration through 053',
+      'a fresh database runs every migration through 055',
       async () => {
         const ids = (
           await migrator.query(
             'SELECT id FROM cc.schema_migrations ORDER BY id',
           )
         ).rows.map((row) => row.id);
-        assert.equal(ids.at(-12), '043-sync-by-id-jobs');
-        assert.equal(ids.at(-11), '044-device-job-steps');
-        assert.equal(ids.at(-10), '045-device-command-jobs');
-        assert.equal(ids.at(-9), '046-export-jobs');
-        assert.equal(ids.at(-8), '046-full-sync-jobs');
-        assert.equal(ids.at(-7), '046-job-schedules');
-        assert.equal(ids.at(-6), '047-job-execution-detail');
-        assert.equal(ids.at(-5), '048-user-write-jobs');
-        assert.equal(ids.at(-4), '049-sync-cleanup');
-        assert.equal(ids.at(-3), '051-user-value-jobs');
-        assert.equal(ids.at(-2), '052-directory-sync-jobs');
-        assert.equal(ids.at(-1), '053-user-schema-sync-jobs');
-        assert.equal(ids.length, 56);
+        assert.equal(ids.at(-13), '043-sync-by-id-jobs');
+        assert.equal(ids.at(-12), '044-device-job-steps');
+        assert.equal(ids.at(-11), '045-device-command-jobs');
+        assert.equal(ids.at(-10), '046-export-jobs');
+        assert.equal(ids.at(-9), '046-full-sync-jobs');
+        assert.equal(ids.at(-8), '046-job-schedules');
+        assert.equal(ids.at(-7), '047-job-execution-detail');
+        assert.equal(ids.at(-6), '048-user-write-jobs');
+        assert.equal(ids.at(-5), '049-sync-cleanup');
+        assert.equal(ids.at(-4), '051-user-value-jobs');
+        assert.equal(ids.at(-3), '052-directory-sync-jobs');
+        assert.equal(ids.at(-2), '054-device-preview-files');
+        assert.equal(ids.at(-1), '055-user-schema-sync-jobs');
+        assert.equal(ids.length, 57);
       },
     );
 

@@ -2,9 +2,10 @@ import {
   ConflictException,
   GoneException,
   NotFoundException,
+  ServiceUnavailableException,
   UnprocessableEntityException,
 } from '@nestjs/common';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   deviceActionPreviewSchema,
   deviceActionTargetSchema,
@@ -19,14 +20,26 @@ import {
   type DeviceSyncState,
   type SessionResponse,
 } from '@campus/application-contracts';
-import type { PreviewRow } from './device-update-rows';
 import {
   deviceWriteFunctionError,
   measuredAt,
+  previewFreezeSummary,
+  previewRefreshPort,
+  staleDeviceIds,
+  type DevicePreviewServiceOptions,
+  type PreviewRefresh,
   type UpdatesCache,
   type UpdatesDatabase,
 } from './device-updates';
-import type { DeviceWriteConfirm } from './device-write-confirm';
+import type {
+  DeviceStartPort,
+  DeviceWriteConfirm,
+} from './device-write-confirm';
+import {
+  DevicePreviewFiles,
+  type DevicePreviewSummary,
+  type PreviewActionTargetRecord,
+} from './device-preview-files';
 import {
   hasSelection,
   parseSelection,
@@ -34,10 +47,7 @@ import {
 } from '../entity-kit/entity-selection';
 import { deviceDescriptor } from './device-query';
 import { FULL_ACCESS } from '../entity-kit/entity-scope';
-import {
-  entitySelectionIdsSql,
-  type SqlStatement,
-} from '../entity-kit/entity-sql';
+import { entitySelectionIdsSql } from '../entity-kit/entity-sql';
 
 /** A command or status preview expires 15 minutes after its preparation. */
 const PREVIEW_MINUTES = 15;
@@ -189,51 +199,43 @@ export function actionManifestDigest(
   return createHash('sha256').update(canonical).digest('hex');
 }
 
-/** The preview summary of one route family (section 7). */
-function summary(row: PreviewRow, now = Date.now()): DeviceActionPreview {
-  const action = row['action'] as DeviceAction;
+/** Project a stored action summary onto the wire contract (section 7). */
+export function projectActionPreview(
+  frozen: DevicePreviewSummary,
+): DeviceActionPreview {
+  const action = frozen.action as DeviceAction;
   const commandType = COMMAND_TYPE[action] ?? null;
-  const oldestObservedAt = measuredAt(row['oldest_observed_at']);
   return deviceActionPreviewSchema.parse({
-    previewId: row['preview_id'],
-    displayId: row['display_id'],
+    previewId: frozen.previewId,
+    displayId: frozen.displayId,
     action,
     commandType,
     statusAction: commandType ? null : action,
-    deprovisionReason:
-      typeof row['deprovision_reason'] === 'string'
-        ? row['deprovision_reason']
-        : null,
-    selected: row['selected'],
-    eligible: row['eligible'],
-    excluded: row['excluded'],
-    oldestObservedAt,
-    stale:
-      Number(row['eligible']) > 0 &&
-      oldestObservedAt !== null &&
-      Date.parse(oldestObservedAt) < now - 24 * 60 * 60 * 1000,
-    preparedAt: measuredAt(row['prepared_at']),
-    expiresAt: measuredAt(row['expires_at']),
-    manifestDigest: row['manifest_digest'],
+    deprovisionReason: frozen.deprovisionReason,
+    selected: frozen.selected,
+    eligible: frozen.eligible,
+    excluded: frozen.excluded,
+    oldestObservedAt: frozen.oldestObservedAt,
+    stale: frozen.stale,
+    refreshJobId: frozen.refreshJobId,
+    preparedAt: frozen.preparedAt,
+    expiresAt: frozen.expiresAt,
+    manifestDigest: frozen.manifestDigest,
   });
 }
 
 /** One frozen action target page row (section 7). */
 export function actionTargetRow(
-  row: Record<string, unknown>,
+  target: PreviewActionTargetRecord,
 ): DeviceActionTarget {
   return deviceActionTargetSchema.parse({
-    deviceId: String(row['device_id']),
-    serialNumber: String(row['serial_number'] ?? ''),
-    orgUnitPath: String(row['org_unit_path'] ?? ''),
-    observedStatus:
-      typeof row['observed_value'] === 'string' ? row['observed_value'] : null,
-    observedAt: measuredAt(row['observed_at']),
-    disposition: row['disposition'],
-    exclusionReason:
-      typeof row['exclusion_reason'] === 'string'
-        ? row['exclusion_reason']
-        : null,
+    deviceId: target.deviceId,
+    serialNumber: target.serialNumber,
+    orgUnitPath: target.orgUnitPath,
+    observedStatus: target.observedStatus,
+    observedAt: measuredAt(target.observedAt),
+    disposition: target.disposition,
+    exclusionReason: target.exclusionReason,
   });
 }
 
@@ -242,15 +244,31 @@ export class DeviceActions {
   private readonly database: UpdatesDatabase;
   private readonly cache: UpdatesCache;
   private readonly confirmations: DeviceWriteConfirm;
+  private readonly previews: DevicePreviewFiles;
+  private readonly refreshOverride: PreviewRefresh | null;
+  private readonly jobStart: DeviceStartPort;
+  private builtRefresh: PreviewRefresh | null = null;
 
   constructor(
     database: UpdatesDatabase,
     cache: UpdatesCache,
     confirmations: DeviceWriteConfirm,
+    options: DevicePreviewServiceOptions,
   ) {
     this.database = database;
     this.cache = cache;
     this.confirmations = confirmations;
+    this.previews = options.previews;
+    this.refreshOverride = options.refresh ?? null;
+    this.jobStart = options.jobStart;
+  }
+
+  /** The refresh port is built on first use, never in a provider factory (scope item 7). */
+  private refreshPort(): PreviewRefresh {
+    this.builtRefresh ??=
+      this.refreshOverride ??
+      previewRefreshPort(this.database, this.cache, this.jobStart);
+    return this.builtRefresh;
   }
 
   private async selection(session: SessionResponse, key: DeviceSelectionKey) {
@@ -262,6 +280,16 @@ export class DeviceActions {
     );
   }
 
+  private async previewStore<T>(run: () => Promise<T>): Promise<T> {
+    try {
+      return await run();
+    } catch {
+      throw new ServiceUnavailableException({
+        reason: 'device-store-unavailable',
+      });
+    }
+  }
+
   async preview(
     session: SessionResponse,
     current: DeviceSyncState,
@@ -269,6 +297,7 @@ export class DeviceActions {
     input: DeviceSelectionKey,
     authorize?: DeviceActionAuthorizer,
     deprovisionReason: DeprovisionReason | null = null,
+    correlationId: string = randomUUID(),
   ): Promise<DeviceActionPreview> {
     // The person check of the requested action runs after the family guard and before any read.
     await authorize?.(action);
@@ -293,36 +322,62 @@ export class DeviceActions {
       });
     const targets = actionTargets(rows, action);
     const digest = actionManifestDigest(action, targets, deprovisionReason);
+    // The stateless open call keeps the input checks, the global access lock, and the person check.
     const result = await this.call<Record<string, unknown>>(
       this.database.connection,
-      `SELECT cc.create_device_update_preview($1::uuid,$2::integer,$3::text,$4::integer,
-        $5::text,$6::jsonb,$7::text,$8::jsonb,$9::integer,$10::text) AS result`,
+      `SELECT cc.open_device_preview($1::uuid,$2::integer,$3::text,$4::text,$5::integer) AS result`,
       [
         session.identity.id,
         session.identity.permissionVersion,
         current.customerId,
-        current.generation,
         action,
-        null,
-        digest,
-        JSON.stringify(
-          targets.map((target) => ({
-            ordinal: target.ordinal,
-            device_id: target.deviceId,
-            serial_number: target.serialNumber,
-            org_unit_path: target.orgUnitPath,
-            observed_value: target.observedStatus,
-            observed_at: target.observedAt,
-            disposition: target.disposition,
-            exclusion_reason: target.exclusionReason,
-          })),
-        ),
         PREVIEW_MINUTES,
-        deprovisionReason,
       ],
     );
-    if (result['outcome'] !== 'created') deviceWriteFunctionError(result);
-    return summary(result['preview'] as PreviewRow);
+    if (result['outcome'] !== 'opened') deviceWriteFunctionError(result);
+    const preparedAt = measuredAt(result['preparedAt']);
+    const expiresAt = measuredAt(result['expiresAt']);
+    if (
+      typeof result['displayId'] !== 'string' ||
+      preparedAt === null ||
+      expiresAt === null
+    )
+      throw new Error('The device preview open call returned no timing.');
+    const staleIds = staleDeviceIds(targets);
+    const refreshJobId =
+      staleIds.length === 0
+        ? null
+        : await this.refreshPort().dispatch(
+            session,
+            current.customerId,
+            staleIds,
+            correlationId,
+          );
+    const previewId = randomUUID();
+    const frozen = await this.previewStore(() =>
+      this.previews.write(
+        previewId,
+        targets as PreviewActionTargetRecord[],
+        previewFreezeSummary({
+          action,
+          actionVersion: 1,
+          deprovisionReason,
+          changes: null,
+          fieldChanges: 0,
+          targets,
+          digest,
+          displayId: result['displayId'] as string,
+          preparedAt,
+          expiresAt,
+          createdBy: session.identity.id,
+          permissionVersion: session.identity.permissionVersion,
+          customerId: current.customerId,
+          generation: current.generation,
+          refreshJobId,
+        }),
+      ),
+    );
+    return projectActionPreview(frozen);
   }
 
   /** Load one preview of this route family. Another family answers as a missing preview. */
@@ -331,28 +386,25 @@ export class DeviceActions {
     previewId: string,
     family: readonly DeviceAction[],
     authorize?: DeviceActionAuthorizer,
-  ): Promise<PreviewRow> {
-    const row = (
-      await this.database.connection.query(
-        'SELECT * FROM cc.device_update_previews WHERE preview_id=$1',
-        [previewId],
-      )
-    ).rows[0] as PreviewRow | undefined;
+  ): Promise<DevicePreviewSummary> {
+    const frozen = await this.previewStore(() =>
+      this.previews.summary(previewId),
+    );
     if (
-      !row ||
-      row['created_by'] !== session.identity.id ||
-      !family.includes(row['action'] as DeviceAction)
+      !frozen ||
+      frozen.createdBy !== session.identity.id ||
+      !family.includes(frozen.action as DeviceAction)
     )
       throw new NotFoundException({ reason: 'preview-not-found' });
     // Another person's preview answers 404 before the person check of its action (section 2).
-    await authorize?.(row['action'] as DeviceAction);
-    return row;
+    await authorize?.(frozen.action as DeviceAction);
+    return frozen;
   }
 
-  private expired(row: PreviewRow): never {
+  private expired(frozen: DevicePreviewSummary): never {
     throw new GoneException({
       reason: 'preview-expired',
-      expiresAt: measuredAt(row['expires_at']),
+      expiresAt: measuredAt(frozen.expiresAt),
     });
   }
 
@@ -362,9 +414,9 @@ export class DeviceActions {
     family: readonly DeviceAction[],
     authorize?: DeviceActionAuthorizer,
   ): Promise<DeviceActionPreview> {
-    const row = await this.load(session, previewId, family, authorize);
-    if (Date.parse(String(row['expires_at'])) <= Date.now()) this.expired(row);
-    return summary(row);
+    const frozen = await this.load(session, previewId, family, authorize);
+    if (Date.parse(frozen.expiresAt) <= Date.now()) this.expired(frozen);
+    return projectActionPreview(frozen);
   }
 
   async targets(
@@ -376,28 +428,18 @@ export class DeviceActions {
     limit: number | undefined,
     authorize?: DeviceActionAuthorizer,
   ): Promise<{ targets: DeviceActionTarget[]; nextCursor: string | null }> {
-    const row = await this.load(session, previewId, family, authorize);
-    if (Date.parse(String(row['expires_at'])) <= Date.now()) this.expired(row);
-    const pageSize = Math.min(Math.max(limit ?? 100, 1), 1000);
-    // A command or status preview pages by the device ordinal alone, because each device is one row.
-    const parsed = Number(cursor ?? -1);
-    const after = Number.isInteger(parsed) && parsed >= -1 ? parsed : -1;
-    const sql: SqlStatement = {
-      text: `SELECT ordinal,device_id,serial_number,org_unit_path,observed_value,
-        observed_at,disposition,exclusion_reason FROM cc.device_update_preview_targets
-        WHERE preview_id=$1 AND ($2::text IS NULL OR disposition=$2) AND ordinal>$3
-        ORDER BY ordinal LIMIT $4`,
-      values: [previewId, disposition ?? null, after, pageSize + 1],
-    };
-    const rows = (await this.database.connection.query(sql.text, sql.values))
-      .rows;
-    const page = rows.slice(0, pageSize);
+    const frozen = await this.load(session, previewId, family, authorize);
+    if (Date.parse(frozen.expiresAt) <= Date.now()) this.expired(frozen);
+    const page = await this.previewStore(() =>
+      this.previews.actionPage(previewId, frozen, {
+        disposition,
+        cursor,
+        limit,
+      }),
+    );
     return {
-      targets: page.map((target) => actionTargetRow(target)),
-      nextCursor:
-        rows.length > pageSize
-          ? String(page[page.length - 1]?.['ordinal'])
-          : null,
+      targets: page.rows.map((target) => actionTargetRow(target)),
+      nextCursor: page.nextCursor,
     };
   }
 
@@ -422,7 +464,7 @@ export class DeviceActions {
     authorize?: DeviceActionAuthorizer,
   ): Promise<{ receipt: DeviceActionJobReceipt; existing: boolean }> {
     // A preview of another route family answers as a missing preview before any job is read. The
-    // typed phrase runs in `cc.begin_device_write_confirm`, so a mismatch stages no file.
+    // typed phrase runs in the begin confirmation function, so a mismatch stages no file.
     await this.load(session, previewId, family, authorize);
     return this.confirmations.confirm({
       actorId: session.identity.id,

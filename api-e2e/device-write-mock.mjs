@@ -1416,9 +1416,10 @@ export async function qualifyDeviceWritesOnMock({
     );
   }
 
-  // IB5 of the in-grid editing design (addendum sections 4 and 10): the edit route reads every
-  // edited device from Google before it compares. A direct mock PATCH after the grid read makes the
-  // row a conflict: the lagged list hides the change and the single-device GET returns it.
+  // IB5 of the in-grid editing design (addendum sections 4 and 10, owner question 13): the edit
+  // route compares against the stored EntityCache copy and reads no Google value. A direct mock
+  // PATCH after the stored read leaves the row eligible against the stored value, and the
+  // confirmed job writes the drafted value.
   {
     // Apply every waiting list before-image first: an earlier job of this battery wrote this device,
     // and the mock list holds the earliest write of the search window, so the grid value of the
@@ -1427,6 +1428,7 @@ export async function qualifyDeviceWritesOnMock({
       method: 'POST',
     });
     const target = deviceIds[0];
+    const baseline = (await byIds([target]))[0].notes ?? null;
     const serialNumber = (await byIds([target]))[0].serialNumber;
     const token = await mockToken(mock, writeScope);
     const devicePath = `/admin/directory/v1/customer/${encodeURIComponent(customer)}/devices/chromeos/${encodeURIComponent(target)}`;
@@ -1441,7 +1443,11 @@ export async function qualifyDeviceWritesOnMock({
         })
       ).text,
     );
-    const baseline = stored.notes ?? null;
+    assert.equal(
+      stored.notes ?? null,
+      baseline,
+      'The mock Google value starts at the stored EntityCache value.',
+    );
     const outside = `Set outside the app ${randomUUID().slice(0, 8)}`;
     const patched = await mockGoogleWrite({
       mock,
@@ -1465,7 +1471,7 @@ export async function qualifyDeviceWritesOnMock({
     assert.equal(
       listed.chromeosdevices?.[0]?.notes ?? null,
       baseline,
-      'The lagged list still shows the value of the grid read.',
+      'The lagged list still shows the stored value.',
     );
     const read = JSON.parse(
       (
@@ -1478,6 +1484,11 @@ export async function qualifyDeviceWritesOnMock({
       ).text,
     );
     assert.equal(read.notes, outside, 'The GET returns the direct write.');
+    assert.equal(
+      (await byIds([target]))[0].notes ?? null,
+      baseline,
+      'The EntityCache keeps the stored value after the direct write.',
+    );
     const drafted = `Set in the grid ${randomUUID().slice(0, 8)}`;
     const preview = await api(
       '/api/devices/updates/edit-previews',
@@ -1497,8 +1508,16 @@ export async function qualifyDeviceWritesOnMock({
       },
       [201],
     );
-    assert.equal(preview.conflicts, 1, JSON.stringify(preview));
-    assert.equal(preview.eligible, 0, JSON.stringify(preview));
+    assert.deepEqual(
+      [
+        preview.selected,
+        preview.eligible,
+        preview.conflicts,
+        preview.fieldChanges,
+      ],
+      [1, 1, 0, 1],
+      JSON.stringify(preview),
+    );
     await session();
     const page = await call(
       `/api/devices/updates/previews/${preview.previewId}/targets`,
@@ -1510,15 +1529,58 @@ export async function qualifyDeviceWritesOnMock({
       [
         row.deviceId,
         row.field,
+        row.approvedValue,
         row.disposition,
         row.observedValue,
         row.baselineValue,
       ],
-      [target, 'notes', 'conflict', outside, baseline],
-      'The fresh read makes the edited row a conflict.',
+      [target, 'notes', drafted, 'eligible', baseline, baseline],
+      'The edit row is eligible against the stored value.',
+    );
+    const receipt = await api(
+      `/api/devices/updates/previews/${preview.previewId}/confirm`,
+      {
+        method: 'POST',
+        body: { manifestDigest: preview.manifestDigest, acknowledged: true },
+      },
+      [200, 201],
+    );
+    const executionRow = await waitJobExecution(
+      receipt,
+      ['completed'],
+      'The stored-value edit job',
+    );
+    const execution = await waitExecution(await kestraExecutionIdFor(receipt));
+    assert.equal(execution.state.current, 'SUCCESS', JSON.stringify(execution));
+    const file = await resultsOf(executionRow);
+    assert.equal(file.status, 'completed', JSON.stringify(file));
+    assert.equal(
+      successFor(file, target)?.notes,
+      drafted,
+      JSON.stringify(file.success),
+    );
+    const finalRead = JSON.parse(
+      (
+        await mockGoogleGet({
+          mock,
+          host: 'admin.googleapis.com',
+          path: devicePath,
+          token,
+        })
+      ).text,
+    );
+    assert.equal(
+      finalRead.notes,
+      drafted,
+      'The confirmed job writes the drafted value.',
+    );
+    assert.equal(
+      (await byIds([target]))[0].notes,
+      drafted,
+      'The read-back updates the stored copy.',
     );
     results.push(
-      'a direct Google PATCH after the grid read makes the edit row a conflict, while the lagged list still shows the grid value: pass',
+      'a direct Google PATCH after the stored read leaves the edit row eligible against the stored value, and the confirmed job writes the drafted value: pass',
     );
   }
 

@@ -515,8 +515,29 @@ test('a preview summary answers no changes for an edit list and counts conflicts
     preparedAt: at,
     expiresAt: at,
     manifestDigest: digest,
+    refreshJobId: null,
   };
   assert.deepEqual(deviceUpdatePreviewSchema.parse(editList), editList);
+  assert.equal(
+    deviceUpdatePreviewSchema.safeParse({
+      ...editList,
+      refreshJobId: undefined,
+    }).success,
+    false,
+    'A summary always carries its refresh job ID.',
+  );
+  assert.equal(
+    deviceUpdatePreviewSchema.safeParse({
+      ...editList,
+      refreshJobId: previewId,
+    }).success,
+    true,
+  );
+  assert.equal(
+    deviceUpdatePreviewSchema.safeParse({ ...editList, refreshJobId: 'job' })
+      .success,
+    false,
+  );
   assert.equal(
     deviceUpdatePreviewSchema.safeParse({ ...editList, conflicts: undefined })
       .success,
@@ -604,8 +625,15 @@ test('preview summaries carry the changes, fieldChanges, and the counts', () => 
     preparedAt: at,
     expiresAt: at,
     manifestDigest: digest,
+    refreshJobId: null,
   };
   assert.deepEqual(deviceUpdatePreviewSchema.parse(preview), preview);
+  assert.equal(
+    deviceUpdatePreviewSchema.safeParse({ ...preview, refreshJobId: undefined })
+      .success,
+    false,
+    'A summary always carries its refresh job ID.',
+  );
   assert.equal(
     deviceUpdatePreviewSchema.safeParse({ ...preview, selected: 11 }).success,
     false,

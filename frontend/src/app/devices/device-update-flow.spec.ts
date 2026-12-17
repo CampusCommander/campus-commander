@@ -29,6 +29,7 @@ const preview = (
   conflicts: 0,
   oldestObservedAt: null,
   stale: false,
+  refreshJobId: null,
   preparedAt: '2026-10-19T12:00:00.000Z',
   expiresAt: '2026-10-19T12:15:00.000Z',
   manifestDigest: 'a'.repeat(64),

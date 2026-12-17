@@ -152,7 +152,8 @@ export async function loadMigrations() {
       '049-sync-cleanup',
       '051-user-value-jobs',
       '052-directory-sync-jobs',
-      '053-user-schema-sync-jobs',
+      '054-device-preview-files',
+      '055-user-schema-sync-jobs',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -593,7 +594,7 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.org_unit_tree_fingerprint(text),
         cc.apply_org_unit_sync(text,uuid,jsonb,timestamptz,text) TO ${role}`);
     }
-    if (migrations.some(({ id }) => id === '053-user-schema-sync-jobs')) {
+    if (migrations.some(({ id }) => id === '055-user-schema-sync-jobs')) {
       // Design 7.2. The worker applies one complete user schema category listing. The type row is
       // data, so the runtime role holds no grant on `cc.job_type_kinds`. The confirm replacement
       // keeps its released grants.
@@ -674,6 +675,15 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.apply_user_attribute_job_values(text,uuid,integer,jsonb),
         cc.begin_user_value_confirm(uuid,integer,text,integer,uuid,jsonb,boolean,boolean,boolean),
         cc.finish_user_value_confirm(uuid,integer,text,uuid,boolean) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '054-device-preview-files')) {
+      // Design 6.2 steps 2b and 8, slice 6c1. The runtime role opens one stateless device preview
+      // and runs the two halves of its confirmation. Every preview row is a file, so the runtime
+      // role holds no table grant, and every call is SECURITY DEFINER with the fixed search path.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.open_device_preview(uuid,integer,text,text,integer),
+        cc.begin_device_preview_confirm(uuid,integer,text,uuid,jsonb,boolean,text),
+        cc.finish_device_preview_confirm(uuid,integer,text,uuid,jsonb) TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);
