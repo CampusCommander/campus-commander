@@ -1,7 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  HttpException,
   Injectable,
   NotFoundException,
   ServiceUnavailableException,
@@ -37,6 +39,7 @@ import {
 } from '@campus/application-contracts';
 import { ConfigurationService } from '../configuration/configuration.service';
 import { DatabaseService } from '../database/database.service';
+import { logSwallowedError } from '../error-log';
 import {
   ACCESS_COLLECTION_DETAILS_SQL,
   ACCESS_COLLECTIONS_SQL,
@@ -49,6 +52,13 @@ import {
   parseAccessConnection,
   parseAccessUnits,
 } from './access-units';
+import {
+  DIRECTORY_SYNC_DEADLINE_MILLISECONDS,
+  hierarchyFailureCode,
+  orgUnitCacheState,
+  readOrgUnitCache,
+  type DirectorySync,
+} from '../jobs/directory-sync';
 
 /** The route inputs of Scope item 1, from the section 8 schemas of S1-B4. */
 type AccessAssignmentQuery = z.infer<typeof accessAssignmentQuerySchema>;
@@ -150,14 +160,6 @@ const ASSIGNMENTS_SQL = `SELECT a.assignment_id,p.id AS principal_id,p.display_n
         g.action=a.action AND g.scope='{"kind":"platform"}'::jsonb))`;
 
 /** GET /api/access/org-units: the hierarchy row and its units. */
-const ORG_UNITS_SQL = `SELECT
-    (SELECT jsonb_build_object('revision',h.revision,'refreshedAt',h.refreshed_at,
-      'unitCount',h.unit_count,'failure',h.failure)
-      FROM cc.org_unit_hierarchy h WHERE h.customer_id=$1) AS hierarchy,
-    (SELECT COALESCE(jsonb_agg(jsonb_build_object(
-        'orgUnitId',u.org_unit_id,'orgUnitPath',u.org_unit_path,'name',u.name,
-        'parentOrgUnitId',u.parent_org_unit_id) ORDER BY u.org_unit_path),'[]'::jsonb)
-      FROM cc.org_units u WHERE u.customer_id=$1) AS units`;
 
 const meRowSchema = z.object({
   scope_revision: z.number().int().positive(),
@@ -205,11 +207,6 @@ const assignmentDbRowSchema = z.object({
 });
 type AssignmentRow = z.infer<typeof assignmentDbRowSchema>;
 
-const orgUnitsRowSchema = z.object({
-  hierarchy: z.unknown().nullable(),
-  units: z.array(z.unknown()),
-});
-
 function compareText(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
@@ -248,6 +245,10 @@ export class AccessService {
   constructor(
     private readonly configuration: ConfigurationService,
     private readonly database: DatabaseService,
+    private readonly directorySync: Pick<
+      DirectorySync,
+      'refresh' | 'startStale'
+    >,
   ) {}
 
   /** A route of phase 3 only answers 404 at every other phase, before any statement. */
@@ -488,7 +489,11 @@ export class AccessService {
     });
   }
 
-  /** GET /api/access/org-units: the connection read (scope item 5) and the units. */
+  /**
+   * GET /api/access/org-units: the connection read (scope item 5), the cached tree, and the stale
+   * start of Ruling 4. A fresh cache answers at once. A stale cache answers at once and starts one
+   * `orgUnitSync` job in the background. A cache that no job ever filled starts the job and waits.
+   */
   async orgUnits(session: SessionResponse) {
     const connection = await this.accessConnection(
       session,
@@ -496,13 +501,65 @@ export class AccessService {
     );
     if (!connection)
       return accessOrgUnitsSchema.parse({ hierarchy: null, units: [] });
-    const row = orgUnitsRowSchema.parse(
-      await this.row(ORG_UNITS_SQL, [connection.customerId]),
-    );
-    return accessOrgUnitsSchema.parse({
-      hierarchy: row.hierarchy ?? null,
-      units: row.units,
-    });
+    try {
+      const cached = await readOrgUnitCache(
+        { connection: this.database.connection },
+        connection.customerId,
+      );
+      const state = orgUnitCacheState(cached.hierarchy, Date.now());
+      if (state !== 'empty') {
+        if (state === 'stale') {
+          const correlationId = randomUUID();
+          // Ruling 4: the cached answer does not wait for job creation, files, or Kestra.
+          // A start failure or a refused start never fails a stale read.
+          void this.directorySync
+            .startStale(session, connection.customerId, correlationId)
+            .catch((error) =>
+              logSwallowedError('AccessService', error, correlationId),
+            );
+        }
+        return accessOrgUnitsSchema.parse({
+          hierarchy: cached.hierarchy,
+          units: cached.units,
+        });
+      }
+      const outcome = await this.directorySync.refresh(
+        session,
+        connection.customerId,
+        randomUUID(),
+        DIRECTORY_SYNC_DEADLINE_MILLISECONDS,
+      );
+      const after = await readOrgUnitCache(
+        { connection: this.database.connection },
+        connection.customerId,
+      );
+      if (after.hierarchy !== null && after.hierarchy.refreshedAt !== null)
+        return accessOrgUnitsSchema.parse({
+          hierarchy: after.hierarchy,
+          units: after.units,
+        });
+      // Review round 2, R8: a timeout from the bounded wait projects its current network-failure
+      // code, even when an earlier failed execution left a synthetic zero hierarchy.
+      const failure = outcome.timedOut
+        ? hierarchyFailureCode(outcome.failure ?? 'network-failure')
+        : (after.hierarchy?.failure ??
+          hierarchyFailureCode(outcome.failure ?? null));
+      return accessOrgUnitsSchema.parse({
+        hierarchy:
+          after.hierarchy === null
+            ? {
+                revision: 0,
+                refreshedAt: null,
+                unitCount: 0,
+                failure,
+              }
+            : { ...after.hierarchy, failure },
+        units: after.units,
+      });
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      throw this.readRefusal(error);
+    }
   }
 
   /** The units of a customer, for the refresh answer (scope item 3). */

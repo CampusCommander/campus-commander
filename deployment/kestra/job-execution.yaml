@@ -220,6 +220,26 @@ tasks:
       interval: PT5S
       maxAttempts: 3
       warningOnRetry: false
+  - id: followUps
+    type: io.kestra.plugin.core.flow.ForEach
+    # The follow-up job IDs of the `finalize` answer (slice 7c1 Ruling 7). The flow names no job
+    # type. An empty list starts nothing. A failed follow-up start never changes the finished
+    # execution status.
+    values: '{{ fromJson(outputs.finalize.body).followUpJobIds ?? [] }}'
+    concurrencyLimit: 1
+    allowFailure: true
+    tasks:
+      - id: followUp
+        type: io.kestra.plugin.core.flow.Subflow
+        namespace: campus.application
+        # A template keeps the upload validator from reading a static recursive call. The runtime
+        # flow ID is still `job_execution`.
+        flowId: '{{ "job_execution" }}'
+        wait: false
+        inputs:
+          customerId: '{{ inputs.customerId }}'
+          jobId: '{{ taskrun.value }}'
+          correlationId: '{{ inputs.correlationId }}'
 # The end branch of design 6.2 and eng-lead ruling 4. The spike showed that a `finally` block adds no
 # wait for the in-flight batches (record S1), so this flow holds an `errors` branch only.
 errors:

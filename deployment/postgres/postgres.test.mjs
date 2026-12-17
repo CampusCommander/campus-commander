@@ -152,6 +152,7 @@ test('the release identifies its SQL migration by content checksum', async () =>
       '049-sync-cleanup',
       '050-job-schedule-runs',
       '051-system-schedule-start',
+      '052-directory-sync-jobs',
     ],
   );
   for (const migration of migrations)

@@ -33,6 +33,7 @@ import {
   type EntityCache,
 } from './entity-cache';
 import { createSyncJobTypes } from './sync-job-types';
+import { createDirectorySyncJobTypes } from './directory-sync-job-types';
 import { userSchemaJobTypes } from './user-schema-job-types';
 import {
   exportJobTypes,
@@ -244,6 +245,17 @@ export class GoogleWorker {
               return noEntityCache;
             }
           })(),
+        }),
+      );
+      // The directory types of this family register here (slice 7c1 Ruling 1). The credential
+      // cipher opens lazily per Google call. Only `orgUnitSync` registers in card 7c1.
+      defineJobTypes(
+        ...createDirectorySyncJobTypes({
+          database: this.importDatabase(pool),
+          cipher: {
+            open: (...args) => this.resources().cipher.open(...args),
+          },
+          reader: new GoogleDeviceReader(),
         }),
       );
       // The export type of the new model registers here too (slice 9a scope item 3): the frame

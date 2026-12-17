@@ -99,6 +99,10 @@ async function answerJobStep(body) {
         successCount: scenario.itemsPerBatch * scenario.batches,
         // A poll case can answer terminal failures, as an expired command job does.
         failureCount: scenario.failureCount ?? 0,
+        // A scenario that names the key answers the follow-up list of slice 7c1.
+        ...(scenario.followUpJobIds === undefined
+          ? {}
+          : { followUpJobIds: scenario.followUpJobIds }),
       },
     };
   // One poll round of the job flow (card 6b ruling 3). The scenario answers `done` after its

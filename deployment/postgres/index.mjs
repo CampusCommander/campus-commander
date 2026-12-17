@@ -152,6 +152,7 @@ export async function loadMigrations() {
       '049-sync-cleanup',
       '050-job-schedule-runs',
       '051-system-schedule-start',
+      '052-directory-sync-jobs',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -584,6 +585,13 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.read_job_execution_slices(text,uuid,text),
         cc.device_sync_projection(text),
         cc.user_sync_projection(text) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '052-directory-sync-jobs')) {
+      // Design 7.2. The worker applies one complete OrgUnit tree through the released publish. The
+      // type row is data, so the runtime role holds no grant on `cc.job_type_kinds`.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.org_unit_tree_fingerprint(text),
+        cc.apply_org_unit_sync(text,uuid,jsonb,timestamptz,text) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '043-sync-by-id-jobs')) {
       // Design 7.2. The API filters a refresh selection by read coverage before it starts a job, and

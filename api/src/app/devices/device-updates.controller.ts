@@ -13,9 +13,12 @@ import {
 import type { Response } from 'express';
 import { z } from 'zod';
 import { deviceUpdateConfirmRequestSchema } from '@campus/application-contracts';
-import { GoogleDeviceReader } from '@campus/google-connection';
 import { AuthGuard, type AuthenticatedRequest } from '../auth/auth.guard';
 import { AuthService } from '../auth/auth.service';
+import { CacheService } from '../cache/cache.service';
+import { DatabaseService } from '../database/database.service';
+import { DirectorySync, readOrgUnitCache } from '../jobs/directory-sync';
+import { JobStart } from '../jobs/job-start';
 import { requireDeviceUpdateActions } from './device-updates-actions';
 import { DeviceFreshReadService } from './device-fresh-read.service';
 import { DeviceOrgUnitTreeRoute } from './device-org-unit-tree';
@@ -54,12 +57,15 @@ export class DeviceUpdatesController {
     auth: AuthService,
     access: DeviceWriteAccessService,
     freshRead: DeviceFreshReadService,
+    database: DatabaseService,
+    cache: CacheService,
+    jobStart: JobStart,
   ) {
     this.devices = devices;
     this.updates = updates;
     this.auth = auth;
     this.writeAccess = new DeviceWriteAccessRoutes(access);
-    const reader = new GoogleDeviceReader();
+    const directory = new DirectorySync({ database, cache, jobStart });
     this.orgUnits = new DeviceOrgUnitTreeRoute({
       connection: (session) => access.connection(session),
       authorize: (session, customerId, correlationId) =>
@@ -69,9 +75,17 @@ export class DeviceUpdatesController {
           customerId,
           correlationId,
         ),
-      credential: (session, context) => access.credential(session, context),
-      read: (credential, customerId, signal) =>
-        reader.readOrgUnitTree(credential, customerId, signal),
+      tree: (customerId) =>
+        readOrgUnitCache({ connection: database.connection }, customerId),
+      refresh: (session, customerId, correlationId, deadlineMilliseconds) =>
+        directory.refresh(
+          session,
+          customerId,
+          correlationId,
+          deadlineMilliseconds,
+        ),
+      startStale: (session, customerId, correlationId) =>
+        directory.startStale(session, customerId, correlationId),
     });
     this.freshRead = freshRead;
   }
