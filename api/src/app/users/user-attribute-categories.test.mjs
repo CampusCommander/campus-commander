@@ -281,7 +281,9 @@ before(async () => {
       if (!httpState.allowed)
         throw new ForbiddenException({ reason: 'forbidden' });
     },
-    async authorize() {},
+    async authorize() {
+      // The HTTP route calls authorizeCoverage, not authorize.
+    },
   };
   const jobStart = {
     async start(input) {
@@ -341,7 +343,14 @@ before(async () => {
   httpApp = moduleRef.createNestApplication({ logger: false });
   httpApp.use(securityHeaders);
   httpApp.useGlobalFilters(
-    new ApplicationExceptionFilter({ warn: () => {}, error: () => {} }),
+    new ApplicationExceptionFilter({
+      warn: () => {
+        // Silent logger double for the HTTP test.
+      },
+      error: () => {
+        // Silent logger double for the HTTP test.
+      },
+    }),
   );
   await httpApp.listen(0, '127.0.0.1');
   const address = httpApp.getHttpServer().address();
