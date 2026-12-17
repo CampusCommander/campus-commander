@@ -1586,6 +1586,26 @@ test('a userSchemaSync start uses its own claim and the whole-collection categor
   assert.equal(cache.values.get(instanceKey), JOB);
 });
 
+test('a userSchemaSync stale join resolves the claimed instance job ID under its own type', async () => {
+  const instance = '66666666-6666-4666-8666-666666666666';
+  const cache = cacheDouble({
+    initial: {
+      [`cc:entity-inflight:userSchemaSync:${CUSTOMER}`]: `starting:${instance}`,
+      [module.directorySyncInstanceKey('userSchemaSync', CUSTOMER, instance)]:
+        JOB,
+    },
+  });
+  const jobStart = jobStartDouble();
+  const sync = new module.DirectorySync({
+    database: databaseDouble(),
+    cache,
+    jobStart,
+    type: 'userSchemaSync',
+  });
+  assert.equal(await sync.startStale(SESSION, CUSTOMER, CORRELATION), JOB);
+  assert.equal(jobStart.calls.length, 0);
+});
+
 test('a userSchemaSync Refresh waits on the claimed job and resolves its execution row', async () => {
   const clock = fakeClock();
   const cache = cacheDouble({
