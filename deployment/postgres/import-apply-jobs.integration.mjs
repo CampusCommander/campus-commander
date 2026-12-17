@@ -632,9 +632,13 @@ export async function qualifyImportApplyJobs({
   );
 
   await check(
-    'G10 execute_import_plan takes the job row lock before the plan row',
+    'G10 execute_import_plan locks the job row before it reads the plan',
     async () => {
       const imp = await importJob();
+      await admin(
+        "INSERT INTO cc.import_plans(job_id,revision,state,changed_by,changed_at) VALUES($1,2,'cancelled',$2,clock_timestamp())",
+        [imp.jobId, actor.id],
+      );
       const applyJob = await createJob(
         actor,
         'deviceImportApply',
@@ -667,26 +671,18 @@ export async function qualifyImportApplyJobs({
         await waitBlocked(waiterPid, holderPid);
         await holder.query('COMMIT');
         const answer = (await pending).rows[0].result;
-        await waiter.query('COMMIT');
-        assert.equal(answer.outcome, 'executed');
-        assert.equal(answer.plan.state, 'executed');
-        const repeated = await execute(
-          actor,
-          imp.jobId,
-          imp.executionId,
-          1,
-          [],
-          applyJob.jobId,
+        await waiter.query('ROLLBACK');
+        assert.equal(answer.outcome, 'conflict');
+        assert.equal(answer.plan.state, 'cancelled');
+        const row = await adminRow(
+          'SELECT revision,state,apply_job_id FROM cc.import_plans WHERE job_id=$1',
+          [imp.jobId],
         );
-        assert.equal(repeated.outcome, 'executed');
-        assert.equal(repeated.applyJob.jobId, applyJob.jobId);
-        const count = (
-          await adminRow(
-            'SELECT count(*)::integer AS count FROM cc.import_plans WHERE job_id=$1',
-            [imp.jobId],
-          )
-        ).count;
-        assert.equal(count, 1);
+        assert.deepEqual(row, {
+          revision: 2,
+          state: 'cancelled',
+          apply_job_id: null,
+        });
       } finally {
         await holder.query('ROLLBACK').catch(() => undefined);
         await waiter.query('ROLLBACK').catch(() => undefined);
