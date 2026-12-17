@@ -80,7 +80,7 @@ test('the operation helper reads the route and names the batch of each operation
   const migrator = fakeMigrator((text) => {
     if (text.includes('SELECT display_id FROM cc.jobs'))
       return [{ display_id: 'UPD-003-1' }];
-    if (text.includes('FROM cc.job_batches'))
+    if (text.includes('cc.job_execution_batches'))
       return [
         { batch: 0, first_item: 1, item_count: 2 },
         { batch: 1, first_item: 3, item_count: 5 },
@@ -111,32 +111,22 @@ test('the operation helper reads the route and names the batch of each operation
 });
 
 test('the result-file helper reads the final file of each batch in order', async () => {
-  const migrator = fakeMigrator(() => [
-    {
-      batch: 0,
-      status: 'skipped',
-      result_version: 0,
-      result_artifact_id: null,
-      artifact_id: null,
-      locator: null,
-    },
-    {
-      batch: 1,
-      status: 'settled',
-      result_version: 3,
-      result_artifact_id: 'artifact-1',
-      artifact_id: 'artifact-1',
-      locator: 'b1.attempt-1',
-    },
-    {
-      batch: 2,
-      status: 'settled',
-      result_version: 2,
-      result_artifact_id: 'artifact-0',
-      artifact_id: 'artifact-0',
-      locator: 'b2.attempt-1',
-    },
-  ]);
+  const migrator = fakeMigrator((text) => {
+    if (text.includes('SELECT execution_id,folder_path'))
+      return [
+        {
+          execution_id: 'exec-1',
+          folder_path: 'jobs/job-1/exec-1',
+        },
+      ];
+    if (text.includes('FROM cc.job_execution_batches'))
+      return [
+        { batch: 0, status: 'running' },
+        { batch: 1, status: 'succeeded' },
+        { batch: 2, status: 'failed' },
+      ];
+    return [];
+  });
   const read = [];
   const db = createDb({
     migrator,
@@ -144,25 +134,35 @@ test('the result-file helper reads the final file of each batch in order', async
     operations: fakeOperations([]).route,
     readArtifact: async (locator) => {
       read.push(locator);
-      return { version: 1, sending: [], items: [] };
+      if (locator.endsWith('batchResults0.json')) return null;
+      return {
+        success: [{ 'device-1': { quotaRetries: 2, transientRetries: 1 } }],
+        failure: [],
+      };
     },
   });
   const files = await db.resultFiles('job-1');
-  assert.deepEqual(read, ['b1.attempt-1', 'b2.attempt-1']);
+  assert.deepEqual(read, [
+    'jobs/job-1/exec-1/verifyApiData/batchResults0.json',
+    'jobs/job-1/exec-1/verifyApiData/batchResults1.json',
+    'jobs/job-1/exec-1/verifyApiData/batchResults2.json',
+  ]);
   assert.deepEqual(
     files.map((one) => [one.batch, one.status, one.version, one.pointer]),
     [
-      [0, 'skipped', 0, null],
-      [1, 'settled', 3, 'artifact-1'],
-      [2, 'settled', 2, 'artifact-0'],
+      [0, 'running', 0, null],
+      [1, 'settled', 1, 'jobs/job-1/exec-1/verifyApiData/batchResults1.json'],
+      [2, 'settled', 1, 'jobs/job-1/exec-1/verifyApiData/batchResults2.json'],
     ],
   );
   assert.equal(files[0].file, null);
-  assert.match(
-    migrator.queries[0].text,
-    /FROM cc\.job_batches b LEFT JOIN cc\.artifacts/,
-  );
-  assert.deepEqual(migrator.queries[0].values, ['job-1']);
+  assert.deepEqual(files[1].file, {
+    version: 1,
+    sending: [],
+    items: [{ outcome: 'succeeded', quotaRetries: 2, transientRetries: 1 }],
+  });
+  assert.match(migrator.queries[1].text, /FROM cc\.job_execution_batches/);
+  assert.deepEqual(migrator.queries[1].values, ['exec-1']);
 });
 
 /** One batch row of the result-file read, with a pointer unless one is overridden. */
@@ -187,10 +187,20 @@ const resultFile = (overrides = {}) => ({
 /** The fixture database around one scripted batch row and one artifact file. */
 const resultDb = (rows, file) =>
   createDb({
-    migrator: fakeMigrator(() => rows),
+    migrator: fakeMigrator((text) => {
+      if (text.includes('SELECT execution_id,folder_path'))
+        return [{ execution_id: 'exec-1', folder_path: 'jobs/job-1/exec-1' }];
+      return rows;
+    }),
     customer,
     operations: fakeOperations([]).route,
-    readArtifact: async () => file,
+    readArtifact: async (locator) => {
+      const match = /batchResults(\d+)\.json$/.exec(locator);
+      const batch = Number(match?.[1] ?? 0);
+      const row = rows.find((one) => Number(one.batch) === batch);
+      if (row?.status === 'cancelled') return null;
+      return file;
+    },
   });
 
 test('S4 passes a real no-op dispatch answer', () => {
@@ -299,18 +309,7 @@ test('S16 records incomplete evidence for a round version still in flight', asyn
 });
 
 test('S16 records incomplete evidence for a missing result pointer', async () => {
-  const db = resultDb(
-    [
-      resultRow({
-        batch: 0,
-        result_version: 2,
-        result_artifact_id: null,
-        artifact_id: null,
-        locator: null,
-      }),
-    ],
-    resultFile({ version: 1 }),
-  );
+  const db = resultDb([resultRow({ batch: 0, status: 'succeeded' })], null);
   const files = await db.resultFiles('job-1');
   const evidence = retryEvidence({ job: { status: 'completed' }, files });
   assert.equal(evidence.status, 'incomplete');
@@ -589,8 +588,13 @@ test('the seeder waits for the first started batch and returns its execution', a
   const seedJob = createSeeder({
     db: {
       batches: async () => [
-        { batch: 0, status: 'pending', execution_id: null },
-        { batch: 1, status: 'running', execution_id: 'execution-2' },
+        { batch: 0, status: 'pending', claimed_at: null, execution_id: null },
+        {
+          batch: 1,
+          status: 'running',
+          claimed_at: '2026-12-03T12:00:00.000Z',
+          execution_id: 'execution-2',
+        },
       ],
       job: async () => ({ status: 'running' }),
     },
