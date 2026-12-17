@@ -505,6 +505,13 @@ function seedMainPlan(store, db) {
           lines: [
             {
               changeType: 'field',
+              field: 'annotatedLocation',
+              mode: 'replace',
+              currentValue: 'loc-j',
+              newValue: 'loc-j',
+            },
+            {
+              changeType: 'field',
               field: 'notes',
               mode: 'clear',
               currentValue: 'clear-me',
@@ -581,7 +588,11 @@ function seedMainPlan(store, db) {
   );
   db.state.devices.set(
     'dev-j',
-    device('dev-j', { notes: 'clear-me', status: null }),
+    device('dev-j', {
+      notes: 'clear-me',
+      status: null,
+      annotated_location: 'loc-j',
+    }),
   );
 }
 
@@ -622,6 +633,7 @@ test('G1 and G16: Execute builds the CHG jobConfig from the validation files in 
       'dev-f': { status: 'status-unknown' },
       'dev-g': { status: 'device-disabled' },
       'dev-i': { notes: 'removed' },
+      'dev-j': { annotatedLocation: 'no-change-needed' },
     },
   });
   assert.deepEqual(input.targetOrgUnitPaths, ['/OU/Shared', '/OU/G']);
