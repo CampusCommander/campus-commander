@@ -1514,7 +1514,13 @@ async function duplicateUpdates({ page, frozen = page, holders }) {
 
 const duplicatesOf = async (harness, limit = 100) =>
   (
-    await harness.updates.targets(session, previewId, undefined, undefined, limit)
+    await harness.updates.targets(
+      session,
+      previewId,
+      undefined,
+      undefined,
+      limit,
+    )
   ).targets.map((target) => [target.deviceId, target.duplicateSerialNumber]);
 
 test('a request equal to another device Asset tag names that serial number', async () => {
@@ -2180,7 +2186,11 @@ test('an edit preview of 500 targets at the stored Notes read bound writes and r
   const location = await mkdtemp(join(tmpdir(), 'cc-device-edit-boundary-'));
   try {
     const stored = '😀'.repeat(2048);
-    assert.equal(stored.length, 4096, 'The stored Notes value is at the 4,096-unit bound.');
+    assert.equal(
+      stored.length,
+      4096,
+      'The stored Notes value is at the 4,096-unit bound.',
+    );
     assert.equal(Buffer.byteLength(stored, 'utf8'), 8192);
     const rows = Array.from({ length: 500 }, (_, index) =>
       freshRow(`d${String(index).padStart(4, '0')}`, {

@@ -36,8 +36,7 @@ const JSON_ESCAPED_UNIT_BYTES = 6;
 const DEVICE_VALUE_MAX_UNITS = 4096;
 
 /** The escaped bytes of one device value at that bound. */
-const DEVICE_VALUE_MAX_BYTES =
-  DEVICE_VALUE_MAX_UNITS * JSON_ESCAPED_UNIT_BYTES;
+const DEVICE_VALUE_MAX_BYTES = DEVICE_VALUE_MAX_UNITS * JSON_ESCAPED_UNIT_BYTES;
 
 /** The requested value of one field: the contract limit, or 4,096 units for the path. */
 function requestedValueMaxBytes(field: DeviceUpdateField): number {
@@ -60,11 +59,7 @@ const UPDATE_FIELD_ROW_FIXED_BYTES = 87 + 17 + 9;
  * reason (64, the wire bound), each at the escaped per-unit bound.
  */
 const UPDATE_TARGET_METADATA_MAX_BYTES =
-  128 +
-  6 +
-  32 +
-  9 +
-  (128 + 256 + 4096 + 64) * JSON_ESCAPED_UNIT_BYTES;
+  128 + 6 + 32 + 9 + (128 + 256 + 4096 + 64) * JSON_ESCAPED_UNIT_BYTES;
 
 /**
  * One update target at every accepted bound: all five fields, each with its requested value at
@@ -91,11 +86,7 @@ function updateTargetMaxBytes(): number {
  * status, timestamp, disposition, and exclusion reason.
  */
 const ACTION_TARGET_MAX_BYTES =
-  136 +
-  6 +
-  32 +
-  9 +
-  (128 + 256 + 4096 + 64 + 64) * JSON_ESCAPED_UNIT_BYTES;
+  136 + 6 + 32 + 9 + (128 + 256 + 4096 + 64 + 64) * JSON_ESCAPED_UNIT_BYTES;
 
 /** The escaped bytes of the largest target record, plus one comma between two targets. */
 const TARGET_MAX_BYTES =

@@ -574,7 +574,8 @@ test('a 1,000-target chunk above the shared default writes and reads through the
       'The chunk exceeds the shared store default of 4 MiB.',
     );
     assert.equal(
-      (await previews.updatePage(previewId, summary, { limit: 10 })).rows.length,
+      (await previews.updatePage(previewId, summary, { limit: 10 })).rows
+        .length,
       10,
     );
     assert.equal(
