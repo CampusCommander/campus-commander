@@ -470,6 +470,11 @@ class UserAttributeVerifyStep
       throw new Error('The value job read-back requires the job file store.');
     const unknownKeys = new Set(pending);
     let pass = 0;
+    // Recover every consumed pass, across a missing earlier checkpoint (review round 3, R3).
+    // A completed checkpoint supplies its settled outcomes and completion time, and a dispatch
+    // record with no checkpoint supplies the consumed pass and its last wait anchor. The scan
+    // reads all three pass slots in order, so a gap never hides a later kept file or makes the
+    // handler rewrite a consumed dispatch path.
     for (let index = 1; index <= READ_BACK_PASSES; index += 1) {
       const path = batchResultsRoundPath(
         context.jobId,
@@ -505,7 +510,6 @@ class UserAttributeVerifyStep
         pass = index;
         if (started.startedAt > anchor) anchor = started.startedAt;
       }
-      break;
     }
 
     const mask = [
