@@ -255,7 +255,8 @@ export class GoogleWorker {
         }),
       );
       // The directory types of this family register here (slice 7c1 Ruling 1). The credential
-      // cipher opens lazily per Google call. Only `orgUnitSync` registers in card 7c1.
+      // cipher opens lazily per Google call. Card 7c2 adds the category reader and the cache of
+      // the user schema sync type.
       defineJobTypes(
         ...createDirectorySyncJobTypes({
           database: this.importDatabase(pool),
@@ -263,6 +264,8 @@ export class GoogleWorker {
             open: (...args) => this.resources().cipher.open(...args),
           },
           reader: new GoogleDeviceReader(),
+          categories: new GoogleUserReader(),
+          cache: deferredEntityCache(() => this.cache()),
         }),
       );
       // The export type of the new model registers here too (slice 9a scope item 3): the frame
