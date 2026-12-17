@@ -291,6 +291,29 @@ The schedule body carries its own zone. An absent zone takes the customer time z
 A job repeats only when its type is `deviceUpdate`, `deviceCommand` with the `reboot` action, `deviceExport`, `userAttributeUpdate`, `deviceFullSync`, or `userFullSync`.
 Scheduled full syncs are allowed (eng-lead ruling, 2026-12-13).
 
+Engineering note, 2026-12-15. The API builds one Kestra flow for each schedule and sends it as `application/x-yaml`.
+The flow holds one `Schedule` trigger in the schedule zone and `Expression` conditions that name the zone.
+The flow sets `recoverMissedSchedules: NONE`.
+The flow runs `claim` with `scheduleClaim`, then runs `Subflow` `job_execution` with `trigger: schedule` only when the claim answers `run` true.
+The flow holds no `concurrency` block and no job type or step name.
+
+`cc.claim_job_schedule_run` locks the job row and records one `overlap` row in `cc.job_schedule_skips` while the job holds a non-terminal execution.
+It starts no queue and no catch-up run.
+At `begin`, `cc.begin_job_execution` revalidates the run subject and its current authority. The run subject is the job requester for `start` and the schedule creator for `schedule`.
+A refused run records a failed execution with `permission-changed` and writes `results.json`.
+A refused `schedule` run pauses its schedule with `paused_reason` `permission-changed` and keeps `changed_by`.
+
+A `schedule` run of `deviceFullSync` or `userFullSync` skips the 7b supersede check.
+Each schedule write holds the job row lock across the Kestra calls in one transaction.
+A Kestra fault rolls the row back and answers 503 `orchestration-unavailable`.
+Each schedule flow carries one operation label.
+Cleanup after a commit fault rechecks that label under the job row lock before it deletes the flow.
+
+The API seeds the two system full sync schedules on each start.
+The reserved creator holds no grant.
+The run-time check skips a system schedule.
+Delete answers 409 `schedule-protected`.
+
 ### 4.5 Tables that stay
 
 | Table                                                                                                           | Why it stays                                                                                                                                                  |
