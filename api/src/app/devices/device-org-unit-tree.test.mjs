@@ -99,7 +99,7 @@ function createRoute({
   authorize,
   trees = [{ hierarchy: hierarchy(FRESH_AT), units: tree }],
   refresh = async () => outcome(),
-  startStale = async () => undefined,
+  startStale = async () => jobId,
   options = {},
 } = {}) {
   const calls = {
@@ -160,12 +160,16 @@ test('a fresh cache answers granted with the cached tree and starts no job', asy
   assert.equal(answer.failure, null);
   assert.deepEqual(answer.orgUnits, tree);
   assert.equal(answer.observedAt, FRESH_AT);
+  assert.equal(answer.stale, false);
+  assert.equal(answer.refreshJobId, null);
   assert.deepEqual(answer, deviceOrgUnitTreeSchema.parse(answer));
   assert.deepEqual(Object.keys(answer).sort(), [
     'failure',
     'observedAt',
     'orgUnits',
+    'refreshJobId',
     'scope',
+    'stale',
     'state',
   ]);
   assert.deepEqual(calls.authorize, [[session, customer, correlationId]]);
@@ -181,9 +185,24 @@ test('G10: a stale cache answers at once and starts one job in the background', 
   const answer = await route.read(session, correlationId);
   assert.equal(answer.state, 'granted');
   assert.equal(answer.observedAt, STALE_AT);
+  assert.equal(answer.stale, true);
+  assert.equal(answer.refreshJobId, jobId);
   assert.deepEqual(answer.orgUnits, tree);
-  assert.deepEqual(calls.refresh, [], 'a stale read never waits');
+  assert.deepEqual(calls.refresh, [], 'a stale read never waits for the job');
   assert.deepEqual(calls.startStale, [[session, customer, correlationId]]);
+});
+
+test('a refused stale start answers the cache with no refresh job', async () => {
+  const { route, calls } = createRoute({
+    trees: [{ hierarchy: hierarchy(STALE_AT), units: tree }],
+    startStale: async () => null,
+  });
+  const answer = await route.read(session, correlationId);
+  assert.equal(answer.state, 'granted');
+  assert.equal(answer.stale, true);
+  assert.equal(answer.refreshJobId, null);
+  assert.deepEqual(answer.orgUnits, tree);
+  assert.equal(calls.startStale.length, 1);
 });
 
 test('G10: a start failure never fails a stale read and logs the failure', async () => {
@@ -196,9 +215,31 @@ test('G10: a start failure never fails a stale read and logs the failure', async
   const answer = await route.read(session, correlationId);
   assert.equal(answer.state, 'granted');
   assert.equal(answer.observedAt, STALE_AT);
+  assert.equal(answer.stale, true);
+  assert.equal(answer.refreshJobId, null);
   assert.deepEqual(answer.orgUnits, tree);
   assert.equal(calls.startStale.length, 1);
   assert.deepEqual(calls.refresh, []);
+});
+
+test('G3: the stale flag and the start agree on both sides of the window', async () => {
+  const inside = new Date(NOW - 24 * 3_600_000 + 1_000).toISOString();
+  const justInside = createRoute({
+    trees: [{ hierarchy: hierarchy(inside), units: tree }],
+  });
+  const fresh = await justInside.route.read(session, correlationId);
+  assert.equal(fresh.stale, false);
+  assert.equal(fresh.refreshJobId, null);
+  assert.deepEqual(justInside.calls.startStale, []);
+
+  const past = new Date(NOW - 24 * 3_600_000 - 1_000).toISOString();
+  const justPast = createRoute({
+    trees: [{ hierarchy: hierarchy(past), units: tree }],
+  });
+  const stale = await justPast.route.read(session, correlationId);
+  assert.equal(stale.stale, true);
+  assert.equal(stale.refreshJobId, jobId);
+  assert.equal(justPast.calls.startStale.length, 1);
 });
 
 test('a cache that no job ever filled starts the job and waits for the first tree', async () => {
@@ -211,6 +252,8 @@ test('a cache that no job ever filled starts the job and waits for the first tre
   });
   const answer = await route.read(session, correlationId);
   assert.equal(answer.state, 'granted');
+  assert.equal(answer.stale, false);
+  assert.equal(answer.refreshJobId, null);
   assert.deepEqual(answer.orgUnits, tree);
   assert.equal(answer.observedAt, FRESH_AT);
   assert.equal(calls.tree.length, 2);
@@ -267,6 +310,8 @@ test('a removed organization unit scope answers denied with the cached failure',
   assert.equal(answer.scope, orgUnitScope);
   assert.equal(answer.failure, 'delegation-not-authorized');
   assert.equal(answer.orgUnits, null);
+  assert.equal(answer.stale, false);
+  assert.equal(answer.refreshJobId, null);
   assert.equal(answer.observedAt, new Date(NOW).toISOString());
   assert.equal(
     deviceOrgUnitTreeMessage(answer),

@@ -34,6 +34,7 @@ import {
   seesEveryJob,
   shownStatus,
 } from './jobs.ts';
+import { JOB_TYPE_READS } from './job-execution-reads.ts';
 
 const REQUESTER = '22222222-2222-4222-8222-222222222222';
 const ACTOR = '44444444-4444-4444-8444-444444444444';
@@ -2963,6 +2964,387 @@ test('a list of export rows carries the purpose from each jobConfig', async (t) 
   });
   const page = await jobs.list(session(), 'C0123456', {}, undefined, 50);
   assert.deepEqual(page.jobs[0].exportSummary, { purpose: 'report' });
+});
+
+// Slice 11c1: the schedule link of a Jobs row (Ruling 11).
+test('a job summary carries schedule only when the row has one (G9)', () => {
+  const scheduled = jobSummary(
+    executionJobRow({ schedule_display_id: 'SCH-012' }),
+  );
+  assert.deepEqual(scheduled.schedule, { displayId: 'SCH-012' });
+  const plain = jobSummary(executionJobRow());
+  assert.equal('schedule' in plain, false);
+});
+
+// Slice 11c1: the executions page (Ruling 9, guard G10).
+const executionRow = (overrides = {}) => ({
+  execution_id: EXECUTION_ID,
+  number: 3,
+  trigger: 'schedule',
+  status: 'completed',
+  failure: null,
+  success_count: 2,
+  failure_count: 0,
+  current_step: null,
+  created_at: '2026-10-06T12:00:00.000Z',
+  started_at: '2026-10-06T12:00:05.000Z',
+  finished_at: '2026-10-06T12:01:00.000Z',
+  type: 'deviceUpdate',
+  kind: 'device-update',
+  target_count: 2,
+  ...overrides,
+});
+
+function executionsDatabase(
+  rows,
+  { visible = true, jobType = 'deviceUpdate', steps = [] } = {},
+) {
+  return database([
+    [
+      'AS observed_at',
+      () =>
+        visible
+          ? [
+              {
+                job_id: '11111111-1111-4111-8111-111111111111',
+                type: jobType,
+                observed_at: '2026-10-06T12:10:00.000Z',
+              },
+            ]
+          : [],
+    ],
+    ['AS matching', [{ matching: rows.length }]],
+    [
+      'ORDER BY e.number DESC',
+      (values) => {
+        const limit = Number(values.at(-1));
+        const cursorAt = values.length === 6 ? Number(values[4]) : null;
+        return rows
+          .filter((row) => cursorAt === null || row.number < cursorAt)
+          .slice(0, limit);
+      },
+    ],
+    ['FROM cc.job_execution_steps s', steps],
+  ]);
+}
+
+test('the executions page is newest first, keyset paged, and maps the 10a progress (G10)', async () => {
+  const rows = [
+    executionRow({ number: 3, status: 'running', finished_at: null }),
+    executionRow({
+      number: 2,
+      status: 'completed-with-errors',
+      success_count: 1,
+      failure_count: 1,
+      failure: 'connection-changed',
+      created_at: '2026-10-05T12:00:00.000Z',
+      started_at: '2026-10-05T12:00:05.000Z',
+      finished_at: '2026-10-05T12:01:00.000Z',
+    }),
+  ];
+  const steps = [
+    {
+      execution_id: EXECUTION_ID,
+      step_name: 'verifyApiData',
+      position: 2,
+      status: 'running',
+      batch_count: 2,
+      started_at: '2026-10-06T12:00:06.000Z',
+      item_total: 2,
+      items_finished: 1,
+      success_sum: 1,
+      failure_sum: 1,
+    },
+  ];
+  const db = executionsDatabase(rows, { steps });
+  const jobs = new Jobs(db, { reads: JOB_TYPE_READS });
+  const first = await jobs.executions(
+    session(),
+    'C0123456',
+    'UPD-010',
+    undefined,
+    1,
+  );
+  assert.equal(first.matching, 2);
+  assert.equal(first.observedAt, '2026-10-06T12:10:00.000Z');
+  assert.equal(first.nextCursor, '3');
+  assert.deepEqual(first.executions[0], {
+    number: 3,
+    trigger: 'schedule',
+    status: 'running',
+    progress: {
+      total: 2,
+      succeeded: 1,
+      failed: 1,
+      unknown: 0,
+      skipped: 0,
+      expired: 0,
+      cancelled: 0,
+      pending: 0,
+    },
+    failure: null,
+    createdAt: '2026-10-06T12:00:00.000Z',
+    startedAt: '2026-10-06T12:00:05.000Z',
+    finishedAt: null,
+  });
+  // The statelessly fake page keeps the newest row only; cursor 3 returns row 2.
+  const second = await jobs.executions(
+    session(),
+    'C0123456',
+    'UPD-010',
+    '3',
+    1,
+  );
+  assert.deepEqual(
+    second.executions.map((entry) => entry.number),
+    [2],
+  );
+  assert.equal(second.nextCursor, null);
+  assert.deepEqual(db.calls.at(-1)[1], [
+    ACTOR,
+    1,
+    'C0123456',
+    '11111111-1111-4111-8111-111111111111',
+    3,
+    2,
+  ]);
+  assert.match(
+    db.calls[0][0],
+    /cc\.job_visible\(\$1,\$2,\$3,j\.requested_by\)/,
+  );
+  assert.match(
+    db.calls[2][0],
+    /cc\.job_visible\(\$1,\$2,\$3,j\.requested_by\)/,
+  );
+  assert.match(
+    db.calls[3][0],
+    /cc\.job_visible\(\$1,\$2,\$3,j\.requested_by\)/,
+  );
+  // A terminal execution counts its own two counters and its failure text.
+  const terminal = await new Jobs(
+    executionsDatabase([rows[1]], { steps: [] }),
+    { reads: JOB_TYPE_READS },
+  ).executions(session(), 'C0123456', 'UPD-010', undefined, 50);
+  assert.equal(terminal.executions[0].progress.succeeded, 1);
+  assert.equal(terminal.executions[0].progress.failed, 1);
+  assert.equal(terminal.executions[0].failure, 'connection-changed');
+  assert.equal(terminal.executions[0].finishedAt, '2026-10-05T12:01:00.000Z');
+});
+
+test('an invisible or missing job answers 404 job-not-found and a job without type an empty page', async () => {
+  const invisible = executionsDatabase([], { visible: false });
+  await assert.rejects(
+    new Jobs(invisible, { reads: JOB_TYPE_READS }).executions(
+      session(),
+      'C0123456',
+      'UPD-010',
+      undefined,
+      50,
+    ),
+    (error) =>
+      error instanceof NotFoundException &&
+      error.getResponse().reason === 'job-not-found',
+  );
+  const old = executionsDatabase([], { jobType: null });
+  const page = await new Jobs(old, { reads: JOB_TYPE_READS }).executions(
+    session(),
+    'C0123456',
+    'UPD-010',
+    undefined,
+    50,
+  );
+  assert.deepEqual(
+    { ...page, observedAt: undefined },
+    {
+      executions: [],
+      matching: 0,
+      nextCursor: null,
+      observedAt: undefined,
+    },
+  );
+  assert.equal(old.calls.length, 1);
+});
+
+// Slice 11c1: the target devices page (Ruling 10, guard G11).
+function targetsDatabase(job, devices = []) {
+  return database([
+    ['j.display_id=$4', job === null ? [] : [job]],
+    ['FROM cc.devices d', devices],
+  ]);
+}
+
+test('the targets page keeps file order, attaches the cache, and pages by index (G11)', async (t) => {
+  const location = await mkdtemp(join(tmpdir(), 'jobs-targets-'));
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const jobId = '11111111-1111-4111-8111-111111111111';
+  const factory = () => createJobFileStore({ location });
+  const store = await factory();
+  await store.writeJson(
+    jobConfigPath(jobId),
+    { data: { devices: [{ 'dev-1': {} }, { 'dev-2': {} }, { 'dev-3': {} }] } },
+    1024 * 1024,
+  );
+  const db = targetsDatabase({ job_id: jobId, type: 'deviceUpdate' }, [
+    { device_id: 'dev-2', serial_number: 'SN-2', org_unit_path: '/Schools/B' },
+  ]);
+  const jobs = new Jobs(db, { location, store: factory });
+  const first = await jobs.targets(
+    session(),
+    'C0123456',
+    'UPD-010',
+    undefined,
+    2,
+  );
+  assert.deepEqual(first, {
+    targets: [
+      { deviceId: 'dev-1', serialNumber: null, orgUnitPath: null },
+      { deviceId: 'dev-2', serialNumber: 'SN-2', orgUnitPath: '/Schools/B' },
+    ],
+    matching: 3,
+    nextCursor: '2',
+  });
+  assert.deepEqual(db.calls[1][1], [
+    ACTOR,
+    1,
+    'C0123456',
+    jobId,
+    ['dev-1', 'dev-2'],
+  ]);
+  const second = await jobs.targets(session(), 'C0123456', 'UPD-010', '2', 2);
+  assert.deepEqual(second, {
+    targets: [{ deviceId: 'dev-3', serialNumber: null, orgUnitPath: null }],
+    matching: 3,
+    nextCursor: null,
+  });
+});
+
+test('a full sync job, a job without devices, and a broken store answer their refusals (G11)', async (t) => {
+  const location = await mkdtemp(join(tmpdir(), 'jobs-targets-bad-'));
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const jobId = '11111111-1111-4111-8111-111111111111';
+  const factory = () => createJobFileStore({ location });
+  let reads = 0;
+  const store = async (root) => {
+    reads += 1;
+    return factory();
+  };
+  const jobs = (db) => new Jobs(db, { location, store });
+  const expectStatus = async (promise, status, reason) => {
+    await assert.rejects(promise, (error) => {
+      assert.equal(error.getStatus?.(), status);
+      assert.equal(error.getResponse().reason, reason);
+      return true;
+    });
+  };
+  await expectStatus(
+    jobs(targetsDatabase({ job_id: jobId, type: 'deviceFullSync' })).targets(
+      session(),
+      'C0123456',
+      'UPD-010',
+      undefined,
+      50,
+    ),
+    409,
+    'job-targets-unavailable',
+  );
+  assert.equal(reads, 0, 'a full sync job reads no file');
+  await (
+    await factory()
+  ).writeJson(jobConfigPath(jobId), { data: { users: [] } }, 1024 * 1024);
+  await expectStatus(
+    jobs(targetsDatabase({ job_id: jobId, type: 'deviceUpdate' })).targets(
+      session(),
+      'C0123456',
+      'UPD-010',
+      undefined,
+      50,
+    ),
+    409,
+    'job-targets-unavailable',
+  );
+  // A missing file and a throwing store factory both answer 503.
+  const missingId = '22222222-2222-4222-8222-222222222222';
+  await expectStatus(
+    jobs(targetsDatabase({ job_id: missingId, type: 'deviceUpdate' })).targets(
+      session(),
+      'C0123456',
+      'UPD-010',
+      undefined,
+      50,
+    ),
+    503,
+    'job-store-unavailable',
+  );
+  await expectStatus(
+    new Jobs(targetsDatabase({ job_id: jobId, type: 'deviceUpdate' }), {
+      location,
+      store: async () => {
+        throw new Error('down');
+      },
+    }).targets(session(), 'C0123456', 'UPD-010', undefined, 50),
+    503,
+    'job-store-unavailable',
+  );
+  await expectStatus(
+    jobs(targetsDatabase(null)).targets(
+      session(),
+      'C0123456',
+      'UPD-010',
+      undefined,
+      50,
+    ),
+    404,
+    'job-not-found',
+  );
+  assert.equal(reads, 2, 'an invisible job reads no file');
+});
+
+test('the Jobs list reads no job file (G11)', async () => {
+  let reads = 0;
+  const db = database([
+    [
+      'AS matching',
+      [{ matching: 1, observed_at: new Date('2026-10-06T12:10:00.000Z') }],
+    ],
+    ['ORDER BY j.created_at DESC', [executionJobRow()]],
+    ['FROM cc.job_execution_steps s', []],
+  ]);
+  const jobs = new Jobs(db, {
+    location: '/unused',
+    store: async () => {
+      reads += 1;
+      throw new Error('the list read a job file');
+    },
+  });
+  const page = await jobs.list(session(), 'C0123456', {}, undefined, 50);
+  assert.equal(page.jobs.length, 1);
+  assert.equal(reads, 0);
+});
+
+test('the Jobs list reads no job file for a schedule-linked row (G11)', async () => {
+  let reads = 0;
+  const db = database([
+    [
+      'AS matching',
+      [{ matching: 1, observed_at: new Date('2026-10-06T12:10:00.000Z') }],
+    ],
+    [
+      'ORDER BY j.created_at DESC',
+      [executionJobRow({ schedule_display_id: 'SCH-012' })],
+    ],
+    ['FROM cc.job_execution_steps s', []],
+  ]);
+  const jobs = new Jobs(db, {
+    location: '/unused',
+    store: async () => {
+      reads += 1;
+      throw new Error('the list read a job file');
+    },
+  });
+  const page = await jobs.list(session(), 'C0123456', {}, undefined, 50);
+  assert.equal(page.jobs.length, 1);
+  assert.equal(page.jobs[0].schedule.displayId, 'SCH-012');
+  assert.equal(reads, 0, 'a schedule-linked row reads no file');
 });
 
 test('a typed CAT detail reads its category block from jobConfig like the old form', async (t) => {

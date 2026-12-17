@@ -25,6 +25,7 @@ import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatIconModule } from '@angular/material/icon';
 import { MatInputModule } from '@angular/material/input';
 import { MatSelect, MatSelectModule } from '@angular/material/select';
+import { MatTooltip, MatTooltipModule } from '@angular/material/tooltip';
 import {
   DEVICE_UPDATE_FIELD_LABELS,
   jobDetailSchema,
@@ -60,6 +61,12 @@ import {
   type SubmittedConfirmation,
 } from './device-update-confirmation.store';
 import { DevicePreviewRefresh } from './device-preview-refresh';
+import {
+  STALE_MARKER_SHOW_DELAY_MS,
+  STALE_MARKER_TEXT,
+  alignStaleShimmerPhase,
+  bindStaleCellTooltip,
+} from '../entity-kit/stale-marker';
 import {
   FROZEN_TARGETS_SENTENCE,
   acknowledgementLabel,
@@ -182,6 +189,7 @@ class ValueErrorMatcher implements ErrorStateMatcher {
     MatIconModule,
     MatInputModule,
     MatSelectModule,
+    MatTooltipModule,
     DeviceOrgUnitPicker,
     DevicePathText,
     DeviceUpdateProblem,
@@ -267,6 +275,13 @@ export class DeviceUpdateSheet {
     ElementRef<HTMLButtonElement>,
     ElementRef<HTMLButtonElement>
   >('destinationPicker', { read: ElementRef });
+  /** The Destination field host and tooltip of the stale marker (STALE-01). */
+  private readonly destinationField = viewChild<
+    ElementRef<HTMLElement>,
+    ElementRef<HTMLElement>
+  >('destinationField', { read: ElementRef });
+  private readonly destinationTooltip =
+    viewChild<MatTooltip>('destinationTooltip');
   /** The control that opened the picker, so focus returns there (UI-09). */
   private pickerOrigin: 'select' | 'destination' = 'select';
   private readonly loadedCount = signal<number | null>(null);
@@ -282,6 +297,9 @@ export class DeviceUpdateSheet {
   protected readonly ORG_UNIT_MOVE_BLOCKED_NOTE = ORG_UNIT_MOVE_BLOCKED_NOTE;
   protected readonly frozen = FROZEN_TARGETS_SENTENCE;
   protected readonly staleNote = staleWarning;
+  protected readonly orgUnitStale = computed(() => this.orgUnitTree.stale());
+  protected readonly staleText = STALE_MARKER_TEXT;
+  protected readonly staleShowDelay = STALE_MARKER_SHOW_DELAY_MS;
   protected readonly receiptHeading = RECEIPT_HEADING;
   protected readonly nextStep = RECEIPT_NEXT_STEP;
   protected readonly observed = observedValueText;
@@ -773,6 +791,22 @@ export class DeviceUpdateSheet {
     effect(() => {
       if (!this.open()) return;
       untracked(() => this.start());
+    });
+    effect(() => {
+      const field = this.destinationField()?.nativeElement;
+      const tooltip = this.destinationTooltip();
+      if (!field || !tooltip) return;
+      bindStaleCellTooltip({
+        cell: field,
+        tooltip,
+        destroyRef: this.destroyRef,
+      });
+    });
+    effect(() => {
+      const stale = this.orgUnitStale();
+      const field = this.destinationField()?.nativeElement;
+      if (!stale || !field) return;
+      alignStaleShimmerPhase(field);
     });
   }
 
