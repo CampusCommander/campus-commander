@@ -54,9 +54,10 @@ function requestedValueMaxBytes(field: DeviceUpdateField): number {
 const UPDATE_FIELD_ROW_FIXED_BYTES = 87 + 17 + 9;
 
 /**
- * The fixed keys, quotes, colons, commas, braces, ordinal, timestamp, and disposition around one
- * update target, plus its device ID (128), serial number (256), path (4,096), and exclusion
- * reason (64, the wire bound), each at the escaped per-unit bound.
+ * The fixed keys, quotes, colons, commas, and braces around one update target (128 bytes), plus
+ * its ordinal (6), timestamp (32), and disposition (9), then its device ID (128), serial number
+ * (256), path (4,096), and exclusion reason (64, the wire bound), each at the escaped per-unit
+ * bound.
  */
 const UPDATE_TARGET_METADATA_MAX_BYTES =
   128 + 6 + 32 + 9 + (128 + 256 + 4096 + 64) * JSON_ESCAPED_UNIT_BYTES;
@@ -82,8 +83,10 @@ function updateTargetMaxBytes(): number {
 }
 
 /**
- * One command or status target at every accepted bound: device ID, serial number, path, observed
- * status, timestamp, disposition, and exclusion reason.
+ * The fixed keys, quotes, colons, commas, and braces around one command or status target (136
+ * bytes), plus its ordinal (6), timestamp (32), and disposition (9), then its device ID (128),
+ * serial number (256), path (4,096), observed status (64), and exclusion reason (64), each at
+ * the escaped per-unit bound.
  */
 const ACTION_TARGET_MAX_BYTES =
   136 + 6 + 32 + 9 + (128 + 256 + 4096 + 64 + 64) * JSON_ESCAPED_UNIT_BYTES;
