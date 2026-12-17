@@ -157,6 +157,7 @@ export async function loadMigrations() {
       '053-import-validation-jobs',
       '054-device-preview-files',
       '055-user-schema-sync-jobs',
+      '058-import-apply-jobs',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -604,6 +605,16 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
       await client.query(`GRANT EXECUTE ON FUNCTION
         cc.user_attribute_category_fingerprint(text),
         cc.apply_user_schema_sync(text,uuid,jsonb,timestamptz,text) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '058-import-apply-jobs')) {
+      // Design section 14 slice 9c and scope item 3. The runtime role locks an import plan, writes
+      // the executed plan row with its apply job, and reads the import job with its apply job. The
+      // job type row and the plan table take no direct grant. `cc.read_import_job` replaces the 9b
+      // function and keeps its EXECUTE grant through CREATE OR REPLACE.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.lock_import_plan(uuid,integer,text,uuid,uuid,integer,text[]),
+        cc.execute_import_plan(uuid,integer,text,uuid,uuid,integer,text[],uuid),
+        cc.read_import_job(uuid,integer,text,text) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '043-sync-by-id-jobs')) {
       // Design 7.2. The API filters a refresh selection by read coverage before it starts a job, and

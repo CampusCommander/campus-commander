@@ -117,30 +117,31 @@ export async function qualifyUserInventory({
     ]);
 
     await check(
-      'a fresh database runs every migration through 055',
+      'a fresh database runs every migration through 058',
       async () => {
         const ids = (
           await migrator.query(
             'SELECT id FROM cc.schema_migrations ORDER BY id',
           )
         ).rows.map((row) => row.id);
-        assert.equal(ids.at(-16), '043-sync-by-id-jobs');
-        assert.equal(ids.at(-15), '044-device-job-steps');
-        assert.equal(ids.at(-14), '045-device-command-jobs');
-        assert.equal(ids.at(-13), '046-export-jobs');
-        assert.equal(ids.at(-12), '046-full-sync-jobs');
-        assert.equal(ids.at(-11), '046-job-schedules');
-        assert.equal(ids.at(-10), '047-job-execution-detail');
-        assert.equal(ids.at(-9), '048-user-write-jobs');
-        assert.equal(ids.at(-8), '049-sync-cleanup');
-        assert.equal(ids.at(-7), '050-job-schedule-runs');
-        assert.equal(ids.at(-6), '051-system-schedule-start');
-        assert.equal(ids.at(-5), '051-user-value-jobs');
-        assert.equal(ids.at(-4), '052-directory-sync-jobs');
-        assert.equal(ids.at(-3), '053-import-validation-jobs');
-        assert.equal(ids.at(-2), '054-device-preview-files');
-        assert.equal(ids.at(-1), '055-user-schema-sync-jobs');
-        assert.equal(ids.length, 60);
+        assert.equal(ids.at(-17), '043-sync-by-id-jobs');
+        assert.equal(ids.at(-16), '044-device-job-steps');
+        assert.equal(ids.at(-15), '045-device-command-jobs');
+        assert.equal(ids.at(-14), '046-export-jobs');
+        assert.equal(ids.at(-13), '046-full-sync-jobs');
+        assert.equal(ids.at(-12), '046-job-schedules');
+        assert.equal(ids.at(-11), '047-job-execution-detail');
+        assert.equal(ids.at(-10), '048-user-write-jobs');
+        assert.equal(ids.at(-9), '049-sync-cleanup');
+        assert.equal(ids.at(-8), '050-job-schedule-runs');
+        assert.equal(ids.at(-7), '051-system-schedule-start');
+        assert.equal(ids.at(-6), '051-user-value-jobs');
+        assert.equal(ids.at(-5), '052-directory-sync-jobs');
+        assert.equal(ids.at(-4), '053-import-validation-jobs');
+        assert.equal(ids.at(-3), '054-device-preview-files');
+        assert.equal(ids.at(-2), '055-user-schema-sync-jobs');
+        assert.equal(ids.at(-1), '058-import-apply-jobs');
+        assert.equal(ids.length, 61);
       },
     );
 
