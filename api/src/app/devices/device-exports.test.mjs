@@ -1237,7 +1237,22 @@ async function exportHarness(options = {}) {
   let launches = 0;
   let cacheReads = 0;
   let failSchedule = options.createScheduleError;
-  let pendingCreated = null;
+  // Review R10: an in-process advisory lock queue models the transaction-scoped lock of
+  // PostgreSQL, so the concurrent held-upload regression runs deterministically in this suite.
+  const lockTails = new Map();
+  const acquireLock = async (key) => {
+    const waitFor = lockTails.get(key) ?? Promise.resolve();
+    let releaseOwn;
+    const own = new Promise((resolve) => {
+      releaseOwn = resolve;
+    });
+    lockTails.set(
+      key,
+      waitFor.then(() => own),
+    );
+    await waitFor;
+    return releaseOwn;
+  };
   const selected = options.selection ?? ['d1', 'd2'];
   const matches = options.matches ?? selected;
   const create = options.create ?? {
@@ -1262,10 +1277,12 @@ async function exportHarness(options = {}) {
     jobId: create.receipt.jobId,
     customerId: customer,
   };
-  const query = async (text, values = []) => {
+  const query = async (text, values = [], transaction) => {
     statements.push({ text, values });
     if (text.includes('pg_advisory_xact_lock')) {
       order.push('sql:lock');
+      const release = await acquireLock(values[0]);
+      transaction?.releases.push(release);
       return { rows: [] };
     }
     if (text.includes('job_id = ANY')) {
@@ -1296,8 +1313,8 @@ async function exportHarness(options = {}) {
       const result = options.createFor
         ? options.createFor(selected.slice(), values[3])
         : create;
-      if (options.rememberCreated)
-        pendingCreated = {
+      if (options.rememberCreated && transaction)
+        transaction.pendingCreated = {
           jobId: values[3],
           row: {
             displayId: result.receipt.displayId,
@@ -1316,31 +1333,39 @@ async function exportHarness(options = {}) {
     };
   };
   const database = {
-    connection: { query },
+    connection: { query: (text, values = []) => query(text, values) },
     async transaction(run) {
       steps.push('begin');
       order.push('begin');
-      pendingCreated = null;
+      const transaction = { pendingCreated: null, releases: [] };
+      const client = {
+        query: (text, values = []) => query(text, values, transaction),
+      };
       try {
-        const value = await run({ query });
+        const value = await run(client);
         if (options.commitError) {
           const error = options.commitError;
           options.commitError = null;
           order.push('commit-failed');
           throw error;
         }
-        if (pendingCreated) {
-          createdRows.set(pendingCreated.jobId, pendingCreated.row);
-          pendingCreated = null;
+        if (transaction.pendingCreated) {
+          createdRows.set(
+            transaction.pendingCreated.jobId,
+            transaction.pendingCreated.row,
+          );
+          transaction.pendingCreated = null;
         }
         steps.push('commit');
         order.push('commit');
         return value;
       } catch (error) {
-        pendingCreated = null;
+        transaction.pendingCreated = null;
         steps.push('rollback');
         order.push('rollback');
         throw error;
+      } finally {
+        for (const release of transaction.releases) release();
       }
     },
   };
@@ -1372,6 +1397,7 @@ async function exportHarness(options = {}) {
         if (options.createScheduleErrorBefore)
           throw options.createScheduleError;
         await request.afterInsert?.();
+        await options.afterJobConfig?.();
         if (failSchedule) {
           const error = failSchedule;
           failSchedule = undefined;
@@ -1703,7 +1729,19 @@ test('a run-now export keeps its path, answers no schedule key, and launches onc
   assert.equal(harness.launches(), 1);
   assert.equal(harness.scheduleCalls.length, 0);
   assert.equal(harness.discards.length, 0);
-  assert.deepEqual(harness.steps, []);
+  // Review R10: a fresh run-now export serializes its confirmation identity and rechecks
+  // committed candidates before it creates its row, then commits the row before the launch.
+  assert.deepEqual(harness.steps, ['begin', 'commit']);
+  assert.deepEqual(harness.order, [
+    'sql:committed',
+    'sql:selection',
+    'begin',
+    'sql:lock',
+    'sql:committed',
+    'sql:createExport',
+    'commit',
+    'launch.launch',
+  ]);
   assert.equal(
     harness.statements.some((entry) => entry.text.includes('SET LOCAL')),
     false,
@@ -2201,5 +2239,120 @@ for (const purpose of ['edit', 'report']) {
       ).length,
       1,
     );
+  });
+}
+
+const waitForCondition = async (condition, message, attempts = 500) => {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (condition()) return;
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  assert.ok(condition(), message);
+};
+
+for (const purpose of ['edit', 'report']) {
+  test(`a keyless ${purpose} export repeat during a held scheduled upload waits for the identity lock and answers the stored job and schedule without a launch`, async () => {
+    let releaseSchedule;
+    const scheduleGate = new Promise((resolve) => {
+      releaseSchedule = resolve;
+    });
+    let enterSchedule;
+    const scheduleEntered = new Promise((resolve) => {
+      enterSchedule = resolve;
+    });
+    let held = false;
+    const baseInput = purpose === 'edit' ? editRequest() : reportRequest();
+    const input = { ...baseInput, schedule: scheduleBodyForTest };
+    const harness = await exportHarness({
+      selection: ['d1', 'd2'],
+      rememberCreated: true,
+      changedAt: at(),
+      createFor: (devices, id) => createdExportResult(devices, id),
+      afterJobConfig: async () => {
+        if (held) return;
+        held = true;
+        enterSchedule();
+        await scheduleGate;
+      },
+    });
+    const baseJobId = harness.scheduledExportJobId(actor, customer, input);
+    let first;
+    let second;
+    let firstPromise;
+    let secondPromise;
+    try {
+      firstPromise = harness.service
+        .request(
+          session,
+          connected,
+          FULL_ACCESS,
+          input,
+          '88888888-8888-4888-8888-888888888888',
+        )
+        .then((answer) => {
+          first = answer;
+          return answer;
+        });
+      await scheduleEntered;
+      const { schedule: _omitted, ...keyless } = input;
+      secondPromise = harness.service
+        .request(
+          session,
+          connected,
+          FULL_ACCESS,
+          keyless,
+          '99999999-9999-4999-8999-999999999999',
+        )
+        .then((answer) => {
+          second = answer;
+          return answer;
+        });
+      await waitForCondition(
+        () => harness.order.filter((name) => name === 'sql:lock').length === 2,
+        'The keyless repeat reaches the confirmation identity lock.',
+      );
+      assert.equal(
+        harness.statements.filter((entry) =>
+          entry.text.includes('cc.create_export_job'),
+        ).length,
+        1,
+        'The waiting keyless repeat creates no job while the first transaction is held.',
+      );
+      assert.equal(harness.launches(), 0);
+      assert.equal(harness.writes.length, 1);
+      assert.equal(harness.scheduleCalls.length, 1);
+      assert.equal(harness.discards.length, 0);
+      releaseSchedule();
+      await Promise.all([firstPromise, secondPromise]);
+      assert.ok(first, 'The first scheduled confirmation answered.');
+      assert.ok(second, 'The keyless repeat answered.');
+      assert.equal(first.existing, false);
+      assert.equal(second.existing, true);
+      assert.equal(first.receipt.jobId, baseJobId);
+      assert.equal(second.receipt.jobId, first.receipt.jobId);
+      assert.equal(second.receipt.displayId, first.receipt.displayId);
+      assert.deepEqual(second.receipt.schedule, first.receipt.schedule);
+      assert.equal(harness.launches(), 0, 'The replay launches no execution.');
+      assert.equal(harness.scheduleCalls.length, 1);
+      assert.equal(harness.writes.length, 1);
+      assert.equal(
+        harness.statements.filter((entry) =>
+          entry.text.includes('cc.create_export_job'),
+        ).length,
+        1,
+        'The pair creates one export job.',
+      );
+      assert.equal(
+        harness.statements.filter((entry) =>
+          entry.text.includes('SET LOCAL idle_in_transaction_session_timeout'),
+        ).length,
+        1,
+        'Only the scheduled transaction writes the schedule and jobConfig.',
+      );
+      assert.deepEqual(harness.steps, ['begin', 'begin', 'commit', 'commit']);
+    } finally {
+      releaseSchedule();
+      await Promise.allSettled([firstPromise, secondPromise]);
+    }
   });
 }

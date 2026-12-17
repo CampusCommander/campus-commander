@@ -2623,13 +2623,14 @@ export async function qualifyJobSchedules({
         const startDate = new Date(now.getTime() + 2 * 86_400_000)
           .toISOString()
           .slice(0, 10);
-        const scheduledInput = (tabId) => ({
+        const scheduledInput = (tabId, purpose = 'edit') => ({
           gridId: 'devices',
           tabId,
-          purpose: 'edit',
+          purpose,
           format: 'csv',
           sort: { field: 'serialNumber', direction: 'asc' },
-          columns: [],
+          columns:
+            purpose === 'report' ? ['serialNumber', 'status', 'model'] : [],
           schedule: {
             frequency: 'daily',
             runTime: '09:00',
@@ -2637,7 +2638,7 @@ export async function qualifyJobSchedules({
             startDate,
           },
         });
-        const serviceOf = (client, orchestration) => {
+        const serviceOf = (client, orchestration, launches) => {
           const database = databaseOf(client);
           const jobStart = new JobStart({
             database,
@@ -2659,6 +2660,10 @@ export async function qualifyJobSchedules({
             files,
             {
               async launch() {
+                if (launches) {
+                  launches.push('launch');
+                  return;
+                }
                 throw new Error('A scheduled export starts no execution.');
               },
             },
@@ -2869,6 +2874,233 @@ export async function qualifyJobSchedules({
             'the keyless replay creates no job',
           );
           assert.deepEqual(callsB, []);
+
+          // Review R10: a keyless repeat that arrives while the first scheduled export upload is
+          // held must wait on the confirmation identity lock, then answer the stored job and
+          // schedule without a second job, config, flow, or launch. Both export purposes share
+          // this branch.
+          for (const purpose of ['edit', 'report']) {
+            const scenarioTab = randomUUID();
+            const scenarioInput = scheduledInput(scenarioTab, purpose);
+            const scenarioBase = scheduledExportJobId(
+              actor,
+              customerId,
+              scenarioInput,
+            );
+            const scenarioJobsBefore = (
+              await adminRow(
+                "SELECT count(*)::int AS count FROM cc.jobs WHERE kind='device-export' AND requested_by=$1",
+                [actor],
+              )
+            ).count;
+            let enterScenario;
+            const scenarioEntered = new Promise((resolve) => {
+              enterScenario = resolve;
+            });
+            let releaseScenario;
+            const scenarioGate = new Promise((resolve) => {
+              releaseScenario = resolve;
+            });
+            const scenarioCallsA = [];
+            const orchestrationScenarioA = {
+              async deployJobFlows() {
+                scenarioCallsA.push('deployJobFlows');
+              },
+              async putScheduleFlow() {
+                scenarioCallsA.push('putScheduleFlow');
+                enterScenario();
+                await scenarioGate;
+              },
+              async deleteScheduleFlow() {
+                scenarioCallsA.push('deleteScheduleFlow');
+              },
+              async scheduleFlowMatches() {
+                return true;
+              },
+              async startJobExecution() {
+                throw new Error('A scheduled export starts no execution.');
+              },
+            };
+            const scenarioCallsB = [];
+            const orchestrationScenarioB = {
+              async deployJobFlows() {
+                scenarioCallsB.push('deployJobFlows');
+              },
+              async putScheduleFlow() {
+                scenarioCallsB.push('putScheduleFlow');
+              },
+              async deleteScheduleFlow() {
+                scenarioCallsB.push('deleteScheduleFlow');
+              },
+              async scheduleFlowMatches() {
+                return true;
+              },
+              async startJobExecution() {
+                throw new Error('A scheduled export starts no execution.');
+              },
+            };
+            const launchesA = [];
+            const launchesB = [];
+            const scenarioFirst = serviceOf(
+              runtime,
+              orchestrationScenarioA,
+              launchesA,
+            );
+            const scenarioSecond = serviceOf(
+              second,
+              orchestrationScenarioB,
+              launchesB,
+            );
+            const { schedule: _scenarioOmitted, ...scenarioKeyless } =
+              scenarioInput;
+            let firstScenarioPromise;
+            let secondScenarioPromise;
+            let firstScenarioError = null;
+            let secondScenarioError = null;
+            let secondSettled = false;
+            try {
+              firstScenarioPromise = scenarioFirst
+                .request(
+                  session,
+                  current,
+                  FULL_ACCESS,
+                  scenarioInput,
+                  randomUUID(),
+                )
+                .catch((error) => {
+                  firstScenarioError = error;
+                  return null;
+                });
+              await Promise.race([scenarioEntered, firstScenarioPromise]);
+              if (firstScenarioError) throw firstScenarioError;
+              secondScenarioPromise = scenarioSecond
+                .request(
+                  session,
+                  current,
+                  FULL_ACCESS,
+                  scenarioKeyless,
+                  randomUUID(),
+                )
+                .catch((error) => {
+                  secondScenarioError = error;
+                  return null;
+                })
+                .finally(() => {
+                  secondSettled = true;
+                });
+              let scenarioBlocked = false;
+              for (let index = 0; index < 400; index += 1) {
+                if (secondSettled) break;
+                const row = await adminRow(
+                  'SELECT $2::int = ANY(pg_blocking_pids($1::int)) AS blocked',
+                  [secondPid, runtimePid],
+                );
+                if (row.blocked) {
+                  scenarioBlocked = true;
+                  break;
+                }
+                await new Promise((resolve) => setTimeout(resolve, 25));
+              }
+              assert.equal(
+                scenarioBlocked,
+                true,
+                `${purpose} keyless repeat waits on the confirmation identity lock`,
+              );
+              assert.equal(
+                (
+                  await adminRow(
+                    'SELECT count(*)::int AS count FROM cc.jobs WHERE job_id=$1',
+                    [scenarioBase],
+                  )
+                ).count,
+                0,
+                `${purpose} held first transaction commits no export job before its upload`,
+              );
+              assert.deepEqual(
+                launchesA,
+                [],
+                `${purpose} scheduled first launches no execution`,
+              );
+              assert.deepEqual(
+                launchesB,
+                [],
+                `${purpose} keyless repeat launches no execution`,
+              );
+              assert.deepEqual(
+                scenarioCallsB,
+                [],
+                `${purpose} waiting keyless repeat creates no flow`,
+              );
+              releaseScenario();
+              const [firstScenarioAnswer, secondScenarioAnswer] =
+                await Promise.all([
+                  firstScenarioPromise,
+                  secondScenarioPromise,
+                ]);
+              assert.equal(firstScenarioError, null);
+              assert.equal(secondScenarioError, null);
+              assert.ok(firstScenarioAnswer);
+              assert.ok(secondScenarioAnswer);
+              assert.equal(firstScenarioAnswer.existing, false);
+              assert.equal(secondScenarioAnswer.existing, true);
+              assert.equal(firstScenarioAnswer.receipt.jobId, scenarioBase);
+              assert.equal(
+                secondScenarioAnswer.receipt.jobId,
+                firstScenarioAnswer.receipt.jobId,
+              );
+              assert.equal(
+                secondScenarioAnswer.receipt.displayId,
+                firstScenarioAnswer.receipt.displayId,
+              );
+              assert.deepEqual(
+                secondScenarioAnswer.receipt.schedule,
+                firstScenarioAnswer.receipt.schedule,
+              );
+              assert.equal(
+                (
+                  await adminRow(
+                    'SELECT count(*)::int AS count FROM cc.jobs WHERE job_id=$1',
+                    [scenarioBase],
+                  )
+                ).count,
+                1,
+                `${purpose} creates one export job at the confirmation identity`,
+              );
+              assert.equal(
+                (
+                  await adminRow(
+                    "SELECT count(*)::int AS count FROM cc.jobs WHERE kind='device-export' AND requested_by=$1",
+                    [actor],
+                  )
+                ).count,
+                scenarioJobsBefore + 1,
+                `${purpose} keyless repeat creates no second export job`,
+              );
+              assert.equal(
+                (
+                  await adminRow(
+                    'SELECT count(*)::int AS count FROM cc.job_schedules WHERE job_id=$1',
+                    [scenarioBase],
+                  )
+                ).count,
+                1,
+                `${purpose} creates one schedule`,
+              );
+              assert.deepEqual(launchesA, []);
+              assert.deepEqual(launchesB, []);
+              assert.deepEqual(scenarioCallsA, [
+                'deployJobFlows',
+                'putScheduleFlow',
+              ]);
+              assert.deepEqual(scenarioCallsB, []);
+            } finally {
+              releaseScenario();
+              await Promise.allSettled([
+                firstScenarioPromise,
+                secondScenarioPromise,
+              ]);
+            }
+          }
 
           // The genuine rolled-back-orphan control: a failing export upload keeps its base
           // jobConfig orphan, and the retry commits under a fresh attempt ID.

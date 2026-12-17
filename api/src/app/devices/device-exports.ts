@@ -2,6 +2,7 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  HttpException,
   NotFoundException,
   ServiceUnavailableException,
   UnprocessableEntityException,
@@ -31,6 +32,7 @@ import {
 } from '@campus/job-files';
 import {
   DefiniteOrchestrationUnavailable,
+  type JobCreation,
   type JobStart,
   type JobStartInput,
 } from '../jobs/job-start';
@@ -674,46 +676,15 @@ export class DeviceExports {
       });
     const devices = rows.map((row) => String(row['device_id']));
     if (schedule === undefined) {
-      // Run now keeps the slice 5 path byte for byte: create the row, then launch, and abandon a
-      // definite start refusal.
-      const jobId = randomUUID();
-      const result = await this.createExport(
-        this.database.connection,
-        jobId,
+      return await this.runNowRequest(
         session,
         current,
         input,
         devices,
         correlationId,
         driveSubject,
+        baseJobId,
       );
-      if (result['outcome'] !== 'created') deviceExportFunctionError(result);
-      const receipt = createAnswer.receipt(result);
-      const start = this.startOf(
-        result,
-        receipt,
-        session,
-        current,
-        input,
-        correlationId,
-        driveSubject,
-      );
-      // A definite start refusal removes the accepted row, so a refused submit creates no job
-      // (owner answer 3). An uncertain start keeps the row, because the flow may have begun, and
-      // the job page can still name it.
-      try {
-        await this.launch.launch(creationOf(result, receipt), start);
-      } catch (error) {
-        if (error instanceof DefiniteOrchestrationUnavailable)
-          await this.abandon(
-            jobId,
-            session.identity.id,
-            session.identity.permissionVersion,
-            current.customerId,
-          );
-        throw error;
-      }
-      return { receipt, existing: false };
     }
     return await this.scheduledRequest(
       session,
@@ -725,6 +696,172 @@ export class DeviceExports {
       schedule,
       baseJobId,
     );
+  }
+
+  /**
+   * Slice 5 ruling 7: a run-now export commits its job row before the jobConfig write and the
+   * Kestra start, and a definite start refusal abandons the row.
+   *
+   * Review R10: every export confirmation serializes on its confirmation identity, whether or not
+   * the request carries `schedule`. A keyless repeat that arrives while a scheduled confirmation
+   * of the same identity is in flight waits on the identity lock, rechecks the committed
+   * candidates after the wait, and answers the stored job and schedule with no second job,
+   * jobConfig, flow, or launch. With no committed candidate, the request keeps the fresh run-now
+   * path: one random-ID job and one launch. A service without transaction capability keeps the
+   * original run-now path, because it cannot hold the transaction lock.
+   */
+  private async runNowRequest(
+    session: SessionResponse,
+    current: DeviceSyncState,
+    input: DeviceExportRequest,
+    devices: string[],
+    correlationId: string,
+    driveSubject: string | null,
+    baseJobId: string,
+  ): Promise<{ receipt: DeviceExportReceipt; existing: boolean }> {
+    if (typeof this.database.transaction !== 'function')
+      return await this.createRunNow(
+        this.database.connection,
+        session,
+        current,
+        input,
+        devices,
+        correlationId,
+        driveSubject,
+      );
+    const candidates = confirmationAttemptJobIds(baseJobId);
+    let committed: string | undefined;
+    let created:
+      | {
+          jobId: string;
+          creation: JobCreation;
+          start: JobStartInput;
+          receipt: DeviceExportReceipt;
+        }
+      | undefined;
+    try {
+      await this.database.transaction(async (client) => {
+        await lockConfirmationIdentity(client, baseJobId);
+        committed = await this.committedExportJobId(
+          client,
+          candidates,
+          session,
+          current.customerId,
+        );
+        if (committed) return;
+        const jobId = randomUUID();
+        const result = await this.createExport(
+          client,
+          jobId,
+          session,
+          current,
+          input,
+          devices,
+          correlationId,
+          driveSubject,
+        );
+        if (result['outcome'] !== 'created') deviceExportFunctionError(result);
+        const receipt = createAnswer.receipt(result);
+        created = {
+          jobId,
+          creation: creationOf(result, receipt),
+          start: this.startOf(
+            result,
+            receipt,
+            session,
+            current,
+            input,
+            correlationId,
+            driveSubject,
+          ),
+          receipt,
+        };
+      });
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      throw new ServiceUnavailableException(
+        { reason: 'job-store-unavailable' },
+        { cause: error },
+      );
+    }
+    if (committed) {
+      const stored = await this.storedExport(
+        committed,
+        session,
+        current.customerId,
+      );
+      if (stored) return { receipt: stored, existing: true };
+      throw new ServiceUnavailableException({
+        reason: 'job-store-unavailable',
+      });
+    }
+    if (!created)
+      throw new ServiceUnavailableException({
+        reason: 'job-store-unavailable',
+      });
+    // A definite start refusal removes the accepted row, so a refused submit creates no job
+    // (owner answer 3). An uncertain start keeps the row, because the flow may have begun, and
+    // the job page can still name it.
+    try {
+      await this.launch.launch(created.creation, created.start);
+    } catch (error) {
+      if (error instanceof DefiniteOrchestrationUnavailable)
+        await this.abandon(
+          created.jobId,
+          session.identity.id,
+          session.identity.permissionVersion,
+          current.customerId,
+        );
+      throw error;
+    }
+    return { receipt: created.receipt, existing: false };
+  }
+
+  /** The run-now path of a service without transaction capability (one connection, no lock). */
+  private async createRunNow(
+    client: QueryClient,
+    session: SessionResponse,
+    current: DeviceSyncState,
+    input: DeviceExportRequest,
+    devices: string[],
+    correlationId: string,
+    driveSubject: string | null,
+  ): Promise<{ receipt: DeviceExportReceipt; existing: boolean }> {
+    const jobId = randomUUID();
+    const result = await this.createExport(
+      client,
+      jobId,
+      session,
+      current,
+      input,
+      devices,
+      correlationId,
+      driveSubject,
+    );
+    if (result['outcome'] !== 'created') deviceExportFunctionError(result);
+    const receipt = createAnswer.receipt(result);
+    const start = this.startOf(
+      result,
+      receipt,
+      session,
+      current,
+      input,
+      correlationId,
+      driveSubject,
+    );
+    try {
+      await this.launch.launch(creationOf(result, receipt), start);
+    } catch (error) {
+      if (error instanceof DefiniteOrchestrationUnavailable)
+        await this.abandon(
+          jobId,
+          session.identity.id,
+          session.identity.permissionVersion,
+          current.customerId,
+        );
+      throw error;
+    }
+    return { receipt, existing: false };
   }
 
   /**
