@@ -15,13 +15,19 @@ import {
   batchResultsPath,
   batchResultsRoundPath,
   createJobFileStore,
+  resultsPath,
 } from '@campus/job-files';
 import {
   CredentialError,
   GoogleConnectionError,
 } from '@campus/google-connection';
+import {
+  entityEventsChannel,
+  queryGenerationKey,
+} from '@campus/application-contracts';
 import { JobStepFrame } from './job-steps.ts';
 import { createDirectorySyncJobTypes } from './directory-sync-job-types.ts';
+import { JOB_TYPES, defineJobTypes } from './job-types.ts';
 
 const FILE_BYTES = 1_000_000;
 
@@ -45,6 +51,46 @@ const TREE = [
     orgUnitPath: '/School',
     name: 'School',
     parentOrgUnitId: 'id:01',
+  },
+];
+
+const CATEGORY_STAMP = STAMP;
+const CATEGORY_SET = [
+  {
+    schemaId: 'schema-1',
+    schemaName: 'StudentInfo',
+    displayName: 'Student info',
+    etag: 'etag-1',
+    fields: [
+      {
+        fieldId: 'field-1',
+        fieldName: 'GradeLevel',
+        displayName: 'Grade level',
+        fieldType: 'STRING',
+        multiValued: false,
+        indexed: true,
+        readAccessType: 'ADMINS_AND_SELF',
+        numericIndexingSpec: null,
+      },
+    ],
+  },
+  {
+    schemaId: 'schema-2',
+    schemaName: 'StaffInfo',
+    displayName: 'Staff info',
+    etag: 'etag-2',
+    fields: [
+      {
+        fieldId: 'field-2',
+        fieldName: 'HireDate',
+        displayName: 'Hire date',
+        fieldType: 'DATE',
+        multiValued: false,
+        indexed: true,
+        readAccessType: 'ALL_DOMAIN_USERS',
+        numericIndexingSpec: null,
+      },
+    ],
   },
 ];
 
@@ -79,10 +125,14 @@ function fakeDatabase({
   jobId,
   customerId = CUSTOMER_ID,
   cached = [],
+  cachedCategories = [],
   credential = CREDENTIAL,
   applyAnswer = { applied: true, pathChanged: true },
   applyError = null,
+  applyUserSchemaAnswer = { applied: true },
+  applyUserSchemaError = null,
   credentialError = null,
+  syncType = 'orgUnitSync',
   clock = STAMP,
 } = {}) {
   const calls = [];
@@ -123,7 +173,7 @@ function fakeDatabase({
               jobId,
               customerId,
               displayId: 'REF-701',
-              type: 'orgUnitSync',
+              type: syncType,
               configPath: `${jobId}/jobConfig.json`,
               batchSize: 10,
               createdAt: '2026-12-15T09:59:00.000Z',
@@ -155,6 +205,16 @@ function fakeDatabase({
     if (text.includes('cc.apply_org_unit_sync(')) {
       if (applyError) throw applyError;
       return { rows: [{ result: applyAnswer }] };
+    }
+    if (
+      text.includes(
+        'FROM cc.user_attribute_categories c WHERE c.customer_id=$1',
+      )
+    )
+      return { rows: [{ result: cachedCategories }] };
+    if (text.includes('cc.apply_user_schema_sync(')) {
+      if (applyUserSchemaError) throw applyUserSchemaError;
+      return { rows: [{ result: applyUserSchemaAnswer }] };
     }
     if (text.includes('cc.begin_job_execution(')) {
       nextExecution += 1;
@@ -253,8 +313,16 @@ function expectedFollowUpId(executionId, type) {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
-function fakeDirectory({ reader, cipher, definitionOptions } = {}) {
+function fakeDirectory({
+  reader,
+  cipher,
+  categories,
+  cache,
+  definitionOptions,
+} = {}) {
   const readerCalls = [];
+  const categoryCalls = [];
+  const cacheCalls = { increment: [], publish: [] };
   const openCalls = [];
   const cipherCalls = [];
   const database =
@@ -277,10 +345,35 @@ function fakeDirectory({ reader, cipher, definitionOptions } = {}) {
           return TREE;
         },
       },
+      categories: {
+        async categories(...args) {
+          categoryCalls.push(args);
+          if (categories) return await categories(...args);
+          return CATEGORY_SET;
+        },
+      },
+      cache: {
+        async increment(key) {
+          cacheCalls.increment.push(key);
+          if (cache?.increment) return await cache.increment(key);
+        },
+        async publish(channel, message) {
+          cacheCalls.publish.push({ channel, message });
+          if (cache?.publish) return await cache.publish(channel, message);
+        },
+      },
       log: () => undefined,
     }).map((entry) => [entry.type, entry]),
   );
-  return { types, database, readerCalls, openCalls, cipherCalls };
+  return {
+    types,
+    database,
+    readerCalls,
+    categoryCalls,
+    cacheCalls,
+    openCalls,
+    cipherCalls,
+  };
 }
 
 function definitionFor(types) {
@@ -288,6 +381,14 @@ function definitionFor(types) {
     ? types.find((entry) => entry.type === 'orgUnitSync')
     : types.get('orgUnitSync');
   assert.ok(definition, 'orgUnitSync type is registered');
+  return definition;
+}
+
+function userSchemaDefinitionFor(types) {
+  const definition = Array.isArray(types)
+    ? types.find((entry) => entry.type === 'userSchemaSync')
+    : types.get('userSchemaSync');
+  assert.ok(definition, 'userSchemaSync type is registered');
   return definition;
 }
 
@@ -345,7 +446,7 @@ test('the orgUnitSync definition has one listing head, no batched step, and the 
   });
   assert.deepEqual(
     types.map((entry) => entry.type),
-    ['orgUnitSync'],
+    ['orgUnitSync', 'userSchemaSync'],
   );
   const definition = definitionFor(types);
   assert.equal(definition.type, 'orgUnitSync');
@@ -1093,4 +1194,508 @@ test('the failure code maps interrupted, known failures and the request-failed f
     ]),
     'connection-changed',
   );
+});
+
+async function writeCategoryListing(
+  store,
+  jobId,
+  executionId,
+  categories,
+  observedAt,
+) {
+  const success = categories.map((category) => ({
+    [category.schemaId]: {
+      schemaName: category.schemaName,
+      displayName: category.displayName,
+      etag: category.etag,
+      fields: category.fields,
+    },
+  }));
+  await store.writeJson(
+    batchResultsPath(jobId, executionId, 'listFromApi', 0),
+    { success, failure: [], meta: { observedAt } },
+    FILE_BYTES,
+  );
+  await store.writeJson(
+    batchResultsRoundPath(jobId, executionId, 'listFromApi', 0, 1),
+    {
+      round: 1,
+      success,
+      failure: [],
+      next: null,
+      cursor: { observedAt },
+    },
+    FILE_BYTES,
+  );
+}
+
+function userSchemaContext(store, overrides = {}) {
+  return directContext(store, {
+    data: { categories: [] },
+    ...overrides,
+  });
+}
+
+test('the userSchemaSync definition has one listing head, no batched step, and the aggregate write tail', () => {
+  const types = createDirectorySyncJobTypes({
+    database: { query: async () => ({ rows: [] }) },
+    cipher: { open: async () => ({}) },
+    reader: { readOrgUnitTree: async () => [] },
+    categories: { categories: async () => [] },
+    cache: { increment: async () => undefined, publish: async () => undefined },
+  });
+  const definition = userSchemaDefinitionFor(types);
+  assert.equal(definition.type, 'userSchemaSync');
+  assert.equal(definition.dataKey, 'categories');
+  assert.deepEqual(definition.head, ['listFromApi']);
+  assert.deepEqual(definition.steps, []);
+  assert.deepEqual(definition.tail, [
+    'aggregateDataset',
+    'updateEntityCacheAggregate',
+  ]);
+  assert.equal(definition.resultStep, 'updateEntityCacheAggregate');
+  assert.equal(definition.appliedStep, 'updateEntityCacheAggregate');
+  assert.equal(definition.followUps, undefined);
+  assert.equal(typeof definition.failureCode, 'function');
+  assert.deepEqual(Object.keys(definition.handlers).sort(), [
+    'aggregateDataset',
+    'listFromApi',
+    'updateEntityCacheAggregate',
+  ]);
+});
+
+test('the real frame runs the userSchemaSync steps once and publishes one schema change', async () => {
+  const store = await freshStore();
+  const jobId = '11111111-1111-4111-8111-111111111111';
+  const database = fakeDatabase({
+    jobId,
+    syncType: 'userSchemaSync',
+    cachedCategories: [],
+    applyUserSchemaAnswer: { applied: true },
+  });
+  const { types, categoryCalls, cacheCalls } = fakeDirectory({
+    definitionOptions: { database, jobId },
+  });
+  await store.writeJson(
+    `${jobId}/jobConfig.json`,
+    {
+      type: 'userSchemaSync',
+      createdBy: ACTOR_ID,
+      createdOn: '2026-12-15T09:59:00.000Z',
+      options: {},
+      data: { categories: [] },
+      jobId,
+      customerId: CUSTOMER_ID,
+      batchSize: 10,
+      correlationId: '33333333-3333-4333-8333-333333333333',
+    },
+    1_000_000,
+  );
+  const frame = new JobStepFrame({ database, store, types });
+  const base = {
+    jobId,
+    customerId: CUSTOMER_ID,
+    correlationId: '33333333-3333-4333-8333-333333333333',
+  };
+  const signal = new AbortController().signal;
+  const begun = await frame.run(
+    { step: 'begin', ...base, kestraExecutionId: 'kestra-1' },
+    signal,
+  );
+  const { executionId } = begun;
+  assert.deepEqual(begun.head, ['listFromApi']);
+  assert.deepEqual(
+    await frame.run(
+      { step: 'listFromApi', ...base, executionId, attempt: 0 },
+      signal,
+    ),
+    { outcome: 'succeeded' },
+  );
+  assert.equal(categoryCalls.length, 1);
+  assert.equal(categoryCalls[0][1], CUSTOMER_ID);
+  // G1: the listing writes no cache row and calls no apply function.
+  assert.equal(
+    database.calls.filter((call) =>
+      call.text.includes('cc.apply_user_schema_sync('),
+    ).length,
+    0,
+  );
+  assert.equal(cacheCalls.increment.length, 0);
+  const listing = await store.readJson(
+    batchResultsPath(jobId, executionId, 'listFromApi', 0),
+    1_000_000,
+  );
+  assert.deepEqual(listing.meta, { observedAt: CATEGORY_STAMP });
+  assert.equal(listing.success.length, 2);
+  assert.deepEqual(Object.keys(listing.success[0]), ['schema-1']);
+  assert.deepEqual(Object.keys(listing.success[0]['schema-1']).sort(), [
+    'displayName',
+    'etag',
+    'fields',
+    'schemaName',
+  ]);
+  const split = await frame.run(
+    { step: 'split', ...base, executionId },
+    signal,
+  );
+  assert.deepEqual(split.batches, []);
+  assert.deepEqual(split.steps, []);
+  assert.deepEqual(split.tail, [
+    'aggregateDataset',
+    'updateEntityCacheAggregate',
+  ]);
+  assert.deepEqual(
+    await frame.run(
+      { step: 'aggregateDataset', ...base, executionId, attempt: 0 },
+      signal,
+    ),
+    { outcome: 'succeeded' },
+  );
+  // G1: aggregateDataset made no Google call and wrote no cache row.
+  assert.equal(categoryCalls.length, 1);
+  assert.equal(
+    database.calls.filter((call) =>
+      call.text.includes('cc.apply_user_schema_sync('),
+    ).length,
+    0,
+  );
+  assert.equal(cacheCalls.increment.length, 0);
+  assert.deepEqual(
+    await frame.run(
+      {
+        step: 'updateEntityCacheAggregate',
+        ...base,
+        executionId,
+        attempt: 0,
+      },
+      signal,
+    ),
+    { outcome: 'succeeded' },
+  );
+  const finalized = await frame.run(
+    { step: 'finalize', ...base, executionId },
+    signal,
+  );
+  assert.deepEqual(finalized, {
+    status: 'completed',
+    successCount: 2,
+    failureCount: 0,
+  });
+  // G1: updateEntityCacheAggregate made no Google call.
+  assert.equal(categoryCalls.length, 1);
+  const applyCalls = database.calls.filter((call) =>
+    call.text.includes('cc.apply_user_schema_sync('),
+  );
+  assert.equal(applyCalls.length, 1);
+  assert.equal(applyCalls[0].values[0], CUSTOMER_ID);
+  assert.equal(applyCalls[0].values[1], jobId);
+  assert.deepEqual(JSON.parse(applyCalls[0].values[2]), CATEGORY_SET);
+  assert.equal(applyCalls[0].values[3], CATEGORY_STAMP);
+  // Ruling 4: one applied changed set publishes one schema change and moves the generation.
+  assert.deepEqual(cacheCalls.increment, [
+    queryGenerationKey('user', CUSTOMER_ID),
+  ]);
+  assert.deepEqual(cacheCalls.publish, [
+    {
+      channel: entityEventsChannel(CUSTOMER_ID),
+      message: JSON.stringify({ type: 'schema-change', entityType: 'user' }),
+    },
+  ]);
+  const results = await store.readJson(
+    batchResultsPath(jobId, executionId, 'updateEntityCacheAggregate', 0),
+    1_000_000,
+  );
+  assert.equal(results.success.length, 2);
+  assert.deepEqual(results.success[0], {
+    'schema-1': {
+      schemaName: 'StudentInfo',
+      displayName: 'Student info',
+      etag: 'etag-1',
+      fields: CATEGORY_SET[0].fields,
+    },
+  });
+  assert.deepEqual(results.failure, []);
+  const summary = await store.readJson(
+    resultsPath(jobId, executionId),
+    1_000_000,
+  );
+  assert.deepEqual(summary.success, results.success);
+  assert.deepEqual(summary.failure, []);
+  assert.equal(summary.meta, undefined);
+});
+
+test('the userSchemaSync definition registers through defineJobTypes beside orgUnitSync once (G15)', () => {
+  const types = createDirectorySyncJobTypes({
+    database: { query: async () => ({ rows: [] }) },
+    cipher: { open: async () => ({}) },
+    reader: { readOrgUnitTree: async () => [] },
+    categories: { categories: async () => [] },
+    cache: { increment: async () => undefined, publish: async () => undefined },
+  });
+  defineJobTypes(...types);
+  assert.deepEqual(
+    [...JOB_TYPES.keys()].filter((key) => key === 'userSchemaSync'),
+    ['userSchemaSync'],
+  );
+  assert.equal(JOB_TYPES.get('userSchemaSync'), userSchemaDefinitionFor(types));
+  assert.equal(JOB_TYPES.get('orgUnitSync'), definitionFor(types));
+});
+
+test('userSchemaSync aggregateDataset sends changed fields and removals only, without a Google call', async () => {
+  const store = await freshStore();
+  const jobId = randomUUID();
+  const executionId = randomUUID();
+  const unchanged = structuredClone(CATEGORY_SET[0]);
+  const priorChanged = {
+    schemaId: 'schema-2',
+    schemaName: 'StaffInfo',
+    displayName: 'Old staff',
+    etag: 'etag-old',
+    fields: [
+      {
+        ...CATEGORY_SET[1].fields[0],
+        fieldName: 'OldField',
+        displayName: 'Old field',
+      },
+    ],
+  };
+  const gone = {
+    schemaId: 'schema-3',
+    schemaName: 'GoneInfo',
+    displayName: 'Gone info',
+    etag: 'etag-gone',
+    fields: CATEGORY_SET[0].fields,
+  };
+  const database = fakeDatabase({
+    jobId,
+    syncType: 'userSchemaSync',
+    cachedCategories: [unchanged, priorChanged, gone],
+  });
+  const { types, categoryCalls, cacheCalls } = fakeDirectory({
+    definitionOptions: { database, jobId },
+  });
+  await writeCategoryListing(
+    store,
+    jobId,
+    executionId,
+    CATEGORY_SET,
+    CATEGORY_STAMP,
+  );
+  const context = userSchemaContext(store, { jobId, executionId });
+  const handler = userSchemaDefinitionFor(types).handlers;
+  const answer = await handler.aggregateDataset.run(context);
+  assert.equal(categoryCalls.length, 0);
+  assert.equal(cacheCalls.increment.length, 0);
+  assert.equal(
+    database.calls.filter((call) =>
+      call.text.includes('cc.apply_user_schema_sync('),
+    ).length,
+    0,
+  );
+  assert.deepEqual(answer.success, [
+    {
+      'schema-2': {
+        displayName: 'Staff info',
+        etag: 'etag-2',
+        fields: CATEGORY_SET[1].fields,
+      },
+    },
+    { 'schema-3': { removed: true } },
+  ]);
+  assert.deepEqual(answer.failure, []);
+});
+
+test('userSchemaSync updateEntityCacheAggregate publishes nothing for an unchanged set or a refused older read', async () => {
+  const store = await freshStore();
+  const jobId = randomUUID();
+  const executionId = randomUUID();
+  const unchanged = fakeDatabase({
+    jobId,
+    syncType: 'userSchemaSync',
+    cachedCategories: CATEGORY_SET,
+    applyUserSchemaAnswer: { applied: true },
+  });
+  const unchangedDir = fakeDirectory({
+    definitionOptions: { database: unchanged, jobId },
+  });
+  await writeCategoryListing(
+    store,
+    jobId,
+    executionId,
+    CATEGORY_SET,
+    CATEGORY_STAMP,
+  );
+  const context = userSchemaContext(store, { jobId, executionId });
+  const handlers = userSchemaDefinitionFor(unchangedDir.types).handlers;
+  const unchangedEntries = await handlers.aggregateDataset.run(context);
+  assert.deepEqual(unchangedEntries.success, []);
+  const unchangedAnswer = await handlers.updateEntityCacheAggregate.apply(
+    unchangedEntries.success,
+    context,
+  );
+  assert.deepEqual(unchangedAnswer, { success: [], failure: [] });
+  assert.equal(
+    unchanged.calls.filter((call) =>
+      call.text.includes('cc.apply_user_schema_sync('),
+    ).length,
+    1,
+  );
+  assert.equal(unchangedDir.cacheCalls.increment.length, 0);
+  assert.equal(unchangedDir.cacheCalls.publish.length, 0);
+
+  const refused = fakeDatabase({
+    jobId,
+    syncType: 'userSchemaSync',
+    cachedCategories: [],
+    applyUserSchemaAnswer: { applied: false },
+  });
+  const refusedDir = fakeDirectory({
+    definitionOptions: { database: refused, jobId },
+  });
+  const refusedHandlers = userSchemaDefinitionFor(refusedDir.types).handlers;
+  const entries = await refusedHandlers.aggregateDataset.run(context);
+  assert.equal(entries.success.length, 2);
+  const refusedAnswer = await refusedHandlers.updateEntityCacheAggregate.apply(
+    entries.success,
+    context,
+  );
+  assert.deepEqual(refusedAnswer, { success: [], failure: [] });
+  assert.equal(
+    refused.calls.filter((call) =>
+      call.text.includes('cc.apply_user_schema_sync('),
+    ).length,
+    1,
+  );
+  assert.equal(refusedDir.cacheCalls.increment.length, 0);
+  assert.equal(refusedDir.cacheCalls.publish.length, 0);
+});
+
+test('userSchemaSync updateEntityCacheAggregate survives a Redis failure', async () => {
+  const store = await freshStore();
+  const jobId = randomUUID();
+  const executionId = randomUUID();
+  const database = fakeDatabase({
+    jobId,
+    syncType: 'userSchemaSync',
+    cachedCategories: [],
+    applyUserSchemaAnswer: { applied: true },
+  });
+  const { types, cacheCalls } = fakeDirectory({
+    definitionOptions: { database, jobId },
+    cache: {
+      increment: async () => {
+        throw new Error('redis down');
+      },
+    },
+  });
+  await writeCategoryListing(
+    store,
+    jobId,
+    executionId,
+    CATEGORY_SET,
+    CATEGORY_STAMP,
+  );
+  const context = userSchemaContext(store, { jobId, executionId });
+  const handlers = userSchemaDefinitionFor(types).handlers;
+  const entries = await handlers.aggregateDataset.run(context);
+  const answer = await handlers.updateEntityCacheAggregate.apply(
+    entries.success,
+    context,
+  );
+  assert.equal(cacheCalls.increment.length, 1);
+  assert.equal(cacheCalls.publish.length, 0);
+  assert.deepEqual(answer.failure, []);
+  assert.deepEqual(answer.success, entries.success);
+});
+
+test('a failed userSchemaSync listing skips the tail steps and keeps one failure entry', async () => {
+  const store = await freshStore();
+  const jobId = '11111111-1111-4111-8111-111111111111';
+  const database = fakeDatabase({
+    jobId,
+    syncType: 'userSchemaSync',
+    cachedCategories: [],
+  });
+  const { types, cacheCalls } = fakeDirectory({
+    definitionOptions: { database, jobId },
+    categories: async () => {
+      throw new GoogleConnectionError('permission-denied');
+    },
+  });
+  await store.writeJson(
+    `${jobId}/jobConfig.json`,
+    {
+      type: 'userSchemaSync',
+      createdBy: ACTOR_ID,
+      createdOn: '2026-12-15T09:59:00.000Z',
+      options: {},
+      data: { categories: [] },
+      jobId,
+      customerId: CUSTOMER_ID,
+      batchSize: 10,
+      correlationId: '33333333-3333-4333-8333-333333333333',
+    },
+    1_000_000,
+  );
+  const frame = new JobStepFrame({ database, store, types });
+  const base = {
+    jobId,
+    customerId: CUSTOMER_ID,
+    correlationId: '33333333-3333-4333-8333-333333333333',
+  };
+  const signal = new AbortController().signal;
+  const begun = await frame.run(
+    { step: 'begin', ...base, kestraExecutionId: 'kestra-1' },
+    signal,
+  );
+  const { executionId } = begun;
+  assert.deepEqual(
+    await frame.run(
+      { step: 'listFromApi', ...base, executionId, attempt: 0 },
+      signal,
+    ),
+    { outcome: 'failed' },
+  );
+  const listing = await store.readJson(
+    batchResultsPath(jobId, executionId, 'listFromApi', 0),
+    1_000_000,
+  );
+  assert.deepEqual(listing.success, []);
+  assert.deepEqual(listing.failure, [
+    { [CUSTOMER_ID]: { error: 'permission-denied' } },
+  ]);
+  await frame.run({ step: 'split', ...base, executionId }, signal);
+  for (const step of ['aggregateDataset', 'updateEntityCacheAggregate'])
+    assert.deepEqual(
+      await frame.run({ step, ...base, executionId, attempt: 0 }, signal),
+      { outcome: 'skipped' },
+    );
+  const finalized = await frame.run(
+    { step: 'finalize', ...base, executionId },
+    signal,
+  );
+  assert.equal(finalized.status, 'failed');
+  assert.equal(finalized.failureCount, 1);
+  // No tail step called Google, wrote the cache, or ran the apply function.
+  assert.equal(cacheCalls.increment.length, 0);
+  assert.equal(
+    database.calls.filter((call) =>
+      call.text.includes('cc.apply_user_schema_sync('),
+    ).length,
+    0,
+  );
+  assert.equal(
+    await store.exists(
+      batchResultsPath(jobId, executionId, 'aggregateDataset', 0),
+    ),
+    false,
+  );
+  const results = await store.readJson(
+    resultsPath(jobId, executionId),
+    1_000_000,
+  );
+  assert.deepEqual(results.success, []);
+  assert.deepEqual(results.failure, [
+    { [CUSTOMER_ID]: { error: 'permission-denied' } },
+  ]);
 });

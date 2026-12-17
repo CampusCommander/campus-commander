@@ -45,12 +45,14 @@ registerHooks({
 let module;
 let AccessService;
 let DeviceOrgUnitTreeRoute;
+let JOB_WORKFLOWS;
 before(async () => {
   module = await import('../../app/jobs/directory-sync.ts');
   ({ AccessService } = await import('../../app/access/access.service.ts'));
   ({ DeviceOrgUnitTreeRoute } = await import(
     '../../app/devices/device-org-unit-tree.ts'
   ));
+  ({ JOB_WORKFLOWS } = await import('../../app/jobs/job-workflows.ts'));
 });
 
 const CUSTOMER = 'C0123456';
@@ -1512,3 +1514,87 @@ for (const oldFailure of ['quota', 'scope-mismatch']) {
     assert.equal(answer.orgUnits, null);
   });
 }
+
+test('a userSchemaSync start uses its own claim and the whole-collection category data', async () => {
+  const events = [];
+  const cache = cacheDouble({
+    events,
+    initial: { [`cc:entity-inflight:orgUnitSync:${CUSTOMER}`]: JOB },
+  });
+  const jobStart = jobStartDouble();
+  const sync = new module.DirectorySync({
+    database: databaseDouble(),
+    cache,
+    jobStart,
+    type: 'userSchemaSync',
+  });
+  await sync.startStale(SESSION, CUSTOMER, CORRELATION);
+  await sync.startStale(SESSION, CUSTOMER, CORRELATION);
+  assert.deepEqual(jobStart.calls, [
+    {
+      session: SESSION,
+      customerId: CUSTOMER,
+      type: 'userSchemaSync',
+      options: {},
+      data: { categories: [] },
+      targetCount: null,
+      targetOrgUnitPaths: null,
+      correlationId: CORRELATION,
+    },
+  ]);
+  assert.equal(
+    cache.reserveCalls.filter(
+      (call) => call.key === `cc:entity-inflight:userSchemaSync:${CUSTOMER}`,
+    ).length,
+    2,
+  );
+  assert.equal(
+    cache.values.get(`cc:entity-inflight:userSchemaSync:${CUSTOMER}`),
+    JOB,
+  );
+  assert.equal(
+    cache.values.get(`cc:entity-inflight:orgUnitSync:${CUSTOMER}`),
+    JOB,
+  );
+  const instanceKey = module.directorySyncInstanceKey(
+    'userSchemaSync',
+    CUSTOMER,
+    cache.reserveCalls[0].token.slice('starting:'.length),
+  );
+  assert.equal(cache.values.get(instanceKey), JOB);
+});
+
+test('a userSchemaSync Refresh waits on the claimed job and resolves its execution row', async () => {
+  const clock = fakeClock();
+  const cache = cacheDouble({
+    initial: { [`cc:entity-inflight:userSchemaSync:${CUSTOMER}`]: JOB },
+  });
+  const jobStart = jobStartDouble();
+  const database = databaseDouble({
+    executions: [{ status: 'completed', failure: null }],
+  });
+  const sync = new module.DirectorySync({
+    database,
+    cache,
+    jobStart,
+    type: 'userSchemaSync',
+    now: clock.now,
+    sleep: clock.sleep,
+  });
+  const outcome = await sync.refresh(SESSION, CUSTOMER, CORRELATION, 30_000);
+  assert.equal(jobStart.calls.length, 0);
+  assert.equal(outcome.status, 'completed');
+  assert.equal(outcome.failure, null);
+  assert.equal(outcome.timedOut, false);
+  assert.equal(outcome.jobId, JOB);
+  assert.deepEqual(database.queries[0].values, [JOB]);
+});
+
+test('the workflow registry registers userSchemaSync once to job_execution (G15)', () => {
+  assert.equal(JOB_WORKFLOWS.get('userSchemaSync'), 'job_execution');
+  assert.equal(JOB_WORKFLOWS.get('orgUnitSync'), 'job_execution');
+  assert.deepEqual(
+    [...JOB_WORKFLOWS.keys()].filter((key) => key === 'userSchemaSync'),
+    ['userSchemaSync'],
+  );
+});

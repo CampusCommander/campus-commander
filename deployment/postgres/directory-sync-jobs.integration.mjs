@@ -15,6 +15,17 @@ import { randomUUID } from 'node:crypto';
  * D6  an invalid request or tree raises 22023 and writes nothing
  * D7  the runtime role executes the function and PUBLIC and another role hold no grant
  * D8  a changed baseline is refused and a retried job read replays its accepted decision
+ *
+ * Slice 7c2 adds the `userSchemaSync` type row, its admission, `cc.apply_user_schema_sync`, and
+ * the category confirm category-set lock:
+ * U1  the type row, the apply function, its definer search path, and the grants
+ * U2  only users:read coverage starts the type, including an OU-scoped holder (G12)
+ * U3  an apply replaces the whole set and an older state read writes nothing (G2)
+ * U4  a CAT write after the listing time keeps its category (G3)
+ * U5  the fence refuses a missing job, another customer, and another type (G4)
+ * U6  a replaced connection refuses the apply (G5)
+ * U7  an invalid request or category set raises 22023
+ * U8  the confirm accepts an unchanged set across a whole-set replacement (t_db9e2750)
  */
 export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
   const results = [];
@@ -83,6 +94,15 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
     'SELECT * FROM cc.user_sync_state WHERE customer_id=$1',
     [customer],
   );
+  const savedCategoryState = await adminRow(
+    'SELECT read_at FROM cc.user_attribute_category_state WHERE customer_id=$1',
+    [customer],
+  );
+  const savedCategories = await admin(
+    `SELECT schema_id,schema_name,display_name,etag,fields,read_at
+      FROM cc.user_attribute_categories WHERE customer_id=$1`,
+    [customer],
+  );
 
   async function restoreTree() {
     await admin('DELETE FROM cc.org_units WHERE customer_id=$1', [customer]);
@@ -130,6 +150,36 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
       );
   }
 
+  async function restoreCategories() {
+    await admin(
+      'DELETE FROM cc.user_attribute_categories WHERE customer_id=$1',
+      [customer],
+    );
+    await admin(
+      'DELETE FROM cc.user_attribute_category_state WHERE customer_id=$1',
+      [customer],
+    );
+    if (savedCategoryState)
+      await admin(
+        'INSERT INTO cc.user_attribute_category_state(customer_id,read_at) VALUES($1,$2)',
+        [customer, savedCategoryState.read_at],
+      );
+    for (const row of savedCategories)
+      await admin(
+        `INSERT INTO cc.user_attribute_categories(customer_id,schema_id,schema_name,
+          display_name,etag,fields,read_at) VALUES($1,$2,$3,$4,$5,$6,$7)`,
+        [
+          customer,
+          row.schema_id,
+          row.schema_name,
+          row.display_name,
+          row.etag,
+          row.fields,
+          row.read_at,
+        ],
+      );
+  }
+
   async function clean() {
     for (const jobId of createdJobs.splice(0)) {
       const executions = `SELECT execution_id FROM cc.job_executions WHERE job_id=$1`;
@@ -145,6 +195,7 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
       await admin('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]);
     }
     await restoreTree();
+    await restoreCategories();
     await restoreSyncState('device_sync_state', savedDeviceSync);
     await restoreSyncState('user_sync_state', savedUserSync);
     if (principals.length > 0)
@@ -301,6 +352,80 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
   const child = unit(childId, 'Child', childPath, rootId);
   const added = unit(addedId, 'Added', addedPath, rootId);
   const tree = [root, child];
+
+  async function scopedUserReader(path) {
+    const id = await principal('scoped-users');
+    const roleId = randomUUID();
+    await admin('INSERT INTO cc.access_roles(role_id,name) VALUES($1,$2)', [
+      roleId,
+      `User scope ${roleId.slice(0, 8)}`,
+    ]);
+    roles.push(roleId);
+    await admin(
+      'INSERT INTO cc.access_role_actions(role_id,action) VALUES($1,$2)',
+      [roleId, 'users:read'],
+    );
+    const collectionId = randomUUID();
+    await admin(
+      'INSERT INTO cc.org_unit_collections(collection_id,customer_id,name) VALUES($1,$2,$3)',
+      [collectionId, customer, `User scope ${collectionId.slice(0, 8)}`],
+    );
+    collections.push(collectionId);
+    const assignmentId = randomUUID();
+    await admin(
+      'INSERT INTO cc.access_assignments(assignment_id,principal_id,role_id,collection_id) VALUES($1,$2,$3,$4)',
+      [assignmentId, id, roleId, collectionId],
+    );
+    await admin(
+      'INSERT INTO cc.access_scope_paths(principal_id,action,org_unit_path,assignment_id) VALUES($1,$2,$3,$4)',
+      [id, 'users:read', path, assignmentId],
+    );
+    return id;
+  }
+
+  const category = (schemaId, schemaName, etag, fieldName) => ({
+    schemaId,
+    schemaName,
+    displayName: `${schemaName} display`,
+    etag,
+    fields: [
+      {
+        fieldId: `field-${fieldName}`,
+        fieldName,
+        displayName: fieldName,
+        fieldType: 'STRING',
+        multiValued: false,
+        indexed: true,
+        readAccessType: 'ADMINS_AND_SELF',
+        numericIndexingSpec: null,
+      },
+    ],
+  });
+  const applySchema = (jobId, categories, when, customerId = customer) =>
+    call(
+      'SELECT cc.apply_user_schema_sync($1,$2,$3::jsonb,$4::timestamptz) AS result',
+      [customerId, jobId, JSON.stringify(categories), when],
+    );
+  const storeSet = (categories, when) =>
+    admin(
+      'SELECT cc.store_user_attribute_categories($1,$2::jsonb,$3::timestamptz)',
+      [customer, JSON.stringify(categories), when],
+    ).then(() => undefined);
+  const cacheRows = () =>
+    admin(
+      `SELECT schema_id,schema_name,display_name,etag,fields,read_at
+        FROM cc.user_attribute_categories WHERE customer_id=$1 ORDER BY schema_id`,
+      [customer],
+    );
+  const cacheState = () =>
+    adminRow(
+      'SELECT read_at FROM cc.user_attribute_category_state WHERE customer_id=$1',
+      [customer],
+    );
+  const dbTime = (offset = '') =>
+    adminRow(`SELECT (clock_timestamp()${offset})::text AS at`).then(
+      (row) => row.at,
+    );
 
   await check(
     'D1: the orgUnitSync row admits platform-users:manage and devices:read in the four cases',
@@ -762,6 +887,488 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
           WHERE table_schema='cc' AND table_name='job_type_kinds' AND column_name='coverage_any_actions'`,
       );
       assert.equal(column.present, 1);
+    },
+  );
+
+  await check(
+    'U1: the userSchemaSync row, its apply function, and its grants are set',
+    async () => {
+      const row = await adminRow(
+        `SELECT type,kind,entity_type,display_prefix,number_sequence::regclass::text AS number_sequence,
+          start_permissions,cancel_permission,coverage_action,coverage_any_actions
+          FROM cc.job_type_kinds WHERE type='userSchemaSync'`,
+      );
+      assert.deepEqual(row, {
+        type: 'userSchemaSync',
+        kind: 'inventory-refresh',
+        entity_type: 'user',
+        display_prefix: 'REF',
+        number_sequence: 'cc.job_number_ref',
+        start_permissions: ['users:read'],
+        cancel_permission: 'jobs:manage',
+        coverage_action: 'users:read',
+        coverage_any_actions: null,
+      });
+      const signature =
+        'cc.apply_user_schema_sync(text,uuid,jsonb,timestamptz)';
+      const fn = await adminRow(
+        `SELECT p.prosecdef,
+            EXISTS(SELECT 1 FROM unnest(p.proconfig) c WHERE c LIKE 'search_path=%') AS fixed,
+            has_function_privilege('cc-app',$1,'EXECUTE') AS runtime,
+            has_function_privilege('public',$1,'EXECUTE') AS open,
+            has_function_privilege('cc-kestra',$1,'EXECUTE') AS kestra,
+            has_function_privilege('pg_monitor',$1,'EXECUTE') AS other
+           FROM pg_proc p WHERE p.oid=$1::regprocedure`,
+        [signature],
+      );
+      assert.equal(fn?.prosecdef, true, 'apply definer');
+      assert.equal(fn?.fixed, true, 'apply search path');
+      assert.equal(fn?.runtime, true, 'apply cc-app');
+      assert.equal(fn?.open, false, 'apply PUBLIC');
+      assert.equal(fn?.kestra, false, 'apply another role');
+      assert.equal(fn?.other, false, 'apply another role');
+      const confirm = await adminRow(
+        `SELECT EXISTS(SELECT 1 FROM unnest(p.proconfig) c WHERE c LIKE 'search_path=%') AS fixed,
+            has_function_privilege('cc-app',$1,'EXECUTE') AS runtime,
+            has_function_privilege('public',$1,'EXECUTE') AS open
+           FROM pg_proc p WHERE p.oid=$1::regprocedure`,
+        [
+          'cc.begin_user_category_confirm(uuid,integer,text,integer,uuid,jsonb,boolean,boolean)',
+        ],
+      );
+      assert.equal(confirm.fixed, true, 'confirm search path');
+      assert.equal(confirm.runtime, true, 'confirm cc-app');
+      assert.equal(confirm.open, false, 'confirm PUBLIC');
+    },
+  );
+
+  await check(
+    'U2: only users:read coverage starts userSchemaSync, including an OU-scoped holder (G12)',
+    async () => {
+      const none = await principal('schema-none');
+      await grant(none, 'jobs:read');
+      await rejectDetail(
+        start(none, 'userSchemaSync'),
+        '22023',
+        'permission-changed',
+      );
+      const jobsNone = await admin(
+        'SELECT 1 FROM cc.jobs WHERE requested_by=$1',
+        [none],
+      );
+      assert.equal(jobsNone.length, 0, 'a refused start writes no job row');
+      await rejectCode(
+        call('SELECT cc.read_user_attribute_categories($1,$2) AS result', [
+          none,
+          1,
+        ]),
+        '42501',
+      );
+      const scoped = await scopedUserReader(`${rootPath}/Users`);
+      const scopedJob = await start(scoped, 'userSchemaSync');
+      assert.equal(scopedJob.answer.displayId.startsWith('REF-'), true);
+      const stored = await adminRow(
+        'SELECT kind,entity_type,requested_by FROM cc.jobs WHERE job_id=$1',
+        [scopedJob.jobId],
+      );
+      assert.deepEqual(stored, {
+        kind: 'inventory-refresh',
+        entity_type: 'user',
+        requested_by: scoped,
+      });
+      const scopedRead = await call(
+        'SELECT cc.read_user_attribute_categories($1,$2) AS result',
+        [scoped, 1],
+      );
+      assert.equal(Array.isArray(scopedRead.categories), true);
+      const reader = await principal('schema-reader');
+      await grant(reader, 'users:read');
+      const readJob = await start(reader, 'userSchemaSync');
+      assert.equal(readJob.answer.displayId.startsWith('REF-'), true);
+    },
+  );
+
+  await check(
+    'U3: an apply replaces the whole set at the read time, and an older state read writes nothing (G2)',
+    async () => {
+      const reader = await principal('schema-apply');
+      await grant(reader, 'users:read');
+      const one = category('u-schema-1', 'SchemaOne', 'etag-1', 'GradeLevel');
+      const two = category('u-schema-2', 'SchemaTwo', 'etag-2', 'HireDate');
+      const t0 = await dbTime("- interval '10 minutes'");
+      await storeSet([one], t0);
+      const job = await start(reader, 'userSchemaSync');
+      const t1 = await dbTime("- interval '5 minutes'");
+      const applied = await applySchema(job.jobId, [two], t1);
+      assert.deepEqual(applied, { applied: true });
+      const rows = await cacheRows();
+      assert.deepEqual(
+        rows.map((row) => row.schema_id),
+        ['u-schema-2'],
+      );
+      assert.equal(rows[0].schema_name, 'SchemaTwo');
+      assert.equal(rows[0].display_name, 'SchemaTwo display');
+      assert.equal(rows[0].etag, 'etag-2');
+      assert.deepEqual(rows[0].fields, two.fields);
+      assert.equal(
+        (
+          await adminRow(
+            'SELECT bool_and(read_at=$2::timestamptz) AS equal FROM cc.user_attribute_categories WHERE customer_id=$1',
+            [customer, t1],
+          )
+        ).equal,
+        true,
+      );
+      assert.equal(
+        (
+          await adminRow(
+            'SELECT read_at=$2::timestamptz AS equal FROM cc.user_attribute_category_state WHERE customer_id=$1',
+            [customer, t1],
+          )
+        ).equal,
+        true,
+      );
+      const older = await start(reader, 'userSchemaSync');
+      const stale = await applySchema(
+        older.jobId,
+        [one],
+        await dbTime("- interval '8 minutes'"),
+      );
+      assert.deepEqual(stale, { applied: false });
+      const kept = await cacheRows();
+      assert.deepEqual(kept, rows);
+      assert.equal(
+        (
+          await adminRow(
+            'SELECT read_at=$2::timestamptz AS equal FROM cc.user_attribute_category_state WHERE customer_id=$1',
+            [customer, t1],
+          )
+        ).equal,
+        true,
+      );
+      const equal = await start(reader, 'userSchemaSync');
+      const same = await applySchema(equal.jobId, [one], t1);
+      assert.deepEqual(same, { applied: true });
+      assert.deepEqual(
+        (await cacheRows()).map((row) => row.schema_id),
+        ['u-schema-1'],
+      );
+    },
+  );
+
+  await check(
+    'U4: a CAT write after the listing time keeps its category (G3)',
+    async () => {
+      const reader = await principal('schema-rowtime');
+      await grant(reader, 'users:read');
+      const old = category('u-cat-old', 'SchemaOld', 'etag-old', 'OldField');
+      const kept = category(
+        'u-cat-keep',
+        'SchemaKeep',
+        'etag-keep',
+        'NewField',
+      );
+      const t0 = await dbTime("- interval '10 minutes'");
+      await storeSet([old], t0);
+      // A CAT write of one schema stamps its row with the database clock and leaves state.read_at.
+      await admin('SELECT cc.store_user_attribute_category($1,$2::jsonb)', [
+        customer,
+        JSON.stringify(kept),
+      ]);
+      const listingAt = await dbTime("- interval '30 seconds'");
+      const job = await start(reader, 'userSchemaSync');
+      const answer = await applySchema(job.jobId, [old], listingAt);
+      assert.deepEqual(answer, { applied: false });
+      const rows = await cacheRows();
+      assert.deepEqual(
+        rows.map((row) => row.schema_id),
+        ['u-cat-keep', 'u-cat-old'],
+      );
+      assert.equal(
+        (
+          await adminRow(
+            'SELECT read_at=$2::timestamptz AS equal FROM cc.user_attribute_category_state WHERE customer_id=$1',
+            [customer, t0],
+          )
+        ).equal,
+        true,
+        'the state read time stays at the older set time',
+      );
+      const newer = await dbTime("+ interval '1 second'");
+      const newerJob = await start(reader, 'userSchemaSync');
+      const newerAnswer = await applySchema(newerJob.jobId, [old], newer);
+      assert.deepEqual(newerAnswer, { applied: true });
+      assert.deepEqual(
+        (await cacheRows()).map((row) => row.schema_id),
+        ['u-cat-old'],
+      );
+      assert.equal(
+        (
+          await adminRow(
+            'SELECT bool_and(read_at=$2::timestamptz) AS equal FROM cc.user_attribute_categories WHERE customer_id=$1',
+            [customer, newer],
+          )
+        ).equal,
+        true,
+      );
+    },
+  );
+
+  await check(
+    'U5: the apply fence refuses a missing job, another customer, and another type before any write (G4)',
+    async () => {
+      const reader = await principal('schema-fence');
+      await grant(reader, 'users:read');
+      const job = await start(reader, 'userSchemaSync');
+      const seeded = category(
+        'u-fence',
+        'SchemaFence',
+        'etag-fence',
+        'FenceField',
+      );
+      await storeSet([seeded], await dbTime("- interval '10 minutes'"));
+      const beforeRows = await cacheRows();
+      const beforeState = await cacheState();
+      const listing = category(
+        'u-fence-new',
+        'SchemaFenceNew',
+        'etag-fence-new',
+        'OtherField',
+      );
+      await rejectCode(
+        applySchema(randomUUID(), [listing], await dbTime()),
+        '22023',
+      );
+      await rejectCode(
+        applySchema(job.jobId, [listing], await dbTime(), 'C0othercustomer'),
+        '22023',
+      );
+      const manager = await principal('schema-fence-manager');
+      await grant(manager, 'platform-users:manage');
+      const otherType = await start(manager, 'orgUnitSync');
+      await rejectCode(
+        applySchema(otherType.jobId, [listing], await dbTime()),
+        '22023',
+      );
+      const deviceReader = await principal('schema-fence-device');
+      await grant(deviceReader, 'devices:read', {
+        kind: 'district',
+        customerId: customer,
+      });
+      const deviceJob = await start(deviceReader, 'deviceSync');
+      await rejectCode(
+        applySchema(deviceJob.jobId, [listing], await dbTime()),
+        '22023',
+      );
+      assert.deepEqual(await cacheRows(), beforeRows);
+      assert.deepEqual(await cacheState(), beforeState);
+    },
+  );
+
+  await check(
+    'U6: a replaced connection refuses the apply and writes nothing (G5)',
+    async () => {
+      const reader = await principal('schema-generation');
+      await grant(reader, 'users:read');
+      const job = await start(reader, 'userSchemaSync');
+      const seeded = category('u-gen', 'SchemaGen', 'etag-gen', 'GenField');
+      const t0 = await dbTime("- interval '10 minutes'");
+      await storeSet([seeded], t0);
+      const beforeRows = await cacheRows();
+      const changed = category(
+        'u-gen-new',
+        'SchemaGenNew',
+        'etag-new',
+        'NewField',
+      );
+      const jobGeneration = (
+        await adminRow('SELECT generation FROM cc.jobs WHERE job_id=$1', [
+          job.jobId,
+        ])
+      ).generation;
+      await admin('UPDATE cc.jobs SET generation=$2 WHERE job_id=$1', [
+        job.jobId,
+        jobGeneration + 1,
+      ]);
+      await rejectDetail(
+        applySchema(job.jobId, [changed], await dbTime()),
+        'P0001',
+        'credential-changed',
+      );
+      await admin('UPDATE cc.jobs SET generation=$2 WHERE job_id=$1', [
+        job.jobId,
+        jobGeneration,
+      ]);
+      await admin(
+        'UPDATE cc.google_connection SET active=false WHERE singleton',
+      );
+      try {
+        await rejectDetail(
+          applySchema(job.jobId, [changed], await dbTime()),
+          'P0001',
+          'connection-disconnected',
+        );
+      } finally {
+        await admin(
+          'UPDATE cc.google_connection SET active=true WHERE singleton',
+        );
+      }
+      assert.deepEqual(await cacheRows(), beforeRows);
+      const state = await adminRow(
+        'SELECT read_at=$2::timestamptz AS equal FROM cc.user_attribute_category_state WHERE customer_id=$1',
+        [customer, t0],
+      );
+      assert.equal(state.equal, true);
+    },
+  );
+
+  await check(
+    'U7: an invalid request or category set raises 22023 and writes nothing',
+    async () => {
+      const reader = await principal('schema-invalid');
+      await grant(reader, 'users:read');
+      const job = await start(reader, 'userSchemaSync');
+      const seeded = category('u-inv', 'SchemaInv', 'etag-inv', 'InvField');
+      await storeSet([seeded], await dbTime("- interval '10 minutes'"));
+      const beforeRows = await cacheRows();
+      await rejectCode(
+        call(
+          'SELECT cc.apply_user_schema_sync($1,$2,$3::jsonb,$4::timestamptz) AS result',
+          [customer, job.jobId, JSON.stringify([]), null],
+        ),
+        '22023',
+      );
+      await rejectCode(
+        call(
+          'SELECT cc.apply_user_schema_sync($1,$2,$3::jsonb,$4::timestamptz) AS result',
+          [customer, job.jobId, JSON.stringify({}), await dbTime()],
+        ),
+        '22023',
+      );
+      await rejectCode(
+        applySchema(
+          job.jobId,
+          [
+            {
+              schemaId: 'u-bad',
+              schemaName: 'Bad',
+              displayName: 'Bad',
+              etag: 'e',
+              fields: [],
+            },
+          ],
+          await dbTime(),
+        ),
+        '22023',
+      );
+      assert.deepEqual(await cacheRows(), beforeRows);
+    },
+  );
+
+  await check(
+    'U8: a confirm with an unchanged set answers ready across a whole-set replacement (t_db9e2750)',
+    async () => {
+      const actor = await principal('schema-confirm');
+      await grant(actor, 'users:schema-manage');
+      const set = [
+        category('u-cf-1', 'SchemaCfOne', 'etag-cf-1', 'CfFieldOne'),
+        category('u-cf-2', 'SchemaCfTwo', 'etag-cf-2', 'CfFieldTwo'),
+      ];
+      await storeSet(set, await dbTime("- interval '15 minutes'"));
+      const future = (
+        await adminRow(
+          "SELECT (clock_timestamp()+interval '10 minutes')::text AS at",
+        )
+      ).at;
+      const plan = (action, schemaId, baseEtag) => ({
+        createdBy: actor,
+        permissionVersion: 1,
+        expiresAt: future,
+        action,
+        schemaId,
+        schemaName: 'SchemaCf',
+        baseEtag,
+      });
+      const confirm = (action, schemaId, baseEtag) =>
+        runtime
+          .query(
+            `SELECT cc.begin_user_category_confirm($1,$2,$3,$4,$5,$6::jsonb,$7,$8) AS result`,
+            [
+              actor,
+              1,
+              customer,
+              connection.generation,
+              randomUUID(),
+              JSON.stringify(plan(action, schemaId, baseEtag)),
+              true,
+              true,
+            ],
+          )
+          .then((answer) => answer.rows[0].result);
+
+      for (const [action, schemaId, baseEtag] of [
+        ['edit-category', 'u-cf-1', 'etag-cf-1'],
+        ['delete-category', 'u-cf-2', 'etag-cf-2'],
+      ]) {
+        // Session B replaces the whole set with the same rows under the category set lock,
+        // without the global access lock, as a whole-set replacement does.
+        const replacedAt = await dbTime("- interval '5 minutes'");
+        await migrator.query('BEGIN');
+        try {
+          await migrator.query(
+            "SELECT pg_advisory_xact_lock(hashtext('cc:user_attribute_categories'),hashtext($1))",
+            [customer],
+          );
+          await migrator.query(
+            'SELECT cc.store_user_attribute_categories($1,$2::jsonb,$3::timestamptz)',
+            [customer, JSON.stringify(set), replacedAt],
+          );
+          let settled = false;
+          const pending = confirm(action, schemaId, baseEtag).then((result) => {
+            settled = true;
+            return result;
+          });
+          await new Promise((resolve) => setTimeout(resolve, 75));
+          assert.equal(
+            settled,
+            false,
+            `${action} waits on the category set lock`,
+          );
+          await migrator.query('COMMIT');
+          const result = await pending;
+          assert.equal(
+            result.outcome,
+            'ready',
+            `${action} accepts the unchanged set`,
+          );
+        } finally {
+          await migrator.query('ROLLBACK').catch(() => undefined);
+        }
+      }
+      // The changed-etag refusal controls stay.
+      assert.equal(
+        (await confirm('edit-category', 'u-cf-1', 'etag-old')).outcome,
+        'category-changed',
+      );
+      assert.equal(
+        (await confirm('delete-category', 'u-cf-2', 'etag-old')).outcome,
+        'category-changed',
+      );
+      const reader = await principal('schema-confirm-reader');
+      await grant(reader, 'users:read');
+      const job = await start(reader, 'userSchemaSync');
+      await applySchema(
+        job.jobId,
+        [
+          category('u-cf-1', 'SchemaCfOne', 'etag-cf-1b', 'CfFieldOne'),
+          category('u-cf-2', 'SchemaCfTwo', 'etag-cf-2', 'CfFieldTwo'),
+        ],
+        await dbTime(),
+      );
+      assert.equal(
+        (await confirm('edit-category', 'u-cf-1', 'etag-cf-1')).outcome,
+        'category-changed',
+      );
     },
   );
 
