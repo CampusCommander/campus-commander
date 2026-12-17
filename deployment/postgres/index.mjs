@@ -150,7 +150,7 @@ export async function loadMigrations() {
       '047-job-execution-detail',
       '048-user-write-jobs',
       '049-sync-cleanup',
-      '049-job-schedule-runs',
+      '050-job-schedule-runs',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -648,7 +648,7 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.begin_user_category_confirm(uuid,integer,text,integer,uuid,jsonb,boolean,boolean),
         cc.finish_user_category_confirm(uuid,integer,text,uuid) TO ${role}`);
     }
-    if (migrations.some(({ id }) => id === '049-job-schedule-runs')) {
+    if (migrations.some(({ id }) => id === '050-job-schedule-runs')) {
       // Slice 11b Rulings 1, 2, 4, 7, 8, and 11. The worker gate claims one schedule trigger, the
       // worker `begin` reads the revalidated run, and the API startup ensures the two system
       // schedules. The runtime role holds no direct grant on `cc.job_schedules` or the reserved
