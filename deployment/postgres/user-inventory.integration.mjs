@@ -117,23 +117,24 @@ export async function qualifyUserInventory({
     ]);
 
     await check(
-      'a fresh database runs every migration through 049',
+      'a fresh database runs every migration through 054',
       async () => {
         const ids = (
           await migrator.query(
             'SELECT id FROM cc.schema_migrations ORDER BY id',
           )
         ).rows.map((row) => row.id);
-        assert.equal(ids.at(-9), '043-sync-by-id-jobs');
-        assert.equal(ids.at(-8), '044-device-job-steps');
-        assert.equal(ids.at(-7), '045-device-command-jobs');
-        assert.equal(ids.at(-6), '046-export-jobs');
-        assert.equal(ids.at(-5), '046-full-sync-jobs');
-        assert.equal(ids.at(-4), '046-job-schedules');
-        assert.equal(ids.at(-3), '047-job-execution-detail');
-        assert.equal(ids.at(-2), '048-user-write-jobs');
-        assert.equal(ids.at(-1), '049-device-preview-files');
-        assert.equal(ids.length, 53);
+        assert.equal(ids.at(-10), '043-sync-by-id-jobs');
+        assert.equal(ids.at(-9), '044-device-job-steps');
+        assert.equal(ids.at(-8), '045-device-command-jobs');
+        assert.equal(ids.at(-7), '046-export-jobs');
+        assert.equal(ids.at(-6), '046-full-sync-jobs');
+        assert.equal(ids.at(-5), '046-job-schedules');
+        assert.equal(ids.at(-4), '047-job-execution-detail');
+        assert.equal(ids.at(-3), '048-user-write-jobs');
+        assert.equal(ids.at(-2), '049-sync-cleanup');
+        assert.equal(ids.at(-1), '054-device-preview-files');
+        assert.equal(ids.length, 54);
       },
     );
 
@@ -646,11 +647,15 @@ export async function qualifyUserInventory({
         );
         assert.equal(Number(recorded.count), 1);
         const state = await adminRow(
-          'SELECT user_count,failure FROM cc.user_sync_state WHERE customer_id=$1',
+          'SELECT user_count FROM cc.user_sync_state WHERE customer_id=$1',
           [customer],
         );
         assert.equal(state.user_count, 1);
-        assert.equal(state.failure, null);
+        const sync = await result(
+          'SELECT cc.user_sync_projection($1) AS result',
+          [customer],
+        );
+        assert.equal(sync.failure, null);
         const kept = await adminRow(
           'SELECT primary_email,custom_schemas,removed_at FROM cc.users WHERE customer_id=$1 AND user_id=$2',
           [customer, '107000000000000000001'],
@@ -791,7 +796,6 @@ export async function qualifyUserInventory({
           'cc.upsert_users(text,jsonb,timestamp with time zone)',
           'cc.soft_delete_users(text,jsonb,timestamp with time zone)',
           'cc.page_user_records(text,text,integer)',
-          'cc.user_record(cc.users)',
           'cc.user_sync_projection(text)',
         ])
           assert.equal(
@@ -804,6 +808,16 @@ export async function qualifyUserInventory({
             true,
             `The runtime executes ${signature}.`,
           );
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT has_function_privilege($1,$2,$3) AS allowed',
+              [role, 'cc.user_record(cc.users)', 'EXECUTE'],
+            )
+          ).allowed,
+          false,
+          'The runtime holds no direct EXECUTE on cc.user_record(cc.users).',
+        );
         const acl = await adminRow(
           `SELECT p.proacl IS NOT NULL AS acl_set,
             NOT EXISTS(SELECT 1 FROM aclexplode(p.proacl) a WHERE a.grantee=0) AS no_public_grant

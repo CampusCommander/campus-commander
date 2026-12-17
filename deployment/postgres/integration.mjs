@@ -52,6 +52,7 @@ import { qualifyDeviceJobSteps } from './device-job-steps.integration.mjs';
 import { qualifyJobSyncById } from './job-sync-by-id.integration.mjs';
 import { qualifyJobSyncStream } from './job-sync-stream.integration.mjs';
 import { qualifyFullSyncJobs } from './full-sync-jobs.integration.mjs';
+import { qualifySyncCleanup } from './sync-cleanup.integration.mjs';
 import { qualifyUserWriteJobs } from './user-write-jobs.integration.mjs';
 import { qualifyJobSchedules } from './job-schedules.integration.mjs';
 import assert from 'node:assert/strict';
@@ -1069,6 +1070,17 @@ try {
       migrator: migrators[0],
       second: migrators[1],
       issuer,
+    })),
+  );
+  // Slice 7z2: the old sync objects are gone, and the replaced functions answer from the full
+  // sync job model.
+  results.push(
+    ...(await qualifySyncCleanup({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+      password,
     })),
   );
   const broken = [

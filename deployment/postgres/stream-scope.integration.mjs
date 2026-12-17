@@ -758,25 +758,17 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
       [customer],
     );
     await sql(
-      `INSERT INTO cc.device_sync_state(customer_id,generation,observed_at,device_count,checked_at,
-         failure,failure_requested_by,correlation_id)
-       VALUES($1,$2,TIMESTAMPTZ '2026-01-02 03:04:08.456789+00',11,
-         TIMESTAMPTZ '2026-01-02 03:04:09.567891+00',NULL,NULL,NULL)
+      `INSERT INTO cc.device_sync_state(customer_id,generation,observed_at,device_count)
+       VALUES($1,$2,TIMESTAMPTZ '2026-01-02 03:04:08.456789+00',11)
        ON CONFLICT (customer_id) DO UPDATE SET generation=EXCLUDED.generation,
-         observed_at=EXCLUDED.observed_at,device_count=EXCLUDED.device_count,
-         checked_at=EXCLUDED.checked_at,failure=NULL,failure_requested_by=NULL,
-         correlation_id=NULL`,
+         observed_at=EXCLUDED.observed_at,device_count=EXCLUDED.device_count`,
       [customer, generation],
     );
     await sql(
-      `INSERT INTO cc.user_sync_state(customer_id,generation,observed_at,user_count,checked_at,
-         failure,failure_requested_by,correlation_id)
-       VALUES($1,$2,TIMESTAMPTZ '2026-01-02 03:04:11.789123+00',12,
-         TIMESTAMPTZ '2026-01-02 03:04:12.891234+00',NULL,NULL,NULL)
+      `INSERT INTO cc.user_sync_state(customer_id,generation,observed_at,user_count)
+       VALUES($1,$2,TIMESTAMPTZ '2026-01-02 03:04:11.789123+00',12)
        ON CONFLICT (customer_id) DO UPDATE SET generation=EXCLUDED.generation,
-         observed_at=EXCLUDED.observed_at,user_count=EXCLUDED.user_count,
-         checked_at=EXCLUDED.checked_at,failure=NULL,failure_requested_by=NULL,
-         correlation_id=NULL`,
+         observed_at=EXCLUDED.observed_at,user_count=EXCLUDED.user_count`,
       [customer, generation],
     );
     const seedRole = (
@@ -917,21 +909,17 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
       // see every job reads the stored state. The fixture sets one ready state with the
       // channel count of P5; the snapshot and the cleanup own its restoration.
       await sql(
-        `INSERT INTO cc.device_sync_state(customer_id,generation,observed_at,device_count,checked_at)
-         VALUES($1,$2,clock_timestamp(),42,clock_timestamp())
+        `INSERT INTO cc.device_sync_state(customer_id,generation,observed_at,device_count)
+         VALUES($1,$2,clock_timestamp(),42)
          ON CONFLICT (customer_id) DO UPDATE SET generation=EXCLUDED.generation,
-           observed_at=EXCLUDED.observed_at,device_count=EXCLUDED.device_count,
-           checked_at=EXCLUDED.checked_at,failure=NULL,failure_requested_by=NULL,
-           correlation_id=NULL`,
+           observed_at=EXCLUDED.observed_at,device_count=EXCLUDED.device_count`,
         [customer, generation],
       );
       await sql(
-        `INSERT INTO cc.user_sync_state(customer_id,generation,observed_at,user_count,checked_at)
-         VALUES($1,$2,clock_timestamp(),42,clock_timestamp())
+        `INSERT INTO cc.user_sync_state(customer_id,generation,observed_at,user_count)
+         VALUES($1,$2,clock_timestamp(),42)
          ON CONFLICT (customer_id) DO UPDATE SET generation=EXCLUDED.generation,
-           observed_at=EXCLUDED.observed_at,user_count=EXCLUDED.user_count,
-           checked_at=EXCLUDED.checked_at,failure=NULL,failure_requested_by=NULL,
-           correlation_id=NULL`,
+           observed_at=EXCLUDED.observed_at,user_count=EXCLUDED.user_count`,
         [customer, generation],
       );
 
