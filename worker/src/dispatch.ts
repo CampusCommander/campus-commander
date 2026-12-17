@@ -291,6 +291,28 @@ const jobStepBeginSchema = z.strictObject({
   step: z.literal('begin'),
   ...jobStepIdentity,
   kestraExecutionId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+  // Ruling 5: the job flow passes `start` by default or `schedule` from a schedule flow.
+  trigger: z.enum(['start', 'schedule']).optional(),
+});
+
+/**
+ * Ruling 2: the schedule claim body of `/dispatch/job-step`. It sits beside the step schemas and
+ * stays out of the job step name list. `dueAt` is `trigger.date`; a Kestra zoned value can carry
+ * its zone in brackets, which PostgreSQL does not parse, so the bracket is stripped.
+ */
+export const jobScheduleClaimSchema = z.strictObject({
+  step: z.literal('scheduleClaim'),
+  customerId: googleCustomerIdSchema,
+  jobId: z.uuid(),
+  scheduleId: z.uuid(),
+  kestraExecutionId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+  dueAt: z
+    .string()
+    .max(64)
+    .regex(
+      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})(\[[A-Za-z0-9_+\-/]+\])?$/,
+    )
+    .transform((value) => value.replace(/\[[^\]]+\]$/, '')),
 });
 
 const jobStepSplitSchema = z.strictObject({
@@ -365,8 +387,19 @@ export async function handleJobStepDispatch(
     return false;
   if (rejected(request, response, context)) return true;
   try {
-    const input = parseJobStepRequest(await readJson(request));
-    respond(response, 200, await steps.run(input, context.signal));
+    const body = await readJson(request);
+    if (
+      body !== null &&
+      typeof body === 'object' &&
+      !Array.isArray(body) &&
+      (body as Record<string, unknown>)['step'] === 'scheduleClaim'
+    ) {
+      const claim = jobScheduleClaimSchema.parse(body);
+      respond(response, 200, await steps.run(claim, context.signal));
+    } else {
+      const input = parseJobStepRequest(body);
+      respond(response, 200, await steps.run(input, context.signal));
+    }
   } catch (error) {
     if (error instanceof z.ZodError)
       respond(response, 400, { error: 'invalid-payload' });

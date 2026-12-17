@@ -150,6 +150,8 @@ export async function loadMigrations() {
       '047-job-execution-detail',
       '048-user-write-jobs',
       '049-sync-cleanup',
+      '050-job-schedule-runs',
+      '051-system-schedule-start',
       '051-user-value-jobs',
       '052-directory-sync-jobs',
       '054-device-preview-files',
@@ -656,6 +658,20 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.apply_user_category_job(text,uuid,integer,jsonb),
         cc.begin_user_category_confirm(uuid,integer,text,integer,uuid,jsonb,boolean,boolean),
         cc.finish_user_category_confirm(uuid,integer,text,uuid) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '050-job-schedule-runs')) {
+      // Slice 11b Rulings 1, 2, 4, 7, 8, and 11. The worker gate claims one schedule trigger, the
+      // worker `begin` reads the revalidated run, and the API startup ensures the two system
+      // schedules. The runtime role holds no direct grant on `cc.job_schedules` or the reserved
+      // principal, and every function is SECURITY DEFINER with the fixed search path.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.claim_job_schedule_run(text,uuid,uuid,text,timestamptz),
+        cc.ensure_system_schedules(integer),
+        cc.lock_job_schedule_flow(text,uuid),
+        cc.begin_job_execution(text,uuid,text,text,text[]),
+        cc.change_job_schedule(uuid,integer,text,text,uuid,text,smallint[],integer,text,smallint,text,time,text,date,date),
+        cc.set_job_schedule_enabled(uuid,integer,text,text,boolean,uuid),
+        cc.delete_job_schedule(uuid,integer,text,text,uuid) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '051-user-value-jobs')) {
       // Design 6.2 steps 2b and 8 and Rulings 1 to 7. The runtime role reads the value preview base,
