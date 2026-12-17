@@ -74,7 +74,7 @@ From `docs/current-work.md` (2026-10-21):
 
 From `docs/workflows/device-commands.md:150`: "Wipe, Powerwash, and Deprovision need their own record."
 
-The owner signed off the first build on 2026-10-22 ("Signed off as built", `docs/current-work.md:8`). This record covers the next build.
+The owner signed off the first build on 2026-10-22 ("Signed off as built", `docs/current-work.md:9`). This record covers the next build.
 
 The owner chose "That looks good" for the step 5 screens on 2026-10-21 (`docs/current-work.md@e1b8c1e:219`). That answer covers the first build's screens only. It says nothing about this record or this build.
 The owner confirmed this record on 2026-10-23, before any design or implementation.

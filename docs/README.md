@@ -44,6 +44,7 @@ Use Figma links with exact node IDs for visual references. Do not duplicate its 
 | ----------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
 | `docs/current-work.md`                                      | One active task and the working development order.                                           |
 | `docs/workflow-gaps.md`                                     | Defined behavior, missing decisions, disputed scope, and source provenance.                  |
+| `docs/feature-map.md`                                       | Status of every feature area and the v0 scope. Behavior stays in the workflow records.       |
 | `docs/workflows/<task>.md`                                  | One agreed user workflow, when that workflow enters implementation. Create only when needed. |
 | `docs/portfolio/01` through `04`                            | Existing product and engineering references, subject to the current scope corrections.       |
 | `docs/ui/`                                                  | Shared UI rules, patterns, tokens, and field metadata.                                       |

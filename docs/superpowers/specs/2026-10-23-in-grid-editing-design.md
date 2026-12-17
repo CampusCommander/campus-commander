@@ -239,7 +239,7 @@ Reader:
 
 ## 9. The bulk Update device
 
-On 2026-10-22 the owner signed off the Update device fields workflow. Owner: "Signed off" (`docs/current-work.md:9`).
+On 2026-10-22 the owner signed off the Update device fields workflow. Owner: "Signed off" (`docs/current-work.md:10`).
 
 Internal changes:
 
