@@ -23,6 +23,7 @@ import {
 } from '@campus/application-contracts';
 import { AuthGuard, type AuthenticatedRequest } from '../auth/auth.guard';
 import { AuthService } from '../auth/auth.service';
+import { validateConfirmSchedule } from '../jobs/job-schedule-confirm';
 import {
   COMMAND_PREVIEW_ACTION,
   COMMAND_PREVIEW_FAMILY,
@@ -166,7 +167,11 @@ export class DeviceCommandsController {
     @Res({ passthrough: true }) response: Response,
   ) {
     const id = previewIdSchema.parse(previewId);
+    if (typeof body === 'object' && body !== null && 'schedule' in body)
+      validateConfirmSchedule((body as { schedule?: unknown }).schedule);
     const input = deviceActionConfirmRequestSchema.parse(body);
+    // Ruling 2: the body check runs before the connection read and every SQL call.
+    validateConfirmSchedule(input.schedule);
     const current = await this.current(request);
     if (!current)
       throw new ConflictException({ reason: 'connection-required' });
@@ -269,7 +274,11 @@ export class DeviceStatusChangesController {
     @Res({ passthrough: true }) response: Response,
   ) {
     const id = previewIdSchema.parse(previewId);
+    if (typeof body === 'object' && body !== null && 'schedule' in body)
+      validateConfirmSchedule((body as { schedule?: unknown }).schedule);
     const input = deviceActionConfirmRequestSchema.parse(body);
+    // Ruling 2: the body check runs before the connection read and every SQL call.
+    validateConfirmSchedule(input.schedule);
     const current = await this.current(request);
     if (!current)
       throw new ConflictException({ reason: 'connection-required' });

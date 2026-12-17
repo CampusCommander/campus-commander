@@ -6,7 +6,7 @@ import {
   ServiceUnavailableException,
   UnprocessableEntityException,
 } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
@@ -28,7 +28,23 @@ import {
   jobConfigPath,
   type JobFileStore,
 } from '@campus/job-files';
-import { DefiniteOrchestrationUnavailable } from '../jobs/job-start';
+import {
+  DefiniteOrchestrationUnavailable,
+  type JobStart,
+  type JobStartInput,
+} from '../jobs/job-start';
+import type { JobScheduleReads } from '../jobs/job-schedule-reads';
+import {
+  confirmScheduleAnswer,
+  discardConfirmSchedule,
+  resolveConfirmSchedule,
+  scheduleConfirmDeps,
+  validateConfirmSchedule,
+  withScheduleAnswer,
+  writeConfirmSchedule,
+  type ScheduleConfirmDeps,
+} from '../jobs/job-schedule-confirm';
+import type { ScheduleUploadedFlow } from '../jobs/job-schedules';
 import { deviceDescriptor } from './device-query';
 import type { ReadScope } from '../entity-kit/entity-scope';
 import { entitySelectionOrderedIdsSql } from '../entity-kit/entity-sql';
@@ -37,7 +53,6 @@ import {
   parseSelection,
   selectionStorageKey,
 } from '../entity-kit/entity-selection';
-import type { JobStart, JobStartInput } from '../jobs/job-start';
 
 /**
  * The API side of one export job of the job execution pattern (design sections 5.1, 5.7, 6.2 step 0,
@@ -76,6 +91,7 @@ interface QueryClient {
 }
 export interface ExportsDatabase {
   connection: QueryClient;
+  transaction?<T>(run: (client: QueryClient) => Promise<T>): Promise<T>;
 }
 export interface ExportsCache {
   get(key: string): Promise<string | null>;
@@ -124,7 +140,8 @@ export function exportFiles(
 }
 
 /** The launch seam of the start path: the jobConfig write and the Kestra start. */
-export type ExportsLaunch = Pick<JobStart, 'launch'>;
+export type ExportsLaunch = Pick<JobStart, 'launch'> &
+  Partial<Pick<JobStart, 'writeConfig'>>;
 
 /** The Drive exchange of one Sheet export (design section 6). */
 export interface ExportsDrive {
@@ -152,6 +169,8 @@ export interface DeviceExportFile {
  * error filter would hide the field that failed.
  */
 export function deviceExportInput(body: unknown): DeviceExportRequest {
+  if (typeof body === 'object' && body !== null && 'schedule' in body)
+    validateConfirmSchedule((body as { schedule?: unknown }).schedule);
   const parsed = deviceExportRequestSchema.safeParse(body);
   if (!parsed.success)
     throw new BadRequestException({
@@ -166,6 +185,56 @@ export function deviceExportInput(body: unknown): DeviceExportRequest {
       message: 'A report column appears twice.',
     });
   return parsed.data;
+}
+
+/** The UUIDv5 namespace of a scheduled export repeat identity, as user-category jobs use. */
+const EXPORT_JOB_NAMESPACE = Buffer.from(
+  '6ba7b8109dad11d180b400c04fd430c8',
+  'hex',
+);
+
+/**
+ * Eng-lead ruling 3 (2026-12-13): the derived job ID of one scheduled export confirmation. The
+ * identity holds the signed-in person, the customer, the frozen selection version, and the
+ * request without its `schedule` key. A lost answer plus a retry derives the same job ID, so the
+ * unique job row is the idempotence fence, as `devicePreviewJobId` fences one preview.
+ */
+export function scheduledExportJobId(
+  actorId: string,
+  customerId: string,
+  changedAt: string | null,
+  input: DeviceExportRequest,
+): string {
+  const name = JSON.stringify([
+    actorId,
+    customerId,
+    input.gridId,
+    input.tabId,
+    changedAt,
+    input.purpose,
+    input.format,
+    input.sort.field,
+    input.sort.direction,
+    input.columns,
+  ]);
+  const bytes = Buffer.from(
+    createHash('sha1')
+      .update(EXPORT_JOB_NAMESPACE)
+      .update(Buffer.from(name, 'utf8'))
+      .digest()
+      .subarray(0, 16),
+  );
+  bytes[6] = (bytes[6] & 0x0f) | 0x50;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/** A unique violation of the job row fence of a repeated scheduled export. */
+function uniqueViolation(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const row = error as { code?: unknown; cause?: unknown };
+  return row.code === '23505' || uniqueViolation(row.cause);
 }
 
 /** Map one create-function outcome to the status and code of the route. */
@@ -242,6 +311,10 @@ export class DeviceExports {
   private readonly files: ExportsFiles;
   private readonly launch: ExportsLaunch;
   private readonly drive: ExportsDrive;
+  private readonly scheduleOption?: ScheduleConfirmDeps;
+  private readonly scheduleReadsOption?: Pick<JobScheduleReads, 'readByJob'>;
+  private scheduleDepsCache?: Promise<ScheduleConfirmDeps>;
+  private scheduleReadsCache?: Promise<Pick<JobScheduleReads, 'readByJob'>>;
 
   constructor(
     database: ExportsDatabase,
@@ -249,73 +322,125 @@ export class DeviceExports {
     files: ExportsFiles,
     launch: ExportsLaunch,
     drive: ExportsDrive,
+    options: {
+      schedule?: ScheduleConfirmDeps;
+      reads?: Pick<JobScheduleReads, 'readByJob'>;
+    } = {},
   ) {
     this.database = database;
     this.cache = cache;
     this.files = files;
     this.launch = launch;
     this.drive = drive;
+    this.scheduleOption = options.schedule;
+    this.scheduleReadsOption = options.reads;
   }
 
-  private async selection(session: SessionResponse, key: DeviceSelectionKey) {
-    return parseSelection(
-      deviceDescriptor,
-      await this.cache.get(
-        selectionStorageKey(deviceDescriptor, session.identity.id, key),
-      ),
+  private scheduleDeps(): Promise<ScheduleConfirmDeps> {
+    if (this.scheduleDepsCache) return this.scheduleDepsCache;
+    if (this.scheduleOption)
+      return (this.scheduleDepsCache = Promise.resolve(this.scheduleOption));
+    if (
+      typeof this.database.transaction !== 'function' ||
+      typeof this.launch.writeConfig !== 'function'
+    )
+      return Promise.reject(
+        new ServiceUnavailableException({ reason: 'job-store-unavailable' }),
+      );
+    const writeConfig = this.launch.writeConfig;
+    const database = {
+      connection: this.database.connection,
+      transaction: <T>(run: (client: QueryClient) => Promise<T>): Promise<T> =>
+        this.database.transaction!(run),
+    };
+    this.scheduleDepsCache = scheduleConfirmDeps(database, {
+      writeConfig: writeConfig.bind(this.launch),
+    });
+    return this.scheduleDepsCache;
+  }
+
+  private scheduleReads(): Promise<Pick<JobScheduleReads, 'readByJob'>> {
+    if (this.scheduleReadsOption)
+      return Promise.resolve(this.scheduleReadsOption);
+    this.scheduleReadsCache ??= import('../jobs/job-schedule-reads.js').then(
+      ({ JobScheduleReads }) =>
+        new JobScheduleReads({ connection: this.database.connection }),
     );
+    return this.scheduleReadsCache;
   }
 
   /**
-   * Freeze the selection into one `deviceExport` job and start its flow (design section 5). An
-   * expired selection refuses the export, and the export never widens to every device. The
-   * selection reads under the caller's read scope, so a device outside it is never a target
-   * (S1 design 3.3, EC11). A selection that the export scope leaves empty still creates the job,
-   * because an empty scope writes the header row (design 5.6).
+   * The stored answer of a repeated scheduled export (eng-lead ruling 2). A job ID belongs to one
+   * requester and one customer; another pair answers null, and the insert fault is then answered
+   * as 503.
    */
-  async request(
+  private async storedExport(
+    jobId: string,
+    session: SessionResponse,
+    customerId: string,
+    devicesLength: number,
+  ): Promise<DeviceExportReceipt | null> {
+    let row: Record<string, unknown> | undefined;
+    try {
+      row = (
+        await this.database.connection.query(
+          `SELECT display_id, COALESCE(target_count, 0) AS rows
+           FROM cc.jobs
+           WHERE job_id=$1::uuid AND customer_id=$2 AND requested_by=$3
+             AND kind='device-export' AND type='deviceExport'`,
+          [jobId, customerId, session.identity.id],
+        )
+      ).rows[0];
+    } catch (error) {
+      throw new ServiceUnavailableException(
+        { reason: 'job-store-unavailable' },
+        { cause: error },
+      );
+    }
+    if (!row) return null;
+    const rows = Number(row['rows']);
+    if (!Number.isInteger(rows) || rows < 0)
+      throw new ServiceUnavailableException({
+        reason: 'job-store-unavailable',
+      });
+    const receipt = deviceExportReceiptSchema.parse({
+      jobId,
+      displayId: row['display_id'],
+      status: 'accepted',
+      rows,
+      omittedCount: Math.max(0, devicesLength - rows),
+    });
+    return await this.attachSchedule(receipt, session, customerId);
+  }
+
+  private async attachSchedule(
+    receipt: DeviceExportReceipt,
+    session: SessionResponse,
+    customerId: string,
+  ): Promise<DeviceExportReceipt> {
+    const schedule = await confirmScheduleAnswer(
+      await this.scheduleReads(),
+      session.identity,
+      customerId,
+      receipt.displayId,
+    );
+    return withScheduleAnswer(receipt, schedule) as DeviceExportReceipt;
+  }
+
+  private async createExport(
+    client: QueryClient,
+    jobId: string,
     session: SessionResponse,
     current: DeviceSyncState,
-    scope: ReadScope,
     input: DeviceExportRequest,
+    devices: string[],
     correlationId: string,
-    cookie?: string,
-  ): Promise<DeviceExportReceipt> {
-    const { state, expiredAt } = await this.selection(session, {
-      gridId: input.gridId,
-      tabId: input.tabId,
-    });
-    if (expiredAt)
-      throw new ConflictException({ reason: 'selection-expired', expiredAt });
-    if (!hasSelection(deviceDescriptor, state))
-      throw new UnprocessableEntityException({ reason: 'nothing-selected' });
-    // A Sheet export runs the exchange of section 4 before it writes. The job stores the subject,
-    // and the route keeps no token (design section 6).
-    const driveSubject =
-      input.format === 'sheet'
-        ? await this.drive.sheetExportSubject(session, cookie, current)
-        : null;
-    // One query asks for one row above the limit, so a scope above it is refused without a count.
-    const sql = entitySelectionOrderedIdsSql(
-      deviceDescriptor,
-      scope,
-      current.customerId,
-      state,
-      input.sort,
-      MAX_EXPORT_TARGETS + 1,
-    );
-    const rows = (await this.database.connection.query(sql.text, sql.values))
-      .rows;
-    if (rows.length > MAX_EXPORT_TARGETS)
-      throw new UnprocessableEntityException({
-        reason: 'selection-too-large',
-      });
-    const devices = rows.map((row) => String(row['device_id']));
-    const jobId = randomUUID();
+    driveSubject: string | null,
+  ): Promise<Record<string, unknown>> {
     let result: Record<string, unknown> | undefined;
     try {
       result = (
-        await this.database.connection.query(
+        await client.query(
           `SELECT cc.create_export_job($1::uuid,$2::integer,$3::text,$4::uuid,$5::text,
             $6::text,$7::text,$8::text,$9::text[],$10::jsonb,$11::uuid,$12::text,
             $13::integer) AS result`,
@@ -346,15 +471,25 @@ export class DeviceExports {
       throw new ServiceUnavailableException({
         reason: 'job-store-unavailable',
       });
-    if (result['outcome'] !== 'created') deviceExportFunctionError(result);
-    const receipt = createAnswer.receipt(result);
+    return result;
+  }
+
+  private startOf(
+    result: Record<string, unknown>,
+    receipt: DeviceExportReceipt,
+    session: SessionResponse,
+    current: DeviceSyncState,
+    input: DeviceExportRequest,
+    correlationId: string,
+    driveSubject: string | null,
+  ): JobStartInput {
     const kept = result['devices'];
     if (!Array.isArray(kept) || kept.some((id) => typeof id !== 'string'))
       throw new ServiceUnavailableException({
         reason: 'job-store-unavailable',
       });
     const targetCount = kept.length === 0 ? null : kept.length;
-    const start: JobStartInput = {
+    return {
       session,
       customerId: current.customerId,
       type: 'deviceExport',
@@ -373,22 +508,188 @@ export class DeviceExports {
       targetOrgUnitPaths: null,
       correlationId,
     };
-    // A definite start refusal removes the accepted row, so a refused submit creates no job
-    // (owner answer 3). An uncertain start keeps the row, because the flow may have begun, and
-    // the job page can still name it.
-    try {
-      await this.launch.launch(creationOf(result, receipt), start);
-    } catch (error) {
-      if (error instanceof DefiniteOrchestrationUnavailable)
-        await this.abandon(
-          jobId,
-          session.identity.id,
-          session.identity.permissionVersion,
-          current.customerId,
-        );
-      throw error;
+  }
+
+  private async selection(session: SessionResponse, key: DeviceSelectionKey) {
+    return parseSelection(
+      deviceDescriptor,
+      await this.cache.get(
+        selectionStorageKey(deviceDescriptor, session.identity.id, key),
+      ),
+    );
+  }
+
+  /**
+   * Freeze the selection into one `deviceExport` job and start its flow (design section 5). An
+   * expired selection refuses the export, and the export never widens to every device. The
+   * selection reads under the caller's read scope, so a device outside it is never a target
+   * (S1 design 3.3, EC11). A selection that the export scope leaves empty still creates the job,
+   * because an empty scope writes the header row (design 5.6).
+   */
+  async request(
+    session: SessionResponse,
+    current: DeviceSyncState,
+    scope: ReadScope,
+    input: DeviceExportRequest,
+    correlationId: string,
+    cookie?: string,
+  ): Promise<{ receipt: DeviceExportReceipt; existing: boolean }> {
+    const schedule = validateConfirmSchedule(input.schedule);
+    const { state, expiredAt } = await this.selection(session, {
+      gridId: input.gridId,
+      tabId: input.tabId,
+    });
+    if (expiredAt)
+      throw new ConflictException({ reason: 'selection-expired', expiredAt });
+    if (!hasSelection(deviceDescriptor, state))
+      throw new UnprocessableEntityException({ reason: 'nothing-selected' });
+    // A Sheet export runs the exchange of section 4 before it writes. The job stores the subject,
+    // and the route keeps no token (design section 6).
+    const driveSubject =
+      input.format === 'sheet'
+        ? await this.drive.sheetExportSubject(session, cookie, current)
+        : null;
+    // One query asks for one row above the limit, so a scope above it is refused without a count.
+    const sql = entitySelectionOrderedIdsSql(
+      deviceDescriptor,
+      scope,
+      current.customerId,
+      state,
+      input.sort,
+      MAX_EXPORT_TARGETS + 1,
+    );
+    const rows = (await this.database.connection.query(sql.text, sql.values))
+      .rows;
+    if (rows.length > MAX_EXPORT_TARGETS)
+      throw new UnprocessableEntityException({
+        reason: 'selection-too-large',
+      });
+    const devices = rows.map((row) => String(row['device_id']));
+    if (schedule === undefined) {
+      // Run now keeps the slice 5 path byte for byte: create the row, then launch, and abandon a
+      // definite start refusal.
+      const jobId = randomUUID();
+      const result = await this.createExport(
+        this.database.connection,
+        jobId,
+        session,
+        current,
+        input,
+        devices,
+        correlationId,
+        driveSubject,
+      );
+      if (result['outcome'] !== 'created') deviceExportFunctionError(result);
+      const receipt = createAnswer.receipt(result);
+      const start = this.startOf(
+        result,
+        receipt,
+        session,
+        current,
+        input,
+        correlationId,
+        driveSubject,
+      );
+      // A definite start refusal removes the accepted row, so a refused submit creates no job
+      // (owner answer 3). An uncertain start keeps the row, because the flow may have begun, and
+      // the job page can still name it.
+      try {
+        await this.launch.launch(creationOf(result, receipt), start);
+      } catch (error) {
+        if (error instanceof DefiniteOrchestrationUnavailable)
+          await this.abandon(
+            jobId,
+            session.identity.id,
+            session.identity.permissionVersion,
+            current.customerId,
+          );
+        throw error;
+      }
+      return { receipt, existing: false };
     }
-    return receipt;
+    // Eng-lead ruling 3: a lost answer plus a retry derives the same job ID. The job row is the
+    // idempotence fence, so a repeat answers the stored job and its schedule with no second flow.
+    const jobId = scheduledExportJobId(
+      session.identity.id,
+      current.customerId,
+      state.changedAt ?? null,
+      input,
+    );
+    const existing = await this.storedExport(
+      jobId,
+      session,
+      current.customerId,
+      devices.length,
+    );
+    if (existing) return { receipt: existing, existing: true };
+    if (typeof this.database.transaction !== 'function')
+      throw new ServiceUnavailableException({
+        reason: 'job-store-unavailable',
+      });
+    const deps = await this.scheduleDeps();
+    let uploaded: ScheduleUploadedFlow | undefined;
+    let receipt: DeviceExportReceipt | undefined;
+    try {
+      await this.database.transaction(async (client) => {
+        const rule = await resolveConfirmSchedule(
+          client,
+          session.identity,
+          schedule,
+        );
+        const result = await this.createExport(
+          client,
+          jobId,
+          session,
+          current,
+          input,
+          devices,
+          correlationId,
+          driveSubject,
+        );
+        if (result['outcome'] !== 'created') deviceExportFunctionError(result);
+        receipt = createAnswer.receipt(result);
+        const creation = creationOf(result, receipt);
+        const start = this.startOf(
+          result,
+          receipt,
+          session,
+          current,
+          input,
+          correlationId,
+          driveSubject,
+        );
+        // Ruling 4: the job row, the schedule row, the jobConfig file, and the three uploads
+        // commit together. No execution starts; the first run comes from the schedule trigger.
+        const written = await writeConfirmSchedule(
+          deps,
+          client,
+          creation,
+          start,
+          rule,
+        );
+        uploaded = written.uploaded;
+      });
+    } catch (error) {
+      await discardConfirmSchedule(deps, uploaded);
+      if (uniqueViolation(error)) {
+        const stored = await this.storedExport(
+          jobId,
+          session,
+          current.customerId,
+          devices.length,
+        );
+        if (stored) return { receipt: stored, existing: true };
+      }
+      deps.schedules.translate(error);
+    }
+    if (!receipt)
+      throw new ServiceUnavailableException({
+        reason: 'job-store-unavailable',
+      });
+    return {
+      receipt: await this.attachSchedule(receipt, session, current.customerId),
+      existing: false,
+    };
   }
 
   /**

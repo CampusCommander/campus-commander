@@ -1239,3 +1239,172 @@ test('the command type registers the poll workflow', async () => {
   assert.equal(JOB_WORKFLOWS.get('deviceUpdate'), 'job_execution');
   assert.equal(JOB_WORKFLOWS.get('deviceStatus'), 'job_execution');
 });
+
+test('a null schedule is refused with 400 before any SQL call', async () => {
+  const { previews } = await seededPreview(updateSummary, {
+    changes: [{ field: 'notes', mode: 'replace', value: 'New note' }],
+  });
+  const database = databaseOf([]);
+  const planner = plannerOf([]);
+  const jobStart = jobStartOf();
+  await assert.rejects(
+    new DeviceWriteConfirm(
+      database,
+      planner,
+      storageOf(),
+      jobStart,
+      previews,
+    ).confirm(requestOf({ schedule: null })),
+    (error) => {
+      assert.equal(error.getStatus(), 400);
+      assert.deepEqual(error.getResponse(), { error: 'invalid-schedule' });
+      return true;
+    },
+  );
+  assert.deepEqual(database.steps, []);
+  assert.deepEqual(planner.calls, []);
+  assert.deepEqual(jobStart.calls.create, []);
+  assert.deepEqual(jobStart.calls.launch, []);
+});
+
+test('a schedule on a status action refuses 409 job-type-unschedulable before SQL', async () => {
+  const { previews } = await seededPreview([actionTargetOf(0, 'd1')], {
+    action: 'disable',
+  });
+  const database = databaseOf([]);
+  const jobStart = jobStartOf();
+  await assert.rejects(
+    new DeviceWriteConfirm(
+      database,
+      plannerOf([]),
+      storageOf(),
+      jobStart,
+      previews,
+    ).confirm(
+      requestOf({
+        schedule: {
+          frequency: 'daily',
+          runTime: '09:00',
+          timeZone: 'America/New_York',
+          startDate: '2026-12-01',
+        },
+      }),
+    ),
+    (error) => {
+      assert.equal(error.getStatus(), 409);
+      assert.deepEqual(error.getResponse(), {
+        error: 'job-type-unschedulable',
+        type: 'deviceStatus',
+        action: 'disable',
+      });
+      return true;
+    },
+  );
+  assert.deepEqual(database.steps, []);
+  assert.deepEqual(jobStart.calls.create, []);
+});
+
+test('a schedule on a non-Reboot command refuses 409 job-type-unschedulable before SQL', async () => {
+  const { previews } = await seededPreview([actionTargetOf(0, 'd1')], {
+    action: 'wipe-users',
+  });
+  const database = databaseOf([]);
+  const jobStart = jobStartOf();
+  await assert.rejects(
+    new DeviceWriteConfirm(
+      database,
+      plannerOf([]),
+      storageOf(),
+      jobStart,
+      previews,
+    ).confirm(
+      requestOf({
+        typedPhrase: 'WIPE USERS',
+        schedule: {
+          frequency: 'daily',
+          runTime: '09:00',
+          timeZone: 'America/New_York',
+          startDate: '2026-12-01',
+        },
+      }),
+    ),
+    (error) => {
+      assert.equal(error.getStatus(), 409);
+      assert.deepEqual(error.getResponse(), {
+        error: 'job-type-unschedulable',
+        type: 'deviceCommand',
+        action: 'wipe-users',
+      });
+      return true;
+    },
+  );
+  assert.deepEqual(database.steps, []);
+});
+
+test('a scheduled confirmation with a daily rule that names weekdays refuses 400 invalid-schedule before any SQL call', async () => {
+  const { previews } = await seededPreview(updateSummary, {
+    changes: [{ field: 'notes', mode: 'replace', value: 'New note' }],
+  });
+  const database = databaseOf([]);
+  const planner = plannerOf([]);
+  const jobStart = jobStartOf();
+  await assert.rejects(
+    new DeviceWriteConfirm(
+      database,
+      planner,
+      storageOf(),
+      jobStart,
+      previews,
+    ).confirm(
+      requestOf({
+        schedule: {
+          frequency: 'daily',
+          weekdays: [1],
+          runTime: '09:00',
+          timeZone: 'America/New_York',
+          startDate: '2026-12-01',
+        },
+      }),
+    ),
+    (error) => {
+      assert.equal(error.getStatus(), 400);
+      assert.deepEqual(error.getResponse(), { error: 'invalid-schedule' });
+      return true;
+    },
+  );
+  assert.deepEqual(database.steps, []);
+  assert.deepEqual(database.calls, []);
+  assert.deepEqual(planner.calls, []);
+  assert.deepEqual(jobStart.calls.create, []);
+  assert.deepEqual(jobStart.calls.launch, []);
+});
+
+test('a run-now confirmation answers no schedule key', async () => {
+  const { previews } = await seededPreview(updateSummary, {
+    changes: [
+      { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
+      { field: 'notes', mode: 'replace', value: 'New note' },
+    ],
+  });
+  let launched = 0;
+  const database = databaseOf([
+    begin({ outcome: 'ready' }),
+    settings(250),
+    finish({ outcome: 'created', receipt: receiptOf() }),
+  ]);
+  const jobStart = jobStartOf();
+  jobStart.launch = async () => {
+    launched += 1;
+  };
+  const result = await new DeviceWriteConfirm(
+    database,
+    plannerOf([]),
+    storageOf(),
+    jobStart,
+    previews,
+  ).confirm(requestOf());
+  assert.equal(result.existing, false);
+  assert.deepEqual(result.receipt, receiptOf());
+  assert.equal(Object.hasOwn(result.receipt, 'schedule'), false);
+  assert.equal(launched, 1);
+});

@@ -19,6 +19,7 @@ import { CacheService } from '../cache/cache.service';
 import { DatabaseService } from '../database/database.service';
 import { DirectorySync, readOrgUnitCache } from '../jobs/directory-sync';
 import { JobStart } from '../jobs/job-start';
+import { validateConfirmSchedule } from '../jobs/job-schedule-confirm';
 import { requireDeviceUpdateActions } from './device-updates-actions';
 import { DeviceOrgUnitTreeRoute } from './device-org-unit-tree';
 import { editPreviewInput, previewInput } from './device-updates';
@@ -195,7 +196,11 @@ export class DeviceUpdatesController {
     @Res({ passthrough: true }) response: Response,
   ) {
     const id = previewIdSchema.parse(previewId);
+    if (typeof body === 'object' && body !== null && 'schedule' in body)
+      validateConfirmSchedule((body as { schedule?: unknown }).schedule);
     const input = deviceUpdateConfirmRequestSchema.parse(body);
+    // Ruling 2: the body check runs before the connection read and every SQL call.
+    validateConfirmSchedule(input.schedule);
     const current = await this.current(request);
     if (!current)
       throw new ConflictException({ reason: 'connection-required' });

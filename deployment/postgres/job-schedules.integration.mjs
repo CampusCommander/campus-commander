@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { resolve } from 'node:path';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { nextRunOfSchedule } from '../../libs/application-contracts/src/lib/job-schedule-rule.ts';
 
@@ -2173,6 +2175,284 @@ export async function qualifyJobSchedules({
             false,
             `${row.proname} refuses another role`,
           );
+        }
+      },
+    );
+
+    await check(
+      'a scheduled device confirmation creates its job and schedule in one transaction and a Kestra fault rolls both back (11c2 G2)',
+      async () => {
+        const [
+          { DeviceWriteConfirm },
+          { DevicePreviewFiles, devicePreviewJobId },
+          { UserPreviewFiles },
+          { JobStart },
+          { JobSchedulesService },
+          { JobScheduleReads },
+        ] = await Promise.all([
+          load('api/src/app/devices/device-write-confirm.ts'),
+          load('api/src/app/devices/device-preview-files.ts'),
+          load('api/src/app/users/user-preview-files.ts'),
+          load('api/src/app/jobs/job-start.ts'),
+          load('api/src/app/jobs/job-schedules.ts'),
+          load('api/src/app/jobs/job-schedule-reads.ts'),
+        ]);
+        const actor = await principal('scheduled-confirm', [
+          'devices:read',
+          'devices:write',
+          'devices:bulk-actions',
+          'devices:commands',
+          'jobs:read',
+        ]);
+        const artifactDirectory = await mkdtemp(
+          join(tmpdir(), 'cc-jobs-sched-confirm-'),
+        );
+        try {
+          const previews = new DevicePreviewFiles(
+            new UserPreviewFiles(artifactDirectory),
+          );
+          const previewId = randomUUID();
+          const digest = 'a'.repeat(64);
+          const generation = Number(
+            (
+              await adminRow(
+                'SELECT generation FROM cc.google_connection WHERE customer_id=$1',
+                [customerId],
+              )
+            ).generation,
+          );
+          const now = new Date();
+          const startDate = new Date(now.getTime() + 2 * 86_400_000)
+            .toISOString()
+            .slice(0, 10);
+          const target = {
+            ordinal: 0,
+            deviceId: 'scheduled-confirm-device',
+            serialNumber: 'SN-SCHEDULED',
+            orgUnitPath: '/Scheduled',
+            observedStatus: 'ACTIVE',
+            observedAt: null,
+            disposition: 'eligible',
+            exclusionReason: null,
+          };
+          await previews.write(previewId, [target], {
+            displayId: 'PV-000001',
+            createdBy: actor,
+            permissionVersion: 1,
+            customerId,
+            generation,
+            action: 'reboot',
+            actionVersion: 1,
+            deprovisionReason: null,
+            changes: null,
+            fieldChanges: 0,
+            selected: 1,
+            eligible: 1,
+            unchanged: 0,
+            excluded: 0,
+            conflicts: 0,
+            oldestObservedAt: null,
+            stale: false,
+            refreshJobId: null,
+            preparedAt: now.toISOString(),
+            expiresAt: new Date(now.getTime() + 3_600_000).toISOString(),
+            manifestDigest: digest,
+          });
+          const order = [];
+          let failScheduleFlow = true;
+          const executionStarts = [];
+          const orchestration = {
+            async deployJobFlows() {
+              order.push('deployJobFlows');
+            },
+            async putScheduleFlow() {
+              order.push('putScheduleFlow');
+              if (failScheduleFlow) {
+                failScheduleFlow = false;
+                throw new Error('Kestra schedule flow upload failed.');
+              }
+            },
+            async deleteScheduleFlow() {
+              order.push('deleteScheduleFlow');
+            },
+            async scheduleFlowMatches() {
+              order.push('scheduleFlowMatches');
+              return true;
+            },
+            async startJobExecution(input) {
+              executionStarts.push(input);
+              return `kestra-${randomUUID()}`;
+            },
+          };
+          const database = {
+            connection: {
+              query: (text, values) => runtime.query(text, values),
+            },
+            async transaction(run) {
+              await runtime.query('BEGIN');
+              try {
+                const result = await run(runtime);
+                await runtime.query('COMMIT');
+                return result;
+              } catch (error) {
+                await runtime.query('ROLLBACK');
+                throw error;
+              }
+            },
+          };
+          const jobStart = new JobStart({
+            database,
+            orchestration,
+            location: artifactDirectory,
+            installerBatchConcurrency: null,
+            workflows: new Map([
+              ['deviceUpdate', 'job_execution'],
+              ['deviceStatus', 'job_execution'],
+              ['deviceCommand', 'job_execution_poll'],
+            ]),
+          });
+          const schedules = new JobSchedulesService(
+            { deployment: { phase: 3 } },
+            database,
+            undefined,
+            orchestration,
+          );
+          const reads = new JobScheduleReads(database);
+          const confirmations = new DeviceWriteConfirm(
+            database,
+            {
+              async planImport() {
+                throw new Error('No plan.');
+              },
+            },
+            {
+              async discardStaged() {
+                return true;
+              },
+            },
+            jobStart,
+            previews,
+            { schedule: { schedules, jobStart }, reads },
+          );
+          const request = {
+            actorId: actor,
+            permissionVersion: 1,
+            customerId,
+            previewId,
+            manifestDigest: digest,
+            typedPhrase: null,
+            schedule: {
+              frequency: 'daily',
+              runTime: '09:00',
+              timeZone: 'America/New_York',
+              startDate,
+            },
+          };
+          const jobId = devicePreviewJobId(previewId);
+          const rowsOf = async (table, key = 'job_id') =>
+            (
+              await adminRow(
+                `SELECT count(*)::int AS count FROM cc.${table} WHERE ${key}=$1`,
+                [jobId],
+              )
+            ).count;
+          const failed = await confirmations.confirm(request).then(
+            () => null,
+            (error) => error,
+          );
+          assert.equal(failed?.getStatus?.(), 503);
+          assert.deepEqual(failed?.getResponse?.(), {
+            error: 'orchestration-unavailable',
+          });
+          assert.deepEqual(order, ['deployJobFlows', 'putScheduleFlow']);
+          assert.equal(
+            await rowsOf('jobs', 'job_id'),
+            0,
+            'no job row after fault',
+          );
+          assert.equal(
+            await rowsOf('job_schedules', 'job_id'),
+            0,
+            'no schedule row after fault',
+          );
+          assert.equal(
+            (
+              await adminRow(
+                'SELECT count(*)::int AS count FROM cc.device_update_previews WHERE preview_id=$1',
+                [previewId],
+              )
+            ).count,
+            0,
+            'no preview link after fault',
+          );
+          assert.equal(
+            await rowsOf('job_executions', 'job_id'),
+            0,
+            'no execution started',
+          );
+          assert.ok(
+            await previews.summary(previewId),
+            'the preview stays visible and unconfirmed',
+          );
+          const answer = await confirmations.confirm(request);
+          assert.equal(answer.existing, false);
+          assert.equal(await rowsOf('jobs', 'job_id'), 1, 'one job row');
+          assert.equal(
+            await rowsOf('job_schedules', 'job_id'),
+            1,
+            'one schedule row',
+          );
+          assert.equal(
+            await rowsOf('job_executions', 'job_id'),
+            0,
+            'a scheduled confirmation starts no execution',
+          );
+          assert.equal(executionStarts.length, 0);
+          const job = await adminRow(
+            `SELECT kind, type, workflow, status, action, requested_by
+               FROM cc.jobs WHERE job_id=$1`,
+            [jobId],
+          );
+          assert.equal(job.kind, 'device-command');
+          assert.equal(job.type, 'deviceCommand');
+          assert.equal(job.workflow, 'job_execution_poll');
+          assert.equal(job.status, 'accepted');
+          assert.equal(job.action, 'reboot');
+          assert.equal(job.requested_by, actor);
+          const schedule = await adminRow(
+            `SELECT created_by, frequency, run_time::text AS run_time, timezone,
+                    start_date::text AS start_date, enabled, kestra_flow_id
+               FROM cc.job_schedules WHERE job_id=$1`,
+            [jobId],
+          );
+          assert.equal(schedule.created_by, actor);
+          assert.equal(schedule.frequency, 'daily');
+          assert.equal(schedule.run_time, '09:00:00');
+          assert.equal(schedule.timezone, 'America/New_York');
+          assert.equal(schedule.start_date, startDate);
+          assert.equal(schedule.enabled, true);
+          assert.match(schedule.kestra_flow_id, /^schedule-/);
+          assert.match(answer.receipt.schedule?.displayId ?? '', /^SCH-\d+/);
+          assert.equal(
+            answer.receipt.schedule?.job?.displayId,
+            (
+              await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [
+                jobId,
+              ])
+            ).display_id,
+          );
+          assert.equal(
+            (await previews.summary(previewId)) !== null &&
+              order.filter((name) => name === 'deployJobFlows').length,
+            2,
+          );
+          assert.deepEqual(order.slice(-2), [
+            'deployJobFlows',
+            'putScheduleFlow',
+          ]);
+          jobs.push(jobId);
+        } finally {
+          await rm(artifactDirectory, { recursive: true, force: true });
         }
       },
     );

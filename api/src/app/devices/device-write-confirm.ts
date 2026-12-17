@@ -7,6 +7,8 @@ import {
 import {
   deviceUpdateJobReceiptSchema,
   type DeviceUpdateJobReceipt,
+  type JobScheduleBody,
+  type ResolvedJobScheduleBody,
 } from '@campus/application-contracts';
 import {
   JobPlanner,
@@ -19,6 +21,20 @@ import {
   type JobCreation,
   type JobStartInput,
 } from '../jobs/job-start';
+import type { JobScheduleReads } from '../jobs/job-schedule-reads';
+import {
+  assertScheduleAdmitted,
+  confirmScheduleAnswer,
+  discardConfirmSchedule,
+  resolveConfirmSchedule,
+  scheduleConfirmDeps,
+  scheduleFlowType,
+  validateConfirmSchedule,
+  withScheduleAnswer,
+  writeConfirmSchedule,
+  type ScheduleConfirmDeps,
+} from '../jobs/job-schedule-confirm';
+import type { ScheduleUploadedFlow } from '../jobs/job-schedules';
 import { defineJobWorkflows } from '../jobs/job-workflows';
 import { deviceWriteFunctionError } from './device-updates';
 import {
@@ -76,6 +92,8 @@ export interface WriteConfirmRequest {
   manifestDigest: string;
   /** The trimmed typed phrase of the action, or null for an action without a phrase. */
   typedPhrase: string | null;
+  /** The schedule body of a scheduled confirmation (slice 11c2). Absent means run now. */
+  schedule?: JobScheduleBody;
 }
 
 /** The answer of one confirmation. The receipt is the same object that the old path answers. */
@@ -116,6 +134,10 @@ export interface ConfirmWithinOptions {
    * confirmation transaction, because the jobConfig file and the Kestra start follow it.
    */
   onCreated?: (launch: () => Promise<void>) => void;
+  /** The parsed schedule body of a scheduled confirmation (slice 11c2 Ruling 2). */
+  schedule?: JobScheduleBody;
+  /** Receives the uploaded schedule flow for the commit-fault cleanup of Ruling 5. */
+  onScheduleUploaded?: (uploaded: ScheduleUploadedFlow) => void;
 }
 
 const beginSql =
@@ -192,6 +214,10 @@ export class DeviceWriteConfirm {
   private readonly storage: WriteConfirmStorage;
   private readonly jobStart: JobStart;
   private readonly previews: DevicePreviewFiles;
+  private readonly scheduleOption?: ScheduleConfirmDeps;
+  private readonly scheduleReadsOption?: Pick<JobScheduleReads, 'readByJob'>;
+  private scheduleDepsCache?: Promise<ScheduleConfirmDeps>;
+  private scheduleReadsCache?: Promise<Pick<JobScheduleReads, 'readByJob'>>;
 
   constructor(
     database: WriteConfirmDatabase,
@@ -199,12 +225,36 @@ export class DeviceWriteConfirm {
     storage: WriteConfirmStorage,
     jobStart: JobStart,
     previews: DevicePreviewFiles,
+    options: {
+      schedule?: ScheduleConfirmDeps;
+      reads?: Pick<JobScheduleReads, 'readByJob'>;
+    } = {},
   ) {
     this.database = database;
     this.planner = planner;
     this.storage = storage;
     this.jobStart = jobStart;
     this.previews = previews;
+    this.scheduleOption = options.schedule;
+    this.scheduleReadsOption = options.reads;
+  }
+
+  private scheduleDeps(): Promise<ScheduleConfirmDeps> {
+    if (!this.scheduleDepsCache)
+      this.scheduleDepsCache = this.scheduleOption
+        ? Promise.resolve(this.scheduleOption)
+        : scheduleConfirmDeps(this.database, this.jobStart);
+    return this.scheduleDepsCache;
+  }
+
+  private scheduleReads(): Promise<Pick<JobScheduleReads, 'readByJob'>> {
+    if (this.scheduleReadsOption)
+      return Promise.resolve(this.scheduleReadsOption);
+    this.scheduleReadsCache ??= import('../jobs/job-schedule-reads.js').then(
+      ({ JobScheduleReads }) =>
+        new JobScheduleReads({ connection: this.database.connection }),
+    );
+    return this.scheduleReadsCache;
   }
 
   /** Read the summary file of the request. A missing or foreign summary answers 404. */
@@ -238,14 +288,22 @@ export class DeviceWriteConfirm {
    * fails (slice 5 ruling 7).
    */
   async confirm(request: WriteConfirmRequest): Promise<WriteConfirmation> {
+    const schedule = validateConfirmSchedule(request.schedule);
     const frozen = await this.summaryOf(request);
+    if (schedule !== undefined)
+      assertScheduleAdmitted(scheduleFlowType(frozen.action), frozen.action);
     const staged: PlannerStagedArtifact[] = [];
     const pending: { launch?: () => Promise<void> } = {};
+    let uploaded: ScheduleUploadedFlow | undefined;
     let confirmation: WriteConfirmation;
     try {
       confirmation = await this.database.transaction((client) =>
         this.confirmWithin(client, request, frozen, {
           staged,
+          schedule,
+          onScheduleUploaded: (flow) => {
+            uploaded = flow;
+          },
           onCreated: (launch) => {
             pending.launch = launch;
           },
@@ -254,11 +312,28 @@ export class DeviceWriteConfirm {
     } catch (error) {
       for (const descriptor of staged)
         await this.storage.discardStaged(descriptor).catch(() => undefined);
+      if (uploaded !== undefined)
+        await discardConfirmSchedule(await this.scheduleDeps(), uploaded);
+      // A schedule fault maps through the 11a refusals; a commit fault answers 503.
+      if (schedule !== undefined)
+        (await this.scheduleDeps()).schedules.translate(error);
       throw error;
     }
     // A failed file write or Kestra start answers as `JobStart` answers it: 503, and the row keeps
     // no execution (slice 5 ruling 7).
     if (pending.launch) await pending.launch();
+    if (schedule !== undefined) {
+      const answer = await confirmScheduleAnswer(
+        await this.scheduleReads(),
+        { id: request.actorId, permissionVersion: request.permissionVersion },
+        request.customerId,
+        confirmation.receipt.displayId,
+      );
+      return {
+        ...confirmation,
+        receipt: withScheduleAnswer(confirmation.receipt, answer),
+      };
+    }
     return confirmation;
   }
 
@@ -272,6 +347,11 @@ export class DeviceWriteConfirm {
     frozen: DevicePreviewSummary,
     options: ConfirmWithinOptions = {},
   ): Promise<WriteConfirmation> {
+    const schedule = validateConfirmSchedule(
+      options.schedule ?? request.schedule,
+    );
+    if (schedule !== undefined)
+      assertScheduleAdmitted(scheduleFlowType(frozen.action), frozen.action);
     const jobId = devicePreviewJobId(request.previewId);
     const begun = await this.call(client, beginPreviewSql, [
       request.actorId,
@@ -286,7 +366,29 @@ export class DeviceWriteConfirm {
     if (beginOutcome === 'existing')
       return { receipt: receiptOf(begun['receipt']), existing: true };
     if (beginOutcome !== 'ready') deviceWriteFunctionError(begun);
-    return this.confirmDeviceWithin(client, request, frozen, jobId, options);
+    let rule: ResolvedJobScheduleBody | undefined;
+    if (schedule !== undefined) {
+      try {
+        rule = await resolveConfirmSchedule(
+          client,
+          {
+            id: request.actorId,
+            permissionVersion: request.permissionVersion,
+          },
+          schedule,
+        );
+      } catch (error) {
+        (await this.scheduleDeps()).schedules.translate(error);
+      }
+    }
+    return this.confirmDeviceWithin(
+      client,
+      request,
+      frozen,
+      jobId,
+      options,
+      rule,
+    );
   }
 
   /**
@@ -366,6 +468,7 @@ export class DeviceWriteConfirm {
     frozen: DevicePreviewSummary,
     jobId: string,
     options: ConfirmWithinOptions,
+    scheduleRule?: ResolvedJobScheduleBody,
   ): Promise<WriteConfirmation> {
     const settings = await this.call(
       client,
@@ -469,10 +572,23 @@ export class DeviceWriteConfirm {
     ]);
     if (String(finished['outcome']) !== 'created')
       deviceWriteFunctionError(finished);
-    // The launch runs after the commit: jobConfig first, then the Kestra start.
-    options.onCreated?.(async () => {
-      await this.jobStart.launch(creation, input);
-    });
+    if (scheduleRule !== undefined) {
+      // Ruling 4: the schedule row, the jobConfig write, and the three uploads join this
+      // transaction. No execution starts; the first run comes from the schedule trigger.
+      const written = await writeConfirmSchedule(
+        await this.scheduleDeps(),
+        client,
+        creation,
+        input,
+        scheduleRule,
+      );
+      options.onScheduleUploaded?.(written.uploaded);
+    } else {
+      // The launch runs after the commit: jobConfig first, then the Kestra start.
+      options.onCreated?.(async () => {
+        await this.jobStart.launch(creation, input);
+      });
+    }
     return { receipt: receiptOf(finished['receipt']), existing: false };
   }
 
