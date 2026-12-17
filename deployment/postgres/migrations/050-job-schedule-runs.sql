@@ -75,13 +75,17 @@ $$;
 -- creates one queued execution row (with its step rows) and answers `permission-changed`; the
 -- worker writes results.json and records the failed summary. A refused `schedule` run also
 -- pauses its schedule with `permission-changed` in the same transaction.
+-- The merged 052 column `coverage_any_actions` keeps the eng-lead ruling of 2026-12-15: a type
+-- whose row lists several actions admits the requester when ANY listed action passes the same
+-- coverage or grant fence. The single-action rules and every revalidation fence stay unchanged.
 -- The earlier `cc.create_job_execution` stays the one row writer for an admitted run.
 CREATE OR REPLACE FUNCTION cc.begin_job_execution(p_customer text,p_job uuid,p_trigger text,
   p_kestra_execution text,p_steps text[]) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
 DECLARE job cc.jobs; job_type cc.job_type_kinds; schedule cc.job_schedules;
   existing cc.job_executions; run_subject uuid; run_subject_version integer; coverage text;
-  refused boolean:=false; created_id uuid; next_number integer; publication jsonb;
+  listed_action text; any_admitted boolean:=false; refused boolean:=false; created_id uuid;
+  next_number integer; publication jsonb;
 BEGIN
   IF p_customer IS NULL OR p_job IS NULL OR p_trigger IS NULL OR p_kestra_execution IS NULL OR
       p_steps IS NULL OR cardinality(p_steps)=0 OR p_trigger NOT IN ('start','schedule') OR
@@ -154,6 +158,29 @@ BEGIN
       WHERE p.id=run_subject AND p.enabled;
     IF run_subject_version IS NULL THEN
       refused:=true;
+    ELSIF job_type.coverage_any_actions IS NOT NULL THEN
+      -- The 052 row admits the requester when any listed action admits it. An asset action uses
+      -- the coverage and scoped target path fence of the single-action branch; an action outside
+      -- the asset catalog uses the matching platform or district grant, as `cc.create_job` does.
+      FOREACH listed_action IN ARRAY job_type.coverage_any_actions LOOP
+        IF EXISTS(SELECT 1 FROM cc.asset_actions a WHERE a.action=listed_action) THEN
+          coverage:=cc.asset_coverage(run_subject,run_subject_version,listed_action);
+          IF coverage IN ('all','scoped') AND (coverage='all' OR
+              job.target_org_unit_paths IS NULL OR NOT EXISTS(
+                SELECT 1 FROM unnest(job.target_org_unit_paths) AS target_path(value)
+                WHERE NOT EXISTS(
+                  SELECT 1 FROM cc.access_scope_paths s WHERE s.principal_id=run_subject AND
+                    s.action=listed_action AND s.org_unit_path=target_path.value))) THEN
+            any_admitted:=true;
+          END IF;
+        ELSIF EXISTS(SELECT 1 FROM cc.application_grants g WHERE g.principal_id=run_subject AND
+            g.action=listed_action AND (g.scope='{"kind":"platform"}'::jsonb OR
+            (g.scope->>'kind'='district' AND g.scope->>'customerId'=p_customer))) THEN
+          any_admitted:=true;
+        END IF;
+        EXIT WHEN any_admitted;
+      END LOOP;
+      IF NOT any_admitted THEN refused:=true; END IF;
     ELSIF job_type.coverage_action IS NOT NULL THEN
       coverage:=cc.asset_coverage(run_subject,run_subject_version,job_type.coverage_action);
       IF coverage IS NULL OR coverage NOT IN ('all','scoped') THEN
