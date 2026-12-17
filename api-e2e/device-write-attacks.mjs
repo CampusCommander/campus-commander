@@ -1979,11 +1979,14 @@ async function runCatalog(context) {
       executionId: applicationExecutionId,
       batch: 0,
     };
-    const takeoverPromise = dispatchJobStep({
+    const takeoverResult = dispatchJobStep({
       ...identity,
       step: 'updateApiData',
       attempt: originalAttempt + 1,
-    });
+    }).then(
+      (answer) => ({ answer }),
+      (error) => ({ error }),
+    );
     const rotated = await waitUntil(
       'The takeover update attempt did not claim batch 0',
       async () => {
@@ -2030,7 +2033,9 @@ async function runCatalog(context) {
         patchAfterStaleEntry === patchBeforeStaleEntry,
       staleEntryAnswer,
     );
-    const takeoverAnswer = await takeoverPromise;
+    const settledTakeover = await takeoverResult;
+    if (settledTakeover.error) throw settledTakeover.error;
+    const takeoverAnswer = settledTakeover.answer;
     const patchAfterTakeover = await faults.patchCount();
     rec.observe('takeoverAnswer', takeoverAnswer);
     rec.check(
@@ -2145,8 +2150,7 @@ async function runCatalog(context) {
     // of 100 fails this check. Recovery replay after a kill is S7.
     rec.check(
       'No PATCH runs after the takeover round',
-      patchAfterStaleEntry === patchAfterTakeover &&
-        patchAfterOriginal === patchAfterTakeover &&
+      patchAfterOriginal === patchAfterTakeover &&
         patchAfterTakeover === devices.length * 2,
       {
         devices: devices.length,
