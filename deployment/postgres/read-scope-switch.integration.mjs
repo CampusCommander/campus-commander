@@ -1928,13 +1928,9 @@ export async function qualifyReadScopeSwitch({
     ]).catch(() => undefined);
     if (savedDeviceState)
       await sql(
-        'UPDATE cc.device_sync_state SET failure=$2,failure_requested_by=$3,checked_at=$4,correlation_id=$5,telemetry_failure=$6,telemetry_failure_requested_by=$7 WHERE customer_id=$1',
+        'UPDATE cc.device_sync_state SET telemetry_failure=$2,telemetry_failure_requested_by=$3 WHERE customer_id=$1',
         [
           customer,
-          savedDeviceState.failure,
-          savedDeviceState.failure_requested_by,
-          savedDeviceState.checked_at,
-          savedDeviceState.correlation_id,
           savedDeviceState.telemetry_failure,
           savedDeviceState.telemetry_failure_requested_by,
         ],
@@ -1943,18 +1939,7 @@ export async function qualifyReadScopeSwitch({
       await sql('DELETE FROM cc.device_sync_state WHERE customer_id=$1', [
         customer,
       ]).catch(() => undefined);
-    if (savedUserState)
-      await sql(
-        'UPDATE cc.user_sync_state SET failure=$2,failure_requested_by=$3,checked_at=$4,correlation_id=$5 WHERE customer_id=$1',
-        [
-          customer,
-          savedUserState.failure,
-          savedUserState.failure_requested_by,
-          savedUserState.checked_at,
-          savedUserState.correlation_id,
-        ],
-      ).catch(() => undefined);
-    else
+    if (!savedUserState)
       await sql('DELETE FROM cc.user_sync_state WHERE customer_id=$1', [
         customer,
       ]).catch(() => undefined);

@@ -256,8 +256,7 @@ export async function qualifyAccessTiming({
         (
           await sql(
             `SELECT customer_id,generation,observed_at::text AS observed_at,device_count,
-                    telemetry_failure,telemetry_failure_requested_by,telemetry_version,
-                    failure,failure_requested_by,checked_at::text AS checked_at,correlation_id
+                    telemetry_failure,telemetry_failure_requested_by,telemetry_version
                FROM cc.device_sync_state WHERE customer_id=$1`,
             [customer],
           )
@@ -265,8 +264,7 @@ export async function qualifyAccessTiming({
       userCache:
         (
           await sql(
-            `SELECT customer_id,generation,observed_at::text AS observed_at,user_count,
-                    failure,failure_requested_by,checked_at::text AS checked_at,correlation_id
+            `SELECT customer_id,generation,observed_at::text AS observed_at,user_count
                FROM cc.user_sync_state WHERE customer_id=$1`,
             [customer],
           )
@@ -754,8 +752,8 @@ export async function qualifyAccessTiming({
         'DELETE FROM cc.application_access_changes WHERE actor_id=ANY($1::uuid[])',
         [principals],
       );
-      // The publish above marks both cache rows with the requester. Remove the rows before the
-      // fixture persons go, then restore the kept cache and failure columns after they are gone.
+      // Remove the cache rows before the fixture persons go, then restore the kept cache columns
+      // after they are gone.
       await sql('DELETE FROM cc.device_sync_state WHERE customer_id=$1', [
         customer,
       ]);
@@ -770,9 +768,8 @@ export async function qualifyAccessTiming({
         const state = saved.deviceCache;
         await sql(
           `INSERT INTO cc.device_sync_state(customer_id,generation,observed_at,device_count,
-             telemetry_failure,telemetry_failure_requested_by,telemetry_version,failure,
-             failure_requested_by,checked_at,correlation_id)
-           VALUES($1,$2,$3::timestamptz,$4,$5,$6,$7,$8,$9,$10::timestamptz,$11)`,
+             telemetry_failure,telemetry_failure_requested_by,telemetry_version)
+           VALUES($1,$2,$3::timestamptz,$4,$5,$6,$7)`,
           [
             state.customer_id,
             state.generation,
@@ -781,28 +778,19 @@ export async function qualifyAccessTiming({
             state.telemetry_failure,
             state.telemetry_failure_requested_by,
             state.telemetry_version,
-            state.failure,
-            state.failure_requested_by,
-            state.checked_at,
-            state.correlation_id,
           ],
         );
       }
       if (saved.userCache) {
         const state = saved.userCache;
         await sql(
-          `INSERT INTO cc.user_sync_state(customer_id,generation,observed_at,user_count,
-             failure,failure_requested_by,checked_at,correlation_id)
-           VALUES($1,$2,$3::timestamptz,$4,$5,$6,$7::timestamptz,$8)`,
+          `INSERT INTO cc.user_sync_state(customer_id,generation,observed_at,user_count)
+           VALUES($1,$2,$3::timestamptz,$4)`,
           [
             state.customer_id,
             state.generation,
             state.observed_at,
             state.user_count,
-            state.failure,
-            state.failure_requested_by,
-            state.checked_at,
-            state.correlation_id,
           ],
         );
       }
