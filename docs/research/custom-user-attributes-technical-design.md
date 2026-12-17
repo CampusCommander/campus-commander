@@ -48,7 +48,7 @@ Owner, main chat, 2026-11-01, as baseline section 1 quotes it.
 
 Earlier decisions that bind this design:
 
-- Development order step 6: "Reuse the working interaction patterns for Google users, OUs, and groups, in that order." (`docs/current-work.md:793`)
+- Development order step 6: "Reuse the working interaction patterns for Google users, OUs, and groups, in that order." (`docs/current-work.md:794`)
 - Gap G19: "These are Google accounts, not platform access." (`docs/workflow-gaps.md:77`)
 - The domain model caches `customSchemas` with each user (`docs/portfolio/02-domain-model.md:74`).
 - UI-07 Safety: freeze exact targets and final values before confirmation (`docs/ui/rules.md:95-100`).
@@ -307,7 +307,7 @@ Each body is `{ "customSchemas": { ... } }` with only the changed attributes. `n
 - The API reads the list when the tab opens and the cache is older than 24 hours (`libs/application-contracts/src/lib/entity-cache.ts:16-19`). Refresh reads it at once.
 - That read has a 25-second deadline, as the device OU tree read has (`docs/superpowers/specs/2026-10-23-in-grid-editing-design.md:121`). After each category job, the worker writes the answered schema. After each Succeeded value operation, it writes the observed values into the user row of document A.
 - The purge removes each removed attribute, or the whole deleted category, from `customSchemas` of every cached user. Drafts that name them leave the draft store.
-- The worker publishes a schema change on `GET /api/events` (`docs/current-work.md:39`). Value changes travel on the users feed of document A.
+- The worker publishes a schema change on `GET /api/events` (`docs/current-work.md:40`). Value changes travel on the users feed of document A.
 
 ## 10. API contracts
 
