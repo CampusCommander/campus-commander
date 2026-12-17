@@ -214,6 +214,30 @@ test('the answer carries the Ruling 1 fields, the newest run, and one observed c
   );
 });
 
+test('the job block reads target_count for a new-model import apply row', async () => {
+  const observed = clockAt('2026-12-13T12:00:00.000Z');
+  const db = database([
+    [
+      'FROM cc.job_schedules s',
+      [
+        joinedRow({
+          job_display_id: 'CHG-001',
+          job_kind: 'device-import-apply',
+          job_type: 'deviceImportApply',
+          job_action: 'apply-device-import',
+          job_detail_action: null,
+          job_target_count: 7,
+          job_device_count: null,
+        }),
+      ],
+    ],
+  ]);
+  const reads = new JobScheduleReads(db, observed.now);
+  const answer = await reads.readByScheduleId(session, CUSTOMER, 'SCH-007');
+  assert.equal(answer.job.action, 'apply-device-import');
+  assert.equal(answer.job.targetCount, 7);
+});
+
 test('status and order follow Ruling 5 and Ruling 6 (G3)', async () => {
   const observed = clockAt('2026-12-13T12:00:00.000Z');
   const rows = [
