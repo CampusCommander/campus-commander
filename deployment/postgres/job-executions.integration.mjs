@@ -387,25 +387,41 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           insert({ status: 'running', started_at: null }),
           '23514',
         );
+        // Review ruling R2: the table keeps the failure-code rule for completed; the per-type
+        // count rules live in cc.finalize_job_execution because a table CHECK cannot see the type.
+        const completedWithFailure = await insert({
+          status: 'completed',
+          started_at: new Date(),
+          finished_at: new Date(),
+          failure_count: 1,
+        });
+        assert.ok(completedWithFailure);
         await rejectCode(
           insert({
             status: 'completed',
             started_at: new Date(),
             finished_at: new Date(),
             failure_count: 1,
+            failure: 'request-failed',
           }),
           '23514',
         );
-        await rejectCode(
-          insert({
-            status: 'completed-with-errors',
-            started_at: new Date(),
-            finished_at: new Date(),
-            success_count: 0,
-            failure_count: 1,
-          }),
-          '23514',
-        );
+        const allRejected = await insert({
+          status: 'completed-with-errors',
+          started_at: new Date(),
+          finished_at: new Date(),
+          success_count: 0,
+          failure_count: 1,
+        });
+        assert.ok(allRejected);
+        const zeroFailure = await insert({
+          status: 'completed-with-errors',
+          started_at: new Date(),
+          finished_at: new Date(),
+          success_count: 0,
+          failure_count: 0,
+        });
+        assert.ok(zeroFailure);
         await rejectCode(
           insert({ status: 'cancelled', finished_at: new Date() }),
           '23514',
@@ -486,29 +502,33 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         await batch();
         await rejectCode(batch({ batch: -1 }), '23514');
         await rejectCode(batch({ batch: 1, item_count: 0 }), '23514');
-        await rejectCode(
-          batch({
-            batch: 1,
-            status: 'succeeded',
-            attempt: 0,
-            success_count: 1,
-          }),
-          '23514',
-        );
-        await rejectCode(
-          batch({ batch: 1, success_count: 2, failure_count: 1 }),
-          '23514',
-        );
-        await rejectCode(batch({ batch: 1, status: 'running' }), '23514');
         await batch({
           batch: 1,
+          status: 'succeeded',
+          attempt: 0,
+          success_count: 1,
+        });
+        await batch({
+          batch: 2,
+          status: 'succeeded',
+          attempt: 0,
+          success_count: 0,
+          failure_count: 0,
+        });
+        await rejectCode(
+          batch({ batch: 3, success_count: 2, failure_count: 1 }),
+          '23514',
+        );
+        await rejectCode(batch({ batch: 3, status: 'running' }), '23514');
+        await batch({
+          batch: 3,
           status: 'succeeded',
           attempt: 0,
           success_count: 2,
           failure_count: 0,
         });
         await rejectCode(
-          batch({ batch: 2, step_name: 'no-such-step' }),
+          batch({ batch: 4, step_name: 'no-such-step' }),
           '23503',
         );
       },
@@ -1927,15 +1947,41 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           '22023',
         );
         await rejectCode(
-          finalizeExecution(third.executionId, 'completed-with-errors', 0, 2),
-          '22023',
-        );
-        await rejectCode(
           finalizeExecution(third.executionId, 'completed-with-errors', 2, 0),
           '22023',
         );
+        const allRejectedJob = await makeJob();
+        const allRejected = await createExecution(allRejectedJob, {
+          kestra: `kestra-${randomUUID()}`,
+          steps: ['split'],
+        });
+        await startStep(allRejected.executionId, 'split');
+        await finishStep(allRejected.executionId, 'split', 'failed');
+        const rejectedAnswer = await finalizeExecution(
+          allRejected.executionId,
+          'completed-with-errors',
+          0,
+          2,
+        );
+        assert.equal(rejectedAnswer.outcome, 'done');
+        const storedRejected = await adminRow(
+          'SELECT status,success_count,failure_count FROM cc.job_executions WHERE execution_id=$1',
+          [allRejected.executionId],
+        );
+        assert.deepEqual(storedRejected, {
+          status: 'completed-with-errors',
+          success_count: 0,
+          failure_count: 2,
+        });
+        const fourthJob = await makeJob();
+        const fourth = await createExecution(fourthJob, {
+          kestra: `kestra-${randomUUID()}`,
+          steps: ['split'],
+        });
+        await startStep(fourth.executionId, 'split');
+        await finishStep(fourth.executionId, 'split', 'succeeded');
         await rejectCode(
-          finalizeExecution(third.executionId, 'failed', 0, 1, 'not-a-code'),
+          finalizeExecution(fourth.executionId, 'failed', 0, 1, 'not-a-code'),
           '22023',
         );
       },
@@ -2763,7 +2809,7 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         );
         const rows = await admin(
           `SELECT count(*)::int AS n FROM cc.jobs
-            WHERE type IS NOT NULL AND type NOT IN ('deviceUpdate','deviceStatus','deviceCommand','deviceExport','userSchemaChange')`,
+            WHERE type IS NOT NULL AND type NOT IN ('deviceUpdate','deviceStatus','deviceCommand','deviceExport','userSchemaChange','userAttributeUpdate')`,
         );
         assert.equal(rows[0].n, 0, 'no other type reaches a job row');
         // The rows are those that the API registers: the device write and command types of slice
@@ -2803,6 +2849,19 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             coverage_action: 'devices:read',
           },
           {
+            type: 'deviceImportValidate',
+            kind: 'device-import',
+            entity_type: 'device',
+            display_prefix: 'IMP',
+            start_permissions: [
+              'devices:read',
+              'devices:write',
+              'devices:bulk-actions',
+            ],
+            cancel_permission: 'jobs:manage',
+            coverage_action: null,
+          },
+          {
             type: 'deviceStatus',
             kind: 'device-status',
             entity_type: 'device',
@@ -2839,6 +2898,16 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             entity_type: 'device',
             display_prefix: 'REF',
             start_permissions: ['platform-users:manage', 'devices:read'],
+            cancel_permission: 'jobs:manage',
+            coverage_action: null,
+          },
+          {
+            // Slice 8b registers the value write type (migration 051).
+            type: 'userAttributeUpdate',
+            kind: 'user-attribute-update',
+            entity_type: 'user',
+            display_prefix: 'UAT',
+            start_permissions: ['users:write'],
             cancel_permission: 'jobs:manage',
             coverage_action: null,
           },

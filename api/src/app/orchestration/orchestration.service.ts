@@ -93,6 +93,81 @@ export class OrchestrationService {
     return true;
   }
 
+  /** One flow ID of the schedule flow table rule (migration 040 `cc.job_schedules`). */
+  private static flowId(id: string): string {
+    if (!/^[a-z][a-z0-9_-]{0,62}$/.test(id))
+      throw new Error('The flow ID is invalid.');
+    return id;
+  }
+
+  /**
+   * Create one schedule flow. Kestra creates a flow from a POST of the whole document; a change
+   * deletes the old flow and posts the new one (Ruling 4). The document is JSON, which is YAML,
+   * and travels as application/x-yaml.
+   */
+  async putScheduleFlow(id: string, document: string) {
+    const flowId = OrchestrationService.flowId(id);
+    if (typeof document !== 'string' || document.length === 0)
+      throw new Error('The flow document is required.');
+    await this.request(
+      '/api/v1/main/flows',
+      'POST',
+      document,
+      'application/x-yaml',
+    );
+    return flowId;
+  }
+
+  /** Delete one schedule flow. A 404 counts as deleted (Ruling 4). */
+  async deleteScheduleFlow(id: string) {
+    const flowId = OrchestrationService.flowId(id);
+    try {
+      await this.request(
+        `/api/v1/main/flows/campus.application/${flowId}`,
+        'DELETE',
+      );
+    } catch (error) {
+      if (!(error instanceof ServiceResponseError) || error.status !== 404)
+        throw error;
+    }
+  }
+
+  /**
+   * Answer true only when Kestra serves the exact source of this write's uploaded flow. Every
+   * upload carries one operation ID, so a match proves ownership of this upload; a newer
+   * successful operation always serves a different source (review round 2 R3).
+   */
+  async scheduleFlowMatches(id: string, document: string) {
+    const flowId = OrchestrationService.flowId(id);
+    if (typeof document !== 'string' || document.length === 0)
+      throw new Error('The flow document is required.');
+    let source: string;
+    try {
+      const answer = await this.request(
+        `/api/v1/main/flows/campus.application/${flowId}?source=true`,
+      );
+      source = z
+        .object({ source: z.string() })
+        .parse(JSON.parse(answer)).source;
+    } catch (error) {
+      if (error instanceof ServiceResponseError && error.status === 404)
+        return false;
+      throw error;
+    }
+    return source === document;
+  }
+
+  /** Upload both generic job flows with the effective "Parallel batches" setting. */
+  async deployJobFlows(batchConcurrency: number) {
+    const limit = z.number().int().min(1).max(64).parse(batchConcurrency);
+    await this.deployFlow(
+      'job-execution-batch.yaml',
+      'job_execution_batch',
+      limit,
+    );
+    await this.deployFlow('job-execution.yaml', 'job_execution', limit);
+  }
+
   /**
    * Create or update one repository flow before each execution. The batch-mode flows take the
    * effective "Parallel batches" setting, because Kestra 1.3.37 accepts a fixed integer in each
@@ -251,33 +326,6 @@ export class OrchestrationService {
     }
   }
 
-  /**
-   * Start one validation job. The flow claims the job with this lease and ends it with
-   * `interrupted` from its `errors` block when the run is lost (design section 6).
-   */
-  async startDeviceImport(input: {
-    customerId: string;
-    jobId: string;
-    leaseId: string;
-    correlationId: string;
-  }): Promise<string> {
-    const values = z
-      .strictObject({
-        customerId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
-        jobId: z.uuid(),
-        leaseId: z.uuid(),
-        correlationId: z.uuid(),
-      })
-      .parse(input);
-    await this.deployFlow('device-import.yaml', 'device_import');
-    return this.execute('device_import', {
-      customerId: values.customerId,
-      jobId: values.jobId,
-      leaseId: values.leaseId,
-      correlationId: values.correlationId,
-    });
-  }
-
   async startDeviceUpdateReconcile(input: {
     customerId: string;
     jobId: string;
@@ -311,60 +359,6 @@ export class OrchestrationService {
       operationNumber: String(values.operationNumber),
       verifyAttempt: values.verifyAttempt,
       batch: String(values.batch),
-      correlationId: values.correlationId,
-    });
-  }
-
-  /** Start the one run of an admitted value job (design card K24, B section 7.2). */
-  async startUserAttributeUpdate(input: {
-    customerId: string;
-    jobId: string;
-    dispatchToken: string;
-    correlationId: string;
-  }): Promise<string> {
-    const values = z
-      .strictObject({
-        customerId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
-        jobId: z.uuid(),
-        dispatchToken: z.uuid(),
-        correlationId: z.uuid(),
-      })
-      .parse(input);
-    await this.deployFlow(
-      'user-attribute-update.yaml',
-      'user_attribute_update',
-    );
-    return this.execute('user_attribute_update', values);
-  }
-
-  /** Start one read-back of an Unknown value operation (B section 7.3). */
-  async startUserAttributeReconcile(input: {
-    customerId: string;
-    jobId: string;
-    operationNumber: number;
-    verifyAttempt?: string;
-    correlationId: string;
-  }): Promise<string> {
-    const values = z
-      .strictObject({
-        customerId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
-        jobId: z.uuid(),
-        operationNumber: z.number().int().min(1),
-        verifyAttempt: z.uuid().optional(),
-        correlationId: z.uuid(),
-      })
-      .parse(input);
-    await this.deployFlow(
-      'user-attribute-update-reconcile.yaml',
-      'user_attribute_update_reconcile',
-    );
-    return this.execute('user_attribute_update_reconcile', {
-      customerId: values.customerId,
-      jobId: values.jobId,
-      operationNumber: String(values.operationNumber),
-      ...(values.verifyAttempt === undefined
-        ? {}
-        : { verifyAttempt: values.verifyAttempt }),
       correlationId: values.correlationId,
     });
   }

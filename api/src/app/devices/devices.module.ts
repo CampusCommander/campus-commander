@@ -18,14 +18,16 @@ import { OrchestrationService } from '../orchestration/orchestration.service';
 import { OrchestrationModule } from '../orchestration/orchestration.module';
 import { StorageService } from '../storage/storage.service';
 import { StorageModule } from '../storage/storage.module';
+import { UserPreviewFiles } from '../users/user-preview-files';
 import { DeviceEventsService } from './device-events.service';
 import { DeviceExportsController } from './device-exports.controller';
 import { DeviceExportsService } from './device-exports.service';
 import { exportFiles } from './device-exports';
 import { DeviceImportExecuteService } from './device-import-execute.service';
 import { DeviceImportsController } from './device-imports.controller';
+import { importFiles } from './device-imports';
 import { DeviceImportsService } from './device-imports.service';
-import { DeviceFreshReadService } from './device-fresh-read.service';
+import { DevicePreviewFiles } from './device-preview-files';
 import {
   DeviceCommandsController,
   DeviceStatusChangesController,
@@ -34,7 +36,7 @@ import { DeviceActionsService } from './device-actions.service';
 import { DeviceUpdatesController } from './device-updates.controller';
 import { DeviceUpdatesService } from './device-updates.service';
 import { DeviceWriteAccessService } from './device-write-access.service';
-import { DeviceWriteConfirm } from './device-write-confirm';
+import { DeviceWriteConfirm, DEVICE_START_PORT } from './device-write-confirm';
 import { DevicesController } from './devices.controller';
 import { DevicesService } from './devices.service';
 
@@ -91,12 +93,54 @@ import { DevicesService } from './devices.service';
         ConfigurationService,
       ],
     },
-    DeviceImportsService,
+    {
+      provide: DeviceImportsService,
+      useFactory: (
+        database: DatabaseService,
+        jobStart: JobStart,
+        drive: DriveService,
+        reportReads: JobDetailReads,
+        configuration: ConfigurationService,
+      ) =>
+        new DeviceImportsService(
+          database,
+          importFiles(
+            configuration.deployment?.artifacts.location ?? '',
+            (location) => createJobFileStore({ location }),
+          ),
+          jobStart,
+          drive,
+          reportReads,
+        ),
+      inject: [
+        DatabaseService,
+        JobStart,
+        DriveService,
+        JobDetailReads,
+        ConfigurationService,
+      ],
+    },
     DeviceImportExecuteService,
+    // Stateless previews (slice 6c1). The factory only holds the location. The slice 8a store
+    // creates folders on the first read or write, so the built API starts with no deployment
+    // configuration and a preview store call answers 503.
+    {
+      provide: DevicePreviewFiles,
+      useFactory: (configuration: ConfigurationService) =>
+        new DevicePreviewFiles(
+          new UserPreviewFiles(
+            configuration.deployment?.artifacts.location ?? '',
+          ),
+        ),
+      inject: [ConfigurationService],
+    },
     DeviceUpdatesService,
     DeviceActionsService,
+    {
+      provide: DEVICE_START_PORT,
+      useExisting: JobStart,
+    },
     DeviceWriteAccessService,
-    DeviceFreshReadService,
     // The planner stages the manifest and the batch input files on the confirmation transaction.
     {
       provide: JobPlanner,
@@ -128,8 +172,16 @@ import { DevicesService } from './devices.service';
         planner: JobPlanner,
         storage: StorageService,
         jobStart: JobStart,
-      ) => new DeviceWriteConfirm(database, planner, storage, jobStart),
-      inject: [DatabaseService, JobPlanner, StorageService, JobStart],
+        previews: DevicePreviewFiles,
+      ) =>
+        new DeviceWriteConfirm(database, planner, storage, jobStart, previews),
+      inject: [
+        DatabaseService,
+        JobPlanner,
+        StorageService,
+        JobStart,
+        DevicePreviewFiles,
+      ],
     },
     // The export and import routes run the Drive exchange of this service, and the Drive module
     // declares its controller against it.

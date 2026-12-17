@@ -53,6 +53,8 @@ async function answerJobStep(body) {
     return { status: 400, answer: { reason: 'invalid-request' } };
   const scenario = scenarioOf(body.jobId);
   await delay(scenario.delay ?? 120);
+  if (body.step === 'scheduleClaim')
+    return { status: 200, answer: scenario.claim ?? { run: true } };
   if (body.step === 'begin') {
     if (!executions.has(body.jobId)) {
       executions.set(

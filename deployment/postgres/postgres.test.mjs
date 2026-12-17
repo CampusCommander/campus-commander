@@ -150,7 +150,12 @@ test('the release identifies its SQL migration by content checksum', async () =>
       '047-job-execution-detail',
       '048-user-write-jobs',
       '049-sync-cleanup',
+      '050-job-schedule-runs',
+      '051-system-schedule-start',
+      '051-user-value-jobs',
       '052-directory-sync-jobs',
+      '053-import-validation-jobs',
+      '054-device-preview-files',
     ],
   );
   for (const migration of migrations)
@@ -236,4 +241,14 @@ test('the three 017 migration files hold no statement in common', async () => {
           !files[right].statements.has(statement),
           `${files[left].id} and ${files[right].id} share a statement: ${statement.slice(0, 80)}`,
         );
+});
+
+test('a fresh migration leaves application_principals empty for administrator enrollment', async () => {
+  const migrations = await loadMigrations();
+  for (const migration of migrations)
+    for (const statement of splitStatements(migration.sql))
+      assert.ok(
+        !/^\s*INSERT\s+INTO\s+cc\.application_principals\b/i.test(statement),
+        `${migration.id} seeds an application principal at migration time`,
+      );
 });

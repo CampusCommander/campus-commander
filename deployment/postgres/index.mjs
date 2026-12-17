@@ -150,7 +150,12 @@ export async function loadMigrations() {
       '047-job-execution-detail',
       '048-user-write-jobs',
       '049-sync-cleanup',
+      '050-job-schedule-runs',
+      '051-system-schedule-start',
+      '051-user-value-jobs',
       '052-directory-sync-jobs',
+      '053-import-validation-jobs',
+      '054-device-preview-files',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -654,6 +659,48 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.apply_user_category_job(text,uuid,integer,jsonb),
         cc.begin_user_category_confirm(uuid,integer,text,integer,uuid,jsonb,boolean,boolean),
         cc.finish_user_category_confirm(uuid,integer,text,uuid) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '050-job-schedule-runs')) {
+      // Slice 11b Rulings 1, 2, 4, 7, 8, and 11. The worker gate claims one schedule trigger, the
+      // worker `begin` reads the revalidated run, and the API startup ensures the two system
+      // schedules. The runtime role holds no direct grant on `cc.job_schedules` or the reserved
+      // principal, and every function is SECURITY DEFINER with the fixed search path.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.claim_job_schedule_run(text,uuid,uuid,text,timestamptz),
+        cc.ensure_system_schedules(integer),
+        cc.lock_job_schedule_flow(text,uuid),
+        cc.begin_job_execution(text,uuid,text,text,text[]),
+        cc.change_job_schedule(uuid,integer,text,text,uuid,text,smallint[],integer,text,smallint,text,time,text,date,date),
+        cc.set_job_schedule_enabled(uuid,integer,text,text,boolean,uuid),
+        cc.delete_job_schedule(uuid,integer,text,text,uuid) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '051-user-value-jobs')) {
+      // Design 6.2 steps 2b and 8 and Rulings 1 to 7. The runtime role reads the value preview base,
+      // applies the verified users of one value batch to the EntityCache, and runs the two halves
+      // of the value confirmation. The type row is data, so the runtime role holds no grant on
+      // `cc.job_type_kinds`, and every call is SECURITY DEFINER with the fixed search path.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.read_user_value_preview_base(uuid,integer),
+        cc.apply_user_attribute_job_values(text,uuid,integer,jsonb),
+        cc.begin_user_value_confirm(uuid,integer,text,integer,uuid,jsonb,boolean,boolean,boolean),
+        cc.finish_user_value_confirm(uuid,integer,text,uuid,boolean) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '053-import-validation-jobs')) {
+      // Design section 14 slice 9b and scope items 5 and 7. The runtime role reads the import job
+      // and cancels its plan through the functions. The plan table and the type row take no direct
+      // grant. The two replaced execution functions keep the grant of 040.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.read_import_job(uuid,integer,text,text),
+        cc.cancel_import_plan(uuid,integer,text,uuid,uuid,integer) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '054-device-preview-files')) {
+      // Design 6.2 steps 2b and 8, slice 6c1. The runtime role opens one stateless device preview
+      // and runs the two halves of its confirmation. Every preview row is a file, so the runtime
+      // role holds no table grant, and every call is SECURITY DEFINER with the fixed search path.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.open_device_preview(uuid,integer,text,text,integer),
+        cc.begin_device_preview_confirm(uuid,integer,text,uuid,jsonb,boolean,text),
+        cc.finish_device_preview_confirm(uuid,integer,text,uuid,jsonb) TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);

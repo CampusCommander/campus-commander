@@ -32,6 +32,7 @@ import { qualifyJobBatchCancelReconcile } from './job-batch-cancel-reconcile.int
 import { qualifyJobRouteSwitch } from './job-route-switch.integration.mjs';
 import { qualifyDeviceWriteSwitch } from './device-write-switch.integration.mjs';
 import { qualifyDeviceWriteConfirm } from './device-write-confirm.integration.mjs';
+import { qualifyDevicePreviewConfirm } from './device-preview-confirm.integration.mjs';
 import { qualifyAccessScope } from './access-scope.integration.mjs';
 import { qualifyAccessSaves } from './access-saves.integration.mjs';
 import { qualifyAccessRoutes } from './access-routes.integration.mjs';
@@ -55,6 +56,8 @@ import { qualifyDirectorySyncJobs } from './directory-sync-jobs.integration.mjs'
 import { qualifySyncCleanup } from './sync-cleanup.integration.mjs';
 import { qualifyUserWriteJobs } from './user-write-jobs.integration.mjs';
 import { qualifyJobSchedules } from './job-schedules.integration.mjs';
+import { qualifyImportValidationJobs } from './import-validation-jobs.integration.mjs';
+import { qualifyJobScheduleFlows } from './job-schedule-flows.integration.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -910,6 +913,14 @@ try {
     })),
   );
   results.push(
+    ...(await qualifyDevicePreviewConfirm({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+    })),
+  );
+  results.push(
     ...(await qualifyAccessScope({
       runtime,
       migrator: migrators[0],
@@ -1073,6 +1084,15 @@ try {
       issuer,
     })),
   );
+  // The import validation family of slice 9b and the two owner-approved frame rules of 2026-12-14.
+  results.push(
+    ...(await qualifyImportValidationJobs({
+      runtime,
+      migrator: migrators[0],
+      issuer,
+      connect,
+    })),
+  );
   // Slice 7z2: the old sync objects are gone, and the replaced functions answer from the full
   // sync job model.
   results.push(
@@ -1081,6 +1101,14 @@ try {
       migrator: migrators[0],
       connect,
       close,
+      password,
+    })),
+  );
+  // The production schedule adapter, its statement deadlines, and the locked delete identity.
+  results.push(
+    ...(await qualifyJobScheduleFlows({
+      migrator: migrators[0],
+      issuer,
       password,
     })),
   );

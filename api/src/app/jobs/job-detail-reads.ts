@@ -437,6 +437,7 @@ export class JobDetailReads {
     // before `jobSummary` runs. The attach skips a page with no export row and keeps a storage
     // fault from failing the panel, as the list and the header do.
     await this.jobs.attachExportPurposes(page);
+    await this.jobs.attachImportFacts(page, actor, customerId);
     return jobActivitySchema.parse({
       running: {
         count: counted(runningCount?.['count']),

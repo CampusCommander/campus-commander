@@ -5,17 +5,31 @@ import {
   HttpException,
   Injectable,
   NotFoundException,
+  OnApplicationBootstrap,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { JOB_BATCH_INPUT_MAX_BYTES } from '@campus/application-contracts';
 import {
   jobScheduleSchema,
   type JobSchedule,
   type JobScheduleBody,
   type SessionResponse,
 } from '@campus/application-contracts';
+import {
+  createJobFileStore,
+  jobConfigPath,
+  type JobFileStore,
+} from '@campus/job-files';
 import { ConfigurationService } from '../configuration/configuration.service';
 import { DatabaseService } from '../database/database.service';
+import { OrchestrationService } from '../orchestration/orchestration.service';
+import {
+  scheduleFlowDocument,
+  scheduleFlowId,
+  type ScheduleFlowSchedule,
+} from './job-schedule-flow';
 import {
   InvalidScheduleError,
   nextRunOfSchedule,
@@ -25,23 +39,100 @@ import {
 } from './job-schedule-rule';
 
 /**
- * The schedule routes of design section 14 slice 11a (Rulings 4 to 8).
+ * The schedule routes of design section 14 slice 11a (Rulings 4 to 8), with the flow transactions
+ * and seeded system schedules of slice 11b (Rulings 4 and 11).
  *
  * Every authority decision sits in one SQL writer, so the service reads nothing before it calls
- * the writer and maps each refusal to its answer. Each writer call is one method, so part b can
- * wrap the write in its Kestra transaction.
+ * the writer and maps each refusal to its answer. Each write holds its job row lock across the
+ * Kestra calls in one database transaction: a Kestra fault rolls the row back and answers 503
+ * `orchestration-unavailable`. The read routes call no Kestra.
  */
 
 /** The built-in zone of the eng-lead ruling of 2026-12-13. */
 export const DEFAULT_CUSTOMER_TIME_ZONE = 'America/New_York';
 
+/** The Kestra methods of the schedule and job flows. */
+export type ScheduleOrchestration = Pick<
+  OrchestrationService,
+  | 'putScheduleFlow'
+  | 'deleteScheduleFlow'
+  | 'scheduleFlowMatches'
+  | 'deployJobFlows'
+>;
+
+/** One schedule flow that this request uploaded, with its exact source and lock identity. */
+type UploadedFlow = {
+  id: string;
+  document: string;
+  jobId: string;
+  customerId: string;
+};
+
+/** The one creation answer of `cc.ensure_system_schedules`. */
+const seededEntrySchema = z.object({
+  type: z.string(),
+  customerId: z.string(),
+  jobId: z.uuid(),
+  displayId: z.string(),
+  requestedBy: z.uuid(),
+  correlationId: z.uuid(),
+  batchSize: z.number().int(),
+  batchConcurrency: z.number().int(),
+  createdOn: z.string(),
+  schedule: jobScheduleSchema.omit({ nextRunAt: true }).extend({
+    nextRunAt: z.unknown().optional(),
+  }),
+});
+
+type DatabaseClient = {
+  query(
+    text: string,
+    values?: unknown[],
+  ): Promise<{ rows: Record<string, unknown>[] }>;
+};
+
 @Injectable()
-export class JobSchedulesService {
+export class JobSchedulesService implements OnApplicationBootstrap {
+  private readonly orchestration: ScheduleOrchestration;
+  private readonly storeFactory: (location: string) => Promise<JobFileStore>;
+
   constructor(
     private readonly configuration: ConfigurationService,
     private readonly database: DatabaseService,
     private readonly now: () => Date = () => new Date(),
-  ) {}
+    orchestration?: ScheduleOrchestration,
+    storeFactory?: (location: string) => Promise<JobFileStore>,
+  ) {
+    this.orchestration =
+      orchestration ?? new OrchestrationService(configuration);
+    this.storeFactory =
+      storeFactory ?? ((location) => createJobFileStore({ location }));
+  }
+
+  /**
+   * Ruling 11: on each API start, after the migrations, the API ensures the two seeded sync
+   * schedules. The SQL answer names only the entries it created, so a second start writes
+   * nothing. A fault is logged and retried on the next start; it never stops API startup.
+   */
+  async onApplicationBootstrap(): Promise<void> {
+    const deployment = this.configuration.deployment;
+    if (
+      deployment?.phase !== 3 ||
+      !deployment.services?.kestra ||
+      !deployment.services?.applicationDatabase ||
+      !deployment.artifacts?.location ||
+      typeof (this.database as { transaction?: unknown }).transaction !==
+        'function'
+    )
+      return;
+    try {
+      await this.ensureSystemSchedules();
+    } catch (error) {
+      console.error(
+        `System schedule ensure failed cause=${error instanceof Error ? error.name : 'unknown'}`,
+      );
+    }
+  }
 
   private actor(session: SessionResponse) {
     if (this.configuration.deployment?.phase !== 3)
@@ -50,13 +141,32 @@ export class JobSchedulesService {
   }
 
   private async query(sql: string, values: unknown[]) {
+    return await this.raw(this.database.connection, sql, values);
+  }
+
+  private async raw(
+    client: DatabaseClient,
+    sql: string,
+    values: unknown[],
+  ): Promise<unknown> {
     try {
-      return (await this.database.connection.query(sql, values)).rows[0]?.[
-        'result'
-      ];
+      return (await client.query(sql, values)).rows[0]?.['result'];
     } catch (error) {
       this.translate(error);
     }
+  }
+
+  private async result(
+    client: DatabaseClient,
+    sql: string,
+    values: unknown[],
+  ): Promise<Record<string, unknown>> {
+    const value = await this.raw(client, sql, values);
+    if (value === null || typeof value !== 'object')
+      throw new ServiceUnavailableException({
+        error: 'schedule-store-unavailable',
+      });
+    return value as Record<string, unknown>;
   }
 
   /** Rulings 4 and 6: one refusal, one answer, and no detail of a job that a person cannot see. */
@@ -79,6 +189,8 @@ export class JobSchedulesService {
         throw new ConflictException({ error: 'schedule-exists' });
       if (detail === 'job-busy')
         throw new ConflictException({ error: 'job-busy' });
+      if (detail === 'schedule-protected')
+        throw new ConflictException({ error: 'schedule-protected' });
       if (detail.startsWith('job-type-unschedulable|')) {
         const [, type, action] = detail.split('|');
         throw new ConflictException({
@@ -101,6 +213,18 @@ export class JobSchedulesService {
     });
   }
 
+  /** A Kestra fault rolls the transaction back and answers 503 `orchestration-unavailable`. */
+  private async kestra<T>(work: () => Promise<T>): Promise<T> {
+    try {
+      return await work();
+    } catch (error) {
+      throw new ServiceUnavailableException(
+        { error: 'orchestration-unavailable' },
+        { cause: error },
+      );
+    }
+  }
+
   /** The SQL row plus the next run of Ruling 7. A paused or ended schedule answers null. */
   private answer(row: Record<string, unknown>): JobSchedule {
     const schedule = jobScheduleSchema.parse({ ...row, nextRunAt: null });
@@ -108,6 +232,75 @@ export class JobSchedulesService {
       ...schedule,
       nextRunAt: nextRunOfSchedule(schedule, this.now()),
     };
+  }
+
+  /** Build the exact flow source of one upload and its cleanup lock identity. */
+  private uploadedFlow(
+    customerId: string,
+    jobId: unknown,
+    correlationId: unknown,
+    schedule: JobSchedule,
+  ): UploadedFlow {
+    const parsedJobId = z.uuid().parse(jobId);
+    const parsedCorrelationId = z.uuid().parse(correlationId);
+    const id = scheduleFlowId(schedule.scheduleId);
+    const document = scheduleFlowDocument({
+      schedule: schedule as unknown as ScheduleFlowSchedule,
+      customerId,
+      jobId: parsedJobId,
+      correlationId: parsedCorrelationId,
+      operationId: randomUUID(),
+    });
+    return { id, document, jobId: parsedJobId, customerId };
+  }
+
+  /**
+   * Delete one uploaded flow once after a commit fault. The first source check runs without a
+   * database lock and leaves a flow that a newer operation already replaced. The job row lock
+   * then serializes a second source check and the DELETE with every schedule writer. Each upload
+   * holds one operation ID, so a source match under the lock proves ownership of this upload; a
+   * newer successful operation serves a different document even with the same rule and
+   * correlation ID. A cleanup fault stays swallowed.
+   */
+  private async removeUploaded(flow: UploadedFlow | undefined): Promise<void> {
+    if (flow === undefined) return;
+    try {
+      if (
+        !(await this.orchestration.scheduleFlowMatches(flow.id, flow.document))
+      )
+        return;
+      await this.writeTransaction(async (client) => {
+        await this.raw(
+          client,
+          'SELECT cc.lock_job_schedule_flow($1,$2) AS result',
+          [flow.customerId, flow.jobId],
+        );
+        if (
+          !(await this.orchestration.scheduleFlowMatches(
+            flow.id,
+            flow.document,
+          ))
+        )
+          return;
+        await this.orchestration.deleteScheduleFlow(flow.id);
+      });
+    } catch {
+      /* A cleanup fault stays swallowed. */
+    }
+  }
+
+  /**
+   * One schedule write transaction. The transaction holds the job row lock across Kestra calls
+   * that can each take seconds, so it turns off the pool idle-in-transaction deadline locally.
+   * The pool default stays in force for every other transaction and after COMMIT or ROLLBACK.
+   */
+  private async writeTransaction<T>(
+    run: (client: DatabaseClient) => Promise<T>,
+  ): Promise<T> {
+    return await this.database.transaction(async (client) => {
+      await client.query('SET LOCAL idle_in_transaction_session_timeout = 0');
+      return await run(client);
+    });
   }
 
   /**
@@ -135,7 +328,9 @@ export class JobSchedulesService {
       'SELECT cc.read_job_schedule($1,$2,$3,$4) AS result',
       [...this.actor(session), customerId, displayId],
     );
-    return result === null || result === undefined ? null : this.answer(result);
+    return result === null || result === undefined || typeof result !== 'object'
+      ? null
+      : this.answer(result as Record<string, unknown>);
   }
 
   /** The body becomes one rule. An absent zone takes the effective customer zone. */
@@ -185,17 +380,47 @@ export class JobSchedulesService {
     correlationId: string,
   ): Promise<JobSchedule> {
     const rule = await this.rule(session, body);
-    const result = await this.query(
-      'SELECT cc.create_job_schedule($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AS result',
-      [
-        ...this.actor(session),
-        customerId,
-        displayId,
-        correlationId,
-        ...this.ruleValues(rule),
-      ],
-    );
-    return this.answer(result.schedule);
+    let uploadedFlow: UploadedFlow | undefined;
+    try {
+      return await this.writeTransaction(async (client) => {
+        const result = await this.result(
+          client,
+          'SELECT cc.create_job_schedule($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AS result',
+          [
+            ...this.actor(session),
+            customerId,
+            displayId,
+            correlationId,
+            ...this.ruleValues(rule),
+          ],
+        );
+        const schedule = this.answer(
+          result['schedule'] as Record<string, unknown>,
+        );
+        const batchConcurrency = Number(
+          (result['settings'] as Record<string, unknown>)['batchConcurrency'],
+        );
+        // Ruling 4 create order: the SQL insert, both job flows with the effective setting, then
+        // the schedule flow, then the commit.
+        await this.kestra(() =>
+          this.orchestration.deployJobFlows(batchConcurrency),
+        );
+        const uploaded = this.uploadedFlow(
+          customerId,
+          result['jobId'],
+          result['correlationId'],
+          schedule,
+        );
+        await this.kestra(() =>
+          this.orchestration.putScheduleFlow(uploaded.id, uploaded.document),
+        );
+        uploadedFlow = uploaded;
+        return schedule;
+      });
+    } catch (error) {
+      await this.removeUploaded(uploadedFlow);
+      this.translate(error);
+    }
   }
 
   async change(
@@ -206,17 +431,43 @@ export class JobSchedulesService {
     correlationId: string,
   ): Promise<JobSchedule> {
     const rule = await this.rule(session, body);
-    const result = await this.query(
-      'SELECT cc.change_job_schedule($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AS result',
-      [
-        ...this.actor(session),
-        customerId,
-        displayId,
-        correlationId,
-        ...this.ruleValues(rule),
-      ],
-    );
-    return this.answer(result.schedule);
+    let uploadedFlow: UploadedFlow | undefined;
+    try {
+      return await this.writeTransaction(async (client) => {
+        const result = await this.result(
+          client,
+          'SELECT cc.change_job_schedule($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AS result',
+          [
+            ...this.actor(session),
+            customerId,
+            displayId,
+            correlationId,
+            ...this.ruleValues(rule),
+          ],
+        );
+        const schedule = this.answer(
+          result['schedule'] as Record<string, unknown>,
+        );
+        const flowId = scheduleFlowId(schedule.scheduleId);
+        // Ruling 4 change order: the SQL update, the DELETE of the old flow, the POST of the new
+        // flow, then the commit.
+        await this.kestra(() => this.orchestration.deleteScheduleFlow(flowId));
+        const uploaded = this.uploadedFlow(
+          customerId,
+          result['jobId'],
+          result['correlationId'],
+          schedule,
+        );
+        await this.kestra(() =>
+          this.orchestration.putScheduleFlow(uploaded.id, uploaded.document),
+        );
+        uploadedFlow = uploaded;
+        return schedule;
+      });
+    } catch (error) {
+      await this.removeUploaded(uploadedFlow);
+      this.translate(error);
+    }
   }
 
   async setEnabled(
@@ -226,11 +477,46 @@ export class JobSchedulesService {
     enabled: boolean,
     correlationId: string,
   ): Promise<JobSchedule> {
-    const result = await this.query(
-      'SELECT cc.set_job_schedule_enabled($1,$2,$3,$4,$5,$6) AS result',
-      [...this.actor(session), customerId, displayId, enabled, correlationId],
-    );
-    return this.answer(result.schedule);
+    let uploadedFlow: UploadedFlow | undefined;
+    try {
+      return await this.writeTransaction(async (client) => {
+        const result = await this.result(
+          client,
+          'SELECT cc.set_job_schedule_enabled($1,$2,$3,$4,$5,$6) AS result',
+          [
+            ...this.actor(session),
+            customerId,
+            displayId,
+            enabled,
+            correlationId,
+          ],
+        );
+        const schedule = this.answer(
+          result['schedule'] as Record<string, unknown>,
+        );
+        const flowId = scheduleFlowId(schedule.scheduleId);
+        // Ruling 4 pause and resume: pause deletes the flow and leaves `enabled` false at commit;
+        // resume deletes any old flow (a self-paused schedule still holds one) and posts the new
+        // flow before the commit sets `enabled` true.
+        await this.kestra(() => this.orchestration.deleteScheduleFlow(flowId));
+        if (enabled) {
+          const uploaded = this.uploadedFlow(
+            customerId,
+            result['jobId'],
+            result['correlationId'],
+            schedule,
+          );
+          await this.kestra(() =>
+            this.orchestration.putScheduleFlow(uploaded.id, uploaded.document),
+          );
+          uploadedFlow = uploaded;
+        }
+        return schedule;
+      });
+    } catch (error) {
+      await this.removeUploaded(uploadedFlow);
+      this.translate(error);
+    }
   }
 
   async remove(
@@ -239,10 +525,86 @@ export class JobSchedulesService {
     displayId: string,
     correlationId: string,
   ): Promise<null> {
-    await this.query(
-      'SELECT cc.delete_job_schedule($1,$2,$3,$4,$5) AS result',
-      [...this.actor(session), customerId, displayId, correlationId],
-    );
-    return null;
+    try {
+      return await this.writeTransaction(async (client) => {
+        // Ruling 4 keeps the part a answer of the SQL writer unchanged. The writer holds the job
+        // row lock, deletes the row, and answers the deleted schedule ID, so the flow identity
+        // comes from the same locked row as the deletion.
+        const result = await this.result(
+          client,
+          'SELECT cc.delete_job_schedule($1,$2,$3,$4,$5) AS result',
+          [...this.actor(session), customerId, displayId, correlationId],
+        );
+        const scheduleId = z.uuid().parse(result['deletedScheduleId']);
+        await this.kestra(() =>
+          this.orchestration.deleteScheduleFlow(scheduleFlowId(scheduleId)),
+        );
+        return null;
+      });
+    } catch (error) {
+      this.translate(error);
+    }
+  }
+
+  /**
+   * Ruling 11: the idempotent ensure of the two seeded sync schedules. The SQL function reads
+   * the connection fence first and writes nothing when both schedules exist. Inside the same
+   * transaction and under the job row locks it writes one jobConfig per created job and uploads
+   * both job flows with the effective setting and then the schedule flow. A commit fault after
+   * an upload deletes each uploaded flow once.
+   */
+  async ensureSystemSchedules(): Promise<void> {
+    const location = this.configuration.deployment?.artifacts?.location;
+    if (location === undefined || location.length === 0) return;
+    const uploadedFlows: UploadedFlow[] = [];
+    try {
+      await this.writeTransaction(async (client) => {
+        const result = await this.result(
+          client,
+          'SELECT cc.ensure_system_schedules($1) AS result',
+          [this.configuration.jobBatchConcurrency ?? null],
+        );
+        if (result['ready'] !== true) return;
+        const entries = z.array(seededEntrySchema).parse(result['created']);
+        for (const entry of entries) {
+          const store = await this.storeFactory(location);
+          await store.writeJson(
+            jobConfigPath(entry.jobId),
+            {
+              type: entry.type,
+              createdBy: entry.requestedBy,
+              createdOn: entry.createdOn,
+              options: {},
+              data: {},
+              jobId: entry.jobId,
+              customerId: entry.customerId,
+              batchSize: entry.batchSize,
+              correlationId: entry.correlationId,
+            },
+            JOB_BATCH_INPUT_MAX_BYTES,
+          );
+          await this.kestra(() =>
+            this.orchestration.deployJobFlows(entry.batchConcurrency),
+          );
+          const schedule = jobScheduleSchema.parse({
+            ...entry.schedule,
+            nextRunAt: null,
+          });
+          const uploaded = this.uploadedFlow(
+            entry.customerId,
+            entry.jobId,
+            entry.correlationId,
+            schedule,
+          );
+          await this.kestra(() =>
+            this.orchestration.putScheduleFlow(uploaded.id, uploaded.document),
+          );
+          uploadedFlows.push(uploaded);
+        }
+      });
+    } catch (error) {
+      for (const flow of uploadedFlows) await this.removeUploaded(flow);
+      throw error;
+    }
   }
 }

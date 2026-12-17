@@ -39,8 +39,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import {
+  DEVICE_EDIT_TEMPLATE_COLUMNS,
   JOB_RESULT_FILE_LIMITS,
   JOB_RESULTS_MAX_BYTES,
+  createCsvWriter,
+  deviceImportRefusalText,
   jobResultsUpperBound,
 } from '@campus/application-contracts';
 import {
@@ -51,8 +54,11 @@ import {
   batchResultsRoundPath,
   jobConfigPath,
   resultsPath,
+  stepIndexPath,
+  uploadPath,
 } from '@campus/job-files';
 import { JobStepError, JobStepFrame } from './job-steps.ts';
+import { importJobType } from './device-import-steps.ts';
 import { JOB_TYPES, JobListFailure } from './job-types.ts';
 import { deviceJobTypes } from './device-job-types.ts';
 import { BatchServiceError } from '@campus/google-connection';
@@ -118,6 +124,9 @@ function fakeDatabase(rows) {
   let inTransaction = false;
   // One lost summary write, to replay the cancel answer of a single step (review R5).
   let failNextFinish = false;
+  let beginRefusal = false;
+  let claimHandler = () => ({ run: true });
+  let claimCode = null;
 
   const refuse = () => {
     const error = new Error('refused');
@@ -140,6 +149,14 @@ function fakeDatabase(rows) {
     if (refusals.has(name)) throw refuse();
     if (failures.has(name)) throw new Error('database-unavailable');
     switch (name) {
+      case 'claim_job_schedule_run': {
+        if (claimCode !== null) {
+          const error = new Error('refused');
+          error.code = claimCode;
+          throw error;
+        }
+        return claimHandler(values);
+      }
       case 'begin_job_execution':
       case 'create_job_execution': {
         const [customerId, jobId, trigger, kestraExecutionId, steps] = values;
@@ -151,6 +168,9 @@ function fakeDatabase(rows) {
             number: existing.number,
             folderPath: existing.folderPath,
             publication: null,
+            ...(existing.failure === 'permission-changed'
+              ? { failure: 'permission-changed' }
+              : {}),
           };
         }
         if (customerId !== jobs.get(jobId)?.customerId) throw refuse();
@@ -184,6 +204,7 @@ function fakeDatabase(rows) {
           number: execution.number,
           folderPath: execution.folderPath,
           publication: { revision: writes },
+          ...(beginRefusal ? { failure: 'permission-changed' } : {}),
         };
       }
       case 'read_job_execution': {
@@ -380,12 +401,7 @@ function fakeDatabase(rows) {
           };
         if (entry.status !== 'running' || entry.attempt !== attempt)
           return { outcome: 'stale', cancelRequested };
-        if (
-          successCount + failureCount > entry.itemCount ||
-          (status === 'succeeded' &&
-            successCount + failureCount !== entry.itemCount)
-        )
-          throw refuse();
+        if (successCount + failureCount > entry.itemCount) throw refuse();
         entry.status = status;
         entry.successCount = successCount;
         entry.failureCount = failureCount;
@@ -470,10 +486,7 @@ function fakeDatabase(rows) {
           throw refuse();
         if (status === 'completed' && (failureCount !== 0 || code !== null))
           throw refuse();
-        if (
-          status === 'completed-with-errors' &&
-          (successCount === 0 || failureCount === 0)
-        )
+        if (status === 'completed-with-errors' && failureCount === 0)
           throw refuse();
         if (status === 'cancelled' && !execution.cancelRequested)
           throw refuse();
@@ -511,6 +524,15 @@ function fakeDatabase(rows) {
     },
     failFinishOnce() {
       failNextFinish = true;
+    },
+    refuseBeginPermission() {
+      beginRefusal = true;
+    },
+    onClaim(handler) {
+      claimHandler = handler;
+    },
+    claimError(code) {
+      claimCode = code;
     },
     stateOf(executionId) {
       return executions.get(executionId);
@@ -2098,7 +2120,13 @@ test('G11: the run writes one row per state change and a replay writes none', as
     before: [],
   });
   assert.equal(run.database.writes, settled, 'a repeated begin writes nothing');
-  await refusal(splitRun(run, executionId));
+  assert.deepEqual(await splitRun(run, executionId), {
+    batches: [],
+    steps: [],
+    tail: [],
+    after: [],
+  });
+  assert.equal(run.database.writes, settled, 'a terminal split adds no row');
   await batchCall(run, executionId, 'updateApiData', 0, 0);
   await finalizeRun(run, executionId, true);
   assert.equal(run.database.writes, settled, 'a replay adds no row');
@@ -5958,6 +5986,722 @@ test('R3: a later-batch failure leaves the same-round retry able to finish', asy
       batchResultsRoundPath(run.jobId, executionId, 'pollCommands', 1, 1),
     ),
     true,
+  );
+});
+
+/* --------------------------------------------------------------------------------------------- */
+/* Card 9b: the F1 to F6 frame changes                                                            */
+/* --------------------------------------------------------------------------------------------- */
+
+/** The type key of the import-shaped fixture. No production source imports it. */
+const FRAME_IMPORT_TYPE = 'deviceImportValidate';
+
+/**
+ * An import-shaped type of the F1 to F6 frame tests (card 9b scope item 2). It reads its items from
+ * a `readSource` single step in place of jobConfig `data` (F1), sends only the picked items of
+ * `selectStale` (F2), reads an earlier step through `context.result` (F3), names its own status
+ * from its outputs (F6), and its `outputs` hold the `readSource` result (F5). No production source
+ * imports it.
+ */
+function importFrameType(over = {}) {
+  const seen = { sent: [], applied: [], read: [], validated: [] };
+  const statuses = over.statuses ?? {};
+  const single = (name, answer) => ({
+    async run(context, files) {
+      seen.read.push(name);
+      return await answer(context, files);
+    },
+  });
+  return {
+    seen,
+    definition: {
+      type: FRAME_IMPORT_TYPE,
+      dataKey: 'devices',
+      steps: [
+        'selectStale',
+        'fetchFromApi',
+        'updateEntityCache',
+        'validateRows',
+      ],
+      before: ['readSource'],
+      resultStep: 'validateRows',
+      splitItems: async (files) => {
+        const file = await files.result('readSource', 0);
+        const candidates =
+          file?.success[0]?.['upload.csv']?.['candidates'] ?? [];
+        return candidates.map((row) => ({ [row.deviceId]: { row: row.row } }));
+      },
+      handlers: {
+        readSource: single(
+          'readSource',
+          over.readSource ??
+            (() => ({
+              success: [
+                {
+                  'upload.csv': {
+                    candidates: [
+                      { deviceId: 'dev-1', row: 2 },
+                      { deviceId: 'dev-2', row: 3 },
+                    ],
+                  },
+                },
+              ],
+              failure: [],
+            })),
+        ),
+        selectStale: {
+          rounds: (items) => (items.length === 0 ? [] : [items]),
+          async sendRound(group) {
+            const success = group.map((item) => {
+              const id = Object.keys(item)[0];
+              return { [id]: { stale: statuses[id] === true } };
+            });
+            return { success, failure: [] };
+          },
+        },
+        fetchFromApi: {
+          input: 'selectStale',
+          pick: (value) => value['stale'] === true,
+          rounds: (items) => (items.length === 0 ? [] : [items]),
+          async sendRound(group) {
+            const success = group.map((item) => {
+              const id = Object.keys(item)[0];
+              seen.sent.push(id);
+              return { [id]: { currentValue: `google-${id}` } };
+            });
+            return { success, failure: [] };
+          },
+        },
+        updateEntityCache: {
+          input: 'fetchFromApi',
+          async apply(success) {
+            const applied = success.map((item) => {
+              const id = Object.keys(item)[0];
+              seen.applied.push(id);
+              return { [id]: { cached: true } };
+            });
+            return { success: applied, failure: [] };
+          },
+        },
+        validateRows: {
+          rounds: (items) => (items.length === 0 ? [] : [items]),
+          async sendRound(group, context) {
+            // F3: the read failures of the earlier step of this batch.
+            const read = await context.result('fetchFromApi');
+            seen.validated.push(read === null ? null : read.success.length);
+            const success = group.map((item) => {
+              const id = Object.keys(item)[0];
+              const proposes = over.proposes?.(id) ?? true;
+              return { [id]: { row: item[id]['row'], proposes } };
+            });
+            return { success, failure: [] };
+          },
+        },
+      },
+      outputs: (context) => {
+        const source = context.stepResults.get('readSource');
+        const rows = context.stepResults.get('validateRows');
+        return {
+          counts: {
+            rows: source?.success.length ?? 0,
+            proposed: rows?.success.length ?? 0,
+            rejected: rows?.failure.length ?? 0,
+          },
+          refusal: source?.failure.length
+            ? (Object.values(source.failure[0])[0]?.['code'] ?? null)
+            : null,
+        };
+      },
+      status: (arrays, outputs) => {
+        const counts = outputs['counts'] ?? {};
+        return (counts['proposed'] ?? 0) === 0 && (counts['rejected'] ?? 0) > 0
+          ? 'completed-with-errors'
+          : 'completed';
+      },
+      ...(over.stepIndex === undefined ? {} : { stepIndex: over.stepIndex }),
+    },
+  };
+}
+
+/** An import-shaped run: the job row, its jobConfig with an empty item list, and the frame. */
+async function importScenario(over = {}) {
+  const jobId = randomUUID();
+  const customerId = 'C0importfixture1';
+  const correlationId = randomUUID();
+  const batchSize = over.batchSize ?? 2;
+  const fixture = over.type ?? importFrameType(over);
+  const database = fakeDatabase([
+    {
+      jobId,
+      customerId,
+      type: FRAME_IMPORT_TYPE,
+      batchSize,
+    },
+  ]);
+  const store = await createJobFileStore({ location });
+  const frame = new JobStepFrame({
+    database,
+    store,
+    types: new Map([[FRAME_IMPORT_TYPE, fixture.definition]]),
+  });
+  await store.writeJson(
+    `${jobId}/jobConfig.json`,
+    {
+      type: FRAME_IMPORT_TYPE,
+      createdBy: 'import-fixture',
+      createdOn: new Date().toISOString(),
+      options: over.options ?? { mode: 'sync-changes' },
+      data: { devices: [] },
+      jobId,
+      customerId,
+      batchSize,
+      correlationId,
+    },
+    1_000_000,
+  );
+  return {
+    jobId,
+    customerId,
+    correlationId,
+    fixture,
+    database,
+    store,
+    frame,
+    base: { customerId, jobId, correlationId },
+  };
+}
+
+test('F1: splitItems supplies the items of a type whose jobConfig data is empty', async () => {
+  const run = await importScenario();
+  const { executionId } = await beginRun(run);
+  // The single `before` step runs first and writes the file that `splitItems` reads.
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  const answer = await splitRun(run, executionId);
+  assert.deepEqual(answer.batches, [0]);
+  assert.deepEqual(answer.steps, [
+    'selectStale',
+    'fetchFromApi',
+    'updateEntityCache',
+    'validateRows',
+  ]);
+  // The batch file of `selectStale`, the data step, holds the two candidate items in file order.
+  const file = await run.store.readJson(
+    batchPath(run.jobId, executionId, 'selectStale', 0),
+    1_000_000,
+  );
+  assert.deepEqual(file, {
+    batch: 0,
+    devices: [{ 'dev-1': { row: 2 } }, { 'dev-2': { row: 3 } }],
+  });
+});
+
+test('F1: splitItems refuses an item that is not one keyed object', async () => {
+  const fixture = importFrameType();
+  fixture.definition.splitItems = () => [
+    { 'dev-1': { row: 2 }, 'dev-2': { row: 3 } },
+  ];
+  const run = await importScenario({ type: fixture });
+  const { executionId } = await beginRun(run);
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  assert.deepEqual(await refusal(splitRun(run, executionId)), {
+    statusCode: 409,
+    code: 'job-config-mismatch',
+  });
+});
+
+test('F2: fetchFromApi sends the picked items of selectStale only', async () => {
+  const run = await importScenario({
+    statuses: { 'dev-1': true, 'dev-2': true },
+  });
+  const { executionId } = await beginRun(run);
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'selectStale', 0, 0);
+  await batchCall(run, executionId, 'fetchFromApi', 0, 0);
+  // Both candidate rows are stale, so both are sent.
+  assert.deepEqual(run.fixture.seen.sent, ['dev-1', 'dev-2']);
+});
+
+test('F2: a filtered step answers its picked items and succeeds', async () => {
+  // Card 9b F2 sends only the picked items, so the step's answer covers fewer items than its batch
+  // holds. The card's migration relaxes the batch count rule, and the frame keeps coverage of the
+  // picked items (eng-lead ruling 2026-12-14).
+  const run = await importScenario({ statuses: { 'dev-1': true } });
+  const { executionId } = await beginRun(run);
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'selectStale', 0, 0);
+  // Two candidates in batch 0, one of them stale, so the answer holds one entry of two.
+  assert.deepEqual(await batchCall(run, executionId, 'fetchFromApi', 0, 0), {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 0,
+  });
+  assert.deepEqual(run.fixture.seen.sent, ['dev-1']);
+});
+
+test('F2: a filtered step that answers more than its pick is refused', async () => {
+  const fixture = importFrameType({ statuses: { 'dev-1': true } });
+  // The pick sends dev-1 only, and the handler answers both candidates.
+  fixture.definition.handlers.fetchFromApi.sendRound = async () => ({
+    success: [
+      { 'dev-1': { currentValue: 'google-dev-1' } },
+      { 'dev-2': { currentValue: 'google-dev-2' } },
+    ],
+    failure: [],
+  });
+  const run = await importScenario({
+    type: fixture,
+    statuses: { 'dev-1': true },
+  });
+  const { executionId } = await beginRun(run);
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'selectStale', 0, 0);
+  assert.deepEqual(
+    await refusal(batchCall(run, executionId, 'fetchFromApi', 0, 0)),
+    { statusCode: 409, code: 'step-output-mismatch' },
+  );
+});
+
+test('F2: an unfiltered step that answers fewer items than its batch is refused', async () => {
+  const fixture = importFrameType();
+  // `selectStale` has no input, so it must answer every batch item. It drops dev-2.
+  fixture.definition.handlers.selectStale.sendRound = async () => ({
+    success: [{ 'dev-1': { stale: false } }],
+    failure: [],
+  });
+  const run = await importScenario({ type: fixture });
+  const { executionId } = await beginRun(run);
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  await splitRun(run, executionId);
+  assert.deepEqual(
+    await refusal(batchCall(run, executionId, 'selectStale', 0, 0)),
+    { statusCode: 409, code: 'step-output-mismatch' },
+  );
+});
+
+test('F2: an external step with an input and no file refuses step-input-missing', async () => {
+  const run = await importScenario({ statuses: { 'dev-1': true } });
+  const { executionId } = await beginRun(run);
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  await splitRun(run, executionId);
+  // `selectStale` never ran, so its batchResults file does not exist.
+  assert.deepEqual(
+    await refusal(batchCall(run, executionId, 'fetchFromApi', 0, 0)),
+    {
+      statusCode: 409,
+      code: 'step-input-missing',
+    },
+  );
+});
+
+test('F3: context.result answers the batchResults of an earlier step of the batch', async () => {
+  const run = await importScenario({
+    statuses: { 'dev-1': true, 'dev-2': true },
+  });
+  const { executionId } = await beginRun(run);
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'selectStale', 0, 0);
+  await batchCall(run, executionId, 'fetchFromApi', 0, 0);
+  await batchCall(run, executionId, 'updateEntityCache', 0, 0);
+  await batchCall(run, executionId, 'validateRows', 0, 0);
+  assert.deepEqual(run.fixture.seen.validated, [2]);
+});
+
+test('F7: finalize writes the step index of the result batches before results.json', async () => {
+  const fixture = importFrameType({
+    stepIndex: (context) => ({
+      batches: (context.resultBatches ?? []).map(
+        (batch) => batch.success.length,
+      ),
+    }),
+  });
+  const run = await importScenario({
+    type: fixture,
+    statuses: { 'dev-1': true, 'dev-2': true },
+  });
+  const { executionId } = await beginRun(run);
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'selectStale', 0, 0);
+  await batchCall(run, executionId, 'fetchFromApi', 0, 0);
+  await batchCall(run, executionId, 'updateEntityCache', 0, 0);
+  await batchCall(run, executionId, 'validateRows', 0, 0);
+  const done = await finalizeRun(run, executionId);
+  assert.equal(done.status, 'completed');
+  assert.deepEqual(
+    await run.store.readJson(
+      stepIndexPath(run.jobId, executionId, 'validateRows'),
+      1_000_000,
+    ),
+    { batches: [2] },
+  );
+});
+
+test('F7: finalize keeps an existing step index file without failing', async () => {
+  const fixture = importFrameType({
+    stepIndex: () => ({ written: true }),
+  });
+  const run = await importScenario({
+    type: fixture,
+    statuses: { 'dev-1': true, 'dev-2': true },
+  });
+  const { executionId } = await beginRun(run);
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'selectStale', 0, 0);
+  await batchCall(run, executionId, 'fetchFromApi', 0, 0);
+  await batchCall(run, executionId, 'updateEntityCache', 0, 0);
+  await batchCall(run, executionId, 'validateRows', 0, 0);
+  await run.store.writeJson(
+    stepIndexPath(run.jobId, executionId, 'validateRows'),
+    { kept: true },
+    1_000_000,
+  );
+  const done = await finalizeRun(run, executionId);
+  assert.equal(done.status, 'completed');
+  assert.deepEqual(
+    await run.store.readJson(
+      stepIndexPath(run.jobId, executionId, 'validateRows'),
+      1_000_000,
+    ),
+    { kept: true },
+  );
+});
+
+test('F4: a refused before step writes no batch and ends the execution failed', async () => {
+  const run = await importScenario({
+    readSource: () => ({
+      success: [],
+      failure: [
+        {
+          'upload.csv': {
+            error: 'header-refused',
+            code: 'header-refused',
+            text: 'The file holds no header row. Export the template and import it again.',
+          },
+        },
+      ],
+    }),
+  });
+  const { executionId } = await beginRun(run);
+  // The refusal comes from the single `before` step, which runs before `split`. A single step
+  // answers `succeeded` to the call either way, because the frame records its business answer in
+  // the file and `finalize` reads it.
+  assert.deepEqual(await batchCall(run, executionId, 'readSource', 0, 0), {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 1,
+  });
+  const answer = await splitRun(run, executionId);
+  assert.deepEqual(answer, { batches: [], steps: [], tail: [], after: [] });
+  assert.equal(
+    await run.store.exists(batchPath(run.jobId, executionId, 'selectStale', 0)),
+    false,
+  );
+  const done = await finalizeRun(run, executionId);
+  // The refusal code is not a job failure code, so the row records `interrupted` (F4).
+  assert.equal(done.status, 'failed');
+  const file = await run.store.readJson(
+    resultsPath(run.jobId, executionId),
+    1_000_000,
+  );
+  assert.equal(file.outputs.refusal, 'header-refused');
+  assert.equal(file.failureCode, 'interrupted');
+});
+
+test('R3: a real parser refusal keeps its code and text through frame finalization', async () => {
+  const definition = importJobType({
+    database: {
+      async query() {
+        throw new Error('The parser refusal must not reach the database.');
+      },
+    },
+    cipher: {
+      open: () => {
+        throw new Error('The parser refusal must not open a credential.');
+      },
+    },
+    orgUnits: { readOrgUnitTree: async () => [] },
+    reader: { deviceStates: async () => [] },
+    cache: {
+      setRecords: async () => undefined,
+      remove: async () => undefined,
+      increment: async () => undefined,
+      publish: async () => undefined,
+    },
+  });
+  const run = await importScenario({
+    type: { definition },
+    options: {
+      mode: 'sync-changes',
+      statusPermissions: [],
+      source: { type: 'csv', name: 'upload.csv' },
+    },
+  });
+  const writer = createCsvWriter();
+  const text =
+    writer.start() +
+    writer.row(DEVICE_EDIT_TEMPLATE_COLUMNS.map((column) => column.header)) +
+    'dev-a\n';
+  await run.store.write(
+    uploadPath(run.jobId),
+    [Buffer.from(text, 'utf8')],
+    1 << 20,
+  );
+  const { executionId } = await beginRun(run);
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  const split = await splitRun(run, executionId);
+  assert.deepEqual(split, { batches: [], steps: [], tail: [], after: [] });
+  const done = await finalizeRun(run, executionId);
+  assert.equal(done.status, 'failed');
+  const file = await run.store.readJson(
+    resultsPath(run.jobId, executionId),
+    1_000_000,
+  );
+  assert.deepEqual(file.outputs.refusal, {
+    code: 'ragged-record',
+    text: deviceImportRefusalText('ragged-record'),
+  });
+});
+
+test('F5: outputs hold the batchResults of the before step', async () => {
+  const run = await importScenario({
+    statuses: { 'dev-1': true, 'dev-2': true },
+  });
+  const { executionId } = await beginRun(run);
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'selectStale', 0, 0);
+  await batchCall(run, executionId, 'fetchFromApi', 0, 0);
+  await batchCall(run, executionId, 'updateEntityCache', 0, 0);
+  await batchCall(run, executionId, 'validateRows', 0, 0);
+  const done = await finalizeRun(run, executionId);
+  assert.equal(done.status, 'completed');
+  const file = await run.store.readJson(
+    resultsPath(run.jobId, executionId),
+    1_000_000,
+  );
+  // One success entry of `readSource` reaches the outputs (F5).
+  assert.equal(file.outputs.counts.rows, 1);
+  assert.equal(file.outputs.counts.proposed, 2);
+  assert.equal(file.outputs.refusal, null);
+});
+
+test('F6: the status hook answers completed-with-errors for a file whose rows all reject', async () => {
+  const fixture = importFrameType({
+    statuses: { 'dev-1': true, 'dev-2': true },
+  });
+  fixture.definition.handlers.validateRows.sendRound = async (group) => ({
+    success: [],
+    failure: group.map((item) => {
+      const id = Object.keys(item)[0];
+      return { [id]: { error: 'row-rejected' } };
+    }),
+  });
+  const run = await importScenario({
+    type: fixture,
+    statuses: { 'dev-1': true, 'dev-2': true },
+  });
+  const { executionId } = await beginRun(run);
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'selectStale', 0, 0);
+  await batchCall(run, executionId, 'fetchFromApi', 0, 0);
+  await batchCall(run, executionId, 'updateEntityCache', 0, 0);
+  await batchCall(run, executionId, 'validateRows', 0, 0);
+  // `results.json` is written before the summary. The card's migration lets a
+  // completed-with-errors execution hold success 0 and a non-zero failure count (eng-lead ruling
+  // 2026-12-14), so the summary records the hook's answer.
+  const done = await finalizeRun(run, executionId);
+  assert.equal(done.status, 'completed-with-errors');
+  const file = await run.store.readJson(
+    resultsPath(run.jobId, executionId),
+    1_000_000,
+  );
+  // The hook names the status from the type counts: no row proposes and a row rejects.
+  assert.equal(file.status, 'completed-with-errors');
+  const execution = run.database.stateOf(executionId);
+  assert.equal(execution.status, 'completed-with-errors');
+  assert.equal(execution.successCount, 0);
+  assert.equal(execution.failureCount, 2);
+});
+
+test('F6: a cancel keeps cancelled and the hook answers nothing', async () => {
+  const run = await importScenario({
+    statuses: { 'dev-1': true, 'dev-2': true },
+  });
+  const { executionId } = await beginRun(run);
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'selectStale', 0, 0);
+  run.database.stateOf(executionId).cancelRequested = true;
+  await batchCall(run, executionId, 'fetchFromApi', 0, 0);
+  // The type hook never answers for a cancelled execution, and the frame keeps the lead's status.
+  const step = run.database
+    .stateOf(executionId)
+    .steps.find((entry) => entry.name === 'fetchFromApi');
+  assert.equal(step.status, 'running');
+});
+
+test('begin passes the request trigger to cc.begin_job_execution, default start', async () => {
+  const run = await scenario();
+  await beginRun(run, 'kestra-trigger-default');
+  const [call] = run.database.calls.filter(
+    (entry) => entry.name === 'begin_job_execution',
+  );
+  assert.equal(call.values[2], 'start');
+
+  const scheduled = await scenario();
+  const answer = await scheduled.frame.run(
+    {
+      step: 'begin',
+      ...scheduled.base,
+      kestraExecutionId: 'kestra-trigger-schedule',
+      trigger: 'schedule',
+    },
+    signal(),
+  );
+  assert.equal(answer.number, 1);
+  const [scheduledCall] = scheduled.database.calls.filter(
+    (entry) => entry.name === 'begin_job_execution',
+  );
+  assert.equal(scheduledCall.values[2], 'schedule');
+});
+
+test('Ruling 7: a refused begin writes failed results, records the summary, and runs no step', async () => {
+  const run = await scenario();
+  run.database.refuseBeginPermission();
+  const kestraExecutionId = 'kestra-refused-1';
+  const first = await beginRun(run, kestraExecutionId);
+  assert.deepEqual(first, {
+    executionId: first.executionId,
+    number: 1,
+    head: [],
+    before: [],
+  });
+  assert.equal(run.database.countOf('start_job_execution_step'), 0);
+  assert.equal(run.database.countOf('finalize_job_execution'), 1);
+  const finalizeCall = run.database.calls.find(
+    (entry) => entry.name === 'finalize_job_execution',
+  );
+  assert.deepEqual(finalizeCall.values, [
+    run.customerId,
+    first.executionId,
+    'failed',
+    0,
+    run.items.length,
+    'permission-changed',
+  ]);
+  const state = run.database.stateOf(first.executionId);
+  assert.equal(state.status, 'failed');
+  assert.equal(state.failure, 'permission-changed');
+  assert.equal(state.failureCount, run.items.length);
+  assert.deepEqual(run.spy.sent, []);
+  assert.deepEqual(run.spy.applied, []);
+  const file = await run.store.readJson(
+    resultsPath(run.jobId, first.executionId),
+    JOB_RESULTS_MAX_BYTES,
+  );
+  assert.equal(file.status, 'failed');
+  assert.equal(file.failureCode, 'permission-changed');
+  assert.deepEqual(file.success, []);
+  assert.deepEqual(
+    file.failure,
+    run.ids.map((id) => ({ [id]: { error: 'permission-changed' } })),
+  );
+  const dataStep = run.definition.steps[0];
+  assert.equal(
+    await run.store.exists(
+      batchPath(run.jobId, first.executionId, dataStep, 0),
+    ),
+    false,
+  );
+
+  const retry = await beginRun(run, kestraExecutionId);
+  assert.deepEqual(retry, first);
+  assert.equal(run.database.countOf('start_job_execution_step'), 0);
+  assert.equal(run.database.countOf('finalize_job_execution'), 2);
+  assert.deepEqual(
+    await run.store.readJson(
+      resultsPath(run.jobId, first.executionId),
+      JOB_RESULTS_MAX_BYTES,
+    ),
+    file,
+  );
+});
+
+test('Ruling 2: scheduleClaim calls cc.claim_job_schedule_run and maps the answer and refusal', async () => {
+  const run = await scenario();
+  const scheduleId = '11111111-1111-4111-8111-111111111111';
+  let received;
+  run.database.onClaim((values) => {
+    received = values;
+    return { run: false, reason: 'overlap' };
+  });
+  const claim = {
+    step: 'scheduleClaim',
+    customerId: run.customerId,
+    jobId: run.jobId,
+    scheduleId,
+    kestraExecutionId: 'kestra-claim-1',
+    dueAt: '2026-12-15T02:00:00-05:00',
+  };
+  assert.deepEqual(await run.frame.run(claim, new AbortController().signal), {
+    run: false,
+    reason: 'overlap',
+  });
+  assert.deepEqual(received, [
+    run.customerId,
+    run.jobId,
+    scheduleId,
+    'kestra-claim-1',
+    '2026-12-15T02:00:00-05:00',
+  ]);
+
+  run.database.onClaim(() => ({ run: true }));
+  assert.deepEqual(await run.frame.run(claim, new AbortController().signal), {
+    run: true,
+  });
+
+  run.database.claimError('22023');
+  assert.deepEqual(
+    await refusal(run.frame.run(claim, new AbortController().signal)),
+    {
+      statusCode: 409,
+      code: 'job-state-refused',
+    },
+  );
+  run.database.claimError('22007');
+  assert.deepEqual(
+    await refusal(run.frame.run(claim, new AbortController().signal)),
+    {
+      statusCode: 400,
+      code: 'invalid-payload',
+    },
+  );
+  run.database.claimError(null);
+});
+
+test('Ruling 7: split of a terminal execution answers an empty plan and writes no file', async () => {
+  const run = await scenario();
+  const { executionId } = await beginRun(run);
+  run.database.stateOf(executionId).status = 'failed';
+  const batchesBefore = run.database.countOf('start_job_execution_step');
+  assert.deepEqual(await splitRun(run, executionId), {
+    batches: [],
+    steps: [],
+    tail: [],
+    after: [],
+  });
+  assert.equal(run.database.countOf('start_job_execution_step'), batchesBefore);
+  assert.equal(
+    await run.store.exists(
+      batchPath(run.jobId, executionId, run.definition.steps[0], 0),
+    ),
+    false,
   );
 });
 

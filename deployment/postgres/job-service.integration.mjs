@@ -224,14 +224,6 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
   };
   const calls = [];
   const orchestration = {
-    startUserAttributeUpdate: async (input) => {
-      calls.push({ name: 'startUserAttributeUpdate', input });
-      return `execution-${randomUUID()}`;
-    },
-    startUserAttributeReconcile: async (input) => {
-      calls.push({ name: 'startUserAttributeReconcile', input });
-      return `execution-${randomUUID()}`;
-    },
     startDeviceUpdateReconcile: async (input) => {
       calls.push({ name: 'startDeviceUpdateReconcile', input });
       return `execution-${randomUUID()}`;
@@ -352,6 +344,30 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
     return { jobId, displayId: created.displayId };
   };
   /**
+   * One typed value job created through the job model (slice 8b). No legacy admission exists on
+   * JobService, and the legacy value flow is removed.
+   */
+  const valueJob = async () => {
+    const jobId = randomUUID();
+    const created = await result(
+      `SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS result`,
+      [
+        owner,
+        1,
+        customer,
+        jobId,
+        'userAttributeUpdate',
+        'job_execution',
+        1,
+        null,
+        randomUUID(),
+        null,
+        null,
+      ],
+    );
+    return { jobId, displayId: created.displayId };
+  };
+  /**
    * The batch columns of one header, so its relay row carries a batch. The header holds the count
    * from card B10e on, and the relay reads it from the publication element (design section 3.6).
    */
@@ -368,10 +384,11 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
     await quiet();
 
     await check(
-      'a typed category job takes no legacy admission and starts no legacy category flow',
+      'a typed category job takes no legacy admission and no legacy user-write flow exists',
       async () => {
         const job = await categoryJob();
-        assert.equal(await service.admit(customer), false);
+        assert.equal('admit' in service, false);
+        assert.equal('admitLocked' in service, false);
         assert.equal(
           calls.some((call) => call.input?.jobId === job.jobId),
           false,
@@ -379,21 +396,30 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
         );
         assert.equal((await jobRow(job.jobId)).status, 'accepted');
         assert.equal('startUserSchemaChange' in orchestration, false);
+        assert.equal('startUserAttributeUpdate' in orchestration, false);
+        assert.equal('startUserAttributeReconcile' in orchestration, false);
       },
     );
 
     await check(
-      'a tick leaves a typed category job outside the legacy batch start',
+      'a tick leaves typed category and value jobs outside the legacy batch start',
       async () => {
         await quiet();
-        const job = await categoryJob();
+        const category = await categoryJob();
+        const value = await valueJob();
         await batchService().tick();
         assert.equal(
-          calls.some((call) => call.input?.jobId === job.jobId),
+          calls.some(
+            (call) =>
+              call.input?.jobId === category.jobId ||
+              call.input?.jobId === value.jobId,
+          ),
           false,
           JSON.stringify(calls),
         );
-        assert.equal((await jobRow(job.jobId)).status, 'accepted');
+        assert.equal((await jobRow(category.jobId)).status, 'accepted');
+        assert.equal((await jobRow(value.jobId)).status, 'accepted');
+        assert.match(value.displayId, /^UAT-[0-9]+$/);
       },
     );
 

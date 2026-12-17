@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import {
   deviceSelectionSpecSchema,
@@ -14,9 +17,13 @@ import {
   editPreviewInput,
   editPreviewTargets,
   manifestDigest,
+  previewFreezeSummary,
   previewInput,
   previewTargets,
+  staleDeviceIds,
 } from './device-updates.ts';
+import { DevicePreviewFiles } from './device-preview-files.ts';
+import { UserPreviewFiles } from '../users/user-preview-files.ts';
 import {
   parseIntCursor,
   previewTargetRow,
@@ -80,6 +87,96 @@ const location = (mode, value) =>
   value === undefined
     ? { field: 'annotatedLocation', mode }
     : { field: 'annotatedLocation', mode, value };
+/** An in-memory slice 8a store for the preview file class. */
+function memoryPreviewStore() {
+  const summaries = new Map();
+  const targets = new Map();
+  const keyOf = (id, ordinal) => `${id}/${ordinal}`;
+  const store = {
+    summaries,
+    targets,
+    async writeSummary(id, value) {
+      if (summaries.has(id)) throw new Error('The preview summary exists.');
+      summaries.set(id, JSON.parse(JSON.stringify(value)));
+    },
+    async readSummary(id) {
+      return summaries.get(id) ?? null;
+    },
+    async writeTargets(id, ordinal, value) {
+      if (targets.has(keyOf(id, ordinal)))
+        throw new Error('The preview target file exists.');
+      targets.set(keyOf(id, ordinal), JSON.parse(JSON.stringify(value)));
+    },
+    async readTargets(id, ordinal) {
+      return targets.get(keyOf(id, ordinal)) ?? null;
+    },
+    async writeJson(id, name, value, maximumBytes) {
+      if (!Number.isSafeInteger(maximumBytes))
+        throw new Error('The preview target file needs a byte bound.');
+      if (name === 'summary.json') return this.writeSummary(id, value);
+      const match = /^targets(\d+)\.json$/.exec(name);
+      if (!match) throw new Error('The preview file name is invalid.');
+      return this.writeTargets(id, Number(match[1]), value);
+    },
+    async readJson(id, name, maximumBytes) {
+      if (!Number.isSafeInteger(maximumBytes))
+        throw new Error('The preview target file needs a byte bound.');
+      if (name === 'summary.json') return this.readSummary(id);
+      const match = /^targets(\d+)\.json$/.exec(name);
+      if (!match) throw new Error('The preview file name is invalid.');
+      return this.readTargets(id, Number(match[1]));
+    },
+  };
+  return { store, previews: new DevicePreviewFiles(store) };
+}
+const unusedJobStart = {
+  async start() {
+    throw new Error('No job starts in this unit test.');
+  },
+};
+const cacheOf = (get = async () => selectionJson) => ({
+  get,
+  addMembers: async () => [],
+  removeMembers: async () => undefined,
+});
+const previewOptions = (previews = memoryPreviewStore().previews) => ({
+  previews,
+  jobStart: unusedJobStart,
+});
+const digestOf = () => 'a'.repeat(64);
+const previewId = '33333333-3333-4333-8333-333333333333';
+/** Write one preview summary and its targets into a fresh in-memory store. */
+async function seedPreview(targets, extra = {}, seeded = memoryPreviewStore()) {
+  const summary = previewFreezeSummary({
+    action: 'annotated-location',
+    actionVersion: 3,
+    deprovisionReason: null,
+    changes: [
+      { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
+    ],
+    fieldChanges: targets.reduce(
+      (count, target) =>
+        count +
+        (target.fields ?? []).filter(
+          (field) => field.disposition === 'eligible',
+        ).length,
+      0,
+    ),
+    targets,
+    digest: manifestDigest(targets),
+    displayId: 'PV-001',
+    preparedAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + 600_000).toISOString(),
+    createdBy: actor,
+    permissionVersion: 1,
+    customerId: customer,
+    generation: 1,
+    refreshJobId: null,
+    ...extra,
+  });
+  const written = await seeded.previews.write(previewId, targets, summary);
+  return { ...seeded, written };
+}
 
 test('the preview freezes eligible, unchanged, and excluded targets', () => {
   const targets = previewTargets(
@@ -274,32 +371,32 @@ test('the version 3 digest of a fixed edit list covers a value per device', () =
   );
 });
 
-test('the targets page reads each request and baseline from its frozen row', async () => {
+test('the targets page reads each request and baseline from its frozen file', async () => {
   const reads = [];
+  const [target] = previewTargets(
+    [
+      {
+        device_id: 'd1',
+        serial_number: 'SN-1',
+        org_unit_path: '/School A',
+        asset_tag: 'AT-41',
+        removed_at: null,
+        last_entity_sync: '2026-10-23T12:00:01.000Z',
+      },
+    ],
+    [{ field: 'annotatedAssetId', mode: 'replace', value: 'AT-42' }],
+  );
+  target.fields[0].baselineValue = null;
+  target.disposition = 'conflict';
+  target.fields[0].disposition = 'conflict';
+  const { previews } = await seedPreview([target], {
+    changes: [{ field: 'annotatedAssetId', mode: 'replace', value: 'AT-42' }],
+  });
   const updates = new DeviceUpdates(
     {
       connection: {
         query: async (text, values) => {
           reads.push({ text, values });
-          if (text.includes('FROM cc.device_update_previews'))
-            return { rows: [previewRow()] };
-          if (text.includes('FROM cc.device_update_preview_targets'))
-            return {
-              rows: [
-                {
-                  ordinal: 0,
-                  device_id: 'd1',
-                  serial_number: 'SN-1',
-                  org_unit_path: '/School A',
-                  field: 'annotatedAssetId',
-                  requested_value: 'AT-42',
-                  observed_value: 'AT-41',
-                  baseline_value: null,
-                  disposition: 'conflict',
-                  exclusion_reason: null,
-                },
-              ],
-            };
           return { rows: [] };
         },
       },
@@ -307,8 +404,9 @@ test('the targets page reads each request and baseline from its frozen row', asy
         throw new Error('No write is allowed.');
       },
     },
-    { get: async () => null },
+    cacheOf(async () => null),
     unusedConfirmations,
+    previewOptions(previews),
   );
   const page = await updates.targets(session, previewId, 'conflict');
   assert.deepEqual(page, {
@@ -327,16 +425,10 @@ test('the targets page reads each request and baseline from its frozen row', asy
     ],
     nextCursor: null,
   });
-  assert.equal(
-    reads.some((read) => read.text.includes('cc.device_update_changes')),
-    false,
-    'Each row carries its own request, so the page reads no change list.',
-  );
-  assert.equal(
-    reads.find((read) => read.text.includes('cc.device_update_preview_targets'))
-      .values[1],
-    'conflict',
-    'The page filters on the frozen conflict disposition.',
+  assert.deepEqual(
+    reads,
+    [],
+    'Each row carries its own request, so the page reads no SQL preview row.',
   );
 });
 
@@ -368,14 +460,16 @@ test('a targets cursor names the ordinal and the one-based field position', () =
 test('a target row reports its own request, observation, and baseline', () => {
   assert.deepEqual(
     previewTargetRow({
-      device_id: 'd1',
-      serial_number: 'SN-1',
+      ordinal: 0,
+      deviceId: 'd1',
+      serialNumber: 'SN-1',
+      orgUnitPath: '/School A',
       field: 'annotatedLocation',
-      requested_value: 'Room 12',
-      observed_value: 'Room 1',
-      baseline_value: 'Room 1',
+      requestedValue: 'Room 12',
+      observedValue: 'Room 1',
+      baselineValue: 'Room 1',
       disposition: 'eligible',
-      exclusion_reason: null,
+      exclusionReason: null,
     }),
     {
       deviceId: 'd1',
@@ -391,14 +485,16 @@ test('a target row reports its own request, observation, and baseline', () => {
     'The approved value comes from the frozen row, not from a change list.',
   );
   const cleared = previewTargetRow({
-    device_id: 'd1',
-    serial_number: 'SN-1',
+    ordinal: 0,
+    deviceId: 'd1',
+    serialNumber: 'SN-1',
+    orgUnitPath: '/School A',
     field: 'notes',
-    requested_value: null,
-    observed_value: 'Room 1',
-    baseline_value: 'Room 1',
+    requestedValue: null,
+    observedValue: 'Room 1',
+    baselineValue: 'Room 1',
     disposition: 'conflict',
-    exclusion_reason: null,
+    exclusionReason: null,
   });
   assert.equal(cleared.approvedValue, null, 'A Clear row approves no value.');
   assert.equal(cleared.disposition, 'conflict');
@@ -504,6 +600,7 @@ test('an expired selection answers 409 selection-expired with its expiry time', 
         }),
     },
     unusedConfirmations,
+    previewOptions(),
   );
   await assert.rejects(
     updates.preview(session, current, {
@@ -529,6 +626,7 @@ test('an empty selection answers 422 nothing-selected', async () => {
     },
     { get: async () => null },
     unusedConfirmations,
+    previewOptions(),
   );
   await assert.rejects(
     updates.preview(session, current, {
@@ -592,6 +690,7 @@ test('the confirmation delegates to the write confirmer and answers its receipt'
     },
     { get: async () => null },
     confirmations,
+    previewOptions(),
   );
   const result = await updates.confirm(session, current, previewId, {
     manifestDigest: 'a'.repeat(64),
@@ -625,6 +724,7 @@ test('an existing confirmation answers the stored receipt', async () => {
         existing: true,
       }),
     },
+    previewOptions(),
   );
   const result = await updates.confirm(session, current, previewId, {
     manifestDigest: 'a'.repeat(64),
@@ -660,6 +760,7 @@ test('a selection above the 100,000 cap answers 422 selection-too-large', async 
         }),
     },
     unusedConfirmations,
+    previewOptions(),
   );
   await assert.rejects(
     updates.preview(session, current, {
@@ -684,6 +785,7 @@ test('an unknown preview answers 404 preview-not-found', async () => {
     },
     { get: async () => null },
     unusedConfirmations,
+    previewOptions(),
   );
   await assert.rejects(
     updates.previewById(session, '33333333-3333-4333-8333-333333333333'),
@@ -695,27 +797,48 @@ test('an unknown preview answers 404 preview-not-found', async () => {
   );
 });
 
-const previewId = '33333333-3333-4333-8333-333333333333';
 const jobId = '44444444-4444-4444-8444-444444444444';
 test('a preview without change rows answers no changes and its conflict count', async () => {
   let reads = 0;
+  const targets = previewTargets(
+    [
+      {
+        device_id: 'd1',
+        serial_number: 'SN-1',
+        org_unit_path: '/School A',
+        removed_at: null,
+        last_entity_sync: '2026-10-23T12:00:01.000Z',
+      },
+      {
+        device_id: 'd2',
+        serial_number: 'SN-2',
+        org_unit_path: '/School A',
+        removed_at: null,
+        last_entity_sync: '2026-10-23T12:00:01.000Z',
+      },
+      {
+        device_id: 'd3',
+        serial_number: 'SN-3',
+        org_unit_path: '/School A',
+        removed_at: null,
+        last_entity_sync: '2026-10-23T12:00:01.000Z',
+      },
+    ],
+    [{ field: 'annotatedLocation', mode: 'replace', value: 'Room 12' }],
+  );
+  for (const target of targets.slice(1)) {
+    target.fields[0].disposition = 'conflict';
+    target.disposition = 'conflict';
+  }
+  const { previews } = await seedPreview(targets, {
+    changes: null,
+    fieldChanges: 3,
+  });
   const updates = new DeviceUpdates(
     {
       connection: {
-        query: async (text) => {
+        query: async () => {
           reads += 1;
-          if (text.includes('cc.device_update_previews'))
-            return {
-              rows: [
-                previewRow({
-                  field_changes: 3,
-                  selected: 3,
-                  eligible: 1,
-                  conflicts: 2,
-                }),
-              ],
-            };
-          // An edit-list preview stores one request per row, so this join finds no change.
           return { rows: [] };
         },
       },
@@ -723,42 +846,17 @@ test('a preview without change rows answers no changes and its conflict count', 
         throw new Error('No write is allowed.');
       },
     },
-    { get: async () => null },
+    cacheOf(async () => null),
     unusedConfirmations,
+    previewOptions(previews),
   );
   const preview = await updates.previewById(session, previewId);
-  assert.equal(reads, 2, 'The answer reads the preview and its change rows.');
+  assert.equal(reads, 0, 'The answer reads the preview summary file alone.');
   assert.equal(preview.changes, null);
   assert.equal(preview.conflicts, 2);
   assert.equal(preview.fieldChanges, 3);
 });
 
-const previewRow = (extra = {}) => ({
-  preview_id: previewId,
-  display_id: 'PV-001',
-  customer_id: customer,
-  created_by: actor,
-  permission_version: 1,
-  generation: 1,
-  field_changes: 1,
-  selected: 1,
-  eligible: 1,
-  unchanged: 0,
-  excluded: 0,
-  conflicts: 0,
-  oldest_observed_at: new Date(),
-  manifest_digest: 'a'.repeat(64),
-  prepared_at: new Date(),
-  expires_at: new Date(Date.now() + 600_000),
-  job_id: null,
-  ...extra,
-});
-const manifestDocument = () => ({
-  preview: { previewId, manifestDigest: 'a'.repeat(64) },
-  targets: [],
-  requester: actor,
-  confirmer: actor,
-});
 const selectionJson = JSON.stringify({
   terms: [],
   groups: [],
@@ -767,32 +865,37 @@ const selectionJson = JSON.stringify({
   changedAt: new Date().toISOString(),
 });
 
-test('the preview create function freezes every target', async () => {
+test('the preview open function freezes every target in files', async () => {
   const calls = [];
+  const seeded = memoryPreviewStore();
   const updates = new DeviceUpdates(
     {
       connection: {
         query: async (text, values) => {
           calls.push({ text, values });
-          if (text.includes('cc.create_device_update_preview'))
+          if (text.includes('cc.open_device_preview'))
             return {
-              rows: [{ result: { outcome: 'created', preview: previewRow() } }],
+              rows: [
+                {
+                  result: {
+                    outcome: 'opened',
+                    displayId: 'PV-001',
+                    preparedAt: '2026-10-23T12:00:00.000Z',
+                    expiresAt: '2026-10-23T12:15:00.000Z',
+                  },
+                },
+              ],
             };
           return { rows: [device('d1')] };
         },
       },
-      transaction: async (run) =>
-        run({
-          query: async (text) => {
-            calls.push({ text });
-            return text.includes('INSERT INTO cc.device_update_previews')
-              ? { rows: [previewRow()] }
-              : { rows: [{}] };
-          },
-        }),
+      transaction: async () => {
+        throw new Error('No PostgreSQL preview row is written.');
+      },
     },
-    { get: async () => selectionJson },
+    cacheOf(async () => selectionJson),
     unusedConfirmations,
+    previewOptions(seeded.previews),
   );
   const result = await updates.preview(session, current, {
     ...key,
@@ -800,46 +903,61 @@ test('the preview create function freezes every target', async () => {
       { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
     ],
   });
+  const open = calls.find((call) =>
+    call.text.includes('cc.open_device_preview'),
+  );
   assert.ok(
-    calls.some((call) => call.text.includes('cc.create_device_update_preview')),
-    'The preview is created by the SECURITY DEFINER function.',
+    open,
+    'The preview open runs through the SECURITY DEFINER function.',
   );
-  const create = calls.find((call) =>
-    call.text.includes('cc.create_device_update_preview'),
-  );
+  assert.equal(open.values[3], 'annotated-location');
+  assert.equal(open.values[4], 15);
+  const frozen = seeded.store.summaries.get(result.previewId);
+  const targets = seeded.store.targets.get(`${result.previewId}/0`);
   assert.deepEqual(
-    JSON.parse(create.values[7])[0].fields,
+    targets[0].fields,
     [
       {
         field: 'annotatedLocation',
-        requested_value: 'Room 12',
-        observed_value: null,
-        baseline_value: null,
+        requestedValue: 'Room 12',
+        observedValue: null,
+        baselineValue: null,
         disposition: 'eligible',
       },
     ],
-    'The frozen target row carries its request and its baseline.',
+    'The frozen target file carries its request and its baseline.',
   );
+  assert.deepEqual(frozen.changes, [
+    { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
+  ]);
+  assert.equal(frozen.selected, 1);
+  assert.equal(frozen.eligible, 1);
+  assert.equal(frozen.stale, false);
+  assert.equal(frozen.refreshJobId, null);
   assert.equal(result.displayId, 'PV-001');
   assert.equal(result.eligible, 1);
 });
 
-test('a forbidden preview create answers 403', async () => {
+test('a forbidden preview open answers 403 and writes no file', async () => {
   const calls = [];
+  const seeded = memoryPreviewStore();
   const updates = new DeviceUpdates(
     {
       connection: {
         query: async (text) => {
           calls.push(text);
-          if (text.includes('cc.create_device_update_preview'))
+          if (text.includes('cc.open_device_preview'))
             return { rows: [{ result: { outcome: 'forbidden' } }] };
           return { rows: [device('d1')] };
         },
       },
-      transaction: async (run) => run({ query: async () => ({ rows: [{}] }) }),
+      transaction: async () => {
+        throw new Error('No file is written after a refusal.');
+      },
     },
-    { get: async () => selectionJson },
+    cacheOf(async () => selectionJson),
     unusedConfirmations,
+    previewOptions(seeded.previews),
   );
   await assert.rejects(
     updates.preview(session, current, {
@@ -851,45 +969,44 @@ test('a forbidden preview create answers 403', async () => {
       return true;
     },
   );
-  assert.match(calls.join('\n'), /cc\.create_device_update_preview/);
+  assert.match(calls.join('\n'), /cc\.open_device_preview/);
+  assert.equal(seeded.store.summaries.size, 0);
+  assert.equal(seeded.store.targets.size, 0);
 });
 
 test('a selection that resolves to no devices answers 422 nothing-selected', async () => {
+  const calls = [];
   const updates = new DeviceUpdates(
     {
       connection: {
-        query: async (text) =>
-          text.includes('cc.create_device_update_preview')
-            ? {
-                rows: [
-                  { result: { outcome: 'created', preview: previewRow() } },
-                ],
-              }
-            : { rows: [] },
+        query: async (text) => {
+          calls.push(text);
+          return { rows: [] };
+        },
       },
       transaction: async () => {
         throw new Error('No preview write is allowed.');
       },
     },
-    {
-      get: async () =>
-        JSON.stringify({
-          terms: [
-            [
-              {
-                field: 'serialNumber',
-                operator: 'startsWith',
-                value: 'ZZZ-no-device',
-              },
-            ],
+    cacheOf(async () =>
+      JSON.stringify({
+        terms: [
+          [
+            {
+              field: 'serialNumber',
+              operator: 'startsWith',
+              value: 'ZZZ-no-device',
+            },
           ],
-          groups: [],
-          additions: [],
-          exceptions: [],
-          changedAt: new Date().toISOString(),
-        }),
-    },
+        ],
+        groups: [],
+        additions: [],
+        exceptions: [],
+        changedAt: new Date().toISOString(),
+      }),
+    ),
     unusedConfirmations,
+    previewOptions(),
   );
   await assert.rejects(
     updates.preview(session, current, {
@@ -901,6 +1018,10 @@ test('a selection that resolves to no devices answers 422 nothing-selected', asy
       assert.deepEqual(error.getResponse(), { reason: 'nothing-selected' });
       return true;
     },
+  );
+  assert.equal(
+    calls.some((text) => text.includes('cc.open_device_preview')),
+    false,
   );
 });
 
@@ -1153,77 +1274,81 @@ test('a target lists one row per edit, in contract order, sorted by device ID', 
 
 test('the edit preview freezes no change list and stores every row value', async () => {
   const calls = [];
+  const seeded = memoryPreviewStore();
+  const rows = [freshRow('d1', { notes: 'Old note' })];
   const updates = new DeviceUpdates(
     {
       connection: {
         query: async (text, values) => {
           calls.push({ text, values });
-          return {
-            rows: [
-              {
-                result: {
-                  outcome: 'created',
-                  preview: previewRow({
-                    field_changes: 2,
-                    selected: 1,
-                    eligible: 1,
-                  }),
+          if (text.includes('SELECT device_id FROM cc.devices'))
+            return { rows: [{ device_id: 'd1' }] };
+          if (text.includes('SELECT device_id,serial_number')) return { rows };
+          if (text.includes('cc.open_device_preview'))
+            return {
+              rows: [
+                {
+                  result: {
+                    outcome: 'opened',
+                    displayId: 'PV-001',
+                    preparedAt: '2026-10-23T12:00:00.000Z',
+                    expiresAt: '2026-10-23T12:15:00.000Z',
+                  },
                 },
-              },
-            ],
-          };
+              ],
+            };
+          return { rows: [] };
         },
       },
       transaction: async () => {
         throw new Error('No write is allowed.');
       },
     },
-    { get: async () => null },
+    cacheOf(async () => null),
     unusedConfirmations,
+    previewOptions(seeded.previews),
   );
-  const rows = [freshRow('d1', { notes: 'Old note' })];
   const edits = [
     edit('d1', 'notes', 'replace', 'New note', 'Old note'),
     edit('d1', 'annotatedAssetId', 'replace', 'AT-9', null),
   ];
-  const preview = await updates.editPreview(session, current, { edits }, rows);
+  const preview = await updates.editPreview(session, current, { edits });
 
   assert.equal(
     preview.changes,
     null,
     'An edit preview answers no change list.',
   );
-  const [create] = calls;
-  assert.match(create.text, /cc\.create_device_update_preview/);
-  assert.equal(
-    create.values[5],
-    null,
-    'A null change list marks an edit list.',
-  );
+  const frozen = seeded.store.summaries.get(preview.previewId);
+  const targets = seeded.store.targets.get(`${preview.previewId}/0`);
+  assert.equal(frozen.changes, null, 'A null change list marks an edit list.');
+  assert.equal(frozen.selected, 1);
+  assert.equal(frozen.eligible, 1);
+  assert.equal(frozen.fieldChanges, 2);
   assert.deepEqual(
-    JSON.parse(create.values[7]),
+    targets,
     [
       {
         ordinal: 0,
-        device_id: 'd1',
-        serial_number: 'SN-d1',
-        org_unit_path: '/School A',
-        observed_at: '2026-10-23T12:00:01.000Z',
+        deviceId: 'd1',
+        serialNumber: 'SN-d1',
+        orgUnitPath: '/School A',
+        observedAt: '2026-10-23T12:00:01.000Z',
         disposition: 'eligible',
-        exclusion_reason: null,
+        exclusionReason: null,
         fields: [
           {
             field: 'annotatedAssetId',
-            requested_value: 'AT-9',
-            observed_value: null,
-            baseline_value: null,
+            requestedValue: 'AT-9',
+            observedValue: null,
+            baselineValue: null,
             disposition: 'eligible',
           },
           {
             field: 'notes',
-            requested_value: 'New note',
-            observed_value: 'Old note',
-            baseline_value: 'Old note',
+            requestedValue: 'New note',
+            observedValue: 'Old note',
+            baselineValue: 'Old note',
             disposition: 'eligible',
           },
         ],
@@ -1232,43 +1357,59 @@ test('the edit preview freezes no change list and stores every row value', async
     'Every row stores its request, its observation, and its baseline.',
   );
   assert.equal(
-    create.values[6],
+    frozen.manifestDigest,
     manifestDigest(editPreviewTargets(rows, edits)),
     'The digest covers the edit-list targets.',
+  );
+  assert.equal(
+    calls.some(
+      (call) =>
+        call.text.includes('cc.open_device_preview') &&
+        call.values[3] === 'annotated-location',
+    ),
+    true,
+    'The edit preview opens one display number without storing a row.',
   );
 });
 
 test('a conflict preview is created, and only confirmation refuses it', async () => {
+  const seeded = memoryPreviewStore();
+  const rows = [freshRow('d1', { notes: 'Someone else' })];
   const updates = new DeviceUpdates(
     {
       connection: {
-        query: async () => ({
-          rows: [
-            {
-              result: {
-                outcome: 'created',
-                preview: previewRow({
-                  conflicts: 1,
-                  eligible: 0,
-                  field_changes: 0,
-                }),
-              },
-            },
-          ],
-        }),
+        query: async (text) => {
+          if (text.includes('SELECT device_id FROM cc.devices'))
+            return { rows: [{ device_id: 'd1' }] };
+          if (text.includes('SELECT device_id,serial_number')) return { rows };
+          if (text.includes('cc.open_device_preview'))
+            return {
+              rows: [
+                {
+                  result: {
+                    outcome: 'opened',
+                    displayId: 'PV-001',
+                    preparedAt: '2026-10-23T12:00:00.000Z',
+                    expiresAt: '2026-10-23T12:15:00.000Z',
+                  },
+                },
+              ],
+            };
+          return { rows: [] };
+        },
       },
       transaction: async () => ({}),
     },
-    { get: async () => null },
+    cacheOf(async () => null),
     unusedConfirmations,
+    previewOptions(seeded.previews),
   );
-  const preview = await updates.editPreview(
-    session,
-    current,
-    { edits: [edit('d1', 'notes', 'replace', 'New', 'Stale')] },
-    [freshRow('d1', { notes: 'Someone else' })],
-  );
+  const preview = await updates.editPreview(session, current, {
+    edits: [edit('d1', 'notes', 'replace', 'New', 'Stale')],
+  });
   assert.equal(preview.conflicts, 1);
+  assert.equal(preview.eligible, 0);
+  assert.equal(preview.fieldChanges, 0);
 });
 
 test('the edit preview input answers the first refusal with its field label', () => {
@@ -1329,41 +1470,62 @@ const assetPageRow = (deviceId, requested, extra = {}) => ({
   ...extra,
 });
 
+/** One target file record for a single-field page row. */
+const targetOfPageRow = (row) => ({
+  ordinal: row.ordinal,
+  deviceId: row.device_id,
+  serialNumber: row.serial_number,
+  orgUnitPath: row.org_unit_path,
+  observedAt: null,
+  disposition: row.disposition,
+  exclusionReason: row.exclusion_reason ?? null,
+  fields: [
+    {
+      field: row.field,
+      requestedValue: row.requested_value,
+      observedValue: row.observed_value,
+      baselineValue: row.baseline_value,
+      disposition: row.disposition,
+    },
+  ],
+});
+
 /** The targets read with the duplicate lookup of addendum section 6. */
-function duplicateUpdates({ page, previewTags, holders }) {
+async function duplicateUpdates({ page, frozen = page, holders }) {
   const calls = [];
+  const { previews } = await seedPreview(frozen.map(targetOfPageRow));
   const updates = new DeviceUpdates(
     {
       connection: {
         query: async (text, values) => {
           calls.push({ text, values });
-          if (text.includes('FROM cc.device_update_previews'))
-            return { rows: [previewRow()] };
-          if (text.includes("AND f.field='annotatedAssetId'"))
-            return { rows: previewTags };
           if (text.includes('d.asset_tag=ANY')) return { rows: holders };
           return { rows: page };
         },
       },
       transaction: async () => ({}),
     },
-    { get: async () => null },
+    cacheOf(async () => null),
     unusedConfirmations,
+    previewOptions(previews),
   );
   return { updates, calls };
 }
 
-const duplicatesOf = async (harness) =>
+const duplicatesOf = async (harness, limit = 100) =>
   (
-    await harness.updates.targets(session, previewId, undefined, undefined, 100)
+    await harness.updates.targets(
+      session,
+      previewId,
+      undefined,
+      undefined,
+      limit,
+    )
   ).targets.map((target) => [target.deviceId, target.duplicateSerialNumber]);
 
 test('a request equal to another device Asset tag names that serial number', async () => {
-  const harness = duplicateUpdates({
+  const harness = await duplicateUpdates({
     page: [assetPageRow('d1', 'AT-2')],
-    previewTags: [
-      { device_id: 'd1', serial_number: 'SN-d1', requested_value: 'AT-2' },
-    ],
     holders: [{ asset_tag: 'AT-2', device_id: 'd3', serial_number: 'SN-d3' }],
   });
   assert.deepEqual(await duplicatesOf(harness), [['d1', 'SN-d3']]);
@@ -1375,12 +1537,8 @@ test('a request equal to another device Asset tag names that serial number', asy
 });
 
 test('a swap of two Asset tags names no device', async () => {
-  const harness = duplicateUpdates({
+  const harness = await duplicateUpdates({
     page: [assetPageRow('d1', 'AT-2'), assetPageRow('d2', 'AT-1')],
-    previewTags: [
-      { device_id: 'd1', serial_number: 'SN-d1', requested_value: 'AT-2' },
-      { device_id: 'd2', serial_number: 'SN-d2', requested_value: 'AT-1' },
-    ],
     holders: [
       { asset_tag: 'AT-1', device_id: 'd1', serial_number: 'SN-d1' },
       { asset_tag: 'AT-2', device_id: 'd2', serial_number: 'SN-d2' },
@@ -1393,24 +1551,21 @@ test('a swap of two Asset tags names no device', async () => {
 });
 
 test('a device that this preview moves to another tag holds no duplicate', async () => {
-  const harness = duplicateUpdates({
+  const harness = await duplicateUpdates({
     page: [assetPageRow('d1', 'AT-2')],
-    previewTags: [
-      { device_id: 'd1', serial_number: 'SN-d1', requested_value: 'AT-2' },
-      { device_id: 'd2', serial_number: 'SN-d2', requested_value: 'AT-9' },
-    ],
+    frozen: [assetPageRow('d1', 'AT-2'), assetPageRow('d2', 'AT-9')],
     holders: [{ asset_tag: 'AT-2', device_id: 'd2', serial_number: 'SN-d2' }],
   });
-  assert.deepEqual(await duplicatesOf(harness), [['d1', null]]);
+  assert.deepEqual(
+    await duplicatesOf(harness, 1),
+    [['d1', null]],
+    'The frozen target outside the requested page still clears the duplicate.',
+  );
 });
 
 test('another row of the preview with the same request counts as a duplicate', async () => {
-  const harness = duplicateUpdates({
+  const harness = await duplicateUpdates({
     page: [assetPageRow('d1', 'AT-2'), assetPageRow('d2', 'AT-2')],
-    previewTags: [
-      { device_id: 'd1', serial_number: 'SN-d1', requested_value: 'AT-2' },
-      { device_id: 'd2', serial_number: 'SN-d2', requested_value: 'AT-2' },
-    ],
     holders: [],
   });
   assert.deepEqual(await duplicatesOf(harness), [
@@ -1420,7 +1575,7 @@ test('another row of the preview with the same request counts as a duplicate', a
 });
 
 test('the duplicate warning never fills a non-Asset row or a blocked row', async () => {
-  const harness = duplicateUpdates({
+  const harness = await duplicateUpdates({
     page: [
       {
         ...assetPageRow('d1', null),
@@ -1430,11 +1585,696 @@ test('the duplicate warning never fills a non-Asset row or a blocked row', async
       },
       assetPageRow('d2', 'AT-2', { disposition: 'unchanged' }),
     ],
-    previewTags: [],
     holders: [{ asset_tag: 'AT-2', device_id: 'd3', serial_number: 'SN-d3' }],
   });
   assert.deepEqual(await duplicatesOf(harness), [
     ['d1', null],
     ['d2', null],
   ]);
+  assert.equal(
+    harness.calls.some((call) => call.text.includes('d.asset_tag=ANY')),
+    false,
+    'No lookup runs when the page holds no eligible Asset tag request.',
+  );
+});
+
+test('Ruling 6: staleDeviceIds keeps unchanged and status-excluded targets and skips removed and invalid IDs', () => {
+  const now = Date.parse('2026-12-12T12:00:00.000Z');
+  const old = '2026-12-10T00:00:00.000Z';
+  const fresh = '2026-12-12T11:00:00.000Z';
+  const targets = [
+    {
+      deviceId: 'a',
+      disposition: 'eligible',
+      exclusionReason: null,
+      observedAt: old,
+    },
+    {
+      deviceId: 'b',
+      disposition: 'unchanged',
+      exclusionReason: null,
+      observedAt: old,
+    },
+    {
+      deviceId: 'c',
+      disposition: 'excluded',
+      exclusionReason: 'device-active',
+      observedAt: old,
+    },
+    {
+      deviceId: 'd',
+      disposition: 'conflict',
+      exclusionReason: null,
+      observedAt: null,
+    },
+    {
+      deviceId: 'e',
+      disposition: 'eligible',
+      exclusionReason: null,
+      observedAt: fresh,
+    },
+    {
+      deviceId: 'f',
+      disposition: 'excluded',
+      exclusionReason: 'removed',
+      observedAt: old,
+    },
+    {
+      deviceId: 'g',
+      disposition: 'excluded',
+      exclusionReason: 'invalid-device-id',
+      observedAt: old,
+    },
+  ];
+  assert.deepEqual(staleDeviceIds(targets, now), ['a', 'b', 'c', 'd']);
+});
+
+test('a stale selection refreshes eligible and unchanged targets except removed and invalid IDs', async () => {
+  const calls = [];
+  const events = [];
+  const dispatched = [];
+  const seeded = memoryPreviewStore();
+  const job = '77777777-7777-4777-8777-777777777777';
+  const staleAt = '2020-01-01T00:00:00.000Z';
+  const freshAt = new Date().toISOString();
+  const rows = [
+    device('d1', { last_entity_sync: staleAt, notes: null }),
+    device('d2', { last_entity_sync: freshAt, notes: null }),
+    device('d3', { last_entity_sync: staleAt, notes: 'Same' }),
+    device('d4', {
+      last_entity_sync: staleAt,
+      notes: null,
+      removed_at: '2020-02-01T00:00:00.000Z',
+    }),
+    device('bad id', { last_entity_sync: staleAt, notes: null }),
+  ];
+  const state = JSON.stringify({
+    terms: [],
+    groups: [],
+    additions: ['d1', 'd2', 'd3', 'd4', 'bad id'],
+    exceptions: [],
+    changedAt: freshAt,
+  });
+  const updates = new DeviceUpdates(
+    {
+      connection: {
+        query: async (text, values) => {
+          calls.push({ text, values });
+          if (text.includes('cc.open_device_preview')) {
+            events.push('open');
+            return {
+              rows: [
+                {
+                  result: {
+                    outcome: 'opened',
+                    displayId: 'PV-001',
+                    preparedAt: freshAt,
+                    expiresAt: new Date(Date.now() + 900_000).toISOString(),
+                  },
+                },
+              ],
+            };
+          }
+          return { rows };
+        },
+      },
+      transaction: async () => {
+        throw new Error('No PostgreSQL preview row is written.');
+      },
+    },
+    cacheOf(async () => state),
+    unusedConfirmations,
+    {
+      ...previewOptions(seeded.previews),
+      refresh: {
+        dispatch: async (...args) => {
+          events.push('dispatch');
+          dispatched.push(args);
+          return job;
+        },
+      },
+    },
+  );
+  const result = await updates.preview(
+    session,
+    current,
+    {
+      ...key,
+      changes: [{ field: 'notes', mode: 'replace', value: 'Same' }],
+    },
+    'corr-stale',
+  );
+  assert.deepEqual(dispatched, [
+    [session, customer, ['d1', 'd3'], 'corr-stale'],
+  ]);
+  assert.deepEqual(
+    events,
+    ['open', 'dispatch'],
+    'The preview opens once, then starts one refresh for its stale targets.',
+  );
+  assert.equal(result.stale, true);
+  assert.equal(result.refreshJobId, job);
+  const frozen = seeded.store.summaries.get(result.previewId);
+  assert.equal(frozen.stale, true);
+  assert.equal(frozen.refreshJobId, job);
+  const read = await updates.previewById(session, result.previewId);
+  assert.equal(
+    read.refreshJobId,
+    job,
+    'GET answers the stored refresh job ID.',
+  );
+  assert.equal(frozen.oldestObservedAt, staleAt);
+  const targets = seeded.store.targets.get(`${result.previewId}/0`);
+  assert.equal(
+    targets.find((target) => target.deviceId === 'd3').disposition,
+    'unchanged',
+  );
+  assert.equal(
+    calls.some((call) =>
+      /create_device_update_preview|device_update_previews|device_update_preview_targets|device_update_changes|device_update_target_fields/.test(
+        call.text,
+      ),
+    ),
+    false,
+    'No preview row or preview table is read or written.',
+  );
+});
+
+test('a failed refresh start leaves the stale preview readable without a refresh job ID', async () => {
+  const dispatched = [];
+  const seeded = memoryPreviewStore();
+  const freshAt = new Date().toISOString();
+  const state = JSON.stringify({
+    terms: [],
+    groups: [],
+    additions: ['d1'],
+    exceptions: [],
+    changedAt: freshAt,
+  });
+  const updates = new DeviceUpdates(
+    {
+      connection: {
+        query: async (text) => {
+          if (text.includes('cc.open_device_preview'))
+            return {
+              rows: [
+                {
+                  result: {
+                    outcome: 'opened',
+                    displayId: 'PV-001',
+                    preparedAt: freshAt,
+                    expiresAt: new Date(Date.now() + 900_000).toISOString(),
+                  },
+                },
+              ],
+            };
+          return {
+            rows: [
+              device('d1', { last_entity_sync: '2020-01-01T00:00:00.000Z' }),
+            ],
+          };
+        },
+      },
+      transaction: async () => {
+        throw new Error('No PostgreSQL preview row is written.');
+      },
+    },
+    cacheOf(async () => state),
+    unusedConfirmations,
+    {
+      ...previewOptions(seeded.previews),
+      refresh: {
+        dispatch: async (...args) => {
+          dispatched.push(args);
+          return null;
+        },
+      },
+    },
+  );
+  const result = await updates.preview(session, current, {
+    ...key,
+    changes: [
+      { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
+    ],
+  });
+  assert.equal(dispatched.length, 1);
+  assert.equal(result.stale, true);
+  assert.equal(result.refreshJobId, null);
+  const frozen = seeded.store.summaries.get(result.previewId);
+  assert.equal(frozen.stale, true);
+  assert.equal(frozen.refreshJobId, null);
+  assert.ok(seeded.store.targets.get(`${result.previewId}/0`));
+});
+
+test('a fresh selection starts no refresh', async () => {
+  let dispatched = 0;
+  const seeded = memoryPreviewStore();
+  const freshAt = new Date().toISOString();
+  const state = JSON.stringify({
+    terms: [],
+    groups: [],
+    additions: ['d1'],
+    exceptions: [],
+    changedAt: freshAt,
+  });
+  const updates = new DeviceUpdates(
+    {
+      connection: {
+        query: async (text) => {
+          if (text.includes('cc.open_device_preview'))
+            return {
+              rows: [
+                {
+                  result: {
+                    outcome: 'opened',
+                    displayId: 'PV-001',
+                    preparedAt: freshAt,
+                    expiresAt: new Date(Date.now() + 900_000).toISOString(),
+                  },
+                },
+              ],
+            };
+          return { rows: [device('d1', { last_entity_sync: freshAt })] };
+        },
+      },
+      transaction: async () => {
+        throw new Error('No PostgreSQL preview row is written.');
+      },
+    },
+    cacheOf(async () => state),
+    unusedConfirmations,
+    {
+      ...previewOptions(seeded.previews),
+      refresh: {
+        dispatch: async () => {
+          dispatched += 1;
+          throw new Error('A fresh preview starts no refresh.');
+        },
+      },
+    },
+  );
+  const result = await updates.preview(session, current, {
+    ...key,
+    changes: [
+      { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
+    ],
+  });
+  assert.equal(dispatched, 0);
+  assert.equal(result.stale, false);
+  assert.equal(result.refreshJobId, null);
+});
+
+test('another creator reads 404 and an expired preview answers 410 with expiresAt', async () => {
+  const database = {
+    connection: { query: async () => ({ rows: [] }) },
+    transaction: async () => {
+      throw new Error('No write is allowed.');
+    },
+  };
+  const other = await seedPreview([], {
+    createdBy: '22222222-2222-4222-8222-222222222222',
+  });
+  const otherUpdates = new DeviceUpdates(
+    database,
+    { get: async () => null },
+    unusedConfirmations,
+    previewOptions(other.previews),
+  );
+  await assert.rejects(
+    otherUpdates.previewById(session, previewId),
+    (error) => {
+      assert.equal(error.getStatus(), 404);
+      assert.equal(error.getResponse().reason, 'preview-not-found');
+      return true;
+    },
+  );
+  const expiredAt = '2020-01-01T00:00:00.000Z';
+  const expired = await seedPreview([], { expiresAt: expiredAt });
+  const expiredUpdates = new DeviceUpdates(
+    database,
+    { get: async () => null },
+    unusedConfirmations,
+    previewOptions(expired.previews),
+  );
+  for (const call of [
+    () => expiredUpdates.previewById(session, previewId),
+    () => expiredUpdates.targets(session, previewId, undefined, undefined, 100),
+  ]) {
+    await assert.rejects(call, (error) => {
+      assert.equal(error.getStatus(), 410);
+      assert.deepEqual(error.getResponse(), {
+        reason: 'preview-expired',
+        expiresAt: expiredAt,
+      });
+      return true;
+    });
+  }
+});
+
+test('the edit preview refuses an unknown device before opening a preview or writing a file', async () => {
+  const calls = [];
+  const seeded = memoryPreviewStore();
+  const updates = new DeviceUpdates(
+    {
+      connection: {
+        query: async (text, values) => {
+          calls.push({ text, values });
+          return { rows: [] };
+        },
+      },
+      transaction: async () => {
+        throw new Error('No write is allowed.');
+      },
+    },
+    cacheOf(async () => null),
+    unusedConfirmations,
+    previewOptions(seeded.previews),
+  );
+  await assert.rejects(
+    updates.editPreview(session, current, {
+      edits: [edit('d9', 'notes', 'replace', 'New', 'Old')],
+    }),
+    (error) => {
+      assert.equal(error.getStatus(), 422);
+      assert.equal(error.getResponse().reason, 'unknown-device');
+      assert.deepEqual(error.getResponse().deviceIds, ['d9']);
+      return true;
+    },
+  );
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].text, /SELECT device_id FROM cc\.devices/);
+  assert.equal(seeded.store.summaries.size, 0);
+  assert.equal(seeded.store.targets.size, 0);
+});
+
+test('the edit preview answers 503 when the inventory check or the row read fails', async () => {
+  for (const failing of ['inventory', 'rows']) {
+    const calls = [];
+    const seeded = memoryPreviewStore();
+    const updates = new DeviceUpdates(
+      {
+        connection: {
+          query: async (text, values) => {
+            calls.push({ text, values });
+            if (text.includes('SELECT device_id FROM cc.devices')) {
+              if (failing === 'inventory')
+                throw new Error('The database is gone.');
+              return { rows: [{ device_id: 'd1' }] };
+            }
+            if (text.includes('SELECT device_id,serial_number'))
+              throw new Error('The database is gone.');
+            if (text.includes('cc.open_device_preview'))
+              throw new Error('The preview must not open.');
+            return { rows: [] };
+          },
+        },
+        transaction: async () => {
+          throw new Error('No write is allowed.');
+        },
+      },
+      cacheOf(async () => null),
+      unusedConfirmations,
+      previewOptions(seeded.previews),
+    );
+    await assert.rejects(
+      updates.editPreview(session, current, {
+        edits: [edit('d1', 'notes', 'replace', 'New', 'Old')],
+      }),
+      (error) => {
+        assert.equal(error.getStatus(), 503);
+        assert.equal(error.getResponse().reason, 'device-store-unavailable');
+        return true;
+      },
+    );
+    assert.equal(calls.length, failing === 'inventory' ? 1 : 2);
+    assert.equal(
+      calls.some((call) => call.text.includes('cc.open_device_preview')),
+      false,
+    );
+    assert.equal(seeded.store.summaries.size, 0);
+    assert.equal(seeded.store.targets.size, 0);
+  }
+});
+
+test('the edit preview reads its stored rows with the fresh-read columns after the inventory check', async () => {
+  const calls = [];
+  const seeded = memoryPreviewStore();
+  const rows = [freshRow('d1', { notes: 'Old note' })];
+  const updates = new DeviceUpdates(
+    {
+      connection: {
+        query: async (text, values) => {
+          calls.push({ text, values });
+          if (text.includes('SELECT device_id FROM cc.devices'))
+            return { rows: [{ device_id: 'd1' }] };
+          if (text.includes('SELECT device_id,serial_number')) return { rows };
+          if (text.includes('cc.open_device_preview'))
+            return {
+              rows: [
+                {
+                  result: {
+                    outcome: 'opened',
+                    displayId: 'PV-001',
+                    preparedAt: new Date().toISOString(),
+                    expiresAt: new Date(Date.now() + 900_000).toISOString(),
+                  },
+                },
+              ],
+            };
+          return { rows: [] };
+        },
+      },
+      transaction: async () => {
+        throw new Error('No write is allowed.');
+      },
+    },
+    cacheOf(async () => null),
+    unusedConfirmations,
+    previewOptions(seeded.previews),
+  );
+  const result = await updates.editPreview(session, current, {
+    edits: [edit('d1', 'notes', 'replace', 'New note', 'Old note')],
+  });
+  assert.equal(result.selected, 1);
+  const deviceQueries = calls.filter(
+    (call) =>
+      call.text.includes('FROM cc.devices') &&
+      !call.text.includes('cc.open_device_preview'),
+  );
+  assert.equal(
+    deviceQueries.length,
+    2,
+    'One inventory check and one row read.',
+  );
+  assert.match(deviceQueries[0].text, /^SELECT device_id FROM cc\.devices/);
+  assert.equal(
+    deviceQueries[1].text,
+    `SELECT device_id,serial_number,org_unit_path,asset_tag,annotated_location,
+            annotated_user,notes,removed_at,last_entity_sync
+            FROM cc.devices WHERE customer_id=$1 AND device_id=ANY($2::text[])
+            ORDER BY device_id`,
+  );
+  assert.deepEqual(deviceQueries[1].values, [customer, ['d1']]);
+  const open = calls.findIndex((call) =>
+    call.text.includes('cc.open_device_preview'),
+  );
+  assert.ok(open > 1, 'The open call follows both reads.');
+  const frozen = seeded.store.summaries.get(result.previewId);
+  assert.equal(
+    frozen.oldestObservedAt,
+    freshRow('d1').last_entity_sync,
+    'The frozen observation time comes from the stored row.',
+  );
+});
+
+/**
+ * Review round 1 R1: a 1,000-target update chunk holds three copies of a 400-code-point
+ * supplementary-character Notes value per target and exceeds the shared store's 4 MiB default.
+ */
+test('an update preview of 1,000 targets at the stored Notes bound writes and reads through the real store', async () => {
+  const location = await mkdtemp(join(tmpdir(), 'cc-device-updates-boundary-'));
+  try {
+    // The stored Notes value sits at the 4,096 UTF-16 unit read bound and the requested value
+    // at the 500-code-point write limit, both as four-byte supplementary characters.
+    const stored = '😀'.repeat(2048);
+    const requested = '😎'.repeat(500);
+    assert.equal(stored.length, 4096);
+    assert.equal(Buffer.byteLength(stored, 'utf8'), 8192);
+    assert.equal([...requested].length, 500);
+    const rows = Array.from({ length: 1000 }, (_, index) =>
+      device(`d${String(index).padStart(4, '0')}`, { notes: stored }),
+    );
+    let answerRows = rows;
+    const updates = new DeviceUpdates(
+      {
+        connection: {
+          query: async (text) => {
+            if (text.includes('cc.open_device_preview'))
+              return {
+                rows: [
+                  {
+                    result: {
+                      outcome: 'opened',
+                      displayId: 'PV-001',
+                      preparedAt: new Date().toISOString(),
+                      expiresAt: new Date(Date.now() + 900_000).toISOString(),
+                    },
+                  },
+                ],
+              };
+            return { rows: answerRows };
+          },
+        },
+        transaction: async () => {
+          throw new Error('No preview row is written.');
+        },
+      },
+      cacheOf(async () => selectionJson),
+      unusedConfirmations,
+      previewOptions(new DevicePreviewFiles(new UserPreviewFiles(location))),
+    );
+    const preview = await updates.preview(session, current, {
+      ...key,
+      changes: [{ field: 'notes', mode: 'replace', value: requested }],
+    });
+    assert.equal(preview.selected, 1000);
+    assert.equal(preview.eligible, 1000);
+    const file = join(location, 'previews', preview.previewId, 'targets0.json');
+    assert.ok(
+      (await stat(file)).size > 4 * 1024 * 1024,
+      'The frozen chunk exceeds the shared store default of 4 MiB.',
+    );
+    const page = await updates.targets(
+      session,
+      preview.previewId,
+      undefined,
+      undefined,
+      100,
+    );
+    assert.equal(page.targets.length, 100);
+    assert.equal(page.targets[0].observedValue, stored);
+    assert.equal(page.targets[0].approvedValue, requested);
+    assert.notEqual(page.nextCursor, null);
+
+    // The ordinary control: a 100-target selection keeps working.
+    answerRows = rows.slice(0, 100);
+    const control = await updates.preview(session, current, {
+      ...key,
+      changes: [{ field: 'notes', mode: 'replace', value: requested }],
+    });
+    assert.equal(control.selected, 100);
+    assert.equal(control.eligible, 100);
+    const controlPage = await updates.targets(
+      session,
+      control.previewId,
+      undefined,
+      undefined,
+      100,
+    );
+    assert.equal(controlPage.targets.length, 100);
+    assert.equal(controlPage.nextCursor, null);
+  } finally {
+    await rm(location, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Review round 1 R1: 500 schema-valid edits with the stored Notes value at the accepted 4,096
+ * UTF-16 unit read bound exceed the shared store's 4 MiB default.
+ */
+test('an edit preview of 500 targets at the stored Notes read bound writes and reads through the real store', async () => {
+  const location = await mkdtemp(join(tmpdir(), 'cc-device-edit-boundary-'));
+  try {
+    const stored = '😀'.repeat(2048);
+    assert.equal(
+      stored.length,
+      4096,
+      'The stored Notes value is at the 4,096-unit bound.',
+    );
+    assert.equal(Buffer.byteLength(stored, 'utf8'), 8192);
+    const rows = Array.from({ length: 500 }, (_, index) =>
+      freshRow(`d${String(index).padStart(4, '0')}`, {
+        notes: stored,
+        last_entity_sync: new Date().toISOString(),
+      }),
+    );
+    const edits = editPreviewInput({
+      edits: rows.map((row) =>
+        edit(row.device_id, 'notes', 'replace', 'New note', 'Old note'),
+      ),
+    }).edits;
+    let answerRows = rows;
+    const updates = new DeviceUpdates(
+      {
+        connection: {
+          query: async (text) => {
+            if (text.includes('cc.open_device_preview'))
+              return {
+                rows: [
+                  {
+                    result: {
+                      outcome: 'opened',
+                      displayId: 'PV-002',
+                      preparedAt: new Date().toISOString(),
+                      expiresAt: new Date(Date.now() + 900_000).toISOString(),
+                    },
+                  },
+                ],
+              };
+            if (text.includes('SELECT device_id FROM cc.devices'))
+              return {
+                rows: answerRows.map((row) => ({ device_id: row.device_id })),
+              };
+            if (text.includes('SELECT device_id,serial_number'))
+              return { rows: answerRows };
+            return { rows: [] };
+          },
+        },
+        transaction: async () => {
+          throw new Error('No preview row is written.');
+        },
+      },
+      cacheOf(async () => null),
+      unusedConfirmations,
+      previewOptions(new DevicePreviewFiles(new UserPreviewFiles(location))),
+    );
+    const preview = await updates.editPreview(session, current, { edits });
+    assert.equal(preview.selected, 500);
+    assert.equal(preview.conflicts, 500);
+    const file = join(location, 'previews', preview.previewId, 'targets0.json');
+    assert.ok(
+      (await stat(file)).size > 4 * 1024 * 1024,
+      'The frozen chunk exceeds the shared store default of 4 MiB.',
+    );
+    const page = await updates.targets(
+      session,
+      preview.previewId,
+      'conflict',
+      undefined,
+      100,
+    );
+    assert.equal(page.targets.length, 100);
+    assert.equal(page.targets[0].observedValue, stored);
+    assert.equal(page.targets[0].baselineValue, 'Old note');
+    assert.equal(page.targets[0].approvedValue, 'New note');
+    assert.equal(page.targets[0].disposition, 'conflict');
+
+    // The ordinary control: a two-device edit preview keeps working.
+    answerRows = rows.slice(0, 2);
+    const control = await updates.editPreview(session, current, {
+      edits: edits.slice(0, 2),
+    });
+    assert.equal(control.selected, 2);
+    assert.equal(control.conflicts, 2);
+    const controlPage = await updates.targets(
+      session,
+      control.previewId,
+      undefined,
+      undefined,
+      100,
+    );
+    assert.equal(controlPage.targets.length, 2);
+  } finally {
+    await rm(location, { recursive: true, force: true });
+  }
 });

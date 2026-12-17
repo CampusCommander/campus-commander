@@ -8,6 +8,7 @@
  * `cc.create_job` refuses a type that has no `cc.job_type_kinds` row.
  */
 import { deviceExportWorkflows } from '../devices/device-export-workflows';
+import { deviceImportWorkflows } from '../devices/device-import-workflows';
 import { directorySyncWorkflows } from './directory-sync-workflows';
 import { deviceSyncWorkflows } from '../devices/device-sync-workflows';
 import { userSyncWorkflows } from '../users/user-sync-workflows';
@@ -36,6 +37,7 @@ export function defineJobWorkflows(
 defineJobWorkflows([
   ...deviceSyncWorkflows,
   ...deviceExportWorkflows,
+  ...deviceImportWorkflows,
   ...userSyncWorkflows,
   ...directorySyncWorkflows,
   ...userWriteWorkflows,

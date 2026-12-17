@@ -2,7 +2,6 @@ import {
   ConflictException,
   ForbiddenException,
   GoneException,
-  HttpException,
   NotFoundException,
   ServiceUnavailableException,
   UnprocessableEntityException,
@@ -38,7 +37,6 @@ import {
   type UserPredicate,
   type UserSelectionKey,
 } from '@campus/application-contracts';
-import { failure, type DelegatedCredential } from '@campus/google-connection';
 import {
   hasSelection,
   type EntitySelectionState,
@@ -51,8 +49,6 @@ export const USER_ATTRIBUTE_PREVIEW_MINUTES = 15;
 export const USER_ATTRIBUTE_PREVIEW_USERS_LIMIT = 100_000;
 /** One page of frozen rows holds at most 1,000 rows (B section 10). */
 export const USER_ATTRIBUTE_TARGETS_LIMIT = 1000;
-/** The edit-list read carries one deadline over every Google call (B section 8.4). */
-export const USER_ATTRIBUTE_READ_DEADLINE_MILLISECONDS = 25_000;
 /**
  * The body cap of the preview POST, in wire bytes: 64 MiB. The owner set the in-grid change cap
  * on 2026-11-25: "For in grid changes make it 64mb." The cap holds about 2,100 edits that each
@@ -65,8 +61,6 @@ export const USER_ATTRIBUTE_PREVIEW_BODY_LIMIT = 67_108_864;
 export const USER_ATTRIBUTE_STORE_BATCH_BYTES = 256 * 1024;
 /** One stored target batch carries at most 1,000 targets. */
 export const USER_ATTRIBUTE_STORE_BATCH_TARGETS = 1000;
-/** One Directory batch holds at most 100 parts, so the read walks users in bounded groups. */
-const USER_ATTRIBUTE_READ_CONCURRENCY = 8;
 /** The JSON safe range of a whole number (E10). */
 const JSON_SAFE_INTEGER = 9_007_199_254_740_991;
 const attributeName = /^[A-Za-z0-9_-]{1,200}$/;
@@ -85,6 +79,7 @@ export type UserAttributePreviewBase = z.infer<
 export interface UserAttributePreviewUser {
   userId: string;
   primaryEmail: string;
+  userName?: string | null;
   customSchemas: UserCustomSchemas;
   observedAt: string | null;
 }
@@ -108,9 +103,19 @@ export interface PreviewTargetDraft {
   ordinal: number;
   userId: string;
   primaryEmail: string;
+  /** The cached user name, when the store holds it (UM state 09; card 8b target file). */
+  userName?: string | null;
   observedAt: string | null;
   disposition: UserAttributeDisposition;
   rows: PreviewRowDraft[];
+}
+
+/** One attribute that the value job writes, as `options.fields` holds it (card 8b B1). */
+export interface PreviewField {
+  schemaName: string;
+  fieldName: string;
+  fieldType: string | null;
+  multiValued: boolean;
 }
 
 /** The preview plus the customer, generation, and digest that its confirm freezes. */
@@ -122,6 +127,7 @@ export interface UserAttributePreviewStore {
   changes: UserAttributeChange[];
   digest: string;
   targets: PreviewTargetDraft[];
+  fields: PreviewField[];
   etags: { schemaName: string; etag: string }[];
   expiresMinutes: number;
 }
@@ -157,25 +163,22 @@ export interface UserAttributePreviewPort {
     session: SessionResponse,
     state: EntitySelectionState<UserPredicate>,
   ): Promise<UserAttributeSelectionRead>;
-  /** The cached email of each named user, under the write gate. Unknown IDs are left out. */
+  /** The cached email and name of each named user, under the write gate. Unknown IDs are left out. */
   usersByIds(
     session: SessionResponse,
     userIds: readonly string[],
-  ): Promise<{ userId: string; primaryEmail: string }[]>;
-  /** The read credential of an edit-list preview, under the write gate. */
-  credential(
+  ): Promise<
+    { userId: string; primaryEmail: string; userName?: string | null }[]
+  >;
+  /**
+   * The stored custom schemas of the named users under the write gate. Null means that the cache
+   * holds no row for the user (C10). This is the edit-preview seam of owner question 1 (Ruling 6).
+   */
+  editValues(
     session: SessionResponse,
-    customerId: string,
-    generation: number,
-  ): Promise<DelegatedCredential>;
-  /** One masked custom read of one user. Null means Google answered 404 (C10). */
-  userValues(
-    credential: DelegatedCredential,
-    customerId: string,
-    userId: string,
+    userIds: readonly string[],
     customFieldMask: readonly string[],
-    signal: AbortSignal,
-  ): Promise<UserCustomSchemas | null>;
+  ): Promise<Map<string, UserCustomSchemas | null>>;
   /** Store the preview under the write gate. */
   create(
     session: SessionResponse,
@@ -547,12 +550,33 @@ export function editAttribute(attribute: string): {
   return { schemaName, fieldName };
 }
 
+/** The attribute metadata stored for the worker options of one preview (B1). */
+function previewFields(
+  base: UserAttributePreviewBase,
+  attributes: readonly { schemaName: string; fieldName: string }[],
+): PreviewField[] {
+  const unique = new Map<string, PreviewField>();
+  for (const { schemaName, fieldName } of attributes) {
+    const field = fieldOf(base, schemaName, fieldName);
+    unique.set(`${schemaName}\u0000${fieldName}`, {
+      schemaName,
+      fieldName,
+      fieldType: field.fieldType,
+      multiValued: field.multiValued,
+    });
+  }
+  return [...unique.entries()]
+    .sort(([left], [right]) => (left < right ? -1 : 1))
+    .map(([, field]) => field);
+}
+
 /** One frozen target as the store and the digest document hold it. */
 function storedTarget(target: PreviewTargetDraft) {
   return {
     ordinal: target.ordinal,
     userId: target.userId,
     primaryEmail: target.primaryEmail,
+    ...(target.userName !== undefined ? { userName: target.userName } : {}),
     observedAt: target.observedAt,
     disposition: target.disposition,
     rows: target.rows.map((row) => ({
@@ -754,6 +778,7 @@ export function selectionPreviewTargets(
       ordinal,
       userId: user.userId,
       primaryEmail: user.primaryEmail,
+      ...(user.userName !== undefined ? { userName: user.userName } : {}),
       observedAt: user.observedAt,
       disposition,
       rows,
@@ -836,6 +861,7 @@ export function editPreviewTargets(
         ordinal,
         userId,
         primaryEmail: user.primaryEmail,
+        ...(user.userName !== undefined ? { userName: user.userName } : {}),
         observedAt: user.observedAt,
         disposition: targetDisposition(rows),
         rows,
@@ -951,75 +977,12 @@ export function parseTargetsCursor(cursor: string): {
   return { ordinal, schemaName, fieldName };
 }
 
-/** The one overall Google read deadline elapsed, before a further call could start (C10). */
-class ReadDeadlineError extends Error {}
-
-/** Run one async call for each item, with a bounded number in flight (C10). */
-async function inBatches<T>(
-  items: readonly string[],
-  run: (item: string) => Promise<T>,
-): Promise<T[]> {
-  const results: T[] = new Array(items.length);
-  let next = 0;
-  const workers = Array.from(
-    { length: Math.min(USER_ATTRIBUTE_READ_CONCURRENCY, items.length) },
-    async () => {
-      for (;;) {
-        const index = next++;
-        if (index >= items.length) return;
-        results[index] = await run(items[index]);
-      }
-    },
-  );
-  await Promise.all(workers);
-  return results;
-}
-
 /** The value preview and confirm routes of document B section 10. */
 export class UserAttributePreviews {
   private readonly port: UserAttributePreviewPort;
 
   constructor(port: UserAttributePreviewPort) {
     this.port = port;
-  }
-
-  /**
-   * Read each edited user from Google with the read-only user scope (B section 8.4). A Google
-   * refusal answers 503 `user-read-failed` with its code, and the draft stays (C10, B section 13).
-   */
-  private async readUsers(
-    credential: DelegatedCredential,
-    customerId: string,
-    userIds: readonly string[],
-    customFieldMask: readonly string[],
-  ): Promise<Map<string, UserCustomSchemas | null>> {
-    const deadline = Date.now() + USER_ATTRIBUTE_READ_DEADLINE_MILLISECONDS;
-    const read = new Map<string, UserCustomSchemas | null>();
-    try {
-      const answers = await inBatches(userIds, (userId) => {
-        const left = deadline - Date.now();
-        if (left <= 0) throw new ReadDeadlineError();
-        return this.port.userValues(
-          credential,
-          customerId,
-          userId,
-          customFieldMask,
-          AbortSignal.timeout(left),
-        );
-      });
-      userIds.forEach((userId, index) => read.set(userId, answers[index]));
-    } catch (error) {
-      // A refused credential or another local answer keeps its own status.
-      if (error instanceof HttpException) throw error;
-      throw new ServiceUnavailableException({
-        reason: 'user-read-failed',
-        failure:
-          error instanceof ReadDeadlineError
-            ? 'network-failure'
-            : failure(error, 'read').code,
-      });
-    }
-    return read;
   }
 
   private async selectionStore(
@@ -1061,6 +1024,7 @@ export class UserAttributePreviews {
       changes,
       digest,
       targets,
+      fields: previewFields(base, request.changes),
       etags: previewEtags(
         base,
         request.changes.map((change) => change.schemaName),
@@ -1084,7 +1048,13 @@ export class UserAttributePreviews {
     const userIds = [...new Set(request.edits.map((edit) => edit.userId))];
     const known = await this.port.usersByIds(session, userIds);
     const knownById = new Map(
-      known.map((user) => [user.userId, user.primaryEmail] as const),
+      known.map(
+        (user) =>
+          [
+            user.userId,
+            { primaryEmail: user.primaryEmail, userName: user.userName },
+          ] as const,
+      ),
     );
     const missing = userIds.filter((userId) => !knownById.has(userId));
     if (missing.length)
@@ -1092,39 +1062,42 @@ export class UserAttributePreviews {
         reason: 'user-not-found',
         userIds: missing,
       });
-    const credential = await this.port.credential(
-      session,
-      base.customerId,
-      base.generation,
-    );
     const observedAt = new Date().toISOString();
     const mask = [
       ...new Set(
         request.edits.map((edit) => editAttribute(edit.attribute).schemaName),
       ),
     ];
-    const values = await this.readUsers(
-      credential,
-      base.customerId,
-      userIds,
-      mask,
+    // The edit preview compares against the stored values of `cc.users` (design 7.3, Ruling 6).
+    // One port member is the seam of owner question 1.
+    const values = await this.port.editValues(session, userIds, mask);
+    const absent = userIds.filter(
+      (userId) => !values.has(userId) || values.get(userId) === null,
     );
-    const absent = userIds.filter((userId) => values.get(userId) === null);
     if (absent.length)
       throw new UnprocessableEntityException({
         reason: 'user-not-found',
         userIds: absent,
       });
     const users = new Map<string, UserAttributePreviewUser>(
-      userIds.map((userId) => [
-        userId,
-        {
+      userIds.map((userId) => {
+        const stored = knownById.get(userId) as {
+          primaryEmail: string;
+          userName?: string | null;
+        };
+        return [
           userId,
-          primaryEmail: knownById.get(userId) as string,
-          customSchemas: values.get(userId) ?? {},
-          observedAt,
-        },
-      ]),
+          {
+            userId,
+            primaryEmail: stored.primaryEmail,
+            ...(stored.userName !== undefined
+              ? { userName: stored.userName }
+              : {}),
+            customSchemas: values.get(userId) ?? {},
+            observedAt,
+          },
+        ];
+      }),
     );
     const targets = editPreviewTargets(users, request.edits, base);
     const digest = previewDigest('edit-list', [], targets);
@@ -1136,6 +1109,10 @@ export class UserAttributePreviews {
       changes: [],
       digest,
       targets,
+      fields: previewFields(
+        base,
+        request.edits.map((edit) => editAttribute(edit.attribute)),
+      ),
       etags: previewEtags(
         base,
         request.edits.map((edit) => editAttribute(edit.attribute).schemaName),

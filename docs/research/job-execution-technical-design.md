@@ -291,6 +291,29 @@ The schedule body carries its own zone. An absent zone takes the customer time z
 A job repeats only when its type is `deviceUpdate`, `deviceCommand` with the `reboot` action, `deviceExport`, `userAttributeUpdate`, `deviceFullSync`, or `userFullSync`.
 Scheduled full syncs are allowed (eng-lead ruling, 2026-12-13).
 
+Engineering note, 2026-12-15. The API builds one Kestra flow for each schedule and sends it as `application/x-yaml`.
+The flow holds one `Schedule` trigger in the schedule zone and `Expression` conditions that name the zone.
+The flow sets `recoverMissedSchedules: NONE`.
+The flow runs `claim` with `scheduleClaim`, then runs `Subflow` `job_execution` with `trigger: schedule` only when the claim answers `run` true.
+The flow holds no `concurrency` block and no job type or step name.
+
+`cc.claim_job_schedule_run` locks the job row and records one `overlap` row in `cc.job_schedule_skips` while the job holds a non-terminal execution.
+It starts no queue and no catch-up run.
+At `begin`, `cc.begin_job_execution` revalidates the run subject and its current authority. The run subject is the job requester for `start` and the schedule creator for `schedule`.
+A refused run records a failed execution with `permission-changed` and writes `results.json`.
+A refused `schedule` run pauses its schedule with `paused_reason` `permission-changed` and keeps `changed_by`.
+
+A `schedule` run of `deviceFullSync` or `userFullSync` skips the 7b supersede check.
+Each schedule write holds the job row lock across the Kestra calls in one transaction.
+A Kestra fault rolls the row back and answers 503 `orchestration-unavailable`.
+Each schedule flow carries one operation label.
+Cleanup after a commit fault rechecks that label under the job row lock before it deletes the flow.
+
+The API seeds the two system full sync schedules on each start.
+The reserved creator holds no grant.
+The run-time check skips a system schedule.
+Delete answers 409 `schedule-protected`.
+
 ### 4.5 Tables that stay
 
 | Table                                                                                                           | Why it stays                                                                                                                                                  |
@@ -336,7 +359,15 @@ All job files sit under the storage root `config.artifacts.location` (`api/src/a
 {jobId}/{executionId}/{stepName}/batchResults[N].round[R].json
 {jobId}/{executionId}/results.json
 {jobId}/{executionId}/export.csv          (export types only, decision F)
+{jobId}/upload.csv                        (import types only, slice 9b)
 ```
+
+Note, 2026-12-15 (slice 9b, Ruling 1, owner answer 1): an upload is its own job file.
+`{jobId}/upload.csv` holds the raw upload text.
+`jobConfig` `options.source` names it by its relative path.
+`jobConfig` `data.devices` stays empty.
+A Drive source lands at the same path, written by `readSource` as the person.
+A revalidation job names the stored path of the named job in `options.source`.
 
 - `N` starts at 0, as the Flow shows (`batch[0-...]`).
 - The batch files of a step sit in the folder of the step that reads them. Step 1 writes them [Flow].
@@ -387,6 +418,13 @@ Minimal additions, each for a stated need:
 | `jobId`, `customerId` | The file names its job and customer without a database read. | R7 "all the metadata" |
 | `batchSize`           | Step 1 splits the data by this size.                         | R11, J3               |
 | `correlationId`       | Logs of every step join on it.                               | Today                 |
+
+Note, 2026-12-15 (slice 9b, Rulings 1 and 2, owner answers 1 and 2): a validation job keeps its rows in a file.
+`options.source` names `{jobId}/upload.csv`, or the stored upload path that a revalidation reuses.
+`data.devices` stays `[]`.
+`options.mode`, `options.source`, and `options.statusPermissions` hold the import facts.
+The job row `action` holds the mode.
+The IMP steps refresh stale cache rows before `validateRows` compares them.
 
 - `options` holds the requested change in the action contract: field, mode, and value (today's manifest `changes`, `api/src/app/jobs/job-planner.ts:404-420`).
 - `data` holds each target entity and its current EntityCache values. These values are the before values for audit.
@@ -570,6 +608,7 @@ The event relay timer stays (`api/src/app/jobs/job-service.process.ts:39-41`, `a
 | `verifyApiData`                 | Read back unknown outcomes.                                       | E, `docs/portfolio/03-architecture.md:248` |
 | `issueCommands`, `pollCommands` | Issue device commands, then poll them to their end.               | Today's command lifecycle                  |
 | `readSource`                    | Read an import source from Drive or from jobConfig text.          | R1                                         |
+| `selectStale`                   | Mark each import row stale or fresh from the EntityCache.         | Slice 9b, 2026-12-15                       |
 | `validateRows`                  | Compare import rows with the EntityCache.                         | Today (IMP)                                |
 | `buildExport`                   | Render rows of a batch to export text.                            | Today (EXP)                                |
 | `aggregateDataset`              | Compute a whole-dataset result.                                   | E                                          |
@@ -577,6 +616,14 @@ The event relay timer stays (`api/src/app/jobs/job-service.process.ts:39-41`, `a
 | `updateEntityCacheAggregate`    | Write an aggregate result to the EntityCache.                     | Engineering note, 2026-12-12               |
 | `writeSheet`                    | Create and fill a Google Sheet from the export file.              | Today (EXP)                                |
 | `finalize`                      | Write results.json and the execution status.                      | Flow step 3, R13                           |
+
+Note, 2026-12-15 (slice 9b, Ruling 2, owner answer 2): the IMP type adds the step `selectStale`.
+It marks each candidate device stale or fresh from the EntityCache with no Google call.
+`fetchFromApi` reads only the stale devices.
+`updateEntityCache` writes those devices to the EntityCache.
+`validateRows` compares each candidate row against the fresh cache.
+A header refusal in `readSource` ends the execution `failed` without a batch.
+An upload is its own job file at `{jobId}/upload.csv` (Ruling 1, owner answer 1).
 
 ### 7.2 Per-type table
 
@@ -630,6 +677,12 @@ The durable attempt keeps growing, so a later invocation recovers from the newes
 | `userSchemaSync` (REF)           | `listFromApi`, `aggregateDataset` (replace set), `updateEntityCache`                                          | Aggregate                                 | `listFromApi/batchResults[0]` (schemas)                                                                           | New job. Replaces the inline category read (`api/src/app/users/user-attribute-categories.ts:90-145`).                                                                                                                                                                                                             |
 | `userSchemaChange` (CAT)         | `split`, ForEach [`updateApiData`, `updateEntityCache`]                                                       | Batch                                     | `updateApiData/...`                                                                                               | Plan leaves `cc.user_category_plans` for jobConfig (`mig/024-user-attribute-categories.sql:25`). Worker calls stay (`worker/src/user-schema-change.ts:391,405,417`).                                                                                                                                              |
 | `userAttributeUpdate` (UAT)      | Same as UPD                                                                                                   | Batch                                     | Same as UPD                                                                                                       | Per-user rows leave PostgreSQL (`mig/027-user-attribute-values.sql:81-109`). Today's sequential single task (`kestra/user-attribute-update.yaml:17-20`) becomes parallel batches.                                                                                                                                 |
+
+Note, 2026-12-15 (slice 9b, Rulings 1 and 2, owner answers 1 and 2): the `deviceImportValidate` row runs `readSource`, `split`, then ForEach [`selectStale`, `fetchFromApi`, `updateEntityCache`, `validateRows`].
+`readSource` writes a Drive source to `{jobId}/upload.csv` and parses the source.
+The upload route writes the raw upload text to the same path.
+Only a stale candidate row goes to Google.
+The validation job reports `completed-with-errors` when no row proposes and a row rejects.
 
 Every flow file under `kestra/` that a row names leaves, with `kestra/job-batch.yaml` and `device-update-reconcile.yaml`.
 Section 12 states the reconcile replacement [Q9].

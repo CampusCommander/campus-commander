@@ -1,15 +1,14 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import {
   handleJobStepDispatch,
-  handleDeviceImportDispatch,
   handleDeviceUpdateReconcileDispatch,
   handleGoogleDispatch,
   handleJobBatchDispatch,
   handleSyntheticDispatch,
-  handleUserAttributeReconcileDispatch,
-  handleUserAttributeUpdateDispatch,
 } from './dispatch.ts';
 import { DeviceSyncError } from './device-sync.ts';
 import { JobStepError } from './job-steps.ts';
@@ -536,36 +535,154 @@ test('the job step dispatch refuses another route and another method', async () 
   );
 });
 
+const jobStepScheduleClaimBody = () => ({
+  step: 'scheduleClaim',
+  customerId,
+  jobId: randomUUID(),
+  scheduleId: randomUUID(),
+  kestraExecutionId: 'kestra-claim-1',
+  dueAt: '2026-12-15T02:00:00-05:00',
+});
+
+test('scheduleClaim reaches its runner outside the job step name list and strips the zoned bracket', async () => {
+  const answer = response();
+  const body = {
+    ...jobStepScheduleClaimBody(),
+    dueAt: '2026-12-15T02:00:00-05:00[America/New_York]',
+  };
+  let received;
+  const handled = await handleJobStepDispatch(
+    request('/dispatch/job-step', body),
+    answer,
+    { secret, signal: AbortSignal.timeout(5000) },
+    {
+      async run(claim) {
+        received = claim;
+        return { run: false, reason: 'overlap' };
+      },
+    },
+  );
+  assert.equal(handled, true);
+  assert.equal(answer.status, 200);
+  assert.deepEqual(JSON.parse(answer.body), { run: false, reason: 'overlap' });
+  assert.deepEqual(received, {
+    ...body,
+    dueAt: '2026-12-15T02:00:00-05:00',
+  });
+});
+
+test('a bad scheduleClaim body answers 400 and reaches no runner', async () => {
+  for (const body of [
+    { ...jobStepScheduleClaimBody(), extra: true },
+    { ...jobStepScheduleClaimBody(), scheduleId: 'not-a-uuid' },
+    { ...jobStepScheduleClaimBody(), kestraExecutionId: 'bad id!' },
+    { ...jobStepScheduleClaimBody(), dueAt: 'not-a-date' },
+  ]) {
+    const answer = response();
+    let called = false;
+    const handled = await handleJobStepDispatch(
+      request('/dispatch/job-step', body),
+      answer,
+      { secret, signal: AbortSignal.timeout(5000) },
+      {
+        async run() {
+          called = true;
+          return {};
+        },
+      },
+    );
+    assert.equal(handled, true);
+    assert.equal(answer.status, 400);
+    assert.deepEqual(JSON.parse(answer.body), { error: 'invalid-payload' });
+    assert.equal(called, false);
+  }
+});
+
+test('a begin trigger accepts start and schedule and refuses any other value', async () => {
+  for (const trigger of ['start', 'schedule']) {
+    const body = { ...jobStepBeginBody(), trigger };
+    const answer = response();
+    let received;
+    await handleJobStepDispatch(
+      request('/dispatch/job-step', body),
+      answer,
+      { secret, signal: AbortSignal.timeout(5000) },
+      {
+        async run(input) {
+          received = input;
+          return { executionId: randomUUID(), number: 1, head: [], before: [] };
+        },
+      },
+    );
+    assert.equal(answer.status, 200);
+    assert.equal(received.trigger, trigger);
+  }
+  const answer = response();
+  let called = false;
+  await handleJobStepDispatch(
+    request('/dispatch/job-step', {
+      ...jobStepBeginBody(),
+      trigger: 'cron',
+    }),
+    answer,
+    { secret, signal: AbortSignal.timeout(5000) },
+    {
+      async run() {
+        called = true;
+        return {};
+      },
+    },
+  );
+  assert.equal(answer.status, 400);
+  assert.deepEqual(JSON.parse(answer.body), { error: 'invalid-payload' });
+  assert.equal(called, false);
+});
+
 /** Every dispatch handler of the worker. The removed routes must find none of them. */
 const handlers = [
   handleSyntheticDispatch,
   handleGoogleDispatch,
-  handleUserAttributeUpdateDispatch,
-  handleUserAttributeReconcileDispatch,
-  handleDeviceImportDispatch,
   handleJobBatchDispatch,
   handleJobStepDispatch,
   handleDeviceUpdateReconcileDispatch,
 ];
 
-test('the removed category dispatch route answers as any unknown path does (T5)', async () => {
+test('T5: the removed user value and category dispatch routes answer 404 not-found', async () => {
   const body = {
     customerId,
     jobId: randomUUID(),
     dispatchToken: randomUUID(),
     correlationId: randomUUID(),
   };
-  for (const handler of handlers) {
-    const answer = response();
-    const handled = await handler(
-      request('/dispatch/user-' + 'schema-change', body),
-      answer,
-      { secret, signal: AbortSignal.timeout(5000) },
-      {},
-    );
-    assert.equal(handled, false, 'No worker handler claims the removed route.');
-    assert.equal(answer.status, 0);
+  const main = await readFile(
+    fileURLToPath(new URL('./main.ts', import.meta.url)),
+    'utf8',
+  );
+  // The worker router names no removed route and ends every unclaimed path with 404 not-found.
+  for (const removed of [
+    '/dispatch/user-schema-change',
+    ['', 'dispatch', 'user-attribute-update'].join('/'),
+    ['', 'dispatch', 'user-attribute-reconcile'].join('/'),
+  ]) {
+    assert.equal(main.includes(removed), false, `${removed} is in main.ts.`);
+    for (const handler of handlers) {
+      const answer = response();
+      const handled = await handler(
+        request(removed, body),
+        answer,
+        { secret, signal: AbortSignal.timeout(5000) },
+        {},
+      );
+      assert.equal(
+        handled,
+        false,
+        'No worker handler claims the removed route.',
+      );
+      assert.equal(answer.status, 0);
+      assert.equal(answer.headersSent, false);
+    }
   }
+  assert.match(main, /respond\(response, 404, \{ error: 'not-found' \}\)/);
 });
 
 test('an unclaimed dispatch path answers as any unknown path does', async () => {

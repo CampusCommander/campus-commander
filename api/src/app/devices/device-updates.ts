@@ -8,7 +8,7 @@ import {
   ServiceUnavailableException,
   UnprocessableEntityException,
 } from '@nestjs/common';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   DEVICE_UPDATE_FIELD_ORDER,
   deviceUpdateChangesInOrder,
@@ -16,6 +16,7 @@ import {
   deviceUpdatePreviewRequestSchema,
   deviceUpdatePreviewSchema,
   deviceUpdateTargetSchema,
+  freshnessCutoff,
   type DeviceSelectionKey,
   type SessionResponse,
   type DeviceSyncState,
@@ -25,17 +26,17 @@ import {
   type DeviceUpdateEditPreviewRequest,
   type DeviceUpdateField,
   type DeviceUpdateJobReceipt,
-  type DeviceUpdateMode,
   type DeviceUpdatePreview,
   type DeviceUpdatePreviewRequest,
   type DeviceUpdateTarget,
 } from '@campus/application-contracts';
+import { previewTargetRow } from './device-update-rows';
 import {
-  parseIntCursor,
-  previewTargetRow,
-  targetCursor,
-  type PreviewRow,
-} from './device-update-rows';
+  DevicePreviewFiles,
+  type DevicePreviewSummary,
+  type UpdatePageRecord,
+} from './device-preview-files';
+import { EntityRefresh } from '../entity-kit/entity-refresh';
 import {
   parseSelection,
   selectionStorageKey,
@@ -47,7 +48,10 @@ import {
   entitySelectionIdsSql,
   type SqlStatement,
 } from '../entity-kit/entity-sql';
-import type { DeviceWriteConfirm } from './device-write-confirm';
+import type {
+  DeviceStartPort,
+  DeviceWriteConfirm,
+} from './device-write-confirm';
 
 /** A preview expires 15 minutes after its preparation. */
 const PREVIEW_MINUTES = 15;
@@ -74,6 +78,45 @@ export interface UpdatesDatabase {
 }
 export interface UpdatesCache {
   get(key: string): Promise<string | null>;
+  addMembers(
+    key: string,
+    members: readonly string[],
+    seconds: number,
+  ): Promise<string[]>;
+  removeMembers(key: string, members: readonly string[]): Promise<void>;
+}
+
+/** One refresh request of the device descriptor. `EntityRefresh` satisfies it. */
+export interface PreviewRefresh {
+  dispatch(
+    session: SessionResponse,
+    customerId: string,
+    ids: readonly string[],
+    correlationId: string,
+  ): Promise<string | null>;
+}
+
+/** The construction inputs of one device preview service. Tests replace the file store. */
+export interface DevicePreviewServiceOptions {
+  previews: DevicePreviewFiles;
+  jobStart: DeviceStartPort;
+  /** A replaced refresh port for tests; production builds one `EntityRefresh`. */
+  refresh?: PreviewRefresh;
+}
+
+/** Build the device refresh port over the shared cache and job start. */
+export function previewRefreshPort(
+  database: UpdatesDatabase,
+  cache: UpdatesCache,
+  jobStart: DeviceStartPort,
+): PreviewRefresh {
+  return new EntityRefresh(
+    deviceDescriptor,
+    cache,
+    jobStart,
+    async (sql, values) =>
+      (await database.connection.query(sql, values)).rows[0]?.['result'],
+  );
 }
 
 export interface PreviewField {
@@ -373,26 +416,137 @@ export function targetDocument(targets: readonly PreviewTarget[]) {
   }));
 }
 
-/** One stored change row, with no `value` key for Clear. */
-export function storedChange(row: Record<string, unknown>): DeviceUpdateChange {
-  const field = row['field'] as DeviceUpdateField;
-  const mode = row['mode'] as DeviceUpdateMode;
-  return mode === 'clear'
-    ? { field, mode }
-    : { field, mode, value: String(row['value'] ?? '') };
+/** A target whose disposition or observation decides its stale state and duplicate warning. */
+interface PreviewTargetLike {
+  disposition: string;
+  observedAt: string | null;
+  exclusionReason: string | null;
+  deviceId: string;
 }
 
-/** One frozen Asset tag row of a preview: its device, its serial number, and its request. */
-export function previewAssetTagsSql(previewId: string): SqlStatement {
+/**
+ * The devices of one preview that need a `deviceSync` refresh (owner decision D and Ruling 6).
+ * A target is stale when its EntityCache observation is missing or older than
+ * `freshnessCutoff('device')`. Every target refreshes except a removed device and an invalid
+ * device ID, so unchanged and status-excluded targets refresh as well.
+ */
+export function staleDeviceIds(
+  targets: readonly PreviewTargetLike[],
+  now = Date.now(),
+): string[] {
+  const cutoff = freshnessCutoff('device', now).getTime();
+  const ids = new Set<string>();
+  for (const target of targets) {
+    if (
+      target.exclusionReason === 'removed' ||
+      target.exclusionReason === 'invalid-device-id'
+    )
+      continue;
+    if (
+      target.observedAt === null ||
+      Number.isNaN(Date.parse(target.observedAt)) ||
+      Date.parse(target.observedAt) < cutoff
+    )
+      ids.add(target.deviceId);
+  }
+  return [...ids];
+}
+
+/** The fixed summary values of one freeze, before the counts and stale state are derived. */
+export interface PreviewFreezeInput {
+  action: DevicePreviewSummary['action'];
+  actionVersion: number;
+  deprovisionReason: DevicePreviewSummary['deprovisionReason'];
+  changes: DeviceUpdateChange[] | null;
+  fieldChanges?: number;
+  targets: readonly PreviewTargetLike[];
+  digest: string;
+  displayId: string;
+  preparedAt: string;
+  expiresAt: string;
+  createdBy: string;
+  permissionVersion: number;
+  customerId: string;
+  generation: number;
+  refreshJobId: string | null;
+}
+
+/**
+ * Build the summary values that every freeze writes. Counts read the frozen targets; the oldest
+ * observation is the earliest `observedAt` of an eligible target. The digest is the manifest
+ * digest of the frozen targets. The stale flag keeps the rule of the released preview: eligible
+ * targets exist, their oldest observation exists, and it is older than the freshness cutoff.
+ */
+export function previewFreezeSummary(
+  input: PreviewFreezeInput,
+  now = Date.now(),
+): Omit<DevicePreviewSummary, 'previewId' | 'targetFiles'> {
+  let eligible = 0;
+  let unchanged = 0;
+  let excluded = 0;
+  let conflicts = 0;
+  let oldest: string | null = null;
+  for (const target of input.targets) {
+    if (target.disposition === 'eligible') {
+      eligible += 1;
+      if (
+        target.observedAt !== null &&
+        (oldest === null || Date.parse(target.observedAt) < Date.parse(oldest))
+      )
+        oldest = target.observedAt;
+    } else if (target.disposition === 'unchanged') unchanged += 1;
+    else if (target.disposition === 'excluded') excluded += 1;
+    else if (target.disposition === 'conflict') conflicts += 1;
+  }
   return {
-    text: `SELECT t.device_id,t.serial_number,f.requested_value
-      FROM cc.device_update_preview_targets t
-      JOIN cc.device_update_target_fields f
-        ON f.preview_id=t.preview_id AND f.ordinal=t.ordinal
-      WHERE t.preview_id=$1 AND f.field='annotatedAssetId' AND f.disposition='eligible'
-      ORDER BY t.device_id`,
-    values: [previewId],
+    displayId: input.displayId,
+    createdBy: input.createdBy,
+    permissionVersion: input.permissionVersion,
+    customerId: input.customerId,
+    generation: input.generation,
+    action: input.action,
+    actionVersion: input.actionVersion,
+    deprovisionReason: input.deprovisionReason,
+    changes: input.changes,
+    fieldChanges: input.fieldChanges ?? 0,
+    selected: input.targets.length,
+    eligible,
+    unchanged,
+    excluded,
+    conflicts,
+    oldestObservedAt: oldest,
+    stale:
+      eligible > 0 &&
+      oldest !== null &&
+      Date.parse(oldest) < freshnessCutoff('device', now).getTime(),
+    refreshJobId: input.refreshJobId,
+    preparedAt: input.preparedAt,
+    expiresAt: input.expiresAt,
+    manifestDigest: input.digest,
   };
+}
+
+/** Project a stored update summary onto the wire contract. */
+export function projectUpdatePreview(
+  frozen: DevicePreviewSummary,
+): DeviceUpdatePreview {
+  return deviceUpdatePreviewSchema.parse({
+    previewId: frozen.previewId,
+    displayId: frozen.displayId,
+    changes: frozen.changes,
+    fieldChanges: frozen.fieldChanges,
+    selected: frozen.selected,
+    eligible: frozen.eligible,
+    unchanged: frozen.unchanged,
+    excluded: frozen.excluded,
+    conflicts: frozen.conflicts,
+    oldestObservedAt: frozen.oldestObservedAt,
+    stale: frozen.stale,
+    refreshJobId: frozen.refreshJobId,
+    preparedAt: frozen.preparedAt,
+    expiresAt: frozen.expiresAt,
+    manifestDigest: frozen.manifestDigest,
+  });
 }
 
 /**
@@ -419,35 +573,6 @@ function assetRowKey(deviceId: unknown, field: unknown): string {
 /** A display number with at least three digits. `lpad` would truncate 1000 to 100. */
 export function displayNumber(prefix: 'PV' | 'UPD', number: number): string {
   return `${prefix}-${number < 1000 ? String(number).padStart(3, '0') : number}`;
-}
-
-function summary(
-  row: PreviewRow,
-  changes: readonly DeviceUpdateChange[],
-  now = Date.now(),
-): DeviceUpdatePreview {
-  const oldestObservedAt = measuredAt(row['oldest_observed_at']);
-  return deviceUpdatePreviewSchema.parse({
-    previewId: row['preview_id'],
-    displayId: row['display_id'],
-    // An edit-list preview stores one request per target row, so it answers no changes.
-    changes: changes.length === 0 ? null : deviceUpdateChangesInOrder(changes),
-    fieldChanges: row['field_changes'],
-    selected: row['selected'],
-    eligible: row['eligible'],
-    unchanged: row['unchanged'],
-    excluded: row['excluded'],
-    // The devices whose current value differs from their baseline and their request.
-    conflicts: row['conflicts'],
-    oldestObservedAt,
-    stale:
-      Number(row['eligible']) > 0 &&
-      oldestObservedAt !== null &&
-      Date.parse(oldestObservedAt) < now - 24 * 60 * 60 * 1000,
-    preparedAt: measuredAt(row['prepared_at']),
-    expiresAt: measuredAt(row['expires_at']),
-    manifestDigest: row['manifest_digest'],
-  });
 }
 
 /**
@@ -515,15 +640,31 @@ export class DeviceUpdates {
   private readonly database: UpdatesDatabase;
   private readonly cache: UpdatesCache;
   private readonly confirmations: DeviceWriteConfirm;
+  private readonly previews: DevicePreviewFiles;
+  private readonly refreshOverride: PreviewRefresh | null;
+  private readonly jobStart: DeviceStartPort;
+  private builtRefresh: PreviewRefresh | null = null;
 
   constructor(
     database: UpdatesDatabase,
     cache: UpdatesCache,
     confirmations: DeviceWriteConfirm,
+    options: DevicePreviewServiceOptions,
   ) {
     this.database = database;
     this.cache = cache;
     this.confirmations = confirmations;
+    this.previews = options.previews;
+    this.refreshOverride = options.refresh ?? null;
+    this.jobStart = options.jobStart;
+  }
+
+  /** The refresh port is built on first use, never in a provider factory (scope item 7). */
+  private refreshPort(): PreviewRefresh {
+    this.builtRefresh ??=
+      this.refreshOverride ??
+      previewRefreshPort(this.database, this.cache, this.jobStart);
+    return this.builtRefresh;
   }
 
   private async selection(session: SessionResponse, key: DeviceSelectionKey) {
@@ -535,10 +676,113 @@ export class DeviceUpdates {
     );
   }
 
+  private async previewStore<T>(run: () => Promise<T>): Promise<T> {
+    try {
+      return await run();
+    } catch {
+      throw new ServiceUnavailableException({
+        reason: 'device-store-unavailable',
+      });
+    }
+  }
+
+  /** Call the stateless open function (Ruling 3) and read its display ID and clock stamps. */
+  private async open(
+    session: SessionResponse,
+    current: DeviceSyncState,
+    action: DevicePreviewSummary['action'],
+  ): Promise<{ displayId: string; preparedAt: string; expiresAt: string }> {
+    const result = await this.call<Record<string, unknown>>(
+      this.database.connection,
+      `SELECT cc.open_device_preview($1::uuid,$2::integer,$3::text,$4::text,$5::integer) AS result`,
+      [
+        session.identity.id,
+        session.identity.permissionVersion,
+        current.customerId,
+        action,
+        PREVIEW_MINUTES,
+      ],
+    );
+    if (result['outcome'] !== 'opened') this.functionError(result);
+    const preparedAt = measuredAt(result['preparedAt']);
+    const expiresAt = measuredAt(result['expiresAt']);
+    if (
+      typeof result['displayId'] !== 'string' ||
+      preparedAt === null ||
+      expiresAt === null
+    )
+      throw new Error('The device preview open call returned no timing.');
+    return { displayId: result['displayId'], preparedAt, expiresAt };
+  }
+
+  /**
+   * Freeze one preview as files (Ruling 1). A stale eligible target starts one background refresh
+   * job (owner decision D and design 8.1). The files are written after the access check.
+   */
+  private async freeze(
+    session: SessionResponse,
+    current: DeviceSyncState,
+    input: {
+      action: DevicePreviewSummary['action'];
+      actionVersion: number;
+      deprovisionReason: DevicePreviewSummary['deprovisionReason'];
+      changes: DeviceUpdateChange[] | null;
+      fieldChanges: number;
+      targets: readonly {
+        disposition: string;
+        observedAt: string | null;
+        exclusionReason: string | null;
+        deviceId: string;
+      }[];
+      digest: string;
+      correlationId: string;
+    },
+  ): Promise<DeviceUpdatePreview> {
+    const staleIds = staleDeviceIds(
+      input.targets as readonly PreviewTargetLike[],
+    );
+    const opened = await this.open(session, current, input.action);
+    const refreshJobId =
+      staleIds.length === 0
+        ? null
+        : await this.refreshPort().dispatch(
+            session,
+            current.customerId,
+            staleIds,
+            input.correlationId,
+          );
+    const previewId = randomUUID();
+    const frozen = await this.previewStore(() =>
+      this.previews.write(
+        previewId,
+        input.targets as Parameters<DevicePreviewFiles['write']>[1],
+        previewFreezeSummary({
+          action: input.action,
+          actionVersion: input.actionVersion,
+          deprovisionReason: input.deprovisionReason,
+          changes: input.changes,
+          fieldChanges: input.fieldChanges,
+          targets: input.targets,
+          digest: input.digest,
+          displayId: opened.displayId,
+          preparedAt: opened.preparedAt,
+          expiresAt: opened.expiresAt,
+          createdBy: session.identity.id,
+          permissionVersion: session.identity.permissionVersion,
+          customerId: current.customerId,
+          generation: current.generation,
+          refreshJobId,
+        }),
+      ),
+    );
+    return projectUpdatePreview(frozen);
+  }
+
   async preview(
     session: SessionResponse,
     current: DeviceSyncState,
     input: DeviceUpdatePreviewRequest,
+    correlationId: string = randomUUID(),
   ): Promise<DeviceUpdatePreview> {
     const { state, expiredAt } = await this.selection(session, {
       gridId: input.gridId,
@@ -564,91 +808,114 @@ export class DeviceUpdates {
       });
     const changes = deviceUpdateChangesInOrder(input.changes);
     const targets = previewTargets(rows, changes);
-    const digest = manifestDigest(targets);
-    const result = await this.call<Record<string, unknown>>(
-      this.database.connection,
-      `SELECT cc.create_device_update_preview($1::uuid,$2::integer,$3::text,$4::integer,
-        $5::text,$6::jsonb,$7::text,$8::jsonb,$9::integer) AS result`,
-      [
-        session.identity.id,
-        session.identity.permissionVersion,
-        current.customerId,
-        current.generation,
-        'annotated-location',
-        JSON.stringify(changes),
-        digest,
-        JSON.stringify(targetDocument(targets)),
-        PREVIEW_MINUTES,
-      ],
-    );
-    if (result['outcome'] !== 'created') this.functionError(result);
-    return summary(result['preview'] as PreviewRow, changes);
+    return this.freeze(session, current, {
+      action: 'annotated-location',
+      actionVersion: 3,
+      deprovisionReason: null,
+      changes,
+      fieldChanges: targets.reduce(
+        (count, target) =>
+          count +
+          target.fields.filter((field) => field.disposition === 'eligible')
+            .length,
+        0,
+      ),
+      targets,
+      digest: manifestDigest(targets),
+      correlationId,
+    });
   }
 
   /**
-   * Freeze one edit list (addendum sections 1 and 4). The fresh read already stored the rows, so
-   * every target carries its own request, its observation, and its baseline. A null change list
-   * marks the preview as an edit list.
+   * Freeze one edit list (addendum sections 1 and 4). The stored EntityCache rows hold the
+   * values, so no Google read runs here (design 7.3 and 8). Every target carries its own request,
+   * its observation, and its baseline. A null change list marks the preview as an edit list. An
+   * unknown device ID answers 422 and writes no file.
    */
   async editPreview(
     session: SessionResponse,
     current: DeviceSyncState,
     input: DeviceUpdateEditPreviewRequest,
-    rows: readonly Record<string, unknown>[],
+    correlationId: string = randomUUID(),
   ): Promise<DeviceUpdatePreview> {
+    const ids = [...new Set(input.edits.map((edit) => edit.deviceId))];
+    let known: Set<string>;
+    try {
+      known = new Set(
+        (
+          await this.database.connection.query(
+            'SELECT device_id FROM cc.devices WHERE customer_id=$1 AND device_id=ANY($2::text[])',
+            [current.customerId, ids],
+          )
+        ).rows.map((row) => String(row['device_id'])),
+      );
+    } catch {
+      throw new ServiceUnavailableException({
+        reason: 'device-store-unavailable',
+      });
+    }
+    const unknown = ids.filter((id) => !known.has(id));
+    if (unknown.length)
+      throw new UnprocessableEntityException({
+        reason: 'unknown-device',
+        deviceIds: unknown,
+      });
+    let rows: Record<string, unknown>[];
+    try {
+      rows = (
+        await this.database.connection.query(
+          `SELECT device_id,serial_number,org_unit_path,asset_tag,annotated_location,
+            annotated_user,notes,removed_at,last_entity_sync
+            FROM cc.devices WHERE customer_id=$1 AND device_id=ANY($2::text[])
+            ORDER BY device_id`,
+          [current.customerId, ids],
+        )
+      ).rows;
+    } catch {
+      throw new ServiceUnavailableException({
+        reason: 'device-store-unavailable',
+      });
+    }
+    const stored = new Set(rows.map((row) => String(row['device_id'])));
+    if (ids.some((id) => !stored.has(id)))
+      throw new ServiceUnavailableException({
+        reason: 'device-store-unavailable',
+      });
     const targets = editPreviewTargets(rows, input.edits);
-    const digest = manifestDigest(targets);
-    const result = await this.call<Record<string, unknown>>(
-      this.database.connection,
-      `SELECT cc.create_device_update_preview($1::uuid,$2::integer,$3::text,$4::integer,
-        $5::text,$6::jsonb,$7::text,$8::jsonb,$9::integer) AS result`,
-      [
-        session.identity.id,
-        session.identity.permissionVersion,
-        current.customerId,
-        current.generation,
-        'annotated-location',
-        null,
-        digest,
-        JSON.stringify(targetDocument(targets)),
-        PREVIEW_MINUTES,
-      ],
-    );
-    if (result['outcome'] !== 'created') this.functionError(result);
-    return summary(result['preview'] as PreviewRow, []);
+    return this.freeze(session, current, {
+      action: 'annotated-location',
+      actionVersion: 3,
+      deprovisionReason: null,
+      changes: null,
+      fieldChanges: targets.reduce(
+        (count, target) =>
+          count +
+          target.fields.filter((field) => field.disposition === 'eligible')
+            .length,
+        0,
+      ),
+      targets,
+      digest: manifestDigest(targets),
+      correlationId,
+    });
   }
 
   private async load(
     session: SessionResponse,
     previewId: string,
-  ): Promise<PreviewRow> {
-    const row = (
-      await this.database.connection.query(
-        'SELECT * FROM cc.device_update_previews WHERE preview_id=$1',
-        [previewId],
-      )
-    ).rows[0] as PreviewRow | undefined;
-    if (!row || row['created_by'] !== session.identity.id)
+  ): Promise<DevicePreviewSummary> {
+    const frozen = await this.previewStore(() =>
+      this.previews.summary(previewId),
+    );
+    if (!frozen || frozen.createdBy !== session.identity.id)
       throw new NotFoundException({ reason: 'preview-not-found' });
-    return row;
+    return frozen;
   }
 
-  /** The frozen changes of one preview, in contract order. */
-  private async changes(previewId: string): Promise<DeviceUpdateChange[]> {
-    const rows = (
-      await this.database.connection.query(
-        `SELECT field,mode,value FROM cc.device_update_changes WHERE preview_id=$1
-        ORDER BY array_position($2::text[],field)`,
-        [previewId, DEVICE_UPDATE_FIELD_ORDER],
-      )
-    ).rows;
-    return rows.map(storedChange);
-  }
-
-  private expired(row: PreviewRow): never {
+  private expired(frozen: DevicePreviewSummary): never {
     throw new GoneException({
       reason: 'preview-expired',
-      expiresAt: measuredAt(row['expires_at']),
+      expiresAt: measuredAt(frozen.expiresAt),
     });
   }
 
@@ -656,9 +923,9 @@ export class DeviceUpdates {
     session: SessionResponse,
     previewId: string,
   ): Promise<DeviceUpdatePreview> {
-    const row = await this.load(session, previewId);
-    if (Date.parse(String(row['expires_at'])) <= Date.now()) this.expired(row);
-    return summary(row, await this.changes(previewId));
+    const frozen = await this.load(session, previewId);
+    if (Date.parse(frozen.expiresAt) <= Date.now()) this.expired(frozen);
+    return projectUpdatePreview(frozen);
   }
 
   /**
@@ -668,44 +935,39 @@ export class DeviceUpdates {
    * blocks.
    */
   private async duplicates(
-    previewId: string,
-    customerId: string,
-    page: readonly Record<string, unknown>[],
+    frozen: DevicePreviewSummary,
+    page: readonly UpdatePageRecord[],
   ): Promise<Map<string, string | null>> {
     const answer = new Map<string, string | null>();
     const wanted = page.filter(
       (row) =>
-        row['field'] === 'annotatedAssetId' &&
-        row['disposition'] === 'eligible' &&
-        typeof row['requested_value'] === 'string',
+        row.field === 'annotatedAssetId' &&
+        row.disposition === 'eligible' &&
+        typeof row.requestedValue === 'string',
     );
     if (wanted.length === 0) return answer;
-    const frozen = previewAssetTagsSql(previewId);
+    const writtenRows = await this.previewStore(() =>
+      this.previews.assetTags(frozen.previewId, frozen),
+    );
     const written = new Map<string, string>();
     const byRequest = new Map<
       string,
       { deviceId: string; serialNumber: string }[]
     >();
-    for (const row of (
-      await this.database.connection.query(frozen.text, frozen.values)
-    ).rows) {
-      const deviceId = String(row['device_id']);
-      const request = String(row['requested_value']);
-      written.set(deviceId, request);
-      const list = byRequest.get(request) ?? [];
-      list.push({ deviceId, serialNumber: String(row['serial_number'] ?? '') });
-      byRequest.set(request, list);
+    for (const row of writtenRows) {
+      written.set(row.deviceId, row.requestedValue);
+      const list = byRequest.get(row.requestedValue) ?? [];
+      list.push({ deviceId: row.deviceId, serialNumber: row.serialNumber });
+      byRequest.set(row.requestedValue, list);
     }
-    const tags = [
-      ...new Set(wanted.map((row) => String(row['requested_value']))),
-    ];
-    const inventory = assetTagHoldersSql(customerId, tags);
+    const tags = [...new Set(wanted.map((row) => String(row.requestedValue)))];
+    const inventory = assetTagHoldersSql(frozen.customerId, tags);
     const holders = (
       await this.database.connection.query(inventory.text, inventory.values)
     ).rows;
     for (const row of wanted) {
-      const deviceId = String(row['device_id']);
-      const request = String(row['requested_value']);
+      const deviceId = row.deviceId;
+      const request = String(row.requestedValue);
       // A device that this preview moves to another tag no longer holds the request.
       let duplicate = holders.find(
         (holder) =>
@@ -732,53 +994,26 @@ export class DeviceUpdates {
     cursor: string | undefined,
     limit: number | undefined,
   ): Promise<{ targets: DeviceUpdateTarget[]; nextCursor: string | null }> {
-    const row = await this.load(session, previewId);
-    if (Date.parse(String(row['expires_at'])) <= Date.now()) this.expired(row);
-    const pageSize = Math.min(Math.max(limit ?? 100, 1), 1000);
-    const after = parseIntCursor(cursor);
-    const sql: SqlStatement = {
-      text: `SELECT t.ordinal,t.device_id,t.serial_number,t.org_unit_path,f.field,
-        f.requested_value,f.observed_value,f.baseline_value,f.disposition,t.exclusion_reason
-        FROM cc.device_update_preview_targets t
-        JOIN cc.device_update_target_fields f
-          ON f.preview_id=t.preview_id AND f.ordinal=t.ordinal
-        WHERE t.preview_id=$1 AND ($2::text IS NULL OR f.disposition=$2)
-          AND (t.ordinal,array_position($5::text[],f.field))>($3::integer,$4::integer)
-        ORDER BY t.ordinal,array_position($5::text[],f.field) LIMIT $6`,
-      values: [
-        previewId,
-        disposition ?? null,
-        after.ordinal,
-        after.position,
-        DEVICE_UPDATE_FIELD_ORDER,
-        pageSize + 1,
-      ],
-    };
-    const rows = (await this.database.connection.query(sql.text, sql.values))
-      .rows;
-    const page = rows.slice(0, pageSize);
-    const duplicates = await this.duplicates(
-      previewId,
-      String(row['customer_id']),
-      page,
+    const frozen = await this.load(session, previewId);
+    if (Date.parse(frozen.expiresAt) <= Date.now()) this.expired(frozen);
+    const page = await this.previewStore(() =>
+      this.previews.updatePage(previewId, frozen, {
+        disposition,
+        cursor,
+        limit,
+      }),
     );
+    const duplicates = await this.duplicates(frozen, page.rows);
     return {
-      targets: page.map((target) =>
+      targets: page.rows.map((target) =>
         deviceUpdateTargetSchema.parse(
           previewTargetRow(
             target,
-            duplicates.get(assetRowKey(target['device_id'], target['field'])) ??
-              null,
+            duplicates.get(assetRowKey(target.deviceId, target.field)) ?? null,
           ),
         ),
       ),
-      nextCursor:
-        rows.length > pageSize
-          ? targetCursor(
-              page[page.length - 1]?.['ordinal'],
-              page[page.length - 1]?.['field'],
-            )
-          : null,
+      nextCursor: page.nextCursor,
     };
   }
 

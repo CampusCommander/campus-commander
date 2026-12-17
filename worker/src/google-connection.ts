@@ -13,6 +13,7 @@ import {
   GoogleDeviceReader,
   GoogleCategoryWriter,
   GoogleUserReader,
+  GoogleUserWriter,
   personDriveClient,
   type GoogleReadRequest,
 } from '@campus/google-connection';
@@ -30,11 +31,11 @@ import {
   WorkerRedis,
   deferredEntityCache,
   noEntityCache,
-  type EntityCache,
 } from './entity-cache';
 import { createSyncJobTypes } from './sync-job-types';
 import { createDirectorySyncJobTypes } from './directory-sync-job-types';
 import { userSchemaJobTypes } from './user-schema-job-types';
+import { userAttributeJobTypes } from './user-attribute-job-types';
 import {
   exportJobTypes,
   type ExportSheetAccess,
@@ -54,18 +55,13 @@ import {
   createDeviceExportStore,
   type DeviceArtifactStore,
 } from './device-export-store';
-import {
-  DeviceImportJobs,
-  type DeviceImportAnswer,
-  type DeviceImportDatabase,
-  type DeviceImportRequest,
-} from './device-import';
-import {
-  UserAttributeUpdateJobs,
-  type UserAttributeUpdateAnswer,
-  type UserAttributeUpdateRequest,
-  type UserAttributeReconcileRequest,
-} from './user-attribute-update';
+import { importJobType } from './device-import-steps';
+import type { DeviceSyncDatabase } from './device-sync';
+
+/** The pooled query and one transaction, shared by the frame, the batch runner, and the import. */
+interface JobDatabase extends DeviceSyncDatabase {
+  transaction<T>(run: (query: DeviceSyncDatabase) => Promise<T>): Promise<T>;
+}
 
 function secret(reference: SecretReference): Buffer {
   const path =
@@ -228,6 +224,18 @@ export class GoogleWorker {
           })(),
         }),
       );
+      // The value write type registers here too (slice 8b scope item B3). The writer serves both
+      // the value write and the masked read-back.
+      const valueWriter = new GoogleUserWriter();
+      defineJobTypes(
+        ...userAttributeJobTypes({
+          database: { query: (sql, values) => pool.query(sql, values) },
+          credential: cipher,
+          writer: valueWriter,
+          reader: valueWriter,
+          cache: deferredEntityCache(() => this.cache()),
+        }),
+      );
       // The sync types of this family register at frame construction, so the production registry
       // holds no test type (slice 4 ruling 2, eng-lead family ruling 2). The credential cipher opens
       // lazily: a step of another family never loads the key.
@@ -267,6 +275,33 @@ export class GoogleWorker {
             this.exportDrive(cipher, access, runSignal),
         }),
       );
+      // The import validation type of the new model (slice 9b scope item 3). The org unit tree read
+      // of the unit check stays the reader call of design section 6, and the Drive read mints the
+      // person token from the step credential. The refresh reads per-device states (ruling R6).
+      const importDeviceReader = new GoogleDeviceReader();
+      defineJobTypes(
+        importJobType({
+          database: this.importDatabase(pool),
+          cipher: {
+            open: (envelope, claim) =>
+              this.resources().cipher.open(envelope, claim),
+          },
+          reader: {
+            ...createEntityReader(),
+            deviceStates: (...args) => importDeviceReader.deviceStates(...args),
+          },
+          cache: (() => {
+            try {
+              return this.cache();
+            } catch {
+              return noEntityCache;
+            }
+          })(),
+          orgUnits: importDeviceReader,
+          drive: (credential, subject, runSignal) =>
+            personDriveClient(credential, subject, runSignal),
+        }),
+      );
       return new JobStepFrame({
         database: this.importDatabase(pool),
         store,
@@ -291,43 +326,6 @@ export class GoogleWorker {
   async read(input: GoogleReadRequest, signal: AbortSignal) {
     const { pool, cipher } = this.resources();
     return new GoogleConnectionProvider(pool, cipher).read(input, signal);
-  }
-
-  /** The one run of a value job (design card K24, document B section 7.2). */
-  async updateUserAttributes(
-    input: UserAttributeUpdateRequest,
-    signal: AbortSignal,
-  ): Promise<UserAttributeUpdateAnswer> {
-    const { pool, cipher } = this.resources();
-    // A missing Redis configuration only skips the users feed event (B section 9).
-    let cache: EntityCache;
-    try {
-      cache = this.cache();
-    } catch {
-      cache = noEntityCache;
-    }
-    return new UserAttributeUpdateJobs(pool, cipher, { cache }).run(
-      input,
-      signal,
-    );
-  }
-
-  /** One read-back of one Unknown value operation (B section 7.3). */
-  async reconcileUserAttributes(
-    input: UserAttributeReconcileRequest,
-    signal: AbortSignal,
-  ): Promise<UserAttributeUpdateAnswer> {
-    const { pool, cipher } = this.resources();
-    let cache: EntityCache;
-    try {
-      cache = this.cache();
-    } catch {
-      cache = noEntityCache;
-    }
-    return new UserAttributeUpdateJobs(pool, cipher, { cache }).reconcile(
-      input,
-      signal,
-    );
   }
 
   /**
@@ -377,7 +375,7 @@ export class GoogleWorker {
    * devices in one transaction (design section 6, step 10), so this port adds `transaction` to the
    * pool's query call.
    */
-  private importDatabase(pool: Pool): DeviceImportDatabase {
+  private importDatabase(pool: Pool): JobDatabase {
     return {
       query: (sql, values) => pool.query(sql, values),
       transaction: async (run) => {
@@ -397,28 +395,6 @@ export class GoogleWorker {
         }
       },
     };
-  }
-
-  /**
-   * One validation job, from its claim to its report and plan (design section 6). The store reads
-   * the uploaded file through the same artifact module that the export writes with. A Drive source
-   * mints the person's `drive.file` token for the subject of the job (design section 7).
-   */
-  async importDevices(
-    input: DeviceImportRequest,
-    signal: AbortSignal,
-  ): Promise<DeviceImportAnswer> {
-    const { pool, cipher } = this.resources();
-    return new DeviceImportJobs(
-      this.importDatabase(pool),
-      await this.exportStore(pool),
-      new GoogleDeviceReader(),
-      cipher,
-      {
-        drive: (credential, subject, runSignal) =>
-          personDriveClient(credential, subject, runSignal),
-      },
-    ).run(input, signal);
   }
 
   /**
