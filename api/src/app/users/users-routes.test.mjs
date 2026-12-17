@@ -9,6 +9,7 @@ import { createRequire, registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { after, before, beforeEach, test } from 'node:test';
 import esbuild from 'esbuild';
+import { createJobFileStore, jobConfigPath } from '@campus/job-files';
 
 /**
  * Compile the API TypeScript for this test only, so the real users controller, the real users
@@ -1100,6 +1101,222 @@ test('the plan summary keeps a __proto__ field type as an own key', async () => 
     true,
   );
   assert.equal(file.fieldTypes['__proto__'], 'STRING');
+});
+
+test('the typed category detail keeps both types of a producer same-name replacement', async (t) => {
+  allowed = new Set(['users:schema-manage']);
+  const swapBase = {
+    ...planBase,
+    categories: [
+      {
+        schemaId: 'schem=J4Swap',
+        schemaName: 'J4Swap',
+        displayName: 'J4 swap',
+        etag: 'etag-j4-swap',
+        fields: [
+          {
+            fieldId: 'fld-example-old',
+            fieldName: 'Example',
+            displayName: 'Example',
+            fieldType: 'STRING',
+            multiValued: false,
+            indexed: true,
+            readAccessType: 'ADMINS_AND_SELF',
+            numericIndexingSpec: null,
+            holders: 2,
+          },
+        ],
+        holders: 2,
+        readAt: planAt,
+      },
+    ],
+    limits: {
+      categories: 1,
+      categoryLimit: 100,
+      attributes: 1,
+      attributeLimit: 100,
+    },
+  };
+  routeRespond = async (text) => {
+    if (text.includes('cc.read_category_plan_base'))
+      return { rows: [{ result: swapBase }] };
+    if (text.includes('cc.begin_user_category_confirm'))
+      return { rows: [{ result: { outcome: 'ready', generation: 1 } }] };
+    if (text.includes('cc.finish_user_category_confirm'))
+      return { rows: [{ result: { outcome: 'finished' } }] };
+    if (text.includes('to_char(clock_timestamp()'))
+      return { rows: [{ result: planAt }] };
+    if (text.includes('clock_timestamp()'))
+      return { rows: [{ result: false }] };
+    return { rows: [] };
+  };
+  const plan = await post('/api/users/attribute-categories/plans', {
+    kind: 'edit-category',
+    schemaId: 'schem=J4Swap',
+    baseEtag: 'etag-j4-swap',
+    draft: {
+      displayName: 'J4 swap',
+      fields: [
+        {
+          fieldId: null,
+          fieldName: 'Example',
+          displayName: 'Example',
+          fieldType: 'BOOL',
+          multiValued: false,
+          indexed: true,
+          readAccessType: 'ADMINS_AND_SELF',
+          numericIndexingSpec: null,
+        },
+      ],
+    },
+  });
+  assert.equal(plan.status, 201, JSON.stringify(plan.body));
+  assert.equal(plan.body.phrase, 'Example');
+  const confirmed = await post(
+    `/api/users/attribute-categories/plans/${plan.body.planId}/confirm`,
+    {
+      digest: plan.body.digest,
+      acknowledged: true,
+      typedPhrase: 'Example',
+    },
+  );
+  assert.equal(confirmed.status, 201, JSON.stringify(confirmed.body));
+  const created = checks.find(
+    (entry) =>
+      Array.isArray(entry) &&
+      entry[0] === 'createJob' &&
+      entry[1].jobId === confirmed.body.jobId,
+  )[1];
+  assert.deepEqual(
+    created.options.changes.map((change) => [change.change, change.fieldName]),
+    [
+      ['added', 'Example'],
+      ['removed', 'Example'],
+    ],
+  );
+  assert.equal(created.options.fieldTypes.Example, 'BOOL');
+  assert.equal(
+    created.data.categories[0]['schem=J4Swap'].before.fields[0].fieldType,
+    'STRING',
+  );
+
+  const jobRoot = await mkdtemp(join(tmpdir(), 'cc-users-routes-jobs-'));
+  t.after(() => rm(jobRoot, { recursive: true, force: true }));
+  const store = await createJobFileStore({ location: jobRoot });
+  await store.writeJson(
+    jobConfigPath(created.jobId),
+    {
+      type: 'userSchemaChange',
+      jobId: created.jobId,
+      batchSize: 500,
+      options: created.options,
+      data: created.data,
+    },
+    1024 * 1024,
+  );
+  const now = new Date();
+  const typedHeaderRow = {
+    job_id: created.jobId,
+    display_id: 'CAT-100',
+    customer_id: customer,
+    kind: 'user-schema-change',
+    scope_kind: 'rows',
+    entity_type: 'user',
+    status: 'accepted',
+    requested_by: actor,
+    requested_by_name: 'Test person',
+    generation: 1,
+    target_count: 1,
+    target_org_unit_paths: ['J4 swap'],
+    succeeded: 0,
+    failed: 0,
+    unknown: 0,
+    skipped: 0,
+    expired: 0,
+    cancelled: 0,
+    cancel_requested_at: null,
+    cancel_requested_by: null,
+    cancel_requested_by_name: null,
+    failure: null,
+    revision: 1,
+    changed_at: now,
+    correlation_id: correlationId,
+    created_at: now,
+    admitted_at: null,
+    started_at: null,
+    finished_at: null,
+    confirmed_by: null,
+    action: 'edit-category',
+    changes: null,
+    deprovision_reason: null,
+    confirmed_by_name: null,
+    preview_display_id: null,
+    export_purpose: null,
+    import_mode: null,
+    plan_state: null,
+    plan_expires_at: null,
+    proposed: null,
+    rejected: null,
+    refusal: null,
+    plan_action: null,
+    plan_scope_name: null,
+    plan_body: null,
+    plan_changes: null,
+    plan_previous_name: null,
+    plan_field_types: null,
+    type: 'userSchemaChange',
+    workflow: 'job_execution',
+    config_path: `${created.jobId}/jobConfig.json`,
+    execution_id: '55555555-5555-4555-8555-555555555555',
+    execution_number: 1,
+    execution_status: 'completed',
+    execution_current_step: null,
+    execution_success_count: 1,
+    execution_failure_count: 0,
+    execution_failure: null,
+    execution_started_at: now,
+    execution_finished_at: now,
+    execution_cancel_requested_at: null,
+    execution_cancel_requested_by: null,
+    execution_cancel_requested_by_name: null,
+    execution_steps: [],
+  };
+  const { Jobs } = await import('../jobs/jobs.ts');
+  const jobs = new Jobs(
+    {
+      connection: {
+        async query(text) {
+          if (text.includes('p.display_name AS requested_by_name'))
+            return { rows: [typedHeaderRow] };
+          if (text.includes('FROM cc.job_execution_steps s'))
+            return { rows: [] };
+          throw new Error(`Unexpected statement: ${text}`);
+        },
+      },
+    },
+    { location: jobRoot },
+  );
+  const detail = await jobs.detail(
+    {
+      identity: {
+        id: actor,
+        displayName: 'Test person',
+        permissionVersion: 1,
+        permissions: [],
+        grants: [],
+        preferences: {},
+      },
+    },
+    customer,
+    'CAT-100',
+  );
+  assert.deepEqual(
+    detail.category.rows.map((row) => [row.change, row.fieldType]),
+    [
+      ['added', 'BOOL'],
+      ['removed', 'STRING'],
+    ],
+  );
 });
 
 test('the plan routes refuse a body outside the contract', async () => {

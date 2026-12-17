@@ -811,6 +811,146 @@ test('a same-name replacement keeps the info type of each change', async () => {
   );
 });
 
+test('a typed same-name replacement keeps the info type of each change like the old form', async () => {
+  const jobId = '99999999-9999-4999-8999-999999999999';
+  const now = new Date();
+  const store = await createJobFileStore({ location: artifactRoot });
+  const changes = [
+    {
+      change: 'added',
+      fieldName: 'Example',
+      displayName: 'Example',
+      properties: [],
+    },
+    {
+      change: 'removed',
+      fieldId: 'fld-example-old',
+      fieldName: 'Example',
+      displayName: 'Example',
+      properties: [],
+      holders: 2,
+    },
+  ];
+  const body = {
+    schemaName: 'J4Swap',
+    displayName: 'J4 swap',
+    fields: [{ fieldName: 'Example', fieldType: 'BOOL' }],
+  };
+  await store.writeJson(
+    jobConfigPath(jobId),
+    {
+      type: 'userSchemaChange',
+      jobId,
+      batchSize: 500,
+      options: {
+        action: 'edit-category',
+        schemaName: 'J4Swap',
+        displayName: 'J4 swap',
+        body,
+        changes,
+        fieldTypes: { Example: 'BOOL' },
+        previousName: null,
+        scopeName: 'J4 swap',
+      },
+      data: {
+        categories: [
+          {
+            'schem=J4Swap': {
+              before: {
+                schemaId: 'schem=J4Swap',
+                schemaName: 'J4Swap',
+                displayName: 'J4 swap',
+                etag: 'etag-j4-swap',
+                fields: [
+                  {
+                    fieldId: 'fld-example-old',
+                    fieldName: 'Example',
+                    displayName: 'Example',
+                    fieldType: 'STRING',
+                    multiValued: false,
+                    indexed: true,
+                    readAccessType: 'ADMINS_AND_SELF',
+                    numericIndexingSpec: null,
+                    holders: 2,
+                  },
+                ],
+                holders: 2,
+                readAt: now,
+              },
+            },
+          },
+        ],
+      },
+    },
+    1024 * 1024,
+  );
+  const typedRow = jobRow({
+    job_id: jobId,
+    display_id: 'CAT-008',
+    kind: 'user-schema-change',
+    entity_type: 'user',
+    scope_kind: 'rows',
+    status: 'completed',
+    action: 'edit-category',
+    type: 'userSchemaChange',
+    workflow: 'job_execution',
+    config_path: `${jobId}/jobConfig.json`,
+    target_count: 1,
+    succeeded: 1,
+    failed: 0,
+    execution_id: '55555555-5555-4555-8555-555555555555',
+    execution_number: 1,
+    execution_status: 'completed',
+    execution_current_step: null,
+    execution_success_count: 1,
+    execution_failure_count: 0,
+    execution_failure: null,
+    execution_started_at: now,
+    execution_finished_at: now,
+    execution_cancel_requested_at: null,
+    execution_cancel_requested_by: null,
+    execution_cancel_requested_by_name: null,
+    execution_steps: [],
+  });
+  activeDb = database([
+    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['FROM cc.job_execution_steps s', []],
+    ['LEFT JOIN cc.device_update_jobs u', [typedRow]],
+  ]);
+  currentSession = session();
+  jobStoreCalls = 0;
+  const answer = await get('/api/jobs/CAT-008');
+
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  assert.deepEqual(
+    answer.body.category.rows.map((row) => [row.change, row.fieldType]),
+    [
+      ['added', 'BOOL'],
+      ['removed', 'STRING'],
+    ],
+  );
+  assert.equal(jobStoreCalls, 1);
+
+  arrange([
+    jobRow({
+      display_id: 'CAT-009',
+      plan_action: 'edit-category',
+      plan_scope_name: 'J4 swap',
+      plan_body: body,
+      plan_changes: changes,
+      // Migration 030 aligns one type with each change, not one type with each field name.
+      plan_field_types: [
+        { fieldName: 'Example', fieldType: 'BOOL' },
+        { fieldName: 'Example', fieldType: 'STRING' },
+      ],
+      status: 'completed',
+    }),
+  ]);
+  const oldAnswer = await get('/api/jobs/CAT-009');
+  assert.equal(oldAnswer.status, 200, JSON.stringify(oldAnswer.body));
+  assert.deepEqual(answer.body.category, oldAnswer.body.category);
+});
+
 test('the Effect facts distinguish each changed property list', async () => {
   arrange([
     jobRow({
@@ -1154,7 +1294,7 @@ test('a typed UAT route reads its value rows from the job files and hides anothe
       'FROM unnest($2::int[]',
       (values) => [
         {
-          ordinal: values[1][0],
+          input_index: 1,
           user_name: 'Alex Rivera',
           display_name: 'Grade',
         },
