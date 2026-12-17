@@ -833,6 +833,672 @@ export async function qualifyUserWriteJobs({
         );
       },
     );
+
+    const valueActor = await principal('value-actor', [
+      'users:write',
+      'users:bulk-actions',
+      'users:read',
+      'jobs:manage',
+    ]);
+    const writerOnly = await principal('value-writer', [
+      'users:write',
+      'users:read',
+    ]);
+    const futureAt = async () =>
+      (
+        await adminRow(
+          `SELECT to_char((clock_timestamp()+interval '10 minutes') AT TIME ZONE 'UTC',
+          'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at`,
+        )
+      ).at;
+    const valueSummary = async (overrides = {}) => ({
+      createdBy: valueActor,
+      permissionVersion: 1,
+      expiresAt: await futureAt(),
+      source: 'selection',
+      etags: [{ schemaName: 'r8bCat', etag: '"v1"' }],
+      ...overrides,
+    });
+    const valueBegin = (summary, jobId, overrides = {}) =>
+      call(
+        `SELECT cc.begin_user_value_confirm($1,$2,$3,$4,$5,$6::jsonb,$7::boolean,
+        $8::boolean,$9::boolean) AS result`,
+        [
+          overrides.actor ?? summary.createdBy,
+          overrides.version ?? 1,
+          customer,
+          overrides.generation ?? generation,
+          jobId ?? randomUUID(),
+          JSON.stringify(summary),
+          overrides.digestMatches ?? true,
+          overrides.conflict ?? false,
+          overrides.hasEligible ?? true,
+        ],
+      );
+    const valueJob = async (jobId = randomUUID(), actorId = valueActor) => {
+      const created = await call(
+        'SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS result',
+        [
+          actorId,
+          1,
+          customer,
+          jobId,
+          'userAttributeUpdate',
+          'job_execution',
+          1,
+          null,
+          randomUUID(),
+          null,
+          null,
+        ],
+      );
+      jobIds.push(jobId);
+      return { jobId, created };
+    };
+    const valueFinish = (actorId, jobId, bulk) =>
+      call('SELECT cc.finish_user_value_confirm($1,$2,$3,$4,$5) AS result', [
+        actorId,
+        1,
+        customer,
+        jobId,
+        bulk,
+      ]);
+    const applyValues = (executionId, value, batch = 0) =>
+      call(
+        'SELECT cc.apply_user_attribute_job_values($1,$2,$3,$4::jsonb) AS result',
+        [customer, executionId, batch, JSON.stringify(value)],
+      );
+    const applyValuesRaw = (customerArg, executionId, value) =>
+      runtime.query(
+        'SELECT cc.apply_user_attribute_job_values($1,$2,$3,$4::jsonb) AS result',
+        [customerArg, executionId, 0, JSON.stringify(value)],
+      );
+    const valueEntry = (userId, overrides = {}) => ({
+      userId,
+      observed: { r8bCat: { Homeroom: 'B12' } },
+      observedAt: new Date().toISOString(),
+      covered: ['r8bCat'],
+      ...overrides,
+    });
+
+    await check(
+      'U1: the userAttributeUpdate type row and its four new functions carry the required definer grants, and the old preview and admission functions remain',
+      async () => {
+        const row = await adminRow(
+          `SELECT kind,entity_type,display_prefix AS "displayPrefix",
+            number_sequence::regclass::text AS "numberSequence",
+            start_permissions AS "startPermissions",cancel_permission AS "cancelPermission",
+            coverage_action AS "coverageAction"
+           FROM cc.job_type_kinds WHERE type='userAttributeUpdate'`,
+        );
+        assert.deepEqual(row, {
+          kind: 'user-attribute-update',
+          entity_type: 'user',
+          displayPrefix: 'UAT',
+          numberSequence: 'cc.job_number_uat',
+          startPermissions: ['users:write'],
+          cancelPermission: 'jobs:manage',
+          coverageAction: null,
+        });
+        const functions = [
+          ['cc.read_user_value_preview_base', 'uuid,integer'],
+          ['cc.apply_user_attribute_job_values', 'text,uuid,integer,jsonb'],
+          [
+            'cc.begin_user_value_confirm',
+            'uuid,integer,text,integer,uuid,jsonb,boolean,boolean,boolean',
+          ],
+          ['cc.finish_user_value_confirm', 'uuid,integer,text,uuid,boolean'],
+        ];
+        for (const [name, args] of functions) {
+          const signature = `${name}(${args})`;
+          const grant = await adminRow(
+            `SELECT p.prosecdef,
+                EXISTS(SELECT 1 FROM unnest(p.proconfig) c WHERE c LIKE 'search_path=%') AS fixed,
+                has_function_privilege('cc-app',$1,'EXECUTE') AS runtime,
+                has_function_privilege('public',$1,'EXECUTE') AS open,
+                has_function_privilege('pg_monitor',$1,'EXECUTE') AS other
+               FROM pg_proc p
+              WHERE p.oid=$1::regprocedure`,
+            [signature],
+          );
+          assert.equal(grant?.prosecdef, true, `${name} definer`);
+          assert.equal(grant?.fixed, true, `${name} search path`);
+          assert.equal(grant?.runtime, true, `${name} cc-app`);
+          assert.equal(grant?.open, false, `${name} PUBLIC`);
+          assert.equal(grant?.other, false, `${name} another role`);
+        }
+        const kept = await adminRow(
+          `SELECT
+             to_regprocedure('cc.confirm_user_attribute_preview(uuid,integer,uuid,text,uuid)') IS NOT NULL AS confirm,
+             to_regprocedure('cc.read_user_attribute_preview_base(uuid,integer)') IS NOT NULL AS base,
+             to_regprocedure('cc.admit_device_update_job(text)') IS NOT NULL AS admission`,
+        );
+        assert.deepEqual(kept, { confirm: true, base: true, admission: true });
+        const tables = await adminRow(
+          `SELECT count(*)::integer AS n FROM information_schema.tables
+            WHERE table_schema='cc' AND table_name LIKE 'user_value_preview%'`,
+        );
+        assert.equal(tables.n, 0);
+      },
+    );
+
+    await check(
+      'U2: begin answers the released confirm outcomes for a file summary, including creator only, missing bulk grant, expiry, moved category, changed connection, and replay',
+      async () => {
+        await seedCategory('schema=r8b-cat', 'r8bCat', '"v1"', [
+          'Homeroom',
+          'Room',
+        ]);
+        const base = await valueSummary();
+        assert.deepEqual(
+          await valueBegin({ ...base, createdBy: randomUUID() }, undefined, {
+            actor: valueActor,
+          }),
+          { outcome: 'not-found' },
+        );
+        assert.deepEqual(
+          await valueBegin({ ...base, createdBy: noGrant }, undefined, {
+            actor: noGrant,
+          }),
+          { outcome: 'forbidden' },
+        );
+        assert.deepEqual(
+          await valueBegin({ ...base, createdBy: writerOnly }, undefined, {
+            actor: writerOnly,
+          }),
+          { outcome: 'forbidden' },
+        );
+        assert.equal(
+          (
+            await valueBegin(
+              {
+                ...base,
+                createdBy: writerOnly,
+                source: 'edit-list',
+                etags: [],
+              },
+              undefined,
+              { actor: writerOnly },
+            )
+          ).outcome,
+          'ready',
+        );
+        assert.deepEqual(
+          await valueBegin({ ...base, permissionVersion: 2 }, undefined, {
+            actor: valueActor,
+          }),
+          { outcome: 'forbidden' },
+        );
+        const expired = '2020-01-01T00:00:00.000Z';
+        assert.deepEqual(await valueBegin({ ...base, expiresAt: expired }), {
+          outcome: 'preview-expired',
+          expiresAt: expired,
+        });
+        assert.deepEqual(
+          await valueBegin({
+            ...base,
+            etags: [{ schemaName: 'r8bCat', etag: '"old"' }],
+          }),
+          { outcome: 'category-changed' },
+        );
+        assert.deepEqual(
+          await valueBegin({
+            ...base,
+            etags: [{ schemaName: 'r8bMissing', etag: '"v1"' }],
+          }),
+          { outcome: 'category-changed' },
+        );
+        // The three summary answers keep today's order and come before the category checks.
+        assert.deepEqual(
+          await valueBegin(
+            { ...base, etags: [{ schemaName: 'r8bCat', etag: '"old"' }] },
+            undefined,
+            { digestMatches: false },
+          ),
+          { outcome: 'preview-changed' },
+        );
+        assert.deepEqual(
+          await valueBegin(
+            { ...base, etags: [{ schemaName: 'r8bCat', etag: '"old"' }] },
+            undefined,
+            { conflict: true, hasEligible: false },
+          ),
+          { outcome: 'preview-conflict' },
+        );
+        assert.deepEqual(
+          await valueBegin(
+            { ...base, etags: [{ schemaName: 'r8bCat', etag: '"old"' }] },
+            undefined,
+            { hasEligible: false },
+          ),
+          { outcome: 'nothing-to-update' },
+        );
+        assert.deepEqual(
+          await valueBegin(base, undefined, { generation: generation + 1 }),
+          { outcome: 'connection-changed' },
+        );
+        const existingJob = await valueJob();
+        const existing = await valueBegin(base, existingJob.jobId);
+        assert.equal(existing.outcome, 'existing');
+        assert.equal(existing.jobId, existingJob.jobId);
+        assert.match(existing.displayId, /^UAT-[0-9]+$/);
+        const ready = await valueBegin(base);
+        assert.equal(ready.outcome, 'ready');
+        assert.equal(ready.generation, generation);
+        assert.match(ready.checkedAt, /^\d{4}-\d{2}-\d{2}T/);
+        assert.equal(
+          await rejectCode(
+            call(
+              `SELECT cc.begin_user_value_confirm($1,$2,$3,$4,$5,$6::jsonb,$7::boolean,
+                  $8::boolean,$9::boolean) AS result`,
+              [
+                valueActor,
+                1,
+                customer,
+                generation,
+                randomUUID(),
+                '[]',
+                true,
+                false,
+                true,
+              ],
+            ),
+            '22023',
+          ),
+          undefined,
+        );
+      },
+    );
+
+    await check(
+      'U3: begin, create_job, and finish commit one typed UAT job with UAT display ID and no legacy detail row',
+      async () => {
+        await seedCategory('schema=r8b-cat', 'r8bCat', '"v1"', [
+          'Homeroom',
+          'Room',
+        ]);
+        const summary = await valueSummary();
+        const jobId = randomUUID();
+        await runtime.query('BEGIN');
+        try {
+          assert.equal((await valueBegin(summary, jobId)).outcome, 'ready');
+          const created = await valueJob(jobId);
+          assert.equal(created.created.jobId, jobId);
+          assert.match(created.created.displayId, /^UAT-[0-9]+$/);
+          assert.deepEqual(await valueFinish(valueActor, jobId, true), {
+            outcome: 'finished',
+            jobId,
+          });
+          await runtime.query('COMMIT');
+        } catch (error) {
+          await runtime.query('ROLLBACK').catch(() => undefined);
+          throw error;
+        }
+        const row = await adminRow(
+          'SELECT type,kind,entity_type,display_id,scope_kind,status,action,admitted_at FROM cc.jobs WHERE job_id=$1',
+          [jobId],
+        );
+        assert.equal(row.type, 'userAttributeUpdate');
+        assert.equal(row.kind, 'user-attribute-update');
+        assert.equal(row.entity_type, 'user');
+        assert.match(row.display_id, /^UAT-[0-9]+$/);
+        assert.equal(row.scope_kind, 'devices');
+        assert.equal(row.status, 'accepted');
+        assert.equal(row.action, null);
+        assert.equal(row.admitted_at, null);
+        const oldPreview = await adminRow(
+          `SELECT (SELECT count(*)::integer FROM cc.user_attribute_previews WHERE created_by=$1) AS previews,
+            (SELECT count(*)::integer FROM cc.user_attribute_update_jobs WHERE job_id=$2) AS old_detail`,
+          [valueActor, jobId],
+        );
+        assert.deepEqual(oldPreview, { previews: 0, old_detail: 0 });
+        await rejectCode(valueFinish(valueActor, randomUUID(), true), '22023');
+      },
+    );
+
+    await check(
+      'U4: apply_user_attribute_job_values replaces covered schemas, keeps other schemas, stamps freshness, and ignores an older observation',
+      async () => {
+        const first = await seedUser('value-one', {
+          r8bCat: { Homeroom: 'B11', Room: '9' },
+          Other: { Keep: 'yes' },
+        });
+        const stale = await seedUser('value-stale', {
+          r8bCat: { Homeroom: 'B10' },
+        });
+        await admin(
+          `UPDATE cc.users SET custom_schemas_changed_at=clock_timestamp()+interval '1 hour'
+            WHERE customer_id=$1 AND user_id=$2`,
+          [customer, stale],
+        );
+        const job = await valueJob();
+        const executionId = await createExecution(job.jobId);
+        const before = await publicationCount(job.jobId);
+        const observedAt = new Date(Date.now() + 60_000).toISOString();
+        const answer = await applyValues(executionId, [
+          valueEntry(first, { observedAt }),
+          valueEntry(stale, {
+            observedAt,
+            observed: { r8bCat: { Homeroom: 'B99', Room: '99' } },
+          }),
+        ]);
+        assert.deepEqual(answer, { applied: 2, changed: [first] });
+        const rows = await admin(
+          `SELECT user_id,custom_schemas,custom_schemas_changed_at=$3::timestamptz AS stamped
+             FROM cc.users WHERE customer_id=$1 AND user_id=ANY($2::text[]) ORDER BY user_id`,
+          [customer, [first, stale], observedAt],
+        );
+        const byId = new Map(rows.map((row) => [row.user_id, row]));
+        assert.deepEqual(byId.get(first).custom_schemas, {
+          r8bCat: { Homeroom: 'B12' },
+          Other: { Keep: 'yes' },
+        });
+        assert.equal(byId.get(first).stamped, true);
+        assert.deepEqual(byId.get(stale).custom_schemas, {
+          r8bCat: { Homeroom: 'B10' },
+        });
+        assert.equal(byId.get(stale).stamped, false);
+        assert.equal(await publicationCount(job.jobId), before + 1);
+        const repeat = await applyValues(executionId, [
+          valueEntry(first, { observedAt }),
+        ]);
+        assert.deepEqual(repeat, { applied: 1, changed: [] });
+        const cleared = await applyValues(executionId, [
+          valueEntry(first, {
+            observedAt: new Date(Date.now() + 120_000).toISOString(),
+            observed: null,
+            covered: ['r8bCat'],
+          }),
+        ]);
+        assert.deepEqual(cleared, { applied: 1, changed: [] });
+        const unchanged = await adminRow(
+          'SELECT custom_schemas FROM cc.users WHERE customer_id=$1 AND user_id=$2',
+          [customer, first],
+        );
+        assert.deepEqual(unchanged.custom_schemas, {
+          r8bCat: { Homeroom: 'B12' },
+          Other: { Keep: 'yes' },
+        });
+      },
+    );
+
+    await check(
+      'U5: apply_user_attribute_job_values refuses another customer, another type, and a terminal execution before any write, and a 404 user row stays when successes apply',
+      async () => {
+        const ok = await seedUser('value-ok', { r8bCat: { Homeroom: 'B11' } });
+        const missing = await seedUser('value-404', {
+          r8bCat: { Homeroom: 'B10' },
+        });
+        const job = await valueJob();
+        const executionId = await createExecution(job.jobId);
+        const observedAt = new Date(Date.now() + 60_000).toISOString();
+        await rejectCode(
+          applyValuesRaw('C01other-example', executionId, [
+            valueEntry(ok, { observedAt }),
+          ]),
+          '22023',
+        );
+        const otherJobId = randomUUID();
+        jobIds.push(otherJobId);
+        await call(
+          'SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS result',
+          [
+            actor,
+            1,
+            customer,
+            otherJobId,
+            'userSchemaChange',
+            'job_execution',
+            1,
+            null,
+            randomUUID(),
+            null,
+            'edit-category',
+          ],
+        );
+        const otherExecution = await createExecution(otherJobId, [
+          'updateApiData',
+          'verifyApiData',
+          'updateEntityCache',
+        ]);
+        await rejectCode(
+          applyValues(otherExecution, [valueEntry(ok, { observedAt })]),
+          '22023',
+        );
+        const terminalJob = await valueJob();
+        const terminalExecution = await createExecution(terminalJob.jobId);
+        await call(
+          'SELECT cc.finalize_job_execution($1,$2,$3,$4,$5,$6) AS result',
+          [customer, terminalExecution, 'failed', 0, 1, 'request-failed'],
+        );
+        const before = await publicationCount(terminalJob.jobId);
+        await rejectCode(
+          applyValues(terminalExecution, [valueEntry(ok, { observedAt })]),
+          '22023',
+        );
+        assert.equal(await publicationCount(terminalJob.jobId), before);
+        // G17: only the success of the batch reaches the cache; the 404 user row stays.
+        const applied = await applyValues(executionId, [
+          valueEntry(ok, { observedAt }),
+        ]);
+        assert.deepEqual(applied, { applied: 1, changed: [ok] });
+        const kept = await adminRow(
+          'SELECT custom_schemas FROM cc.users WHERE customer_id=$1 AND user_id=$2',
+          [customer, missing],
+        );
+        assert.deepEqual(kept.custom_schemas, { r8bCat: { Homeroom: 'B10' } });
+      },
+    );
+
+    await check(
+      'U7: a grant revoked between create and finish refuses the transaction, while a control keeps the grant',
+      async () => {
+        await seedCategory('schema=r8b-cat', 'r8bCat', '"v1"', [
+          'Homeroom',
+          'Room',
+        ]);
+        const summary = await valueSummary();
+        await runtime.query('BEGIN');
+        try {
+          const controlId = randomUUID();
+          assert.equal((await valueBegin(summary, controlId)).outcome, 'ready');
+          await valueJob(controlId);
+          assert.deepEqual(await valueFinish(valueActor, controlId, true), {
+            outcome: 'finished',
+            jobId: controlId,
+          });
+          await runtime.query('COMMIT');
+        } catch (error) {
+          await runtime.query('ROLLBACK').catch(() => undefined);
+          throw error;
+        }
+        const refusedId = randomUUID();
+        await runtime.query('BEGIN');
+        try {
+          assert.equal((await valueBegin(summary, refusedId)).outcome, 'ready');
+          await valueJob(refusedId);
+          await second.query(
+            'DELETE FROM cc.application_grants WHERE principal_id=$1 AND action=$2',
+            [valueActor, 'users:write'],
+          );
+          await rejectCode(valueFinish(valueActor, refusedId, true), '42501');
+          await runtime.query('ROLLBACK');
+        } catch (error) {
+          await runtime.query('ROLLBACK').catch(() => undefined);
+          await admin(
+            `INSERT INTO cc.application_grants(principal_id,action,scope)
+             VALUES($1,'users:write',$2) ON CONFLICT DO NOTHING`,
+            [
+              valueActor,
+              JSON.stringify({ kind: 'district', customerId: customer }),
+            ],
+          );
+          throw error;
+        }
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT count(*)::integer AS n FROM cc.jobs WHERE job_id=$1',
+              [refusedId],
+            )
+          ).n,
+          0,
+        );
+        await admin(
+          `INSERT INTO cc.application_grants(principal_id,action,scope)
+           VALUES($1,'users:write',$2) ON CONFLICT DO NOTHING`,
+          [
+            valueActor,
+            JSON.stringify({ kind: 'district', customerId: customer }),
+          ],
+        );
+        const refusedBulkId = randomUUID();
+        await runtime.query('BEGIN');
+        try {
+          assert.equal(
+            (await valueBegin(summary, refusedBulkId)).outcome,
+            'ready',
+          );
+          await valueJob(refusedBulkId);
+          await second.query(
+            'DELETE FROM cc.application_grants WHERE principal_id=$1 AND action=$2',
+            [valueActor, 'users:bulk-actions'],
+          );
+          await rejectCode(
+            valueFinish(valueActor, refusedBulkId, true),
+            '42501',
+          );
+          await runtime.query('ROLLBACK');
+        } catch (error) {
+          await runtime.query('ROLLBACK').catch(() => undefined);
+          await admin(
+            `INSERT INTO cc.application_grants(principal_id,action,scope)
+             VALUES($1,'users:bulk-actions',$2) ON CONFLICT DO NOTHING`,
+            [
+              valueActor,
+              JSON.stringify({ kind: 'district', customerId: customer }),
+            ],
+          );
+          throw error;
+        }
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT count(*)::integer AS n FROM cc.jobs WHERE job_id=$1',
+              [refusedBulkId],
+            )
+          ).n,
+          0,
+        );
+        await admin(
+          `INSERT INTO cc.application_grants(principal_id,action,scope)
+           VALUES($1,'users:bulk-actions',$2) ON CONFLICT DO NOTHING`,
+          [
+            valueActor,
+            JSON.stringify({ kind: 'district', customerId: customer }),
+          ],
+        );
+      },
+    );
+
+    await check(
+      'U8: a repeated confirm answers the existing UAT receipt, and a concurrent confirm waits on the lock and reads the same job',
+      async () => {
+        const { default: pg } = await import('pg');
+        await seedCategory('schema=r8b-cat', 'r8bCat', '"v1"', [
+          'Homeroom',
+          'Room',
+        ]);
+        const summary = await valueSummary();
+        const jobId = randomUUID();
+        const first = await valueBegin(summary, jobId);
+        assert.equal(first.outcome, 'ready');
+        await valueJob(jobId);
+        assert.equal(
+          (await valueFinish(valueActor, jobId, true)).outcome,
+          'finished',
+        );
+        const replay = await valueBegin(summary, jobId);
+        assert.equal(replay.outcome, 'existing');
+        assert.equal(replay.jobId, jobId);
+        assert.match(replay.displayId, /^UAT-[0-9]+$/);
+        assert.equal(
+          (await valueFinish(valueActor, jobId, true)).outcome,
+          'finished',
+        );
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT count(*)::integer AS n FROM cc.jobs WHERE job_id=$1',
+              [jobId],
+            )
+          ).n,
+          1,
+        );
+
+        const concurrentId = randomUUID();
+        const other = new pg.Client(runtime.connectionParameters);
+        await other.connect();
+        try {
+          await runtime.query('BEGIN');
+          assert.equal(
+            (await valueBegin(summary, concurrentId)).outcome,
+            'ready',
+          );
+          await valueJob(concurrentId);
+          assert.equal(
+            (await valueFinish(valueActor, concurrentId, true)).outcome,
+            'finished',
+          );
+          let settled = false;
+          const pending = other
+            .query(
+              `SELECT cc.begin_user_value_confirm($1,$2,$3,$4,$5,$6::jsonb,$7::boolean,
+                $8::boolean,$9::boolean) AS result`,
+              [
+                valueActor,
+                1,
+                customer,
+                generation,
+                concurrentId,
+                JSON.stringify(summary),
+                true,
+                false,
+                true,
+              ],
+            )
+            .then((answer) => {
+              settled = true;
+              return answer.rows[0]?.result;
+            });
+          await new Promise((done) => setTimeout(done, 150));
+          assert.equal(
+            settled,
+            false,
+            'The concurrent begin waits on the global lock.',
+          );
+          await runtime.query('COMMIT');
+          const answer = await pending;
+          assert.equal(answer.outcome, 'existing');
+          assert.equal(answer.jobId, concurrentId);
+          await other.query('COMMIT').catch(() => undefined);
+        } catch (error) {
+          await runtime.query('ROLLBACK').catch(() => undefined);
+          throw error;
+        } finally {
+          await other.end().catch(() => undefined);
+        }
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT count(*)::integer AS n FROM cc.jobs WHERE job_id=$1',
+              [concurrentId],
+            )
+          ).n,
+          1,
+        );
+      },
+    );
   } finally {
     await reset();
     for (const id of principals) {
