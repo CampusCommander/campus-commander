@@ -1,4 +1,10 @@
-import { Injectable, computed, inject, signal } from '@angular/core';
+import {
+  Injectable,
+  InjectionToken,
+  computed,
+  inject,
+  signal,
+} from '@angular/core';
 import {
   deviceOrgUnitTreeSchema,
   type DeviceOrgUnitTree,
@@ -7,6 +13,17 @@ import {
 import { AuthStore } from '../auth.store';
 import { DevicePreviewRefresh } from './device-preview-refresh';
 import { DEVICE_ORG_UNIT_SCOPE } from './device-update-messages';
+
+/**
+ * The tree's own follower. `DevicePreviewRefresh` holds one subscription, and both sheets
+ * follow preview jobs through the root instance. A separate instance keeps the tree follow
+ * apart from preview starts, sheet stops, and the tree's own reload stop.
+ */
+export const DEVICE_ORG_UNIT_TREE_REFRESH =
+  new InjectionToken<DevicePreviewRefresh>('DEVICE_ORG_UNIT_TREE_REFRESH', {
+    providedIn: 'root',
+    factory: () => new DevicePreviewRefresh(),
+  });
 
 /** One row of the shared organization unit tree (TREE-01). */
 export interface OrgUnitTreeRow {
@@ -24,7 +41,7 @@ export interface OrgUnitTreeRow {
 @Injectable({ providedIn: 'root' })
 export class DeviceOrgUnitTreeStore {
   private readonly auth = inject(AuthStore);
-  private readonly refreshes = inject(DevicePreviewRefresh);
+  private readonly refreshes = inject(DEVICE_ORG_UNIT_TREE_REFRESH);
   readonly tree = signal<DeviceOrgUnitTree | null>(null);
   readonly loading = signal(false);
   /** A recovery message for the last failed read. */
