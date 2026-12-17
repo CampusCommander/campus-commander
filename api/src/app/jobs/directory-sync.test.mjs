@@ -164,7 +164,8 @@ test('a stale start reserves the claim, starts one orgUnitSync job, and stores i
     cache,
     jobStart,
   });
-  await sync.startStale(SESSION, CUSTOMER, CORRELATION);
+  const job = await sync.startStale(SESSION, CUSTOMER, CORRELATION);
+  assert.equal(job, JOB);
   assert.deepEqual(jobStart.calls, [
     {
       session: SESSION,
@@ -209,8 +210,10 @@ test('a second stale start during the claim starts nothing (G9)', async () => {
     cache,
     jobStart,
   });
-  await sync.startStale(SESSION, CUSTOMER, CORRELATION);
-  await sync.startStale(SESSION, CUSTOMER, CORRELATION);
+  const first = await sync.startStale(SESSION, CUSTOMER, CORRELATION);
+  const second = await sync.startStale(SESSION, CUSTOMER, CORRELATION);
+  assert.equal(first, JOB);
+  assert.equal(second, JOB, 'the second call joins the claimed job ID');
   assert.equal(jobStart.calls.length, 1);
   assert.equal(
     cache.reserveCalls.filter(
@@ -218,6 +221,24 @@ test('a second stale start during the claim starts nothing (G9)', async () => {
     ).length,
     2,
   );
+});
+
+test('a stale start resolves the claimed instance job ID without a second start', async () => {
+  const instance = '55555555-5555-4555-8555-555555555555';
+  const cache = cacheDouble({
+    initial: {
+      [`cc:entity-inflight:orgUnitSync:${CUSTOMER}`]: `starting:${instance}`,
+      [module.directorySyncInstanceKey('orgUnitSync', CUSTOMER, instance)]: JOB,
+    },
+  });
+  const jobStart = jobStartDouble();
+  const sync = new module.DirectorySync({
+    database: databaseDouble(),
+    cache,
+    jobStart,
+  });
+  assert.equal(await sync.startStale(SESSION, CUSTOMER, CORRELATION), JOB);
+  assert.equal(jobStart.calls.length, 0);
 });
 
 test('a start failure frees the claim and never fails a stale read (G10)', async () => {
@@ -228,9 +249,8 @@ test('a start failure frees the claim and never fails a stale read (G10)', async
     cache,
     jobStart,
   });
-  await assert.doesNotReject(() =>
-    sync.startStale(SESSION, CUSTOMER, CORRELATION),
-  );
+  const job = await sync.startStale(SESSION, CUSTOMER, CORRELATION);
+  assert.equal(job, null);
   assert.equal(
     cache.values.has(`cc:entity-inflight:orgUnitSync:${CUSTOMER}`),
     false,
@@ -1382,7 +1402,7 @@ test('a stale Access read answers before a held orgUnitSync start completes (R4)
   }
 });
 
-test('a stale device OrgUnit read answers before a held orgUnitSync start completes (R4)', async () => {
+test('a stale device OrgUnit read names the started orgUnitSync job (Ruling 2)', async () => {
   const now = Date.now();
   const tree = {
     hierarchy: {
@@ -1439,12 +1459,14 @@ test('a stale device OrgUnit read answers before a held orgUnitSync start comple
   try {
     await entered.promise;
     await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(settled, true);
+    assert.equal(settled, false, 'the answer names the started job');
   } finally {
     held.resolve();
     const answer = await read;
     assert.equal(deviceOrgUnitTreeSchema.safeParse(answer).success, true);
     assert.equal(answer.state, 'granted');
+    assert.equal(answer.stale, true);
+    assert.equal(answer.refreshJobId, JOB);
     assert.deepEqual(answer.orgUnits, tree.units);
   }
 });
