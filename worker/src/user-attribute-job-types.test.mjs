@@ -6,10 +6,15 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import {
   batchResultsPath,
+  batchResultsRoundPath,
   createJobFileStore,
   jobConfigPath,
   resultsPath,
 } from '@campus/job-files';
+import {
+  GoogleBatchService,
+  GoogleUserWriter,
+} from '@campus/google-connection';
 import { JobStepFrame } from './job-steps.ts';
 import {
   READ_BACK_DELAY_SECONDS,
@@ -576,16 +581,19 @@ async function frameScenario(over = {}) {
     reader: result.reader,
     cache: result.cache,
     now: () => new Date(clock.now),
-    sleep: async (milliseconds) => {
-      sleeps.push(milliseconds);
-      clock.now = new Date(clock.now.getTime() + milliseconds);
-      return true;
-    },
+    sleep:
+      over.sleep ??
+      (async (milliseconds) => {
+        sleeps.push(milliseconds);
+        clock.now = new Date(clock.now.getTime() + milliseconds);
+        return true;
+      }),
     writeTimeoutMilliseconds: 60_000,
     readTimeoutMilliseconds: 25_000,
   };
   const definitions = userAttributeJobTypes(dependencies);
-  result.store = await createJobFileStore({ location: jobRoot });
+  const jobStore = await createJobFileStore({ location: jobRoot });
+  result.store = over.storeWrap ? over.storeWrap(jobStore) : jobStore;
   result.frame = new JobStepFrame({
     database,
     store: result.store,
@@ -656,6 +664,28 @@ async function frameStep(
       ...(failed ? { failed: true } : {}),
     },
     frameSignal(),
+  );
+}
+
+async function frameStepWithSignal(
+  scenario,
+  executionId,
+  step,
+  signal,
+  batch = 0,
+  attempt = 0,
+) {
+  return await scenario.frame.run(
+    {
+      step,
+      customerId,
+      jobId: scenario.jobId,
+      correlationId,
+      executionId,
+      batch,
+      attempt,
+    },
+    signal,
   );
 }
 
@@ -1113,4 +1143,503 @@ test('the type definition names its steps, result step, and recorded outcome ste
     ]),
     'network-failure',
   );
+});
+
+/** One raw Google user resource the production writer parses back for one write part. */
+function rawUserOf(request, customSchemas = request.body.customSchemas) {
+  return {
+    id: request.id,
+    primaryEmail: `${request.id}@example.org`,
+    orgUnitPath: '/',
+    customSchemas,
+  };
+}
+
+/** The production batch service with a fake transport, so writer code runs unchanged. */
+class CapturingBatch extends GoogleBatchService {
+  constructor(answer = (request) => rawUserOf(request)) {
+    super();
+    this.answer = answer;
+    this.requests = [];
+  }
+
+  async execute(call) {
+    this.requests.push(...call.requests);
+    const succeeded = new Map();
+    for (const request of call.requests) {
+      // The wire form goes through JSON, as the real multipart answer does.
+      const wire = JSON.parse(JSON.stringify(this.answer(request)));
+      succeeded.set(request.id, [call.parse(wire)]);
+    }
+    return { succeeded, failed: new Map() };
+  }
+}
+
+const transientFailure = {
+  kind: 'transient',
+  status: 0,
+  reason: 'ETIMEDOUT',
+  attempts: { quota: 0, transient: 1 },
+  body: null,
+};
+
+/** The requested value and field of one dynamic-name row. */
+const prototypeRows = [
+  {
+    schemaName: 'StudentInfo',
+    fieldName: 'Homeroom',
+    before: 'B11',
+    requested: 'B12',
+  },
+  {
+    schemaName: 'constructor',
+    fieldName: 'Homeroom',
+    before: null,
+    requested: 'C1',
+  },
+  {
+    schemaName: '__proto__',
+    fieldName: 'Homeroom',
+    before: null,
+    requested: 'P1',
+  },
+  {
+    schemaName: 'StudentInfo',
+    fieldName: 'constructor',
+    before: null,
+    requested: 'F1',
+  },
+  {
+    schemaName: 'StudentInfo',
+    fieldName: '__proto__',
+    before: null,
+    requested: 'F2',
+  },
+  {
+    schemaName: 'StudentInfo',
+    fieldName: 'toString',
+    before: null,
+    requested: 'F3',
+  },
+  {
+    schemaName: 'prototype',
+    fieldName: '__proto__',
+    before: null,
+    requested: 'P2',
+  },
+  {
+    schemaName: 'hasOwnProperty',
+    fieldName: 'valueOf',
+    before: null,
+    requested: 'V1',
+  },
+];
+
+function optionsForRows(rows) {
+  const schemaNames = [...new Set(rows.map((row) => row.schemaName))];
+  return optionsOf({
+    changes: rows.map((row) => ({
+      schemaName: row.schemaName,
+      fieldName: row.fieldName,
+      mode: 'set',
+      values: [row.requested],
+    })),
+    etags: schemaNames.map((schemaName) => ({
+      schemaName,
+      etag: 'etag-1',
+    })),
+    fields: rows.map((row) => ({
+      schemaName: row.schemaName,
+      fieldName: row.fieldName,
+      fieldType: 'STRING',
+      multiValued: false,
+    })),
+    rowCount: 1,
+  });
+}
+
+test('R1: accepted attribute names including constructor and __proto__ survive the production write', async () => {
+  const prototypesBefore = {
+    object: Object.getOwnPropertyNames(Object.prototype).sort(),
+    array: Object.getOwnPropertyNames(Array.prototype).sort(),
+    constructor: Object.prototype.constructor,
+    objectPrototype: Object.getPrototypeOf(Object.prototype),
+  };
+  const batch = new CapturingBatch((request) =>
+    rawUserOf(request, JSON.parse(JSON.stringify(request.body.customSchemas))),
+  );
+  const writer = new GoogleUserWriter({ batch });
+  const scenario = await frameScenario({
+    items: [
+      {
+        u1: { primaryEmail: 'u1@example.org', rows: prototypeRows },
+      },
+    ],
+    options: optionsForRows(prototypeRows),
+    writer,
+  });
+  const executionId = await startFrameRun(scenario);
+  assert.deepEqual(await frameStep(scenario, executionId, 'updateApiData'), {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 0,
+  });
+  assert.equal(batch.requests.length, 1);
+  const sent = batch.requests[0].body.customSchemas;
+  assert.deepEqual(Object.keys(sent).sort(), [
+    'StudentInfo',
+    '__proto__',
+    'constructor',
+    'hasOwnProperty',
+    'prototype',
+  ]);
+  const expectFields = (schemaName, expected) => {
+    assert.ok(Object.hasOwn(sent, schemaName), `own schema ${schemaName}`);
+    const schema = sent[schemaName];
+    assert.equal(Object.getPrototypeOf(schema), Object.prototype);
+    assert.deepEqual(Object.keys(schema).sort(), Object.keys(expected).sort());
+    for (const [fieldName, value] of Object.entries(expected)) {
+      assert.ok(
+        Object.hasOwn(schema, fieldName),
+        `own field ${schemaName}.${fieldName}`,
+      );
+      assert.equal(schema[fieldName], value);
+      const descriptor = Object.getOwnPropertyDescriptor(schema, fieldName);
+      assert.deepEqual(
+        {
+          enumerable: descriptor.enumerable,
+          writable: descriptor.writable,
+          configurable: descriptor.configurable,
+        },
+        { enumerable: true, writable: true, configurable: true },
+      );
+    }
+  };
+  expectFields('StudentInfo', {
+    Homeroom: 'B12',
+    ['constructor']: 'F1',
+    ['__proto__']: 'F2',
+    toString: 'F3',
+  });
+  expectFields('constructor', { Homeroom: 'C1' });
+  expectFields('__proto__', { Homeroom: 'P1' });
+  expectFields('prototype', { ['__proto__']: 'P2' });
+  expectFields('hasOwnProperty', { valueOf: 'V1' });
+  // The accepted names leave the shared prototypes unchanged.
+  assert.deepEqual(
+    Object.getOwnPropertyNames(Object.prototype).sort(),
+    prototypesBefore.object,
+  );
+  assert.deepEqual(
+    Object.getOwnPropertyNames(Array.prototype).sort(),
+    prototypesBefore.array,
+  );
+  assert.equal(Object.prototype.constructor, prototypesBefore.constructor);
+  assert.equal(
+    Object.getPrototypeOf(Object.prototype),
+    prototypesBefore.objectPrototype,
+  );
+  assert.equal(Object.hasOwn(Object.prototype, 'Homeroom'), false);
+  assert.equal(Object.hasOwn(Object.prototype, 'prototype'), false);
+  assert.equal(Object.prototype.__proto__, null);
+  assert.equal(Object.getPrototypeOf(sent), Object.prototype);
+  // The write answer settles the user, so verification reads nothing back.
+  assert.deepEqual(await frameStep(scenario, executionId, 'verifyApiData'), {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 0,
+  });
+  assert.equal(scenario.reader.calls.length, 0);
+});
+
+test('R1: a requested value missing from the Google answer is never certified', async () => {
+  const rows = [
+    prototypeRows[0],
+    {
+      schemaName: 'constructor',
+      fieldName: 'Homeroom',
+      before: null,
+      requested: 'C1',
+    },
+  ];
+  const batch = new CapturingBatch((request) => {
+    const sent = JSON.parse(JSON.stringify(request.body.customSchemas));
+    const observed = {};
+    Object.defineProperty(observed, 'StudentInfo', {
+      value: sent.StudentInfo,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    return rawUserOf(request, observed);
+  });
+  const writer = new GoogleUserWriter({ batch });
+  const scenario = await frameScenario({
+    items: [
+      {
+        u1: { primaryEmail: 'u1@example.org', rows },
+      },
+    ],
+    options: optionsForRows(rows),
+    writer,
+    reader: readerOf({
+      valueReads: () => ({
+        values: new Map([['u1', { StudentInfo: { Homeroom: 'B12' } }]]),
+        missing: [],
+        failed: new Map(),
+      }),
+    }),
+  });
+  const executionId = await startFrameRun(scenario);
+  // The request carried both accepted names.
+  assert.equal(batch.requests.length, 0);
+  assert.deepEqual(await frameStep(scenario, executionId, 'updateApiData'), {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 1,
+  });
+  const sent = batch.requests[0].body.customSchemas;
+  assert.ok(Object.hasOwn(sent, 'constructor'));
+  assert.ok(Object.hasOwn(sent.constructor, 'Homeroom'));
+  const update = await frameResultFile(scenario, executionId, 'updateApiData');
+  assert.equal(update.failure[0].u1.error, 'unknown');
+  assert.equal(update.success.length, 0);
+  // The read-back answers the same partial observation, so the user never certifies success.
+  await frameStep(scenario, executionId, 'verifyApiData');
+  const verify = await frameResultFile(scenario, executionId, 'verifyApiData');
+  assert.deepEqual(verify.success, []);
+  assert.equal(verify.failure[0].u1.error, 'request-failed');
+  assert.equal(verify.failure[0].u1.reason, 'value-differs');
+  assert.equal(verify.failure[0].u1.verifiedBy, 'read-back');
+});
+
+test('R1: an inherited name in the observed body is never a matching value', async () => {
+  const rows = [
+    {
+      schemaName: 'constructor',
+      fieldName: 'name',
+      before: null,
+      requested: 'Object',
+    },
+  ];
+  const batch = new CapturingBatch((request) => rawUserOf(request, {}));
+  const writer = new GoogleUserWriter({ batch });
+  const scenario = await frameScenario({
+    items: [
+      {
+        u1: { primaryEmail: 'u1@example.org', rows },
+      },
+    ],
+    options: optionsForRows(rows),
+    writer,
+    reader: readerOf({
+      valueReads: () => ({
+        values: new Map([['u1', {}]]),
+        missing: [],
+        failed: new Map(),
+      }),
+    }),
+  });
+  const executionId = await startFrameRun(scenario);
+  assert.deepEqual(await frameStep(scenario, executionId, 'updateApiData'), {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 1,
+  });
+  const update = await frameResultFile(scenario, executionId, 'updateApiData');
+  assert.equal(update.failure[0].u1.error, 'unknown');
+  await frameStep(scenario, executionId, 'verifyApiData');
+  const verify = await frameResultFile(scenario, executionId, 'verifyApiData');
+  assert.deepEqual(verify.success, []);
+  assert.equal(verify.failure[0].u1.error, 'request-failed');
+  assert.equal(verify.failure[0].u1.reason, 'value-differs');
+});
+
+test('R2: an abort during the read-back delay releases the claim without a result and the retry reads back', async () => {
+  let sleeping;
+  const sleepStarted = new Promise((resolve) => {
+    sleeping = resolve;
+  });
+  let block = true;
+  const scenario = await frameScenario({
+    writer: writerOf({ writeValues: failureBatch('u1', transientFailure) }),
+    sleep: (milliseconds, signal) => {
+      scenario.sleeps.push(milliseconds);
+      if (block) {
+        return new Promise((resolve) => {
+          sleeping();
+          if (signal.aborted) {
+            resolve(false);
+            return;
+          }
+          signal.addEventListener('abort', () => resolve(false), {
+            once: true,
+          });
+        });
+      }
+      scenario.clock.now = new Date(
+        scenario.clock.now.getTime() + milliseconds,
+      );
+      return Promise.resolve(true);
+    },
+  });
+  const executionId = await startFrameRun(scenario);
+  assert.deepEqual(await frameStep(scenario, executionId, 'updateApiData'), {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 1,
+  });
+  const controller = new AbortController();
+  const interrupted = frameStepWithSignal(
+    scenario,
+    executionId,
+    'verifyApiData',
+    controller.signal,
+  );
+  await sleepStarted;
+  controller.abort();
+  await assert.rejects(interrupted, /job-step-unavailable/);
+  // The interruption published no canonical result and released the batch claim.
+  const canonical = batchResultsPath(
+    scenario.jobId,
+    executionId,
+    'verifyApiData',
+    0,
+  );
+  assert.equal(await scenario.store.exists(canonical), false);
+  assert.equal(
+    await scenario.store.exists(
+      batchResultsRoundPath(scenario.jobId, executionId, 'verifyApiData', 0, 1),
+    ),
+    false,
+  );
+  assert.equal(scenario.reader.calls.length, 0);
+  assert.equal(scenario.database.count('release_job_execution_batch'), 1);
+  const entry = scenario.database
+    .execution(executionId)
+    .batches.get('verifyApiData:0');
+  assert.equal(entry.status, 'running');
+  assert.equal(entry.releasedAttempt, 0);
+  // The retry of the same attempt performs the read-back and publishes the result.
+  block = false;
+  assert.deepEqual(await frameStep(scenario, executionId, 'verifyApiData'), {
+    outcome: 'succeeded',
+    successCount: 2,
+    failureCount: 0,
+  });
+  assert.deepEqual(scenario.sleeps, [
+    READ_BACK_DELAY_SECONDS * 1000,
+    READ_BACK_DELAY_SECONDS * 1000,
+  ]);
+  assert.equal(scenario.reader.calls.length, 1);
+  assert.deepEqual(scenario.reader.calls[0].userIds, ['u1']);
+  assert.equal(await scenario.store.exists(canonical), true);
+  const verify = await frameResultFile(scenario, executionId, 'verifyApiData');
+  const readBack = verify.success.find((entry) => entry.u1 !== undefined);
+  assert.equal(readBack.u1.outcome, 'succeeded');
+  assert.equal(readBack.u1.verifiedBy, 'read-back');
+});
+
+test('R3: a final publication failure keeps the three-pass budget and settled siblings across retries', async () => {
+  let refusePublication = true;
+  const scenario = await frameScenario({
+    items: [item('u1'), item('u2')],
+    options: optionsOf({ rowCount: 2 }),
+    writer: writerOf({
+      writeValues: (writes) => ({
+        succeeded: new Map(),
+        failed: new Map(
+          writes.map((write) => [write.userId, { ...transientFailure }]),
+        ),
+      }),
+    }),
+    reader: readerOf({
+      valueReads: (userIds) => {
+        const values = new Map();
+        const failed = new Map();
+        for (const userId of userIds) {
+          if (userId === 'u1')
+            values.set(userId, { StudentInfo: { Homeroom: 'B12' } });
+          else
+            failed.set(userId, {
+              ...transientFailure,
+              status: 503,
+              reason: 'unavailable',
+            });
+        }
+        return { values, missing: [], failed };
+      },
+    }),
+    storeWrap: (store) => ({
+      ...store,
+      writeJson: async (path, value, maxBytes) => {
+        if (
+          refusePublication &&
+          path.endsWith('/verifyApiData/batchResults0.json')
+        ) {
+          refusePublication = false;
+          throw new Error('The verification result could not be published.');
+        }
+        return store.writeJson(path, value, maxBytes);
+      },
+    }),
+  });
+  const executionId = await startFrameRun(scenario);
+  assert.deepEqual(await frameStep(scenario, executionId, 'updateApiData'), {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 2,
+  });
+  await assert.rejects(
+    frameStep(scenario, executionId, 'verifyApiData'),
+    /job-step-unavailable/,
+  );
+  // Three automatic passes ran; each kept its pass file and no canonical result landed.
+  assert.equal(scenario.reader.calls.length, 3);
+  assert.deepEqual(
+    scenario.reader.calls.map((call) => call.userIds),
+    [['u1', 'u2'], ['u2'], ['u2']],
+  );
+  assert.deepEqual(scenario.sleeps, [
+    READ_BACK_DELAY_SECONDS * 1000,
+    READ_BACK_DELAY_SECONDS * 1000,
+    READ_BACK_DELAY_SECONDS * 1000,
+  ]);
+  for (const pass of [1, 2, 3])
+    assert.equal(
+      await scenario.store.exists(
+        batchResultsRoundPath(
+          scenario.jobId,
+          executionId,
+          'verifyApiData',
+          0,
+          pass,
+        ),
+      ),
+      true,
+    );
+  const canonical = batchResultsPath(
+    scenario.jobId,
+    executionId,
+    'verifyApiData',
+    0,
+  );
+  assert.equal(await scenario.store.exists(canonical), false);
+  // The replay reads nothing more and keeps the sibling that pass 1 settled.
+  assert.deepEqual(await frameStep(scenario, executionId, 'verifyApiData'), {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 1,
+  });
+  assert.equal(scenario.reader.calls.length, 3);
+  assert.equal(scenario.sleeps.length, 3);
+  assert.equal(await scenario.store.exists(canonical), true);
+  const verify = await frameResultFile(scenario, executionId, 'verifyApiData');
+  const settled = verify.success.find((entry) => entry.u1 !== undefined);
+  assert.equal(settled.u1.outcome, 'succeeded');
+  assert.equal(settled.u1.verifiedBy, 'read-back');
+  assert.deepEqual(settled.u1.observed, { StudentInfo: { Homeroom: 'B12' } });
+  const unresolved = verify.failure.find((entry) => entry.u2 !== undefined);
+  assert.equal(unresolved.u2.error, 'unknown');
+  assert.equal(unresolved.u2.verifiedBy, 'read-back');
 });

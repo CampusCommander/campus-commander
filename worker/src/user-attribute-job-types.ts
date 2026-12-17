@@ -1,4 +1,5 @@
 import {
+  JOB_RESULTS_MAX_BYTES,
   boundedResultText,
   entityEventsChannel,
   jobFailureSchema,
@@ -16,6 +17,7 @@ import type {
   GoogleUserWriter,
   UserValueWrite,
 } from '@campus/google-connection';
+import { batchResultsRoundPath } from '@campus/job-files';
 import { partFailureCode } from './device-update';
 import { warnSwallowedError } from './error-log';
 import type { EntityCache } from './entity-cache';
@@ -393,6 +395,16 @@ class UserAttributeUpdateStep
   }
 }
 
+/**
+ * The kept file of one completed read-back pass. The pass budget and the settled outcomes survive
+ * a retry through these files, so a retry performs no extra pass (review round 1, R3).
+ */
+interface VerifyPassFile {
+  readonly pass: number;
+  readonly completedAt: string;
+  readonly entries: readonly JobItem[];
+}
+
 /** `verifyApiData` of the value job: read back `unknown` users only (Ruling 4, guard G3). */
 class UserAttributeVerifyStep
   extends UserAttributeStep
@@ -429,13 +441,45 @@ class UserAttributeVerifyStep
     if (pending.size === 0)
       return { success: [...input.success], failure: [...input.failure] };
 
+    const store = context.store;
+    if (store === undefined)
+      throw new Error('The value job read-back requires the job file store.');
+    const unknownKeys = new Set(pending);
+    let pass = 0;
+    for (let index = 1; index <= READ_BACK_PASSES; index += 1) {
+      const path = batchResultsRoundPath(
+        context.jobId,
+        context.executionId,
+        context.step,
+        context.batch,
+        index,
+      );
+      if (!(await store.exists(path))) break;
+      const saved = verifyPassOf(
+        await store.readJson(path, JOB_RESULTS_MAX_BYTES),
+        index,
+        unknownKeys,
+      );
+      for (const entry of saved.entries) {
+        const key = entityIdOf(entry);
+        const value = entry[key] ?? {};
+        latest.set(key, value);
+        if (failureCode({ [key]: value }) !== 'unknown') pending.delete(key);
+      }
+      pass = index;
+      if (saved.completedAt > anchor) anchor = saved.completedAt;
+    }
+
     const mask = [
       ...new Set(options.fields.map((field) => field.schemaName)),
     ].sort();
     const readTimeout =
       this.dependencies.readTimeoutMilliseconds ?? DEFAULT_READ_TIMEOUT_MS;
-    let pass = 0;
     while (pending.size > 0 && pass < READ_BACK_PASSES) {
+      // A worker interruption is a retryable interruption. It releases the claim without a
+      // canonical result, so the retry resumes from the kept pass files (review round 1, R2).
+      if (context.signal.aborted)
+        throw new Error('The job step read-back was aborted.');
       const target = anchor + READ_BACK_DELAY_SECONDS * 1000;
       const now = this.now().getTime();
       if (target > now) {
@@ -443,9 +487,10 @@ class UserAttributeVerifyStep
           this.dependencies.sleep !== undefined
             ? await this.dependencies.sleep(target - now, context.signal)
             : await sleepFor(target - now, context.signal);
-        if (!slept) break;
+        if (!slept || context.signal.aborted)
+          throw new Error('The job step read-back was aborted.');
       }
-      pass += 1;
+      const nextPass = pass + 1;
       const keys = [...pending];
       for (let index = 0; index < keys.length; index += READ_BACK_CHUNK) {
         const chunk = keys.slice(index, index + READ_BACK_CHUNK);
@@ -522,7 +567,24 @@ class UserAttributeVerifyStep
             pending.delete(key);
         }
       }
+      pass = nextPass;
       anchor = this.now().getTime();
+      const passFile: VerifyPassFile = {
+        pass,
+        completedAt: new Date(anchor).toISOString(),
+        entries: keys.map((key) => ({ [key]: latest.get(key) ?? {} })),
+      };
+      await store.writeJson(
+        batchResultsRoundPath(
+          context.jobId,
+          context.executionId,
+          context.step,
+          context.batch,
+          pass,
+        ),
+        passFile,
+        JOB_RESULTS_MAX_BYTES,
+      );
     }
 
     const arrays: JobStepArrays = {
@@ -542,6 +604,44 @@ class UserAttributeVerifyStep
     }
     return arrays;
   }
+}
+
+/** Read one kept pass file of the read-back (review round 1, R3). */
+function verifyPassOf(
+  value: unknown,
+  pass: number,
+  unknownKeys: ReadonlySet<string>,
+): { readonly completedAt: number; readonly entries: readonly JobItem[] } {
+  if (value === null || typeof value !== 'object' || Array.isArray(value))
+    throw new Error('The value job read-back pass file is invalid.');
+  const record = value as Record<string, unknown>;
+  const entries = record['entries'];
+  const completedAt = record['completedAt'];
+  if (
+    record['pass'] !== pass ||
+    typeof completedAt !== 'string' ||
+    !Number.isFinite(Date.parse(completedAt)) ||
+    !Array.isArray(entries)
+  )
+    throw new Error('The value job read-back pass file is invalid.');
+  const parsed: JobItem[] = [];
+  for (const raw of entries) {
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw))
+      throw new Error('The value job read-back pass file is invalid.');
+    const entry = raw as JobItem;
+    const key = entityIdOf(entry);
+    const item = entry[key];
+    if (
+      !unknownKeys.has(key) ||
+      item === undefined ||
+      item === null ||
+      typeof item !== 'object' ||
+      Array.isArray(item)
+    )
+      throw new Error('The value job read-back pass file is invalid.');
+    parsed.push({ [key]: item });
+  }
+  return { completedAt: Date.parse(completedAt), entries: parsed };
 }
 
 /** `updateEntityCache` of the value job: one apply call, then move the generation and publish (B2). */
@@ -830,18 +930,84 @@ function itemOf(item: JobItem): ValueJobItem {
   return { userId, primaryEmail, rows: parsedRows };
 }
 
+/** Define one own data property. An accepted attribute name can be `constructor` or `__proto__`. */
+function setOwn(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+}
+
+/** Read one own data property of a dictionary. Inherited names never answer (review round 1, R1). */
+function ownValue(
+  source: Readonly<Record<string, unknown>>,
+  key: string,
+): unknown {
+  return Object.hasOwn(source, key) ? source[key] : undefined;
+}
+
+/** Exact JSON equality, used to prove that a requested value survived parsing. */
+function sameJson(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (
+    left === null ||
+    right === null ||
+    typeof left !== 'object' ||
+    typeof right !== 'object'
+  )
+    return false;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right)) return false;
+    if (left.length !== right.length) return false;
+    return left.every((entry, index) => sameJson(entry, right[index]));
+  }
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  return leftKeys.every(
+    (key) =>
+      Object.hasOwn(right, key) &&
+      sameJson(
+        (left as Record<string, unknown>)[key],
+        (right as Record<string, unknown>)[key],
+      ),
+  );
+}
+
 /** The requested values of one item as a Google customSchemas body. */
 function workUserOf(item: ValueJobItem, ordinal: number): WorkUser {
-  const customSchemas: Record<string, Record<string, unknown>> = {};
+  const requested: Record<string, unknown> = {};
   for (const row of item.rows) {
-    const schema = (customSchemas[row.schemaName] ??= {});
-    schema[row.fieldName] = row.requested;
+    let schema = ownValue(requested, row.schemaName);
+    if (schema === undefined) {
+      schema = {};
+      setOwn(requested, row.schemaName, schema);
+    }
+    setOwn(schema as Record<string, unknown>, row.fieldName, row.requested);
+  }
+  const customSchemas = userCustomSchemasSchema.parse(requested);
+  // The accepted names include `constructor` and `__proto__`. Never certify a value that the
+  // construction or the parser dropped: every requested row must remain an own value.
+  for (const row of item.rows) {
+    const schema = ownValue(customSchemas, row.schemaName);
+    const value =
+      schema !== null && typeof schema === 'object' && !Array.isArray(schema)
+        ? ownValue(schema as Record<string, unknown>, row.fieldName)
+        : undefined;
+    if (value === undefined || !sameJson(value, row.requested))
+      throw new Error('The value job requested value did not survive parsing.');
   }
   return {
     ordinal,
     userId: item.userId,
     primaryEmail: item.primaryEmail,
-    customSchemas: userCustomSchemasSchema.parse(customSchemas),
+    customSchemas,
   };
 }
 
@@ -1055,7 +1221,13 @@ export function changedValues(
   for (const [schemaName, attributes] of Object.entries(requested)) {
     for (const [fieldName, wanted] of Object.entries(attributes ?? {})) {
       const field = types.get(`${schemaName}\u0000${fieldName}`);
-      const seen = observed[schemaName]?.[fieldName];
+      const observedSchema = ownValue(observed, schemaName);
+      const seen =
+        observedSchema !== null &&
+        typeof observedSchema === 'object' &&
+        !Array.isArray(observedSchema)
+          ? ownValue(observedSchema as Record<string, unknown>, fieldName)
+          : undefined;
       if (!sameValue(wanted, seen, field)) return true;
     }
   }
@@ -1089,12 +1261,14 @@ function entries(value: unknown): (string | number | boolean)[] | null {
   if (Array.isArray(value)) {
     if (value.length === 0) return null;
     return value.map((entry) =>
-      entry !== null && typeof entry === 'object' && 'value' in entry
+      entry !== null &&
+      typeof entry === 'object' &&
+      Object.hasOwn(entry, 'value')
         ? ((entry as { value: string | number | boolean }).value ?? '')
         : (entry as string | number | boolean),
     );
   }
-  if (typeof value === 'object' && 'value' in value)
+  if (typeof value === 'object' && Object.hasOwn(value, 'value'))
     return [(value as { value: string | number | boolean }).value ?? ''];
   return [value as string | number | boolean];
 }
