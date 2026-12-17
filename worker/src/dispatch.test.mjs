@@ -5,7 +5,6 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import {
   handleJobStepDispatch,
-  handleDeviceImportDispatch,
   handleDeviceUpdateReconcileDispatch,
   handleGoogleDispatch,
   handleJobBatchDispatch,
@@ -643,7 +642,6 @@ test('a begin trigger accepts start and schedule and refuses any other value', a
 const handlers = [
   handleSyntheticDispatch,
   handleGoogleDispatch,
-  handleDeviceImportDispatch,
   handleJobBatchDispatch,
   handleJobStepDispatch,
   handleDeviceUpdateReconcileDispatch,

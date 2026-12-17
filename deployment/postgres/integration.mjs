@@ -56,6 +56,7 @@ import { qualifyDirectorySyncJobs } from './directory-sync-jobs.integration.mjs'
 import { qualifySyncCleanup } from './sync-cleanup.integration.mjs';
 import { qualifyUserWriteJobs } from './user-write-jobs.integration.mjs';
 import { qualifyJobSchedules } from './job-schedules.integration.mjs';
+import { qualifyImportValidationJobs } from './import-validation-jobs.integration.mjs';
 import { qualifyJobScheduleFlows } from './job-schedule-flows.integration.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -1081,6 +1082,15 @@ try {
       migrator: migrators[0],
       second: migrators[1],
       issuer,
+    })),
+  );
+  // The import validation family of slice 9b and the two owner-approved frame rules of 2026-12-14.
+  results.push(
+    ...(await qualifyImportValidationJobs({
+      runtime,
+      migrator: migrators[0],
+      issuer,
+      connect,
     })),
   );
   // Slice 7z2: the old sync objects are gone, and the replaced functions answer from the full

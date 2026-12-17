@@ -25,6 +25,7 @@ import { DeviceExportsService } from './device-exports.service';
 import { exportFiles } from './device-exports';
 import { DeviceImportExecuteService } from './device-import-execute.service';
 import { DeviceImportsController } from './device-imports.controller';
+import { importFiles } from './device-imports';
 import { DeviceImportsService } from './device-imports.service';
 import { DevicePreviewFiles } from './device-preview-files';
 import {
@@ -92,7 +93,33 @@ import { DevicesService } from './devices.service';
         ConfigurationService,
       ],
     },
-    DeviceImportsService,
+    {
+      provide: DeviceImportsService,
+      useFactory: (
+        database: DatabaseService,
+        jobStart: JobStart,
+        drive: DriveService,
+        reportReads: JobDetailReads,
+        configuration: ConfigurationService,
+      ) =>
+        new DeviceImportsService(
+          database,
+          importFiles(
+            configuration.deployment?.artifacts.location ?? '',
+            (location) => createJobFileStore({ location }),
+          ),
+          jobStart,
+          drive,
+          reportReads,
+        ),
+      inject: [
+        DatabaseService,
+        JobStart,
+        DriveService,
+        JobDetailReads,
+        ConfigurationService,
+      ],
+    },
     DeviceImportExecuteService,
     // Stateless previews (slice 6c1). The factory only holds the location. The slice 8a store
     // creates folders on the first read or write, so the built API starts with no deployment
