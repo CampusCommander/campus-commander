@@ -599,7 +599,8 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
       // data, so the runtime role holds no grant on `cc.job_type_kinds`. The confirm replacement
       // keeps its released grants.
       await client.query(`GRANT EXECUTE ON FUNCTION
-        cc.apply_user_schema_sync(text,uuid,jsonb,timestamptz) TO ${role}`);
+        cc.user_attribute_category_fingerprint(text),
+        cc.apply_user_schema_sync(text,uuid,jsonb,timestamptz,text) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '043-sync-by-id-jobs')) {
       // Design 7.2. The API filters a refresh selection by read coverage before it starts a job, and

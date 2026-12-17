@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
+import {
+  ConflictException,
+  ForbiddenException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { userAttributeCategoriesSchema } from '@campus/application-contracts';
 import {
   USER_CATEGORY_CACHE_MILLISECONDS,
@@ -345,6 +349,101 @@ test('a first-fill read and a refresh keep the connection-changed conflict of th
       assert.deepEqual(error.getResponse(), { reason: 'connection-changed' });
       return true;
     });
+  }
+});
+
+test('a first-fill read and a refresh normalize infrastructure failures to the category 503 contract', async () => {
+  const failures = [
+    new ServiceUnavailableException({ reason: 'orchestration-unavailable' }),
+    new ServiceUnavailableException({ reason: 'job-store-unavailable' }),
+    new ServiceUnavailableException({ reason: 'access-store-unavailable' }),
+    new Error('wait helper unavailable'),
+  ];
+  for (const failure of failures) {
+    for (const call of ['read', 'refresh']) {
+      const port = fakePort({
+        cached: emptyUserAttributeCategories(),
+        refresh: async () => {
+          throw failure;
+        },
+      });
+      await assert.rejects(route(port)[call](session), (error) => {
+        assert.deepEqual(failureOf(error), {
+          reason: 'user-schema-read-failed',
+          failure: 'request-failed',
+        });
+        return true;
+      });
+    }
+  }
+});
+
+test('an infrastructure failure of the cache read or connection lookup uses the category 503 contract', async () => {
+  const unavailable = new ServiceUnavailableException({
+    reason: 'user-store-unavailable',
+  });
+  for (const call of ['read', 'refresh']) {
+    const cachedFailure = fakePort({
+      cached: () => {
+        throw unavailable;
+      },
+    });
+    await assert.rejects(route(cachedFailure)[call](session), (error) => {
+      assert.deepEqual(failureOf(error), {
+        reason: 'user-schema-read-failed',
+        failure: 'request-failed',
+      });
+      return true;
+    });
+    const connectionFailure = fakePort({
+      cached: cached(),
+      connection: () => {
+        throw unavailable;
+      },
+    });
+    await assert.rejects(route(connectionFailure)[call](session), (error) => {
+      assert.deepEqual(failureOf(error), {
+        reason: 'user-schema-read-failed',
+        failure: 'request-failed',
+      });
+      return true;
+    });
+  }
+});
+
+test('a first-fill read and a refresh keep authority refusals of the job start', async () => {
+  for (const reason of ['permission-changed', 'forbidden']) {
+    for (const call of ['read', 'refresh']) {
+      const port = fakePort({
+        cached: emptyUserAttributeCategories(),
+        refresh: async () => {
+          throw new ForbiddenException({ reason });
+        },
+      });
+      await assert.rejects(route(port)[call](session), (error) => {
+        assert.equal(error.getStatus(), 403);
+        assert.deepEqual(error.getResponse(), { reason });
+        return true;
+      });
+    }
+  }
+});
+
+test('a first-fill read and a refresh keep the job-start conflicts', async () => {
+  for (const reason of ['connection-changed', 'job-type-unavailable']) {
+    for (const call of ['read', 'refresh']) {
+      const port = fakePort({
+        cached: emptyUserAttributeCategories(),
+        refresh: async () => {
+          throw new ConflictException({ reason });
+        },
+      });
+      await assert.rejects(route(port)[call](session), (error) => {
+        assert.equal(error.getStatus(), 409);
+        assert.deepEqual(error.getResponse(), { reason });
+        return true;
+      });
+    }
   }
 });
 

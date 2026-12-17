@@ -441,7 +441,7 @@ async function ensureApplyEvidence(
       if (!(error instanceof JobFileExistsError)) throw error;
     }
   }
-  throw new Error('The OrgUnit apply evidence files are full.');
+  throw new Error('The apply evidence files are full.');
 }
 
 /**
@@ -553,7 +553,7 @@ function updateEntityCacheAggregate(
             acceptedBaseline,
           );
           if (prior === null)
-            throw new Error('The accepted OrgUnit apply evidence is missing.');
+            throw new Error('The accepted apply evidence is missing.');
           applied = prior;
         }
         return {
@@ -739,12 +739,13 @@ async function readCategoryListing(
 async function cachedCategories(
   dependencies: DirectorySyncDependencies,
   customerId: string,
-): Promise<CachedCategory[]> {
+): Promise<{ categories: CachedCategory[]; fingerprint: string }> {
   const row = (
     await dependencies.database.query(
       `SELECT COALESCE(jsonb_agg(jsonb_build_object(
           'schemaId',c.schema_id,'schemaName',c.schema_name,'displayName',c.display_name,
-          'etag',c.etag,'fields',c.fields) ORDER BY c.schema_id),'[]'::jsonb) AS result
+          'etag',c.etag,'fields',c.fields) ORDER BY c.schema_id),'[]'::jsonb) AS result,
+          cc.user_attribute_category_fingerprint($1) AS fingerprint
         FROM cc.user_attribute_categories c WHERE c.customer_id=$1`,
       [customerId],
     )
@@ -754,12 +755,18 @@ async function cachedCategories(
     throw new DirectorySyncStepInputError(
       'The cached category set is invalid.',
     );
-  return result.map((entry) => {
+  const fingerprint = row?.['fingerprint'];
+  if (typeof fingerprint !== 'string' || fingerprint.length === 0)
+    throw new DirectorySyncStepInputError(
+      'The cached category set is invalid.',
+    );
+  const categories = result.map((entry) => {
     const parsed = cachedCategorySchema.safeParse(entry);
     if (!parsed.success)
       throw new DirectorySyncStepInputError('The cached category is invalid.');
     return parsed.data;
   });
+  return { categories, fingerprint };
 }
 
 /** The changed fields of one listing against the cached set (Ruling 2). */
@@ -816,7 +823,10 @@ function userSchemaAggregate(
         context.jobId,
         context.executionId,
       );
-      const cached = await cachedCategories(dependencies, context.customerId);
+      const { categories: cached } = await cachedCategories(
+        dependencies,
+        context.customerId,
+      );
       return { success: categoryDiff(cached, categories), failure: [] };
     },
   };
@@ -824,55 +834,102 @@ function userSchemaAggregate(
 
 /**
  * The cache write (Ruling 2, decision E). It calls `cc.apply_user_schema_sync` with the complete
- * listing and the database read time. An older read answers no entry. After an applied changed
- * set, the step publishes one schema change (Ruling 4); a Redis failure never fails the step.
+ * listing, the database read time, and the cache baseline fingerprint it compared against. The
+ * SQL replays its original accepted decision for this job read and refuses a changed baseline, so
+ * the reported changed fields and the schema-change publication describe only the accepted write
+ * (review round 1, R1 and R2). An older read or an unchanged set answers no entry. A Redis failure
+ * never fails the step (Ruling 4).
  */
 function userSchemaCacheApply(
   dependencies: DirectorySyncDependencies,
 ): JobCacheStep {
   return {
     input: aggregateStepName,
-    async apply(success, context) {
+    async apply(_success, context) {
       const store = requireStore(context);
       const { categories, observedAt } = await readCategoryListing(
         store,
         context.jobId,
         context.executionId,
       );
-      let rows: Record<string, unknown>[];
-      try {
-        rows = (
-          await dependencies.database.query(
-            'SELECT cc.apply_user_schema_sync($1,$2,$3::jsonb,$4::timestamptz) AS result',
-            [
-              context.customerId,
-              context.jobId,
-              JSON.stringify(categories),
-              observedAt,
-            ],
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        const baseline = await cachedCategories(
+          dependencies,
+          context.customerId,
+        );
+        const success = await ensureApplyEvidence(
+          store,
+          context.jobId,
+          context.executionId,
+          baseline.fingerprint,
+          observedAt,
+          categoryDiff(baseline.categories, categories),
+        );
+        let rows: Record<string, unknown>[];
+        try {
+          rows = (
+            await dependencies.database.query(
+              'SELECT cc.apply_user_schema_sync($1,$2,$3::jsonb,$4::timestamptz,$5) AS result',
+              [
+                context.customerId,
+                context.jobId,
+                JSON.stringify(categories),
+                observedAt,
+                baseline.fingerprint,
+              ],
+            )
+          ).rows;
+        } catch (error) {
+          const detail = isRecord(error) ? error['detail'] : undefined;
+          if (
+            detail === 'credential-changed' ||
+            detail === 'connection-disconnected'
           )
-        ).rows;
-      } catch (error) {
-        const detail = isRecord(error) ? error['detail'] : undefined;
+            throw new JobListFailure('connection-changed');
+          const code = isRecord(error) ? error['code'] : undefined;
+          if (code === '22023') throw new JobListFailure('invalid-response');
+          throw error;
+        }
+        const answer = rows[0]?.['result'];
         if (
-          detail === 'credential-changed' ||
-          detail === 'connection-disconnected'
+          !isRecord(answer) ||
+          typeof answer['applied'] !== 'boolean' ||
+          (answer['baselineChanged'] !== undefined &&
+            typeof answer['baselineChanged'] !== 'boolean') ||
+          (answer['baselineFingerprint'] !== undefined &&
+            typeof answer['baselineFingerprint'] !== 'string')
         )
-          throw new JobListFailure('connection-changed');
-        const code = isRecord(error) ? error['code'] : undefined;
-        if (code === '22023') throw new JobListFailure('invalid-response');
-        throw error;
+          throw new Error('The user schema apply answer is invalid.');
+        if (answer['baselineChanged'] === true) {
+          // Another category write changed the set after our baseline read. Compare again.
+          continue;
+        }
+        if (!answer['applied']) return { success: [], failure: [] };
+        let applied = success;
+        const acceptedBaseline = answer['baselineFingerprint'];
+        if (typeof acceptedBaseline !== 'string')
+          throw new Error('The user schema apply answer is invalid.');
+        if (acceptedBaseline !== baseline.fingerprint) {
+          const prior = await readApplyEvidence(
+            store,
+            context.jobId,
+            context.executionId,
+            acceptedBaseline,
+          );
+          if (prior === null)
+            throw new Error('The accepted apply evidence is missing.');
+          applied = prior;
+        }
+        if (applied.length > 0)
+          await publishUserSchemaChange(dependencies.cache, context.customerId);
+        return {
+          success: applied.map((entry) => ({ ...entry })),
+          failure: [],
+        };
       }
-      const answer = rows[0]?.['result'];
-      if (!isRecord(answer) || typeof answer['applied'] !== 'boolean')
-        throw new Error('The user schema apply answer is invalid.');
-      if (!answer['applied']) return { success: [], failure: [] };
-      if (success.length > 0)
-        await publishUserSchemaChange(dependencies.cache, context.customerId);
-      return {
-        success: success.map((entry) => ({ ...entry })),
-        failure: [],
-      };
+      throw new Error(
+        'The user schema cache set changed while this step applied it.',
+      );
     },
   };
 }

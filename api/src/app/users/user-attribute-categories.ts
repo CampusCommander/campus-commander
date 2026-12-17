@@ -95,11 +95,51 @@ export class UserAttributeCategoriesRoute {
     });
   }
 
+  /**
+   * Keep an authority refusal or a required conflict of the job start. Convert any other failure
+   * of the connection, cache, or job start to the category 503 contract (review round 1, R3).
+   */
+  private normalizeInfrastructure(
+    error: unknown,
+    correlationId: string,
+  ): never {
+    if (
+      error instanceof HttpException &&
+      [401, 403, 409].includes(error.getStatus())
+    )
+      throw error;
+    logSwallowedError('UserAttributeCategoriesRoute', error, correlationId);
+    throw this.readFailure('request-failed');
+  }
+
+  private async cachedAnswer(
+    session: SessionResponse,
+    correlationId: string,
+  ): Promise<UserAttributeCategories | null> {
+    try {
+      return await this.port.cached(session);
+    } catch (error) {
+      this.normalizeInfrastructure(error, correlationId);
+    }
+  }
+
+  private async connectionAnswer(
+    session: SessionResponse,
+    correlationId: string,
+  ): Promise<{ customerId: string; generation: number } | null> {
+    try {
+      return await this.port.connection(session);
+    } catch (error) {
+      this.normalizeInfrastructure(error, correlationId);
+    }
+  }
+
   /** Answer the stored set in its base shape, also after a refused older read. */
   private async storedAnswer(
     session: SessionResponse,
+    correlationId: string,
   ): Promise<UserAttributeCategories> {
-    const cached = await this.port.cached(session);
+    const cached = await this.cachedAnswer(session, correlationId);
     return userAttributeCategoriesSchema.parse(
       cached ?? emptyUserAttributeCategories(),
     );
@@ -141,21 +181,21 @@ export class UserAttributeCategoriesRoute {
         this.deadlineMilliseconds,
       );
     } catch (error) {
-      if (error instanceof HttpException) throw error;
-      logSwallowedError('UserAttributeCategoriesRoute', error, correlationId);
-      throw this.readFailure('request-failed');
+      this.normalizeInfrastructure(error, correlationId);
     }
     if (outcome.timedOut) throw this.readFailure('network-failure');
-    if (outcome.status === 'completed') return this.storedAnswer(session);
+    if (outcome.status === 'completed')
+      return this.storedAnswer(session, correlationId);
     throw this.readFailure(executionFailureCode(outcome.failure));
   }
 
   /** Start or join the job now, wait for its terminal execution, and answer the cache. */
   async refresh(session: SessionResponse): Promise<UserAttributeCategories> {
-    const connection = await this.port.connection(session);
+    const correlationId = randomUUID();
+    const connection = await this.connectionAnswer(session, correlationId);
     if (!connection)
       throw new ConflictException({ reason: 'connection-required' });
-    return this.waitedAnswer(session, connection.customerId, randomUUID());
+    return this.waitedAnswer(session, connection.customerId, correlationId);
   }
 
   /**
@@ -164,7 +204,8 @@ export class UserAttributeCategoriesRoute {
    * starts or joins the job and waits. No connection answers the empty set and starts no job.
    */
   async read(session: SessionResponse): Promise<UserAttributeCategories> {
-    const cached = await this.port.cached(session);
+    const correlationId = randomUUID();
+    const cached = await this.cachedAnswer(session, correlationId);
     if (!cached) return emptyUserAttributeCategories();
     const observedAt = cached.observedAt ? Date.parse(cached.observedAt) : NaN;
     if (
@@ -172,9 +213,8 @@ export class UserAttributeCategoriesRoute {
       this.now() - observedAt < USER_CATEGORY_CACHE_MILLISECONDS
     )
       return cached;
-    const connection = await this.port.connection(session);
+    const connection = await this.connectionAnswer(session, correlationId);
     if (!connection) return emptyUserAttributeCategories();
-    const correlationId = randomUUID();
     if (cached.observedAt === null)
       return this.waitedAnswer(session, connection.customerId, correlationId);
     this.startInBackground(session, connection.customerId, correlationId);

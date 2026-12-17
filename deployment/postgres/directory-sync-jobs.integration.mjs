@@ -1,5 +1,16 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  batchResultsPath,
+  batchResultsRoundPath,
+  createJobFileStore,
+  resultsPath,
+} from '@campus/job-files';
+import { JobStepFrame } from '../../worker/src/job-steps.ts';
+import { createDirectorySyncJobTypes } from '../../worker/src/directory-sync-job-types.ts';
 
 /**
  * Job execution slice 7c1: the `orgUnitSync` job type of migration 048, the multi-action admission
@@ -26,6 +37,12 @@ import { randomUUID } from 'node:crypto';
  * U6  a replaced connection refuses the apply (G5)
  * U7  an invalid request or category set raises 22023
  * U8  the confirm accepts an unchanged set across a whole-set replacement (t_db9e2750)
+ * U9  the real frame binds the diff and schema-change publication to the accepted baseline for
+ *     both interleavings (review round 1, R1)
+ * U10 the real frame replays the accepted decision after a lost SQL answer without replacing a
+ *     newer set, and PostgreSQL holds metadata only (review round 1, R2)
+ * U11 the fixture restores a populated category snapshot after success and assertion failure
+ *     (review round 1, R4)
  */
 export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
   const results = [];
@@ -78,31 +95,41 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
   await admin('UPDATE cc.google_connection SET active=true WHERE singleton');
 
   const savedUnits = await admin(
-    `SELECT org_unit_id,org_unit_path,parent_org_unit_id,name,observed_at
+    `SELECT org_unit_id,org_unit_path,parent_org_unit_id,name,observed_at::text AS observed_at
       FROM cc.org_units WHERE customer_id=$1`,
     [customer],
   );
   const savedHierarchy = await adminRow(
-    'SELECT * FROM cc.org_unit_hierarchy WHERE customer_id=$1',
+    `SELECT customer_id,revision,refreshed_at::text AS refreshed_at,unit_count,failure,
+        failed_at::text AS failed_at
+      FROM cc.org_unit_hierarchy WHERE customer_id=$1`,
     [customer],
   );
   const savedDeviceSync = await adminRow(
-    'SELECT * FROM cc.device_sync_state WHERE customer_id=$1',
+    `SELECT customer_id,generation,observed_at::text AS observed_at,device_count,
+        telemetry_failure,telemetry_failure_requested_by,telemetry_version
+      FROM cc.device_sync_state WHERE customer_id=$1`,
     [customer],
   );
   const savedUserSync = await adminRow(
-    'SELECT * FROM cc.user_sync_state WHERE customer_id=$1',
+    `SELECT customer_id,generation,observed_at::text AS observed_at,user_count
+      FROM cc.user_sync_state WHERE customer_id=$1`,
     [customer],
   );
-  const savedCategoryState = await adminRow(
-    'SELECT read_at FROM cc.user_attribute_category_state WHERE customer_id=$1',
-    [customer],
-  );
-  const savedCategories = await admin(
-    `SELECT schema_id,schema_name,display_name,etag,fields,read_at
-      FROM cc.user_attribute_categories WHERE customer_id=$1`,
-    [customer],
-  );
+  const readCategorySnapshot = async () => ({
+    state:
+      (await adminRow(
+        'SELECT read_at::text AS read_at FROM cc.user_attribute_category_state WHERE customer_id=$1',
+        [customer],
+      )) ?? null,
+    categories: await admin(
+      `SELECT schema_id,schema_name,display_name,etag,fields::text AS fields,
+          read_at::text AS read_at
+        FROM cc.user_attribute_categories WHERE customer_id=$1 ORDER BY schema_id`,
+      [customer],
+    ),
+  });
+  const savedCategorySnapshot = await readCategorySnapshot();
 
   async function restoreTree() {
     await admin('DELETE FROM cc.org_units WHERE customer_id=$1', [customer]);
@@ -112,7 +139,7 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
     for (const row of savedUnits)
       await admin(
         `INSERT INTO cc.org_units(customer_id,org_unit_id,org_unit_path,
-          parent_org_unit_id,name,observed_at) VALUES($1,$2,$3,$4,$5,$6)`,
+          parent_org_unit_id,name,observed_at) VALUES($1,$2,$3,$4,$5,$6::timestamptz)`,
         [
           customer,
           row.org_unit_id,
@@ -125,7 +152,7 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
     if (savedHierarchy)
       await admin(
         `INSERT INTO cc.org_unit_hierarchy(customer_id,revision,refreshed_at,unit_count,
-          failure,failed_at) VALUES($1,$2,$3,$4,$5,$6)`,
+          failure,failed_at) VALUES($1,$2,$3::timestamptz,$4,$5,$6::timestamptz)`,
         [
           customer,
           savedHierarchy.revision,
@@ -150,7 +177,7 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
       );
   }
 
-  async function restoreCategories() {
+  async function restoreCategorySnapshot(snapshot) {
     await admin(
       'DELETE FROM cc.user_attribute_categories WHERE customer_id=$1',
       [customer],
@@ -159,15 +186,16 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
       'DELETE FROM cc.user_attribute_category_state WHERE customer_id=$1',
       [customer],
     );
-    if (savedCategoryState)
+    if (snapshot.state)
       await admin(
-        'INSERT INTO cc.user_attribute_category_state(customer_id,read_at) VALUES($1,$2)',
-        [customer, savedCategoryState.read_at],
+        'INSERT INTO cc.user_attribute_category_state(customer_id,read_at) VALUES($1,$2::timestamptz)',
+        [customer, snapshot.state.read_at],
       );
-    for (const row of savedCategories)
+    for (const row of snapshot.categories)
       await admin(
         `INSERT INTO cc.user_attribute_categories(customer_id,schema_id,schema_name,
-          display_name,etag,fields,read_at) VALUES($1,$2,$3,$4,$5,$6,$7)`,
+          display_name,etag,fields,read_at)
+          VALUES($1,$2,$3,$4,$5,$6::jsonb,$7::timestamptz)`,
         [
           customer,
           row.schema_id,
@@ -195,7 +223,7 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
       await admin('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]);
     }
     await restoreTree();
-    await restoreCategories();
+    await restoreCategorySnapshot(savedCategorySnapshot);
     await restoreSyncState('device_sync_state', savedDeviceSync);
     await restoreSyncState('user_sync_state', savedUserSync);
     if (principals.length > 0)
@@ -401,11 +429,26 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
       },
     ],
   });
-  const applySchema = (jobId, categories, when, customerId = customer) =>
-    call(
-      'SELECT cc.apply_user_schema_sync($1,$2,$3::jsonb,$4::timestamptz) AS result',
-      [customerId, jobId, JSON.stringify(categories), when],
+  const applySchema = async (
+    jobId,
+    categories,
+    when,
+    customerId = customer,
+    baselineFingerprint,
+  ) => {
+    const fingerprint =
+      baselineFingerprint ??
+      (
+        await adminRow(
+          'SELECT cc.user_attribute_category_fingerprint($1) AS fingerprint',
+          [customerId],
+        )
+      ).fingerprint;
+    return call(
+      'SELECT cc.apply_user_schema_sync($1,$2,$3::jsonb,$4::timestamptz,$5) AS result',
+      [customerId, jobId, JSON.stringify(categories), when, fingerprint],
     );
+  };
   const storeSet = (categories, when) =>
     admin(
       'SELECT cc.store_user_attribute_categories($1,$2::jsonb,$3::timestamptz)',
@@ -426,6 +469,110 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
     adminRow(`SELECT (clock_timestamp()${offset})::text AS at`).then(
       (row) => row.at,
     );
+
+  /** A real frame database over the runtime role, with a fixture credential and optional loss. */
+  const frameDatabase = ({ loseFirstApply = false } = {}) => {
+    let applyCount = 0;
+    const query = async (text, values = []) => {
+      if (text.includes('cc.job_google_credential('))
+        return {
+          rows: [
+            {
+              result: {
+                generation: connection.generation,
+                credentialId: randomUUID(),
+                envelope: { format: 1 },
+              },
+            },
+          ],
+        };
+      const answer = await runtime.query(text, values);
+      if (text.includes('cc.apply_user_schema_sync(')) {
+        applyCount += 1;
+        if (loseFirstApply && applyCount === 1)
+          throw Object.assign(new Error('accepted apply answer lost'), {
+            code: 'ECONNRESET',
+          });
+      }
+      return answer;
+    };
+    return {
+      query,
+      async transaction(work) {
+        await runtime.query('BEGIN');
+        try {
+          const answer = await work({
+            query: (text, values = []) => query(text, values),
+          });
+          await runtime.query('COMMIT');
+          return answer;
+        } catch (error) {
+          await runtime.query('ROLLBACK').catch(() => undefined);
+          throw error;
+        }
+      },
+    };
+  };
+
+  /** Build the production frame for one started userSchemaSync job and one listing. */
+  const userSchemaFrame = async ({
+    store,
+    job,
+    actor,
+    listed,
+    publications,
+    database,
+  }) => {
+    await store.writeJson(
+      `${job.jobId}/jobConfig.json`,
+      {
+        type: 'userSchemaSync',
+        createdBy: actor,
+        createdOn: new Date().toISOString(),
+        options: {},
+        data: { categories: [] },
+        jobId: job.jobId,
+        customerId: customer,
+        batchSize: job.answer.batchSize,
+        correlationId: job.correlationId,
+      },
+      1_000_000,
+    );
+    const types = new Map(
+      createDirectorySyncJobTypes({
+        database,
+        cipher: { open: () => ({}) },
+        reader: { readOrgUnitTree: async () => [] },
+        categories: { categories: async () => listed },
+        cache: {
+          increment: async (key) => publications.increment.push(key),
+          publish: async (channel, message) =>
+            publications.publish.push({
+              channel,
+              message: JSON.parse(message),
+            }),
+        },
+      }).map((definition) => [definition.type, definition]),
+    );
+    return new JobStepFrame({ database, store, types, log: () => {} });
+  };
+
+  /** Run the real frame through the listing and aggregate steps. */
+  const runUserSchemaHead = async ({ frame, job, signal }) => {
+    const base = {
+      jobId: job.jobId,
+      customerId: customer,
+      correlationId: job.correlationId,
+    };
+    const begun = await frame.run(
+      { step: 'begin', ...base, kestraExecutionId: randomUUID() },
+      signal,
+    );
+    const request = { ...base, executionId: begun.executionId, attempt: 0 };
+    for (const step of ['listFromApi', 'split', 'aggregateDataset'])
+      await frame.run({ ...request, step }, signal);
+    return { base, executionId: begun.executionId, request };
+  };
 
   await check(
     'D1: the orgUnitSync row admits platform-users:manage and devices:read in the four cases',
@@ -910,7 +1057,7 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
         coverage_any_actions: null,
       });
       const signature =
-        'cc.apply_user_schema_sync(text,uuid,jsonb,timestamptz)';
+        'cc.apply_user_schema_sync(text,uuid,jsonb,timestamptz,text)';
       const fn = await adminRow(
         `SELECT p.prosecdef,
             EXISTS(SELECT 1 FROM unnest(p.proconfig) c WHERE c LIKE 'search_path=%') AS fixed,
@@ -927,6 +1074,43 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
       assert.equal(fn?.open, false, 'apply PUBLIC');
       assert.equal(fn?.kestra, false, 'apply another role');
       assert.equal(fn?.other, false, 'apply another role');
+      const fingerprint = await adminRow(
+        `SELECT p.prosecdef,
+            EXISTS(SELECT 1 FROM unnest(p.proconfig) c WHERE c LIKE 'search_path=%') AS fixed,
+            has_function_privilege('cc-app',$1,'EXECUTE') AS runtime,
+            has_function_privilege('public',$1,'EXECUTE') AS open,
+            has_function_privilege('cc-kestra',$1,'EXECUTE') AS kestra,
+            has_function_privilege('pg_monitor',$1,'EXECUTE') AS other
+           FROM pg_proc p WHERE p.oid=$1::regprocedure`,
+        ['cc.user_attribute_category_fingerprint(text)'],
+      );
+      assert.equal(fingerprint?.prosecdef, true, 'fingerprint definer');
+      assert.equal(fingerprint?.fixed, true, 'fingerprint search path');
+      assert.equal(fingerprint?.runtime, true, 'fingerprint cc-app');
+      assert.equal(fingerprint?.open, false, 'fingerprint PUBLIC');
+      assert.equal(fingerprint?.kestra, false, 'fingerprint another role');
+      assert.equal(fingerprint?.other, false, 'fingerprint another role');
+      const columns = await admin(
+        `SELECT column_name FROM information_schema.columns
+          WHERE table_schema='cc' AND table_name='user_schema_sync_applies'
+          ORDER BY ordinal_position`,
+      );
+      assert.deepEqual(
+        columns.map((row) => row.column_name),
+        [
+          'job_id',
+          'read_at',
+          'customer_id',
+          'baseline_fingerprint',
+          'applied_at',
+        ],
+        'the accepted decision table holds permitted metadata only',
+      );
+      const table = await adminRow(
+        "SELECT has_table_privilege('cc-app','cc.user_schema_sync_applies','SELECT') AS runtime, has_table_privilege('public','cc.user_schema_sync_applies','SELECT') AS open",
+      );
+      assert.equal(table.runtime, false, 'cc-app holds no table grant');
+      assert.equal(table.open, false, 'PUBLIC holds no table grant');
       const confirm = await adminRow(
         `SELECT EXISTS(SELECT 1 FROM unnest(p.proconfig) c WHERE c LIKE 'search_path=%') AS fixed,
             has_function_privilege('cc-app',$1,'EXECUTE') AS runtime,
@@ -999,8 +1183,17 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
       await storeSet([one], t0);
       const job = await start(reader, 'userSchemaSync');
       const t1 = await dbTime("- interval '5 minutes'");
+      const baselineOne = (
+        await adminRow(
+          'SELECT cc.user_attribute_category_fingerprint($1) AS fingerprint',
+          [customer],
+        )
+      ).fingerprint;
       const applied = await applySchema(job.jobId, [two], t1);
-      assert.deepEqual(applied, { applied: true });
+      assert.deepEqual(applied, {
+        applied: true,
+        baselineFingerprint: baselineOne,
+      });
       const rows = await cacheRows();
       assert.deepEqual(
         rows.map((row) => row.schema_id),
@@ -1047,8 +1240,17 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
         true,
       );
       const equal = await start(reader, 'userSchemaSync');
+      const baselineTwo = (
+        await adminRow(
+          'SELECT cc.user_attribute_category_fingerprint($1) AS fingerprint',
+          [customer],
+        )
+      ).fingerprint;
       const same = await applySchema(equal.jobId, [one], t1);
-      assert.deepEqual(same, { applied: true });
+      assert.deepEqual(same, {
+        applied: true,
+        baselineFingerprint: baselineTwo,
+      });
       assert.deepEqual(
         (await cacheRows()).map((row) => row.schema_id),
         ['u-schema-1'],
@@ -1095,9 +1297,18 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
         'the state read time stays at the older set time',
       );
       const newer = await dbTime("+ interval '1 second'");
+      const baselineKept = (
+        await adminRow(
+          'SELECT cc.user_attribute_category_fingerprint($1) AS fingerprint',
+          [customer],
+        )
+      ).fingerprint;
       const newerJob = await start(reader, 'userSchemaSync');
       const newerAnswer = await applySchema(newerJob.jobId, [old], newer);
-      assert.deepEqual(newerAnswer, { applied: true });
+      assert.deepEqual(newerAnswer, {
+        applied: true,
+        baselineFingerprint: baselineKept,
+      });
       assert.deepEqual(
         (await cacheRows()).map((row) => row.schema_id),
         ['u-cat-old'],
@@ -1231,17 +1442,30 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
       const seeded = category('u-inv', 'SchemaInv', 'etag-inv', 'InvField');
       await storeSet([seeded], await dbTime("- interval '10 minutes'"));
       const beforeRows = await cacheRows();
+      const baseline = (
+        await adminRow(
+          'SELECT cc.user_attribute_category_fingerprint($1) AS fingerprint',
+          [customer],
+        )
+      ).fingerprint;
       await rejectCode(
         call(
-          'SELECT cc.apply_user_schema_sync($1,$2,$3::jsonb,$4::timestamptz) AS result',
-          [customer, job.jobId, JSON.stringify([]), null],
+          'SELECT cc.apply_user_schema_sync($1,$2,$3::jsonb,$4::timestamptz,$5) AS result',
+          [customer, job.jobId, JSON.stringify([]), null, baseline],
         ),
         '22023',
       );
       await rejectCode(
         call(
-          'SELECT cc.apply_user_schema_sync($1,$2,$3::jsonb,$4::timestamptz) AS result',
-          [customer, job.jobId, JSON.stringify({}), await dbTime()],
+          'SELECT cc.apply_user_schema_sync($1,$2,$3::jsonb,$4::timestamptz,$5) AS result',
+          [customer, job.jobId, JSON.stringify({}), await dbTime(), baseline],
+        ),
+        '22023',
+      );
+      await rejectCode(
+        call(
+          'SELECT cc.apply_user_schema_sync($1,$2,$3::jsonb,$4::timestamptz,$5) AS result',
+          [customer, job.jobId, JSON.stringify([]), await dbTime(), null],
         ),
         '22023',
       );
@@ -1369,6 +1593,312 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
         (await confirm('edit-category', 'u-cf-1', 'etag-cf-1')).outcome,
         'category-changed',
       );
+    },
+  );
+
+  await check(
+    'U9: the real frame binds the diff and publication to the accepted baseline for both interleavings (R1)',
+    async () => {
+      const reader = await principal('schema-frame-interleave');
+      await grant(reader, 'users:read');
+      const baseCategory = category(
+        'u-frame-1',
+        'SchemaFrame',
+        'etag-Before',
+        'FrameField',
+      );
+      const stateCategory = (displayName, etag) => ({
+        ...baseCategory,
+        displayName,
+        etag,
+      });
+      const before = stateCategory('Before', 'etag-Before');
+      const listed = stateCategory('Listed', 'etag-Listed');
+      const interleaved = stateCategory('Interleaved', 'etag-Interleaved');
+
+      const run = async ({ listing, interleaving }) => {
+        const root = await mkdtemp(join(tmpdir(), 'cc-directory-frame-'));
+        try {
+          const store = await createJobFileStore({ location: root });
+          await storeSet([before], await dbTime("- interval '10 minutes'"));
+          const job = await start(reader, 'userSchemaSync');
+          const publications = { increment: [], publish: [] };
+          const database = frameDatabase();
+          const frame = await userSchemaFrame({
+            store,
+            job,
+            actor: reader,
+            listed: [listing],
+            publications,
+            database,
+          });
+          const signal = AbortSignal.timeout(30_000);
+          const { base, executionId, request } = await runUserSchemaHead({
+            frame,
+            job,
+            signal,
+          });
+          const aggregate = await store.readJson(
+            batchResultsPath(job.jobId, executionId, 'aggregateDataset', 0),
+            1_000_000,
+          );
+          const other = await start(reader, 'userSchemaSync');
+          const otherAnswer = await applySchema(
+            other.jobId,
+            [interleaving],
+            await dbTime("- interval '1 minute'"),
+          );
+          assert.equal(
+            otherAnswer.applied,
+            true,
+            'the interleaved category set commits',
+          );
+          const outcome = await frame.run(
+            { ...request, step: 'updateEntityCacheAggregate' },
+            signal,
+          );
+          assert.equal(outcome.outcome, 'succeeded');
+          const final = await frame.run(
+            { step: 'finalize', ...base, executionId },
+            signal,
+          );
+          const results = await store.readJson(
+            resultsPath(job.jobId, executionId),
+            1_000_000,
+          );
+          return {
+            aggregate,
+            final,
+            results,
+            publications,
+            stored: await cacheRows(),
+          };
+        } finally {
+          await rm(root, { recursive: true, force: true });
+        }
+      };
+
+      const changed = await run({
+        listing: before,
+        interleaving: interleaved,
+      });
+      assert.deepEqual(
+        changed.aggregate.success,
+        [],
+        'the stale aggregate saw no change',
+      );
+      assert.equal(changed.stored[0].display_name, 'Before');
+      assert.deepEqual(changed.results.success, [
+        {
+          'u-frame-1': {
+            displayName: 'Before',
+            etag: 'etag-Before',
+          },
+        },
+      ]);
+      assert.equal(changed.publications.increment.length, 1);
+      assert.equal(changed.publications.publish.length, 1);
+      assert.equal(changed.final.status, 'completed');
+      assert.equal(changed.final.successCount, 1);
+
+      const unchanged = await run({ listing: listed, interleaving: listed });
+      assert.deepEqual(unchanged.aggregate.success, [
+        {
+          'u-frame-1': {
+            displayName: 'Listed',
+            etag: 'etag-Listed',
+          },
+        },
+      ]);
+      assert.equal(unchanged.stored[0].display_name, 'Listed');
+      assert.deepEqual(unchanged.results.success, []);
+      assert.equal(unchanged.publications.increment.length, 0);
+      assert.equal(unchanged.publications.publish.length, 0);
+      assert.equal(unchanged.final.status, 'completed');
+      assert.equal(unchanged.final.successCount, 0);
+    },
+  );
+
+  await check(
+    'U10: the real frame replays the accepted decision after a lost SQL answer and keeps newer cache (R2)',
+    async () => {
+      const reader = await principal('schema-frame-lost');
+      await grant(reader, 'users:read');
+      const baseCategory = category(
+        'u-lost-1',
+        'SchemaLost',
+        'etag-Before',
+        'LostField',
+      );
+      const before = { ...baseCategory, displayName: 'Before' };
+      const listed = {
+        ...baseCategory,
+        displayName: 'Listed',
+        etag: 'etag-Listed',
+      };
+      const newer = {
+        ...baseCategory,
+        displayName: 'Newer',
+        etag: 'etag-Newer',
+      };
+      const root = await mkdtemp(join(tmpdir(), 'cc-directory-frame-lost-'));
+      try {
+        const store = await createJobFileStore({ location: root });
+        await storeSet([before], await dbTime("- interval '10 minutes'"));
+        const beforeFingerprint = (
+          await adminRow(
+            'SELECT cc.user_attribute_category_fingerprint($1) AS fingerprint',
+            [customer],
+          )
+        ).fingerprint;
+        const job = await start(reader, 'userSchemaSync');
+        const publications = { increment: [], publish: [] };
+        const database = frameDatabase({ loseFirstApply: true });
+        const frame = await userSchemaFrame({
+          store,
+          job,
+          actor: reader,
+          listed: [listed],
+          publications,
+          database,
+        });
+        const signal = AbortSignal.timeout(30_000);
+        const { base, executionId, request } = await runUserSchemaHead({
+          frame,
+          job,
+          signal,
+        });
+        await assert.rejects(
+          frame.run({ ...request, step: 'updateEntityCacheAggregate' }, signal),
+          /job-step-unavailable/,
+        );
+        assert.equal(
+          (await cacheRows())[0].display_name,
+          'Listed',
+          'the first apply committed',
+        );
+        const newerJob = await start(reader, 'userSchemaSync');
+        const newerAnswer = await applySchema(
+          newerJob.jobId,
+          [newer],
+          await dbTime("+ interval '1 second'"),
+        );
+        assert.equal(newerAnswer.applied, true, 'the newer set commits');
+        const outcome = await frame.run(
+          { ...request, step: 'updateEntityCacheAggregate' },
+          signal,
+        );
+        assert.equal(outcome.outcome, 'succeeded');
+        const final = await frame.run(
+          { step: 'finalize', ...base, executionId },
+          signal,
+        );
+        assert.equal(final.status, 'completed');
+        assert.equal(final.successCount, 1);
+        const results = await store.readJson(
+          resultsPath(job.jobId, executionId),
+          1_000_000,
+        );
+        assert.deepEqual(results.success, [
+          {
+            'u-lost-1': {
+              displayName: 'Listed',
+              etag: 'etag-Listed',
+            },
+          },
+        ]);
+        assert.equal(
+          (await cacheRows())[0].display_name,
+          'Newer',
+          'replay preserves the newer set',
+        );
+        const evidence = await store.readJson(
+          batchResultsRoundPath(
+            job.jobId,
+            executionId,
+            'updateEntityCacheAggregate',
+            0,
+            2,
+          ),
+          1_000_000,
+        );
+        assert.equal(evidence.baselineFingerprint, beforeFingerprint);
+        assert.deepEqual(evidence.success, results.success);
+        const listing = await store.readJson(
+          batchResultsPath(job.jobId, executionId, 'listFromApi', 0),
+          1_000_000,
+        );
+        const applies = await admin(
+          `SELECT read_at=$2::timestamptz AS same, baseline_fingerprint
+             FROM cc.user_schema_sync_applies WHERE job_id=$1`,
+          [job.jobId, listing.meta.observedAt],
+        );
+        assert.equal(applies.length, 1);
+        assert.equal(applies[0].baseline_fingerprint, beforeFingerprint);
+        assert.equal(applies[0].same, true);
+        assert.equal(publications.increment.length, 1);
+        assert.equal(publications.publish.length, 1);
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await check(
+    'U11: the fixture restores a populated category snapshot after success and assertion failure (R4)',
+    async () => {
+      const startSnapshot = await readCategorySnapshot();
+      const populated = [
+        category('u-snap-a', 'SchemaSnapA', 'etag-snap-a', 'SnapFieldA'),
+        category('u-snap-b', 'SchemaSnapB', 'etag-snap-b', 'SnapFieldB'),
+      ];
+      await storeSet(populated, await dbTime("- interval '3 minutes'"));
+      const snapshot = await readCategorySnapshot();
+      assert.equal(snapshot.categories.length, 2);
+      const marker = category(
+        'u-snap-marker',
+        'SchemaSnapMarker',
+        'etag-marker',
+        'SnapMarker',
+      );
+      await storeSet([marker], await dbTime());
+      await restoreCategorySnapshot(snapshot);
+      assert.deepEqual(
+        await readCategorySnapshot(),
+        snapshot,
+        'the snapshot restores after success',
+      );
+      await storeSet([marker], await dbTime());
+      let caught;
+      try {
+        assert.deepEqual(
+          (await cacheRows()).map((row) => row.schema_id),
+          ['not-the-marker'],
+        );
+      } catch (error) {
+        caught = error;
+      } finally {
+        await restoreCategorySnapshot(snapshot);
+      }
+      assert.equal(caught instanceof assert.AssertionError, true);
+      assert.deepEqual(
+        await readCategorySnapshot(),
+        snapshot,
+        'the snapshot restores after an assertion failure',
+      );
+      await storeSet([marker], await dbTime());
+      await clean();
+      assert.deepEqual(
+        await readCategorySnapshot(),
+        startSnapshot,
+        'the fixture cleanup restores the suite snapshot',
+      );
+      const leftovers = await admin(
+        `SELECT schema_id FROM cc.user_attribute_categories
+          WHERE customer_id=$1 AND schema_id LIKE 'u-snap-%'`,
+        [customer],
+      );
+      assert.deepEqual(leftovers, [], 'the control fixture rows are gone');
     },
   );
 

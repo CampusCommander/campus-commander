@@ -121,6 +121,30 @@ function testFingerprint(units) {
     .digest('hex');
 }
 
+function testCategoryFingerprint(categories) {
+  return createHash('sha256')
+    .update(
+      JSON.stringify(
+        [...categories]
+          .sort((left, right) =>
+            left.schemaId < right.schemaId
+              ? -1
+              : left.schemaId > right.schemaId
+                ? 1
+                : 0,
+          )
+          .map((category) => ({
+            schemaId: category.schemaId,
+            schemaName: category.schemaName,
+            displayName: category.displayName,
+            etag: category.etag ?? null,
+            fields: category.fields,
+          })),
+      ),
+    )
+    .digest('hex');
+}
+
 function fakeDatabase({
   jobId,
   customerId = CUSTOMER_ID,
@@ -211,10 +235,28 @@ function fakeDatabase({
         'FROM cc.user_attribute_categories c WHERE c.customer_id=$1',
       )
     )
-      return { rows: [{ result: cachedCategories }] };
+      return {
+        rows: [
+          {
+            result: cachedCategories,
+            fingerprint: testCategoryFingerprint(cachedCategories),
+          },
+        ],
+      };
     if (text.includes('cc.apply_user_schema_sync(')) {
       if (applyUserSchemaError) throw applyUserSchemaError;
-      return { rows: [{ result: applyUserSchemaAnswer }] };
+      const answer =
+        typeof applyUserSchemaAnswer === 'function'
+          ? applyUserSchemaAnswer(values)
+          : { ...applyUserSchemaAnswer };
+      if (
+        answer !== null &&
+        typeof answer === 'object' &&
+        answer.applied === true &&
+        answer.baselineFingerprint === undefined
+      )
+        answer.baselineFingerprint = values[4];
+      return { rows: [{ result: answer }] };
     }
     if (text.includes('cc.begin_job_execution(')) {
       nextExecution += 1;
@@ -1236,6 +1278,95 @@ function userSchemaContext(store, overrides = {}) {
   });
 }
 
+/**
+ * A fake user schema database whose stored set can change between steps. The apply simulation
+ * enforces the baseline fingerprint, records the accepted decision, and can drop the first answer
+ * after commit, as the real SQL function does.
+ */
+function fakeUserSchemaDatabase(jobId, storedRef, options = {}) {
+  const database = fakeDatabase({ jobId, syncType: 'userSchemaSync' });
+  const originalQuery = database.query.bind(database);
+  const committed = new Map();
+  let applyAttempts = 0;
+  database.query = async (text, values = []) => {
+    if (
+      text.includes(
+        'FROM cc.user_attribute_categories c WHERE c.customer_id=$1',
+      )
+    )
+      return {
+        rows: [
+          {
+            result: structuredClone(storedRef.stored),
+            fingerprint: testCategoryFingerprint(storedRef.stored),
+          },
+        ],
+      };
+    if (text.includes('cc.apply_user_schema_sync(')) {
+      applyAttempts += 1;
+      if (options.beforeApply) {
+        const answer = await options.beforeApply({
+          values,
+          storedRef,
+          applyAttempts,
+        });
+        if (answer !== undefined) return { rows: [{ result: answer }] };
+      }
+      const key = `${values[1]}:${values[3]}`;
+      if (committed.has(key)) return { rows: [{ result: committed.get(key) }] };
+      const baselineFingerprint = testCategoryFingerprint(storedRef.stored);
+      if (values[4] !== baselineFingerprint)
+        return {
+          rows: [{ result: { applied: false, baselineChanged: true } }],
+        };
+      storedRef.stored = JSON.parse(values[2]);
+      const answer = { applied: true, baselineFingerprint };
+      committed.set(key, answer);
+      if (options.loseFirstAnswer && applyAttempts === 1)
+        throw Object.assign(new Error('accepted apply answer lost'), {
+          code: 'ECONNRESET',
+        });
+      return { rows: [{ result: answer }] };
+    }
+    return originalQuery(text, values);
+  };
+  return database;
+}
+
+async function startUserSchemaFrame({ store, database, jobId, types }) {
+  await store.writeJson(
+    `${jobId}/jobConfig.json`,
+    {
+      type: 'userSchemaSync',
+      createdBy: ACTOR_ID,
+      createdOn: '2026-12-15T09:59:00.000Z',
+      options: {},
+      data: { categories: [] },
+      jobId,
+      customerId: CUSTOMER_ID,
+      batchSize: 10,
+      correlationId: '33333333-3333-4333-8333-333333333333',
+    },
+    1_000_000,
+  );
+  const frame = new JobStepFrame({ database, store, types });
+  const base = {
+    jobId,
+    customerId: CUSTOMER_ID,
+    correlationId: '33333333-3333-4333-8333-333333333333',
+  };
+  const signal = new AbortController().signal;
+  const begun = await frame.run(
+    { step: 'begin', ...base, kestraExecutionId: 'kestra-1' },
+    signal,
+  );
+  const { executionId } = begun;
+  const request = { ...base, executionId, attempt: 0 };
+  for (const step of ['listFromApi', 'split', 'aggregateDataset'])
+    await frame.run({ ...request, step }, signal);
+  return { frame, base, executionId, request, signal };
+}
+
 test('the userSchemaSync definition has one listing head, no batched step, and the aggregate write tail', () => {
   const types = createDirectorySyncJobTypes({
     database: { query: async () => ({ rows: [] }) },
@@ -1568,6 +1699,225 @@ test('userSchemaSync updateEntityCacheAggregate publishes nothing for an unchang
   );
   assert.equal(refusedDir.cacheCalls.increment.length, 0);
   assert.equal(refusedDir.cacheCalls.publish.length, 0);
+});
+
+test('the userSchemaSync frame binds the diff and publication to the accepted baseline for both interleavings (R1)', async () => {
+  const base = structuredClone(CATEGORY_SET[0]);
+  const make = (displayName, etag) => ({
+    ...structuredClone(base),
+    displayName,
+    etag,
+  });
+  const before = make('Before', 'etag-Before');
+  const listed = make('Listed', 'etag-Listed');
+  const interleaved = make('Interleaved', 'etag-Interleaved');
+  const run = async ({ listing, other }) => {
+    const store = await freshStore();
+    const jobId = randomUUID();
+    const state = { stored: [structuredClone(before)] };
+    const database = fakeUserSchemaDatabase(jobId, state);
+    const { types, cacheCalls } = fakeDirectory({
+      definitionOptions: { database, jobId },
+      categories: async () => [listing],
+    });
+    const {
+      frame,
+      base: frameBase,
+      executionId,
+      request,
+      signal,
+    } = await startUserSchemaFrame({ store, database, jobId, types });
+    const aggregate = await store.readJson(
+      batchResultsPath(jobId, executionId, 'aggregateDataset', 0),
+      1_000_000,
+    );
+    // Another job's write commits after aggregateDataset and before the apply step.
+    state.stored = [structuredClone(other)];
+    assert.deepEqual(
+      await frame.run(
+        { ...request, step: 'updateEntityCacheAggregate' },
+        signal,
+      ),
+      { outcome: 'succeeded' },
+    );
+    const final = await frame.run(
+      { step: 'finalize', ...frameBase, executionId },
+      signal,
+    );
+    const results = await store.readJson(
+      resultsPath(jobId, executionId),
+      1_000_000,
+    );
+    return { aggregate, final, results, cacheCalls, stored: state.stored };
+  };
+
+  const changed = await run({ listing: before, other: interleaved });
+  assert.deepEqual(changed.aggregate.success, []);
+  assert.equal(changed.stored[0].displayName, 'Before');
+  assert.deepEqual(changed.results.success, [
+    { 'schema-1': { displayName: 'Before', etag: 'etag-Before' } },
+  ]);
+  assert.equal(changed.cacheCalls.increment.length, 1);
+  assert.equal(changed.cacheCalls.publish.length, 1);
+  assert.equal(changed.final.status, 'completed');
+  assert.equal(changed.final.successCount, 1);
+
+  const unchanged = await run({ listing: listed, other: listed });
+  assert.deepEqual(unchanged.aggregate.success, [
+    { 'schema-1': { displayName: 'Listed', etag: 'etag-Listed' } },
+  ]);
+  assert.equal(unchanged.stored[0].displayName, 'Listed');
+  assert.deepEqual(unchanged.results.success, []);
+  assert.equal(unchanged.cacheCalls.increment.length, 0);
+  assert.equal(unchanged.cacheCalls.publish.length, 0);
+  assert.equal(unchanged.final.status, 'completed');
+  assert.equal(unchanged.final.successCount, 0);
+});
+
+test('the userSchemaSync frame replays the accepted decision after a lost SQL answer (R2)', async () => {
+  const base = structuredClone(CATEGORY_SET[0]);
+  const before = { ...structuredClone(base), displayName: 'Before' };
+  const listed = {
+    ...structuredClone(base),
+    displayName: 'Listed',
+    etag: 'etag-Listed',
+  };
+  const newer = {
+    ...structuredClone(base),
+    displayName: 'Newer',
+    etag: 'etag-Newer',
+  };
+  const store = await freshStore();
+  const jobId = randomUUID();
+  const state = { stored: structuredClone([before]) };
+  const database = fakeUserSchemaDatabase(jobId, state, {
+    loseFirstAnswer: true,
+  });
+  const { types, cacheCalls } = fakeDirectory({
+    definitionOptions: { database, jobId },
+    categories: async () => [listed],
+  });
+  const {
+    frame,
+    base: frameBase,
+    executionId,
+    request,
+    signal,
+  } = await startUserSchemaFrame({ store, database, jobId, types });
+  await assert.rejects(
+    () => frame.run({ ...request, step: 'updateEntityCacheAggregate' }, signal),
+    (error) => error instanceof Error && error.statusCode === 503,
+  );
+  assert.equal(state.stored[0].displayName, 'Listed');
+  const evidence = await store.readJson(
+    batchResultsRoundPath(
+      jobId,
+      executionId,
+      'updateEntityCacheAggregate',
+      0,
+      2,
+    ),
+    1_000_000,
+  );
+  assert.equal(evidence.baselineFingerprint, testCategoryFingerprint([before]));
+  // A newer observation commits before the retry.
+  state.stored = structuredClone([newer]);
+  assert.deepEqual(
+    await frame.run(
+      {
+        ...request,
+        step: 'updateEntityCacheAggregate',
+        attempt: 1,
+      },
+      signal,
+    ),
+    { outcome: 'succeeded' },
+  );
+  const final = await frame.run(
+    { step: 'finalize', ...frameBase, executionId },
+    signal,
+  );
+  assert.equal(final.status, 'completed');
+  assert.equal(final.successCount, 1);
+  const results = await store.readJson(
+    resultsPath(jobId, executionId),
+    1_000_000,
+  );
+  assert.deepEqual(results.success, [
+    { 'schema-1': { displayName: 'Listed', etag: 'etag-Listed' } },
+  ]);
+  assert.equal(state.stored[0].displayName, 'Newer');
+  assert.equal(cacheCalls.increment.length, 1);
+  assert.equal(cacheCalls.publish.length, 1);
+});
+
+test('the userSchemaSync frame recomputes its diff when the apply refuses a changed baseline', async () => {
+  const base = structuredClone(CATEGORY_SET[0]);
+  const before = { ...structuredClone(base), displayName: 'Before' };
+  const listed = {
+    ...structuredClone(base),
+    displayName: 'Listed',
+    etag: 'etag-Listed',
+  };
+  const interleaved = {
+    ...structuredClone(base),
+    displayName: 'Interleaved',
+    etag: 'etag-Interleaved',
+  };
+  const store = await freshStore();
+  const jobId = randomUUID();
+  const state = { stored: structuredClone([before]) };
+  const database = fakeUserSchemaDatabase(jobId, state, {
+    beforeApply: ({ applyAttempts }) => {
+      if (applyAttempts === 1) state.stored = structuredClone([interleaved]);
+      return undefined;
+    },
+  });
+  const { types, cacheCalls } = fakeDirectory({
+    definitionOptions: { database, jobId },
+    categories: async () => [listed],
+  });
+  const {
+    frame,
+    base: frameBase,
+    executionId,
+    request,
+    signal,
+  } = await startUserSchemaFrame({ store, database, jobId, types });
+  assert.deepEqual(
+    await frame.run({ ...request, step: 'updateEntityCacheAggregate' }, signal),
+    { outcome: 'succeeded' },
+  );
+  const final = await frame.run(
+    { step: 'finalize', ...frameBase, executionId },
+    signal,
+  );
+  assert.equal(final.status, 'completed');
+  assert.equal(final.successCount, 1);
+  const results = await store.readJson(
+    resultsPath(jobId, executionId),
+    1_000_000,
+  );
+  assert.deepEqual(results.success, [
+    { 'schema-1': { displayName: 'Listed', etag: 'etag-Listed' } },
+  ]);
+  const appliedEvidence = await store.readJson(
+    batchResultsRoundPath(
+      jobId,
+      executionId,
+      'updateEntityCacheAggregate',
+      0,
+      3,
+    ),
+    1_000_000,
+  );
+  assert.equal(
+    appliedEvidence.baselineFingerprint,
+    testCategoryFingerprint([interleaved]),
+  );
+  assert.equal(state.stored[0].displayName, 'Listed');
+  assert.equal(cacheCalls.increment.length, 1);
+  assert.equal(cacheCalls.publish.length, 1);
 });
 
 test('userSchemaSync updateEntityCacheAggregate survives a Redis failure', async () => {
