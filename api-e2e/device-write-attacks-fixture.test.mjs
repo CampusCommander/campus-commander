@@ -386,20 +386,17 @@ test('S16 sums retry counts from the final version of every batch', async () => 
 test('S16 reports unavailable when production result entries omit retry counters', async () => {
   // `successValues` writes the observed value and stamp without retry counters
   // (`worker/src/device-job-types.ts:1396-1423`).
-  const db = resultDb(
-    [resultRow()],
-    {
-      success: [
-        {
-          'device-1': {
-            annotatedLocation: 'Room 12',
-            observedAt: '2026-12-03T12:00:00.000Z',
-          },
+  const db = resultDb([resultRow()], {
+    success: [
+      {
+        'device-1': {
+          annotatedLocation: 'Room 12',
+          observedAt: '2026-12-03T12:00:00.000Z',
         },
-      ],
-      failure: [],
-    },
-  );
+      },
+    ],
+    failure: [],
+  });
   const files = await db.resultFiles('job-1');
   const evidence = retryEvidence({ job: { status: 'completed' }, files });
   assert.equal(evidence.status, 'unavailable');
