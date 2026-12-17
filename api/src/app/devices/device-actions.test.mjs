@@ -968,6 +968,111 @@ test('Ruling 6: a stale status-excluded Re-enable target refreshes once after th
   );
 });
 
+test('Ruling 6: a stale action preview refreshes exactly its stale non-removed targets', async () => {
+  const dispatched = [];
+  const events = [];
+  const job = '77777777-7777-4777-8777-777777777777';
+  const freshAt = new Date().toISOString();
+  const oldAt = '2020-01-01T00:00:00.000Z';
+  const { previews } = previewStore();
+  const actions = new DeviceActions(
+    databaseOf(async (text) => {
+      if (text.includes('FROM cc.device_sync_state'))
+        return {
+          rows: [
+            device('d1', 'ACTIVE', { status_observed_at: freshAt }),
+            device('d2', 'ACTIVE', { status_observed_at: oldAt }),
+            device('d3', 'ACTIVE', {
+              status_observed_at: oldAt,
+              removed_at: new Date(),
+            }),
+            device('bad id!', 'ACTIVE', { status_observed_at: oldAt }),
+            device('d4', 'DISABLED', { status_observed_at: freshAt }),
+            device('d5', 'DISABLED', { status_observed_at: oldAt }),
+          ],
+        };
+      if (text.includes('cc.open_device_preview')) {
+        events.push('open');
+        return { rows: [{ result: opened() }] };
+      }
+      return { rows: [] };
+    }),
+    cacheOf(),
+    unusedConfirmations,
+    {
+      previews,
+      jobStart: jobStartStub,
+      refresh: {
+        dispatch: async (...args) => {
+          events.push('dispatch');
+          dispatched.push(args);
+          return job;
+        },
+      },
+    },
+  );
+  const preview = await actions.preview(
+    session,
+    current,
+    'disable',
+    key,
+    undefined,
+    null,
+    correlationId,
+  );
+  assert.deepEqual(dispatched, [
+    [session, customer, ['d2', 'd5'], correlationId],
+  ]);
+  assert.deepEqual(events, ['open', 'dispatch']);
+  assert.equal(preview.refreshJobId, job);
+  const read = await actions.previewById(
+    session,
+    preview.previewId,
+    STATUS_PREVIEW_FAMILY,
+  );
+  assert.equal(read.refreshJobId, job);
+});
+
+test('a fresh action preview starts no refresh and answers a null refreshJobId', async () => {
+  let dispatched = 0;
+  const freshAt = new Date().toISOString();
+  const { previews } = previewStore();
+  const actions = new DeviceActions(
+    databaseOf(async (text) => {
+      if (text.includes('FROM cc.device_sync_state'))
+        return {
+          rows: [device('d1', 'ACTIVE', { status_observed_at: freshAt })],
+        };
+      if (text.includes('cc.open_device_preview'))
+        return { rows: [{ result: opened() }] };
+      return { rows: [] };
+    }),
+    cacheOf(),
+    unusedConfirmations,
+    {
+      previews,
+      jobStart: jobStartStub,
+      refresh: {
+        dispatch: async () => {
+          dispatched += 1;
+          return '77777777-7777-4777-8777-777777777777';
+        },
+      },
+    },
+  );
+  const preview = await actions.preview(
+    session,
+    current,
+    'disable',
+    key,
+    undefined,
+    null,
+    correlationId,
+  );
+  assert.equal(dispatched, 0);
+  assert.equal(preview.refreshJobId, null);
+});
+
 test('a failed refresh start answers the stale action preview with a null refreshJobId', async () => {
   let dispatched = 0;
   const { store, previews } = previewStore();
