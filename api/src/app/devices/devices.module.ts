@@ -120,7 +120,26 @@ import { DevicesService } from './devices.service';
         ConfigurationService,
       ],
     },
-    DeviceImportExecuteService,
+    // Execute builds its CHG job on the JobStart seam and reads the validation and plan files from
+    // the job folder (slice 9c scope item 6.10). The store opens on the first call, as the other
+    // import routes open theirs.
+    {
+      provide: DeviceImportExecuteService,
+      useFactory: (
+        database: DatabaseService,
+        jobStart: JobStart,
+        configuration: ConfigurationService,
+      ) =>
+        new DeviceImportExecuteService(
+          database,
+          jobStart,
+          importFiles(
+            configuration.deployment?.artifacts.location ?? '',
+            (location) => createJobFileStore({ location }),
+          ),
+        ),
+      inject: [DatabaseService, JobStart, ConfigurationService],
+    },
     // Stateless previews (slice 6c1). The factory only holds the location. The slice 8a store
     // creates folders on the first read or write, so the built API starts with no deployment
     // configuration and a preview store call answers 503.

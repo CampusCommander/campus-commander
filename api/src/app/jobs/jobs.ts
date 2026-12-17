@@ -47,6 +47,7 @@ import {
 } from '@campus/application-contracts';
 import type { JobServiceOrchestration } from './job-service';
 import type { ReconcileCheck } from '../devices/device-updates-actions';
+import { importApplyExecutionCounts } from '../devices/device-imports';
 import { wireValue } from '../users/user-attribute-previews';
 import { createJobFileStore, type JobFileStore } from '@campus/job-files';
 import {
@@ -586,7 +587,7 @@ export function shownStatus(row: Record<string, unknown>): JobStatus {
 function deviceCountOf(row: Record<string, unknown>): number | null {
   const total =
     row['target_count'] == null ? null : Number(row['target_count']);
-  return row['kind'] === 'device-import-apply'
+  return row['kind'] === 'device-import-apply' && row['type'] == null
     ? row['device_count'] == null
       ? null
       : Number(row['device_count'])
@@ -1609,7 +1610,24 @@ export class Jobs {
    * The one import job of an executed import plan (design section 8, IMP-2 addendum section 9).
    * Each row holds the header fields of one summary.
    */
-  private async planJobs(jobId: unknown): Promise<Record<string, unknown>[]> {
+  private async planJobs(
+    jobId: unknown,
+    newModel = false,
+  ): Promise<Record<string, unknown>[]> {
+    if (newModel)
+      return this.rows(
+        `SELECT j.*, x.*, p.display_name AS requested_by_name,
+          cb.display_name AS cancel_requested_by_name,
+          xcb.display_name AS execution_cancel_requested_by_name
+        FROM cc.import_plans ip
+        JOIN cc.jobs j ON j.job_id=ip.apply_job_id
+        ${EXECUTION_JOIN_SQL}
+        JOIN cc.application_principals p ON p.id=j.requested_by
+        LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
+        LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
+        WHERE ip.job_id=$1 AND ip.state='executed' AND j.type='deviceImportApply'`,
+        [jobId],
+      );
     return this.rows(
       `SELECT j.*, u.action, u.device_count, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name
@@ -1620,6 +1638,60 @@ export class Jobs {
       WHERE u.import_job_id=$1 AND j.kind='device-import-apply'`,
       [jobId],
     );
+  }
+
+  /**
+   * The execution counts of one executed new-model import plan (slice 9c scope item 8). They come
+   * from the validation lines and the CHG job files, so the report and the detail share one rule.
+   */
+  private async newImportCounts(
+    job: Record<string, unknown>,
+  ): Promise<Record<string, unknown> | undefined> {
+    const jobId = String(job['job_id']);
+    const executionId = job['execution_id'];
+    if (executionId == null) return undefined;
+    const apply = (
+      await this.rows(
+        `SELECT j.job_id, j.display_id
+        FROM cc.import_plans p
+        JOIN cc.jobs j ON j.job_id=p.apply_job_id
+        WHERE p.job_id=$1 AND p.state='executed' AND j.type='deviceImportApply'`,
+        [jobId],
+      )
+    )[0];
+    if (apply === undefined) return undefined;
+    try {
+      const counts = await importApplyExecutionCounts(
+        {
+          query: async (text, values) => ({
+            rows: await this.rows(text, values ?? []),
+          }),
+        },
+        await this.store(this.location),
+        jobId,
+        String(executionId),
+        {
+          jobId: String(apply['job_id']),
+          displayId: String(apply['display_id']),
+        },
+      );
+      return {
+        succeeded: counts.succeeded,
+        failed: counts.failed,
+        unknown: counts.unknown,
+        skipped: counts.skipped,
+        expired: counts.expired,
+        cancelled: counts.cancelled,
+        pending: counts.pending,
+        not_run: counts.notRun,
+      };
+    } catch (error) {
+      if (error instanceof ServiceUnavailableException) throw error;
+      throw new ServiceUnavailableException(
+        { reason: 'job-store-unavailable' },
+        { cause: error },
+      );
+    }
   }
 
   async detail(
@@ -1635,13 +1707,28 @@ export class Jobs {
     // The command and status detail fields read the same stored action as the label (review R1).
     const storedAction = storedActionOf(job);
     const planState = planStateOf(job, now);
+    const newImport = job['type'] === 'deviceImportValidate';
     // Only an executed plan holds jobs and results. An open, cancelled, or expired plan holds none.
-    const executed =
-      job['kind'] === 'device-import' && planState === 'executed';
+    // A new-model plan reads its state from `cc.import_plans`, not the old job detail columns.
+    const executed = newImport
+      ? job['import_plan_state'] === 'executed'
+      : job['kind'] === 'device-import' && planState === 'executed';
     const [planJobs, counts] = await Promise.all([
-      executed ? this.planJobs(job['job_id']) : Promise.resolve(null),
-      executed ? this.executionCounts(job['job_id']) : Promise.resolve(null),
+      executed
+        ? this.planJobs(job['job_id'], newImport)
+        : Promise.resolve(null),
+      executed
+        ? newImport
+          ? this.newImportCounts(job)
+          : this.executionCounts(job['job_id'])
+        : Promise.resolve(null),
     ]);
+    if (newImport && planJobs !== null)
+      await this.attachExecutionSteps(
+        this.actor(session),
+        customerId,
+        planJobs,
+      );
     const category =
       job['type'] === 'userSchemaChange'
         ? await this.executionCategoryDetail(job, query)

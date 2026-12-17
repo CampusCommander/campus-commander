@@ -169,6 +169,7 @@ function arrange({
   const calls = [];
   const jobsCalls = [];
   const executionCalls = [];
+  const executionCancelCalls = [];
   const jobs = {
     header: async (...args) => {
       jobsCalls.push(['header', ...args]);
@@ -221,6 +222,12 @@ function arrange({
       return operation;
     },
   };
+  const executionCancel = {
+    cancel: async (...args) => {
+      executionCancelCalls.push(args);
+      return { displayId: DISPLAY, status: 'cancelled' };
+    },
+  };
   // The new-model reads of a job with an item map entry (slice 10b). They record in their own
   // list, so the released-read assertions of the tests above stay exact.
   const executionReads = {
@@ -242,6 +249,7 @@ function arrange({
       jobs,
       reads,
       batchCancel,
+      executionCancel,
       batchReconcile,
       executionReads,
       ...(itemReads === undefined ? {} : { itemReads }),
@@ -249,6 +257,7 @@ function arrange({
     calls,
     jobsCalls,
     executionCalls,
+    executionCancelCalls,
   };
 }
 
@@ -354,6 +363,50 @@ test('an executed import takes its counts from the detail table', async () => {
   assert.deepEqual(
     jobsCalls.map(([name]) => name),
     ['header', 'detail'],
+  );
+});
+
+test('a new-model import detail keeps its CHG counts and asks no pipeline count read', async () => {
+  const {
+    switch: routes,
+    calls,
+    jobsCalls,
+  } = arrange({
+    header: { type: 'deviceImportValidate', batch_count: null },
+    jobsAnswer: executedImport,
+    counts,
+  });
+
+  const answer = await routes.detail(session, CUSTOMER, DISPLAY, {});
+
+  assert.deepEqual(answer.executionCounts, executedImport.executionCounts);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(
+    jobsCalls.map(([name]) => name),
+    ['header', 'detail'],
+  );
+});
+
+test('a new-model CHG job cancel reaches the execution cancel route', async () => {
+  const {
+    switch: routes,
+    calls,
+    jobsCalls,
+    executionCancelCalls,
+  } = arrange({
+    header: { type: 'deviceImportApply', batch_count: null },
+  });
+
+  const answer = await routes.cancel(session, CUSTOMER, DISPLAY, CORRELATION);
+
+  assert.deepEqual(answer, { displayId: DISPLAY, status: 'cancelled' });
+  assert.deepEqual(executionCancelCalls, [
+    [session, CUSTOMER, DISPLAY, CORRELATION],
+  ]);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(
+    jobsCalls.map(([name]) => name),
+    ['header'],
   );
 });
 

@@ -117,6 +117,9 @@ export const JOB_TYPE_READS: Readonly<Record<string, JobTypeRead>> =
       }),
       singleSteps: Object.freeze(['readSource']),
     }),
+    // Slice 9c: the import apply type runs the steps of `deviceUpdate`, so its read entry is the
+    // same single result step.
+    deviceImportApply: Object.freeze({ resultStep: 'verifyApiData' }),
   });
 
 /** The five execution statuses that end an execution (design 4.2). */
