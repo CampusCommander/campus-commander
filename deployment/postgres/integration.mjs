@@ -32,6 +32,7 @@ import { qualifyJobBatchCancelReconcile } from './job-batch-cancel-reconcile.int
 import { qualifyJobRouteSwitch } from './job-route-switch.integration.mjs';
 import { qualifyDeviceWriteSwitch } from './device-write-switch.integration.mjs';
 import { qualifyDeviceWriteConfirm } from './device-write-confirm.integration.mjs';
+import { qualifyDevicePreviewConfirm } from './device-preview-confirm.integration.mjs';
 import { qualifyAccessScope } from './access-scope.integration.mjs';
 import { qualifyAccessSaves } from './access-saves.integration.mjs';
 import { qualifyAccessRoutes } from './access-routes.integration.mjs';
@@ -907,6 +908,14 @@ try {
       migrator: migrators[0],
       connect,
       issuer,
+    })),
+  );
+  results.push(
+    ...(await qualifyDevicePreviewConfirm({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
     })),
   );
   results.push(
