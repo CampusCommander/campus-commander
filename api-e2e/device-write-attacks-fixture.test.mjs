@@ -182,12 +182,20 @@ test('the result-file helper reads the job store path beneath jobs', async () =>
     const relative = 'job-1/exec-1/verifyApiData/batchResults0.json';
     const folder = join(root, 'jobs', 'job-1', 'exec-1', 'verifyApiData');
     await mkdir(folder, { recursive: true });
+    // The worker writes `{ success, failure }` beneath `<artifacts.location>/jobs/`
+    // (`worker/src/job-steps.ts:3243-3270`, `libs/job-files/src/lib/job-files.ts:381-405`).
     await writeFile(
       join(root, 'jobs', relative),
       JSON.stringify({
-        version: 1,
-        sending: [],
-        items: [{ outcome: 'succeeded' }],
+        success: [
+          {
+            'device-1': {
+              annotatedLocation: 'Room 12',
+              observedAt: '2026-12-03T12:00:00.000Z',
+            },
+          },
+        ],
+        failure: [],
       }),
     );
     const db = createDb({
@@ -210,6 +218,10 @@ test('the result-file helper reads the job store path beneath jobs', async () =>
       sending: [],
       items: [{ outcome: 'succeeded' }],
     });
+    const evidence = retryEvidence({ job: { status: 'completed' }, files });
+    assert.equal(evidence.status, 'unavailable');
+    assert.equal('quota' in evidence, false);
+    assert.equal('transient' in evidence, false);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -275,11 +287,7 @@ test('S9 accepts the forbidden batch in either arrival order', () => {
 /** One batch row of the result-file read, with a pointer unless one is overridden. */
 const resultRow = (overrides = {}) => ({
   batch: 0,
-  status: 'settled',
-  result_version: 1,
-  result_artifact_id: 'artifact-0',
-  artifact_id: 'artifact-0',
-  locator: 'b0.v1',
+  status: 'succeeded',
   ...overrides,
 });
 
@@ -376,11 +384,22 @@ test('S16 sums retry counts from the final version of every batch', async () => 
 });
 
 test('S16 reports unavailable when production result entries omit retry counters', async () => {
-  const db = resultDb([resultRow()], {
-    version: 1,
-    sending: [],
-    items: [{ outcome: 'succeeded', observedAt: '2026-12-03T12:00:00.000Z' }],
-  });
+  // `successValues` writes the observed value and stamp without retry counters
+  // (`worker/src/device-job-types.ts:1396-1423`).
+  const db = resultDb(
+    [resultRow()],
+    {
+      success: [
+        {
+          'device-1': {
+            annotatedLocation: 'Room 12',
+            observedAt: '2026-12-03T12:00:00.000Z',
+          },
+        },
+      ],
+      failure: [],
+    },
+  );
   const files = await db.resultFiles('job-1');
   const evidence = retryEvidence({ job: { status: 'completed' }, files });
   assert.equal(evidence.status, 'unavailable');
