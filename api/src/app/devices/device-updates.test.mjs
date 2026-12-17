@@ -1491,9 +1491,9 @@ const targetOfPageRow = (row) => ({
 });
 
 /** The targets read with the duplicate lookup of addendum section 6. */
-async function duplicateUpdates({ page, holders }) {
+async function duplicateUpdates({ page, frozen = page, holders }) {
   const calls = [];
-  const { previews } = await seedPreview(page.map(targetOfPageRow));
+  const { previews } = await seedPreview(frozen.map(targetOfPageRow));
   const updates = new DeviceUpdates(
     {
       connection: {
@@ -1512,9 +1512,9 @@ async function duplicateUpdates({ page, holders }) {
   return { updates, calls };
 }
 
-const duplicatesOf = async (harness) =>
+const duplicatesOf = async (harness, limit = 100) =>
   (
-    await harness.updates.targets(session, previewId, undefined, undefined, 100)
+    await harness.updates.targets(session, previewId, undefined, undefined, limit)
   ).targets.map((target) => [target.deviceId, target.duplicateSerialNumber]);
 
 test('a request equal to another device Asset tag names that serial number', async () => {
@@ -1546,13 +1546,15 @@ test('a swap of two Asset tags names no device', async () => {
 
 test('a device that this preview moves to another tag holds no duplicate', async () => {
   const harness = await duplicateUpdates({
-    page: [assetPageRow('d1', 'AT-2'), assetPageRow('d2', 'AT-9')],
+    page: [assetPageRow('d1', 'AT-2')],
+    frozen: [assetPageRow('d1', 'AT-2'), assetPageRow('d2', 'AT-9')],
     holders: [{ asset_tag: 'AT-2', device_id: 'd2', serial_number: 'SN-d2' }],
   });
-  assert.deepEqual(await duplicatesOf(harness), [
-    ['d1', null],
-    ['d2', null],
-  ]);
+  assert.deepEqual(
+    await duplicatesOf(harness, 1),
+    [['d1', null]],
+    'The frozen target outside the requested page still clears the duplicate.',
+  );
 });
 
 test('another row of the preview with the same request counts as a duplicate', async () => {
