@@ -117,28 +117,29 @@ export async function qualifyUserInventory({
     ]);
 
     await check(
-      'a fresh database runs every migration through 054',
+      'a fresh database runs every migration through 057',
       async () => {
         const ids = (
           await migrator.query(
             'SELECT id FROM cc.schema_migrations ORDER BY id',
           )
         ).rows.map((row) => row.id);
-        assert.equal(ids.at(-14), '043-sync-by-id-jobs');
-        assert.equal(ids.at(-13), '044-device-job-steps');
-        assert.equal(ids.at(-12), '045-device-command-jobs');
-        assert.equal(ids.at(-11), '046-export-jobs');
-        assert.equal(ids.at(-10), '046-full-sync-jobs');
-        assert.equal(ids.at(-9), '046-job-schedules');
-        assert.equal(ids.at(-8), '047-job-execution-detail');
-        assert.equal(ids.at(-7), '048-user-write-jobs');
-        assert.equal(ids.at(-6), '049-sync-cleanup');
-        assert.equal(ids.at(-5), '050-job-schedule-runs');
-        assert.equal(ids.at(-4), '051-system-schedule-start');
-        assert.equal(ids.at(-3), '051-user-value-jobs');
-        assert.equal(ids.at(-2), '052-directory-sync-jobs');
-        assert.equal(ids.at(-1), '054-device-preview-files');
-        assert.equal(ids.length, 58);
+        assert.equal(ids.at(-15), '043-sync-by-id-jobs');
+        assert.equal(ids.at(-14), '044-device-job-steps');
+        assert.equal(ids.at(-13), '045-device-command-jobs');
+        assert.equal(ids.at(-12), '046-export-jobs');
+        assert.equal(ids.at(-11), '046-full-sync-jobs');
+        assert.equal(ids.at(-10), '046-job-schedules');
+        assert.equal(ids.at(-9), '047-job-execution-detail');
+        assert.equal(ids.at(-8), '048-user-write-jobs');
+        assert.equal(ids.at(-7), '049-sync-cleanup');
+        assert.equal(ids.at(-6), '050-job-schedule-runs');
+        assert.equal(ids.at(-5), '051-system-schedule-start');
+        assert.equal(ids.at(-4), '051-user-value-jobs');
+        assert.equal(ids.at(-3), '052-directory-sync-jobs');
+        assert.equal(ids.at(-2), '054-device-preview-files');
+        assert.equal(ids.at(-1), '057-job-schedule-reads');
+        assert.equal(ids.length, 59);
       },
     );
 

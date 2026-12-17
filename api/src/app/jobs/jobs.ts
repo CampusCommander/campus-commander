@@ -13,10 +13,12 @@ import {
   jobCancelRefusalSchema,
   jobCategoryDetailSchema,
   jobDetailSchema,
+  jobExecutionsPageSchema,
   jobListSchema,
   jobRequestersSchema,
   jobSeenSchema,
   jobSummarySchema,
+  jobTargetsPageSchema,
   userAttributeKey,
   userAttributeFailureText,
   type EntityType,
@@ -30,6 +32,8 @@ import {
   type JobCategoryRow,
   type JobCategorySummary,
   type JobDetail,
+  type JobExecution,
+  type JobExecutionsPage,
   type JobExportPurpose,
   type JobFailedActivityOperation,
   type JobImportSummary,
@@ -41,6 +45,8 @@ import {
   type JobSeen,
   type JobStatus,
   type JobSummary,
+  type JobTarget,
+  type JobTargetsPage,
   type JobUnknownActivityOperation,
   type SessionResponse,
 } from '@campus/application-contracts';
@@ -58,6 +64,7 @@ import {
   readExecutionDeprovisionReason,
   readExecutionExportFile,
   readExecutionExportOptions,
+  readExecutionTargets,
   type ExecutionExportFile,
   type ExecutionStepState,
   type JobTypeRead,
@@ -190,6 +197,28 @@ export function decodeCursor(
   throw new BadRequestException({ reason: 'invalid-cursor' });
 }
 
+/** The keyset cursor of one executions page: the last execution number of the previous page. */
+function decodeExecutionNumberCursor(
+  cursor: string | undefined,
+): number | null {
+  if (!cursor) return null;
+  if (/^[1-9]\d{0,17}$/.test(cursor)) {
+    const number = Number(cursor);
+    if (Number.isSafeInteger(number)) return number;
+  }
+  throw new BadRequestException({ reason: 'invalid-cursor' });
+}
+
+/** The index cursor of one target devices page: the index of the next item. */
+function decodeTargetCursor(cursor: string | undefined): number {
+  if (!cursor) return 0;
+  if (/^\d{1,9}$/.test(cursor)) {
+    const index = Number(cursor);
+    if (Number.isSafeInteger(index)) return index;
+  }
+  throw new BadRequestException({ reason: 'invalid-cursor' });
+}
+
 const actionKinds: Readonly<Record<JobAction, string>> = {
   'update-device-annotations': 'device-update',
   'refresh-inventory': 'inventory-refresh',
@@ -289,7 +318,7 @@ function storedActionOf(row: Record<string, unknown>): unknown {
  * action, or the value job. A typed category row stores its action in `cc.jobs.action`, and an old
  * category row stores it in its plan row (card J4).
  */
-function actionOf(row: Record<string, unknown>): JobAction {
+export function actionOf(row: Record<string, unknown>): JobAction {
   const kind = String(row['kind']);
   if (kind === 'inventory-refresh') return 'refresh-inventory';
   if (kind === 'device-export') return 'export-devices';
@@ -567,7 +596,7 @@ export function shownStatus(row: Record<string, unknown>): JobStatus {
 }
 
 /** The heading that the scope block shows: a validation job counts distinct devices. */
-function deviceCountOf(row: Record<string, unknown>): number | null {
+export function deviceCountOf(row: Record<string, unknown>): number | null {
   const total =
     row['target_count'] == null ? null : Number(row['target_count']);
   return row['kind'] === 'device-import-apply'
@@ -578,7 +607,7 @@ function deviceCountOf(row: Record<string, unknown>): number | null {
 }
 
 /** The progress block of one summary, from its six counters and its total. */
-function progressOf(
+export function progressOf(
   total: number | null,
   counters: {
     succeeded: number;
@@ -606,6 +635,16 @@ function progressOf(
               counters.cancelled,
           ),
   };
+}
+
+/** The schedule link of one summary row (slice 11c Ruling 11). The key stays absent for a job
+ * without a schedule, so every reader that does not join the schedule keeps its answer. */
+function scheduleRefOf(row: Record<string, unknown>): {
+  schedule?: { displayId: string };
+} {
+  return row['schedule_display_id'] == null
+    ? {}
+    : { schedule: { displayId: String(row['schedule_display_id']) } };
 }
 
 /**
@@ -645,6 +684,7 @@ export function executionJobSummary(
     status,
     entityType: row['entity_type'],
     scope: { kind: row['scope_kind'], deviceCount: deviceCountOf(row) },
+    ...scheduleRefOf(row),
     requestedBy: {
       id: row['requested_by'],
       displayName: row['requested_by_name'],
@@ -753,6 +793,7 @@ function pipelineJobSummary(
     entityType: row['entity_type'],
     scope: { kind: row['scope_kind'], deviceCount },
     ...(category === undefined ? {} : { category }),
+    ...scheduleRefOf(row),
     requestedBy: {
       id: row['requested_by'],
       displayName: row['requested_by_name'],
@@ -1274,6 +1315,12 @@ export class Jobs {
         where.push(
           `${SHOWN_FINISHED_SQL}<=${add(filters.finishedTo)}::timestamptz`,
         );
+      // Ruling 11: a scheduled job without an execution stays out of the list, its matching count,
+      // and the activity panel. The predicate sits in this shared condition, so the count and the
+      // page apply the same rule.
+      where.push(
+        'NOT EXISTS(SELECT 1 FROM cc.job_schedules s0 WHERE s0.job_id=j.job_id AND NOT EXISTS(SELECT 1 FROM cc.job_executions e0 WHERE e0.job_id=j.job_id))',
+      );
       if (paged && after)
         where.push(
           `(j.created_at,j.display_id)<(${add(after.createdAt)}::timestamptz,${add(after.displayId)})`,
@@ -1307,6 +1354,7 @@ export class Jobs {
         COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
         e.purpose AS export_purpose,
         i.mode AS import_mode, i.plan_state, i.plan_expires_at, i.proposed, i.rejected, i.refusal,
+        CASE WHEN sch.schedule_id IS NULL THEN NULL ELSE cc.job_display_id('SCH',sch.display_number) END AS schedule_display_id,
         to_char(j.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at_cursor
         FROM cc.jobs j ${EXECUTION_JOIN_SQL}
         JOIN cc.application_principals p ON p.id=j.requested_by
@@ -1317,6 +1365,7 @@ export class Jobs {
         LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
         LEFT JOIN cc.device_export_jobs e ON e.job_id=j.job_id
         LEFT JOIN cc.device_import_jobs i ON i.job_id=j.job_id
+        LEFT JOIN cc.job_schedules sch ON sch.job_id=j.job_id
         WHERE ${pageQuery.where}
         ORDER BY j.created_at DESC, j.display_id DESC
         LIMIT $${pageQuery.values.length + 1}`,
@@ -1335,6 +1384,207 @@ export class Jobs {
           ? encodeCursor(page[page.length - 1])
           : null,
       observedAt: measuredAt(countedRow?.['observed_at']),
+    });
+  }
+
+  /**
+   * The executions of one visible job, newest first (slice 11c Ruling 9). The keyset is the
+   * execution number: `e.number < cursor`. The progress of every row follows the 10a mapping.
+   */
+  async executions(
+    session: SessionResponse,
+    customerId: string,
+    displayId: string,
+    cursor: string | undefined,
+    limit: number | undefined,
+  ): Promise<JobExecutionsPage> {
+    const actor = this.actor(session);
+    const pageSize = Math.min(Math.max(limit ?? 50, 1), 100);
+    const after = decodeExecutionNumberCursor(cursor);
+    const job = (
+      await this.rows(
+        `SELECT j.job_id, j.type,
+          to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS observed_at
+          FROM cc.jobs j
+          WHERE j.customer_id=$3 AND j.display_id=$4
+            AND cc.job_visible($1,$2,$3,j.requested_by)`,
+        [...actor, customerId, displayId],
+      )
+    )[0];
+    if (job === undefined)
+      throw new NotFoundException({ reason: 'job-not-found' });
+    const observedAt = measuredAt(job['observed_at']);
+    if (job['type'] === null || job['type'] === undefined)
+      return jobExecutionsPageSchema.parse({
+        executions: [],
+        matching: 0,
+        nextCursor: null,
+        observedAt,
+      });
+    const jobId = String(job['job_id']);
+    const countedRow = (
+      await this.rows(
+        `SELECT count(*)::int AS matching
+          FROM cc.job_executions e
+          JOIN cc.jobs j ON j.job_id=e.job_id
+          WHERE e.job_id=$4 AND j.customer_id=$3
+            AND cc.job_visible($1,$2,$3,j.requested_by)`,
+        [...actor, customerId, jobId],
+      )
+    )[0];
+    const pageValues: unknown[] = [...actor, customerId, jobId];
+    let afterSql = '';
+    if (after !== null) {
+      pageValues.push(after);
+      afterSql = ` AND e.number<$${pageValues.length}`;
+    }
+    pageValues.push(pageSize + 1);
+    const rows = await this.rows(
+      `SELECT e.execution_id, e.number, e.trigger, e.status, e.failure,
+        e.success_count, e.failure_count, e.current_step,
+        to_char(e.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at,
+        to_char(e.started_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS started_at,
+        to_char(e.finished_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS finished_at,
+        j.type, j.kind, j.target_count
+        FROM cc.job_executions e
+        JOIN cc.jobs j ON j.job_id=e.job_id
+        WHERE e.job_id=$4 AND j.customer_id=$3
+          AND cc.job_visible($1,$2,$3,j.requested_by)${afterSql}
+        ORDER BY e.number DESC
+        LIMIT $${pageValues.length}`,
+      pageValues,
+    );
+    const page = rows.slice(0, pageSize);
+    const active = page.filter(
+      (row) => !TERMINAL_EXECUTION_STATUSES.has(String(row['status'])),
+    );
+    if (active.length > 0)
+      await loadExecutionSteps(
+        (text, values) => this.rows(text, values ?? []),
+        actor,
+        customerId,
+        active,
+      );
+    const executions = page.map((row): JobExecution => {
+      const status = String(row['status']) as JobStatus;
+      const terminal = TERMINAL_EXECUTION_STATUSES.has(status);
+      const type = String(row['type']);
+      const total =
+        row['target_count'] == null ? null : Number(row['target_count']);
+      const steps = executionStepsOf(row);
+      const counts = executionProgressCounts(
+        {
+          type,
+          terminal,
+          successCount: counted(row['success_count']),
+          failureCount: counted(row['failure_count']),
+          steps,
+        },
+        this.reads,
+      );
+      return {
+        number: Number(row['number']),
+        trigger: String(row['trigger']) as JobExecution['trigger'],
+        status,
+        progress: progressOf(total, {
+          ...counts,
+          unknown: 0,
+          skipped: 0,
+          expired: 0,
+          cancelled: 0,
+        }),
+        failure: (row['failure'] as JobExecution['failure']) ?? null,
+        createdAt: measuredAt(row['created_at']),
+        startedAt: measuredAtOrNull(row['started_at']),
+        finishedAt: measuredAtOrNull(row['finished_at']),
+      };
+    });
+    return jobExecutionsPageSchema.parse({
+      executions,
+      matching: counted(countedRow?.['matching']),
+      nextCursor:
+        rows.length > pageSize && page.length > 0
+          ? String(page[page.length - 1]['number'])
+          : null,
+      observedAt,
+    });
+  }
+
+  /**
+   * The target devices of one visible job, in the order of `jobConfig.json` (slice 11c
+   * Ruling 10). The page reads the file once and attaches serial number and organization unit from
+   * the cache in one query. Full sync jobs and jobs without a devices list answer 409.
+   */
+  async targets(
+    session: SessionResponse,
+    customerId: string,
+    displayId: string,
+    cursor: string | undefined,
+    limit: number | undefined,
+  ): Promise<JobTargetsPage> {
+    const actor = this.actor(session);
+    const pageSize = Math.min(Math.max(limit ?? 50, 1), 100);
+    const start = decodeTargetCursor(cursor);
+    const job = (
+      await this.rows(
+        `SELECT j.job_id, j.type
+          FROM cc.jobs j
+          WHERE j.customer_id=$3 AND j.display_id=$4
+            AND cc.job_visible($1,$2,$3,j.requested_by)`,
+        [...actor, customerId, displayId],
+      )
+    )[0];
+    if (job === undefined)
+      throw new NotFoundException({ reason: 'job-not-found' });
+    const type = job['type'] == null ? null : String(job['type']);
+    if (type === 'deviceFullSync' || type === 'userFullSync')
+      throw new ConflictException({ reason: 'job-targets-unavailable' });
+    const jobId = String(job['job_id']);
+    let store;
+    try {
+      store = await this.store(this.location);
+    } catch (error) {
+      throw new ServiceUnavailableException(
+        { reason: 'job-store-unavailable' },
+        { cause: error },
+      );
+    }
+    const ids = await readExecutionTargets(store, jobId);
+    if (ids === null)
+      throw new ConflictException({ reason: 'job-targets-unavailable' });
+    const pageIds = ids.slice(start, start + pageSize);
+    const end = start + pageIds.length;
+    const cache = new Map<string, Record<string, unknown>>();
+    if (pageIds.length > 0) {
+      const deviceRows = await this.rows(
+        `SELECT d.device_id, d.serial_number, d.org_unit_path
+          FROM cc.devices d
+          JOIN cc.jobs j ON j.job_id=$4
+          WHERE d.customer_id=$3 AND j.customer_id=$3
+            AND cc.job_visible($1,$2,$3,j.requested_by)
+            AND d.device_id=ANY($5::text[])`,
+        [...actor, customerId, jobId, pageIds],
+      );
+      for (const device of deviceRows)
+        cache.set(String(device['device_id']), device);
+    }
+    return jobTargetsPageSchema.parse({
+      targets: pageIds.map((deviceId): JobTarget => {
+        const device = cache.get(deviceId);
+        return {
+          deviceId,
+          serialNumber:
+            device?.['serial_number'] == null
+              ? null
+              : String(device['serial_number']),
+          orgUnitPath:
+            device?.['org_unit_path'] == null
+              ? null
+              : String(device['org_unit_path']),
+        };
+      }),
+      matching: ids.length,
+      nextCursor: end < ids.length ? String(end) : null,
     });
   }
 

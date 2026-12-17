@@ -1,11 +1,14 @@
 import { z } from 'zod';
+import { entityTypeSchema } from './entity-types';
 import { googleCustomerIdSchema } from './google-connection';
+import { jobActionSchema, jobPersonSchema, jobStatusSchema } from './jobs';
+import { jobDisplayIdSchema, scheduleDisplayIdSchema } from './job-identifiers';
 
 /**
  * The schedule contracts of design section 14 slice 11a (design 4.4, 12 Q1 to Q5, and the
- * eng-lead ruling of 2026-12-13). The body holds one rule kind and its fields; the rule module
- * `api/src/app/jobs/job-schedule-rule.ts` rejects a field of another kind, an unknown zone, and a
- * date that a calendar does not hold.
+ * eng-lead ruling of 2026-12-13). The body holds one rule kind and its fields; the shared rule
+ * module `job-schedule-rule.ts` rejects a field of another kind, an unknown zone, and a date that
+ * a calendar does not hold.
  *
  * The body carries no anchor: `weekAnchor` stores `startDate` (Ruling 1).
  */
@@ -52,8 +55,11 @@ export const jobScheduleSkipSchema = z.strictObject({
   reason: z.literal('overlap'),
 });
 
-/** The row that the read and each write answer, with the next run that the API computes. */
-export const jobScheduleSchema = z.strictObject({
+/** The built-in customer time zone until a platform administrator saves another zone (Ruling 13). */
+export const DEFAULT_CUSTOMER_TIME_ZONE = 'America/New_York';
+
+/** The schedule row that the 11a SQL answer shapes, without the fields of slice 11c. */
+export const jobScheduleRowSchema = z.strictObject({
   scheduleId: z.uuid(),
   frequency: jobScheduleFrequencySchema,
   weekdays: z.array(jobScheduleWeekdaySchema).nullable(),
@@ -70,11 +76,85 @@ export const jobScheduleSchema = z.strictObject({
   lastSkip: jobScheduleSkipSchema.nullable(),
   createdAt: z.iso.datetime({ offset: true }),
   changedAt: z.iso.datetime({ offset: true }),
+});
+export type JobScheduleRow = z.infer<typeof jobScheduleRowSchema>;
+
+/** The state of one schedule at one observation: active, paused, or ended (Ruling 5). */
+export const jobScheduleStatusSchema = z.enum(['active', 'paused', 'ended']);
+export type JobScheduleStatus = z.infer<typeof jobScheduleStatusSchema>;
+
+/** The job of one schedule, with the action and target count that the Jobs summary answers. */
+export const jobScheduleJobSchema = z.strictObject({
+  displayId: jobDisplayIdSchema,
+  action: jobActionSchema,
+  entityType: entityTypeSchema,
+  targetCount: z.number().int().min(0).nullable(),
+});
+export type JobScheduleJob = z.infer<typeof jobScheduleJobSchema>;
+
+/** The newest execution of the scheduled job (Ruling 1). */
+export const jobScheduleLastRunSchema = z.strictObject({
+  number: z.number().int().min(1),
+  status: jobStatusSchema,
+  createdAt: z.iso.datetime({ offset: true }),
+  startedAt: z.iso.datetime({ offset: true }).nullable(),
+  finishedAt: z.iso.datetime({ offset: true }).nullable(),
+});
+export type JobScheduleLastRun = z.infer<typeof jobScheduleLastRunSchema>;
+
+/** One schedule answer: the 11a fields plus the fields of slice 11c (Ruling 1). One schema serves
+ * the 11a read, every 11a write answer, the list rows, and the read by schedule ID. */
+export const jobScheduleSchema = jobScheduleRowSchema.extend({
   nextRunAt: z.iso.datetime({ offset: true }).nullable(),
+  displayId: scheduleDisplayIdSchema,
+  system: z.boolean(),
+  status: jobScheduleStatusSchema,
+  job: jobScheduleJobSchema,
+  createdBy: jobPersonSchema,
+  changedBy: jobPersonSchema.nullable(),
+  pausedBy: jobPersonSchema.nullable(),
+  pausedAt: z.iso.datetime({ offset: true }).nullable(),
+  lastRun: jobScheduleLastRunSchema.nullable(),
 });
 export const jobScheduleResponseSchema = z.strictObject({
   schedule: jobScheduleSchema.nullable(),
 });
+
+/** The list query of Ruling 6. `status` and `createdBy` take the comma list or repeated query form
+ * of the Jobs list; `system` takes `true` or `false`. */
+const manyQuery = <Schema extends z.ZodTypeAny>(schema: Schema, max = 100) =>
+  z
+    .preprocess(
+      (value) =>
+        value === undefined
+          ? undefined
+          : Array.isArray(value)
+            ? value
+            : String(value).split(','),
+      z.array(schema).max(max),
+    )
+    .optional();
+export const jobScheduleListQuerySchema = z.strictObject({
+  status: manyQuery(jobScheduleStatusSchema),
+  createdBy: manyQuery(z.uuid()),
+  system: z
+    .enum(['true', 'false'])
+    .transform((value) => value === 'true')
+    .optional(),
+  cursor: z.string().min(1).max(1024).optional(),
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+});
+export type JobScheduleListQuery = z.infer<typeof jobScheduleListQuerySchema>;
+
+/** The list answer of Ruling 6, in the server order. `matching` counts the rows after the `status`
+ * filter. */
+export const jobScheduleListSchema = z.strictObject({
+  schedules: z.array(jobScheduleSchema),
+  matching: z.number().int().min(0),
+  nextCursor: z.string().min(1).max(1024).nullable(),
+  observedAt: z.iso.datetime({ offset: true }),
+});
+export type JobScheduleList = z.infer<typeof jobScheduleListSchema>;
 
 /**
  * The customer time zone setting of design 12 Q5 and the eng-lead ruling of 2026-12-13. The

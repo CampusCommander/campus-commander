@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { nextRunOfSchedule } from '../../api/src/app/jobs/job-schedule-rule.ts';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { nextRunOfSchedule } from '../../libs/application-contracts/src/lib/job-schedule-rule.ts';
+
+/** The workspace root, for the production read service and the rule module. */
+const workspace = resolve(import.meta.dirname, '../..');
+const load = (path) => import(pathToFileURL(resolve(workspace, path)).href);
 
 /**
  * The schedule rows, the writers, the reads, and the customer time zone setting of design
@@ -960,7 +966,7 @@ export async function qualifyJobSchedules({
     );
 
     await check(
-      'the runtime role holds each function, no table grant, and PUBLIC holds nothing (G17)',
+      'the runtime role holds each function, the read tables SELECT only, and PUBLIC holds nothing (G17, 11c1 G12)',
       async () => {
         const granted = [
           'cc.read_customer_time_zone(uuid,integer)',
@@ -1012,7 +1018,7 @@ export async function qualifyJobSchedules({
           'cc.job_schedules',
           'cc.job_schedule_skips',
           'cc.customer_time_zone_revisions',
-        ])
+        ]) {
           assert.equal(
             (
               await adminRow(
@@ -1020,9 +1026,31 @@ export async function qualifyJobSchedules({
                 ['cc-app', table, 'SELECT'],
               )
             ).granted,
-            false,
-            table,
+            table !== 'cc.customer_time_zone_revisions',
+            `${table} SELECT`,
           );
+          for (const privilege of ['INSERT', 'UPDATE', 'DELETE'])
+            assert.equal(
+              (
+                await adminRow(
+                  'SELECT has_table_privilege($1,$2,$3) AS granted',
+                  ['cc-app', table, privilege],
+                )
+              ).granted,
+              false,
+              `${table} ${privilege}`,
+            );
+          assert.equal(
+            (
+              await adminRow(
+                'SELECT has_table_privilege($1,$2,$3) AS granted',
+                ['cc-kestra', table, 'SELECT'],
+              )
+            ).granted,
+            false,
+            `${table} refuses another role`,
+          );
+        }
         for (const signature of [...granted, 'cc.job_schedule_answer(uuid)']) {
           const row = await adminRow(
             `SELECT COALESCE(bool_or(a.grantee=0),false) AS public_grant
@@ -1917,6 +1945,371 @@ export async function qualifyJobSchedules({
         );
         assert.equal(admitted.failure, undefined);
         assert.ok(admitted.executionId);
+      },
+    );
+
+    await check(
+      'each schedule takes the next SCH display ID and its identity columns refuse change (G5)',
+      async () => {
+        const job = await makeJob();
+        const created = await create(requester, job);
+        const scheduleId = created.schedule.scheduleId;
+        const first = await adminRow(
+          `SELECT s.display_number, cc.job_display_id('SCH',s.display_number) AS display_id
+           FROM cc.job_schedules s WHERE s.schedule_id=$1`,
+          [scheduleId],
+        );
+        assert.ok(Number(first.display_number) >= 1);
+        assert.match(first.display_id, /^SCH-\d{3,}$/);
+        const nextJob = await makeJob();
+        const secondCreated = await create(requester, nextJob);
+        const second = await adminRow(
+          `SELECT s.display_number, cc.job_display_id('SCH',s.display_number) AS display_id
+           FROM cc.job_schedules s WHERE s.schedule_id=$1`,
+          [secondCreated.schedule.scheduleId],
+        );
+        assert.ok(Number(second.display_number) > Number(first.display_number));
+        assert.match(second.display_id, /^SCH-\d{3,}$/);
+        await rejectCode(
+          admin(
+            'UPDATE cc.job_schedules SET display_number=display_number+1000 WHERE schedule_id=$1',
+            [scheduleId],
+          ),
+          '22023',
+        );
+        await rejectCode(
+          admin('UPDATE cc.job_schedules SET job_id=$2 WHERE schedule_id=$1', [
+            scheduleId,
+            nextJob.jobId,
+          ]),
+          '22023',
+        );
+        await rejectCode(
+          admin(
+            'UPDATE cc.job_schedules SET created_by=$2 WHERE schedule_id=$1',
+            [scheduleId, platformAdmin],
+          ),
+          '22023',
+        );
+        await rejectCode(
+          admin(
+            "UPDATE cc.job_schedules SET created_at=created_at+interval '1 second' WHERE schedule_id=$1",
+            [scheduleId],
+          ),
+          '22023',
+        );
+        await rejectCode(
+          admin(
+            'UPDATE cc.job_schedules SET schedule_id=gen_random_uuid() WHERE schedule_id=$1',
+            [scheduleId],
+          ),
+          '22023',
+        );
+      },
+    );
+
+    await check(
+      'a pause records paused_by and paused_at, a resume clears both, and each write publishes one change (G6, G13)',
+      async () => {
+        const job = await makeJob();
+        const revisions = async () =>
+          Number(
+            (
+              await adminRow('SELECT revision FROM cc.jobs WHERE job_id=$1', [
+                job.jobId,
+              ])
+            ).revision,
+          );
+        const publications = async () =>
+          (
+            await adminRow(
+              'SELECT count(*)::int AS count FROM cc.job_publications WHERE job_id=$1',
+              [job.jobId],
+            )
+          ).count;
+        const revisionBefore = await revisions();
+        const created = await create(requester, job);
+        assert.equal(await publications(), 1, 'create publishes one change');
+        assert.equal(await revisions(), revisionBefore + 1);
+        await change(requester, job, { runTime: '10:15' });
+        assert.equal(await publications(), 2, 'change publishes one change');
+        assert.equal(await revisions(), revisionBefore + 2);
+        await setEnabled(platformAdmin, job, false);
+        let row = await adminRow(
+          `SELECT enabled, paused_by, paused_at, changed_by
+           FROM cc.job_schedules WHERE schedule_id=$1`,
+          [created.schedule.scheduleId],
+        );
+        assert.equal(row.enabled, false);
+        assert.equal(row.paused_by, platformAdmin);
+        assert.ok(row.paused_at instanceof Date);
+        assert.equal(row.changed_by, platformAdmin);
+        assert.equal(await publications(), 3, 'pause publishes one change');
+        assert.equal(await revisions(), revisionBefore + 3);
+        await setEnabled(platformAdmin, job, true);
+        row = await adminRow(
+          `SELECT enabled, paused_by, paused_at, changed_by
+           FROM cc.job_schedules WHERE schedule_id=$1`,
+          [created.schedule.scheduleId],
+        );
+        assert.equal(row.enabled, true);
+        assert.equal(row.paused_by, null);
+        assert.equal(row.paused_at, null);
+        assert.equal(row.changed_by, platformAdmin);
+        assert.equal(await publications(), 4, 'resume publishes one change');
+        assert.equal(await revisions(), revisionBefore + 4);
+        // The 11b self-pause updates enabled without an actor: paused_by stays null and the
+        // trigger stamps paused_at.
+        await admin(
+          `UPDATE cc.job_schedules SET enabled=false, paused_reason='permission-changed'
+           WHERE schedule_id=$1`,
+          [created.schedule.scheduleId],
+        );
+        row = await adminRow(
+          `SELECT enabled, paused_by, paused_at FROM cc.job_schedules
+           WHERE schedule_id=$1`,
+          [created.schedule.scheduleId],
+        );
+        assert.equal(row.enabled, false);
+        assert.equal(row.paused_by, null);
+        assert.ok(row.paused_at instanceof Date);
+        assert.equal(
+          await publications(),
+          5,
+          'a self-pause publishes one change',
+        );
+        assert.equal(await revisions(), revisionBefore + 5);
+        await remove(requester, job);
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT count(*)::int AS count FROM cc.job_schedules WHERE job_id=$1',
+              [job.jobId],
+            )
+          ).count,
+          0,
+        );
+        assert.equal(await publications(), 6, 'delete publishes one change');
+        assert.equal(await revisions(), revisionBefore + 6);
+      },
+    );
+
+    await check(
+      'the runtime role reads both schedule tables with reads only, and new or replaced functions refuse another role (G12)',
+      async () => {
+        assert.equal(
+          typeof (
+            await runtimeRow(
+              'SELECT count(*)::int AS count FROM cc.job_schedules',
+            )
+          ).count,
+          'number',
+        );
+        assert.equal(
+          typeof (
+            await runtimeRow(
+              'SELECT count(*)::int AS count FROM cc.job_schedule_skips',
+            )
+          ).count,
+          'number',
+        );
+        await rejectCode(
+          runtime.query(
+            `INSERT INTO cc.job_schedules(schedule_id,job_id,frequency,run_time,timezone,
+               start_date,kestra_flow_id,created_by)
+             VALUES(gen_random_uuid(),$1,'daily','00:00','UTC','2020-01-01','x',$2)`,
+            [randomUUID(), requester],
+          ),
+          '42501',
+        );
+        await rejectCode(
+          runtime.query(
+            'UPDATE cc.job_schedules SET enabled=enabled WHERE false',
+          ),
+          '42501',
+        );
+        await rejectCode(
+          runtime.query('DELETE FROM cc.job_schedules WHERE false'),
+          '42501',
+        );
+        await rejectCode(
+          runtime.query(
+            'UPDATE cc.job_schedule_skips SET reason=reason WHERE false',
+          ),
+          '42501',
+        );
+        await rejectCode(
+          runtime.query('DELETE FROM cc.job_schedule_skips WHERE false'),
+          '42501',
+        );
+        const names = [
+          'enforce_job_schedule_update',
+          'record_job_schedule_pause',
+          'job_schedule_changed',
+          'set_job_schedule_enabled',
+          'job_display_id',
+        ];
+        const privileges = await admin(
+          `SELECT p.proname,
+             CASE WHEN p.proacl IS NULL THEN true
+               ELSE EXISTS(SELECT 1 FROM aclexplode(p.proacl) a WHERE a.grantee=0) END AS public_exec,
+             has_function_privilege('cc-app',p.oid,'EXECUTE') AS app_exec,
+             has_function_privilege('cc-kestra',p.oid,'EXECUTE') AS other_exec
+           FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+           WHERE n.nspname='cc' AND p.proname=ANY($1::text[])
+           ORDER BY p.proname`,
+          [names],
+        );
+        assert.equal(privileges.length, names.length);
+        for (const row of privileges) {
+          assert.equal(row.public_exec, false, `${row.proname} grants PUBLIC`);
+          assert.equal(
+            row.app_exec,
+            true,
+            `${row.proname} grants the runtime role`,
+          );
+          assert.equal(
+            row.other_exec,
+            false,
+            `${row.proname} refuses another role`,
+          );
+        }
+      },
+    );
+
+    await check(
+      'the runtime schedule list applies cc.job_visible and answers own schedules, seeded rows, and the newest run (G1, G2, G7, G8)',
+      async () => {
+        const { JobScheduleReads } = await load(
+          'api/src/app/jobs/job-schedule-reads.ts',
+        );
+        const database = {
+          connection: { query: (text, values) => runtime.query(text, values) },
+        };
+        const at = new Date('2026-12-13T12:00:00.000Z');
+        const scheduleReads = new JobScheduleReads(database, () => at);
+        const sessionOf = (id) => ({
+          identity: { id, permissionVersion: 1 },
+        });
+        const job = await makeJob();
+        await create(requester, job);
+        const firstRun = await begin(job, 'schedule', 'kestra-11c1-read-1');
+        const secondRun = await begin(job, 'schedule', 'kestra-11c1-read-2');
+        assert.ok(firstRun.executionId);
+        assert.ok(secondRun.executionId);
+        const newestRun = await adminRow(
+          `SELECT number, status FROM cc.job_executions
+           WHERE job_id=$1 ORDER BY number DESC LIMIT 1`,
+          [job.jobId],
+        );
+        const ownJob = await makeJob({ requestedBy: outsider });
+        await admin(
+          `INSERT INTO cc.job_schedules(schedule_id,job_id,frequency,run_time,timezone,
+             start_date,enabled,kestra_flow_id,created_by)
+           VALUES($1,$2,'daily','09:00','America/New_York','2026-12-01',true,'schedule-own',$3)`,
+          [randomUUID(), ownJob.jobId, outsider],
+        );
+        const seeded = await call(
+          'SELECT cc.ensure_system_schedules(NULL) AS result',
+        );
+        for (const entry of seeded.created) jobs.push(entry.jobId);
+        const systemIds = (
+          await admin(
+            `SELECT cc.job_display_id('SCH',s.display_number) AS display_id
+             FROM cc.job_schedules s WHERE s.system ORDER BY s.display_number`,
+          )
+        ).map((row) => row.display_id);
+        assert.ok(systemIds.length >= 2, 'the two seeded rows hold SCH IDs');
+        const readerPage = await scheduleReads.list(
+          sessionOf(reader),
+          customerId,
+          {},
+        );
+        assert.ok(
+          readerPage.schedules.some(
+            (entry) => entry.job.displayId === ownJob.displayId,
+          ),
+          'a jobs:read holder sees another person schedule',
+        );
+        for (const id of systemIds)
+          assert.ok(
+            readerPage.schedules.some((entry) => entry.displayId === id),
+          );
+        for (const [label, id] of [
+          ['platform admin', platformAdmin],
+          ['jobs:manage holder', manager],
+        ]) {
+          const page = await scheduleReads.list(sessionOf(id), customerId, {});
+          const ids = page.schedules.map((entry) => entry.displayId);
+          assert.ok(
+            page.schedules.some(
+              (entry) => entry.job.displayId === ownJob.displayId,
+            ),
+            `${label} sees another person schedule`,
+          );
+          for (const displayId of systemIds)
+            assert.ok(
+              ids.includes(displayId),
+              `${label} sees system schedules`,
+            );
+        }
+        const mine = readerPage.schedules.find(
+          (entry) => entry.job.displayId === job.displayId,
+        );
+        assert.ok(mine);
+        const expectedDisplay = (
+          await adminRow(
+            `SELECT cc.job_display_id('SCH',s.display_number) AS display_id
+             FROM cc.job_schedules s JOIN cc.jobs j ON j.job_id=s.job_id
+             WHERE j.job_id=$1`,
+            [job.jobId],
+          )
+        ).display_id;
+        assert.equal(mine.displayId, expectedDisplay);
+        assert.match(mine.displayId, /^SCH-\d{3,}$/);
+        assert.equal(mine.nextRunAt, '2026-12-13T14:30:00.000Z');
+        assert.equal(mine.status, 'active');
+        assert.equal(mine.lastRun.number, Number(newestRun.number));
+        assert.equal(mine.lastRun.status, newestRun.status);
+        assert.ok(Number(newestRun.number) >= 2);
+        const outsiderPage = await scheduleReads.list(
+          sessionOf(outsider),
+          customerId,
+          {},
+        );
+        assert.deepEqual(
+          outsiderPage.schedules.map((entry) => entry.job.displayId),
+          [ownJob.displayId],
+          'a person without a jobs grant sees own schedules only',
+        );
+        const requesterPage = await scheduleReads.list(
+          sessionOf(requester),
+          customerId,
+          {},
+        );
+        assert.ok(
+          !requesterPage.schedules.some(
+            (entry) => entry.job.displayId === ownJob.displayId,
+          ),
+        );
+        const selfRow = await adminRow(
+          `SELECT s.schedule_id, cc.job_display_id('SCH',s.display_number) AS display_id
+           FROM cc.job_schedules s JOIN cc.jobs j ON j.job_id=s.job_id
+           WHERE j.job_id=$1`,
+          [ownJob.jobId],
+        );
+        const outsiderById = await scheduleReads
+          .readByScheduleId(
+            sessionOf(requester),
+            customerId,
+            selfRow.display_id,
+          )
+          .then(
+            () => null,
+            (error) => error,
+          );
+        assert.equal(outsiderById?.getStatus?.(), 404);
+        assert.equal(outsiderById.getResponse?.().error, 'schedule-not-found');
       },
     );
   } finally {

@@ -1645,3 +1645,104 @@ test('a value job page carries its rows, both totals, and a cursor', () => {
     false,
   );
 });
+
+test('a job summary carries an optional schedule link and refuses another shape', async () => {
+  const { jobScheduleRefSchema } = await import('./jobs.ts');
+  assert.equal(jobSummarySchema.safeParse(summary).success, true);
+  const linked = jobSummarySchema.parse({
+    ...summary,
+    schedule: { displayId: 'SCH-001' },
+  });
+  assert.deepEqual(linked.schedule, { displayId: 'SCH-001' });
+  assert.equal(
+    jobScheduleRefSchema.safeParse({ displayId: 'SCH-01' }).success,
+    false,
+  );
+  assert.equal(
+    jobSummarySchema.safeParse({
+      ...summary,
+      schedule: { displayId: 'SCH-001', extra: true },
+    }).success,
+    false,
+  );
+});
+
+test('the execution page and the target page parse their Rulings 9 and 10 shapes', async () => {
+  const {
+    jobExecutionSchema,
+    jobExecutionsPageSchema,
+    jobTargetSchema,
+    jobTargetsPageSchema,
+  } = await import('./jobs.ts');
+  const execution = {
+    number: 2,
+    trigger: 'schedule',
+    status: 'running',
+    progress: {
+      total: 3,
+      succeeded: 1,
+      failed: 0,
+      unknown: 0,
+      skipped: 0,
+      expired: 0,
+      cancelled: 0,
+      pending: 2,
+    },
+    failure: null,
+    createdAt: at,
+    startedAt: at,
+    finishedAt: null,
+  };
+  assert.equal(jobExecutionSchema.safeParse(execution).success, true);
+  assert.equal(
+    jobExecutionSchema.safeParse({ ...execution, trigger: 'cron' }).success,
+    false,
+  );
+  assert.equal(
+    jobExecutionSchema.safeParse({ ...execution, extra: 1 }).success,
+    false,
+  );
+  assert.equal(
+    jobExecutionsPageSchema.safeParse({
+      executions: [execution],
+      matching: 1,
+      nextCursor: '2',
+      observedAt: at,
+    }).success,
+    true,
+  );
+  assert.equal(
+    jobExecutionsPageSchema.safeParse({
+      executions: [execution],
+      matching: 1,
+      nextCursor: null,
+      observedAt: at,
+      extra: true,
+    }).success,
+    false,
+  );
+  assert.equal(
+    jobTargetSchema.safeParse({
+      deviceId: 'dev-1',
+      serialNumber: null,
+      orgUnitPath: '/Schools/A',
+    }).success,
+    true,
+  );
+  assert.equal(
+    jobTargetsPageSchema.safeParse({
+      targets: [{ deviceId: 'dev-1', serialNumber: 'SN-1', orgUnitPath: null }],
+      matching: 1,
+      nextCursor: null,
+    }).success,
+    true,
+  );
+  assert.equal(
+    jobTargetsPageSchema.safeParse({
+      targets: [{ deviceId: 'dev-1', serialNumber: 'SN-1' }],
+      matching: 1,
+      nextCursor: null,
+    }).success,
+    false,
+  );
+});

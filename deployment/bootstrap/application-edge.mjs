@@ -145,8 +145,10 @@ export const importUploadLimit = 1073741824;
  */
 export const requestDeadlines = { request: 10000, importUpload: 1800000 };
 const jobRead = new RegExp(
-  `^/api/jobs(?:/(?:activity|requesters|${jobDisplayIdPath}(?:/operations|/attribute-rows|/schedule)?))?$`,
+  `^/api/jobs(?:/(?:activity|requesters|${jobDisplayIdPath}(?:/operations|/attribute-rows|/schedule|/executions|/targets)?))?$`,
 );
+// The schedule list and the read by schedule ID of slice 11c1 (Ruling 6 and Ruling 2).
+const scheduleRead = /^\/api\/job-schedules(?:\/SCH-\d{3,})?$/;
 // An operation number is a whole number from 1. The route rejects the rest. The cancel route
 // takes no part of the path after the display ID. The schedule writes of slice 11a are the create
 // and the four POST actions of Ruling 6.
@@ -257,6 +259,7 @@ export async function proxyApplication(
         userRead.test(pathname) ||
         schoolRead.test(pathname) ||
         jobRead.test(pathname) ||
+        scheduleRead.test(pathname) ||
         deviceUpdateRead.test(pathname) ||
         deviceActionRead.test(pathname) ||
         deviceExportFile.test(pathname) ||

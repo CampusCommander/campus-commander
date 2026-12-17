@@ -30,6 +30,8 @@ import { JobSettingsController } from './job-settings.controller';
 import { JobSettingsService } from './job-settings.service';
 import { JobSchedulesController } from './job-schedules.controller';
 import { JobSchedulesService } from './job-schedules';
+import { JobScheduleListController } from './job-schedule-list.controller';
+import { JobScheduleReads } from './job-schedule-reads';
 import { JobsController } from './jobs.controller';
 import { JobsService } from './jobs.service';
 import { translate } from './jobs';
@@ -48,7 +50,12 @@ import { translate } from './jobs';
     OrchestrationModule,
     StorageModule,
   ],
-  controllers: [JobsController, JobSettingsController, JobSchedulesController],
+  controllers: [
+    JobsController,
+    JobSettingsController,
+    JobSchedulesController,
+    JobScheduleListController,
+  ],
   providers: [
     // The jobs reads take the job file store of the export detail, built as `JobStart` builds it
     // (design 5.1). The store opens a folder on its first use, so a missing root fails a detail
@@ -67,6 +74,13 @@ import { translate } from './jobs';
     },
     JobServiceProcess,
     JobSettingsService,
+    // The schedule reads of slice 11c1. One reader serves the 11a read and write answers and the
+    // schedule list routes through a plain join with a SELECT grant on both schedule tables.
+    {
+      provide: JobScheduleReads,
+      useFactory: (database: DatabaseService) => new JobScheduleReads(database),
+      inject: [DatabaseService],
+    },
     // The schedule routes of slice 11a. Each SQL writer decides the authority, and the service
     // maps its refusal to one answer.
     {
@@ -74,8 +88,17 @@ import { translate } from './jobs';
       useFactory: (
         configuration: ConfigurationService,
         database: DatabaseService,
-      ) => new JobSchedulesService(configuration, database),
-      inject: [ConfigurationService, DatabaseService],
+        reads: JobScheduleReads,
+      ) =>
+        new JobSchedulesService(
+          configuration,
+          database,
+          undefined,
+          undefined,
+          undefined,
+          reads,
+        ),
+      inject: [ConfigurationService, DatabaseService, JobScheduleReads],
     },
     // One loader serves the pipeline reads, the reconcile, and the route switch of this module.
     {

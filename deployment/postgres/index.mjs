@@ -155,6 +155,7 @@ export async function loadMigrations() {
       '051-user-value-jobs',
       '052-directory-sync-jobs',
       '054-device-preview-files',
+      '057-job-schedule-reads',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -692,6 +693,20 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.open_device_preview(uuid,integer,text,text,integer),
         cc.begin_device_preview_confirm(uuid,integer,text,uuid,jsonb,boolean,text),
         cc.finish_device_preview_confirm(uuid,integer,text,uuid,jsonb) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '057-job-schedule-reads')) {
+      // Slice 11c1 Ruling 4. The runtime role reads both schedule tables through plain joins, and
+      // holds SELECT only. It formats the SCH display IDs with `cc.job_display_id`. The replaced
+      // and new trigger functions keep EXECUTE only for the runtime role.
+      await client.query(
+        `GRANT SELECT ON cc.job_schedules, cc.job_schedule_skips TO ${role}`,
+      );
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.job_display_id(text,bigint),
+        cc.enforce_job_schedule_update(),
+        cc.record_job_schedule_pause(),
+        cc.job_schedule_changed(),
+        cc.set_job_schedule_enabled(uuid,integer,text,text,boolean,uuid) TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);
