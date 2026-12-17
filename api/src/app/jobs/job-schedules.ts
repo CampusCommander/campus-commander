@@ -10,11 +10,17 @@ import {
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { JOB_BATCH_INPUT_MAX_BYTES } from '@campus/application-contracts';
 import {
-  jobScheduleSchema,
+  DEFAULT_CUSTOMER_TIME_ZONE,
+  InvalidScheduleError,
+  JOB_BATCH_INPUT_MAX_BYTES,
+  jobScheduleRowSchema,
+  parseJobScheduleBody,
+  resolveJobScheduleBody,
   type JobSchedule,
   type JobScheduleBody,
+  type JobScheduleRow,
+  type ResolvedJobScheduleBody,
   type SessionResponse,
 } from '@campus/application-contracts';
 import {
@@ -30,13 +36,7 @@ import {
   scheduleFlowId,
   type ScheduleFlowSchedule,
 } from './job-schedule-flow';
-import {
-  InvalidScheduleError,
-  nextRunOfSchedule,
-  parseJobScheduleBody,
-  resolveJobScheduleBody,
-  type ResolvedJobScheduleBody,
-} from './job-schedule-rule';
+import { JobScheduleReads } from './job-schedule-reads';
 
 /**
  * The schedule routes of design section 14 slice 11a (Rulings 4 to 8), with the flow transactions
@@ -47,9 +47,6 @@ import {
  * Kestra calls in one database transaction: a Kestra fault rolls the row back and answers 503
  * `orchestration-unavailable`. The read routes call no Kestra.
  */
-
-/** The built-in zone of the eng-lead ruling of 2026-12-13. */
-export const DEFAULT_CUSTOMER_TIME_ZONE = 'America/New_York';
 
 /** The Kestra methods of the schedule and job flows. */
 export type ScheduleOrchestration = Pick<
@@ -79,7 +76,7 @@ const seededEntrySchema = z.object({
   batchSize: z.number().int(),
   batchConcurrency: z.number().int(),
   createdOn: z.string(),
-  schedule: jobScheduleSchema.omit({ nextRunAt: true }).extend({
+  schedule: jobScheduleRowSchema.extend({
     nextRunAt: z.unknown().optional(),
   }),
 });
@@ -95,18 +92,21 @@ type DatabaseClient = {
 export class JobSchedulesService implements OnApplicationBootstrap {
   private readonly orchestration: ScheduleOrchestration;
   private readonly storeFactory: (location: string) => Promise<JobFileStore>;
+  private readonly reads: JobScheduleReads;
 
   constructor(
     private readonly configuration: ConfigurationService,
     private readonly database: DatabaseService,
-    private readonly now: () => Date = () => new Date(),
+    now: () => Date = () => new Date(),
     orchestration?: ScheduleOrchestration,
     storeFactory?: (location: string) => Promise<JobFileStore>,
+    reads?: JobScheduleReads,
   ) {
     this.orchestration =
       orchestration ?? new OrchestrationService(configuration);
     this.storeFactory =
       storeFactory ?? ((location) => createJobFileStore({ location }));
+    this.reads = reads ?? new JobScheduleReads(database, now);
   }
 
   /**
@@ -225,13 +225,9 @@ export class JobSchedulesService implements OnApplicationBootstrap {
     }
   }
 
-  /** The SQL row plus the next run of Ruling 7. A paused or ended schedule answers null. */
-  private answer(row: Record<string, unknown>): JobSchedule {
-    const schedule = jobScheduleSchema.parse({ ...row, nextRunAt: null });
-    return {
-      ...schedule,
-      nextRunAt: nextRunOfSchedule(schedule, this.now()),
-    };
+  /** The 11a SQL row, as the template and the flow upload read it. */
+  private record(row: Record<string, unknown>): JobScheduleRow {
+    return jobScheduleRowSchema.parse(row);
   }
 
   /** Build the exact flow source of one upload and its cleanup lock identity. */
@@ -239,7 +235,7 @@ export class JobSchedulesService implements OnApplicationBootstrap {
     customerId: string,
     jobId: unknown,
     correlationId: unknown,
-    schedule: JobSchedule,
+    schedule: JobScheduleRow,
   ): UploadedFlow {
     const parsedJobId = z.uuid().parse(jobId);
     const parsedCorrelationId = z.uuid().parse(correlationId);
@@ -318,19 +314,13 @@ export class JobSchedulesService implements OnApplicationBootstrap {
     return customerId;
   }
 
-  /** The read of Ruling 6: the row with its newest skip, or null without a row. */
+  /** The read of Ruling 6 through the 11c reader: the full schedule answer of Ruling 1. */
   async read(
     session: SessionResponse,
     customerId: string,
     displayId: string,
   ): Promise<JobSchedule | null> {
-    const result = await this.query(
-      'SELECT cc.read_job_schedule($1,$2,$3,$4) AS result',
-      [...this.actor(session), customerId, displayId],
-    );
-    return result === null || result === undefined || typeof result !== 'object'
-      ? null
-      : this.answer(result as Record<string, unknown>);
+    return await this.reads.readByJob(session, customerId, displayId);
   }
 
   /** The body becomes one rule. An absent zone takes the effective customer zone. */
@@ -381,8 +371,9 @@ export class JobSchedulesService implements OnApplicationBootstrap {
   ): Promise<JobSchedule> {
     const rule = await this.rule(session, body);
     let uploadedFlow: UploadedFlow | undefined;
+    let scheduleId = '';
     try {
-      return await this.writeTransaction(async (client) => {
+      scheduleId = await this.writeTransaction(async (client) => {
         const result = await this.result(
           client,
           'SELECT cc.create_job_schedule($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AS result',
@@ -394,7 +385,7 @@ export class JobSchedulesService implements OnApplicationBootstrap {
             ...this.ruleValues(rule),
           ],
         );
-        const schedule = this.answer(
+        const schedule = this.record(
           result['schedule'] as Record<string, unknown>,
         );
         const batchConcurrency = Number(
@@ -415,12 +406,13 @@ export class JobSchedulesService implements OnApplicationBootstrap {
           this.orchestration.putScheduleFlow(uploaded.id, uploaded.document),
         );
         uploadedFlow = uploaded;
-        return schedule;
+        return schedule.scheduleId;
       });
     } catch (error) {
       await this.removeUploaded(uploadedFlow);
       this.translate(error);
     }
+    return await this.reads.readById(session, customerId, scheduleId);
   }
 
   async change(
@@ -432,8 +424,9 @@ export class JobSchedulesService implements OnApplicationBootstrap {
   ): Promise<JobSchedule> {
     const rule = await this.rule(session, body);
     let uploadedFlow: UploadedFlow | undefined;
+    let scheduleId = '';
     try {
-      return await this.writeTransaction(async (client) => {
+      scheduleId = await this.writeTransaction(async (client) => {
         const result = await this.result(
           client,
           'SELECT cc.change_job_schedule($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AS result',
@@ -445,7 +438,7 @@ export class JobSchedulesService implements OnApplicationBootstrap {
             ...this.ruleValues(rule),
           ],
         );
-        const schedule = this.answer(
+        const schedule = this.record(
           result['schedule'] as Record<string, unknown>,
         );
         const flowId = scheduleFlowId(schedule.scheduleId);
@@ -462,12 +455,13 @@ export class JobSchedulesService implements OnApplicationBootstrap {
           this.orchestration.putScheduleFlow(uploaded.id, uploaded.document),
         );
         uploadedFlow = uploaded;
-        return schedule;
+        return schedule.scheduleId;
       });
     } catch (error) {
       await this.removeUploaded(uploadedFlow);
       this.translate(error);
     }
+    return await this.reads.readById(session, customerId, scheduleId);
   }
 
   async setEnabled(
@@ -478,8 +472,9 @@ export class JobSchedulesService implements OnApplicationBootstrap {
     correlationId: string,
   ): Promise<JobSchedule> {
     let uploadedFlow: UploadedFlow | undefined;
+    let scheduleId = '';
     try {
-      return await this.writeTransaction(async (client) => {
+      scheduleId = await this.writeTransaction(async (client) => {
         const result = await this.result(
           client,
           'SELECT cc.set_job_schedule_enabled($1,$2,$3,$4,$5,$6) AS result',
@@ -491,7 +486,7 @@ export class JobSchedulesService implements OnApplicationBootstrap {
             correlationId,
           ],
         );
-        const schedule = this.answer(
+        const schedule = this.record(
           result['schedule'] as Record<string, unknown>,
         );
         const flowId = scheduleFlowId(schedule.scheduleId);
@@ -511,12 +506,13 @@ export class JobSchedulesService implements OnApplicationBootstrap {
           );
           uploadedFlow = uploaded;
         }
-        return schedule;
+        return schedule.scheduleId;
       });
     } catch (error) {
       await this.removeUploaded(uploadedFlow);
       this.translate(error);
     }
+    return await this.reads.readById(session, customerId, scheduleId);
   }
 
   async remove(
@@ -586,10 +582,7 @@ export class JobSchedulesService implements OnApplicationBootstrap {
           await this.kestra(() =>
             this.orchestration.deployJobFlows(entry.batchConcurrency),
           );
-          const schedule = jobScheduleSchema.parse({
-            ...entry.schedule,
-            nextRunAt: null,
-          });
+          const schedule = entry.schedule;
           const uploaded = this.uploadedFlow(
             entry.customerId,
             entry.jobId,

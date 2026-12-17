@@ -428,6 +428,55 @@ export async function readExecutionExportFile(
 }
 
 /**
+ * Read the target device list of one new-model job (slice 11c Ruling 10). The list sits in the
+ * `data.devices` block of `jobConfig.json`, and the read keeps the write cap of the same file.
+ * The list, the header, the filters, the activity panel, and the device read no file. Each entry
+ * holds one device ID key. A missing file, an unreadable file, an absent `data` object, or a
+ * malformed `devices` block answers 503 `job-store-unavailable`. A document whose `data` holds no
+ * `devices` key answers null, so the route answers 409 `job-targets-unavailable`.
+ */
+export async function readExecutionTargets(
+  store: JobFileStore,
+  jobId: string,
+): Promise<string[] | null> {
+  try {
+    const document = await store.readJson(
+      jobConfigPath(jobId),
+      maximumJobConfigBytes,
+    );
+    if (
+      typeof document !== 'object' ||
+      document === null ||
+      Array.isArray(document)
+    )
+      throw new Error('The job config is not a job config object.');
+    const data = (document as Record<string, unknown>)['data'];
+    if (typeof data !== 'object' || data === null || Array.isArray(data))
+      throw new Error('The job config holds no data object.');
+    if (!('devices' in data)) return null;
+    const devices = (data as Record<string, unknown>)['devices'];
+    if (!Array.isArray(devices))
+      throw new Error('The job config devices block is not a list.');
+    return devices.map((entry) => {
+      if (typeof entry !== 'object' || entry === null || Array.isArray(entry))
+        throw new Error('The job config holds a malformed device entry.');
+      const keys = Object.keys(entry);
+      if (keys.length !== 1)
+        throw new Error('The job config holds a device entry with two keys.');
+      const id = keys[0];
+      if (typeof id !== 'string' || id.length < 1 || id.length > 128)
+        throw new Error('The job config holds an invalid device ID.');
+      return id;
+    });
+  } catch (error) {
+    throw new ServiceUnavailableException(
+      { reason: 'job-store-unavailable' },
+      { cause: error },
+    );
+  }
+}
+
+/**
  * Attach the purpose of each new-model export row from its jobConfig, so the Jobs grid and the
  * activity read keep the export semantics of the old detail row (review R6). A row that already
  * names its purpose, and a fault of one read, leaves the summary null; the list still opens.

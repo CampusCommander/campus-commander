@@ -37,6 +37,7 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
   const results = [];
   const failures = [];
   const jobs = [];
+  const devices = [];
   const principals = [];
   const seeded = { connection: false, credential: null, principal: null };
   /** The artifact root of the slice 10a Deprovision detail (review E1). */
@@ -338,6 +339,11 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
       await admin('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]).catch(
         () => undefined,
       );
+    for (const deviceId of devices.splice(0))
+      await admin(
+        'DELETE FROM cc.devices WHERE customer_id=$1 AND device_id=$2',
+        [customerId, deviceId],
+      ).catch(() => undefined);
   }
 
   try {
@@ -2222,6 +2228,7 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           'job_executions',
           'job_execution_steps',
           'job_execution_batches',
+          'job_schedules',
         ];
         for (const table of readable)
           await runtime.query(`SELECT count(*) FROM cc.${table}`);
@@ -2244,11 +2251,8 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             '42501',
           );
         }
-        // The schedule table stays private: the reads never touch it (design 4.3).
-        await rejectCode(
-          runtime.query('SELECT count(*) FROM cc.job_schedules'),
-          '42501',
-        );
+        // Slice 11c1 ruling 1: the read path grants SELECT on cc.job_schedules and
+        // cc.job_schedule_skips; the schedule tables still hold no write.
         // A table that the runtime role reads still grants nothing to PUBLIC.
         for (const table of [...readable, 'job_schedules']) {
           const row = await adminRow(
@@ -2271,13 +2275,13 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           'cc.finish_job_execution_step(text,uuid,text,text)',
           'cc.set_job_execution_awaiting(text,uuid,boolean)',
           'cc.finalize_job_execution(text,uuid,text,integer,integer,text)',
+          'cc.enforce_job_schedule_update()',
         ];
         const privateFunctions = [
           'cc.enforce_job_model_update()',
           'cc.enforce_job_execution_update()',
           'cc.enforce_job_execution_step_update()',
           'cc.enforce_job_execution_batch_update()',
-          'cc.enforce_job_schedule_update()',
           'cc.job_weekdays_valid(smallint[])',
           'cc.job_timezone_valid(text)',
         ];
@@ -4567,6 +4571,414 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         assert.equal(empty.progress.succeeded, 0);
         assert.equal(empty.progress.failed, 0);
         assert.equal(empty.latestActivity.failed.count, 0);
+      },
+    );
+
+    await check(
+      '11c1 G9: the runtime list links schedules, hides scheduled jobs without executions, and activity skips them',
+      async () => {
+        const hidden = await newJob();
+        await scheduleInsert(hidden.jobId, { created_by: requester });
+        const plain = await newJob();
+        const pipeline = await pipelineJob({
+          status: 'running',
+          started: new Date().toISOString(),
+        });
+        await scheduleInsert(pipeline.jobId, { created_by: requester });
+        const displayId = (
+          await adminRow(
+            `SELECT cc.job_display_id('SCH',display_number) AS display_id
+             FROM cc.job_schedules WHERE job_id=$1`,
+            [hidden.jobId],
+          )
+        ).display_id;
+        const before = await reads.list(
+          readerOf(requester),
+          customerId,
+          {},
+          undefined,
+          50,
+        );
+        const beforeIds = before.jobs.map((job) => job.displayId);
+        assert.ok(
+          beforeIds.includes(plain.displayId),
+          'an unscheduled job shows',
+        );
+        assert.ok(
+          !beforeIds.includes(hidden.displayId),
+          'a scheduled job without an execution stays out',
+        );
+        assert.equal(
+          before.matching,
+          beforeIds.length,
+          'the matching count hides the scheduled job without an execution',
+        );
+        const activity = await panel.activity(readerOf(requester), customerId);
+        assert.ok(
+          !activity.running.jobs.some(
+            (job) => job.displayId === pipeline.displayId,
+          ),
+          'activity hides a scheduled job without an execution',
+        );
+        assert.ok(
+          !activity.waiting.jobs.some(
+            (job) => job.displayId === pipeline.displayId,
+          ),
+        );
+        assert.ok(
+          !activity.recent.jobs.some(
+            (job) => job.displayId === pipeline.displayId,
+          ),
+        );
+        const execution = await createExecution(hidden.jobId, {
+          trigger: 'schedule',
+        });
+        assert.ok(execution.executionId);
+        const after = await reads.list(
+          readerOf(requester),
+          customerId,
+          {},
+          undefined,
+          50,
+        );
+        const shown = after.jobs.find(
+          (job) => job.displayId === hidden.displayId,
+        );
+        assert.ok(shown, 'the job shows after its first execution');
+        assert.deepEqual(shown.schedule, { displayId });
+        assert.equal(
+          'schedule' in
+            after.jobs.find((job) => job.displayId === plain.displayId),
+          false,
+        );
+      },
+    );
+
+    await check(
+      '11c1 G10: the runtime executions page is newest first, keyset paged, and job-scoped',
+      async () => {
+        const a = await typedJob({
+          kind: 'device-update',
+          type: 'deviceUpdate',
+          action: 'annotated-location',
+          prefix: 'UPD',
+        });
+        await scheduleInsert(a.jobId, { created_by: requester });
+        const job = a;
+        const first = await createExecution(job.jobId, {
+          trigger: 'schedule',
+          steps: ['split'],
+        });
+        await startStep(first.executionId, 'split');
+        await finishStep(first.executionId, 'split', 'succeeded');
+        await finalizeExecution(first.executionId, 'completed', 3, 0);
+        const second = await createExecution(job.jobId, {
+          trigger: 'schedule',
+          steps: ['split'],
+        });
+        const pageOne = await reads.executions(
+          readerOf(requester),
+          customerId,
+          job.displayId,
+          undefined,
+          1,
+        );
+        assert.equal(pageOne.matching, 2);
+        assert.equal(pageOne.executions.length, 1);
+        assert.equal(pageOne.executions[0].number, 2);
+        assert.equal(pageOne.executions[0].trigger, 'schedule');
+        assert.equal(pageOne.executions[0].status, 'queued');
+        assert.equal(pageOne.executions[0].finishedAt, null);
+        assert.equal(pageOne.executions[0].progress.total, 3);
+        assert.equal(pageOne.executions[0].progress.pending, 3);
+        assert.equal(pageOne.nextCursor, '2');
+        const pageTwo = await reads.executions(
+          readerOf(requester),
+          customerId,
+          job.displayId,
+          pageOne.nextCursor,
+          1,
+        );
+        assert.equal(pageTwo.executions.length, 1);
+        assert.equal(pageTwo.executions[0].number, 1);
+        assert.equal(pageTwo.executions[0].status, 'completed');
+        assert.equal(pageTwo.executions[0].progress.succeeded, 3);
+        assert.equal(pageTwo.executions[0].progress.pending, 0);
+        assert.ok(pageTwo.executions[0].finishedAt);
+        assert.equal(pageTwo.nextCursor, null);
+        const outsider = await principal('11c1-executions-outsider');
+        await rejection(
+          reads.executions(
+            readerOf(outsider),
+            customerId,
+            job.displayId,
+            undefined,
+            50,
+          ),
+          404,
+          'job-not-found',
+        );
+        await startStep(second.executionId, 'split');
+        await finishStep(second.executionId, 'split', 'succeeded');
+        await finalizeExecution(second.executionId, 'completed', 3, 0);
+      },
+    );
+
+    await check(
+      '11c1 G11: the runtime targets page keeps jobConfig order, attaches the cache, and refuses full sync',
+      async () => {
+        const job = await typedJob({
+          kind: 'device-update',
+          type: 'deviceUpdate',
+          action: 'annotated-location',
+          prefix: 'UPD',
+        });
+        const store = await jobStore(artifactsRoot);
+        await store.writeJson(
+          jobConfigPath(job.jobId),
+          {
+            type: 'deviceStatus',
+            createdBy: requester,
+            createdOn: new Date().toISOString(),
+            options: { action: 'annotated-location' },
+            data: {
+              devices: [
+                { 'dev-11c1-a': {} },
+                { 'dev-11c1-b': {} },
+                { 'dev-11c1-c': {} },
+              ],
+            },
+            jobId: job.jobId,
+            customerId,
+            batchSize: 1,
+            correlationId: randomUUID(),
+          },
+          64 * 1024 * 1024,
+        );
+        for (const id of ['dev-11c1-a', 'dev-11c1-b', 'dev-11c1-c'])
+          devices.push(id);
+        await admin(
+          `INSERT INTO cc.devices(customer_id,device_id,serial_number,org_unit_path,last_entity_sync)
+           VALUES($1,'dev-11c1-b','SN-11C1-B','/Schools/B',clock_timestamp())`,
+          [customerId],
+        );
+        const one = await reads.targets(
+          readerOf(requester),
+          customerId,
+          job.displayId,
+          undefined,
+          2,
+        );
+        assert.equal(one.matching, 3);
+        assert.equal(one.nextCursor, '2');
+        assert.deepEqual(one.targets, [
+          { deviceId: 'dev-11c1-a', serialNumber: null, orgUnitPath: null },
+          {
+            deviceId: 'dev-11c1-b',
+            serialNumber: 'SN-11C1-B',
+            orgUnitPath: '/Schools/B',
+          },
+        ]);
+        const two = await reads.targets(
+          readerOf(requester),
+          customerId,
+          job.displayId,
+          one.nextCursor,
+          2,
+        );
+        assert.deepEqual(two.targets, [
+          { deviceId: 'dev-11c1-c', serialNumber: null, orgUnitPath: null },
+        ]);
+        assert.equal(two.nextCursor, null);
+        const fullSync = await typedJob({
+          kind: 'inventory-refresh',
+          type: 'deviceFullSync',
+          action: null,
+          prefix: 'REF',
+        });
+        await rejection(
+          reads.targets(
+            readerOf(requester),
+            customerId,
+            fullSync.displayId,
+            undefined,
+            50,
+          ),
+          409,
+          'job-targets-unavailable',
+        );
+      },
+    );
+
+    await check(
+      '11c1 G1 to G3 and G8: the runtime schedule list scopes visibility, includes system schedules, and answers runs',
+      async () => {
+        const { JobScheduleReads } = await load(
+          'api/src/app/jobs/job-schedule-reads.ts',
+        );
+        const at = new Date('2026-11-18T12:00:00.000Z');
+        const scheduleReads = new JobScheduleReads(database, () => at);
+        const outsider = await principal('11c1-schedules-outsider');
+        const active = await typedJob({
+          kind: 'device-update',
+          type: 'deviceUpdate',
+          action: 'annotated-location',
+          prefix: 'UPD',
+        });
+        const own = await newJob({ requestedBy: outsider });
+        const paused = await typedJob({
+          kind: 'device-update',
+          type: 'deviceUpdate',
+          action: 'annotated-location',
+          prefix: 'UPD',
+        });
+        const ended = await typedJob({
+          kind: 'device-update',
+          type: 'deviceUpdate',
+          action: 'annotated-location',
+          prefix: 'UPD',
+        });
+        await scheduleInsert(active.jobId, {
+          created_by: requester,
+          run_time: '09:00',
+          timezone: 'America/New_York',
+          start_date: '2026-11-01',
+        });
+        await scheduleInsert(own.jobId, {
+          created_by: outsider,
+          run_time: '09:00',
+          timezone: 'America/New_York',
+          start_date: '2026-11-01',
+        });
+        await scheduleInsert(paused.jobId, {
+          created_by: requester,
+          run_time: '10:00',
+          timezone: 'America/New_York',
+          start_date: '2026-11-01',
+        });
+        await scheduleInsert(ended.jobId, {
+          created_by: requester,
+          run_time: '09:00',
+          timezone: 'America/New_York',
+          start_date: '2020-01-01',
+          end_date: '2020-01-02',
+        });
+        const pausedAnswer = await call(
+          'SELECT cc.set_job_schedule_enabled($1,$2,$3,$4,$5,$6) AS result',
+          [requester, 1, customerId, paused.displayId, false, randomUUID()],
+        );
+        assert.equal(pausedAnswer.schedule.enabled, false);
+        const pausedRow = await adminRow(
+          `SELECT s.paused_by, s.paused_at FROM cc.job_schedules s
+           JOIN cc.jobs j ON j.job_id=s.job_id WHERE j.display_id=$1`,
+          [paused.displayId],
+        );
+        assert.equal(pausedRow.paused_by, requester);
+        assert.ok(pausedRow.paused_at instanceof Date);
+        const fullHolder = await principal('11c1-schedules-full');
+        await grantAt(fullHolder, 'jobs:read', districtScope());
+        const fullSession = readerOf(fullHolder, [
+          { action: 'jobs:read', scope: districtScope() },
+        ]);
+        const seededAnswer = await call(
+          'SELECT cc.ensure_system_schedules(NULL) AS result',
+        );
+        for (const entry of seededAnswer.created) jobs.push(entry.jobId);
+        const systemIds = (
+          await admin(
+            `SELECT cc.job_display_id('SCH',s.display_number) AS display_id
+             FROM cc.job_schedules s WHERE s.system ORDER BY s.display_number`,
+          )
+        ).map((row) => row.display_id);
+        assert.ok(systemIds.length >= 1, 'the seed wrote system schedules');
+        const full = await scheduleReads.list(fullSession, customerId, {});
+        const fullIds = full.schedules.map((entry) => entry.displayId);
+        const ownId = full.schedules.find(
+          (entry) => entry.job.displayId === own.displayId,
+        )?.displayId;
+        assert.ok(ownId, "a full holder sees another person's schedule");
+        for (const id of systemIds)
+          assert.ok(
+            fullIds.includes(id),
+            'a full holder sees system schedules',
+          );
+        const outsiderPage = await scheduleReads.list(
+          readerOf(outsider),
+          customerId,
+          {},
+        );
+        assert.deepEqual(
+          outsiderPage.schedules.map((entry) => entry.job.displayId),
+          [own.displayId],
+          'a person without job grants sees own schedules only',
+        );
+        const requesterPage = await scheduleReads.list(
+          readerOf(requester),
+          customerId,
+          {},
+        );
+        assert.ok(
+          !requesterPage.schedules.some(
+            (entry) => entry.job.displayId === own.displayId,
+          ),
+        );
+        const mine = new Map(
+          requesterPage.schedules
+            .filter((entry) =>
+              [active.displayId, paused.displayId, ended.displayId].includes(
+                entry.job.displayId,
+              ),
+            )
+            .map((entry) => [entry.job.displayId, entry]),
+        );
+        assert.equal(mine.get(active.displayId).status, 'active');
+        assert.equal(
+          mine.get(active.displayId).nextRunAt,
+          '2026-11-18T14:00:00.000Z',
+        );
+        assert.match(mine.get(active.displayId).displayId, /^SCH-\d{3,}$/);
+        assert.equal(mine.get(active.displayId).lastRun, null);
+        assert.equal(
+          mine.get(active.displayId).job.displayId,
+          active.displayId,
+        );
+        assert.equal(
+          mine.get(active.displayId).job.action,
+          'update-device-annotations',
+        );
+        assert.equal(mine.get(paused.displayId).status, 'paused');
+        assert.equal(mine.get(paused.displayId).nextRunAt, null);
+        assert.equal(mine.get(paused.displayId).pausedBy.id, requester);
+        assert.ok(mine.get(paused.displayId).pausedAt);
+        assert.equal(mine.get(ended.displayId).status, 'ended');
+        assert.equal(mine.get(ended.displayId).nextRunAt, null);
+        const pausedOnly = await scheduleReads.list(fullSession, customerId, {
+          status: ['paused'],
+        });
+        assert.ok(
+          pausedOnly.schedules.every((entry) => entry.status === 'paused'),
+        );
+        assert.ok(
+          pausedOnly.schedules.some(
+            (entry) => entry.job.displayId === paused.displayId,
+          ),
+        );
+        assert.ok(
+          !pausedOnly.schedules.some(
+            (entry) => entry.job.displayId === active.displayId,
+          ),
+        );
+        const firstPage = await scheduleReads.list(fullSession, customerId, {
+          limit: 2,
+        });
+        assert.equal(firstPage.schedules.length, 2);
+        assert.ok(firstPage.nextCursor);
+        const secondPage = await scheduleReads.list(fullSession, customerId, {
+          limit: 2,
+          cursor: firstPage.nextCursor,
+        });
+        assert.equal(secondPage.matching, firstPage.matching);
+        assert.ok(secondPage.schedules.length > 0);
       },
     );
 

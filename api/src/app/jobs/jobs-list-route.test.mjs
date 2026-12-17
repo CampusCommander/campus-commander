@@ -754,3 +754,88 @@ test('a users:read-only caller receives job-not-found for the job of another req
     'The pipeline read never runs for an invisible job.',
   );
 });
+
+test('the list route carries schedule.displayId and applies the no-execution rule in both queries (G9)', async () => {
+  const db = arrange([
+    newModelRow({ display_id: 'UPD-010', schedule_display_id: 'SCH-009' }),
+    jobRow({ display_id: 'REF-004' }),
+  ]);
+  const answer = await get('/api/jobs');
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.body.jobs[0].schedule, { displayId: 'SCH-009' });
+  assert.equal('schedule' in answer.body.jobs[1], false);
+  const [count] = statements(db, 'AS matching')[0];
+  assert.ok(
+    count.includes(
+      'NOT EXISTS(SELECT 1 FROM cc.job_schedules s0 WHERE s0.job_id=j.job_id AND NOT EXISTS(SELECT 1 FROM cc.job_executions e0 WHERE e0.job_id=j.job_id))',
+    ),
+  );
+  const [paged] = statements(db, 'ORDER BY j.created_at DESC')[0];
+  assert.ok(
+    paged.includes('LEFT JOIN cc.job_schedules sch ON sch.job_id=j.job_id'),
+  );
+  assert.ok(paged.includes('AS schedule_display_id'));
+  assert.ok(
+    paged.includes(
+      'NOT EXISTS(SELECT 1 FROM cc.job_schedules s0 WHERE s0.job_id=j.job_id AND NOT EXISTS(SELECT 1 FROM cc.job_executions e0 WHERE e0.job_id=j.job_id))',
+    ),
+  );
+});
+
+test('the executions route serves one page and refuses a malformed cursor (G10)', async () => {
+  activeDb = database([
+    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    [
+      'AS observed_at',
+      [
+        {
+          job_id: '11111111-1111-4111-8111-111111111111',
+          type: 'deviceUpdate',
+          observed_at: '2026-11-18T12:10:00.000Z',
+        },
+      ],
+    ],
+    ['AS matching', [{ matching: 1 }]],
+    [
+      'ORDER BY e.number DESC',
+      [
+        {
+          execution_id: '66666666-6666-4666-8666-666666666666',
+          number: 2,
+          trigger: 'start',
+          status: 'completed',
+          failure: null,
+          success_count: 3,
+          failure_count: 0,
+          current_step: null,
+          created_at: '2026-11-18T12:00:00.000Z',
+          started_at: '2026-11-18T12:00:01.000Z',
+          finished_at: '2026-11-18T12:01:00.000Z',
+          type: 'deviceUpdate',
+          kind: 'device-update',
+          target_count: 3,
+        },
+      ],
+    ],
+    ['FROM cc.job_execution_steps s', []],
+  ]);
+  currentSession = session(['jobs:read']);
+  const answer = await get('/api/jobs/UPD-010/executions');
+  assert.equal(answer.status, 200);
+  assert.equal(answer.body.executions[0].number, 2);
+  assert.equal(answer.body.executions[0].trigger, 'start');
+  assert.equal(answer.body.matching, 1);
+  const bad = await get('/api/jobs/UPD-010/executions?cursor=abc');
+  assert.equal(bad.status, 400);
+});
+
+test('an invisible job answers 404 job-not-found on the executions route (G10)', async () => {
+  activeDb = database([
+    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['AS observed_at', []],
+  ]);
+  currentSession = session(['jobs:read']);
+  const answer = await get('/api/jobs/UPD-010/executions');
+  assert.equal(answer.status, 404);
+  assert.deepEqual(answer.body, { reason: 'job-not-found' });
+});

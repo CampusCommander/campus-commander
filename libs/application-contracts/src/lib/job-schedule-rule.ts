@@ -3,7 +3,7 @@ import {
   type JobSchedule,
   type JobScheduleBody,
   type JobScheduleFrequency,
-} from '@campus/application-contracts';
+} from './job-schedules';
 
 /**
  * The schedule rule of design section 14 slice 11a (design 4.4, 12 Q1 to Q5, and the eng-lead
@@ -296,8 +296,24 @@ export function localDay(instant: number, timeZone: string): number {
   );
 }
 
+/** The stored rule fields that decide the next run. */
+export interface JobScheduleRuleFields {
+  readonly frequency: JobScheduleFrequency;
+  readonly weekdays: number[] | null;
+  readonly weekInterval: number | null;
+  readonly monthEdge: 'first' | 'last' | null;
+  readonly monthWeekday: number | null;
+  readonly monthWeekdayPosition: '1' | '2' | '3' | '4' | '5' | 'last' | null;
+  readonly runTime: string;
+  readonly timeZone: string;
+  readonly startDate: string;
+  readonly endDate: string | null;
+}
+
 /** The rule of a stored schedule, for the next-run computation of a read answer. */
-export function ruleOfSchedule(schedule: JobSchedule): ResolvedJobScheduleBody {
+export function ruleOfSchedule(
+  schedule: JobScheduleRuleFields | JobSchedule,
+): ResolvedJobScheduleBody {
   return {
     frequency: schedule.frequency,
     runTime: schedule.runTime,
@@ -324,6 +340,28 @@ export function ruleOfSchedule(schedule: JobSchedule): ResolvedJobScheduleBody {
             | 'last',
         }),
   };
+}
+
+/**
+ * The next `count` runs of one rule after `from`, in ascending order. The list answers at most
+ * `count` entries and stops early when the rule ends. Each entry is the same instant that
+ * `nextRunAt` answers for the previous entry.
+ */
+export function nextRuns(
+  rule: ResolvedJobScheduleBody,
+  from: Date,
+  count: number,
+): string[] {
+  const runs: string[] = [];
+  if (!Number.isInteger(count) || count < 1) return runs;
+  let cursor = from;
+  while (runs.length < count) {
+    const next = nextRunAt(rule, cursor);
+    if (next === null) break;
+    runs.push(next);
+    cursor = new Date(next);
+  }
+  return runs;
 }
 
 /** The `nextRunAt` of one stored schedule: null while it is paused or ended. */

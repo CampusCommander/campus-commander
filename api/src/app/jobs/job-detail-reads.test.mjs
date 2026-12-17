@@ -1440,3 +1440,54 @@ test('the activity panel hydrates a new-model validation row from its job files'
     refusal: null,
   });
 });
+
+test('the activity panel applies the scheduled-without-execution rule to every query and reads no file (G9)', async () => {
+  let reads = 0;
+  const db = database([
+    [
+      'SELECT clock_timestamp() AS now',
+      [{ now: new Date('2026-12-01T12:05:00.000Z') }],
+    ],
+    ['SELECT seen_at FROM cc.job_activity_seen', []],
+    [
+      "j.status IN ('running','awaiting-devices')",
+      (values, text) =>
+        text.includes('count(*)::int AS count') ? [{ count: 0 }] : [],
+    ],
+    [
+      "j.status IN ('accepted','queued','held')",
+      (values, text) =>
+        text.includes('count(*)::int AS count') ? [{ count: 0 }] : [],
+    ],
+    [
+      'min(COALESCE(x.execution_finished_at, j.finished_at))',
+      [{ count: 0, next_expiry_at: null }],
+    ],
+    ['ORDER BY COALESCE(x.execution_finished_at, j.finished_at) DESC', []],
+    ['SELECT EXISTS(SELECT 1 FROM cc.jobs j', [{ attention: false }]],
+  ]);
+  const readsService = new JobDetailReads({
+    database: db,
+    location: '/unused',
+    store: async () => {
+      reads += 1;
+      throw new Error('the activity panel read a job file');
+    },
+  });
+  const activity = await readsService.activity(session(), CUSTOMER);
+  assert.equal(activity.running.count, 0);
+  assert.equal(activity.waiting.count, 0);
+  assert.equal(activity.recent.count, 0);
+  assert.equal(reads, 0, 'the activity panel reads no file');
+  const visibility = db.calls.filter(([text]) =>
+    text.includes('cc.job_visible($1,$2,$3,j.requested_by)'),
+  );
+  assert.ok(visibility.length >= 7);
+  for (const [text] of visibility)
+    assert.ok(
+      text.includes(
+        'NOT EXISTS(SELECT 1 FROM cc.job_schedules s0 WHERE s0.job_id=j.job_id AND NOT EXISTS(SELECT 1 FROM cc.job_executions e0 WHERE e0.job_id=j.job_id))',
+      ),
+      text,
+    );
+});
