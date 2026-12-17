@@ -55,6 +55,7 @@ const preview: DeviceActionPreview = {
   excluded: 2,
   oldestObservedAt: '2026-10-20T10:00:00.000Z',
   stale: false,
+  refreshJobId: null,
   preparedAt: '2026-10-20T19:02:00.000Z',
   expiresAt: '2026-10-20T19:17:00.000Z',
   manifestDigest: 'a'.repeat(64),

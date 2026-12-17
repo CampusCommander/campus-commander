@@ -6,7 +6,6 @@ import {
   queryGenerationKey,
 } from '@campus/application-contracts';
 import { randomUUID } from 'node:crypto';
-import { ServiceResponseError } from '../configuration/service-http';
 import {
   JobBatchDispatcher,
   type ClosingJobBatch,
@@ -47,21 +46,6 @@ export interface JobServiceOrchestration extends JobBatchOrchestration {
     verifyAttempt: string;
     correlationId: string;
   }): Promise<string>;
-  /** Start the one run of an admitted value job (design card K24, B section 7.2). */
-  startUserAttributeUpdate(input: {
-    customerId: string;
-    jobId: string;
-    dispatchToken: string;
-    correlationId: string;
-  }): Promise<string>;
-  /** Start one read-back of an Unknown value operation (B section 7.3). */
-  startUserAttributeReconcile(input: {
-    customerId: string;
-    jobId: string;
-    operationNumber: number;
-    verifyAttempt?: string;
-    correlationId: string;
-  }): Promise<string>;
 }
 
 export interface JobServiceOptions {
@@ -79,17 +63,6 @@ export interface JobServiceOptions {
   installerBatchConcurrency?: number | null;
 }
 
-/** One admitted job, as `cc.admit_device_update_job` answers it. */
-export interface AdmittedJob {
-  jobId: string;
-  displayId: string;
-  dispatchToken: string;
-  correlationId: string;
-  targetCount: number;
-  /** The job kind. A category job starts its own flow (design card K16). */
-  kind?: string;
-}
-
 /** One publication element of the relay (design section 3.6). */
 interface PublicationElement {
   publicationId: number | string;
@@ -103,14 +76,6 @@ interface PublicationElement {
   batch: number | null;
   batchCount: number | null;
 }
-
-/**
- * A job in one of these statuses keeps no write slot: it finished, or a command job in
- * `awaiting-devices` released the slot when issuing ended (design section 1). The next admission
- * therefore runs without waiting for the last command. A cancelled job is finished and keeps no
- * slot (cancel design section 4).
- */
-const slotReleased = `('completed','completed-with-errors','failed','needs-review','awaiting-devices','cancelled')`;
 
 /**
  * The job service of design section 6 and the relay of section 3.6. It runs inside the API process as
@@ -183,14 +148,12 @@ export class JobService {
     return rows.map((row) => String(row['customer_id']));
   }
 
-  /** One tick: the recovery functions, the user-kind admission, and the batch steps. */
+  /** One tick: the recovery functions and the batch steps. */
   async tick(): Promise<void> {
     await this.exclusive(async () => {
       for (const customer of await this.customers()) {
-        // The file, category, and value recovery of design section 5, then one admission
-        // decision for the user kinds (design section 6.5).
+        // The file recovery of design section 5.
         await this.step(() => this.recoverLocked(customer));
-        await this.step(() => this.admitLocked(customer));
         // Section 4.1: the batch recovery, the closing writes, and one dispatch pass. Each step
         // repairs its own state, so a failed step never stops the next one.
         const closing = await this.step(() =>
@@ -320,22 +283,14 @@ export class JobService {
   }
 
   /**
-   * A terminal `job-changed` runs admission at once (design section 6.4). The tick repeats the
-   * work, so a lost event only waits for the next tick.
+   * A terminal `job-changed` runs one batch dispatch pass at once. The tick repeats the work, so a
+   * lost event only waits for the next tick.
    */
-  async changed(customerId: string, jobId: string): Promise<void> {
+  async changed(customerId: string, _jobId?: string): Promise<void> {
     await this.exclusive(async () => {
       // Section 4.1: every job-changed event runs one dispatch pass, so a freed slot starts the
       // next batch at once. A failed pass waits for the next tick and stops no terminal work.
       await this.step(() => this.dispatchBatchesLocked(customerId));
-      const rows = await this.rows(
-        `SELECT 1 FROM cc.jobs j WHERE j.customer_id=$1 AND j.job_id=$2
-          AND j.kind IN ('device-update','device-command','device-status','device-import-apply','user-schema-change','user-attribute-update') AND j.status IN ${slotReleased}`,
-        [customerId, jobId],
-      );
-      // A job that keeps no write slot frees it for the next admission.
-      if (rows.length === 0) return;
-      await this.admitLocked(customerId);
     });
   }
 
@@ -348,86 +303,9 @@ export class JobService {
     }
   }
 
-  /** One admission decision (design section 6.5). Returns true when the start was refused. */
-  async admit(customerId: string): Promise<boolean> {
-    return this.exclusive(() => this.admitLocked(customerId));
-  }
-
-  private async admitLocked(customerId: string): Promise<boolean> {
-    const after = await this.maxPublication(customerId);
-    // Card B10e removed the hold parameter. The admission reads the customer only.
-    const admitted = await this.result<AdmittedJob | null>(
-      'SELECT cc.admit_device_update_job($1) AS result',
-      [customerId],
-    );
-    // An admission, a label, a refused start, and a recovery run publish at once (design sections
-    // 3.2, 6.5). A publication failure leaves the rows for the relay and cancels no committed
-    // start (R1-F1).
-    await this.publishCommittedRows(customerId, after);
-    if (!admitted) return false;
-    return this.startLocked(customerId, admitted);
-  }
-
   /**
-   * Start the admitted flow. Admission and the start share no transaction (design section 5.3).
-   * Only a 4xx answer runs the refused start. A timeout, a network failure, and a 5xx answer change
-   * nothing at once: the start deadline resolves them.
-   */
-  private async startLocked(
-    customerId: string,
-    admitted: AdmittedJob,
-  ): Promise<boolean> {
-    // A value job starts the value flow (design card K24). No other kind takes an admission.
-    if (String(admitted.kind ?? '') === 'user-attribute-update')
-      return this.startUserAttributeUpdateLocked(customerId, admitted);
-    return false;
-  }
-
-  /**
-   * Start the one run of an admitted value job. Only a 4xx answer runs the refused start, and a
-   * timeout or a 5xx answer waits for the start deadline (design card K24, B section 7.2).
-   */
-  private async startUserAttributeUpdateLocked(
-    customerId: string,
-    admitted: AdmittedJob,
-  ): Promise<boolean> {
-    const jobId = String(admitted.jobId);
-    const token = String(admitted.dispatchToken);
-    let executionId: string;
-    try {
-      executionId = await this.orchestration.startUserAttributeUpdate({
-        customerId,
-        jobId,
-        dispatchToken: token,
-        correlationId: String(admitted.correlationId),
-      });
-    } catch (error) {
-      if (
-        error instanceof ServiceResponseError &&
-        error.status >= 400 &&
-        error.status < 500
-      ) {
-        const after = await this.maxPublication(customerId);
-        await this.result(
-          'SELECT cc.abandon_user_attribute_start($1,$2,$3) AS result',
-          [customerId, jobId, token],
-        );
-        await this.publishCommittedRows(customerId, after);
-        return true;
-      }
-      return false;
-    }
-    await this.result(
-      'SELECT cc.record_user_attribute_start($1,$2,$3,$4) AS result',
-      [customerId, jobId, token, executionId],
-    ).catch(() => undefined);
-    return false;
-  }
-
-  /**
-   * Run the recovery functions and start what they ask for (design sections 5.3, 5.10, and 5).
+   * Run the recovery function of the device files and return whether it failed a run.
    * `cc.recover_device_file_jobs` fails a lost export or validation run with `interrupted`.
-   * `cc.recover_user_attribute_jobs` restarts a value start and ends a lost value runner.
    */
   async recover(customerId: string): Promise<boolean> {
     return this.exclusive(() => this.recoverLocked(customerId));
@@ -444,21 +322,10 @@ export class JobService {
       )) ?? {};
     // A recovered file run needs no start and no reconcile: it ends Failed or Cancelled.
     const failedFiles = Array.isArray(files.failed) ? files.failed : [];
-    // A value start that never claimed and a lost value runner need the same tick (B section 7.4).
-    const value =
-      (await this.step(() =>
-        this.result<{ starts?: unknown[] } | null>(
-          'SELECT cc.recover_user_attribute_jobs($1) AS result',
-          [customerId],
-        ),
-      )) ?? {};
-    const valueStarts = Array.isArray(value.starts) ? value.starts : [];
-    for (const start of valueStarts)
-      await this.startLocked(customerId, start as AdmittedJob);
     // The recovery result is committed. A publication failure leaves its rows for the relay and
     // never drops a committed start (R1-F1).
     await this.publishCommittedRows(customerId, after);
-    return valueStarts.length > 0 || failedFiles.length > 0;
+    return failedFiles.length > 0;
   }
 
   private async maxPublication(customerId: string): Promise<string> {

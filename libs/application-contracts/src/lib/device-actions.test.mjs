@@ -36,6 +36,7 @@ const preview = {
   preparedAt: at,
   expiresAt: at,
   manifestDigest: digest,
+  refreshJobId: null,
 };
 const reason = 'DEPROVISION_REASON_RETIRING_DEVICE';
 
@@ -150,6 +151,24 @@ test('the preview bodies carry the selection key and one request', () => {
 
 test('a preview counts eligible and excluded only, and a Deprovision preview holds its reason', () => {
   assert.deepEqual(deviceActionPreviewSchema.parse(preview), preview);
+  assert.equal(
+    deviceActionPreviewSchema.safeParse({ ...preview, refreshJobId: undefined })
+      .success,
+    false,
+    'A summary always carries its refresh job ID.',
+  );
+  assert.equal(
+    deviceActionPreviewSchema.safeParse({
+      ...preview,
+      refreshJobId: preview.previewId,
+    }).success,
+    true,
+  );
+  assert.equal(
+    deviceActionPreviewSchema.safeParse({ ...preview, refreshJobId: 'job' })
+      .success,
+    false,
+  );
   assert.equal(
     deviceActionPreviewSchema.safeParse({ ...preview, unchanged: 0 }).success,
     false,

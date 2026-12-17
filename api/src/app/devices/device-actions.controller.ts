@@ -114,6 +114,8 @@ export class DeviceCommandsController {
       COMMAND_PREVIEW_ACTION[input.commandType],
       { gridId: input.gridId, tabId: input.tabId },
       actionAuthorizer(this.auth, request, current),
+      null,
+      request.correlationId,
     );
   }
 
@@ -216,6 +218,7 @@ export class DeviceStatusChangesController {
       { gridId: input.gridId, tabId: input.tabId },
       actionAuthorizer(this.auth, request, current),
       input.statusAction === 'deprovision' ? input.deprovisionReason : null,
+      request.correlationId,
     );
   }
 

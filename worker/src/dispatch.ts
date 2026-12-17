@@ -18,10 +18,6 @@ import {
   type JobStepRequest,
   type JobStepRunner,
 } from './job-steps';
-import {
-  userAttributeUpdateRequestSchema,
-  userAttributeReconcileRequestSchema,
-} from './user-attribute-update';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -168,76 +164,6 @@ function rejected(
     return true;
   }
   return false;
-}
-
-const userAttributeUpdateDispatchSchema =
-  userAttributeUpdateRequestSchema.extend({
-    executionId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
-  });
-
-const userAttributeReconcileDispatchSchema =
-  userAttributeReconcileRequestSchema.extend({
-    executionId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
-  });
-
-/**
- * The one run of one value job (design card K24, document B section 7.2). Every job outcome answers
- * 200, so the flow retries only a failed worker request.
- */
-export async function handleUserAttributeUpdateDispatch(
-  request: IncomingMessage,
-  response: ServerResponse,
-  context: DispatchContext,
-  google: GoogleWorker,
-): Promise<boolean> {
-  if (
-    request.method !== 'POST' ||
-    request.url !== '/dispatch/user-attribute-update'
-  )
-    return false;
-  if (rejected(request, response, context)) return true;
-  try {
-    const { executionId, ...input } = userAttributeUpdateDispatchSchema.parse(
-      await readJson(request),
-    );
-    const answer = await google.updateUserAttributes(input, context.signal);
-    respond(response, 200, {
-      executionId,
-      correlationId: input.correlationId,
-      ...answer,
-    });
-  } catch (error) {
-    respondUpdateError(response, error, 'user-attribute-update-unavailable');
-  }
-  return true;
-}
-
-/** One read-back of one Unknown value operation (B section 7.3). */
-export async function handleUserAttributeReconcileDispatch(
-  request: IncomingMessage,
-  response: ServerResponse,
-  context: DispatchContext,
-  google: GoogleWorker,
-): Promise<boolean> {
-  if (
-    request.method !== 'POST' ||
-    request.url !== '/dispatch/user-attribute-reconcile'
-  )
-    return false;
-  if (rejected(request, response, context)) return true;
-  try {
-    const { executionId, ...input } =
-      userAttributeReconcileDispatchSchema.parse(await readJson(request));
-    const answer = await google.reconcileUserAttributes(input, context.signal);
-    respond(response, 200, {
-      executionId,
-      correlationId: input.correlationId,
-      ...answer,
-    });
-  } catch (error) {
-    respondUpdateError(response, error, 'user-attribute-reconcile-unavailable');
-  }
-  return true;
 }
 
 const executionIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);

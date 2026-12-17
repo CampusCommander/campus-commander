@@ -230,7 +230,6 @@ test('the API image packages the job and update flows', async () => {
   await packaged(layout, 'deployment/kestra/job-execution.yaml');
   await packaged(layout, 'deployment/kestra/job-batch.yaml');
   await packaged(layout, 'deployment/kestra/device-update-reconcile.yaml');
-  await packaged(layout, 'deployment/kestra/user-attribute-update.yaml');
 });
 
 test('the API image copies every flow that the service deploys', async () => {

@@ -49,6 +49,8 @@ export async function qualifyDeviceWriteConfirm({
     { selectionStorageKey },
     { deviceDescriptor },
     { DeviceWriteConfirm },
+    { DevicePreviewFiles, devicePreviewJobId },
+    { UserPreviewFiles },
     { JobPlanner },
     { JobStart },
     { JobService },
@@ -61,6 +63,8 @@ export async function qualifyDeviceWriteConfirm({
     load('api/src/app/entity-kit/entity-selection.ts'),
     load('api/src/app/devices/device-query.ts'),
     load('api/src/app/devices/device-write-confirm.ts'),
+    load('api/src/app/devices/device-preview-files.ts'),
+    load('api/src/app/users/user-preview-files.ts'),
     load('api/src/app/jobs/job-planner.ts'),
     load('api/src/app/jobs/job-start.ts'),
     load('api/src/app/jobs/job-service.ts'),
@@ -78,7 +82,21 @@ export async function qualifyDeviceWriteConfirm({
   const key = { gridId: 'devices', tabId: 'b9c' };
   const selectionKey = selectionStorageKey(deviceDescriptor, actor, key);
   const selections = new Map();
-  const cache = { get: async (name) => selections.get(name) ?? null };
+  const claims = new Map();
+  const cache = {
+    get: async (name) => selections.get(name) ?? null,
+    async addMembers(name, ids) {
+      const held = claims.get(name) ?? new Set();
+      claims.set(name, held);
+      const fresh = ids.filter((id) => !held.has(id));
+      for (const id of fresh) held.add(id);
+      return fresh;
+    },
+    async removeMembers(name, ids) {
+      const held = claims.get(name);
+      if (held) for (const id of ids) held.delete(id);
+    },
+  };
   const { check, finish } = createChecks(
     'Device write confirmation checks failed',
   );
@@ -138,6 +156,23 @@ export async function qualifyDeviceWriteConfirm({
   const current = { customerId: customer, generation };
   const artifactDirectory = await mkdtemp(join(tmpdir(), 'cc-b9c-artifacts-'));
   await chmod(artifactDirectory, 0o700);
+  const previews = new DevicePreviewFiles(
+    new UserPreviewFiles(artifactDirectory),
+  );
+  const tree = async () =>
+    (await readdir(artifactDirectory, { recursive: true })).map(String).sort();
+  const targetFile = async (previewId, ordinal = 0) =>
+    JSON.parse(
+      await readFile(
+        join(
+          artifactDirectory,
+          'previews',
+          previewId,
+          `targets${ordinal}.json`,
+        ),
+        'utf8',
+      ),
+    );
   const storePool = {
     async connect() {
       const client = await connect('cc-app', 'cc-app');
@@ -227,6 +262,8 @@ export async function qualifyDeviceWriteConfirm({
     workflows: new Map([
       ['deviceUpdate', 'job_execution'],
       ['deviceStatus', 'job_execution'],
+      ['deviceCommand', 'job_execution_poll'],
+      ['deviceSync', 'job_execution'],
     ]),
     store: async (location) =>
       failingStore
@@ -242,9 +279,16 @@ export async function qualifyDeviceWriteConfirm({
     planner,
     plannerStorage,
     jobStart,
+    previews,
   );
-  const updates = new DeviceUpdates(database, cache, confirmations);
-  const actions = new DeviceActions(database, cache, confirmations);
+  const updates = new DeviceUpdates(database, cache, confirmations, {
+    previews,
+    jobStart,
+  });
+  const actions = new DeviceActions(database, cache, confirmations, {
+    previews,
+    jobStart,
+  });
   const starts = [];
   let startFails = false;
   const orchestration = {
@@ -273,33 +317,20 @@ export async function qualifyDeviceWriteConfirm({
     (await readdir(artifactDirectory)).filter((name) =>
       name.startsWith(`${artifactId}.`),
     );
-  const jobRows = async (previewId) =>
-    (
-      await migrator.query(
-        `SELECT j.*, u.preview_id, u.manifest_artifact_id
-           FROM cc.jobs j JOIN cc.device_update_jobs u ON u.job_id=j.job_id
-          WHERE u.preview_id=$1`,
-        [previewId],
-      )
-    ).rows;
-  const targetCount = async (previewId) =>
-    Number(
-      (
-        await migrator.query(
-          'SELECT count(*) AS count FROM cc.device_update_preview_targets WHERE preview_id=$1',
-          [previewId],
-        )
-      ).rows[0].count,
-    );
-  // Slice 6a links the preview to its job with `p.job_id`; no `cc.device_update_jobs` row exists.
+  // Slice 6c: the stateless preview confirms through the derived job ID; no preview row exists.
   const newJobRows = async (previewId) =>
     (
-      await migrator.query(
-        `SELECT j.* FROM cc.jobs j JOIN cc.device_update_previews p ON p.job_id=j.job_id
-          WHERE p.preview_id=$1`,
-        [previewId],
-      )
+      await migrator.query('SELECT * FROM cc.jobs WHERE job_id=$1', [
+        devicePreviewJobId(previewId),
+      ])
     ).rows;
+  const jobRows = (previewId) => newJobRows(previewId);
+  const targetCount = async (previewId) => {
+    const summary = await previews.summary(previewId);
+    return summary
+      ? summary.targetFiles.reduce((count, file) => count + file.count, 0)
+      : 0;
+  };
   const jobConfigOf = async (jobId) =>
     JSON.parse(
       await readFile(
@@ -458,6 +489,9 @@ export async function qualifyDeviceWriteConfirm({
       [actor],
     );
     await migrator.query('DELETE FROM cc.jobs WHERE requested_by=$1', [actor]);
+    await migrator.query('DELETE FROM cc.security_events WHERE actor_id=$1', [
+      actor,
+    ]);
     await migrator.query(
       'DELETE FROM cc.job_settings_revisions WHERE actor_id=$1',
       [actor],
@@ -604,6 +638,7 @@ export async function qualifyDeviceWriteConfirm({
           'DEPROVISION_REASON_RETIRING_DEVICE',
         );
         const before = stagings.length;
+        const beforeFiles = await tree();
         await rejects(
           actions.confirm(
             session,
@@ -620,6 +655,11 @@ export async function qualifyDeviceWriteConfirm({
           'phrase-mismatch',
         );
         assert.equal(stagings.length, before);
+        assert.deepEqual(
+          await tree(),
+          beforeFiles,
+          'A wrong phrase writes no file.',
+        );
         assert.equal((await jobRows(action.previewId)).length, 0);
         assert.equal(await targetCount(action.previewId), 3);
       },
@@ -686,16 +726,21 @@ export async function qualifyDeviceWriteConfirm({
           undefined,
           'DEPROVISION_REASON_RETIRING_DEVICE',
         );
-        await migrator.query(
-          "UPDATE cc.device_update_previews SET expires_at=clock_timestamp()-interval '1 second' WHERE preview_id=$1",
-          [action.previewId],
-        );
+        const original = await previews.summary(action.previewId);
+        const targets = await targetFile(action.previewId);
+        const expiredId = randomUUID();
+        await previews.write(expiredId, targets, {
+          ...original,
+          previewId: expiredId,
+          preparedAt: new Date(Date.now() - 20 * 60 * 1000).toISOString(),
+          expiresAt: new Date(Date.now() - 1000).toISOString(),
+        });
         const before = stagings.length;
         await rejects(
           actions.confirm(
             session,
             current,
-            action.previewId,
+            expiredId,
             {
               manifestDigest: action.manifestDigest,
               acknowledged: true,
@@ -707,7 +752,7 @@ export async function qualifyDeviceWriteConfirm({
           'preview-expired',
         );
         assert.equal(stagings.length, before);
-        assert.equal((await jobRows(action.previewId)).length, 0);
+        assert.equal((await jobRows(expiredId)).length, 0);
       },
     );
 
@@ -735,6 +780,7 @@ export async function qualifyDeviceWriteConfirm({
           CREATE TRIGGER b9c_bump_actor AFTER INSERT ON cc.jobs
             FOR EACH ROW EXECUTE FUNCTION cc.b9c_bump_actor();
         `);
+        const beforeFiles = await tree();
         try {
           await rejects(
             actions.confirm(
@@ -763,6 +809,11 @@ export async function qualifyDeviceWriteConfirm({
         // The transaction rolled back the job and its link, and it staged no file.
         assert.equal((await newJobRows(action.previewId)).length, 0);
         assert.equal((await jobRows(action.previewId)).length, 0);
+        assert.deepEqual(
+          await tree(),
+          beforeFiles,
+          'The refused confirmation writes no job file.',
+        );
         // The targets stay, because the finished confirmation never committed.
         assert.equal(await targetCount(action.previewId), 3);
       },
@@ -878,13 +929,9 @@ export async function qualifyDeviceWriteConfirm({
         // The finish refusal rolled back the job row, the link, the file, and the start.
         assert.equal((await newJobRows(action.previewId)).length, 0);
         assert.equal(
-          (
-            await migrator.query(
-              'SELECT job_id FROM cc.device_update_previews WHERE preview_id=$1',
-              [action.previewId],
-            )
-          ).rows[0].job_id,
-          null,
+          await targetCount(action.previewId),
+          3,
+          'the stateless preview keeps its target file',
         );
         assert.equal(executionStarts.length, beforeStarts);
         assert.deepEqual(
@@ -1045,9 +1092,11 @@ export async function qualifyDeviceWriteConfirm({
           undefined,
           'DEPROVISION_REASON_RETIRING_DEVICE',
         );
+        const frozen = await previews.summary(action.previewId);
+        assert.ok(frozen);
         let kept = 0;
         await database.transaction(async (client) => {
-          await confirmations.confirmWithin(
+          const answer = await confirmations.confirmWithin(
             client,
             {
               actorId: actor,
@@ -1057,25 +1106,15 @@ export async function qualifyDeviceWriteConfirm({
               manifestDigest: action.manifestDigest,
               typedPhrase: 'DEPROVISION',
             },
-            { keepPreviewTargets: true },
+            frozen,
           );
-          kept = Number(
-            (
-              await client.query(
-                'SELECT count(*) AS count FROM cc.device_update_preview_targets WHERE preview_id=$1',
-                [action.previewId],
-              )
-            ).rows[0].count,
-          );
-          // The import caller drops the targets of its own previews after the confirmation.
-          await client.query(
-            'SELECT cc.drop_confirmed_preview_targets($1::jsonb) AS result',
-            [JSON.stringify([action.previewId])],
-          );
+          assert.equal(answer.existing, false);
+          kept = await targetCount(action.previewId);
         });
         assert.equal(kept, 3);
-        assert.equal(await targetCount(action.previewId), 0);
-        // The confirmation linked its job, and the caller drop left that job in place.
+        // Stateless previews keep their target files; no PostgreSQL row holds or drops them.
+        assert.equal(await targetCount(action.previewId), 3);
+        // The confirmation created its derived job, and the files stay for the caller.
         assert.equal((await newJobRows(action.previewId)).length, 1);
       },
     );

@@ -1595,9 +1595,23 @@ test('reconcile refuses a caller without jobs:read before it reads the job', asy
 });
 
 test('reconcile of a job that is not a value job answers operation-not-found', async () => {
-  for (const kind of ['device-update', 'device-status', 'device-command']) {
+  for (const kind of [
+    'device-update',
+    'device-status',
+    'device-command',
+    'user-attribute-update',
+  ]) {
     const db = database([
-      ['p.display_name AS requested_by_name', [jobRow({ kind })]],
+      [
+        'p.display_name AS requested_by_name',
+        [
+          jobRow(
+            kind === 'user-attribute-update'
+              ? { kind, type: 'userAttributeUpdate' }
+              : { kind },
+          ),
+        ],
+      ],
     ]);
     const orchestration = reconcileOrchestration();
     const authorize = authorizer(['read', 'update', 'status']);
@@ -1625,6 +1639,15 @@ test('reconcile of a job that is not a value job answers operation-not-found', a
         text.includes('claim_device_update_verification'),
       ),
       false,
+    );
+    assert.equal(
+      db.calls.some(
+        ([text]) =>
+          text.includes('user_attribute_update') ||
+          text.includes('user_attribute_preview'),
+      ),
+      false,
+      `A ${kind} job reads no legacy user value table.`,
     );
     assert.deepEqual(orchestration.started, []);
   }
