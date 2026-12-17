@@ -149,6 +149,7 @@ export async function loadMigrations() {
       '046-full-sync-jobs',
       '047-job-execution-detail',
       '048-user-write-jobs',
+      '049-user-value-jobs',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -672,6 +673,16 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.apply_user_category_job(text,uuid,integer,jsonb),
         cc.begin_user_category_confirm(uuid,integer,text,integer,uuid,jsonb,boolean,boolean),
         cc.finish_user_category_confirm(uuid,integer,text,uuid) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '049-user-value-jobs')) {
+      // Design 6.2 steps 2b and 8 and Rulings 1 to 7. The runtime role applies the verified users
+      // of one value batch to the EntityCache and runs the two halves of the value confirmation.
+      // The type row is data, so the runtime role holds no grant on `cc.job_type_kinds`, and every
+      // call is SECURITY DEFINER with the fixed search path.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.apply_user_attribute_job_values(text,uuid,integer,jsonb),
+        cc.begin_user_value_confirm(uuid,integer,text,integer,uuid,jsonb,boolean,boolean,boolean),
+        cc.finish_user_value_confirm(uuid,integer,text,uuid,boolean) TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);

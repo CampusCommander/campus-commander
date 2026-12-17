@@ -5,4 +5,5 @@
  */
 export const userWriteWorkflows: readonly (readonly [string, string])[] = [
   ['userSchemaChange', 'job_execution'],
+  ['userAttributeUpdate', 'job_execution'],
 ];

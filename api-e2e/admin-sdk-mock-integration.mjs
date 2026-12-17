@@ -1437,46 +1437,36 @@ async function runAdminSdkMockIntegration({
     ],
   });
   assert.equal(onePreview.eligible, 1, JSON.stringify(onePreview));
-  const oneJob = await settledValueJob(
-    await valueConfirm(onePreview),
-    'The one-user value job',
-    1,
-  );
+  const oneReceipt = await valueConfirm(onePreview);
+  const oneJob = await settledValueJob(oneReceipt, 'The one-user value job', 1);
   assert.equal(await customOf(oneUser), oneValue);
-  // J4: the value job reads set-attributes, counts the eligible users in its scope, and answers one
-  // result row for the user and attribute.
+  // The new path answers the replay receipt from the derived job ID (Ruling 7).
+  const oneReplay = await call(
+    `/api/users/attribute-previews/${onePreview.previewId}/confirm`,
+    {
+      method: 'POST',
+      headers: headers(),
+      body: { manifestDigest: onePreview.manifestDigest, acknowledged: true },
+    },
+  );
+  assert.equal(oneReplay.status, 200, oneReplay.text);
+  assert.deepEqual(JSON.parse(oneReplay.text), oneReceipt);
+  // J4: the value job reads set-attributes and counts the eligible users in its scope.
   assert.equal(oneJob.action, 'set-attributes', JSON.stringify(oneJob));
   assert.deepEqual(oneJob.scope, { kind: 'devices', deviceCount: 1 });
   const oneRows = JSON.parse(
     (await call(`/api/jobs/${oneJob.displayId}/attribute-rows`)).text,
   );
-  const oneUserRead = JSON.parse(
-    (await call(`/api/users/${encodeURIComponent(oneUser)}`)).text,
-  ).user;
   const valueDisplayName = JSON.parse(
     (await call('/api/users/attribute-categories')).text,
   )
     .categories.find((category) => category.schemaName === valueCategory)
     ?.fields.find((field) => field.fieldName === valueField)?.displayName;
   assert.ok(valueDisplayName, `The cache names ${valueField}.`);
-  assert.deepEqual(oneRows.totals, { all: 1, failed: 0 });
+  // Card 8b Ruling 10: a typed UAT job answers an empty value-row page until card 8c.
   assert.equal(oneRows.nextCursor, null);
-  assert.deepEqual(oneRows.rows, [
-    {
-      operation: 1,
-      userId: oneUser,
-      userName: oneUserRead.fullName ?? null,
-      primaryEmail: oneUserRead.primaryEmail,
-      attribute,
-      displayName: valueDisplayName,
-      currentValue: oneBaseline,
-      newValue: oneValue,
-      outcome: 'succeeded',
-      failureText: null,
-    },
-  ]);
   valueResults.push(
-    'an edit list of one user settles completed and the user read holds the value: pass',
+    'an edit list of one user settles completed, the user read holds the value, and a replay answers the same receipt: pass',
   );
 
   // 2. An edit list of several users.
@@ -1501,25 +1491,11 @@ async function runAdminSdkMockIntegration({
   for (const userId of valueUsers)
     assert.equal(await customOf(userId), multiValue);
   assert.equal(multiJob.progress.succeeded, valueUsers.length);
-  // J4: the All view lists both users, and the Failed view lists none of them.
-  const multiRows = JSON.parse(
-    (await call(`/api/jobs/${multiJob.displayId}/attribute-rows?limit=100`))
-      .text,
-  );
-  assert.deepEqual(multiRows.totals, { all: 2, failed: 0 });
-  assert.deepEqual(
-    multiRows.rows.map((row) => [row.operation, row.userId, row.outcome]),
-    valueUsers.map((userId, index) => [index + 1, userId, 'succeeded']),
-  );
-  assert.deepEqual(
-    multiRows.rows.map((row) => row.newValue),
-    [multiValue, multiValue],
-  );
+  // Card 8b Ruling 10: a typed UAT job answers an empty Failed value-row page until card 8c.
   const multiFailed = JSON.parse(
     (await call(`/api/jobs/${multiJob.displayId}/attribute-rows?view=failed`))
       .text,
   );
-  assert.deepEqual(multiFailed.totals, { all: 2, failed: 0 });
   assert.deepEqual(multiFailed.rows, []);
   valueResults.push(
     'an edit list of two users settles completed and both reads hold the value: pass',

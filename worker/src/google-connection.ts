@@ -13,6 +13,7 @@ import {
   GoogleDeviceReader,
   GoogleCategoryWriter,
   GoogleUserReader,
+  GoogleUserWriter,
   personDriveClient,
   type GoogleReadRequest,
 } from '@campus/google-connection';
@@ -30,10 +31,10 @@ import {
   WorkerRedis,
   deferredEntityCache,
   noEntityCache,
-  type EntityCache,
 } from './entity-cache';
 import { createSyncJobTypes } from './sync-job-types';
 import { userSchemaJobTypes } from './user-schema-job-types';
+import { userAttributeJobTypes } from './user-attribute-job-types';
 import {
   exportJobTypes,
   type ExportSheetAccess,
@@ -59,12 +60,6 @@ import {
   type DeviceImportDatabase,
   type DeviceImportRequest,
 } from './device-import';
-import {
-  UserAttributeUpdateJobs,
-  type UserAttributeUpdateAnswer,
-  type UserAttributeUpdateRequest,
-  type UserAttributeReconcileRequest,
-} from './user-attribute-update';
 
 function secret(reference: SecretReference): Buffer {
   const path =
@@ -227,6 +222,18 @@ export class GoogleWorker {
           })(),
         }),
       );
+      // The value write type registers here too (slice 8b scope item B3). The writer serves both
+      // the value write and the masked read-back.
+      const valueWriter = new GoogleUserWriter();
+      defineJobTypes(
+        ...userAttributeJobTypes({
+          database: { query: (sql, values) => pool.query(sql, values) },
+          credential: cipher,
+          writer: valueWriter,
+          reader: valueWriter,
+          cache: deferredEntityCache(() => this.cache()),
+        }),
+      );
       // The sync types of this family register at frame construction, so the production registry
       // holds no test type (slice 4 ruling 2, eng-lead family ruling 2). The credential cipher opens
       // lazily: a step of another family never loads the key.
@@ -279,43 +286,6 @@ export class GoogleWorker {
   async read(input: GoogleReadRequest, signal: AbortSignal) {
     const { pool, cipher } = this.resources();
     return new GoogleConnectionProvider(pool, cipher).read(input, signal);
-  }
-
-  /** The one run of a value job (design card K24, document B section 7.2). */
-  async updateUserAttributes(
-    input: UserAttributeUpdateRequest,
-    signal: AbortSignal,
-  ): Promise<UserAttributeUpdateAnswer> {
-    const { pool, cipher } = this.resources();
-    // A missing Redis configuration only skips the users feed event (B section 9).
-    let cache: EntityCache;
-    try {
-      cache = this.cache();
-    } catch {
-      cache = noEntityCache;
-    }
-    return new UserAttributeUpdateJobs(pool, cipher, { cache }).run(
-      input,
-      signal,
-    );
-  }
-
-  /** One read-back of one Unknown value operation (B section 7.3). */
-  async reconcileUserAttributes(
-    input: UserAttributeReconcileRequest,
-    signal: AbortSignal,
-  ): Promise<UserAttributeUpdateAnswer> {
-    const { pool, cipher } = this.resources();
-    let cache: EntityCache;
-    try {
-      cache = this.cache();
-    } catch {
-      cache = noEntityCache;
-    }
-    return new UserAttributeUpdateJobs(pool, cipher, { cache }).reconcile(
-      input,
-      signal,
-    );
   }
 
   /**

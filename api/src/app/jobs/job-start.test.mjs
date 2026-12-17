@@ -168,7 +168,7 @@ async function jobConfig(location, jobId) {
   }
 }
 
-test('the production registry holds the sync, export, and full sync types', () => {
+test('the production registry holds the sync, export, value, and full sync types', () => {
   assert.deepEqual(
     [...registry.JOB_WORKFLOWS],
     [
@@ -176,6 +176,7 @@ test('the production registry holds the sync, export, and full sync types', () =
       ['deviceExport', 'job_execution'],
       ['userSync', 'job_execution'],
       ['userSchemaChange', 'job_execution'],
+      ['userAttributeUpdate', 'job_execution'],
       ['deviceFullSync', 'job_execution'],
       ['userFullSync', 'job_execution'],
     ],

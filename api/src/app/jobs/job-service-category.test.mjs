@@ -5,7 +5,7 @@ import { JobService } from './job-service.ts';
 /**
  * The removed category start path of slice 8a (A9). A typed `userSchemaChange` job starts through
  * `JobStart` and the generic `job_execution` flow, so `JobService` neither admits nor starts the
- * old category flow. The value start path stays until card 8b.
+ * old category flow. The value start path is gone too (card 8b).
  */
 
 const CUSTOMER = 'C0123456';
@@ -36,10 +36,6 @@ function orchestrationOf() {
     async startDeviceUpdateReconcile(input) {
       calls.push({ name: 'startDeviceUpdateReconcile', input });
       return 'execution-device';
-    },
-    async startUserAttributeUpdate(input) {
-      calls.push({ name: 'startUserAttributeUpdate', input });
-      return 'execution-value';
     },
   };
 }
@@ -123,7 +119,6 @@ test('a tick ignores an untyped category admission and starts no flow', async ()
       'SELECT cc.recover_user_attribute_jobs',
       () => [{ result: { starts: [] } }],
     ],
-    ['SELECT cc.admit_device_update_job', () => [{ result: admitted }]],
     ['SELECT p.publication_id,p.job_id', () => []],
     ['SELECT cc.recover_job_batches', () => [{ result: [] }]],
     ['SELECT cc.reserve_job_batches', () => [{ result: [] }]],

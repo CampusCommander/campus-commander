@@ -1,11 +1,20 @@
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { readdir, readFileSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import http from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createRequire, registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { after, before, beforeEach, test } from 'node:test';
 import esbuild from 'esbuild';
+import {
+  userAttributeJobReceiptSchema,
+  userAttributePreviewSchema,
+  userAttributeTargetsPageSchema,
+} from '@campus/application-contracts';
 
 /**
  * The value preview routes of B section 10, through the real users controller, the real users
@@ -160,12 +169,22 @@ const pageRow = (overrides) => ({
 let app;
 let origin;
 let service;
+let UserPreviewFiles;
+let userCategoryJobId;
+let previewFiles;
+let previewRoot;
 let checks;
 let allowed;
 let routeRespond;
 let defaultRoute;
-let readUserValues;
 let readCalls;
+let storedSelection;
+let storedValues;
+let jobSettings;
+let jobCreates;
+let jobLaunches;
+let sqlTexts;
+let transactionActive;
 /** The value preview body cap of card K23b, in wire bytes: 64 MiB. */
 const PREVIEW_CAP = 67_108_864;
 
@@ -176,98 +195,142 @@ before(async () => {
     securityModule,
     guardModule,
     bodyModule,
+    filesModule,
+    plansModule,
   ] = await Promise.all([
     import('./users.controller.ts'),
     import('./users.service.ts'),
     import('../security.ts'),
     import('../auth/auth.guard.ts'),
     import('../request-body.ts'),
+    import('./user-preview-files.ts'),
+    import('./user-category-plans.ts'),
   ]);
   const { UsersController } = controllerModule;
   const { UsersService } = serviceModule;
   const { ApplicationExceptionFilter, securityHeaders } = securityModule;
   const { AuthGuard } = guardModule;
   const { previewBodyParser, previewBodyError } = bodyModule;
+  UserPreviewFiles = filesModule.UserPreviewFiles;
+  userCategoryJobId = plansModule.userCategoryJobId;
   class CacheService {}
   class DatabaseService {}
   class AuthService {}
   class GoogleConnectionService {}
   class OrchestrationService {}
 
+  previewRoot = await mkdtemp(join(tmpdir(), 'cc-user-preview-routes-'));
+  previewFiles = new UserPreviewFiles(previewRoot);
   checks = [];
   allowed = new Set(['users:write', 'users:bulk-actions']);
   readCalls = [];
-  defaultRoute = async (text) => {
+  storedSelection = [selectionRow('u1', 'B11'), selectionRow('u2', 'B12')];
+  storedValues = new Map([
+    ['u1', { StudentInfo: { Homeroom: 'B11' } }],
+    ['u2', { StudentInfo: { Homeroom: 'B11' } }],
+  ]);
+  jobSettings = { googleBatchLimit: 250 };
+  jobCreates = [];
+  jobLaunches = [];
+  sqlTexts = [];
+  defaultRoute = async (text, values) => {
+    sqlTexts.push(text);
     if (text.includes('cc.read_user_attribute_preview_base'))
       return { rows: [{ result: base }] };
     if (text.includes('cc.user_attribute_writer'))
       return { rows: [{ customer_id: customer, generation: 1 }] };
-    if (text.includes('u.custom_schemas'))
-      return { rows: [selectionRow('u1', 'B11'), selectionRow('u2', 'B12')] };
-    if (text.includes('FROM cc.users'))
+    if (text.includes('u.custom_schemas')) return { rows: storedSelection };
+    if (
+      text.includes('SELECT user_id,full_name FROM cc.users') &&
+      text.includes('user_id=ANY')
+    )
       return {
-        rows: [
-          { user_id: 'u1', primary_email: 'u1@example.org' },
-          { user_id: 'u2', primary_email: 'u2@example.org' },
-        ],
+        rows: values[1].map((userId) => ({
+          user_id: userId,
+          full_name:
+            userId === 'u1'
+              ? 'Alex Rivera'
+              : userId === 'u2'
+                ? 'Bo Chen'
+                : null,
+        })),
       };
-    if (text.includes('cc.create_user_attribute_preview'))
+    if (text.includes('SELECT user_id,primary_email,full_name FROM cc.users'))
+      return {
+        rows: values[1]
+          .filter((userId) => storedValues.has(userId))
+          .map((userId) => ({
+            user_id: userId,
+            primary_email: `${userId}@example.org`,
+            full_name:
+              userId === 'u1'
+                ? 'Alex Rivera'
+                : userId === 'u2'
+                  ? 'Bo Chen'
+                  : null,
+          })),
+      };
+    if (text.includes('SELECT user_id,custom_schemas FROM cc.users'))
+      return {
+        rows: values[1]
+          .filter((userId) => storedValues.has(userId))
+          .map((userId) => ({
+            user_id: userId,
+            custom_schemas: storedValues.get(userId),
+          })),
+      };
+    if (text.includes("clock_timestamp() AT TIME ZONE 'UTC'"))
+      return { rows: [{ result: new Date().toISOString() }] };
+    if (text.includes('SELECT (clock_timestamp()>='))
       return {
         rows: [
           {
-            result: {
-              outcome: 'created',
-              previewId,
-              preview: { ...selectionPreview, manifestDigest: null },
-            },
+            result: Date.now() >= Date.parse(String(values[0])),
           },
         ],
       };
-    if (text.includes('cc.append_user_attribute_preview_targets'))
-      return { rows: [{ result: { outcome: 'stored', stored: 1 } }] };
-    if (text.includes('cc.complete_user_attribute_preview'))
+    if (text.includes('FROM cc.jobs') && text.includes('SELECT 1 AS result'))
+      return { rows: [] };
+    if (text.includes('cc.job_settings'))
+      return { rows: [{ result: jobSettings }] };
+    if (text.includes('cc.begin_user_value_confirm')) {
+      const summary = JSON.parse(String(values[5]));
+      const result =
+        summary.permissionVersion !== Number(values[1])
+          ? { outcome: 'permission-changed' }
+          : values[6] !== true
+            ? { outcome: 'preview-changed' }
+            : values[7] === true
+              ? { outcome: 'preview-conflict' }
+              : values[8] !== true
+                ? { outcome: 'nothing-to-update' }
+                : { outcome: 'ready', generation: 1 };
+      return { rows: [{ result }] };
+    }
+    if (text.includes('cc.finish_user_value_confirm'))
       return {
-        rows: [{ result: { outcome: 'created', preview: selectionPreview } }],
+        rows: [{ result: { outcome: 'finished', jobId: String(values[3]) } }],
       };
-    if (text.includes('cc.read_user_attribute_preview_targets'))
-      return {
-        rows: [
-          {
-            result: {
-              outcome: 'page',
-              customerId: customer,
-              targets: [],
-              nextCursor: null,
-            },
-          },
-        ],
-      };
-    if (text.includes('cc.read_user_attribute_preview'))
-      return {
-        rows: [
-          {
-            result: {
-              outcome: 'preview',
-              customerId: customer,
-              preview: selectionPreview,
-            },
-          },
-        ],
-      };
-    if (text.includes('cc.confirm_user_attribute_preview'))
-      return {
-        rows: [{ result: { outcome: 'created', receipt } }],
-      };
+    if (text.includes('SELECT jsonb_build_object') && text.includes('cc.jobs'))
+      return { rows: [] };
     return { rows: [] };
   };
   routeRespond = defaultRoute;
   // The service builds its Google reader itself. The test replaces it, so no request leaves.
-  readUserValues = async () => ({ StudentInfo: { Homeroom: 'B11' } });
+  readCalls = [];
 
   const database = {
     connection: { query: (text, values) => routeRespond(text, values) },
-    transaction: async (run) =>
-      run({ query: (text, values) => routeRespond(text, values) }),
+    transaction: async (run) => {
+      transactionActive = true;
+      try {
+        return await run({
+          query: (text, values) => routeRespond(text, values),
+        });
+      } finally {
+        transactionActive = false;
+      }
+    },
   };
   const cache = {
     async get(key) {
@@ -309,6 +372,24 @@ before(async () => {
       return { customerId: customer, generation: 1, accessToken: 'x' };
     },
   };
+  const jobStart = {
+    async create(_client, input) {
+      jobCreates.push({ input, inTransaction: transactionActive });
+      return {
+        jobId: input.jobId,
+        displayId: 'UAT-101',
+        batchConcurrency: null,
+      };
+    },
+    async launch(creation, input) {
+      jobLaunches.push({ creation, input, inTransaction: transactionActive });
+      return {
+        jobId: creation.jobId,
+        displayId: creation.displayId,
+        kestraExecutionId: 'execution-1',
+      };
+    },
+  };
 
   Reflect.defineMetadata(
     'design:paramtypes',
@@ -340,14 +421,9 @@ before(async () => {
             cache,
             auth,
             connection,
+            jobStart,
+            previewFiles,
           );
-          // The Google reader is a private field of the service. Replace it for this test only.
-          service.reader = {
-            userValues: (...args) => {
-              readCalls.push(args);
-              return readUserValues(...args);
-            },
-          };
           return service;
         },
       },
@@ -391,15 +467,159 @@ before(async () => {
 
 after(async () => {
   await app?.close();
+  await rm(previewRoot, { recursive: true, force: true }).catch(
+    () => undefined,
+  );
 });
 
-beforeEach(() => {
+beforeEach(async () => {
   routeRespond = defaultRoute;
   allowed = new Set(['users:write', 'users:bulk-actions']);
   checks = [];
   readCalls = [];
-  readUserValues = async () => ({ StudentInfo: { Homeroom: 'B11' } });
+  storedSelection = [selectionRow('u1', 'B11'), selectionRow('u2', 'B12')];
+  storedValues = new Map([
+    ['u1', { StudentInfo: { Homeroom: 'B11' } }],
+    ['u2', { StudentInfo: { Homeroom: 'B11' } }],
+  ]);
+  jobSettings = { googleBatchLimit: 250 };
+  jobCreates = [];
+  jobLaunches = [];
+  sqlTexts = [];
+  transactionActive = false;
+  await rm(previewRoot, { recursive: true, force: true });
+  await mkdir(previewRoot, { mode: 0o700 });
+  previewFiles = new UserPreviewFiles(previewRoot);
+  service.previewFiles = previewFiles;
 });
+
+/** The preview folders under the file store root. */
+async function previewFolders() {
+  try {
+    return await readdir(join(previewRoot, 'previews'));
+  } catch {
+    return [];
+  }
+}
+
+/** Every SQL text that the old preview row path would use. */
+function oldPreviewWrite(text) {
+  return /cc\.(create|append|complete|read|confirm)_user_attribute_preview\b/.test(
+    text,
+  );
+}
+
+/** Write one value preview fixture through the real file store. */
+async function seedValuePreview(overrides = {}) {
+  const id = overrides.previewId ?? previewId;
+  const targets = overrides.targets ?? [
+    {
+      ordinal: 0,
+      userId: 'u1',
+      userName: 'Alex Rivera',
+      primaryEmail: 'u1@example.org',
+      observedAt: at,
+      disposition: 'eligible',
+      rows: [
+        {
+          schemaName: 'StudentInfo',
+          fieldName: 'Homeroom',
+          currentValue: 'B11',
+          newValue: 'B12',
+          disposition: 'eligible',
+        },
+      ],
+    },
+    {
+      ordinal: 1,
+      userId: 'u2',
+      userName: 'Bo Chen',
+      primaryEmail: 'u2@example.org',
+      observedAt: at,
+      disposition: 'unchanged',
+      rows: [
+        {
+          schemaName: 'StudentInfo',
+          fieldName: 'Homeroom',
+          currentValue: 'B12',
+          newValue: 'B12',
+          disposition: 'unchanged',
+        },
+      ],
+    },
+  ];
+  const counts = { eligible: 0, unchanged: 0, conflict: 0 };
+  const rowCounts = { eligible: 0, unchanged: 0, conflict: 0 };
+  const changesSet = new Set();
+  for (const target of targets) {
+    counts[target.disposition] += 1;
+    for (const row of target.rows) {
+      rowCounts[row.disposition] += 1;
+      if (row.disposition === 'eligible')
+        changesSet.add(`${row.schemaName}\u0000${row.fieldName}`);
+    }
+  }
+  const targetFiles = [];
+  for (let index = 0; index < targets.length; index += 1000) {
+    const chunk = targets.slice(index, index + 1000);
+    const fileTargets = { eligible: 0, unchanged: 0, conflict: 0 };
+    const fileRows = { eligible: 0, unchanged: 0, conflict: 0 };
+    let rowTotal = 0;
+    for (const target of chunk) {
+      fileTargets[target.disposition] += 1;
+      rowTotal += target.rows.length;
+      for (const row of target.rows) fileRows[row.disposition] += 1;
+    }
+    targetFiles.push({
+      ordinal: targetFiles.length,
+      count: chunk.length,
+      rows: rowTotal,
+      dispositions: { targets: fileTargets, rows: fileRows },
+    });
+  }
+  const source = overrides.source ?? 'selection';
+  const changes =
+    source === 'selection'
+      ? (overrides.changes ?? selectionPreview.changes)
+      : null;
+  const summary = {
+    previewId: id,
+    customerId: customer,
+    createdBy: overrides.createdBy ?? actor,
+    permissionVersion: overrides.permissionVersion ?? 1,
+    generation: 1,
+    source,
+    changes,
+    attributeChanges: rowCounts.eligible,
+    selected: targets.length,
+    eligible: counts.eligible,
+    unchanged: counts.unchanged,
+    conflicts: counts.conflict,
+    changeCount: changesSet.size,
+    oldestObservedAt: overrides.oldestObservedAt ?? at,
+    preparedAt: overrides.preparedAt ?? at,
+    expiresAt: overrides.expiresAt ?? expiresAt,
+    manifestDigest: overrides.digest ?? digest,
+    fields: overrides.fields ?? [
+      {
+        schemaName: 'StudentInfo',
+        fieldName: 'Homeroom',
+        fieldType: 'STRING',
+        multiValued: false,
+      },
+    ],
+    etags: overrides.etags ?? [{ schemaName: 'StudentInfo', etag }],
+    targetFiles,
+  };
+  for (const file of targetFiles)
+    await previewFiles.writeTargets(
+      id,
+      file.ordinal,
+      targets.slice(file.ordinal * 1000, (file.ordinal + 1) * 1000),
+    );
+  await previewFiles.writeSummary(id, summary);
+  return summary;
+}
 
 async function post(path, payload) {
   const response = await fetch(`${origin}${path}`, {
@@ -548,7 +768,7 @@ function paddedPreviewBody(body, size) {
   return body + ' '.repeat(size - bytes);
 }
 
-/** The categories and SQL answers of one large edit-list preview. */
+/** The categories and stored-value answers of one large edit-list preview. */
 function useLargePreviewMocks(baseline, users = 400) {
   const wide = {
     ...base,
@@ -571,70 +791,34 @@ function useLargePreviewMocks(baseline, users = 400) {
     limits: { ...base.limits, attributes: 6 },
   };
   const fallback = routeRespond;
-  let appends = 0;
   routeRespond = async (text, values) => {
     if (text.includes('cc.read_user_attribute_preview_base'))
       return { rows: [{ result: wide }] };
-    if (text.includes('FROM cc.users'))
+    if (text.includes('SELECT user_id,primary_email,full_name FROM cc.users'))
       return {
         rows: values[1].map((userId) => ({
           user_id: userId,
           primary_email: `${userId}@example.org`,
+          full_name: null,
         })),
       };
-    if (text.includes('cc.create_user_attribute_preview'))
+    if (text.includes('SELECT user_id,custom_schemas FROM cc.users'))
       return {
-        rows: [
-          {
-            result: {
-              outcome: 'created',
-              previewId,
-              preview: {
-                ...editPreview,
-                selected: users,
-                eligible: users,
-                unchanged: 0,
-                conflicts: 0,
-                manifestDigest: null,
-              },
+        rows: values[1].map((userId) => ({
+          user_id: userId,
+          custom_schemas: {
+            StudentInfo: {
+              Field0: baseline,
+              Field1: baseline,
+              Field2: baseline,
+              Field3: baseline,
+              Field4: baseline,
             },
           },
-        ],
-      };
-    if (text.includes('cc.append_user_attribute_preview_targets')) {
-      appends += 1;
-      return { rows: [{ result: { outcome: 'stored', stored: 1 } }] };
-    }
-    if (text.includes('cc.complete_user_attribute_preview'))
-      return {
-        rows: [
-          {
-            result: {
-              outcome: 'created',
-              preview: {
-                ...editPreview,
-                selected: users,
-                eligible: users,
-                unchanged: 0,
-                conflicts: 0,
-                manifestDigest: values[3],
-              },
-            },
-          },
-        ],
+        })),
       };
     return fallback(text, values);
   };
-  readUserValues = async () => ({
-    StudentInfo: {
-      Field0: baseline,
-      Field1: baseline,
-      Field2: baseline,
-      Field3: baseline,
-      Field4: baseline,
-    },
-  });
-  return { appends: () => appends };
 }
 
 test('a session without users:write answers 403 from each value preview route', async () => {
@@ -660,91 +844,53 @@ test('a session without users:write answers 403 from each value preview route', 
 
 test('a selection preview without users:bulk-actions answers 403 and stores nothing', async () => {
   allowed = new Set(['users:write']);
-  let creates = 0;
-  const fallback = routeRespond;
-  routeRespond = async (text, values) => {
-    if (text.includes('cc.create_user_attribute_preview')) creates += 1;
-    return fallback(text, values);
-  };
   const answer = await post('/api/users/attribute-previews', selectionBody());
   assert.equal(answer.status, 403, JSON.stringify(answer.body));
   assert.deepEqual(checks, ['users:write', 'users:bulk-actions']);
-  assert.equal(creates, 0);
+  assert.deepEqual(await previewFolders(), []);
 });
 
-test('a selection preview freezes its rows, counts, etag, and digest', async () => {
-  let header;
-  const batches = [];
-  let seal;
-  const fallback = routeRespond;
-  routeRespond = async (text, values) => {
-    if (text.includes('cc.create_user_attribute_preview')) {
-      header = values;
-      return {
-        rows: [
-          {
-            result: {
-              outcome: 'created',
-              previewId,
-              preview: { ...selectionPreview, manifestDigest: null },
-            },
-          },
-        ],
-      };
-    }
-    if (text.includes('cc.append_user_attribute_preview_targets')) {
-      batches.push(...JSON.parse(values[3]));
-      return { rows: [{ result: { outcome: 'stored', stored: 1 } }] };
-    }
-    if (text.includes('cc.complete_user_attribute_preview')) {
-      seal = values;
-      return {
-        rows: [
-          {
-            result: {
-              outcome: 'created',
-              preview: { ...selectionPreview, manifestDigest: values[3] },
-            },
-          },
-        ],
-      };
-    }
-    return fallback(text, values);
-  };
+test('a selection preview freezes its rows, counts, etag, and digest in files', async () => {
   const answer = await post('/api/users/attribute-previews', selectionBody());
   assert.equal(answer.status, 201, JSON.stringify(answer.body));
-  assert.equal(answer.body.previewId, previewId);
-  assert.equal(answer.body.selected, 2);
-  assert.equal(answer.body.eligible, 1);
-  assert.equal(answer.body.unchanged, 1);
-  assert.equal(answer.body.conflicts, 0);
-  assert.equal(answer.body.stale, false);
-  assert.deepEqual(answer.body.changes, selectionPreview.changes);
+  const preview = userAttributePreviewSchema.parse(answer.body);
+  assert.match(preview.previewId, /^[0-9a-f-]{36}$/);
+  assert.equal(preview.source, 'selection');
+  assert.equal(preview.selected, 2);
+  assert.equal(preview.eligible, 1);
+  assert.equal(preview.unchanged, 1);
+  assert.equal(preview.conflicts, 0);
+  assert.equal(preview.stale, false);
+  assert.deepEqual(preview.changes, selectionPreview.changes);
+  assert.equal(preview.attributeChanges, 1);
+  assert.match(preview.manifestDigest, /^[a-f0-9]{64}$/);
   assert.deepEqual(checks, ['users:write', 'users:bulk-actions']);
-  assert.equal(header[0], actor);
-  assert.equal(header[1], 1);
-  assert.equal(header[2], customer);
-  assert.equal(header[3], 1);
-  assert.equal(header[4], 'selection');
-  assert.deepEqual(JSON.parse(header[5]), { gridId: 'users', tabId });
-  assert.deepEqual(JSON.parse(header[6]), selectionPreview.changes);
-  assert.deepEqual(JSON.parse(header[7]), [
-    { schemaName: 'StudentInfo', etag },
-  ]);
-  assert.equal(header[8], 15);
+  assert.equal(sqlTexts.some(oldPreviewWrite), false);
+  const summary = await previewFiles.readSummary(preview.previewId);
+  assert.equal(summary.previewId, preview.previewId);
+  assert.equal(summary.createdBy, actor);
+  assert.equal(summary.permissionVersion, 1);
+  assert.equal(summary.customerId, customer);
+  assert.equal(summary.generation, 1);
+  assert.equal(summary.manifestDigest, preview.manifestDigest);
+  assert.deepEqual(summary.etags, [{ schemaName: 'StudentInfo', etag }]);
+  assert.equal(summary.targetFiles.length, 1);
+  assert.equal(summary.targetFiles[0].count, 2);
+  const targets = await previewFiles.readTargets(preview.previewId, 0);
   assert.deepEqual(
-    batches.map((target) => [
+    targets.map((target) => [
       target.userId,
       target.ordinal,
       target.disposition,
+      target.userName,
     ]),
     [
-      ['u1', 0, 'eligible'],
-      ['u2', 1, 'unchanged'],
+      ['u1', 0, 'eligible', 'Alex Rivera'],
+      ['u2', 1, 'unchanged', 'Bo Chen'],
     ],
   );
   assert.deepEqual(
-    batches[0].rows.map((row) => [
+    targets[0].rows.map((row) => [
       row.fieldName,
       row.currentValue,
       row.newValue,
@@ -752,54 +898,13 @@ test('a selection preview freezes its rows, counts, etag, and digest', async () 
     ]),
     [['Homeroom', 'B11', 'B12', 'eligible']],
   );
-  assert.equal(seal[2], previewId);
-  assert.match(seal[3], /^[a-f0-9]{64}$/);
-  assert.equal(answer.body.manifestDigest, seal[3]);
 });
 
-test('an edit-list preview reads Google fresh and freezes a Conflict', async () => {
-  let header;
-  const batches = [];
-  let seal;
-  const fallback = routeRespond;
-  routeRespond = async (text, values) => {
-    if (text.includes('cc.create_user_attribute_preview')) {
-      header = values;
-      return {
-        rows: [
-          {
-            result: {
-              outcome: 'created',
-              previewId,
-              preview: { ...editPreview, manifestDigest: null },
-            },
-          },
-        ],
-      };
-    }
-    if (text.includes('cc.append_user_attribute_preview_targets')) {
-      batches.push(...JSON.parse(values[3]));
-      return { rows: [{ result: { outcome: 'stored', stored: 1 } }] };
-    }
-    if (text.includes('cc.complete_user_attribute_preview')) {
-      seal = values;
-      return {
-        rows: [
-          {
-            result: {
-              outcome: 'created',
-              preview: { ...editPreview, manifestDigest: values[3] },
-            },
-          },
-        ],
-      };
-    }
-    return fallback(text, values);
-  };
-  readUserValues = async (_credential, userId) =>
-    userId === 'u1'
-      ? { StudentInfo: { Homeroom: 'B13' } }
-      : { StudentInfo: { Homeroom: 'B11' } };
+test('an edit-list preview reads stored values with no Google call and freezes a Conflict', async () => {
+  storedValues = new Map([
+    ['u1', { StudentInfo: { Homeroom: 'B13' } }],
+    ['u2', { StudentInfo: { Homeroom: 'B11' } }],
+  ]);
   const answer = await post(
     '/api/users/attribute-previews',
     editBody([
@@ -820,67 +925,33 @@ test('an edit-list preview reads Google fresh and freezes a Conflict', async () 
     ]),
   );
   assert.equal(answer.status, 201, JSON.stringify(answer.body));
-  assert.equal(answer.body.source, 'edit-list');
-  assert.equal(answer.body.changes, null);
-  assert.equal(answer.body.conflicts, 1);
+  const preview = userAttributePreviewSchema.parse(answer.body);
+  assert.equal(preview.source, 'edit-list');
+  assert.equal(preview.changes, null);
+  assert.equal(preview.conflicts, 1);
+  assert.equal(preview.eligible, 1);
+  assert.equal(preview.selected, 2);
   assert.deepEqual(checks, ['users:write']);
-  assert.equal(header[4], 'edit-list');
-  assert.equal(header[5], null);
-  assert.equal(header[6], '[]');
+  assert.equal(readCalls.length, 0);
+  assert.equal(
+    sqlTexts.some((text) =>
+      text.includes('SELECT user_id,custom_schemas FROM cc.users'),
+    ),
+    true,
+  );
+  assert.equal(sqlTexts.some(oldPreviewWrite), false);
+  const targets = await previewFiles.readTargets(preview.previewId, 0);
   assert.deepEqual(
-    batches.map((target) => [target.userId, target.disposition]),
+    targets.map((target) => [target.userId, target.disposition]),
     [
       ['u1', 'conflict'],
       ['u2', 'eligible'],
     ],
   );
-  assert.deepEqual(JSON.parse(header[7]), [
-    { schemaName: 'StudentInfo', etag },
-  ]);
-  assert.equal(seal[2], previewId);
-  assert.equal(answer.body.manifestDigest, seal[3]);
-  assert.equal(readCalls.length, 2);
-  assert.equal(readCalls[0][0].customerId, customer);
-  assert.equal(readCalls[0][1], 'u1');
-  assert.deepEqual(readCalls[0][2], ['StudentInfo']);
-  assert.ok(readCalls[0][3] instanceof AbortSignal);
-  assert.equal(readCalls[1][1], 'u2');
 });
 
-test('a Google 400 invalid answers 503 user-read-failed and stores nothing', async () => {
-  let creates = 0;
-  const fallback = routeRespond;
-  routeRespond = async (text, values) => {
-    if (text.includes('cc.create_user_attribute_preview')) creates += 1;
-    return fallback(text, values);
-  };
-  readUserValues = async () => {
-    throw {
-      response: {
-        status: 400,
-        data: { error: { errors: [{ reason: 'invalid' }] } },
-      },
-    };
-  };
-  const answer = await post('/api/users/attribute-previews', editBody());
-  assert.equal(answer.status, 503, JSON.stringify(answer.body));
-  assert.deepEqual(answer.body, {
-    reason: 'user-read-failed',
-    failure: 'request-failed',
-  });
-  assert.equal(creates, 0);
-});
-
-test('an unknown edit user answers 422 user-not-found before any Google read', async () => {
-  readCalls = [];
-  const fallback = routeRespond;
-  routeRespond = async (text, values) => {
-    if (text.includes('FROM cc.users'))
-      return {
-        rows: [{ user_id: 'u1', primary_email: 'u1@example.org' }],
-      };
-    return fallback(text, values);
-  };
+test('an unknown edit user answers 422 user-not-found before any store', async () => {
+  storedValues = new Map([['u1', { StudentInfo: { Homeroom: 'B11' } }]]);
   const answer = await post(
     '/api/users/attribute-previews',
     editBody([
@@ -902,23 +973,25 @@ test('an unknown edit user answers 422 user-not-found before any Google read', a
   );
   assert.equal(answer.status, 422, JSON.stringify(answer.body));
   assert.deepEqual(answer.body, { reason: 'user-not-found', userIds: ['u9'] });
-  assert.equal(readCalls.length, 0);
+  assert.equal(sqlTexts.some(oldPreviewWrite), false);
+  assert.deepEqual(await previewFolders(), []);
 });
 
-test('a Google 404 answers 422 user-not-found', async () => {
-  readUserValues = async () => null;
+test('a stored user without custom schemas answers 422 user-not-found', async () => {
+  const fallback = routeRespond;
+  routeRespond = async (text, values) => {
+    if (text.includes('SELECT user_id,custom_schemas FROM cc.users'))
+      return { rows: [] };
+    if (text.includes('u.custom_schemas')) return { rows: storedSelection };
+    return fallback(text, values);
+  };
   const answer = await post('/api/users/attribute-previews', editBody());
   assert.equal(answer.status, 422, JSON.stringify(answer.body));
   assert.deepEqual(answer.body, { reason: 'user-not-found', userIds: ['u1'] });
+  assert.equal(sqlTexts.some(oldPreviewWrite), false);
 });
 
 test('the value refusals of B section 8 answer 422 before the store', async () => {
-  let creates = 0;
-  const fallback = routeRespond;
-  routeRespond = async (text, values) => {
-    if (text.includes('cc.create_user_attribute_preview')) creates += 1;
-    return fallback(text, values);
-  };
   const cases = [
     [
       [
@@ -992,78 +1065,109 @@ test('the value refusals of B section 8 answer 422 before the store', async () =
     reason: 'invalid-value',
     message: 'Grade holds a value from 0 to 12.',
   });
-  assert.equal(creates, 0);
+  assert.deepEqual(await previewFolders(), []);
 });
 
 test('the preview summary answers its creator and 404 or 410 otherwise', async () => {
+  await seedValuePreview();
   const answer = await get(`/api/users/attribute-previews/${previewId}`);
   assert.equal(answer.status, 200, JSON.stringify(answer.body));
-  assert.equal(answer.body.previewId, previewId);
-  assert.equal(answer.body.stale, false);
-  const fallback = routeRespond;
-  routeRespond = async (text, values) => {
-    if (text.includes('cc.read_user_attribute_preview'))
-      return { rows: [{ result: { outcome: 'not-found' } }] };
-    return fallback(text, values);
-  };
-  const missing = await get(`/api/users/attribute-previews/${previewId}`);
-  assert.equal(missing.status, 404, JSON.stringify(missing.body));
-  assert.deepEqual(missing.body, { reason: 'preview-not-found' });
-  routeRespond = async (text, values) => {
-    if (text.includes('cc.read_user_attribute_preview'))
-      return {
-        rows: [
-          {
-            result: { outcome: 'preview-expired', expiresAt },
-          },
-        ],
-      };
-    return fallback(text, values);
-  };
-  const expired = await get(`/api/users/attribute-previews/${previewId}`);
+  const preview = userAttributePreviewSchema.parse(answer.body);
+  assert.equal(preview.previewId, previewId);
+  assert.equal(preview.stale, false);
+
+  const otherId = '33333333-3333-4333-8333-333333333333';
+  await seedValuePreview({
+    previewId: otherId,
+    createdBy: '99999999-9999-4999-8999-999999999999',
+  });
+  const other = await get(`/api/users/attribute-previews/${otherId}`);
+  assert.equal(other.status, 404, JSON.stringify(other.body));
+  assert.deepEqual(other.body, { reason: 'preview-not-found' });
+  const otherPage = await get(
+    `/api/users/attribute-previews/${otherId}/targets`,
+  );
+  assert.equal(otherPage.status, 404, JSON.stringify(otherPage.body));
+  assert.deepEqual(otherPage.body, { reason: 'preview-not-found' });
+
+  const expiredId = '44444444-4444-4444-8444-444444444444';
+  const expiredAt = new Date(Date.now() - 60_000).toISOString();
+  await seedValuePreview({ previewId: expiredId, expiresAt: expiredAt });
+  const expired = await get(`/api/users/attribute-previews/${expiredId}`);
   assert.equal(expired.status, 410, JSON.stringify(expired.body));
   assert.deepEqual(expired.body, {
     reason: 'preview-expired',
-    expiresAt,
+    expiresAt: expiredAt,
   });
+  const expiredPage = await get(
+    `/api/users/attribute-previews/${expiredId}/targets`,
+  );
+  assert.equal(expiredPage.status, 410, JSON.stringify(expiredPage.body));
+  assert.deepEqual(expiredPage.body, {
+    reason: 'preview-expired',
+    expiresAt: expiredAt,
+  });
+
+  const missing = await get(
+    '/api/users/attribute-previews/55555555-5555-4555-8555-555555555555',
+  );
+  assert.equal(missing.status, 404, JSON.stringify(missing.body));
+  assert.deepEqual(missing.body, { reason: 'preview-not-found' });
 });
 
 test('the targets page answers wire rows, parses the cursor, and filters', async () => {
-  let requested;
-  const fallback = routeRespond;
-  routeRespond = async (text, values) => {
-    if (text.includes('cc.read_user_attribute_preview_targets')) {
-      requested = values;
-      return {
+  await seedValuePreview({
+    targets: [
+      {
+        ordinal: 0,
+        userId: 'u1',
+        userName: 'Alex Rivera',
+        primaryEmail: 'u1@example.org',
+        observedAt: at,
+        disposition: 'eligible',
         rows: [
           {
-            result: {
-              outcome: 'page',
-              customerId: customer,
-              targets: [
-                pageRow({}),
-                pageRow({
-                  ordinal: 0,
-                  fieldName: 'Programs',
-                  currentValue: [{ value: 'ELL' }, { value: 'Band' }],
-                  newValue: [{ value: 'ELL' }],
-                  disposition: 'unchanged',
-                }),
-              ],
-              nextCursor: '1:StudentInfo.Homeroom',
-            },
+            schemaName: 'StudentInfo',
+            fieldName: 'Programs',
+            currentValue: [{ value: 'ELL' }, { value: 'Band' }],
+            newValue: [{ value: 'ELL' }],
+            disposition: 'unchanged',
+          },
+          {
+            schemaName: 'StudentInfo',
+            fieldName: 'Homeroom',
+            currentValue: 'B11',
+            newValue: 'B12',
+            disposition: 'eligible',
           },
         ],
-      };
-    }
-    return fallback(text, values);
-  };
-  const answer = await get(
-    `/api/users/attribute-previews/${previewId}/targets?limit=2&disposition=eligible`,
+      },
+      {
+        ordinal: 1,
+        userId: 'u2',
+        userName: 'Bo Chen',
+        primaryEmail: 'u2@example.org',
+        observedAt: at,
+        disposition: 'unchanged',
+        rows: [
+          {
+            schemaName: 'StudentInfo',
+            fieldName: 'Homeroom',
+            currentValue: 'B12',
+            newValue: 'B12',
+            disposition: 'unchanged',
+          },
+        ],
+      },
+    ],
+  });
+  const first = await get(
+    `/api/users/attribute-previews/${previewId}/targets?limit=2`,
   );
-  assert.equal(answer.status, 200, JSON.stringify(answer.body));
-  assert.equal(answer.body.nextCursor, '1:StudentInfo.Homeroom');
-  assert.deepEqual(answer.body.targets, [
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  const page = userAttributeTargetsPageSchema.parse(first.body);
+  assert.equal(page.nextCursor, '0:StudentInfo.Programs');
+  assert.deepEqual(page.targets, [
     {
       userId: 'u1',
       userName: 'Alex Rivera',
@@ -1085,24 +1189,109 @@ test('the targets page answers wire rows, parses the cursor, and filters', async
       observedAt: at,
     },
   ]);
-  assert.equal(requested[2], previewId);
-  assert.equal(requested[3], 'eligible');
-  assert.equal(requested[4], null);
-  assert.equal(requested[7], 2);
-  const cursored = await get(
-    `/api/users/attribute-previews/${previewId}/targets?cursor=4%3AStudentInfo.Homeroom`,
+  const second = await get(
+    `/api/users/attribute-previews/${previewId}/targets?limit=2&cursor=0%3AStudentInfo.Programs`,
   );
-  assert.equal(cursored.status, 200, JSON.stringify(cursored.body));
-  assert.deepEqual(requested.slice(4, 7), [4, 'StudentInfo', 'Homeroom']);
+  assert.equal(second.status, 200, JSON.stringify(second.body));
+  const next = userAttributeTargetsPageSchema.parse(second.body);
+  assert.equal(next.nextCursor, null);
+  assert.equal(next.targets.length, 1);
+  assert.equal(next.targets[0].userId, 'u2');
+  assert.equal(next.targets[0].attribute, 'attr:StudentInfo.Homeroom');
+
+  const filtered = await get(
+    `/api/users/attribute-previews/${previewId}/targets?limit=2&disposition=eligible`,
+  );
+  assert.equal(filtered.status, 200, JSON.stringify(filtered.body));
+  const filteredPage = userAttributeTargetsPageSchema.parse(filtered.body);
+  assert.equal(filteredPage.nextCursor, null);
+  assert.equal(filteredPage.targets.length, 1);
+  assert.equal(filteredPage.targets[0].disposition, 'eligible');
+  assert.equal(sqlTexts.some(oldPreviewWrite), false);
+});
+
+test('G6: target pages equal the base pages for each filter and cursor on 2,500 targets in three files', async () => {
+  const targets = Array.from({ length: 2_500 }, (_, index) => {
+    const disposition =
+      index % 3 === 0 ? 'eligible' : index % 3 === 1 ? 'unchanged' : 'conflict';
+    const fieldName = index % 2 === 0 ? 'Homeroom' : 'Grade';
+    return {
+      ordinal: index,
+      userId: `u-${String(index).padStart(4, '0')}`,
+      userName: `User ${index}`,
+      primaryEmail: `u-${index}@example.org`,
+      observedAt: at,
+      disposition,
+      rows: [
+        {
+          schemaName: 'StudentInfo',
+          fieldName,
+          currentValue: 'A',
+          newValue: disposition === 'eligible' ? 'B' : 'A',
+          disposition,
+        },
+      ],
+    };
+  });
+  const summary = await seedValuePreview({ targets });
+  assert.deepEqual(
+    summary.targetFiles.map((file) => [file.ordinal, file.count]),
+    [
+      [0, 1000],
+      [1, 1000],
+      [2, 500],
+    ],
+  );
+  const wire = (target) => ({
+    userId: target.userId,
+    userName: target.userName,
+    primaryEmail: target.primaryEmail,
+    attribute: `attr:StudentInfo.${target.rows[0].fieldName}`,
+    currentValue: target.rows[0].currentValue,
+    newValue: target.rows[0].newValue,
+    disposition: target.disposition,
+    observedAt: target.observedAt,
+  });
+  for (const disposition of [null, 'eligible', 'unchanged', 'conflict']) {
+    const seen = [];
+    let cursor = null;
+    let pages = 0;
+    for (let guard = 0; guard < 20; guard += 1) {
+      const query = new URLSearchParams({ limit: '400' });
+      if (disposition !== null) query.set('disposition', disposition);
+      if (cursor !== null) query.set('cursor', cursor);
+      const answer = await get(
+        `/api/users/attribute-previews/${previewId}/targets?${query}`,
+      );
+      assert.equal(
+        answer.status,
+        200,
+        `${String(disposition)}: ${JSON.stringify(answer.body)}`,
+      );
+      const page = userAttributeTargetsPageSchema.parse(answer.body);
+      seen.push(...page.targets);
+      pages += 1;
+      cursor = page.nextCursor;
+      if (cursor === null) break;
+    }
+    assert.ok(pages > 1, `${String(disposition)} spans more than one page`);
+    assert.equal(cursor, null);
+    assert.deepEqual(
+      seen,
+      targets
+        .filter(
+          (target) =>
+            disposition === null || target.disposition === disposition,
+        )
+        .map(wire),
+      `${String(disposition)} rows`,
+    );
+  }
+  assert.equal(sqlTexts.some(oldPreviewWrite), false);
 });
 
 test('the targets page refuses a bad cursor, a bad ID, and a bad limit', async () => {
-  let reads = 0;
-  const fallback = routeRespond;
-  routeRespond = async (text) => {
-    if (text.includes('cc.read_user_attribute_preview_targets')) reads += 1;
-    return fallback(text);
-  };
+  await seedValuePreview();
   const cursor = await get(
     `/api/users/attribute-previews/${previewId}/targets?cursor=nope`,
   );
@@ -1114,27 +1303,41 @@ test('the targets page refuses a bad cursor, a bad ID, and a bad limit', async (
     `/api/users/attribute-previews/${previewId}/targets?limit=1001`,
   );
   assert.equal(limit.status, 400, JSON.stringify(limit.body));
-  assert.equal(reads, 0);
+  assert.equal(sqlTexts.length, 0);
 });
 
 test('a confirm answers the UAT receipt and a repeated confirm answers it again', async () => {
-  let confirmations = 0;
+  await seedValuePreview();
+  jobSettings = { googleBatchLimit: 25 };
+  let begins = 0;
+  let finishes = 0;
+  let createdJobId;
   const fallback = routeRespond;
   routeRespond = async (text, values) => {
-    if (text.includes('cc.confirm_user_attribute_preview')) {
-      confirmations += 1;
-      assert.equal(values[2], previewId);
-      assert.equal(values[3], digest);
-      assert.match(values[4], /^[0-9a-f-]{36}$/);
+    if (text.includes('cc.begin_user_value_confirm')) {
+      sqlTexts.push(text);
+      begins += 1;
       return {
         rows: [
           {
-            result: {
-              outcome: confirmations === 1 ? 'created' : 'existing',
-              receipt,
-            },
+            result:
+              begins === 1
+                ? { outcome: 'ready', generation: 1 }
+                : {
+                    outcome: 'existing',
+                    jobId: createdJobId,
+                    displayId: 'UAT-101',
+                  },
           },
         ],
+      };
+    }
+    if (text.includes('cc.finish_user_value_confirm')) {
+      sqlTexts.push(text);
+      finishes += 1;
+      createdJobId = String(values[3]);
+      return {
+        rows: [{ result: { outcome: 'finished', jobId: createdJobId } }],
       };
     }
     return fallback(text, values);
@@ -1145,23 +1348,132 @@ test('a confirm answers the UAT receipt and a repeated confirm answers it again'
     body,
   );
   assert.equal(first.status, 201, JSON.stringify(first.body));
-  assert.deepEqual(first.body, receipt);
+  const receipt = userAttributeJobReceiptSchema.parse(first.body);
+  assert.equal(receipt.status, 'accepted');
+  assert.equal(receipt.userCount, 1);
+  assert.equal(receipt.changeCount, 1);
+  assert.equal(receipt.displayId, 'UAT-101');
+  assert.equal(jobCreates.length, 1);
+  assert.equal(jobCreates[0].inTransaction, true);
+  assert.equal(jobLaunches.length, 1);
+  assert.equal(jobLaunches[0].inTransaction, false);
+  assert.equal(begins, 1);
+  assert.equal(finishes, 1);
+  const input = jobCreates[0].input;
+  assert.equal(input.type, 'userAttributeUpdate');
+  assert.equal(input.jobId, receipt.jobId);
+  assert.equal(input.jobId, userCategoryJobId(previewId));
+  assert.equal(input.targetCount, 1);
+  assert.deepEqual(input.options, {
+    source: 'selection',
+    changes: selectionPreview.changes,
+    etags: [{ schemaName: 'StudentInfo', etag }],
+    fields: [
+      {
+        schemaName: 'StudentInfo',
+        fieldName: 'Homeroom',
+        fieldType: 'STRING',
+        multiValued: false,
+      },
+    ],
+    roundSize: 25,
+    rowCount: 1,
+  });
+  assert.deepEqual(input.data, {
+    users: [
+      {
+        u1: {
+          primaryEmail: 'u1@example.org',
+          rows: [
+            {
+              schemaName: 'StudentInfo',
+              fieldName: 'Homeroom',
+              before: 'B11',
+              requested: 'B12',
+            },
+          ],
+        },
+      },
+    ],
+  });
+  assert.equal(sqlTexts.some(oldPreviewWrite), false);
+  const beginText = sqlTexts.find((text) =>
+    text.includes('cc.begin_user_value_confirm'),
+  );
+  assert.ok(beginText);
+  const confirmQueries = sqlTexts.filter((text) =>
+    text.includes('cc.begin_user_value_confirm'),
+  );
+  assert.equal(confirmQueries.length, 1);
+
   const again = await post(
     `/api/users/attribute-previews/${previewId}/confirm`,
     body,
   );
   assert.equal(again.status, 200, JSON.stringify(again.body));
   assert.deepEqual(again.body, receipt);
-  assert.deepEqual(checks, [
-    'users:write',
-    'users:bulk-actions',
-    'users:write',
-    'users:bulk-actions',
-  ]);
+  assert.equal(begins, 2);
+  assert.equal(finishes, 1);
+  assert.equal(jobCreates.length, 1);
+  assert.equal(jobLaunches.length, 1);
+});
+
+test('G11: two concurrent confirms create one job through the derived job ID', async () => {
+  await seedValuePreview();
+  jobSettings = { googleBatchLimit: 25 };
+  const fallback = routeRespond;
+  routeRespond = async (text, values) => {
+    if (text.includes('cc.begin_user_value_confirm')) {
+      const jobId = String(values[4]);
+      return {
+        rows: [
+          {
+            result: jobCreates.some((entry) => entry.input.jobId === jobId)
+              ? { outcome: 'existing', jobId, displayId: 'UAT-101' }
+              : { outcome: 'ready', generation: 1 },
+          },
+        ],
+      };
+    }
+    if (text.includes('cc.finish_user_value_confirm'))
+      return {
+        rows: [
+          {
+            result: { outcome: 'finished', jobId: String(values[3]) },
+          },
+        ],
+      };
+    return fallback(text, values);
+  };
+  const originalTransaction = service.database.transaction;
+  let tail = Promise.resolve();
+  service.database.transaction = (run) => {
+    const next = tail.then(() => originalTransaction(run));
+    tail = next.catch(() => undefined);
+    return next;
+  };
+  try {
+    const body = { manifestDigest: digest, acknowledged: true };
+    const [first, second] = await Promise.all([
+      post(`/api/users/attribute-previews/${previewId}/confirm`, body),
+      post(`/api/users/attribute-previews/${previewId}/confirm`, body),
+    ]);
+    assert.deepEqual(
+      [first.status, second.status].sort(),
+      [200, 201],
+      `${JSON.stringify(first.body)} ${JSON.stringify(second.body)}`,
+    );
+    assert.deepEqual(first.body, second.body);
+    assert.equal(jobCreates.length, 1);
+    assert.equal(jobCreates[0].input.jobId, userCategoryJobId(previewId));
+    assert.equal(jobCreates[0].input.jobId, first.body.jobId);
+  } finally {
+    service.database.transaction = originalTransaction;
+    routeRespond = fallback;
+  }
 });
 
 test('a confirm maps the frozen failures of B section 13', async () => {
-  const fallback = routeRespond;
   const cases = [
     ['category-changed', 409, { reason: 'category-changed' }],
     ['preview-conflict', 409, { reason: 'preview-conflict' }],
@@ -1172,39 +1484,98 @@ test('a confirm maps the frozen failures of B section 13', async () => {
     ['preview-expired', 410, { reason: 'preview-expired', expiresAt }],
   ];
   for (const [outcome, status, body] of cases) {
-    routeRespond = async (text, values) => {
-      if (text.includes('cc.confirm_user_attribute_preview'))
-        return {
-          rows: [
+    const id = randomUUID();
+    const targets =
+      outcome === 'preview-conflict'
+        ? [
             {
-              result:
-                outcome === 'preview-expired'
-                  ? { outcome, expiresAt }
-                  : { outcome },
+              ordinal: 0,
+              userId: 'u1',
+              userName: 'Alex Rivera',
+              primaryEmail: 'u1@example.org',
+              observedAt: at,
+              disposition: 'conflict',
+              rows: [
+                {
+                  schemaName: 'StudentInfo',
+                  fieldName: 'Homeroom',
+                  currentValue: 'B13',
+                  newValue: 'B12',
+                  disposition: 'conflict',
+                },
+              ],
             },
-          ],
-        };
-      return fallback(text, values);
-    };
-    const answer = await post(
-      `/api/users/attribute-previews/${previewId}/confirm`,
-      { manifestDigest: digest, acknowledged: true },
-    );
+          ]
+        : outcome === 'nothing-to-update'
+          ? [
+              {
+                ordinal: 0,
+                userId: 'u1',
+                userName: 'Alex Rivera',
+                primaryEmail: 'u1@example.org',
+                observedAt: at,
+                disposition: 'unchanged',
+                rows: [
+                  {
+                    schemaName: 'StudentInfo',
+                    fieldName: 'Homeroom',
+                    currentValue: 'B12',
+                    newValue: 'B12',
+                    disposition: 'unchanged',
+                  },
+                ],
+              },
+            ]
+          : undefined;
+    await seedValuePreview({
+      previewId: id,
+      targets,
+      permissionVersion: outcome === 'permission-changed' ? 2 : undefined,
+    });
+    const fallback = routeRespond;
+    if (
+      outcome === 'category-changed' ||
+      outcome === 'connection-changed' ||
+      outcome === 'preview-expired'
+    ) {
+      routeRespond = async (text, values) => {
+        if (text.includes('cc.begin_user_value_confirm'))
+          return {
+            rows: [
+              {
+                result:
+                  outcome === 'preview-expired'
+                    ? { outcome, expiresAt }
+                    : { outcome },
+              },
+            ],
+          };
+        return fallback(text, values);
+      };
+    }
+    const answer = await post(`/api/users/attribute-previews/${id}/confirm`, {
+      manifestDigest: outcome === 'preview-changed' ? '0'.repeat(64) : digest,
+      acknowledged: true,
+    });
+    routeRespond = fallback;
     assert.equal(
       answer.status,
       status,
       `${outcome}: ${JSON.stringify(answer.body)}`,
     );
     assert.deepEqual(answer.body, body, outcome);
+    assert.equal(jobCreates.length, 0, `${outcome} created a job`);
+    assert.equal(jobLaunches.length, 0, `${outcome} launched a job`);
   }
 });
 
 test('a selection confirm without users:bulk-actions answers 403 and creates no job', async () => {
+  await seedValuePreview();
   allowed = new Set(['users:write']);
-  let confirmations = 0;
+  let begins = 0;
   const fallback = routeRespond;
   routeRespond = async (text, values) => {
-    if (text.includes('cc.confirm_user_attribute_preview')) confirmations += 1;
+    if (text.includes('cc.begin_user_value_confirm')) begins += 1;
     return fallback(text, values);
   };
   const answer = await post(
@@ -1213,34 +1584,24 @@ test('a selection confirm without users:bulk-actions answers 403 and creates no 
   );
   assert.equal(answer.status, 403, JSON.stringify(answer.body));
   assert.deepEqual(checks, ['users:write', 'users:bulk-actions']);
-  assert.equal(confirmations, 0);
+  assert.equal(begins, 0);
+  assert.equal(jobCreates.length, 0);
 });
 
 test('an edit-list confirm needs users:write alone and answers its receipt', async () => {
+  await seedValuePreview({ source: 'edit-list', targets: undefined });
   allowed = new Set(['users:write']);
-  const fallback = routeRespond;
-  routeRespond = async (text, values) => {
-    if (text.includes('cc.read_user_attribute_preview'))
-      return {
-        rows: [
-          {
-            result: {
-              outcome: 'preview',
-              customerId: customer,
-              preview: editPreview,
-            },
-          },
-        ],
-      };
-    return fallback(text, values);
-  };
   const answer = await post(
     `/api/users/attribute-previews/${previewId}/confirm`,
     { manifestDigest: digest, acknowledged: true },
   );
   assert.equal(answer.status, 201, JSON.stringify(answer.body));
-  assert.deepEqual(answer.body, receipt);
+  const receipt = userAttributeJobReceiptSchema.parse(answer.body);
+  assert.equal(receipt.userCount, 1);
+  assert.equal(receipt.changeCount, 1);
   assert.deepEqual(checks, ['users:write']);
+  assert.equal(jobCreates[0].input.options.source, 'edit-list');
+  assert.deepEqual(jobCreates[0].input.options.changes, []);
 });
 
 test('a confirm body outside the contract answers 400', async () => {
@@ -1317,30 +1678,28 @@ test('a supported 2,500-edit body parses through the API body cap', async () => 
   routeRespond = async (text, values) => {
     if (text.includes('cc.read_user_attribute_preview_base'))
       return { rows: [{ result: wide }] };
-    if (text.includes('FROM cc.users'))
+    if (text.includes('SELECT user_id,primary_email,full_name FROM cc.users'))
       return {
         rows: Array.from({ length: 500 }, (_, index) => ({
           user_id: `user-${index}`,
           primary_email: `user-${index}@example.org`,
+          full_name: null,
         })),
       };
-    if (text.includes('cc.complete_user_attribute_preview'))
+    if (text.includes('SELECT user_id,custom_schemas FROM cc.users'))
       return {
-        rows: [
-          {
-            result: {
-              outcome: 'created',
-              preview: {
-                ...editPreview,
-                selected: 500,
-                eligible: 500,
-                unchanged: 0,
-                conflicts: 0,
-                manifestDigest: values[3],
-              },
+        rows: Array.from({ length: 500 }, (_, index) => ({
+          user_id: `user-${index}`,
+          custom_schemas: {
+            StudentInfo: {
+              Field0: 'y',
+              Field1: 'y',
+              Field2: 'y',
+              Field3: 'y',
+              Field4: 'y',
             },
           },
-        ],
+        })),
       };
     return fallback(text, values);
   };
@@ -1353,12 +1712,6 @@ test('a supported 2,500-edit body parses through the API body cap', async () => 
 });
 
 test('a text value outside the rule answers 422 with its label from either source', async () => {
-  let creates = 0;
-  const fallback = routeRespond;
-  routeRespond = async (text, values) => {
-    if (text.includes('cc.create_user_attribute_preview')) creates += 1;
-    return fallback(text, values);
-  };
   const values = ['', '   ', 'x'.repeat(501), '\u{1f600}'.repeat(501)];
   for (const value of values) {
     const selection = await post(
@@ -1395,7 +1748,7 @@ test('a text value outside the rule answers 422 with its label from either sourc
       message: 'Homeroom holds 1 to 500 characters.',
     });
   }
-  assert.equal(creates, 0);
+  assert.deepEqual(await previewFolders(), []);
 });
 
 test('an Add beyond the final list bound answers 422 with its label', async () => {
@@ -1403,7 +1756,6 @@ test('an Add beyond the final list bound answers 422 with its label', async () =
     value: `P${index}`,
   }));
   const fallback = routeRespond;
-  let creates = 0;
   routeRespond = async (text, values) => {
     if (text.includes('u.custom_schemas'))
       return {
@@ -1416,7 +1768,6 @@ test('an Add beyond the final list bound answers 422 with its label', async () =
           },
         ],
       };
-    if (text.includes('cc.create_user_attribute_preview')) creates += 1;
     return fallback(text, values);
   };
   const answer = await post(
@@ -1435,7 +1786,7 @@ test('an Add beyond the final list bound answers 422 with its label', async () =
     reason: 'invalid-value',
     message: 'Programs holds at most 150 values.',
   });
-  assert.equal(creates, 0);
+  assert.deepEqual(await previewFolders(), []);
 });
 
 test('both documented list shapes are accepted from either source', async () => {
@@ -1456,7 +1807,7 @@ test('both documented list shapes are accepted from either source', async () => 
     ]),
   );
   assert.equal(selection.status, 201, JSON.stringify(selection.body));
-  readUserValues = async () => ({ StudentInfo: { Programs: wide } });
+  storedValues.set('u1', { StudentInfo: { Programs: wide } });
   const edit = await post(
     '/api/users/attribute-previews',
     editBody([
@@ -1501,7 +1852,7 @@ test('an Add that reaches the supported final list is accepted from either sourc
     ]),
   );
   assert.equal(selection.status, 201, JSON.stringify(selection.body));
-  readUserValues = async () => ({ StudentInfo: { Programs: many } });
+  storedValues.set('u1', { StudentInfo: { Programs: many } });
   const edit = await post(
     '/api/users/attribute-previews',
     editBody([
@@ -1565,101 +1916,62 @@ test('a supported multi-value edit list of 600 edits passes the body cap', async
     `body measured ${Buffer.byteLength(body)} bytes`,
   );
   const fallback = routeRespond;
-  let appends = 0;
   routeRespond = async (text, values) => {
     if (text.includes('cc.read_user_attribute_preview_base'))
       return { rows: [{ result: wide }] };
-    if (text.includes('FROM cc.users'))
+    if (text.includes('SELECT user_id,primary_email,full_name FROM cc.users'))
       return {
         rows: values[1].map((userId) => ({
           user_id: userId,
           primary_email: `${userId}@example.org`,
+          full_name: null,
         })),
       };
-    if (text.includes('cc.create_user_attribute_preview'))
+    if (text.includes('SELECT user_id,custom_schemas FROM cc.users'))
       return {
-        rows: [
-          {
-            result: {
-              outcome: 'created',
-              previewId,
-              preview: {
-                ...editPreview,
-                selected: 300,
-                eligible: 300,
-                unchanged: 0,
-                conflicts: 0,
-                manifestDigest: null,
-              },
-            },
+        rows: values[1].map((userId) => ({
+          user_id: userId,
+          custom_schemas: {
+            StudentInfo: { Programs: baseline, Activities: baseline },
           },
-        ],
-      };
-    if (text.includes('cc.append_user_attribute_preview_targets')) {
-      appends += 1;
-      return { rows: [{ result: { outcome: 'stored', stored: 1 } }] };
-    }
-    if (text.includes('cc.complete_user_attribute_preview'))
-      return {
-        rows: [
-          {
-            result: {
-              outcome: 'created',
-              preview: {
-                ...editPreview,
-                selected: 300,
-                eligible: 300,
-                unchanged: 0,
-                conflicts: 0,
-                manifestDigest: values[3],
-              },
-            },
-          },
-        ],
+        })),
       };
     return fallback(text, values);
   };
-  readUserValues = async () => ({
-    StudentInfo: { Programs: baseline, Activities: baseline },
-  });
   const response = await fetch(`${origin}/api/users/attribute-previews`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body,
   });
   assert.equal(response.status, 201, await response.text());
-  assert.ok(appends > 1, `stored in ${appends} bounded batches`);
 });
 
 test('an edit list of 2,000 edits with 150 values of 100 characters passes the body cap', async () => {
   // Acceptance 2 of card K23b: the largest supported edit list measures about 59 MiB.
   const { body, baseline } = largeEditBody();
-  const { appends } = useLargePreviewMocks(baseline);
+  useLargePreviewMocks(baseline);
   const bytes = Buffer.byteLength(body);
   assert.ok(bytes > 58 * 1024 * 1024, `body measured ${bytes} bytes`);
   assert.ok(bytes < 60 * 1024 * 1024, `body measured ${bytes} bytes`);
   const answer = await declaredPost('/api/users/attribute-previews', body);
   assert.equal(answer.status, 201, answer.body);
-  assert.ok(appends() > 1, `stored in ${appends()} bounded batches`);
 });
 
 test('a declared body of exactly 64 MiB passes the body cap', async () => {
   const { body, baseline } = largeEditBody();
-  const { appends } = useLargePreviewMocks(baseline);
+  useLargePreviewMocks(baseline);
   const exact = paddedPreviewBody(body, PREVIEW_CAP);
   assert.equal(Buffer.byteLength(exact), PREVIEW_CAP);
   const answer = await declaredPost('/api/users/attribute-previews', exact);
   assert.equal(answer.status, 201, answer.body);
-  assert.ok(appends() > 1, `stored in ${appends()} bounded batches`);
 });
 
 test('a chunked body of exactly 64 MiB passes the body cap', async () => {
   const { body, baseline } = largeEditBody();
-  const { appends } = useLargePreviewMocks(baseline);
+  useLargePreviewMocks(baseline);
   const exact = paddedPreviewBody(body, PREVIEW_CAP);
   const answer = await chunkedPost('/api/users/attribute-previews', exact);
   assert.equal(answer.status, 201, answer.body);
-  assert.ok(appends() > 1, `stored in ${appends()} bounded batches`);
 });
 
 test('a declared body of 64 MiB and one byte answers 413 before the controller', async () => {
@@ -1713,7 +2025,8 @@ test('an edit list with escaped JSON values passes the body cap', async () => {
   }));
   const body = JSON.stringify({ edits });
   assert.ok(body.includes('\\"') && body.includes('\\\\'));
-  readUserValues = async () => ({ StudentInfo: { Programs: [escaped] } });
+  storedValues.set('u1', { StudentInfo: { Programs: [escaped] } });
+  storedValues.set('u2', { StudentInfo: { Programs: [escaped] } });
   const response = await fetch(`${origin}/api/users/attribute-previews`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },

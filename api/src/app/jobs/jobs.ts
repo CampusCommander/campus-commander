@@ -6,7 +6,6 @@ import {
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   isAuthorized,
@@ -1734,116 +1733,24 @@ export class Jobs {
   }
 
   /**
-   * Reconcile one `unknown` operation of a value job (design section 2.6). The route claims the
-   * read-back with a new attempt and starts one reconcile flow. An operation under a live read-back
-   * lease claims nothing, so it answers 202 without a second flow.
-   *
-   * The permission checks run in the order of the route: the job read before the job lookup, then
-   * the write permission of the operation kind (design section 6). A refused request claims
-   * nothing. Every other kind of job has no operation to reconcile, so it answers
-   * `operation-not-found`.
+   * Reconcile one `unknown` operation. A typed value job answers `operation-not-found` until slice
+   * 10 (design Q9, Ruling 9). The job read runs before the job lookup, so a caller without it
+   * learns nothing about the job.
    */
   async reconcile(
     session: SessionResponse,
     customerId: string,
     displayId: string,
-    operationNumber: number,
-    correlationId: string,
-    orchestration: JobServiceOrchestration,
+    _operationNumber: number,
+    _correlationId: string,
+    _orchestration: JobServiceOrchestration,
     authorize: ReconcileAuthorizer,
   ): Promise<JobOperation> {
     // The job read comes first, so a caller without it learns nothing about the job.
     await authorize('read');
     const job = await this.header(session, customerId, displayId);
     if (!job) throw new NotFoundException({ reason: 'job-not-found' });
-    const jobId = String(job['job_id']);
-    // A value job reads one Unknown user back with the masked read (design card K24, B section 7.3).
-    if (String(job['kind']) === 'user-attribute-update')
-      return this.reconcileValue(
-        customerId,
-        jobId,
-        displayId,
-        operationNumber,
-        correlationId,
-        orchestration,
-        authorize,
-        session,
-      );
-    // Only a value job reconciles an operation. Every other job answers operation-not-found (card
-    // B10a item 3).
     throw new NotFoundException({ reason: 'operation-not-found' });
-  }
-
-  /**
-   * The read-back of one Unknown operation of a value job (design card K24, B section 7.3). A value
-   * operation number counts the eligible users in ordinal order, and the operation reads exactly like
-   * a device operation, with the user ID in `deviceId` and the primary email in `serialNumber`. The
-   * requested and observed values stay null, because one value operation covers several attributes
-   * and the contract carries one string for each.
-   */
-  private async reconcileValue(
-    customerId: string,
-    jobId: string,
-    displayId: string,
-    operationNumber: number,
-    correlationId: string,
-    orchestration: JobServiceOrchestration,
-    authorize: ReconcileAuthorizer,
-    session: SessionResponse,
-  ): Promise<JobOperation> {
-    const row = (
-      await this.rows(
-        `SELECT t.user_id,t.primary_email,COALESCE(cu.org_unit_path,'/') AS org_unit_path,
-          t.outcome,t.outcome_reason,t.google_status,t.google_reason,t.verified_by,t.updated_at
-          FROM (SELECT o.*,row_number() OVER (ORDER BY o.ordinal) AS number
-            FROM cc.user_attribute_preview_targets o
-            JOIN cc.user_attribute_update_jobs u ON u.preview_id=o.preview_id
-            WHERE u.job_id=$4 AND o.disposition='eligible') t
-          JOIN cc.jobs j ON j.job_id=$4
-          LEFT JOIN cc.users cu ON cu.customer_id=j.customer_id AND cu.user_id=t.user_id
-          WHERE j.customer_id=$3 AND j.display_id=$5
-            AND cc.job_visible($1,$2,$3,j.requested_by) AND t.number=$6
-          LIMIT 1`,
-        [...this.actor(session), customerId, jobId, displayId, operationNumber],
-      )
-    )[0];
-    if (!row) throw new NotFoundException({ reason: 'operation-not-found' });
-    const operation = valueOperation(row, displayId, operationNumber);
-    // A value operation writes user attributes, so its read-back needs the user write action.
-    await authorize('value-write');
-    if (String(row['outcome']) !== 'unknown')
-      throw new ConflictException({ reason: 'operation-settled' });
-    const attempt = randomUUID();
-    const claimed = (
-      await this.rows(
-        'SELECT cc.claim_user_attribute_verification_one($1,$2,$3,$4) AS result',
-        [customerId, jobId, attempt, operationNumber],
-      )
-    )[0];
-    const result = claimed?.['result'];
-    const outcome =
-      result && typeof result === 'object' && 'outcome' in result
-        ? String(result.outcome)
-        : '';
-    // `waiting` keeps the 30-second rule of C11: the person reads again after the window. `busy`
-    // keeps a live read-back of another caller.
-    if (outcome === 'claimed') {
-      try {
-        await orchestration.startUserAttributeReconcile({
-          customerId,
-          jobId,
-          operationNumber,
-          verifyAttempt: attempt,
-          correlationId,
-        });
-      } catch {
-        // The claim expires after 120 seconds, so the person can try again.
-        throw new ServiceUnavailableException({
-          reason: 'reconcile-unavailable',
-        });
-      }
-    }
-    return operation;
   }
 
   /**

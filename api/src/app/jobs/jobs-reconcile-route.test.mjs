@@ -364,10 +364,6 @@ before(async () => {
             startedFlows.push(input);
             return 'execution';
           },
-          startUserAttributeReconcile: async (input) => {
-            startedFlows.push(input);
-            return 'execution';
-          },
         },
       },
     ],
@@ -623,75 +619,39 @@ test('the operations route answers 400 for a malformed cursor', async () => {
   assert.equal(db.calls.length, 0, 'The query schema refuses before any read.');
 });
 
-test('the reconcile route reads one value operation back with users:write', async () => {
+test('the reconcile route answers operation-not-found for a typed UAT job until slice 10', async () => {
   const db = valueReconcileDatabase();
   arrange(db, ['jobs:read', 'users:write']);
 
   const answer = await reconcile('UAT-002');
 
-  assert.equal(answer.status, 202);
-  // A value operation names its user in the device columns of the shared contract and keeps the
-  // requested and observed values null, because one operation covers several attributes.
-  assert.deepEqual(answer.body, {
-    operationId: 'UAT-002-1',
-    deviceId: 'user-1',
-    serialNumber: 'user-1@example.org',
-    orgUnitPath: '/Schools/A',
-    field: null,
-    operation: 'replace',
-    baselineValue: null,
-    requestedValue: null,
-    outcome: 'unknown',
-    outcomeReason: null,
-    googleStatus: null,
-    googleReason: null,
-    observedValue: null,
-    verifiedBy: null,
-    commandId: null,
-    commandState: null,
-    commandExpiresAt: null,
-    commandExecutedAt: null,
-    updatedAt: '2026-10-21T12:00:00.000Z',
-  });
-  // R10: the actual HTTP body satisfies the shared operation contract, so no empty OrgUnit path and
-  // no missing timestamp leaves the route.
-  assert.doesNotThrow(() => jobOperationSchema.parse(answer.body));
-  // The real projection supplies both fields, so the route never invents them.
-  const [text] = db.calls.find(([sql]) =>
-    sql.includes('FROM cc.user_attribute_preview_targets'),
-  );
-  assert.match(text, /COALESCE\(cu\.org_unit_path,'\/'\) AS org_unit_path/);
-  assert.match(text, /t\.updated_at/);
+  assert.equal(answer.status, 404);
+  assert.deepEqual(answer.body, { reason: 'operation-not-found' });
   assert.equal(
-    valueClaimCount(db),
-    1,
-    'The accepted request claims the read-back.',
+    db.calls.some(([sql]) =>
+      sql.includes('FROM cc.user_attribute_preview_targets'),
+    ),
+    false,
   );
-  assert.equal(startedFlows.length, 1, 'The accepted request starts one flow.');
-  const [flow] = startedFlows;
-  assert.equal(flow.customerId, CUSTOMER);
-  assert.equal(flow.jobId, JOB_ID);
-  assert.equal(flow.operationNumber, 1);
-  assert.match(flow.verifyAttempt, /^[0-9a-f-]{36}$/);
-  assert.equal(flow.correlationId, answer.correlationId);
-  // The value read-back never calls the device flow.
+  assert.equal(valueClaimCount(db), 0);
+  assert.deepEqual(startedFlows, []);
 });
 
-test('the reconcile route answers 409 operation-settled for a settled value operation', async () => {
+test('the reconcile route answers operation-not-found for a settled typed UAT job', async () => {
   const db = valueReconcileDatabase({ row: { outcome: 'succeeded' } });
   arrange(db, ['jobs:read', 'users:write']);
 
   const answer = await reconcile('UAT-002');
 
-  assert.equal(answer.status, 409);
-  assert.deepEqual(answer.body, { reason: 'operation-settled' });
+  assert.equal(answer.status, 404);
+  assert.deepEqual(answer.body, { reason: 'operation-not-found' });
   assert.equal(valueClaimCount(db), 0);
   assert.deepEqual(startedFlows, []);
 });
 
-test('the reconcile route answers 403 without users:write and starts no value flow', async () => {
+test('the reconcile route answers 403 without jobs:read and starts no value flow', async () => {
   const db = valueReconcileDatabase();
-  arrange(db, ['jobs:read', 'devices:write']);
+  arrange(db, ['users:write']);
 
   const answer = await reconcile('UAT-002');
 
@@ -700,20 +660,26 @@ test('the reconcile route answers 403 without users:write and starts no value fl
   assert.deepEqual(startedFlows, []);
   assert.deepEqual(
     auditEvents.map((entry) => [entry[0], entry[3]]),
-    [['access-denied', 'users:write']],
+    [['access-denied', 'jobs:read']],
+  );
+  assert.equal(
+    db.calls.some(([sql]) =>
+      sql.includes('p.display_name AS requested_by_name'),
+    ),
+    false,
   );
 });
 
-test('the reconcile route answers 202 inside the 30-second window and starts no flow', async () => {
-  const db = valueReconcileDatabase({ claim: 'waiting' });
-  arrange(db, ['jobs:read', 'users:write']);
+test('the reconcile route answers operation-not-found for a typed UAT job with only jobs:read', async () => {
+  const db = valueReconcileDatabase();
+  arrange(db, ['jobs:read']);
 
   const answer = await reconcile('UAT-002');
 
-  assert.equal(answer.status, 202);
-  assert.equal(answer.body.outcome, 'unknown');
-  assert.equal(valueClaimCount(db), 1);
-  assert.deepEqual(startedFlows, [], 'A row inside its window starts nothing.');
+  assert.equal(answer.status, 404);
+  assert.deepEqual(answer.body, { reason: 'operation-not-found' });
+  assert.equal(valueClaimCount(db), 0);
+  assert.deepEqual(startedFlows, []);
 });
 
 test('the reconcile route answers 404 for a value operation number the job does not hold', async () => {
