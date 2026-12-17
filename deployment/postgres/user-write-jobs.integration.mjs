@@ -1166,8 +1166,8 @@ export async function qualifyUserWriteJobs({
           r8bCat: { Homeroom: 'B10' },
         });
         await admin(
-          `UPDATE cc.users SET custom_schemas_changed_at=clock_timestamp()+interval '1 hour',
-            last_entity_sync=clock_timestamp()+interval '1 hour' WHERE customer_id=$1 AND user_id=$2`,
+          `UPDATE cc.users SET custom_schemas_changed_at=clock_timestamp()+interval '1 hour'
+            WHERE customer_id=$1 AND user_id=$2`,
           [customer, stale],
         );
         const job = await valueJob();
