@@ -313,22 +313,33 @@ test('an existing preview answers its receipt and plans nothing', async () => {
   const planner = plannerOf([]);
   const storage = storageOf();
   const jobStart = jobStartOf();
+  const reads = {
+    calls: [],
+    async readByJob(...args) {
+      this.calls.push(args);
+      return null;
+    },
+  };
   const result = await new DeviceWriteConfirm(
     database,
     planner,
     storage,
     jobStart,
     previews,
+    { reads },
   ).confirm(requestOf());
 
   assert.deepEqual(result, {
     receipt: receiptOf({ displayId: 'UPD-007' }),
     existing: true,
   });
+  assert.equal('schedule' in result.receipt, false);
   assert.deepEqual(planner.calls, []);
   assert.deepEqual(storage.discarded, []);
   assert.deepEqual(jobStart.calls.create, []);
   assert.deepEqual(database.steps, ['begin', 'commit']);
+  assert.equal(reads.calls.length, 1);
+  assert.equal(reads.calls[0][2], 'UPD-007');
   assert.equal(database.calls[0].values[3], devicePreviewJobId(previewId));
   assert.equal(database.calls[0].values[5], true, 'The digest matches.');
 });
@@ -1407,4 +1418,47 @@ test('a run-now confirmation answers no schedule key', async () => {
   assert.deepEqual(result.receipt, receiptOf());
   assert.equal(Object.hasOwn(result.receipt, 'schedule'), false);
   assert.equal(launched, 1);
+});
+
+test('a repeated Reboot confirmation without a schedule key answers its stored schedule', async () => {
+  const { previews } = await seededPreview([actionTargetOf(0, 'd1')], {
+    action: 'reboot',
+  });
+  const storedReceipt = receiptOf({ displayId: 'CMD-004' });
+  const database = databaseOf([
+    begin({ outcome: 'existing', receipt: storedReceipt }),
+  ]);
+  const calls = [];
+  const storedSchedule = {
+    scheduleId: '77777777-7777-4777-8777-777777777777',
+    displayId: 'SCH-009',
+  };
+  const result = await new DeviceWriteConfirm(
+    database,
+    plannerOf([]),
+    storageOf(),
+    jobStartOf(),
+    previews,
+    {
+      reads: {
+        async readByJob(sessionArg, customerId, displayId) {
+          calls.push({ session: sessionArg, customerId, displayId });
+          return storedSchedule;
+        },
+      },
+    },
+  ).confirm(requestOf());
+  assert.equal(result.existing, true);
+  assert.deepEqual(result.receipt, {
+    ...storedReceipt,
+    schedule: storedSchedule,
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].displayId, 'CMD-004');
+  assert.equal(calls[0].customerId, customer);
+  assert.deepEqual(database.steps, ['begin', 'commit']);
+  assert.equal(
+    database.calls.some((call) => call.text.includes('cc.create_job_schedule')),
+    false,
+  );
 });

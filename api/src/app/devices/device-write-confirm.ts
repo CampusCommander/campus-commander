@@ -24,8 +24,11 @@ import {
 import type { JobScheduleReads } from '../jobs/job-schedule-reads';
 import {
   assertScheduleAdmitted,
+  confirmationAttemptJobId,
   confirmScheduleAnswer,
   discardConfirmSchedule,
+  isJobFileExists,
+  MAX_CONFIRM_ATTEMPTS,
   resolveConfirmSchedule,
   scheduleConfirmDeps,
   scheduleFlowType,
@@ -130,6 +133,11 @@ export interface ConfirmWithinOptions {
   /** The files staged before this call, for `discardStaged` after a rollback. */
   staged?: PlannerStagedArtifact[];
   /**
+   * The candidate job ID of this confirmation attempt. Absent keeps the derived preview job ID;
+   * a retry after an orphan jobConfig file passes a later attempt (Ruling 5).
+   */
+  jobId?: string;
+  /**
    * The launch of a new-model job that this call created. It runs after the commit of the
    * confirmation transaction, because the jobConfig file and the Kestra start follow it.
    */
@@ -202,6 +210,14 @@ function previewSummaryValues(
     eligible: frozen.eligible,
     expiresAt: frozen.expiresAt,
   };
+}
+
+/** Internal signal: the candidate job ID holds an orphan jobConfig of a rolled-back attempt. */
+class ConfirmationOrphanError extends Error {
+  constructor(jobId: string) {
+    super(`The confirmation job ID holds an orphan jobConfig: ${jobId}`);
+    this.name = 'ConfirmationOrphanError';
+  }
 }
 
 function receiptOf(value: unknown): DeviceUpdateJobReceipt {
@@ -292,37 +308,60 @@ export class DeviceWriteConfirm {
     const frozen = await this.summaryOf(request);
     if (schedule !== undefined)
       assertScheduleAdmitted(scheduleFlowType(frozen.action), frozen.action);
-    const staged: PlannerStagedArtifact[] = [];
-    const pending: { launch?: () => Promise<void> } = {};
-    let uploaded: ScheduleUploadedFlow | undefined;
-    let confirmation: WriteConfirmation;
-    try {
-      confirmation = await this.database.transaction((client) =>
-        this.confirmWithin(client, request, frozen, {
-          staged,
-          schedule,
-          onScheduleUploaded: (flow) => {
-            uploaded = flow;
-          },
-          onCreated: (launch) => {
-            pending.launch = launch;
-          },
-        }),
-      );
-    } catch (error) {
-      for (const descriptor of staged)
-        await this.storage.discardStaged(descriptor).catch(() => undefined);
-      if (uploaded !== undefined)
-        await discardConfirmSchedule(await this.scheduleDeps(), uploaded);
-      // A schedule fault maps through the 11a refusals; a commit fault answers 503.
-      if (schedule !== undefined)
-        (await this.scheduleDeps()).schedules.translate(error);
-      throw error;
+    const baseJobId = devicePreviewJobId(request.previewId);
+    let confirmation: WriteConfirmation | undefined;
+    let pendingLaunch: (() => Promise<void>) | undefined;
+    for (let attempt = 0; confirmation === undefined; attempt += 1) {
+      const staged: PlannerStagedArtifact[] = [];
+      const pending: { launch?: () => Promise<void> } = {};
+      let uploaded: ScheduleUploadedFlow | undefined;
+      try {
+        confirmation = await this.database.transaction((client) =>
+          this.confirmWithin(client, request, frozen, {
+            staged,
+            schedule,
+            jobId: confirmationAttemptJobId(baseJobId, attempt),
+            onScheduleUploaded: (flow) => {
+              uploaded = flow;
+            },
+            onCreated: (launch) => {
+              pending.launch = launch;
+            },
+          }),
+        );
+        pendingLaunch = pending.launch;
+      } catch (error) {
+        const retryable =
+          error instanceof ConfirmationOrphanError || isJobFileExists(error);
+        if (retryable && attempt + 1 < MAX_CONFIRM_ATTEMPTS) continue;
+        for (const descriptor of staged)
+          await this.storage.discardStaged(descriptor).catch(() => undefined);
+        if (uploaded !== undefined)
+          await discardConfirmSchedule(await this.scheduleDeps(), uploaded);
+        if (error instanceof ConfirmationOrphanError)
+          throw new ServiceUnavailableException({
+            reason: 'job-store-unavailable',
+          });
+        // A schedule fault maps through the 11a refusals; a commit fault answers 503.
+        if (schedule !== undefined)
+          (await this.scheduleDeps()).schedules.translate(error);
+        if (retryable)
+          throw new ServiceUnavailableException({
+            reason: 'job-store-unavailable',
+          });
+        throw error;
+      }
     }
+    if (confirmation === undefined)
+      throw new ServiceUnavailableException({
+        reason: 'job-store-unavailable',
+      });
     // A failed file write or Kestra start answers as `JobStart` answers it: 503, and the row keeps
     // no execution (slice 5 ruling 7).
-    if (pending.launch) await pending.launch();
-    if (schedule !== undefined) {
+    if (pendingLaunch) await pendingLaunch();
+    // Ruling 6: a repeat answers the stored schedule independently of the request's schedule key;
+    // a job without a schedule answers no key.
+    if (schedule !== undefined || confirmation.existing) {
       const answer = await confirmScheduleAnswer(
         await this.scheduleReads(),
         { id: request.actorId, permissionVersion: request.permissionVersion },
@@ -339,7 +378,7 @@ export class DeviceWriteConfirm {
 
   /**
    * The steps of `confirm` on the caller's transaction client. The derived job ID fences one
-   * preview to one job (Ruling 4).
+   * preview to one job (Ruling 4). An orphan jobConfig moves the retry to a new job ID (Ruling 5).
    */
   async confirmWithin(
     client: PlannerQueryClient,
@@ -352,7 +391,7 @@ export class DeviceWriteConfirm {
     );
     if (schedule !== undefined)
       assertScheduleAdmitted(scheduleFlowType(frozen.action), frozen.action);
-    const jobId = devicePreviewJobId(request.previewId);
+    const jobId = options.jobId ?? devicePreviewJobId(request.previewId);
     const begun = await this.call(client, beginPreviewSql, [
       request.actorId,
       request.permissionVersion,
@@ -366,6 +405,7 @@ export class DeviceWriteConfirm {
     if (beginOutcome === 'existing')
       return { receipt: receiptOf(begun['receipt']), existing: true };
     if (beginOutcome !== 'ready') deviceWriteFunctionError(begun);
+    await this.rejectOrphanConfig(jobId, schedule === undefined);
     let rule: ResolvedJobScheduleBody | undefined;
     if (schedule !== undefined) {
       try {
@@ -590,6 +630,29 @@ export class DeviceWriteConfirm {
       });
     }
     return { receipt: receiptOf(finished['receipt']), existing: false };
+  }
+
+  /**
+   * Ruling 5: an unused job ID of a rolled-back confirmation keeps its jobConfig file. The retry
+   * moves to a new job ID instead of accepting the incompatible file. A run-now confirmation keeps
+   * its old fault answer when the store cannot be checked; a scheduled one answers 503.
+   */
+  private async rejectOrphanConfig(
+    jobId: string,
+    tolerateFault: boolean,
+  ): Promise<void> {
+    if (typeof this.jobStart.configExists !== 'function') return;
+    let exists: boolean;
+    try {
+      exists = await this.jobStart.configExists(jobId);
+    } catch (error) {
+      if (tolerateFault) return;
+      throw new ServiceUnavailableException(
+        { reason: 'job-store-unavailable' },
+        { cause: error },
+      );
+    }
+    if (exists) throw new ConfirmationOrphanError(jobId);
   }
 
   private async call(

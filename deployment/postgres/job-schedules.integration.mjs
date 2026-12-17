@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -2348,14 +2348,21 @@ export async function qualifyJobSchedules({
               startDate,
             },
           };
-          const jobId = devicePreviewJobId(previewId);
-          const rowsOf = async (table, key = 'job_id') =>
+          const baseJobId = devicePreviewJobId(previewId);
+          const rowsOf = async (table, key = 'job_id', id = baseJobId) =>
             (
               await adminRow(
                 `SELECT count(*)::int AS count FROM cc.${table} WHERE ${key}=$1`,
-                [jobId],
+                [id],
               )
             ).count;
+          const configOf = async (id) =>
+            JSON.parse(
+              await readFile(
+                join(artifactDirectory, 'jobs', id, 'jobConfig.json'),
+                'utf8',
+              ),
+            );
           const failed = await confirmations.confirm(request).then(
             () => null,
             (error) => error,
@@ -2365,13 +2372,9 @@ export async function qualifyJobSchedules({
             error: 'orchestration-unavailable',
           });
           assert.deepEqual(order, ['deployJobFlows', 'putScheduleFlow']);
+          assert.equal(await rowsOf('jobs'), 0, 'no job row after fault');
           assert.equal(
-            await rowsOf('jobs', 'job_id'),
-            0,
-            'no job row after fault',
-          );
-          assert.equal(
-            await rowsOf('job_schedules', 'job_id'),
+            await rowsOf('job_schedules'),
             0,
             'no schedule row after fault',
           );
@@ -2386,7 +2389,7 @@ export async function qualifyJobSchedules({
             'no preview link after fault',
           );
           assert.equal(
-            await rowsOf('job_executions', 'job_id'),
+            await rowsOf('job_executions'),
             0,
             'no execution started',
           );
@@ -2394,24 +2397,59 @@ export async function qualifyJobSchedules({
             await previews.summary(previewId),
             'the preview stays visible and unconfirmed',
           );
+          const orphanConfig = await configOf(baseJobId);
+          assert.equal(orphanConfig.jobId, baseJobId);
           const answer = await confirmations.confirm(request);
           assert.equal(answer.existing, false);
-          assert.equal(await rowsOf('jobs', 'job_id'), 1, 'one job row');
-          assert.equal(
-            await rowsOf('job_schedules', 'job_id'),
-            1,
-            'one schedule row',
+          const committedId = answer.receipt.jobId;
+          assert.notEqual(
+            committedId,
+            baseJobId,
+            'the retry creates a new job ID after the rollback',
           );
           assert.equal(
-            await rowsOf('job_executions', 'job_id'),
+            await rowsOf('jobs', 'job_id', committedId),
+            1,
+            'one job row under the new ID',
+          );
+          assert.equal(
+            await rowsOf('job_schedules', 'job_id', committedId),
+            1,
+            'one schedule row under the new ID',
+          );
+          assert.equal(
+            await rowsOf('jobs'),
+            0,
+            'no row holds the rolled-back job ID',
+          );
+          assert.equal(
+            (
+              await adminRow(
+                'SELECT count(*)::int AS count FROM cc.device_update_previews WHERE preview_id=$1 AND job_id=$2',
+                [previewId, committedId],
+              )
+            ).count,
+            1,
+            'the preview link names the committed job',
+          );
+          assert.equal(
+            await rowsOf('job_executions'),
+            0,
+            'the rolled-back job ID holds no execution',
+          );
+          assert.equal(
+            await rowsOf('job_executions', 'job_id', committedId),
             0,
             'a scheduled confirmation starts no execution',
           );
           assert.equal(executionStarts.length, 0);
           const job = await adminRow(
-            `SELECT kind, type, workflow, status, action, requested_by
+            `SELECT display_id, kind, type, workflow, status, action, requested_by,
+                    correlation_id,
+                    to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_on,
+                    target_count
                FROM cc.jobs WHERE job_id=$1`,
-            [jobId],
+            [committedId],
           );
           assert.equal(job.kind, 'device-command');
           assert.equal(job.type, 'deviceCommand');
@@ -2423,7 +2461,7 @@ export async function qualifyJobSchedules({
             `SELECT created_by, frequency, run_time::text AS run_time, timezone,
                     start_date::text AS start_date, enabled, kestra_flow_id
                FROM cc.job_schedules WHERE job_id=$1`,
-            [jobId],
+            [committedId],
           );
           assert.equal(schedule.created_by, actor);
           assert.equal(schedule.frequency, 'daily');
@@ -2433,13 +2471,26 @@ export async function qualifyJobSchedules({
           assert.equal(schedule.enabled, true);
           assert.match(schedule.kestra_flow_id, /^schedule-/);
           assert.match(answer.receipt.schedule?.displayId ?? '', /^SCH-\d+/);
+          assert.equal(answer.receipt.schedule?.job?.displayId, job.display_id);
+          const committedConfig = await configOf(committedId);
+          assert.equal(committedConfig.jobId, committedId);
+          assert.equal(committedConfig.createdBy, actor);
+          assert.equal(committedConfig.customerId, customerId);
+          assert.equal(committedConfig.type, 'deviceCommand');
+          assert.equal(committedConfig.options.action, 'reboot');
+          assert.equal(committedConfig.correlationId, job.correlation_id);
+          assert.equal(committedConfig.createdOn, job.created_on);
           assert.equal(
-            answer.receipt.schedule?.job?.displayId,
-            (
-              await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [
-                jobId,
-              ])
-            ).display_id,
+            Number(job.target_count),
+            committedConfig.data.devices.length,
+          );
+          assert.deepEqual(Object.keys(committedConfig.data.devices[0]), [
+            target.deviceId,
+          ]);
+          assert.deepEqual(
+            await configOf(baseJobId),
+            orphanConfig,
+            'the rolled-back jobConfig stays unchanged as an orphan',
           );
           assert.equal(
             (await previews.summary(previewId)) !== null &&
@@ -2450,7 +2501,7 @@ export async function qualifyJobSchedules({
             'deployJobFlows',
             'putScheduleFlow',
           ]);
-          jobs.push(jobId);
+          jobs.push(committedId);
         } finally {
           await rm(artifactDirectory, { recursive: true, force: true });
         }

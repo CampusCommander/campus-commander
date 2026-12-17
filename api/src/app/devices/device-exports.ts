@@ -21,6 +21,7 @@ import {
   type DeviceSelectionKey,
   type DeviceSyncState,
   type JobExportPurpose,
+  type JobScheduleBody,
   type SessionResponse,
 } from '@campus/application-contracts';
 import {
@@ -35,8 +36,11 @@ import {
 } from '../jobs/job-start';
 import type { JobScheduleReads } from '../jobs/job-schedule-reads';
 import {
+  confirmationAttemptJobId,
   confirmScheduleAnswer,
   discardConfirmSchedule,
+  isJobFileExists,
+  MAX_CONFIRM_ATTEMPTS,
   resolveConfirmSchedule,
   scheduleConfirmDeps,
   validateConfirmSchedule,
@@ -195,14 +199,14 @@ const EXPORT_JOB_NAMESPACE = Buffer.from(
 
 /**
  * Eng-lead ruling 3 (2026-12-13): the derived job ID of one scheduled export confirmation. The
- * identity holds the signed-in person, the customer, the frozen selection version, and the
- * request without its `schedule` key. A lost answer plus a retry derives the same job ID, so the
- * unique job row is the idempotence fence, as `devicePreviewJobId` fences one preview.
+ * identity holds the signed-in person, the customer, and the request without its `schedule` key.
+ * It holds no mutable selection state (review R2): selection changes never retarget a retained
+ * submission. A lost answer plus a retry derives the same job ID, so the unique job row is the
+ * idempotence fence, as `devicePreviewJobId` fences one preview.
  */
 export function scheduledExportJobId(
   actorId: string,
   customerId: string,
-  changedAt: string | null,
   input: DeviceExportRequest,
 ): string {
   const name = JSON.stringify([
@@ -210,7 +214,6 @@ export function scheduledExportJobId(
     customerId,
     input.gridId,
     input.tabId,
-    changedAt,
     input.purpose,
     input.format,
     input.sort.field,
@@ -378,7 +381,6 @@ export class DeviceExports {
     jobId: string,
     session: SessionResponse,
     customerId: string,
-    devicesLength: number,
   ): Promise<DeviceExportReceipt | null> {
     let row: Record<string, unknown> | undefined;
     try {
@@ -403,14 +405,49 @@ export class DeviceExports {
       throw new ServiceUnavailableException({
         reason: 'job-store-unavailable',
       });
+    // Review R3: the receipt counts of the first answer live in the jobConfig that committed with
+    // the job. A replay reports them even when the matching inventory later changes.
+    let omittedCount: unknown;
+    try {
+      const config = (await this.files.readJson(
+        jobConfigPath(jobId),
+        MAXIMUM_JOB_CONFIG_BYTES,
+      )) as { options?: { omittedCount?: unknown } };
+      omittedCount = config.options?.omittedCount;
+    } catch (error) {
+      throw new ServiceUnavailableException(
+        { reason: 'job-store-unavailable' },
+        { cause: error },
+      );
+    }
+    if (
+      typeof omittedCount !== 'number' ||
+      !Number.isInteger(omittedCount) ||
+      omittedCount < 0
+    )
+      throw new ServiceUnavailableException({
+        reason: 'job-store-unavailable',
+      });
     const receipt = deviceExportReceiptSchema.parse({
       jobId,
       displayId: row['display_id'],
       status: 'accepted',
       rows,
-      omittedCount: Math.max(0, devicesLength - rows),
+      omittedCount,
     });
     return await this.attachSchedule(receipt, session, customerId);
+  }
+
+  /** Whether a candidate job ID keeps an orphan jobConfig of a rolled-back confirmation. */
+  private async jobConfigExists(jobId: string): Promise<boolean> {
+    try {
+      return await this.files.exists(jobConfigPath(jobId));
+    } catch (error) {
+      throw new ServiceUnavailableException(
+        { reason: 'job-store-unavailable' },
+        { cause: error },
+      );
+    }
   }
 
   private async attachSchedule(
@@ -482,6 +519,7 @@ export class DeviceExports {
     input: DeviceExportRequest,
     correlationId: string,
     driveSubject: string | null,
+    includeOmittedCount = false,
   ): JobStartInput {
     const kept = result['devices'];
     if (!Array.isArray(kept) || kept.some((id) => typeof id !== 'string'))
@@ -499,6 +537,7 @@ export class DeviceExports {
         columns: input.columns,
         sort: { field: input.sort.field, direction: input.sort.direction },
         driveSubject,
+        ...(includeOmittedCount ? { omittedCount: receipt.omittedCount } : {}),
       },
       // The kept list is the frozen order of the job (design 5.1 and Ruling 5). The frame reads
       // one keyed object per item, so each device ID becomes its empty object in grid order.
@@ -535,6 +574,21 @@ export class DeviceExports {
     cookie?: string,
   ): Promise<{ receipt: DeviceExportReceipt; existing: boolean }> {
     const schedule = validateConfirmSchedule(input.schedule);
+    // Review R4: a committed scheduled receipt recovers before creation-only prerequisites
+    // (selection size and Sheet exchange), so their faults never hide the stored answer.
+    if (schedule !== undefined) {
+      const baseJobId = scheduledExportJobId(
+        session.identity.id,
+        current.customerId,
+        input,
+      );
+      const existing = await this.storedExport(
+        baseJobId,
+        session,
+        current.customerId,
+      );
+      if (existing) return { receipt: existing, existing: true };
+    }
     const { state, expiredAt } = await this.selection(session, {
       gridId: input.gridId,
       tabId: input.tabId,
@@ -607,89 +661,132 @@ export class DeviceExports {
       }
       return { receipt, existing: false };
     }
-    // Eng-lead ruling 3: a lost answer plus a retry derives the same job ID. The job row is the
-    // idempotence fence, so a repeat answers the stored job and its schedule with no second flow.
-    const jobId = scheduledExportJobId(
-      session.identity.id,
-      current.customerId,
-      state.changedAt ?? null,
-      input,
-    );
-    const existing = await this.storedExport(
-      jobId,
+    return await this.scheduledRequest(
       session,
-      current.customerId,
-      devices.length,
+      current,
+      input,
+      devices,
+      correlationId,
+      driveSubject,
+      schedule,
     );
-    if (existing) return { receipt: existing, existing: true };
+  }
+
+  /**
+   * Eng-lead ruling 3: a lost answer plus a retry derives the same base job ID. The job row is
+   * the idempotence fence, so a repeat answers the stored job and its schedule with no second
+   * flow. Ruling 5: a rolled-back attempt keeps its orphan jobConfig, so a retry moves to a new
+   * job ID instead of reusing an incompatible file.
+   */
+  private async scheduledRequest(
+    session: SessionResponse,
+    current: DeviceSyncState,
+    input: DeviceExportRequest,
+    devices: string[],
+    correlationId: string,
+    driveSubject: string | null,
+    schedule: JobScheduleBody,
+  ): Promise<{ receipt: DeviceExportReceipt; existing: boolean }> {
     if (typeof this.database.transaction !== 'function')
       throw new ServiceUnavailableException({
         reason: 'job-store-unavailable',
       });
     const deps = await this.scheduleDeps();
-    let uploaded: ScheduleUploadedFlow | undefined;
-    let receipt: DeviceExportReceipt | undefined;
-    try {
-      await this.database.transaction(async (client) => {
-        const rule = await resolveConfirmSchedule(
-          client,
-          session.identity,
-          schedule,
-        );
-        const result = await this.createExport(
-          client,
-          jobId,
-          session,
-          current,
-          input,
-          devices,
-          correlationId,
-          driveSubject,
-        );
-        if (result['outcome'] !== 'created') deviceExportFunctionError(result);
-        receipt = createAnswer.receipt(result);
-        const creation = creationOf(result, receipt);
-        const start = this.startOf(
-          result,
-          receipt,
-          session,
-          current,
-          input,
-          correlationId,
-          driveSubject,
-        );
-        // Ruling 4: the job row, the schedule row, the jobConfig file, and the three uploads
-        // commit together. No execution starts; the first run comes from the schedule trigger.
-        const written = await writeConfirmSchedule(
-          deps,
-          client,
-          creation,
-          start,
-          rule,
-        );
-        uploaded = written.uploaded;
-      });
-    } catch (error) {
-      await discardConfirmSchedule(deps, uploaded);
-      if (uniqueViolation(error)) {
-        const stored = await this.storedExport(
+    const baseJobId = scheduledExportJobId(
+      session.identity.id,
+      current.customerId,
+      input,
+    );
+    for (let attempt = 0; attempt < MAX_CONFIRM_ATTEMPTS; attempt += 1) {
+      const jobId = confirmationAttemptJobId(baseJobId, attempt);
+      if (attempt > 0) {
+        const existing = await this.storedExport(
           jobId,
           session,
           current.customerId,
-          devices.length,
         );
-        if (stored) return { receipt: stored, existing: true };
+        if (existing) return { receipt: existing, existing: true };
       }
-      deps.schedules.translate(error);
+      if (await this.jobConfigExists(jobId)) continue;
+      let uploaded: ScheduleUploadedFlow | undefined;
+      let receipt: DeviceExportReceipt | undefined;
+      try {
+        await this.database.transaction(async (client) => {
+          const rule = await resolveConfirmSchedule(
+            client,
+            session.identity,
+            schedule,
+          );
+          const result = await this.createExport(
+            client,
+            jobId,
+            session,
+            current,
+            input,
+            devices,
+            correlationId,
+            driveSubject,
+          );
+          if (result['outcome'] !== 'created')
+            deviceExportFunctionError(result);
+          receipt = createAnswer.receipt(result);
+          const creation = creationOf(result, receipt);
+          const start = this.startOf(
+            result,
+            receipt,
+            session,
+            current,
+            input,
+            correlationId,
+            driveSubject,
+            true,
+          );
+          // Ruling 4: the job row, the schedule row, the jobConfig file, and the three uploads
+          // commit together. No execution starts; the first run comes from the schedule trigger.
+          const written = await writeConfirmSchedule(
+            deps,
+            client,
+            creation,
+            start,
+            rule,
+          );
+          uploaded = written.uploaded;
+        });
+      } catch (error) {
+        await discardConfirmSchedule(deps, uploaded);
+        if (uniqueViolation(error)) {
+          const stored = await this.storedExport(
+            jobId,
+            session,
+            current.customerId,
+          );
+          if (stored) return { receipt: stored, existing: true };
+        }
+        const retryable = isJobFileExists(error);
+        if (retryable && attempt + 1 < MAX_CONFIRM_ATTEMPTS) continue;
+        deps.schedules.translate(error);
+        if (retryable)
+          throw new ServiceUnavailableException({
+            reason: 'job-store-unavailable',
+          });
+        throw error;
+      }
+      if (!receipt)
+        throw new ServiceUnavailableException({
+          reason: 'job-store-unavailable',
+        });
+      return {
+        receipt: await this.attachSchedule(
+          receipt,
+          session,
+          current.customerId,
+        ),
+        existing: false,
+      };
     }
-    if (!receipt)
-      throw new ServiceUnavailableException({
-        reason: 'job-store-unavailable',
-      });
-    return {
-      receipt: await this.attachSchedule(receipt, session, current.customerId),
-      existing: false,
-    };
+    throw new ServiceUnavailableException({
+      reason: 'job-store-unavailable',
+    });
   }
 
   /**

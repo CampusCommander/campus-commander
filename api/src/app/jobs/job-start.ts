@@ -430,6 +430,14 @@ export class JobStart {
   }
 
   /**
+   * Whether a jobConfig already exists at the job ID. A rolled-back confirmation keeps its file,
+   * so a retry moves to a new job ID instead of writing onto that orphan (slice 11c2 Ruling 5).
+   */
+  async configExists(jobId: string): Promise<boolean> {
+    return await (await this.store(this.location)).exists(jobConfigPath(jobId));
+  }
+
+  /**
    * The design 5.3 jobConfig object of one start. The capacity check and the write read this one
    * function, so the keys and the values never diverge.
    */

@@ -175,14 +175,31 @@ function memoryPreviewStore() {
   };
 }
 
-async function seededPreview() {
+const rebootTargets = [
+  {
+    ordinal: 0,
+    deviceId: 'd1',
+    serialNumber: 'SN-d1',
+    orgUnitPath: '/Schools/A',
+    observedStatus: 'ACTIVE',
+    observedAt: '2026-12-12T09:00:00.000Z',
+    disposition: 'eligible',
+    exclusionReason: null,
+  },
+];
+
+async function seededPreview(options = {}) {
   const previews = new DevicePreviewFiles(memoryPreviewStore());
+  const action = options.action ?? 'annotated-location';
+  const targets =
+    options.targets ??
+    (action === 'annotated-location' ? updateSummary : rebootTargets);
   const summary = previewFreezeSummary({
-    action: 'annotated-location',
-    actionVersion: 3,
+    action,
+    actionVersion: action === 'annotated-location' ? 3 : 1,
     deprovisionReason: null,
-    changes,
-    targets: updateSummary,
+    changes: action === 'annotated-location' ? changes : null,
+    targets,
     digest,
     displayId: 'PV-001',
     preparedAt: '2026-12-12T09:55:00.000Z',
@@ -193,7 +210,7 @@ async function seededPreview() {
     generation: 1,
     refreshJobId: null,
   });
-  await previews.write(previewId, updateSummary, summary);
+  await previews.write(previewId, targets, summary);
   return previews;
 }
 
@@ -263,10 +280,20 @@ function previewRoutes(overrides = {}) {
       [{ result: overrides.begin ?? { outcome: 'ready' } }],
     ],
     ['SELECT cc.job_settings', [{ result: { googleBatchLimit: 100 } }]],
-    ['SELECT cc.create_job(', [{ result: created }]],
+    [
+      'SELECT cc.create_job(',
+      (values) => [{ result: { ...created, jobId: values[3] } }],
+    ],
     [
       'cc.finish_device_preview_confirm',
-      [{ result: overrides.finish ?? { outcome: 'created', receipt } }],
+      (values) => [
+        {
+          result: overrides.finish ?? {
+            outcome: 'created',
+            receipt: { ...receipt, jobId: values[3] },
+          },
+        },
+      ],
     ],
     ['cc.create_job_schedule', [{ result: schedule }]],
     ['cc.lock_job_schedule_flow', [{ result: null }]],
@@ -322,14 +349,14 @@ function jobStartOf({ database, orchestration, store, order }) {
 
 function spyStore(order, options = {}) {
   const written = [];
-  let files = 0;
+  const files = new Map();
   return {
     written,
     async writeJson(path, value, maxBytes) {
       order?.push('writeConfig');
       if (options.failWrite) throw new Error('disk full');
-      files += 1;
-      if (options.existsAfterFirst && files > 1) throw new JobFileExistsError();
+      if (files.has(path)) throw new JobFileExistsError();
+      files.set(path, value);
       written.push({ path, value, maxBytes });
       return { path, sizeBytes: 1, sha256: 'b'.repeat(64) };
     },
@@ -339,11 +366,12 @@ function spyStore(order, options = {}) {
     async openRead() {
       throw new Error('The test opens no file.');
     },
-    async readJson() {
-      throw new Error('The test reads no file.');
+    async readJson(path) {
+      if (!files.has(path)) throw new Error('The test reads a missing file.');
+      return files.get(path);
     },
-    async exists() {
-      return false;
+    async exists(path) {
+      return files.has(path);
     },
   };
 }
@@ -857,12 +885,12 @@ test('a commit fault after a scheduled upload deletes the schedule flow once and
   assert.deepEqual(database.steps, ['begin', 'rollback', 'begin', 'commit']);
 });
 
-test('after a Kestra fault the same scheduled confirmation identity creates one job and keeps the rolled-back jobConfig file', async () => {
+test('after a Kestra fault the same scheduled confirmation identity creates a new job ID, writes its matching jobConfig, and keeps the former file', async () => {
   const order = [];
   const database = databaseOf(previewRoutes(), order);
   const orchestrationOptions = { failAt: 'putScheduleFlow' };
   const orchestration = orchestrationOf(order, orchestrationOptions);
-  const store = spyStore(order, { existsAfterFirst: true });
+  const store = spyStore(order);
   const jobStart = jobStartOf({ database, orchestration, store, order });
   const schedules = new JobSchedulesService(
     { deployment: { phase: 3 } },
@@ -908,12 +936,55 @@ test('after a Kestra fault the same scheduled confirmation identity creates one 
     1,
     'The rolled-back job ID keeps its one jobConfig file.',
   );
+  assert.equal(store.written[0].value.jobId, jobId);
+  const firstCorrelation = store.written[0].value.correlationId;
   orchestrationOptions.failAt = undefined;
   const second = await confirm();
+  const committedId = second.receipt.jobId;
   assert.equal(second.existing, false);
+  assert.notEqual(
+    committedId,
+    jobId,
+    'The retry creates a new job ID and leaves the former file as an orphan.',
+  );
   assert.deepEqual(second.receipt.schedule, scheduleAnswer('UPD-001'));
-  assert.deepEqual(database.steps, ['begin', 'rollback', 'begin', 'commit']);
-  assert.equal(store.written.length, 1, 'The kept file is not written again.');
+  assert.deepEqual(database.steps, [
+    'begin',
+    'rollback',
+    'begin',
+    'rollback',
+    'begin',
+    'commit',
+  ]);
+  assert.equal(store.written.length, 2);
+  assert.equal(store.written[0].path, `${jobId}/jobConfig.json`);
+  assert.equal(store.written[1].path, `${committedId}/jobConfig.json`);
+  assert.equal(await store.exists(`${jobId}/jobConfig.json`), true);
+  const createCalls = database.calls.filter((call) =>
+    call.text.includes('SELECT cc.create_job('),
+  );
+  assert.equal(createCalls.length, 2);
+  assert.equal(createCalls[0].values[3], jobId);
+  assert.equal(createCalls[1].values[3], committedId);
+  const config = store.written[1].value;
+  assert.equal(config.jobId, committedId);
+  assert.equal(config.customerId, customer);
+  assert.equal(config.createdBy, createCalls[1].values[0]);
+  assert.equal(config.correlationId, createCalls[1].values[8]);
+  assert.notEqual(config.correlationId, firstCorrelation);
+  assert.deepEqual(config.data.devices, [
+    {
+      d1: {
+        annotatedLocation: { before: 'Room 11', requested: 'Room 12' },
+      },
+    },
+    { d2: { notes: { before: null, requested: 'New note' } } },
+  ]);
+  assert.deepEqual(
+    store.written[0].value.data.devices,
+    config.data.devices,
+    'The orphan file keeps the rolled-back job targets.',
+  );
   assert.equal(
     orchestration.calls.filter((call) => call.name === 'putScheduleFlow')
       .length,
@@ -923,6 +994,90 @@ test('after a Kestra fault the same scheduled confirmation identity creates one 
     orchestration.calls.some((call) => call.name === 'startJobExecution'),
     false,
   );
+});
+
+test('a scheduled Reboot confirmation retry after a Kestra fault uses a new job ID and writes its matching jobConfig', async () => {
+  const order = [];
+  const database = databaseOf(previewRoutes(), order);
+  const orchestrationOptions = { failAt: 'putScheduleFlow' };
+  const orchestration = orchestrationOf(order, orchestrationOptions);
+  const store = spyStore(order);
+  const jobStart = jobStartOf({ database, orchestration, store, order });
+  const schedules = new JobSchedulesService(
+    { deployment: { phase: 3 } },
+    database,
+    undefined,
+    orchestration,
+  );
+  const previews = await seededPreview({ action: 'reboot' });
+  const request = {
+    actorId: actor,
+    permissionVersion: 4,
+    customerId: customer,
+    previewId,
+    manifestDigest: digest,
+    typedPhrase: null,
+    schedule: requestSchedule,
+  };
+  const confirm = () =>
+    new DeviceWriteConfirm(
+      database,
+      {
+        async planImport() {
+          throw new Error('No plan.');
+        },
+        async plan() {
+          throw new Error('No plan.');
+        },
+      },
+      {
+        async discardStaged() {
+          return true;
+        },
+      },
+      jobStart,
+      previews,
+      { schedule: { schedules, jobStart }, reads: fakeReads() },
+    ).confirm(request);
+  const first = await captureError(confirm);
+  assert.equal(first.getStatus(), 503);
+  assert.deepEqual(first.getResponse(), { error: 'orchestration-unavailable' });
+  assert.equal(store.written.length, 1);
+  assert.equal(store.written[0].value.type, 'deviceCommand');
+  assert.equal(store.written[0].value.options.action, 'reboot');
+  assert.deepEqual(store.written[0].value.data.devices, [{ d1: {} }]);
+  orchestrationOptions.failAt = undefined;
+  const second = await confirm();
+  const committedId = second.receipt.jobId;
+  assert.equal(second.existing, false);
+  assert.notEqual(committedId, jobId);
+  assert.deepEqual(second.receipt.schedule, scheduleAnswer('UPD-001'));
+  assert.deepEqual(database.steps, [
+    'begin',
+    'rollback',
+    'begin',
+    'rollback',
+    'begin',
+    'commit',
+  ]);
+  const createCalls = database.calls.filter((call) =>
+    call.text.includes('SELECT cc.create_job('),
+  );
+  assert.equal(createCalls.length, 2);
+  assert.equal(createCalls[0].values[3], jobId);
+  assert.equal(createCalls[1].values[3], committedId);
+  assert.equal(createCalls[1].values[4], 'deviceCommand');
+  assert.equal(createCalls[1].values[10], 'reboot');
+  assert.equal(store.written.length, 2);
+  const config = store.written[1].value;
+  assert.equal(store.written[1].path, `${committedId}/jobConfig.json`);
+  assert.equal(config.jobId, committedId);
+  assert.equal(config.createdBy, createCalls[1].values[0]);
+  assert.equal(config.correlationId, createCalls[1].values[8]);
+  assert.equal(config.type, 'deviceCommand');
+  assert.equal(config.options.action, 'reboot');
+  assert.deepEqual(config.data.devices, [{ d1: {} }]);
+  assert.equal(await store.exists(`${jobId}/jobConfig.json`), true);
 });
 
 test('a schedule SQL refusal in a scheduled confirmation maps to its 409 refusal and rolls back', async () => {
@@ -1062,5 +1217,123 @@ test('a repeated scheduled confirmation answers the stored job and schedule, wri
     ).length,
     0,
   );
+  assert.deepEqual(database.steps, ['begin', 'commit']);
+});
+
+test('a repeated scheduled update confirmation without a schedule key answers its stored schedule', async () => {
+  const order = [];
+  const existingReceipt = receiptOf({ displayId: 'UPD-007' });
+  const database = databaseOf(
+    previewRoutes({
+      begin: { outcome: 'existing', receipt: existingReceipt },
+    }),
+    order,
+  );
+  const orchestration = orchestrationOf(order);
+  const store = spyStore(order);
+  const jobStart = jobStartOf({ database, orchestration, store, order });
+  let created = 0;
+  const schedules = {
+    async createOnClient() {
+      created += 1;
+      throw new Error('A repeat creates no schedule.');
+    },
+    async discardUploaded() {
+      throw new Error('A repeat discards no flow.');
+    },
+    translate(error) {
+      throw error;
+    },
+  };
+  const reads = fakeReads((displayId) => scheduleAnswer(displayId));
+  const previews = await seededPreview();
+  const result = await new DeviceWriteConfirm(
+    database,
+    {
+      async planImport() {
+        throw new Error('No plan.');
+      },
+      async plan() {
+        throw new Error('No plan.');
+      },
+    },
+    {
+      async discardStaged() {
+        return true;
+      },
+    },
+    jobStart,
+    previews,
+    { schedule: { schedules, jobStart }, reads },
+  ).confirm({
+    actorId: actor,
+    permissionVersion: 4,
+    customerId: customer,
+    previewId,
+    manifestDigest: digest,
+    typedPhrase: null,
+  });
+  assert.equal(result.existing, true);
+  assert.deepEqual(result.receipt, {
+    ...existingReceipt,
+    schedule: scheduleAnswer('UPD-007'),
+  });
+  assert.equal(reads.calls.length, 1);
+  assert.equal(reads.calls[0].displayId, 'UPD-007');
+  assert.equal(created, 0);
+  assert.equal(store.written.length, 0);
+  assert.deepEqual(orchestration.calls, []);
+  assert.deepEqual(database.steps, ['begin', 'commit']);
+  assert.equal(
+    database.calls.some((call) => call.text.includes('cc.create_job_schedule')),
+    false,
+  );
+});
+
+test('a repeated run-now confirmation without a schedule answers no schedule key', async () => {
+  const order = [];
+  const existingReceipt = receiptOf({ displayId: 'UPD-008' });
+  const database = databaseOf(
+    previewRoutes({
+      begin: { outcome: 'existing', receipt: existingReceipt },
+    }),
+    order,
+  );
+  const orchestration = orchestrationOf(order);
+  const store = spyStore(order);
+  const jobStart = jobStartOf({ database, orchestration, store, order });
+  const reads = fakeReads(() => null);
+  const previews = await seededPreview();
+  const result = await new DeviceWriteConfirm(
+    database,
+    {
+      async planImport() {
+        throw new Error('No plan.');
+      },
+      async plan() {
+        throw new Error('No plan.');
+      },
+    },
+    {
+      async discardStaged() {
+        return true;
+      },
+    },
+    jobStart,
+    previews,
+    { reads },
+  ).confirm({
+    actorId: actor,
+    permissionVersion: 4,
+    customerId: customer,
+    previewId,
+    manifestDigest: digest,
+    typedPhrase: null,
+  });
+  assert.equal(result.existing, true);
+  assert.deepEqual(result.receipt, existingReceipt);
+  assert.equal('schedule' in result.receipt, false);
+  assert.equal(reads.calls.length, 1);
+  assert.equal(reads.calls[0].displayId, 'UPD-008');
   assert.deepEqual(database.steps, ['begin', 'commit']);
 });
