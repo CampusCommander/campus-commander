@@ -82,9 +82,8 @@ test('G1: stale parses only in a granted answer', () => {
 
 test('G1: a refresh job parses only with stale true', () => {
   assert.equal(
-    deviceOrgUnitTreeSchema.safeParse(
-      granted({ stale: false, refreshJobId }),
-    ).success,
+    deviceOrgUnitTreeSchema.safeParse(granted({ stale: false, refreshJobId }))
+      .success,
     false,
   );
   assert.equal(
@@ -108,9 +107,8 @@ test('the two existing refinements still apply', () => {
     false,
   );
   assert.equal(
-    deviceOrgUnitTreeSchema.safeParse(
-      granted({ failure: 'network-failure' }),
-    ).success,
+    deviceOrgUnitTreeSchema.safeParse(granted({ failure: 'network-failure' }))
+      .success,
     false,
   );
 });

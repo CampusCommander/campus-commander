@@ -222,9 +222,10 @@ test('G4 G6 G7 G10: marks the stale Destination field and describes it', async (
   );
   expect(ring).toContain('rgb(250, 188, 51)');
   // The Material control outline stays its base color under the stale ring.
-  await expect(
-    destination.locator('.mdc-notched-outline__leading'),
-  ).toHaveCSS('border-top-color', 'rgb(128, 134, 139)');
+  await expect(destination.locator('.mdc-notched-outline__leading')).toHaveCSS(
+    'border-top-color',
+    'rgb(128, 134, 139)',
+  );
 
   // One description element; the textarea and its suffix button both point at it.
   await expect(orgBlock.locator('#orgUnitPath-stale')).toHaveText(STALE_TEXT);
@@ -233,10 +234,7 @@ test('G4 G6 G7 G10: marks the stale Destination field and describes it', async (
     'aria-describedby',
     'orgUnitPath-stale',
   );
-  await expect(button).toHaveAttribute(
-    'aria-describedby',
-    'orgUnitPath-stale',
-  );
+  await expect(button).toHaveAttribute('aria-describedby', 'orgUnitPath-stale');
   await expect(button).toHaveAttribute(
     'aria-label',
     'Choose organization unit',
@@ -275,9 +273,7 @@ test('G4 G6 G7 G10: marks the stale Destination field and describes it', async (
   await expect(surface).toHaveCSS('line-height', '16px');
   await expect(surface).toHaveCSS('border-radius', '4px');
   await expect(surface).toHaveCSS('padding', '4px 8px');
-  expect(
-    (await new AxeBuilder({ page }).analyze()).violations,
-  ).toEqual([]);
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
 
   // The pointer leaves; keyboard focus inside the field shows the same tooltip.
   await page.mouse.move(0, 0);
@@ -306,9 +302,10 @@ test('G4 G6: draws the stale field and its dark tooltip in the dark theme', asyn
     (element) => getComputedStyle(element).boxShadow,
   );
   expect(ring).toContain('rgb(186, 159, 78)');
-  await expect(
-    destination.locator('.mdc-notched-outline__leading'),
-  ).toHaveCSS('border-top-color', 'rgb(154, 160, 166)');
+  await expect(destination.locator('.mdc-notched-outline__leading')).toHaveCSS(
+    'border-top-color',
+    'rgb(154, 160, 166)',
+  );
 
   await freezeFieldShimmer(page, 2200);
   await screenshot(page, 'org-unit-field-stale-dark.png');
@@ -371,7 +368,9 @@ test('G4 G6 G7: a current Destination field has no marker, description, or toolt
   await page.waitForTimeout(100);
   await expect(destination).not.toHaveClass(/cc-stale-field/);
   expect(
-    await destination.evaluate((element) => getComputedStyle(element).boxShadow),
+    await destination.evaluate(
+      (element) => getComputedStyle(element).boxShadow,
+    ),
   ).toBe('none');
   await screenshot(page, 'org-unit-field-current-dark.png');
 });

@@ -164,7 +164,9 @@ it('a failed re-read after the job keeps the shown tree and its marker', async (
   expect(request).toHaveBeenCalledTimes(2);
   expect(store.tree()).toEqual(shown);
   expect(store.stale()).toBe(true);
-  expect(store.message()).toBe('Google organization unit reads are unavailable.');
+  expect(store.message()).toBe(
+    'Google organization unit reads are unavailable.',
+  );
 });
 
 it('a failed first read reports its message and keeps no tree', async () => {
@@ -174,5 +176,7 @@ it('a failed first read reports its message and keeps no tree', async () => {
   expect(await store.load()).toBeNull();
   expect(store.tree()).toBeNull();
   expect(store.stale()).toBe(false);
-  expect(store.message()).toBe('Google organization unit reads are unavailable.');
+  expect(store.message()).toBe(
+    'Google organization unit reads are unavailable.',
+  );
 });
