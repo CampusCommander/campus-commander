@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import {
   awaitS15Completion,
@@ -8,6 +11,7 @@ import {
   createSeeder,
   noOpDispatchPassed,
   retryEvidence,
+  s9ForbiddenBatchBesideSuccess,
 } from './device-write-attacks.mjs';
 
 const customer = 'C0123456';
@@ -116,7 +120,7 @@ test('the result-file helper reads the final file of each batch in order', async
       return [
         {
           execution_id: 'exec-1',
-          folder_path: 'jobs/job-1/exec-1',
+          folder_path: 'job-1/exec-1',
         },
       ];
     if (text.includes('FROM cc.job_execution_batches'))
@@ -136,7 +140,14 @@ test('the result-file helper reads the final file of each batch in order', async
       read.push(locator);
       if (locator.endsWith('batchResults0.json')) return null;
       return {
-        success: [{ 'device-1': { quotaRetries: 2, transientRetries: 1 } }],
+        success: [
+          {
+            'device-1': {
+              annotatedLocation: 'Room 12',
+              observedAt: '2026-12-03T12:00:00.000Z',
+            },
+          },
+        ],
         failure: [],
       };
     },
@@ -159,10 +170,106 @@ test('the result-file helper reads the final file of each batch in order', async
   assert.deepEqual(files[1].file, {
     version: 1,
     sending: [],
-    items: [{ outcome: 'succeeded', quotaRetries: 2, transientRetries: 1 }],
+    items: [{ outcome: 'succeeded' }],
   });
   assert.match(migrator.queries[1].text, /FROM cc\.job_execution_batches/);
   assert.deepEqual(migrator.queries[1].values, ['exec-1']);
+});
+
+test('the result-file helper reads the job store path beneath jobs', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cc-result-files-'));
+  try {
+    const relative = 'job-1/exec-1/verifyApiData/batchResults0.json';
+    const folder = join(root, 'jobs', 'job-1', 'exec-1', 'verifyApiData');
+    await mkdir(folder, { recursive: true });
+    await writeFile(
+      join(root, 'jobs', relative),
+      JSON.stringify({
+        version: 1,
+        sending: [],
+        items: [{ outcome: 'succeeded' }],
+      }),
+    );
+    const db = createDb({
+      migrator: fakeMigrator((text) => {
+        if (text.includes('SELECT execution_id,folder_path'))
+          return [{ execution_id: 'exec-1', folder_path: 'job-1/exec-1' }];
+        if (text.includes('FROM cc.job_execution_batches'))
+          return [{ batch: 0, status: 'succeeded' }];
+        return [];
+      }),
+      customer,
+      operations: fakeOperations([]).route,
+      artifactsRoot: root,
+    });
+    const files = await db.resultFiles('job-1');
+    assert.equal(files.length, 1);
+    assert.equal(files[0].pointer, `jobs/${relative}`);
+    assert.deepEqual(files[0].file, {
+      version: 1,
+      sending: [],
+      items: [{ outcome: 'succeeded' }],
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('S9 accepts the forbidden batch in either arrival order', () => {
+  const operations = (forbiddenBatch, successBatch) => [
+    {
+      operation_number: 1,
+      batch: forbiddenBatch,
+      status: 'failed',
+      outcome_reason: 'forbidden',
+      google_status: 403,
+    },
+    {
+      operation_number: 2,
+      batch: successBatch,
+      status: 'succeeded',
+      outcome_reason: null,
+      google_status: 200,
+    },
+  ];
+  const batches = (forbiddenBatch, successBatch) => [
+    {
+      batch: forbiddenBatch,
+      status: 'succeeded',
+      succeeded: 0,
+      failed: 1,
+    },
+    {
+      batch: successBatch,
+      status: 'succeeded',
+      succeeded: 1,
+      failed: 0,
+    },
+  ];
+  assert.equal(
+    s9ForbiddenBatchBesideSuccess({
+      batches: batches(0, 1),
+      operations: operations(0, 1),
+    }),
+    true,
+  );
+  assert.equal(
+    s9ForbiddenBatchBesideSuccess({
+      batches: batches(1, 0),
+      operations: operations(1, 0),
+    }),
+    true,
+  );
+  assert.equal(
+    s9ForbiddenBatchBesideSuccess({
+      batches: [
+        { batch: 0, status: 'succeeded', succeeded: 1, failed: 1 },
+        { batch: 1, status: 'succeeded', succeeded: 0, failed: 0 },
+      ],
+      operations: operations(0, 0),
+    }),
+    false,
+  );
 });
 
 /** One batch row of the result-file read, with a pointer unless one is overridden. */
@@ -180,7 +287,7 @@ const resultRow = (overrides = {}) => ({
 const resultFile = (overrides = {}) => ({
   version: 1,
   sending: [],
-  items: [{ outcome: 'succeeded', quotaRetries: 2, transientRetries: 0 }],
+  items: [{ outcome: 'succeeded', observedAt: '2026-12-03T12:00:00.000Z' }],
   ...overrides,
 });
 
@@ -189,7 +296,7 @@ const resultDb = (rows, file) =>
   createDb({
     migrator: fakeMigrator((text) => {
       if (text.includes('SELECT execution_id,folder_path'))
-        return [{ execution_id: 'exec-1', folder_path: 'jobs/job-1/exec-1' }];
+        return [{ execution_id: 'exec-1', folder_path: 'job-1/exec-1' }];
       return rows;
     }),
     customer,
@@ -266,6 +373,20 @@ test('S16 sums retry counts from the final version of every batch', async () => 
     operations: 2,
     versions: [2],
   });
+});
+
+test('S16 reports unavailable when production result entries omit retry counters', async () => {
+  const db = resultDb([resultRow()], {
+    version: 1,
+    sending: [],
+    items: [{ outcome: 'succeeded', observedAt: '2026-12-03T12:00:00.000Z' }],
+  });
+  const files = await db.resultFiles('job-1');
+  const evidence = retryEvidence({ job: { status: 'completed' }, files });
+  assert.equal(evidence.status, 'unavailable');
+  assert.match(evidence.reason, /omits quotaRetries or transientRetries/);
+  assert.equal('quota' in evidence, false);
+  assert.equal('transient' in evidence, false);
 });
 
 test('S16 records unavailable evidence after the terminal wait fails', async () => {

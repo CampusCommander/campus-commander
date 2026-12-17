@@ -298,6 +298,12 @@ export async function startKestraFixture({
       }
       assert.fail('The second worker did not start.');
     },
+    async workerAuthorization() {
+      const token = (
+        await readFile(join(directory, 'secrets/worker-dispatch'), 'utf8')
+      ).trim();
+      return `Bearer ${token}`;
+    },
     rotateWorker,
     rotateKestraDispatch,
     restartWorker,
