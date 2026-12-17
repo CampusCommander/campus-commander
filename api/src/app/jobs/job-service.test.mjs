@@ -63,10 +63,6 @@ const orchestrationOf = (overrides = {}) => {
       'startDeviceUpdateReconcile',
       overrides.startDeviceUpdateReconcile,
     ),
-    startUserSchemaChange: call(
-      'startUserSchemaChange',
-      overrides.startUserSchemaChange,
-    ),
     startUserAttributeUpdate: call(
       'startUserAttributeUpdate',
       overrides.startUserAttributeUpdate,
@@ -110,7 +106,6 @@ const tickDatabase = (
   {
     publications = [],
     files = [],
-    schemaStarts = [],
     valueStarts = [],
     expire = () => [{ result: 0 }],
   } = {},
@@ -125,10 +120,6 @@ const tickDatabase = (
     [
       'SELECT cc.recover_device_file_jobs',
       () => [{ result: { failed: files } }],
-    ],
-    [
-      'SELECT cc.recover_user_schema_change_jobs',
-      () => [{ result: { starts: schemaStarts } }],
     ],
     [
       'SELECT cc.recover_user_attribute_jobs',
@@ -157,7 +148,6 @@ test('a tick runs the recovery, one admission, the batch steps, and the expiry p
   const at = (match) => statements.findIndex((text) => text.includes(match));
   const order = [
     'cc.recover_device_file_jobs',
-    'cc.recover_user_schema_change_jobs',
     'cc.recover_user_attribute_jobs',
     'cc.admit_device_update_job',
     'cc.recover_job_batches',
@@ -244,7 +234,7 @@ test('the recovery fails a lost export and a lost validation run', async () => {
   assert.deepEqual(orchestration.calls, []);
 });
 
-test('a failed file recovery never blocks the category recovery', async () => {
+test('a failed file recovery never blocks the value recovery (covers the removed category recovery)', async () => {
   const database = databaseOf([
     ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
     [
@@ -254,14 +244,20 @@ test('a failed file recovery never blocks the category recovery', async () => {
       },
     ],
     [
-      'SELECT cc.recover_user_schema_change_jobs',
-      () => [
-        { result: { starts: [admitted({ kind: 'user-schema-change' })] } },
-      ],
-    ],
-    [
       'SELECT cc.recover_user_attribute_jobs',
-      () => [{ result: { starts: [] } }],
+      () => [
+        {
+          result: {
+            starts: [
+              admitted({
+                jobId: OTHER_JOB,
+                kind: 'user-attribute-update',
+                dispatchToken: LEASE,
+              }),
+            ],
+          },
+        },
+      ],
     ],
     ['SELECT p.publication_id', () => []],
   ]);
@@ -272,12 +268,20 @@ test('a failed file recovery never blocks the category recovery', async () => {
     orchestration,
   });
   assert.equal(await service.recover(CUSTOMER), true);
-  assert.equal(orchestration.calls[0].name, 'startUserSchemaChange');
+  assert.deepEqual(
+    orchestration.calls.map((call) => [call.name, call.input.jobId]),
+    [['startUserAttributeUpdate', OTHER_JOB]],
+  );
+  assert.equal(
+    database.calls.some((call) =>
+      call.text.includes('cc.recover_user_schema_change_jobs'),
+    ),
+    false,
+  );
 });
 
-test('the recovery starts each category and value start with its own flow', async () => {
+test('the recovery starts each value start with its own flow', async () => {
   const database = tickDatabase({
-    schemaStarts: [admitted({ kind: 'user-schema-change' })],
     valueStarts: [
       admitted({
         jobId: OTHER_JOB,
@@ -295,10 +299,7 @@ test('the recovery starts each category and value start with its own flow', asyn
   assert.equal(await service.recover(CUSTOMER), true);
   assert.deepEqual(
     orchestration.calls.map((call) => [call.name, call.input.jobId]),
-    [
-      ['startUserSchemaChange', JOB],
-      ['startUserAttributeUpdate', OTHER_JOB],
-    ],
+    [['startUserAttributeUpdate', OTHER_JOB]],
   );
 });
 
@@ -540,7 +541,15 @@ test('a slow tick never delays the relay', async () => {
   });
   // One instance serves both calls, so the tick and the relay share the admission lock.
   const database = tickDatabase(
-    { schemaStarts: [admitted({ kind: 'user-schema-change' })] },
+    {
+      valueStarts: [
+        admitted({
+          jobId: OTHER_JOB,
+          kind: 'user-attribute-update',
+          dispatchToken: LEASE,
+        }),
+      ],
+    },
     [
       [
         'SELECT DISTINCT customer_id FROM cc.job_publications',
@@ -550,7 +559,7 @@ test('a slow tick never delays the relay', async () => {
     ],
   );
   const orchestration = orchestrationOf({
-    startUserSchemaChange: async () => {
+    startUserAttributeUpdate: async () => {
       enterStart();
       await starting;
       return 'execution-1';
@@ -565,9 +574,9 @@ test('a slow tick never delays the relay', async () => {
   });
   const tick = service.tick();
   try {
-    // The held category start owns the lock until it is released, and the relay shares no lock
+    // The held value start owns the lock until it is released, and the relay shares no lock
     // with it, so the relay completes while the start waits.
-    await within(entered, 2000, 'The tick reached the held category start.');
+    await within(entered, 2000, 'The tick reached the held value start.');
     assert.equal(
       await within(
         service.relay(),

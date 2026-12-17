@@ -1530,6 +1530,48 @@ test('G9: four runs end completed, completed-with-errors, failed, and cancelled'
   }
 });
 
+test('A1: finalize calls the executionFailure hook, else finishedFailure', async () => {
+  const cases = [
+    {
+      name: 'without hook',
+      add: {},
+      expected: 'request-failed',
+    },
+    {
+      name: 'with hook',
+      add: {
+        executionFailure(status, failure) {
+          assert.equal(status, 'failed');
+          assert.equal(failure.length, 2);
+          return 'name-in-use';
+        },
+      },
+      expected: 'name-in-use',
+    },
+  ];
+  for (const entry of cases) {
+    const run = await scenario({
+      items: [
+        echoItem(1, { fail: 'quota' }),
+        echoItem(2, { fail: 'not-found' }),
+      ],
+      batchSize: 2,
+      roundSize: 2,
+      add: entry.add,
+    });
+    const { executionId } = await beginRun(run);
+    await splitRun(run, executionId);
+    await batchCall(run, executionId, 'updateApiData', 0, 0);
+    await batchCall(run, executionId, 'updateEntityCache', 0, 0);
+    await finalizeRun(run, executionId);
+    assert.equal(
+      run.database.stateOf(executionId).failure,
+      entry.expected,
+      entry.name,
+    );
+  }
+});
+
 test('S3: finalize counts a batch with no final file as interrupted', async () => {
   const run = await scenario({
     items: [echoItem(1), echoItem(2)],

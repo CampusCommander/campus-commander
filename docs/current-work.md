@@ -1,6 +1,7 @@
 # Current work
 
 Updated: 2026-12-11. The active workflow is the [job execution redesign](#active-workflow-job-execution-redesign).
+The [feature map](feature-map.md) holds the status of every feature area and the v0 scope.
 
 ## Authorized now
 

@@ -72,6 +72,11 @@ export interface JobStartSession {
 export interface JobStartInput {
   /** The principal that creates the job. `cc.create_job` holds the authority check. */
   session: JobStartSession;
+  /**
+   * The job ID that the caller derives, for example the name-based UUID of a plan ID (slice 8a
+   * Ruling 8). Without it, `create` answers a random UUID as before.
+   */
+  jobId?: string;
   customerId: string;
   type: string;
   options: Record<string, unknown>;
@@ -162,6 +167,7 @@ const startInput = z.object({
       permissionVersion: z.number().int().min(1),
     }),
   }),
+  jobId: z.uuid().optional(),
   customerId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
   type: z.string().min(1).max(64),
   options: z.record(z.string(), z.unknown()),
@@ -279,7 +285,7 @@ export class JobStart {
     const workflow = this.workflows.get(parsed.type);
     if (workflow === undefined)
       throw new ConflictException({ reason: 'job-type-unavailable' });
-    const jobId = randomUUID();
+    const jobId = parsed.jobId ?? randomUUID();
     // The job row comes first, because a refused person writes no file (guard G9).
     const row = await this.createRow(
       client,

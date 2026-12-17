@@ -176,10 +176,26 @@ test('the production registry holds the sync, export, directory sync, and full s
       ['deviceExport', 'job_execution'],
       ['userSync', 'job_execution'],
       ['orgUnitSync', 'job_execution'],
+      ['userSchemaChange', 'job_execution'],
       ['deviceFullSync', 'job_execution'],
       ['userFullSync', 'job_execution'],
     ],
   );
+});
+
+test('A8: JobStart.create uses a chosen job ID and otherwise generates one', async () => {
+  const chosen = '44444444-4444-4444-8444-444444444444';
+  const withId = await start({ input: { jobId: chosen } });
+  const answer = await withId.service.start(withId.input);
+  assert.equal(answer.jobId, chosen);
+  assert.equal(withId.jobs.calls[0].values[3], chosen);
+  const generated = await start();
+  const other = await generated.service.start(generated.input);
+  assert.match(
+    other.jobId,
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+  );
+  assert.equal(generated.jobs.calls[0].values[3], other.jobId);
 });
 
 test('the registry is a list that one family module extends', async () => {

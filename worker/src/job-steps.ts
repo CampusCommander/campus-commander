@@ -3387,9 +3387,11 @@ export class JobStepFrame implements JobStepRunner {
     const failure =
       recorded !== undefined
         ? recorded
-        : definition.failureCode
-          ? definition.failureCode(file.status, file.failure)
-          : finishedFailure(file.status, file.failure);
+        : definition.executionFailure
+          ? definition.executionFailure(file.status, file.failure)
+          : definition.failureCode
+            ? definition.failureCode(file.status, file.failure)
+            : finishedFailure(file.status, file.failure);
     // The SQL function names the written status only when this call wrote the summary; the repeat
     // answer carries no status (040:667-672). The finish hook runs on the first success only.
     const answer = await this.state('cc.finalize_job_execution', [

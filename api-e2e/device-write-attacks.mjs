@@ -514,8 +514,7 @@ export function createDb({
     ).rows;
   const syncState = () =>
     row(
-      `SELECT failure,failure_requested_by,telemetry_failure,
-        telemetry_failure_requested_by,generation,device_count,observed_at,checked_at
+      `SELECT telemetry_failure,telemetry_failure_requested_by,generation,device_count,observed_at
        FROM cc.device_sync_state WHERE customer_id=$1`,
       [customer],
     );
@@ -2916,9 +2915,7 @@ async function runCatalog(context) {
     );
     const state = await db.syncState();
     rec.observe('syncState', {
-      failure: state.failure,
       telemetryFailure: state.telemetry_failure,
-      failureRequestedBy: state.failure_requested_by,
       telemetryFailureRequestedBy: state.telemetry_failure_requested_by,
     });
     rec.check(

@@ -14,12 +14,15 @@ const customerId = 'C0123456';
 const scratch = process.env['UM_SHOTS'] ?? 'dist/users-drill-through-shots';
 test.beforeAll(() => mkdirSync(scratch, { recursive: true }));
 
-const now = Date.now();
+const frozenNow = '2026-11-30T13:08:00.000Z';
+const now = Date.parse(frozenNow);
 const at = (hoursAgo: number) =>
   new Date(now - hoursAgo * 3_600_000).toISOString();
 const observedAt = at(2);
 /** A health check older than GOOGLE_HEALTH_FRESH_SECONDS, as frame 04 shows. */
 const staleCheckAt = at(48);
+
+test.use({ timezoneId: 'America/New_York' });
 
 /** The Platform Admin persona of the stored frames 01 to 08. */
 const grants = [
@@ -211,6 +214,7 @@ interface SignInOptions {
 }
 
 async function signIn(page: Page, options: SignInOptions = {}) {
+  await page.clock.setFixedTime(new Date(frozenNow));
   await installLiveStreams(page);
   await page.route('**/api/**', async (route) => {
     const request = route.request();
@@ -249,7 +253,7 @@ async function signIn(page: Page, options: SignInOptions = {}) {
             preferences: { theme: 'light', navigationCollapsed: false },
           },
           csrfToken: 'a'.repeat(64),
-          expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+          expiresAt: new Date(now + 3_600_000).toISOString(),
         },
       });
     if (path === '/api/users/sync') {
@@ -392,7 +396,7 @@ async function signIn(page: Page, options: SignInOptions = {}) {
       return route.fulfill({
         json: {
           status: 'ready',
-          observedAt: new Date().toISOString(),
+          observedAt: new Date(now).toISOString(),
           checks: [],
         },
       });

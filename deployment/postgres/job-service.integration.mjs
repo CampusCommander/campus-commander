@@ -97,12 +97,14 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
     ['devices:write', district],
     ['jobs:read', district],
     ['users:write', district],
+    ['users:schema-manage', district],
   ]);
   const ownerSession = session(owner, [
     { action: 'devices:read', scope: district },
     { action: 'devices:write', scope: district },
     { action: 'jobs:read', scope: district },
     { action: 'users:write', scope: district },
+    { action: 'users:schema-manage', scope: district },
   ]);
 
   // The real Redis of this check, with the application user's commands.
@@ -222,10 +224,6 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
   };
   const calls = [];
   const orchestration = {
-    startUserSchemaChange: async (input) => {
-      calls.push({ name: 'startUserSchemaChange', input });
-      return `execution-${randomUUID()}`;
-    },
     startUserAttributeUpdate: async (input) => {
       calls.push({ name: 'startUserAttributeUpdate', input });
       return `execution-${randomUUID()}`;
@@ -317,33 +315,41 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
     ]);
     return { jobId, displayId: row.display_id };
   };
-  /**
-   * One queued category job, as `cc.confirm_user_category_plan` writes it: one plan, one header,
-   * and one detail row. The admission of the job service starts its flow.
-   */
-  const categoryJob = async () => {
-    const planId = randomUUID();
-    await admin(
-      `INSERT INTO cc.user_category_plans(plan_id,customer_id,created_by,permission_version,
-        generation,action,schema_id,schema_name,base_etag,body,changes,limits,phrase,digest,expires_at)
-      VALUES($1,$2,$3,1,$4,'create-category',NULL,'b10a-schema',NULL,'{}','[]','{}',NULL,$5,
-        clock_timestamp()+interval '15 minutes')`,
-      [planId, customer, owner, generation, 'a'.repeat(64)],
-    );
+  /** One queued typeless import job, which the cancel request still accepts. */
+  const importJob = async () => {
     const jobId = randomUUID();
     const row = await adminRow(
-      `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,entity_type,status,
-        requested_by,generation,target_count,correlation_id)
-      VALUES($1,cc.job_display_id('CAT',nextval('cc.job_number_cat')),$2,'user-schema-change',
-        'devices','user','accepted',$3,$4,1,$5) RETURNING display_id`,
+      `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,generation,
+        target_count,correlation_id,created_at)
+      VALUES($1,cc.job_display_id('IMP',nextval('cc.job_number_imp')),$2,'device-import','rows','queued',$3,$4,
+        NULL,$5,clock_timestamp()) RETURNING display_id`,
       [jobId, customer, owner, generation, randomUUID()],
     );
-    await admin(
-      `INSERT INTO cc.user_schema_change_jobs(job_id,plan_id,confirmed_by,confirmer_permission_version)
-      VALUES($1,$2,$3,1)`,
-      [jobId, planId, owner],
-    );
     return { jobId, displayId: row.display_id };
+  };
+  /**
+   * One typed category job created through the job model (slice 8a). The legacy admission and the
+   * legacy batch start take no action on it.
+   */
+  const categoryJob = async () => {
+    const jobId = randomUUID();
+    const created = await result(
+      `SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS result`,
+      [
+        owner,
+        1,
+        customer,
+        jobId,
+        'userSchemaChange',
+        'job_execution',
+        1,
+        null,
+        randomUUID(),
+        null,
+        'create-category',
+      ],
+    );
+    return { jobId, displayId: created.displayId };
   };
   /**
    * The batch columns of one header, so its relay row carries a batch. The header holds the count
@@ -362,37 +368,32 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
     await quiet();
 
     await check(
-      'a queued category job takes admission, starts user_schema_change, and records the execution',
+      'a typed category job takes no legacy admission and starts no legacy category flow',
       async () => {
         const job = await categoryJob();
         assert.equal(await service.admit(customer), false);
-        const started = calls.find((call) => call.input.jobId === job.jobId);
-        assert.ok(started, JSON.stringify(calls));
-        assert.equal(started.name, 'startUserSchemaChange');
-        assert.equal(started.input.customerId, customer);
-        assert.match(String(started.input.dispatchToken), /^[0-9a-f-]{36}$/);
-        assert.equal((await jobRow(job.jobId)).status, 'running');
-        const detail = await adminRow(
-          'SELECT kestra_execution_id FROM cc.user_schema_change_jobs WHERE job_id=$1',
-          [job.jobId],
+        assert.equal(
+          calls.some((call) => call.input?.jobId === job.jobId),
+          false,
+          JSON.stringify(calls),
         );
-        assert.ok(
-          detail.kestra_execution_id,
-          'The start recorded its execution.',
-        );
+        assert.equal((await jobRow(job.jobId)).status, 'accepted');
+        assert.equal('startUserSchemaChange' in orchestration, false);
       },
     );
 
     await check(
-      'a tick starts an admitted category job and runs the batch steps and the expiry pass',
+      'a tick leaves a typed category job outside the legacy batch start',
       async () => {
         await quiet();
         const job = await categoryJob();
         await batchService().tick();
-        const started = calls.find((call) => call.input.jobId === job.jobId);
-        assert.ok(started, JSON.stringify(calls));
-        assert.equal(started.name, 'startUserSchemaChange');
-        assert.equal((await jobRow(job.jobId)).status, 'running');
+        assert.equal(
+          calls.some((call) => call.input?.jobId === job.jobId),
+          false,
+          JSON.stringify(calls),
+        );
+        assert.equal((await jobRow(job.jobId)).status, 'accepted');
       },
     );
 
@@ -529,10 +530,10 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
     );
 
     await check(
-      'a cancel request ends a queued refresh job as Cancelled with one audit row',
+      'a cancel request ends a queued import job as Cancelled with one audit row',
       async () => {
         await quiet();
-        const { displayId } = await refreshJob({ status: 'queued' });
+        const { displayId } = await importJob();
         const summary = await jobs.cancel(
           ownerSession,
           customer,
@@ -558,7 +559,7 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
       'a repeated cancel request writes no second audit row',
       async () => {
         await quiet();
-        const { displayId } = await refreshJob({ status: 'queued' });
+        const { displayId } = await importJob();
         await jobs.cancel(ownerSession, customer, displayId, randomUUID());
         await jobs.cancel(ownerSession, customer, displayId, randomUUID());
         const audit = await adminRow(

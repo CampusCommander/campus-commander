@@ -77,8 +77,8 @@ export async function qualifyDeviceWriteJobs({
         WHERE kind IN ('device-update','device-command','device-status') AND status='running'`,
       );
       await migrator.query(
-        `UPDATE cc.device_sync_state SET failure=NULL,failure_requested_by=NULL,
-          telemetry_failure=NULL,telemetry_failure_requested_by=NULL WHERE customer_id=$1`,
+        `UPDATE cc.device_sync_state SET telemetry_failure=NULL,
+          telemetry_failure_requested_by=NULL WHERE customer_id=$1`,
         [customer],
       );
     } catch {
@@ -188,15 +188,15 @@ export async function qualifyDeviceWriteJobs({
       ]);
     const resetSync = () =>
       migrator.query(
-        `UPDATE cc.device_sync_state SET failure=NULL,failure_requested_by=NULL,
-          telemetry_failure=NULL,telemetry_failure_requested_by=NULL WHERE customer_id=$1`,
+        `UPDATE cc.device_sync_state SET telemetry_failure=NULL,
+          telemetry_failure_requested_by=NULL WHERE customer_id=$1`,
         [customer],
       );
     const readAs = (actor, version = 1) =>
       result('SELECT cc.read_device_sync($1,$2) AS result', [actor, version]);
     const syncState = () =>
       adminRow(
-        `SELECT failure,failure_requested_by,telemetry_failure,telemetry_failure_requested_by
+        `SELECT telemetry_failure,telemetry_failure_requested_by
           FROM cc.device_sync_state WHERE customer_id=$1`,
         [customer],
       );
@@ -1525,15 +1525,11 @@ export async function qualifyDeviceWriteJobs({
         const stored = await syncState();
         assert.equal(stored.telemetry_failure, 'quota');
         assert.equal(stored.telemetry_failure_requested_by, other);
-        assert.equal(stored.failure, null);
-        assert.equal(stored.failure_requested_by, null);
         assert.equal((await readAs(reader)).telemetryFailure, null);
         assert.equal((await readAs(auditor)).telemetryFailure, 'quota');
         assert.equal((await readAs(other)).telemetryFailure, 'quota');
         await finishedFullSync(reader, { failure: 'network-failure' });
         const after = await syncState();
-        assert.equal(after.failure, null);
-        assert.equal(after.failure_requested_by, null);
         assert.equal(after.telemetry_failure, 'quota');
         assert.equal(after.telemetry_failure_requested_by, other);
         assert.equal((await readAs(reader)).failure, 'network-failure');
@@ -1544,28 +1540,6 @@ export async function qualifyDeviceWriteJobs({
         assert.equal((await readAs(reader)).telemetryFailure, null);
         assert.equal((await readAs(auditor)).telemetryFailure, 'quota');
         assert.equal((await readAs(other)).telemetryFailure, 'quota');
-      },
-    );
-
-    // Section 2.1: the expired sync names its actor. The retained failure keeps its own requester.
-
-    await check(
-      'the check constraints reject a failure without its requester',
-      async () => {
-        await rejects(
-          migrator.query(
-            "UPDATE cc.device_sync_state SET failure='quota' WHERE customer_id=$1",
-            [customer],
-          ),
-          '23514',
-        );
-        await rejects(
-          migrator.query(
-            'UPDATE cc.device_sync_state SET failure_requested_by=$2 WHERE customer_id=$1',
-            [customer, reader],
-          ),
-          '23514',
-        );
       },
     );
 
@@ -1870,8 +1844,8 @@ export async function qualifyDeviceWriteJobs({
             )
           ).count,
           sync: await adminRow(
-            `SELECT failure,failure_requested_by,telemetry_failure,
-              telemetry_failure_requested_by,generation,observed_at,device_count,checked_at
+            `SELECT telemetry_failure,telemetry_failure_requested_by,
+              generation,observed_at,device_count
               FROM cc.device_sync_state WHERE customer_id=$1`,
             [customer],
           ),
@@ -1896,8 +1870,8 @@ export async function qualifyDeviceWriteJobs({
         );
         assert.deepEqual(
           await adminRow(
-            `SELECT failure,failure_requested_by,telemetry_failure,
-              telemetry_failure_requested_by,generation,observed_at,device_count,checked_at
+            `SELECT telemetry_failure,telemetry_failure_requested_by,
+              generation,observed_at,device_count
               FROM cc.device_sync_state WHERE customer_id=$1`,
             [customer],
           ),

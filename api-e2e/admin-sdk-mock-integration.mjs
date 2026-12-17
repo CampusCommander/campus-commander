@@ -1223,35 +1223,37 @@ async function runAdminSdkMockIntegration({
       fields: [categoryField('ClubName')],
     },
   });
+  const createReceipt = await categoryJob(creation);
+  const confirmBody = {
+    digest: creation.digest,
+    acknowledged: true,
+  };
+  const replayed = await call(
+    `/api/users/attribute-categories/plans/${creation.planId}/confirm`,
+    {
+      method: 'POST',
+      headers: headers(),
+      body: confirmBody,
+    },
+  );
+  assert.equal(replayed.status, 200, replayed.text);
+  assert.equal(JSON.parse(replayed.text).jobId, createReceipt.jobId);
+  const storedPlan = await call(
+    `/api/users/attribute-categories/plans/${creation.planId}`,
+  );
+  assert.equal(storedPlan.status, 200, storedPlan.text);
+  assert.equal(JSON.parse(storedPlan.text).schemaName, schemaName);
   const createJob = await settledCategoryJob(
-    await categoryJob(creation),
+    createReceipt,
     'The category create',
   );
   // J4: the title takes the action, and the scope line takes the category display name.
+  // The category read assertions wait for slice 8c (Ruling 10).
   assert.equal(createJob.action, 'create-category', JSON.stringify(createJob));
-  assert.deepEqual(createJob.category, { scopeName: 'Club info' });
   const createDetail = JSON.parse(
     (await call(`/api/jobs/${createJob.displayId}`)).text,
   );
   assert.equal(createDetail.action, 'create-category');
-  assert.deepEqual(createDetail.category, {
-    scopeName: 'Club info',
-    previousName: null,
-    rows: [
-      {
-        change: 'added',
-        displayName: 'ClubName',
-        fieldType: 'STRING',
-        range: null,
-        holders: null,
-        previousName: null,
-        properties: [],
-        outcome: 'succeeded',
-      },
-    ],
-    total: 1,
-    nextCursor: null,
-  });
   const filtered = JSON.parse(
     (await call('/api/jobs?action=create-category&limit=50')).text,
   );
@@ -1291,28 +1293,12 @@ async function runAdminSdkMockIntegration({
     'The category edit',
   );
   // J4: the edit reads the new label, the rename row, and the kept attribute of CA state 07.
+  // The category read assertions wait for slice 8c (Ruling 10).
   assert.equal(editJob.action, 'edit-category', JSON.stringify(editJob));
-  assert.deepEqual(editJob.category, { scopeName: 'Club details' });
   const editDetail = JSON.parse(
     (await call(`/api/jobs/${editJob.displayId}`)).text,
   );
-  assert.equal(editDetail.category.scopeName, 'Club details');
-  assert.equal(editDetail.category.previousName, 'Club info');
-  // The edit moves the category label alone, so the table holds the rename row.
-  assert.deepEqual(editDetail.category.rows, [
-    {
-      change: 'rename',
-      displayName: 'Club details',
-      fieldType: null,
-      range: null,
-      holders: null,
-      previousName: 'Club info',
-      properties: [],
-      outcome: 'succeeded',
-    },
-  ]);
-  assert.equal(editDetail.category.total, 1);
-  assert.equal(editDetail.category.nextCursor, null);
+  assert.equal(editDetail.action, 'edit-category');
   const edited = await categoryOf(schemaName);
   assert.ok(edited, `The category read still lists ${schemaName}.`);
   assert.equal(edited.displayName, 'Club details');
@@ -1348,28 +1334,9 @@ async function runAdminSdkMockIntegration({
     'The category delete',
   );
   // J4: a delete keeps the cached category label as its scope, and its rows carry the removed
-  // attribute, its info type, and the holder count of the plan.
+  // attribute, its info type, and the holder count of the plan. The category read assertions wait
+  // for slice 8c (Ruling 10).
   assert.equal(deleteJob.action, 'delete-category', JSON.stringify(deleteJob));
-  assert.deepEqual(deleteJob.category, { scopeName: 'Club details' });
-  const deleteDetail = JSON.parse(
-    (await call(`/api/jobs/${deleteJob.displayId}`)).text,
-  );
-  assert.equal(deleteDetail.category.scopeName, 'Club details');
-  assert.equal(deleteDetail.category.previousName, null);
-  assert.deepEqual(deleteDetail.category.rows, [
-    {
-      change: 'removed',
-      displayName: 'ClubName',
-      fieldType: 'STRING',
-      range: null,
-      holders: edited.fields[0].holders,
-      previousName: null,
-      properties: [],
-      outcome: 'succeeded',
-    },
-  ]);
-  assert.equal(deleteDetail.category.total, 1);
-  assert.equal(deleteDetail.category.nextCursor, null);
   assert.equal(
     await categoryOf(schemaName),
     undefined,

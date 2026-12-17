@@ -160,7 +160,7 @@ Rejected alternative: two new families, `api/devices/wipes` and `api/devices/dep
 - The deadline sweeps then settle `unknown` with `not-observed` (`017:1858-1860`, `:2007-2009`). The job ends `needs-review` (`017:401`).
 - The row keeps `command_expires_at`, so the job detail shows Google's expiry (DEVICE-02, `docs/ui/patterns.md:218`).
 - Polls repeat every 60 minutes after six shorter waits (`017:1717-1727`). An offline device costs about 726 GET parts in 30 days.
-- Reboot keeps the rule of the first build. The owner chose "Signed off as built" for that build (`docs/current-work.md:8`).
+- Reboot keeps the rule of the first build. The owner chose "Signed off as built" for that build (`docs/current-work.md:9`).
 
 **`CANCELLED`** (D14, `record:105`).
 

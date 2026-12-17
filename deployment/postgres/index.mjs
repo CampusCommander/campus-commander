@@ -148,7 +148,9 @@ export async function loadMigrations() {
       '046-job-schedules',
       '046-full-sync-jobs',
       '047-job-execution-detail',
-      '048-directory-sync-jobs',
+      '048-user-write-jobs',
+      '049-sync-cleanup',
+      '052-directory-sync-jobs',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -285,31 +287,17 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.save_google_drive_settings(uuid,integer,text,text,uuid) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '016-device-inventory')) {
-      await client.query(`GRANT SELECT ON cc.devices, cc.device_sync_state, cc.entity_sync_jobs TO ${role};
+      await client.query(`GRANT SELECT ON cc.devices, cc.device_sync_state TO ${role};
         GRANT EXECUTE ON FUNCTION cc.entity_job_reader(uuid,integer,text),
         cc.read_device_sync(uuid,integer),
-        cc.request_device_sync(uuid,integer,text,integer,uuid,uuid),
-        cc.abandon_device_sync(uuid,integer,text,uuid,text),
-        cc.claim_device_sync(text,uuid,uuid),
-        cc.device_sync_lease(text,uuid,uuid),
-        cc.device_record(cc.devices,text),
         cc.upsert_devices(text,jsonb,timestamptz,text),
         cc.upsert_device_batteries(text,jsonb),
         cc.soft_delete_devices(${migrations.some(({ id }) => id === '023-device-removal-fence') ? 'text,jsonb,timestamptz' : 'text,jsonb'}),
         cc.read_device_records(text,jsonb),
-        cc.page_device_records(text,text,integer),
-        cc.page_last_removed_device_ids(text,text,integer),
-        cc.stage_devices(text,uuid,uuid,jsonb),
-        cc.stage_device_batteries(text,uuid,uuid,jsonb),
-        cc.finish_device_sync(text,uuid,uuid,text,text),
-        cc.create_entity_sync_job(uuid,integer,text,text,jsonb,integer,uuid,uuid),
-        cc.abandon_entity_sync_job(uuid,integer,text,uuid),
-        cc.read_entity_sync_batch(text,uuid,integer),
-        cc.finish_entity_sync_batch(text,uuid,integer,text) TO ${role}`);
+        cc.page_device_records(text,text,integer) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '017-jobs')) {
-      await client.query(`GRANT SELECT ON cc.jobs, cc.job_targets,
-        cc.job_activity_seen, cc.job_publications TO ${role};
+      await client.query(`GRANT SELECT ON cc.jobs, cc.job_activity_seen, cc.job_publications TO ${role};
         GRANT EXECUTE ON FUNCTION cc.job_visible(uuid,integer,text,uuid),
         cc.record_job_change(uuid,boolean,jsonb,jsonb,integer),
         cc.read_job_publications(text,integer),
@@ -317,8 +305,7 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.purge_jobs(text,integer),
         cc.job_reader(uuid,integer),
         cc.read_google_drive_access(uuid,integer),
-        cc.record_job_activity_seen(uuid,integer),
-        cc.job_cancel_requested(text,uuid) TO ${role}`);
+        cc.record_job_activity_seen(uuid,integer) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '017-device-write-jobs')) {
       await client.query(`GRANT SELECT ON cc.device_update_previews,
@@ -368,23 +355,14 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
     if (migrations.some(({ id }) => id === '020-user-sync')) {
       await client.query(`GRANT EXECUTE ON FUNCTION
         cc.user_sync_projection(text),
-        cc.request_user_sync(uuid,integer,text,integer,uuid,uuid),
-        cc.claim_user_sync(text,uuid,uuid),
-        cc.user_sync_lease(text,uuid,uuid),
-        cc.user_record(cc.users),
         cc.upsert_users(text,jsonb,timestamptz),
         cc.soft_delete_users(text,jsonb,timestamptz),
         cc.read_user_records(text,jsonb),
-        cc.page_user_records(text,text,integer),
-        cc.page_last_removed_user_ids(text,text,integer),
-        cc.stage_users(text,uuid,uuid,jsonb),
-        cc.finish_user_sync(text,uuid,uuid,text) TO ${role}`);
+        cc.page_user_records(text,text,integer) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '021-user-api')) {
       await client.query(`GRANT EXECUTE ON FUNCTION
-        cc.visible_user_sync(uuid,integer,text),
         cc.read_user_sync(uuid,integer),
-        cc.abandon_user_sync(uuid,integer,text,uuid,text),
         cc.read_user_attribute_categories(uuid,integer),
         cc.replace_user_attribute_categories(uuid,integer,text,jsonb,timestamptz),
         cc.user_read_credential(uuid,integer,text,integer),
@@ -540,12 +518,9 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         GRANT EXECUTE ON FUNCTION cc.asset_coverage(uuid,integer,text),
         cc.asset_covers_domain(uuid,integer,text),
         cc.access_connection(uuid,integer,text),
-        cc.publish_sync_org_units(text,text,uuid,uuid,jsonb,text),
         cc.org_unit_refresh_credential(uuid,integer,text,integer),
         cc.refresh_org_units(uuid,integer,text,integer,jsonb,text,uuid),
         cc.entity_read_scope(uuid,integer,text),
-        cc.reserve_sync_follow_up(text,text,uuid,uuid),
-        cc.abandon_sync_follow_up(text,text,uuid),
         cc.create_access_role(uuid,integer,text,text[],uuid),
         cc.save_access_role(uuid,integer,uuid,integer,text,text[],uuid),
         cc.delete_access_role(uuid,integer,uuid,integer,uuid),
@@ -609,7 +584,7 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.device_sync_projection(text),
         cc.user_sync_projection(text) TO ${role}`);
     }
-    if (migrations.some(({ id }) => id === '048-directory-sync-jobs')) {
+    if (migrations.some(({ id }) => id === '052-directory-sync-jobs')) {
       // Design 7.2. The worker applies one complete OrgUnit tree through the released publish. The
       // type row is data, so the runtime role holds no grant on `cc.job_type_kinds`.
       await client.query(`GRANT EXECUTE ON FUNCTION
@@ -668,6 +643,17 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.change_job_schedule(uuid,integer,text,text,uuid,text,smallint[],integer,text,smallint,text,time,text,date,date),
         cc.set_job_schedule_enabled(uuid,integer,text,text,boolean,uuid),
         cc.delete_job_schedule(uuid,integer,text,text,uuid) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '048-user-write-jobs')) {
+      // Design 6.2 steps 2b and 8 and Rulings 3 to 8. The runtime role applies one verified category
+      // item to the EntityCache and runs the two halves of the plan confirmation. The type row is
+      // data, so the runtime role holds no grant on `cc.job_type_kinds`, and every call is SECURITY
+      // DEFINER with the fixed search path.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.read_category_plan_base(uuid,integer),
+        cc.apply_user_category_job(text,uuid,integer,jsonb),
+        cc.begin_user_category_confirm(uuid,integer,text,integer,uuid,jsonb,boolean,boolean),
+        cc.finish_user_category_confirm(uuid,integer,text,uuid) TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);
