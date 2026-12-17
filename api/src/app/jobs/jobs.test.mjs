@@ -3359,29 +3359,27 @@ test('a typed UAT page reads its rows and outcomes from the job files like the o
       (values, text) => [headerRow(text, stored)],
     ],
     [
-      'FROM cc.users',
-      [
-        { user_id: 'user-a', full_name: 'Alice Example' },
-        { user_id: 'user-b', full_name: 'Bob Example' },
-        { user_id: 'user-c', full_name: null },
-      ],
-    ],
-    [
-      'FROM cc.user_attribute_categories',
-      [
-        {
-          schema_name: 'StudentInfo',
-          fields: [
-            { fieldName: 'Grade', displayName: 'Grade level' },
-            { fieldName: 'Homeroom', displayName: 'Home room' },
-            { fieldName: 'Nickname', displayName: 'Nickname label' },
-          ],
-        },
-        {
-          schema_name: 'StaffInfo',
-          fields: [{ fieldName: 'Department', displayName: 'Work department' }],
-        },
-      ],
+      'FROM unnest($2::int[]',
+      (values) => {
+        const names = new Map([
+          ['user-a', 'Alice Example'],
+          ['user-b', 'Bob Example'],
+          ['user-c', null],
+        ]);
+        const display = new Map([
+          ['StudentInfo.Grade', 'Grade level'],
+          ['StudentInfo.Homeroom', 'Home room'],
+          ['StudentInfo.Nickname', 'Nickname label'],
+          ['StaffInfo.Department', 'Work department'],
+        ]);
+        return values[1].map((ordinal, index) => ({
+          ordinal,
+          user_name: names.get(values[2][index]) ?? null,
+          display_name:
+            display.get(`${values[3][index]}.${values[4][index]}`) ??
+            values[4][index],
+        }));
+      },
     ],
   ]);
   const jobs = new Jobs(db, {
@@ -3473,8 +3471,7 @@ test('a typed UAT page reads its rows and outcomes from the job files like the o
   );
   assert.equal(
     batchReads.some(
-      (path) =>
-        path === batchPath(jobId, EXECUTION_ID, 'updateApiData', 0),
+      (path) => path === batchPath(jobId, EXECUTION_ID, 'updateApiData', 0),
     ),
     false,
     'a page from the cursor opens no batch file before it',
@@ -3491,7 +3488,10 @@ test('a typed UAT page reads its rows and outcomes from the job files like the o
     undefined,
     100,
   );
-  assert.deepEqual(failedPage.rows.map((row) => row.userId), ['user-b']);
+  assert.deepEqual(
+    failedPage.rows.map((row) => row.userId),
+    ['user-b'],
+  );
   assert.deepEqual(failedPage.totals, { all: 5, failed: 1 });
   assert.equal(failedPage.nextCursor, null);
   assert.deepEqual(failedPage.rows[0], expectedRows[2]);

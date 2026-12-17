@@ -15,30 +15,33 @@ import {
   maximumJobConfigBytes,
   maximumResultsFileBytes,
 } from './job-execution-reads';
-
 const VALUE_RESULT_STEP = 'verifyApiData';
 const VALUE_RECORDED_STEP = 'updateApiData';
 const VALUE_DATA_STEP = 'updateApiData';
 const attributeName = z.string().regex(/^[A-Za-z0-9_-]{1,200}$/);
-
 const categoryOptionsSchema = z.object({
   options: z.object({
     body: z.record(z.string(), z.unknown()).nullable(),
     changes: z.array(z.unknown()),
-    // The plan dictionary keeps an own `__proto__` key (user-category-plans.ts).
     fieldTypes: jsonDictionarySchema(z.string()),
-    previousName: z.string().nullable(), scopeName: z.string().min(1),
+    previousName: z.string().nullable(),
+    scopeName: z.string().min(1),
   }),
 });
-export type UserCategoryJobOptions = z.infer<typeof categoryOptionsSchema>['options'];
-export async function readUserCategoryJobOptions(store: JobFileStore, jobId: string): Promise<UserCategoryJobOptions> {
+export type UserCategoryJobOptions = z.infer<
+  typeof categoryOptionsSchema
+>['options'];
+export async function readUserCategoryJobOptions(
+  store: JobFileStore,
+  jobId: string,
+): Promise<UserCategoryJobOptions> {
   const parsed = categoryOptionsSchema.safeParse(
     await store.readJson(jobConfigPath(jobId), maximumJobConfigBytes),
   );
-  if (!parsed.success) throw new Error('The job config holds no category options.');
+  if (!parsed.success)
+    throw new Error('The job config holds no category options.');
   return parsed.data.options;
 }
-
 interface UserOutcome {
   outcome: JobBatchOutcome;
   failure: string | null;
@@ -51,16 +54,18 @@ const outcomeSchema = z.object({
   failure: z.string().optional(),
   googleReason: z.string().nullable().optional(),
 });
-const resultFileSchema = z.object({ success: z.array(z.unknown()), failure: z.array(z.unknown()) });
-
+const resultFileSchema = z.object({
+  success: z.array(z.unknown()),
+  failure: z.array(z.unknown()),
+});
 function singleEntry<T = unknown>(value: unknown, what: string): [string, T] {
   if (typeof value !== 'object' || value === null || Array.isArray(value))
     throw new Error(`The ${what} is not a JSON object.`);
   const entries = Object.entries(value as Record<string, unknown>);
-  if (entries.length !== 1) throw new Error(`The ${what} does not hold one key.`);
+  if (entries.length !== 1)
+    throw new Error(`The ${what} does not hold one key.`);
   return entries[0]! as [string, T];
 }
-
 function outcomeOf(value: unknown): UserOutcome {
   const entry = outcomeSchema.parse(value);
   let failure: string | null = null;
@@ -68,7 +73,7 @@ function outcomeOf(value: unknown): UserOutcome {
     failure =
       entry.error !== undefined && entry.error !== 'unknown'
         ? entry.error
-        : (entry.fallback ?? (entry.error ?? entry.failure) ?? null);
+        : (entry.fallback ?? entry.error ?? entry.failure ?? null);
     if (failure === null || failure.length === 0)
       throw new Error('The failed value result holds no failure code.');
   }
@@ -78,8 +83,10 @@ function outcomeOf(value: unknown): UserOutcome {
     googleReason: entry.googleReason ?? null,
   };
 }
-
-async function readOutcomes(store: JobFileStore, path: string): Promise<Map<string, UserOutcome>> {
+async function readOutcomes(
+  store: JobFileStore,
+  path: string,
+): Promise<Map<string, UserOutcome>> {
   const document = resultFileSchema.parse(
     await store.readJson(path, maximumResultsFileBytes),
   );
@@ -92,28 +99,50 @@ async function readOutcomes(store: JobFileStore, path: string): Promise<Map<stri
   }
   return outcomes;
 }
-
 const batchRowSchema = z.object({
   schemaName: attributeName,
   fieldName: attributeName,
   before: z.unknown().optional(),
   requested: z.unknown().optional(),
 });
-const batchUserSchema = z.object({ primaryEmail: z.string().min(1).max(254), rows: z.array(batchRowSchema) });
-const batchSchema = z.object({ batch: z.number().int().nonnegative(), users: z.array(jsonDictionarySchema(batchUserSchema)) });
-type BatchRow = { ordinal: number; userId: string; primaryEmail: string; schemaName: string; fieldName: string; before: unknown; requested: unknown };
-
-async function readBatchRows(store: JobFileStore, jobId: string, executionId: string, batch: number, batchSize: number): Promise<BatchRow[]> {
+const batchUserSchema = z.object({
+  primaryEmail: z.string().min(1).max(254),
+  rows: z.array(batchRowSchema),
+});
+const batchSchema = z.object({
+  batch: z.number().int().nonnegative(),
+  users: z.array(jsonDictionarySchema(batchUserSchema)),
+});
+type BatchRow = {
+  ordinal: number;
+  userId: string;
+  primaryEmail: string;
+  schemaName: string;
+  fieldName: string;
+  before: unknown;
+  requested: unknown;
+};
+async function readBatchRows(
+  store: JobFileStore,
+  jobId: string,
+  executionId: string,
+  batch: number,
+  batchSize: number,
+): Promise<BatchRow[]> {
   const document = batchSchema.parse(
     await store.readJson(
       batchPath(jobId, executionId, VALUE_DATA_STEP, batch),
       JOB_BATCH_INPUT_MAX_BYTES,
     ),
   );
-  if (document.batch !== batch) throw new Error('The batch file number does not match.');
+  if (document.batch !== batch)
+    throw new Error('The batch file number does not match.');
   const rows: BatchRow[] = [];
   for (const [index, item] of document.users.entries()) {
-    const [userId, user] = singleEntry<z.infer<typeof batchUserSchema>>(item, 'batch user');
+    const [userId, user] = singleEntry<z.infer<typeof batchUserSchema>>(
+      item,
+      'batch user',
+    );
     if (userId.length < 1 || userId.length > 128)
       throw new Error('The batch user ID is invalid.');
     const sorted = [...user.rows].sort((left, right) => {
@@ -134,29 +163,28 @@ async function readBatchRows(store: JobFileStore, jobId: string, executionId: st
   }
   return rows;
 }
-
 export interface UserAttributeRowsRead {
   readonly rows: Record<string, unknown>[];
   readonly totals: { readonly all: number; readonly failed: number };
 }
-
 export interface UserAttributeRowsInput {
   readonly jobId: string;
   readonly executionId: string | null;
   readonly targetCount: number;
   readonly view: 'all' | 'failed';
-  readonly after: { readonly ordinal: number; readonly schemaName: string; readonly fieldName: string } | null;
+  readonly after: {
+    readonly ordinal: number;
+    readonly schemaName: string;
+    readonly fieldName: string;
+  } | null;
   readonly pageSize: number;
 }
-
 const configUserSchema = z.object({ rows: z.array(z.unknown()) });
 const jobConfigSchema = z.object({
   batchSize: z.number().int().min(1).max(1000),
   options: z.object({ rowCount: z.number().int().nonnegative() }),
   data: z.object({ users: z.array(jsonDictionarySchema(configUserSchema)) }),
 });
-
-/** One typed UAT page from job and result files; a fault throws for the caller's 503. */
 export async function readUserAttributeRows(
   store: JobFileStore,
   input: UserAttributeRowsInput,
@@ -187,7 +215,8 @@ export async function readUserAttributeRows(
       batch,
     );
     let outcomes: Map<string, UserOutcome> | null = null;
-    if (await store.exists(resultPath)) outcomes = await readOutcomes(store, resultPath);
+    if (await store.exists(resultPath))
+      outcomes = await readOutcomes(store, resultPath);
     else {
       const recordedPath = batchResultsPath(
         input.jobId,
@@ -201,7 +230,8 @@ export async function readUserAttributeRows(
     outcomeMaps.push(outcomes);
     if (outcomes !== null)
       for (const [userId, outcome] of outcomes)
-        if (outcome.outcome === 'failed') failed += rowCountByUser.get(userId) ?? 0;
+        if (outcome.outcome === 'failed')
+          failed += rowCountByUser.get(userId) ?? 0;
   }
   const { after } = input;
   const startBatch =
@@ -211,7 +241,12 @@ export async function readUserAttributeRows(
   const rows: Record<string, unknown>[] = [];
   for (let batch = startBatch; batch < batchCount; batch += 1) {
     if (rows.length > input.pageSize) break;
-    const dataPath = batchPath(input.jobId, input.executionId, VALUE_DATA_STEP, batch);
+    const dataPath = batchPath(
+      input.jobId,
+      input.executionId,
+      VALUE_DATA_STEP,
+      batch,
+    );
     if (!(await store.exists(dataPath))) continue;
     const batchRows = await readBatchRows(
       store,

@@ -38,9 +38,7 @@ import { selectionRefreshStatus } from '../entity-kit/entity-selection-refresh';
 import { UsersService } from './users.service';
 
 const userIdSchema = z.string().min(1).max(128);
-const planIdSchema = z
-  .uuid()
-  .transform((value) => value.toLowerCase());
+const planIdSchema = z.uuid().transform((value) => value.toLowerCase());
 const previewIdSchema = z.uuid();
 /** The rows page of B section 10: a disposition filter, a cursor, and 1 to 1,000 rows. */
 const previewTargetsQuerySchema = z.strictObject({

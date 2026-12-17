@@ -649,7 +649,9 @@ export function executionJobSummary(
     type === 'userSchemaChange'
       ? categorySummaryOf({
           plan_scope_name:
-            Array.isArray(paths) && typeof paths[0] === 'string' ? paths[0] : null,
+            Array.isArray(paths) && typeof paths[0] === 'string'
+              ? paths[0]
+              : null,
         })
       : undefined;
   return jobSummarySchema.parse({
@@ -1736,7 +1738,8 @@ export class Jobs {
         jobId: String(job['job_id']),
         executionId:
           job['execution_id'] == null ? null : String(job['execution_id']),
-        targetCount: job['target_count'] == null ? 0 : Number(job['target_count']),
+        targetCount:
+          job['target_count'] == null ? 0 : Number(job['target_count']),
         view,
         after,
         pageSize,
@@ -1759,55 +1762,33 @@ export class Jobs {
         totals,
         nextCursor: null,
       });
-    const userIds = [...new Set(page.map((row) => String(row['user_id'])))];
-    const schemaNames = [
-      ...new Set(page.map((row) => String(row['schema_name']))),
-    ];
-    const [users, categories] = await Promise.all([
-      this.rows(
-        `SELECT user_id, full_name FROM cc.users
-          WHERE customer_id=$1 AND user_id = ANY($2::text[])`,
-        [customerId, userIds],
-      ),
-      this.rows(
-        `SELECT schema_name, fields FROM cc.user_attribute_categories
-          WHERE customer_id=$1 AND schema_name = ANY($2::text[])`,
-        [customerId, schemaNames],
-      ),
-    ]);
-    const userNames = new Map(
-      users.map((row) => [
-        String(row['user_id']),
-        row['full_name'] == null ? null : String(row['full_name']),
-      ]),
+    const details = await this.rows(
+      `SELECT p.ordinal, u.full_name AS user_name,
+        COALESCE(
+          (SELECT f->>'displayName' FROM jsonb_array_elements(c.fields) f
+            WHERE f->>'fieldName'=p.field_name LIMIT 1),
+          p.field_name
+        ) AS display_name
+      FROM unnest($2::int[],$3::text[],$4::text[],$5::text[]) AS p(ordinal,user_id,schema_name,field_name)
+      LEFT JOIN cc.users u ON u.customer_id=$1 AND u.user_id=p.user_id
+      LEFT JOIN cc.user_attribute_categories c ON c.customer_id=$1 AND c.schema_name=p.schema_name
+      ORDER BY p.ordinal, p.schema_name, p.field_name`,
+      [
+        customerId,
+        page.map((row) => Number(row['ordinal'])),
+        page.map((row) => String(row['user_id'])),
+        page.map((row) => String(row['schema_name'])),
+        page.map((row) => String(row['field_name'])),
+      ],
     );
-    const displayNames = new Map<string, string>();
-    for (const category of categories) {
-      if (!Array.isArray(category['fields'])) continue;
-      const schemaName = String(category['schema_name']);
-      for (const field of category['fields'] as unknown[]) {
-        if (typeof field !== 'object' || field === null) continue;
-        const record = field as Record<string, unknown>;
-        if (
-          typeof record['fieldName'] === 'string' &&
-          typeof record['displayName'] === 'string'
-        )
-          displayNames.set(
-            `${schemaName}\u0000${record['fieldName']}`,
-            record['displayName'],
-          );
-      }
-    }
-    const rows = page.map((row) => {
-      const schemaName = String(row['schema_name']);
-      const fieldName = String(row['field_name']);
-      return attributeRow({
+    const rows = page.map((row, index) =>
+      attributeRow({
         ...row,
-        user_name: userNames.get(String(row['user_id'])) ?? null,
+        user_name: details[index]?.['user_name'] ?? null,
         display_name:
-          displayNames.get(`${schemaName}\u0000${fieldName}`) ?? fieldName,
-      });
-    });
+          details[index]?.['display_name'] ?? String(row['field_name']),
+      }),
+    );
     return jobAttributeRowsPageSchema.parse({
       rows,
       totals,

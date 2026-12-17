@@ -382,8 +382,7 @@ test('a typed CAT list row reads its scope name from the metadata column and ope
           plan_scope_name: null,
           type: 'userSchemaChange',
           workflow: 'job_execution',
-          config_path:
-            '11111111-1111-4111-8111-111111111111/jobConfig.json',
+          config_path: '11111111-1111-4111-8111-111111111111/jobConfig.json',
           execution_id: '55555555-5555-4555-8555-555555555555',
           execution_number: 1,
           execution_status: 'completed',
@@ -1149,13 +1148,13 @@ test('a typed UAT route reads its value rows from the job files and hides anothe
     ['cc.job_reader', [{ customer_id: CUSTOMER }]],
     ['FROM cc.job_execution_steps s', []],
     ['p.display_name AS requested_by_name', [typedRow]],
-    ['FROM cc.users', [{ user_id: 'u1', full_name: 'Alex Rivera' }]],
     [
-      'FROM cc.user_attribute_categories',
-      [
+      'FROM unnest($2::int[]',
+      (values) => [
         {
-          schema_name: 'StudentInfo',
-          fields: [{ fieldName: 'Grade', displayName: 'Grade' }],
+          ordinal: values[1][0],
+          user_name: 'Alex Rivera',
+          display_name: 'Grade',
         },
       ],
     ],
