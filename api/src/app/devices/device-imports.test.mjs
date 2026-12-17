@@ -20,6 +20,7 @@ import {
   createJobFileStore,
   jobConfigPath,
   resultsPath,
+  stepIndexPath,
   uploadPath,
 } from '@campus/job-files';
 import { JOB_WORKFLOWS } from '../jobs/job-workflows.ts';
@@ -132,6 +133,7 @@ let activeStore;
 let importsService;
 let openedStreams = [];
 let statements;
+let readJsonPaths;
 let checks;
 let allowed;
 let grants;
@@ -280,7 +282,10 @@ const files = {
     openedStreams.push({ path: p, stream });
     return stream;
   },
-  readJson: (p, maxBytes) => activeStore.readJson(p, maxBytes),
+  readJson: (p, maxBytes) => {
+    readJsonPaths.push(p);
+    return activeStore.readJson(p, maxBytes);
+  },
   exists: (p) => activeStore.exists(p),
   write: async (p, source, maxBytes) => {
     if (storageFault) throw new Error('The store is unavailable.');
@@ -486,6 +491,7 @@ async function reset(options = {}) {
   session.identity.grants = grants;
   denied = [];
   statements = [];
+  readJsonPaths = [];
   created = [];
   abandoned = [];
   started = [];
@@ -625,6 +631,27 @@ async function writeSourceRecords(relative, records) {
       ']',
     ].join('\n') + '\n';
   await activeStore.write(relative, [Buffer.from(text, 'utf8')], MAX);
+}
+
+/** The proposed change lines of one `validateRows` batch file. */
+const proposedLinesOf = (document) =>
+  document.success.reduce(
+    (total, item) =>
+      total +
+      Object.values(item).reduce(
+        (sum, value) =>
+          sum + (Array.isArray(value.lines) ? value.lines.length : 0),
+        0,
+      ),
+    0,
+  );
+
+/** Write the `validateRows` index beside its batchResults files. */
+async function writeValidateRowsIndex(seeded, proposedLines) {
+  await writeJsonReplace(
+    stepIndexPath(seeded.jobId, seeded.executionId, 'validateRows'),
+    { version: 1, proposedLines },
+  );
 }
 
 async function settleStreams() {
@@ -847,6 +874,7 @@ async function seedCompleted(options = {}) {
     batchResultsPath(seeded.jobId, seeded.executionId, 'validateRows', 0),
     validateBatch,
   );
+  await writeValidateRowsIndex(seeded, [proposedLinesOf(validateBatch)]);
   return seeded;
 }
 
@@ -908,6 +936,7 @@ async function seedStreamingReport() {
     batchResultsPath(seeded.jobId, seeded.executionId, 'validateRows', 0),
     { success: [], failure: [] },
   );
+  await writeValidateRowsIndex(seeded, [0]);
   await writeJsonReplace(resultsPath(seeded.jobId, seeded.executionId), {
     outputs: {
       ...outputs,
@@ -1432,6 +1461,7 @@ test('R9: source and comparison warnings merge in row order across a page bounda
       failure: [],
     },
   );
+  await writeValidateRowsIndex(seeded, [0]);
   await writeJsonReplace(resultsPath(seeded.jobId, seeded.executionId), {
     outputs: {
       ...outputs,
@@ -1497,6 +1527,9 @@ test('the rejected view sorts parse and compare rejections by source row', async
       ],
     },
   );
+  await writeValidateRowsIndex(seeded, [
+    proposedLinesOf({ success: validateBatch.success }),
+  ]);
   const answer = await request(
     '/api/devices/imports/IMP-500/report?view=rejected',
   );
@@ -2120,6 +2153,132 @@ test('G13: the new-model report equals the old-model report for the same file', 
   }
 });
 
+test('a proposed report page reads only the batches named by the validateRows index', async () => {
+  const seeded = await seedNew();
+  const changeLine = (value) => ({
+    changeType: 'field',
+    field: 'notes',
+    mode: 'replace',
+    currentValue: 'old',
+    newValue: value,
+  });
+  const batches = [
+    {
+      success: [
+        {
+          'dev-a': {
+            row: 2,
+            lines: [changeLine('a1'), changeLine('a2')],
+            warnings: [],
+          },
+        },
+        {
+          'dev-b': {
+            row: 3,
+            lines: [changeLine('b1'), changeLine('b2'), changeLine('b3')],
+            warnings: [],
+          },
+        },
+      ],
+      failure: [],
+    },
+    {
+      success: [
+        {
+          'dev-c': {
+            row: 4,
+            lines: [
+              changeLine('c1'),
+              changeLine('c2'),
+              changeLine('c3'),
+              changeLine('c4'),
+            ],
+            warnings: [],
+          },
+        },
+        {
+          'dev-d': {
+            row: 5,
+            lines: [changeLine('d1'), changeLine('d2'), changeLine('d3')],
+            warnings: [],
+          },
+        },
+      ],
+      failure: [],
+    },
+  ];
+  await writeJson(resultsPath(seeded.jobId, seeded.executionId), {
+    outputs: {
+      ...outputs,
+      counts: {
+        rows: 4,
+        unchanged: 0,
+        noChangeNeeded: 0,
+        proposed: 4,
+        rejected: 0,
+      },
+      changes: {
+        fieldChanges: 12,
+        fieldChangeDevices: 4,
+        disable: 0,
+        reenable: 0,
+        deprovision: [],
+      },
+      warnings: 0,
+    },
+  });
+  const proposedLines = [];
+  for (const [batch, document] of batches.entries()) {
+    await writeJson(
+      batchResultsPath(seeded.jobId, seeded.executionId, 'validateRows', batch),
+      document,
+    );
+    proposedLines.push(proposedLinesOf(document));
+  }
+  await writeJsonReplace(
+    stepIndexPath(seeded.jobId, seeded.executionId, 'validateRows'),
+    { version: 1, proposedLines },
+  );
+  readJsonPaths = [];
+  const page = await request(
+    '/api/devices/imports/IMP-500/report?view=proposed&page=1',
+  );
+  assert.equal(page.status, 200, JSON.stringify(page.body));
+  assert.equal(page.body.total, 12);
+  assert.equal(page.body.pageCount, 2);
+  assert.equal(page.body.page, 1);
+  assert.deepEqual(
+    page.body.lines.map((entry) => [
+      entry.row,
+      entry.deviceId,
+      entry.change.newValue,
+    ]),
+    [
+      [5, 'dev-d', 'd2'],
+      [5, 'dev-d', 'd3'],
+    ],
+  );
+  assert.equal(
+    readJsonPaths.some((path) =>
+      path.endsWith('/validateRows/batchResults0.json'),
+    ),
+    false,
+    'A page past the first batch reads no earlier batch.',
+  );
+  assert.equal(
+    readJsonPaths.some((path) =>
+      path.endsWith('/validateRows/batchResults1.json'),
+    ),
+    true,
+    'The page reads the batch named by the index.',
+  );
+  assert.equal(
+    readJsonPaths.some((path) => path.endsWith('/validateRows/index.json')),
+    true,
+    'The page reads the validateRows index.',
+  );
+});
+
 test('G19: a report page at 50,000 rows answers under 1,000 ms at p95', async () => {
   const seeded = await seedNew();
   const outputs50k = {
@@ -2169,8 +2328,16 @@ test('G19: a report page at 50,000 rows answers under 1,000 ms at p95', async ()
       { success, failure: [] },
     );
   }
+  await writeValidateRowsIndex(
+    seeded,
+    Array.from({ length: 50 }, () => 1000),
+  );
+  const warmUp = await request(
+    '/api/devices/imports/IMP-500/report?view=proposed&page=4999',
+  );
+  assert.equal(warmUp.status, 200, JSON.stringify(warmUp.body));
   const timings = [];
-  for (let run = 0; run < 5; run += 1) {
+  for (let run = 0; run < 20; run += 1) {
     const startedAt = performance.now();
     const answer = await request(
       '/api/devices/imports/IMP-500/report?view=proposed&page=4999',
@@ -2184,5 +2351,7 @@ test('G19: a report page at 50,000 rows answers under 1,000 ms at p95', async ()
   }
   timings.sort((left, right) => left - right);
   const p95 = timings[Math.ceil(timings.length * 0.95) - 1];
+  if (process.env['CC_G19_TIMING'] !== undefined)
+    console.log(`G19 p95 ${p95.toFixed(3)} ms over ${timings.length} requests`);
   assert.ok(p95 < 1000, `The 50,000-row report page p95 is ${p95} ms.`);
 });

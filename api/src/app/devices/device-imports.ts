@@ -63,6 +63,7 @@ import {
   JobFileNotFoundError,
   batchResultsPath,
   jobConfigPath,
+  stepIndexPath,
   uploadPath,
   type JobFileStore,
 } from '@campus/job-files';
@@ -485,6 +486,12 @@ const validateFailureSchema = z.object({
 const validateBatchSchema = z.object({
   success: z.array(z.record(z.string(), validateSuccessSchema)),
   failure: z.array(z.record(z.string(), validateFailureSchema)),
+});
+
+/** The `validateRows` step index: one proposed change-line count per batch (slice 9b, G19). */
+const proposedIndexSchema = z.strictObject({
+  version: z.literal(1),
+  proposedLines: z.array(z.number().int().min(0)),
 });
 
 /** One compared change line, as the report schema shows it. */
@@ -928,6 +935,25 @@ export class DeviceImports {
         }
       }
     }
+  }
+
+  /** The index of `validateRows`: one proposed change-line count per batch. */
+  private async proposedLineCounts(
+    jobId: string,
+    executionId: string,
+  ): Promise<number[]> {
+    let document: unknown;
+    try {
+      document = await this.files.readJson(
+        stepIndexPath(jobId, executionId, 'validateRows'),
+        MAXIMUM_JOB_RESULTS_BYTES,
+      );
+    } catch (error) {
+      throw this.storeFault(error);
+    }
+    const parsed = proposedIndexSchema.safeParse(document);
+    if (!parsed.success) throw this.storeFault(parsed.error);
+    return parsed.data.proposedLines;
   }
 
   /** One batchResults file of `validateRows`, or null when the batch wrote none. */
@@ -1442,35 +1468,43 @@ export class DeviceImports {
     );
   }
 
-  /** One page of the proposed view, from the validateRows batchResults files. */
+  /** One page of the proposed view, from the validateRows index and batchResults files. */
   private async newProposedLines(
     customerId: string,
     jobId: string,
     executionId: string,
     offset: number,
   ): Promise<DeviceImportReportLine[]> {
+    const counts = await this.proposedLineCounts(jobId, executionId);
+    // The index names the line count of every batch, so a page reads its own batches only.
+    let batch = 0;
+    let skip = offset;
+    while (batch < counts.length && skip >= counts[batch]) {
+      skip -= counts[batch];
+      batch += 1;
+    }
     const picked: {
       row: number;
       deviceId: string;
       line: ChangeLineValue;
     }[] = [];
-    let index = 0;
     for (
-      let batch = 0;
-      picked.length < DEVICE_IMPORT_REPORT_PAGE_SIZE;
-      batch++
+      ;
+      picked.length < DEVICE_IMPORT_REPORT_PAGE_SIZE && batch < counts.length;
+      batch += 1
     ) {
+      if (counts[batch] === 0) continue;
       const document = await this.validateBatchOf(jobId, executionId, batch);
       if (document === null) break;
       for (const item of document.success) {
         for (const [deviceId, value] of Object.entries(item)) {
           for (const line of value.lines) {
-            if (
-              index >= offset &&
-              picked.length < DEVICE_IMPORT_REPORT_PAGE_SIZE
-            )
+            if (skip > 0) {
+              skip -= 1;
+              continue;
+            }
+            if (picked.length < DEVICE_IMPORT_REPORT_PAGE_SIZE)
               picked.push({ row: value.row, deviceId, line });
-            index += 1;
             if (picked.length >= DEVICE_IMPORT_REPORT_PAGE_SIZE) break;
           }
           if (picked.length >= DEVICE_IMPORT_REPORT_PAGE_SIZE) break;
