@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { ForbiddenException } from '@nestjs/common';
 import {
   COMMAND_PREVIEW_FAMILY,
@@ -12,6 +15,7 @@ import {
   statusExclusion,
 } from './device-actions.ts';
 import { DevicePreviewFiles } from './device-preview-files.ts';
+import { UserPreviewFiles } from '../users/user-preview-files.ts';
 import {
   DEVICE_ACTION_ROUTE_ACTIONS,
   requireDeviceAction,
@@ -112,6 +116,22 @@ function previewStore() {
     },
     async readTargets(id, ordinal) {
       return targets.get(keyOf(id, ordinal)) ?? null;
+    },
+    async writeJson(id, name, value, maximumBytes) {
+      if (!Number.isSafeInteger(maximumBytes))
+        throw new Error('The preview target file needs a byte bound.');
+      if (name === 'summary.json') return this.writeSummary(id, value);
+      const match = /^targets(\d+)\.json$/.exec(name);
+      if (!match) throw new Error('The preview file name is invalid.');
+      return this.writeTargets(id, Number(match[1]), value);
+    },
+    async readJson(id, name, maximumBytes) {
+      if (!Number.isSafeInteger(maximumBytes))
+        throw new Error('The preview target file needs a byte bound.');
+      if (name === 'summary.json') return this.readSummary(id);
+      const match = /^targets(\d+)\.json$/.exec(name);
+      if (!match) throw new Error('The preview file name is invalid.');
+      return this.readTargets(id, Number(match[1]));
     },
   };
   return { store, previews: new DevicePreviewFiles(store) };
@@ -1133,4 +1153,130 @@ test('an expired action preview answers 410 with expiresAt', async () => {
       return true;
     },
   );
+});
+
+/**
+ * Review round 1 R1: 1,000 status targets with the accepted 4,096-character path bound exceed
+ * the shared store's 4 MiB default.
+ */
+test('a status preview of 1,000 targets at the 4,096-character path bound writes and reads through the real store', async () => {
+  const location = await mkdtemp(join(tmpdir(), 'cc-device-status-boundary-'));
+  try {
+    const path = `/${'a'.repeat(4095)}`;
+    assert.equal(path.length, 4096);
+    const rows = Array.from({ length: 1000 }, (_, index) =>
+      device(`d${String(index).padStart(4, '0')}`, 'DISABLED', {
+        org_unit_path: path,
+        status_observed_at: new Date().toISOString(),
+      }),
+    );
+    let answerRows = rows;
+    const actions = actionsWith(
+      databaseOf(async (text) => {
+        if (text.includes('cc.open_device_preview'))
+          return { rows: [{ result: opened() }] };
+        return { rows: answerRows };
+      }),
+      new DevicePreviewFiles(new UserPreviewFiles(location)),
+    );
+    const preview = await actions.preview(session, current, 'reenable', key);
+    assert.equal(preview.selected, 1000);
+    assert.equal(preview.eligible, 1000);
+    const file = join(location, 'previews', preview.previewId, 'targets0.json');
+    assert.ok(
+      (await stat(file)).size > 4 * 1024 * 1024,
+      'The frozen chunk exceeds the shared store default of 4 MiB.',
+    );
+    const page = await actions.targets(
+      session,
+      preview.previewId,
+      STATUS_PREVIEW_FAMILY,
+      undefined,
+      undefined,
+      100,
+    );
+    assert.equal(page.targets.length, 100);
+    assert.equal(page.targets[0].orgUnitPath, path);
+    assert.notEqual(page.nextCursor, null);
+
+    // The ordinary control: a ten-device status preview keeps working.
+    answerRows = rows.slice(0, 10);
+    const control = await actions.preview(session, current, 'reenable', key);
+    assert.equal(control.selected, 10);
+    const controlPage = await actions.targets(
+      session,
+      control.previewId,
+      STATUS_PREVIEW_FAMILY,
+      undefined,
+      undefined,
+      100,
+    );
+    assert.equal(controlPage.targets.length, 10);
+    assert.equal(controlPage.nextCursor, null);
+  } finally {
+    await rm(location, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Review round 1 R1: 1,000 command targets with the accepted 4,096-character path bound exceed
+ * the shared store's 4 MiB default.
+ */
+test('a command preview of 1,000 targets at the 4,096-character path bound writes and reads through the real store', async () => {
+  const location = await mkdtemp(join(tmpdir(), 'cc-device-command-boundary-'));
+  try {
+    const path = `/${'a'.repeat(4095)}`;
+    assert.equal(path.length, 4096);
+    const rows = Array.from({ length: 1000 }, (_, index) =>
+      device(`d${String(index).padStart(4, '0')}`, 'ACTIVE', {
+        org_unit_path: path,
+        status_observed_at: new Date().toISOString(),
+      }),
+    );
+    let answerRows = rows;
+    const actions = actionsWith(
+      databaseOf(async (text) => {
+        if (text.includes('cc.open_device_preview'))
+          return { rows: [{ result: opened() }] };
+        return { rows: answerRows };
+      }),
+      new DevicePreviewFiles(new UserPreviewFiles(location)),
+    );
+    const preview = await actions.preview(session, current, 'reboot', key);
+    assert.equal(preview.selected, 1000);
+    assert.equal(preview.eligible, 1000);
+    const file = join(location, 'previews', preview.previewId, 'targets0.json');
+    assert.ok(
+      (await stat(file)).size > 4 * 1024 * 1024,
+      'The frozen chunk exceeds the shared store default of 4 MiB.',
+    );
+    const page = await actions.targets(
+      session,
+      preview.previewId,
+      COMMAND_PREVIEW_FAMILY,
+      undefined,
+      undefined,
+      100,
+    );
+    assert.equal(page.targets.length, 100);
+    assert.equal(page.targets[0].orgUnitPath, path);
+    assert.notEqual(page.nextCursor, null);
+
+    // The ordinary control: a ten-device command preview keeps working.
+    answerRows = rows.slice(0, 10);
+    const control = await actions.preview(session, current, 'reboot', key);
+    assert.equal(control.selected, 10);
+    const controlPage = await actions.targets(
+      session,
+      control.previewId,
+      COMMAND_PREVIEW_FAMILY,
+      undefined,
+      undefined,
+      100,
+    );
+    assert.equal(controlPage.targets.length, 10);
+    assert.equal(controlPage.nextCursor, null);
+  } finally {
+    await rm(location, { recursive: true, force: true });
+  }
 });

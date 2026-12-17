@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  DEVICE_UPDATE_FIELD_LIMITS,
   DEVICE_UPDATE_FIELD_ORDER,
   deviceUpdateChangeSchema,
   type DeviceUpdateField,
@@ -19,6 +20,93 @@ import { parseIntCursor } from './device-update-rows';
 
 /** The number of targets that one target file holds. */
 export const DEVICE_PREVIEW_TARGETS_PER_FILE = 1000;
+
+/**
+ * JSON.stringify writes one UTF-16 code unit as at most six bytes: a control character becomes
+ * `\u00xx` and a lone surrogate `\udxxx`. The bound below counts every device string at that
+ * maximum, so UTF-8 expansion and JSON escaping both fit.
+ */
+const JSON_ESCAPED_UNIT_BYTES = 6;
+
+/**
+ * The longest device value that the contract and the schema accept: `cc.devices` checks every
+ * writable column with `length(..) <= 4096`, and the contract caps an edit baseline and the
+ * target wire values at `max(4096)`.
+ */
+const DEVICE_VALUE_MAX_UNITS = 4096;
+
+/** The escaped bytes of one device value at that bound. */
+const DEVICE_VALUE_MAX_BYTES =
+  DEVICE_VALUE_MAX_UNITS * JSON_ESCAPED_UNIT_BYTES;
+
+/** The requested value of one field: the contract limit, or 4,096 units for the path. */
+function requestedValueMaxBytes(field: DeviceUpdateField): number {
+  const units =
+    field === 'orgUnitPath'
+      ? DEVICE_VALUE_MAX_UNITS
+      : DEVICE_UPDATE_FIELD_LIMITS[field];
+  return units * JSON_ESCAPED_UNIT_BYTES;
+}
+
+/**
+ * Keys, quotes, colons, commas, and braces around one update field row (87 bytes), the longest
+ * field name (`annotatedLocation`, 17), and the longest disposition (`unchanged`, 9).
+ */
+const UPDATE_FIELD_ROW_FIXED_BYTES = 87 + 17 + 9;
+
+/**
+ * The fixed keys, quotes, colons, commas, braces, ordinal, timestamp, and disposition around one
+ * update target, plus its device ID (128), serial number (256), path (4,096), and exclusion
+ * reason (64, the wire bound), each at the escaped per-unit bound.
+ */
+const UPDATE_TARGET_METADATA_MAX_BYTES =
+  128 +
+  6 +
+  32 +
+  9 +
+  (128 + 256 + 4096 + 64) * JSON_ESCAPED_UNIT_BYTES;
+
+/**
+ * One update target at every accepted bound: all five fields, each with its requested value at
+ * the field limit and its observed and baseline values at the 4,096-unit read bound. A selection
+ * target repeats its stored value as observation and baseline, so the stored value counts twice.
+ */
+function updateTargetMaxBytes(): number {
+  let fieldRows = 0;
+  for (const field of DEVICE_UPDATE_FIELD_ORDER)
+    fieldRows +=
+      UPDATE_FIELD_ROW_FIXED_BYTES +
+      requestedValueMaxBytes(field) +
+      2 * DEVICE_VALUE_MAX_BYTES;
+  return (
+    UPDATE_TARGET_METADATA_MAX_BYTES +
+    fieldRows +
+    DEVICE_UPDATE_FIELD_ORDER.length -
+    1
+  );
+}
+
+/**
+ * One command or status target at every accepted bound: device ID, serial number, path, observed
+ * status, timestamp, disposition, and exclusion reason.
+ */
+const ACTION_TARGET_MAX_BYTES =
+  136 +
+  6 +
+  32 +
+  9 +
+  (128 + 256 + 4096 + 64 + 64) * JSON_ESCAPED_UNIT_BYTES;
+
+/** The escaped bytes of the largest target record, plus one comma between two targets. */
+const TARGET_MAX_BYTES =
+  Math.max(updateTargetMaxBytes(), ACTION_TARGET_MAX_BYTES) + 1;
+
+/**
+ * The cap of one device target file (`targets[N].json`), shared by the write and the read. A file
+ * holds 1,000 targets. A file ends with the store's trailing newline.
+ */
+export const DEVICE_PREVIEW_TARGET_FILE_MAX_BYTES =
+  DEVICE_PREVIEW_TARGETS_PER_FILE * TARGET_MAX_BYTES + 1;
 
 /** The seven actions of the device write families. */
 const actionSchema = z.enum([
@@ -236,25 +324,30 @@ function pageLimit(limit: number | undefined): number {
   return Math.min(Math.max(limit ?? 100, 1), 1000);
 }
 
+/** The file name of the target file N of a preview. N starts at 0. */
+function targetsFileName(ordinal: number): string {
+  return `targets${ordinal}.json`;
+}
+
+/** The slice 8a store methods that the device preview files use. */
+type DevicePreviewStore = Pick<
+  UserPreviewFiles,
+  'writeJson' | 'readJson' | 'writeSummary' | 'readSummary'
+>;
+
 /** The write-once device preview files, through the slice 8a store. */
 export class DevicePreviewFiles {
-  private readonly store: Pick<
-    UserPreviewFiles,
-    'writeTargets' | 'readTargets' | 'writeSummary' | 'readSummary'
-  >;
+  private readonly store: DevicePreviewStore;
 
-  constructor(
-    store: Pick<
-      UserPreviewFiles,
-      'writeTargets' | 'readTargets' | 'writeSummary' | 'readSummary'
-    >,
-  ) {
+  constructor(store: DevicePreviewStore) {
     this.store = store;
   }
 
   /**
    * Write the target files in order, then the summary. A failed target file write leaves no
    * summary, so the preview does not exist. Every path is write-once; a second write refuses.
+   * The target files use `DEVICE_PREVIEW_TARGET_FILE_MAX_BYTES` because 1,000 accepted device
+   * records can exceed the shared store's default cap.
    */
   async write(
     previewId: string,
@@ -271,13 +364,14 @@ export class DevicePreviewFiles {
       ordinal * DEVICE_PREVIEW_TARGETS_PER_FILE < targets.length;
       ordinal += 1
     ) {
-      await this.store.writeTargets(
+      await this.store.writeJson(
         previewId,
-        ordinal,
+        targetsFileName(ordinal),
         targets.slice(
           ordinal * DEVICE_PREVIEW_TARGETS_PER_FILE,
           (ordinal + 1) * DEVICE_PREVIEW_TARGETS_PER_FILE,
         ),
+        DEVICE_PREVIEW_TARGET_FILE_MAX_BYTES,
       );
     }
     await this.store.writeSummary(previewId, complete);
@@ -292,7 +386,11 @@ export class DevicePreviewFiles {
   }
 
   private async file(previewId: string, ordinal: number): Promise<unknown[]> {
-    const value = await this.store.readTargets(previewId, ordinal);
+    const value = await this.store.readJson(
+      previewId,
+      targetsFileName(ordinal),
+      DEVICE_PREVIEW_TARGET_FILE_MAX_BYTES,
+    );
     if (value === null)
       throw new Error(`The preview target file ${ordinal} is missing.`);
     if (!Array.isArray(value))

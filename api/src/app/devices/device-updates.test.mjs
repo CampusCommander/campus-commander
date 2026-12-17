@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import {
   deviceSelectionSpecSchema,
@@ -20,6 +23,7 @@ import {
   staleDeviceIds,
 } from './device-updates.ts';
 import { DevicePreviewFiles } from './device-preview-files.ts';
+import { UserPreviewFiles } from '../users/user-preview-files.ts';
 import {
   parseIntCursor,
   previewTargetRow,
@@ -105,6 +109,22 @@ function memoryPreviewStore() {
     },
     async readTargets(id, ordinal) {
       return targets.get(keyOf(id, ordinal)) ?? null;
+    },
+    async writeJson(id, name, value, maximumBytes) {
+      if (!Number.isSafeInteger(maximumBytes))
+        throw new Error('The preview target file needs a byte bound.');
+      if (name === 'summary.json') return this.writeSummary(id, value);
+      const match = /^targets(\d+)\.json$/.exec(name);
+      if (!match) throw new Error('The preview file name is invalid.');
+      return this.writeTargets(id, Number(match[1]), value);
+    },
+    async readJson(id, name, maximumBytes) {
+      if (!Number.isSafeInteger(maximumBytes))
+        throw new Error('The preview target file needs a byte bound.');
+      if (name === 'summary.json') return this.readSummary(id);
+      const match = /^targets(\d+)\.json$/.exec(name);
+      if (!match) throw new Error('The preview file name is invalid.');
+      return this.readTargets(id, Number(match[1]));
     },
   };
   return { store, previews: new DevicePreviewFiles(store) };
@@ -2057,4 +2077,192 @@ test('the edit preview reads its stored rows with the fresh-read columns after t
     freshRow('d1').last_entity_sync,
     'The frozen observation time comes from the stored row.',
   );
+});
+
+/**
+ * Review round 1 R1: a 1,000-target update chunk holds three copies of a 400-code-point
+ * supplementary-character Notes value per target and exceeds the shared store's 4 MiB default.
+ */
+test('an update preview of 1,000 targets at the stored Notes bound writes and reads through the real store', async () => {
+  const location = await mkdtemp(join(tmpdir(), 'cc-device-updates-boundary-'));
+  try {
+    // The stored Notes value sits at the 4,096 UTF-16 unit read bound and the requested value
+    // at the 500-code-point write limit, both as four-byte supplementary characters.
+    const stored = '😀'.repeat(2048);
+    const requested = '😎'.repeat(500);
+    assert.equal(stored.length, 4096);
+    assert.equal(Buffer.byteLength(stored, 'utf8'), 8192);
+    assert.equal([...requested].length, 500);
+    const rows = Array.from({ length: 1000 }, (_, index) =>
+      device(`d${String(index).padStart(4, '0')}`, { notes: stored }),
+    );
+    let answerRows = rows;
+    const updates = new DeviceUpdates(
+      {
+        connection: {
+          query: async (text) => {
+            if (text.includes('cc.open_device_preview'))
+              return {
+                rows: [
+                  {
+                    result: {
+                      outcome: 'opened',
+                      displayId: 'PV-001',
+                      preparedAt: new Date().toISOString(),
+                      expiresAt: new Date(Date.now() + 900_000).toISOString(),
+                    },
+                  },
+                ],
+              };
+            return { rows: answerRows };
+          },
+        },
+        transaction: async () => {
+          throw new Error('No preview row is written.');
+        },
+      },
+      cacheOf(async () => selectionJson),
+      unusedConfirmations,
+      previewOptions(new DevicePreviewFiles(new UserPreviewFiles(location))),
+    );
+    const preview = await updates.preview(session, current, {
+      ...key,
+      changes: [{ field: 'notes', mode: 'replace', value: requested }],
+    });
+    assert.equal(preview.selected, 1000);
+    assert.equal(preview.eligible, 1000);
+    const file = join(location, 'previews', preview.previewId, 'targets0.json');
+    assert.ok(
+      (await stat(file)).size > 4 * 1024 * 1024,
+      'The frozen chunk exceeds the shared store default of 4 MiB.',
+    );
+    const page = await updates.targets(
+      session,
+      preview.previewId,
+      undefined,
+      undefined,
+      100,
+    );
+    assert.equal(page.targets.length, 100);
+    assert.equal(page.targets[0].observedValue, stored);
+    assert.equal(page.targets[0].approvedValue, requested);
+    assert.notEqual(page.nextCursor, null);
+
+    // The ordinary control: a 100-target selection keeps working.
+    answerRows = rows.slice(0, 100);
+    const control = await updates.preview(session, current, {
+      ...key,
+      changes: [{ field: 'notes', mode: 'replace', value: requested }],
+    });
+    assert.equal(control.selected, 100);
+    assert.equal(control.eligible, 100);
+    const controlPage = await updates.targets(
+      session,
+      control.previewId,
+      undefined,
+      undefined,
+      100,
+    );
+    assert.equal(controlPage.targets.length, 100);
+    assert.equal(controlPage.nextCursor, null);
+  } finally {
+    await rm(location, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Review round 1 R1: 500 schema-valid edits with the stored Notes value at the accepted 4,096
+ * UTF-16 unit read bound exceed the shared store's 4 MiB default.
+ */
+test('an edit preview of 500 targets at the stored Notes read bound writes and reads through the real store', async () => {
+  const location = await mkdtemp(join(tmpdir(), 'cc-device-edit-boundary-'));
+  try {
+    const stored = '😀'.repeat(2048);
+    assert.equal(stored.length, 4096, 'The stored Notes value is at the 4,096-unit bound.');
+    assert.equal(Buffer.byteLength(stored, 'utf8'), 8192);
+    const rows = Array.from({ length: 500 }, (_, index) =>
+      freshRow(`d${String(index).padStart(4, '0')}`, {
+        notes: stored,
+        last_entity_sync: new Date().toISOString(),
+      }),
+    );
+    const edits = editPreviewInput({
+      edits: rows.map((row) =>
+        edit(row.device_id, 'notes', 'replace', 'New note', 'Old note'),
+      ),
+    }).edits;
+    let answerRows = rows;
+    const updates = new DeviceUpdates(
+      {
+        connection: {
+          query: async (text) => {
+            if (text.includes('cc.open_device_preview'))
+              return {
+                rows: [
+                  {
+                    result: {
+                      outcome: 'opened',
+                      displayId: 'PV-002',
+                      preparedAt: new Date().toISOString(),
+                      expiresAt: new Date(Date.now() + 900_000).toISOString(),
+                    },
+                  },
+                ],
+              };
+            if (text.includes('SELECT device_id FROM cc.devices'))
+              return {
+                rows: answerRows.map((row) => ({ device_id: row.device_id })),
+              };
+            if (text.includes('SELECT device_id,serial_number'))
+              return { rows: answerRows };
+            return { rows: [] };
+          },
+        },
+        transaction: async () => {
+          throw new Error('No preview row is written.');
+        },
+      },
+      cacheOf(async () => null),
+      unusedConfirmations,
+      previewOptions(new DevicePreviewFiles(new UserPreviewFiles(location))),
+    );
+    const preview = await updates.editPreview(session, current, { edits });
+    assert.equal(preview.selected, 500);
+    assert.equal(preview.conflicts, 500);
+    const file = join(location, 'previews', preview.previewId, 'targets0.json');
+    assert.ok(
+      (await stat(file)).size > 4 * 1024 * 1024,
+      'The frozen chunk exceeds the shared store default of 4 MiB.',
+    );
+    const page = await updates.targets(
+      session,
+      preview.previewId,
+      'conflict',
+      undefined,
+      100,
+    );
+    assert.equal(page.targets.length, 100);
+    assert.equal(page.targets[0].observedValue, stored);
+    assert.equal(page.targets[0].baselineValue, 'Old note');
+    assert.equal(page.targets[0].approvedValue, 'New note');
+    assert.equal(page.targets[0].disposition, 'conflict');
+
+    // The ordinary control: a two-device edit preview keeps working.
+    answerRows = rows.slice(0, 2);
+    const control = await updates.editPreview(session, current, {
+      edits: edits.slice(0, 2),
+    });
+    assert.equal(control.selected, 2);
+    assert.equal(control.conflicts, 2);
+    const controlPage = await updates.targets(
+      session,
+      control.previewId,
+      undefined,
+      undefined,
+      100,
+    );
+    assert.equal(controlPage.targets.length, 2);
+  } finally {
+    await rm(location, { recursive: true, force: true });
+  }
 });

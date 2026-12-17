@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { DEVICE_UPDATE_FIELD_LIMITS } from '@campus/application-contracts';
 import {
   UserPreviewFiles,
   UserPreviewFileExistsError,
 } from '../users/user-preview-files.ts';
 import {
+  DEVICE_PREVIEW_TARGET_FILE_MAX_BYTES,
   DEVICE_PREVIEW_TARGETS_PER_FILE,
   DevicePreviewFiles,
   devicePreviewJobId,
@@ -264,12 +266,13 @@ test('a failed second target write leaves no summary and the preview does not ex
     let targetWrites = 0;
     let summaryWrites = 0;
     const fault = {
-      writeTargets: (id, ordinal, value) => {
+      writeJson: (id, name, value, maximumBytes) => {
         targetWrites += 1;
         if (targetWrites === 2) throw new Error('The disk is full.');
-        return store.writeTargets(id, ordinal, value);
+        return store.writeJson(id, name, value, maximumBytes);
       },
-      readTargets: (id, ordinal) => store.readTargets(id, ordinal),
+      readJson: (id, name, maximumBytes) =>
+        store.readJson(id, name, maximumBytes),
       writeSummary: (id, value) => {
         summaryWrites += 1;
         return store.writeSummary(id, value);
@@ -311,11 +314,12 @@ test('a filtered update page reads only the files whose counts hold the disposit
     const tracked = {
       writeSummary: (id, value) => store.writeSummary(id, value),
       readSummary: (id) => store.readSummary(id),
-      writeTargets: (id, ordinal, value) =>
-        store.writeTargets(id, ordinal, value),
-      readTargets: async (id, ordinal) => {
-        reads.push(ordinal);
-        return store.readTargets(id, ordinal);
+      writeJson: (id, name, value, maximumBytes) =>
+        store.writeJson(id, name, value, maximumBytes),
+      readJson: async (id, name, maximumBytes) => {
+        const match = /^targets(\d+)\.json$/.exec(name);
+        if (match) reads.push(Number(match[1]));
+        return store.readJson(id, name, maximumBytes);
       },
     };
     const previews = new DevicePreviewFiles(tracked);
@@ -469,4 +473,115 @@ test('the derived job ID is the slice 8a version 5 UUID for the preview ID', () 
   assert.equal(devicePreviewJobId(previewId), one);
   assert.notEqual(devicePreviewJobId(otherPreviewId), one);
   assert.throws(() => devicePreviewJobId('not-a-uuid'), /plan UUID/);
+});
+
+test('the target file cap holds a 1,000-target chunk at every accepted bound', () => {
+  // A control character serializes to `\u0001`: six bytes per UTF-16 code unit.
+  const wide = (units) => '\u0001'.repeat(units);
+  const target = {
+    ordinal: 99999,
+    deviceId: wide(128),
+    serialNumber: wide(256),
+    orgUnitPath: wide(4096),
+    observedAt: '2026-12-12T09:00:00.000Z',
+    disposition: 'unchanged',
+    exclusionReason: wide(64),
+    fields: order.map((field) => ({
+      field,
+      requestedValue: wide(
+        field === 'orgUnitPath' ? 4096 : DEVICE_UPDATE_FIELD_LIMITS[field],
+      ),
+      observedValue: wide(4096),
+      baselineValue: wide(4096),
+      disposition: 'unchanged',
+    })),
+  };
+  const bytes = Buffer.byteLength(JSON.stringify(target), 'utf8');
+  assert.ok(
+    DEVICE_PREVIEW_TARGETS_PER_FILE * (bytes + 1) + 1 <=
+      DEVICE_PREVIEW_TARGET_FILE_MAX_BYTES,
+    'Repeated observed and baseline values, escaped UTF-8, metadata, commas, and the newline fit.',
+  );
+});
+
+test('target files write and read with the shared device target cap', async () => {
+  const location = await root();
+  try {
+    const store = new UserPreviewFiles(location);
+    const bounds = [];
+    const tracked = {
+      writeSummary: (id, value) => store.writeSummary(id, value),
+      readSummary: (id) => store.readSummary(id),
+      writeJson: (id, name, value, maximumBytes) => {
+        bounds.push(['write', name, maximumBytes]);
+        return store.writeJson(id, name, value, maximumBytes);
+      },
+      readJson: (id, name, maximumBytes) => {
+        bounds.push(['read', name, maximumBytes]);
+        return store.readJson(id, name, maximumBytes);
+      },
+    };
+    const previews = new DevicePreviewFiles(tracked);
+    const targets = updateTargets(2);
+    const summary = await previews.write(
+      previewId,
+      targets,
+      updateSummary(targets),
+    );
+    await previews.updatePage(previewId, summary, {});
+    await previews.eligible(previewId, summary);
+    assert.deepEqual(bounds, [
+      ['write', 'targets0.json', DEVICE_PREVIEW_TARGET_FILE_MAX_BYTES],
+      ['read', 'targets0.json', DEVICE_PREVIEW_TARGET_FILE_MAX_BYTES],
+      ['read', 'targets0.json', DEVICE_PREVIEW_TARGET_FILE_MAX_BYTES],
+    ]);
+  } finally {
+    await rm(location, { recursive: true, force: true });
+  }
+});
+
+test('a 1,000-target chunk above the shared default writes and reads through the real store', async () => {
+  const location = await root();
+  try {
+    const store = new UserPreviewFiles(location);
+    const previews = new DevicePreviewFiles(store);
+    const targets = Array.from({ length: 1000 }, (_, index) => ({
+      ordinal: index,
+      deviceId: `d${String(index).padStart(4, '0')}`,
+      serialNumber: `SN-${index}`,
+      orgUnitPath: '/School A',
+      observedAt: '2026-12-12T09:00:00.000Z',
+      disposition: 'eligible',
+      exclusionReason: null,
+      fields: [
+        {
+          field: 'notes',
+          requestedValue: '😎'.repeat(400),
+          observedValue: '😀'.repeat(400),
+          baselineValue: '😀'.repeat(400),
+          disposition: 'eligible',
+        },
+      ],
+    }));
+    const summary = await previews.write(
+      previewId,
+      targets,
+      updateSummary(targets),
+    );
+    const file = join(location, 'previews', previewId, 'targets0.json');
+    assert.ok(
+      (await stat(file)).size > 4 * 1024 * 1024,
+      'The chunk exceeds the shared store default of 4 MiB.',
+    );
+    assert.equal(
+      (await previews.updatePage(previewId, summary, { limit: 10 })).rows.length,
+      10,
+    );
+    assert.equal(
+      (await previews.eligible(previewId, summary)).targets.length,
+      1000,
+    );
+  } finally {
+    await rm(location, { recursive: true, force: true });
+  }
 });

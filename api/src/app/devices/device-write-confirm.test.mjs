@@ -242,6 +242,22 @@ function memoryPreviewStore() {
     async readTargets(id, ordinal) {
       return targets.get(keyOf(id, ordinal)) ?? null;
     },
+    async writeJson(id, name, value, maximumBytes) {
+      if (!Number.isSafeInteger(maximumBytes))
+        throw new Error('The preview target file needs a byte bound.');
+      if (name === 'summary.json') return this.writeSummary(id, value);
+      const match = /^targets(\d+)\.json$/.exec(name);
+      if (!match) throw new Error('The preview file name is invalid.');
+      return this.writeTargets(id, Number(match[1]), value);
+    },
+    async readJson(id, name, maximumBytes) {
+      if (!Number.isSafeInteger(maximumBytes))
+        throw new Error('The preview target file needs a byte bound.');
+      if (name === 'summary.json') return this.readSummary(id);
+      const match = /^targets(\d+)\.json$/.exec(name);
+      if (!match) throw new Error('The preview file name is invalid.');
+      return this.readTargets(id, Number(match[1]));
+    },
   };
 }
 
@@ -1190,13 +1206,13 @@ test('a preview store read failure answers 503 device-store-unavailable', async 
     async writeSummary() {
       throw new Error('The store is unavailable.');
     },
-    async writeTargets() {
+    async writeJson() {
       throw new Error('The store is unavailable.');
     },
     async readSummary() {
       throw new Error('The store is unavailable.');
     },
-    async readTargets() {
+    async readJson() {
       return null;
     },
   });
