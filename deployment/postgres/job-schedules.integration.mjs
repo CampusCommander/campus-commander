@@ -2423,16 +2423,6 @@ export async function qualifyJobSchedules({
             'no row holds the rolled-back job ID',
           );
           assert.equal(
-            (
-              await adminRow(
-                'SELECT count(*)::int AS count FROM cc.device_update_previews WHERE preview_id=$1 AND job_id=$2',
-                [previewId, committedId],
-              )
-            ).count,
-            1,
-            'the preview link names the committed job',
-          );
-          assert.equal(
             await rowsOf('job_executions'),
             0,
             'the rolled-back job ID holds no execution',
@@ -2491,6 +2481,17 @@ export async function qualifyJobSchedules({
             await configOf(baseJobId),
             orphanConfig,
             'the rolled-back jobConfig stays unchanged as an orphan',
+          );
+          const repeat = await confirmations.confirm(request);
+          assert.equal(
+            repeat.existing,
+            true,
+            'a repeat answers the stored confirmation',
+          );
+          assert.equal(repeat.receipt.jobId, committedId);
+          assert.equal(
+            repeat.receipt.schedule?.displayId,
+            answer.receipt.schedule?.displayId,
           );
           assert.equal(
             (await previews.summary(previewId)) !== null &&
