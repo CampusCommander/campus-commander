@@ -481,7 +481,7 @@ test('G4: verifyApiData waits once per batch and reads back only the unknown par
   assert.deepEqual(unchanged, quiet);
 });
 
-test('G7: updateEntityCache applies the verified successes and the applied values of failures', async () => {
+test('G2 and G7: updateEntityCache applies the verified successes and the applied values of failures', async () => {
   const publicationCache = publicationOf();
   const database = databaseOf([
     [
