@@ -659,7 +659,7 @@ No entity field enters that table. Entity evidence stays in job files.
 A retried read of the same job replays its accepted decision.
 A listing with a changed baseline answers `baselineChanged` so the worker recomputes the changed fields.
 It publishes the complete tree through `cc.publish_org_units` and records `org-units-refreshed`.
-The hierarchy failure comes from the latest failed `orgUnitSync` execution (Ruling 8).
+The hierarchy failure comes from the latest failed `orgUnitSync` execution (Ruling 8). `userSchemaSync` follows the stale, Refresh, and claim rules of that note, and the categories answer carries no stale flag.
 No new write sets `cc.org_unit_hierarchy.failure`.
 
 Ruling 4: a read answers the cache and starts one job when the cache is stale.
