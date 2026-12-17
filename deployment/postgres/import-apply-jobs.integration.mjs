@@ -870,11 +870,21 @@ export async function qualifyImportApplyJobs({
         'apply-device-import',
         1,
       );
-      await admin(
-        `UPDATE cc.job_executions SET finished_at=clock_timestamp()-interval '1 hour'+interval '1 second'
-         WHERE execution_id=$1`,
-        [imp.executionId],
-      );
+      // A finished execution is immutable. The test seeds an expiry time one second ahead through
+      // a replica-mode update, then holds the apply job row so the plan expires during the wait.
+      const clockAdmin = await connect('postgres', 'cc-app');
+      try {
+        await clockAdmin.query('BEGIN');
+        await clockAdmin.query('SET LOCAL session_replication_role=replica');
+        await clockAdmin.query(
+          `UPDATE cc.job_executions SET finished_at=clock_timestamp()-interval '1 hour'+interval '1 second'
+           WHERE execution_id=$1`,
+          [imp.executionId],
+        );
+        await clockAdmin.query('COMMIT');
+      } finally {
+        await close(clockAdmin);
+      }
       const holder = await connect('cc-migrator', 'cc-app');
       const waiter = await connect('cc-app', 'cc-app');
       try {
@@ -970,7 +980,8 @@ export async function qualifyImportApplyJobs({
         const answer = (await pending).rows[0].result;
         await waiter.query('COMMIT');
         assert.equal(answer.outcome, 'executed');
-        assert.equal(answer.applyJob.jobId, applyJob.jobId);
+        assert.equal(answer.plan.revision, 2);
+        assert.equal(answer.plan.state, 'executed');
         const row = await adminRow(
           'SELECT revision,state,apply_job_id FROM cc.import_plans WHERE job_id=$1',
           [imp.jobId],
