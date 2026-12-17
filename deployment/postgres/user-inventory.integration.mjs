@@ -117,7 +117,7 @@ export async function qualifyUserInventory({
     ]);
 
     await check(
-      'a fresh database runs every migration through 050',
+      'a fresh database runs every migration through 051',
       async () => {
         const ids = (
           await migrator.query(
@@ -133,7 +133,7 @@ export async function qualifyUserInventory({
         assert.equal(ids.at(-4), '047-job-execution-detail');
         assert.equal(ids.at(-3), '048-user-write-jobs');
         assert.equal(ids.at(-2), '049-sync-cleanup');
-        assert.equal(ids.at(-1), '050-user-value-jobs');
+        assert.equal(ids.at(-1), '051-user-value-jobs');
         assert.equal(ids.length, 54);
       },
     );

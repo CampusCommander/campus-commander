@@ -150,7 +150,7 @@ export async function loadMigrations() {
       '047-job-execution-detail',
       '048-user-write-jobs',
       '049-sync-cleanup',
-      '050-user-value-jobs',
+      '051-user-value-jobs',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -648,7 +648,7 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.begin_user_category_confirm(uuid,integer,text,integer,uuid,jsonb,boolean,boolean),
         cc.finish_user_category_confirm(uuid,integer,text,uuid) TO ${role}`);
     }
-    if (migrations.some(({ id }) => id === '050-user-value-jobs')) {
+    if (migrations.some(({ id }) => id === '051-user-value-jobs')) {
       // Design 6.2 steps 2b and 8 and Rulings 1 to 7. The runtime role reads the value preview base,
       // applies the verified users of one value batch to the EntityCache, and runs the two halves
       // of the value confirmation. The type row is data, so the runtime role holds no grant on
