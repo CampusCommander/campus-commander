@@ -187,13 +187,33 @@ test('a monthly weekday position 2 keeps the local date near midnight (G8)', () 
   );
 });
 
-test('the DST defaults move a skipped run forward and keep one repeated run (G9)', () => {
-  const spring = daily({ runTime: '02:30', startDate: '2026-03-07' });
+test('the measured DST instants skip a spring gap and keep one repeated run (G9, G13)', () => {
+  // Kestra lane 2026-03-08: the 02:30 daily cron fires no execution that day.
+  const springGap = daily({ runTime: '02:30', startDate: '2026-03-07' });
   assert.equal(
-    nextRunAt(spring, new Date('2026-03-08T00:00:00Z')),
-    '2026-03-08T07:30:00.000Z',
+    nextRunAt(springGap, new Date('2026-03-08T00:00:00Z')),
+    '2026-03-09T06:30:00.000Z',
+  );
+  assert.equal(
+    nextRunAt(springGap, new Date('2026-03-08T07:00:00Z')),
+    '2026-03-09T06:30:00.000Z',
   );
 
+  // Kestra lane 2026-03-08: the 01:30 daily cron fires at 01:30-05:00.
+  const springBefore = daily({ runTime: '01:30', startDate: '2026-03-07' });
+  assert.equal(
+    nextRunAt(springBefore, new Date('2026-03-08T00:00:00Z')),
+    '2026-03-08T06:30:00.000Z',
+  );
+
+  // Kestra lane 2026-11-01: the 02:30 daily cron fires at 02:30-05:00.
+  const fallAfter = daily({ runTime: '02:30', startDate: '2026-10-31' });
+  assert.equal(
+    nextRunAt(fallAfter, new Date('2026-11-01T00:00:00Z')),
+    '2026-11-01T07:30:00.000Z',
+  );
+
+  // Kestra lane 2026-11-01: the 01:30 daily cron fires once, at 01:30-04:00.
   const fall = daily({ runTime: '01:30', startDate: '2026-10-31' });
   assert.equal(
     nextRunAt(fall, new Date('2026-11-01T00:00:00Z')),
@@ -283,9 +303,9 @@ test('a repeated wall clock runs at its earlier instant in a positive-offset fol
   );
 });
 
-test('a skipped time that crosses midnight keeps the pending run (G9)', () => {
-  // America/Nuuk jumps from 23:00 to 00:00 on 2027-03-28, so 23:30 on 2027-03-27 moves to
-  // 00:30 on 2027-03-28, which is 01:30Z.
+test('a skipped time that crosses midnight runs nothing on that rule date (G9, G13)', () => {
+  // America/Nuuk jumps from 23:00 to 00:00 on 2027-03-28, so 2027-03-27 23:30 is skipped.
+  // Kestra 1.3.37 drops a cron date in the gap; the next weekly run is 2027-04-03 23:30 -01.
   const weekly = resolveJobScheduleBody(
     parseJobScheduleBody({
       frequency: 'weekly',
@@ -299,9 +319,9 @@ test('a skipped time that crosses midnight keeps the pending run (G9)', () => {
   );
   assert.equal(
     nextRunAt(weekly, new Date('2027-03-28T01:15:00Z')),
-    '2027-03-28T01:30:00.000Z',
+    '2027-04-04T00:30:00.000Z',
   );
-  // The rule date is the end date, so the shifted instant survives the end date bound.
+  // The rule date is the end date and its clock is skipped, so the rule has no run.
   const ended = resolveJobScheduleBody(
     parseJobScheduleBody({
       frequency: 'weekly',
@@ -314,11 +334,8 @@ test('a skipped time that crosses midnight keeps the pending run (G9)', () => {
     }),
     'America/Nuuk',
   );
-  assert.equal(
-    nextRunAt(ended, new Date('2027-03-28T01:15:00Z')),
-    '2027-03-28T01:30:00.000Z',
-  );
-  // The daily kind takes the same gap.
+  assert.equal(nextRunAt(ended, new Date('2027-03-28T01:15:00Z')), null);
+  // The daily kind skips 2027-03-27 and runs next at 2027-03-28 23:30 -01.
   const daily = resolveJobScheduleBody(
     parseJobScheduleBody({
       frequency: 'daily',
@@ -330,7 +347,7 @@ test('a skipped time that crosses midnight keeps the pending run (G9)', () => {
   );
   assert.equal(
     nextRunAt(daily, new Date('2027-03-28T01:15:00Z')),
-    '2027-03-28T01:30:00.000Z',
+    '2027-03-29T00:30:00.000Z',
   );
 });
 

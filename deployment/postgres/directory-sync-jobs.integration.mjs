@@ -26,6 +26,7 @@ import { createDirectorySyncJobTypes } from '../../worker/src/directory-sync-job
  * D6  an invalid request or tree raises 22023 and writes nothing
  * D7  the runtime role executes the function and PUBLIC and another role hold no grant
  * D8  a changed baseline is refused and a retried job read replays its accepted decision
+ * D9  a created job begins for either single-action caller and refuses a lost authority
  *
  * Slice 7c2 adds the `userSchemaSync` type row, its admission, `cc.apply_user_schema_sync`, and
  * the category confirm category-set lock:
@@ -988,6 +989,70 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
         )
       ).fingerprint;
       assert.notEqual(changed, baseline);
+    },
+  );
+
+  await check(
+    'D9: a created orgUnitSync job begins for either single-action caller, a both-action control, and refuses a lost authority',
+    async () => {
+      const manager = await principal('begin-manager');
+      await grant(manager, 'platform-users:manage');
+      const reader = await principal('begin-reader');
+      await grant(reader, 'devices:read');
+      const scoped = await scopedReader(`${rootPath}/BeginScope`);
+      const both = await principal('begin-both');
+      await grant(both, 'platform-users:manage');
+      await grant(both, 'devices:read');
+      const revoked = await principal('begin-revoked');
+      await grant(revoked, 'devices:read');
+      const begin = (jobId) =>
+        call('SELECT cc.begin_job_execution($1,$2,$3,$4,$5) AS result', [
+          customer,
+          jobId,
+          'start',
+          `kestra-${randomUUID()}`,
+          ['listFromApi', 'aggregateDataset', 'updateEntityCacheAggregate'],
+        ]);
+      for (const [label, actor] of [
+        ['platform-users:manage', manager],
+        ['devices:read', reader],
+        ['scoped devices:read', scoped],
+        ['both actions', both],
+      ]) {
+        const job = await start(actor);
+        const answer = await begin(job.jobId);
+        assert.equal(
+          answer.failure,
+          undefined,
+          `${label}: begin admits the job`,
+        );
+        assert.equal(answer.number, 1, `${label}: the execution is numbered`);
+        const row = await adminRow(
+          'SELECT trigger,status,failure FROM cc.job_executions WHERE execution_id=$1',
+          [answer.executionId],
+        );
+        assert.deepEqual(
+          row,
+          { trigger: 'start', status: 'queued', failure: null },
+          `${label}: the admitted execution is queued`,
+        );
+      }
+      const lost = await start(revoked);
+      await admin(
+        "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='devices:read'",
+        [revoked],
+      );
+      const refused = await begin(lost.jobId);
+      assert.equal(refused.failure, 'permission-changed');
+      const stored = await adminRow(
+        'SELECT trigger,status,failure FROM cc.job_executions WHERE execution_id=$1',
+        [refused.executionId],
+      );
+      assert.deepEqual(stored, {
+        trigger: 'start',
+        status: 'queued',
+        failure: 'permission-changed',
+      });
     },
   );
 

@@ -39,16 +39,25 @@ const batchInputs = [
   ['steps', 'STRING'],
 ];
 
-/** The exact input list of `job_execution` (design 6.4). */
+/** The exact input list of `job_execution` (design 6.4) and the trigger input of Ruling 5. */
 const jobInputs = [
   ['customerId', 'STRING'],
   ['jobId', 'STRING'],
   ['correlationId', 'STRING'],
 ];
+const executionInputs = [...jobInputs, ['trigger', 'STRING']];
 
 /** The body keys of each step form, in the order of the worker schema. */
 const bodies = {
   begin: ['step', 'customerId', 'jobId', 'correlationId', 'kestraExecutionId'],
+  executionBegin: [
+    'step',
+    'customerId',
+    'jobId',
+    'correlationId',
+    'kestraExecutionId',
+    'trigger',
+  ],
   split: ['step', 'customerId', 'jobId', 'correlationId', 'executionId'],
   finalize: ['step', 'customerId', 'jobId', 'correlationId', 'executionId'],
   finalizeFailed: [
@@ -179,14 +188,15 @@ test('job_execution_batch copies the worker request form and holds no end branch
   assert.equal(source.includes('io.kestra.plugin.core.flow.If'), false);
 });
 
-test('job_execution declares the three identities and the begin, split, and end tasks', async () => {
+test('job_execution declares the three identities, the trigger, and the begin, split, and end tasks', async () => {
   const { definition } = await flow('job-execution.yaml');
   assert.equal(definition.id, 'job_execution');
   assert.equal(definition.namespace, 'campus.application');
   assert.deepEqual(
     definition.inputs.map((input) => [input.id, input.type]),
-    jobInputs,
+    executionInputs,
   );
+  assert.equal(definition.inputs[3].defaults, 'start');
   assert.deepEqual(
     definition.tasks.map((task) => task.id),
     [
@@ -211,10 +221,11 @@ test('job_execution begin and split carry their own step keys', async () => {
   assertRequestForm(begin);
   assertRequestForm(split);
   // G2: the begin body holds the Kestra execution ID, and the split body holds none.
-  assert.deepEqual(bodyKeys(begin), bodies.begin);
+  assert.deepEqual(bodyKeys(begin), bodies.executionBegin);
   assert.deepEqual(bodyKeys(split), bodies.split);
   // G4: `begin` names the Kestra execution, and every later call reads the application ID.
   assert.match(begin.body, /"kestraExecutionId":\s*execution\.id/);
+  assert.match(begin.body, /"trigger":\s*inputs\.trigger/);
   assert.match(split.body, /"executionId":\s*fromJson\(outputs\.begin\.body\)/);
 });
 

@@ -56,6 +56,7 @@ import { qualifyDirectorySyncJobs } from './directory-sync-jobs.integration.mjs'
 import { qualifySyncCleanup } from './sync-cleanup.integration.mjs';
 import { qualifyUserWriteJobs } from './user-write-jobs.integration.mjs';
 import { qualifyJobSchedules } from './job-schedules.integration.mjs';
+import { qualifyJobScheduleFlows } from './job-schedule-flows.integration.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -1090,6 +1091,14 @@ try {
       migrator: migrators[0],
       connect,
       close,
+      password,
+    })),
+  );
+  // The production schedule adapter, its statement deadlines, and the locked delete identity.
+  results.push(
+    ...(await qualifyJobScheduleFlows({
+      migrator: migrators[0],
+      issuer,
       password,
     })),
   );
