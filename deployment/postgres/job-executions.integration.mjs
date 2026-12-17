@@ -2834,6 +2834,15 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             coverage_action: 'devices:read',
           },
           {
+            type: 'orgUnitSync',
+            kind: 'inventory-refresh',
+            entity_type: 'device',
+            display_prefix: 'REF',
+            start_permissions: ['platform-users:manage', 'devices:read'],
+            cancel_permission: 'jobs:manage',
+            coverage_action: null,
+          },
+          {
             // Slice 8b registers the value write type (migration 051).
             type: 'userAttributeUpdate',
             kind: 'user-attribute-update',
