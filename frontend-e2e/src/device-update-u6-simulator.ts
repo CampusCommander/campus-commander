@@ -90,6 +90,8 @@ export const orgUnitTree = {
     },
   ],
   observedAt,
+  stale: false,
+  refreshJobId: null,
 };
 
 /** The answer without the read scope (PNG 05): no tree, one failure, one scope to add. */
@@ -99,6 +101,8 @@ export const deniedOrgUnitTree = {
   failure: 'scope-mismatch' as const,
   orgUnits: null,
   observedAt,
+  stale: false,
+  refreshJobId: null,
 };
 
 export class U6Simulator {
