@@ -552,6 +552,7 @@ export async function qualifyUserApi({
             'cc.visible_user_sync(uuid,integer,text)',
             'SELECT cc.visible_user_sync($1,$2,$3) AS result',
             [reader, 1, customer],
+            false,
           ],
           [
             'cc.read_user_sync(uuid,integer)',
@@ -685,11 +686,6 @@ export async function qualifyUserApi({
       },
     );
   } finally {
-    // The state row references our principals. Clear the sync and its failure before they leave.
-    await migrator.query(
-      `UPDATE cc.user_sync_state SET failure=NULL,failure_requested_by=NULL,correlation_id=NULL WHERE customer_id=$1`,
-      [customer],
-    );
     for (const id of principals) {
       await migrator.query(
         'DELETE FROM cc.application_grants WHERE principal_id=$1',
