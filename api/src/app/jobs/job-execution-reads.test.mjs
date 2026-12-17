@@ -14,11 +14,13 @@ import {
   JOB_TYPE_READS,
   TERMINAL_EXECUTION_STATUSES,
   attachExecutionExportPurposes,
+  attachExecutionImportFacts,
   executionPhase,
   executionProgressCounts,
   maximumResultsFileBytes,
   readExecutionExportFile,
   readExecutionExportOptions,
+  readExecutionImportOutputs,
   readExecutionTargets,
 } from './job-execution-reads.ts';
 
@@ -55,6 +57,7 @@ const EXPORT_READS = Object.freeze({
 test('the read map names the result step of every family', () => {
   assert.deepEqual(Object.keys(JOB_TYPE_READS).sort(), [
     'deviceExport',
+    'deviceImportValidate',
     'deviceStatus',
     'deviceSync',
     'deviceUpdate',
@@ -74,8 +77,18 @@ test('the read map names the result step of every family', () => {
     writeSheet: 'create-sheet',
   });
   assert.equal(JOB_TYPE_READS.deviceExport.exportOutputs, true);
-  // No validation entry before slice 9b.
-  assert.ok(!('deviceImportValidate' in JOB_TYPE_READS));
+  // Slice 9b: the validation type reads its phases from its five steps and its source kind.
+  assert.equal(JOB_TYPE_READS.deviceImportValidate.resultStep, 'validateRows');
+  assert.deepEqual(JOB_TYPE_READS.deviceImportValidate.singleSteps, [
+    'readSource',
+  ]);
+  assert.deepEqual(JOB_TYPE_READS.deviceImportValidate.phases, {
+    readSource: 'header-check',
+    selectStale: 'refresh',
+    fetchFromApi: 'refresh',
+    updateEntityCache: 'refresh',
+    validateRows: 'compare',
+  });
 });
 
 test('the five terminal statuses and the results file cap are the design values', () => {
@@ -275,6 +288,132 @@ test('a step that the map does not name answers no phase, and a step without bat
       EXPORT_READS,
     ),
     { name: 'write-rows', done: 0, total: null },
+  );
+});
+
+test('a validation job answers its four phase kinds', () => {
+  const base = {
+    type: 'deviceImportValidate',
+    action: 'validate-device-import',
+    status: 'running',
+  };
+  // readSource: header-check for an upload, drive-read for a Drive source; no total.
+  assert.deepEqual(
+    executionPhase(
+      {
+        ...base,
+        currentStep: 'readSource',
+        steps: [
+          step({
+            step_name: 'readSource',
+            batch_count: null,
+            item_total: 0,
+            items_finished: 0,
+          }),
+        ],
+        sourceType: 'csv',
+      },
+      JOB_TYPE_READS,
+    ),
+    { name: 'header-check', done: 0, total: null },
+  );
+  assert.deepEqual(
+    executionPhase(
+      {
+        ...base,
+        currentStep: 'readSource',
+        steps: [
+          step({
+            step_name: 'readSource',
+            batch_count: null,
+            item_total: 0,
+            items_finished: 0,
+          }),
+        ],
+        sourceType: 'drive-sheet',
+      },
+      JOB_TYPE_READS,
+    ),
+    { name: 'drive-read', done: 0, total: null },
+  );
+  // Refresh: done counts the devices of finished fetchFromApi batches, total waits for selectStale.
+  assert.deepEqual(
+    executionPhase(
+      {
+        ...base,
+        currentStep: 'selectStale',
+        steps: [
+          step({
+            step_name: 'selectStale',
+            status: 'running',
+            item_total: 5,
+            items_finished: 0,
+            success_sum: 0,
+            failure_sum: 0,
+          }),
+          step({
+            step_name: 'fetchFromApi',
+            status: 'pending',
+            batch_count: 1,
+            item_total: 5,
+            items_finished: 0,
+            success_sum: 0,
+            failure_sum: 0,
+          }),
+        ],
+      },
+      JOB_TYPE_READS,
+    ),
+    { name: 'refresh', done: 0, total: null },
+  );
+  assert.deepEqual(
+    executionPhase(
+      {
+        ...base,
+        currentStep: 'fetchFromApi',
+        steps: [
+          step({
+            step_name: 'selectStale',
+            status: 'succeeded',
+            item_total: 5,
+            items_finished: 5,
+            success_sum: 5,
+            failure_sum: 0,
+          }),
+          step({
+            step_name: 'fetchFromApi',
+            status: 'running',
+            batch_count: 1,
+            item_total: 5,
+            items_finished: 0,
+            success_sum: 2,
+            failure_sum: 1,
+          }),
+        ],
+      },
+      JOB_TYPE_READS,
+    ),
+    { name: 'refresh', done: 3, total: 5 },
+  );
+  // Compare: rows of finished batches, total the candidate count.
+  assert.deepEqual(
+    executionPhase(
+      {
+        ...base,
+        currentStep: 'validateRows',
+        steps: [
+          step({
+            step_name: 'validateRows',
+            status: 'running',
+            batch_count: 2,
+            item_total: 5,
+            items_finished: 3,
+          }),
+        ],
+      },
+      JOB_TYPE_READS,
+    ),
+    { name: 'compare', done: 3, total: 5 },
   );
 });
 
@@ -673,4 +812,144 @@ test('the export purpose is attached from jobConfig for the summary consumers', 
     undefined,
     'Only an export type reads it.',
   );
+});
+
+const importOutputs = {
+  counts: {
+    rows: 4,
+    unchanged: 1,
+    noChangeNeeded: 0,
+    proposed: 2,
+    rejected: 1,
+  },
+  refresh: {
+    staleDevicesRead: 1,
+    oldestObservedAt: '2026-12-12T11:00:00.000Z',
+  },
+  changes: {
+    fieldChanges: 1,
+    fieldChangeDevices: 1,
+    disable: 0,
+    reenable: 0,
+    deprovision: [],
+  },
+  warnings: 1,
+  refusal: null,
+  source: { name: 'devices.csv', sizeBytes: 2048, mode: 'sync-changes' },
+};
+
+test('the import outputs reader accepts the six producer keys and the completion controls', async (t) => {
+  const store = await jobRoot(t);
+  await exportResults(store, { outputs: importOutputs });
+  assert.deepEqual(
+    await readExecutionImportOutputs(store, JOB, EXECUTION, 'completed'),
+    importOutputs,
+  );
+  assert.deepEqual(
+    await readExecutionImportOutputs(
+      store,
+      JOB,
+      EXECUTION,
+      'completed-with-errors',
+    ),
+    importOutputs,
+  );
+  const refused = {
+    ...importOutputs,
+    counts: {
+      rows: 0,
+      unchanged: 0,
+      noChangeNeeded: 0,
+      proposed: 0,
+      rejected: 0,
+    },
+    refresh: { staleDevicesRead: 0, oldestObservedAt: null },
+    changes: {
+      fieldChanges: 0,
+      fieldChangeDevices: 0,
+      disable: 0,
+      reenable: 0,
+      deprovision: [],
+    },
+    warnings: 0,
+    refusal: { code: 'header-refused', text: 'The header is wrong.' },
+    source: { name: 'devices.csv', sizeBytes: 2048, mode: 'sync-changes' },
+  };
+  const failed = await jobRoot(t);
+  await exportResults(failed, { status: 'failed', outputs: refused });
+  assert.deepEqual(
+    await readExecutionImportOutputs(failed, JOB, EXECUTION, 'failed'),
+    refused,
+  );
+  const bareFailure = await jobRoot(t);
+  await exportResults(bareFailure, { status: 'failed' });
+  assert.equal(
+    await readExecutionImportOutputs(bareFailure, JOB, EXECUTION, 'failed'),
+    null,
+  );
+  const seventh = await jobRoot(t);
+  await exportResults(seventh, {
+    outputs: { ...importOutputs, mode: 'sync-changes' },
+  });
+  await assert.rejects(
+    readExecutionImportOutputs(seventh, JOB, EXECUTION, 'completed'),
+    (error) => {
+      assert.ok(error instanceof ServiceUnavailableException);
+      assert.deepEqual(error.getResponse(), {
+        reason: 'job-store-unavailable',
+      });
+      return true;
+    },
+  );
+});
+
+test('the import hydration attaches source and outputs for each Jobs caller', async (t) => {
+  const store = await jobRoot(t);
+  await store.writeJson(
+    jobConfigPath(JOB),
+    {
+      type: 'deviceImportValidate',
+      options: {
+        mode: 'sync-changes',
+        source: {
+          type: 'drive-sheet',
+          name: 'devices-for-editing',
+          sizeBytes: 0,
+          tabTitle: 'Devices',
+        },
+      },
+      data: { devices: [] },
+    },
+    1024 * 1024,
+  );
+  await exportResults(store, { outputs: importOutputs });
+  const row = {
+    job_id: JOB,
+    type: 'deviceImportValidate',
+    execution_id: EXECUTION,
+    execution_status: 'completed',
+  };
+  await attachExecutionImportFacts(store, [row]);
+  assert.equal(row.import_source_type, 'drive-sheet');
+  assert.deepEqual(row.import_source, {
+    type: 'drive-sheet',
+    name: 'devices-for-editing',
+    sizeBytes: 0,
+    tabTitle: 'Devices',
+  });
+  assert.deepEqual(row.import_outputs, importOutputs);
+
+  const missing = {
+    job_id: '33333333-3333-4333-8333-333333333333',
+    type: 'deviceImportValidate',
+    execution_id: EXECUTION,
+    execution_status: 'completed',
+  };
+  await attachExecutionImportFacts(store, [missing]);
+  assert.equal(missing.import_source, undefined);
+  assert.equal(missing.import_outputs, undefined);
+  const other = { job_id: JOB, type: 'deviceUpdate' };
+  await attachExecutionImportFacts(store, [other]);
+  assert.equal(other.import_source, undefined);
+  assert.equal(other.import_outputs, undefined);
 });

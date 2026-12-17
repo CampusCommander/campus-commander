@@ -304,8 +304,7 @@ export class JobService {
   }
 
   /**
-   * Run the recovery function of the device files and return whether it failed a run.
-   * `cc.recover_device_file_jobs` fails a lost export or validation run with `interrupted`.
+   * The old device file, category, and value recovery stay out of the tick (slices 9b and 8b).
    */
   async recover(customerId: string): Promise<boolean> {
     return this.exclusive(() => this.recoverLocked(customerId));
@@ -313,19 +312,10 @@ export class JobService {
 
   private async recoverLocked(customerId: string): Promise<boolean> {
     const after = await this.maxPublication(customerId);
-    const files =
-      (await this.step(() =>
-        this.result<{ failed?: unknown[] } | null>(
-          'SELECT cc.recover_device_file_jobs($1) AS result',
-          [customerId],
-        ),
-      )) ?? {};
-    // A recovered file run needs no start and no reconcile: it ends Failed or Cancelled.
-    const failedFiles = Array.isArray(files.failed) ? files.failed : [];
     // The recovery result is committed. A publication failure leaves its rows for the relay and
     // never drops a committed start (R1-F1).
     await this.publishCommittedRows(customerId, after);
-    return failedFiles.length > 0;
+    return false;
   }
 
   private async maxPublication(customerId: string): Promise<string> {

@@ -101,7 +101,6 @@ const batchDependencies = () => ({
 const tickDatabase = (
   {
     publications = [],
-    files = [],
     expire = () => [{ result: 0 }],
     reserve = () => [{ result: [] }],
   } = {},
@@ -113,10 +112,6 @@ const tickDatabase = (
       () => [{ customer_id: CUSTOMER }],
     ],
     ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
-    [
-      'SELECT cc.recover_device_file_jobs',
-      () => [{ result: { failed: files } }],
-    ],
     ['SELECT p.publication_id,p.job_id', () => publications],
     ['SELECT cc.complete_job_publications', () => [{ result: 1 }]],
     ['SELECT cc.recover_job_batches', () => [{ result: [] }]],
@@ -125,7 +120,7 @@ const tickDatabase = (
     ...extraRoutes,
   ]);
 
-test('a tick runs the file recovery, the batch steps, and the expiry pass with no admission or value recovery', async () => {
+test('a tick runs the batch steps and the expiry pass with no old recovery or admission', async () => {
   const database = tickDatabase();
   const cache = cacheOf();
   const service = serviceOf({
@@ -138,7 +133,6 @@ test('a tick runs the file recovery, the batch steps, and the expiry pass with n
   const statements = database.calls.map((call) => call.text);
   const at = (match) => statements.findIndex((text) => text.includes(match));
   const order = [
-    'cc.recover_device_file_jobs',
     'cc.recover_job_batches',
     'cc.reserve_job_batches',
     'cc.expire_job_details()',
@@ -205,37 +199,31 @@ test('the customers query keeps every kind and status and reads no hold', async 
   );
 });
 
-test('the recovery fails a lost export and a lost validation run', async () => {
-  const database = tickDatabase({
-    files: [
-      { jobId: JOB, displayId: 'EXP-001', status: 'failed' },
-      { jobId: OTHER_JOB, displayId: 'IMP-001', status: 'cancelled' },
-    ],
-  });
+test('the tick calls none of the old file, category, or value recovery functions', async () => {
+  const database = tickDatabase();
   const orchestration = orchestrationOf();
   const service = serviceOf({
     database,
     cache: cacheOf(),
     orchestration,
   });
-  assert.equal(await service.recover(CUSTOMER), true);
-  const call = database.calls.find(({ text }) =>
-    text.includes('cc.recover_device_file_jobs'),
-  );
-  assert.deepEqual(call.values, [CUSTOMER]);
-  // A recovered file run starts no flow. The function ends it in Failed or Cancelled.
+  await service.tick();
+  for (const name of [
+    'cc.recover_device_file_jobs',
+    'cc.recover_user_schema_change_jobs',
+    'cc.recover_user_attribute_jobs',
+  ])
+    assert.equal(
+      database.calls.some(({ text }) => text.includes(name)),
+      false,
+      `${name} is not called.`,
+    );
   assert.deepEqual(orchestration.calls, []);
 });
 
-test('a failed file recovery never blocks the batch steps (covers the removed value recovery)', async () => {
+test('a recover call runs no old file, category, or value recovery', async () => {
   const database = databaseOf([
     ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
-    [
-      'SELECT cc.recover_device_file_jobs',
-      () => {
-        throw new Error('permission denied');
-      },
-    ],
     ['SELECT p.publication_id', () => []],
   ]);
   const orchestration = orchestrationOf();
@@ -245,32 +233,28 @@ test('a failed file recovery never blocks the batch steps (covers the removed va
     orchestration,
   });
   assert.equal(await service.recover(CUSTOMER), false);
-  assert.equal(
-    database.calls.some((call) =>
-      call.text.includes('cc.recover_user_attribute_jobs'),
-    ),
-    false,
-  );
-  assert.equal(
-    database.calls.some((call) =>
-      call.text.includes('cc.recover_user_schema_change_jobs'),
-    ),
-    false,
-  );
+  for (const name of [
+    'cc.recover_device_file_jobs',
+    'cc.recover_user_schema_change_jobs',
+    'cc.recover_user_attribute_jobs',
+  ])
+    assert.equal(
+      database.calls.some(({ text }) => text.includes(name)),
+      false,
+      `${name} is not called.`,
+    );
   assert.deepEqual(orchestration.calls, []);
 });
 
 test('a recovery answer starts no user flow', async () => {
-  const database = tickDatabase({
-    files: [{ jobId: JOB, displayId: 'EXP-001', status: 'failed' }],
-  });
+  const database = tickDatabase();
   const orchestration = orchestrationOf();
   const service = serviceOf({
     database,
     cache: cacheOf(),
     orchestration,
   });
-  assert.equal(await service.recover(CUSTOMER), true);
+  assert.equal(await service.recover(CUSTOMER), false);
   assert.deepEqual(orchestration.calls, []);
 });
 
@@ -683,7 +667,6 @@ const closingTick = (batchRow, claim = { outcome: 'claimed' }) =>
       () => [{ customer_id: CUSTOMER }],
     ],
     ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
-    ['SELECT cc.recover_device_file_jobs', () => [{ result: { failed: [] } }]],
     [
       'SELECT cc.recover_user_schema_change_jobs',
       () => [{ result: { starts: [] } }],

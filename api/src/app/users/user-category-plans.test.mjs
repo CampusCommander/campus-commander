@@ -16,6 +16,7 @@ import {
   projectCategoryPlan,
   userCategoryJobId,
   userCategoryPlanBaseSchema,
+  userCategoryPlanSummarySchema,
 } from './user-category-plans.ts';
 
 const at = '2026-11-17T12:00:00.000Z';
@@ -924,6 +925,11 @@ test('A8: a category job ID is the version 5 UUID of the plan ID', () => {
     userCategoryJobId('11111111-1111-4111-8111-111111111111'),
     first,
   );
+  assert.equal(
+    userCategoryJobId(planId.toUpperCase()),
+    first,
+    'an uppercase spelling derives the same job ID',
+  );
   assert.throws(() => userCategoryJobId('not-a-uuid'), /plan UUID/);
 });
 
@@ -985,4 +991,53 @@ test('A7: the projection carries only the plan route fields', () => {
   ]);
   assert.equal(projected.planId, summary.planId);
   assert.equal(projected.limits.attributes, 4);
+});
+
+test('A9: the plan summary keeps a __proto__ field type as an own key', () => {
+  const now = Date.now();
+  const summary = userCategoryPlanSummarySchema.parse({
+    planId: '0e1f1a4e-6a0d-4f38-9f4c-2d2b5a3c1b7e',
+    customerId: 'C01example',
+    createdBy: '11111111-1111-4111-8111-111111111111',
+    permissionVersion: 1,
+    generation: 4,
+    kind: 'create-category',
+    method: 'insert',
+    schemaId: null,
+    schemaName: 'NewCategory',
+    displayName: 'New category',
+    baseEtag: null,
+    body: { schemaName: 'NewCategory' },
+    changes: [
+      {
+        change: 'added',
+        fieldId: null,
+        fieldName: '__proto__',
+        displayName: 'Prototype',
+        properties: [],
+        holders: null,
+      },
+    ],
+    phrase: null,
+    limits: {
+      categories: 3,
+      categoryLimit: 100,
+      attributes: 4,
+      attributeLimit: 100,
+    },
+    digest: 'a'.repeat(64),
+    preparedAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + 900_000).toISOString(),
+    before: null,
+    fieldTypes: JSON.parse('{"__proto__":"STRING"}'),
+    previousName: null,
+    scopeName: 'New category',
+    counts: { categories: 3, attributes: 4 },
+  });
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(summary.fieldTypes, '__proto__'),
+    true,
+  );
+  assert.equal(summary.fieldTypes['__proto__'], 'STRING');
+  assert.equal(Object.getPrototypeOf(summary.fieldTypes), Object.prototype);
 });

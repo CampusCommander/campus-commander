@@ -393,25 +393,41 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           insert({ status: 'running', started_at: null }),
           '23514',
         );
+        // Review ruling R2: the table keeps the failure-code rule for completed; the per-type
+        // count rules live in cc.finalize_job_execution because a table CHECK cannot see the type.
+        const completedWithFailure = await insert({
+          status: 'completed',
+          started_at: new Date(),
+          finished_at: new Date(),
+          failure_count: 1,
+        });
+        assert.ok(completedWithFailure);
         await rejectCode(
           insert({
             status: 'completed',
             started_at: new Date(),
             finished_at: new Date(),
             failure_count: 1,
+            failure: 'request-failed',
           }),
           '23514',
         );
-        await rejectCode(
-          insert({
-            status: 'completed-with-errors',
-            started_at: new Date(),
-            finished_at: new Date(),
-            success_count: 0,
-            failure_count: 1,
-          }),
-          '23514',
-        );
+        const allRejected = await insert({
+          status: 'completed-with-errors',
+          started_at: new Date(),
+          finished_at: new Date(),
+          success_count: 0,
+          failure_count: 1,
+        });
+        assert.ok(allRejected);
+        const zeroFailure = await insert({
+          status: 'completed-with-errors',
+          started_at: new Date(),
+          finished_at: new Date(),
+          success_count: 0,
+          failure_count: 0,
+        });
+        assert.ok(zeroFailure);
         await rejectCode(
           insert({ status: 'cancelled', finished_at: new Date() }),
           '23514',
@@ -492,29 +508,33 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         await batch();
         await rejectCode(batch({ batch: -1 }), '23514');
         await rejectCode(batch({ batch: 1, item_count: 0 }), '23514');
-        await rejectCode(
-          batch({
-            batch: 1,
-            status: 'succeeded',
-            attempt: 0,
-            success_count: 1,
-          }),
-          '23514',
-        );
-        await rejectCode(
-          batch({ batch: 1, success_count: 2, failure_count: 1 }),
-          '23514',
-        );
-        await rejectCode(batch({ batch: 1, status: 'running' }), '23514');
         await batch({
           batch: 1,
+          status: 'succeeded',
+          attempt: 0,
+          success_count: 1,
+        });
+        await batch({
+          batch: 2,
+          status: 'succeeded',
+          attempt: 0,
+          success_count: 0,
+          failure_count: 0,
+        });
+        await rejectCode(
+          batch({ batch: 3, success_count: 2, failure_count: 1 }),
+          '23514',
+        );
+        await rejectCode(batch({ batch: 3, status: 'running' }), '23514');
+        await batch({
+          batch: 3,
           status: 'succeeded',
           attempt: 0,
           success_count: 2,
           failure_count: 0,
         });
         await rejectCode(
-          batch({ batch: 2, step_name: 'no-such-step' }),
+          batch({ batch: 4, step_name: 'no-such-step' }),
           '23503',
         );
       },
@@ -1933,15 +1953,41 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           '22023',
         );
         await rejectCode(
-          finalizeExecution(third.executionId, 'completed-with-errors', 0, 2),
-          '22023',
-        );
-        await rejectCode(
           finalizeExecution(third.executionId, 'completed-with-errors', 2, 0),
           '22023',
         );
+        const allRejectedJob = await makeJob();
+        const allRejected = await createExecution(allRejectedJob, {
+          kestra: `kestra-${randomUUID()}`,
+          steps: ['split'],
+        });
+        await startStep(allRejected.executionId, 'split');
+        await finishStep(allRejected.executionId, 'split', 'failed');
+        const rejectedAnswer = await finalizeExecution(
+          allRejected.executionId,
+          'completed-with-errors',
+          0,
+          2,
+        );
+        assert.equal(rejectedAnswer.outcome, 'done');
+        const storedRejected = await adminRow(
+          'SELECT status,success_count,failure_count FROM cc.job_executions WHERE execution_id=$1',
+          [allRejected.executionId],
+        );
+        assert.deepEqual(storedRejected, {
+          status: 'completed-with-errors',
+          success_count: 0,
+          failure_count: 2,
+        });
+        const fourthJob = await makeJob();
+        const fourth = await createExecution(fourthJob, {
+          kestra: `kestra-${randomUUID()}`,
+          steps: ['split'],
+        });
+        await startStep(fourth.executionId, 'split');
+        await finishStep(fourth.executionId, 'split', 'succeeded');
         await rejectCode(
-          finalizeExecution(third.executionId, 'failed', 0, 1, 'not-a-code'),
+          finalizeExecution(fourth.executionId, 'failed', 0, 1, 'not-a-code'),
           '22023',
         );
       },
@@ -2767,12 +2813,13 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         );
         const rows = await admin(
           `SELECT count(*)::int AS n FROM cc.jobs
-            WHERE type IS NOT NULL AND type NOT IN ('deviceUpdate','deviceStatus','deviceCommand','deviceExport','userSchemaChange','userAttributeUpdate')`,
+            WHERE type IS NOT NULL AND type NOT IN ('deviceUpdate','deviceStatus','deviceCommand','deviceExport','userSchemaChange','userAttributeUpdate','deviceImportValidate','userSchemaSync')`,
         );
         assert.equal(rows[0].n, 0, 'no other type reaches a job row');
         // The rows are those that the API registers: the device write and command types of slice
-        // 6, the sync types of slice 7a, the export type of slice 9a, and the full sync types of
-        // slice 7b.
+        // 6, the sync types of slice 7a, the export type of slice 9a, the full sync types of
+        // slice 7b, the import validation type of slice 9b, and the user schema sync type of
+        // slice 7c2.
         const kinds = await admin(
           'SELECT type,kind,entity_type,display_prefix,start_permissions,cancel_permission,coverage_action FROM cc.job_type_kinds ORDER BY type',
         );
@@ -2805,6 +2852,19 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             start_permissions: ['devices:read'],
             cancel_permission: 'jobs:manage',
             coverage_action: 'devices:read',
+          },
+          {
+            type: 'deviceImportValidate',
+            kind: 'device-import',
+            entity_type: 'device',
+            display_prefix: 'IMP',
+            start_permissions: [
+              'devices:read',
+              'devices:write',
+              'devices:bulk-actions',
+            ],
+            cancel_permission: 'jobs:manage',
+            coverage_action: null,
           },
           {
             type: 'deviceStatus',
@@ -2873,6 +2933,16 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             start_permissions: ['users:schema-manage'],
             cancel_permission: 'jobs:manage',
             coverage_action: null,
+          },
+          {
+            // Slice 7c2 registers the user schema sync type (migration 055).
+            type: 'userSchemaSync',
+            kind: 'inventory-refresh',
+            entity_type: 'user',
+            display_prefix: 'REF',
+            start_permissions: ['users:read'],
+            cancel_permission: 'jobs:manage',
+            coverage_action: 'users:read',
           },
           {
             type: 'userSync',
@@ -3392,8 +3462,8 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
     const database = {
       connection: { query: (text, values) => runtime.query(text, values) },
     };
-    // The Deprovision detail reads its reason from jobConfig alone (review E1). The root is a
-    // fresh private folder, and every other read of this section reads no file.
+    // The Deprovision detail reads its reason from jobConfig alone (review E1), and a typed CAT
+    // detail reads its category block from jobConfig. The root is a fresh private folder.
     artifactsRoot = await mkdtemp(join(tmpdir(), 'cc-10a-reads-'));
     await chmod(artifactsRoot, 0o700);
     const jobStore = (location) => createJobFileStore({ location });
@@ -3517,7 +3587,9 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
     };
     /**
      * One typed job row, written as `cc.create_job` writes it: a stored `cc.jobs.action` and no old
-     * detail row. Review R1 needs the action source of a typed row alone.
+     * detail row. Review R1 needs the action source of a typed row alone. A typed CAT job also gets
+     * the valid `jobConfig.json` that its start writes, because its detail reads the category block
+     * from that file.
      */
     const typedJob = async ({
       kind,
@@ -3552,6 +3624,39 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         ],
       );
       jobs.push(jobId);
+      if (type === 'userSchemaChange') {
+        const scopeName = `${action} scope`;
+        await (
+          await jobStore(artifactsRoot)
+        ).writeJson(
+          jobConfigPath(jobId),
+          {
+            type,
+            createdBy: requestedBy,
+            createdOn: new Date().toISOString(),
+            options: {
+              action,
+              schemaName: 'StudentInfo',
+              displayName: scopeName,
+              body: {
+                schemaName: 'StudentInfo',
+                displayName: scopeName,
+                fields: [],
+              },
+              changes: [],
+              fieldTypes: {},
+              previousName: null,
+              scopeName,
+            },
+            data: { categories: [] },
+            jobId,
+            customerId,
+            batchSize: 1,
+            correlationId: randomUUID(),
+          },
+          64 * 1024 * 1024,
+        );
+      }
       return { jobId, displayId };
     };
 

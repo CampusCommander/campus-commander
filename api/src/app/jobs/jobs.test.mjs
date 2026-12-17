@@ -7,12 +7,16 @@ import {
   BadRequestException,
   ForbiddenException,
   NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import {
+  batchPath,
+  batchResultsPath,
   createJobFileStore,
   jobConfigPath,
   resultsPath,
 } from '@campus/job-files';
+import { deviceImportRefusalText } from '@campus/application-contracts';
 import {
   decodeCursor,
   encodeCursor,
@@ -114,6 +118,66 @@ function database(routes) {
     },
   };
 }
+
+/**
+ * The text comparison of the pinned database's default en_US.utf8 collation. The typed file read
+ * must keep the old SQL order, which PostgreSQL applies with this collation.
+ */
+const databaseTextOrder = (left, right) => {
+  if (left === right) return 0;
+  return left.localeCompare(right, 'en-US') < 0 ? -1 : 1;
+};
+const compareAttributeTuple = (left, right) => {
+  if (left.ordinal !== right.ordinal) return left.ordinal - right.ordinal;
+  const schema = databaseTextOrder(left.schema_name, right.schema_name);
+  if (schema !== 0) return schema;
+  return databaseTextOrder(left.field_name, right.field_name);
+};
+/**
+ * The enrichment query of a typed UAT page against the pinned database's collation. The query
+ * orders the rows and applies the cursor predicate in PostgreSQL, so the double does the same.
+ */
+const attributeDetailsQuery = (names, display) => (values) => {
+  let rows = values[1].map((ordinal, index) => ({
+    input_index: index + 1,
+    ordinal,
+    user_id: values[2][index],
+    schema_name: values[3][index],
+    field_name: values[4][index],
+  }));
+  const [cursorOrdinal, cursorSchema, cursorField] = values.slice(5, 8);
+  if (cursorOrdinal !== null)
+    rows = rows.filter((row) => {
+      if (row.ordinal !== cursorOrdinal) return row.ordinal > cursorOrdinal;
+      const schema = databaseTextOrder(row.schema_name, cursorSchema);
+      if (schema !== 0) return schema > 0;
+      return databaseTextOrder(row.field_name, cursorField) > 0;
+    });
+  rows.sort(compareAttributeTuple);
+  rows = rows.slice(0, Number(values[8]));
+  return rows.map((row) => ({
+    input_index: row.input_index,
+    user_name: names.get(row.user_id) ?? null,
+    display_name:
+      display.get(`${row.schema_name}.${row.field_name}`) ?? row.field_name,
+  }));
+};
+
+/** The old-form result query of a value job, with the pinned database's collation. */
+const oldAttributeRowsQuery = (allRows) => (values) => {
+  const viewFailed = values[4] === true;
+  const [cursorOrdinal, cursorSchema, cursorField] = values.slice(5, 8);
+  let rows = allRows.filter((row) => !viewFailed || row.outcome === 'failed');
+  if (cursorOrdinal !== null)
+    rows = rows.filter((row) => {
+      if (row.ordinal !== cursorOrdinal) return row.ordinal > cursorOrdinal;
+      const schema = databaseTextOrder(row.schema_name, cursorSchema);
+      if (schema !== 0) return schema > 0;
+      return databaseTextOrder(row.field_name, cursorField) > 0;
+    });
+  rows.sort(compareAttributeTuple);
+  return rows.slice(0, Number(values[8]));
+};
 
 /** The columns `j.*` expands in a job statement. */
 const jobColumns = new Set([
@@ -3280,4 +3344,1746 @@ test('the Jobs list reads no job file for a schedule-linked row (G11)', async ()
   assert.equal(page.jobs.length, 1);
   assert.equal(page.jobs[0].schedule.displayId, 'SCH-012');
   assert.equal(reads, 0, 'a schedule-linked row reads no file');
+});
+
+test('a typed CAT detail reads its category block from jobConfig like the old form', async (t) => {
+  const location = await mkdtemp(join(tmpdir(), 'jobs-typed-cat-'));
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const factory = () => createJobFileStore({ location });
+  const store = await factory();
+  const now = new Date();
+  const jobId = '11111111-1111-4111-8111-111111111111';
+  const fieldTypes = JSON.parse(
+    '{"Homeroom":"STRING","__proto__":"STRING","OldRoom":"INT64"}',
+  );
+  const body = {
+    schemaName: 'StudentInfo',
+    displayName: 'Student details',
+    fields: [
+      {
+        fieldId: 'f-1',
+        fieldName: 'Homeroom',
+        displayName: 'Homeroom',
+        fieldType: 'STRING',
+        numericIndexingSpec: { minValue: 1, maxValue: 12 },
+      },
+      {
+        fieldId: 'f-2',
+        fieldName: '__proto__',
+        displayName: 'Prototype',
+        fieldType: 'STRING',
+        numericIndexingSpec: null,
+      },
+    ],
+  };
+  const changes = [
+    {
+      fieldId: 'f-1',
+      fieldName: 'Homeroom',
+      displayName: 'Homeroom',
+      change: 'changed',
+      properties: ['numericIndexingSpec'],
+    },
+    {
+      fieldId: 'f-2',
+      fieldName: '__proto__',
+      displayName: 'Prototype',
+      change: 'added',
+      properties: [],
+    },
+    {
+      fieldId: 'f-3',
+      fieldName: 'OldRoom',
+      displayName: 'Old room',
+      change: 'removed',
+      properties: [],
+      holders: 1,
+    },
+  ];
+  const options = {
+    action: 'edit-category',
+    schemaName: 'StudentInfo',
+    displayName: 'Student details',
+    body,
+    changes,
+    fieldTypes,
+    previousName: 'Student info',
+    scopeName: 'Student details',
+  };
+  await store.writeJson(
+    jobConfigPath(jobId),
+    {
+      type: 'userSchemaChange',
+      jobId,
+      batchSize: 500,
+      options,
+      data: { categories: [] },
+    },
+    1024 * 1024,
+  );
+  const stored = executionJobRow({
+    job_id: jobId,
+    display_id: 'CAT-001',
+    kind: 'user-schema-change',
+    entity_type: 'user',
+    scope_kind: 'rows',
+    type: 'userSchemaChange',
+    action: 'edit-category',
+    target_count: 1,
+    succeeded: 1,
+    failed: 0,
+    execution_id: EXECUTION_ID,
+    execution_status: 'completed',
+    execution_success_count: 1,
+    execution_failure_count: 0,
+    execution_started_at: now,
+    execution_finished_at: now,
+  });
+  const db = database([
+    ['FROM cc.job_execution_steps s', []],
+    [
+      'p.display_name AS requested_by_name',
+      (values, text) => [headerRow(text, stored)],
+    ],
+  ]);
+  const jobs = new Jobs(db, { location, store: factory });
+  const completed = await jobs.detail(session(), 'C0123456', 'CAT-001');
+  assert.deepEqual(completed.category, {
+    scopeName: 'Student details',
+    previousName: 'Student info',
+    rows: [
+      {
+        change: 'rename',
+        displayName: 'Student details',
+        fieldType: null,
+        range: null,
+        holders: null,
+        previousName: 'Student info',
+        properties: [],
+        outcome: 'succeeded',
+      },
+      {
+        change: 'changed',
+        displayName: 'Homeroom',
+        fieldType: 'STRING',
+        range: { minValue: 1, maxValue: 12 },
+        holders: null,
+        previousName: null,
+        properties: ['numericIndexingSpec'],
+        outcome: 'succeeded',
+      },
+      {
+        change: 'added',
+        displayName: 'Prototype',
+        fieldType: 'STRING',
+        range: null,
+        holders: null,
+        previousName: null,
+        properties: [],
+        outcome: 'succeeded',
+      },
+      {
+        change: 'removed',
+        displayName: 'Old room',
+        fieldType: 'INT64',
+        range: null,
+        holders: 1,
+        previousName: null,
+        properties: [],
+        outcome: 'succeeded',
+      },
+    ],
+    total: 4,
+    nextCursor: null,
+  });
+
+  const pageOne = await jobs.detail(session(), 'C0123456', 'CAT-001', {
+    cursor: '0',
+    limit: '2',
+  });
+  assert.deepEqual(
+    pageOne.category.rows.map((row) => row.change),
+    ['changed', 'added'],
+  );
+  assert.equal(pageOne.category.total, 4);
+  assert.equal(pageOne.category.nextCursor, '2');
+  const pageTwo = await jobs.detail(session(), 'C0123456', 'CAT-001', {
+    cursor: '2',
+    limit: '2',
+  });
+  assert.deepEqual(
+    pageTwo.category.rows.map((row) => row.change),
+    ['removed'],
+  );
+  assert.equal(pageTwo.category.nextCursor, null);
+  await assert.rejects(
+    () => jobs.detail(session(), 'C0123456', 'CAT-001', { limit: '201' }),
+    (error) =>
+      error instanceof BadRequestException &&
+      error.getResponse().reason === 'invalid-request',
+  );
+
+  stored.execution_status = 'running';
+  stored.execution_finished_at = null;
+  const running = await jobs.detail(session(), 'C0123456', 'CAT-001');
+  assert.deepEqual(
+    running.category.rows.map((row) => row.outcome),
+    ['pending', 'pending', 'pending', 'pending'],
+  );
+  stored.execution_status = 'failed';
+  const failed = await jobs.detail(session(), 'C0123456', 'CAT-001');
+  assert.deepEqual(
+    failed.category.rows.map((row) => row.outcome),
+    ['failed', 'failed', 'failed', 'failed'],
+  );
+
+  const oldStored = jobRow({
+    job_id: jobId,
+    display_id: 'CAT-002',
+    kind: 'user-schema-change',
+    entity_type: 'user',
+    scope_kind: 'rows',
+    status: 'completed',
+    action: null,
+    plan_action: 'edit-category',
+    plan_changes: changes,
+    plan_scope_name: 'Student details',
+    plan_body: body,
+    plan_field_types: [
+      { fieldName: 'Homeroom', fieldType: 'STRING' },
+      { fieldName: '__proto__', fieldType: 'STRING' },
+      { fieldName: 'OldRoom', fieldType: 'INT64' },
+    ],
+    plan_previous_name: 'Student info',
+    target_count: 1,
+    succeeded: 1,
+    failed: 0,
+  });
+  const oldDb = database([
+    [
+      'p.display_name AS requested_by_name',
+      (values, text) => [headerRow(text, oldStored)],
+    ],
+  ]);
+  const oldDetail = await new Jobs(oldDb).detail(
+    session(),
+    'C0123456',
+    'CAT-002',
+  );
+  assert.deepEqual(completed.category, oldDetail.category);
+
+  const missingLocation = await mkdtemp(
+    join(tmpdir(), 'jobs-typed-cat-missing-'),
+  );
+  t.after(() => rm(missingLocation, { recursive: true, force: true }));
+  const missing = new Jobs(db, {
+    location: missingLocation,
+    store: () => createJobFileStore({ location: missingLocation }),
+  });
+  await assert.rejects(
+    () => missing.detail(session(), 'C0123456', 'CAT-001'),
+    (error) =>
+      error instanceof ServiceUnavailableException &&
+      error.getResponse().reason === 'job-store-unavailable',
+  );
+
+  let storeCalls = 0;
+  const hidden = new Jobs(
+    database([['p.display_name AS requested_by_name', []]]),
+    {
+      location,
+      store: async () => {
+        storeCalls += 1;
+        return store;
+      },
+    },
+  );
+  await assert.rejects(
+    () => hidden.detail(session(), 'C0123456', 'CAT-001'),
+    (error) =>
+      error instanceof NotFoundException &&
+      error.getResponse().reason === 'job-not-found',
+  );
+  assert.equal(storeCalls, 0, 'the header read comes before the file read');
+});
+
+test('a typed CAT list row keeps its scope name from job metadata and matches the old form', () => {
+  const now = new Date();
+  const typed = executionJobRow({
+    kind: 'user-schema-change',
+    entity_type: 'user',
+    display_id: 'CAT-010',
+    type: 'userSchemaChange',
+    action: 'create-category',
+    target_count: 1,
+    target_org_unit_paths: ['Student details'],
+    execution_status: 'completed',
+    execution_started_at: now,
+    execution_finished_at: now,
+  });
+  const summary = jobSummary(typed);
+  assert.deepEqual(summary.category, { scopeName: 'Student details' });
+  const old = jobRow({
+    kind: 'user-schema-change',
+    entity_type: 'user',
+    display_id: 'CAT-011',
+    action: null,
+    plan_action: 'create-category',
+    plan_scope_name: 'Student details',
+    target_count: 1,
+    target_org_unit_paths: null,
+    status: 'completed',
+    started_at: now,
+    finished_at: now,
+  });
+  assert.deepEqual(summary.category, jobSummary(old).category);
+  assert.equal(
+    'category' in
+      jobSummary(
+        executionJobRow({
+          kind: 'user-attribute-update',
+          entity_type: 'user',
+          action: null,
+          type: 'userAttributeUpdate',
+          target_org_unit_paths: ['Student details'],
+        }),
+      ),
+    false,
+  );
+});
+
+test('a typed UAT page reads its rows and outcomes from the job files like the old form', async (t) => {
+  const location = await mkdtemp(join(tmpdir(), 'jobs-typed-uat-'));
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const factory = () => createJobFileStore({ location });
+  const realStore = await factory();
+  const now = new Date();
+  const jobId = '11111111-1111-4111-8111-111111111111';
+  const users = [
+    {
+      'user-a': {
+        primaryEmail: 'a@example.org',
+        rows: [
+          {
+            schemaName: 'StudentInfo',
+            fieldName: 'Grade',
+            before: 9,
+            requested: 10,
+          },
+          {
+            schemaName: 'StudentInfo',
+            fieldName: 'Homeroom',
+            before: 'A',
+            requested: 'B',
+          },
+        ],
+      },
+    },
+    {
+      'user-b': {
+        primaryEmail: 'b@example.org',
+        rows: [
+          {
+            schemaName: 'StudentInfo',
+            fieldName: 'Nickname',
+            before: null,
+            requested: 'Bee',
+          },
+        ],
+      },
+    },
+    {
+      'user-c': {
+        primaryEmail: 'c@example.org',
+        rows: [
+          {
+            schemaName: 'StaffInfo',
+            fieldName: 'Department',
+            before: 'Math',
+            requested: 'Science',
+          },
+          {
+            schemaName: 'StudentInfo',
+            fieldName: 'Grade',
+            before: 1,
+            requested: 2,
+          },
+        ],
+      },
+    },
+  ];
+  await realStore.writeJson(
+    jobConfigPath(jobId),
+    {
+      type: 'userAttributeUpdate',
+      jobId,
+      batchSize: 2,
+      options: { rowCount: 5 },
+      data: { users },
+    },
+    1024 * 1024,
+  );
+  await realStore.writeJson(
+    batchPath(jobId, EXECUTION_ID, 'updateApiData', 0),
+    { batch: 0, users: users.slice(0, 2) },
+    1024 * 1024,
+  );
+  await realStore.writeJson(
+    batchPath(jobId, EXECUTION_ID, 'updateApiData', 1),
+    { batch: 1, users: users.slice(2) },
+    1024 * 1024,
+  );
+  await realStore.writeJson(
+    batchResultsPath(jobId, EXECUTION_ID, 'verifyApiData', 0),
+    {
+      success: [{ 'user-a': { outcome: 'succeeded' } }],
+      failure: [
+        {
+          'user-b': {
+            outcome: 'failed',
+            error: 'not-found',
+            googleReason: 'notFound',
+          },
+        },
+      ],
+    },
+    1024 * 1024,
+  );
+  await realStore.writeJson(
+    batchResultsPath(jobId, EXECUTION_ID, 'updateApiData', 1),
+    {
+      success: [],
+      failure: [
+        {
+          'user-c': {
+            outcome: 'unknown',
+            error: 'unknown',
+            fallback: 'network-failure',
+          },
+        },
+      ],
+    },
+    1024 * 1024,
+  );
+
+  const batchReads = [];
+  const trackedStore = {
+    write: realStore.write.bind(realStore),
+    writeJson: realStore.writeJson.bind(realStore),
+    openRead: realStore.openRead.bind(realStore),
+    readJson: async (path, maximumBytes) => {
+      batchReads.push(path);
+      return realStore.readJson(path, maximumBytes);
+    },
+    exists: realStore.exists.bind(realStore),
+  };
+  const stored = executionJobRow({
+    job_id: jobId,
+    display_id: 'UAT-001',
+    kind: 'user-attribute-update',
+    entity_type: 'user',
+    scope_kind: 'rows',
+    type: 'userAttributeUpdate',
+    action: null,
+    target_count: 3,
+    succeeded: 0,
+    failed: 0,
+    execution_id: EXECUTION_ID,
+    execution_status: 'completed-with-errors',
+    execution_success_count: 1,
+    execution_failure_count: 1,
+    execution_started_at: now,
+    execution_finished_at: now,
+  });
+  const db = database([
+    ['FROM cc.job_execution_steps s', []],
+    [
+      'p.display_name AS requested_by_name',
+      (values, text) => [headerRow(text, stored)],
+    ],
+    [
+      'FROM unnest($2::int[]',
+      attributeDetailsQuery(
+        new Map([
+          ['user-a', 'Alice Example'],
+          ['user-b', 'Bob Example'],
+          ['user-c', null],
+        ]),
+        new Map([
+          ['StudentInfo.Grade', 'Grade level'],
+          ['StudentInfo.Homeroom', 'Home room'],
+          ['StudentInfo.Nickname', 'Nickname label'],
+          ['StaffInfo.Department', 'Work department'],
+        ]),
+      ),
+    ],
+  ]);
+  const jobs = new Jobs(db, {
+    location,
+    store: async () => trackedStore,
+  });
+  const expectedRows = [
+    {
+      operation: 1,
+      userId: 'user-a',
+      userName: 'Alice Example',
+      primaryEmail: 'a@example.org',
+      attribute: 'attr:StudentInfo.Grade',
+      displayName: 'Grade level',
+      currentValue: 9,
+      newValue: 10,
+      outcome: 'succeeded',
+      failureText: null,
+    },
+    {
+      operation: 1,
+      userId: 'user-a',
+      userName: 'Alice Example',
+      primaryEmail: 'a@example.org',
+      attribute: 'attr:StudentInfo.Homeroom',
+      displayName: 'Home room',
+      currentValue: 'A',
+      newValue: 'B',
+      outcome: 'succeeded',
+      failureText: null,
+    },
+    {
+      operation: 2,
+      userId: 'user-b',
+      userName: 'Bob Example',
+      primaryEmail: 'b@example.org',
+      attribute: 'attr:StudentInfo.Nickname',
+      displayName: 'Nickname label',
+      currentValue: null,
+      newValue: 'Bee',
+      outcome: 'failed',
+      failureText: 'Google could not find this user.',
+    },
+    {
+      operation: 3,
+      userId: 'user-c',
+      userName: null,
+      primaryEmail: 'c@example.org',
+      attribute: 'attr:StaffInfo.Department',
+      displayName: 'Work department',
+      currentValue: 'Math',
+      newValue: 'Science',
+      outcome: 'unknown',
+      failureText: 'The network failed before Google answered.',
+    },
+  ];
+  const firstPage = await jobs.attributeRows(
+    session(),
+    'C0123456',
+    'UAT-001',
+    'all',
+    undefined,
+    4,
+  );
+  assert.deepEqual(firstPage, {
+    rows: expectedRows,
+    totals: { all: 5, failed: 1 },
+    nextCursor: '2:StaffInfo.Department',
+  });
+
+  batchReads.length = 0;
+  const nextPage = await jobs.attributeRows(
+    session(),
+    'C0123456',
+    'UAT-001',
+    'all',
+    '2:StaffInfo.Department',
+    2,
+  );
+  assert.deepEqual(
+    nextPage.rows.map((row) => `${row.operation}:${row.attribute}`),
+    ['3:attr:StudentInfo.Grade'],
+  );
+  assert.equal(nextPage.nextCursor, null);
+  assert.deepEqual(
+    nextPage.totals,
+    { all: 5, failed: 1 },
+    'the failed total stays the user failed rows, not the rows of its batch',
+  );
+  assert.equal(
+    batchReads.some(
+      (path) => path === batchPath(jobId, EXECUTION_ID, 'updateApiData', 0),
+    ),
+    false,
+    'a page from the cursor opens no batch file before it',
+  );
+  assert.ok(
+    batchReads.includes(batchPath(jobId, EXECUTION_ID, 'updateApiData', 1)),
+  );
+
+  const failedPage = await jobs.attributeRows(
+    session(),
+    'C0123456',
+    'UAT-001',
+    'failed',
+    undefined,
+    100,
+  );
+  assert.deepEqual(
+    failedPage.rows.map((row) => row.userId),
+    ['user-b'],
+  );
+  assert.deepEqual(failedPage.totals, { all: 5, failed: 1 });
+  assert.equal(failedPage.nextCursor, null);
+  assert.deepEqual(failedPage.rows[0], expectedRows[2]);
+
+  const oldStored = jobRow({
+    job_id: jobId,
+    display_id: 'UAT-002',
+    kind: 'user-attribute-update',
+    entity_type: 'user',
+    scope_kind: 'rows',
+    status: 'completed',
+    target_count: 3,
+  });
+  const oldRows = [
+    {
+      ordinal: 0,
+      operation: 1,
+      user_id: 'user-a',
+      user_name: 'Alice Example',
+      primary_email: 'a@example.org',
+      schema_name: 'StudentInfo',
+      field_name: 'Grade',
+      current_value: 9,
+      requested_value: 10,
+      outcome: 'succeeded',
+      failure: null,
+      google_reason: null,
+      display_name: 'Grade level',
+    },
+    {
+      ordinal: 0,
+      operation: 1,
+      user_id: 'user-a',
+      user_name: 'Alice Example',
+      primary_email: 'a@example.org',
+      schema_name: 'StudentInfo',
+      field_name: 'Homeroom',
+      current_value: 'A',
+      requested_value: 'B',
+      outcome: 'succeeded',
+      failure: null,
+      google_reason: null,
+      display_name: 'Home room',
+    },
+    {
+      ordinal: 1,
+      operation: 2,
+      user_id: 'user-b',
+      user_name: 'Bob Example',
+      primary_email: 'b@example.org',
+      schema_name: 'StudentInfo',
+      field_name: 'Nickname',
+      current_value: null,
+      requested_value: 'Bee',
+      outcome: 'failed',
+      failure: 'not-found',
+      google_reason: 'notFound',
+      display_name: 'Nickname label',
+    },
+    {
+      ordinal: 2,
+      operation: 3,
+      user_id: 'user-c',
+      user_name: null,
+      primary_email: 'c@example.org',
+      schema_name: 'StaffInfo',
+      field_name: 'Department',
+      current_value: 'Math',
+      requested_value: 'Science',
+      outcome: 'unknown',
+      failure: 'network-failure',
+      google_reason: null,
+      display_name: 'Work department',
+    },
+    {
+      ordinal: 2,
+      operation: 3,
+      user_id: 'user-c',
+      user_name: null,
+      primary_email: 'c@example.org',
+      schema_name: 'StudentInfo',
+      field_name: 'Grade',
+      current_value: 1,
+      requested_value: 2,
+      outcome: 'unknown',
+      failure: 'network-failure',
+      google_reason: null,
+      display_name: 'Grade level',
+    },
+  ];
+  const oldDb = database([
+    [
+      'FROM cc.user_attribute_preview_targets t',
+      [{ all_rows: 5, failed_rows: 1 }],
+    ],
+    ['FROM cc.user_attribute_preview_targets o', oldRows],
+    [
+      'p.display_name AS requested_by_name',
+      (values, text) => [headerRow(text, oldStored)],
+    ],
+  ]);
+  const oldPage = await new Jobs(oldDb).attributeRows(
+    session(),
+    'C0123456',
+    'UAT-002',
+    'all',
+    undefined,
+    4,
+  );
+  assert.deepEqual(firstPage, oldPage);
+
+  const missingLocation = await mkdtemp(
+    join(tmpdir(), 'jobs-typed-uat-missing-'),
+  );
+  t.after(() => rm(missingLocation, { recursive: true, force: true }));
+  const missing = new Jobs(db, {
+    location: missingLocation,
+    store: () => createJobFileStore({ location: missingLocation }),
+  });
+  await assert.rejects(
+    () =>
+      missing.attributeRows(
+        session(),
+        'C0123456',
+        'UAT-001',
+        'all',
+        undefined,
+        100,
+      ),
+    (error) =>
+      error instanceof ServiceUnavailableException &&
+      error.getResponse().reason === 'job-store-unavailable',
+  );
+
+  let storeCalls = 0;
+  const hidden = new Jobs(
+    database([['p.display_name AS requested_by_name', []]]),
+    {
+      location,
+      store: async () => {
+        storeCalls += 1;
+        return trackedStore;
+      },
+    },
+  );
+  await assert.rejects(
+    () =>
+      hidden.attributeRows(
+        session(),
+        'C0123456',
+        'UAT-001',
+        'all',
+        undefined,
+        100,
+      ),
+    (error) =>
+      error instanceof NotFoundException &&
+      error.getResponse().reason === 'job-not-found',
+  );
+  assert.equal(storeCalls, 0, 'the header read comes before the file read');
+
+  await assert.rejects(
+    () =>
+      jobs.attributeRows(
+        session(),
+        'C0123456',
+        'UAT-001',
+        'all',
+        'bad-cursor',
+        100,
+      ),
+    (error) =>
+      error instanceof BadRequestException &&
+      error.getResponse().reason === 'invalid-cursor',
+  );
+});
+
+test('a typed UAT page keeps mixed-case field order and labels like the old form', async (t) => {
+  const location = await mkdtemp(join(tmpdir(), 'jobs-typed-uat-fields-'));
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const factory = () => createJobFileStore({ location });
+  const store = await factory();
+  const now = new Date();
+  const jobId = '11111111-1111-4111-8111-111111111111';
+  const users = [
+    {
+      'user-a': {
+        primaryEmail: 'a@example.org',
+        rows: [
+          {
+            schemaName: 'StudentInfo',
+            fieldName: 'Zebra',
+            before: 'old-z',
+            requested: 'new-z',
+          },
+          {
+            schemaName: 'StudentInfo',
+            fieldName: 'apple',
+            before: 'old-a',
+            requested: 'new-a',
+          },
+        ],
+      },
+    },
+    {
+      'user-b': {
+        primaryEmail: 'b@example.org',
+        rows: [
+          {
+            schemaName: 'StudentInfo',
+            fieldName: 'Zebra',
+            before: 'fail-z',
+            requested: 'next-z',
+          },
+          {
+            schemaName: 'StudentInfo',
+            fieldName: 'apple',
+            before: 'fail-a',
+            requested: 'next-a',
+          },
+        ],
+      },
+    },
+  ];
+  await store.writeJson(
+    jobConfigPath(jobId),
+    {
+      type: 'userAttributeUpdate',
+      jobId,
+      batchSize: 500,
+      options: { rowCount: 4 },
+      data: { users },
+    },
+    1024 * 1024,
+  );
+  await store.writeJson(
+    batchPath(jobId, EXECUTION_ID, 'updateApiData', 0),
+    { batch: 0, users },
+    1024 * 1024,
+  );
+  await store.writeJson(
+    batchResultsPath(jobId, EXECUTION_ID, 'verifyApiData', 0),
+    {
+      success: [{ 'user-a': { outcome: 'succeeded' } }],
+      failure: [
+        {
+          'user-b': {
+            outcome: 'failed',
+            error: 'not-found',
+            googleReason: 'notFound',
+          },
+        },
+      ],
+    },
+    1024 * 1024,
+  );
+  const stored = executionJobRow({
+    job_id: jobId,
+    display_id: 'UAT-020',
+    kind: 'user-attribute-update',
+    entity_type: 'user',
+    scope_kind: 'rows',
+    type: 'userAttributeUpdate',
+    action: null,
+    target_count: 2,
+    succeeded: 1,
+    failed: 1,
+    execution_id: EXECUTION_ID,
+    execution_status: 'completed-with-errors',
+    execution_success_count: 1,
+    execution_failure_count: 1,
+    execution_started_at: now,
+    execution_finished_at: now,
+  });
+  const names = new Map([
+    ['user-a', 'Alice Example'],
+    ['user-b', 'Bob Example'],
+  ]);
+  const display = new Map([
+    ['StudentInfo.apple', 'Apple label'],
+    ['StudentInfo.Zebra', 'Zebra label'],
+  ]);
+  const db = database([
+    ['FROM cc.job_execution_steps s', []],
+    [
+      'p.display_name AS requested_by_name',
+      (values, text) => [headerRow(text, stored)],
+    ],
+    ['FROM unnest($2::int[]', attributeDetailsQuery(names, display)],
+  ]);
+  const jobs = new Jobs(db, { location, store: factory });
+  const oldStored = jobRow({
+    job_id: jobId,
+    display_id: 'UAT-021',
+    kind: 'user-attribute-update',
+    entity_type: 'user',
+    scope_kind: 'rows',
+    status: 'completed-with-errors',
+    target_count: 2,
+  });
+  const row = (
+    ordinal,
+    operation,
+    userId,
+    userName,
+    email,
+    fieldName,
+    before,
+    requested,
+    outcome,
+    failure,
+    googleReason,
+    displayName,
+  ) => ({
+    ordinal,
+    operation,
+    user_id: userId,
+    user_name: userName,
+    primary_email: email,
+    schema_name: 'StudentInfo',
+    field_name: fieldName,
+    current_value: before,
+    requested_value: requested,
+    outcome,
+    failure,
+    google_reason: googleReason,
+    display_name: displayName,
+  });
+  // The pinned database orders the mixed-case field names with apple before Zebra.
+  const oldRows = [
+    row(
+      0,
+      1,
+      'user-a',
+      'Alice Example',
+      'a@example.org',
+      'apple',
+      'old-a',
+      'new-a',
+      'succeeded',
+      null,
+      null,
+      'Apple label',
+    ),
+    row(
+      0,
+      1,
+      'user-a',
+      'Alice Example',
+      'a@example.org',
+      'Zebra',
+      'old-z',
+      'new-z',
+      'succeeded',
+      null,
+      null,
+      'Zebra label',
+    ),
+    row(
+      1,
+      2,
+      'user-b',
+      'Bob Example',
+      'b@example.org',
+      'apple',
+      'fail-a',
+      'next-a',
+      'failed',
+      'not-found',
+      'notFound',
+      'Apple label',
+    ),
+    row(
+      1,
+      2,
+      'user-b',
+      'Bob Example',
+      'b@example.org',
+      'Zebra',
+      'fail-z',
+      'next-z',
+      'failed',
+      'not-found',
+      'notFound',
+      'Zebra label',
+    ),
+  ];
+  const oldDb = database([
+    [
+      'p.display_name AS requested_by_name',
+      (values, text) => [headerRow(text, oldStored)],
+    ],
+    [
+      'FROM cc.user_attribute_preview_targets t',
+      [{ all_rows: 4, failed_rows: 2 }],
+    ],
+    [
+      'FROM cc.user_attribute_preview_targets o',
+      oldAttributeRowsQuery(oldRows),
+    ],
+  ]);
+  const oldJobs = new Jobs(oldDb);
+
+  const firstPage = await jobs.attributeRows(
+    session(),
+    'C0123456',
+    'UAT-020',
+    'all',
+    undefined,
+    4,
+  );
+  const oldFirstPage = await oldJobs.attributeRows(
+    session(),
+    'C0123456',
+    'UAT-021',
+    'all',
+    undefined,
+    4,
+  );
+  assert.deepEqual(firstPage, oldFirstPage);
+  assert.deepEqual(
+    firstPage.rows.map((entry) => entry.displayName),
+    ['Apple label', 'Zebra label', 'Apple label', 'Zebra label'],
+  );
+
+  const typedPages = [];
+  const oldPages = [];
+  let cursor;
+  let oldCursor;
+  for (let page = 0; page < 10; page += 1) {
+    const typed = await jobs.attributeRows(
+      session(),
+      'C0123456',
+      'UAT-020',
+      'all',
+      cursor,
+      1,
+    );
+    const old = await oldJobs.attributeRows(
+      session(),
+      'C0123456',
+      'UAT-021',
+      'all',
+      oldCursor,
+      1,
+    );
+    assert.deepEqual(typed, old);
+    typedPages.push(
+      `${typed.rows[0]?.displayName}:${typed.rows[0]?.attribute}`,
+    );
+    oldPages.push(`${old.rows[0]?.displayName}:${old.rows[0]?.attribute}`);
+    cursor = typed.nextCursor ?? undefined;
+    oldCursor = old.nextCursor ?? undefined;
+    if (typed.nextCursor === null && old.nextCursor === null) break;
+  }
+  assert.deepEqual(typedPages, oldPages);
+  assert.deepEqual(typedPages, [
+    'Apple label:attr:StudentInfo.apple',
+    'Zebra label:attr:StudentInfo.Zebra',
+    'Apple label:attr:StudentInfo.apple',
+    'Zebra label:attr:StudentInfo.Zebra',
+  ]);
+
+  const failedPage = await jobs.attributeRows(
+    session(),
+    'C0123456',
+    'UAT-020',
+    'failed',
+    undefined,
+    100,
+  );
+  const oldFailedPage = await oldJobs.attributeRows(
+    session(),
+    'C0123456',
+    'UAT-021',
+    'failed',
+    undefined,
+    100,
+  );
+  assert.deepEqual(failedPage, oldFailedPage);
+  assert.deepEqual(
+    failedPage.rows.map((entry) => entry.displayName),
+    ['Apple label', 'Zebra label'],
+  );
+});
+
+test('a typed UAT page keeps mixed-case schema order and cursor pages like the old form', async (t) => {
+  const location = await mkdtemp(join(tmpdir(), 'jobs-typed-uat-schemas-'));
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const factory = () => createJobFileStore({ location });
+  const store = await factory();
+  const now = new Date();
+  const jobId = '11111111-1111-4111-8111-111111111111';
+  const users = [
+    {
+      'user-a': {
+        primaryEmail: 'a@example.org',
+        rows: [
+          {
+            schemaName: 'ZInfo',
+            fieldName: 'Grade',
+            before: 1,
+            requested: 2,
+          },
+          {
+            schemaName: 'aInfo',
+            fieldName: 'Grade',
+            before: 3,
+            requested: 4,
+          },
+        ],
+      },
+    },
+    {
+      'user-b': {
+        primaryEmail: 'b@example.org',
+        rows: [
+          {
+            schemaName: 'ZInfo',
+            fieldName: 'Grade',
+            before: 5,
+            requested: 6,
+          },
+          {
+            schemaName: 'aInfo',
+            fieldName: 'Grade',
+            before: 7,
+            requested: 8,
+          },
+        ],
+      },
+    },
+  ];
+  await store.writeJson(
+    jobConfigPath(jobId),
+    {
+      type: 'userAttributeUpdate',
+      jobId,
+      batchSize: 500,
+      options: { rowCount: 4 },
+      data: { users },
+    },
+    1024 * 1024,
+  );
+  await store.writeJson(
+    batchPath(jobId, EXECUTION_ID, 'updateApiData', 0),
+    { batch: 0, users },
+    1024 * 1024,
+  );
+  await store.writeJson(
+    batchResultsPath(jobId, EXECUTION_ID, 'verifyApiData', 0),
+    {
+      success: [{ 'user-a': { outcome: 'succeeded' } }],
+      failure: [
+        {
+          'user-b': {
+            outcome: 'failed',
+            error: 'not-found',
+            googleReason: 'notFound',
+          },
+        },
+      ],
+    },
+    1024 * 1024,
+  );
+  const stored = executionJobRow({
+    job_id: jobId,
+    display_id: 'UAT-030',
+    kind: 'user-attribute-update',
+    entity_type: 'user',
+    scope_kind: 'rows',
+    type: 'userAttributeUpdate',
+    action: null,
+    target_count: 2,
+    succeeded: 1,
+    failed: 1,
+    execution_id: EXECUTION_ID,
+    execution_status: 'completed-with-errors',
+    execution_success_count: 1,
+    execution_failure_count: 1,
+    execution_started_at: now,
+    execution_finished_at: now,
+  });
+  const names = new Map([
+    ['user-a', 'Alice Example'],
+    ['user-b', 'Bob Example'],
+  ]);
+  const display = new Map([
+    ['aInfo.Grade', 'Lower schema label'],
+    ['ZInfo.Grade', 'Upper schema label'],
+  ]);
+  const db = database([
+    ['FROM cc.job_execution_steps s', []],
+    [
+      'p.display_name AS requested_by_name',
+      (values, text) => [headerRow(text, stored)],
+    ],
+    ['FROM unnest($2::int[]', attributeDetailsQuery(names, display)],
+  ]);
+  const jobs = new Jobs(db, { location, store: factory });
+  const oldStored = jobRow({
+    job_id: jobId,
+    display_id: 'UAT-031',
+    kind: 'user-attribute-update',
+    entity_type: 'user',
+    scope_kind: 'rows',
+    status: 'completed-with-errors',
+    target_count: 2,
+  });
+  const row = (
+    ordinal,
+    operation,
+    userId,
+    userName,
+    email,
+    schemaName,
+    before,
+    requested,
+    outcome,
+    failure,
+    googleReason,
+    displayName,
+  ) => ({
+    ordinal,
+    operation,
+    user_id: userId,
+    user_name: userName,
+    primary_email: email,
+    schema_name: schemaName,
+    field_name: 'Grade',
+    current_value: before,
+    requested_value: requested,
+    outcome,
+    failure,
+    google_reason: googleReason,
+    display_name: displayName,
+  });
+  // The pinned database orders the mixed-case schema names with aInfo before ZInfo.
+  const oldRows = [
+    row(
+      0,
+      1,
+      'user-a',
+      'Alice Example',
+      'a@example.org',
+      'aInfo',
+      3,
+      4,
+      'succeeded',
+      null,
+      null,
+      'Lower schema label',
+    ),
+    row(
+      0,
+      1,
+      'user-a',
+      'Alice Example',
+      'a@example.org',
+      'ZInfo',
+      1,
+      2,
+      'succeeded',
+      null,
+      null,
+      'Upper schema label',
+    ),
+    row(
+      1,
+      2,
+      'user-b',
+      'Bob Example',
+      'b@example.org',
+      'aInfo',
+      7,
+      8,
+      'failed',
+      'not-found',
+      'notFound',
+      'Lower schema label',
+    ),
+    row(
+      1,
+      2,
+      'user-b',
+      'Bob Example',
+      'b@example.org',
+      'ZInfo',
+      5,
+      6,
+      'failed',
+      'not-found',
+      'notFound',
+      'Upper schema label',
+    ),
+  ];
+  const oldDb = database([
+    [
+      'p.display_name AS requested_by_name',
+      (values, text) => [headerRow(text, oldStored)],
+    ],
+    [
+      'FROM cc.user_attribute_preview_targets t',
+      [{ all_rows: 4, failed_rows: 2 }],
+    ],
+    [
+      'FROM cc.user_attribute_preview_targets o',
+      oldAttributeRowsQuery(oldRows),
+    ],
+  ]);
+  const oldJobs = new Jobs(oldDb);
+
+  const firstPage = await jobs.attributeRows(
+    session(),
+    'C0123456',
+    'UAT-030',
+    'all',
+    undefined,
+    4,
+  );
+  const oldFirstPage = await oldJobs.attributeRows(
+    session(),
+    'C0123456',
+    'UAT-031',
+    'all',
+    undefined,
+    4,
+  );
+  assert.deepEqual(firstPage, oldFirstPage);
+  assert.deepEqual(
+    firstPage.rows.map((entry) => entry.displayName),
+    [
+      'Lower schema label',
+      'Upper schema label',
+      'Lower schema label',
+      'Upper schema label',
+    ],
+  );
+
+  const typedPages = [];
+  let cursor;
+  let oldCursor;
+  for (let page = 0; page < 10; page += 1) {
+    const typed = await jobs.attributeRows(
+      session(),
+      'C0123456',
+      'UAT-030',
+      'all',
+      cursor,
+      1,
+    );
+    const old = await oldJobs.attributeRows(
+      session(),
+      'C0123456',
+      'UAT-031',
+      'all',
+      oldCursor,
+      1,
+    );
+    assert.deepEqual(typed, old);
+    typedPages.push(
+      `${typed.rows[0]?.displayName}:${typed.rows[0]?.attribute}`,
+    );
+    cursor = typed.nextCursor ?? undefined;
+    oldCursor = old.nextCursor ?? undefined;
+    if (typed.nextCursor === null && old.nextCursor === null) break;
+  }
+  assert.deepEqual(typedPages, [
+    'Lower schema label:attr:aInfo.Grade',
+    'Upper schema label:attr:ZInfo.Grade',
+    'Lower schema label:attr:aInfo.Grade',
+    'Upper schema label:attr:ZInfo.Grade',
+  ]);
+
+  const failedPage = await jobs.attributeRows(
+    session(),
+    'C0123456',
+    'UAT-030',
+    'failed',
+    undefined,
+    100,
+  );
+  const oldFailedPage = await oldJobs.attributeRows(
+    session(),
+    'C0123456',
+    'UAT-031',
+    'failed',
+    undefined,
+    100,
+  );
+  assert.deepEqual(failedPage, oldFailedPage);
+  assert.deepEqual(
+    failedPage.rows.map((entry) => entry.displayName),
+    ['Lower schema label', 'Upper schema label'],
+  );
+});
+
+const validationOutputs = {
+  counts: {
+    rows: 4,
+    unchanged: 1,
+    noChangeNeeded: 0,
+    proposed: 2,
+    rejected: 1,
+  },
+  refresh: {
+    staleDevicesRead: 2,
+    oldestObservedAt: '2026-10-06T12:00:00.000Z',
+  },
+  changes: {
+    fieldChanges: 1,
+    fieldChangeDevices: 1,
+    disable: 1,
+    reenable: 0,
+    deprovision: [],
+  },
+  warnings: 2,
+  refusal: null,
+  source: { name: 'devices.csv', sizeBytes: 2048, mode: 'sync-changes' },
+};
+
+const validationJobRow = (overrides = {}) =>
+  executionJobRow({
+    type: 'deviceImportValidate',
+    display_id: 'IMP-500',
+    kind: 'device-import',
+    action: 'sync-changes',
+    scope_kind: 'rows',
+    target_count: null,
+    execution_status: 'completed',
+    execution_finished_at: new Date('2026-10-06T12:05:00.000Z'),
+    ...overrides,
+  });
+
+test('a new-model validation summary reads its mode, counts, refusal, and plan state', () => {
+  const now = Date.parse('2026-10-06T13:06:00.000Z');
+  const summary = jobSummary(
+    validationJobRow({ import_outputs: validationOutputs }),
+    now,
+  );
+  assert.equal(summary.action, 'validate-device-import');
+  assert.deepEqual(summary.importSummary, {
+    mode: 'sync-changes',
+    planState: 'expired',
+    proposed: 2,
+    rejected: 1,
+    refusal: null,
+  });
+
+  const open = jobSummary(
+    validationJobRow({
+      execution_finished_at: new Date('2026-10-06T12:30:00.000Z'),
+      import_outputs: validationOutputs,
+    }),
+    now,
+  );
+  assert.equal(open.importSummary.planState, 'open');
+
+  const cancelled = jobSummary(
+    validationJobRow({
+      import_plan_state: 'cancelled',
+      import_outputs: validationOutputs,
+    }),
+    now,
+  );
+  assert.equal(cancelled.importSummary.planState, 'cancelled');
+
+  const noProposal = jobSummary(
+    validationJobRow({
+      import_outputs: {
+        ...validationOutputs,
+        counts: {
+          rows: 1,
+          unchanged: 0,
+          noChangeNeeded: 0,
+          proposed: 0,
+          rejected: 1,
+        },
+      },
+    }),
+    now,
+  );
+  assert.equal(noProposal.importSummary.planState, null);
+  assert.equal(noProposal.importSummary.rejected, 1);
+
+  const refused = jobSummary(
+    validationJobRow({
+      execution_status: 'failed',
+      execution_finished_at: null,
+      import_outputs: {
+        ...validationOutputs,
+        counts: {
+          rows: 0,
+          unchanged: 0,
+          noChangeNeeded: 0,
+          proposed: 0,
+          rejected: 0,
+        },
+        refusal: { code: 'header-refused', text: 'The header is wrong.' },
+      },
+    }),
+    now,
+  );
+  assert.equal(refused.importSummary.planState, null);
+  assert.equal(refused.importSummary.refusal, 'header-refused');
+
+  const pending = jobSummary(
+    validationJobRow({
+      execution_status: 'running',
+      execution_finished_at: null,
+    }),
+  );
+  assert.deepEqual(pending.importSummary, {
+    mode: 'sync-changes',
+    planState: null,
+    proposed: 0,
+    rejected: 0,
+    refusal: null,
+  });
+});
+
+test('a list of validation rows carries the import facts from the job files', async (t) => {
+  const location = await mkdtemp(join(tmpdir(), 'jobs-list-import-'));
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const factory = () => createJobFileStore({ location });
+  const store = await factory();
+  const jobId = '11111111-1111-4111-8111-111111111111';
+  const executionId = '55555555-5555-4555-8555-555555555555';
+  await store.writeJson(
+    jobConfigPath(jobId),
+    {
+      type: 'deviceImportValidate',
+      options: {
+        mode: 'sync-changes',
+        source: {
+          type: 'csv',
+          name: 'devices.csv',
+          path: `${jobId}/upload.csv`,
+        },
+      },
+      data: { devices: [] },
+    },
+    1024 * 1024,
+  );
+  await store.writeJson(
+    resultsPath(jobId, executionId),
+    { outputs: validationOutputs },
+    1024 * 1024,
+  );
+  const db = database([
+    ['SELECT cc.read_import_job', [{ result: { plan: { state: 'open' } } }]],
+    [
+      'AS matching',
+      [{ matching: 1, observed_at: new Date('2026-10-06T12:10:00.000Z') }],
+    ],
+    [
+      'ORDER BY j.created_at DESC',
+      [
+        validationJobRow({
+          job_id: jobId,
+          execution_id: executionId,
+          execution_current_step: null,
+          execution_finished_at: new Date(Date.now() - 30 * 60 * 1000),
+        }),
+      ],
+    ],
+    ['FROM cc.job_execution_steps s', []],
+  ]);
+  const jobs = new Jobs(db, { location, store: factory });
+  const page = await jobs.list(session(), 'C0123456', {}, undefined, 50);
+  assert.deepEqual(page.jobs[0].importSummary, {
+    mode: 'sync-changes',
+    planState: 'open',
+    proposed: 2,
+    rejected: 1,
+    refusal: null,
+  });
+});
+
+test('a validation detail names a Drive source and a failed source refusal', async () => {
+  for (const variant of [
+    {
+      status: 'completed',
+      source: {
+        type: 'drive-sheet',
+        name: 'devices-for-editing',
+        sizeBytes: null,
+        tabTitle: 'Devices',
+      },
+      error: null,
+    },
+    {
+      status: 'failed',
+      source: {
+        type: 'csv',
+        name: 'devices.csv',
+        sizeBytes: 2048,
+        path: '44444444-4444-4444-8444-444444444444/upload.csv',
+      },
+      error: 'request-failed',
+    },
+  ]) {
+    const location = await mkdtemp(
+      join(tmpdir(), 'jobs-detail-import-variant-'),
+    );
+    try {
+      const factory = () => createJobFileStore({ location });
+      const store = await factory();
+      const jobId = '44444444-4444-4444-8444-444444444444';
+      const executionId = '55555555-5555-4555-8555-555555555555';
+      await store.writeJson(
+        jobConfigPath(jobId),
+        {
+          type: 'deviceImportValidate',
+          options: { mode: 'sync-changes', source: variant.source },
+          data: { devices: [] },
+        },
+        1024 * 1024,
+      );
+      const outputs =
+        variant.status === 'failed'
+          ? {
+              ...validationOutputs,
+              counts: {
+                rows: 0,
+                unchanged: 0,
+                noChangeNeeded: 0,
+                proposed: 0,
+                rejected: 0,
+              },
+              refresh: { staleDevicesRead: 0, oldestObservedAt: null },
+              changes: {
+                fieldChanges: 0,
+                fieldChangeDevices: 0,
+                disable: 0,
+                reenable: 0,
+                deprovision: [],
+              },
+              warnings: 0,
+              refusal: {
+                code: 'ragged-record',
+                text: deviceImportRefusalText('ragged-record'),
+              },
+            }
+          : validationOutputs;
+      await store.writeJson(
+        resultsPath(jobId, executionId),
+        { outputs },
+        1024 * 1024,
+      );
+      const stored = validationJobRow({
+        job_id: jobId,
+        execution_id: executionId,
+        execution_current_step: null,
+        execution_status: variant.status,
+        execution_failure: variant.error,
+        execution_failure_count: variant.status === 'failed' ? 1 : 1,
+        execution_success_count: variant.status === 'failed' ? 0 : 2,
+      });
+      const db = database([
+        ['SELECT cc.read_import_job', [{ result: { plan: null } }]],
+        ['FROM cc.job_execution_steps s', []],
+        [
+          'p.display_name AS requested_by_name',
+          (values, text) => [headerRow(text, stored)],
+        ],
+      ]);
+      const jobs = new Jobs(db, { location, store: factory });
+      const detail = await jobs.detail(session(), 'C0123456', 'IMP-500');
+      assert.equal(detail.importSource.name, variant.source.name);
+      assert.equal(detail.importSource.sourceType, variant.source.type);
+      assert.equal(
+        detail.importSource.tabTitle,
+        'tabTitle' in variant.source ? variant.source.tabTitle : null,
+      );
+      assert.equal(
+        detail.importSource.refusalText,
+        variant.status === 'failed'
+          ? deviceImportRefusalText('ragged-record')
+          : null,
+      );
+      assert.equal(detail.plan, null);
+    } finally {
+      await rm(location, { recursive: true, force: true });
+    }
+  }
+});
+
+test('a validation detail hydrates its source and plan from jobConfig, results, and the import read', async (t) => {
+  const location = await mkdtemp(join(tmpdir(), 'jobs-detail-import-'));
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const factory = () => createJobFileStore({ location });
+  const store = await factory();
+  const jobId = '11111111-1111-4111-8111-111111111111';
+  const executionId = '55555555-5555-4555-8555-555555555555';
+  await store.writeJson(
+    jobConfigPath(jobId),
+    {
+      type: 'deviceImportValidate',
+      options: {
+        mode: 'sync-changes',
+        source: {
+          type: 'csv',
+          name: 'devices.csv',
+          path: `${jobId}/upload.csv`,
+          sizeBytes: 2048,
+        },
+      },
+      data: { devices: [] },
+    },
+    1024 * 1024,
+  );
+  await store.writeJson(
+    resultsPath(jobId, executionId),
+    { outputs: validationOutputs },
+    1024 * 1024,
+  );
+  const stored = validationJobRow({
+    job_id: jobId,
+    execution_id: executionId,
+    execution_current_step: null,
+  });
+  const plan = {
+    planId: executionId,
+    revision: 1,
+    state: 'open',
+    expiresAt: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+    changedBy: null,
+    changedByDisplayName: null,
+    changedAt: null,
+  };
+  const db = database([
+    ['SELECT cc.read_import_job', [{ result: { plan } }]],
+    ['FROM cc.job_execution_steps s', []],
+    [
+      'p.display_name AS requested_by_name',
+      (values, text) => [headerRow(text, stored)],
+    ],
+  ]);
+  const jobs = new Jobs(db, { location, store: factory });
+  const detail = await jobs.detail(session(), 'C0123456', 'IMP-500');
+  assert.deepEqual(detail.importSource, {
+    name: 'devices.csv',
+    sourceType: 'csv',
+    sizeBytes: 2048,
+    rowsRead: 4,
+    candidateRows: 3,
+    tabTitle: null,
+    refusalText: null,
+  });
+  assert.deepEqual(detail.plan, {
+    planId: executionId,
+    revision: 1,
+    state: 'open',
+    expiresAt: plan.expiresAt,
+    changedBy: null,
+    changedAt: null,
+  });
 });

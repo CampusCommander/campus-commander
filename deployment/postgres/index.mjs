@@ -154,7 +154,9 @@ export async function loadMigrations() {
       '051-system-schedule-start',
       '051-user-value-jobs',
       '052-directory-sync-jobs',
+      '053-import-validation-jobs',
       '054-device-preview-files',
+      '055-user-schema-sync-jobs',
       '057-job-schedule-reads',
     ].map(async (id) => {
       const sql = await readFile(
@@ -596,6 +598,14 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.org_unit_tree_fingerprint(text),
         cc.apply_org_unit_sync(text,uuid,jsonb,timestamptz,text) TO ${role}`);
     }
+    if (migrations.some(({ id }) => id === '055-user-schema-sync-jobs')) {
+      // Design 7.2. The worker applies one complete user schema category listing. The type row is
+      // data, so the runtime role holds no grant on `cc.job_type_kinds`. The confirm replacement
+      // keeps its released grants.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.user_attribute_category_fingerprint(text),
+        cc.apply_user_schema_sync(text,uuid,jsonb,timestamptz,text) TO ${role}`);
+    }
     if (migrations.some(({ id }) => id === '043-sync-by-id-jobs')) {
       // Design 7.2. The API filters a refresh selection by read coverage before it starts a job, and
       // the worker opens the Google credential of its execution generation. The grid banner reads
@@ -684,6 +694,14 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.apply_user_attribute_job_values(text,uuid,integer,jsonb),
         cc.begin_user_value_confirm(uuid,integer,text,integer,uuid,jsonb,boolean,boolean,boolean),
         cc.finish_user_value_confirm(uuid,integer,text,uuid,boolean) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '053-import-validation-jobs')) {
+      // Design section 14 slice 9b and scope items 5 and 7. The runtime role reads the import job
+      // and cancels its plan through the functions. The plan table and the type row take no direct
+      // grant. The two replaced execution functions keep the grant of 040.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.read_import_job(uuid,integer,text,text),
+        cc.cancel_import_plan(uuid,integer,text,uuid,uuid,integer) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '054-device-preview-files')) {
       // Design 6.2 steps 2b and 8, slice 6c1. The runtime role opens one stateless device preview
