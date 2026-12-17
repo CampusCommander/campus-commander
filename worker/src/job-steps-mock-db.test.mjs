@@ -2505,7 +2505,8 @@ test(
   async () => {
     await migrator.query(
       `INSERT INTO cc.application_grants(principal_id,action,scope)
-       VALUES($1,'devices:read',$2),($1,'users:read',$2)`,
+       VALUES($1,'devices:read',$2),($1,'users:read',$2)
+       ON CONFLICT DO NOTHING`,
       [principal, '{"kind":"platform"}'],
     );
     try {
