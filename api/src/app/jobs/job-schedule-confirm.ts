@@ -62,6 +62,78 @@ export function confirmationAttemptJobId(
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+/** Every candidate job ID of one confirmation identity, in attempt order. */
+export function confirmationAttemptJobIds(baseJobId: string): string[] {
+  return Array.from({ length: MAX_CONFIRM_ATTEMPTS }, (_, attempt) =>
+    confirmationAttemptJobId(baseJobId, attempt),
+  );
+}
+
+/**
+ * Review R6: serialize every write and recovery of one confirmation identity on the database
+ * lock that ends with the transaction. An in-flight first confirmation keeps the lock through its
+ * uploads and commit, so a concurrent retry waits and then reads the committed row instead of
+ * treating the uncommitted jobConfig as a rolled-back orphan.
+ */
+export async function lockConfirmationIdentity(
+  client: ScheduleDatabaseClient,
+  baseJobId: string,
+): Promise<void> {
+  await client.query(
+    "SELECT pg_advisory_xact_lock(hashtextextended('cc.confirmation:'||$1::text, 0))",
+    [baseJobId],
+  );
+}
+
+function firstCommittedJobId(
+  candidates: readonly string[],
+  rows: Record<string, unknown>[],
+): string | undefined {
+  const found = new Set(rows.map((row) => String(row['job_id'])));
+  return candidates.find((candidate) => found.has(candidate));
+}
+
+/**
+ * Review R7 and R9: find a committed confirmation job among every candidate ID of the identity,
+ * before a creation-only prerequisite such as a preview expiry or an inventory check. The query
+ * keeps the customer and requester ownership predicates; the begin function of the matching route
+ * then repeats the current authority check before it answers the stored receipt.
+ */
+export async function committedPreviewConfirmationJobId(
+  client: ScheduleDatabaseClient,
+  candidates: readonly string[],
+  customerId: string,
+  actorId: string,
+): Promise<string | undefined> {
+  const rows = (
+    await client.query(
+      `SELECT job_id FROM cc.jobs
+       WHERE job_id = ANY($1::uuid[]) AND customer_id=$2 AND requested_by=$3
+         AND kind IN ('device-update','device-command','device-status')`,
+      [candidates, customerId, actorId],
+    )
+  ).rows;
+  return firstCommittedJobId(candidates, rows);
+}
+
+/** Review R7 and R8: the export sibling of `committedPreviewConfirmationJobId`. */
+export async function committedExportConfirmationJobId(
+  client: ScheduleDatabaseClient,
+  candidates: readonly string[],
+  customerId: string,
+  actorId: string,
+): Promise<string | undefined> {
+  const rows = (
+    await client.query(
+      `SELECT job_id FROM cc.jobs
+       WHERE job_id = ANY($1::uuid[]) AND customer_id=$2 AND requested_by=$3
+         AND kind='device-export' AND type='deviceExport'`,
+      [candidates, customerId, actorId],
+    )
+  ).rows;
+  return firstCommittedJobId(candidates, rows);
+}
+
 /** Whether a file fault reports an existing jobConfig file in the error or its cause. */
 export function isJobFileExists(error: unknown): boolean {
   let current: unknown = error;

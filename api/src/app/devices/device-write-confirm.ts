@@ -21,13 +21,16 @@ import {
   type JobCreation,
   type JobStartInput,
 } from '../jobs/job-start';
-import type { JobScheduleReads } from '../jobs/job-schedule-reads';
+import { JobScheduleReads } from '../jobs/job-schedule-reads';
 import {
   assertScheduleAdmitted,
+  committedPreviewConfirmationJobId,
   confirmationAttemptJobId,
+  confirmationAttemptJobIds,
   confirmScheduleAnswer,
   discardConfirmSchedule,
   isJobFileExists,
+  lockConfirmationIdentity,
   MAX_CONFIRM_ATTEMPTS,
   resolveConfirmSchedule,
   scheduleConfirmDeps,
@@ -266,9 +269,8 @@ export class DeviceWriteConfirm {
   private scheduleReads(): Promise<Pick<JobScheduleReads, 'readByJob'>> {
     if (this.scheduleReadsOption)
       return Promise.resolve(this.scheduleReadsOption);
-    this.scheduleReadsCache ??= import('../jobs/job-schedule-reads.js').then(
-      ({ JobScheduleReads }) =>
-        new JobScheduleReads({ connection: this.database.connection }),
+    this.scheduleReadsCache ??= Promise.resolve(
+      new JobScheduleReads({ connection: this.database.connection }),
     );
     return this.scheduleReadsCache;
   }
@@ -309,6 +311,7 @@ export class DeviceWriteConfirm {
     if (schedule !== undefined)
       assertScheduleAdmitted(scheduleFlowType(frozen.action), frozen.action);
     const baseJobId = devicePreviewJobId(request.previewId);
+    const candidates = confirmationAttemptJobIds(baseJobId);
     let confirmation: WriteConfirmation | undefined;
     let pendingLaunch: (() => Promise<void>) | undefined;
     for (let attempt = 0; confirmation === undefined; attempt += 1) {
@@ -316,19 +319,29 @@ export class DeviceWriteConfirm {
       const pending: { launch?: () => Promise<void> } = {};
       let uploaded: ScheduleUploadedFlow | undefined;
       try {
-        confirmation = await this.database.transaction((client) =>
-          this.confirmWithin(client, request, frozen, {
+        confirmation = await this.database.transaction(async (client) => {
+          // Review R9: serialize with any in-flight confirmation of this identity and recover
+          // every committed candidate before a creation-only preview expiry or connection check.
+          // The begin function below repeats the current authority and customer checks.
+          await lockConfirmationIdentity(client, baseJobId);
+          const committed = await committedPreviewConfirmationJobId(
+            client,
+            candidates,
+            request.customerId,
+            request.actorId,
+          );
+          return this.confirmWithin(client, request, frozen, {
             staged,
             schedule,
-            jobId: confirmationAttemptJobId(baseJobId, attempt),
+            jobId: committed ?? confirmationAttemptJobId(baseJobId, attempt),
             onScheduleUploaded: (flow) => {
               uploaded = flow;
             },
             onCreated: (launch) => {
               pending.launch = launch;
             },
-          }),
-        );
+          });
+        });
         pendingLaunch = pending.launch;
       } catch (error) {
         const retryable =

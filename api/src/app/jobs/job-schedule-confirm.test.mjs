@@ -40,6 +40,7 @@ const { JobStart } = await import('./job-start.ts');
 const { JobSchedulesService } = await import('./job-schedules.ts');
 const {
   assertScheduleAdmitted,
+  confirmationAttemptJobId,
   resolveConfirmSchedule,
   validateConfirmSchedule,
   writeConfirmSchedule,
@@ -274,6 +275,11 @@ function previewRoutes(overrides = {}) {
     settings: { batchConcurrency: 4 },
   };
   return [
+    ['pg_advisory_xact_lock', [{ result: null }]],
+    [
+      'FROM cc.jobs',
+      () => (overrides.committedJobs ?? []).map((id) => ({ job_id: id })),
+    ],
     ['SET LOCAL idle_in_transaction_session_timeout = 0', [{ result: null }]],
     [
       'cc.begin_device_preview_confirm',
@@ -602,6 +608,8 @@ test('a scheduled update confirmation creates one job and one schedule, writes j
   assert.equal(reads.calls[0].session.identity.id, actor);
   assert.deepEqual(order, [
     'begin',
+    'query:pg_advisory_xact_lock',
+    'query:FROM cc.jobs',
     'query:cc.begin_device_preview_confirm',
     'query:SELECT cc.job_settings',
     'query:SELECT cc.create_job(',
@@ -1337,3 +1345,102 @@ test('a repeated run-now confirmation without a schedule answers no schedule key
   assert.equal(reads.calls[0].displayId, 'UPD-008');
   assert.deepEqual(database.steps, ['begin', 'commit']);
 });
+
+for (const action of ['annotated-location', 'reboot']) {
+  test(`a committed fresh-ID ${action} confirmation recovers before preview expiry, with or without the schedule key`, async () => {
+    const committedId = confirmationAttemptJobId(jobId, 1);
+    for (const withSchedule of [true, false]) {
+      const order = [];
+      const existingReceipt = receiptOf({ displayId: 'UPD-009' });
+      const routes = previewRoutes({ committedJobs: [committedId] }).map(
+        ([fragment, answer]) =>
+          fragment === 'cc.begin_device_preview_confirm'
+            ? [
+                fragment,
+                (values) => [
+                  {
+                    result:
+                      values[3] === committedId
+                        ? { outcome: 'existing', receipt: existingReceipt }
+                        : {
+                            outcome: 'preview-expired',
+                            expiresAt: '2026-12-12T10:10:00.000Z',
+                          },
+                  },
+                ],
+              ]
+            : [fragment, answer],
+      );
+      const database = databaseOf(routes, order);
+      const orchestration = orchestrationOf(order);
+      const store = spyStore(order);
+      const jobStart = jobStartOf({ database, orchestration, store, order });
+      let created = 0;
+      const schedules = {
+        async createOnClient() {
+          created += 1;
+          throw new Error('A repeat creates no schedule.');
+        },
+        async discardUploaded() {
+          throw new Error('A repeat discards no flow.');
+        },
+        translate(error) {
+          throw error;
+        },
+      };
+      const reads = fakeReads((displayId) => scheduleAnswer(displayId));
+      const previews = await seededPreview({ action });
+      const result = await new DeviceWriteConfirm(
+        database,
+        {
+          async planImport() {
+            throw new Error('No plan.');
+          },
+          async plan() {
+            throw new Error('No plan.');
+          },
+        },
+        {
+          async discardStaged() {
+            return true;
+          },
+        },
+        jobStart,
+        previews,
+        { schedule: { schedules, jobStart }, reads },
+      ).confirm({
+        actorId: actor,
+        permissionVersion: 4,
+        customerId: customer,
+        previewId,
+        manifestDigest: digest,
+        typedPhrase: null,
+        ...(withSchedule ? { schedule: requestSchedule } : {}),
+      });
+      assert.equal(result.existing, true);
+      assert.deepEqual(result.receipt, {
+        ...existingReceipt,
+        schedule: scheduleAnswer('UPD-009'),
+      });
+      assert.equal(created, 0);
+      assert.equal(store.written.length, 0);
+      const beginCall = database.calls.find((call) =>
+        call.text.includes('cc.begin_device_preview_confirm'),
+      );
+      assert.equal(
+        beginCall.values[3],
+        committedId,
+        'The committed candidate is passed to the begin check before preview expiry.',
+      );
+      assert.equal(
+        database.calls.some((call) =>
+          call.text.includes('SELECT cc.create_job('),
+        ),
+        false,
+      );
+      assert.deepEqual(database.steps, ['begin', 'commit']);
+      assert.equal(reads.calls.length, 1);
+      assert.equal(reads.calls[0].displayId, 'UPD-009');
+    }
+  });
+}

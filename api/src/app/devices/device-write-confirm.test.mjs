@@ -1,15 +1,41 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { after, test } from 'node:test';
-import { DeviceWriteConfirm } from './device-write-confirm.ts';
-import { JobStart } from '../jobs/job-start.ts';
-import {
-  DevicePreviewFiles,
-  devicePreviewJobId,
-} from './device-preview-files.ts';
-import { previewFreezeSummary } from './device-updates.ts';
+import esbuild from 'esbuild';
+
+/** Compile the API sources for this test, as the other service suites do. */
+registerHooks({
+  load(url, context, nextLoad) {
+    if (url.endsWith('.ts') && url.includes('/api/src/')) {
+      const file = fileURLToPath(url);
+      const { code } = esbuild.transformSync(readFileSync(file, 'utf8'), {
+        loader: 'ts',
+        format: 'esm',
+        target: 'node22',
+        tsconfigRaw: {
+          compilerOptions: {
+            experimentalDecorators: true,
+            useDefineForClassFields: false,
+          },
+        },
+        sourcefile: file,
+      });
+      return { format: 'module', shortCircuit: true, source: code };
+    }
+    return nextLoad(url, context);
+  },
+});
+const { DeviceWriteConfirm } = await import('./device-write-confirm.ts');
+const { JobStart } = await import('../jobs/job-start.ts');
+const { DevicePreviewFiles, devicePreviewJobId } = await import(
+  './device-preview-files.ts'
+);
+const { previewFreezeSummary } = await import('./device-updates.ts');
 
 /** The roots that the capacity fits of this file create. */
 const roots = [];
@@ -60,6 +86,9 @@ const databaseOf = (routes) => {
       events.push(fragment);
       return { rows: await answer(values, text) };
     }
+    // The confirmation identity lock and its committed-candidate lookup (slice 11c2 R7/R9).
+    if (text.includes('pg_advisory_xact_lock')) return { rows: [] };
+    if (text.includes('FROM cc.jobs')) return { rows: [] };
     throw new Error(`Unexpected statement: ${text}`);
   };
   return {
@@ -340,8 +369,11 @@ test('an existing preview answers its receipt and plans nothing', async () => {
   assert.deepEqual(database.steps, ['begin', 'commit']);
   assert.equal(reads.calls.length, 1);
   assert.equal(reads.calls[0][2], 'UPD-007');
-  assert.equal(database.calls[0].values[3], devicePreviewJobId(previewId));
-  assert.equal(database.calls[0].values[5], true, 'The digest matches.');
+  const beginCall = database.calls.find((call) =>
+    call.text.includes('cc.begin_device_preview_confirm'),
+  );
+  assert.equal(beginCall.values[3], devicePreviewJobId(previewId));
+  assert.equal(beginCall.values[5], true, 'The digest matches.');
 });
 
 test('a preview of another person or another customer answers 404 before any check', async () => {
@@ -396,7 +428,10 @@ test('a mismatched digest passes false to the begin check and its refusal return
       return true;
     },
   );
-  assert.equal(database.calls[0].values[5], false, 'The digest differs.');
+  const beginCall = database.calls.find((call) =>
+    call.text.includes('cc.begin_device_preview_confirm'),
+  );
+  assert.equal(beginCall.values[5], false, 'The digest differs.');
   assert.deepEqual(database.steps, ['begin', 'rollback']);
   assert.deepEqual(jobStart.calls.create, []);
 });
@@ -507,7 +542,10 @@ test('the import confirmation runs its begin checks, one plan, and its finish ch
     /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
   );
   assert.equal(planner.calls[0].options.staged, staged);
-  assert.equal(database.calls[0].values[5], 'DEPROVISION');
+  const promiseBegin = database.calls.find((call) =>
+    call.text.includes('cc.begin_device_write_confirm'),
+  );
+  assert.equal(promiseBegin.values[5], 'DEPROVISION');
   assert.equal(database.calls[1].values[4], jobId);
   assert.deepEqual(database.steps, []);
   assert.deepEqual(storage.discarded, []);
@@ -1026,7 +1064,10 @@ test('a status action creates the deviceStatus job with the frozen action', asyn
   ).confirm(requestOf({ typedPhrase: 'DEPROVISION' }));
 
   assert.deepEqual(result.receipt, receiptOf({ updateCount: 2 }));
-  assert.equal(database.calls[0].values[6], 'DEPROVISION');
+  const beginCall = database.calls.find((call) =>
+    call.text.includes('cc.begin_device_preview_confirm'),
+  );
+  assert.equal(beginCall.values[6], 'DEPROVISION');
   const input = jobStart.calls.create[0].input;
   assert.equal(input.type, 'deviceStatus');
   assert.equal(input.action, 'deprovision');

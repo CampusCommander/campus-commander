@@ -34,12 +34,14 @@ import {
   type JobStart,
   type JobStartInput,
 } from '../jobs/job-start';
-import type { JobScheduleReads } from '../jobs/job-schedule-reads';
+import { JobScheduleReads } from '../jobs/job-schedule-reads';
 import {
-  confirmationAttemptJobId,
+  committedExportConfirmationJobId,
+  confirmationAttemptJobIds,
   confirmScheduleAnswer,
   discardConfirmSchedule,
   isJobFileExists,
+  lockConfirmationIdentity,
   MAX_CONFIRM_ATTEMPTS,
   resolveConfirmSchedule,
   scheduleConfirmDeps,
@@ -365,9 +367,8 @@ export class DeviceExports {
   private scheduleReads(): Promise<Pick<JobScheduleReads, 'readByJob'>> {
     if (this.scheduleReadsOption)
       return Promise.resolve(this.scheduleReadsOption);
-    this.scheduleReadsCache ??= import('../jobs/job-schedule-reads.js').then(
-      ({ JobScheduleReads }) =>
-        new JobScheduleReads({ connection: this.database.connection }),
+    this.scheduleReadsCache ??= Promise.resolve(
+      new JobScheduleReads({ connection: this.database.connection }),
     );
     return this.scheduleReadsCache;
   }
@@ -381,11 +382,12 @@ export class DeviceExports {
     jobId: string,
     session: SessionResponse,
     customerId: string,
+    client: QueryClient = this.database.connection,
   ): Promise<DeviceExportReceipt | null> {
     let row: Record<string, unknown> | undefined;
     try {
       row = (
-        await this.database.connection.query(
+        await client.query(
           `SELECT display_id, COALESCE(target_count, 0) AS rows
            FROM cc.jobs
            WHERE job_id=$1::uuid AND customer_id=$2 AND requested_by=$3
@@ -448,6 +450,44 @@ export class DeviceExports {
         { cause: error },
       );
     }
+  }
+
+  /**
+   * Review R7 and R8: find the committed export job among every candidate ID of the
+   * confirmation identity, independently of the current request's `schedule` key. The query keeps
+   * the customer and requester ownership predicates.
+   */
+  private async committedExportJobId(
+    client: QueryClient,
+    candidates: readonly string[],
+    session: SessionResponse,
+    customerId: string,
+  ): Promise<string | undefined> {
+    try {
+      return await committedExportConfirmationJobId(
+        client,
+        candidates,
+        customerId,
+        session.identity.id,
+      );
+    } catch (error) {
+      throw new ServiceUnavailableException(
+        { reason: 'job-store-unavailable' },
+        { cause: error },
+      );
+    }
+  }
+
+  /** The first candidate ID of this confirmation identity that holds no jobConfig file. */
+  private async unusedConfirmationJobId(
+    candidates: readonly string[],
+  ): Promise<string> {
+    for (const candidate of candidates) {
+      if (!(await this.jobConfigExists(candidate))) return candidate;
+    }
+    throw new ServiceUnavailableException({
+      reason: 'job-store-unavailable',
+    });
   }
 
   private async attachSchedule(
@@ -574,20 +614,34 @@ export class DeviceExports {
     cookie?: string,
   ): Promise<{ receipt: DeviceExportReceipt; existing: boolean }> {
     const schedule = validateConfirmSchedule(input.schedule);
-    // Review R4: a committed scheduled receipt recovers before creation-only prerequisites
-    // (selection size and Sheet exchange), so their faults never hide the stored answer.
-    if (schedule !== undefined) {
-      const baseJobId = scheduledExportJobId(
-        session.identity.id,
-        current.customerId,
-        input,
-      );
-      const existing = await this.storedExport(
-        baseJobId,
+    const baseJobId = scheduledExportJobId(
+      session.identity.id,
+      current.customerId,
+      input,
+    );
+    // Review R7 and R8: recover every committed candidate of this confirmation identity before
+    // creation-only prerequisites (selection, Sheet exchange, target size), whether or not this
+    // request carries the `schedule` key. A scheduled export needs the transaction capability, so
+    // a service without it cannot own a committed scheduled confirmation. `storedExport` keeps
+    // the ownership predicate.
+    if (
+      schedule !== undefined ||
+      typeof this.database.transaction === 'function'
+    ) {
+      const committedJobId = await this.committedExportJobId(
+        this.database.connection,
+        confirmationAttemptJobIds(baseJobId),
         session,
         current.customerId,
       );
-      if (existing) return { receipt: existing, existing: true };
+      if (committedJobId) {
+        const existing = await this.storedExport(
+          committedJobId,
+          session,
+          current.customerId,
+        );
+        if (existing) return { receipt: existing, existing: true };
+      }
     }
     const { state, expiredAt } = await this.selection(session, {
       gridId: input.gridId,
@@ -669,6 +723,7 @@ export class DeviceExports {
       correlationId,
       driveSubject,
       schedule,
+      baseJobId,
     );
   }
 
@@ -676,7 +731,9 @@ export class DeviceExports {
    * Eng-lead ruling 3: a lost answer plus a retry derives the same base job ID. The job row is
    * the idempotence fence, so a repeat answers the stored job and its schedule with no second
    * flow. Ruling 5: a rolled-back attempt keeps its orphan jobConfig, so a retry moves to a new
-   * job ID instead of reusing an incompatible file.
+   * job ID instead of reusing an incompatible file. Review R6: the confirmation identity lock
+   * serializes the committed-row recheck, the unused-ID choice, the writes, the jobConfig file,
+   * and the uploads, so an in-flight jobConfig never authorizes a second job.
    */
   private async scheduledRequest(
     session: SessionResponse,
@@ -686,32 +743,33 @@ export class DeviceExports {
     correlationId: string,
     driveSubject: string | null,
     schedule: JobScheduleBody,
+    baseJobId: string,
   ): Promise<{ receipt: DeviceExportReceipt; existing: boolean }> {
     if (typeof this.database.transaction !== 'function')
       throw new ServiceUnavailableException({
         reason: 'job-store-unavailable',
       });
     const deps = await this.scheduleDeps();
-    const baseJobId = scheduledExportJobId(
-      session.identity.id,
-      current.customerId,
-      input,
-    );
+    const candidates = confirmationAttemptJobIds(baseJobId);
     for (let attempt = 0; attempt < MAX_CONFIRM_ATTEMPTS; attempt += 1) {
-      const jobId = confirmationAttemptJobId(baseJobId, attempt);
-      if (attempt > 0) {
-        const existing = await this.storedExport(
-          jobId,
-          session,
-          current.customerId,
-        );
-        if (existing) return { receipt: existing, existing: true };
-      }
-      if (await this.jobConfigExists(jobId)) continue;
       let uploaded: ScheduleUploadedFlow | undefined;
       let receipt: DeviceExportReceipt | undefined;
+      let committed: string | undefined;
+      let candidateId: string | undefined;
       try {
         await this.database.transaction(async (client) => {
+          await lockConfirmationIdentity(client, baseJobId);
+          // Recheck every committed candidate after the serialization wait: an earlier request
+          // of this identity either committed its row or rolled back and released its file.
+          committed = await this.committedExportJobId(
+            client,
+            candidates,
+            session,
+            current.customerId,
+          );
+          if (committed) return;
+          const jobId = await this.unusedConfirmationJobId(candidates);
+          candidateId = jobId;
           const rule = await resolveConfirmSchedule(
             client,
             session.identity,
@@ -754,9 +812,13 @@ export class DeviceExports {
         });
       } catch (error) {
         await discardConfirmSchedule(deps, uploaded);
+        if (committed) {
+          deps.schedules.translate(error);
+          throw error;
+        }
         if (uniqueViolation(error)) {
           const stored = await this.storedExport(
-            jobId,
+            candidateId ?? baseJobId,
             session,
             current.customerId,
           );
@@ -770,6 +832,17 @@ export class DeviceExports {
             reason: 'job-store-unavailable',
           });
         throw error;
+      }
+      if (committed) {
+        const stored = await this.storedExport(
+          committed,
+          session,
+          current.customerId,
+        );
+        if (stored) return { receipt: stored, existing: true };
+        throw new ServiceUnavailableException({
+          reason: 'job-store-unavailable',
+        });
       }
       if (!receipt)
         throw new ServiceUnavailableException({
