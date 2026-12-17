@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ServiceUnavailableException } from '@nestjs/common';
+import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
 import { userAttributeCategoriesSchema } from '@campus/application-contracts';
 import {
   USER_CATEGORY_CACHE_MILLISECONDS,
@@ -329,6 +329,23 @@ test('refresh without a connection answers connection-required', async () => {
     return true;
   });
   assert.equal(port.calls.refresh.length, 0);
+});
+
+test('a first-fill read and a refresh keep the connection-changed conflict of the job start', async () => {
+  const refresh = async () => {
+    throw new ConflictException({ reason: 'connection-changed' });
+  };
+  for (const call of ['read', 'refresh']) {
+    const port = fakePort({
+      cached: emptyUserAttributeCategories(),
+      refresh,
+    });
+    await assert.rejects(route(port)[call](session), (error) => {
+      assert.equal(error.getStatus(), 409);
+      assert.deepEqual(error.getResponse(), { reason: 'connection-changed' });
+      return true;
+    });
+  }
 });
 
 test('the empty set carries both account limits', () => {
