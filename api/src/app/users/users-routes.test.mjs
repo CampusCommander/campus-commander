@@ -879,6 +879,11 @@ test('the plan read answers the stored plan and 410 after expiry', async () => {
     expiresAt: summary.expiresAt,
   });
   assert.equal(answer.body.limits.categories, 2);
+  const uppercase = await get(
+    `/api/users/attribute-categories/plans/${id.toUpperCase()}`,
+  );
+  assert.equal(uppercase.status, 200, JSON.stringify(uppercase.body));
+  assert.deepEqual(uppercase.body, answer.body);
   const expired = {
     ...summary,
     preparedAt: new Date(Date.now() - 1_800_000).toISOString(),
@@ -984,7 +989,7 @@ test('a confirm answers the CAT receipt, and a repeated confirm answers it again
   assert.equal(created.type, 'userSchemaChange');
   assert.equal(created.targetCount, 1);
   assert.equal(created.action, 'create-category');
-  assert.equal(created.targetOrgUnitPaths, null);
+  assert.deepEqual(created.targetOrgUnitPaths, ['Student info']);
   assert.equal(created.options.action, 'create-category');
   assert.equal(created.data.categories[0].StudentInfo.before, null);
   assert.equal(created.customerId, customer);
@@ -1053,6 +1058,48 @@ test('a confirm answers 422 phrase-mismatch', async () => {
   );
   assert.equal(answer.status, 422, JSON.stringify(answer.body));
   assert.deepEqual(answer.body, { reason: 'phrase-mismatch' });
+});
+
+test('the plan summary keeps a __proto__ field type as an own key', async () => {
+  allowed = new Set(['users:schema-manage']);
+  routeRespond = async (text) => {
+    if (text.includes('cc.read_category_plan_base'))
+      return { rows: [{ result: planBase }] };
+    if (text.includes('to_char(clock_timestamp()'))
+      return { rows: [{ result: planAt }] };
+    return { rows: [] };
+  };
+  const answer = await post('/api/users/attribute-categories/plans', {
+    kind: 'create-category',
+    draft: {
+      schemaName: 'StudentInfo',
+      displayName: 'Student info',
+      fields: [
+        {
+          fieldId: null,
+          fieldName: '__proto__',
+          displayName: 'Prototype',
+          fieldType: 'STRING',
+          multiValued: false,
+          indexed: true,
+          readAccessType: 'ADMINS_AND_SELF',
+          numericIndexingSpec: null,
+        },
+      ],
+    },
+  });
+  assert.equal(answer.status, 201, JSON.stringify(answer.body));
+  const file = JSON.parse(
+    await readFile(
+      join(previewRoot, 'previews', answer.body.planId, 'summary.json'),
+      'utf8',
+    ),
+  );
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(file.fieldTypes, '__proto__'),
+    true,
+  );
+  assert.equal(file.fieldTypes['__proto__'], 'STRING');
 });
 
 test('the plan routes refuse a body outside the contract', async () => {

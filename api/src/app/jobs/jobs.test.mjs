@@ -7,8 +7,11 @@ import {
   BadRequestException,
   ForbiddenException,
   NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import {
+  batchPath,
+  batchResultsPath,
   createJobFileStore,
   jobConfigPath,
   resultsPath,
@@ -2898,4 +2901,770 @@ test('a list of export rows carries the purpose from each jobConfig', async (t) 
   });
   const page = await jobs.list(session(), 'C0123456', {}, undefined, 50);
   assert.deepEqual(page.jobs[0].exportSummary, { purpose: 'report' });
+});
+
+test('a typed CAT detail reads its category block from jobConfig like the old form', async (t) => {
+  const location = await mkdtemp(join(tmpdir(), 'jobs-typed-cat-'));
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const factory = () => createJobFileStore({ location });
+  const store = await factory();
+  const now = new Date();
+  const jobId = '11111111-1111-4111-8111-111111111111';
+  const fieldTypes = JSON.parse(
+    '{"Homeroom":"STRING","__proto__":"STRING","OldRoom":"INT64"}',
+  );
+  const body = {
+    schemaName: 'StudentInfo',
+    displayName: 'Student details',
+    fields: [
+      {
+        fieldId: 'f-1',
+        fieldName: 'Homeroom',
+        displayName: 'Homeroom',
+        fieldType: 'STRING',
+        numericIndexingSpec: { minValue: 1, maxValue: 12 },
+      },
+      {
+        fieldId: 'f-2',
+        fieldName: '__proto__',
+        displayName: 'Prototype',
+        fieldType: 'STRING',
+        numericIndexingSpec: null,
+      },
+    ],
+  };
+  const changes = [
+    {
+      fieldId: 'f-1',
+      fieldName: 'Homeroom',
+      displayName: 'Homeroom',
+      change: 'changed',
+      properties: ['numericIndexingSpec'],
+    },
+    {
+      fieldId: 'f-2',
+      fieldName: '__proto__',
+      displayName: 'Prototype',
+      change: 'added',
+      properties: [],
+    },
+    {
+      fieldId: 'f-3',
+      fieldName: 'OldRoom',
+      displayName: 'Old room',
+      change: 'removed',
+      properties: [],
+      holders: 1,
+    },
+  ];
+  const options = {
+    action: 'edit-category',
+    schemaName: 'StudentInfo',
+    displayName: 'Student details',
+    body,
+    changes,
+    fieldTypes,
+    previousName: 'Student info',
+    scopeName: 'Student details',
+  };
+  await store.writeJson(
+    jobConfigPath(jobId),
+    {
+      type: 'userSchemaChange',
+      jobId,
+      batchSize: 500,
+      options,
+      data: { categories: [] },
+    },
+    1024 * 1024,
+  );
+  const stored = executionJobRow({
+    job_id: jobId,
+    display_id: 'CAT-001',
+    kind: 'user-schema-change',
+    entity_type: 'user',
+    scope_kind: 'rows',
+    type: 'userSchemaChange',
+    action: 'edit-category',
+    target_count: 1,
+    succeeded: 1,
+    failed: 0,
+    execution_id: EXECUTION_ID,
+    execution_status: 'completed',
+    execution_success_count: 1,
+    execution_failure_count: 0,
+    execution_started_at: now,
+    execution_finished_at: now,
+  });
+  const db = database([
+    ['FROM cc.job_execution_steps s', []],
+    [
+      'p.display_name AS requested_by_name',
+      (values, text) => [headerRow(text, stored)],
+    ],
+  ]);
+  const jobs = new Jobs(db, { location, store: factory });
+  const completed = await jobs.detail(session(), 'C0123456', 'CAT-001');
+  assert.deepEqual(completed.category, {
+    scopeName: 'Student details',
+    previousName: 'Student info',
+    rows: [
+      {
+        change: 'rename',
+        displayName: 'Student details',
+        fieldType: null,
+        range: null,
+        holders: null,
+        previousName: 'Student info',
+        properties: [],
+        outcome: 'succeeded',
+      },
+      {
+        change: 'changed',
+        displayName: 'Homeroom',
+        fieldType: 'STRING',
+        range: { minValue: 1, maxValue: 12 },
+        holders: null,
+        previousName: null,
+        properties: ['numericIndexingSpec'],
+        outcome: 'succeeded',
+      },
+      {
+        change: 'added',
+        displayName: 'Prototype',
+        fieldType: 'STRING',
+        range: null,
+        holders: null,
+        previousName: null,
+        properties: [],
+        outcome: 'succeeded',
+      },
+      {
+        change: 'removed',
+        displayName: 'Old room',
+        fieldType: 'INT64',
+        range: null,
+        holders: 1,
+        previousName: null,
+        properties: [],
+        outcome: 'succeeded',
+      },
+    ],
+    total: 4,
+    nextCursor: null,
+  });
+
+  const pageOne = await jobs.detail(session(), 'C0123456', 'CAT-001', {
+    cursor: '0',
+    limit: '2',
+  });
+  assert.deepEqual(
+    pageOne.category.rows.map((row) => row.change),
+    ['changed', 'added'],
+  );
+  assert.equal(pageOne.category.total, 4);
+  assert.equal(pageOne.category.nextCursor, '2');
+  const pageTwo = await jobs.detail(session(), 'C0123456', 'CAT-001', {
+    cursor: '2',
+    limit: '2',
+  });
+  assert.deepEqual(
+    pageTwo.category.rows.map((row) => row.change),
+    ['removed'],
+  );
+  assert.equal(pageTwo.category.nextCursor, null);
+  await assert.rejects(
+    () => jobs.detail(session(), 'C0123456', 'CAT-001', { limit: '201' }),
+    (error) =>
+      error instanceof BadRequestException &&
+      error.getResponse().reason === 'invalid-request',
+  );
+
+  stored.execution_status = 'running';
+  stored.execution_finished_at = null;
+  const running = await jobs.detail(session(), 'C0123456', 'CAT-001');
+  assert.deepEqual(
+    running.category.rows.map((row) => row.outcome),
+    ['pending', 'pending', 'pending', 'pending'],
+  );
+  stored.execution_status = 'failed';
+  const failed = await jobs.detail(session(), 'C0123456', 'CAT-001');
+  assert.deepEqual(
+    failed.category.rows.map((row) => row.outcome),
+    ['failed', 'failed', 'failed', 'failed'],
+  );
+
+  const oldStored = jobRow({
+    job_id: jobId,
+    display_id: 'CAT-002',
+    kind: 'user-schema-change',
+    entity_type: 'user',
+    scope_kind: 'rows',
+    status: 'completed',
+    action: null,
+    plan_action: 'edit-category',
+    plan_changes: changes,
+    plan_scope_name: 'Student details',
+    plan_body: body,
+    plan_field_types: [
+      { fieldName: 'Homeroom', fieldType: 'STRING' },
+      { fieldName: '__proto__', fieldType: 'STRING' },
+      { fieldName: 'OldRoom', fieldType: 'INT64' },
+    ],
+    plan_previous_name: 'Student info',
+    target_count: 1,
+    succeeded: 1,
+    failed: 0,
+  });
+  const oldDb = database([
+    [
+      'p.display_name AS requested_by_name',
+      (values, text) => [headerRow(text, oldStored)],
+    ],
+  ]);
+  const oldDetail = await new Jobs(oldDb).detail(
+    session(),
+    'C0123456',
+    'CAT-002',
+  );
+  assert.deepEqual(completed.category, oldDetail.category);
+
+  const missingLocation = await mkdtemp(
+    join(tmpdir(), 'jobs-typed-cat-missing-'),
+  );
+  t.after(() => rm(missingLocation, { recursive: true, force: true }));
+  const missing = new Jobs(db, {
+    location: missingLocation,
+    store: () => createJobFileStore({ location: missingLocation }),
+  });
+  await assert.rejects(
+    () => missing.detail(session(), 'C0123456', 'CAT-001'),
+    (error) =>
+      error instanceof ServiceUnavailableException &&
+      error.getResponse().reason === 'job-store-unavailable',
+  );
+
+  let storeCalls = 0;
+  const hidden = new Jobs(
+    database([['p.display_name AS requested_by_name', []]]),
+    {
+      location,
+      store: async () => {
+        storeCalls += 1;
+        return store;
+      },
+    },
+  );
+  await assert.rejects(
+    () => hidden.detail(session(), 'C0123456', 'CAT-001'),
+    (error) =>
+      error instanceof NotFoundException &&
+      error.getResponse().reason === 'job-not-found',
+  );
+  assert.equal(storeCalls, 0, 'the header read comes before the file read');
+});
+
+test('a typed CAT list row keeps its scope name from job metadata and matches the old form', () => {
+  const now = new Date();
+  const typed = executionJobRow({
+    kind: 'user-schema-change',
+    entity_type: 'user',
+    display_id: 'CAT-010',
+    type: 'userSchemaChange',
+    action: 'create-category',
+    target_count: 1,
+    target_org_unit_paths: ['Student details'],
+    execution_status: 'completed',
+    execution_started_at: now,
+    execution_finished_at: now,
+  });
+  const summary = jobSummary(typed);
+  assert.deepEqual(summary.category, { scopeName: 'Student details' });
+  const old = jobRow({
+    kind: 'user-schema-change',
+    entity_type: 'user',
+    display_id: 'CAT-011',
+    action: null,
+    plan_action: 'create-category',
+    plan_scope_name: 'Student details',
+    target_count: 1,
+    target_org_unit_paths: null,
+    status: 'completed',
+    started_at: now,
+    finished_at: now,
+  });
+  assert.deepEqual(summary.category, jobSummary(old).category);
+  assert.equal(
+    'category' in
+      jobSummary(
+        executionJobRow({
+          kind: 'user-attribute-update',
+          entity_type: 'user',
+          action: null,
+          type: 'userAttributeUpdate',
+          target_org_unit_paths: ['Student details'],
+        }),
+      ),
+    false,
+  );
+});
+
+test('a typed UAT page reads its rows and outcomes from the job files like the old form', async (t) => {
+  const location = await mkdtemp(join(tmpdir(), 'jobs-typed-uat-'));
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const factory = () => createJobFileStore({ location });
+  const realStore = await factory();
+  const now = new Date();
+  const jobId = '11111111-1111-4111-8111-111111111111';
+  const users = [
+    {
+      'user-a': {
+        primaryEmail: 'a@example.org',
+        rows: [
+          {
+            schemaName: 'StudentInfo',
+            fieldName: 'Grade',
+            before: 9,
+            requested: 10,
+          },
+          {
+            schemaName: 'StudentInfo',
+            fieldName: 'Homeroom',
+            before: 'A',
+            requested: 'B',
+          },
+        ],
+      },
+    },
+    {
+      'user-b': {
+        primaryEmail: 'b@example.org',
+        rows: [
+          {
+            schemaName: 'StudentInfo',
+            fieldName: 'Nickname',
+            before: null,
+            requested: 'Bee',
+          },
+        ],
+      },
+    },
+    {
+      'user-c': {
+        primaryEmail: 'c@example.org',
+        rows: [
+          {
+            schemaName: 'StaffInfo',
+            fieldName: 'Department',
+            before: 'Math',
+            requested: 'Science',
+          },
+          {
+            schemaName: 'StudentInfo',
+            fieldName: 'Grade',
+            before: 1,
+            requested: 2,
+          },
+        ],
+      },
+    },
+  ];
+  await realStore.writeJson(
+    jobConfigPath(jobId),
+    {
+      type: 'userAttributeUpdate',
+      jobId,
+      batchSize: 2,
+      options: { rowCount: 5 },
+      data: { users },
+    },
+    1024 * 1024,
+  );
+  await realStore.writeJson(
+    batchPath(jobId, EXECUTION_ID, 'updateApiData', 0),
+    { batch: 0, users: users.slice(0, 2) },
+    1024 * 1024,
+  );
+  await realStore.writeJson(
+    batchPath(jobId, EXECUTION_ID, 'updateApiData', 1),
+    { batch: 1, users: users.slice(2) },
+    1024 * 1024,
+  );
+  await realStore.writeJson(
+    batchResultsPath(jobId, EXECUTION_ID, 'verifyApiData', 0),
+    {
+      success: [{ 'user-a': { outcome: 'succeeded' } }],
+      failure: [
+        {
+          'user-b': {
+            outcome: 'failed',
+            error: 'not-found',
+            googleReason: 'notFound',
+          },
+        },
+      ],
+    },
+    1024 * 1024,
+  );
+  await realStore.writeJson(
+    batchResultsPath(jobId, EXECUTION_ID, 'updateApiData', 1),
+    {
+      success: [],
+      failure: [
+        {
+          'user-c': {
+            outcome: 'unknown',
+            error: 'unknown',
+            fallback: 'network-failure',
+          },
+        },
+      ],
+    },
+    1024 * 1024,
+  );
+
+  const batchReads = [];
+  const trackedStore = {
+    write: realStore.write.bind(realStore),
+    writeJson: realStore.writeJson.bind(realStore),
+    openRead: realStore.openRead.bind(realStore),
+    readJson: async (path, maximumBytes) => {
+      batchReads.push(path);
+      return realStore.readJson(path, maximumBytes);
+    },
+    exists: realStore.exists.bind(realStore),
+  };
+  const stored = executionJobRow({
+    job_id: jobId,
+    display_id: 'UAT-001',
+    kind: 'user-attribute-update',
+    entity_type: 'user',
+    scope_kind: 'rows',
+    type: 'userAttributeUpdate',
+    action: null,
+    target_count: 3,
+    succeeded: 0,
+    failed: 0,
+    execution_id: EXECUTION_ID,
+    execution_status: 'completed-with-errors',
+    execution_success_count: 1,
+    execution_failure_count: 1,
+    execution_started_at: now,
+    execution_finished_at: now,
+  });
+  const db = database([
+    ['FROM cc.job_execution_steps s', []],
+    [
+      'p.display_name AS requested_by_name',
+      (values, text) => [headerRow(text, stored)],
+    ],
+    [
+      'FROM cc.users',
+      [
+        { user_id: 'user-a', full_name: 'Alice Example' },
+        { user_id: 'user-b', full_name: 'Bob Example' },
+        { user_id: 'user-c', full_name: null },
+      ],
+    ],
+    [
+      'FROM cc.user_attribute_categories',
+      [
+        {
+          schema_name: 'StudentInfo',
+          fields: [
+            { fieldName: 'Grade', displayName: 'Grade level' },
+            { fieldName: 'Homeroom', displayName: 'Home room' },
+            { fieldName: 'Nickname', displayName: 'Nickname label' },
+          ],
+        },
+        {
+          schema_name: 'StaffInfo',
+          fields: [{ fieldName: 'Department', displayName: 'Work department' }],
+        },
+      ],
+    ],
+  ]);
+  const jobs = new Jobs(db, {
+    location,
+    store: async () => trackedStore,
+  });
+  const expectedRows = [
+    {
+      operation: 1,
+      userId: 'user-a',
+      userName: 'Alice Example',
+      primaryEmail: 'a@example.org',
+      attribute: 'attr:StudentInfo.Grade',
+      displayName: 'Grade level',
+      currentValue: 9,
+      newValue: 10,
+      outcome: 'succeeded',
+      failureText: null,
+    },
+    {
+      operation: 1,
+      userId: 'user-a',
+      userName: 'Alice Example',
+      primaryEmail: 'a@example.org',
+      attribute: 'attr:StudentInfo.Homeroom',
+      displayName: 'Home room',
+      currentValue: 'A',
+      newValue: 'B',
+      outcome: 'succeeded',
+      failureText: null,
+    },
+    {
+      operation: 2,
+      userId: 'user-b',
+      userName: 'Bob Example',
+      primaryEmail: 'b@example.org',
+      attribute: 'attr:StudentInfo.Nickname',
+      displayName: 'Nickname label',
+      currentValue: null,
+      newValue: 'Bee',
+      outcome: 'failed',
+      failureText: 'Google could not find this user.',
+    },
+    {
+      operation: 3,
+      userId: 'user-c',
+      userName: null,
+      primaryEmail: 'c@example.org',
+      attribute: 'attr:StaffInfo.Department',
+      displayName: 'Work department',
+      currentValue: 'Math',
+      newValue: 'Science',
+      outcome: 'unknown',
+      failureText: 'The network failed before Google answered.',
+    },
+  ];
+  const firstPage = await jobs.attributeRows(
+    session(),
+    'C0123456',
+    'UAT-001',
+    'all',
+    undefined,
+    4,
+  );
+  assert.deepEqual(firstPage, {
+    rows: expectedRows,
+    totals: { all: 5, failed: 1 },
+    nextCursor: '2:StaffInfo.Department',
+  });
+
+  batchReads.length = 0;
+  const nextPage = await jobs.attributeRows(
+    session(),
+    'C0123456',
+    'UAT-001',
+    'all',
+    '2:StaffInfo.Department',
+    2,
+  );
+  assert.deepEqual(
+    nextPage.rows.map((row) => `${row.operation}:${row.attribute}`),
+    ['3:attr:StudentInfo.Grade'],
+  );
+  assert.equal(nextPage.nextCursor, null);
+  assert.deepEqual(
+    nextPage.totals,
+    { all: 5, failed: 1 },
+    'the failed total stays the user failed rows, not the rows of its batch',
+  );
+  assert.equal(
+    batchReads.some(
+      (path) =>
+        path === batchPath(jobId, EXECUTION_ID, 'updateApiData', 0),
+    ),
+    false,
+    'a page from the cursor opens no batch file before it',
+  );
+  assert.ok(
+    batchReads.includes(batchPath(jobId, EXECUTION_ID, 'updateApiData', 1)),
+  );
+
+  const failedPage = await jobs.attributeRows(
+    session(),
+    'C0123456',
+    'UAT-001',
+    'failed',
+    undefined,
+    100,
+  );
+  assert.deepEqual(failedPage.rows.map((row) => row.userId), ['user-b']);
+  assert.deepEqual(failedPage.totals, { all: 5, failed: 1 });
+  assert.equal(failedPage.nextCursor, null);
+  assert.deepEqual(failedPage.rows[0], expectedRows[2]);
+
+  const oldStored = jobRow({
+    job_id: jobId,
+    display_id: 'UAT-002',
+    kind: 'user-attribute-update',
+    entity_type: 'user',
+    scope_kind: 'rows',
+    status: 'completed',
+    target_count: 3,
+  });
+  const oldRows = [
+    {
+      ordinal: 0,
+      operation: 1,
+      user_id: 'user-a',
+      user_name: 'Alice Example',
+      primary_email: 'a@example.org',
+      schema_name: 'StudentInfo',
+      field_name: 'Grade',
+      current_value: 9,
+      requested_value: 10,
+      outcome: 'succeeded',
+      failure: null,
+      google_reason: null,
+      display_name: 'Grade level',
+    },
+    {
+      ordinal: 0,
+      operation: 1,
+      user_id: 'user-a',
+      user_name: 'Alice Example',
+      primary_email: 'a@example.org',
+      schema_name: 'StudentInfo',
+      field_name: 'Homeroom',
+      current_value: 'A',
+      requested_value: 'B',
+      outcome: 'succeeded',
+      failure: null,
+      google_reason: null,
+      display_name: 'Home room',
+    },
+    {
+      ordinal: 1,
+      operation: 2,
+      user_id: 'user-b',
+      user_name: 'Bob Example',
+      primary_email: 'b@example.org',
+      schema_name: 'StudentInfo',
+      field_name: 'Nickname',
+      current_value: null,
+      requested_value: 'Bee',
+      outcome: 'failed',
+      failure: 'not-found',
+      google_reason: 'notFound',
+      display_name: 'Nickname label',
+    },
+    {
+      ordinal: 2,
+      operation: 3,
+      user_id: 'user-c',
+      user_name: null,
+      primary_email: 'c@example.org',
+      schema_name: 'StaffInfo',
+      field_name: 'Department',
+      current_value: 'Math',
+      requested_value: 'Science',
+      outcome: 'unknown',
+      failure: 'network-failure',
+      google_reason: null,
+      display_name: 'Work department',
+    },
+    {
+      ordinal: 2,
+      operation: 3,
+      user_id: 'user-c',
+      user_name: null,
+      primary_email: 'c@example.org',
+      schema_name: 'StudentInfo',
+      field_name: 'Grade',
+      current_value: 1,
+      requested_value: 2,
+      outcome: 'unknown',
+      failure: 'network-failure',
+      google_reason: null,
+      display_name: 'Grade level',
+    },
+  ];
+  const oldDb = database([
+    [
+      'FROM cc.user_attribute_preview_targets t',
+      [{ all_rows: 5, failed_rows: 1 }],
+    ],
+    ['FROM cc.user_attribute_preview_targets o', oldRows],
+    [
+      'p.display_name AS requested_by_name',
+      (values, text) => [headerRow(text, oldStored)],
+    ],
+  ]);
+  const oldPage = await new Jobs(oldDb).attributeRows(
+    session(),
+    'C0123456',
+    'UAT-002',
+    'all',
+    undefined,
+    4,
+  );
+  assert.deepEqual(firstPage, oldPage);
+
+  const missingLocation = await mkdtemp(
+    join(tmpdir(), 'jobs-typed-uat-missing-'),
+  );
+  t.after(() => rm(missingLocation, { recursive: true, force: true }));
+  const missing = new Jobs(db, {
+    location: missingLocation,
+    store: () => createJobFileStore({ location: missingLocation }),
+  });
+  await assert.rejects(
+    () =>
+      missing.attributeRows(
+        session(),
+        'C0123456',
+        'UAT-001',
+        'all',
+        undefined,
+        100,
+      ),
+    (error) =>
+      error instanceof ServiceUnavailableException &&
+      error.getResponse().reason === 'job-store-unavailable',
+  );
+
+  let storeCalls = 0;
+  const hidden = new Jobs(
+    database([['p.display_name AS requested_by_name', []]]),
+    {
+      location,
+      store: async () => {
+        storeCalls += 1;
+        return trackedStore;
+      },
+    },
+  );
+  await assert.rejects(
+    () =>
+      hidden.attributeRows(
+        session(),
+        'C0123456',
+        'UAT-001',
+        'all',
+        undefined,
+        100,
+      ),
+    (error) =>
+      error instanceof NotFoundException &&
+      error.getResponse().reason === 'job-not-found',
+  );
+  assert.equal(storeCalls, 0, 'the header read comes before the file read');
+
+  await assert.rejects(
+    () =>
+      jobs.attributeRows(
+        session(),
+        'C0123456',
+        'UAT-001',
+        'all',
+        'bad-cursor',
+        100,
+      ),
+    (error) =>
+      error instanceof BadRequestException &&
+      error.getResponse().reason === 'invalid-cursor',
+  );
 });
