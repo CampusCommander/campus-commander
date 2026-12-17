@@ -76,6 +76,9 @@ export function directorySyncClaimKey(
 /** The claim placeholder prefix; its suffix names the claim instance. */
 const CLAIM_PLACEHOLDER = 'starting:';
 
+/** Bounded attempts to record a claim-instance binding before the placeholder stays (R5). */
+const INSTANCE_BINDING_ATTEMPTS = 3;
+
 /** The claim value that blocked a reservation: a job ID or the claim instance placeholder. */
 type ClaimIdentity =
   | { readonly kind: 'job'; readonly jobId: string }
@@ -359,48 +362,82 @@ export class DirectorySync {
   }
 
   /**
-   * Bind the started job to its claim instance before the placeholder becomes the job ID. The
-   * instance key survives the release and later starts, so an older joiner keeps this identity
-   * (review round 2, R5).
+   * Write the accepted job under its claim instance key once. True when the key holds the job ID.
    */
-  private async recordInstance(
+  private async recordInstanceOnce(
     customerId: string,
     token: string,
     jobId: string,
-    correlationId: string,
-  ): Promise<void> {
-    if (!token.startsWith(CLAIM_PLACEHOLDER)) return;
+  ): Promise<boolean> {
+    if (!token.startsWith(CLAIM_PLACEHOLDER)) return true;
     const instance = token.slice(CLAIM_PLACEHOLDER.length);
     const key = directorySyncInstanceKey(
       DIRECTORY_SYNC_TYPE,
       customerId,
       instance,
     );
-    try {
-      if (await this.cache.reserve(key, jobId, ENTITY_INFLIGHT_SECONDS)) return;
-      const current = await this.cache.get(key);
-      if (current !== jobId && typeof current === 'string')
-        await this.cache.replace(key, current, jobId);
-    } catch (error) {
-      logSwallowedError('DirectorySync', error, correlationId);
-    }
+    if (await this.cache.reserve(key, jobId, ENTITY_INFLIGHT_SECONDS))
+      return true;
+    const current = await this.cache.get(key);
+    if (current === jobId) return true;
+    if (typeof current === 'string')
+      return Boolean(await this.cache.replace(key, current, jobId));
+    return false;
   }
 
-  /** Record the accepted job under the instance key and replace the claim placeholder. */
+  /**
+   * Bind the started job to its claim instance before the placeholder becomes the job ID. The
+   * instance key survives the release and later starts, so an older joiner keeps this identity
+   * (review round 2, R5). A refused write retries a bounded number of times; a failure keeps the
+   * claim-instance identity in place so a joiner never reads missing evidence as a failed start
+   * (review round 3, R5).
+   */
+  private async recordInstance(
+    customerId: string,
+    token: string,
+    jobId: string,
+    correlationId: string,
+  ): Promise<boolean> {
+    if (!token.startsWith(CLAIM_PLACEHOLDER)) return true;
+    let lastError: unknown = null;
+    for (let attempt = 0; attempt < INSTANCE_BINDING_ATTEMPTS; attempt += 1) {
+      try {
+        if (await this.recordInstanceOnce(customerId, token, jobId))
+          return true;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (lastError !== null)
+      logSwallowedError('DirectorySync', lastError, correlationId);
+    return false;
+  }
+
+  /**
+   * Record the accepted job under the instance key and replace the claim placeholder. The
+   * placeholder stays when the binding is not durable, so a joiner keeps waiting for this
+   * instance instead of resolving a missing binding to a failed start (review round 3, R5).
+   */
   private async publishStartedClaim(
     key: string,
     customerId: string,
     token: string,
     jobId: string,
     correlationId: string,
-  ): Promise<string> {
-    await this.recordInstance(customerId, token, jobId, correlationId);
+  ): Promise<{ claimValue: string; bindingPending: boolean }> {
+    const bound = await this.recordInstance(
+      customerId,
+      token,
+      jobId,
+      correlationId,
+    );
+    if (!bound) return { claimValue: token, bindingPending: true };
     try {
       const replaced = await this.cache.replace(key, token, jobId);
-      return replaced ? jobId : token;
+      return { claimValue: replaced ? jobId : token, bindingPending: false };
     } catch (error) {
       logSwallowedError('DirectorySync', error, correlationId);
-      return token;
+      return { claimValue: token, bindingPending: false };
     }
   }
 
@@ -410,6 +447,35 @@ export class DirectorySync {
     expected: string,
     correlationId: string,
   ): Promise<void> {
+    await this.releaseClaim(key, expected, correlationId);
+  }
+
+  /**
+   * Retry the pending instance binding before terminal release. A durable binding replaces the
+   * placeholder and releases only this owner's token. When the binding stays unavailable, the
+   * placeholder stays until its TTL so joiners wait a bounded time and start no second job
+   * (review round 3, R5).
+   */
+  private async finishPendingClaim(
+    key: string,
+    customerId: string,
+    token: string,
+    jobId: string,
+    correlationId: string,
+  ): Promise<void> {
+    const bound = await this.recordInstance(
+      customerId,
+      token,
+      jobId,
+      correlationId,
+    );
+    if (!bound) return;
+    let expected = token;
+    try {
+      if (await this.cache.replace(key, token, jobId)) expected = jobId;
+    } catch (error) {
+      logSwallowedError('DirectorySync', error, correlationId);
+    }
     await this.releaseClaim(key, expected, correlationId);
   }
 
@@ -462,6 +528,9 @@ export class DirectorySync {
     const deadline = this.now() + deadlineMilliseconds;
     const key = directorySyncClaimKey(DIRECTORY_SYNC_TYPE, customerId);
     const progress: { jobId: string | null } = { jobId: null };
+    // When the response timer wins, the background flow must see an expired deadline even if
+    // the wall clock reads a fraction of a millisecond before the stored instant.
+    const expired = { value: false };
     const flow = this.refreshFlow(
       session,
       customerId,
@@ -469,6 +538,7 @@ export class DirectorySync {
       key,
       deadline,
       progress,
+      expired,
     );
     const duration = Math.max(0, deadline - this.now());
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -480,6 +550,7 @@ export class DirectorySync {
         }),
       ]);
       if (winner === 'timeout') {
+        expired.value = true;
         void flow.catch((error) =>
           logSwallowedError('DirectorySync', error, correlationId),
         );
@@ -499,26 +570,29 @@ export class DirectorySync {
     key: string,
     deadline: number,
     progress: { jobId: string | null },
+    expired: { value: boolean },
   ): Promise<DirectorySyncOutcome> {
+    const pastDeadline = () => expired.value || this.now() >= deadline;
     // A read that starts inside the budget and answers after it expires the answer; the real
     // timer also bounds every outstanding operation. No earlier duration predicts the next read
     // (review round 2, R6a).
     const observe: Observe = async (run) => {
-      if (this.now() >= deadline) return EXPIRED;
+      if (pastDeadline()) return EXPIRED;
       const value = await run();
-      if (this.now() >= deadline) return EXPIRED;
+      if (pastDeadline()) return EXPIRED;
       return value;
     };
     // A reservation writes state. When it lands after the deadline, its caller must still release
     // this invocation's token because no job was accepted yet (review round 2, R6b).
     const reserveObserve: Observe = async (run) => {
-      if (this.now() >= deadline) return EXPIRED;
+      if (pastDeadline()) return EXPIRED;
       return run();
     };
     const ownerKey = directorySyncOwnerKey(DIRECTORY_SYNC_TYPE, customerId);
     const atomicCapture = this.cache.reserveOrOwner !== undefined;
     let jobId: string | null = null;
     let claimValue: string | null = null;
+    let unboundToken: string | null = null;
     for (;;) {
       const token = `${CLAIM_PLACEHOLDER}${randomUUID()}`;
       const acquired = await reserveObserve(() =>
@@ -526,7 +600,7 @@ export class DirectorySync {
       );
       if (acquired === EXPIRED) return timeoutOutcome(progress.jobId);
       if (acquired.reserved) {
-        if (this.now() >= deadline) {
+        if (pastDeadline()) {
           await this.releaseClaim(key, token, correlationId);
           return timeoutOutcome(progress.jobId);
         }
@@ -543,18 +617,20 @@ export class DirectorySync {
         progress.jobId = started;
         if (!atomicCapture)
           await this.setOwnerIdentity(ownerKey, token, started, correlationId);
-        claimValue = await this.publishStartedClaim(
+        const published = await this.publishStartedClaim(
           key,
           customerId,
           token,
           started,
           correlationId,
         );
+        claimValue = published.claimValue;
+        unboundToken = published.bindingPending ? token : null;
         // An accepted start keeps its claim even when the response deadline has passed.
-        if (this.now() >= deadline) return timeoutOutcome(jobId);
+        if (pastDeadline()) return timeoutOutcome(jobId);
         break;
       }
-      if (this.now() >= deadline) return timeoutOutcome(progress.jobId);
+      if (pastDeadline()) return timeoutOutcome(progress.jobId);
       const claimed = await this.claimed(
         key,
         acquired.owner,
@@ -576,7 +652,15 @@ export class DirectorySync {
     // The claim ends with the terminal execution. The key TTL still bounds a crashed refresh,
     // and a timeout keeps the claim because the job is still in flight (Ruling 6).
     if (!outcome.timedOut) {
-      await this.finishClaim(key, claimValue ?? jobId, correlationId);
+      if (unboundToken !== null && jobId !== null)
+        await this.finishPendingClaim(
+          key,
+          customerId,
+          unboundToken,
+          jobId,
+          correlationId,
+        );
+      else await this.finishClaim(key, claimValue ?? jobId, correlationId);
     }
     return outcome;
   }

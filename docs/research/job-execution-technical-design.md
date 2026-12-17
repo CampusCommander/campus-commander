@@ -681,6 +681,8 @@ The response projects `network-failure` onto an existing cached hierarchy and ke
 Ruling 6: one Redis claim per type and customer holds the job ID up to 120 seconds.
 A reservation returns the current claim owner in one atomic operation.
 The owner records the job ID under the claim instance before it replaces the placeholder.
+The placeholder stays while the instance binding is unavailable.
+A joiner then times out within its deadline and starts no second job.
 A joiner keeps the identity that blocked its reservation across a release and a later start.
 A Refresh during a claim waits on the claimed job.
 A Refresh releases the claim when the execution ends.

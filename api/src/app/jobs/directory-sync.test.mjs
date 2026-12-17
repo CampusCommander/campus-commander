@@ -786,6 +786,13 @@ test('a late successful reservation releases its placeholder and starts no job (
     await held.promise;
     return reserveOrOwner(...args);
   };
+  const released = deferred();
+  const release = cache.release.bind(cache);
+  cache.release = async (key, expected) => {
+    const result = await release(key, expected);
+    released.resolve();
+    return result;
+  };
   const sync = new module.DirectorySync({
     cache,
     database: databaseDouble({
@@ -803,8 +810,14 @@ test('a late successful reservation releases its placeholder and starts no job (
   const answer = await request;
   assert.equal(answer.timedOut, true);
   held.resolve();
-  for (let turn = 0; turn < 10 && cache.values.has(claimKey); turn += 1)
-    await new Promise((resolve) => setImmediate(resolve));
+  const latched = await new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), 5_000);
+    released.promise.then(() => {
+      clearTimeout(timer);
+      resolve(true);
+    });
+  });
+  assert.equal(latched, true, 'the late reservation never released its token');
   assert.equal(starts, 0);
   assert.equal(cache.values.has(claimKey), false);
 });
@@ -1007,6 +1020,297 @@ test('a joiner keeps its original failed job when a later Refresh replaces the c
     assert.equal(joinerAnswer.failure, 'scope-mismatch', replacement);
     assert.equal(starts, 2, replacement);
   }
+});
+
+/**
+ * A cache double whose instance-binding reservations throw for the first `failures` attempts
+ * (`Infinity` refuses every attempt). Claim and other keys behave normally.
+ */
+function instanceBindingFailingCache(failures) {
+  const cache = cacheDouble();
+  const reserve = cache.reserve.bind(cache);
+  let attempts = 0;
+  cache.instanceBindingAttempts = () => attempts;
+  cache.reserve = async (key, tokenValue, seconds) => {
+    if (key.startsWith('cc:entity-inflight-instance:')) {
+      attempts += 1;
+      if (attempts <= failures) throw new Error('instance binding refused');
+    }
+    return reserve(key, tokenValue, seconds);
+  };
+  return cache;
+}
+
+test('a joined Refresh keeps the owner job when the first instance binding write fails and recovers (R5)', async () => {
+  const JOB_B = '55555555-5555-4555-8555-555555555555';
+  const JOB_C = '66666666-6666-4666-8666-666666666666';
+  for (const laterRefresh of [false, true]) {
+    const claimKey = `cc:entity-inflight:orgUnitSync:${CUSTOMER}`;
+    const cache = instanceBindingFailingCache(1);
+    const startEntered = deferred();
+    const releaseStart = deferred();
+    const joinEntered = deferred();
+    const releaseJoin = deferred();
+    let starts = 0;
+    let blockGet = true;
+    const get = cache.get.bind(cache);
+    cache.get = async (key) => {
+      if (key === claimKey && blockGet) {
+        blockGet = false;
+        joinEntered.resolve();
+        await releaseJoin.promise;
+      }
+      return get(key);
+    };
+    const sync = new module.DirectorySync({
+      cache,
+      now: () => 0,
+      sleep: async () => undefined,
+      jobStart: {
+        async start() {
+          const jobId = [JOB, JOB_B, JOB_C][starts];
+          starts += 1;
+          assert.ok(jobId, 'no uncontrolled extra start');
+          if (starts === 1) {
+            startEntered.resolve();
+            await releaseStart.promise;
+          }
+          return { jobId, displayId: 'REF-001' };
+        },
+      },
+      database: {
+        connection: {
+          async query(_text, values = []) {
+            return {
+              rows: [
+                values[0] === JOB
+                  ? { status: 'failed', failure: 'scope-mismatch' }
+                  : { status: 'completed', failure: null },
+              ],
+            };
+          },
+        },
+      },
+    });
+    const owner = sync.refresh(SESSION, CUSTOMER, CORRELATION, 30_000);
+    await startEntered.promise;
+    assert.match(cache.values.get(claimKey), /^starting:/);
+    const joiner = sync.refresh(SESSION, CUSTOMER, CORRELATION, 30_000);
+    await joinEntered.promise;
+    releaseStart.resolve();
+    const ownerAnswer = await owner;
+    assert.equal(ownerAnswer.jobId, JOB, String(laterRefresh));
+    assert.equal(ownerAnswer.status, 'failed', String(laterRefresh));
+    assert.equal(ownerAnswer.failure, 'scope-mismatch', String(laterRefresh));
+    const ownerToken = cache.reserveCalls.find(
+      (call) => call.key === claimKey,
+    ).token;
+    assert.equal(
+      cache.values.get(
+        module.directorySyncInstanceKey(
+          'orgUnitSync',
+          CUSTOMER,
+          ownerToken.slice('starting:'.length),
+        ),
+      ),
+      JOB,
+      String(laterRefresh),
+    );
+    assert.ok(cache.instanceBindingAttempts() >= 2, String(laterRefresh));
+    if (laterRefresh) {
+      const replacement = await sync.refresh(
+        SESSION,
+        CUSTOMER,
+        CORRELATION,
+        30_000,
+      );
+      assert.equal(replacement.jobId, JOB_B);
+      assert.equal(replacement.status, 'completed');
+    }
+    releaseJoin.resolve();
+    const joinerAnswer = await joiner;
+    assert.equal(joinerAnswer.jobId, JOB, String(laterRefresh));
+    assert.equal(joinerAnswer.status, 'failed', String(laterRefresh));
+    assert.equal(joinerAnswer.failure, 'scope-mismatch', String(laterRefresh));
+    assert.equal(starts, laterRefresh ? 2 : 1, String(laterRefresh));
+  }
+});
+
+test('a joiner waits bounded when the instance binding stays unavailable and starts no job (R5)', async () => {
+  const claimKey = `cc:entity-inflight:orgUnitSync:${CUSTOMER}`;
+  const cache = instanceBindingFailingCache(Number.POSITIVE_INFINITY);
+  let now = 0;
+  let starts = 0;
+  const database = databaseDouble({
+    executions: [{ status: 'failed', failure: 'scope-mismatch' }],
+  });
+  const sync = new module.DirectorySync({
+    cache,
+    database,
+    jobStart: {
+      async start() {
+        starts += 1;
+        return { jobId: JOB, displayId: 'REF-001' };
+      },
+    },
+    now: () => now,
+    sleep: async (milliseconds) => {
+      now += milliseconds;
+    },
+  });
+  const owner = await sync.refresh(SESSION, CUSTOMER, CORRELATION, 30_000);
+  assert.equal(owner.jobId, JOB);
+  assert.equal(owner.status, 'failed');
+  assert.equal(owner.failure, 'scope-mismatch');
+  assert.match(cache.values.get(claimKey), /^starting:/);
+  assert.equal(
+    cache.values.has(
+      `cc:entity-inflight-instance:orgUnitSync:${CUSTOMER}:${cache.values.get(claimKey).slice('starting:'.length)}`,
+    ),
+    false,
+  );
+  const joiner = await sync.refresh(SESSION, CUSTOMER, CORRELATION, 5_000);
+  assert.equal(joiner.timedOut, true);
+  assert.equal(joiner.status, 'timeout');
+  assert.equal(joiner.jobId, null);
+  assert.equal(starts, 1);
+  assert.equal(database.queries.length, 1);
+  assert.match(cache.values.get(claimKey), /^starting:/);
+});
+
+test('a terminal release recovers a pending instance binding and keeps the joined job (R5)', async () => {
+  const claimKey = `cc:entity-inflight:orgUnitSync:${CUSTOMER}`;
+  const cache = cacheDouble();
+  const reserve = cache.reserve.bind(cache);
+  let bindingUnavailable = true;
+  let attempts = 0;
+  cache.reserve = async (key, tokenValue, seconds) => {
+    if (key.startsWith('cc:entity-inflight-instance:')) {
+      attempts += 1;
+      if (bindingUnavailable) throw new Error('instance binding refused');
+    }
+    return reserve(key, tokenValue, seconds);
+  };
+  const sleepers = [];
+  let autoSleep = false;
+  let now = 0;
+  const sleep = (milliseconds) =>
+    autoSleep
+      ? (async () => {
+          now += milliseconds;
+        })()
+      : new Promise((resolve) => {
+          sleepers.push(() => {
+            now += milliseconds;
+            resolve();
+          });
+        });
+  let starts = 0;
+  const sync = new module.DirectorySync({
+    cache,
+    database: databaseDouble({
+      executions: [
+        { status: 'failed', failure: 'scope-mismatch' },
+        { status: 'failed', failure: 'scope-mismatch' },
+      ],
+    }),
+    jobStart: {
+      async start() {
+        starts += 1;
+        return { jobId: JOB, displayId: 'REF-001' };
+      },
+    },
+    now: () => now,
+    sleep,
+  });
+  const owner = sync.refresh(SESSION, CUSTOMER, CORRELATION, 30_000);
+  for (let turn = 0; turn < 100 && sleepers.length < 1; turn += 1)
+    await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(sleepers.length, 1);
+  assert.match(cache.values.get(claimKey), /^starting:/);
+  assert.ok(attempts >= 2);
+  const ownerToken = cache.reserveCalls.find(
+    (call) => call.key === claimKey,
+  ).token;
+  const joiner = sync.refresh(SESSION, CUSTOMER, CORRELATION, 30_000);
+  for (let turn = 0; turn < 100 && sleepers.length < 2; turn += 1)
+    await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(sleepers.length, 2);
+  const beforeTerminal = attempts;
+  bindingUnavailable = false;
+  sleepers.shift()();
+  const ownerAnswer = await owner;
+  assert.equal(ownerAnswer.jobId, JOB);
+  assert.equal(ownerAnswer.status, 'failed');
+  assert.equal(ownerAnswer.failure, 'scope-mismatch');
+  assert.ok(attempts > beforeTerminal);
+  assert.equal(
+    cache.values.get(
+      module.directorySyncInstanceKey(
+        'orgUnitSync',
+        CUSTOMER,
+        ownerToken.slice('starting:'.length),
+      ),
+    ),
+    JOB,
+  );
+  assert.equal(cache.values.has(claimKey), false);
+  autoSleep = true;
+  sleepers.shift()();
+  const joinerAnswer = await joiner;
+  assert.equal(joinerAnswer.jobId, JOB);
+  assert.equal(joinerAnswer.status, 'failed');
+  assert.equal(joinerAnswer.failure, 'scope-mismatch');
+  assert.equal(starts, 1);
+});
+
+test('a stale start recovers a refused instance binding and publishes the job ID (R5)', async () => {
+  const claimKey = `cc:entity-inflight:orgUnitSync:${CUSTOMER}`;
+  const cache = instanceBindingFailingCache(1);
+  const jobStart = jobStartDouble();
+  const sync = new module.DirectorySync({
+    database: databaseDouble(),
+    cache,
+    jobStart,
+  });
+  await sync.startStale(SESSION, CUSTOMER, CORRELATION);
+  assert.equal(jobStart.calls.length, 1);
+  assert.ok(cache.instanceBindingAttempts() >= 2);
+  assert.equal(cache.values.get(claimKey), JOB);
+  const ownerToken = cache.reserveCalls.find(
+    (call) => call.key === claimKey,
+  ).token;
+  assert.equal(
+    cache.values.get(
+      module.directorySyncInstanceKey(
+        'orgUnitSync',
+        CUSTOMER,
+        ownerToken.slice('starting:'.length),
+      ),
+    ),
+    JOB,
+  );
+});
+
+test('a stale start keeps the placeholder when the instance binding stays unavailable (R5)', async () => {
+  const claimKey = `cc:entity-inflight:orgUnitSync:${CUSTOMER}`;
+  const cache = instanceBindingFailingCache(Number.POSITIVE_INFINITY);
+  const jobStart = jobStartDouble();
+  const sync = new module.DirectorySync({
+    database: databaseDouble(),
+    cache,
+    jobStart,
+  });
+  await sync.startStale(SESSION, CUSTOMER, CORRELATION);
+  assert.equal(jobStart.calls.length, 1);
+  assert.match(cache.values.get(claimKey), /^starting:/);
+  assert.equal(cache.releaseCalls.length, 0);
+  assert.equal(
+    [...cache.values.keys()].some((key) =>
+      key.startsWith('cc:entity-inflight-instance:'),
+    ),
+    false,
+  );
 });
 
 test('a stale Access read answers before a held orgUnitSync start completes (R4)', async () => {
