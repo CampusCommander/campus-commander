@@ -5,6 +5,7 @@ import {
   type DeviceOrgUnitTreeEntry,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
+import { DevicePreviewRefresh } from './device-preview-refresh';
 import { DEVICE_ORG_UNIT_SCOPE } from './device-update-messages';
 
 /** One row of the shared organization unit tree (TREE-01). */
@@ -23,11 +24,14 @@ export interface OrgUnitTreeRow {
 @Injectable({ providedIn: 'root' })
 export class DeviceOrgUnitTreeStore {
   private readonly auth = inject(AuthStore);
+  private readonly refreshes = inject(DevicePreviewRefresh);
   readonly tree = signal<DeviceOrgUnitTree | null>(null);
   readonly loading = signal(false);
   /** A recovery message for the last failed read. */
   readonly message = signal('');
   readonly state = computed(() => this.tree()?.state ?? null);
+  /** True while the last granted answer came from a stale tree. */
+  readonly stale = computed(() => this.tree()?.stale === true);
   /** The scope that the field note names. */
   readonly scope = computed(() => this.tree()?.scope ?? DEVICE_ORG_UNIT_SCOPE);
   /** The tree as the shared picker reads it, or null while the read is not granted. */
@@ -36,9 +40,12 @@ export class DeviceOrgUnitTreeStore {
     return units ? units.map(toRow) : null;
   });
   private inFlight: Promise<DeviceOrgUnitTree | null> | null = null;
+  /** The replacement load after a followed job does not start a second follow. */
+  private followingReplacement = false;
 
   /** Read the tree. Each call reads again; a second call while one runs shares its answer. */
   async load(): Promise<DeviceOrgUnitTree | null> {
+    this.refreshes.stop();
     if (this.inFlight) return this.inFlight;
     this.loading.set(true);
     this.inFlight = this.read();
@@ -55,7 +62,6 @@ export class DeviceOrgUnitTreeStore {
       );
       const body: unknown = await response.json().catch(() => null);
       if (!response.ok) {
-        this.tree.set(null);
         this.message.set(
           response.status === 403
             ? 'You do not have permission to read the organization units.'
@@ -67,7 +73,6 @@ export class DeviceOrgUnitTreeStore {
       }
       const tree = deviceOrgUnitTreeSchema.safeParse(body);
       if (!tree.success) {
-        this.tree.set(null);
         this.message.set(
           'The organization unit answer was not readable. Check it again.',
         );
@@ -75,13 +80,27 @@ export class DeviceOrgUnitTreeStore {
       }
       this.message.set('');
       this.tree.set(tree.data);
+      if (tree.data.refreshJobId && !this.followingReplacement) {
+        this.refreshes.follow(tree.data.refreshJobId, () => {
+          void this.reloadAfterFollow();
+        });
+      }
       return tree.data;
     } catch {
-      this.tree.set(null);
       this.message.set(
         'Cannot reach Campus Commander. Check organization units when the connection returns.',
       );
       return null;
+    }
+  }
+
+  /** Read the tree once after the followed job settles; that answer starts no second follow. */
+  private async reloadAfterFollow(): Promise<void> {
+    this.followingReplacement = true;
+    try {
+      await this.load();
+    } finally {
+      this.followingReplacement = false;
     }
   }
 }

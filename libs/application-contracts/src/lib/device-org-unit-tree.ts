@@ -38,6 +38,10 @@ const deviceOrgUnitTreeShape = z.strictObject({
   /** The whole tree while granted. Null in the other states. */
   orgUnits: z.array(deviceOrgUnitTreeEntrySchema).min(1).max(10000).nullable(),
   observedAt: z.iso.datetime({ offset: true }),
+  /** True only in a granted answer whose tree is older than the freshness window. */
+  stale: z.boolean(),
+  /** The `orgUnitSync` job that the read started or joined; non-null only while stale. */
+  refreshJobId: z.uuid().nullable(),
 });
 
 /** The answer of `GET /api/devices/updates/org-units`. */
@@ -49,5 +53,11 @@ export const deviceOrgUnitTreeSchema = deviceOrgUnitTreeShape
   .refine(
     (answer) => (answer.state === 'granted') === (answer.failure === null),
     { message: 'Only a granted answer carries no failure.' },
-  );
+  )
+  .refine((answer) => !answer.stale || answer.state === 'granted', {
+    message: 'Only a granted answer marks the tree stale.',
+  })
+  .refine((answer) => answer.refreshJobId === null || answer.stale, {
+    message: 'Only a stale answer names a refresh job.',
+  });
 export type DeviceOrgUnitTree = z.infer<typeof deviceOrgUnitTreeSchema>;

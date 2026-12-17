@@ -480,14 +480,15 @@ export class DirectorySync {
   }
 
   /**
-   * Start one job in the background for a stale read (Rulings 4 and 6). A start failure or a
-   * refused start logs and frees the claim; the call never throws.
+   * Start one job in the background for a stale read and answer its job ID (Rulings 4 and 6).
+   * A start failure or a refused start logs and frees the claim; the call never throws. When
+   * another start holds the claim, the answer is its job ID once the claim carries one.
    */
   async startStale(
     session: SessionResponse,
     customerId: string,
     correlationId: string,
-  ): Promise<void> {
+  ): Promise<string | null> {
     const key = directorySyncClaimKey(DIRECTORY_SYNC_TYPE, customerId);
     const token = `${CLAIM_PLACEHOLDER}${randomUUID()}`;
     let reserved: unknown;
@@ -495,9 +496,10 @@ export class DirectorySync {
       reserved = await this.cache.reserve(key, token, ENTITY_INFLIGHT_SECONDS);
     } catch (error) {
       logSwallowedError('DirectorySync', error, correlationId);
-      return;
+      return null;
     }
-    if (!reserved) return;
+    if (!reserved)
+      return await this.claimedStartJobId(key, customerId, correlationId);
     try {
       const jobId = await this.startJob(session, customerId, correlationId);
       await this.publishStartedClaim(
@@ -507,9 +509,40 @@ export class DirectorySync {
         jobId,
         correlationId,
       );
+      return jobId;
     } catch (error) {
       await this.releaseClaim(key, token, correlationId);
       logSwallowedError('DirectorySync', error, correlationId);
+      return null;
+    }
+  }
+
+  /** The job ID that a held claim already publishes, or null while its start has none. */
+  private async claimedStartJobId(
+    key: string,
+    customerId: string,
+    correlationId: string,
+  ): Promise<string | null> {
+    try {
+      const value = await this.cache.get(key);
+      if (typeof value !== 'string') return null;
+      const claim = parseClaimValue(value);
+      if (claim?.kind === 'job') return claim.jobId;
+      if (claim?.kind !== 'instance') return null;
+      const instance = await this.cache.get(
+        directorySyncInstanceKey(
+          DIRECTORY_SYNC_TYPE,
+          customerId,
+          claim.instance,
+        ),
+      );
+      return typeof instance === 'string' &&
+        z.uuid().safeParse(instance).success
+        ? instance
+        : null;
+    } catch (error) {
+      logSwallowedError('DirectorySync', error, correlationId);
+      return null;
     }
   }
 

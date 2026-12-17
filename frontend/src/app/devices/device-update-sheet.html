@@ -250,7 +250,18 @@
 
           @if (draftMode('orgUnitPath') === 'move' && draftValue('orgUnitPath'))
           {
-          <mat-form-field appearance="outline" subscriptSizing="dynamic">
+          <mat-form-field
+            #destinationField
+            appearance="outline"
+            subscriptSizing="dynamic"
+            [class.cc-stale-field]="orgUnitStale()"
+            [matTooltip]="orgUnitStale() ? staleText : ''"
+            [matTooltipDisabled]="!orgUnitStale()"
+            [matTooltipShowDelay]="staleShowDelay"
+            matTooltipPosition="below"
+            matTooltipClass="cc-stale-tooltip"
+            #destinationTooltip="matTooltip"
+          >
             <mat-label>Destination</mat-label>
             <textarea
               matInput
@@ -259,6 +270,7 @@
               [cdkAutosizeMinRows]="1"
               readonly
               [value]="draftValue('orgUnitPath')"
+              [attr.aria-describedby]="orgUnitStale() ? 'orgUnitPath-stale' : null"
             ></textarea>
             <button
               #destinationPicker
@@ -267,6 +279,7 @@
               type="button"
               aria-label="Choose organization unit"
               [disabled]="orgUnitDisabled()"
+              [attr.aria-describedby]="orgUnitStale() ? 'orgUnitPath-stale' : null"
               (click)="openPicker('destination')"
             >
               <mat-icon fontSet="material-symbols-outlined" aria-hidden="true"
@@ -274,7 +287,11 @@
               >
             </button>
           </mat-form-field>
-          } @if (orgUnitNote(); as note) {
+          @if (orgUnitStale()) {
+          <span id="orgUnitPath-stale" class="visually-hidden"
+            >{{ staleText }}</span
+          >
+          } } @if (orgUnitNote(); as note) {
           <div
             class="action-note"
             [class.error]="note.error"
