@@ -405,6 +405,30 @@ interface VerifyPassFile {
   readonly entries: readonly JobItem[];
 }
 
+/**
+ * The kept dispatch record of one read-back pass, written before the pass sends any Google read.
+ * A refused or missing result checkpoint therefore counts the pass as consumed, so the retry
+ * sends no extra pass (review round 2, R3).
+ */
+interface VerifyPassStart {
+  readonly pass: number;
+  readonly startedAt: string;
+}
+
+/**
+ * The round path of the dispatch record of one read-back pass. Rounds 1 to 3 hold the completed
+ * pass checkpoints; rounds 4 to 6 hold the dispatch records (review round 2, R3).
+ */
+function verifyPassStartPath(context: JobStepContext, pass: number): string {
+  return batchResultsRoundPath(
+    context.jobId,
+    context.executionId,
+    context.step,
+    context.batch,
+    READ_BACK_PASSES + pass,
+  );
+}
+
 /** `verifyApiData` of the value job: read back `unknown` users only (Ruling 4, guard G3). */
 class UserAttributeVerifyStep
   extends UserAttributeStep
@@ -454,20 +478,34 @@ class UserAttributeVerifyStep
         context.batch,
         index,
       );
-      if (!(await store.exists(path))) break;
-      const saved = verifyPassOf(
-        await store.readJson(path, JOB_RESULTS_MAX_BYTES),
-        index,
-        unknownKeys,
-      );
-      for (const entry of saved.entries) {
-        const key = entityIdOf(entry);
-        const value = entry[key] ?? {};
-        latest.set(key, value);
-        if (failureCode({ [key]: value }) !== 'unknown') pending.delete(key);
+      if (await store.exists(path)) {
+        const saved = verifyPassOf(
+          await store.readJson(path, JOB_RESULTS_MAX_BYTES),
+          index,
+          unknownKeys,
+        );
+        for (const entry of saved.entries) {
+          const key = entityIdOf(entry);
+          const value = entry[key] ?? {};
+          latest.set(key, value);
+          if (failureCode({ [key]: value }) !== 'unknown') pending.delete(key);
+        }
+        pass = index;
+        if (saved.completedAt > anchor) anchor = saved.completedAt;
+        continue;
       }
-      pass = index;
-      if (saved.completedAt > anchor) anchor = saved.completedAt;
+      // A dispatch record with no result checkpoint consumed its pass, so the retry counts
+      // it and sends no extra automatic pass (review round 2, R3).
+      const startPath = verifyPassStartPath(context, index);
+      if (await store.exists(startPath)) {
+        const started = verifyPassStartOf(
+          await store.readJson(startPath, JOB_RESULTS_MAX_BYTES),
+          index,
+        );
+        pass = index;
+        if (started.startedAt > anchor) anchor = started.startedAt;
+      }
+      break;
     }
 
     const mask = [
@@ -492,6 +530,17 @@ class UserAttributeVerifyStep
       }
       const nextPass = pass + 1;
       const keys = [...pending];
+      // Keep the consumed pass budget before dispatch (review round 2, R3). A refused or
+      // missing result checkpoint leaves this record, so the retry never sends a fourth pass.
+      const start: VerifyPassStart = {
+        pass: nextPass,
+        startedAt: new Date(this.now().getTime()).toISOString(),
+      };
+      await store.writeJson(
+        verifyPassStartPath(context, nextPass),
+        start,
+        JOB_RESULTS_MAX_BYTES,
+      );
       for (let index = 0; index < keys.length; index += READ_BACK_CHUNK) {
         const chunk = keys.slice(index, index + READ_BACK_CHUNK);
         const connection = await this.readyCredential(context);
@@ -604,6 +653,24 @@ class UserAttributeVerifyStep
     }
     return arrays;
   }
+}
+
+/** Read one kept pass dispatch record (review round 2, R3). */
+function verifyPassStartOf(
+  value: unknown,
+  pass: number,
+): { readonly startedAt: number } {
+  if (value === null || typeof value !== 'object' || Array.isArray(value))
+    throw new Error('The value job read-back pass start file is invalid.');
+  const record = value as Record<string, unknown>;
+  const startedAt = record['startedAt'];
+  if (
+    record['pass'] !== pass ||
+    typeof startedAt !== 'string' ||
+    !Number.isFinite(Date.parse(startedAt))
+  )
+    throw new Error('The value job read-back pass start file is invalid.');
+  return { startedAt: Date.parse(startedAt) };
 }
 
 /** Read one kept pass file of the read-back (review round 1, R3). */

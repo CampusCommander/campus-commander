@@ -36,6 +36,8 @@ const executionId = '22222222-2222-4222-8222-222222222222';
 const customerId = 'C0123456';
 const correlationId = '33333333-3333-4333-8333-333333333333';
 const stamp = new Date('2026-12-15T10:00:00.000Z');
+/** The automatic pass bound of the read-back (Ruling 4). */
+const READ_BACK_PASSES = 3;
 
 const readyConnection = {
   outcome: 'ready',
@@ -1513,6 +1515,19 @@ test('R2: an abort during the read-back delay releases the claim without a resul
     ),
     false,
   );
+  // An aborted delay dispatches nothing, so it consumes no pass budget.
+  assert.equal(
+    await scenario.store.exists(
+      batchResultsRoundPath(
+        scenario.jobId,
+        executionId,
+        'verifyApiData',
+        0,
+        READ_BACK_PASSES + 1,
+      ),
+    ),
+    false,
+  );
   assert.equal(scenario.reader.calls.length, 0);
   assert.equal(scenario.database.count('release_job_execution_batch'), 1);
   const entry = scenario.database
@@ -1639,6 +1654,187 @@ test('R3: a final publication failure keeps the three-pass budget and settled si
   assert.equal(settled.u1.outcome, 'succeeded');
   assert.equal(settled.u1.verifiedBy, 'read-back');
   assert.deepEqual(settled.u1.observed, { StudentInfo: { Homeroom: 'B12' } });
+  const unresolved = verify.failure.find((entry) => entry.u2 !== undefined);
+  assert.equal(unresolved.u2.error, 'unknown');
+  assert.equal(unresolved.u2.verifiedBy, 'read-back');
+});
+
+/** One scenario whose read-back refuses the result checkpoint of one pass once. */
+function checkpointRefusalScenario(refusedPass) {
+  let refuseCheckpoint = true;
+  return frameScenario({
+    items: [item('u1'), item('u2')],
+    options: optionsOf({ rowCount: 2 }),
+    writer: writerOf({
+      writeValues: (writes) => ({
+        succeeded: new Map(),
+        failed: new Map(
+          writes.map((write) => [write.userId, { ...transientFailure }]),
+        ),
+      }),
+    }),
+    reader: readerOf({
+      valueReads: (userIds) => {
+        const values = new Map();
+        const failed = new Map();
+        for (const userId of userIds) {
+          if (userId === 'u1')
+            values.set(userId, { StudentInfo: { Homeroom: 'B12' } });
+          else
+            failed.set(userId, {
+              ...transientFailure,
+              status: 503,
+              reason: 'unavailable',
+            });
+        }
+        return { values, missing: [], failed };
+      },
+    }),
+    storeWrap: (store) => ({
+      ...store,
+      writeJson: async (path, value, maxBytes) => {
+        if (
+          refuseCheckpoint &&
+          path.endsWith(`/verifyApiData/batchResults0.round${refusedPass}.json`)
+        ) {
+          refuseCheckpoint = false;
+          throw new Error(
+            'The verification pass checkpoint could not be kept.',
+          );
+        }
+        return store.writeJson(path, value, maxBytes);
+      },
+    }),
+  });
+}
+
+/** The dispatch record of one pass keeps the consumed budget before the Google read. */
+async function assertPassStartKept(scenario, executionId, pass) {
+  const record = await scenario.store.readJson(
+    batchResultsRoundPath(
+      scenario.jobId,
+      executionId,
+      'verifyApiData',
+      0,
+      READ_BACK_PASSES + pass,
+    ),
+    1_000_000,
+  );
+  assert.equal(record.pass, pass);
+  assert.equal(Number.isFinite(Date.parse(record.startedAt)), true);
+}
+
+test('R3: a refused final pass checkpoint consumes the pass and the replay reads no fourth pass', async () => {
+  const scenario = await checkpointRefusalScenario(3);
+  const executionId = await startFrameRun(scenario);
+  assert.deepEqual(await frameStep(scenario, executionId, 'updateApiData'), {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 2,
+  });
+  await assert.rejects(
+    frameStep(scenario, executionId, 'verifyApiData'),
+    /job-step-unavailable/,
+  );
+  // Three passes dispatched. The third kept its dispatch record and no result checkpoint.
+  assert.equal(scenario.reader.calls.length, 3);
+  assert.deepEqual(
+    scenario.reader.calls.map((call) => call.userIds),
+    [['u1', 'u2'], ['u2'], ['u2']],
+  );
+  assert.equal(scenario.sleeps.length, 3);
+  for (const pass of [1, 2])
+    assert.equal(
+      await scenario.store.exists(
+        batchResultsRoundPath(
+          scenario.jobId,
+          executionId,
+          'verifyApiData',
+          0,
+          pass,
+        ),
+      ),
+      true,
+    );
+  assert.equal(
+    await scenario.store.exists(
+      batchResultsRoundPath(scenario.jobId, executionId, 'verifyApiData', 0, 3),
+    ),
+    false,
+  );
+  const canonical = batchResultsPath(
+    scenario.jobId,
+    executionId,
+    'verifyApiData',
+    0,
+  );
+  assert.equal(await scenario.store.exists(canonical), false);
+  // The replay counts the consumed third pass: no fourth read and no fourth wait.
+  assert.deepEqual(await frameStep(scenario, executionId, 'verifyApiData'), {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 1,
+  });
+  assert.equal(scenario.reader.calls.length, 3);
+  assert.equal(scenario.sleeps.length, 3);
+  for (const pass of [1, 2, 3])
+    await assertPassStartKept(scenario, executionId, pass);
+  assert.equal(await scenario.store.exists(canonical), true);
+  const verify = await frameResultFile(scenario, executionId, 'verifyApiData');
+  const settled = verify.success.find((entry) => entry.u1 !== undefined);
+  assert.equal(settled.u1.outcome, 'succeeded');
+  assert.equal(settled.u1.verifiedBy, 'read-back');
+  assert.deepEqual(settled.u1.observed, { StudentInfo: { Homeroom: 'B12' } });
+  const unresolved = verify.failure.find((entry) => entry.u2 !== undefined);
+  assert.equal(unresolved.u2.error, 'unknown');
+  assert.equal(unresolved.u2.verifiedBy, 'read-back');
+});
+
+test('R3: a refused early pass checkpoint keeps the remaining passes and the three-pass budget', async () => {
+  const scenario = await checkpointRefusalScenario(1);
+  const executionId = await startFrameRun(scenario);
+  assert.deepEqual(await frameStep(scenario, executionId, 'updateApiData'), {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 2,
+  });
+  await assert.rejects(
+    frameStep(scenario, executionId, 'verifyApiData'),
+    /job-step-unavailable/,
+  );
+  assert.equal(scenario.reader.calls.length, 1);
+  assert.equal(scenario.sleeps.length, 1);
+  assert.equal(
+    await scenario.store.exists(
+      batchResultsRoundPath(scenario.jobId, executionId, 'verifyApiData', 0, 1),
+    ),
+    false,
+  );
+  // The replay spends only the two remaining passes and settles the sibling from pass 2.
+  assert.deepEqual(await frameStep(scenario, executionId, 'verifyApiData'), {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 1,
+  });
+  assert.equal(scenario.reader.calls.length, 3);
+  assert.deepEqual(
+    scenario.reader.calls.map((call) => call.userIds),
+    [['u1', 'u2'], ['u1', 'u2'], ['u2']],
+  );
+  assert.equal(scenario.sleeps.length, 3);
+  for (const pass of [1, 2, 3])
+    await assertPassStartKept(scenario, executionId, pass);
+  const canonical = batchResultsPath(
+    scenario.jobId,
+    executionId,
+    'verifyApiData',
+    0,
+  );
+  assert.equal(await scenario.store.exists(canonical), true);
+  const verify = await frameResultFile(scenario, executionId, 'verifyApiData');
+  const settled = verify.success.find((entry) => entry.u1 !== undefined);
+  assert.equal(settled.u1.outcome, 'succeeded');
+  assert.equal(settled.u1.verifiedBy, 'read-back');
   const unresolved = verify.failure.find((entry) => entry.u2 !== undefined);
   assert.equal(unresolved.u2.error, 'unknown');
   assert.equal(unresolved.u2.verifiedBy, 'read-back');
