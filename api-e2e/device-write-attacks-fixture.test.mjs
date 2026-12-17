@@ -3,15 +3,26 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import '../libs/application-contracts/test-register.mjs';
+import {
+  batchPath,
+  batchResultsPath,
+  batchResultsRoundPath,
+  createJobFileStore,
+  jobConfigPath,
+} from '../libs/job-files/src/lib/job-files.ts';
 import {
   awaitS15Completion,
   createDb,
   createJobSettings,
   createJobTerminal,
   createSeeder,
+  kestraDispatchAnswers,
   noOpDispatchPassed,
   retryEvidence,
+  s8UpdateRetried,
   s9ForbiddenBatchBesideSuccess,
+  workerStepInvocations,
 } from './device-write-attacks.mjs';
 
 const customer = 'C0123456';
@@ -766,4 +777,479 @@ test('the settings helper reads and saves through the production routes', async 
   assert.equal(save.options.body.customerId, customer);
   assert.equal(save.options.body.expectedRevision, 3);
   assert.match(save.options.body.requestId, /^[0-9a-f-]{36}$/);
+});
+
+/** The production frame, store and echo job type, loaded after the TypeScript path hook. */
+const loadWorkerFrame = async () => {
+  const [{ JobStepError, JobStepFrame }, echo] = await Promise.all([
+    import('../worker/src/job-steps.ts'),
+    import('../worker/src/job-step-echo.fixture.ts'),
+  ]);
+  return { JobStepError, JobStepFrame, ...echo };
+};
+
+/** One fake SQL state machine for the S8 batch claim and finish boundary. */
+const s8Database = () => {
+  const jobId = '11111111-1111-4111-8111-111111111111';
+  const executionId = '22222222-2222-4222-8222-222222222222';
+  const customerId = 'C0123456';
+  const calls = [];
+  const terminal = new Set(['succeeded', 'failed', 'cancelled']);
+  const execution = {
+    executionId,
+    jobId,
+    customerId,
+    status: 'running',
+    startedAt: null,
+    cancelRequested: false,
+    steps: [
+      {
+        name: 'updateApiData',
+        position: 0,
+        status: 'running',
+        batchCount: 1,
+        batchesDone: 0,
+      },
+    ],
+  };
+  const batch = {
+    status: 'pending',
+    attempt: null,
+    itemCount: 2,
+    successCount: 0,
+    failureCount: 0,
+  };
+  let writes = 0;
+  const result = (value) => ({ rows: [{ result: value }] });
+  const database = {
+    async query(text, values = []) {
+      if (text.includes('SET LOCAL idle_in_transaction_session_timeout'))
+        return { rows: [] };
+      if (text.includes('FROM cc.jobs'))
+        return {
+          rows: [
+            {
+              jobId,
+              customerId,
+              displayId: 'UPD-001-1',
+              type: 'deviceUpdate',
+              configPath: `${jobId}/jobConfig.json`,
+              batchSize: 2,
+              createdAt: null,
+            },
+          ],
+        };
+      const name = /cc\.([a-z_]+)\(/.exec(text)?.[1];
+      calls.push({ name, values });
+      switch (name) {
+        case 'read_job_execution':
+          return result({
+            executionId,
+            jobId,
+            status: execution.status,
+            startedAt: execution.startedAt,
+            cancelRequested: execution.cancelRequested,
+            steps: execution.steps.map((entry) => ({ ...entry })),
+          });
+        case 'claim_job_execution_batch': {
+          const attempt = Number(values[4]);
+          if (terminal.has(batch.status))
+            return result({
+              outcome: 'done',
+              successCount: batch.successCount,
+              failureCount: batch.failureCount,
+              cancelRequested: false,
+            });
+          if (batch.status === 'running') {
+            if (batch.attempt === attempt)
+              return result({ outcome: 'running', cancelRequested: false });
+            if (batch.attempt === null || attempt < batch.attempt)
+              return result({ outcome: 'stale', cancelRequested: false });
+            batch.attempt = attempt;
+          } else {
+            batch.status = 'running';
+            batch.attempt = attempt;
+          }
+          writes += 1;
+          return result({
+            outcome: 'running',
+            cancelRequested: false,
+            publication: { revision: writes },
+          });
+        }
+        case 'finish_job_execution_batch': {
+          const [, , , , attempt, status, successCount, failureCount] = values;
+          if (terminal.has(batch.status))
+            return result({
+              outcome: 'done',
+              successCount: batch.successCount,
+              failureCount: batch.failureCount,
+              cancelRequested: false,
+            });
+          if (batch.status !== 'running' || batch.attempt !== attempt)
+            return result({ outcome: 'stale', cancelRequested: false });
+          if (
+            successCount + failureCount > batch.itemCount ||
+            (status === 'succeeded' &&
+              successCount + failureCount !== batch.itemCount)
+          )
+            throw new Error('the batch counts are invalid');
+          batch.status = status;
+          batch.successCount = successCount;
+          batch.failureCount = failureCount;
+          execution.steps[0].batchesDone += 1;
+          writes += 1;
+          return result({
+            outcome: status,
+            successCount,
+            failureCount,
+            cancelRequested: false,
+            publication: { revision: writes },
+          });
+        }
+        case 'release_job_execution_batch':
+          return result({ outcome: 'stale' });
+        default:
+          throw new Error(`unexpected SQL function ${name}`);
+      }
+    },
+    async transaction(work) {
+      return await work(database);
+    },
+  };
+  return {
+    database,
+    batch,
+    calls,
+    jobId,
+    executionId,
+    customerId,
+    countOf: (name) => calls.filter((call) => call.name === name).length,
+  };
+};
+
+/** One real frame over the real write-once store and the S8 fake state machine. */
+const s8Scenario = async () => {
+  const {
+    JobStepError,
+    JobStepFrame,
+    createEchoJobType,
+    echoItem,
+    echoJobConfig,
+  } = await loadWorkerFrame();
+  const root = await mkdtemp(join(tmpdir(), 'cc-s8-fence-'));
+  const state = s8Database();
+  const store = await createJobFileStore({ location: root });
+  const spy = { sent: [], applied: [], roundCalls: 0 };
+  const items = [echoItem(1), echoItem(2)];
+  const correlationId = '33333333-3333-4333-8333-333333333333';
+  await store.writeJson(
+    jobConfigPath(state.jobId),
+    echoJobConfig({
+      jobId: state.jobId,
+      customerId: state.customerId,
+      batchSize: 2,
+      roundSize: 2,
+      items,
+      correlationId,
+    }),
+    1_000_000,
+  );
+  await store.writeJson(
+    batchPath(state.jobId, state.executionId, 'updateApiData', 0),
+    { batch: 0, items },
+    1_000_000,
+  );
+  const types = new Map([['deviceUpdate', createEchoJobType(spy)]]);
+  const roundPath = batchResultsRoundPath(
+    state.jobId,
+    state.executionId,
+    'updateApiData',
+    0,
+    1,
+  );
+  const canonicalPath = batchResultsPath(
+    state.jobId,
+    state.executionId,
+    'updateApiData',
+    0,
+  );
+  const base = {
+    step: 'updateApiData',
+    customerId: state.customerId,
+    jobId: state.jobId,
+    correlationId,
+    executionId: state.executionId,
+    batch: 0,
+  };
+  const frameFor = (frameStore) =>
+    new JobStepFrame({ database: state.database, store: frameStore, types });
+  return {
+    root,
+    state,
+    store,
+    spy,
+    roundPath,
+    canonicalPath,
+    base,
+    frameFor,
+    JobStepError,
+  };
+};
+
+// `job-steps.ts:919` persists the original round; the takeover finishes the batch and writes
+// the canonical file; the original's finish fence claim sees the terminal row and answers done
+// without writing (`job-steps.ts:923,3258-3261`).
+test('S8 fence: a late owner after its round persists answers done without a second write', async () => {
+  const run = await s8Scenario();
+  try {
+    let roundPersisted;
+    const persisted = new Promise((resolve) => {
+      roundPersisted = resolve;
+    });
+    let releaseOriginal;
+    const gate = new Promise((resolve) => {
+      releaseOriginal = resolve;
+    });
+    let intercepted = false;
+    const wrapped = Object.create(run.store);
+    wrapped.writeJson = async (target, value, maxBytes) => {
+      await run.store.writeJson(target, value, maxBytes);
+      if (!intercepted && target === run.roundPath) {
+        intercepted = true;
+        roundPersisted();
+        await gate;
+      }
+    };
+    const frame = run.frameFor(wrapped);
+    const original = frame.run(
+      { ...run.base, attempt: 0 },
+      AbortSignal.timeout(5_000),
+    );
+    await persisted;
+    assert.equal(await run.store.exists(run.roundPath), true);
+    assert.equal(await run.store.exists(run.canonicalPath), false);
+    const takeover = await frame.run(
+      { ...run.base, attempt: 1 },
+      AbortSignal.timeout(5_000),
+    );
+    const canonicalBefore = await run.store.readJson(
+      run.canonicalPath,
+      1_000_000,
+    );
+    releaseOriginal();
+    const originalAnswer = await original;
+    assert.deepEqual(takeover, {
+      outcome: 'succeeded',
+      successCount: 2,
+      failureCount: 0,
+    });
+    assert.deepEqual(originalAnswer, {
+      outcome: 'done',
+      successCount: 2,
+      failureCount: 0,
+    });
+    assert.deepEqual(
+      await run.store.readJson(run.canonicalPath, 1_000_000),
+      canonicalBefore,
+    );
+    assert.equal(run.state.countOf('finish_job_execution_batch'), 1);
+    assert.deepEqual(run.state.batch, {
+      status: 'succeeded',
+      attempt: 1,
+      itemCount: 2,
+      successCount: 2,
+      failureCount: 0,
+    });
+    assert.equal(run.spy.roundCalls, 1);
+    assert.deepEqual(run.spy.sent, ['echo-0001', 'echo-0002']);
+  } finally {
+    await rm(run.root, { recursive: true, force: true });
+  }
+});
+
+// The takeover owns the immutable round path; the held original's writeRound refuses with
+// 409 `job-file-conflict` (`job-steps.ts:919,3313-3322`).
+test('S8 round conflict: a held owner after the takeover round answers 409 job-file-conflict', async () => {
+  const run = await s8Scenario();
+  try {
+    let roundSent;
+    const sent = new Promise((resolve) => {
+      roundSent = resolve;
+    });
+    let releaseOriginal;
+    const gate = new Promise((resolve) => {
+      releaseOriginal = resolve;
+    });
+    run.spy.afterRound = async (round) => {
+      if (round !== 1) return;
+      roundSent();
+      await gate;
+    };
+    const frame = run.frameFor(run.store);
+    const original = frame.run(
+      { ...run.base, attempt: 0 },
+      AbortSignal.timeout(5_000),
+    );
+    const refused = assert.rejects(original, (error) => {
+      assert.equal(error instanceof run.JobStepError, true);
+      assert.equal(error.statusCode, 409);
+      assert.equal(error.code, 'job-file-conflict');
+      return true;
+    });
+    await sent;
+    const takeover = await frame.run(
+      { ...run.base, attempt: 1 },
+      AbortSignal.timeout(5_000),
+    );
+    const canonicalBefore = await run.store.readJson(
+      run.canonicalPath,
+      1_000_000,
+    );
+    releaseOriginal();
+    await refused;
+    assert.deepEqual(takeover, {
+      outcome: 'succeeded',
+      successCount: 2,
+      failureCount: 0,
+    });
+    assert.deepEqual(
+      await run.store.readJson(run.canonicalPath, 1_000_000),
+      canonicalBefore,
+    );
+    assert.equal(run.state.countOf('finish_job_execution_batch'), 1);
+    assert.deepEqual(run.state.batch, {
+      status: 'succeeded',
+      attempt: 1,
+      itemCount: 2,
+      successCount: 2,
+      failureCount: 0,
+    });
+    assert.equal(run.spy.roundCalls, 2);
+    assert.deepEqual(run.spy.sent, [
+      'echo-0001',
+      'echo-0002',
+      'echo-0001',
+      'echo-0002',
+    ]);
+  } finally {
+    await rm(run.root, { recursive: true, force: true });
+  }
+});
+
+test('S8 adapter keeps the step value and attempt history of the update retry', () => {
+  const detail = {
+    taskRunList: [
+      {
+        taskId: 'steps',
+        value: null,
+        state: { current: 'SUCCESS', histories: [{ state: 'SUCCESS' }] },
+        attempts: [],
+        taskRunList: [
+          {
+            taskId: 'step',
+            value: 'updateApiData',
+            state: {
+              current: 'SUCCESS',
+              histories: [
+                { state: 'CREATED' },
+                { state: 'RUNNING' },
+                { state: 'FAILED' },
+                { state: 'RUNNING' },
+                { state: 'SUCCESS' },
+              ],
+            },
+            attempts: [
+              { state: { current: 'FAILED' } },
+              { state: { current: 'SUCCESS' } },
+            ],
+            outputs: {
+              body: '{"outcome":"done","successCount":2,"failureCount":0}',
+            },
+          },
+          {
+            taskId: 'step',
+            value: 'verifyApiData',
+            state: { current: 'SUCCESS', histories: [{ state: 'SUCCESS' }] },
+            attempts: [{ state: { current: 'SUCCESS' } }],
+            outputs: {
+              body: '{"outcome":"succeeded","successCount":2,"failureCount":0}',
+            },
+          },
+        ],
+      },
+    ],
+  };
+  const answers = kestraDispatchAnswers(detail);
+  assert.deepEqual(
+    answers.map((one) => [one.step, one.attempts, one.body]),
+    [
+      [
+        'updateApiData',
+        ['FAILED', 'SUCCESS'],
+        { outcome: 'done', successCount: 2, failureCount: 0 },
+      ],
+      [
+        'verifyApiData',
+        ['SUCCESS'],
+        { outcome: 'succeeded', successCount: 2, failureCount: 0 },
+      ],
+    ],
+  );
+  assert.equal(s8UpdateRetried(answers[0]), true);
+  assert.equal(
+    s8UpdateRetried({
+      ...answers[0],
+      attempts: [],
+      history: [],
+      state: 'SUCCESS',
+    }),
+    false,
+  );
+  assert.equal(
+    s8UpdateRetried({
+      ...answers[0],
+      attempts: ['SUCCESS'],
+      history: ['SUCCESS'],
+    }),
+    false,
+  );
+  assert.equal(s8UpdateRetried({ ...answers[0], step: null }), false);
+});
+
+// The worker logs one line per step call: start, answer, or refusal
+// (`worker/src/job-steps.ts:375-381,3418-3437`).
+test('S8 worker log evidence separates the held refusal from retry and stale answers', () => {
+  const jobId = '11111111-1111-4111-8111-111111111111';
+  const executionId = '22222222-2222-4222-8222-222222222222';
+  const prefix = `job-step step=updateApiData job=${jobId} execution=${executionId} batch=0`;
+  const log = [
+    `${prefix} attempt=0 correlation=c-1 start`,
+    `${prefix} attempt=0 correlation=c-1 refused status=409 error=job-file-conflict cause=23505`,
+    `${prefix} attempt=0 correlation=c-1 done {"outcome":"stale","successCount":0,"failureCount":0}`,
+    `${prefix} attempt=1 correlation=c-1 done {"outcome":"succeeded","successCount":2,"failureCount":0}`,
+    `${prefix} attempt=1 correlation=c-1 done {"outcome":"done","successCount":2,"failureCount":0}`,
+    `job-step step=verifyApiData job=${jobId} execution=${executionId} batch=0 attempt=0 correlation=c-1 done {"outcome":"succeeded","successCount":2,"failureCount":0}`,
+    `job-step step=updateApiData job=other execution=${executionId} batch=0 attempt=0 correlation=c-1 refused status=409 error=job-file-conflict cause=23505`,
+  ].join('\n');
+  const records = workerStepInvocations(log, { jobId, executionId });
+  assert.deepEqual(records, [
+    { kind: 'start', attempt: 0 },
+    { kind: 'refused', attempt: 0, status: 409, error: 'job-file-conflict' },
+    {
+      kind: 'answer',
+      attempt: 0,
+      body: { outcome: 'stale', successCount: 0, failureCount: 0 },
+    },
+    {
+      kind: 'answer',
+      attempt: 1,
+      body: { outcome: 'succeeded', successCount: 2, failureCount: 0 },
+    },
+    {
+      kind: 'answer',
+      attempt: 1,
+      body: { outcome: 'done', successCount: 2, failureCount: 0 },
+    },
+  ]);
 });

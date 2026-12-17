@@ -688,6 +688,126 @@ export function createDb({
   };
 }
 
+/** Every task output of a Kestra execution, including a ForEach iteration's tasks. */
+export function kestraTaskOutputs(detail) {
+  const out = [];
+  const walk = (runs = []) => {
+    for (const run of runs) {
+      out.push({
+        taskId: run.taskId,
+        value: run.value ?? null,
+        iteration: run.iteration ?? null,
+        attempts: Array.isArray(run.attempts)
+          ? run.attempts.map((attempt) => attempt?.state?.current ?? null)
+          : [],
+        history: Array.isArray(run.state?.histories)
+          ? run.state.histories.map((entry) => entry?.state ?? null)
+          : [],
+        state: run.state?.current ?? null,
+        outputs: run.outputs ?? null,
+      });
+      if (Array.isArray(run.taskRunList)) walk(run.taskRunList);
+    }
+  };
+  walk(detail.taskRunList ?? []);
+  return out;
+}
+
+/** The parsed HTTP answer body of one Kestra task output entry. */
+export function kestraResponseBody(entry) {
+  const outputs = entry.outputs;
+  if (outputs == null) return null;
+  const body = outputs.body ?? outputs;
+  if (typeof body === 'string') {
+    try {
+      return JSON.parse(body);
+    } catch {
+      return body;
+    }
+  }
+  return body;
+}
+
+/**
+ * The HTTP step answers of one batch execution. The HTTP task id is `step`; the ForEach value is
+ * the step name. The attempt list and state history stay on each answer so a retry never poses as
+ * the first invocation (review R2).
+ */
+export function kestraDispatchAnswers(detail) {
+  return kestraTaskOutputs(detail)
+    .filter((entry) => entry.taskId === 'step')
+    .map((entry) => ({
+      taskId: entry.taskId,
+      step: entry.value,
+      iteration: entry.iteration,
+      state: entry.state,
+      attempts: entry.attempts,
+      history: entry.history,
+      body: kestraResponseBody(entry),
+    }));
+}
+
+/**
+ * S8: the held Kestra update task must record a FAILED attempt before its retry reaches SUCCESS.
+ * An answer whose adapter dropped the step value or the attempt history is refused here.
+ */
+export function s8UpdateRetried(entry) {
+  if (!entry || entry.step !== 'updateApiData') return false;
+  const sequence = [
+    ...(Array.isArray(entry.attempts) ? entry.attempts : []),
+    ...(Array.isArray(entry.history) ? entry.history : []),
+  ];
+  const failed = sequence.indexOf('FAILED');
+  return (
+    failed >= 0 &&
+    entry.state === 'SUCCESS' &&
+    sequence.lastIndexOf('SUCCESS') > failed
+  );
+}
+
+/** The worker log records of the update invocations of one S8 job execution. */
+export function workerStepInvocations(
+  log,
+  { jobId, executionId, step = 'updateApiData', batch = 0 },
+) {
+  const entries = [];
+  const prefix = `job-step step=${step} `;
+  for (const line of String(log ?? '').split('\n')) {
+    if (!line.startsWith(prefix)) continue;
+    if (
+      !line.includes(` job=${jobId} `) ||
+      !line.includes(` execution=${executionId} `) ||
+      !line.includes(` batch=${batch} `)
+    )
+      continue;
+    const attempt = Number(/ attempt=(\d+)/.exec(line)?.[1]);
+    if (!Number.isInteger(attempt)) continue;
+    if (line.endsWith(' start')) {
+      entries.push({ kind: 'start', attempt });
+      continue;
+    }
+    const refused = / refused status=(\d+) error=([a-z-]+)/.exec(line);
+    if (refused) {
+      entries.push({
+        kind: 'refused',
+        attempt,
+        status: Number(refused[1]),
+        error: refused[2],
+      });
+      continue;
+    }
+    const done = / done (\{.*\})$/.exec(line);
+    if (done) {
+      try {
+        entries.push({ kind: 'answer', attempt, body: JSON.parse(done[1]) });
+      } catch {
+        entries.push({ kind: 'answer', attempt, body: null });
+      }
+    }
+  }
+  return entries;
+}
+
 function createKestra({ kestra }) {
   const headers = { authorization: kestra.authorization };
   const execution = async (executionId) => {
@@ -741,36 +861,8 @@ function createKestra({ kestra }) {
     );
     return (await response.json()).results ?? [];
   };
-  /** Every task output of an execution, including a ForEach iteration's tasks. */
-  const taskOutputs = (detail) => {
-    const out = [];
-    const walk = (runs = []) => {
-      for (const run of runs) {
-        out.push({
-          taskId: run.taskId,
-          value: run.value,
-          state: run.state?.current ?? null,
-          outputs: run.outputs ?? null,
-        });
-        if (Array.isArray(run.taskRunList)) walk(run.taskRunList);
-      }
-    };
-    walk(detail.taskRunList ?? []);
-    return out;
-  };
-  const responseBody = (entry) => {
-    const outputs = entry.outputs;
-    if (outputs == null) return null;
-    const body = outputs.body ?? outputs;
-    if (typeof body === 'string') {
-      try {
-        return JSON.parse(body);
-      } catch {
-        return body;
-      }
-    }
-    return body;
-  };
+  const taskOutputs = (detail) => kestraTaskOutputs(detail);
+  const responseBody = (entry) => kestraResponseBody(entry);
   return {
     start,
     execution,
@@ -1380,16 +1472,8 @@ async function runCatalog(context) {
       steps: JSON.stringify(steps),
     });
 
-  /** The HTTP step answers of one batch execution. The HTTP task id is `step`. */
-  const dispatchAnswers = (detail) =>
-    kestraApi
-      .taskOutputs(detail)
-      .filter((entry) => entry.taskId === 'step')
-      .map((entry) => ({
-        taskId: entry.taskId,
-        state: entry.state,
-        body: kestraApi.responseBody(entry),
-      }));
+  /** The HTTP step answers of one batch execution, with step value and attempt history. */
+  const dispatchAnswers = (detail) => kestraDispatchAnswers(detail);
   const refreshJob = async (refreshJobId, timeout = 240_000) =>
     waitUntil(
       `The refresh job ${refreshJobId} did not end`,
@@ -2063,9 +2147,13 @@ async function runCatalog(context) {
       join(artifactsRoot, canonicalPath),
       'utf8',
     );
-    // Let the original held PATCH finish. It then reaches the publication fence, where the
-    // terminal batch answers done with the recorded counts and writes nothing
-    // (`job-steps.ts:3243-3270`, migration 040:527-540).
+    // Let the original held PATCH finish. It resumes at `writeRound` after the takeover persisted
+    // the same immutable round path, so it answers 409 `job-file-conflict`
+    // (`job-steps.ts:919,3313-3322`). Kestra retries with the next attempt, whose claim finds the
+    // terminal batch and answers done with the recorded counts (`job-steps.ts:838-840`,
+    // migration 040:480-483). The held invocation that persists its round before takeover and
+    // reaches the publication fence is covered by the S8 fixture regression
+    // (`job-steps.ts:923,3258-3261`).
     const job = await jobTerminal(seeded.jobId, 600_000);
     const topExecution = await kestraApi.waitExecution(seeded.executionId);
     rec.observe('originalJobExecutionState', topExecution.state.current);
@@ -2089,17 +2177,47 @@ async function runCatalog(context) {
       { timeout: 120_000, interval: 1000 },
     );
     const originalAnswers = dispatchAnswers(originalBatchExecution);
-    const fencedAnswer = originalAnswers.find(
-      (one) =>
-        one.body?.outcome === 'done' &&
-        Number(one.body.successCount) === devices.length &&
-        Number(one.body.failureCount) === 0,
+    const updateTasks = originalAnswers.filter(
+      (one) => one.step === 'updateApiData',
     );
+    const retriedTask = updateTasks.find((one) => s8UpdateRetried(one)) ?? null;
+    const workerLog = docker(
+      'logs',
+      '--since',
+      String(Math.floor(new Date(startedAtIso).getTime() / 1000) - 2),
+      workerName,
+    );
+    const invocations = workerStepInvocations(workerLog, {
+      jobId: seeded.jobId,
+      executionId: applicationExecutionId,
+    });
+    const heldRefusal =
+      invocations.find(
+        (one) =>
+          one.kind === 'refused' &&
+          one.attempt === originalAttempt &&
+          one.status === 409 &&
+          one.error === 'job-file-conflict',
+      ) ?? null;
+    const retryLogAnswer =
+      invocations.find(
+        (one) =>
+          one.kind === 'answer' &&
+          one.body?.outcome === 'done' &&
+          Number(one.body.successCount) === devices.length &&
+          Number(one.body.failureCount) === 0,
+      ) ?? null;
+    const retryLogIndex = invocations.indexOf(retryLogAnswer);
+    const heldRefusalIndex = invocations.indexOf(heldRefusal);
     rec.observe('originalBatchExecution', {
       id: originalBatchExecution.id,
       state: originalBatchExecution.state.current,
       answers: originalAnswers,
     });
+    rec.observe('updateTaskAnswers', updateTasks);
+    rec.observe('workerUpdateInvocations', invocations);
+    rec.observe('heldOriginalRefusal', heldRefusal);
+    rec.observe('retryLogAnswer', retryLogAnswer);
     const patchAfterOriginal = await faults.patchCount();
     rec.observe('patchCount', {
       afterStaleEntry: patchAfterStaleEntry,
@@ -2108,10 +2226,46 @@ async function runCatalog(context) {
       devices: devices.length,
     });
     rec.check(
-      'The original update invocation finishes fenced with the canonical counts',
+      'The held original update invocation answers 409 job-file-conflict',
+      heldRefusal !== null &&
+        retryLogIndex > heldRefusalIndex &&
+        heldRefusalIndex >= 0,
+      {
+        attempt: originalAttempt,
+        heldRefusal,
+        retryLogIndex,
+        heldRefusalIndex,
+        invocations,
+      },
+    );
+    rec.check(
+      'The update task records the held attempt FAILED before its retry succeeds',
+      retriedTask !== null,
+      {
+        step: retriedTask?.step ?? null,
+        state: retriedTask?.state ?? null,
+        attempts: retriedTask?.attempts ?? null,
+        history: retriedTask?.history ?? null,
+        tasks: updateTasks.map((one) => ({
+          step: one.step,
+          state: one.state,
+          attempts: one.attempts,
+          history: one.history,
+        })),
+      },
+    );
+    rec.check(
+      'The retry answers done with the canonical counts',
       originalBatchExecution.state.current === 'SUCCESS' &&
-        fencedAnswer !== undefined,
-      originalAnswers,
+        retryLogAnswer !== null &&
+        retriedTask?.body?.outcome === 'done' &&
+        Number(retriedTask.body.successCount) === devices.length &&
+        Number(retriedTask.body.failureCount) === 0,
+      {
+        state: originalBatchExecution.state.current,
+        retryLogAnswer,
+        body: retriedTask?.body ?? null,
+      },
     );
     const canonicalAfterRelease = await readFile(
       join(artifactsRoot, canonicalPath),
