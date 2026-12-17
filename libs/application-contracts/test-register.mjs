@@ -31,15 +31,6 @@ registerHooks({
           context.parentURL?.includes('/api/src/') ||
           context.parentURL?.includes('/frontend-e2e/src/'))
       ) {
-        // TypeScript sources use `.js` sibling specifiers for NodeNext output. Map that extension
-        // back to the `.ts` source before trying the extensionless fallback.
-        if (specifier.endsWith('.js')) {
-          try {
-            return nextResolve(`${specifier.slice(0, -3)}.ts`, context);
-          } catch {
-            // Fall through to the extensionless candidate.
-          }
-        }
         return nextResolve(`${specifier}.ts`, context);
       }
       throw error;
