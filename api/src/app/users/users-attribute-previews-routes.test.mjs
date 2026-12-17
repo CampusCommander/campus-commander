@@ -235,7 +235,7 @@ before(async () => {
   sqlTexts = [];
   defaultRoute = async (text, values) => {
     sqlTexts.push(text);
-    if (text.includes('cc.read_user_attribute_preview_base'))
+    if (text.includes('cc.read_user_value_preview_base'))
       return { rows: [{ result: base }] };
     if (text.includes('cc.user_attribute_writer'))
       return { rows: [{ customer_id: customer, generation: 1 }] };
@@ -792,7 +792,7 @@ function useLargePreviewMocks(baseline, users = 400) {
   };
   const fallback = routeRespond;
   routeRespond = async (text, values) => {
-    if (text.includes('cc.read_user_attribute_preview_base'))
+    if (text.includes('cc.read_user_value_preview_base'))
       return { rows: [{ result: wide }] };
     if (text.includes('SELECT user_id,primary_email,full_name FROM cc.users'))
       return {
@@ -1676,7 +1676,7 @@ test('a supported 2,500-edit body parses through the API body cap', async () => 
   assert.ok(body.length > 98304, `body measured ${body.length} bytes`);
   const fallback = routeRespond;
   routeRespond = async (text, values) => {
-    if (text.includes('cc.read_user_attribute_preview_base'))
+    if (text.includes('cc.read_user_value_preview_base'))
       return { rows: [{ result: wide }] };
     if (text.includes('SELECT user_id,primary_email,full_name FROM cc.users'))
       return {
@@ -1917,7 +1917,7 @@ test('a supported multi-value edit list of 600 edits passes the body cap', async
   );
   const fallback = routeRespond;
   routeRespond = async (text, values) => {
-    if (text.includes('cc.read_user_attribute_preview_base'))
+    if (text.includes('cc.read_user_value_preview_base'))
       return { rows: [{ result: wide }] };
     if (text.includes('SELECT user_id,primary_email,full_name FROM cc.users'))
       return {

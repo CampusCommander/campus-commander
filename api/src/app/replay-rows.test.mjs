@@ -957,7 +957,7 @@ test('R2: an attribute preview keeps 403 after its cached base read', async () =
     generation: 1,
   };
   const { database, sent, reads, remaining } = await pathDatabase([
-    { match: 'cc.read_user_attribute_preview_base', row: { result: base } },
+    { match: 'cc.read_user_value_preview_base', row: { result: base } },
     { match: 'BEGIN' },
     { match: 'cc.user_attribute_writer', refuse: true },
     { match: 'ROLLBACK' },
@@ -991,5 +991,5 @@ test('R2: an attribute preview keeps 403 after its cached base read', async () =
     ),
   );
   keepsRefused(answer, reads, remaining);
-  assert.match(sent[0], /cc\.read_user_attribute_preview_base/);
+  assert.match(sent[0], /cc\.read_user_value_preview_base/);
 });

@@ -33,6 +33,21 @@ BEGIN
 END;
 $$;
 
+-- 1b. The value preview base of B section 10 under the write gate: the stored category set with
+-- the customer and generation that a preview freezes. It is the old preview-base body under its
+-- own name, following `cc.read_category_plan_base` (048:109-118), so no removed preview-route
+-- function name stays in the API.
+CREATE FUNCTION cc.read_user_value_preview_base(p_actor uuid,p_version integer) RETURNS jsonb
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE connection cc.google_connection;
+BEGIN
+  connection:=cc.user_attribute_writer(p_actor,p_version);
+  IF connection.customer_id IS NULL THEN RETURN NULL; END IF;
+  RETURN cc.user_attribute_categories_projection(connection.customer_id)||
+    jsonb_build_object('customerId',connection.customer_id,'generation',connection.generation);
+END;
+$$;
+
 -- 2. Design 6.2 step 2b, owner decision E, Ruling 5, and guard G8. One call applies the verified
 -- users of one batch of a value job to the EntityCache. It is the only writer of this family: no
 -- other step of the type writes `cc.users`, and no step writes a preview row (Ruling 3).
@@ -280,6 +295,7 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION
+  cc.read_user_value_preview_base(uuid,integer),
   cc.apply_user_attribute_job_values(text,uuid,integer,jsonb),
   cc.begin_user_value_confirm(uuid,integer,text,integer,uuid,jsonb,boolean,boolean,boolean),
   cc.finish_user_value_confirm(uuid,integer,text,uuid,boolean) FROM PUBLIC;

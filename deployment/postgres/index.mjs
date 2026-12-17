@@ -675,11 +675,12 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.finish_user_category_confirm(uuid,integer,text,uuid) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '049-user-value-jobs')) {
-      // Design 6.2 steps 2b and 8 and Rulings 1 to 7. The runtime role applies the verified users
-      // of one value batch to the EntityCache and runs the two halves of the value confirmation.
-      // The type row is data, so the runtime role holds no grant on `cc.job_type_kinds`, and every
-      // call is SECURITY DEFINER with the fixed search path.
+      // Design 6.2 steps 2b and 8 and Rulings 1 to 7. The runtime role reads the value preview base,
+      // applies the verified users of one value batch to the EntityCache, and runs the two halves
+      // of the value confirmation. The type row is data, so the runtime role holds no grant on
+      // `cc.job_type_kinds`, and every call is SECURITY DEFINER with the fixed search path.
       await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.read_user_value_preview_base(uuid,integer),
         cc.apply_user_attribute_job_values(text,uuid,integer,jsonb),
         cc.begin_user_value_confirm(uuid,integer,text,integer,uuid,jsonb,boolean,boolean,boolean),
         cc.finish_user_value_confirm(uuid,integer,text,uuid,boolean) TO ${role}`);

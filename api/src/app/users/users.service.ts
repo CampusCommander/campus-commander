@@ -401,7 +401,7 @@ export class UsersService {
       .nullable()
       .parse(
         await this.result(
-          'SELECT cc.read_user_attribute_preview_base($1,$2) AS result',
+          'SELECT cc.read_user_value_preview_base($1,$2) AS result',
           this.actor(session),
         ),
       );
@@ -868,7 +868,7 @@ export class UsersService {
 
   /**
    * One page of frozen rows, from the target files that the page needs (B6, guard G6). It keeps
-   * the cursor, filter, and limit rules of `cc.read_user_attribute_preview_targets`.
+   * the cursor, filter, and limit rules of the base targets page of B section 10.
    */
   private async readValuePreviewTargets(
     session: SessionResponse,

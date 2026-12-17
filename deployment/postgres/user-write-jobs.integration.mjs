@@ -922,7 +922,7 @@ export async function qualifyUserWriteJobs({
     });
 
     await check(
-      'U1: the userAttributeUpdate type row and its three new functions carry the required definer grants, and the old preview and admission functions remain',
+      'U1: the userAttributeUpdate type row and its four new functions carry the required definer grants, and the old preview and admission functions remain',
       async () => {
         const row = await adminRow(
           `SELECT kind,entity_type,display_prefix AS "displayPrefix",
@@ -941,6 +941,7 @@ export async function qualifyUserWriteJobs({
           coverageAction: null,
         });
         const functions = [
+          ['cc.read_user_value_preview_base', 'uuid,integer'],
           ['cc.apply_user_attribute_job_values', 'text,uuid,integer,jsonb'],
           [
             'cc.begin_user_value_confirm',
