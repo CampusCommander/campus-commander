@@ -1645,6 +1645,17 @@ export async function qualifyJobSchedules({
     await check(
       'a fresh seed creates no due schedule and no job execution',
       async () => {
+        // Earlier suites in the same database leave device and user sync history for this
+        // customer, so a projection can start at `ready` here and at `never` on a fresh
+        // database. The seed must leave both projections as it found them.
+        const deviceBefore = await call(
+          'SELECT cc.device_sync_projection($1) AS result',
+          [customerId],
+        );
+        const userBefore = await call(
+          'SELECT cc.user_sync_projection($1) AS result',
+          [customerId],
+        );
         const seeded = await call(
           'SELECT cc.ensure_system_schedules(NULL) AS result',
         );
@@ -1683,16 +1694,20 @@ export async function qualifyJobSchedules({
           'SELECT cc.device_sync_projection($1) AS result',
           [customerId],
         );
-        assert.equal(device.status, 'never');
-        assert.equal(device.failure, null);
-        assert.equal(device.stale, false);
+        assert.deepEqual(
+          device,
+          deviceBefore,
+          'the seed changes the device sync projection',
+        );
         const user = await call(
           'SELECT cc.user_sync_projection($1) AS result',
           [customerId],
         );
-        assert.equal(user.status, 'never');
-        assert.equal(user.failure, null);
-        assert.equal(user.stale, false);
+        assert.deepEqual(
+          user,
+          userBefore,
+          'the seed changes the user sync projection',
+        );
         const jobId = randomUUID();
         const started = await call(
           'SELECT cc.create_full_sync_job($1,$2,$3,$4,$5,$6,$7,$8) AS result',
