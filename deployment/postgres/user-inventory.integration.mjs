@@ -131,9 +131,9 @@ export async function qualifyUserInventory({
         assert.equal(ids.at(-5), '046-full-sync-jobs');
         assert.equal(ids.at(-4), '046-job-schedules');
         assert.equal(ids.at(-3), '047-job-execution-detail');
-        assert.equal(ids.at(-2), '048-user-write-jobs');
-        assert.equal(ids.at(-1), '049-user-value-jobs');
-        assert.equal(ids.length, 53);
+        assert.equal(ids.at(-2), '049-sync-cleanup');
+        assert.equal(ids.at(-1), '050-user-value-jobs');
+        assert.equal(ids.length, 54);
       },
     );
 
@@ -646,11 +646,15 @@ export async function qualifyUserInventory({
         );
         assert.equal(Number(recorded.count), 1);
         const state = await adminRow(
-          'SELECT user_count,failure FROM cc.user_sync_state WHERE customer_id=$1',
+          'SELECT user_count FROM cc.user_sync_state WHERE customer_id=$1',
           [customer],
         );
         assert.equal(state.user_count, 1);
-        assert.equal(state.failure, null);
+        const sync = await result(
+          'SELECT cc.user_sync_projection($1) AS result',
+          [customer],
+        );
+        assert.equal(sync.failure, null);
         const kept = await adminRow(
           'SELECT primary_email,custom_schemas,removed_at FROM cc.users WHERE customer_id=$1 AND user_id=$2',
           [customer, '107000000000000000001'],
@@ -791,7 +795,6 @@ export async function qualifyUserInventory({
           'cc.upsert_users(text,jsonb,timestamp with time zone)',
           'cc.soft_delete_users(text,jsonb,timestamp with time zone)',
           'cc.page_user_records(text,text,integer)',
-          'cc.user_record(cc.users)',
           'cc.user_sync_projection(text)',
         ])
           assert.equal(
@@ -804,6 +807,16 @@ export async function qualifyUserInventory({
             true,
             `The runtime executes ${signature}.`,
           );
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT has_function_privilege($1,$2,$3) AS allowed',
+              [role, 'cc.user_record(cc.users)', 'EXECUTE'],
+            )
+          ).allowed,
+          false,
+          'The runtime holds no direct EXECUTE on cc.user_record(cc.users).',
+        );
         const acl = await adminRow(
           `SELECT p.proacl IS NOT NULL AS acl_set,
             NOT EXISTS(SELECT 1 FROM aclexplode(p.proacl) a WHERE a.grantee=0) AS no_public_grant

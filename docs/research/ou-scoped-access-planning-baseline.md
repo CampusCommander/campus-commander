@@ -98,7 +98,7 @@ Consequences:
 ## 4. Platform facts
 
 Delegation scopes: the setup list holds eleven capabilities (`libs/application-contracts/src/lib/google-capabilities.ts:159-171`).
-It includes `admin.directory.orgunit.readonly` (`google-capabilities.ts:45`). The owner reported the user scopes as added on 2026-11-16 (`docs/current-work.md:62`).
+It includes `admin.directory.orgunit.readonly` (`google-capabilities.ts:45`). The owner reported the user scopes as added on 2026-11-16 (`docs/current-work.md:63`).
 The credential record lists the live-checked read scopes, including the OrgUnit read (`docs/portfolio/phase-3-google-credentials.md:61-67`, OrgUnit row `:65`).
 No new scope is needed. The OrgUnit write scope is not needed, because this workflow reads the hierarchy only.
 

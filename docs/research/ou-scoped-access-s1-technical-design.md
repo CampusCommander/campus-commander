@@ -36,7 +36,7 @@ The OU design binds where an owner answer, a decision B1 to B29, or a default se
 <!-- prettier-ignore -->
 > approve, all A for everything
 
-**R4, 2026-12-06, main chat.** The first reply chose the kit, then OU-scoped access. The second reply chose option 1 of kit questions Q1 to Q5 (`docs/current-work.md:304-305`).
+**R4, 2026-12-06, main chat.** The first reply chose the kit, then OU-scoped access. The second reply chose option 1 of kit questions Q1 to Q5 (`docs/current-work.md:305-306`).
 
 <!-- prettier-ignore -->
 > A
@@ -44,7 +44,7 @@ The OU design binds where an owner answer, a decision B1 to B29, or a default se
 <!-- prettier-ignore -->
 > A to all
 
-**R5, 2026-12-07, main chat.** The timing goal (`docs/current-work.md:315-320`). Each interactive read keeps a p95 under 1,000 ms. A relative change records numbers only.
+**R5, 2026-12-07, main chat.** The timing goal (`docs/current-work.md:316-321`). Each interactive read keeps a p95 under 1,000 ms. A relative change records numbers only.
 
 <!-- prettier-ignore -->
 > Shit dont be so pedantic about response speed.  This is a utility, not a interactive game. Make sure we are tailoring out response goals appropriatly. If we are millisecond responses that makes me happy.

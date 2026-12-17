@@ -795,7 +795,7 @@ export async function qualifyEntityEntries({ runtime, migrator, issuer }) {
     }
     try {
       await migrator.query(
-        'UPDATE cc.device_sync_state SET failure=NULL,failure_requested_by=NULL,telemetry_failure_requested_by=NULL WHERE customer_id=$1',
+        'UPDATE cc.device_sync_state SET telemetry_failure_requested_by=NULL WHERE customer_id=$1',
         [customer],
       );
       await migrator.query(

@@ -141,7 +141,7 @@ export async function qualifyJobSchedules({
     if (inserted.length) seededKinds.push(type);
   }
   // The requester holds the start authority of every fixture type, and of the export and value
-  // types that 046-export-jobs.sql and 049-user-value-jobs.sql register. The manager holds the
+  // types that 046-export-jobs.sql and 050-user-value-jobs.sql register. The manager holds the
   // manage grant only, so guard G1 can refuse it for want of the start authority.
   await grant(requester, [
     'devices:read',
