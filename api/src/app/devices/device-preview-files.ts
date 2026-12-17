@@ -1,10 +1,10 @@
-import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import {
   DEVICE_UPDATE_FIELD_ORDER,
   deviceUpdateChangeSchema,
   type DeviceUpdateField,
 } from '@campus/application-contracts';
+import { userCategoryJobId } from '../users/user-category-plans';
 import type { UserPreviewFiles } from '../users/user-preview-files';
 import { parseIntCursor } from './device-update-rows';
 
@@ -544,26 +544,10 @@ export class DevicePreviewFiles {
   }
 }
 
-/** The RFC 4122 namespace of the device preview job IDs (Ruling 4: one fixed namespace). */
-const DEVICE_PREVIEW_JOB_NAMESPACE = Buffer.from(
-  '1b4e28ba2fa111d2883f0019d5a26d1f',
-  'hex',
-);
-
 /**
- * The name-based UUID (version 5) of one preview ID under one fixed namespace (Ruling 4). A
- * replayed or concurrent confirm derives the same job ID, so the job row is the idempotence fence.
+ * Ruling 4: the derived job ID of slice 8a for the preview ID. A replayed or concurrent confirm
+ * derives the same job ID, so the job row is the idempotence fence.
  */
 export function devicePreviewJobId(previewId: string): string {
-  if (!z.uuid().safeParse(previewId).success)
-    throw new Error('The device preview job ID needs a preview UUID.');
-  const hash = createHash('sha1')
-    .update(DEVICE_PREVIEW_JOB_NAMESPACE)
-    .update(Buffer.from(previewId, 'utf8'))
-    .digest();
-  const bytes = Buffer.from(hash.subarray(0, 16));
-  bytes[6] = (bytes[6] & 0x0f) | 0x50;
-  bytes[8] = (bytes[8] & 0x3f) | 0x80;
-  const hex = bytes.toString('hex');
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  return userCategoryJobId(previewId);
 }

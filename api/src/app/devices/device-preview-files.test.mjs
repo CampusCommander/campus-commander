@@ -14,6 +14,7 @@ import {
   targetFileCounts,
 } from './device-preview-files.ts';
 import { previewFreezeSummary } from './device-updates.ts';
+import { userCategoryJobId } from '../users/user-category-plans.ts';
 
 /**
  * The stateless device preview files of slice 6c1 (Rulings 1 and 2, guards G5 and G6). The store
@@ -458,13 +459,14 @@ test('G6: every status page and cursor equals the released SQL page for 2,500 ta
   }
 });
 
-test('the derived job ID is one version 5 UUID per preview ID', () => {
+test('the derived job ID is the slice 8a version 5 UUID for the preview ID', () => {
   const one = devicePreviewJobId(previewId);
+  assert.equal(one, userCategoryJobId(previewId));
   assert.match(
     one,
     /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
   );
   assert.equal(devicePreviewJobId(previewId), one);
   assert.notEqual(devicePreviewJobId(otherPreviewId), one);
-  assert.throws(() => devicePreviewJobId('not-a-uuid'), /preview UUID/);
+  assert.throws(() => devicePreviewJobId('not-a-uuid'), /plan UUID/);
 });
