@@ -151,6 +151,7 @@ class SaveChangesSimulator {
       conflicts,
       oldestObservedAt: observedAt,
       stale: false,
+      refreshJobId: null,
       preparedAt: '2026-10-21T18:02:00.000Z',
       expiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
       manifestDigest: manifestDigest(this.frozen),

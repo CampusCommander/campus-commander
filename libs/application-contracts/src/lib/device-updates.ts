@@ -101,6 +101,8 @@ export const deviceUpdatePreviewSchema = z
     preparedAt: timestamp,
     expiresAt: timestamp,
     manifestDigest,
+    /** The refresh job this preview started for its stale targets, when one started. */
+    refreshJobId: z.uuid().nullable(),
   })
   .refine(
     (preview) =>

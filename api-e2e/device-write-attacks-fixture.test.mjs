@@ -436,6 +436,7 @@ const fakeApi = ({ settings, eligible }) => {
           previewId: 'preview-1',
           manifestDigest: 'digest-1',
           eligible,
+          refreshJobId: null,
         };
       if (path.endsWith('/confirm'))
         return { jobId: 'job-1', displayId: 'UPD-001-1' };
