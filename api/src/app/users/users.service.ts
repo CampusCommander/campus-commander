@@ -47,7 +47,6 @@ import {
   type UserSelectionSpec,
   type UserSyncState,
 } from '@campus/application-contracts';
-import { GoogleUserReader } from '@campus/google-connection';
 import { AuthService } from '../auth/auth.service';
 import { GoogleConnectionService } from '../auth/google-connection.service';
 import { CacheService } from '../cache/cache.service';
@@ -91,6 +90,7 @@ import { EntityPager } from '../entity-kit/entity-pager';
 import { EntityDomainRefresh } from '../entity-kit/entity-domain-refresh';
 import { EntityRefresh } from '../entity-kit/entity-refresh';
 import { JobStart } from '../jobs/job-start';
+import { DirectorySync } from '../jobs/directory-sync';
 import { OrchestrationService } from '../orchestration/orchestration.service';
 import {
   EntitySelectionRefresh,
@@ -219,7 +219,6 @@ const previewMeasuredAt = (value: unknown): string | null =>
 
 @Injectable()
 export class UsersService {
-  private readonly reader = new GoogleUserReader();
   private readonly refresh: EntityRefresh;
   private readonly selectionRefresh: EntitySelectionRefresh<
     UserPredicate,
@@ -267,6 +266,12 @@ export class UsersService {
     );
     this.pager = new EntityPager(userDescriptor, cache);
     this.browse = new EntityBrowse(userDescriptor, this.pager, cache);
+    const directory = new DirectorySync({
+      database,
+      cache,
+      jobStart,
+      type: 'userSchemaSync',
+    });
     this.categoriesRoute = new UserAttributeCategoriesRoute({
       connection: (session) =>
         this.read(
@@ -278,12 +283,15 @@ export class UsersService {
           null,
         ),
       cached: (session) => this.categories(session),
-      credential: (session, customerId, generation) =>
-        this.connection.userReadCredential(session, customerId, generation),
-      read: (credential, customerId, signal) =>
-        this.reader.categories(credential, customerId, signal),
-      store: (session, customerId, categories, readAt) =>
-        this.storeCategories(session, customerId, categories, readAt),
+      startStale: (session, customerId, correlationId) =>
+        directory.startStale(session, customerId, correlationId),
+      refresh: (session, customerId, correlationId, deadlineMilliseconds) =>
+        directory.refresh(
+          session,
+          customerId,
+          correlationId,
+          deadlineMilliseconds,
+        ),
     });
     this.domainRefresh = new EntityDomainRefresh<UserSyncState>(
       userDescriptor,
@@ -1662,25 +1670,6 @@ export class UsersService {
       );
   }
 
-  private async storeCategories(
-    session: SessionResponse,
-    customerId: string,
-    categories: unknown,
-    readAt: string,
-  ): Promise<UserAttributeCategories> {
-    return userAttributeCategoriesSchema.parse(
-      await this.result(
-        'SELECT cc.replace_user_attribute_categories($1,$2,$3,$4,$5) AS result',
-        [
-          ...this.actor(session),
-          customerId,
-          JSON.stringify(categories),
-          readAt,
-        ],
-      ),
-    );
-  }
-
   /** The tab read of the Custom attributes tab, by the cache rules of B section 9. */
   async attributeCategories(
     session: SessionResponse,
@@ -2111,7 +2100,7 @@ export class UsersService {
     return result;
   }
 
-  /** Read schemas.list now and replace the cached set (B section 9). */
+  /** Start or join the user schema sync job and wait for its terminal execution (slice 7c2). */
   async refreshAttributeCategories(
     session: SessionResponse,
   ): Promise<UserAttributeCategories> {

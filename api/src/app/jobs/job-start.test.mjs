@@ -176,6 +176,7 @@ test('the production registry holds the sync, export, value, directory sync, and
       ['deviceExport', 'job_execution'],
       ['userSync', 'job_execution'],
       ['orgUnitSync', 'job_execution'],
+      ['userSchemaSync', 'job_execution'],
       ['userSchemaChange', 'job_execution'],
       ['userAttributeUpdate', 'job_execution'],
       ['deviceFullSync', 'job_execution'],
