@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { nextRunOfSchedule } from '../../api/src/app/jobs/job-schedule-rule.ts';
 
 /**
  * The schedule rows, the writers, the reads, and the customer time zone setting of design
@@ -1634,6 +1635,138 @@ export async function qualifyJobSchedules({
           'kestra-creator-refused',
         );
         assert.equal(creatorRefused.failure, 'permission-changed');
+      },
+    );
+
+    await check(
+      'a fresh seed creates no due schedule and no job execution',
+      async () => {
+        const seeded = await call(
+          'SELECT cc.ensure_system_schedules(NULL) AS result',
+        );
+        assert.equal(seeded.ready, true);
+        assert.equal(seeded.created.length, 2);
+        const seededIds = seeded.created.map((entry) => entry.jobId);
+        for (const id of seededIds) jobs.push(id);
+        for (const entry of seeded.created) {
+          const created = new Date(entry.createdOn);
+          assert.ok(Number.isFinite(created.getTime()));
+          const next = nextRunOfSchedule(entry.schedule, created);
+          assert.ok(
+            next !== null && Date.parse(next) > created.getTime(),
+            `the seeded ${entry.type} schedule is not due at seed time`,
+          );
+        }
+        const counts = await adminRow(
+          `SELECT
+             (SELECT count(*)::int FROM cc.job_executions e
+               WHERE e.job_id=ANY($1::uuid[])) AS executions,
+             (SELECT count(*)::int FROM cc.job_publications p
+               WHERE p.job_id=ANY($1::uuid[])) AS publications,
+             (SELECT count(*)::int FROM cc.job_schedule_skips k
+               JOIN cc.job_schedules s ON s.schedule_id=k.schedule_id
+               WHERE s.job_id=ANY($1::uuid[])) AS skips`,
+          [seededIds],
+        );
+        assert.equal(counts.executions, 0, 'the seed creates no job execution');
+        assert.equal(
+          counts.publications,
+          0,
+          'the seed publishes no job change',
+        );
+        assert.equal(counts.skips, 0, 'the seed records no schedule skip');
+        const device = await call(
+          'SELECT cc.device_sync_projection($1) AS result',
+          [customerId],
+        );
+        assert.equal(device.status, 'never');
+        assert.equal(device.failure, null);
+        assert.equal(device.stale, false);
+        const user = await call(
+          'SELECT cc.user_sync_projection($1) AS result',
+          [customerId],
+        );
+        assert.equal(user.status, 'never');
+        assert.equal(user.failure, null);
+        assert.equal(user.stale, false);
+        const jobId = randomUUID();
+        const started = await call(
+          'SELECT cc.create_full_sync_job($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+          [
+            requester,
+            1,
+            customerId,
+            jobId,
+            'deviceFullSync',
+            'job_execution',
+            randomUUID(),
+            null,
+          ],
+        );
+        jobs.push(started.jobId);
+        assert.equal(started.jobId, jobId);
+
+        // A failed operator run stays visible when a seed job is newer than it. The seed job
+        // names no failure requester.
+        const deviceRun = await begin(
+          { jobId },
+          'start',
+          'kestra-fresh-visible-device',
+        );
+        await admin(
+          `UPDATE cc.job_executions SET status='failed', failure='network-failure',
+             finished_at=clock_timestamp() WHERE execution_id=$1`,
+          [deviceRun.executionId],
+        );
+        await admin(
+          `UPDATE cc.jobs SET created_at=clock_timestamp()-interval '1 minute'
+             WHERE job_id=$1`,
+          [jobId],
+        );
+        const deviceVisible = await call(
+          'SELECT cc.read_device_sync($1,$2) AS result',
+          [requester, 1],
+        );
+        assert.equal(deviceVisible.status, 'failed');
+        assert.equal(deviceVisible.failure, 'network-failure');
+
+        const userJobId = randomUUID();
+        const userStarted = await call(
+          'SELECT cc.create_full_sync_job($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+          [
+            requester,
+            1,
+            customerId,
+            userJobId,
+            'userFullSync',
+            'job_execution',
+            randomUUID(),
+            null,
+          ],
+        );
+        jobs.push(userStarted.jobId);
+        assert.equal(userStarted.jobId, userJobId);
+        const userRun = await begin(
+          { jobId: userJobId },
+          'start',
+          'kestra-fresh-visible-user',
+        );
+        await admin(
+          `UPDATE cc.job_executions SET status='failed', failure='network-failure',
+             finished_at=clock_timestamp() WHERE execution_id=$1`,
+          [userRun.executionId],
+        );
+        await admin(
+          `UPDATE cc.jobs SET created_at=clock_timestamp()-interval '1 minute'
+             WHERE job_id=$1`,
+          [userJobId],
+        );
+        const userVisible = await call(
+          'SELECT cc.read_user_sync($1,$2) AS result',
+          [requester, 1],
+        );
+        assert.equal(userVisible.status, 'failed');
+        assert.equal(userVisible.failure, 'network-failure');
       },
     );
 
