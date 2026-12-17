@@ -34,7 +34,7 @@ registerHooks({
 });
 
 const require = createRequire(import.meta.url);
-const { Module } = require('@nestjs/common');
+const { ForbiddenException, Module } = require('@nestjs/common');
 const { Test } = require('@nestjs/testing');
 
 const selection = {
@@ -68,18 +68,21 @@ let syncAnswer;
 let previews;
 /** The edit previews that reached the service double. A refused read must leave this empty. */
 let editPreviews;
+let editPreviewCalls;
 /** The preview reads that reached the service double. A refusal must leave this empty. */
 let previewReads;
 /** The target pages that reached the service double. A refusal must leave this empty. */
 let targetReads;
-/** The read that the route asks for before it builds an edit preview. */
-let freshRead;
-/** The answers of the fresh-read double, in call order. */
-let reads;
+/** The edit previews that the service double created. */
+let editCreated;
+/** The next edit preview answers or failures. */
+let editAnswers;
 /** The confirmations that reached the service double, in call order. */
 let confirmations;
 /** The answer of the next confirmation. */
 let confirmAnswer;
+/** Whether the signed-in person holds every checked permission in the current test. */
+let authAllowed = true;
 
 before(async () => {
   const [
@@ -90,7 +93,6 @@ before(async () => {
     updatesModule,
     authModule,
     accessModule,
-    freshReadModule,
   ] = await Promise.all([
     import('./device-updates.controller.ts'),
     import('../security.ts'),
@@ -99,7 +101,6 @@ before(async () => {
     import('./device-updates.service.ts'),
     import('../auth/auth.service.ts'),
     import('./device-write-access.service.ts'),
-    import('./device-fresh-read.service.ts'),
   ]);
   const { DeviceUpdatesController } = controllerModule;
   const { ApplicationExceptionFilter, securityHeaders } = securityModule;
@@ -108,7 +109,6 @@ before(async () => {
   const { DeviceUpdatesService } = updatesModule;
   const { AuthService } = authModule;
   const { DeviceWriteAccessService } = accessModule;
-  const { DeviceFreshReadService } = freshReadModule;
 
   // esbuild does not emit decorator metadata, so the harness names the constructor tokens.
   Reflect.defineMetadata(
@@ -118,18 +118,18 @@ before(async () => {
       DeviceUpdatesService,
       AuthService,
       DeviceWriteAccessService,
-      DeviceFreshReadService,
     ],
     DeviceUpdatesController,
   );
 
   previews = [];
   editPreviews = [];
+  editPreviewCalls = [];
+  editCreated = 0;
+  editAnswers = [];
   previewReads = 0;
   targetReads = 0;
   syncAnswer = connected;
-  freshRead = [];
-  reads = [];
   confirmations = [];
   confirmAnswer = {
     receipt: {
@@ -153,12 +153,17 @@ before(async () => {
             previews.push(input);
             return { changes: input.changes };
           },
-          editPreview: async (_session, _connected, input, rows) => {
-            editPreviews.push({ input, rows });
+          editPreview: async (...args) => {
+            editPreviewCalls.push(args);
+            const input = args[2];
+            editPreviews.push(input);
+            const next = editAnswers.shift();
+            if (next?.failure) throw next.failure;
+            editCreated += 1;
             return {
               previewId: '11111111-1111-4111-8111-111111111111',
               changes: null,
-              rows: rows.length,
+              rows: input.edits.length,
             };
           },
           previewById: async () => {
@@ -175,24 +180,18 @@ before(async () => {
           },
         },
       },
-      { provide: AuthService, useValue: { authorize: async () => undefined } },
-      { provide: DeviceWriteAccessService, useValue: {} },
       {
-        provide: DeviceFreshReadService,
+        provide: AuthService,
         useValue: {
-          read: async (_session, _connected, ids) => {
-            freshRead.push(ids);
-            const next = reads.shift();
-            // A queued real read runs the production fresh read, not the double.
-            if (next?.real) return next.real.read(_session, _connected, ids);
-            if (next?.failure) throw next.failure;
-            return {
-              rows: next?.rows ?? [],
-              syncedAt: '2026-10-23T12:00:01.000Z',
-            };
+          authorize: async () => {
+            if (!authAllowed)
+              throw new ForbiddenException(
+                'This action requires additional permission.',
+              );
           },
         },
       },
+      { provide: DeviceWriteAccessService, useValue: {} },
     ],
   })(PreviewRouteModule);
 
@@ -228,6 +227,36 @@ async function preview(payload) {
   });
   return { status: response.status, body: await response.json() };
 }
+
+test('a person without grants receives 403 from each preview route and creates no preview', async () => {
+  const before = previews.length;
+  const editsBefore = editPreviews.length;
+  authAllowed = false;
+  try {
+    const selection = await preview(body('notes', 'replace', 'A note'));
+    assert.equal(selection.status, 403, JSON.stringify(selection.body));
+    const edit = await editPreview(
+      editBody([
+        {
+          deviceId: 'd1',
+          field: 'notes',
+          mode: 'replace',
+          value: 'A note',
+          baselineValue: null,
+        },
+      ]),
+    );
+    assert.equal(edit.status, 403, JSON.stringify(edit.body));
+  } finally {
+    authAllowed = true;
+  }
+  assert.equal(
+    previews.length,
+    before,
+    'A refused request reaches no preview.',
+  );
+  assert.equal(editPreviews.length, editsBefore);
+});
 
 test('the preview route refuses each 65,537-unit value with its field label and limit', async (t) => {
   const huge = 'x'.repeat(65_537);
@@ -366,54 +395,42 @@ async function editPreview(payload) {
   return { status: response.status, body: await response.json() };
 }
 
-test('the edit route reads every edited device and builds the preview from the rows', async () => {
-  reads.push({
-    rows: [
-      {
-        device_id: 'd1',
-        serial_number: 'SN-d1',
-        org_unit_path: '/School A',
-        notes: 'Old',
-        removed_at: null,
-        last_entity_sync: '2026-10-23T12:00:01.000Z',
-      },
-    ],
-  });
-  const before = editPreviews.length;
-  const answer = await editPreview(
-    editBody([
-      {
-        deviceId: 'd1',
-        field: 'notes',
-        mode: 'replace',
-        value: 'New',
-        baselineValue: 'Old',
-      },
-    ]),
-  );
+test('the edit route passes every edited device to the preview service', async () => {
+  const before = editCreated;
+  const edits = [
+    {
+      deviceId: 'd1',
+      field: 'notes',
+      mode: 'replace',
+      value: 'New',
+      baselineValue: 'Old',
+    },
+  ];
+  const answer = await editPreview(editBody(edits));
   assert.equal(answer.status, 201);
   assert.equal(answer.body.changes, null);
+  assert.equal(editCreated, before + 1);
   assert.deepEqual(
-    freshRead.at(-1),
-    ['d1'],
-    'The route reads the edited device.',
+    editPreviews.at(-1).edits,
+    edits,
+    'The service builds the preview from the stored EntityCache rows.',
   );
-  assert.equal(editPreviews.length, before + 1);
-  assert.deepEqual(
-    editPreviews.at(-1).rows.map((row) => row.device_id),
-    ['d1'],
+  assert.equal(
+    editPreviewCalls.at(-1).length,
+    4,
+    'The route passes the session, connection, body, and correlation ID alone; no fresh read runs.',
   );
 });
 
 test('an unknown device answers 422 unknown-device and creates no preview', async () => {
   const { UnprocessableEntityException } = await import('@nestjs/common');
-  reads.push({
+  const before = editCreated;
+  editAnswers.push({
     failure: new UnprocessableEntityException({
       reason: 'unknown-device',
       deviceIds: ['d9'],
     }),
   });
-  const before = editPreviews.length;
   const answer = await editPreview(
     editBody([
       {
@@ -429,22 +446,17 @@ test('an unknown device answers 422 unknown-device and creates no preview', asyn
     status: 422,
     body: { reason: 'unknown-device', deviceIds: ['d9'] },
   });
-  assert.equal(
-    editPreviews.length,
-    before,
-    'An unknown device creates no preview.',
-  );
+  assert.equal(editCreated, before, 'An unknown device creates no preview.');
 });
 
-test('a failed read answers 503 device-read-failed and creates no preview', async () => {
+test('a failed preview store answers 503 device-store-unavailable and creates no preview', async () => {
   const { ServiceUnavailableException } = await import('@nestjs/common');
-  reads.push({
+  const before = editCreated;
+  editAnswers.push({
     failure: new ServiceUnavailableException({
-      reason: 'device-read-failed',
-      failure: 'quota',
+      reason: 'device-store-unavailable',
     }),
   });
-  const before = editPreviews.length;
   const answer = await editPreview(
     editBody([
       {
@@ -458,14 +470,14 @@ test('a failed read answers 503 device-read-failed and creates no preview', asyn
   );
   assert.deepEqual(answer, {
     status: 503,
-    body: { reason: 'device-read-failed', failure: 'quota' },
+    body: { reason: 'device-store-unavailable' },
   });
-  assert.equal(editPreviews.length, before, 'A failed read keeps the draft.');
+  assert.equal(editCreated, before, 'A failed write keeps the draft.');
 });
 
 test('the edit route refuses a body outside the edit list contract', async () => {
-  const before = editPreviews.length;
-  const readsBefore = freshRead.length;
+  const before = editCreated;
+  const callsBefore = editPreviews.length;
   const answer = await editPreview({
     edits: [
       {
@@ -483,102 +495,8 @@ test('the edit route refuses a body outside the edit list contract', async () =>
       message: 'Asset tag offers Replace only.',
     },
   });
-  assert.equal(editPreviews.length, before);
-  assert.equal(
-    freshRead.length,
-    readsBefore,
-    'A refused body reads no device.',
-  );
-});
-
-test('a credential refusal after the route check answers 403 and reads nothing', async () => {
-  const { ForbiddenException } = await import('@nestjs/common');
-  const { DeviceFreshRead } = await import('./device-fresh-read.ts');
-  const { createDeviceWriteAccessStore } = await import(
-    './device-write-access-store.ts'
-  );
-
-  // The locked permission check of the real adapter refuses with SQL 42501, as it does when
-  // access changes between the controller's authorization and the credential read.
-  const credentialStore = createDeviceWriteAccessStore(
-    {
-      connection: {
-        query: async () => {
-          throw Object.assign(new Error('permission denied'), {
-            code: '42501',
-          });
-        },
-      },
-    },
-    {},
-    {},
-  );
-  let direct;
-  try {
-    await credentialStore.credential(session, connected);
-  } catch (error) {
-    direct = error;
-  }
-  assert.ok(direct instanceof ForbiddenException);
-  assert.equal(
-    direct.getStatus(),
-    403,
-    'The credential adapter answers the SQL refusal with 403.',
-  );
-
-  let providerCalls = 0;
-  let storeTransactions = 0;
-  const real = new DeviceFreshRead(
-    {
-      connection: {
-        query: async (sql) => ({
-          rows: sql.includes('clock_timestamp')
-            ? [{ stamp: new Date('2026-10-23T12:00:01.000Z') }]
-            : [{ device_id: 'd1' }],
-        }),
-      },
-      async transaction() {
-        storeTransactions += 1;
-        throw new Error('A refused credential stores nothing.');
-      },
-    },
-    {
-      credential: (openSession, context) =>
-        credentialStore.credential(openSession, context),
-      read: async () => {
-        providerCalls += 1;
-        throw new Error('A refused credential reads no device.');
-      },
-    },
-  );
-  reads.push({ real });
-  const before = editPreviews.length;
-  const answer = await editPreview(
-    editBody([
-      {
-        deviceId: 'd1',
-        field: 'notes',
-        mode: 'replace',
-        value: 'New',
-        baselineValue: 'Old',
-      },
-    ]),
-  );
-
-  assert.deepEqual(answer, {
-    status: 403,
-    body: { reason: 'forbidden' },
-  });
-  assert.deepEqual(
-    [providerCalls, storeTransactions],
-    [0, 0],
-    'A permission refusal calls no Google device and opens no store transaction.',
-  );
-  assert.equal(
-    editPreviews.length,
-    before,
-    'A permission refusal creates no preview.',
-  );
+  assert.equal(editPreviews.length, callsBefore);
+  assert.equal(editCreated, before);
 });
 
 const confirmBody = {

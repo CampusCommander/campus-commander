@@ -1,5 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { PayloadTooLargeException } from '@nestjs/common';
+import {
+  NotFoundException,
+  PayloadTooLargeException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import {
   deviceUpdateJobReceiptSchema,
   type DeviceUpdateJobReceipt,
@@ -17,6 +21,17 @@ import {
 } from '../jobs/job-start';
 import { defineJobWorkflows } from '../jobs/job-workflows';
 import { deviceWriteFunctionError } from './device-updates';
+import {
+  DevicePreviewFiles,
+  devicePreviewJobId,
+  type DevicePreviewSummary,
+} from './device-preview-files';
+
+/** The start port that the device preview refresh uses. */
+export type DeviceStartPort = Pick<JobStart, 'start'>;
+
+/** The injection token of the shared start port; the devices module maps it to `JobStart`. */
+export const DEVICE_START_PORT = Symbol('device-start-port');
 
 /**
  * The one confirmation entry point of a device write. One transaction runs the first confirmation
@@ -96,8 +111,6 @@ export interface ImportConfirmation {
 export interface ConfirmWithinOptions {
   /** The files staged before this call, for `discardStaged` after a rollback. */
   staged?: PlannerStagedArtifact[];
-  /** Keep the preview targets for the caller's later import link (Execute). */
-  keepPreviewTargets?: boolean;
   /**
    * The launch of a new-model job that this call created. It runs after the commit of the
    * confirmation transaction, because the jobConfig file and the Kestra start follow it.
@@ -109,22 +122,16 @@ const beginSql =
   'SELECT cc.begin_device_write_confirm($1::uuid,$2::integer,$3::text,$4::uuid,$5::text,$6::text) AS result';
 const finishSql =
   'SELECT cc.finish_device_write_confirm($1::uuid,$2::integer,$3::text,$4::uuid,$5::uuid) AS result';
-const linkSql = 'SELECT cc.link_device_write_job($1::uuid,$2::uuid) AS result';
+const beginPreviewSql =
+  'SELECT cc.begin_device_preview_confirm($1::uuid,$2::integer,$3::text,$4::uuid,$5::jsonb,$6::boolean,$7::text) AS result';
+const finishPreviewSql =
+  'SELECT cc.finish_device_preview_confirm($1::uuid,$2::integer,$3::text,$4::uuid,$5::jsonb) AS result';
 
 /**
  * The created time that the capacity check passes. `cc.create_job` answers the 24-character ISO
  * form, so a sample of the same width counts the same bytes.
  */
 const capacityCreatedOn = '1970-01-01T00:00:00.000Z';
-
-/** The contract order of the five writable fields (addendum section 2.5). */
-const fieldOrder = [
-  'annotatedLocation',
-  'annotatedAssetId',
-  'annotatedUser',
-  'notes',
-  'orgUnitPath',
-];
 
 /** The action that runs the update family. Every other field action is not a device write. */
 const updateActions: ReadonlySet<string> = new Set(['annotated-location']);
@@ -159,11 +166,20 @@ interface FieldRow {
   requestedValue: string | null;
 }
 
-/** The stored preview that the confirm switch reads, as the planner reads it. */
-interface PreviewPlan {
-  action: string;
-  actionVersion: number;
-  deprovisionReason: string | null;
+/** The summary values that the two confirmation functions read (Ruling 5). */
+function previewSummaryValues(
+  frozen: DevicePreviewSummary,
+): Record<string, unknown> {
+  return {
+    createdBy: frozen.createdBy,
+    permissionVersion: frozen.permissionVersion,
+    generation: frozen.generation,
+    action: frozen.action,
+    actionVersion: frozen.actionVersion,
+    conflicts: frozen.conflicts,
+    eligible: frozen.eligible,
+    expiresAt: frozen.expiresAt,
+  };
 }
 
 function receiptOf(value: unknown): DeviceUpdateJobReceipt {
@@ -175,35 +191,60 @@ export class DeviceWriteConfirm {
   private readonly planner: JobPlanner;
   private readonly storage: WriteConfirmStorage;
   private readonly jobStart: JobStart;
+  private readonly previews: DevicePreviewFiles;
 
   constructor(
     database: WriteConfirmDatabase,
     planner: JobPlanner,
     storage: WriteConfirmStorage,
     jobStart: JobStart,
+    previews: DevicePreviewFiles,
   ) {
     this.database = database;
     this.planner = planner;
     this.storage = storage;
     this.jobStart = jobStart;
+    this.previews = previews;
+  }
+
+  /** Read the summary file of the request. A missing or foreign summary answers 404. */
+  private async summaryOf(
+    request: WriteConfirmRequest,
+  ): Promise<DevicePreviewSummary> {
+    let frozen: DevicePreviewSummary | null;
+    try {
+      frozen = await this.previews.summary(request.previewId);
+    } catch {
+      throw new ServiceUnavailableException({
+        reason: 'device-store-unavailable',
+      });
+    }
+    if (
+      !frozen ||
+      frozen.createdBy !== request.actorId ||
+      frozen.customerId !== request.customerId
+    )
+      throw new NotFoundException({ reason: 'preview-not-found' });
+    return frozen;
   }
 
   /**
-   * The confirmation of section 3 in one transaction: `cc.begin_device_write_confirm`, the
-   * confirmation, and `cc.finish_device_write_confirm`. A refusal maps through
-   * `deviceWriteFunctionError`. A throw rolls the transaction back, and each staged file goes to
-   * `discardStaged`, as the import path does.
+   * The confirmation of section 3 in one transaction: the begin check, the job creation, and the
+   * finish check. A refusal maps through `deviceWriteFunctionError`. A throw rolls the transaction
+   * back, and each staged file goes to `discardStaged`, as the import path does.
    *
-   * A new-model job writes its jobConfig and starts its workflow after the commit, because the
-   * row must hold no execution when either call fails (slice 5 ruling 7).
+   * The summary file is read before the transaction. A new-model job writes its jobConfig and
+   * starts its workflow after the commit, because the row must hold no execution when either call
+   * fails (slice 5 ruling 7).
    */
   async confirm(request: WriteConfirmRequest): Promise<WriteConfirmation> {
+    const frozen = await this.summaryOf(request);
     const staged: PlannerStagedArtifact[] = [];
     const pending: { launch?: () => Promise<void> } = {};
     let confirmation: WriteConfirmation;
     try {
       confirmation = await this.database.transaction((client) =>
-        this.confirmWithin(client, request, {
+        this.confirmWithin(client, request, frozen, {
           staged,
           onCreated: (launch) => {
             pending.launch = launch;
@@ -222,62 +263,30 @@ export class DeviceWriteConfirm {
   }
 
   /**
-   * The steps of `confirm` on the caller's transaction client. Execute calls this inside its plan
-   * transaction and keeps the preview targets until its link has run.
+   * The steps of `confirm` on the caller's transaction client. The derived job ID fences one
+   * preview to one job (Ruling 4).
    */
   async confirmWithin(
     client: PlannerQueryClient,
     request: WriteConfirmRequest,
+    frozen: DevicePreviewSummary,
     options: ConfirmWithinOptions = {},
   ): Promise<WriteConfirmation> {
-    const begun = await this.call(client, beginSql, [
+    const jobId = devicePreviewJobId(request.previewId);
+    const begun = await this.call(client, beginPreviewSql, [
       request.actorId,
       request.permissionVersion,
       request.customerId,
-      request.previewId,
-      request.manifestDigest,
+      jobId,
+      JSON.stringify(previewSummaryValues(frozen)),
+      frozen.manifestDigest === request.manifestDigest,
       request.typedPhrase,
     ]);
     const beginOutcome = String(begun['outcome']);
     if (beginOutcome === 'existing')
       return { receipt: receiptOf(begun['receipt']), existing: true };
     if (beginOutcome !== 'ready') deviceWriteFunctionError(begun);
-    const preview = await this.preview(client, request);
-    // Slice 6a scope item 9 and card 6b scope item 6: an update, status, or command action runs
-    // the new path. Every other action keeps the planner path (guard G14).
-    if (
-      updateActions.has(preview.action) ||
-      statusActions.has(preview.action) ||
-      commandActions.has(preview.action)
-    )
-      return await this.confirmDeviceWithin(client, request, preview, options);
-    const plan = await this.planner.plan(
-      client,
-      {
-        customerId: request.customerId,
-        previewId: request.previewId,
-        confirmerId: request.actorId,
-        permissionVersion: request.permissionVersion,
-        // A new correlation ID for each confirmation, as the old path passes one.
-        correlationId: randomUUID(),
-      },
-      {
-        staged: options.staged,
-        keepPreviewTargets: options.keepPreviewTargets === true,
-      },
-    );
-    const finished = await this.call(client, finishSql, [
-      request.actorId,
-      request.permissionVersion,
-      request.customerId,
-      request.previewId,
-      plan.jobId,
-    ]);
-    const finishOutcome = String(finished['outcome']);
-    if (finishOutcome === 'created')
-      return { receipt: receiptOf(finished['receipt']), existing: false };
-    // A refusal after the planner rolls back every row and file of this transaction.
-    return deviceWriteFunctionError(finished);
+    return this.confirmDeviceWithin(client, request, frozen, jobId, options);
   }
 
   /**
@@ -343,9 +352,10 @@ export class DeviceWriteConfirm {
   }
 
   /**
-   * The confirm switch of slice 6a scope item 9. One transaction holds the begin check, the stored
-   * preview reads, `cc.create_job`, `cc.link_device_write_job`, and `cc.finish_device_write_confirm`.
-   * The jobConfig write and the Kestra start run after the commit through `onCreated`.
+   * The confirmation of slice 6a scope item 9 on the stateless preview files. One transaction holds
+   * the begin check, the eligible read of the target files, `cc.create_job` with the derived job
+   * ID, and the finish check. The jobConfig write and the Kestra start run after the commit through
+   * `onCreated`.
    *
    * The jobConfig holds only eligible targets, each with its before and requested values (guard
    * G13). The round size is frozen from `googleBatchLimit` at confirm time (guard G2).
@@ -353,7 +363,8 @@ export class DeviceWriteConfirm {
   private async confirmDeviceWithin(
     client: PlannerQueryClient,
     request: WriteConfirmRequest,
-    preview: PreviewPlan,
+    frozen: DevicePreviewSummary,
+    jobId: string,
     options: ConfirmWithinOptions,
   ): Promise<WriteConfirmation> {
     const settings = await this.call(
@@ -364,66 +375,38 @@ export class DeviceWriteConfirm {
     const roundSize = Number(settings['googleBatchLimit']);
     if (!Number.isInteger(roundSize) || roundSize < 1 || roundSize > 250)
       throw new Error('The job settings answer no Google batch limit.');
-    const isUpdate = updateActions.has(preview.action);
-    const changes = isUpdate
-      ? await this.rows(
-          client,
-          `SELECT field,mode,value FROM cc.device_update_changes WHERE preview_id=$1
-        ORDER BY array_position($2::text[],field)`,
-          [request.previewId, fieldOrder],
-        )
-      : [];
-    const targets = (
-      await this.rows(
-        client,
-        `SELECT t.ordinal,t.device_id,t.org_unit_path,t.observed_value
-          FROM cc.device_update_preview_targets t
-          WHERE t.preview_id=$1 AND t.disposition='eligible' ORDER BY t.ordinal`,
-        [request.previewId],
-      )
-    ).map(
-      (row): TargetRow => ({
-        ordinal: Number(row['ordinal']),
-        deviceId: String(row['device_id']),
-        orgUnitPath:
-          row['org_unit_path'] === null ? null : String(row['org_unit_path']),
-        observedValue:
-          row['observed_value'] === null ? null : String(row['observed_value']),
+    const isUpdate = updateActions.has(frozen.action);
+    let eligible;
+    try {
+      eligible = await this.previews.eligible(request.previewId, frozen);
+    } catch {
+      throw new ServiceUnavailableException({
+        reason: 'device-store-unavailable',
+      });
+    }
+    const targets = eligible.targets.map(
+      (target): TargetRow => ({
+        ordinal: target.ordinal,
+        deviceId: target.deviceId,
+        orgUnitPath: target.orgUnitPath,
+        observedValue: target.observedValue,
       }),
     );
-    const fields = !isUpdate
-      ? []
-      : (
-          await this.rows(
-            client,
-            `SELECT f.ordinal,f.field,f.baseline_value,f.requested_value
-          FROM cc.device_update_target_fields f
-          JOIN cc.device_update_preview_targets t
-            ON t.preview_id=f.preview_id AND t.ordinal=f.ordinal
-          WHERE f.preview_id=$1 AND t.disposition='eligible' AND f.disposition='eligible'
-          ORDER BY f.ordinal,array_position($2::text[],f.field)`,
-            [request.previewId, fieldOrder],
-          )
-        ).map(
-          (row): FieldRow => ({
-            ordinal: Number(row['ordinal']),
-            field: String(row['field']),
-            baselineValue:
-              row['baseline_value'] === null
-                ? null
-                : String(row['baseline_value']),
-            requestedValue:
-              row['requested_value'] === null
-                ? null
-                : String(row['requested_value']),
-          }),
-        );
-    const items = jobItems(preview.action, targets, fields);
+    const fields = eligible.fields.map(
+      (field): FieldRow => ({
+        ordinal: field.ordinal,
+        field: field.field,
+        baselineValue: field.baselineValue,
+        requestedValue: field.requestedValue,
+      }),
+    );
+    const changes = isUpdate ? (frozen.changes ?? []) : [];
+    const items = jobItems(frozen.action, targets, fields);
     if (items.length === 0)
       deviceWriteFunctionError({ outcome: 'nothing-to-update' });
-    const type = updateActions.has(preview.action)
+    const type = updateActions.has(frozen.action)
       ? 'deviceUpdate'
-      : statusActions.has(preview.action)
+      : statusActions.has(frozen.action)
         ? 'deviceStatus'
         : 'deviceCommand';
     const input: JobStartInput = {
@@ -433,30 +416,27 @@ export class DeviceWriteConfirm {
           permissionVersion: request.permissionVersion,
         },
       },
+      jobId,
       customerId: request.customerId,
       type,
       options:
         type === 'deviceUpdate'
           ? {
-              action: preview.action,
-              actionVersion: preview.actionVersion,
-              changes: changes.map((row) => ({
-                field: row['field'],
-                mode: row['mode'],
-                value: row['value'],
-              })),
+              action: frozen.action,
+              actionVersion: frozen.actionVersion,
+              changes,
               roundSize,
             }
           : type === 'deviceStatus'
             ? {
-                action: preview.action,
-                deprovisionReason: preview.deprovisionReason,
+                action: frozen.action,
+                deprovisionReason: frozen.deprovisionReason,
                 roundSize,
               }
-            : { action: preview.action, roundSize },
+            : { action: frozen.action, roundSize },
       data: { devices: items },
       targetCount: items.length,
-      action: preview.action,
+      action: frozen.action,
       targetOrgUnitPaths: [
         ...new Set(
           targets
@@ -466,9 +446,9 @@ export class DeviceWriteConfirm {
       ],
       correlationId: randomUUID(),
     };
-    // Review round 1 R4: a deterministic capacity refusal runs before the job row and the preview
-    // link commit, so a supported preview above the cap answers 413 and keeps no unusable link. An
-    // actual write or start fault after the commit still answers 503 through `launch`.
+    // Review round 1 R4: a deterministic capacity refusal runs before the job row commits, so a
+    // supported preview above the cap answers 413 and keeps no unusable link. An actual write or
+    // start fault after the commit still answers 503 through `launch`.
     // Review rounds 3 R4c and 4 R4d: the aggregate results file is part of the same capacity
     // contract, measured from the admitted items and bounded by the one-string writer capacity, so
     // a start whose results bound is above the cap refuses here too.
@@ -480,13 +460,12 @@ export class DeviceWriteConfirm {
     )
       throw new PayloadTooLargeException({ reason: 'selection-too-large' });
     const creation: JobCreation = await this.jobStart.create(client, input);
-    await this.call(client, linkSql, [request.previewId, creation.jobId]);
-    const finished = await this.call(client, finishSql, [
+    const finished = await this.call(client, finishPreviewSql, [
       request.actorId,
       request.permissionVersion,
       request.customerId,
-      request.previewId,
       creation.jobId,
+      JSON.stringify(previewSummaryValues(frozen)),
     ]);
     if (String(finished['outcome']) !== 'created')
       deviceWriteFunctionError(finished);
@@ -495,37 +474,6 @@ export class DeviceWriteConfirm {
       await this.jobStart.launch(creation, input);
     });
     return { receipt: receiptOf(finished['receipt']), existing: false };
-  }
-
-  /** Read the stored preview of the confirmation, as the planner reads it. */
-  private async preview(
-    client: PlannerQueryClient,
-    request: WriteConfirmRequest,
-  ): Promise<PreviewPlan> {
-    const rows = await this.rows(
-      client,
-      `SELECT action,action_version,deprovision_reason FROM cc.device_update_previews
-        WHERE preview_id=$1 AND customer_id=$2`,
-      [request.previewId, request.customerId],
-    );
-    const row = rows[0];
-    if (!row) deviceWriteFunctionError({ outcome: 'not-found' });
-    return {
-      action: String(row['action']),
-      actionVersion: Number(row['action_version']),
-      deprovisionReason:
-        row['deprovision_reason'] === null
-          ? null
-          : String(row['deprovision_reason']),
-    };
-  }
-
-  private async rows(
-    client: PlannerQueryClient,
-    text: string,
-    values: unknown[],
-  ): Promise<Record<string, unknown>[]> {
-    return (await client.query(text, values)).rows;
   }
 
   private async call(

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { chmod, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -103,9 +103,22 @@ const load = async () => {
   const startModule = await import(
     pathToFileURL(resolve(process.cwd(), 'api/src/app/jobs/job-start.ts')).href
   );
+  const previewFiles = await import(
+    pathToFileURL(
+      resolve(process.cwd(), 'api/src/app/devices/device-preview-files.ts'),
+    ).href
+  );
+  const userPreviewFiles = await import(
+    pathToFileURL(
+      resolve(process.cwd(), 'api/src/app/users/user-preview-files.ts'),
+    ).href
+  );
   return {
     DeviceUpdates: updates.DeviceUpdates,
     DeviceWriteConfirm: confirm.DeviceWriteConfirm,
+    DevicePreviewFiles: previewFiles.DevicePreviewFiles,
+    UserPreviewFiles: userPreviewFiles.UserPreviewFiles,
+    devicePreviewJobId: previewFiles.devicePreviewJobId,
     JobPlanner: plannerModule.JobPlanner,
     JobStart: startModule.JobStart,
     manifestDigest: updates.manifestDigest,
@@ -140,6 +153,9 @@ export async function qualifyDeviceUpdates({
   const {
     DeviceUpdates,
     DeviceWriteConfirm,
+    DevicePreviewFiles,
+    UserPreviewFiles,
+    devicePreviewJobId,
     JobPlanner,
     JobStart,
     manifestDigest,
@@ -158,13 +174,45 @@ export async function qualifyDeviceUpdates({
   const key = { gridId: 'devices', tabId: 'b3' };
   const selectionKey = selectionStorageKey(deviceDescriptor, actor, key);
   const selections = new Map();
-  const cache = { get: async (name) => selections.get(name) ?? null };
+  const claims = new Map();
+  const cache = {
+    get: async (name) => selections.get(name) ?? null,
+    async addMembers(name, ids) {
+      const held = claims.get(name) ?? new Set();
+      claims.set(name, held);
+      const fresh = ids.filter((id) => !held.has(id));
+      for (const id of fresh) held.add(id);
+      return fresh;
+    },
+    async removeMembers(name, ids) {
+      const held = claims.get(name);
+      if (held) for (const id of ids) held.delete(id);
+    },
+  };
   const createdArtifacts = new Set();
   // R1-F4: the real artifact store writes cc.artifacts and the filesystem, so the reference
   // protocol is tested against both instead of a Map. Card B9c stages the job files here, inside
   // the confirmation transaction.
   const artifactDirectory = await mkdtemp(join(tmpdir(), 'cc-b3-artifacts-'));
   await chmod(artifactDirectory, 0o700);
+  const previewFilesStore = new UserPreviewFiles(artifactDirectory);
+  const previews = new DevicePreviewFiles(previewFilesStore);
+  /** The names of the preview folders that exist now, for a no-write assertion. */
+  const previewFolders = async () =>
+    (await readdir(join(artifactDirectory, 'previews')).catch(() => [])).sort();
+  /** Read one frozen preview target file, or null when it is absent. */
+  const targetFile = async (previewId, ordinal = 0) =>
+    JSON.parse(
+      await readFile(
+        join(
+          artifactDirectory,
+          'previews',
+          previewId,
+          `targets${ordinal}.json`,
+        ),
+        'utf8',
+      ),
+    );
   const storePool = {
     async connect() {
       const client = await connect('cc-app', 'cc-app');
@@ -231,7 +279,10 @@ export async function qualifyDeviceUpdates({
       },
       location: artifactDirectory,
       installerBatchConcurrency: null,
-      workflows: new Map([['deviceUpdate', 'job_execution']]),
+      workflows: new Map([
+        ['deviceUpdate', 'job_execution'],
+        ['deviceSync', 'job_execution'],
+      ]),
     });
   const confirmationsFor = (target, storage = plannerStorage) =>
     new DeviceWriteConfirm(
@@ -239,9 +290,14 @@ export async function qualifyDeviceUpdates({
       new JobPlanner(storage),
       storage,
       jobStartFor(target),
+      previews,
     );
-  const confirmations = confirmationsFor(database);
-  const updates = new DeviceUpdates(database, cache, confirmations);
+  const updatesFor = (target, storage = plannerStorage) =>
+    new DeviceUpdates(target, cache, confirmationsFor(target, storage), {
+      previews,
+      jobStart: jobStartFor(target),
+    });
+  const updates = updatesFor(database);
   const current = { customerId: customer, generation };
   const grants = () => [
     {
@@ -433,13 +489,47 @@ export async function qualifyDeviceUpdates({
         assert.equal(preview.eligible, 2);
         assert.equal(preview.unchanged, 1);
         assert.equal(preview.excluded, 1);
-        const rows = (
-          await migrator.query(
-            `SELECT disposition FROM cc.device_update_preview_targets WHERE preview_id=$1`,
-            [preview.previewId],
-          )
-        ).rows;
+        const frozen = await previews.summary(preview.previewId);
+        assert.equal(frozen?.selected, 4);
+        assert.deepEqual(
+          frozen?.targetFiles.map((file) => [
+            file.ordinal,
+            file.count,
+            file.eligible,
+            file.unchanged,
+            file.excluded,
+            file.conflicts,
+          ]),
+          [[0, 4, 2, 1, 1, 0]],
+        );
+        const rows = await targetFile(preview.previewId);
         assert.equal(rows.length, 4);
+        assert.deepEqual(
+          rows.map((target) => [target.deviceId, target.disposition]),
+          [
+            ['b3-a', 'eligible'],
+            ['b3-b', 'eligible'],
+            ['b3-c', 'unchanged'],
+            ['b3-removed', 'excluded'],
+          ],
+          'The target file keeps every selected device in ordinal order.',
+        );
+        for (const table of [
+          'cc.device_update_previews',
+          'cc.device_update_changes',
+          'cc.device_update_preview_targets',
+          'cc.device_update_target_fields',
+        ])
+          assert.equal(
+            (
+              await migrator.query(
+                `SELECT count(*)::integer AS count FROM ${table} WHERE preview_id=$1`,
+                [preview.previewId],
+              )
+            ).rows[0].count,
+            0,
+            `${table} holds no preview row.`,
+          );
       },
     );
 
@@ -469,10 +559,9 @@ export async function qualifyDeviceUpdates({
           await migrator.query(
             `SELECT j.status,j.kind,j.type,j.workflow,j.target_count,j.batch_count,j.batch_size,
               j.action,
-              (SELECT count(*)::integer FROM cc.job_batches b WHERE b.job_id=j.job_id) AS batches,
-              (SELECT p.job_id FROM cc.device_update_previews p WHERE p.preview_id=$2) AS linked
+              (SELECT count(*)::integer FROM cc.job_batches b WHERE b.job_id=j.job_id) AS batches
             FROM cc.jobs j WHERE j.job_id=$1`,
-            [confirmed.receipt.jobId, other.previewId],
+            [confirmed.receipt.jobId],
           )
         ).rows[0];
         assert.deepEqual(job, {
@@ -485,19 +574,24 @@ export async function qualifyDeviceUpdates({
           batch_size: 500,
           action: 'annotated-location',
           batches: 0,
-          linked: confirmed.receipt.jobId,
         });
-        // The preview keeps its frozen target, because the jobConfig of the job is now its only reader
-        // and the confirmation no longer drops it.
+        assert.equal(
+          confirmed.receipt.jobId,
+          devicePreviewJobId(other.previewId),
+          'The derived job ID fences the preview to one job.',
+        );
         assert.equal(
           (
             await migrator.query(
-              'SELECT count(*)::integer AS count FROM cc.device_update_preview_targets WHERE preview_id=$1',
+              'SELECT count(*)::integer AS count FROM cc.device_update_previews WHERE preview_id=$1',
               [other.previewId],
             )
           ).rows[0].count,
-          1,
+          0,
+          'The confirmation writes no preview row.',
         );
+        // The stateless preview keeps its frozen target file for the confirmation read.
+        assert.equal((await targetFile(other.previewId)).length, 1);
       },
     );
 
@@ -586,17 +680,22 @@ export async function qualifyDeviceUpdates({
           { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
         ],
       });
-      await migrator.query(
-        "UPDATE cc.device_update_previews SET expires_at=clock_timestamp()-interval '1 minute' WHERE preview_id=$1",
-        [other.previewId],
-      );
+      const targets = await targetFile(other.previewId);
+      const summary = await previews.summary(other.previewId);
+      const expiredId = randomUUID();
+      await previews.write(expiredId, targets, {
+        ...summary,
+        previewId: expiredId,
+        preparedAt: new Date(Date.now() - 20 * 60 * 1000).toISOString(),
+        expiresAt: new Date(Date.now() - 60 * 1000).toISOString(),
+      });
       await rejects(
-        updates.previewById(session, other.previewId),
+        updates.previewById(session, expiredId),
         'preview-expired',
         410,
       );
       await rejects(
-        updates.confirm(session, current, other.previewId, {
+        updates.confirm(session, current, expiredId, {
           manifestDigest: other.manifestDigest,
           acknowledged: true,
         }),
@@ -630,6 +729,7 @@ export async function qualifyDeviceUpdates({
     await check(
       'B3 a selection that resolves to no devices gives 422 nothing-selected',
       async () => {
+        const foldersBefore = await previewFolders();
         selections.set(selectionKey, raw({ additions: ['b3-missing'] }));
         await rejects(
           updates.preview(session, current, {
@@ -639,16 +739,10 @@ export async function qualifyDeviceUpdates({
           'nothing-selected',
           422,
         );
-        assert.equal(
-          (
-            await migrator.query(
-              `SELECT count(*)::integer AS count FROM cc.device_update_previews
-               WHERE created_by=$1 AND selected=0`,
-              [actor],
-            )
-          ).rows[0].count,
-          0,
-          'An empty resolution creates no preview.',
+        assert.deepEqual(
+          await previewFolders(),
+          foldersBefore,
+          'An empty resolution creates no preview folder.',
         );
         selections.set(
           selectionKey,
@@ -748,14 +842,15 @@ export async function qualifyDeviceUpdates({
         );
         try {
           await rejects(
-            new DeviceUpdates(
-              database,
-              cache,
-              confirmationsFor(database, recorder.storage),
-            ).confirm(sessionFor(actor, 2), current, other.previewId, {
-              manifestDigest: other.manifestDigest,
-              acknowledged: true,
-            }),
+            updatesFor(database, recorder.storage).confirm(
+              sessionFor(actor, 2),
+              current,
+              other.previewId,
+              {
+                manifestDigest: other.manifestDigest,
+                acknowledged: true,
+              },
+            ),
             'permission-changed',
             409,
           );
@@ -767,10 +862,8 @@ export async function qualifyDeviceUpdates({
           assert.equal(
             (
               await migrator.query(
-                `SELECT count(*)::integer AS count FROM cc.jobs j
-                 JOIN cc.device_update_previews p ON p.job_id=j.job_id
-                 WHERE p.preview_id=$1`,
-                [other.previewId],
+                'SELECT count(*)::integer AS count FROM cc.jobs WHERE job_id=$1',
+                [devicePreviewJobId(other.previewId)],
               )
             ).rows[0].count,
             0,
@@ -795,47 +888,43 @@ export async function qualifyDeviceUpdates({
             { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
           ],
         });
+        const original = await previews.summary(other.previewId);
+        const originalTargets = await targetFile(other.previewId);
+        const changedId = randomUUID();
+        await previews.write(changedId, originalTargets, {
+          ...original,
+          previewId: changedId,
+          actionVersion: 1,
+        });
         const recorder = recordingStorage();
-        await migrator.query(
-          'UPDATE cc.device_update_previews SET action_version=1 WHERE preview_id=$1',
-          [other.previewId],
-        );
-        try {
-          await rejects(
-            new DeviceUpdates(
-              database,
-              cache,
-              confirmationsFor(database, recorder.storage),
-            ).confirm(session, current, other.previewId, {
+        await rejects(
+          updatesFor(database, recorder.storage).confirm(
+            session,
+            current,
+            changedId,
+            {
               manifestDigest: other.manifestDigest,
               acknowledged: true,
-            }),
-            'preview-changed',
-            409,
-          );
-          assert.equal(
-            recorder.stored.length,
-            0,
-            'A changed action version stores no manifest artifact.',
-          );
-          assert.equal(
-            (
-              await migrator.query(
-                `SELECT count(*)::integer AS count FROM cc.jobs j
-                 JOIN cc.device_update_previews p ON p.job_id=j.job_id
-                 WHERE p.preview_id=$1`,
-                [other.previewId],
-              )
-            ).rows[0].count,
-            0,
-            'A changed action version creates no job.',
-          );
-        } finally {
-          await migrator.query(
-            'UPDATE cc.device_update_previews SET action_version=1 WHERE preview_id=$1',
-            [other.previewId],
-          );
-        }
+            },
+          ),
+          'preview-changed',
+          409,
+        );
+        assert.equal(
+          recorder.stored.length,
+          0,
+          'A changed action version stores no manifest artifact.',
+        );
+        assert.equal(
+          (
+            await migrator.query(
+              'SELECT count(*)::integer AS count FROM cc.jobs WHERE job_id=$1',
+              [devicePreviewJobId(changedId)],
+            )
+          ).rows[0].count,
+          0,
+          'A changed action version creates no job.',
+        );
       },
     );
 
@@ -923,7 +1012,9 @@ export async function qualifyDeviceUpdates({
             new JobPlanner(plannerStorage),
             plannerStorage,
             failingStart,
+            previews,
           ),
+          { previews, jobStart: failingStart },
         );
         const before = (
           await migrator.query(
@@ -943,9 +1034,8 @@ export async function qualifyDeviceUpdates({
           await migrator.query(
             `SELECT j.status,(SELECT count(*)::integer FROM cc.job_executions e
               WHERE e.job_id=j.job_id) AS executions
-             FROM cc.jobs j JOIN cc.device_update_previews p ON p.job_id=j.job_id
-             WHERE p.preview_id=$1`,
-            [other.previewId],
+             FROM cc.jobs j WHERE j.job_id=$1`,
+            [devicePreviewJobId(other.previewId)],
           )
         ).rows[0];
         assert.deepEqual(job, { status: 'accepted', executions: 0 });
@@ -1193,6 +1283,7 @@ export async function qualifyDeviceUpdates({
           session: sessionFor(limited, 1, limitedGrants),
           correlationId,
         };
+        const foldersBefore = await previewFolders();
         try {
           await assert.rejects(
             controller.preview(request, {
@@ -1229,15 +1320,10 @@ export async function qualifyDeviceUpdates({
             ],
             'The real audit path writes the actor, correlation, and action.',
           );
-          assert.equal(
-            (
-              await migrator.query(
-                'SELECT count(*)::integer AS count FROM cc.device_update_previews WHERE created_by=$1',
-                [limited],
-              )
-            ).rows[0].count,
-            0,
-            'The refused request creates no preview.',
+          assert.deepEqual(
+            await previewFolders(),
+            foldersBefore,
+            'The refused request creates no preview folder.',
           );
         } finally {
           await migrator.query(
@@ -1265,11 +1351,7 @@ export async function qualifyDeviceUpdates({
           [actor],
         );
         const recorder = recordingStorage();
-        const revoked = new DeviceUpdates(
-          database,
-          cache,
-          confirmationsFor(database, recorder.storage),
-        );
+        const revoked = updatesFor(database, recorder.storage);
         try {
           await rejects(
             revoked.confirm(session, current, other.previewId, {
@@ -1316,14 +1398,15 @@ export async function qualifyDeviceUpdates({
         );
         try {
           await rejects(
-            new DeviceUpdates(
-              database,
-              cache,
-              confirmationsFor(database, recorder.storage),
-            ).confirm(session, current, other.previewId, {
-              manifestDigest: other.manifestDigest,
-              acknowledged: true,
-            }),
+            updatesFor(database, recorder.storage).confirm(
+              session,
+              current,
+              other.previewId,
+              {
+                manifestDigest: other.manifestDigest,
+                acknowledged: true,
+              },
+            ),
             'permission-changed',
             409,
           );
@@ -1335,10 +1418,8 @@ export async function qualifyDeviceUpdates({
           assert.equal(
             (
               await migrator.query(
-                `SELECT count(*)::integer AS count FROM cc.jobs j
-                 JOIN cc.device_update_previews p ON p.job_id=j.job_id
-                 WHERE p.preview_id=$1`,
-                [other.previewId],
+                'SELECT count(*)::integer AS count FROM cc.jobs WHERE job_id=$1',
+                [devicePreviewJobId(other.previewId)],
               )
             ).rows[0].count,
             0,
@@ -1369,16 +1450,8 @@ export async function qualifyDeviceUpdates({
         const left = await connect('cc-app', 'cc-app');
         const right = await connect('cc-app', 'cc-app');
         try {
-          const one = new DeviceUpdates(
-            databaseFor(left),
-            cache,
-            confirmationsFor(databaseFor(left)),
-          );
-          const two = new DeviceUpdates(
-            databaseFor(right),
-            cache,
-            confirmationsFor(databaseFor(right)),
-          );
+          const one = updatesFor(databaseFor(left));
+          const two = updatesFor(databaseFor(right));
           const [first, second] = await Promise.all([
             one.confirm(session, current, other.previewId, {
               manifestDigest: other.manifestDigest,
@@ -1391,12 +1464,14 @@ export async function qualifyDeviceUpdates({
           ]);
           assert.equal(first.receipt.jobId, second.receipt.jobId);
           assert.equal(
+            first.receipt.jobId,
+            devicePreviewJobId(other.previewId),
+          );
+          assert.equal(
             (
               await migrator.query(
-                `SELECT count(*)::integer AS count FROM cc.jobs j
-                 JOIN cc.device_update_previews p ON p.job_id=j.job_id
-                 WHERE p.preview_id=$1`,
-                [other.previewId],
+                'SELECT count(*)::integer AS count FROM cc.jobs WHERE job_id=$1',
+                [devicePreviewJobId(other.previewId)],
               )
             ).rows[0].count,
             1,
@@ -1431,11 +1506,7 @@ export async function qualifyDeviceUpdates({
           const callerPid = (
             await caller.query('SELECT pg_backend_pid() AS pid')
           ).rows[0].pid;
-          pending = new DeviceUpdates(
-            databaseFor(caller),
-            cache,
-            confirmationsFor(databaseFor(caller)),
-          )
+          pending = updatesFor(databaseFor(caller))
             .confirm(session, current, other.previewId, {
               manifestDigest: other.manifestDigest,
               acknowledged: true,
@@ -1463,19 +1534,43 @@ export async function qualifyDeviceUpdates({
             true,
             'The confirmation waits for the global access lock.',
           );
-          const free = await observer
+          assert.equal(
+            (
+              await migrator.query(
+                `SELECT count(*)::integer AS count FROM pg_locks
+                 WHERE pid=$1 AND locktype='advisory' AND NOT granted`,
+                [callerPid],
+              )
+            ).rows[0].count,
+            1,
+            'The confirmation waits on the global advisory lock.',
+          );
+          const jobFree = await observer
+            .query('SELECT 1 FROM cc.jobs WHERE job_id=$1 FOR UPDATE NOWAIT', [
+              devicePreviewJobId(other.previewId),
+            ])
+            .then(
+              () => true,
+              (error) => error.code,
+            );
+          assert.equal(
+            jobFree,
+            true,
+            'The confirmation holds no job row while it waits for the access lock.',
+          );
+          const principalFree = await observer
             .query(
-              'SELECT 1 FROM cc.device_update_previews WHERE preview_id=$1 FOR UPDATE NOWAIT',
-              [other.previewId],
+              'SELECT 1 FROM cc.application_principals WHERE id=$1 FOR UPDATE NOWAIT',
+              [actor],
             )
             .then(
               () => true,
               (error) => error.code,
             );
           assert.equal(
-            free,
+            principalFree,
             true,
-            'The confirmation holds no preview row while it waits.',
+            'The confirmation holds no principal row while it waits.',
           );
           await holder.query('COMMIT');
           const answer = await pending;
@@ -1510,11 +1605,7 @@ export async function qualifyDeviceUpdates({
           const callerPid = (
             await caller.query('SELECT pg_backend_pid() AS pid')
           ).rows[0].pid;
-          pending = new DeviceUpdates(
-            databaseFor(caller),
-            cache,
-            confirmationsFor(databaseFor(caller)),
-          )
+          pending = updatesFor(databaseFor(caller))
             .preview(session, current, {
               ...key,
               changes: [{ field: 'annotatedLocation', mode: 'clear' }],
@@ -1593,6 +1684,7 @@ export async function qualifyDeviceUpdates({
         ]);
         const victimKey = selectionStorageKey(deviceDescriptor, victim, key);
         selections.set(victimKey, raw({ additions: ['b3-a'] }));
+        const foldersBefore = await previewFolders();
         const holder = await connect('cc-migrator', 'cc-app');
         const caller = await connect('cc-app', 'cc-app');
         const observer = await connect('cc-migrator', 'cc-app');
@@ -1614,11 +1706,7 @@ export async function qualifyDeviceUpdates({
           const callerPid = (
             await caller.query('SELECT pg_backend_pid() AS pid')
           ).rows[0].pid;
-          pending = new DeviceUpdates(
-            databaseFor(caller),
-            cache,
-            confirmationsFor(databaseFor(caller)),
-          )
+          pending = updatesFor(databaseFor(caller))
             .preview(sessionFor(victim, 1), current, {
               ...key,
               changes: [{ field: 'annotatedLocation', mode: 'clear' }],
@@ -1665,27 +1753,10 @@ export async function qualifyDeviceUpdates({
             'The preview creation answers with an HTTP error.',
           );
           assert.equal(answer.error.getStatus(), 403);
-          assert.equal(
-            (
-              await migrator.query(
-                'SELECT count(*)::integer AS count FROM cc.device_update_previews WHERE created_by=$1',
-                [victim],
-              )
-            ).rows[0].count,
-            0,
-            'No preview is created for revoked authority.',
-          );
-          assert.equal(
-            (
-              await migrator.query(
-                `SELECT count(*)::integer AS count FROM cc.device_update_preview_targets t
-                 JOIN cc.device_update_previews p ON p.preview_id=t.preview_id
-                 WHERE p.created_by=$1`,
-                [victim],
-              )
-            ).rows[0].count,
-            0,
-            'No target is created for revoked authority.',
+          assert.deepEqual(
+            await previewFolders(),
+            foldersBefore,
+            'No preview folder is created for revoked authority.',
           );
         } finally {
           await holder.query('ROLLBACK').catch(() => undefined);
@@ -1740,29 +1811,23 @@ export async function qualifyDeviceUpdates({
         assert.equal(twoFieldPreview.unchanged, 0);
         assert.equal(twoFieldPreview.excluded, 0);
         assert.equal(twoFieldPreview.fieldChanges, 11);
-        const targets = (
-          await migrator.query(
-            'SELECT count(*)::integer AS count FROM cc.device_update_preview_targets WHERE preview_id=$1',
-            [twoFieldPreview.previewId],
-          )
-        ).rows[0].count;
-        assert.equal(targets, 6, 'One preview target per device.');
-        const rows = (
-          await migrator.query(
-            `SELECT disposition,count(*)::integer AS count
-             FROM cc.device_update_target_fields WHERE preview_id=$1
-             GROUP BY disposition ORDER BY disposition`,
-            [twoFieldPreview.previewId],
-          )
-        ).rows;
+        const frozen = await previews.summary(twoFieldPreview.previewId);
         assert.deepEqual(
-          rows,
-          [
-            { disposition: 'eligible', count: 11 },
-            { disposition: 'unchanged', count: 1 },
-          ],
+          frozen?.targetFiles.map((file) => [
+            file.count,
+            file.eligible,
+            file.unchanged,
+          ]),
+          [[6, 11, 1]],
           'Six devices carry two field rows each, and twelve in total.',
         );
+        const targets = await targetFile(twoFieldPreview.previewId);
+        assert.equal(targets.length, 6, 'One preview target per device.');
+        const fieldCounts = { eligible: 0, unchanged: 0 };
+        for (const target of targets)
+          for (const field of target.fields)
+            fieldCounts[field.disposition] += 1;
+        assert.deepEqual(fieldCounts, { eligible: 11, unchanged: 1 });
       },
     );
 
@@ -1886,42 +1951,39 @@ export async function qualifyDeviceUpdates({
     await check(
       'U6 a version one preview answers 409 preview-changed',
       async () => {
-        const previewId = randomUUID();
-        await migrator.query(
-          `INSERT INTO cc.device_update_previews(preview_id,display_id,customer_id,created_by,
-             permission_version,generation,action,action_version,selected,eligible,unchanged,excluded,
-             field_changes,manifest_digest,expires_at)
-           VALUES($1,cc.job_display_id('PV',nextval('cc.preview_number_pv')),$2,$3,$4,$5,
-             'annotated-location',1,1,1,0,0,1,$6,clock_timestamp()+interval '10 minutes')`,
-          [
-            previewId,
-            customer,
-            actor,
-            session.identity.permissionVersion,
-            generation,
-            'b'.repeat(64),
+        fresh(u6Devices);
+        const other = await updates.preview(session, current, {
+          ...key,
+          changes: [
+            { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
           ],
-        );
-        await migrator.query(
-          `INSERT INTO cc.device_update_changes(preview_id,field,mode,value)
-           VALUES($1,'annotatedLocation','replace','Room 12')`,
-          [previewId],
-        );
+        });
+        const original = await previews.summary(other.previewId);
+        const originalTargets = await targetFile(other.previewId);
+        const versionOneId = randomUUID();
+        await previews.write(versionOneId, originalTargets, {
+          ...original,
+          previewId: versionOneId,
+          actionVersion: 1,
+        });
         await rejects(
-          updates.confirm(session, current, previewId, {
-            manifestDigest: 'b'.repeat(64),
+          updates.confirm(session, current, versionOneId, {
+            manifestDigest: other.manifestDigest,
             acknowledged: true,
           }),
           'preview-changed',
           409,
         );
-        const job = (
-          await migrator.query(
-            'SELECT job_id FROM cc.device_update_previews WHERE preview_id=$1',
-            [previewId],
-          )
-        ).rows[0].job_id;
-        assert.equal(job, null, 'The refused confirmation creates no job.');
+        assert.equal(
+          (
+            await migrator.query(
+              'SELECT count(*)::integer AS count FROM cc.jobs WHERE job_id=$1',
+              [devicePreviewJobId(versionOneId)],
+            )
+          ).rows[0].count,
+          0,
+          'The refused confirmation creates no job.',
+        );
       },
     );
 
@@ -1940,248 +2002,175 @@ export async function qualifyDeviceUpdates({
            removed_at=NULL,last_entity_sync=clock_timestamp()`,
         [customer, id, `SN-${id}`, tag, location, user, notes],
       );
-    const editTarget = (ordinal, deviceId, fields) => ({
-      ordinal,
-      deviceId,
-      serialNumber: `SN-${deviceId}`,
-      orgUnitPath: '/IB4 School',
-      observedAt: null,
-      disposition: fields.some((field) => field.disposition === 'conflict')
-        ? 'conflict'
-        : fields.some((field) => field.disposition === 'eligible')
-          ? 'eligible'
-          : 'unchanged',
-      exclusionReason: null,
-      fields,
-    });
-    const editRow = (
-      field,
-      requestedValue,
-      observedValue,
-      baselineValue,
-      disposition = 'eligible',
-    ) => ({
-      field,
-      requestedValue,
-      observedValue,
-      baselineValue,
-      disposition,
-    });
-    const createEditPreview = async (targets) => {
-      const digest = manifestDigest(targets);
-      const result = (
-        await database.connection.query(
-          `SELECT cc.create_device_update_preview($1::uuid,$2::integer,$3::text,$4::integer,
-            $5::text,$6::jsonb,$7::text,$8::jsonb,$9::integer) AS result`,
-          [
-            session.identity.id,
-            session.identity.permissionVersion,
-            customer,
-            generation,
-            'annotated-location',
-            null,
-            digest,
-            JSON.stringify(targetDocument(targets)),
-            // The preview lifetime that the API requests (15 minutes).
-            15,
-          ],
-        )
-      ).rows[0].result;
-      return { result, digest };
-    };
-    const storedPreview = async (previewId) =>
-      (
-        await migrator.query(
-          'SELECT * FROM cc.device_update_previews WHERE preview_id=$1',
-          [previewId],
-        )
-      ).rows[0];
-
     await check(
       'IB4 an edit list freezes a request and a baseline per device and row',
       async () => {
         await insertEditDevice('ib4-a', { location: 'Old A' });
         await insertEditDevice('ib4-b', { location: 'Old B', tag: 'IB4-OLD' });
-        const targets = [
-          editTarget(0, 'ib4-a', [
-            editRow('annotatedLocation', 'Room A', 'Old A', 'Old A'),
-            editRow('notes', 'Note A', null, null),
-          ]),
-          editTarget(1, 'ib4-b', [
-            editRow('annotatedAssetId', 'IB4-TAG-B', 'IB4-OLD', 'IB4-OLD'),
-            editRow('annotatedLocation', 'Room B', 'Old B', 'Old B'),
-          ]),
-        ];
-        const { result, digest } = await createEditPreview(targets);
-        assert.equal(result.outcome, 'created');
-        const preview = await storedPreview(result.preview.preview_id);
+        const preview = await updates.editPreview(session, current, {
+          edits: [
+            {
+              deviceId: 'ib4-a',
+              field: 'annotatedLocation',
+              mode: 'replace',
+              value: 'Room A',
+              baselineValue: 'Old A',
+            },
+            {
+              deviceId: 'ib4-a',
+              field: 'notes',
+              mode: 'replace',
+              value: 'Note A',
+              baselineValue: null,
+            },
+            {
+              deviceId: 'ib4-b',
+              field: 'annotatedAssetId',
+              mode: 'replace',
+              value: 'IB4-TAG-B',
+              baselineValue: 'IB4-OLD',
+            },
+            {
+              deviceId: 'ib4-b',
+              field: 'annotatedLocation',
+              mode: 'replace',
+              value: 'Room B',
+              baselineValue: 'Old B',
+            },
+          ],
+        });
+        const summary = await previews.summary(preview.previewId);
+        assert.equal(summary?.action, 'annotated-location');
         assert.equal(
-          preview.action_version,
+          summary?.actionVersion,
           3,
           'An update preview runs version 3.',
         );
-        assert.equal(preview.selected, 2);
-        assert.equal(preview.eligible, 2);
-        assert.equal(preview.conflicts, 0);
+        assert.equal(summary?.selected, 2);
+        assert.equal(summary?.eligible, 2);
+        assert.equal(summary?.conflicts, 0);
         assert.equal(
-          preview.field_changes,
+          summary?.fieldChanges,
           4,
           'The count covers eligible rows.',
         );
         assert.equal(
-          preview.manifest_digest,
-          digest,
+          summary?.changes,
+          null,
+          'An edit list stores no selection change row.',
+        );
+        const rows = await targetFile(preview.previewId);
+        assert.equal(
+          preview.manifestDigest,
+          manifestDigest(rows),
           'The preview freezes the digest of its rows.',
+        );
+        assert.deepEqual(
+          rows.map((target) => ({
+            deviceId: target.deviceId,
+            disposition: target.disposition,
+            fields: target.fields,
+          })),
+          [
+            {
+              deviceId: 'ib4-a',
+              disposition: 'eligible',
+              fields: [
+                {
+                  field: 'annotatedLocation',
+                  requestedValue: 'Room A',
+                  observedValue: 'Old A',
+                  baselineValue: 'Old A',
+                  disposition: 'eligible',
+                },
+                {
+                  field: 'notes',
+                  requestedValue: 'Note A',
+                  observedValue: null,
+                  baselineValue: null,
+                  disposition: 'eligible',
+                },
+              ],
+            },
+            {
+              deviceId: 'ib4-b',
+              disposition: 'eligible',
+              fields: [
+                {
+                  field: 'annotatedLocation',
+                  requestedValue: 'Room B',
+                  observedValue: 'Old B',
+                  baselineValue: 'Old B',
+                  disposition: 'eligible',
+                },
+                {
+                  field: 'annotatedAssetId',
+                  requestedValue: 'IB4-TAG-B',
+                  observedValue: 'IB4-OLD',
+                  baselineValue: 'IB4-OLD',
+                  disposition: 'eligible',
+                },
+              ],
+            },
+          ],
+        );
+        assert.ok(
+          rows.every((target) => typeof target.observedAt === 'string'),
         );
         assert.equal(
           (
             await migrator.query(
               'SELECT count(*)::integer AS count FROM cc.device_update_changes WHERE preview_id=$1',
-              [preview.preview_id],
+              [preview.previewId],
             )
           ).rows[0].count,
           0,
-          'An edit list stores no selection change row.',
+          'An edit list writes no PostgreSQL preview row.',
         );
-        const rows = (
-          await migrator.query(
-            `SELECT t.device_id,f.field,f.requested_value,f.observed_value,f.baseline_value,f.disposition
-             FROM cc.device_update_target_fields f
-             JOIN cc.device_update_preview_targets t
-               ON t.preview_id=f.preview_id AND t.ordinal=f.ordinal
-             WHERE f.preview_id=$1
-             ORDER BY t.ordinal,array_position(ARRAY['annotatedLocation','annotatedAssetId',
-               'annotatedUser','notes','orgUnitPath']::text[],f.field)`,
-            [preview.preview_id],
-          )
-        ).rows;
-        assert.deepEqual(rows, [
-          {
-            device_id: 'ib4-a',
-            field: 'annotatedLocation',
-            requested_value: 'Room A',
-            observed_value: 'Old A',
-            baseline_value: 'Old A',
-            disposition: 'eligible',
-          },
-          {
-            device_id: 'ib4-a',
-            field: 'notes',
-            requested_value: 'Note A',
-            observed_value: null,
-            baseline_value: null,
-            disposition: 'eligible',
-          },
-          {
-            device_id: 'ib4-b',
-            field: 'annotatedLocation',
-            requested_value: 'Room B',
-            observed_value: 'Old B',
-            baseline_value: 'Old B',
-            disposition: 'eligible',
-          },
-          {
-            device_id: 'ib4-b',
-            field: 'annotatedAssetId',
-            requested_value: 'IB4-TAG-B',
-            observed_value: 'IB4-OLD',
-            baseline_value: 'IB4-OLD',
-            disposition: 'eligible',
-          },
-        ]);
-        // The manifest adds the field rows and their values to every target.
-        const manifest = (
-          await database.connection.query(
-            'SELECT cc.read_device_update_preview_manifest($1::uuid,$2::integer,$3::text,$4::uuid) AS result',
-            [
-              session.identity.id,
-              session.identity.permissionVersion,
-              customer,
-              preview.preview_id,
-            ],
-          )
-        ).rows[0].result;
-        assert.equal(manifest.outcome, 'manifest');
-        assert.equal(manifest.manifest.preview.conflicts, 0);
-        assert.deepEqual(manifest.manifest.targets[0].fields, [
-          {
-            field: 'annotatedLocation',
-            requestedValue: 'Room A',
-            observedValue: 'Old A',
-            baselineValue: 'Old A',
-            disposition: 'eligible',
-          },
-          {
-            field: 'notes',
-            requestedValue: 'Note A',
-            observedValue: null,
-            baselineValue: null,
-            disposition: 'eligible',
-          },
-        ]);
       },
     );
 
     await check(
       'IB4 a conflict preview answers preview-conflict and creates no job',
       async () => {
-        await insertEditDevice('ib4-c', { location: 'Old C' });
-        const targets = [
-          editTarget(0, 'ib4-c', [
-            // Google holds a value that differs from both the baseline and the request.
-            editRow(
-              'annotatedLocation',
-              'Room C',
-              'Someone else',
-              'Old C',
-              'conflict',
-            ),
-          ]),
-        ];
-        const { result, digest } = await createEditPreview(targets);
-        assert.equal(result.outcome, 'created');
-        const preview = await storedPreview(result.preview.preview_id);
+        await insertEditDevice('ib4-c', { location: 'Someone else' });
+        const preview = await updates.editPreview(session, current, {
+          edits: [
+            {
+              deviceId: 'ib4-c',
+              field: 'annotatedLocation',
+              mode: 'replace',
+              value: 'Room C',
+              baselineValue: 'Old C',
+            },
+          ],
+        });
         assert.equal(preview.conflicts, 1);
         assert.equal(preview.eligible, 0);
         assert.equal(preview.selected, 1);
-        // The manifest answers the conflict before the route stores an artifact.
-        const manifest = (
-          await database.connection.query(
-            'SELECT cc.read_device_update_preview_manifest($1::uuid,$2::integer,$3::text,$4::uuid) AS result',
-            [
-              session.identity.id,
-              session.identity.permissionVersion,
-              customer,
-              preview.preview_id,
-            ],
-          )
-        ).rows[0].result;
-        assert.deepEqual(manifest, { outcome: 'preview-conflict' });
         const recorder = recordingStorage();
         await rejects(
-          new DeviceUpdates(
-            database,
-            cache,
-            confirmationsFor(database, recorder.storage),
-          ).confirm(session, current, preview.preview_id, {
-            manifestDigest: digest,
-            acknowledged: true,
-          }),
+          updatesFor(database, recorder.storage).confirm(
+            session,
+            current,
+            preview.previewId,
+            {
+              manifestDigest: preview.manifestDigest,
+              acknowledged: true,
+            },
+          ),
           'preview-conflict',
           409,
         );
-        const after = await storedPreview(preview.preview_id);
-        assert.equal(after.job_id, null, 'A conflict preview creates no job.');
         assert.equal(
           (
             await migrator.query(
-              `SELECT count(*)::integer AS count FROM cc.jobs j
-               JOIN cc.device_update_previews p ON p.job_id=j.job_id
-               WHERE p.preview_id=$1`,
-              [preview.preview_id],
+              'SELECT count(*)::integer AS count FROM cc.jobs WHERE job_id=$1',
+              [devicePreviewJobId(preview.previewId)],
             )
           ).rows[0].count,
           0,
+          'A conflict preview creates no job.',
         );
         assert.equal(
           recorder.stored.length,
@@ -2195,62 +2184,59 @@ export async function qualifyDeviceUpdates({
       'IB4 a version two preview answers 409 preview-changed',
       async () => {
         await insertEditDevice('ib4-d', { location: 'Old D' });
-        const targets = [
-          editTarget(0, 'ib4-d', [
-            editRow('annotatedLocation', 'Room D', 'Old D', 'Old D'),
-          ]),
-        ];
-        const { result, digest } = await createEditPreview(targets);
-        const preview = await storedPreview(result.preview.preview_id);
-        await migrator.query(
-          'UPDATE cc.device_update_previews SET action_version=2 WHERE preview_id=$1',
-          [preview.preview_id],
-        );
-        try {
-          const recorder = recordingStorage();
-          await rejects(
-            new DeviceUpdates(
-              database,
-              cache,
-              confirmationsFor(database, recorder.storage),
-            ).confirm(session, current, preview.preview_id, {
-              manifestDigest: digest,
+        const preview = await updates.editPreview(session, current, {
+          edits: [
+            {
+              deviceId: 'ib4-d',
+              field: 'annotatedLocation',
+              mode: 'replace',
+              value: 'Room D',
+              baselineValue: 'Old D',
+            },
+          ],
+        });
+        const original = await previews.summary(preview.previewId);
+        const originalTargets = await targetFile(preview.previewId);
+        const versionTwoId = randomUUID();
+        await previews.write(versionTwoId, originalTargets, {
+          ...original,
+          previewId: versionTwoId,
+          actionVersion: 2,
+        });
+        const recorder = recordingStorage();
+        await rejects(
+          updatesFor(database, recorder.storage).confirm(
+            session,
+            current,
+            versionTwoId,
+            {
+              manifestDigest: preview.manifestDigest,
               acknowledged: true,
-            }),
-            'preview-changed',
-            409,
-          );
-          assert.equal(
-            recorder.stored.length,
-            0,
-            'A version two preview stores no artifact.',
-          );
-          assert.equal(
-            (await storedPreview(preview.preview_id)).job_id,
-            null,
-            'A version two preview creates no job.',
-          );
-        } finally {
-          await migrator.query(
-            'UPDATE cc.device_update_previews SET action_version=3 WHERE preview_id=$1',
-            [preview.preview_id],
-          );
-        }
+            },
+          ),
+          'preview-changed',
+          409,
+        );
+        assert.equal(
+          recorder.stored.length,
+          0,
+          'A version two preview stores no artifact.',
+        );
+        assert.equal(
+          (
+            await migrator.query(
+              'SELECT count(*)::integer AS count FROM cc.jobs WHERE job_id=$1',
+              [devicePreviewJobId(versionTwoId)],
+            )
+          ).rows[0].count,
+          0,
+          'A version two preview creates no job.',
+        );
       },
     );
 
     // IB5 (addendum section 6): the duplicate Asset tag warning reads the frozen targets and the
     // inventory through the devices_asset index, and it never blocks the save.
-    const freshRows = async (ids) =>
-      (
-        await database.connection.query(
-          `SELECT device_id,serial_number,org_unit_path,asset_tag,annotated_location,
-             annotated_user,notes,removed_at,last_entity_sync
-           FROM cc.devices WHERE customer_id=$1 AND device_id=ANY($2::text[])
-           ORDER BY device_id`,
-          [customer, ids],
-        )
-      ).rows;
     const editAsset = (deviceId, value, baselineValue) => ({
       deviceId,
       field: 'annotatedAssetId',
@@ -2264,12 +2250,9 @@ export async function qualifyDeviceUpdates({
       async () => {
         await insertEditDevice('ib5-a', { tag: 'IB5-A' });
         await insertEditDevice('ib5-b', { tag: 'IB5-DUP' });
-        const preview = await updates.editPreview(
-          session,
-          current,
-          { edits: [editAsset('ib5-a', 'IB5-DUP', 'IB5-A')] },
-          await freshRows(['ib5-a']),
-        );
+        const preview = await updates.editPreview(session, current, {
+          edits: [editAsset('ib5-a', 'IB5-DUP', 'IB5-A')],
+        });
         assert.equal(preview.eligible, 1);
         const page = await updates.targets(
           session,
@@ -2293,17 +2276,12 @@ export async function qualifyDeviceUpdates({
     await check('IB5 a swap of two Asset tags names none', async () => {
       await insertEditDevice('ib5-c', { tag: 'IB5-C' });
       await insertEditDevice('ib5-d', { tag: 'IB5-D' });
-      const preview = await updates.editPreview(
-        session,
-        current,
-        {
-          edits: [
-            editAsset('ib5-c', 'IB5-D', 'IB5-C'),
-            editAsset('ib5-d', 'IB5-C', 'IB5-D'),
-          ],
-        },
-        await freshRows(['ib5-c', 'ib5-d']),
-      );
+      const preview = await updates.editPreview(session, current, {
+        edits: [
+          editAsset('ib5-c', 'IB5-D', 'IB5-C'),
+          editAsset('ib5-d', 'IB5-C', 'IB5-D'),
+        ],
+      });
       const page = await updates.targets(
         session,
         preview.previewId,
@@ -2329,17 +2307,12 @@ export async function qualifyDeviceUpdates({
       async () => {
         await insertEditDevice('ib5-e', { tag: 'IB5-E' });
         await insertEditDevice('ib5-f', { tag: 'IB5-SHARED' });
-        const preview = await updates.editPreview(
-          session,
-          current,
-          {
-            edits: [
-              editAsset('ib5-e', 'IB5-SHARED', 'IB5-E'),
-              editAsset('ib5-f', 'IB5-OTHER', 'IB5-SHARED'),
-            ],
-          },
-          await freshRows(['ib5-e', 'ib5-f']),
-        );
+        const preview = await updates.editPreview(session, current, {
+          edits: [
+            editAsset('ib5-e', 'IB5-SHARED', 'IB5-E'),
+            editAsset('ib5-f', 'IB5-OTHER', 'IB5-SHARED'),
+          ],
+        });
         const page = await updates.targets(
           session,
           preview.previewId,

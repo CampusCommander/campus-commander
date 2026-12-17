@@ -96,6 +96,7 @@ const preview = (options: {
   excluded: (options.selected ?? selected) - options.eligible,
   oldestObservedAt: '2026-10-21T10:00:00.000Z',
   stale: false,
+  refreshJobId: null,
   preparedAt: '2026-10-21T12:00:00.000Z',
   expiresAt: '2026-10-21T12:15:00.000Z',
   manifestDigest: 'a'.repeat(64),

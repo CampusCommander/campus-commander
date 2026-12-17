@@ -20,7 +20,6 @@ import { DatabaseService } from '../database/database.service';
 import { DirectorySync, readOrgUnitCache } from '../jobs/directory-sync';
 import { JobStart } from '../jobs/job-start';
 import { requireDeviceUpdateActions } from './device-updates-actions';
-import { DeviceFreshReadService } from './device-fresh-read.service';
 import { DeviceOrgUnitTreeRoute } from './device-org-unit-tree';
 import { editPreviewInput, previewInput } from './device-updates';
 import { DeviceUpdatesService } from './device-updates.service';
@@ -49,14 +48,12 @@ export class DeviceUpdatesController {
   private readonly auth: AuthService;
   private readonly writeAccess: DeviceWriteAccessRoutes;
   private readonly orgUnits: DeviceOrgUnitTreeRoute;
-  private readonly freshRead: DeviceFreshReadService;
 
   constructor(
     devices: DevicesService,
     updates: DeviceUpdatesService,
     auth: AuthService,
     access: DeviceWriteAccessService,
-    freshRead: DeviceFreshReadService,
     database: DatabaseService,
     cache: CacheService,
     jobStart: JobStart,
@@ -87,7 +84,6 @@ export class DeviceUpdatesController {
       startStale: (session, customerId, correlationId) =>
         directory.startStale(session, customerId, correlationId),
     });
-    this.freshRead = freshRead;
   }
 
   /** Resolve the connected customer, then require the read and both write actions for it. */
@@ -129,13 +125,18 @@ export class DeviceUpdatesController {
     const current = await this.current(request);
     if (!current)
       throw new ConflictException({ reason: 'connection-required' });
-    return this.updates.preview(request.session, current, input);
+    return this.updates.preview(
+      request.session,
+      current,
+      input,
+      request.correlationId,
+    );
   }
 
   /**
-   * One edit list, read fresh from Google first (addendum section 4). The read stores its rows in
-   * Postgres, and the compare reads them back. A failed read creates no preview, so the draft stays
-   * with the client.
+   * One edit list, compared with the EntityCache rows (design 7.3 and 8). The read is a stored
+   * read: a stale eligible target is flagged stale and starts a background `deviceSync` job. No
+   * Google read runs here, so a failed preview leaves the draft with the client.
    */
   @Post('edit-previews')
   async editPreview(
@@ -146,12 +147,12 @@ export class DeviceUpdatesController {
     const current = await this.current(request);
     if (!current)
       throw new ConflictException({ reason: 'connection-required' });
-    const read = await this.freshRead.read(
+    return this.updates.editPreview(
       request.session,
       current,
-      input.edits.map((edit) => edit.deviceId),
+      input,
+      request.correlationId,
     );
-    return this.updates.editPreview(request.session, current, input, read.rows);
   }
 
   @Get('previews/:previewId')
