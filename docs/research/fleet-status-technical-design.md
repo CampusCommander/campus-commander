@@ -65,7 +65,7 @@ The answers fix the slices of section 15. The approval covers the 9 screens. Nei
 | B16      | Entity cache D4: a read dispatches every stale ID in the result set.                                            | `ec:53-57`                                                        |
 | B18      | Entity cache D15: a failed sync keeps every row. Freshness only advances.                                       | `ec:142-144`                                                      |
 | B19      | "Reports" names the device report export.                                                                       | `docs/workflows/batch-update-export-import.md:264`                |
-| B20, B21 | G05 leaves the landing page and the navigation order open. Agents never invent navigation defaults.             | `docs/workflow-gaps.md:58`, `docs/README.md:103`, `AGENTS.md:10`  |
+| B20, B21 | G05 leaves the landing page and the navigation order open. Agents never invent navigation defaults.             | `docs/workflow-gaps.md:58`, `docs/README.md:104`, `AGENTS.md:10`  |
 | B22      | Prefer horizontal tabs. Minimize scrolling below the initial viewport.                                          | `docs/ui/rules.md:182`, `:186`                                    |
 | B23      | Distinguish observation, contact, telemetry, and write times. Show relative time with the exact time on demand. | `docs/ui/rules.md:85-87`                                          |
 
