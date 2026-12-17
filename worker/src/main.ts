@@ -12,7 +12,6 @@ import {
   handleDeviceUpdateReconcileDispatch,
   handleJobBatchDispatch,
   handleJobStepDispatch,
-  handleDeviceImportDispatch,
   readDispatchSecret,
 } from './dispatch';
 import { GoogleWorker } from './google-connection';
@@ -105,15 +104,6 @@ async function routeRequest(
       response,
       { secret: dispatchSecret, signal: stopping.signal },
       jobSteps,
-    )
-  )
-    return;
-  if (
-    await handleDeviceImportDispatch(
-      request,
-      response,
-      { secret: dispatchSecret, signal: stopping.signal },
-      google,
     )
   )
     return;

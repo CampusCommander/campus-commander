@@ -8,6 +8,7 @@ import {
 } from '@nestjs/common';
 import { z } from 'zod';
 import {
+  deviceImportModeSchema,
   isAuthorized,
   jobAttributeRowsPageSchema,
   jobCancelRefusalSchema,
@@ -50,6 +51,7 @@ import { wireValue } from '../users/user-attribute-previews';
 import { createJobFileStore, type JobFileStore } from '@campus/job-files';
 import {
   attachExecutionExportPurposes as loadExecutionExportPurposes,
+  attachExecutionImportFacts as loadExecutionImportFacts,
   attachExecutionSteps as loadExecutionSteps,
   JOB_TYPE_READS,
   TERMINAL_EXECUTION_STATUSES,
@@ -59,6 +61,8 @@ import {
   readExecutionExportFile,
   readExecutionExportOptions,
   type ExecutionExportFile,
+  type ExecutionImportOutputs,
+  type ExecutionImportSource,
   type ExecutionStepState,
   type JobTypeRead,
 } from './job-execution-reads';
@@ -617,6 +621,7 @@ function progressOf(
 export function executionJobSummary(
   row: Record<string, unknown>,
   reads: Readonly<Record<string, JobTypeRead>> = JOB_TYPE_READS,
+  now: number = Date.now(),
 ): JobSummary {
   const type = row['type'] == null ? null : String(row['type']);
   const status = String(row['execution_status'] ?? 'accepted') as JobStatus;
@@ -669,16 +674,21 @@ export function executionJobSummary(
             ? null
             : String(row['execution_current_step']),
         steps,
+        sourceType:
+          row['import_source_type'] == null
+            ? null
+            : String(row['import_source_type']),
       },
       reads,
     ),
-    // A new-model job holds no export or import detail row. The export purpose comes from its
-    // jobConfig, which the read attaches as the row's `export_purpose` (review R6).
+    // A new-model job holds no export or import detail row. The export purpose and the import
+    // facts come from its job files, which the read attaches as `export_purpose` and
+    // `import_outputs` (review R6, slice 9b scope item 8).
     exportSummary:
       row['export_purpose'] == null
         ? null
         : { purpose: row['export_purpose'] as JobExportPurpose },
-    importSummary: null,
+    importSummary: executionImportSummaryOf(row, status, now),
     failure: (row['execution_failure'] as JobSummary['failure']) ?? null,
     cancelRequest:
       cancelAt == null
@@ -693,13 +703,149 @@ export function executionJobSummary(
   });
 }
 
+/** The plan object that `cc.read_import_job` answers for a finished validation execution. */
+const importPlanReadSchema = z.object({
+  planId: z.uuid(),
+  revision: z.number().int().min(1),
+  state: z.string(),
+  expiresAt: z.unknown(),
+  changedBy: z.uuid().nullable(),
+  changedByDisplayName: z.string().nullable(),
+  changedAt: z.unknown(),
+});
+
+/**
+ * The source block of one new-model validation job detail (review R4). The jobConfig names the
+ * source; the outputs answer the row facts and the refusal text. A running job keeps zero rows.
+ */
+function executionImportSourceOf(
+  row: Record<string, unknown>,
+): JobDetail['importSource'] {
+  if (row['type'] !== 'deviceImportValidate') return null;
+  const source = row['import_source'] as
+    | ExecutionImportSource
+    | null
+    | undefined;
+  const outputs = row['import_outputs'] as
+    | ExecutionImportOutputs
+    | null
+    | undefined;
+  const name = source?.name ?? outputs?.source.name ?? null;
+  if (name === null) return null;
+  const counts = outputs?.counts;
+  const rowsRead = counts?.rows ?? 0;
+  const unchanged = counts?.unchanged ?? 0;
+  const sourceType =
+    source?.type ??
+    ('csv' as NonNullable<JobDetail['importSource']>['sourceType']);
+  return {
+    name,
+    sourceType: sourceType as NonNullable<
+      JobDetail['importSource']
+    >['sourceType'],
+    sizeBytes: source?.sizeBytes ?? outputs?.source.sizeBytes ?? 0,
+    rowsRead,
+    candidateRows: Math.max(0, rowsRead - unchanged),
+    tabTitle: source?.tabTitle ?? null,
+    refusalText: outputs?.refusal?.text ?? null,
+  };
+}
+
+/**
+ * The plan block of one new-model validation job detail (review R4 and ruling 4). The plan exists
+ * only when the execution ended completed or completed-with-errors with a proposed row. Its
+ * identity, revision, expiry, and change metadata come from `cc.read_import_job`.
+ */
+function executionImportPlanOf(
+  row: Record<string, unknown>,
+  now: number,
+): JobDetail['plan'] {
+  const parsed = importPlanReadSchema.safeParse(row['import_plan']);
+  if (!parsed.success) return null;
+  const outputs = row['import_outputs'] as
+    | ExecutionImportOutputs
+    | null
+    | undefined;
+  if (
+    outputs === null ||
+    outputs === undefined ||
+    outputs.counts.proposed === 0
+  )
+    return null;
+  const plan = parsed.data;
+  const expiresAt = measuredAt(plan.expiresAt);
+  const state: 'open' | 'expired' | 'cancelled' | 'executed' =
+    plan.state === 'cancelled' || plan.state === 'executed'
+      ? plan.state
+      : Date.parse(expiresAt) <= now
+        ? 'expired'
+        : 'open';
+  return {
+    planId: plan.planId,
+    revision: plan.revision,
+    state,
+    expiresAt,
+    changedBy:
+      plan.changedBy === null
+        ? null
+        : {
+            id: plan.changedBy,
+            displayName: plan.changedByDisplayName ?? '',
+          },
+    changedAt: measuredAtOrNull(plan.changedAt),
+  };
+}
+
+/**
+ * The import summary of a new-model validation job (slice 9b scope item 8). The mode is the job's
+ * stored action; the counts and the refusal code come from the `outputs` block of its results
+ * file. The plan exists only after a completed execution with a proposed row (ruling 4).
+ */
+function executionImportSummaryOf(
+  row: Record<string, unknown>,
+  status: JobStatus,
+  now: number,
+): JobImportSummary | null {
+  if (row['type'] !== 'deviceImportValidate') return null;
+  const outputs =
+    row['import_outputs'] == null
+      ? null
+      : (row['import_outputs'] as ExecutionImportOutputs);
+  const finished = status === 'completed' || status === 'completed-with-errors';
+  let planState: JobImportSummary['planState'] = null;
+  const proposed = outputs?.counts.proposed ?? 0;
+  if (finished && proposed > 0) {
+    const stored = row['import_plan_state'];
+    if (
+      stored === 'cancelled' ||
+      stored === 'executed' ||
+      stored === 'expired'
+    ) {
+      planState = stored;
+    } else {
+      const finishedAt = row['execution_finished_at'];
+      const expired =
+        finishedAt != null &&
+        Date.parse(measuredAt(finishedAt)) + 60 * 60 * 1000 <= now;
+      planState = expired ? 'expired' : 'open';
+    }
+  }
+  return {
+    mode: deviceImportModeSchema.parse(row['action']),
+    planState,
+    proposed,
+    rejected: outputs?.counts.rejected ?? 0,
+    refusal: outputs?.refusal?.code ?? null,
+  };
+}
+
 /** One job header row as a summary of section 2.5. A new-model row takes its own branch. */
 export function jobSummary(
   row: Record<string, unknown>,
   now: number = Date.now(),
 ): JobSummary {
   if (row['type'] !== null && row['type'] !== undefined)
-    return executionJobSummary(row);
+    return executionJobSummary(row, JOB_TYPE_READS, now);
   return pipelineJobSummary(row, now);
 }
 
@@ -1325,6 +1471,7 @@ export class Jobs {
     const page = rows.slice(0, pageSize);
     await this.attachExecutionSteps(actor, customerId, page);
     await this.attachExportPurposes(page);
+    await this.attachImportFacts(page, actor, customerId);
     // One clock read gives every row of the page one plan-expiry decision.
     const now = Date.now();
     return jobListSchema.parse({
@@ -1408,6 +1555,7 @@ export class Jobs {
     if (row !== undefined) {
       await this.attachExecutionSteps(this.actor(session), customerId, [row]);
       await this.attachExportPurposes([row]);
+      await this.attachImportFacts([row], this.actor(session), customerId);
     }
     return row;
   }
@@ -1527,37 +1675,41 @@ export class Jobs {
                   ? null
                   : `https://docs.google.com/spreadsheets/d/${String(job['spreadsheet_id'])}/edit`,
             },
-      // The source of a validation job (design sections 1 and 7). A Drive source names its type,
-      // and a Sheet adds the title of its chosen tab.
+      // The source of a validation job (design sections 1 and 7). A new-model job reads jobConfig
+      // and the outputs (review R4); an old-model job keeps its detail columns.
       importSource:
-        job['source_name'] == null
-          ? null
-          : {
-              name: job['source_name'],
-              sourceType: job['source_type'],
-              sizeBytes: counted(job['source_size_bytes']),
-              rowsRead: counted(job['rows_read']),
-              candidateRows: counted(job['candidate_rows']),
-              tabTitle: (job['source_tab_title'] as string | null) ?? null,
-              refusalText: (job['refusal_text'] as string | null) ?? null,
-            },
+        job['type'] === 'deviceImportValidate'
+          ? executionImportSourceOf(job)
+          : job['source_name'] == null
+            ? null
+            : {
+                name: job['source_name'],
+                sourceType: job['source_type'],
+                sizeBytes: counted(job['source_size_bytes']),
+                rowsRead: counted(job['rows_read']),
+                candidateRows: counted(job['candidate_rows']),
+                tabTitle: (job['source_tab_title'] as string | null) ?? null,
+                refusalText: (job['refusal_text'] as string | null) ?? null,
+              },
       plan:
-        job['plan_id'] == null || planState === null
-          ? null
-          : {
-              planId: job['plan_id'],
-              revision: Number(job['plan_revision']),
-              state: planState,
-              expiresAt: measuredAt(job['plan_expires_at']),
-              changedBy:
-                job['plan_changed_by'] == null
-                  ? null
-                  : {
-                      id: job['plan_changed_by'],
-                      displayName: job['plan_changed_by_name'],
-                    },
-              changedAt: measuredAtOrNull(job['plan_changed_at']),
-            },
+        job['type'] === 'deviceImportValidate'
+          ? executionImportPlanOf(job, now)
+          : job['plan_id'] == null || planState === null
+            ? null
+            : {
+                planId: job['plan_id'],
+                revision: Number(job['plan_revision']),
+                state: planState,
+                expiresAt: measuredAt(job['plan_expires_at']),
+                changedBy:
+                  job['plan_changed_by'] == null
+                    ? null
+                    : {
+                        id: job['plan_changed_by'],
+                        displayName: job['plan_changed_by_name'],
+                      },
+                changedAt: measuredAtOrNull(job['plan_changed_at']),
+              },
       importDisplayId: job['import_display_id'] ?? null,
       planJobs:
         planJobs === null ? null : planJobs.map((row) => jobSummary(row, now)),
@@ -1626,6 +1778,65 @@ export class Jobs {
       await loadExecutionExportPurposes(await this.store(this.location), rows);
     } catch {
       // A row without purpose keeps a null export summary in this answer.
+    }
+  }
+
+  /**
+   * Attach the source type and terminal outputs of each new-model validation row of one answer
+   * (slice 9b scope item 8). The list, the header, and the activity panel call it before they map
+   * a row. A storage fault leaves the import facts absent, because the answers still open.
+   */
+  async attachImportFacts(
+    rows: Record<string, unknown>[],
+    actor?: [string, number],
+    customerId?: string,
+  ): Promise<void> {
+    const imports = rows.filter(
+      (row) => row['type'] === 'deviceImportValidate',
+    );
+    if (imports.length === 0) return;
+    try {
+      await loadExecutionImportFacts(await this.store(this.location), rows);
+    } catch {
+      // A row without import facts keeps the zero summary in this answer.
+    }
+    if (!actor || !customerId) return;
+    for (const row of imports) {
+      const displayId = row['display_id'];
+      if (typeof displayId !== 'string') continue;
+      try {
+        const result = (
+          await this.rows('SELECT cc.read_import_job($1,$2,$3,$4) AS result', [
+            actor[0],
+            actor[1],
+            customerId,
+            displayId,
+          ])
+        )[0]?.['result'] as { plan?: unknown } | null | undefined;
+        const outputs = row['import_outputs'] as
+          | ExecutionImportOutputs
+          | null
+          | undefined;
+        const plan = result?.plan;
+        const planState =
+          plan !== null &&
+          typeof plan === 'object' &&
+          'state' in plan &&
+          typeof (plan as { state?: unknown }).state === 'string'
+            ? (plan as { state: string }).state
+            : null;
+        if (
+          planState !== null &&
+          outputs !== null &&
+          outputs !== undefined &&
+          outputs.counts.proposed > 0
+        ) {
+          row['import_plan_state'] = planState;
+          if (row['type'] === 'deviceImportValidate') row['import_plan'] = plan;
+        }
+      } catch {
+        // A row without a plan state keeps the plan absent in this answer.
+      }
     }
   }
 
