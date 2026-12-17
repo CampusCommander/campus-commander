@@ -274,6 +274,8 @@ export class DeviceUpdateSheet {
   private readonly frozenSelection = signal<string | null>(null);
   /** Late answers for an earlier open or preview are dropped. */
   private generation = 0;
+  /** A destroyed component drops every pending replacement and stops its follower. */
+  private destroyed = false;
 
   protected readonly modal = computed(() => this.width() < 600);
   protected readonly SELECTION_CHANGED_NOTE = SELECTION_CHANGED_NOTE;
@@ -759,9 +761,15 @@ export class DeviceUpdateSheet {
 
   constructor() {
     globalThis.addEventListener?.('resize', this.resize);
-    this.destroyRef.onDestroy(() =>
-      globalThis.removeEventListener?.('resize', this.resize),
-    );
+    this.destroyRef.onDestroy(() => {
+      globalThis.removeEventListener?.('resize', this.resize);
+      this.destroyed = true;
+      this.generation++;
+      this.previewInput = null;
+      this.followedPreviewId = null;
+      this.replacementPreviewId = null;
+      this.refreshes.stop();
+    });
     effect(() => {
       if (!this.open()) return;
       untracked(() => this.start());
@@ -1295,23 +1303,21 @@ export class DeviceUpdateSheet {
     });
   }
   private async replacePreview(shown: DeviceUpdatePreview): Promise<void> {
-    if (!this.open() || this.step() !== 'review' || this.submitted()) return;
-    if (this.preview()?.previewId !== shown.previewId) return;
-    if (this.selectionChanged()) return;
+    if (!this.canReplace(shown)) return;
+    const generation = this.generation;
     const input = this.previewInput;
     if (!input) return;
     const preparation =
       input.kind === 'selection'
         ? await this.confirmations.preparePreview(input.changes)
         : await this.confirmations.prepareEdits(input.edits);
+    if (generation !== this.generation || !this.canReplace(shown)) return;
     if (preparation.kind !== 'preview') return;
     const preview = preparation.preview;
     const targets = await this.flow.readTargets(preview.previewId);
+    if (generation !== this.generation || !this.canReplace(shown)) return;
     if (!targets.ok) return;
     if (preview.selected > 0 && targets.value.length === 0) return;
-    if (!this.open() || this.step() !== 'review' || this.submitted()) return;
-    if (this.preview()?.previewId !== shown.previewId) return;
-    if (this.selectionChanged()) return;
     this.replacementPreviewId = preview.previewId;
     this.preview.set(preview);
     this.targets.set(targets.value);
@@ -1322,6 +1328,18 @@ export class DeviceUpdateSheet {
     this.status.set('ready');
     this.refreshes.stop();
     this.followedPreviewId = null;
+  }
+
+  /** True while the sheet still shows this preview, before confirmation starts. */
+  private canReplace(shown: DeviceUpdatePreview): boolean {
+    return (
+      !this.destroyed &&
+      this.open() &&
+      this.step() === 'review' &&
+      !this.submitted() &&
+      this.preview()?.previewId === shown.previewId &&
+      !this.selectionChanged()
+    );
   }
 
   /** POST the digest and the acknowledgment. A duplicate answer opens the receipt. */
@@ -1606,6 +1624,7 @@ export class DeviceUpdateSheet {
     }
     this.preview.set(summary.value);
     this.targets.set(targets.value);
+    if (this.step() === 'review') this.watchPreview(summary.value);
     // An edit-list answer that Google already holds keeps its Review; it has no job. A grid
     // row already left the draft (B2). A single-device field waits for a new value.
     const unchangedOnly =
@@ -1615,7 +1634,6 @@ export class DeviceUpdateSheet {
       return;
     }
     this.status.set('ready');
-    if (this.step() === 'review') this.watchPreview(summary.value);
   }
 
   /** Re-read the preview and targets of the Confirm step. */

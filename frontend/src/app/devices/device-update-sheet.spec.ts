@@ -3979,6 +3979,25 @@ function refreshAnswers(state: RefreshAnswers): RequestHandler {
   };
 }
 
+/** Deliver one refresh event and wait for the resulting reads without rendering. */
+async function deliverRefreshJob(
+  sources: readonly FakeRefreshSource[],
+  jobId: string,
+  displayId: string,
+): Promise<void> {
+  for (const source of sources) {
+    source.emit('job-changed', {
+      type: 'job-changed',
+      jobId,
+      displayId,
+      revision: 2,
+      requestedBy: principal,
+    });
+  }
+  for (let index = 0; index < 4; index++)
+    await new Promise((resolve) => setTimeout(resolve));
+}
+
 it('replaces a stale selection preview once when its refresh job completes', async () => {
   const state: RefreshAnswers = {
     previews: [staleSelectionPreview, freshSelectionPreview],
@@ -4372,3 +4391,78 @@ it('opens Review for a stale one-change grid save and keeps a fresh replacement 
 function bodyOf(body: unknown): unknown {
   return JSON.parse(JSON.stringify(body));
 }
+
+it('stops following the refresh job when the sheet is destroyed (ruling 2)', async () => {
+  const state: RefreshAnswers = {
+    previews: [staleSelectionPreview, freshSelectionPreview],
+    bodies: [],
+    jobReads: [],
+    job: () => refreshJob('completed'),
+  };
+  const ui = await setup({ request: refreshAnswers(state) });
+  const { element, type, save, refreshSources, fixture } = ui;
+  await type('North lab');
+  await save();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 6 device updates',
+  );
+  expect(refreshSources).toHaveLength(1);
+  expect(state.bodies).toHaveLength(1);
+
+  fixture.destroy();
+  await deliverRefreshJob(refreshSources, refreshJobId, refreshJobDisplayId);
+  expect(state.jobReads).toHaveLength(0);
+  expect(state.bodies).toHaveLength(1);
+});
+
+it('drops a held replacement preview when the sheet is destroyed (ruling 2)', async () => {
+  let release: (response: Response) => void = () => undefined;
+  const state: RefreshAnswers = {
+    previews: [staleSelectionPreview, freshSelectionPreview],
+    bodies: [],
+    jobReads: [],
+    job: () => refreshJob('completed'),
+  };
+  let freshTargetReads = 0;
+  const base = refreshAnswers(state);
+  const ui = await setup({
+    request: (path, body) => {
+      if (path === '/api/devices/updates/previews') {
+        state.bodies.push(body);
+        if (state.bodies.length === 1)
+          return Response.json(staleSelectionPreview, { status: 201 });
+        return new Promise<Response>((resolve) => {
+          release = resolve;
+        });
+      }
+      if (
+        path.startsWith('/api/devices/updates/previews/') &&
+        path.includes('/targets') &&
+        path.includes(refreshedPreviewId)
+      )
+        freshTargetReads++;
+      return base(path, body);
+    },
+  });
+  const { element, type, save, refreshSources, fixture } = ui;
+  await type('North lab');
+  await save();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 6 device updates',
+  );
+
+  await deliverRefreshJob(refreshSources, refreshJobId, refreshJobDisplayId);
+  expect(state.jobReads).toEqual([`/api/jobs/${refreshJobDisplayId}`]);
+  expect(state.bodies).toHaveLength(2);
+  const component = fixture.componentInstance as unknown as {
+    preview: () => DeviceUpdatePreview | null;
+  };
+  expect(component.preview()?.previewId).toBe(previewId);
+
+  fixture.destroy();
+  release(Response.json(freshSelectionPreview, { status: 201 }));
+  for (let index = 0; index < 4; index++)
+    await new Promise((resolve) => setTimeout(resolve));
+  expect(component.preview()?.previewId).toBe(previewId);
+  expect(freshTargetReads).toBe(0);
+});

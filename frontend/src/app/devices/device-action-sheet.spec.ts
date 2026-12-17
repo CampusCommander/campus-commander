@@ -1575,6 +1575,7 @@ const actionSecondRefreshJobId = '99999999-9999-4999-8999-999999999999';
 const actionRefreshDisplayId = 'REF-001';
 const actionSecondRefreshDisplayId = 'REF-002';
 const refreshedCommandPreviewId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+const refreshedDisablePreviewId = 'dddddddd-dddd-4ddd-8ddd-dddddddddd01';
 
 const actionRefreshJob = (
   status: JobDetail['status'] = 'completed',
@@ -1619,30 +1620,95 @@ const freshCommandTargets: DeviceActionTarget[] = commandTargets.map((item) =>
     : item,
 );
 
+const staleDisablePreview: DeviceActionPreview = {
+  ...disablePreview,
+  stale: true,
+  refreshJobId: actionRefreshJobId,
+};
+
+const freshDisablePreview: DeviceActionPreview = {
+  ...preview(refreshedDisablePreviewId, 'disable', 8, 5),
+  displayId: 'PV-008',
+  stale: false,
+  refreshJobId: null,
+};
+
+const freshDisableTargets: DeviceActionTarget[] = commandTargets.map((item) =>
+  item.deviceId === 'synthetic-device-6'
+    ? {
+        ...item,
+        disposition: 'excluded' as const,
+        exclusionReason: 'removed',
+      }
+    : item,
+);
+
+const staleZeroCommandPreview: DeviceActionPreview = {
+  ...commandPreview,
+  eligible: 0,
+  excluded: 8,
+  stale: true,
+  refreshJobId: actionRefreshJobId,
+};
+
+const zeroCommandTargets: DeviceActionTarget[] = commandTargets.map((item) => ({
+  ...item,
+  disposition: 'excluded' as const,
+  exclusionReason: 'removed',
+}));
+
 interface ActionRefreshAnswers {
+  family?: 'command' | 'status';
   previews: readonly DeviceActionPreview[];
   bodies: unknown[];
   jobReads: string[];
   job: (displayId: string) => JobDetail;
   targetFor?: (previewId: string) => DeviceActionTarget[];
+  /** The first watched preview request answers a server problem. */
+  failFirst?: boolean;
+  /** The second watched preview request waits for this answer. */
+  heldSecond?: () => Promise<DeviceActionPreview>;
+  confirm?: () => Promise<Response> | Response;
 }
 
-/** The routes of a command preview whose refresh job the sheet follows. */
+/** The routes of a command or status preview whose refresh job the sheet follows. */
 function actionRefreshAnswers(state: ActionRefreshAnswers): RequestHandler {
-  let previewPosts = 0;
+  const family = state.family ?? 'command';
+  const base =
+    family === 'status'
+      ? '/api/devices/status-changes/previews'
+      : '/api/devices/commands/previews';
+  let watchedPosts = 0;
+  let answerIndex = 0;
   return (path, body) => {
-    if (path === '/api/devices/commands/previews') {
+    if (path === base) {
+      const request = body as
+        | { commandType?: string; statusAction?: string }
+        | undefined;
+      const key =
+        family === 'status' ? request?.statusAction : request?.commandType;
+      if (key !== (family === 'status' ? 'disable' : 'REBOOT'))
+        return Response.json(
+          family === 'status' ? reenablePreview : commandPreview,
+          { status: 201 },
+        );
+      watchedPosts++;
       state.bodies.push(body);
-      previewPosts++;
+      if (state.failFirst && watchedPosts === 1)
+        return Response.json({ reason: 'unavailable' }, { status: 503 });
+      if (watchedPosts === 2 && state.heldSecond)
+        return state
+          .heldSecond()
+          .then((answer) => Response.json(answer, { status: 201 }));
       const answer =
-        state.previews[Math.min(previewPosts - 1, state.previews.length - 1)];
+        state.previews[Math.min(answerIndex, state.previews.length - 1)];
+      answerIndex++;
       return Response.json(answer, { status: 201 });
     }
     if (path.includes('/targets')) {
-      const id = path.slice(
-        '/api/devices/commands/previews/'.length,
-        path.indexOf('/targets'),
-      );
+      if (!path.startsWith(`${base}/`))
+        return Response.json({}, { status: 404 });
+      const id = path.slice(base.length + 1, path.indexOf('/targets'));
       return Response.json({
         targets: state.targetFor ? state.targetFor(id) : commandTargets,
         nextCursor: null,
@@ -1652,10 +1718,14 @@ function actionRefreshAnswers(state: ActionRefreshAnswers): RequestHandler {
       state.jobReads.push(path);
       return Response.json(state.job(path.slice('/api/jobs/'.length)));
     }
-    if (path.endsWith('/confirm'))
-      return Response.json(receipt, { status: 201 });
-    if (path.startsWith('/api/devices/commands/previews/')) {
-      const id = path.slice('/api/devices/commands/previews/'.length);
+    if (path.endsWith('/confirm')) {
+      if (state.confirm) return state.confirm();
+      return Response.json(family === 'status' ? statusReceipt : receipt, {
+        status: 201,
+      });
+    }
+    if (path.startsWith(`${base}/`)) {
+      const id = path.slice(base.length + 1);
       const found =
         state.previews.find((item) => item.previewId === id) ??
         state.previews[0];
@@ -1663,6 +1733,25 @@ function actionRefreshAnswers(state: ActionRefreshAnswers): RequestHandler {
     }
     return Response.json({}, { status: 404 });
   };
+}
+
+/** Deliver one refresh event and wait for the resulting reads without rendering. */
+async function deliverActionRefreshJob(
+  sources: readonly FakeActionRefreshSource[],
+  jobId: string,
+  displayId: string,
+): Promise<void> {
+  for (const source of sources) {
+    source.emit('job-changed', {
+      type: 'job-changed',
+      jobId,
+      displayId,
+      revision: 2,
+      requestedBy: principal,
+    });
+  }
+  for (let index = 0; index < 4; index++)
+    await new Promise((resolve) => setTimeout(resolve));
 }
 
 it('replaces a stale command preview once when its refresh job completes', async () => {
@@ -1774,4 +1863,320 @@ it('opens no action subscription when the preview has no refresh job (ruling 5)'
     'Review 6 Reboot commands',
   );
   expect(refreshSources).toHaveLength(0);
+});
+
+it('replaces a stale Disable status preview once when its refresh job completes', async () => {
+  const state: ActionRefreshAnswers = {
+    family: 'status',
+    previews: [staleDisablePreview, freshDisablePreview],
+    bodies: [],
+    jobReads: [],
+    job: () => actionRefreshJob('completed'),
+    targetFor: (id) =>
+      id === refreshedDisablePreviewId ? freshDisableTargets : commandTargets,
+  };
+  const ui = await setup({
+    family: 'status',
+    request: actionRefreshAnswers(state),
+  });
+  const { element, button, choose, settle, emitRefreshJob, refreshSources } =
+    ui;
+  await choose(0);
+  button('Review Disable')?.click();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 6 Disable status changes',
+  );
+  expect(element.textContent).toContain(
+    '8 devices · 6 status changes · 2 excluded',
+  );
+  expect(element.textContent).toContain(
+    'Some observed statuses are more than 24 hours old',
+  );
+  expect(state.bodies).toHaveLength(1);
+  expect(refreshSources).toHaveLength(1);
+
+  await emitRefreshJob(actionRefreshJobId, actionRefreshDisplayId);
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 5 Disable status changes',
+  );
+  expect(element.textContent).toContain(
+    '8 devices · 5 status changes · 3 excluded',
+  );
+  expect(element.querySelector('.stale')).toBeNull();
+  expect(state.bodies).toHaveLength(2);
+  expect(JSON.parse(JSON.stringify(state.bodies[1]))).toEqual(
+    JSON.parse(JSON.stringify(state.bodies[0])),
+  );
+  expect(state.jobReads).toEqual([`/api/jobs/${actionRefreshDisplayId}`]);
+});
+
+it('stops following the replacement Disable status preview refresh job (ruling 1)', async () => {
+  const staleStatusReplacement: DeviceActionPreview = {
+    ...freshDisablePreview,
+    stale: true,
+    refreshJobId: actionSecondRefreshJobId,
+  };
+  const state: ActionRefreshAnswers = {
+    family: 'status',
+    previews: [staleDisablePreview, staleStatusReplacement],
+    bodies: [],
+    jobReads: [],
+    job: (displayId) =>
+      displayId === actionSecondRefreshDisplayId
+        ? actionRefreshJob('completed', {
+            jobId: actionSecondRefreshJobId,
+            displayId: actionSecondRefreshDisplayId,
+          })
+        : actionRefreshJob('completed'),
+    targetFor: (id) =>
+      id === refreshedDisablePreviewId ? freshDisableTargets : commandTargets,
+  };
+  const ui = await setup({
+    family: 'status',
+    request: actionRefreshAnswers(state),
+  });
+  const { element, button, choose, settle, emitRefreshJob, refreshSources } =
+    ui;
+  await choose(0);
+  button('Review Disable')?.click();
+  await settle();
+  await emitRefreshJob(actionRefreshJobId, actionRefreshDisplayId);
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 5 Disable status changes',
+  );
+  expect(element.querySelector('.stale')).not.toBeNull();
+  expect(state.bodies).toHaveLength(2);
+  expect(refreshSources).toHaveLength(1);
+
+  await emitRefreshJob(actionSecondRefreshJobId, actionSecondRefreshDisplayId);
+  expect(state.jobReads).toEqual([`/api/jobs/${actionRefreshDisplayId}`]);
+  expect(state.bodies).toHaveLength(2);
+  expect(refreshSources).toHaveLength(1);
+});
+
+it('keeps the confirm step when the Disable status refresh job completes after Continue (ruling 2)', async () => {
+  const state: ActionRefreshAnswers = {
+    family: 'status',
+    previews: [staleDisablePreview, freshDisablePreview],
+    bodies: [],
+    jobReads: [],
+    job: () => actionRefreshJob('completed'),
+    targetFor: (id) =>
+      id === refreshedDisablePreviewId ? freshDisableTargets : commandTargets,
+  };
+  const ui = await setup({
+    family: 'status',
+    request: actionRefreshAnswers(state),
+  });
+  const { element, button, choose, settle, emitRefreshJob } = ui;
+  await choose(0);
+  button('Review Disable')?.click();
+  await settle();
+  button('Continue to confirmation')?.click();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Disable 6 devices',
+  );
+
+  await emitRefreshJob(actionRefreshJobId, actionRefreshDisplayId);
+  expect(state.jobReads).toHaveLength(1);
+  expect(state.bodies).toHaveLength(1);
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Disable 6 devices',
+  );
+});
+
+it('keeps the first Disable confirmation identity after the first confirm request (ruling 2)', async () => {
+  let confirmations = 0;
+  const state: ActionRefreshAnswers = {
+    family: 'status',
+    previews: [staleDisablePreview, freshDisablePreview],
+    bodies: [],
+    jobReads: [],
+    job: () => actionRefreshJob('completed'),
+    targetFor: (id) =>
+      id === refreshedDisablePreviewId ? freshDisableTargets : commandTargets,
+    confirm: () => {
+      confirmations++;
+      throw new TypeError('offline');
+    },
+  };
+  const ui = await setup({
+    family: 'status',
+    request: actionRefreshAnswers(state),
+  });
+  const { element, button, choose, settle, emitRefreshJob } = ui;
+  await choose(0);
+  button('Review Disable')?.click();
+  await settle();
+  button('Continue to confirmation')?.click();
+  await settle();
+  button('Disable 6 devices')?.click();
+  await settle();
+  expect(confirmations).toBe(1);
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'The confirmation did not finish',
+  );
+  const key = `${ACTION_CONFIRMATION_PREFIX}${principal}.status.${disablePreviewId}`;
+  const stored = JSON.parse(sessionStorage.getItem(key) ?? '{}') as {
+    previewId?: string;
+  };
+  expect(stored.previewId).toBe(disablePreviewId);
+
+  await emitRefreshJob(actionRefreshJobId, actionRefreshDisplayId);
+  expect(state.bodies).toHaveLength(1);
+  expect(state.jobReads).toHaveLength(0);
+  expect(
+    (
+      JSON.parse(sessionStorage.getItem(key) ?? '{}') as {
+        previewId?: string;
+      }
+    ).previewId,
+  ).toBe(disablePreviewId);
+});
+
+it('follows a stale no-eligible command preview through the frozen review (ruling 1)', async () => {
+  const state: ActionRefreshAnswers = {
+    previews: [staleZeroCommandPreview, freshCommandPreview],
+    bodies: [],
+    jobReads: [],
+    job: () => actionRefreshJob('completed'),
+    targetFor: (id) =>
+      id === refreshedCommandPreviewId
+        ? freshCommandTargets
+        : zeroCommandTargets,
+  };
+  const ui = await setup({ request: actionRefreshAnswers(state) });
+  const { element, button, settle, emitRefreshJob, refreshSources } = ui;
+  button('Review Reboot')?.click();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Nothing to reboot',
+  );
+  expect(state.bodies).toHaveLength(1);
+  expect(refreshSources).toHaveLength(1);
+  expect(state.jobReads).toHaveLength(0);
+
+  await emitRefreshJob(actionRefreshJobId, actionRefreshDisplayId);
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 5 Reboot commands',
+  );
+  expect(element.textContent).toContain('8 devices · 5 commands · 3 excluded');
+  expect(element.querySelector('.stale')).toBeNull();
+  expect(state.jobReads).toEqual([`/api/jobs/${actionRefreshDisplayId}`]);
+  expect(state.bodies).toHaveLength(2);
+  expect(JSON.parse(JSON.stringify(state.bodies[1]))).toEqual(
+    JSON.parse(JSON.stringify(state.bodies[0])),
+  );
+  expect(refreshSources).toHaveLength(1);
+});
+
+it('follows a stale no-eligible command preview through the prepared review (ruling 1)', async () => {
+  const state: ActionRefreshAnswers = {
+    failFirst: true,
+    previews: [staleZeroCommandPreview, freshCommandPreview],
+    bodies: [],
+    jobReads: [],
+    job: () => actionRefreshJob('completed'),
+    targetFor: (id) =>
+      id === refreshedCommandPreviewId
+        ? freshCommandTargets
+        : zeroCommandTargets,
+  };
+  const ui = await setup({ request: actionRefreshAnswers(state) });
+  const { element, button, settle, emitRefreshJob, refreshSources } = ui;
+  button('Review Reboot')?.click();
+  await settle();
+  expect(state.bodies).toHaveLength(2);
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Nothing to reboot',
+  );
+  expect(refreshSources).toHaveLength(1);
+
+  await emitRefreshJob(actionRefreshJobId, actionRefreshDisplayId);
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 5 Reboot commands',
+  );
+  expect(element.textContent).toContain('8 devices · 5 commands · 3 excluded');
+  expect(element.querySelector('.stale')).toBeNull();
+  expect(state.bodies).toHaveLength(3);
+  expect(state.jobReads).toEqual([`/api/jobs/${actionRefreshDisplayId}`]);
+  expect(refreshSources).toHaveLength(1);
+});
+
+it('stops following the action refresh job when the sheet is destroyed (ruling 2)', async () => {
+  const state: ActionRefreshAnswers = {
+    previews: [staleCommandPreview, freshCommandPreview],
+    bodies: [],
+    jobReads: [],
+    job: () => actionRefreshJob('completed'),
+    targetFor: (id) =>
+      id === refreshedCommandPreviewId ? freshCommandTargets : commandTargets,
+  };
+  const ui = await setup({ request: actionRefreshAnswers(state) });
+  const { element, button, settle, refreshSources, fixture } = ui;
+  button('Review Reboot')?.click();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 6 Reboot commands',
+  );
+  expect(refreshSources).toHaveLength(1);
+  expect(state.bodies).toHaveLength(1);
+
+  fixture.destroy();
+  await deliverActionRefreshJob(
+    refreshSources,
+    actionRefreshJobId,
+    actionRefreshDisplayId,
+  );
+  expect(state.jobReads).toHaveLength(0);
+  expect(state.bodies).toHaveLength(1);
+});
+
+it('drops a held replacement action preview when the sheet is destroyed (ruling 2)', async () => {
+  let release: (preview: DeviceActionPreview) => void = () => undefined;
+  let freshTargetReads = 0;
+  const state: ActionRefreshAnswers = {
+    previews: [staleCommandPreview, freshCommandPreview],
+    bodies: [],
+    jobReads: [],
+    job: () => actionRefreshJob('completed'),
+    heldSecond: () =>
+      new Promise<DeviceActionPreview>((resolve) => {
+        release = resolve;
+      }),
+    targetFor: (id) => {
+      if (id === refreshedCommandPreviewId) freshTargetReads++;
+      return id === refreshedCommandPreviewId
+        ? freshCommandTargets
+        : commandTargets;
+    },
+  };
+  const ui = await setup({ request: actionRefreshAnswers(state) });
+  const { element, button, settle, refreshSources, fixture } = ui;
+  button('Review Reboot')?.click();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 6 Reboot commands',
+  );
+
+  await deliverActionRefreshJob(
+    refreshSources,
+    actionRefreshJobId,
+    actionRefreshDisplayId,
+  );
+  expect(state.jobReads).toEqual([`/api/jobs/${actionRefreshDisplayId}`]);
+  expect(state.bodies).toHaveLength(2);
+  const component = fixture.componentInstance as unknown as {
+    preview: () => DeviceActionPreview | null;
+  };
+  expect(component.preview()?.previewId).toBe(commandPreviewId);
+
+  fixture.destroy();
+  release(freshCommandPreview);
+  for (let index = 0; index < 4; index++)
+    await new Promise((resolve) => setTimeout(resolve));
+  expect(component.preview()?.previewId).toBe(commandPreviewId);
+  expect(freshTargetReads).toBe(0);
 });

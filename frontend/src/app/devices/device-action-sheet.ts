@@ -224,6 +224,8 @@ export class DeviceActionSheet {
   private readonly frozenSelection = signal<string | null>(null);
   /** Late answers for an earlier open or step entry are dropped. */
   private generation = 0;
+  /** A destroyed component drops every pending replacement and stops its follower. */
+  private destroyed = false;
   private readonly refreshes = inject(DevicePreviewRefresh);
   private followedPreviewId: string | null = null;
   private replacementPreviewId: string | null = null;
@@ -546,9 +548,14 @@ export class DeviceActionSheet {
 
   constructor() {
     globalThis.addEventListener?.('resize', this.resize);
-    this.destroyRef.onDestroy(() =>
-      globalThis.removeEventListener?.('resize', this.resize),
-    );
+    this.destroyRef.onDestroy(() => {
+      globalThis.removeEventListener?.('resize', this.resize);
+      this.destroyed = true;
+      this.generation++;
+      this.followedPreviewId = null;
+      this.replacementPreviewId = null;
+      this.refreshes.stop();
+    });
     effect(() => {
       if (!this.open()) return;
       untracked(() => this.start());
@@ -1136,6 +1143,7 @@ export class DeviceActionSheet {
     // The frozen signature is the selection that prepared this preview. A frozen
     // reread must not adopt a newer selection.
     this.frozenSelection.set(selection);
+    if (this.step() === 'review') this.watchPreview(summary.value);
     if (summary.value.eligible === 0) {
       // The no-eligible state is not an error, and it lists every selected device.
       this.showProblem('nothing-to-update', generation, {
@@ -1145,7 +1153,6 @@ export class DeviceActionSheet {
       return;
     }
     this.status.set('ready');
-    if (this.step() === 'review') this.watchPreview(summary.value);
   }
 
   /** Read the targets of a preview that this sheet prepared. */
@@ -1168,6 +1175,7 @@ export class DeviceActionSheet {
     }
     this.targets.set(targets.value);
     this.frozenSelection.set(selection);
+    if (this.step() === 'review') this.watchPreview(preview);
     if (preview.eligible === 0) {
       this.showProblem('nothing-to-update', generation, {
         displayId: preview.displayId,
@@ -1176,7 +1184,6 @@ export class DeviceActionSheet {
       return;
     }
     this.status.set('ready');
-    this.watchPreview(preview);
   }
   private beginPreview(): void {
     this.refreshes.stop();
@@ -1199,9 +1206,8 @@ export class DeviceActionSheet {
     });
   }
   private async replacePreview(shown: DeviceActionPreview): Promise<void> {
-    if (!this.open() || this.step() !== 'review' || this.submitted()) return;
-    if (this.preview()?.previewId !== shown.previewId) return;
-    if (this.selectionChanged()) return;
+    if (!this.canReplace(shown)) return;
+    const generation = this.generation;
     const action = this.selected();
     if (!action) return;
     const selection = this.frozenSelection();
@@ -1210,16 +1216,15 @@ export class DeviceActionSheet {
       action,
       this.reason(),
     );
+    if (generation !== this.generation || !this.canReplace(shown)) return;
     if (!prepared.ok) return;
     const preview = prepared.value;
     const targets = await this.flow.readTargets(
       this.family(),
       preview.previewId,
     );
+    if (generation !== this.generation || !this.canReplace(shown)) return;
     if (!targets.ok) return;
-    if (!this.open() || this.step() !== 'review' || this.submitted()) return;
-    if (this.preview()?.previewId !== shown.previewId) return;
-    if (this.selectionChanged()) return;
     this.replacementPreviewId = preview.previewId;
     this.storePreview(preview, selection);
     this.targets.set(targets.value);
@@ -1227,7 +1232,7 @@ export class DeviceActionSheet {
     this.problem.set(null);
     this.problemDetail.set('');
     if (preview.eligible === 0) {
-      this.showProblem('nothing-to-update', this.generation, {
+      this.showProblem('nothing-to-update', generation, {
         displayId: preview.displayId,
         keepTargets: true,
       });
@@ -1236,6 +1241,18 @@ export class DeviceActionSheet {
     }
     this.refreshes.stop();
     this.followedPreviewId = null;
+  }
+
+  /** True while the sheet still shows this preview, before confirmation starts. */
+  private canReplace(shown: DeviceActionPreview): boolean {
+    return (
+      !this.destroyed &&
+      this.open() &&
+      this.step() === 'review' &&
+      !this.submitted() &&
+      this.preview()?.previewId === shown.previewId &&
+      !this.selectionChanged()
+    );
   }
 
   /** The prepared preview of one action, or null. A stale reason does not count (D12). */
