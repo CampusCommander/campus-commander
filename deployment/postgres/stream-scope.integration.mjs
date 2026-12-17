@@ -758,34 +758,18 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
       [customer],
     );
     await sql(
-      `INSERT INTO cc.device_sync_state(customer_id,generation,observed_at,device_count,checked_at,
-         follow_up_by,follow_up_after,failure,failure_requested_by,sync_id,sync_actor,
-         sync_generation,sync_attempt,sync_started_at,sync_expires_at,correlation_id)
-       VALUES($1,$2,TIMESTAMPTZ '2026-01-02 03:04:08.456789+00',11,
-         TIMESTAMPTZ '2026-01-02 03:04:09.567891+00',$3,
-         TIMESTAMPTZ '2026-01-02 03:04:10.678912+00',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)
+      `INSERT INTO cc.device_sync_state(customer_id,generation,observed_at,device_count)
+       VALUES($1,$2,TIMESTAMPTZ '2026-01-02 03:04:08.456789+00',11)
        ON CONFLICT (customer_id) DO UPDATE SET generation=EXCLUDED.generation,
-         observed_at=EXCLUDED.observed_at,device_count=EXCLUDED.device_count,
-         checked_at=EXCLUDED.checked_at,follow_up_by=EXCLUDED.follow_up_by,
-         follow_up_after=EXCLUDED.follow_up_after,failure=NULL,failure_requested_by=NULL,
-         sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,
-         sync_started_at=NULL,sync_expires_at=NULL,correlation_id=NULL`,
-      [customer, generation, seedAdmin],
+         observed_at=EXCLUDED.observed_at,device_count=EXCLUDED.device_count`,
+      [customer, generation],
     );
     await sql(
-      `INSERT INTO cc.user_sync_state(customer_id,generation,observed_at,user_count,checked_at,
-         follow_up_by,follow_up_after,failure,failure_requested_by,sync_id,sync_actor,
-         sync_generation,sync_attempt,sync_started_at,sync_expires_at,correlation_id)
-       VALUES($1,$2,TIMESTAMPTZ '2026-01-02 03:04:11.789123+00',12,
-         TIMESTAMPTZ '2026-01-02 03:04:12.891234+00',$3,
-         TIMESTAMPTZ '2026-01-02 03:04:13.912345+00',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)
+      `INSERT INTO cc.user_sync_state(customer_id,generation,observed_at,user_count)
+       VALUES($1,$2,TIMESTAMPTZ '2026-01-02 03:04:11.789123+00',12)
        ON CONFLICT (customer_id) DO UPDATE SET generation=EXCLUDED.generation,
-         observed_at=EXCLUDED.observed_at,user_count=EXCLUDED.user_count,
-         checked_at=EXCLUDED.checked_at,follow_up_by=EXCLUDED.follow_up_by,
-         follow_up_after=EXCLUDED.follow_up_after,failure=NULL,failure_requested_by=NULL,
-         sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,
-         sync_started_at=NULL,sync_expires_at=NULL,correlation_id=NULL`,
-      [customer, generation, seedAdmin],
+         observed_at=EXCLUDED.observed_at,user_count=EXCLUDED.user_count`,
+      [customer, generation],
     );
     const seedRole = (
       await saveCall('create_access_role', [
@@ -925,23 +909,17 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
       // see every job reads the stored state. The fixture sets one ready state with the
       // channel count of P5; the snapshot and the cleanup own its restoration.
       await sql(
-        `INSERT INTO cc.device_sync_state(customer_id,generation,observed_at,device_count,checked_at)
-         VALUES($1,$2,clock_timestamp(),42,clock_timestamp())
+        `INSERT INTO cc.device_sync_state(customer_id,generation,observed_at,device_count)
+         VALUES($1,$2,clock_timestamp(),42)
          ON CONFLICT (customer_id) DO UPDATE SET generation=EXCLUDED.generation,
-           observed_at=EXCLUDED.observed_at,device_count=EXCLUDED.device_count,
-           checked_at=EXCLUDED.checked_at,failure=NULL,failure_requested_by=NULL,
-           sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,
-           sync_started_at=NULL,sync_expires_at=NULL,correlation_id=NULL`,
+           observed_at=EXCLUDED.observed_at,device_count=EXCLUDED.device_count`,
         [customer, generation],
       );
       await sql(
-        `INSERT INTO cc.user_sync_state(customer_id,generation,observed_at,user_count,checked_at)
-         VALUES($1,$2,clock_timestamp(),42,clock_timestamp())
+        `INSERT INTO cc.user_sync_state(customer_id,generation,observed_at,user_count)
+         VALUES($1,$2,clock_timestamp(),42)
          ON CONFLICT (customer_id) DO UPDATE SET generation=EXCLUDED.generation,
-           observed_at=EXCLUDED.observed_at,user_count=EXCLUDED.user_count,
-           checked_at=EXCLUDED.checked_at,failure=NULL,failure_requested_by=NULL,
-           sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,
-           sync_started_at=NULL,sync_expires_at=NULL,correlation_id=NULL`,
+           observed_at=EXCLUDED.observed_at,user_count=EXCLUDED.user_count`,
         [customer, generation],
       );
 
@@ -1279,26 +1257,44 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
           /** Create and finish one refresh job over the runtime role, as the worker does. */
           const finishedJob = async (actor, type, ids) => {
             const jobId = randomUUID();
-            const created = await saveCall('create_entity_sync_job', [
+            const created = await saveCall('create_job', [
               actor,
               await versionOf(actor),
               customer,
-              type,
-              JSON.stringify(ids),
-              100,
               jobId,
+              type === 'device' ? 'deviceSync' : 'userSync',
+              'job_execution',
+              ids.length,
+              null,
               correlation(),
+              null,
+              null,
             ]);
             assert.equal(created.jobId, jobId);
-            const finished = await saveCall('finish_entity_sync_batch', [
-              customer,
-              jobId,
-              0,
-              'quota',
-            ]);
-            assert.equal(finished.finishedAt === null, false);
+            const executionId = randomUUID();
+            await sql(
+              `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
+                 status,folder_path,started_at,finished_at,failure,failure_count)
+               VALUES($1,$2,1,'start',$3,'failed',$4,clock_timestamp(),clock_timestamp(),'quota',1)`,
+              [
+                executionId,
+                jobId,
+                `kestra-${executionId}`,
+                `${jobId}/${executionId}`,
+              ],
+            );
             jobs.push(jobId);
-            return finished;
+            return {
+              jobId,
+              customerId: customer,
+              entityType: type,
+              batchCount: 1,
+              completedBatches: 0,
+              failedBatches: 1,
+              failure: 'quota',
+              createdAt: created.createdAt,
+              finishedAt: new Date().toISOString(),
+            };
           };
           // The unit of the shared fixture is a collection that the P6 check saves over (Smith to
           // Jones), so the in-scope IDs of this point in the run are the Jones rows.

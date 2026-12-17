@@ -39,16 +39,25 @@ const batchInputs = [
   ['steps', 'STRING'],
 ];
 
-/** The exact input list of `job_execution` (design 6.4). */
+/** The exact input list of `job_execution` (design 6.4) and the trigger input of Ruling 5. */
 const jobInputs = [
   ['customerId', 'STRING'],
   ['jobId', 'STRING'],
   ['correlationId', 'STRING'],
 ];
+const executionInputs = [...jobInputs, ['trigger', 'STRING']];
 
 /** The body keys of each step form, in the order of the worker schema. */
 const bodies = {
   begin: ['step', 'customerId', 'jobId', 'correlationId', 'kestraExecutionId'],
+  executionBegin: [
+    'step',
+    'customerId',
+    'jobId',
+    'correlationId',
+    'kestraExecutionId',
+    'trigger',
+  ],
   split: ['step', 'customerId', 'jobId', 'correlationId', 'executionId'],
   finalize: ['step', 'customerId', 'jobId', 'correlationId', 'executionId'],
   finalizeFailed: [
@@ -179,14 +188,15 @@ test('job_execution_batch copies the worker request form and holds no end branch
   assert.equal(source.includes('io.kestra.plugin.core.flow.If'), false);
 });
 
-test('job_execution declares the three identities and the begin, split, and end tasks', async () => {
+test('job_execution declares the three identities, the trigger, and the begin, split, and end tasks', async () => {
   const { definition } = await flow('job-execution.yaml');
   assert.equal(definition.id, 'job_execution');
   assert.equal(definition.namespace, 'campus.application');
   assert.deepEqual(
     definition.inputs.map((input) => [input.id, input.type]),
-    jobInputs,
+    executionInputs,
   );
+  assert.equal(definition.inputs[3].defaults, 'start');
   assert.deepEqual(
     definition.tasks.map((task) => task.id),
     [
@@ -198,6 +208,7 @@ test('job_execution declares the three identities and the begin, split, and end 
       'afters',
       'tail',
       'finalize',
+      'followUps',
     ],
   );
   // The flow-level concurrency belongs to the batch flow, so one job holds only its own limit.
@@ -210,10 +221,11 @@ test('job_execution begin and split carry their own step keys', async () => {
   assertRequestForm(begin);
   assertRequestForm(split);
   // G2: the begin body holds the Kestra execution ID, and the split body holds none.
-  assert.deepEqual(bodyKeys(begin), bodies.begin);
+  assert.deepEqual(bodyKeys(begin), bodies.executionBegin);
   assert.deepEqual(bodyKeys(split), bodies.split);
   // G4: `begin` names the Kestra execution, and every later call reads the application ID.
   assert.match(begin.body, /"kestraExecutionId":\s*execution\.id/);
+  assert.match(begin.body, /"trigger":\s*inputs\.trigger/);
   assert.match(split.body, /"executionId":\s*fromJson\(outputs\.begin\.body\)/);
 });
 
@@ -323,6 +335,52 @@ test('job_execution finalizes on both ends and holds no finally block', async ()
   assert.equal(/\nfinally:/.test(source), false);
 });
 
+test('job_execution runs one follow-up Subflow per finalize job ID and ignores an empty list', async () => {
+  const { definition, source } = await flow('job-execution.yaml');
+  const finalize = definition.tasks.find((task) => task.id === 'finalize');
+  const followUps = definition.tasks.find((task) => task.id === 'followUps');
+  assert.ok(followUps, 'the follow-up ForEach follows finalize');
+  assert.ok(
+    definition.tasks.indexOf(followUps) > definition.tasks.indexOf(finalize),
+  );
+  assert.equal(followUps.type, 'io.kestra.plugin.core.flow.ForEach');
+  assert.equal(
+    followUps.values,
+    '{{ fromJson(outputs.finalize.body).followUpJobIds ?? [] }}',
+  );
+  assert.equal(followUps.concurrencyLimit, 1);
+  // G8: a failed follow-up start leaves the status that finalize recorded.
+  assert.equal(followUps.allowFailure, true);
+  assert.equal(followUps.tasks.length, 1);
+  const [followUp] = followUps.tasks;
+  assert.equal(followUp.id, 'followUp');
+  assert.equal(followUp.type, 'io.kestra.plugin.core.flow.Subflow');
+  assert.equal(followUp.namespace, 'campus.application');
+  assert.equal(followUp.flowId, '{{ "job_execution" }}');
+  assert.equal(followUp.wait, false);
+  assert.deepEqual(Object.keys(followUp.inputs), [
+    'customerId',
+    'jobId',
+    'correlationId',
+  ]);
+  assert.equal(followUp.inputs.customerId, '{{ inputs.customerId }}');
+  assert.equal(followUp.inputs.jobId, '{{ taskrun.value }}');
+  assert.equal(followUp.inputs.correlationId, '{{ inputs.correlationId }}');
+  // The errors branch answers no follow-up and starts nothing.
+  assert.equal(
+    definition.errors.some((task) => task.id === 'followUps'),
+    false,
+  );
+  // The follow-up flow holds no type name and no step name.
+  for (const forbidden of [
+    'deviceFullSync',
+    'userFullSync',
+    'orgUnitSync',
+    'updateEntityCacheAggregate',
+  ])
+    assert.equal(source.includes(forbidden), false, forbidden);
+});
+
 test('neither flow holds a step list, a job type name, or a computed failure', async () => {
   for (const name of [
     'job-execution.yaml',
@@ -355,6 +413,9 @@ test('neither flow holds a step list, a job type name, or a computed failure', a
       'deviceExport',
       'deviceSync',
       'userSync',
+      'deviceFullSync',
+      'userFullSync',
+      'orgUnitSync',
       'userSchema',
       'userAttribute',
     ])

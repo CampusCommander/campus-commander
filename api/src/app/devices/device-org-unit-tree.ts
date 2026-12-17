@@ -1,19 +1,22 @@
 import { ConflictException } from '@nestjs/common';
 import {
   GOOGLE_CAPABILITIES,
+  deviceOrgUnitTreeEntrySchema,
   deviceOrgUnitTreeSchema,
   type DeviceOrgUnitTree,
   type DeviceOrgUnitTreeEntry,
   type DeviceOrgUnitTreeState,
   type SessionResponse,
 } from '@campus/application-contracts';
-import { failure, type DelegatedCredential } from '@campus/google-connection';
+import { logSwallowedError } from '../error-log';
 import {
-  DEVICE_WRITE_ACCESS_DEADLINE_MILLISECONDS,
-  WriteAccessDeadlineError,
-  beforeDeadline,
-  type DeviceWriteAccessContext,
-} from './device-write-access';
+  DIRECTORY_SYNC_DEADLINE_MILLISECONDS,
+  hierarchyFailureCode,
+  orgUnitCacheState,
+  type DirectorySyncOutcome,
+  type OrgUnitTreeCache,
+} from '../jobs/directory-sync';
+import type { DeviceWriteAccessContext } from './device-write-access';
 
 /** The capability and the one scope that the tree read mints, from section 6. */
 export const DEVICE_ORG_UNIT_SCOPE = GOOGLE_CAPABILITIES.find(
@@ -23,7 +26,10 @@ export const DEVICE_ORG_UNIT_SCOPE = GOOGLE_CAPABILITIES.find(
 /** The Google failures that prove a missing grant. Every other code is unavailable. */
 const deniedCodes = ['delegation-not-authorized', 'scope-mismatch'];
 
-/** The connection, the person check, the credential, and the Google read. */
+/**
+ * The connection, the person check, the cached hierarchy read, and the directory sync start of
+ * Rulings 4 and 8. No Google reader and no credential live here.
+ */
 export interface OrgUnitTreePort {
   /**
    * Resolve the connected customer through cc.device_writer. The function requires
@@ -38,55 +44,88 @@ export interface OrgUnitTreePort {
     customerId: string,
     correlationId: string,
   ): Promise<void>;
-  /** Open the active credential through cc.device_write_credential. Null means no connection. */
-  credential(
+  /** Read the cached hierarchy, with its derived failure, and the cached units (Ruling 8). */
+  tree(customerId: string): Promise<OrgUnitTreeCache>;
+  /** Start or join the `orgUnitSync` job and wait for its terminal execution (Rulings 4, 5). */
+  refresh(
     session: SessionResponse,
-    context: DeviceWriteAccessContext,
-  ): Promise<DelegatedCredential | null>;
-  /** Read orgunits.list with the OU read scope alone. */
-  read(
-    credential: DelegatedCredential,
     customerId: string,
-    signal: AbortSignal,
-  ): Promise<DeviceOrgUnitTreeEntry[]>;
+    correlationId: string,
+    deadlineMilliseconds: number,
+  ): Promise<DirectorySyncOutcome>;
+  /** Start one job in the background; a failure logs and never throws (Rulings 4 and 6). */
+  startStale(
+    session: SessionResponse,
+    customerId: string,
+    correlationId: string,
+  ): Promise<void>;
 }
 
-function measuredAt(): string {
-  return new Date().toISOString();
-}
-
-/** The route options. Production uses the write-check deadline. */
+/** The route options. Production uses the tree deadline of Ruling 5. */
 export interface DeviceOrgUnitTreeOptions {
   /** The overall deadline of one read, from its first call. */
   deadlineMilliseconds?: number;
+  /** The clock of the staleness check and of the failure answer, for a fake clock in tests. */
+  now?: () => number;
 }
 
 /**
- * The organization unit tree of the connected customer (design section 6).
- * One deadline covers the credential read and the Google read. The route keeps no cache.
+ * The organization unit tree of the connected customer (design section 6, slice 7c1 Rulings 4
+ * and 8). The route reads `cc.org_units` and the hierarchy row. A fresh cache answers at once. A
+ * stale cache answers at once and starts one `orgUnitSync` job. A cache that no job ever filled
+ * starts the job and waits, then answers the cache or the failing execution.
  */
 export class DeviceOrgUnitTreeRoute {
   private readonly port: OrgUnitTreePort;
   private readonly deadlineMilliseconds: number;
+  private readonly now: () => number;
 
   constructor(port: OrgUnitTreePort, options: DeviceOrgUnitTreeOptions = {}) {
     this.port = port;
     this.deadlineMilliseconds =
-      options.deadlineMilliseconds ?? DEVICE_WRITE_ACCESS_DEADLINE_MILLISECONDS;
+      options.deadlineMilliseconds ?? DIRECTORY_SYNC_DEADLINE_MILLISECONDS;
+    this.now = options.now ?? (() => Date.now());
   }
 
   private answer(
     state: DeviceOrgUnitTreeState,
     code: DeviceOrgUnitTree['failure'],
     orgUnits: DeviceOrgUnitTreeEntry[] | null,
+    observedAt: string,
   ): DeviceOrgUnitTree {
     return deviceOrgUnitTreeSchema.parse({
       state,
       scope: DEVICE_ORG_UNIT_SCOPE,
       failure: code,
       orgUnits,
-      observedAt: measuredAt(),
+      observedAt,
     });
+  }
+
+  private granted(cached: OrgUnitTreeCache): DeviceOrgUnitTree {
+    const orgUnits = cached.units.map((unit) =>
+      deviceOrgUnitTreeEntrySchema.parse({
+        orgUnitId: unit.orgUnitId,
+        name: unit.name,
+        orgUnitPath: unit.orgUnitPath,
+        parentOrgUnitId: unit.parentOrgUnitId,
+      }),
+    );
+    return this.answer(
+      'granted',
+      null,
+      orgUnits,
+      cached.hierarchy!.refreshedAt!,
+    );
+  }
+
+  private failed(code: string): DeviceOrgUnitTree {
+    return this.answer(
+      deniedCodes.includes(code) ? 'denied' : 'unavailable',
+      code as DeviceOrgUnitTree['failure'],
+      null,
+      new Date(this.now()).toISOString(),
+    );
   }
 
   async read(
@@ -98,37 +137,48 @@ export class DeviceOrgUnitTreeRoute {
     if (!context)
       throw new ConflictException({ reason: 'connection-required' });
     await this.port.authorize(session, context.customerId, correlationId);
-    const deadline = Date.now() + this.deadlineMilliseconds;
-    let credential: DelegatedCredential | null;
-    try {
-      credential = await beforeDeadline(
-        this.port.credential(session, context),
-        deadline,
-      );
-    } catch (error) {
-      if (error instanceof WriteAccessDeadlineError)
-        return this.answer('unavailable', 'network-failure', null);
-      throw error;
+    const cached = await this.port.tree(context.customerId);
+    const hasTree =
+      cached.hierarchy?.refreshedAt != null && cached.units.length > 0;
+    const state = hasTree
+      ? orgUnitCacheState(cached.hierarchy, this.now())
+      : 'empty';
+    if (state !== 'empty') {
+      if (state === 'stale') {
+        // Ruling 4: the cached answer does not wait for job creation, files, or Kestra.
+        // A start failure or a refused start never fails a stale read.
+        void this.port
+          .startStale(session, context.customerId, correlationId)
+          .catch((error) =>
+            logSwallowedError('DeviceOrgUnitTreeRoute', error, correlationId),
+          );
+      }
+      return this.granted(cached);
     }
-    if (!credential)
-      throw new ConflictException({ reason: 'connection-required' });
-    const remaining = deadline - Date.now();
-    if (remaining <= 0)
-      return this.answer('unavailable', 'network-failure', null);
+    // Ruling 4: a cache that no job ever filled starts the job and waits.
+    let outcome: DirectorySyncOutcome;
     try {
-      const orgUnits = await this.port.read(
-        credential,
+      outcome = await this.port.refresh(
+        session,
         context.customerId,
-        AbortSignal.timeout(remaining),
+        correlationId,
+        this.deadlineMilliseconds,
       );
-      return this.answer('granted', null, orgUnits);
     } catch (error) {
-      const code = failure(error, 'read').code;
-      return this.answer(
-        deniedCodes.includes(code) ? 'denied' : 'unavailable',
-        code,
-        null,
-      );
+      logSwallowedError('DeviceOrgUnitTreeRoute', error, correlationId);
+      return this.failed('request-failed');
     }
+    const after = await this.port.tree(context.customerId);
+    if (after.hierarchy?.refreshedAt != null && after.units.length > 0)
+      return this.granted(after);
+    // Ruling 8: without a tree, answer the failure state of the latest failed execution. Review
+    // round 2, R8: the current timeout code wins over an earlier synthetic failure.
+    return this.failed(
+      outcome.timedOut
+        ? hierarchyFailureCode(outcome.failure ?? 'network-failure')
+        : hierarchyFailureCode(
+            after.hierarchy?.failure ?? outcome.failure ?? null,
+          ),
+    );
   }
 }

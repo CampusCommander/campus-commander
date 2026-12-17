@@ -11,6 +11,10 @@ import {
 } from '@campus/job-files';
 import { JobStepFrame } from '../../worker/src/job-steps.ts';
 import { createSyncJobTypes } from '../../worker/src/sync-job-types.ts';
+import {
+  deviceSyncStateSchema,
+  userSyncStateSchema,
+} from '@campus/application-contracts';
 
 /**
  * Job execution slice 7b: the full sync functions of migration 045 and the two `cc.job_type_kinds`
@@ -754,7 +758,7 @@ export async function qualifyFullSyncJobs({
       assert.equal(answer.count >= 2, true);
       const state = await adminRow(
         `SELECT customer_id::text,generation,observed_at::text,device_count,telemetry_failure,
-           telemetry_failure_requested_by,failure
+           telemetry_failure_requested_by
            FROM cc.device_sync_state WHERE customer_id=$1`,
         [customer],
       );
@@ -762,7 +766,6 @@ export async function qualifyFullSyncJobs({
       assert.equal(state.device_count, answer.count);
       assert.equal(state.telemetry_failure, 'network-failure');
       assert.equal(state.telemetry_failure_requested_by, owner);
-      assert.equal(state.failure, null);
       // The user type writes its own state row and its own count.
       const userJob = await start(owner, 'userFullSync');
       const tag2 = randomUUID().slice(0, 8);
@@ -774,11 +777,10 @@ export async function qualifyFullSyncJobs({
         null,
       ]);
       const userState = await adminRow(
-        'SELECT generation,user_count,failure FROM cc.user_sync_state WHERE customer_id=$1',
+        'SELECT generation,user_count FROM cc.user_sync_state WHERE customer_id=$1',
         [customer],
       );
       assert.equal(userState.user_count >= 1, true);
-      assert.equal(userState.failure, null);
       // A job that does not exist refuses the finish.
       await rejectCode(
         call('SELECT cc.record_full_sync($1,$2,$3,$4) AS result', [
@@ -800,7 +802,7 @@ export async function qualifyFullSyncJobs({
       ]);
       assert.deepEqual(
         await admin(
-          'SELECT customer_id,observed_at::text,sync_id::text,failure FROM cc.device_sync_state WHERE customer_id=$1',
+          'SELECT customer_id,observed_at::text FROM cc.device_sync_state WHERE customer_id=$1',
           [customer],
         ),
         [],
@@ -890,18 +892,176 @@ export async function qualifyFullSyncJobs({
   );
 
   await check(
+    'F8b: a customer without a full sync job answers the device cache row',
+    async () => {
+      await admin(
+        "DELETE FROM cc.jobs WHERE customer_id=$1 AND type IN ('deviceFullSync','userFullSync')",
+        [customer],
+      );
+      await admin('DELETE FROM cc.device_sync_state WHERE customer_id=$1', [
+        customer,
+      ]);
+      await admin('DELETE FROM cc.user_sync_state WHERE customer_id=$1', [
+        customer,
+      ]);
+      const connectionGeneration = (
+        await adminRow(
+          'SELECT generation FROM cc.google_connection WHERE customer_id=$1',
+          [customer],
+        )
+      ).generation;
+      try {
+        assert.equal(
+          (
+            await adminRow(
+              `SELECT count(*)::int AS n FROM cc.jobs WHERE customer_id=$1
+                AND type IN ('deviceFullSync','userFullSync')`,
+              [customer],
+            )
+          ).n,
+          0,
+          'the fixture customer has no full sync job',
+        );
+        const observedAt = (
+          await adminRow('SELECT clock_timestamp()::text AS now')
+        ).now;
+        await admin(
+          `INSERT INTO cc.device_sync_state(customer_id,generation,observed_at,device_count,
+             telemetry_failure,telemetry_failure_requested_by)
+           VALUES($1,1,$2::timestamptz,3,'quota',$3)`,
+          [customer, observedAt, owner],
+        );
+        const recent = deviceSyncStateSchema.parse(
+          await call('SELECT cc.device_sync_projection($1) AS result', [
+            customer,
+          ]),
+        );
+        assert.equal(recent.status, 'ready');
+        assert.equal(recent.failure, null);
+        assert.equal(recent.startedAt, null);
+        assert.equal(recent.checkedAt, null);
+        assert.equal(recent.stale, false);
+        assert.equal(recent.generation, connectionGeneration);
+        assert.equal(recent.deviceCount, 3);
+        assert.equal(recent.telemetryFailure, 'quota');
+        assert.notEqual(recent.observedAt, null);
+        await admin(
+          `UPDATE cc.device_sync_state SET observed_at=clock_timestamp()-interval '25 hours'
+            WHERE customer_id=$1`,
+          [customer],
+        );
+        const old = deviceSyncStateSchema.parse(
+          await call('SELECT cc.device_sync_projection($1) AS result', [
+            customer,
+          ]),
+        );
+        assert.equal(old.status, 'ready');
+        assert.equal(old.failure, null);
+        assert.equal(old.startedAt, null);
+        assert.equal(old.checkedAt, null);
+        assert.equal(old.stale, true);
+        assert.equal(old.deviceCount, 3);
+      } finally {
+        await admin('DELETE FROM cc.device_sync_state WHERE customer_id=$1', [
+          customer,
+        ]);
+        await admin('DELETE FROM cc.user_sync_state WHERE customer_id=$1', [
+          customer,
+        ]);
+      }
+    },
+  );
+
+  await check(
+    'F8c: a customer without a full sync job answers the user cache row',
+    async () => {
+      await admin(
+        "DELETE FROM cc.jobs WHERE customer_id=$1 AND type IN ('deviceFullSync','userFullSync')",
+        [customer],
+      );
+      await admin('DELETE FROM cc.user_sync_state WHERE customer_id=$1', [
+        customer,
+      ]);
+      await admin('DELETE FROM cc.device_sync_state WHERE customer_id=$1', [
+        customer,
+      ]);
+      const connectionGeneration = (
+        await adminRow(
+          'SELECT generation FROM cc.google_connection WHERE customer_id=$1',
+          [customer],
+        )
+      ).generation;
+      try {
+        assert.equal(
+          (
+            await adminRow(
+              `SELECT count(*)::int AS n FROM cc.jobs WHERE customer_id=$1
+                AND type IN ('deviceFullSync','userFullSync')`,
+              [customer],
+            )
+          ).n,
+          0,
+          'the fixture customer has no full sync job',
+        );
+        const observedAt = (
+          await adminRow('SELECT clock_timestamp()::text AS now')
+        ).now;
+        await admin(
+          `INSERT INTO cc.user_sync_state(customer_id,generation,observed_at,user_count)
+           VALUES($1,1,$2::timestamptz,2)`,
+          [customer, observedAt],
+        );
+        const recent = userSyncStateSchema.parse(
+          await call('SELECT cc.user_sync_projection($1) AS result', [
+            customer,
+          ]),
+        );
+        assert.equal(recent.status, 'ready');
+        assert.equal(recent.failure, null);
+        assert.equal(recent.startedAt, null);
+        assert.equal(recent.checkedAt, null);
+        assert.equal(recent.stale, false);
+        assert.equal(recent.generation, connectionGeneration);
+        assert.equal(recent.userCount, 2);
+        assert.notEqual(recent.observedAt, null);
+        await admin(
+          `UPDATE cc.user_sync_state SET observed_at=clock_timestamp()-interval '25 hours'
+            WHERE customer_id=$1`,
+          [customer],
+        );
+        const old = userSyncStateSchema.parse(
+          await call('SELECT cc.user_sync_projection($1) AS result', [
+            customer,
+          ]),
+        );
+        assert.equal(old.status, 'ready');
+        assert.equal(old.failure, null);
+        assert.equal(old.startedAt, null);
+        assert.equal(old.checkedAt, null);
+        assert.equal(old.stale, true);
+        assert.equal(old.userCount, 2);
+      } finally {
+        await admin('DELETE FROM cc.device_sync_state WHERE customer_id=$1', [
+          customer,
+        ]);
+        await admin('DELETE FROM cc.user_sync_state WHERE customer_id=$1', [
+          customer,
+        ]);
+      }
+    },
+  );
+
+  await check(
     'F9: the runtime role executes each function and PUBLIC executes none',
     async () => {
-      // The runtime role calls the five entry points of this card. The visible read of the user
-      // state keeps its 021 grant. The visible device read is the body of the granted
-      // `cc.read_device_sync`, so the runtime role holds no direct grant on it.
+      // The runtime role calls the entry points of this card. The two visible reads are the
+      // bodies of the granted read functions, so it holds no direct grant on either.
       const granted = [
         'cc.create_full_sync_job(uuid,integer,text,uuid,text,text,uuid,integer)',
         'cc.record_full_sync(text,uuid,timestamptz,text)',
         'cc.page_cached_entity_ids(text,text,timestamptz,text,integer)',
         'cc.device_sync_projection(text)',
         'cc.user_sync_projection(text)',
-        'cc.visible_user_sync(uuid,integer,text)',
         'cc.begin_job_execution(text,uuid,text,text,text[])',
         'cc.claim_job_execution_single(text,uuid,text,integer,uuid)',
         'cc.release_job_execution_single(text,uuid,text,integer,uuid)',
@@ -919,10 +1079,18 @@ export async function qualifyFullSyncJobs({
         assert.equal(row.granted, true, signature);
         assert.equal(row.open, false, signature);
       }
-      const open = await adminRow(
-        `SELECT has_function_privilege('public','cc.visible_device_sync(uuid,integer,text)','EXECUTE') AS open`,
-      );
-      assert.equal(open.open, false);
+      for (const signature of [
+        'cc.visible_device_sync(uuid,integer,text)',
+        'cc.visible_user_sync(uuid,integer,text)',
+      ]) {
+        const row = await adminRow(
+          `SELECT has_function_privilege('cc-app',$1,'EXECUTE') AS granted,
+             has_function_privilege('public',$1,'EXECUTE') AS open`,
+          [signature],
+        );
+        assert.equal(row.granted, false, signature);
+        assert.equal(row.open, false, signature);
+      }
     },
   );
 

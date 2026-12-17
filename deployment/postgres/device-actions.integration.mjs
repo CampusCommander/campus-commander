@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -58,9 +58,18 @@ const load = async () => {
   const planner = await module('api/src/app/jobs/job-planner.ts');
   const start = await module('api/src/app/jobs/job-start.ts');
   const files = await module('libs/job-files/src/index.ts');
+  const previewFiles = await module(
+    'api/src/app/devices/device-preview-files.ts',
+  );
+  const userPreviewFiles = await module(
+    'api/src/app/users/user-preview-files.ts',
+  );
   return {
     DeviceActions: actions.DeviceActions,
     DeviceWriteConfirm: confirm.DeviceWriteConfirm,
+    DevicePreviewFiles: previewFiles.DevicePreviewFiles,
+    UserPreviewFiles: userPreviewFiles.UserPreviewFiles,
+    devicePreviewJobId: previewFiles.devicePreviewJobId,
     JobPlanner: planner.JobPlanner,
     JobStart: start.JobStart,
     createJobFileStore: files.createJobFileStore,
@@ -94,6 +103,9 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
   const {
     DeviceActions,
     DeviceWriteConfirm,
+    DevicePreviewFiles,
+    UserPreviewFiles,
+    devicePreviewJobId,
     JobPlanner,
     JobStart,
     createJobFileStore,
@@ -121,12 +133,43 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
   };
   const selectionKey = selectionStorageKey(deviceDescriptor, actor, key);
   const selections = new Map();
-  const cache = { get: async (name) => selections.get(name) ?? null };
+  const claims = new Map();
+  const cache = {
+    get: async (name) => selections.get(name) ?? null,
+    async addMembers(name, ids) {
+      const held = claims.get(name) ?? new Set();
+      claims.set(name, held);
+      const fresh = ids.filter((id) => !held.has(id));
+      for (const id of fresh) held.add(id);
+      return fresh;
+    },
+    async removeMembers(name, ids) {
+      const held = claims.get(name);
+      if (held) for (const id of ids) held.delete(id);
+    },
+  };
   // The service stores the manifest before the confirmation function runs. Publish a real, ready
   // artifact for each stored document, so a confirmation that reaches the function finds one.
   // Card B9c stages the job files on the confirmation transaction, in a real artifact store.
   const artifactDirectory = await mkdtemp(join(tmpdir(), 'cc-b3a-artifacts-'));
   await chmod(artifactDirectory, 0o700);
+  const previews = new DevicePreviewFiles(
+    new UserPreviewFiles(artifactDirectory),
+  );
+  const previewFiles = async () =>
+    (await readdir(artifactDirectory, { recursive: true })).map(String).sort();
+  const targetFile = async (previewId, ordinal = 0) =>
+    JSON.parse(
+      await readFile(
+        join(
+          artifactDirectory,
+          'previews',
+          previewId,
+          `targets${ordinal}.json`,
+        ),
+        'utf8',
+      ),
+    );
   const storePool = {
     async connect() {
       return {
@@ -185,7 +228,12 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
     },
     location: artifactDirectory,
     installerBatchConcurrency: null,
-    workflows: new Map([['deviceCommand', 'job_execution_poll']]),
+    workflows: new Map([
+      ['deviceCommand', 'job_execution_poll'],
+      ['deviceStatus', 'job_execution'],
+      ['deviceUpdate', 'job_execution'],
+      ['deviceSync', 'job_execution'],
+    ]),
     store: async (location) => createJobFileStore({ location }),
   });
   const confirmations = new DeviceWriteConfirm(
@@ -193,8 +241,12 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
     new JobPlanner(plannerStorage),
     plannerStorage,
     jobStart,
+    previews,
   );
-  const actions = new DeviceActions(database, cache, confirmations);
+  const actions = new DeviceActions(database, cache, confirmations, {
+    previews,
+    jobStart,
+  });
   const current = { customerId: customer, generation };
   const grants = (
     names = [
@@ -457,23 +509,29 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
           page.targets.map((row) => row.observedStatus),
           ['ACTIVE', 'DEPROVISIONED', 'DISABLED'],
         );
-        const stored = (
-          await migrator.query(
-            `SELECT action,action_version,field_changes,manifest_digest,selected,eligible,
-               unchanged,excluded FROM cc.device_update_previews WHERE preview_id=$1`,
-            [rebootPreview.previewId],
-          )
-        ).rows[0];
-        assert.deepEqual(stored, {
-          action: 'reboot',
-          action_version: 1,
-          field_changes: 0,
-          manifest_digest: rebootPreview.manifestDigest,
-          selected: 3,
-          eligible: 1,
-          unchanged: 0,
-          excluded: 2,
-        });
+        const stored = await previews.summary(rebootPreview.previewId);
+        assert.deepEqual(
+          stored && {
+            action: stored.action,
+            actionVersion: stored.actionVersion,
+            fieldChanges: stored.fieldChanges,
+            manifestDigest: stored.manifestDigest,
+            selected: stored.selected,
+            eligible: stored.eligible,
+            unchanged: stored.unchanged,
+            excluded: stored.excluded,
+          },
+          {
+            action: 'reboot',
+            actionVersion: 1,
+            fieldChanges: 0,
+            manifestDigest: rebootPreview.manifestDigest,
+            selected: 3,
+            eligible: 1,
+            unchanged: 0,
+            excluded: 2,
+          },
+        );
         const expected = createHash('sha256')
           .update(
             JSON.stringify({
@@ -484,20 +542,14 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
             }),
           )
           .digest('hex');
-        assert.equal(stored.manifest_digest, expected);
-        const targetRows = (
-          await migrator.query(
-            `SELECT device_id,observed_value,observed_at,disposition,exclusion_reason
-               FROM cc.device_update_preview_targets WHERE preview_id=$1 ORDER BY ordinal`,
-            [rebootPreview.previewId],
-          )
-        ).rows;
+        assert.equal(stored.manifestDigest, expected);
+        const targetRows = await targetFile(rebootPreview.previewId);
         assert.deepEqual(
           targetRows.map((row) => [
-            row.device_id,
-            row.observed_value,
+            row.deviceId,
+            row.observedStatus,
             row.disposition,
-            row.exclusion_reason,
+            row.exclusionReason,
           ]),
           [
             ['b3a-active', 'ACTIVE', 'eligible', null],
@@ -511,7 +563,7 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
           ],
         );
         assert.ok(
-          targetRows.every((row) => row.observed_at instanceof Date),
+          targetRows.every((row) => typeof row.observedAt === 'string'),
           'Each target stores the cached status stamp.',
         );
       },
@@ -567,13 +619,16 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
             return true;
           },
         );
-        const stored = (
-          await migrator.query(
-            'SELECT job_id FROM cc.device_update_previews WHERE preview_id=$1',
-            [preview.previewId],
-          )
-        ).rows[0];
-        assert.equal(stored.job_id, null, 'No job starts.');
+        assert.equal(
+          (
+            await migrator.query(
+              'SELECT count(*)::integer AS count FROM cc.jobs WHERE job_id=$1',
+              [devicePreviewJobId(preview.previewId)],
+            )
+          ).rows[0].count,
+          0,
+          'No job row exists for the refused confirmation.',
+        );
         assert.equal(
           (
             await migrator.query(
@@ -1228,9 +1283,10 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
         );
         assert.equal(preview.action, 'powerwash');
         const storedBefore = stagings.length;
+        const filesBefore = await previewFiles();
         const jobsBefore = (
           await adminRow(
-            'SELECT count(*)::integer AS count FROM cc.device_update_previews WHERE created_by=$1 AND job_id IS NOT NULL',
+            'SELECT count(*)::integer AS count FROM cc.jobs WHERE requested_by=$1',
             [wipeActor],
           )
         ).count;
@@ -1259,20 +1315,25 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
           storedBefore,
           'A mismatch stages no job file.',
         );
+        assert.deepEqual(
+          await previewFiles(),
+          filesBefore,
+          'A mismatch writes no job file.',
+        );
         assert.equal(
           (
             await adminRow(
-              'SELECT job_id FROM cc.device_update_previews WHERE preview_id=$1',
-              [preview.previewId],
+              'SELECT count(*)::integer AS count FROM cc.jobs WHERE job_id=$1',
+              [devicePreviewJobId(preview.previewId)],
             )
-          ).job_id,
-          null,
+          ).count,
+          0,
           'A mismatch leaves the preview without a job.',
         );
         assert.equal(
           (
             await adminRow(
-              'SELECT count(*)::integer AS count FROM cc.device_update_previews WHERE created_by=$1 AND job_id IS NOT NULL',
+              'SELECT count(*)::integer AS count FROM cc.jobs WHERE requested_by=$1',
               [wipeActor],
             )
           ).count,
@@ -1312,27 +1373,16 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
         });
         assert.equal(executionStarts.length, 1);
         assert.equal(executionStarts[0].workflow, 'job_execution_poll');
-        // Card 6b: the new-model job reads the preview targets through `cc.link_device_write_job`,
-        // so the preview keeps them and names the job that consumes them.
+        // The stateless preview keeps its frozen target file for the confirmation read.
         assert.equal(
-          (
-            await adminRow(
-              'SELECT count(*)::integer AS count FROM cc.device_update_preview_targets WHERE preview_id=$1',
-              [preview.previewId],
-            )
-          ).count,
+          (await targetFile(preview.previewId)).length,
           1,
-          'The new-model command job keeps the confirmed target.',
+          'The stateless preview keeps the confirmed target.',
         );
         assert.equal(
-          (
-            await adminRow(
-              'SELECT job_id FROM cc.device_update_previews WHERE preview_id=$1',
-              [preview.previewId],
-            )
-          ).job_id,
           accepted.receipt.jobId,
-          'The preview names the command job that reads its targets.',
+          devicePreviewJobId(preview.previewId),
+          'The derived job ID fences the preview to one command job.',
         );
       },
     );

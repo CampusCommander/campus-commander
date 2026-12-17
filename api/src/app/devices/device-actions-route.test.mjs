@@ -1,7 +1,10 @@
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { createRequire, registerHooks } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 import esbuild from 'esbuild';
@@ -61,31 +64,46 @@ const session = {
 const connected = { customerId: 'C0123456', generation: 1 };
 const previewId = '33333333-3333-4333-8333-333333333333';
 const digest = 'a'.repeat(64);
+const otherActor = '22222222-2222-4222-8222-222222222222';
 const RETIRING = 'DEPROVISION_REASON_RETIRING_DEVICE';
 
-const previewRow = (extra = {}) => ({
-  preview_id: previewId,
-  display_id: 'PV-001',
-  customer_id: connected.customerId,
-  created_by: actor,
-  permission_version: 1,
+/** The summary file of a seeded preview; the route reads only the summary on these tests. */
+const previewSummary = (extra = {}) => ({
+  displayId: 'PV-001',
+  createdBy: actor,
+  permissionVersion: 1,
+  customerId: connected.customerId,
   generation: 1,
   action: 'reboot',
-  field: null,
-  mode: null,
-  value: null,
-  deprovision_reason: null,
+  actionVersion: 1,
+  deprovisionReason: null,
+  changes: null,
+  fieldChanges: 0,
   selected: 1,
   eligible: 1,
   unchanged: 0,
   excluded: 0,
-  oldest_observed_at: null,
-  manifest_digest: digest,
-  prepared_at: new Date(),
-  expires_at: new Date(Date.now() + 600_000),
-  job_id: null,
+  conflicts: 0,
+  oldestObservedAt: null,
+  stale: false,
+  refreshJobId: null,
+  preparedAt: new Date().toISOString(),
+  expiresAt: new Date(Date.now() + 600_000).toISOString(),
+  manifestDigest: digest,
   ...extra,
 });
+
+let previewRoot;
+let previewFiles;
+let previews;
+/** Write one summary file for a read or confirm test. */
+async function seedPreview(extra = {}) {
+  await rm(join(previewRoot, 'previews', previewId), {
+    recursive: true,
+    force: true,
+  });
+  return previews.write(previewId, [], previewSummary(extra));
+}
 
 let app;
 let origin;
@@ -137,6 +155,13 @@ before(async () => {
   const { DeviceActionsService } = serviceModule;
   const { AuthService } = authModule;
   const { JobService } = jobsModule;
+  const [{ DevicePreviewFiles }, { UserPreviewFiles }] = await Promise.all([
+    import('./device-preview-files.ts'),
+    import('../users/user-preview-files.ts'),
+  ]);
+  previewRoot = await mkdtemp(join(tmpdir(), 'cc-actions-route-'));
+  previewFiles = new UserPreviewFiles(previewRoot);
+  previews = new DevicePreviewFiles(previewFiles);
 
   checks = [];
   allowed = new Set();
@@ -171,12 +196,22 @@ before(async () => {
           exceptions: [],
           changedAt: new Date().toISOString(),
         }),
+      addMembers: async () => [],
+      removeMembers: async () => undefined,
     },
     {
       confirm: async (request) => {
         confirmRequests.push(request);
         if (confirmFailure) throw confirmFailure;
         return confirmAnswer;
+      },
+    },
+    {
+      previews,
+      jobStart: {
+        start: async () => {
+          throw new Error('No job start runs in this route test.');
+        },
       },
     },
   );
@@ -241,6 +276,7 @@ before(async () => {
 
 after(async () => {
   await app?.close();
+  if (previewRoot) await rm(previewRoot, { recursive: true, force: true });
 });
 
 async function post(path, payload) {
@@ -256,6 +292,127 @@ async function get(path) {
   const response = await fetch(`${origin}${path}`);
   return { status: response.status, body: await response.json() };
 }
+
+test('a person without grants receives 403 from each preview route and writes no file', async () => {
+  checks = [];
+  allowed = new Set();
+  syncAnswer = connected;
+  respond = async (text) => {
+    if (text.includes('FROM cc.device_sync_state'))
+      return {
+        rows: [
+          {
+            device_id: 'd1',
+            serial_number: 'SN-d1',
+            org_unit_path: '/School A',
+            status: 'ACTIVE',
+            status_observed_at: new Date(),
+            removed_at: null,
+          },
+        ],
+      };
+    if (text.includes('cc.open_device_preview'))
+      return {
+        rows: [
+          {
+            result: {
+              outcome: 'opened',
+              displayId: 'PV-001',
+              preparedAt: new Date().toISOString(),
+              expiresAt: new Date(Date.now() + 900_000).toISOString(),
+            },
+          },
+        ],
+      };
+    return { rows: [] };
+  };
+  const folders = async () =>
+    (await readdir(join(previewRoot, 'previews')).catch(() => [])).sort();
+  const before = await folders();
+
+  const command = await post('/api/devices/commands/previews', {
+    ...selection,
+    commandType: 'REBOOT',
+  });
+  assert.equal(command.status, 403, JSON.stringify(command.body));
+  assert.deepEqual(checks, ['devices:read']);
+
+  checks = [];
+  const status = await post('/api/devices/status-changes/previews', {
+    ...selection,
+    statusAction: 'disable',
+  });
+  assert.equal(status.status, 403, JSON.stringify(status.body));
+  assert.deepEqual(checks, ['devices:read']);
+
+  assert.deepEqual(
+    await folders(),
+    before,
+    'A refused preview creates no preview folder or file.',
+  );
+});
+
+test('a forbidden preview open answers 403 from each action preview route and writes no file', async () => {
+  const folders = async () =>
+    (await readdir(join(previewRoot, 'previews')).catch(() => [])).sort();
+  const before = await folders();
+  const routes = [
+    {
+      path: '/api/devices/commands/previews',
+      body: { ...selection, commandType: 'REBOOT' },
+      permission: 'devices:commands',
+    },
+    {
+      path: '/api/devices/status-changes/previews',
+      body: { ...selection, statusAction: 'disable' },
+      permission: 'devices:status',
+    },
+  ];
+  try {
+    for (const route of routes) {
+      checks = [];
+      allowed = new Set([
+        'devices:read',
+        'devices:bulk-actions',
+        route.permission,
+      ]);
+      respond = async (text) => {
+        if (text.includes('FROM cc.device_sync_state'))
+          return {
+            rows: [
+              {
+                device_id: 'd1',
+                serial_number: 'SN-d1',
+                org_unit_path: '/School A',
+                status: 'ACTIVE',
+                status_observed_at: new Date(),
+                removed_at: null,
+              },
+            ],
+          };
+        if (text.includes('cc.open_device_preview'))
+          return { rows: [{ result: { outcome: 'forbidden' } }] };
+        return { rows: [] };
+      };
+      const answer = await post(route.path, route.body);
+      assert.equal(answer.status, 403, JSON.stringify(answer.body));
+      assert.deepEqual(checks, [
+        'devices:read',
+        'devices:bulk-actions',
+        route.permission,
+      ]);
+    }
+    assert.deepEqual(
+      await folders(),
+      before,
+      'A refused preview open creates no preview folder or file.',
+    );
+  } finally {
+    checks = [];
+    allowed = new Set();
+    respond = async () => ({ rows: [] });
+  }
+});
 
 test('a person with only devices:commands previews Reboot and receives 403 for Powerwash', async () => {
   checks = [];
@@ -278,9 +435,18 @@ test('a person with only devices:commands previews Reboot and receives 403 for P
           },
         ],
       };
-    if (text.includes('cc.create_device_update_preview'))
+    if (text.includes('cc.open_device_preview'))
       return {
-        rows: [{ result: { outcome: 'created', preview: previewRow() } }],
+        rows: [
+          {
+            result: {
+              outcome: 'opened',
+              displayId: 'PV-001',
+              preparedAt: new Date().toISOString(),
+              expiresAt: new Date(Date.now() + 900_000).toISOString(),
+            },
+          },
+        ],
       };
     return { rows: [] };
   };
@@ -370,21 +536,12 @@ test("another person's preview answers 404 before the action check", async () =>
     'devices:bulk-actions',
     'devices:deprovision',
   ]);
-  respond = async (text) =>
-    text.includes('FROM cc.device_update_previews')
-      ? {
-          rows: [
-            previewRow({
-              action: 'deprovision',
-              deprovision_reason: RETIRING,
-              created_by: 'other-person',
-            }),
-          ],
-        }
-      : { rows: [] };
-  const answer = await get(
-    `/api/devices/status-changes/previews/00000000-0000-4000-8000-000000000000`,
-  );
+  await seedPreview({
+    action: 'deprovision',
+    deprovisionReason: RETIRING,
+    createdBy: otherActor,
+  });
+  const answer = await get(`/api/devices/status-changes/previews/${previewId}`);
   assert.equal(answer.status, 404, JSON.stringify(answer.body));
   assert.deepEqual(answer.body, { reason: 'preview-not-found' });
   assert.deepEqual(
@@ -394,20 +551,32 @@ test("another person's preview answers 404 before the action check", async () =>
   );
 });
 
+test('a status preview read through the command route answers 404', async () => {
+  checks = [];
+  allowed = new Set([
+    'devices:read',
+    'devices:bulk-actions',
+    'devices:commands',
+    'devices:status',
+  ]);
+  await seedPreview({ action: 'disable' });
+  const answer = await get(`/api/devices/commands/previews/${previewId}`);
+  assert.equal(answer.status, 404, JSON.stringify(answer.body));
+  assert.deepEqual(answer.body, { reason: 'preview-not-found' });
+  assert.deepEqual(
+    checks,
+    ['devices:read', 'devices:bulk-actions'],
+    'The family guard refuses the foreign preview before its action check.',
+  );
+});
+
 test('a preview whose action the person lacks answers 403 after the family guard', async () => {
   checks = [];
   allowed = new Set(['devices:read', 'devices:bulk-actions']);
-  respond = async (text) =>
-    text.includes('FROM cc.device_update_previews')
-      ? {
-          rows: [
-            previewRow({
-              action: 'deprovision',
-              deprovision_reason: RETIRING,
-            }),
-          ],
-        }
-      : { rows: [] };
+  await seedPreview({
+    action: 'deprovision',
+    deprovisionReason: RETIRING,
+  });
   const answer = await get(`/api/devices/status-changes/previews/${previewId}`);
   assert.equal(answer.status, 403, JSON.stringify(answer.body));
   assert.deepEqual(checks, [
@@ -425,10 +594,7 @@ test('WIPE on a Powerwash preview answers the phrase refusal of the confirmer', 
   confirmFailure = new UnprocessableEntityException({
     reason: 'phrase-mismatch',
   });
-  respond = async (text) =>
-    text.includes('FROM cc.device_update_previews')
-      ? { rows: [previewRow({ action: 'powerwash' })] }
-      : { rows: [] };
+  await seedPreview({ action: 'powerwash' });
   const answer = await post(
     `/api/devices/commands/previews/${previewId}/confirm`,
     { manifestDigest: digest, acknowledged: true, typedPhrase: 'WIPE' },
@@ -466,14 +632,7 @@ test('a trimmed DEPROVISION phrase reaches the status confirmation', async () =>
     receipt: { ...confirmAnswer.receipt, displayId: 'STS-001' },
     existing: false,
   };
-  respond = async (text) =>
-    text.includes('FROM cc.device_update_previews')
-      ? {
-          rows: [
-            previewRow({ action: 'deprovision', deprovision_reason: RETIRING }),
-          ],
-        }
-      : { rows: [] };
+  await seedPreview({ action: 'deprovision', deprovisionReason: RETIRING });
   const answer = await post(
     `/api/devices/status-changes/previews/${previewId}/confirm`,
     {
@@ -513,10 +672,7 @@ test('a Reboot confirm forwards its typed phrase and answers the refusal', async
   confirmFailure = new UnprocessableEntityException({
     reason: 'phrase-mismatch',
   });
-  respond = async (text) =>
-    text.includes('FROM cc.device_update_previews')
-      ? { rows: [previewRow()] }
-      : { rows: [] };
+  await seedPreview();
   const answer = await post(
     `/api/devices/commands/previews/${previewId}/confirm`,
     { manifestDigest: digest, acknowledged: true, typedPhrase: 'REBOOT' },

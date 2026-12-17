@@ -3437,3 +3437,25 @@ it('answers true and stores the OU list after a successful read', async () => {
   expect(await store.loadOrgUnits()).toBe(true);
   expect(store.orgUnits().map((unit) => unit.path)).toEqual(['/', '/Students']);
 });
+
+it('clears its status retry and recount timers when the root injector is destroyed', async () => {
+  vi.useFakeTimers();
+  try {
+    const request = routes({
+      '/api/devices/sync': () => new Response('{}', { status: 503 }),
+      '/api/devices/query': () => Response.json({ page }),
+    });
+    const store = setup(request);
+    store.statusRetryDelay = 1000;
+    // The failed status read arms the status retry wait.
+    await store.init();
+    // The query answer arms the recount wait of the counted view.
+    await store.rows(0, 100);
+    expect(vi.getTimerCount()).toBeGreaterThanOrEqual(2);
+    // A test file ends and destroys the root injector while both timers wait.
+    TestBed.resetTestingModule();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});

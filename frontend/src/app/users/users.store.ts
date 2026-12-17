@@ -1,4 +1,5 @@
 import {
+  DestroyRef,
   Injectable,
   computed,
   effect,
@@ -199,6 +200,8 @@ export class UsersStore {
   private readonly feeds = inject(LiveFeeds);
   private readonly customer = inject(CustomerStore);
   private readonly connection = inject(ConnectionStore);
+  /** The root injector's lifetime: its destroy clears the stream and the recount timer. */
+  private readonly destroyRef = inject(DestroyRef);
 
   readonly sync = signal<UserSyncState | null>(null);
   readonly readable = computed(() => usersReadable(this.auth));
@@ -288,13 +291,14 @@ export class UsersStore {
     feeds: this.feeds,
     open: () => this.eventSource('/api/events'),
     opened: (replaced, reason) => {
-      if (this.follows()) void this.onStreamOpen(replaced, reason);
+      if (!this.destroyed && this.follows())
+        void this.onStreamOpen(replaced, reason);
     },
     event: (event) => {
-      if (this.follows()) this.applyEvent(event);
+      if (!this.destroyed && this.follows()) this.applyEvent(event);
     },
     closed: () => {
-      if (this.follows()) this.streamInterrupted = true;
+      if (!this.destroyed && this.follows()) this.streamInterrupted = true;
     },
   });
   private streamWanted = false;
@@ -323,8 +327,15 @@ export class UsersStore {
     observedAt: string | null;
   } | null = null;
   private recountTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The root injector was destroyed, so a late continuation arms no timer. */
+  private destroyed = false;
 
   constructor() {
+    // The root injector owns the stream and the recount wait of this tab.
+    this.destroyRef.onDestroy(() => {
+      this.destroyed = true;
+      this.leave();
+    });
     effect(() => {
       const identity = this.auth.session()?.identity.id ?? null;
       untracked(() => {
@@ -430,6 +441,7 @@ export class UsersStore {
     this.refreshSequence++;
     this.refreshStatus.set('');
     clearTimeout(this.recountTimer);
+    this.recountTimer = undefined;
   }
 
   /** The same person resumed an interrupted session. A stream that a 401 stopped opens again. */
@@ -811,8 +823,12 @@ export class UsersStore {
   }
 
   private scheduleRecount(delay = this.recountDelay): void {
+    if (this.destroyed) return;
     clearTimeout(this.recountTimer);
-    this.recountTimer = setTimeout(() => void this.recount(), delay);
+    this.recountTimer = setTimeout(() => {
+      if (this.destroyed) return;
+      void this.recount();
+    }, delay);
   }
 
   /** Milliseconds after a query answer before its stale count is read. */

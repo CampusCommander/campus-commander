@@ -27,12 +27,13 @@ import { qualifyJobBatchDispatch } from './job-batch-dispatch.integration.mjs';
 import { qualifyJobBatchRunner } from './job-batch-runner.integration.mjs';
 import { qualifyJobSettings } from './job-settings.integration.mjs';
 import { qualifyJobDetail } from './job-detail.integration.mjs';
+import { qualifyJobExecutionDetail } from './job-execution-detail.integration.mjs';
 import { qualifyJobBatchCancelReconcile } from './job-batch-cancel-reconcile.integration.mjs';
 import { qualifyJobRouteSwitch } from './job-route-switch.integration.mjs';
 import { qualifyDeviceWriteSwitch } from './device-write-switch.integration.mjs';
 import { qualifyDeviceWriteConfirm } from './device-write-confirm.integration.mjs';
+import { qualifyDevicePreviewConfirm } from './device-preview-confirm.integration.mjs';
 import { qualifyAccessScope } from './access-scope.integration.mjs';
-import { qualifySyncFollowUp } from './sync-follow-up.integration.mjs';
 import { qualifyAccessSaves } from './access-saves.integration.mjs';
 import { qualifyAccessRoutes } from './access-routes.integration.mjs';
 import { qualifyRestoredAccess } from './restore-access.integration.mjs';
@@ -51,8 +52,12 @@ import { qualifyDeviceJobSteps } from './device-job-steps.integration.mjs';
 import { qualifyJobSyncById } from './job-sync-by-id.integration.mjs';
 import { qualifyJobSyncStream } from './job-sync-stream.integration.mjs';
 import { qualifyFullSyncJobs } from './full-sync-jobs.integration.mjs';
+import { qualifyDirectorySyncJobs } from './directory-sync-jobs.integration.mjs';
+import { qualifySyncCleanup } from './sync-cleanup.integration.mjs';
+import { qualifyUserWriteJobs } from './user-write-jobs.integration.mjs';
 import { qualifyJobSchedules } from './job-schedules.integration.mjs';
 import { qualifyImportValidationJobs } from './import-validation-jobs.integration.mjs';
+import { qualifyJobScheduleFlows } from './job-schedule-flows.integration.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -724,6 +729,14 @@ try {
     })),
   );
   results.push(
+    ...(await qualifyUserWriteJobs({
+      runtime,
+      migrator: migrators[0],
+      second: migrators[1],
+      issuer,
+    })),
+  );
+  results.push(
     ...(await qualifyDeviceWriteJobs({
       runtime,
       migrator: migrators[0],
@@ -854,6 +867,17 @@ try {
       password,
     })),
   );
+  // The item load of the new execution model (slice 10b). It runs after the pipeline detail suite
+  // and uses its own jobs and files.
+  results.push(
+    ...(await qualifyJobExecutionDetail({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+      issuer,
+    })),
+  );
   results.push(
     ...(await qualifyJobBatchCancelReconcile({
       runtime,
@@ -886,6 +910,14 @@ try {
       migrator: migrators[0],
       connect,
       issuer,
+    })),
+  );
+  results.push(
+    ...(await qualifyDevicePreviewConfirm({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
     })),
   );
   results.push(
@@ -940,16 +972,6 @@ try {
   );
   results.push(
     ...(await qualifySessionContinuation({
-      runtime,
-      migrator: migrators[0],
-      connect,
-      close,
-      issuer,
-      password,
-    })),
-  );
-  results.push(
-    ...(await qualifySyncFollowUp({
       runtime,
       migrator: migrators[0],
       connect,
@@ -1036,6 +1058,15 @@ try {
       issuer,
     })),
   );
+  // The OrgUnit sync functions of design slice 7c1: the `orgUnitSync` row, the multi-action
+  // admission column, and the apply function.
+  results.push(
+    ...(await qualifyDirectorySyncJobs({
+      runtime,
+      migrator: migrators[0],
+      issuer,
+    })),
+  );
   // The completion reason of a real sync run through both entity feeds (review round 2, R7).
   results.push(
     ...(await qualifyJobSyncStream({
@@ -1060,6 +1091,25 @@ try {
       migrator: migrators[0],
       issuer,
       connect,
+    })),
+  );
+  // Slice 7z2: the old sync objects are gone, and the replaced functions answer from the full
+  // sync job model.
+  results.push(
+    ...(await qualifySyncCleanup({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+      password,
+    })),
+  );
+  // The production schedule adapter, its statement deadlines, and the locked delete identity.
+  results.push(
+    ...(await qualifyJobScheduleFlows({
+      migrator: migrators[0],
+      issuer,
+      password,
     })),
   );
   const broken = [

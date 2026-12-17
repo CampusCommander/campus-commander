@@ -1,4 +1,5 @@
 import {
+  DestroyRef,
   Injectable,
   computed,
   effect,
@@ -191,6 +192,8 @@ export class DevicesStore {
   private readonly customer = inject(CustomerStore);
   private readonly connection = inject(ConnectionStore);
   private readonly feeds = inject(LiveFeeds);
+  /** The root injector's lifetime: its destroy clears the stream and the timers. */
+  private readonly destroyRef = inject(DestroyRef);
   /** Opens the one live stream of the tab. Tests replace it. */
   eventSource: (url: string) => DeviceEventSource = (url) =>
     new EventSource(url);
@@ -278,11 +281,17 @@ export class DevicesStore {
   private readonly feed = new EntityFeed(deviceDescriptor, {
     feeds: this.feeds,
     open: () => this.eventSource('/api/events'),
-    opened: (replaced, reason) => this.onStreamOpen(replaced, reason),
-    event: (event) => this.applyEvent(event),
-    frame: (data) => this.onEvent(data),
+    opened: (replaced, reason) => {
+      if (!this.destroyed) this.onStreamOpen(replaced, reason);
+    },
+    event: (event) => {
+      if (!this.destroyed) this.applyEvent(event);
+    },
+    frame: (data) => {
+      if (!this.destroyed) this.onEvent(data);
+    },
     closed: () => {
-      this.dropped ??= { state: this.sync() };
+      if (!this.destroyed) this.dropped ??= { state: this.sync() };
     },
   });
   /** Devices is mounted. */
@@ -318,6 +327,8 @@ export class DevicesStore {
   /** The open that owns the retry timer. An older open cannot suppress a newer retry. */
   private statusRetryGeneration = -1;
   private recountTimer?: ReturnType<typeof setTimeout>;
+  /** The root injector was destroyed, so a late continuation arms no timer. */
+  private destroyed = false;
   /** Increments on sign-in by another person. Late answers for the old person are dropped. */
   private epoch = 0;
   private identity: string | null = null;
@@ -325,6 +336,11 @@ export class DevicesStore {
   private away = false;
 
   constructor() {
+    // The root injector owns the stream and the timers of this tab.
+    this.destroyRef.onDestroy(() => {
+      this.destroyed = true;
+      this.leave();
+    });
     effect(() => {
       const identity = this.auth.session()?.identity.id ?? null;
       untracked(() => {
@@ -504,6 +520,7 @@ export class DevicesStore {
     this.refreshSequence++;
     this.refreshStatus.set('');
     clearTimeout(this.recountTimer);
+    this.recountTimer = undefined;
   }
 
   /** Reads the status again after a failed read. The device store alone waits. */
@@ -511,7 +528,7 @@ export class DevicesStore {
     action: 'connect' | 'open',
     generation: number,
   ): void {
-    if (!this.streamWanted) return;
+    if (this.destroyed || !this.streamWanted) return;
     // A timer that an older open scheduled cannot serve this open: it returns at its stale
     // generation check. The current open takes the retry over.
     if (this.statusRetryTimer !== undefined) {
@@ -527,6 +544,7 @@ export class DevicesStore {
     this.statusRetryGeneration = generation;
     this.statusRetryTimer = setTimeout(() => {
       this.statusRetryTimer = undefined;
+      if (this.destroyed) return;
       if (action === 'connect') void this.connect();
       else void this.retryOpen(generation);
     }, delay);
@@ -886,8 +904,12 @@ export class DevicesStore {
   }
 
   private scheduleRecount(delay = this.recountDelay): void {
+    if (this.destroyed) return;
     clearTimeout(this.recountTimer);
-    this.recountTimer = setTimeout(() => void this.recount(), delay);
+    this.recountTimer = setTimeout(() => {
+      if (this.destroyed) return;
+      void this.recount();
+    }, delay);
   }
 
   /**

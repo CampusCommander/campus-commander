@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { JobService } from './job-service.ts';
 
-// The batch steps of the job service and the relay. Card B10a removes the hold, the device
-// admission and start, and the old recovery and poll, so this suite keeps the file, category, and
-// value recovery, the user-kind admission, the batch steps, and the relay.
+// The batch steps of the job service and the relay. Slice 8b removes the value admission, the
+// value start, and the value recovery call, so this suite keeps the file recovery, the batch
+// steps, and the relay.
 
 const CUSTOMER = 'C0123456';
 const JOB = '11111111-1111-4111-8111-111111111111';
@@ -63,14 +63,6 @@ const orchestrationOf = (overrides = {}) => {
       'startDeviceUpdateReconcile',
       overrides.startDeviceUpdateReconcile,
     ),
-    startUserSchemaChange: call(
-      'startUserSchemaChange',
-      overrides.startUserSchemaChange,
-    ),
-    startUserAttributeUpdate: call(
-      'startUserAttributeUpdate',
-      overrides.startUserAttributeUpdate,
-    ),
   };
 };
 
@@ -109,9 +101,8 @@ const batchDependencies = () => ({
 const tickDatabase = (
   {
     publications = [],
-    schemaStarts = [],
-    valueStarts = [],
     expire = () => [{ result: 0 }],
+    reserve = () => [{ result: [] }],
   } = {},
   extraRoutes = [],
 ) =>
@@ -121,24 +112,15 @@ const tickDatabase = (
       () => [{ customer_id: CUSTOMER }],
     ],
     ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
-    [
-      'SELECT cc.recover_user_schema_change_jobs',
-      () => [{ result: { starts: schemaStarts } }],
-    ],
-    [
-      'SELECT cc.recover_user_attribute_jobs',
-      () => [{ result: { starts: valueStarts } }],
-    ],
-    ['SELECT cc.admit_device_update_job', () => []],
     ['SELECT p.publication_id,p.job_id', () => publications],
     ['SELECT cc.complete_job_publications', () => [{ result: 1 }]],
     ['SELECT cc.recover_job_batches', () => [{ result: [] }]],
-    ['SELECT cc.reserve_job_batches', () => [{ result: [] }]],
     ['SELECT cc.expire_job_details()', expire],
+    ['SELECT cc.reserve_job_batches', reserve],
     ...extraRoutes,
   ]);
 
-test('a tick runs the recovery, one admission, the batch steps, and the expiry pass', async () => {
+test('a tick runs the batch steps and the expiry pass with no old recovery or admission', async () => {
   const database = tickDatabase();
   const cache = cacheOf();
   const service = serviceOf({
@@ -151,9 +133,6 @@ test('a tick runs the recovery, one admission, the batch steps, and the expiry p
   const statements = database.calls.map((call) => call.text);
   const at = (match) => statements.findIndex((text) => text.includes(match));
   const order = [
-    'cc.recover_user_schema_change_jobs',
-    'cc.recover_user_attribute_jobs',
-    'cc.admit_device_update_job',
     'cc.recover_job_batches',
     'cc.reserve_job_batches',
     'cc.expire_job_details()',
@@ -168,10 +147,14 @@ test('a tick runs the recovery, one admission, the batch steps, and the expiry p
     'The tick runs its steps in the documented order.',
   );
   assert.equal(
-    statements.filter((text) => text.includes('cc.admit_device_update_job'))
-      .length,
-    1,
-    'One admission decision runs for the user kinds.',
+    statements.filter((text) => text.includes('admit_device_update')).length,
+    0,
+    'The tick runs no admission (Ruling B7).',
+  );
+  assert.equal(
+    statements.filter((text) => text.includes('recover_user_attribute')).length,
+    0,
+    'The tick runs no value recovery (Ruling B7).',
   );
   // G14: the tick starts no command poll flow. The poll loop of card 6b runs inside the job flow.
   assert.equal(
@@ -216,7 +199,7 @@ test('the customers query keeps every kind and status and reads no hold', async 
   );
 });
 
-test('the tick no longer calls the old device file recovery', async () => {
+test('the tick calls none of the old file, category, or value recovery functions', async () => {
   const database = tickDatabase();
   const orchestration = orchestrationOf();
   const service = serviceOf({
@@ -225,40 +208,22 @@ test('the tick no longer calls the old device file recovery', async () => {
     orchestration,
   });
   await service.tick();
-  assert.equal(
-    database.calls.some(({ text }) =>
-      text.includes('cc.recover_device_file_jobs'),
-    ),
-    false,
-  );
-  assert.equal(
-    database.calls.some(({ text }) =>
-      text.includes('cc.recover_user_schema_change_jobs'),
-    ),
-    true,
-  );
-  assert.equal(
-    database.calls.some(({ text }) =>
-      text.includes('cc.recover_user_attribute_jobs'),
-    ),
-    true,
-  );
+  for (const name of [
+    'cc.recover_device_file_jobs',
+    'cc.recover_user_schema_change_jobs',
+    'cc.recover_user_attribute_jobs',
+  ])
+    assert.equal(
+      database.calls.some(({ text }) => text.includes(name)),
+      false,
+      `${name} is not called.`,
+    );
   assert.deepEqual(orchestration.calls, []);
 });
 
-test('a category recovery runs in the recover call without the file recovery', async () => {
+test('a recover call runs no old file, category, or value recovery', async () => {
   const database = databaseOf([
     ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
-    [
-      'SELECT cc.recover_user_schema_change_jobs',
-      () => [
-        { result: { starts: [admitted({ kind: 'user-schema-change' })] } },
-      ],
-    ],
-    [
-      'SELECT cc.recover_user_attribute_jobs',
-      () => [{ result: { starts: [] } }],
-    ],
     ['SELECT p.publication_id', () => []],
   ]);
   const orchestration = orchestrationOf();
@@ -267,41 +232,30 @@ test('a category recovery runs in the recover call without the file recovery', a
     cache: cacheOf(),
     orchestration,
   });
-  assert.equal(await service.recover(CUSTOMER), true);
-  assert.equal(orchestration.calls[0].name, 'startUserSchemaChange');
-  assert.equal(
-    database.calls.some(({ text }) =>
-      text.includes('cc.recover_device_file_jobs'),
-    ),
-    false,
-  );
+  assert.equal(await service.recover(CUSTOMER), false);
+  for (const name of [
+    'cc.recover_device_file_jobs',
+    'cc.recover_user_schema_change_jobs',
+    'cc.recover_user_attribute_jobs',
+  ])
+    assert.equal(
+      database.calls.some(({ text }) => text.includes(name)),
+      false,
+      `${name} is not called.`,
+    );
+  assert.deepEqual(orchestration.calls, []);
 });
 
-test('the recovery starts each category and value start with its own flow', async () => {
-  const database = tickDatabase({
-    schemaStarts: [admitted({ kind: 'user-schema-change' })],
-    valueStarts: [
-      admitted({
-        jobId: OTHER_JOB,
-        kind: 'user-attribute-update',
-        dispatchToken: LEASE,
-      }),
-    ],
-  });
+test('a recovery answer starts no user flow', async () => {
+  const database = tickDatabase();
   const orchestration = orchestrationOf();
   const service = serviceOf({
     database,
     cache: cacheOf(),
     orchestration,
   });
-  assert.equal(await service.recover(CUSTOMER), true);
-  assert.deepEqual(
-    orchestration.calls.map((call) => [call.name, call.input.jobId]),
-    [
-      ['startUserSchemaChange', JOB],
-      ['startUserAttributeUpdate', OTHER_JOB],
-    ],
-  );
+  assert.equal(await service.recover(CUSTOMER), false);
+  assert.deepEqual(orchestration.calls, []);
 });
 
 test('a recovery answer without a start dispatches nothing', async () => {
@@ -458,11 +412,9 @@ test('one relay run executes at a time', async () => {
   assert.equal(await first, true);
 });
 
-test('a terminal job-changed runs one dispatch pass and the admission, and another status runs no admission', async () => {
+test('a job-changed runs one dispatch pass and no admission (covers the removed admission)', async () => {
   const database = databaseOf([
-    ['SELECT 1 FROM cc.jobs j WHERE', () => [{ '?column?': 1 }]],
     ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
-    ['SELECT cc.admit_device_update_job', () => [{ result: null }]],
     ['SELECT p.publication_id,p.job_id', () => []],
     ['SELECT cc.reserve_job_batches', () => [{ result: [] }]],
   ]);
@@ -474,46 +426,22 @@ test('a terminal job-changed runs one dispatch pass and the admission, and anoth
     ...batchDependencies(),
   });
   await service.changed(CUSTOMER, JOB);
-  // The event runs the dispatch pass, then the admission sees the freed write slot.
   const statements = database.calls.map((call) => call.text);
   const dispatch = statements.findIndex((text) =>
     text.includes('cc.reserve_job_batches'),
   );
-  const admission = statements.findIndex((text) =>
-    text.includes('cc.admit_device_update_job'),
-  );
   assert.ok(dispatch >= 0, 'The event ran the dispatch pass.');
-  assert.ok(admission > dispatch, 'The admission follows the dispatch pass.');
   assert.equal(
-    statements.filter((text) => text.includes('cc.admit_device_update_job'))
-      .length,
-    1,
+    statements.filter((text) => text.includes('admit_device_update')).length,
+    0,
+    'The job-changed event runs no admission.',
   );
-  // No hold command runs.
-  assert.deepEqual(cache.calls, []);
-  const changedQuery = database.calls.find((call) =>
-    call.text.includes('SELECT 1 FROM cc.jobs j WHERE'),
-  );
-  assert.ok(changedQuery.text.includes("'user-schema-change'"));
-  assert.deepEqual(changedQuery.values, [CUSTOMER, JOB]);
-
-  // A job that keeps its write slot changes nothing.
-  const idle = databaseOf([
-    ['SELECT 1 FROM cc.jobs j WHERE', () => []],
-    ['SELECT cc.reserve_job_batches', () => [{ result: [] }]],
-  ]);
-  const idleOrchestration = orchestrationOf();
-  await serviceOf({
-    database: idle,
-    cache: cacheOf(),
-    orchestration: idleOrchestration,
-    ...batchDependencies(),
-  }).changed(CUSTOMER, JOB);
   assert.equal(
-    idle.calls.some((call) => call.text.includes('cc.admit_device_update_job')),
+    database.calls.some((call) => call.text.includes('SELECT 1 FROM cc.jobs')),
     false,
+    'The job-changed event reads no job kind.',
   );
-  assert.deepEqual(idleOrchestration.calls, []);
+  assert.deepEqual(cache.calls, []);
 });
 
 /** Reject when a promise outlasts `ms`, so a lock regression fails the test and never hangs it. */
@@ -532,17 +460,23 @@ const within = async (promise, ms, message) => {
 };
 
 test('a slow tick never delays the relay', async () => {
-  let finishStart;
-  const starting = new Promise((resolve) => {
-    finishStart = resolve;
+  let finishBatch;
+  const batching = new Promise((resolve) => {
+    finishBatch = resolve;
   });
-  let enterStart;
+  let enterBatch;
   const entered = new Promise((resolve) => {
-    enterStart = resolve;
+    enterBatch = resolve;
   });
-  // One instance serves both calls, so the tick and the relay share the admission lock.
+  // One instance serves both calls, so the tick and the relay share the service lock.
   const database = tickDatabase(
-    { schemaStarts: [admitted({ kind: 'user-schema-change' })] },
+    {
+      reserve: async () => {
+        enterBatch();
+        await batching;
+        return [{ result: [] }];
+      },
+    },
     [
       [
         'SELECT DISTINCT customer_id FROM cc.job_publications',
@@ -551,25 +485,18 @@ test('a slow tick never delays the relay', async () => {
       ['SELECT cc.read_job_publications', () => [{ result: [element()] }]],
     ],
   );
-  const orchestration = orchestrationOf({
-    startUserSchemaChange: async () => {
-      enterStart();
-      await starting;
-      return 'execution-1';
-    },
-  });
   const cache = cacheOf();
   const service = serviceOf({
     database,
     cache,
-    orchestration,
+    orchestration: orchestrationOf(),
     ...batchDependencies(),
   });
   const tick = service.tick();
   try {
-    // The held category start owns the lock until it is released, and the relay shares no lock
-    // with it, so the relay completes while the start waits.
-    await within(entered, 2000, 'The tick reached the held category start.');
+    // The held batch step owns the service lock until it is released, and the relay shares no
+    // lock with it, so the relay completes while the batch step waits.
+    await within(entered, 2000, 'The tick reached the held batch step.');
     assert.equal(
       await within(
         service.relay(),
@@ -580,9 +507,13 @@ test('a slow tick never delays the relay', async () => {
     );
     assert.ok(cache.calls.some((call) => call.name === 'publish'));
   } finally {
-    // Release the start and let the tick finish, so a failed assertion leaks no pending work.
-    finishStart();
-    await within(tick, 2000, 'The tick finished after the start was released.');
+    // Release the batch step and let the tick finish, so a failed assertion leaks no pending work.
+    finishBatch();
+    await within(
+      tick,
+      2000,
+      'The tick finished after the batch step was released.',
+    );
   }
 });
 
@@ -744,7 +675,6 @@ const closingTick = (batchRow, claim = { outcome: 'claimed' }) =>
       'SELECT cc.recover_user_attribute_jobs',
       () => [{ result: { starts: [] } }],
     ],
-    ['SELECT cc.admit_device_update_job', () => []],
     ['SELECT p.publication_id,p.job_id', () => []],
     ['SELECT cc.recover_job_batches', () => [{ result: [closingBatchOf()] }]],
     ['SELECT cc.close_job_batch', () => [{ result: { outcome: 'closed' } }]],

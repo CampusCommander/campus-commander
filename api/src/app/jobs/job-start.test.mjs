@@ -168,7 +168,7 @@ async function jobConfig(location, jobId) {
   }
 }
 
-test('the production registry holds the sync, export, and full sync types', () => {
+test('the production registry holds the sync, export, value, directory sync, and full sync types', () => {
   assert.deepEqual(
     [...registry.JOB_WORKFLOWS],
     [
@@ -176,10 +176,28 @@ test('the production registry holds the sync, export, and full sync types', () =
       ['deviceExport', 'job_execution'],
       ['deviceImportValidate', 'job_execution'],
       ['userSync', 'job_execution'],
+      ['orgUnitSync', 'job_execution'],
+      ['userSchemaChange', 'job_execution'],
+      ['userAttributeUpdate', 'job_execution'],
       ['deviceFullSync', 'job_execution'],
       ['userFullSync', 'job_execution'],
     ],
   );
+});
+
+test('A8: JobStart.create uses a chosen job ID and otherwise generates one', async () => {
+  const chosen = '44444444-4444-4444-8444-444444444444';
+  const withId = await start({ input: { jobId: chosen } });
+  const answer = await withId.service.start(withId.input);
+  assert.equal(answer.jobId, chosen);
+  assert.equal(withId.jobs.calls[0].values[3], chosen);
+  const generated = await start();
+  const other = await generated.service.start(generated.input);
+  assert.match(
+    other.jobId,
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+  );
+  assert.equal(generated.jobs.calls[0].values[3], other.jobId);
 });
 
 test('the registry is a list that one family module extends', async () => {
@@ -225,17 +243,19 @@ test('G17: the entity refresh and the Access follow-up call JobStart.start', asy
     if (!source.includes('JobStart')) continue;
     const relative = file.slice(root.length);
     if (relative.endsWith('jobs/job-start.ts')) continue;
-    // The modules register the provider, and the confirmation switch holds its instance. The refresh,
-    // the Access follow-up, and the two sync routes call the start; every other holder only names
-    // the class for injection.
+    // The modules register the provider, and the confirmation switch holds its instance. The device
+    // tree controller builds the directory sync from it without a direct start call. The start
+    // itself runs through the directory sync and the two sync routes; every other holder only
+    // names the class for injection.
     const isModule =
       relative.endsWith('jobs/jobs.module.ts') ||
       relative.endsWith('jobs/job-start.module.ts') ||
       relative.endsWith('devices/devices.module.ts') ||
-      relative.endsWith('access/access.module.ts');
+      relative.endsWith('access/access.module.ts') ||
+      relative.endsWith('devices/device-updates.controller.ts');
     const isCaller =
       relative.endsWith('entity-kit/entity-refresh.ts') ||
-      relative.endsWith('access/org-unit-refresh-port.ts') ||
+      relative.endsWith('jobs/directory-sync.ts') ||
       relative.endsWith('devices/devices.service.ts') ||
       relative.endsWith('devices/device-imports.ts') ||
       relative.endsWith('users/users.service.ts');
@@ -251,24 +271,25 @@ test('G17: the entity refresh and the Access follow-up call JobStart.start', asy
   }
   assert.deepEqual(callers.sort(), [
     'app/access/access.module.ts',
-    'app/access/org-unit-refresh-port.ts',
     'app/devices/device-exports.service.ts',
     'app/devices/device-exports.ts',
     'app/devices/device-imports.service.ts',
     'app/devices/device-imports.ts',
+    'app/devices/device-updates.controller.ts',
     'app/devices/device-write-confirm.ts',
     'app/devices/devices.module.ts',
     'app/devices/devices.service.ts',
     'app/entity-kit/entity-refresh.ts',
+    'app/jobs/directory-sync.ts',
     'app/jobs/job-start.module.ts',
     'app/jobs/jobs.module.ts',
     'app/users/users.module.ts',
     'app/users/users.service.ts',
   ]);
   assert.deepEqual(starters.sort(), [
-    'app/access/org-unit-refresh-port.ts',
     'app/devices/devices.service.ts',
     'app/entity-kit/entity-refresh.ts',
+    'app/jobs/directory-sync.ts',
     'app/users/users.service.ts',
   ]);
 });

@@ -11,6 +11,9 @@ import {
   loadCredentialCipher,
   GoogleConnectionProvider,
   GoogleDeviceReader,
+  GoogleCategoryWriter,
+  GoogleUserReader,
+  GoogleUserWriter,
   personDriveClient,
   type GoogleReadRequest,
 } from '@campus/google-connection';
@@ -28,9 +31,11 @@ import {
   WorkerRedis,
   deferredEntityCache,
   noEntityCache,
-  type EntityCache,
 } from './entity-cache';
 import { createSyncJobTypes } from './sync-job-types';
+import { createDirectorySyncJobTypes } from './directory-sync-job-types';
+import { userSchemaJobTypes } from './user-schema-job-types';
+import { userAttributeJobTypes } from './user-attribute-job-types';
 import {
   exportJobTypes,
   type ExportSheetAccess,
@@ -52,16 +57,6 @@ import {
 } from './device-export-store';
 import { importJobType } from './device-import-steps';
 import type { DeviceSyncDatabase } from './device-sync';
-import {
-  UserSchemaChangeJobs,
-  type UserSchemaChangeRequest,
-} from './user-schema-change';
-import {
-  UserAttributeUpdateJobs,
-  type UserAttributeUpdateAnswer,
-  type UserAttributeUpdateRequest,
-  type UserAttributeReconcileRequest,
-} from './user-attribute-update';
 
 /** The pooled query and one transaction, shared by the frame, the batch runner, and the import. */
 interface JobDatabase extends DeviceSyncDatabase {
@@ -212,6 +207,35 @@ export class GoogleWorker {
           publication: deferredEntityCache(() => this.cache()),
         }),
       );
+      // The category write type registers here too (slice 8a scope item 4). The Redis failure
+      // skips the schema-change publication; it never stops the job.
+      defineJobTypes(
+        ...userSchemaJobTypes({
+          database: { query: (sql, values) => pool.query(sql, values) },
+          credential: cipher,
+          writer: new GoogleCategoryWriter(),
+          reader: new GoogleUserReader(),
+          cache: (() => {
+            try {
+              return this.cache();
+            } catch {
+              return noEntityCache;
+            }
+          })(),
+        }),
+      );
+      // The value write type registers here too (slice 8b scope item B3). The writer serves both
+      // the value write and the masked read-back.
+      const valueWriter = new GoogleUserWriter();
+      defineJobTypes(
+        ...userAttributeJobTypes({
+          database: { query: (sql, values) => pool.query(sql, values) },
+          credential: cipher,
+          writer: valueWriter,
+          reader: valueWriter,
+          cache: deferredEntityCache(() => this.cache()),
+        }),
+      );
       // The sync types of this family register at frame construction, so the production registry
       // holds no test type (slice 4 ruling 2, eng-lead family ruling 2). The credential cipher opens
       // lazily: a step of another family never loads the key.
@@ -229,6 +253,17 @@ export class GoogleWorker {
               return noEntityCache;
             }
           })(),
+        }),
+      );
+      // The directory types of this family register here (slice 7c1 Ruling 1). The credential
+      // cipher opens lazily per Google call. Only `orgUnitSync` registers in card 7c1.
+      defineJobTypes(
+        ...createDirectorySyncJobTypes({
+          database: this.importDatabase(pool),
+          cipher: {
+            open: (...args) => this.resources().cipher.open(...args),
+          },
+          reader: new GoogleDeviceReader(),
         }),
       );
       // The export type of the new model registers here too (slice 9a scope item 3): the frame
@@ -291,56 +326,6 @@ export class GoogleWorker {
   async read(input: GoogleReadRequest, signal: AbortSignal) {
     const { pool, cipher } = this.resources();
     return new GoogleConnectionProvider(pool, cipher).read(input, signal);
-  }
-
-  /** The one call of a category job (design card K16, document B section 7.1). */
-  async changeUserSchema(input: UserSchemaChangeRequest, signal: AbortSignal) {
-    const { pool, cipher } = this.resources();
-    // A missing Redis configuration only skips the schema-change publication (B section 9).
-    let cache: EntityCache;
-    try {
-      cache = this.cache();
-    } catch {
-      cache = noEntityCache;
-    }
-    return new UserSchemaChangeJobs(pool, cipher, { cache }).run(input, signal);
-  }
-
-  /** The one run of a value job (design card K24, document B section 7.2). */
-  async updateUserAttributes(
-    input: UserAttributeUpdateRequest,
-    signal: AbortSignal,
-  ): Promise<UserAttributeUpdateAnswer> {
-    const { pool, cipher } = this.resources();
-    // A missing Redis configuration only skips the users feed event (B section 9).
-    let cache: EntityCache;
-    try {
-      cache = this.cache();
-    } catch {
-      cache = noEntityCache;
-    }
-    return new UserAttributeUpdateJobs(pool, cipher, { cache }).run(
-      input,
-      signal,
-    );
-  }
-
-  /** One read-back of one Unknown value operation (B section 7.3). */
-  async reconcileUserAttributes(
-    input: UserAttributeReconcileRequest,
-    signal: AbortSignal,
-  ): Promise<UserAttributeUpdateAnswer> {
-    const { pool, cipher } = this.resources();
-    let cache: EntityCache;
-    try {
-      cache = this.cache();
-    } catch {
-      cache = noEntityCache;
-    }
-    return new UserAttributeUpdateJobs(pool, cipher, { cache }).reconcile(
-      input,
-      signal,
-    );
   }
 
   /**

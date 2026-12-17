@@ -48,6 +48,7 @@ const {
   previewDigest,
   previewTargetBatches,
   selectionPreviewTargets,
+  UserAttributePreviews,
   wireValue,
   USER_ATTRIBUTE_PREVIEW_BODY_LIMIT,
 } = await import('./user-attribute-previews.ts');
@@ -698,4 +699,106 @@ test('the stored targets arrive in bounded batches that keep every row', () => {
     targets.map((target) => [target.ordinal, target.userId]),
   );
   assert.equal(stored[3].rows[0].newValue, 'x'.repeat(8000));
+});
+
+test('G5: edit preview reads cc.users through editValues and makes no Google call', async () => {
+  let credentialCalls = 0;
+  let userValuesCalls = 0;
+  const calls = [];
+  const port = {
+    base: async () => base,
+    authorize: async (_session, _customerId, bulk) => {
+      calls.push(['authorize', bulk]);
+    },
+    usersByIds: async (_session, userIds) => {
+      calls.push(['usersByIds', [...userIds]]);
+      return [
+        {
+          userId: 'u1',
+          primaryEmail: 'u1@example.org',
+          userName: 'Alex Rivera',
+        },
+      ];
+    },
+    editValues: async (_session, userIds, mask) => {
+      calls.push(['editValues', [...userIds], [...mask]]);
+      return new Map([['u1', { StudentInfo: { Homeroom: 'B11' } }]]);
+    },
+    // These two members existed on the pre-8b port. A revert to the Google read calls them.
+    credential: async () => {
+      credentialCalls += 1;
+      return {};
+    },
+    userValues: async () => {
+      userValuesCalls += 1;
+      return [];
+    },
+    create: async (_session, store) => {
+      calls.push(['create', store.source]);
+      const rowDispositions = store.targets.flatMap((target) =>
+        target.rows.map((row) => row.disposition),
+      );
+      const counts = { eligible: 0, unchanged: 0, conflict: 0 };
+      for (const target of store.targets) counts[target.disposition] += 1;
+      const eligibleTargets = store.targets.filter(
+        (target) => target.disposition === 'eligible',
+      );
+      const observed = eligibleTargets
+        .map((target) => target.observedAt)
+        .filter(Boolean)
+        .sort();
+      return {
+        outcome: 'created',
+        preview: {
+          previewId: '55555555-5555-4555-8555-555555555555',
+          source: store.source,
+          changes: store.source === 'selection' ? store.changes : null,
+          attributeChanges: rowDispositions.filter(
+            (value) => value === 'eligible',
+          ).length,
+          selected: store.targets.length,
+          eligible: counts.eligible,
+          unchanged: counts.unchanged,
+          conflicts: counts.conflict,
+          oldestObservedAt: observed[0] ?? null,
+          preparedAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 900_000).toISOString(),
+          manifestDigest: store.digest,
+        },
+      };
+    },
+  };
+  const previews = new UserAttributePreviews(port);
+  const session = {
+    identity: { id: 'actor-1', permissionVersion: 3 },
+  };
+  const answer = await previews.preview(
+    session,
+    {
+      edits: [
+        {
+          userId: 'u1',
+          attribute: 'attr:StudentInfo.Homeroom',
+          mode: 'set',
+          values: ['B12'],
+          baselineValue: 'B11',
+        },
+      ],
+    },
+    'corr-g5',
+  );
+  assert.equal(answer.source, 'edit-list');
+  assert.equal(answer.selected, 1);
+  assert.equal(answer.eligible, 1);
+  assert.equal(answer.changes, null);
+  assert.equal(credentialCalls, 0);
+  assert.equal(userValuesCalls, 0);
+  assert.deepEqual(
+    calls.filter(([name]) => name === 'editValues'),
+    [['editValues', ['u1'], ['StudentInfo']]],
+  );
+  assert.equal(
+    calls.some(([name]) => name === 'usersByIds'),
+    true,
+  );
 });

@@ -9,7 +9,7 @@
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -127,6 +127,8 @@ before(async () => {
     container,
     '--label',
     'campus-commander.test=CC-JOB-STEPS',
+    '--label',
+    `cc.card=${process.env.HERMES_KANBAN_TASK ?? 'cc-card-unset'}`,
     '-e',
     ['POSTGRES_PASSWORD', secret].join('='),
     '-p',
@@ -186,6 +188,12 @@ before(async () => {
     `INSERT INTO cc.application_principals(id,issuer,subject,display_name)
      VALUES($1,'job-steps-fixture',$2,'Job steps fixture')`,
     [principal, principal],
+  );
+  // Ruling 6: begin revalidates the run subject. The fixture job requester holds devices:read.
+  await migrator.query(
+    `INSERT INTO cc.application_grants(principal_id,action,scope)
+     VALUES($1,'devices:read','{"kind":"platform"}'::jsonb)`,
+    [principal],
   );
   await migrator.query(
     `INSERT INTO cc.google_connection(customer_id,credential_id,generation,observation,observed_at,
@@ -2273,6 +2281,79 @@ test('R3: a later-batch failure leaves the same-round retry able to finish', asy
   );
 });
 
+test('Ruling 2: scheduleClaim over HTTP answers the gate and records one overlap skip', async () => {
+  const job = await createJob({ items: [echoItem(1)] });
+  const scheduleId = randomUUID();
+  await migrator.query(
+    `INSERT INTO cc.job_schedules(schedule_id,job_id,frequency,run_time,timezone,start_date,
+      enabled,kestra_flow_id,created_by)
+     VALUES($1,$2,'daily','02:00','America/New_York',
+       (clock_timestamp() AT TIME ZONE 'America/New_York')::date,true,$3,$4)`,
+    [scheduleId, job.jobId, `schedule-${scheduleId}`, principal],
+  );
+  const claim = (kestraExecutionId, overrides = {}) =>
+    post({
+      step: 'scheduleClaim',
+      customerId,
+      jobId: job.jobId,
+      scheduleId,
+      kestraExecutionId,
+      dueAt: new Date().toISOString(),
+      ...overrides,
+    });
+  const first = await claim(`kestra-${randomUUID()}`);
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.deepEqual(first.body, { run: true });
+  const gone = await claim(`kestra-${randomUUID()}`, {
+    scheduleId: randomUUID(),
+  });
+  assert.equal(gone.status, 200, JSON.stringify(gone.body));
+  assert.deepEqual(gone.body, { run: false, reason: 'gone' });
+
+  const executionId = randomUUID();
+  await migrator.query(
+    `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
+      folder_path)
+     VALUES($1,$2,1,'schedule',$3,$4)`,
+    [
+      executionId,
+      job.jobId,
+      `kestra-${randomUUID()}`,
+      `${job.jobId}/${executionId}`,
+    ],
+  );
+  const overlapId = `kestra-${randomUUID()}`;
+  const overlap = await claim(overlapId);
+  assert.equal(overlap.status, 200, JSON.stringify(overlap.body));
+  assert.deepEqual(overlap.body, { run: false, reason: 'overlap' });
+  const repeated = await claim(overlapId);
+  assert.deepEqual(repeated.body, { run: false, reason: 'overlap' });
+  const skips = await migrator.query(
+    'SELECT schedule_id,reason FROM cc.job_schedule_skips WHERE kestra_execution_id=$1',
+    [overlapId],
+  );
+  assert.deepEqual(skips.rows, [
+    { schedule_id: scheduleId, reason: 'overlap' },
+  ]);
+  const total = await migrator.query(
+    'SELECT count(*)::int AS count FROM cc.job_schedule_skips WHERE schedule_id=$1',
+    [scheduleId],
+  );
+  assert.equal(total.rows[0].count, 1);
+
+  await migrator.query('SELECT cc.finalize_job_execution($1,$2,$3,$4,$5,$6)', [
+    customerId,
+    executionId,
+    'failed',
+    0,
+    0,
+    'permission-changed',
+  ]);
+  const after = await claim(`kestra-${randomUUID()}`);
+  assert.equal(after.status, 200, JSON.stringify(after.body));
+  assert.deepEqual(after.body, { run: true });
+});
+
 /** Settle the first issued command of one poll batch and leave the rest waiting. */
 function settleFirstCommand(state) {
   const [first, ...rest] = state.issued ?? [];
@@ -2404,3 +2485,102 @@ async function createCommandJob(over = {}) {
     identity: { customerId, jobId, correlationId },
   };
 }
+
+/** RFC 4122 version 5 over the DNS namespace: the derived ID of one follow-up job. */
+function derivedFollowUpId(executionId, type) {
+  const namespace = Buffer.from('6ba7b8109dad11d180b400c04fd430c8', 'hex');
+  const bytes = createHash('sha1')
+    .update(namespace)
+    .update(`${executionId}:${type}`)
+    .digest();
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x50;
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+  const hex = bytes.subarray(0, 16).toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+test(
+  'G6 and G7: the followUps hook creates one derived full sync of each type and a replay adds none',
+  { timeout: 180_000 },
+  async () => {
+    await migrator.query(
+      `INSERT INTO cc.application_grants(principal_id,action,scope)
+       VALUES($1,'devices:read',$2),($1,'users:read',$2)
+       ON CONFLICT DO NOTHING`,
+      [principal, '{"kind":"platform"}'],
+    );
+    try {
+      const job = await createJob({
+        items: [echoItem(1)],
+        batchSize: 1,
+        definition: (base) => ({
+          ...base,
+          followUps: async () => [
+            { type: 'deviceFullSync' },
+            { type: 'userFullSync' },
+          ],
+        }),
+      });
+      const begun = await beginJob(job);
+      const { executionId } = begun;
+      assert.equal((await splitJob(job, executionId)).status, 200);
+      await runBatches(job, executionId, [0]);
+      const first = await finalizeJob(job, executionId);
+      assert.equal(first.status, 200, JSON.stringify(first.body));
+      assert.equal(first.body.status, 'completed');
+      const deviceId = derivedFollowUpId(executionId, 'deviceFullSync');
+      const userId = derivedFollowUpId(executionId, 'userFullSync');
+      assert.deepEqual(first.body.followUpJobIds, [deviceId, userId]);
+      const rows = (
+        await migrator.query(
+          `SELECT job_id::text AS "jobId",type,customer_id AS "customerId",
+             requested_by::text AS "requestedBy",correlation_id::text AS "correlationId"
+           FROM cc.jobs WHERE job_id=ANY($1::uuid[]) ORDER BY type`,
+          [[deviceId, userId]],
+        )
+      ).rows;
+      assert.deepEqual(rows, [
+        {
+          jobId: deviceId,
+          type: 'deviceFullSync',
+          customerId,
+          requestedBy: principal,
+          correlationId: job.correlationId,
+        },
+        {
+          jobId: userId,
+          type: 'userFullSync',
+          customerId,
+          requestedBy: principal,
+          correlationId: job.correlationId,
+        },
+      ]);
+      for (const [type, id] of [
+        ['deviceFullSync', deviceId],
+        ['userFullSync', userId],
+      ]) {
+        const config = await store.readJson(`${id}/jobConfig.json`, 1_000_000);
+        assert.equal(config.type, type);
+        assert.deepEqual(config.options, {});
+        assert.deepEqual(config.data, {});
+        assert.equal(config.jobId, id);
+        assert.equal(config.customerId, customerId);
+        assert.equal(config.correlationId, job.correlationId);
+      }
+      const second = await finalizeJob(job, executionId);
+      assert.equal(second.status, 200, JSON.stringify(second.body));
+      assert.deepEqual(second.body, first.body);
+      const count = await one(
+        `SELECT count(*)::int AS "count" FROM cc.jobs
+         WHERE customer_id=$1 AND type IN ('deviceFullSync','userFullSync')`,
+        [customerId],
+      );
+      assert.equal(count.count, 2);
+    } finally {
+      await migrator.query(
+        `DELETE FROM cc.application_grants WHERE principal_id=$1`,
+        [principal],
+      );
+    }
+  },
+);

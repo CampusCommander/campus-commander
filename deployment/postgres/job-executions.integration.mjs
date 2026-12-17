@@ -2809,7 +2809,7 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         );
         const rows = await admin(
           `SELECT count(*)::int AS n FROM cc.jobs
-            WHERE type IS NOT NULL AND type NOT IN ('deviceUpdate','deviceStatus','deviceCommand','deviceExport')`,
+            WHERE type IS NOT NULL AND type NOT IN ('deviceUpdate','deviceStatus','deviceCommand','deviceExport','userSchemaChange','userAttributeUpdate')`,
         );
         assert.equal(rows[0].n, 0, 'no other type reaches a job row');
         // The rows are those that the API registers: the device write and command types of slice
@@ -2893,6 +2893,25 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             coverage_action: 'devices:read',
           },
           {
+            type: 'orgUnitSync',
+            kind: 'inventory-refresh',
+            entity_type: 'device',
+            display_prefix: 'REF',
+            start_permissions: ['platform-users:manage', 'devices:read'],
+            cancel_permission: 'jobs:manage',
+            coverage_action: null,
+          },
+          {
+            // Slice 8b registers the value write type (migration 051).
+            type: 'userAttributeUpdate',
+            kind: 'user-attribute-update',
+            entity_type: 'user',
+            display_prefix: 'UAT',
+            start_permissions: ['users:write'],
+            cancel_permission: 'jobs:manage',
+            coverage_action: null,
+          },
+          {
             type: 'userFullSync',
             kind: 'inventory-refresh',
             entity_type: 'user',
@@ -2900,6 +2919,15 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             start_permissions: ['users:read'],
             cancel_permission: 'jobs:manage',
             coverage_action: 'users:read',
+          },
+          {
+            type: 'userSchemaChange',
+            kind: 'user-schema-change',
+            entity_type: 'user',
+            display_prefix: 'CAT',
+            start_permissions: ['users:schema-manage'],
+            cancel_permission: 'jobs:manage',
+            coverage_action: null,
           },
           {
             type: 'userSync',

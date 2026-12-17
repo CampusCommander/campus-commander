@@ -24,7 +24,6 @@ export async function qualifyUserApi({
   await migrator.query('UPDATE cc.google_connection SET active=true');
   const principals = [];
   const users = [];
-  const jobs = [];
   const results = [];
   const failures = [];
   const result = (text, values = []) =>
@@ -98,6 +97,11 @@ export async function qualifyUserApi({
   const platform = await createPrincipal('platform', [
     ['users:read', { kind: 'platform' }],
   ]);
+  await migrator.query(
+    `INSERT INTO cc.user_sync_state(customer_id,generation,observed_at,user_count)
+     VALUES($1,$2,clock_timestamp(),0) ON CONFLICT(customer_id) DO NOTHING`,
+    [customer, generation],
+  );
   const waitForLock = async (pid) => {
     let blockers = [];
     for (let attempt = 0; attempt < 400; attempt++) {
@@ -113,21 +117,6 @@ export async function qualifyUserApi({
       `The call did not wait for its lock: ${JSON.stringify(blockers)}`,
     );
   };
-  /** Start one user sync that the following call abandons. */
-  const abandonJob = async (actor = reader, version = 1) => {
-    const jobId = randomUUID();
-    await result('SELECT cc.request_user_sync($1,$2,$3,$4,$5,$6) AS result', [
-      actor,
-      version,
-      customer,
-      generation,
-      jobId,
-      randomUUID(),
-    ]);
-    jobs.push(jobId);
-    return jobId;
-  };
-
   try {
     await check(
       'K8 the read gate accepts users:read for the district',
@@ -195,141 +184,6 @@ export async function qualifyUserApi({
         );
       },
     );
-
-    await check('K8 the abandon refuses any other failure', async () => {
-      await rejects(
-        result('SELECT cc.abandon_user_sync($1,$2,$3,$4,$5) AS result', [
-          reader,
-          1,
-          customer,
-          randomUUID(),
-          'other',
-        ]),
-        '22023',
-      );
-      await rejects(
-        result('SELECT cc.abandon_user_sync($1,$2,$3,$4,$5) AS result', [
-          reader,
-          1,
-          customer,
-          null,
-          'orchestration-unavailable',
-        ]),
-        '22023',
-      );
-    });
-
-    await check('K8 the abandon refuses a device-only grant', async () => {
-      await rejects(
-        result('SELECT cc.abandon_user_sync($1,$2,$3,$4,$5) AS result', [
-          deviceOnly,
-          1,
-          customer,
-          randomUUID(),
-          'orchestration-unavailable',
-        ]),
-        '42501',
-      );
-    });
-
-    await check('K8 an unknown sync abandons nothing', async () => {
-      const answer = await result(
-        'SELECT cc.abandon_user_sync($1,$2,$3,$4,$5) AS result',
-        [reader, 1, customer, randomUUID(), 'orchestration-unavailable'],
-      );
-      assert.equal(answer.customerId, customer);
-      assert.equal(typeof answer.status, 'string');
-    });
-
-    await check('K8 the abandon closes an undispatched user sync', async () => {
-      const jobId = await abandonJob();
-      const answer = await result(
-        'SELECT cc.abandon_user_sync($1,$2,$3,$4,$5) AS result',
-        [reader, 1, customer, jobId, 'orchestration-unavailable'],
-      );
-      assert.equal(answer.customerId, customer);
-      assert.equal(answer.status, 'failed');
-      const job = await adminRow(
-        'SELECT status,failure FROM cc.jobs WHERE job_id=$1',
-        [jobId],
-      );
-      assert.equal(job.status, 'failed');
-      assert.equal(job.failure, 'orchestration-unavailable');
-      const state = await adminRow(
-        'SELECT sync_id FROM cc.user_sync_state WHERE customer_id=$1',
-        [customer],
-      );
-      assert.equal(state.sync_id, null);
-    });
-
-    await check('K8 the abandon revalidates after a lock wait', async () => {
-      const jobId = await abandonJob();
-      const blocker = await connect('cc-migrator', 'cc-app');
-      const worker = await connect('cc-app', 'cc-app');
-      try {
-        const pid = (await worker.query('SELECT pg_backend_pid() AS pid'))
-          .rows[0].pid;
-        const before = await adminRow(
-          'SELECT revision FROM cc.jobs WHERE job_id=$1',
-          [jobId],
-        );
-        const publications = await adminRow(
-          'SELECT count(*)::integer AS n FROM cc.job_publications WHERE job_id=$1',
-          [jobId],
-        );
-        await blocker.query('BEGIN');
-        await blocker.query(
-          'SELECT 1 FROM cc.user_sync_state WHERE customer_id=$1 FOR UPDATE',
-          [customer],
-        );
-        const pending = worker.query(
-          'SELECT cc.abandon_user_sync($1,$2,$3,$4,$5) AS result',
-          [reader, 1, customer, jobId, 'orchestration-unavailable'],
-        );
-        pending.catch(() => undefined);
-        await waitForLock(pid);
-        // The revocation commits while the abandon holds no principal lock.
-        await migrator.query(
-          'UPDATE cc.application_principals SET permission_version=2 WHERE id=$1',
-          [reader],
-        );
-        await blocker.query('COMMIT');
-        await assert.rejects(pending, (error) => error.code === '42501');
-        const after = await adminRow(
-          'SELECT status,failure,revision FROM cc.jobs WHERE job_id=$1',
-          [jobId],
-        );
-        assert.equal(after.status, 'running');
-        assert.equal(after.failure, null);
-        assert.equal(after.revision, before.revision);
-        const state = await adminRow(
-          'SELECT sync_id FROM cc.user_sync_state WHERE customer_id=$1',
-          [customer],
-        );
-        assert.equal(state.sync_id, jobId);
-        const publicationsAfter = await adminRow(
-          'SELECT count(*)::integer AS n FROM cc.job_publications WHERE job_id=$1',
-          [jobId],
-        );
-        assert.equal(publicationsAfter.n, publications.n);
-      } finally {
-        await blocker.query('ROLLBACK').catch(() => undefined);
-        await close(blocker);
-        await close(worker);
-        await migrator.query(
-          'UPDATE cc.application_principals SET permission_version=1 WHERE id=$1',
-          [reader],
-        );
-        // The refused call leaves the sync running. The control abandons it for the next check.
-        await result('SELECT cc.abandon_user_sync($1,$2,$3,$4,$5) AS result', [
-          reader,
-          1,
-          customer,
-          jobId,
-          'orchestration-unavailable',
-        ]).catch(() => undefined);
-      }
-    });
 
     await check(
       'K8 the attribute helpers read a value, a list, and a number',
@@ -698,16 +552,12 @@ export async function qualifyUserApi({
             'cc.visible_user_sync(uuid,integer,text)',
             'SELECT cc.visible_user_sync($1,$2,$3) AS result',
             [reader, 1, customer],
+            false,
           ],
           [
             'cc.read_user_sync(uuid,integer)',
             'SELECT cc.read_user_sync($1,$2) AS result',
             [reader, 1],
-          ],
-          [
-            'cc.abandon_user_sync(uuid,integer,text,uuid,text)',
-            'SELECT cc.abandon_user_sync($1,$2,$3,$4,$5) AS result',
-            [reader, 1, customer, randomUUID(), 'orchestration-unavailable'],
           ],
           [
             'cc.user_attribute_categories_projection(text)',
@@ -836,15 +686,6 @@ export async function qualifyUserApi({
       },
     );
   } finally {
-    // The state row references our principals. Clear the sync and its failure before they leave.
-    await migrator.query(
-      `UPDATE cc.user_sync_state SET failure=NULL,failure_requested_by=NULL,sync_actor=NULL,
-        sync_id=NULL,sync_generation=NULL,sync_attempt=NULL,sync_started_at=NULL,
-        sync_expires_at=NULL,correlation_id=NULL WHERE customer_id=$1`,
-      [customer],
-    );
-    for (const id of jobs)
-      await migrator.query('DELETE FROM cc.jobs WHERE job_id=$1', [id]);
     for (const id of principals) {
       await migrator.query(
         'DELETE FROM cc.application_grants WHERE principal_id=$1',

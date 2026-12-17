@@ -1401,4 +1401,19 @@ describe('the users store', () => {
     TestBed.tick();
     expect(store.gridState()).toBeNull();
   });
+
+  it('clears its recount timer when the root injector is destroyed', async () => {
+    vi.useFakeTimers();
+    try {
+      const store = setup(answer());
+      // The query answer arms the recount wait of the counted view.
+      await store.rows(0, 100);
+      expect(vi.getTimerCount()).toBeGreaterThan(0);
+      // A test file ends and destroys the root injector while the recount waits.
+      TestBed.resetTestingModule();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -291,6 +291,29 @@ The schedule body carries its own zone. An absent zone takes the customer time z
 A job repeats only when its type is `deviceUpdate`, `deviceCommand` with the `reboot` action, `deviceExport`, `userAttributeUpdate`, `deviceFullSync`, or `userFullSync`.
 Scheduled full syncs are allowed (eng-lead ruling, 2026-12-13).
 
+Engineering note, 2026-12-15. The API builds one Kestra flow for each schedule and sends it as `application/x-yaml`.
+The flow holds one `Schedule` trigger in the schedule zone and `Expression` conditions that name the zone.
+The flow sets `recoverMissedSchedules: NONE`.
+The flow runs `claim` with `scheduleClaim`, then runs `Subflow` `job_execution` with `trigger: schedule` only when the claim answers `run` true.
+The flow holds no `concurrency` block and no job type or step name.
+
+`cc.claim_job_schedule_run` locks the job row and records one `overlap` row in `cc.job_schedule_skips` while the job holds a non-terminal execution.
+It starts no queue and no catch-up run.
+At `begin`, `cc.begin_job_execution` revalidates the run subject and its current authority. The run subject is the job requester for `start` and the schedule creator for `schedule`.
+A refused run records a failed execution with `permission-changed` and writes `results.json`.
+A refused `schedule` run pauses its schedule with `paused_reason` `permission-changed` and keeps `changed_by`.
+
+A `schedule` run of `deviceFullSync` or `userFullSync` skips the 7b supersede check.
+Each schedule write holds the job row lock across the Kestra calls in one transaction.
+A Kestra fault rolls the row back and answers 503 `orchestration-unavailable`.
+Each schedule flow carries one operation label.
+Cleanup after a commit fault rechecks that label under the job row lock before it deletes the flow.
+
+The API seeds the two system full sync schedules on each start.
+The reserved creator holds no grant.
+The run-time check skips a system schedule.
+Delete answers 409 `schedule-protected`.
+
 ### 4.5 Tables that stay
 
 | Table                                                                                                           | Why it stays                                                                                                                                                  |
@@ -309,8 +332,8 @@ Scheduled full syncs are allowed (eng-lead ruling, 2026-12-13).
 | `cc.jobs` status and counters                                                                                                                  | `mig/017-jobs.sql:15-69`                                                                            | `cc.jobs` metadata and `cc.job_executions`                                    |
 | `cc.job_batches`                                                                                                                               | `mig/031-job-batches.sql:13-54`                                                                     | `cc.job_execution_batches` (state only)                                       |
 | `cc.job_audit_files`                                                                                                                           | `mig/031-job-batches.sql:117-129`                                                                   | The folder layout of section 5. The path is the index.                        |
-| `cc.job_targets`                                                                                                                               | `mig/017-jobs.sql:81-87`                                                                            | jobConfig data and batch files                                                |
-| `cc.entity_sync_jobs`, `cc.entity_sync_batches`                                                                                                | `mig/016-device-inventory.sql:107,126`                                                              | jobConfig data and batch files                                                |
+| Replaced job staging table (dropped in `049-sync-cleanup.sql`)                                                                                 | `mig/017-jobs.sql:81-87`                                                                            | jobConfig data and batch files                                                |
+| Replaced entity sync job and batch tables (dropped in `049-sync-cleanup.sql`)                                                                  | `mig/016-device-inventory.sql:107,126`                                                              | jobConfig data and batch files                                                |
 | `cc.device_update_previews`, `_changes`, `_preview_targets`, `_target_fields`                                                                  | `mig/017-device-write-jobs.sql:17,60,76,96`                                                         | No storage. Section 8. [A]                                                    |
 | `cc.device_update_jobs`                                                                                                                        | `mig/017-device-write-jobs.sql:116`                                                                 | jobConfig options and metadata                                                |
 | `cc.device_write_overlays`                                                                                                                     | `mig/017-device-write-jobs.sql:154`                                                                 | No storage. The pending marker of section 9 replaces it [Answer 4, Approval]. |
@@ -647,9 +670,9 @@ The durable attempt keeps growing, so a later invocation recovers from the newes
 | `deviceImportApply` (CHG)        | Same as UPD                                                                                                   | Batch                                     | Same as UPD                                                                                                       | jobConfig data comes from the validation results file, not from `cc.device_import_changes` (`mig/017-device-file-jobs.sql:140`).                                                                                                                                                                                  |
 | `deviceImportValidate` (IMP)     | `readSource`, `split`, ForEach [`validateRows`]                                                               | None                                      | `readSource/batchResults[0]` (source rows), `validateRows/...`, results with `warnings`                           | Change, rejection, and warning rows leave PostgreSQL (`mig/017-device-file-jobs.sql:140-183`). The review screen reads results.json.                                                                                                                                                                              |
 | `deviceExport` (EXP)             | `split`, ForEach [`buildExport`], `aggregateDataset` (join parts), optional `writeSheet`                      | None                                      | `buildExport/...`, `export.csv`                                                                                   | `cc.device_export_targets` leaves. The 30-day expiry leaves [F].                                                                                                                                                                                                                                                  |
-| `deviceSync` (REF), selection    | `split`, ForEach [`fetchFromApi`, `updateEntityCache`]                                                        | Batch                                     | `fetchFromApi/batch[N]` (IDs), `batchResults[N]` (Google rows)                                                    | Replaces `kestra/entity-sync.yaml` and `cc.entity_sync_*`. Today it already uses `ForEach` (`kestra/entity-sync.yaml:17-20`).                                                                                                                                                                                     |
-| `deviceFullSync` (REF)           | `listFromApi`, ForEach [`updateEntityCache`], `aggregateDataset` (absent IDs), `updateEntityCache` (removals) | Batch for upserts, aggregate for removals | `listFromApi/batch[N]` (pages)                                                                                    | Replaces `kestra/device-sync.yaml` and `cc.job_targets` staging (`worker/src/device-sync.ts:472,520`). Removal needs the whole listing [E].                                                                                                                                                                       |
-| `userSync`, `userFullSync` (REF) | As `deviceSync` and `deviceFullSync`                                                                          | As the device types                       | As the device types                                                                                               | Replaces `kestra/user-sync.yaml` and `cc.request_user_sync` (`mig/039-ou-scoped-access.sql:1625,2141`).                                                                                                                                                                                                           |
+| `deviceSync` (REF), selection    | `split`, ForEach [`fetchFromApi`, `updateEntityCache`]                                                        | Batch                                     | `fetchFromApi/batch[N]` (IDs), `batchResults[N]` (Google rows)                                                    | Replaces `kestra/entity-sync.yaml` and the old entity sync tables. Today it already uses `ForEach` (`kestra/entity-sync.yaml:17-20`).                                                                                                                                                                             |
+| `deviceFullSync` (REF)           | `listFromApi`, ForEach [`updateEntityCache`], `aggregateDataset` (absent IDs), `updateEntityCache` (removals) | Batch for upserts, aggregate for removals | `listFromApi/batch[N]` (pages)                                                                                    | Replaces `kestra/device-sync.yaml` and the old full-sync staging (`worker/src/device-sync.ts:472,520`). Removal needs the whole listing [E].                                                                                                                                                                      |
+| `userSync`, `userFullSync` (REF) | As `deviceSync` and `deviceFullSync`                                                                          | As the device types                       | As the device types                                                                                               | Replaces `kestra/user-sync.yaml` and the old user sync request (`mig/039-ou-scoped-access.sql:1625,2141`).                                                                                                                                                                                                        |
 | `orgUnitSync` (REF)              | `listFromApi`, `aggregateDataset` (tree diff), `updateEntityCache`                                            | Aggregate                                 | `listFromApi/batchResults[0]` (tree)                                                                              | New job. Replaces the inline refresh (`api/src/app/access/org-unit-refresh-port.ts:121-140`, `mig/039-ou-scoped-access.sql:527`). A changed path starts `deviceFullSync` and `userFullSync` jobs through a Kestra `If` and `Subflow`. That replaces the follow-up marks (`mig/039-ou-scoped-access.sql:572-640`). |
 | `userSchemaSync` (REF)           | `listFromApi`, `aggregateDataset` (replace set), `updateEntityCache`                                          | Aggregate                                 | `listFromApi/batchResults[0]` (schemas)                                                                           | New job. Replaces the inline category read (`api/src/app/users/user-attribute-categories.ts:90-145`).                                                                                                                                                                                                             |
 | `userSchemaChange` (CAT)         | `split`, ForEach [`updateApiData`, `updateEntityCache`]                                                       | Batch                                     | `updateApiData/...`                                                                                               | Plan leaves `cc.user_category_plans` for jobConfig (`mig/024-user-attribute-categories.sql:25`). Worker calls stay (`worker/src/user-schema-change.ts:391,405,417`).                                                                                                                                              |
@@ -680,6 +703,61 @@ Every read from Google is a job [R1, D]. These inline reads change:
 | Device OU tree for the editor                                          | `api/src/app/devices/device-updates.controller.ts:78,108`                                                                                           | Reads `cc.org_units` with a stale flag, plus an `orgUnitSync` job. |
 | Connection health, write-access probe, school references, Drive picker | `api/src/app/devices/device-write-access.ts:210`, `api/src/app/auth/google-connection.service.ts:433,536`, `api/src/app/drive/drive.service.ts:278` | They stay inline and are no jobs [Answer 3].                       |
 
+Engineering note, 2026-12-15 (slice 7c1): `orgUnitSync` writes the OrgUnit hierarchy and units through `cc.apply_org_unit_sync`.
+The apply function fences on the customer, the job, and the type.
+It checks the job generation and refuses an older read.
+The worker passes the tree baseline hash that it compared against.
+The function records one metadata row per accepted job read in `cc.org_unit_sync_applies`: the job, read time, customer, baseline hash, path-change decision, and apply time.
+No entity field enters that table. Entity evidence stays in job files.
+A retried read of the same job replays its accepted decision.
+A listing with a changed baseline answers `baselineChanged` so the worker recomputes the changed fields.
+It publishes the complete tree through `cc.publish_org_units` and records `org-units-refreshed`.
+The hierarchy failure comes from the latest failed `orgUnitSync` execution (Ruling 8).
+No new write sets `cc.org_unit_hierarchy.failure`.
+
+Ruling 4: a read answers the cache and starts one job when the cache is stale.
+The route `GET api/access/org-units` applies this rule for the tree.
+The route `GET api/devices/updates/org-units` applies this rule for the device editor tree.
+A cache with no row starts the job and waits.
+A failed start never fails a stale read.
+
+Ruling 5: `POST api/access/org-units/refresh` starts the job and waits up to 30 seconds for its terminal execution.
+The wait reads `cc.job_executions` at 250 ms and then every 1,500 ms.
+One absolute deadline bounds every awaited step of the wait.
+The wait starts no read after the deadline and uses no earlier duration to predict a later read.
+A refused start releases its claim.
+An accepted job keeps its claim after the response answers a timeout.
+A reservation that lands after the deadline releases its token when no job was accepted.
+A job that does not end keeps running and the route answers `network-failure`.
+The response projects `network-failure` onto an existing cached hierarchy and keeps its units and timestamps.
+
+Ruling 6: one Redis claim per type and customer holds the job ID up to 120 seconds.
+A reservation returns the current claim owner in one atomic operation.
+The owner records the job ID under the claim instance before it replaces the placeholder.
+
+The placeholder stays while the instance binding is unavailable.
+A joiner then times out within its deadline and starts no second job.
+
+A joiner keeps the identity that blocked its reservation across a release and a later start.
+A Refresh during a claim waits on the claimed job.
+A Refresh releases the claim when the execution ends.
+A timeout keeps the claim because the job is in flight.
+A stale read during a claim starts no second job.
+Both stale read callers return the cache before their background start finishes.
+
+Ruling 7: a changed OrgUnit path starts one `deviceFullSync` job and one `userFullSync` job.
+The follow-up job ID is a name-based UUID from the execution ID and the type.
+`kestra/job-execution.yaml` runs a `ForEach` `Subflow` of `job_execution` over the follow-up IDs.
+That `ForEach` `Subflow` is the form of the `If` and `Subflow` in row `orgUnitSync` of section 7.2.
+The `ForEach` sets `wait: false` and `allowFailure: true`, and an empty list starts nothing.
+
+Ruling 8: the five refresh and tree answers keep their base schemas with no new key.
+The Access refresh answer `state` is `granted` after a completed job.
+It is `denied` for `delegation-not-authorized` and `scope-mismatch`.
+It is `unavailable` for every other failure.
+The device tree answers the cached tree with `granted` while a tree exists.
+An empty-cache timeout reports `network-failure` over an earlier synthetic failure.
+
 ## 8. Preview and staleness flow
 
 The grid already follows D: a page read returns stale IDs and starts a refresh job (`api/src/app/devices/devices.service.ts:342-355`).
@@ -703,6 +781,29 @@ An in-grid edit list follows the same steps, with the edit list in place of the 
 Today the edit preview reads each device from Google first (`api/src/app/devices/device-updates.controller.ts:140`).
 That read leaves the preview [D].
 No guard step runs. The last write that reaches Google wins [Answer 2, J2].
+
+### 8.2 Engineering note, 2026-12-15
+
+Ruling 7 sets the preview file store. A value preview writes `previews/{previewId}/summary.json` and
+`previews/{previewId}/targets[N].json`.
+
+`N` starts at 0. Each target file holds 1,000 targets in ordinal order. A category plan writes
+`previews/{planId}/summary.json` only. Every file is written once and kept.
+
+PostgreSQL holds no preview row. The category plan summary holds the creator, the frozen permission
+version, the customer, and the generation. It holds the expiry from the database clock, the digest,
+the counts, and the projection answer fields.
+
+The confirm request uses these values. The API derives the job ID as a name-based UUID of the plan
+ID. A repeated confirm finds that job row and answers the same receipt.
+
+Ruling 2 sets the category job steps. The `userSchemaChange` type runs `updateApiData`,
+`verifyApiData`, and `updateEntityCache` in this order. This step list adds `verifyApiData` to the
+section 7.2 row. Only `updateEntityCache` calls `cc.apply_user_category_job`.
+
+Ruling 5 sets the category read-back. `verifyApiData` reads back only an `unknown` entry. A
+`name-in-use` or `category-changed` refusal runs one `schemas.list` read and passes the listing to
+the cache step. A failed listing leaves the cached categories unchanged.
 
 ## 9. Live status to the client
 

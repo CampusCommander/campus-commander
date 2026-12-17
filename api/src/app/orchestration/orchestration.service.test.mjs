@@ -61,7 +61,7 @@ async function packagedLayout() {
 }
 
 /** Records every request and answers like Kestra does. */
-async function kestraStub() {
+async function kestraStub({ flows = new Map() } = {}) {
   const requests = [];
   const server = http.createServer((request, response) => {
     const chunks = [];
@@ -75,7 +75,49 @@ async function kestraStub() {
         body,
       };
       requests.push(entry);
-      if (request.method === 'GET') {
+      const flowPath = '/api/v1/main/flows/campus.application/';
+      if (request.method === 'GET' && request.url?.startsWith(flowPath)) {
+        const id = decodeURIComponent(
+          request.url.split('?')[0].slice(flowPath.length),
+        );
+        if (flows.has(id)) {
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(
+            JSON.stringify({
+              id,
+              namespace: 'campus.application',
+              revision: 1,
+              source: flows.get(id),
+            }),
+          );
+        } else {
+          response.writeHead(404, { 'content-type': 'application/json' });
+          response.end('{}');
+        }
+        return;
+      }
+      if (request.method === 'DELETE' && request.url?.startsWith(flowPath)) {
+        if (request.url.includes('delete-fail')) {
+          response.writeHead(500);
+          response.end();
+          return;
+        }
+        const id = decodeURIComponent(request.url.slice(flowPath.length));
+        if (flows.delete(id)) {
+          response.writeHead(204);
+          response.end();
+        } else {
+          response.writeHead(404, { 'content-type': 'application/json' });
+          response.end('{}');
+        }
+        return;
+      }
+      if (request.method === 'GET' || request.method === 'DELETE') {
+        if (request.url?.includes('delete-fail')) {
+          response.writeHead(500);
+          response.end();
+          return;
+        }
         response.writeHead(404, { 'content-type': 'application/json' });
         response.end('{}');
         return;
@@ -188,7 +230,6 @@ test('the API image packages the job and update flows', async () => {
   await packaged(layout, 'deployment/kestra/job-execution.yaml');
   await packaged(layout, 'deployment/kestra/job-batch.yaml');
   await packaged(layout, 'deployment/kestra/device-update-reconcile.yaml');
-  await packaged(layout, 'deployment/kestra/user-schema-change.yaml');
 });
 
 test('the API image copies every flow that the service deploys', async () => {
@@ -373,47 +414,17 @@ test('startJobBatch deploys and starts the packaged job_batch flow', async () =>
   }
 });
 
-test('startUserSchemaChange deploys and starts the packaged user_schema_change flow', async () => {
-  const layout = await packagedLayout();
+test('the category flow start is removed; category jobs use startJobExecution', async () => {
   const stub = await kestraStub();
   try {
     const orchestration = await starter(stub);
-    process.chdir(layout);
-    let executionId;
-    try {
-      executionId = await orchestration.startUserSchemaChange(identity);
-    } catch (error) {
-      assert.fail(`startUserSchemaChange failed: ${error.message}`);
-    }
-    const flow = stub.requests.find(
-      (request) =>
-        request.method === 'POST' && request.url === '/api/v1/main/flows',
-    );
-    assert.ok(flow, 'The starter deployed the flow.');
-    assert.match(flow.body, /^id: user_schema_change$/m);
-    const [execution] = executionRequests(stub.requests);
-    assert.ok(execution, 'The starter started an execution.');
     assert.equal(
-      execution.url,
-      '/api/v1/main/executions/campus.application/user_schema_change',
+      ['startUser', 'SchemaChange'].join('') in orchestration,
+      false,
+      'The category job starts through JobStart and the generic job_execution flow.',
     );
-    assert.equal(
-      execution.contentType?.startsWith('multipart/form-data'),
-      true,
-    );
-    assert.equal(field(execution.body, 'customerId'), identity.customerId);
-    assert.equal(field(execution.body, 'jobId'), identity.jobId);
-    assert.equal(
-      field(execution.body, 'dispatchToken'),
-      identity.dispatchToken,
-    );
-    assert.equal(
-      field(execution.body, 'correlationId'),
-      identity.correlationId,
-    );
-    assert.equal(executionId, execution.executionId);
+    assert.equal(typeof orchestration.startJobExecution, 'function');
   } finally {
-    process.chdir(repo);
     await stub.close();
   }
 });
@@ -587,4 +598,120 @@ test('withJobConcurrency refuses a flow that holds no concurrency field', async 
     module.withJobConcurrency('    concurrencyLimit: 2\n', 9),
     '    concurrencyLimit: 9\n',
   );
+});
+
+test('putScheduleFlow posts one YAML document and refuses an invalid flow ID', async () => {
+  const stub = await kestraStub();
+  try {
+    const orchestration = await starter(stub);
+    const document = JSON.stringify({
+      id: 'schedule-11111111-1111-4111-8111-111111111111',
+      namespace: 'campus.application',
+    });
+    const id = 'schedule-11111111-1111-4111-8111-111111111111';
+    assert.equal(await orchestration.putScheduleFlow(id, document), id);
+    assert.equal(stub.requests.length, 1);
+    assert.equal(stub.requests[0].method, 'POST');
+    assert.equal(stub.requests[0].url, '/api/v1/main/flows');
+    assert.equal(stub.requests[0].contentType, 'application/x-yaml');
+    assert.equal(stub.requests[0].body, document);
+
+    await assert.rejects(() => orchestration.putScheduleFlow('Bad', document));
+    await assert.rejects(() => orchestration.putScheduleFlow(id, ''));
+    assert.equal(stub.requests.length, 1, 'A refused upload sends no request.');
+  } finally {
+    await stub.close();
+  }
+});
+
+test('deleteScheduleFlow deletes the flow and counts a 404 as deleted', async () => {
+  const stub = await kestraStub();
+  try {
+    const orchestration = await starter(stub);
+    const id = 'schedule-11111111-1111-4111-8111-111111111111';
+    await orchestration.deleteScheduleFlow(id);
+    assert.equal(stub.requests.length, 1);
+    assert.equal(stub.requests[0].method, 'DELETE');
+    assert.equal(
+      stub.requests[0].url,
+      `/api/v1/main/flows/campus.application/${id}`,
+    );
+    await assert.rejects(() => orchestration.deleteScheduleFlow('Bad'));
+    await assert.rejects(() =>
+      orchestration.deleteScheduleFlow('schedule-delete-fail'),
+    );
+  } finally {
+    await stub.close();
+  }
+});
+
+test('scheduleFlowMatches answers true only for the exact uploaded source', async () => {
+  const id = 'schedule-11111111-1111-4111-8111-111111111111';
+  const document = JSON.stringify({
+    id,
+    namespace: 'campus.application',
+    tasks: [{ id: 'first' }],
+  });
+  const flows = new Map([[id, document]]);
+  const stub = await kestraStub({ flows });
+  try {
+    const orchestration = await starter(stub);
+    assert.equal(await orchestration.scheduleFlowMatches(id, document), true);
+    assert.equal(stub.requests.length, 1);
+    assert.equal(stub.requests[0].method, 'GET');
+    assert.equal(
+      stub.requests[0].url,
+      `/api/v1/main/flows/campus.application/${id}?source=true`,
+    );
+    assert.equal(flows.has(id), true, 'The source check deletes nothing.');
+
+    const replacement = JSON.stringify({
+      id,
+      namespace: 'campus.application',
+      tasks: [{ id: 'replacement' }],
+    });
+    flows.set(id, replacement);
+    assert.equal(await orchestration.scheduleFlowMatches(id, document), false);
+    assert.equal(flows.get(id), replacement);
+
+    assert.equal(
+      await orchestration.scheduleFlowMatches(
+        'schedule-22222222-2222-4222-8222-222222222222',
+        document,
+      ),
+      false,
+    );
+    await assert.rejects(() =>
+      orchestration.scheduleFlowMatches('Bad', document),
+    );
+    await assert.rejects(() => orchestration.scheduleFlowMatches(id, ''));
+  } finally {
+    await stub.close();
+  }
+});
+
+test('deployJobFlows uploads the batch and job flows with the given setting', async () => {
+  const layout = await packagedLayout();
+  const stub = await kestraStub();
+  try {
+    const orchestration = await starter(stub);
+    process.chdir(layout);
+    await orchestration.deployJobFlows(6);
+    const flows = stub.requests.filter(
+      (request) =>
+        request.method === 'POST' && request.url === '/api/v1/main/flows',
+    );
+    assert.equal(flows.length, 2);
+    assert.match(flows[0].body, /^id: job_execution_batch$/m);
+    assert.match(flows[1].body, /^id: job_execution$/m);
+    assert.match(flows[0].body, /^concurrency:\n {2}limit: 6$/m);
+    assert.match(flows[1].body, /^ {4}concurrencyLimit: 6$/m);
+    const before = stub.requests.length;
+    await assert.rejects(() => orchestration.deployJobFlows(0));
+    await assert.rejects(() => orchestration.deployJobFlows(65));
+    assert.equal(stub.requests.length, before);
+  } finally {
+    process.chdir(repo);
+    await stub.close();
+  }
 });

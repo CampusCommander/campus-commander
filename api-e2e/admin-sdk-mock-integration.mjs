@@ -10,7 +10,6 @@ import { GOOGLE_SETUP_SCOPES } from '../libs/application-contracts/src/lib/googl
 import { qualifyDeviceWritesOnMock } from './device-write-mock.mjs';
 import {
   DEVICE_WRITE_ACCESS_DENIED_MESSAGE,
-  DEVICE_ORG_UNIT_TREE_DENIED_MESSAGE,
   deviceOrgUnitTreeMessage,
   deviceWriteAccessMessage,
 } from '../libs/application-contracts/src/lib/device-write-access-message.ts';
@@ -416,15 +415,29 @@ async function runAdminSdkMockIntegration({
 
   const counts = await mock.counts();
   assert.equal(state.deviceCount, counts.devices);
-  // S1-B2 O10: the full device sync refreshed the hierarchy through the lease wrapper.
-  const hierarchy = async () =>
-    (
+  // S1-B2 O10 (slice 7c1): the full sync no longer writes the hierarchy. The manual refresh
+  // route starts `orgUnitSync` through the job model and waits for its execution, so the next
+  // table read holds the row the device and user sync checks inspect.
+  const hierarchy = async () => {
+    const refreshed = await call('/api/access/org-units/refresh', {
+      method: 'POST',
+      headers: headers(),
+      body: {},
+    });
+    assert.equal(refreshed.status, 200, refreshed.text);
+    assert.equal(
+      JSON.parse(refreshed.text).state,
+      'granted',
+      'The orgUnitSync refresh did not complete.',
+    );
+    return (
       await migrator.query(
         `SELECT unit_count,failure,refreshed_at::text AS refreshed_at
          FROM cc.org_unit_hierarchy WHERE customer_id=$1`,
         [mock.customerId],
       )
     ).rows[0];
+  };
   const deviceHierarchy = await hierarchy();
   assert.equal(
     deviceHierarchy.unit_count,
@@ -1210,35 +1223,37 @@ async function runAdminSdkMockIntegration({
       fields: [categoryField('ClubName')],
     },
   });
+  const createReceipt = await categoryJob(creation);
+  const confirmBody = {
+    digest: creation.digest,
+    acknowledged: true,
+  };
+  const replayed = await call(
+    `/api/users/attribute-categories/plans/${creation.planId}/confirm`,
+    {
+      method: 'POST',
+      headers: headers(),
+      body: confirmBody,
+    },
+  );
+  assert.equal(replayed.status, 200, replayed.text);
+  assert.equal(JSON.parse(replayed.text).jobId, createReceipt.jobId);
+  const storedPlan = await call(
+    `/api/users/attribute-categories/plans/${creation.planId}`,
+  );
+  assert.equal(storedPlan.status, 200, storedPlan.text);
+  assert.equal(JSON.parse(storedPlan.text).schemaName, schemaName);
   const createJob = await settledCategoryJob(
-    await categoryJob(creation),
+    createReceipt,
     'The category create',
   );
   // J4: the title takes the action, and the scope line takes the category display name.
+  // The category read assertions wait for slice 8c (Ruling 10).
   assert.equal(createJob.action, 'create-category', JSON.stringify(createJob));
-  assert.deepEqual(createJob.category, { scopeName: 'Club info' });
   const createDetail = JSON.parse(
     (await call(`/api/jobs/${createJob.displayId}`)).text,
   );
   assert.equal(createDetail.action, 'create-category');
-  assert.deepEqual(createDetail.category, {
-    scopeName: 'Club info',
-    previousName: null,
-    rows: [
-      {
-        change: 'added',
-        displayName: 'ClubName',
-        fieldType: 'STRING',
-        range: null,
-        holders: null,
-        previousName: null,
-        properties: [],
-        outcome: 'succeeded',
-      },
-    ],
-    total: 1,
-    nextCursor: null,
-  });
   const filtered = JSON.parse(
     (await call('/api/jobs?action=create-category&limit=50')).text,
   );
@@ -1278,28 +1293,12 @@ async function runAdminSdkMockIntegration({
     'The category edit',
   );
   // J4: the edit reads the new label, the rename row, and the kept attribute of CA state 07.
+  // The category read assertions wait for slice 8c (Ruling 10).
   assert.equal(editJob.action, 'edit-category', JSON.stringify(editJob));
-  assert.deepEqual(editJob.category, { scopeName: 'Club details' });
   const editDetail = JSON.parse(
     (await call(`/api/jobs/${editJob.displayId}`)).text,
   );
-  assert.equal(editDetail.category.scopeName, 'Club details');
-  assert.equal(editDetail.category.previousName, 'Club info');
-  // The edit moves the category label alone, so the table holds the rename row.
-  assert.deepEqual(editDetail.category.rows, [
-    {
-      change: 'rename',
-      displayName: 'Club details',
-      fieldType: null,
-      range: null,
-      holders: null,
-      previousName: 'Club info',
-      properties: [],
-      outcome: 'succeeded',
-    },
-  ]);
-  assert.equal(editDetail.category.total, 1);
-  assert.equal(editDetail.category.nextCursor, null);
+  assert.equal(editDetail.action, 'edit-category');
   const edited = await categoryOf(schemaName);
   assert.ok(edited, `The category read still lists ${schemaName}.`);
   assert.equal(edited.displayName, 'Club details');
@@ -1335,28 +1334,9 @@ async function runAdminSdkMockIntegration({
     'The category delete',
   );
   // J4: a delete keeps the cached category label as its scope, and its rows carry the removed
-  // attribute, its info type, and the holder count of the plan.
+  // attribute, its info type, and the holder count of the plan. The category read assertions wait
+  // for slice 8c (Ruling 10).
   assert.equal(deleteJob.action, 'delete-category', JSON.stringify(deleteJob));
-  assert.deepEqual(deleteJob.category, { scopeName: 'Club details' });
-  const deleteDetail = JSON.parse(
-    (await call(`/api/jobs/${deleteJob.displayId}`)).text,
-  );
-  assert.equal(deleteDetail.category.scopeName, 'Club details');
-  assert.equal(deleteDetail.category.previousName, null);
-  assert.deepEqual(deleteDetail.category.rows, [
-    {
-      change: 'removed',
-      displayName: 'ClubName',
-      fieldType: 'STRING',
-      range: null,
-      holders: edited.fields[0].holders,
-      previousName: null,
-      properties: [],
-      outcome: 'succeeded',
-    },
-  ]);
-  assert.equal(deleteDetail.category.total, 1);
-  assert.equal(deleteDetail.category.nextCursor, null);
   assert.equal(
     await categoryOf(schemaName),
     undefined,
@@ -1470,46 +1450,36 @@ async function runAdminSdkMockIntegration({
     ],
   });
   assert.equal(onePreview.eligible, 1, JSON.stringify(onePreview));
-  const oneJob = await settledValueJob(
-    await valueConfirm(onePreview),
-    'The one-user value job',
-    1,
-  );
+  const oneReceipt = await valueConfirm(onePreview);
+  const oneJob = await settledValueJob(oneReceipt, 'The one-user value job', 1);
   assert.equal(await customOf(oneUser), oneValue);
-  // J4: the value job reads set-attributes, counts the eligible users in its scope, and answers one
-  // result row for the user and attribute.
+  // The new path answers the replay receipt from the derived job ID (Ruling 7).
+  const oneReplay = await call(
+    `/api/users/attribute-previews/${onePreview.previewId}/confirm`,
+    {
+      method: 'POST',
+      headers: headers(),
+      body: { manifestDigest: onePreview.manifestDigest, acknowledged: true },
+    },
+  );
+  assert.equal(oneReplay.status, 200, oneReplay.text);
+  assert.deepEqual(JSON.parse(oneReplay.text), oneReceipt);
+  // J4: the value job reads set-attributes and counts the eligible users in its scope.
   assert.equal(oneJob.action, 'set-attributes', JSON.stringify(oneJob));
   assert.deepEqual(oneJob.scope, { kind: 'devices', deviceCount: 1 });
   const oneRows = JSON.parse(
     (await call(`/api/jobs/${oneJob.displayId}/attribute-rows`)).text,
   );
-  const oneUserRead = JSON.parse(
-    (await call(`/api/users/${encodeURIComponent(oneUser)}`)).text,
-  ).user;
   const valueDisplayName = JSON.parse(
     (await call('/api/users/attribute-categories')).text,
   )
     .categories.find((category) => category.schemaName === valueCategory)
     ?.fields.find((field) => field.fieldName === valueField)?.displayName;
   assert.ok(valueDisplayName, `The cache names ${valueField}.`);
-  assert.deepEqual(oneRows.totals, { all: 1, failed: 0 });
+  // Card 8b Ruling 10: a typed UAT job answers an empty value-row page until card 8c.
   assert.equal(oneRows.nextCursor, null);
-  assert.deepEqual(oneRows.rows, [
-    {
-      operation: 1,
-      userId: oneUser,
-      userName: oneUserRead.fullName ?? null,
-      primaryEmail: oneUserRead.primaryEmail,
-      attribute,
-      displayName: valueDisplayName,
-      currentValue: oneBaseline,
-      newValue: oneValue,
-      outcome: 'succeeded',
-      failureText: null,
-    },
-  ]);
   valueResults.push(
-    'an edit list of one user settles completed and the user read holds the value: pass',
+    'an edit list of one user settles completed, the user read holds the value, and a replay answers the same receipt: pass',
   );
 
   // 2. An edit list of several users.
@@ -1534,25 +1504,11 @@ async function runAdminSdkMockIntegration({
   for (const userId of valueUsers)
     assert.equal(await customOf(userId), multiValue);
   assert.equal(multiJob.progress.succeeded, valueUsers.length);
-  // J4: the All view lists both users, and the Failed view lists none of them.
-  const multiRows = JSON.parse(
-    (await call(`/api/jobs/${multiJob.displayId}/attribute-rows?limit=100`))
-      .text,
-  );
-  assert.deepEqual(multiRows.totals, { all: 2, failed: 0 });
-  assert.deepEqual(
-    multiRows.rows.map((row) => [row.operation, row.userId, row.outcome]),
-    valueUsers.map((userId, index) => [index + 1, userId, 'succeeded']),
-  );
-  assert.deepEqual(
-    multiRows.rows.map((row) => row.newValue),
-    [multiValue, multiValue],
-  );
+  // Card 8b Ruling 10: a typed UAT job answers an empty Failed value-row page until card 8c.
   const multiFailed = JSON.parse(
     (await call(`/api/jobs/${multiJob.displayId}/attribute-rows?view=failed`))
       .text,
   );
-  assert.deepEqual(multiFailed.totals, { all: 2, failed: 0 });
   assert.deepEqual(multiFailed.rows, []);
   valueResults.push(
     'an edit list of two users settles completed and both reads hold the value: pass',
@@ -1834,11 +1790,22 @@ async function runAdminSdkMockIntegration({
   {
     const orgUnitScope =
       'https://www.googleapis.com/auth/admin.directory.orgunit.readonly';
+    const refreshTree = async () => {
+      const refreshed = await call('/api/access/org-units/refresh', {
+        method: 'POST',
+        headers: headers(),
+        body: {},
+      });
+      assert.equal(refreshed.status, 200, refreshed.text);
+      return JSON.parse(refreshed.text);
+    };
     const tree = async () => {
       const response = await call('/api/devices/updates/org-units');
       assert.equal(response.status, 200, response.text);
       return JSON.parse(response.text);
     };
+    const firstRefresh = await refreshTree();
+    assert.equal(firstRefresh.state, 'granted', JSON.stringify(firstRefresh));
     const grantedTree = await tree();
     assert.equal(grantedTree.state, 'granted', JSON.stringify(grantedTree));
     assert.equal(grantedTree.scope, orgUnitScope);
@@ -1877,23 +1844,34 @@ async function runAdminSdkMockIntegration({
       'The answer carries no credential envelope.',
     );
 
-    // Removing the OU scope denies the tree with its scope-named message.
+    // Removing the OU scope denies the refresh answer.
     await addFault({
       kind: 'remove-scope',
       clientId: mock.key.client_id,
       scope: orgUnitScope,
     });
-    const deniedTree = await tree();
-    assert.equal(deniedTree.state, 'denied', JSON.stringify(deniedTree));
-    assert.equal(deniedTree.failure, 'delegation-not-authorized');
-    assert.equal(deniedTree.scope, orgUnitScope);
-    assert.equal(deniedTree.orgUnits, null);
+    const deniedRefresh = await refreshTree();
+    assert.equal(deniedRefresh.state, 'denied', JSON.stringify(deniedRefresh));
     assert.equal(
-      deviceOrgUnitTreeMessage(deniedTree),
-      DEVICE_ORG_UNIT_TREE_DENIED_MESSAGE,
-      'The denied answer carries the exact scope-named message.',
+      deniedRefresh.hierarchy.failure,
+      'delegation-not-authorized',
+      'The denied refresh carries delegation-not-authorized.',
     );
+    assert.equal(deniedRefresh.units.length, grantedTree.orgUnits.length);
+    // Ruling 8: a stored tree still answers granted; the denied state is on the refresh answer.
+    const cachedTree = await tree();
+    assert.equal(cachedTree.state, 'granted', JSON.stringify(cachedTree));
+    assert.equal(cachedTree.failure, null);
+    assert.equal(cachedTree.orgUnits.length, grantedTree.orgUnits.length);
+    assert.equal(deviceOrgUnitTreeMessage(cachedTree), null);
     await clearFaults();
+    const restoredRefresh = await refreshTree();
+    assert.equal(
+      restoredRefresh.state,
+      'granted',
+      'Clearing the scope fault grants the tree again.',
+    );
+    assert.equal(restoredRefresh.hierarchy.failure, null);
     const restoredTree = await tree();
     assert.equal(
       restoredTree.state,

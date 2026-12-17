@@ -19,6 +19,10 @@ import {
 import type { JobBatchCancel } from './job-batch-cancel';
 import type { JobBatchReconcile } from './job-batch-reconcile';
 import type { JobExecutionCancel } from './job-execution-cancel';
+import {
+  JOB_EXECUTION_ITEM_READS,
+  type JobExecutionItemRead,
+} from './job-execution-items';
 
 /**
  * The route switch of the device write jobs (fan-out addendum section 10.3, card B9b). Each route
@@ -92,6 +96,37 @@ export interface JobRouteSwitchOptions {
   /** The cancel of a new-model job. A caller that routes no such job omits it. */
   executionCancel?: Pick<JobExecutionCancel, 'cancel'>;
   batchReconcile: Pick<JobBatchReconcile, 'reconcile'>;
+  /** The reads of a new-model job whose type holds an item map entry (slice 10b). */
+  executionReads?: JobRouteSwitchExecutionReads;
+  /** The item read map. A type without an entry keeps the answers of `de5b6fcc`. */
+  itemReads?: Readonly<Record<string, JobExecutionItemRead>>;
+}
+
+/** The new-model reads that a job with an item map entry takes (slice 10b). */
+export interface JobRouteSwitchExecutionReads {
+  detail(
+    session: SessionResponse,
+    customerId: string,
+    displayId: string,
+    query?: unknown,
+  ): Promise<JobDetail>;
+  operations(
+    session: SessionResponse,
+    customerId: string,
+    displayId: string,
+    attention?: boolean,
+    cursor?: string,
+    limit?: number,
+    numbers?: readonly number[],
+  ): Promise<JobOperationsPage>;
+  reconcile(
+    session: SessionResponse,
+    customerId: string,
+    displayId: string,
+    operationNumber: number,
+    correlationId: string,
+    authorize: ReconcileAuthorizer,
+  ): Promise<JobOperation>;
 }
 
 /** True when the header names a job of the batch pipeline. */
@@ -114,6 +149,8 @@ export class JobRouteSwitch {
   private readonly batchCancel: Pick<JobBatchCancel, 'cancel'>;
   private readonly executionCancel: Pick<JobExecutionCancel, 'cancel'>;
   private readonly batchReconcile: Pick<JobBatchReconcile, 'reconcile'>;
+  private readonly executions: JobRouteSwitchExecutionReads | undefined;
+  private readonly itemReads: Readonly<Record<string, JobExecutionItemRead>>;
 
   constructor(options: JobRouteSwitchOptions) {
     this.jobs = options.jobs;
@@ -125,6 +162,16 @@ export class JobRouteSwitch {
       },
     };
     this.batchReconcile = options.batchReconcile;
+    // A caller that routes no new-model item job omits the reads; the module wires them.
+    this.executions = options.executionReads;
+    this.itemReads = options.itemReads ?? JOB_EXECUTION_ITEM_READS;
+  }
+
+  /** True when the header names a new-model job whose type holds an item map entry. */
+  private itemJob(job: Record<string, unknown> | undefined): boolean {
+    if (this.executions === undefined || !executionJob(job)) return false;
+    const type = String(job?.['type'] ?? '');
+    return Object.hasOwn(this.itemReads, type);
   }
 
   /** The detail of one job: the table for a pipeline job, today's read for another. */
@@ -137,6 +184,8 @@ export class JobRouteSwitch {
     const job = await this.jobs.header(session, customerId, displayId);
     if (pipelineJob(job))
       return this.reads.detail(session, customerId, displayId, query);
+    if (this.executions !== undefined && this.itemJob(job))
+      return this.executions.detail(session, customerId, displayId, query);
     const answer = await this.jobs.detail(
       session,
       customerId,
@@ -172,6 +221,16 @@ export class JobRouteSwitch {
     const job = await this.jobs.header(session, customerId, displayId);
     if (pipelineJob(job))
       return this.reads.operations(
+        session,
+        customerId,
+        displayId,
+        attention,
+        cursor,
+        limit,
+        numbers,
+      );
+    if (this.executions !== undefined && this.itemJob(job))
+      return this.executions.operations(
         session,
         customerId,
         displayId,
@@ -234,6 +293,15 @@ export class JobRouteSwitch {
     const job = await this.jobs.header(session, customerId, displayId);
     if (pipelineJob(job))
       return this.batchReconcile.reconcile(
+        session,
+        customerId,
+        displayId,
+        operationNumber,
+        correlationId,
+        authorize,
+      );
+    if (this.executions !== undefined && this.itemJob(job))
+      return this.executions.reconcile(
         session,
         customerId,
         displayId,

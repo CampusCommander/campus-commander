@@ -16,13 +16,13 @@ Reading guide:
 
 ## 1. Approval rulings
 
-The owner answered batch question 2, the entity kit, on 2026-11-29 (`docs/current-work.md:744`):
+The owner answered batch question 2, the entity kit, on 2026-11-29 (`docs/current-work.md:745`):
 
 <!-- prettier-ignore -->
 > 2) After
 
 The kit starts after the first fan-out slice.
-The owner signed off that slice on 2026-12-04. Owner, in the main chat: "SO-1 A, SO-2 A, SO-3 A" (`docs/current-work.md:103-106`).
+The owner signed off that slice on 2026-12-04. Owner, in the main chat: "SO-1 A, SO-2 A, SO-3 A" (`docs/current-work.md:104-107`).
 
 On 2026-12-06 the main chat asked what comes after the Fleet Status sign-off. Option A read: the shared entity kit, then OU-scoped access. Owner, in the main chat:
 
@@ -323,7 +323,7 @@ The browser specs keep every screen assertion. EK-E1 changes only the event payl
 | Item    | Method                                                                                                                                                                                                        |
 | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Stack   | The review stack of `api-e2e/auth.test.mjs` on the pinned admin-sdk-mock (`package.json:16`). The `api-e2e:client-review-mock` target sets tier `medium` (`api-e2e/project.json:23-42`). No live Google call. |
-| Data    | The Fleet Status runs saw 7,000 devices and 6,703 users on tier `medium` (`docs/current-work.md:266`). QA records the counts that the pinned mock serves.                                                     |
+| Data    | The Fleet Status runs saw 7,000 devices and 6,703 users on tier `medium` (`docs/current-work.md:267`). QA records the counts that the pinned mock serves.                                                     |
 | Tool    | `api-e2e/entity-kit-timing.mjs`, new in EK-Q0. It follows `api-e2e/p3-page-benchmark.mjs:11-14` and `:136-145`: warm-up rounds, `process.hrtime.bigint()`, and the nearest-rank p95.                          |
 | Hook    | The harness calls the tool behind `CC_ENTITY_KIT_TIMING=1`, as it calls the page benchmark (`api-e2e/auth.test.mjs:1045-1052`).                                                                               |
 | Runs    | 10 warm-up rounds, then 200 timed samples per operation and entity. Rounds alternate devices and users. The p95 is sample 190 of the 200 sorted samples.                                                      |
@@ -468,7 +468,7 @@ The [OU technical design](ou-scoped-access-technical-design.md) cites these kit 
 | No. | Choice                                                                         | Reason                                                                                                                    |
 | --- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
 | EC1 | The one read gate is the existing `cc.entity_job_reader` (`019:105-124`).      | It already answers both entity types with the checks and messages of both old gates. A new name changes more tests.       |
-| EC2 | EK-B4 edits `016`, `019`, and `021` in place and drops the two old gates.      | Development data is disposable (`AGENTS.md:27-28`). Card B10f split the existing `017` file (`docs/current-work.md:739`). |
+| EC2 | EK-B4 edits `016`, `019`, and `021` in place and drops the two old gates.      | Development data is disposable (`AGENTS.md:27-28`). Card B10f split the existing `017` file (`docs/current-work.md:740`). |
 | EC3 | Each slice query file keeps its entity parts and exports its descriptor.       | The smallest move. The Fleet Status statements stay there (D3).                                                           |
 | EC4 | Callers outside the gated read pass `FULL_ACCESS` until S1 or S2.              | No new gate statement enters those paths, so no route test changes.                                                       |
 | EC5 | The device refreshing statement keeps its form without an entity type filter.  | The Devices banner shows a running user refresh today. A change is visible, and Q3 forbids it.                            |

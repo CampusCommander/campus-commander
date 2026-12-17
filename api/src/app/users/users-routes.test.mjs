@@ -1,6 +1,10 @@
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createRequire, registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { after, before, beforeEach, test } from 'node:test';
@@ -103,7 +107,9 @@ let defaultRoute;
 let swaps;
 let selectionValue;
 let jobStart;
-let orchestrationFake;
+let previewFiles;
+let previewRoot;
+let userCategoryJobId;
 
 before(async () => {
   const [
@@ -112,6 +118,8 @@ before(async () => {
     securityModule,
     guardModule,
     orchestrationModule,
+    previewModule,
+    plansModule,
     tasks,
   ] = await Promise.all([
     import('./users.controller.ts'),
@@ -119,6 +127,8 @@ before(async () => {
     import('../security.ts'),
     import('../auth/auth.guard.ts'),
     import('../orchestration/orchestration.service.ts'),
+    import('./user-preview-files.ts'),
+    import('./user-category-plans.ts'),
     Promise.resolve({
       CacheService: class CacheService {},
       DatabaseService: class DatabaseService {},
@@ -131,6 +141,10 @@ before(async () => {
   const { ApplicationExceptionFilter, securityHeaders } = securityModule;
   const { AuthGuard } = guardModule;
   const { OrchestrationService } = orchestrationModule;
+  const { UserPreviewFiles } = previewModule;
+  userCategoryJobId = plansModule.userCategoryJobId;
+  previewRoot = await mkdtemp(join(tmpdir(), 'cc-users-routes-'));
+  previewFiles = new UserPreviewFiles(previewRoot);
 
   checks = [];
   allowed = new Set(['users:read']);
@@ -140,10 +154,6 @@ before(async () => {
   defaultRoute = async (text) => {
     if (text.includes('cc.read_user_sync'))
       return { rows: [{ result: state }] };
-    if (text.includes('cc.request_user_sync'))
-      return { rows: [{ result: state }] };
-    if (text.includes('cc.abandon_user_sync'))
-      return { rows: [{ result: null }] };
     if (text.includes('cc.read_user_attribute_categories'))
       return { rows: [{ result: categories }] };
     if (text.includes('count(*)::integer AS matching'))
@@ -223,7 +233,6 @@ before(async () => {
       return 'execution-2';
     },
   };
-  orchestrationFake = orchestration;
   // The full sync start of slice 7b. Every case records the input and answers one job.
   jobStart = {
     async start(input) {
@@ -231,6 +240,24 @@ before(async () => {
       return {
         jobId: '33333333-3333-4333-8333-333333333333',
         displayId: 'REF-001',
+        kestraExecutionId: 'execution-1',
+      };
+    },
+    async create(_client, input) {
+      checks.push(['createJob', input]);
+      return {
+        jobId: input.jobId,
+        displayId: 'CAT-100',
+        batchSize: 500,
+        createdAt: new Date().toISOString(),
+        batchConcurrency: 1,
+      };
+    },
+    async launch(creation, input) {
+      checks.push(['launchJob', input]);
+      return {
+        jobId: creation.jobId,
+        displayId: creation.displayId,
         kestraExecutionId: 'execution-1',
       };
     },
@@ -292,6 +319,7 @@ before(async () => {
             auth,
             connection,
             jobStart,
+            previewFiles,
           ),
       },
       { provide: tasks.AuthService, useValue: auth },
@@ -332,6 +360,8 @@ before(async () => {
 
 after(async () => {
   await app?.close();
+  if (previewRoot !== undefined)
+    await rm(previewRoot, { recursive: true, force: true });
 });
 
 beforeEach(() => {
@@ -396,9 +426,7 @@ test('a customer without a connection answers connection-required', async () => 
 test('Refresh Users starts one user full sync and answers its state', async () => {
   allowed = new Set(['users:read']);
   checks = [];
-  const statements = [];
   routeRespond = async (text) => {
-    statements.push(text);
     if (text.includes('cc.read_user_sync'))
       return { rows: [{ result: state }] };
     return { rows: [] };
@@ -421,22 +449,11 @@ test('Refresh Users starts one user full sync and answers its state', async () =
     },
   ]);
   assert.equal(started[1].session.identity.id, actor);
-  // The model holds no sync row: no request and no abandon statement runs.
-  assert.equal(
-    statements.filter(
-      (text) =>
-        text.includes('cc.request_user_sync') ||
-        text.includes('cc.abandon_user_sync'),
-    ).length,
-    0,
-  );
 });
 
-test('a refused job store answers 503 and abandons nothing', async () => {
+test('a refused job store answers 503', async () => {
   allowed = new Set(['users:read']);
-  const statements = [];
   routeRespond = async (text) => {
-    statements.push(text);
     if (text.includes('cc.read_user_sync'))
       return { rows: [{ result: state }] };
     return { rows: [] };
@@ -449,10 +466,6 @@ test('a refused job store answers 503 and abandons nothing', async () => {
   jobStart.start = original;
   assert.equal(answer.status, 503, JSON.stringify(answer.body));
   assert.deepEqual(answer.body, { reason: 'job-store-unavailable' });
-  assert.equal(
-    statements.filter((text) => text.includes('cc.abandon_user_sync')).length,
-    0,
-  );
 });
 
 test('a page read answers the rows and the inventory total', async () => {
@@ -595,9 +608,10 @@ test('Refresh Selected refuses an empty selection', async () => {
   assert.deepEqual(answer.body, { reason: 'nothing-selected' });
 });
 
-/** The plan answer of B section 10, as the SQL function builds it. */
+/** The plan answer of B section 10, with the summary fields the file carries (Ruling 7). */
 const planId = '0e1f1a4e-6a0d-4f38-9f4c-2d2b5a3c1b7e';
 const planAt = new Date().toISOString();
+const planExpiry = new Date(Date.parse(planAt) + 900_000).toISOString();
 const planAnswer = {
   planId,
   kind: 'create-category',
@@ -618,13 +632,13 @@ const planAnswer = {
   ],
   phrase: null,
   limits: {
-    categories: 1,
+    categories: 2,
     categoryLimit: 100,
-    attributes: 1,
+    attributes: 2,
     attributeLimit: 100,
   },
   preparedAt: planAt,
-  expiresAt: new Date(Date.parse(planAt) + 900_000).toISOString(),
+  expiresAt: planExpiry,
   digest: 'a'.repeat(64),
 };
 const planBase = {
@@ -662,7 +676,56 @@ const planBase = {
   generation: 1,
 };
 
+/** Write one plan summary file under a fresh preview folder (Ruling 7). */
+async function seedPlan(over = {}) {
+  const id = over.planId ?? randomUUID();
+  const now = new Date();
+  const summary = {
+    planId: id,
+    customerId: customer,
+    createdBy: actor,
+    permissionVersion: 1,
+    generation: 1,
+    kind: 'create-category',
+    method: 'insert',
+    schemaId: null,
+    schemaName: 'StudentInfo',
+    displayName: 'Student info',
+    baseEtag: null,
+    body: {
+      schemaName: 'StudentInfo',
+      displayName: 'Student info',
+      fields: [
+        {
+          fieldName: 'Homeroom',
+          displayName: 'Homeroom',
+          fieldType: 'STRING',
+          multiValued: false,
+          indexed: true,
+          readAccessType: 'ADMINS_AND_SELF',
+        },
+      ],
+    },
+    changes: planAnswer.changes,
+    phrase: null,
+    limits: planAnswer.limits,
+    digest: 'a'.repeat(64),
+    preparedAt: now.toISOString(),
+    expiresAt: new Date(now.getTime() + 900_000).toISOString(),
+    before: null,
+    fieldTypes: {},
+    previousName: null,
+    scopeName: 'Student info',
+    counts: { categories: 2, attributes: 2 },
+    ...over,
+  };
+  await rm(join(previewRoot, 'previews', id), { recursive: true, force: true });
+  await previewFiles.writePlan(id, summary);
+  return { id, summary };
+}
+
 test('an absent users:schema-manage answers 403 from each plan route', async () => {
+  const { id } = await seedPlan();
   for (const [method, path, payload] of [
     [
       'POST',
@@ -673,30 +736,18 @@ test('an absent users:schema-manage answers 403 from each plan route', async () 
         baseEtag: 'etag-1',
       },
     ],
-    ['GET', `/api/users/attribute-categories/plans/${planId}`, undefined],
+    ['GET', `/api/users/attribute-categories/plans/${id}`, undefined],
     [
       'POST',
-      `/api/users/attribute-categories/plans/${planId}/confirm`,
+      `/api/users/attribute-categories/plans/${id}/confirm`,
       { digest: 'a'.repeat(64), acknowledged: true },
     ],
   ]) {
     allowed = new Set(['users:read']);
     checks = [];
     routeRespond = async (text) => {
-      if (text.includes('cc.read_user_category_plan_base'))
+      if (text.includes('cc.read_category_plan_base'))
         return { rows: [{ result: planBase }] };
-      if (text.includes('cc.read_user_category_plan'))
-        return {
-          rows: [
-            {
-              result: {
-                outcome: 'plan',
-                customerId: customer,
-                plan: planAnswer,
-              },
-            },
-          ],
-        };
       return { rows: [] };
     };
     const answer =
@@ -713,17 +764,14 @@ test('an absent users:schema-manage answers 403 from each plan route', async () 
   }
 });
 
-test('the plan route stores one plan under the schema-manage gate', async () => {
+test('the plan route stores one plan file under the schema-manage gate', async () => {
   allowed = new Set(['users:schema-manage']);
   checks = [];
-  let stored;
-  routeRespond = async (text, values) => {
-    if (text.includes('cc.read_user_category_plan_base'))
+  routeRespond = async (text) => {
+    if (text.includes('cc.read_category_plan_base'))
       return { rows: [{ result: planBase }] };
-    if (text.includes('cc.create_user_category_plan')) {
-      stored = values;
-      return { rows: [{ result: { outcome: 'created', plan: planAnswer } }] };
-    }
+    if (text.includes('to_char(clock_timestamp()'))
+      return { rows: [{ result: planAt }] };
     return { rows: [] };
   };
   const answer = await post('/api/users/attribute-categories/plans', {
@@ -746,93 +794,55 @@ test('the plan route stores one plan under the schema-manage gate', async () => 
     },
   });
   assert.equal(answer.status, 201, JSON.stringify(answer.body));
-  assert.equal(answer.body.planId, planId);
+  assert.match(answer.body.planId, /^[0-9a-f-]{36}$/);
   assert.equal(answer.body.method, 'insert');
-  assert.equal(stored[2], customer);
-  assert.equal(stored[3], 1);
-  assert.equal(stored[4], 'create-category');
-  assert.equal(stored[5], null);
-  assert.equal(stored[6], null);
-  assert.equal(stored[13], 15);
+  assert.equal(answer.body.limits.categories, 2);
+  assert.equal(answer.body.limits.attributes, 2);
+  assert.equal(
+    Date.parse(answer.body.expiresAt) - Date.parse(answer.body.preparedAt),
+    900_000,
+  );
+  const file = JSON.parse(
+    await readFile(
+      join(previewRoot, 'previews', answer.body.planId, 'summary.json'),
+      'utf8',
+    ),
+  );
+  assert.equal(file.planId, answer.body.planId);
+  assert.equal(file.createdBy, actor);
+  assert.equal(file.customerId, customer);
+  assert.equal(file.permissionVersion, 1);
+  assert.equal(file.digest, answer.body.digest);
+  assert.deepEqual(file.counts, { categories: 2, attributes: 2 });
   assert.deepEqual(checks, ['users:schema-manage']);
+  // No old plan SQL route runs.
+  assert.equal(
+    routeRespond
+      .toString()
+      .includes(['cc.create', 'user_category_plan'].join('_')),
+    false,
+  );
 });
 
 test('the plan route answers 412 when the category changed before the store', async () => {
   allowed = new Set(['users:schema-manage']);
+  let reads = 0;
   routeRespond = async (text) => {
-    if (text.includes('cc.read_user_category_plan_base'))
-      return { rows: [{ result: planBase }] };
-    if (text.includes('cc.create_user_category_plan'))
-      return { rows: [{ result: { outcome: 'category-changed' } }] };
-    return { rows: [] };
-  };
-  const answer = await post('/api/users/attribute-categories/plans', {
-    kind: 'delete-category',
-    schemaId: 'schem=StaffInfo',
-    baseEtag: 'etag-1',
-  });
-  assert.equal(answer.status, 412, JSON.stringify(answer.body));
-  assert.deepEqual(answer.body, { reason: 'category-changed' });
-});
-
-test('the plan read answers the stored plan and 410 after expiry', async () => {
-  allowed = new Set(['users:schema-manage']);
-  routeRespond = async (text) => {
-    if (text.includes('cc.read_user_category_plan'))
-      return {
-        rows: [
-          {
-            result: { outcome: 'plan', customerId: customer, plan: planAnswer },
-          },
-        ],
-      };
-    return { rows: [] };
-  };
-  const answer = await get(`/api/users/attribute-categories/plans/${planId}`);
-  assert.equal(answer.status, 200, JSON.stringify(answer.body));
-  assert.equal(answer.body.planId, planId);
-  assert.equal(answer.body.expiresAt, planAnswer.expiresAt);
-  routeRespond = async () => ({
-    rows: [{ result: { outcome: 'plan-expired', expiresAt: planAt } }],
-  });
-  const expired = await get(`/api/users/attribute-categories/plans/${planId}`);
-  assert.equal(expired.status, 410, JSON.stringify(expired.body));
-  assert.deepEqual(expired.body, {
-    reason: 'plan-expired',
-    expiresAt: planAt,
-  });
-});
-
-test('a confirm answers the CAT receipt, and a repeated confirm answers it again', async () => {
-  allowed = new Set(['users:schema-manage']);
-  const receipt = {
-    jobId: '5c6d7e8f-1a2b-4c3d-8e9f-0a1b2c3d4e5f',
-    displayId: 'CAT-100',
-    status: 'accepted',
-    action: 'create-category',
-    changeCount: 1,
-  };
-  let confirmations = 0;
-  routeRespond = async (text, values) => {
-    if (text.includes('cc.read_user_category_plan'))
-      return {
-        rows: [
-          {
-            result: { outcome: 'plan', customerId: customer, plan: planAnswer },
-          },
-        ],
-      };
-    if (text.includes('cc.confirm_user_category_plan')) {
-      confirmations += 1;
-      assert.equal(values[2], planId);
-      assert.equal(values[3], 'a'.repeat(64));
-      assert.equal(values[4], 'Homeroom');
+    if (text.includes('cc.read_category_plan_base')) {
+      reads += 1;
+      if (reads === 1) return { rows: [{ result: planBase }] };
       return {
         rows: [
           {
             result: {
-              outcome: confirmations === 1 ? 'created' : 'existing',
-              receipt,
+              ...planBase,
+              categories: [
+                {
+                  ...planBase.categories[0],
+                  schemaId: 'schem=StaffInfo',
+                  etag: 'etag-2',
+                },
+              ],
             },
           },
         ],
@@ -840,8 +850,117 @@ test('a confirm answers the CAT receipt, and a repeated confirm answers it again
     }
     return { rows: [] };
   };
+  const before = await readdir(join(previewRoot, 'previews')).catch(() => []);
+  const answer = await post('/api/users/attribute-categories/plans', {
+    kind: 'delete-category',
+    schemaId: 'schem=StaffInfo',
+    baseEtag: 'etag-1',
+  });
+  assert.equal(answer.status, 412, JSON.stringify(answer.body));
+  assert.deepEqual(answer.body, { reason: 'category-changed' });
+  const after = await readdir(join(previewRoot, 'previews')).catch(() => []);
+  assert.equal(after.length, before.length, 'a refused plan writes no file');
+});
+
+test('the plan read answers the stored plan and 410 after expiry', async () => {
+  allowed = new Set(['users:schema-manage']);
+  const { id, summary } = await seedPlan({ planId });
+  routeRespond = async (text) => {
+    if (text.includes('clock_timestamp()'))
+      return { rows: [{ result: false }] };
+    return { rows: [] };
+  };
+  const answer = await get(`/api/users/attribute-categories/plans/${id}`);
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  assert.deepEqual(answer.body, {
+    ...planAnswer,
+    planId: id,
+    preparedAt: summary.preparedAt,
+    expiresAt: summary.expiresAt,
+  });
+  assert.equal(answer.body.limits.categories, 2);
+  const expired = {
+    ...summary,
+    preparedAt: new Date(Date.now() - 1_800_000).toISOString(),
+    expiresAt: new Date(Date.now() - 900_000).toISOString(),
+  };
+  await writeFile(
+    join(previewRoot, 'previews', id, 'summary.json'),
+    `${JSON.stringify(expired)}\n`,
+    'utf8',
+  );
+  routeRespond = async (text) => {
+    if (text.includes('clock_timestamp()')) return { rows: [{ result: true }] };
+    return { rows: [] };
+  };
+  const lapsed = await get(`/api/users/attribute-categories/plans/${id}`);
+  assert.equal(lapsed.status, 410, JSON.stringify(lapsed.body));
+  assert.deepEqual(lapsed.body, {
+    reason: 'plan-expired',
+    expiresAt: expired.expiresAt,
+  });
+});
+
+test('a confirm answers the CAT receipt, and a repeated confirm answers it again', async () => {
+  allowed = new Set(['users:schema-manage']);
+  checks = [];
+  const { id } = await seedPlan({ planId });
+  const expectedJobId = userCategoryJobId(id);
+  const receipt = {
+    jobId: expectedJobId,
+    displayId: 'CAT-100',
+    status: 'accepted',
+    action: 'create-category',
+    changeCount: 1,
+  };
+  let confirmations = 0;
+  let createdBeforeFinish = false;
+  routeRespond = async (text, values) => {
+    if (text.includes('cc.begin_user_category_confirm')) {
+      confirmations += 1;
+      assert.equal(values[0], actor);
+      assert.equal(values[1], 1);
+      assert.equal(values[2], customer);
+      assert.equal(values[3], 1);
+      assert.equal(values[4], expectedJobId);
+      assert.equal(values[6], true);
+      assert.equal(values[7], false);
+      if (confirmations === 1)
+        return { rows: [{ result: { outcome: 'ready', generation: 1 } }] };
+      return {
+        rows: [
+          {
+            result: {
+              outcome: 'existing',
+              jobId: expectedJobId,
+              displayId: 'CAT-100',
+            },
+          },
+        ],
+      };
+    }
+    if (text.includes('cc.finish_user_category_confirm')) {
+      assert.equal(values[0], actor);
+      assert.equal(values[1], 1);
+      assert.equal(values[2], customer);
+      assert.equal(values[3], expectedJobId);
+      assert.ok(
+        checks.some(
+          (entry) => Array.isArray(entry) && entry[0] === 'createJob',
+        ),
+        'the job row is created before finish',
+      );
+      createdBeforeFinish = true;
+      return {
+        rows: [{ result: { outcome: 'finished', jobId: expectedJobId } }],
+      };
+    }
+    if (text.includes('clock_timestamp()'))
+      return { rows: [{ result: false }] };
+    return { rows: [] };
+  };
   const first = await post(
-    `/api/users/attribute-categories/plans/${planId}/confirm`,
+    `/api/users/attribute-categories/plans/${id}/confirm`,
     {
       digest: 'a'.repeat(64),
       acknowledged: true,
@@ -850,8 +969,32 @@ test('a confirm answers the CAT receipt, and a repeated confirm answers it again
   );
   assert.equal(first.status, 201, JSON.stringify(first.body));
   assert.deepEqual(first.body, receipt);
+  assert.deepEqual(Object.keys(first.body).sort(), [
+    'action',
+    'changeCount',
+    'displayId',
+    'jobId',
+    'status',
+  ]);
+  assert.equal(createdBeforeFinish, true);
+  const created = checks.find(
+    (entry) => Array.isArray(entry) && entry[0] === 'createJob',
+  )[1];
+  assert.equal(created.jobId, expectedJobId);
+  assert.equal(created.type, 'userSchemaChange');
+  assert.equal(created.targetCount, 1);
+  assert.equal(created.action, 'create-category');
+  assert.equal(created.targetOrgUnitPaths, null);
+  assert.equal(created.options.action, 'create-category');
+  assert.equal(created.data.categories[0].StudentInfo.before, null);
+  assert.equal(created.customerId, customer);
+  assert.equal(created.correlationId, correlationId);
+  assert.ok(
+    checks.some((entry) => Array.isArray(entry) && entry[0] === 'launchJob'),
+    'launch follows the commit',
+  );
   const again = await post(
-    `/api/users/attribute-categories/plans/${planId}/confirm`,
+    `/api/users/attribute-categories/plans/${id}/confirm`,
     {
       digest: 'a'.repeat(64),
       acknowledged: true,
@@ -860,25 +1003,48 @@ test('a confirm answers the CAT receipt, and a repeated confirm answers it again
   );
   assert.equal(again.status, 200, JSON.stringify(again.body));
   assert.deepEqual(again.body, receipt);
+  assert.equal(
+    checks.filter((entry) => Array.isArray(entry) && entry[0] === 'createJob')
+      .length,
+    1,
+    'a repeated confirm creates no second job',
+  );
 });
 
 test('a confirm answers 422 phrase-mismatch', async () => {
   allowed = new Set(['users:schema-manage']);
-  routeRespond = async (text) => {
-    if (text.includes('cc.read_user_category_plan'))
-      return {
-        rows: [
-          {
-            result: { outcome: 'plan', customerId: customer, plan: planAnswer },
-          },
-        ],
-      };
-    if (text.includes('cc.confirm_user_category_plan'))
+  const { id } = await seedPlan({
+    planId,
+    kind: 'delete-category',
+    method: 'delete',
+    schemaId: 'schem=StaffInfo',
+    schemaName: 'StaffInfo',
+    displayName: 'Staff info',
+    baseEtag: 'etag-1',
+    phrase: 'Staff info',
+    changes: [
+      {
+        change: 'removed',
+        fieldId: 'fld-department',
+        fieldName: 'Department',
+        displayName: 'Department',
+        properties: [],
+        holders: 0,
+      },
+    ],
+    counts: { categories: 0, attributes: 0 },
+  });
+  routeRespond = async (text, values) => {
+    if (text.includes('cc.begin_user_category_confirm')) {
+      assert.equal(values[7], false, 'the phrase does not match');
       return { rows: [{ result: { outcome: 'phrase-mismatch' } }] };
+    }
+    if (text.includes('clock_timestamp()'))
+      return { rows: [{ result: false }] };
     return { rows: [] };
   };
   const answer = await post(
-    `/api/users/attribute-categories/plans/${planId}/confirm`,
+    `/api/users/attribute-categories/plans/${id}/confirm`,
     {
       digest: 'a'.repeat(64),
       acknowledged: true,

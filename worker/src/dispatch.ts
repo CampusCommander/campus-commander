@@ -7,7 +7,6 @@ import {
 import { googleCustomerIdSchema } from '@campus/application-contracts';
 import type { GoogleWorker } from './google-connection';
 import { DeviceSyncError } from './device-sync';
-import { userSchemaChangeRequestSchema } from './user-schema-change';
 import { jobBatchRequestSchema } from './job-batch-runner';
 import { jobBatchReconcileRequestSchema } from './job-batch-reconcile';
 import { JOB_STEP_NAMES } from '@campus/job-files';
@@ -17,10 +16,6 @@ import {
   type JobStepRequest,
   type JobStepRunner,
 } from './job-steps';
-import {
-  userAttributeUpdateRequestSchema,
-  userAttributeReconcileRequestSchema,
-} from './user-attribute-update';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -169,114 +164,6 @@ function rejected(
   return false;
 }
 
-const userSchemaChangeDispatchSchema = userSchemaChangeRequestSchema.extend({
-  executionId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
-});
-
-const userAttributeUpdateDispatchSchema =
-  userAttributeUpdateRequestSchema.extend({
-    executionId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
-  });
-
-const userAttributeReconcileDispatchSchema =
-  userAttributeReconcileRequestSchema.extend({
-    executionId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
-  });
-
-/**
- * The one call of one category job (design card K16, document B section 7.1). Every job outcome
- * answers 200, so the flow retries only a failed worker request.
- */
-export async function handleUserSchemaChangeDispatch(
-  request: IncomingMessage,
-  response: ServerResponse,
-  context: DispatchContext,
-  google: GoogleWorker,
-): Promise<boolean> {
-  if (
-    request.method !== 'POST' ||
-    request.url !== '/dispatch/user-schema-change'
-  )
-    return false;
-  if (rejected(request, response, context)) return true;
-  try {
-    const { executionId, ...input } = userSchemaChangeDispatchSchema.parse(
-      await readJson(request),
-    );
-    const answer = await google.changeUserSchema(input, context.signal);
-    respond(response, 200, {
-      executionId,
-      correlationId: input.correlationId,
-      status: answer.outcome === 'settled' ? 'completed' : answer.outcome,
-      ...(answer.outcome === 'settled' ? {} : answer),
-      ...(answer.outcome === 'settled' ? { jobStatus: answer.status } : {}),
-    });
-  } catch (error) {
-    respondUpdateError(response, error, 'user-schema-change-unavailable');
-  }
-  return true;
-}
-
-/**
- * The one run of one value job (design card K24, document B section 7.2). Every job outcome answers
- * 200, so the flow retries only a failed worker request.
- */
-export async function handleUserAttributeUpdateDispatch(
-  request: IncomingMessage,
-  response: ServerResponse,
-  context: DispatchContext,
-  google: GoogleWorker,
-): Promise<boolean> {
-  if (
-    request.method !== 'POST' ||
-    request.url !== '/dispatch/user-attribute-update'
-  )
-    return false;
-  if (rejected(request, response, context)) return true;
-  try {
-    const { executionId, ...input } = userAttributeUpdateDispatchSchema.parse(
-      await readJson(request),
-    );
-    const answer = await google.updateUserAttributes(input, context.signal);
-    respond(response, 200, {
-      executionId,
-      correlationId: input.correlationId,
-      ...answer,
-    });
-  } catch (error) {
-    respondUpdateError(response, error, 'user-attribute-update-unavailable');
-  }
-  return true;
-}
-
-/** One read-back of one Unknown value operation (B section 7.3). */
-export async function handleUserAttributeReconcileDispatch(
-  request: IncomingMessage,
-  response: ServerResponse,
-  context: DispatchContext,
-  google: GoogleWorker,
-): Promise<boolean> {
-  if (
-    request.method !== 'POST' ||
-    request.url !== '/dispatch/user-attribute-reconcile'
-  )
-    return false;
-  if (rejected(request, response, context)) return true;
-  try {
-    const { executionId, ...input } =
-      userAttributeReconcileDispatchSchema.parse(await readJson(request));
-    const answer = await google.reconcileUserAttributes(input, context.signal);
-    respond(response, 200, {
-      executionId,
-      correlationId: input.correlationId,
-      ...answer,
-    });
-  } catch (error) {
-    respondUpdateError(response, error, 'user-attribute-reconcile-unavailable');
-  }
-  return true;
-}
-
 /**
  * One reconcile read of one job batch (addendum section 10.4). The flow requires `batch` and
  * `verifyAttempt`, so a body without a numeric `batch` answers 400 `invalid-payload`.
@@ -357,6 +244,28 @@ const jobStepBeginSchema = z.strictObject({
   step: z.literal('begin'),
   ...jobStepIdentity,
   kestraExecutionId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+  // Ruling 5: the job flow passes `start` by default or `schedule` from a schedule flow.
+  trigger: z.enum(['start', 'schedule']).optional(),
+});
+
+/**
+ * Ruling 2: the schedule claim body of `/dispatch/job-step`. It sits beside the step schemas and
+ * stays out of the job step name list. `dueAt` is `trigger.date`; a Kestra zoned value can carry
+ * its zone in brackets, which PostgreSQL does not parse, so the bracket is stripped.
+ */
+export const jobScheduleClaimSchema = z.strictObject({
+  step: z.literal('scheduleClaim'),
+  customerId: googleCustomerIdSchema,
+  jobId: z.uuid(),
+  scheduleId: z.uuid(),
+  kestraExecutionId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+  dueAt: z
+    .string()
+    .max(64)
+    .regex(
+      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})(\[[A-Za-z0-9_+\-/]+\])?$/,
+    )
+    .transform((value) => value.replace(/\[[^\]]+\]$/, '')),
 });
 
 const jobStepSplitSchema = z.strictObject({
@@ -431,8 +340,19 @@ export async function handleJobStepDispatch(
     return false;
   if (rejected(request, response, context)) return true;
   try {
-    const input = parseJobStepRequest(await readJson(request));
-    respond(response, 200, await steps.run(input, context.signal));
+    const body = await readJson(request);
+    if (
+      body !== null &&
+      typeof body === 'object' &&
+      !Array.isArray(body) &&
+      (body as Record<string, unknown>)['step'] === 'scheduleClaim'
+    ) {
+      const claim = jobScheduleClaimSchema.parse(body);
+      respond(response, 200, await steps.run(claim, context.signal));
+    } else {
+      const input = parseJobStepRequest(body);
+      respond(response, 200, await steps.run(input, context.signal));
+    }
   } catch (error) {
     if (error instanceof z.ZodError)
       respond(response, 400, { error: 'invalid-payload' });

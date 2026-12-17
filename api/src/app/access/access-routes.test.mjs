@@ -76,6 +76,7 @@ const PRINCIPAL_ID = 'abcdef01-2345-4678-8abc-def012345678';
 const PLATFORM_ADMIN = '00000000-0000-4000-8000-000000000001';
 const SUPER_ADMIN = '00000000-0000-4000-8000-000000000002';
 const RECEIPT_ID = '77777777-7777-4777-8777-777777777777';
+const JOB_ID = '99999999-9999-4999-8999-999999999999';
 const CSRF = 'a'.repeat(64);
 const CUSTOMER = 'C0123456';
 
@@ -342,6 +343,7 @@ const readAnswers = [
       },
     ],
   ],
+  ['AS failure', [{ failure: 'request-failed' }]],
 ];
 
 /**
@@ -433,6 +435,10 @@ let configuration;
 let auth;
 let auditEvents;
 let refreshed;
+let directorySync;
+let directoryCalls;
+let directoryRefresh;
+let directoryStale;
 let activeDb;
 let currentSession;
 let signedOut;
@@ -473,25 +479,46 @@ before(async () => {
   auditEvents = [];
   refreshed = [];
   signedOut = false;
+  directoryCalls = [];
+  directoryRefresh = null;
+  directoryStale = null;
+  directorySync = {
+    async refresh(value, customerId, correlationId, deadlineMilliseconds) {
+      directoryCalls.push([
+        'refresh',
+        value.identity.id,
+        customerId,
+        correlationId,
+        deadlineMilliseconds,
+      ]);
+      if (directoryRefresh) return directoryRefresh();
+      return {
+        status: 'completed',
+        failure: null,
+        timedOut: false,
+        jobId: JOB_ID,
+      };
+    },
+    async startStale(value, customerId, correlationId) {
+      directoryCalls.push([
+        'startStale',
+        value.identity.id,
+        customerId,
+        correlationId,
+      ]);
+      if (directoryStale) return directoryStale();
+    },
+  };
   // The real service and the real refresh class; only their stores are doubles.
-  const access = new AccessService(configuration, {
-    connection: {
-      query: (text, values) => activeDb.connection.query(text, values),
+  const access = new AccessService(
+    configuration,
+    {
+      connection: {
+        query: (text, values) => activeDb.connection.query(text, values),
+      },
     },
-  });
-  const refresh = new OrgUnitRefresh({
-    connection: async (value, correlationId) => {
-      refreshed.push(['connection', value.identity.id, correlationId]);
-      return { customerId: CUSTOMER, generation: 2, active: true };
-    },
-    credential: async () => null,
-    open: () => {
-      throw new Error('The route test opens no credential.');
-    },
-    read: async () => [],
-    publish: async () => refreshAnswer.hierarchy,
-    units: async () => refreshAnswer.units,
-  });
+    directorySync,
+  );
   // The session, the audit store, and the browser checks read this double. The permission
   // decision, `authorizeAction`, and the guard are real.
   auth = {
@@ -579,6 +606,9 @@ function arrange(db, actions = [READ, MANAGE], phase = 3) {
   signedOut = false;
   auditEvents = [];
   refreshed = [];
+  directoryCalls = [];
+  directoryRefresh = null;
+  directoryStale = null;
 }
 
 /** One request of the test client. Every POST carries the browser security headers. */
@@ -655,9 +685,15 @@ test('the seven read routes other than me answer 200 with the contract schema (D
   assert.equal(statements(db, "'permissionCount'").length, 1);
   assert.equal(statements(db, "'coveredUnitCount'").length, 1);
   assert.equal(statements(db, "'assignment'::text AS source").length, 1);
-  // org-units reads the connection and then the units.
+  // org-units reads the connection, then the cached tree; the past timestamp starts one job.
   assert.equal(statements(db, 'cc.access_connection(').length, 1);
   assert.equal(statements(db, 'AS hierarchy').length, 1);
+  assert.equal(directoryCalls.length, 1);
+  assert.deepEqual(directoryCalls[0].slice(0, 3), [
+    'startStale',
+    ACTOR,
+    CUSTOMER,
+  ]);
 });
 
 test('the catalog route answers the areas of OU design 7.2 in catalog order (S1)', async () => {
@@ -1135,6 +1171,100 @@ test('the refresh route checks platform-users:manage and passes the session and 
   const denied = await call('POST', '/api/access/org-units/refresh', {});
   assert.equal(denied.status, 403);
   assert.deepEqual(refreshed, []);
+});
+
+test('G10: GET org-units answers a stale cache and starts one job without waiting', async () => {
+  const db = happyDatabase();
+  arrange(db, [READ]);
+  const answer = await call('GET', '/api/access/org-units');
+  assert.equal(answer.status, 200);
+  assert.equal(answer.body.hierarchy.revision, 2);
+  assert.equal(answer.body.units.length, 1);
+  assert.equal(directoryCalls.length, 1);
+  assert.equal(directoryCalls[0][0], 'startStale');
+  assert.equal(directoryCalls[0][1], ACTOR);
+  assert.equal(directoryCalls[0][2], CUSTOMER);
+  assert.match(directoryCalls[0][3], /^[0-9a-f-]{36}$/);
+});
+
+test('G10: a stale start failure never fails GET org-units', async () => {
+  const db = happyDatabase();
+  arrange(db, [READ]);
+  directoryStale = async () => {
+    throw new Error('kestra unavailable');
+  };
+  const answer = await call('GET', '/api/access/org-units');
+  assert.equal(answer.status, 200);
+  assert.equal(answer.body.hierarchy.revision, 2);
+  assert.equal(directoryCalls.length, 1);
+});
+
+test('G10: GET org-units on an empty cache waits for the sync and answers the tree', async () => {
+  const fresh = {
+    hierarchy: {
+      revision: 3,
+      refreshedAt: '2999-01-01T00:00:00+00:00',
+      unitCount: 1,
+      failure: null,
+    },
+    units: [
+      {
+        orgUnitId: '03ph8a2z1root',
+        orgUnitPath: '/',
+        name: 'example.org',
+        parentOrgUnitId: null,
+      },
+    ],
+  };
+  let treeReads = 0;
+  const db = database([
+    [
+      'cc.access_connection(',
+      [{ result: { customerId: CUSTOMER, generation: 2, active: true } }],
+    ],
+    ['AS hierarchy', () => (treeReads++ === 0 ? [] : [fresh])],
+    ['AS failure', []],
+  ]);
+  arrange(db, [READ]);
+  const answer = await call('GET', '/api/access/org-units');
+  assert.equal(answer.status, 200);
+  assert.equal(answer.body.hierarchy.revision, 3);
+  assert.deepEqual(answer.body.units, fresh.units);
+  assert.equal(treeReads, 2);
+  assert.equal(directoryCalls.length, 1);
+  assert.deepEqual(directoryCalls[0].slice(0, 3), ['refresh', ACTOR, CUSTOMER]);
+  assert.equal(directoryCalls[0][4], 30_000);
+});
+
+test('G10: GET org-units on an empty cache answers the failed execution state', async () => {
+  const db = database([
+    [
+      'cc.access_connection(',
+      [{ result: { customerId: CUSTOMER, generation: 2, active: true } }],
+    ],
+    ['AS hierarchy', []],
+    ['AS failure', [{ failure: 'delegation-not-authorized' }]],
+  ]);
+  arrange(db, [READ]);
+  directoryRefresh = async () => ({
+    status: 'failed',
+    failure: 'delegation-not-authorized',
+    timedOut: false,
+    jobId: JOB_ID,
+  });
+  const answer = await call('GET', '/api/access/org-units');
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.body, {
+    hierarchy: {
+      revision: 0,
+      refreshedAt: null,
+      unitCount: 0,
+      failure: 'delegation-not-authorized',
+    },
+    units: [],
+  });
+  assert.equal(directoryCalls.length, 1);
+  assert.equal(directoryCalls[0][0], 'refresh');
 });
 
 test('S1: me answers any signed-in person, and a signed-out caller answers 401', async () => {
