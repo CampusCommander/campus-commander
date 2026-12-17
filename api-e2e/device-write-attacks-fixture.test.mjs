@@ -17,6 +17,7 @@ import {
   createJobSettings,
   createJobTerminal,
   createSeeder,
+  devicePreviewJobId,
   kestraDispatchAnswers,
   noOpDispatchPassed,
   retryEvidence,
@@ -72,6 +73,45 @@ test('the fixture database API exposes every helper the attacks call', () => {
     'syncState',
     'writeJobCount',
   ]);
+});
+
+test('the preview job count reads the job ID derived from the preview', async () => {
+  const previewId = '11111111-1111-4111-8111-111111111111';
+  for (const count of [0, 1, 2]) {
+    const migrator = fakeMigrator((text) => {
+      if (text.includes('SELECT count(*)::integer AS count FROM cc.jobs'))
+        return [{ count }];
+      return [];
+    });
+    const db = createDb({
+      migrator,
+      customer,
+      operations: fakeOperations([]).route,
+    });
+    assert.equal(await db.writeJobCount(previewId), count);
+    assert.equal(migrator.queries.length, 1);
+    assert.match(
+      migrator.queries[0].text,
+      /FROM cc\.jobs j\s+WHERE j\.job_id=\$1/,
+    );
+    assert.deepEqual(migrator.queries[0].values, [
+      '37c3bbe2-aa48-5388-accc-d15b8eddf3e6',
+    ]);
+  }
+});
+
+test('the preview job ID helper matches the API derived job ID', async () => {
+  const product = await import(
+    '../api/src/app/devices/device-preview-files.ts'
+  );
+  for (const previewId of [
+    '11111111-1111-4111-8111-111111111111',
+    '6f0c4f8a-9d1e-4d55-9a2a-3c5e7b1f2a44',
+  ])
+    assert.equal(
+      devicePreviewJobId(previewId),
+      product.devicePreviewJobId(previewId),
+    );
 });
 
 test('the operation helper reads the route and names the batch of each operation', async () => {

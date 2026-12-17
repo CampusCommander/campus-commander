@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import https from 'node:https';
 import { join } from 'node:path';
@@ -41,6 +41,30 @@ const PATCH_METHOD = 'directory.chromeosdevices.patch';
 const GET_METHOD = 'directory.chromeosdevices.get';
 const COUNTER_COUNT = 1_000_000;
 const VALUE_MAX = 200;
+
+/**
+ * The derived job ID of one device preview (slice 6c1, Ruling 4). The API derives the job ID
+ * from the preview ID with the version 5 UUID of the fixed category namespace
+ * (`api/src/app/devices/device-preview-files.ts:639-645`,
+ * `api/src/app/users/user-category-plans.ts:135-157`), and `cc.create_job` stores it as
+ * `cc.jobs.job_id` (`052-directory-sync-jobs.sql:113-120`). A confirmed preview stores no row,
+ * so this derived ID is the preview-to-job link.
+ */
+const PREVIEW_JOB_NAMESPACE = Buffer.from(
+  '6ba7b8109dad11d180b400c04fd430c8',
+  'hex',
+);
+export function devicePreviewJobId(previewId) {
+  const hash = createHash('sha1')
+    .update(PREVIEW_JOB_NAMESPACE)
+    .update(Buffer.from(previewId, 'utf8'))
+    .digest();
+  const bytes = Buffer.from(hash.subarray(0, 16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x50;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 
 /** A recorder keeps every check and its durable evidence for the hand-off. */
 function recorder(id, title) {
@@ -666,9 +690,8 @@ export function createDb({
       (
         await row(
           `SELECT count(*)::integer AS count FROM cc.jobs j
-            JOIN cc.device_update_previews p ON p.job_id=j.job_id
-            WHERE p.preview_id=$1`,
-          [previewId],
+            WHERE j.job_id=$1`,
+          [devicePreviewJobId(previewId)],
         )
       ).count,
     );
@@ -1804,17 +1827,18 @@ async function runCatalog(context) {
           refusedBody?.reason === 'orchestration-unavailable',
           refusedBody,
         );
+        const refusedJobId = devicePreviewJobId(before.previewId);
         const jobRow = await db.row(
           `SELECT j.job_id,count(e.execution_id)::integer AS executions
-           FROM cc.jobs j JOIN cc.device_update_previews u ON u.job_id=j.job_id
+           FROM cc.jobs j
            LEFT JOIN cc.job_executions e ON e.job_id=j.job_id
-           WHERE u.preview_id=$1 GROUP BY j.job_id`,
-          [before.previewId],
+           WHERE j.job_id=$1 GROUP BY j.job_id`,
+          [refusedJobId],
         );
         rec.observe('refusedJob', jobRow ?? null);
         rec.check(
           'The refused confirm records no execution',
-          Number(jobRow?.executions ?? 0) === 0,
+          jobRow?.job_id === refusedJobId && Number(jobRow.executions) === 0,
           jobRow ?? null,
         );
         rec.check(
