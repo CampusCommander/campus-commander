@@ -2,6 +2,7 @@ import type {
   DeviceActionPreview,
   DeviceActionTarget,
 } from '@campus/application-contracts';
+import { flowAnswer } from './device-update-flow';
 import {
   ACTION_FROZEN_TARGETS,
   CHANGE_STATUS_PERMISSION_MESSAGE,
@@ -276,6 +277,15 @@ it('names the family permission in each problem that a permission can cause', ()
   expect(FAMILY_COPY.status.permissionMessage).toBe(
     CHANGE_STATUS_PERMISSION_MESSAGE,
   );
+});
+
+it('keeps the generic preview problem for an unknown 503 (ruling 7)', () => {
+  expect(flowAnswer(503, { reason: 'unavailable' })).toBeNull();
+  const problem = actionProblem('preview-unavailable', {
+    family: 'command',
+    action: 'reboot',
+  });
+  expect(problem.title).toBe('The preview is unavailable');
 });
 
 it('names the family action in the menu note of each entry', () => {
