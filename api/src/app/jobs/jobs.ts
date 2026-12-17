@@ -62,6 +62,11 @@ import {
   type ExecutionStepState,
   type JobTypeRead,
 } from './job-execution-reads';
+import {
+  readUserAttributeRows,
+  readUserCategoryJobOptions,
+  type UserAttributeRowsRead,
+} from './user-write-job-reads';
 
 /** One query result, as the API uses it. */
 interface QueryResult {
@@ -637,6 +642,16 @@ export function executionJobSummary(
   );
   // A stored request names the person from the header join of the execution cancel requester.
   const cancelAt = row['execution_cancel_requested_at'];
+  // A typed category row keeps its scope name in `target_org_unit_paths` at creation. The list
+  // reads that metadata column and opens no file (open point 1, eng-lead ruling).
+  const paths = row['target_org_unit_paths'];
+  const category =
+    type === 'userSchemaChange'
+      ? categorySummaryOf({
+          plan_scope_name:
+            Array.isArray(paths) && typeof paths[0] === 'string' ? paths[0] : null,
+        })
+      : undefined;
   return jobSummarySchema.parse({
     jobId: row['job_id'],
     displayId: row['display_id'],
@@ -645,6 +660,7 @@ export function executionJobSummary(
     status,
     entityType: row['entity_type'],
     scope: { kind: row['scope_kind'], deviceCount: deviceCountOf(row) },
+    ...(category === undefined ? {} : { category }),
     requestedBy: {
       id: row['requested_by'],
       displayName: row['requested_by_name'],
@@ -1469,13 +1485,17 @@ export class Jobs {
       executed ? this.planJobs(job['job_id']) : Promise.resolve(null),
       executed ? this.executionCounts(job['job_id']) : Promise.resolve(null),
     ]);
+    const category =
+      job['type'] === 'userSchemaChange'
+        ? await this.executionCategoryDetail(job, query)
+        : categoryDetailOf(job, query);
     return jobDetailSchema.parse({
       ...(executionJob
         ? executionJobSummary(job, this.reads)
         : pipelineJobSummary(job, now)),
       // The category result table of a category job (card J4). It stays absent for another kind,
       // so the page of a caller of another kind changes no answer.
-      category: categoryDetailOf(job, query),
+      category,
       confirmedBy:
         job['confirmed_by'] == null
           ? null
@@ -1504,7 +1524,10 @@ export class Jobs {
           ? await this.executionDeprovisionReason(job)
           : null
         : (job['deprovision_reason'] ?? null),
-      targetOrgUnitPaths: job['target_org_unit_paths'] ?? null,
+      targetOrgUnitPaths:
+        job['type'] === 'userSchemaChange'
+          ? null
+          : (job['target_org_unit_paths'] ?? null),
       // The file of an export job (design sections 1 and 6). A Sheet keeps a null size and expiry,
       // and its link comes from the stored spreadsheet ID alone. A new-model export reads the
       // outputs of results.json (ruling 6).
@@ -1650,6 +1673,151 @@ export class Jobs {
     }
   }
 
+  /** The category block of a typed CAT job from jobConfig options; a fault answers 503. */
+  private async executionCategoryDetail(
+    job: Record<string, unknown>,
+    query: unknown,
+  ): Promise<JobCategoryDetail | undefined> {
+    try {
+      const options = await readUserCategoryJobOptions(
+        await this.store(this.location),
+        String(job['job_id']),
+      );
+      const types = options.changes.map((change) => {
+        const fieldName = String(
+          (change as Record<string, unknown> | null)?.['fieldName'] ?? '',
+        );
+        return {
+          fieldName,
+          fieldType: Object.hasOwn(options.fieldTypes, fieldName)
+            ? options.fieldTypes[fieldName]
+            : undefined,
+        };
+      });
+      return categoryDetailOf(
+        {
+          plan_changes: options.changes,
+          plan_scope_name: options.scopeName,
+          status: String(job['execution_status'] ?? 'accepted'),
+          plan_body: options.body,
+          plan_field_types: types,
+          plan_previous_name: options.previousName,
+        },
+        query,
+      );
+    } catch (error) {
+      if (
+        error instanceof BadRequestException ||
+        error instanceof ServiceUnavailableException
+      )
+        throw error;
+      throw new ServiceUnavailableException(
+        { reason: 'job-store-unavailable' },
+        { cause: error },
+      );
+    }
+  }
+
+  /**
+   * The value rows of a typed UAT job from its files, with the user name and display name of the
+   * database. The header read came first. A failed store or read answers 503 `job-store-unavailable`.
+   */
+  private async executionAttributeRows(
+    job: Record<string, unknown>,
+    customerId: string,
+    view: JobAttributeRowView,
+    after: { ordinal: number; schemaName: string; fieldName: string } | null,
+    pageSize: number,
+  ): Promise<JobAttributeRowsPage> {
+    let read: UserAttributeRowsRead;
+    try {
+      const store = await this.store(this.location);
+      read = await readUserAttributeRows(store, {
+        jobId: String(job['job_id']),
+        executionId:
+          job['execution_id'] == null ? null : String(job['execution_id']),
+        targetCount: job['target_count'] == null ? 0 : Number(job['target_count']),
+        view,
+        after,
+        pageSize,
+      });
+    } catch (error) {
+      if (error instanceof ServiceUnavailableException) throw error;
+      throw new ServiceUnavailableException(
+        { reason: 'job-store-unavailable' },
+        { cause: error },
+      );
+    }
+    const totals = {
+      all: counted(read.totals.all),
+      failed: counted(read.totals.failed),
+    };
+    const page = read.rows.slice(0, pageSize);
+    if (page.length === 0)
+      return jobAttributeRowsPageSchema.parse({
+        rows: [],
+        totals,
+        nextCursor: null,
+      });
+    const userIds = [...new Set(page.map((row) => String(row['user_id'])))];
+    const schemaNames = [
+      ...new Set(page.map((row) => String(row['schema_name']))),
+    ];
+    const [users, categories] = await Promise.all([
+      this.rows(
+        `SELECT user_id, full_name FROM cc.users
+          WHERE customer_id=$1 AND user_id = ANY($2::text[])`,
+        [customerId, userIds],
+      ),
+      this.rows(
+        `SELECT schema_name, fields FROM cc.user_attribute_categories
+          WHERE customer_id=$1 AND schema_name = ANY($2::text[])`,
+        [customerId, schemaNames],
+      ),
+    ]);
+    const userNames = new Map(
+      users.map((row) => [
+        String(row['user_id']),
+        row['full_name'] == null ? null : String(row['full_name']),
+      ]),
+    );
+    const displayNames = new Map<string, string>();
+    for (const category of categories) {
+      if (!Array.isArray(category['fields'])) continue;
+      const schemaName = String(category['schema_name']);
+      for (const field of category['fields'] as unknown[]) {
+        if (typeof field !== 'object' || field === null) continue;
+        const record = field as Record<string, unknown>;
+        if (
+          typeof record['fieldName'] === 'string' &&
+          typeof record['displayName'] === 'string'
+        )
+          displayNames.set(
+            `${schemaName}\u0000${record['fieldName']}`,
+            record['displayName'],
+          );
+      }
+    }
+    const rows = page.map((row) => {
+      const schemaName = String(row['schema_name']);
+      const fieldName = String(row['field_name']);
+      return attributeRow({
+        ...row,
+        user_name: userNames.get(String(row['user_id'])) ?? null,
+        display_name:
+          displayNames.get(`${schemaName}\u0000${fieldName}`) ?? fieldName,
+      });
+    });
+    return jobAttributeRowsPageSchema.parse({
+      rows,
+      totals,
+      nextCursor:
+        read.rows.length > pageSize && page.length > 0
+          ? attributeRowCursor(page[page.length - 1]!)
+          : null,
+    });
+  }
+
   /**
    * The value result rows of a value job (card J4, UM state 10). One row for each user and
    * attribute, with the totals of both views on every page. The read applies the job visibility of
@@ -1668,6 +1836,14 @@ export class Jobs {
     if (!job) throw new NotFoundException({ reason: 'job-not-found' });
     const pageSize = Math.min(Math.max(limit ?? 100, 1), 1000);
     const after = decodeAttributeRowCursor(cursor);
+    if (job['type'] === 'userAttributeUpdate')
+      return await this.executionAttributeRows(
+        job,
+        customerId,
+        view,
+        after,
+        pageSize,
+      );
     const values = [...this.actor(session), customerId, displayId];
     const totals = (
       await this.rows(
