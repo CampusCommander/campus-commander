@@ -56,6 +56,7 @@ import {
   type DeviceArtifactStore,
 } from './device-export-store';
 import { importJobType } from './device-import-steps';
+import { importApplyJobType } from './device-import-apply-steps';
 import type { DeviceSyncDatabase } from './device-sync';
 
 /** The pooled query and one transaction, shared by the frame, the batch runner, and the import. */
@@ -303,6 +304,16 @@ export class GoogleWorker {
           orgUnits: importDeviceReader,
           drive: (credential, subject, runSignal) =>
             personDriveClient(credential, subject, runSignal),
+        }),
+      );
+      // The import apply type of the new model (slice 9c scope item 2). It reuses the shared
+      // device write handlers and owns the read-back wait of its verify step.
+      defineJobTypes(
+        importApplyJobType({
+          database: { query: (sql, values) => pool.query(sql, values) },
+          credential: cipher,
+          reader: new GoogleDeviceReader(),
+          publication: deferredEntityCache(() => this.cache()),
         }),
       );
       return new JobStepFrame({

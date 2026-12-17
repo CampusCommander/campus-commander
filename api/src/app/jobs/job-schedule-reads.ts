@@ -240,6 +240,7 @@ export class JobScheduleReads {
         entityType: row['job_entity_type'],
         targetCount: deviceCountOf({
           kind: row['job_kind'],
+          type: row['job_type'],
           target_count: row['job_target_count'],
           device_count: row['job_device_count'],
         }),

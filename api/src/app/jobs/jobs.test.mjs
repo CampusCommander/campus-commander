@@ -15,6 +15,7 @@ import {
   createJobFileStore,
   jobConfigPath,
   resultsPath,
+  stepIndexPath,
 } from '@campus/job-files';
 import { deviceImportRefusalText } from '@campus/application-contracts';
 import {
@@ -5085,5 +5086,229 @@ test('a validation detail hydrates its source and plan from jobConfig, results, 
     expiresAt: plan.expiresAt,
     changedBy: null,
     changedAt: null,
+  });
+});
+
+test('a CHG row in the list carries action apply-device-import', async () => {
+  const now = new Date();
+  const db = database([
+    ['AS matching', [{ matching: 1, observed_at: now }]],
+    [
+      'ORDER BY j.created_at DESC',
+      [
+        executionJobRow({
+          job_id: '66666666-6666-4666-8666-666666666666',
+          display_id: 'CHG-777',
+          kind: 'device-import-apply',
+          type: 'deviceImportApply',
+          action: 'apply-device-import',
+          target_count: 2,
+          execution_status: 'running',
+          execution_started_at: now,
+        }),
+      ],
+    ],
+    ['FROM cc.job_execution_steps s', []],
+  ]);
+  const jobs = new Jobs(db, { location: '/tmp', store: async () => undefined });
+  const page = await jobs.list(session(), 'C0123456', {}, undefined, 50);
+  assert.equal(page.jobs.length, 1);
+  assert.equal(page.jobs[0].displayId, 'CHG-777');
+  assert.equal(page.jobs[0].action, 'apply-device-import');
+  assert.equal(page.jobs[0].scope.deviceCount, 2);
+});
+
+test('a validation detail of an executed plan reads its CHG job and outcome counts', async (t) => {
+  const location = await mkdtemp(join(tmpdir(), 'jobs-detail-import-apply-'));
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const factory = () => createJobFileStore({ location });
+  const store = await factory();
+  const jobId = '11111111-1111-4111-8111-111111111111';
+  const executionId = '55555555-5555-4555-8555-555555555555';
+  const applyJobId = '66666666-6666-4666-8666-666666666666';
+  const applyExecutionId = '77777777-7777-4777-8777-777777777777';
+  await store.writeJson(
+    jobConfigPath(jobId),
+    {
+      type: 'deviceImportValidate',
+      options: {
+        mode: 'sync-changes',
+        source: {
+          type: 'csv',
+          name: 'devices.csv',
+          path: `${jobId}/upload.csv`,
+          sizeBytes: 2048,
+        },
+      },
+      data: { devices: [] },
+    },
+    1024 * 1024,
+  );
+  await store.writeJson(
+    resultsPath(jobId, executionId),
+    { outputs: validationOutputs },
+    1024 * 1024,
+  );
+  await store.writeJson(
+    stepIndexPath(jobId, executionId, 'validateRows'),
+    { version: 1, proposedLines: [2] },
+    1024 * 1024,
+  );
+  await store.writeJson(
+    batchResultsPath(jobId, executionId, 'validateRows', 0),
+    {
+      success: [
+        {
+          'dev-a': {
+            row: 2,
+            lines: [
+              {
+                changeType: 'field',
+                field: 'notes',
+                mode: 'replace',
+                currentValue: 'old-a',
+                newValue: 'new-a',
+              },
+            ],
+            warnings: [],
+          },
+        },
+        {
+          'dev-b': {
+            row: 3,
+            lines: [
+              {
+                changeType: 'field',
+                field: 'notes',
+                mode: 'replace',
+                currentValue: 'old-b',
+                newValue: 'new-b',
+              },
+            ],
+            warnings: [],
+          },
+        },
+      ],
+      failure: [],
+    },
+    1024 * 1024,
+  );
+  await store.writeJson(
+    jobConfigPath(applyJobId),
+    {
+      type: 'deviceImportApply',
+      batchSize: 1000,
+      options: {
+        notRun: { 'dev-b': { notes: 'changed-after-validation' } },
+      },
+      data: {
+        devices: [
+          { 'dev-a': { notes: { before: 'old-a', requested: 'new-a' } } },
+        ],
+      },
+    },
+    1024 * 1024,
+  );
+  await store.writeJson(
+    batchResultsPath(applyJobId, applyExecutionId, 'verifyApiData', 0),
+    {
+      success: [
+        {
+          'dev-a': {
+            notes: 'new-a',
+            observedAt: '2026-10-06T12:06:00.000Z',
+          },
+        },
+      ],
+      failure: [],
+    },
+    1024 * 1024,
+  );
+  const plan = {
+    planId: executionId,
+    revision: 2,
+    state: 'executed',
+    expiresAt: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+    changedBy: ACTOR,
+    changedByDisplayName: 'Grace Hopper',
+    changedAt: new Date().toISOString(),
+  };
+  const stored = validationJobRow({
+    job_id: jobId,
+    execution_id: executionId,
+    execution_current_step: null,
+    execution_finished_at: new Date(Date.now() - 30 * 60 * 1000),
+  });
+  const applyRow = executionJobRow({
+    job_id: applyJobId,
+    display_id: 'CHG-777',
+    kind: 'device-import-apply',
+    type: 'deviceImportApply',
+    action: 'apply-device-import',
+    target_count: 1,
+    execution_id: applyExecutionId,
+    execution_status: 'running',
+    execution_current_step: 'verifyApiData',
+    execution_success_count: 1,
+    execution_failure_count: 0,
+    execution_finished_at: null,
+  });
+  const db = database([
+    [
+      'SELECT cc.read_import_job',
+      [
+        {
+          result: {
+            jobId,
+            displayId: 'IMP-500',
+            type: 'deviceImportValidate',
+            requestedBy: REQUESTER,
+            visible: true,
+            action: 'sync-changes',
+            plan,
+            execution: {
+              executionId,
+              number: 1,
+              status: 'completed',
+              finishedAt: stored.execution_finished_at.toISOString(),
+              folder: jobId,
+            },
+            applyJob: {
+              jobId: applyJobId,
+              displayId: 'CHG-777',
+              targetCount: 1,
+            },
+          },
+        },
+      ],
+    ],
+    ['FROM cc.job_execution_steps s', []],
+    ['FROM cc.import_plans ip', [applyRow]],
+    ['FROM cc.import_plans p', [{ job_id: applyJobId, display_id: 'CHG-777' }]],
+    [
+      'SELECT execution_id,status FROM cc.job_executions WHERE job_id=$1',
+      [{ execution_id: applyExecutionId, status: 'running' }],
+    ],
+    [
+      'p.display_name AS requested_by_name',
+      (values, text) => [headerRow(text, stored)],
+    ],
+  ]);
+  const jobs = new Jobs(db, { location, store: factory });
+  const detail = await jobs.detail(session(), 'C0123456', 'IMP-500');
+  assert.equal(detail.plan?.state, 'executed');
+  assert.equal(detail.planJobs?.length, 1);
+  assert.equal(detail.planJobs?.[0]?.displayId, 'CHG-777');
+  assert.equal(detail.planJobs?.[0]?.action, 'apply-device-import');
+  assert.equal(detail.planJobs?.[0]?.scope.deviceCount, 1);
+  assert.deepEqual(detail.executionCounts, {
+    succeeded: 1,
+    failed: 0,
+    unknown: 0,
+    skipped: 0,
+    expired: 0,
+    cancelled: 0,
+    pending: 0,
+    notRun: 1,
   });
 });

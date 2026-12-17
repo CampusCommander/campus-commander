@@ -1258,17 +1258,10 @@ export async function qualifyDeviceWriteConfirm({
     );
 
     await check(
-      'B9c a mixed import Execute links every change to the one import job and starts it',
+      'B9c a mixed old-model import Execute answers job-not-found',
       async () => {
-        // Two free batch slots, and no other pipeline job of the customer in the pass.
-        await ensureConcurrency(4);
-        await cancelOtherPipelineJobs();
-        await migrator.query(
-          `UPDATE cc.devices SET notes='old'
-            WHERE customer_id=$1 AND device_id IN ('b9c-a','b9c-b')`,
-          [customer],
-        );
-        // One field change and one Disable change for each of two devices.
+        // Slice 9c Ruling 11: Execute serves new-model IMP jobs only. An old-model
+        // device_import_jobs plan answers 404 and calls neither old plan SQL function.
         const plan = await importPlan([
           {
             kind: 'change',
@@ -1280,34 +1273,6 @@ export async function qualifyDeviceWriteConfirm({
             currentValue: 'old',
             newValue: 'new-b9c-a',
           },
-          {
-            kind: 'change',
-            sourceRow: 2,
-            deviceId: 'b9c-b',
-            changeType: 'field',
-            field: 'notes',
-            mode: 'replace',
-            currentValue: 'old',
-            newValue: 'new-b9c-b',
-          },
-          {
-            kind: 'change',
-            sourceRow: 3,
-            deviceId: 'b9c-a',
-            changeType: 'status',
-            action: 'disable',
-            currentValue: 'ACTIVE',
-            newValue: 'DISABLED',
-          },
-          {
-            kind: 'change',
-            sourceRow: 4,
-            deviceId: 'b9c-b',
-            changeType: 'status',
-            action: 'disable',
-            currentValue: 'ACTIVE',
-            newValue: 'DISABLED',
-          },
         ]);
         const recorded = [];
         const recorder = {
@@ -1318,123 +1283,39 @@ export async function qualifyDeviceWriteConfirm({
         };
         const execute = new DeviceImportExecute(
           databaseFor(recorder),
-          plannerStorage,
-          jobs,
-          { confirm: confirmations },
+          jobStart,
+          {},
         );
         startFails = false;
         const before = starts.length;
-        const answer = await execute.execute(
-          session,
-          current,
-          plan.displayId,
-          {
-            planId: plan.planId,
-            planRevision: plan.revision,
-            typedPhrase: null,
-          },
-          randomUUID(),
-        );
-        assert.deepEqual(
-          answer.receipts.map((receipt) => receipt.action),
-          ['apply-device-import'],
-          'Execute creates one import job (IMP-2 addendum E9).',
-        );
-        assert.equal(answer.receipts.length, 1);
-        assert.match(answer.receipts[0].displayId, /^CHG-/);
-        assert.equal(answer.receipts[0].deviceCount, 2);
-        const job = answer.receipts[0].jobId;
-        // The one batch input file holds one field item and one status item per device, in the
-        // order of the link: the device ID, then the field target before the status target.
-        const items = await inputItems(job);
-        assert.equal(items.length, 4);
-        assert.deepEqual(
-          items.map(
-            (item) => `${item.entityId}:${item.statusAction ?? 'field'}`,
-          ),
-          ['b9c-a:field', 'b9c-a:disable', 'b9c-b:field', 'b9c-b:disable'],
-        );
-        const operationOf = new Map(
-          items.map((item) => [
-            `${item.entityId}\u0000${item.statusAction ?? 'field'}`,
-            item.operationNumber,
-          ]),
-        );
-        const changes = (
-          await migrator.query(
-            `SELECT ordinal,device_id,change_type,field,status_action,linked_job_id,
-               operation_number,not_run_reason
-              FROM cc.device_import_changes WHERE job_id=$1 ORDER BY ordinal`,
-            [plan.jobId],
-          )
-        ).rows;
-        assert.equal(changes.length, 4);
-        for (const change of changes) {
-          assert.equal(change.not_run_reason, null);
-          assert.equal(change.linked_job_id, job);
-          assert.equal(
-            Number(change.operation_number),
-            operationOf.get(
-              `${change.device_id}\u0000${change.status_action ?? 'field'}`,
+        await assert.rejects(
+          () =>
+            execute.execute(
+              session,
+              current,
+              plan.displayId,
+              {
+                planId: plan.planId,
+                planRevision: plan.revision,
+                typedPhrase: null,
+              },
+              randomUUID(),
             ),
-          );
-        }
-        const previewIds = (
-          await migrator.query(
-            `SELECT p.preview_id FROM cc.device_update_previews p
-              WHERE p.job_id=$1 ORDER BY p.preview_id`,
-            [job],
-          )
-        ).rows.map((row) => row.preview_id);
-        assert.equal(previewIds.length, 2);
-        // The link reads the preview targets, so it runs before the plan's one drop. The drop names
-        // every preview of the plan.
-        const linkAt = recorded.findIndex((call) =>
-          call.text.includes('cc.link_device_import_jobs'),
+          (error) => {
+            assert.equal(error.getStatus(), 404);
+            assert.deepEqual(error.getResponse(), { reason: 'job-not-found' });
+            return true;
+          },
         );
-        const drops = recorded.filter((call) =>
-          call.text.includes('cc.drop_confirmed_preview_targets'),
+        assert.equal(starts.slice(before).length, 0);
+        assert.equal(
+          recorded.some(
+            (call) =>
+              call.text.includes('cc.lock_device_import_plan') ||
+              call.text.includes('cc.link_device_import_jobs'),
+          ),
+          false,
         );
-        assert.ok(linkAt >= 0, 'The Execute runs the import link.');
-        assert.equal(drops.length, 1, 'One drop for the whole plan.');
-        assert.ok(
-          recorded.indexOf(drops[0]) > linkAt,
-          'The link runs before the drop of the preview targets.',
-        );
-        assert.deepEqual(
-          JSON.parse(drops[0].values[0]).slice().sort(),
-          previewIds.slice().sort(),
-        );
-        const detail = (
-          await migrator.query(
-            'SELECT plan_state,plan_revision FROM cc.device_import_jobs WHERE job_id=$1',
-            [plan.jobId],
-          )
-        ).rows[0];
-        assert.equal(detail.plan_state, 'executed');
-        assert.equal(Number(detail.plan_revision), plan.revision + 1);
-        // The one import job starts at once, under the production batch dispatch.
-        const inputs = starts.slice(before);
-        assert.equal(inputs.length, 1);
-        assert.equal(inputs[0].jobId, job);
-        const batch = (
-          await migrator.query(
-            'SELECT * FROM cc.job_batches WHERE job_id=$1 AND batch=$2',
-            [inputs[0].jobId, inputs[0].batch],
-          )
-        ).rows[0];
-        assert.equal(batch.status, 'starting');
-        assert.ok(batch.execution_id);
-        assert.equal(batch.attempt_id, inputs[0].attemptId);
-        const live = (
-          await migrator.query(
-            `SELECT status,finished_at FROM cc.jobs WHERE job_id=$1`,
-            [job],
-          )
-        ).rows;
-        assert.equal(live.length, 1);
-        assert.equal(live[0].status, 'running');
-        assert.equal(live[0].finished_at, null);
       },
     );
   } finally {

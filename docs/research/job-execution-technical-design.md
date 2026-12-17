@@ -426,6 +426,16 @@ Note, 2026-12-15 (slice 9b, Rulings 1 and 2, owner answers 1 and 2): a validatio
 The job row `action` holds the mode.
 The IMP steps refresh stale cache rows before `validateRows` compares them.
 
+Note, 2026-12-17 (slice 9c, Rulings 3, 4, 6, and 10): a CHG jobConfig holds one item per device.
+Each item holds field parts as `{before, requested}` and one status part as `{before, action, reason}`.
+`options.notRun` maps a device ID and a change key to its not-run reason.
+PostgreSQL holds no not-run row and no change row.
+The CHG step merges the part answers into one success entry or one failure entry per device.
+A failure entry holds the code of each part and the applied values.
+The results cap charges each item one success entry and one failure entry.
+The operation number of a change is the one-based position of its device item in `data.devices`.
+The field change and the status change of one device share that number.
+
 - `options` holds the requested change in the action contract: field, mode, and value (today's manifest `changes`, `api/src/app/jobs/job-planner.ts:404-420`).
 - `data` holds each target entity and its current EntityCache values. These values are the before values for audit.
 - The shape of `data` follows the job type, as R12 permits. A step transforms it into the Google request.
@@ -683,6 +693,13 @@ Note, 2026-12-15 (slice 9b, Rulings 1 and 2, owner answers 1 and 2): the `device
 The upload route writes the raw upload text to the same path.
 Only a stale candidate row goes to Google.
 The validation job reports `completed-with-errors` when no row proposes and a row rejects.
+
+Note, 2026-12-17 (slice 9c, Rulings 3, 4, 6, and 10): the `deviceImportApply` row reads its data from the validation results file.
+Execute writes one CHG job through `JobStart.create` and `JobStart.launch`.
+The CHG jobConfig holds one item per eligible device in source row order.
+`options.notRun` holds every left-out change with its reason.
+The merged entry of a device holds its field part and its status part.
+The operation number of a change is the one-based item position in `data.devices`.
 
 Every flow file under `kestra/` that a row names leaves, with `kestra/job-batch.yaml` and `device-update-reconcile.yaml`.
 Section 12 states the reconcile replacement [Q9].

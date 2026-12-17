@@ -194,7 +194,7 @@ export class JobRouteSwitch {
     );
     // Only an executed import holds counts. A pipeline import takes them from the detail table
     // after each linked job loads; another import keeps today's counts (item 3).
-    if (answer.executionCounts === null) return answer;
+    if (answer.executionCounts === null || executionJob(job)) return answer;
     const counts = await this.reads.importCounts(
       session,
       customerId,

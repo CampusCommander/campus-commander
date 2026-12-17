@@ -2813,13 +2813,13 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         );
         const rows = await admin(
           `SELECT count(*)::int AS n FROM cc.jobs
-            WHERE type IS NOT NULL AND type NOT IN ('deviceUpdate','deviceStatus','deviceCommand','deviceExport','userSchemaChange','userAttributeUpdate','deviceImportValidate','userSchemaSync')`,
+            WHERE type IS NOT NULL AND type NOT IN ('deviceUpdate','deviceStatus','deviceCommand','deviceExport','deviceImportApply','userSchemaChange','userAttributeUpdate','deviceImportValidate','userSchemaSync')`,
         );
         assert.equal(rows[0].n, 0, 'no other type reaches a job row');
         // The rows are those that the API registers: the device write and command types of slice
         // 6, the sync types of slice 7a, the export type of slice 9a, the full sync types of
-        // slice 7b, the import validation type of slice 9b, and the user schema sync type of
-        // slice 7c2.
+        // slice 7b, the import validation type of slice 9b, the import apply type of slice 9c,
+        // and the user schema sync type of slice 7c2.
         const kinds = await admin(
           'SELECT type,kind,entity_type,display_prefix,start_permissions,cancel_permission,coverage_action FROM cc.job_type_kinds ORDER BY type',
         );
@@ -2852,6 +2852,20 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             start_permissions: ['devices:read'],
             cancel_permission: 'jobs:manage',
             coverage_action: 'devices:read',
+          },
+          {
+            // Slice 9c registers the apply type (migration 058).
+            type: 'deviceImportApply',
+            kind: 'device-import-apply',
+            entity_type: 'device',
+            display_prefix: 'CHG',
+            start_permissions: [
+              'devices:read',
+              'devices:write',
+              'devices:bulk-actions',
+            ],
+            cancel_permission: 'jobs:manage',
+            coverage_action: null,
           },
           {
             type: 'deviceImportValidate',
