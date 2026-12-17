@@ -352,6 +352,68 @@ test('a person without grants receives 403 from each preview route and writes no
   );
 });
 
+test('a forbidden preview open answers 403 from each action preview route and writes no file', async () => {
+  const folders = async () =>
+    (await readdir(join(previewRoot, 'previews')).catch(() => [])).sort();
+  const before = await folders();
+  const routes = [
+    {
+      path: '/api/devices/commands/previews',
+      body: { ...selection, commandType: 'REBOOT' },
+      permission: 'devices:commands',
+    },
+    {
+      path: '/api/devices/status-changes/previews',
+      body: { ...selection, statusAction: 'disable' },
+      permission: 'devices:status',
+    },
+  ];
+  try {
+    for (const route of routes) {
+      checks = [];
+      allowed = new Set([
+        'devices:read',
+        'devices:bulk-actions',
+        route.permission,
+      ]);
+      respond = async (text) => {
+        if (text.includes('FROM cc.device_sync_state'))
+          return {
+            rows: [
+              {
+                device_id: 'd1',
+                serial_number: 'SN-d1',
+                org_unit_path: '/School A',
+                status: 'ACTIVE',
+                status_observed_at: new Date(),
+                removed_at: null,
+              },
+            ],
+          };
+        if (text.includes('cc.open_device_preview'))
+          return { rows: [{ result: { outcome: 'forbidden' } }] };
+        return { rows: [] };
+      };
+      const answer = await post(route.path, route.body);
+      assert.equal(answer.status, 403, JSON.stringify(answer.body));
+      assert.deepEqual(checks, [
+        'devices:read',
+        'devices:bulk-actions',
+        route.permission,
+      ]);
+    }
+    assert.deepEqual(
+      await folders(),
+      before,
+      'A refused preview open creates no preview folder or file.',
+    );
+  } finally {
+    checks = [];
+    allowed = new Set();
+    respond = async () => ({ rows: [] });
+  }
+});
+
 test('a person with only devices:commands previews Reboot and receives 403 for Powerwash', async () => {
   checks = [];
   allowed = new Set([
