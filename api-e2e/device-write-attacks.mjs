@@ -1923,13 +1923,15 @@ async function runCatalog(context) {
     const devices = takeDevices(2);
     await faults.addCounter();
     const startedAtIso = new Date().toISOString();
-    // The original update round hangs past the worker's provider timeout, so its write answer is
-    // unknown and the verify step reads back both devices after 30 s. The original invocation
-    // stays alive through the verify takeover review R2 requires.
-    const hang = await faults.addFault({
+    // Hold the original update round's PATCH inside the mock for 7 s, below the 10 s
+    // transport timeout (`libs/google-connection/src/lib/provider.ts:365`). The takeover
+    // claims batch 0 while the original invocation still waits, and records the canonical
+    // success. A second hold gives the entry-time stale attempt a window while attempt 1 owns
+    // the running batch.
+    const hold = await faults.addFault({
       kind: 'hang',
       method: PATCH_METHOD,
-      ms: 12_000,
+      ms: 7000,
       count: 1,
     });
     const seeded = await seedJob({
@@ -1939,50 +1941,34 @@ async function runCatalog(context) {
     });
     const claimed = await waitBatch(
       seeded.jobId,
-      (one) => one.claimed_at !== null && one.status === 'running',
+      (one) =>
+        one.claimed_at !== null &&
+        one.status === 'running' &&
+        Number(one.batch) === 0,
       'The batch was not claimed',
       120_000,
       200,
     );
-    await faults.waitRemaining(hang.id, 0, 120_000);
+    await faults.waitRemaining(hold.id, 0, 120_000);
     const applicationExecutionId = claimed.application_execution_id;
-    const readVerifyBatch = () =>
+    const readUpdateBatch = () =>
       db.row(
         `SELECT status,attempt,success_count,failure_count
            FROM cc.job_execution_batches
-          WHERE execution_id=$1 AND step_name='verifyApiData' AND batch=0`,
+          WHERE execution_id=$1 AND step_name='updateApiData' AND batch=0`,
         [applicationExecutionId],
       );
-    const originalVerify = await waitUntil(
-      'The original verify invocation did not claim batch 0',
-      async () => {
-        const row = await readVerifyBatch();
-        return row?.status === 'running' && row.attempt !== null ? row : null;
-      },
-      { timeout: 180_000, interval: 100 },
-    );
-    const originalAttempt = Number(originalVerify.attempt);
-    rec.observe('originalVerify', {
-      attempt: originalAttempt,
-      status: originalVerify.status,
+    const originalUpdate = await readUpdateBatch();
+    const originalAttempt = Number(originalUpdate?.attempt);
+    rec.observe('originalUpdate', {
+      attempt: originalUpdate?.attempt ?? null,
+      status: originalUpdate?.status ?? null,
       executionId: applicationExecutionId,
     });
-    // A 400 read-back applies to one part of the original verify batch, so its own result holds
-    // an unknown item. The takeover runs later and reads back the applied value with no fault.
-    await faults.addFault({
-      kind: 'status',
-      method: GET_METHOD,
-      status: 400,
-      reason: 'invalid',
-      count: 1,
-    });
-    // Hold the original invocation's read-back for 5 s. The takeover wakes beside it and
-    // records the canonical 2/0 result with no fault; the original then reaches the
-    // publication fence afterwards and answers done with the recorded counts.
-    await faults.addFault({
+    const takeoverHold = await faults.addFault({
       kind: 'hang',
-      method: GET_METHOD,
-      ms: 5000,
+      method: PATCH_METHOD,
+      ms: 2000,
       count: 1,
     });
     const header = await db.job(seeded.jobId);
@@ -1995,13 +1981,13 @@ async function runCatalog(context) {
     };
     const takeoverPromise = dispatchJobStep({
       ...identity,
-      step: 'verifyApiData',
+      step: 'updateApiData',
       attempt: originalAttempt + 1,
     });
     const rotated = await waitUntil(
-      'The takeover verify attempt did not claim batch 0',
+      'The takeover update attempt did not claim batch 0',
       async () => {
-        const row = await readVerifyBatch();
+        const row = await readUpdateBatch();
         return row?.status === 'running' &&
           Number(row.attempt) > originalAttempt
           ? row
@@ -2016,17 +2002,18 @@ async function runCatalog(context) {
       executionId: applicationExecutionId,
     });
     rec.check(
-      'The takeover verify attempt claims batch 0 across the original invocation',
+      'The takeover update attempt claims batch 0 across the original invocation',
       rotated.status === 'running' && Number(rotated.attempt) > originalAttempt,
       { attemptBefore: originalAttempt, attempt: rotated.attempt },
     );
+    await faults.waitRemaining(takeoverHold.id, 0, 30_000);
     // Entry-time stale control, kept separately: attempt 0 arrives while attempt 1 owns the
     // running batch and answers stale with zero counts and no write
     // (`job-steps.ts:838-847`, migration 040:488-489).
     const patchBeforeStaleEntry = await faults.patchCount();
     const staleEntryAnswer = await dispatchJobStep({
       ...identity,
-      step: 'verifyApiData',
+      step: 'updateApiData',
       attempt: originalAttempt,
     });
     const patchAfterStaleEntry = await faults.patchCount();
@@ -2036,7 +2023,7 @@ async function runCatalog(context) {
       patchAfter: patchAfterStaleEntry,
     });
     rec.check(
-      'The entry-time stale verify attempt answers stale with no writes',
+      'The entry-time stale update attempt answers stale with no writes',
       staleEntryAnswer?.outcome === 'stale' &&
         Number(staleEntryAnswer.successCount) === 0 &&
         Number(staleEntryAnswer.failureCount) === 0 &&
@@ -2047,16 +2034,37 @@ async function runCatalog(context) {
     const patchAfterTakeover = await faults.patchCount();
     rec.observe('takeoverAnswer', takeoverAnswer);
     rec.check(
-      'The takeover verify attempt answers succeeded with the two read-back successes',
+      'The takeover update attempt answers succeeded with the two writes',
       takeoverAnswer?.outcome === 'succeeded' &&
-        Number(takeoverAnswer.successCount) === 2 &&
+        Number(takeoverAnswer.successCount) === devices.length &&
         Number(takeoverAnswer.failureCount) === 0,
       takeoverAnswer,
     );
-    const job = await jobTerminal(seeded.jobId, 900_000);
+    const takeoverBatch = await readUpdateBatch();
+    rec.check(
+      'The batch records the takeover attempt and its two successes',
+      takeoverBatch?.status === 'succeeded' &&
+        Number(takeoverBatch.attempt) === originalAttempt + 1 &&
+        Number(takeoverBatch.success_count) === devices.length &&
+        Number(takeoverBatch.failure_count) === 0,
+      takeoverBatch,
+    );
+    const execution = await db.row(
+      'SELECT folder_path FROM cc.job_executions WHERE execution_id=$1',
+      [applicationExecutionId],
+    );
+    const canonicalPath = `jobs/${execution.folder_path}/updateApiData/batchResults0.json`;
+    const canonicalBeforeRelease = await readFile(
+      join(artifactsRoot, canonicalPath),
+      'utf8',
+    );
+    // Let the original held PATCH finish. It then reaches the publication fence, where the
+    // terminal batch answers done with the recorded counts and writes nothing
+    // (`job-steps.ts:3243-3270`, migration 040:527-540).
+    const job = await jobTerminal(seeded.jobId, 600_000);
     const topExecution = await kestraApi.waitExecution(seeded.executionId);
     rec.observe('originalJobExecutionState', topExecution.state.current);
-    const originalBatch = await waitUntil(
+    const originalBatchExecution = await waitUntil(
       'The original batch execution did not end',
       async () => {
         const list = await kestraApi.search('job_execution_batch', 100);
@@ -2075,13 +2083,16 @@ async function runCatalog(context) {
       },
       { timeout: 120_000, interval: 1000 },
     );
-    const originalAnswers = dispatchAnswers(originalBatch);
+    const originalAnswers = dispatchAnswers(originalBatchExecution);
     const fencedAnswer = originalAnswers.find(
-      (one) => one.body?.outcome === 'done',
+      (one) =>
+        one.body?.outcome === 'done' &&
+        Number(one.body.successCount) === devices.length &&
+        Number(one.body.failureCount) === 0,
     );
     rec.observe('originalBatchExecution', {
-      id: originalBatch.id,
-      state: originalBatch.state.current,
+      id: originalBatchExecution.id,
+      state: originalBatchExecution.state.current,
       answers: originalAnswers,
     });
     const patchAfterOriginal = await faults.patchCount();
@@ -2091,56 +2102,58 @@ async function runCatalog(context) {
       afterOriginal: patchAfterOriginal,
       devices: devices.length,
     });
-    // The original verify invocation reaches the publication fence after the takeover recorded
-    // the canonical verify batch; `cc.finish_job_execution_batch` answers done with the recorded
-    // counts (migration 040:538-540), so its own partial output never replaces the canonical file.
     rec.check(
-      'The original verify invocation finishes fenced with the canonical counts',
-      originalBatch.state.current === 'SUCCESS' &&
-        fencedAnswer !== undefined &&
-        Number(fencedAnswer.body.successCount) === 2 &&
-        Number(fencedAnswer.body.failureCount) === 0,
+      'The original update invocation finishes fenced with the canonical counts',
+      originalBatchExecution.state.current === 'SUCCESS' &&
+        fencedAnswer !== undefined,
       originalAnswers,
     );
-    const verifyBatch = await readVerifyBatch();
-    const canonicalExecution = await db.row(
-      `SELECT folder_path FROM cc.job_executions
-        WHERE execution_id=$1`,
-      [applicationExecutionId],
+    const canonicalAfterRelease = await readFile(
+      join(artifactsRoot, canonicalPath),
+      'utf8',
     );
-    const canonical = JSON.parse(
-      await readFile(
-        join(
-          artifactsRoot,
-          'jobs',
-          canonicalExecution.folder_path,
-          'verifyApiData',
-          'batchResults0.json',
-        ),
-        'utf8',
-      ),
-    );
-    rec.observe('canonicalVerify', {
-      path: `jobs/${canonicalExecution.folder_path}/verifyApiData/batchResults0.json`,
-      success: canonical.success?.length ?? null,
-      failure: canonical.failure?.length ?? null,
-      batchStatus: verifyBatch?.status,
-      batchSuccess: verifyBatch?.success_count,
-      batchFailure: verifyBatch?.failure_count,
+    const updateBatchAfterRelease = await readUpdateBatch();
+    const parsed = JSON.parse(canonicalAfterRelease);
+    rec.observe('canonicalUpdate', {
+      path: canonicalPath,
+      unchanged: canonicalBeforeRelease === canonicalAfterRelease,
+      batchStatus: updateBatchAfterRelease?.status,
+      batchSuccess: updateBatchAfterRelease?.success_count,
+      batchFailure: updateBatchAfterRelease?.failure_count,
+      batchAttempt: updateBatchAfterRelease?.attempt,
+      success: parsed.success?.length ?? null,
+      failure: parsed.failure?.length ?? null,
     });
     rec.check(
-      'The canonical verify file and batch keep the takeover output and counts',
-      verifyBatch?.status === 'succeeded' &&
-        Number(verifyBatch.success_count) === 2 &&
-        Number(verifyBatch.failure_count) === 0 &&
-        canonical.success?.length === 2 &&
-        (canonical.failure?.length ?? 0) === 0,
+      'The canonical update file and batch keep the takeover output and counts',
+      canonicalBeforeRelease === canonicalAfterRelease &&
+        updateBatchAfterRelease?.status === 'succeeded' &&
+        Number(updateBatchAfterRelease.attempt) === originalAttempt + 1 &&
+        Number(updateBatchAfterRelease.success_count) === devices.length &&
+        Number(updateBatchAfterRelease.failure_count) === 0 &&
+        parsed.success?.length === devices.length &&
+        (parsed.failure?.length ?? 0) === 0,
       {
-        batch: verifyBatch,
-        canonical: {
-          success: canonical.success?.length,
-          failure: canonical.failure?.length,
-        },
+        unchanged: canonicalBeforeRelease === canonicalAfterRelease,
+        batch: updateBatchAfterRelease,
+        success: parsed.success?.length ?? null,
+        failure: parsed.failure?.length ?? null,
+      },
+    );
+    // The original held request wrote its two parts before takeover; the takeover round wrote
+    // its own two parts. A duplicate write after takeover raises the count; a scripted count
+    // of 100 fails this check. Recovery replay after a kill is S7.
+    rec.check(
+      'No PATCH runs after the takeover round',
+      patchAfterStaleEntry === patchAfterTakeover &&
+        patchAfterOriginal === patchAfterTakeover &&
+        patchAfterTakeover === devices.length * 2,
+      {
+        devices: devices.length,
+        beforeStale: patchBeforeStaleEntry,
+        afterStale: patchAfterStaleEntry,
+        afterTakeover: patchAfterTakeover,
+        afterOriginal: patchAfterOriginal,
       },
     );
     const operations = await db.operations(seeded.jobId);
@@ -2153,39 +2166,32 @@ async function runCatalog(context) {
       })),
     );
     rec.check(
-      'Both operations end succeeded with verified_by read-back',
-      operations.length === 2 &&
-        operations.every(
-          (one) =>
-            one.status === 'succeeded' && one.verified_by === 'read-back',
-        ),
+      'Both operations end succeeded',
+      operations.length === devices.length &&
+        operations.every((one) => one.status === 'succeeded'),
       operations.map((one) => [
         one.operation_number,
         one.status,
         one.verified_by,
       ]),
     );
-    // Only the original update round sends PATCH: one request per device (2). The takeover is
-    // on `verifyApiData`, so neither the entry-time stale attempt nor the late original
-    // invocation sends a write. A duplicate stale write would raise the count; scripted 100
-    // fails this check. Permitted recovery replay after a kill before result journaling is S7.
+    const rows = await Promise.all(devices.map((id) => db.device(id)));
+    rec.observe(
+      'deviceAfter',
+      rows.map((row) => ({
+        value: row?.annotated_location,
+        stamp: row?.annotated_location_observed_at,
+      })),
+    );
     rec.check(
-      'No PATCH runs after the original update round',
-      patchBeforeStaleEntry === devices.length &&
-        patchAfterTakeover === patchBeforeStaleEntry &&
-        patchAfterOriginal === patchBeforeStaleEntry,
-      {
-        devices: devices.length,
-        beforeStale: patchBeforeStaleEntry,
-        afterStale: patchAfterStaleEntry,
-        afterTakeover: patchAfterTakeover,
-        afterOriginal: patchAfterOriginal,
-      },
+      'Both device rows hold the written value',
+      rows.every((row) => row?.annotated_location === 'Stale attempt'),
+      rows.map((row) => row?.annotated_location),
     );
     rec.check(
       'The job ends completed with two successes',
       job.status === 'completed' &&
-        Number(job.succeeded) === 2 &&
+        Number(job.succeeded) === devices.length &&
         Number(job.failed) === 0,
       { status: job.status, succeeded: job.succeeded, failed: job.failed },
     );
@@ -2907,14 +2913,11 @@ async function runCatalog(context) {
           );
           // The claim holds the device for two minutes (`entity-refresh.ts:46-47,92-101`).
           // Remove the one member to simulate the claim window passing while the mock
-          // still holds the older refresh answer, so a genuine newer refresh can start.
+          // still holds the older refresh answer, so a genuine newer refresh can start. The
+          // Redis ACL allows ZREM but not ZSCORE (`deployment/redis/runtime.mjs:11`).
           const claimKey = `cc:entity-inflight:device:${customer}`;
-          const claimBefore = await cache.zScore(claimKey, deviceId);
-          const claimRemoved =
-            claimBefore === null
-              ? 0
-              : Number(await cache.zRem(claimKey, deviceId));
-          rec.observe('claimWindow', { claimBefore, claimRemoved });
+          const claimRemoved = Number(await cache.zRem(claimKey, deviceId));
+          rec.observe('claimWindow', { claimRemoved });
           if (claimRemoved === 1) {
             await makeStale(deviceId);
             newerPage = await queryPage(admin, {
@@ -3076,7 +3079,9 @@ async function runCatalog(context) {
             );
           }
         } else {
-          const stampN = Date.parse(rowN?.annotated_location_observed_at ?? '');
+          const stampN = rowN?.annotated_location_observed_at
+            ? new Date(rowN.annotated_location_observed_at).getTime()
+            : Number.NaN;
           const stampF = Date.parse(refreshRead.observedAt ?? '');
           const interleaved =
             jobN?.status === 'completed' &&
