@@ -129,6 +129,8 @@ let app;
 let origin;
 let dir;
 let activeStore;
+let importsService;
+let openedStreams = [];
 let statements;
 let checks;
 let allowed;
@@ -273,7 +275,11 @@ const database = {
 };
 
 const files = {
-  openRead: (p) => activeStore.openRead(p),
+  openRead: async (p) => {
+    const stream = await activeStore.openRead(p);
+    openedStreams.push({ path: p, stream });
+    return stream;
+  },
   readJson: (p, maxBytes) => activeStore.readJson(p, maxBytes),
   exists: (p) => activeStore.exists(p),
   write: async (p, source, maxBytes) => {
@@ -461,6 +467,7 @@ before(async () => {
   await app.listen(0, '127.0.0.1');
   const address = app.getHttpServer().address();
   origin = `http://127.0.0.1:${address.port}`;
+  importsService = app.get(serviceClass);
 });
 
 after(async () => {
@@ -543,6 +550,7 @@ async function reset(options = {}) {
   };
   driveFails = null;
   sequence = 0;
+  openedStreams = [];
   if (dir) await rm(dir, { recursive: true, force: true });
   dir = await mkdtemp(path.join(tmpdir(), 'cc-import-'));
   activeStore = await createJobFileStore({ location: dir });
@@ -617,6 +625,29 @@ async function writeSourceRecords(relative, records) {
       ']',
     ].join('\n') + '\n';
   await activeStore.write(relative, [Buffer.from(text, 'utf8')], MAX);
+}
+
+async function settleStreams() {
+  for (let round = 0; round < 20; round += 1) {
+    if (
+      openedStreams.every(
+        ({ stream }) => stream.destroyed === true && stream.closed === true,
+      )
+    )
+      return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+const retainedStreams = () =>
+  openedStreams
+    .filter(({ stream }) => stream.destroyed !== true || stream.closed !== true)
+    .map(({ path: opened }) => opened);
+
+async function cleanupOpenedStreams() {
+  for (const { stream } of openedStreams)
+    if (!stream.destroyed) stream.destroy();
+  await settleStreams();
 }
 
 const plan = (overrides = {}) => ({
@@ -816,6 +847,80 @@ async function seedCompleted(options = {}) {
     batchResultsPath(seeded.jobId, seeded.executionId, 'validateRows', 0),
     validateBatch,
   );
+  return seeded;
+}
+
+/** A completed job with enough source warnings and rejections that a page leaves the stream. */
+async function seedStreamingReport() {
+  const seeded = await seedCompleted();
+  const recordsPath = batchPath(
+    seeded.jobId,
+    seeded.executionId,
+    'readSource',
+    0,
+  );
+  await rm(path.join(dir, 'jobs', recordsPath), { force: true });
+  const records = [];
+  for (let index = 0; index < 25; index += 1) {
+    records.push({
+      k: 'warning',
+      row: index + 2,
+      deviceId: `warn-${index}`,
+      warning: `source warning ${index}`,
+    });
+  }
+  for (let index = 0; index < 25; index += 1) {
+    records.push({
+      k: 'rejected',
+      row: index + 2,
+      deviceIdCell: `bad-${index}`,
+      reasons: [
+        {
+          column: 'Device ID',
+          submittedValue: `bad-${index}`,
+          reason: `rejection ${index}`,
+        },
+      ],
+    });
+  }
+  await writeSourceRecords(recordsPath, records);
+  await writeJsonReplace(
+    batchResultsPath(seeded.jobId, seeded.executionId, 'readSource', 0),
+    {
+      success: [
+        {
+          'upload.csv': {
+            ...sourceEntry,
+            rows: 27,
+            unchanged: 0,
+            candidates: 0,
+            rejected: 25,
+            rejectedReasons: 25,
+            warnings: 25,
+            records: recordsPath,
+          },
+        },
+      ],
+      failure: [],
+    },
+  );
+  await writeJsonReplace(
+    batchResultsPath(seeded.jobId, seeded.executionId, 'validateRows', 0),
+    { success: [], failure: [] },
+  );
+  await writeJsonReplace(resultsPath(seeded.jobId, seeded.executionId), {
+    outputs: {
+      ...outputs,
+      counts: {
+        rows: 27,
+        unchanged: 0,
+        noChangeNeeded: 0,
+        proposed: 2,
+        rejected: 25,
+      },
+      warnings: 25,
+    },
+  });
   return seeded;
 }
 
@@ -1430,6 +1535,67 @@ test('a completed job without a proposed row answers a null plan', async () => {
   );
   assert.equal(answer.status, 200, JSON.stringify(answer.body));
   assert.equal(answer.body.plan, null);
+});
+
+test('R13: repeated partial report pages close every source reader', async () => {
+  await seedStreamingReport();
+  const current = { customerId: customer };
+  try {
+    for (const view of ['warnings', 'rejected']) {
+      for (let attempt = 0; attempt < 12; attempt += 1) {
+        openedStreams = [];
+        const answer = await importsService.report(
+          session,
+          current,
+          'IMP-500',
+          { view, page: 0 },
+        );
+        assert.equal(answer.lines.length, 10);
+        assert.deepEqual(
+          answer.lines.map((line) => line.row),
+          [2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+          `${view} keeps the source-row order`,
+        );
+        await settleStreams();
+        assert.deepEqual(
+          retainedStreams(),
+          [],
+          `${view} report keeps no retained source reader after call ${attempt + 1}`,
+        );
+      }
+    }
+  } finally {
+    await cleanupOpenedStreams();
+  }
+});
+
+test('R13: an interrupted rejected download closes every source reader', async () => {
+  await seedStreamingReport();
+  try {
+    openedStreams = [];
+    const file = await importsService.rejected(
+      session,
+      { customerId: customer },
+      'IMP-500',
+    );
+    const iterator = file.chunks[Symbol.asyncIterator]();
+    const first = await iterator.next();
+    const second = await iterator.next();
+    const third = await iterator.next();
+    assert.equal(first.done, false);
+    assert.equal(second.done, false);
+    assert.equal(third.done, false);
+    assert.ok(third.value.length > 0);
+    await iterator.return();
+    await settleStreams();
+    assert.deepEqual(
+      retainedStreams(),
+      [],
+      'An interrupted rejected download retains no source reader',
+    );
+  } finally {
+    await cleanupOpenedStreams();
+  }
 });
 
 test('G14: the new rejected file streams the same bytes as the old download', async () => {

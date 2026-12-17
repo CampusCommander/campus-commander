@@ -1051,16 +1051,49 @@ class ReadSourceStep implements JobBatchSingleStep {
       }
     }
     if (await store.exists(recordsPath)) {
-      // A retry finds its complete records file and recomputes the same small counts.
-      for await (const record of generate()) void record;
-    } else {
-      await store.write(
-        recordsPath,
-        sourceRecordChunks(generate()),
-        SOURCE_RECORDS_MAX_BYTES,
-      );
+      // A retry that finds a published records file recovers the answer from that snapshot
+      // instead of parsing the source again. The immutable records decide every warning, rejection,
+      // and candidate; the immutable source decides the row total (review R12).
+      await this.recoverEntry(context, store, path, mode, entry);
+      return entry;
     }
+    await store.write(
+      recordsPath,
+      sourceRecordChunks(generate()),
+      SOURCE_RECORDS_MAX_BYTES,
+    );
     return entry;
+  }
+
+  /**
+   * Recover the `readSource` answer of a published records file (review R12). The records decide
+   * the warning, rejection, and candidate counts, so the answer and the splitter describe one
+   * snapshot. The source file decides the row total, and every row that is not in the records is a
+   * checksum-unchanged row.
+   */
+  private async recoverEntry(
+    context: JobStepContext,
+    store: JobFileStore,
+    path: string,
+    mode: DeviceImportMode,
+    entry: SourceEntry,
+  ): Promise<void> {
+    for await (const record of readSourceRecords(store, entry.records)) {
+      if (record.k === 'warning') entry.warnings += 1;
+      else if (record.k === 'rejected') {
+        entry.rejected += 1;
+        entry.rejectedReasons += record.reasons.length;
+      } else {
+        entry.candidates += 1;
+      }
+    }
+    let rows = 0;
+    for await (const item of this.sourceRows(context, store, path, mode)) {
+      if (item.header) continue;
+      rows += 1;
+    }
+    entry.rows = rows;
+    entry.unchanged = rows - entry.rejected - entry.candidates;
   }
 
   /** The reasons of one row, from every check that its own cells decide. */

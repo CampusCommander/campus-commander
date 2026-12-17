@@ -13,7 +13,12 @@ import {
   deviceImportUnitRejectionText,
   freshnessCutoff,
 } from '@campus/application-contracts';
-import { batchPath, createJobFileStore, uploadPath } from '@campus/job-files';
+import {
+  batchPath,
+  batchResultsPath,
+  createJobFileStore,
+  uploadPath,
+} from '@campus/job-files';
 import {
   DEVICE_IMPORT_TYPE,
   IMPORT_FILE_NAME,
@@ -180,6 +185,12 @@ const recordsOf = async (store, entry) => {
   for await (const record of readSourceRecords(store, entry.records))
     records.push(record);
   return records;
+};
+
+const bytesOf = async (store, path) => {
+  const chunks = [];
+  for await (const chunk of await store.openRead(path)) chunks.push(chunk);
+  return Buffer.concat(chunks);
 };
 
 const writeRecords = async (store, records) => {
@@ -1402,6 +1413,176 @@ test('R11: a file at the exact row limit parses through', async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+const replayScenario = async (scenario) => {
+  const dir = await mkdtemp(join(tmpdir(), 'cc-import-'));
+  try {
+    const store = await run(dir);
+    const unchanged = {
+      deviceId: 'dev-unchanged',
+      notes: 'same',
+      orgUnitPath: '/School A',
+    };
+    const rows = [
+      { ...unchanged, checksum: await checksumOf(unchanged) },
+      { deviceId: 'dev-retry', notes: 'new note', orgUnitPath: '/School A' },
+    ];
+    await store.write(uploadPath(jobId), [await csv(rows)], 1 << 20);
+    let healthy = scenario.first;
+    let treeCalls = 0;
+    const definition = type({
+      database: database({
+        devices: [
+          {
+            deviceId: 'dev-retry',
+            notes: 'old note',
+            orgUnitPath: '/School A',
+          },
+        ],
+      }),
+      orgUnits: {
+        readOrgUnitTree: async () => {
+          treeCalls += 1;
+          if (!healthy) throw new Error('offline tree refusal');
+          return [
+            {
+              orgUnitId: 'ou-1',
+              orgUnitPath: '/School A',
+              parentOrgUnitId: null,
+            },
+          ];
+        },
+      },
+    });
+    const options = {
+      mode: 'sync-changes',
+      statusPermissions: [],
+      source: { type: 'csv', name: 'review.csv', sizeBytes: 200 },
+    };
+    const first = await definition.handlers.readSource.run(
+      context(options),
+      filesOf(store),
+    );
+    assert.equal(first.failure.length, 0, scenario.name);
+    const firstEntry = first.success[0][IMPORT_FILE_NAME];
+    assert.equal(firstEntry.rows, 2, scenario.name);
+    assert.equal(firstEntry.unchanged, 1, scenario.name);
+    assert.equal(firstEntry.candidates, scenario.candidates, scenario.name);
+    assert.equal(firstEntry.rejected, scenario.rejected, scenario.name);
+    const recordBytes = await bytesOf(store, firstEntry.records);
+    assert.equal(
+      await store.exists(batchResultsPath(jobId, executionId, 'readSource', 0)),
+      false,
+      'The frame has not yet published the readSource result.',
+    );
+    // The retry runs at the record-publication/result-publication boundary.
+    healthy = scenario.retry;
+    const second = await definition.handlers.readSource.run(
+      context(options),
+      filesOf(store),
+    );
+    assert.equal(second.failure.length, 0, scenario.name);
+    const secondEntry = second.success[0][IMPORT_FILE_NAME];
+    assert.deepEqual(secondEntry, firstEntry, scenario.name);
+    assert.equal(
+      treeCalls,
+      1,
+      'The retry recovers the retained records and reads no OrgUnit tree.',
+    );
+    assert.deepEqual(
+      await bytesOf(store, secondEntry.records),
+      recordBytes,
+      'The immutable records file is unchanged by the retry.',
+    );
+    const records = await recordsOf(store, secondEntry);
+    const candidateRecords = records.filter(
+      (record) => record.k === 'candidate',
+    ).length;
+    assert.equal(
+      secondEntry.candidates,
+      candidateRecords,
+      'The answer counts the retained candidate records.',
+    );
+    assert.equal(
+      secondEntry.rejected,
+      records.filter((record) => record.k === 'rejected').length,
+      'The answer counts the retained rejected records.',
+    );
+    const source = { success: second.success, failure: [] };
+    const items = await definition.splitItems(
+      { ...filesOf(store), result: async () => source },
+      options,
+    );
+    assert.equal(items.length, candidateRecords, scenario.name);
+    const comparison =
+      items.length === 0
+        ? { success: [], failure: [] }
+        : await definition.handlers.validateRows.sendRound(
+            items,
+            context(options, {
+              step: 'validateRows',
+              result: async (step) =>
+                step === 'fetchFromApi'
+                  ? {
+                      success: [
+                        { 'dev-retry': { observedAt: now.toISOString() } },
+                      ],
+                      failure: [],
+                    }
+                  : null,
+            }),
+          );
+    const outputs = definition.outputs({
+      jobId,
+      executionId,
+      displayId: 'IMP-001',
+      options,
+      stepResults: new Map([
+        ['readSource', source],
+        ['validateRows', comparison],
+      ]),
+    });
+    assert.equal(
+      outputs.counts.rows,
+      outputs.counts.unchanged +
+        outputs.counts.noChangeNeeded +
+        outputs.counts.proposed +
+        outputs.counts.rejected,
+      scenario.name,
+    );
+    assert.equal(outputs.counts.rejected, scenario.rejected, scenario.name);
+    assert.equal(outputs.counts.proposed, items.length, scenario.name);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+};
+
+test('R12: refused then recovered tree recovers the retained snapshot', () =>
+  replayScenario({
+    name: 'refused then recovered tree',
+    first: false,
+    retry: true,
+    candidates: 0,
+    rejected: 1,
+  }));
+
+test('R12: accepted then missing unit recovers the retained snapshot', () =>
+  replayScenario({
+    name: 'accepted then missing unit',
+    first: true,
+    retry: false,
+    candidates: 1,
+    rejected: 0,
+  }));
+
+test('R12: same-answer replay control keeps the retained snapshot', () =>
+  replayScenario({
+    name: 'same-answer control',
+    first: true,
+    retry: true,
+    candidates: 1,
+    rejected: 0,
+  }));
 
 let failed = 0;
 for (const { name, body } of tests) {

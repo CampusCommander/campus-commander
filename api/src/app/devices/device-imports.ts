@@ -1529,43 +1529,51 @@ export class DeviceImports {
     reason: RejectionReasonValue;
   }> {
     const sourceRejected = this.sourceRejectionsOf(sourceEntry);
-    let nextSource = await sourceRejected.next();
     const failures = this.validateFailures(jobId, executionId);
-    let nextFailure = await failures.next();
-    while (!nextSource.done || !nextFailure.done) {
-      const sourceRow = nextSource.done ? undefined : nextSource.value;
-      const failureRow = nextFailure.done ? undefined : nextFailure.value;
-      let pick:
-        | {
-            row: number;
-            deviceId: string | null;
-            reasons: RejectionReasonValue[];
-          }
-        | undefined;
-      if (
-        sourceRow !== undefined &&
-        (failureRow === undefined || sourceRow.row <= failureRow.row)
-      ) {
-        pick = {
-          row: sourceRow.row,
-          deviceId:
-            sourceRow.deviceIdCell === ''
-              ? null
-              : sourceRow.deviceIdCell.slice(0, 128),
-          reasons: sourceRow.reasons,
-        };
-        nextSource = await sourceRejected.next();
-      } else if (failureRow !== undefined) {
-        pick = {
-          row: failureRow.row,
-          deviceId: failureRow.deviceId.slice(0, 128),
-          reasons: failureRow.reasons,
-        };
-        nextFailure = await failures.next();
+    try {
+      let nextSource = await sourceRejected.next();
+      let nextFailure = await failures.next();
+      while (!nextSource.done || !nextFailure.done) {
+        const sourceRow = nextSource.done ? undefined : nextSource.value;
+        const failureRow = nextFailure.done ? undefined : nextFailure.value;
+        let pick:
+          | {
+              row: number;
+              deviceId: string | null;
+              reasons: RejectionReasonValue[];
+            }
+          | undefined;
+        if (
+          sourceRow !== undefined &&
+          (failureRow === undefined || sourceRow.row <= failureRow.row)
+        ) {
+          pick = {
+            row: sourceRow.row,
+            deviceId:
+              sourceRow.deviceIdCell === ''
+                ? null
+                : sourceRow.deviceIdCell.slice(0, 128),
+            reasons: sourceRow.reasons,
+          };
+          nextSource = await sourceRejected.next();
+        } else if (failureRow !== undefined) {
+          pick = {
+            row: failureRow.row,
+            deviceId: failureRow.deviceId.slice(0, 128),
+            reasons: failureRow.reasons,
+          };
+          nextFailure = await failures.next();
+        }
+        if (pick === undefined) continue;
+        for (const reason of pick.reasons)
+          yield { row: pick.row, deviceId: pick.deviceId, reason };
       }
-      if (pick === undefined) continue;
-      for (const reason of pick.reasons)
-        yield { row: pick.row, deviceId: pick.deviceId, reason };
+    } finally {
+      try {
+        await sourceRejected.return(undefined);
+      } finally {
+        await failures.return(undefined);
+      }
     }
   }
 
@@ -1666,23 +1674,31 @@ export class DeviceImports {
     warning: string;
   }> {
     const sourceWarnings = this.sourceWarningsOf(sourceEntry);
-    let nextSource = await sourceWarnings.next();
     const validateWarnings = this.validateWarnings(jobId, executionId);
-    let nextValidate = await validateWarnings.next();
-    while (!nextSource.done || !nextValidate.done) {
-      const source = nextSource.done ? undefined : nextSource.value;
-      const compare = nextValidate.done ? undefined : nextValidate.value;
-      if (
-        source !== undefined &&
-        (compare === undefined ||
-          source.row === null ||
-          source.row <= compare.row)
-      ) {
-        yield source;
-        nextSource = await sourceWarnings.next();
-      } else if (compare !== undefined) {
-        yield compare;
-        nextValidate = await validateWarnings.next();
+    try {
+      let nextSource = await sourceWarnings.next();
+      let nextValidate = await validateWarnings.next();
+      while (!nextSource.done || !nextValidate.done) {
+        const source = nextSource.done ? undefined : nextSource.value;
+        const compare = nextValidate.done ? undefined : nextValidate.value;
+        if (
+          source !== undefined &&
+          (compare === undefined ||
+            source.row === null ||
+            source.row <= compare.row)
+        ) {
+          yield source;
+          nextSource = await sourceWarnings.next();
+        } else if (compare !== undefined) {
+          yield compare;
+          nextValidate = await validateWarnings.next();
+        }
+      }
+    } finally {
+      try {
+        await sourceWarnings.return(undefined);
+      } finally {
+        await validateWarnings.return(undefined);
       }
     }
   }
@@ -1971,34 +1987,39 @@ export class DeviceImports {
   ): AsyncIterable<Buffer> {
     const sourceEntry = await this.sourceEntryOf(jobId, executionId);
     const rejections = this.mergedRejections(jobId, executionId, sourceEntry);
-    let next = await rejections.next();
-    const writer = createCsvWriter();
-    yield Buffer.from(writer.start());
-    yield Buffer.from(
-      writer.row([...DEVICE_EDIT_TEMPLATE_HEADERS, 'Row', 'Reason']),
-    );
-    for await (const row of this.uploadRows(jobId)) {
-      while (!next.done && next.value.row < row.row)
-        next = await rejections.next();
-      const reasons: string[] = [];
-      while (!next.done && next.value.row === row.row) {
-        reasons.push(next.value.reason.reason);
-        next = await rejections.next();
-      }
-      if (reasons.length === 0) continue;
-      const cells = row.cells
-        .slice(0, DEVICE_EDIT_TEMPLATE_HEADERS.length)
-        .map((cell) => deviceEditUnescapeCell(String(cell)));
-      while (cells.length < DEVICE_EDIT_TEMPLATE_HEADERS.length) cells.push('');
-      // The download escapes every cell again, so a stored value that starts a formula stays
-      // text in a spreadsheet (design section 6.4). Every template column takes the same rule.
+    try {
+      let next = await rejections.next();
+      const writer = createCsvWriter();
+      yield Buffer.from(writer.start());
       yield Buffer.from(
-        writer.row(
-          [...cells, String(row.row), reasons.join('; ')].map((cell) =>
-            deviceEditEscapeCell(cell),
-          ),
-        ),
+        writer.row([...DEVICE_EDIT_TEMPLATE_HEADERS, 'Row', 'Reason']),
       );
+      for await (const row of this.uploadRows(jobId)) {
+        while (!next.done && next.value.row < row.row)
+          next = await rejections.next();
+        const reasons: string[] = [];
+        while (!next.done && next.value.row === row.row) {
+          reasons.push(next.value.reason.reason);
+          next = await rejections.next();
+        }
+        if (reasons.length === 0) continue;
+        const cells = row.cells
+          .slice(0, DEVICE_EDIT_TEMPLATE_HEADERS.length)
+          .map((cell) => deviceEditUnescapeCell(String(cell)));
+        while (cells.length < DEVICE_EDIT_TEMPLATE_HEADERS.length)
+          cells.push('');
+        // The download escapes every cell again, so a stored value that starts a formula stays
+        // text in a spreadsheet (design section 6.4). Every template column takes the same rule.
+        yield Buffer.from(
+          writer.row(
+            [...cells, String(row.row), reasons.join('; ')].map((cell) =>
+              deviceEditEscapeCell(cell),
+            ),
+          ),
+        );
+      }
+    } finally {
+      await rejections.return(undefined);
     }
   }
 
