@@ -2834,7 +2834,7 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             coverage_action: 'devices:read',
           },
           {
-            // Slice 8b registers the value write type (migration 049).
+            // Slice 8b registers the value write type (migration 051).
             type: 'userAttributeUpdate',
             kind: 'user-attribute-update',
             entity_type: 'user',
