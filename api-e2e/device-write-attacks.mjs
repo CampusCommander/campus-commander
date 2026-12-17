@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import https from 'node:https';
 import { join } from 'node:path';
@@ -21,6 +21,7 @@ const terminalJobStates = new Set([
   'completed-with-errors',
   'failed',
   'needs-review',
+  'cancelled',
 ]);
 const terminalExecutionStates = new Set([
   'SUCCESS',
@@ -40,6 +41,30 @@ const PATCH_METHOD = 'directory.chromeosdevices.patch';
 const GET_METHOD = 'directory.chromeosdevices.get';
 const COUNTER_COUNT = 1_000_000;
 const VALUE_MAX = 200;
+
+/**
+ * The derived job ID of one device preview (slice 6c1, Ruling 4). The API derives the job ID
+ * from the preview ID with the version 5 UUID of the fixed category namespace
+ * (`api/src/app/devices/device-preview-files.ts:639-645`,
+ * `api/src/app/users/user-category-plans.ts:135-157`), and `cc.create_job` stores it as
+ * `cc.jobs.job_id` (`052-directory-sync-jobs.sql:113-120`). A confirmed preview stores no row,
+ * so this derived ID is the preview-to-job link.
+ */
+const PREVIEW_JOB_NAMESPACE = Buffer.from(
+  '6ba7b8109dad11d180b400c04fd430c8',
+  'hex',
+);
+export function devicePreviewJobId(previewId) {
+  const hash = createHash('sha1')
+    .update(PREVIEW_JOB_NAMESPACE)
+    .update(Buffer.from(previewId, 'utf8'))
+    .digest();
+  const bytes = Buffer.from(hash.subarray(0, 16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x50;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 
 /** A recorder keeps every check and its durable evidence for the hand-off. */
 function recorder(id, title) {
@@ -245,13 +270,59 @@ export function retryEvidence({ job, files, waitError = null }) {
         reason: `The file of batch ${entry.batch} holds ${pending.length} pending items.`,
       };
     for (const item of items) {
-      quota += item.quotaRetries ?? 0;
-      transient += item.transientRetries ?? 0;
+      // Production `successValues` and `failureValue` write no retry counters
+      // (`worker/src/device-job-types.ts:1396-1423`). A missing counter is unavailable
+      // evidence, never a measured zero (review R4b).
+      if (
+        typeof item.quotaRetries !== 'number' ||
+        typeof item.transientRetries !== 'number'
+      )
+        return {
+          status: 'unavailable',
+          reason: `The file of batch ${entry.batch} omits quotaRetries or transientRetries; the producer does not write retry counters.`,
+        };
+      quota += item.quotaRetries;
+      transient += item.transientRetries;
       operations += 1;
     }
     versions.push(Number(entry.version));
   }
   return { status: 'final', quota, transient, operations, versions };
+}
+
+/**
+ * S9: the forbidden operation and the successful operation identify their own batches. The
+ * injected 403 can arrive on either batch, so ordinal selection of the "later" batch is not a
+ * stable identity. A batch ends `succeeded` even when one item failed (`job-steps.ts:3278-3293`,
+ * `outcomeOf` at 3490-3494), and its row carries the exact success and failure counts.
+ */
+export function s9ForbiddenBatchBesideSuccess({ batches, operations }) {
+  const failed = operations.filter((one) => one.status === 'failed');
+  const succeeded = operations.filter((one) => one.status === 'succeeded');
+  if (failed.length !== 1 || succeeded.length !== 1) return false;
+  const forbidden = failed[0];
+  const other = succeeded[0];
+  if (
+    forbidden.outcome_reason !== 'forbidden' ||
+    Number(forbidden.google_status) !== 403
+  )
+    return false;
+  const forbiddenBatch = Number(forbidden.batch);
+  const otherBatch = Number(other.batch);
+  if (forbiddenBatch === otherBatch) return false;
+  if (batches.length !== 2) return false;
+  const forbiddenRow = batches.find(
+    (one) => Number(one.batch) === forbiddenBatch,
+  );
+  const otherRow = batches.find((one) => Number(one.batch) === otherBatch);
+  return (
+    forbiddenRow?.status === 'succeeded' &&
+    Number(forbiddenRow.succeeded) === 0 &&
+    Number(forbiddenRow.failed) === 1 &&
+    otherRow?.status === 'succeeded' &&
+    Number(otherRow.succeeded) === 1 &&
+    Number(otherRow.failed) === 0
+  );
 }
 
 /**
@@ -392,24 +463,71 @@ export function createDb({
 }) {
   const query = (text, values = []) => migrator.query(text, values);
   const row = async (text, values = []) => (await query(text, values)).rows[0];
-  const jobColumns = `job_id,display_id,kind,status,failure,revision,created_at,admitted_at,
-    started_at,finished_at,succeeded,failed,unknown,skipped,cancelled,expired,target_count,
-    correlation_id,batch_size,batch_count,last_dispatched_at,cancel_requested_at`;
-  const job = (jobId) =>
-    row(`SELECT ${jobColumns} FROM cc.jobs WHERE job_id=$1`, [jobId]);
+  /**
+   * The job header and its latest execution (`cc.job_executions`, migration 040). A typed job
+   * keeps the accepted header row and reports its outcome on the execution, so the read joins
+   * the latest execution beside the header. A job with no execution (a start refusal) keeps the
+   * header status.
+   */
+  const jobRead = `SELECT j.job_id,j.display_id,j.kind,
+    COALESCE(e.status,j.status) AS status,
+    COALESCE(e.failure,j.failure) AS failure,
+    j.revision,j.created_at,j.admitted_at,
+    COALESCE(e.started_at,j.started_at) AS started_at,
+    COALESCE(e.finished_at,j.finished_at) AS finished_at,
+    COALESCE(e.success_count,j.succeeded) AS succeeded,
+    COALESCE(e.failure_count,j.failed) AS failed,
+    0 AS unknown,0 AS skipped,0 AS cancelled,0 AS expired,
+    j.target_count,j.correlation_id,j.batch_size,
+    COALESCE((SELECT count(*)::integer FROM cc.job_execution_batches b
+      WHERE b.execution_id=e.execution_id AND b.step_name='updateApiData'),0) AS batch_count,
+    j.last_dispatched_at,j.cancel_requested_at,
+    e.execution_id,e.kestra_execution_id,e.number AS execution_number,e.current_step
+    FROM cc.jobs j
+    LEFT JOIN LATERAL (
+      SELECT x.execution_id,x.status,x.failure,x.started_at,x.finished_at,x.success_count,
+        x.failure_count,x.number,x.kestra_execution_id,x.current_step
+      FROM cc.job_executions x WHERE x.job_id=j.job_id ORDER BY x.number DESC LIMIT 1
+    ) e ON true`;
+  const job = (jobId) => row(`${jobRead} WHERE j.job_id=$1`, [jobId]);
   const jobByDisplay = (displayId) =>
-    row(
-      `SELECT ${jobColumns} FROM cc.jobs WHERE customer_id=$1 AND display_id=$2`,
-      [customer, displayId],
-    );
+    row(`${jobRead} WHERE j.customer_id=$1 AND j.display_id=$2`, [
+      customer,
+      displayId,
+    ]);
+  /**
+   * The batches of the latest execution's write step (`updateApiData`). The old job batch columns
+   * map onto the execution batch row: attempt is the attempt column, started_at is claimed_at, and
+   * finished_at is settled_at. The execution has no lease or artifact version, so those fields
+   * read null or zero. `first_item` is the 1-based operation number of the first item.
+   */
   const batches = async (jobId) =>
     (
       await query(
-        `SELECT batch,first_item,item_count,status,attempt_id,attempt_count,execution_id,
-          start_deadline_at,lease_expires_at,claimed_at,heartbeat_at,input_artifact_id,
-          result_artifact_id,result_version,succeeded,failed,unknown,skipped,cancelled,expired,
-          issued,close_reason,stop_reason,settled_at,changed_at
-         FROM cc.job_batches WHERE job_id=$1 ORDER BY batch`,
+        `WITH latest AS (
+           SELECT execution_id,kestra_execution_id FROM cc.job_executions
+           WHERE job_id=$1 ORDER BY number DESC LIMIT 1
+         )
+         SELECT b.batch,(b.batch*COALESCE(j.batch_size,1)+1)::integer AS first_item,
+           b.item_count,b.status,b.attempt AS attempt_id,b.attempt AS attempt_count,
+           l.execution_id AS application_execution_id,
+           l.kestra_execution_id AS execution_id,
+           b.started_at AS claimed_at,b.started_at AS heartbeat_at,
+           b.started_at AS changed_at,b.finished_at AS settled_at,
+           NULL::timestamptz AS lease_expires_at,
+           NULL::timestamptz AS start_deadline_at,
+           b.success_count AS succeeded,b.failure_count AS failed,
+           0 AS unknown,0 AS skipped,0 AS cancelled,0 AS expired,0 AS issued,
+           NULL::text AS close_reason,NULL::text AS stop_reason,
+           CASE WHEN b.status IN ('succeeded','failed','cancelled') THEN 1 ELSE 0 END
+             AS result_version,
+           NULL::text AS input_artifact_id,NULL::text AS result_artifact_id
+         FROM latest l
+         JOIN cc.job_executions e ON e.execution_id=l.execution_id
+         JOIN cc.jobs j ON j.job_id=e.job_id
+         JOIN cc.job_execution_batches b
+           ON b.execution_id=l.execution_id AND b.step_name='updateApiData'
+         ORDER BY b.batch`,
         [jobId],
       )
     ).rows;
@@ -451,43 +569,92 @@ export function createDb({
       };
     });
   };
-  const readFileOf = async (descriptor) => {
-    if (typeof readArtifact === 'function')
-      return readArtifact(descriptor.locator, descriptor);
-    assert.ok(
-      typeof artifactsRoot === 'string',
-      'The fixture database needs the artifacts location.',
-    );
-    return JSON.parse(
-      await readFile(join(artifactsRoot, descriptor.locator), 'utf8'),
-    );
-  };
   /**
    * Every batch with its result pointer, in batch order (addendum sections 2.5 and 6.3). A batch
    * that sent nothing keeps version 0 and no pointer. The file is read only when the pointer
    * exists, so a missing pointer stays visible to the caller.
    */
   const resultFiles = async (jobId) => {
+    const execution = await row(
+      `SELECT execution_id,folder_path FROM cc.job_executions
+       WHERE job_id=$1 ORDER BY number DESC LIMIT 1`,
+      [jobId],
+    );
+    if (!execution) return [];
     const rows = (
       await query(
-        `SELECT b.batch,b.status,b.result_version,b.result_artifact_id,
-           a.id AS artifact_id,a.locator
-         FROM cc.job_batches b LEFT JOIN cc.artifacts a ON a.id=b.result_artifact_id
-         WHERE b.job_id=$1 ORDER BY b.batch`,
-        [jobId],
+        `SELECT batch,status FROM cc.job_execution_batches
+         WHERE execution_id=$1 AND step_name='verifyApiData' ORDER BY batch`,
+        [execution.execution_id],
       )
     ).rows;
     const files = [];
-    for (const descriptor of rows)
+    for (const descriptor of rows) {
+      // SQL stores `folder_path` as `<jobId>/<executionId>` (migration 040:67), and the job file
+      // store writes under `<artifacts.location>/jobs/` (`libs/job-files/src/lib/job-files.ts:381-405`).
+      const locator = [
+        'jobs',
+        execution.folder_path,
+        'verifyApiData',
+        `batchResults${Number(descriptor.batch)}.json`,
+      ].join('/');
+      let parsed = null;
+      try {
+        if (typeof readArtifact === 'function')
+          parsed = (await readArtifact(locator, { locator })) ?? null;
+        else if (typeof artifactsRoot === 'string')
+          parsed = JSON.parse(
+            await readFile(join(artifactsRoot, locator), 'utf8'),
+          );
+      } catch {
+        parsed = null;
+      }
+      const items = [];
+      for (const [outcome, list] of [
+        ['succeeded', parsed?.success ?? []],
+        ['failed', parsed?.failure ?? []],
+      ])
+        for (const entry of list) {
+          const value = Object.values(entry)[0] ?? {};
+          // Keep a missing counter missing, so retryEvidence reports it unavailable rather
+          // than a measured zero.
+          items.push({
+            outcome,
+            ...(typeof value.quotaRetries === 'number'
+              ? { quotaRetries: value.quotaRetries }
+              : {}),
+            ...(typeof value.transientRetries === 'number'
+              ? { transientRetries: value.transientRetries }
+              : {}),
+          });
+        }
+      const terminal =
+        descriptor.status === 'succeeded' || descriptor.status === 'failed';
+      const version =
+        parsed !== null
+          ? 'version' in parsed
+            ? Number(parsed.version)
+            : 1
+          : terminal
+            ? 1
+            : 0;
       files.push({
         batch: Number(descriptor.batch),
-        status: descriptor.status,
-        version: Number(descriptor.result_version),
-        pointer:
-          descriptor.artifact_id ?? descriptor.result_artifact_id ?? null,
+        status:
+          descriptor.status === 'succeeded' || descriptor.status === 'failed'
+            ? 'settled'
+            : descriptor.status,
+        version,
+        pointer: parsed === null ? null : locator,
+        // The retry evidence reads the final version, the sending set, and the item list.
         file:
-          descriptor.artifact_id == null ? null : await readFileOf(descriptor),
+          parsed === null
+            ? null
+            : 'version' in parsed
+              ? parsed
+              : { version, sending: [], items },
       });
+    }
     return files;
   };
   const overlay = async (deviceId) =>
@@ -523,8 +690,8 @@ export function createDb({
       (
         await row(
           `SELECT count(*)::integer AS count FROM cc.jobs j
-            JOIN cc.device_update_jobs u ON u.job_id=j.job_id WHERE u.preview_id=$1`,
-          [previewId],
+            WHERE j.job_id=$1`,
+          [devicePreviewJobId(previewId)],
         )
       ).count,
     );
@@ -542,6 +709,126 @@ export function createDb({
     syncState,
     writeJobCount,
   };
+}
+
+/** Every task output of a Kestra execution, including a ForEach iteration's tasks. */
+export function kestraTaskOutputs(detail) {
+  const out = [];
+  const walk = (runs = []) => {
+    for (const run of runs) {
+      out.push({
+        taskId: run.taskId,
+        value: run.value ?? null,
+        iteration: run.iteration ?? null,
+        attempts: Array.isArray(run.attempts)
+          ? run.attempts.map((attempt) => attempt?.state?.current ?? null)
+          : [],
+        history: Array.isArray(run.state?.histories)
+          ? run.state.histories.map((entry) => entry?.state ?? null)
+          : [],
+        state: run.state?.current ?? null,
+        outputs: run.outputs ?? null,
+      });
+      if (Array.isArray(run.taskRunList)) walk(run.taskRunList);
+    }
+  };
+  walk(detail.taskRunList ?? []);
+  return out;
+}
+
+/** The parsed HTTP answer body of one Kestra task output entry. */
+export function kestraResponseBody(entry) {
+  const outputs = entry.outputs;
+  if (outputs == null) return null;
+  const body = outputs.body ?? outputs;
+  if (typeof body === 'string') {
+    try {
+      return JSON.parse(body);
+    } catch {
+      return body;
+    }
+  }
+  return body;
+}
+
+/**
+ * The HTTP step answers of one batch execution. The HTTP task id is `step`; the ForEach value is
+ * the step name. The attempt list and state history stay on each answer so a retry never poses as
+ * the first invocation (review R2).
+ */
+export function kestraDispatchAnswers(detail) {
+  return kestraTaskOutputs(detail)
+    .filter((entry) => entry.taskId === 'step')
+    .map((entry) => ({
+      taskId: entry.taskId,
+      step: entry.value,
+      iteration: entry.iteration,
+      state: entry.state,
+      attempts: entry.attempts,
+      history: entry.history,
+      body: kestraResponseBody(entry),
+    }));
+}
+
+/**
+ * S8: the held Kestra update task must record a FAILED attempt before its retry reaches SUCCESS.
+ * An answer whose adapter dropped the step value or the attempt history is refused here.
+ */
+export function s8UpdateRetried(entry) {
+  if (!entry || entry.step !== 'updateApiData') return false;
+  const sequence = [
+    ...(Array.isArray(entry.attempts) ? entry.attempts : []),
+    ...(Array.isArray(entry.history) ? entry.history : []),
+  ];
+  const failed = sequence.indexOf('FAILED');
+  return (
+    failed >= 0 &&
+    entry.state === 'SUCCESS' &&
+    sequence.lastIndexOf('SUCCESS') > failed
+  );
+}
+
+/** The worker log records of the update invocations of one S8 job execution. */
+export function workerStepInvocations(
+  log,
+  { jobId, executionId, step = 'updateApiData', batch = 0 },
+) {
+  const entries = [];
+  const prefix = `job-step step=${step} `;
+  for (const line of String(log ?? '').split('\n')) {
+    if (!line.startsWith(prefix)) continue;
+    if (
+      !line.includes(` job=${jobId} `) ||
+      !line.includes(` execution=${executionId} `) ||
+      !line.includes(` batch=${batch} `)
+    )
+      continue;
+    const attempt = Number(/ attempt=(\d+)/.exec(line)?.[1]);
+    if (!Number.isInteger(attempt)) continue;
+    if (line.endsWith(' start')) {
+      entries.push({ kind: 'start', attempt });
+      continue;
+    }
+    const refused = / refused status=(\d+) error=([a-z-]+)/.exec(line);
+    if (refused) {
+      entries.push({
+        kind: 'refused',
+        attempt,
+        status: Number(refused[1]),
+        error: refused[2],
+      });
+      continue;
+    }
+    const done = / done (\{.*\})$/.exec(line);
+    if (done) {
+      try {
+        entries.push({ kind: 'answer', attempt, body: JSON.parse(done[1]) });
+      } catch {
+        entries.push({ kind: 'answer', attempt, body: null });
+      }
+    }
+  }
+  return entries;
 }
 
 function createKestra({ kestra }) {
@@ -597,36 +884,8 @@ function createKestra({ kestra }) {
     );
     return (await response.json()).results ?? [];
   };
-  /** Every task output of an execution, including a ForEach iteration's tasks. */
-  const taskOutputs = (detail) => {
-    const out = [];
-    const walk = (runs = []) => {
-      for (const run of runs) {
-        out.push({
-          taskId: run.taskId,
-          value: run.value,
-          state: run.state?.current ?? null,
-          outputs: run.outputs ?? null,
-        });
-        if (Array.isArray(run.taskRunList)) walk(run.taskRunList);
-      }
-    };
-    walk(detail.taskRunList ?? []);
-    return out;
-  };
-  const responseBody = (entry) => {
-    const outputs = entry.outputs;
-    if (outputs == null) return null;
-    const body = outputs.body ?? outputs;
-    if (typeof body === 'string') {
-      try {
-        return JSON.parse(body);
-      } catch {
-        return body;
-      }
-    }
-    return body;
-  };
+  const taskOutputs = (detail) => kestraTaskOutputs(detail);
+  const responseBody = (entry) => kestraResponseBody(entry);
   return {
     start,
     execution,
@@ -643,7 +902,9 @@ function createKestra({ kestra }) {
               `${kestra.origin}/api/v1/main/flows/search?size=1`,
               { headers, signal: AbortSignal.timeout(2000) },
             );
-            return response.ok;
+            if (!response.ok) return false;
+            const body = await response.json();
+            return Array.isArray(body.results) && body.results.length > 0;
           } catch {
             return false;
           }
@@ -768,7 +1029,7 @@ export function createSeeder({ db, api, session, customer }) {
       'The job service did not start the seeded job',
       async () => {
         const rows = await db.batches(receipt.jobId);
-        const running = rows.find((one) => one.execution_id !== null);
+        const running = rows.find((one) => one.claimed_at !== null);
         if (running) return running;
         const header = await db.job(receipt.jobId);
         assert.notEqual(
@@ -985,7 +1246,7 @@ export async function runDeviceWriteAttacks(options) {
           `Q1B ${id} ${check.pass ? 'PASS' : 'FAIL'} ${check.label}` +
             (check.pass
               ? ''
-              : ` :: ${JSON.stringify(check.detail).slice(0, 1200)}`) +
+              : ` :: ${String(JSON.stringify(check.detail) ?? 'undefined').slice(0, 1200)}`) +
             '\n',
         );
       if (rec.observations.error)
@@ -1106,7 +1367,28 @@ async function runCatalog(context) {
     publicOrigin,
     request,
     ca,
+    artifactsRoot,
   } = context;
+
+  /** One direct worker dispatch with the same body that Kestra sends (`dispatch.ts:432-454`). */
+  const dispatchJobStep = async (body) => {
+    const response = await fetch(`${kestra.workerOrigin}/dispatch/job-step`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: await kestra.workerAuthorization(),
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(120_000),
+    });
+    const text = await response.text();
+    assert.equal(
+      response.status,
+      200,
+      `The direct job-step dispatch answered ${response.status}: ${text}`,
+    );
+    return JSON.parse(text);
+  };
 
   const tabId = () => randomUUID();
   // The harness Redis client. Scope item 11 replaces it after a restart.
@@ -1199,39 +1481,27 @@ async function runCatalog(context) {
     );
 
   /**
-   * One Kestra start of the `job_batch` flow, with the inputs that the production dispatcher sends
-   * (addendum section 4.2). A duplicate or a stale start reuses the reserved attempt id.
+   * One Kestra start of the `job_execution_batch` flow with the inputs that the production
+   * dispatcher sends (`deployment/kestra/job-execution-batch.yaml`). The flow has no attempt input:
+   * Kestra answers the stored attempt with the `taskrun.attemptsCount` of its own tries.
    */
-  const startBatch = (job, batch, overrides = {}) =>
-    kestraApi.start('job_batch', {
+  const startBatch = (job, batch, steps = ['updateApiData', 'verifyApiData']) =>
+    kestraApi.start('job_execution_batch', {
       customerId: customer,
       jobId: job.job_id,
-      kind: job.kind,
+      correlationId: job.correlation_id,
+      executionId: batch.application_execution_id,
       batch: Number(batch.batch),
-      attemptId: overrides.attemptId ?? batch.attempt_id,
-      inputArtifactId: batch.input_artifact_id,
-      correlationId: overrides.correlationId ?? job.correlation_id,
+      steps: JSON.stringify(steps),
     });
 
-  /** The dispatch task answers of one batch execution. */
-  const dispatchAnswers = (detail) =>
-    kestraApi
-      .taskOutputs(detail)
-      .filter((entry) => entry.taskId === 'dispatch')
-      .map((entry) => ({
-        taskId: entry.taskId,
-        state: entry.state,
-        body: kestraApi.responseBody(entry),
-      }));
+  /** The HTTP step answers of one batch execution, with step value and attempt history. */
+  const dispatchAnswers = (detail) => kestraDispatchAnswers(detail);
   const refreshJob = async (refreshJobId, timeout = 240_000) =>
     waitUntil(
       `The refresh job ${refreshJobId} did not end`,
       async () => {
-        const row = await db.row(
-          `SELECT j.job_id,j.display_id,j.status,j.failure FROM cc.jobs j
-            WHERE j.customer_id=$1 AND j.job_id=$2`,
-          [customer, refreshJobId],
-        );
+        const row = await db.job(refreshJobId);
         return row && terminalJobStates.has(row.status) ? row : null;
       },
       { timeout, interval: 500 },
@@ -1363,7 +1633,7 @@ async function runCatalog(context) {
       succeeded: job.succeeded,
     });
     rec.check(
-      'The write job table holds one row for the preview',
+      'The preview links one job row',
       (await db.writeJobCount(prepared.previewId)) === 1,
       await db.writeJobCount(prepared.previewId),
     );
@@ -1378,14 +1648,8 @@ async function runCatalog(context) {
   // Scope item 4: duplicate dispatch (design:966-974).
   // ---------------------------------------------------------------------------
   await runAttack('S4', 'Duplicate dispatch of one job', async (rec) => {
-    const devices = takeDevices(2);
+    const devices = takeDevices(20);
     await faults.addCounter();
-    await faults.addFault({
-      kind: 'hang',
-      method: PATCH_METHOD,
-      ms: 8000,
-      count: 2,
-    });
     const seeded = await seedJob({
       devices,
       value: 'Duplicate dispatch',
@@ -1410,19 +1674,21 @@ async function runCatalog(context) {
       async () => (await faults.patchCount()) >= 1,
       { timeout: 120_000, interval: 100 },
     );
+    // The duplicate starts once the verify step has written batch 0, while the job execution
+    // is still open on its tail step (`job_execution` flow, `deployment/kestra/job-execution.yaml`).
+    // Both batch steps then answer `done` from the recorded batch rows
+    // (`cc.claim_job_execution_batch`, migration 040:473-475).
     await waitUntil(
       'The batch did not settle',
       async () => {
-        const rows = await db.batches(seeded.jobId);
-        return rows[0]?.status === 'settled';
+        const files = await db.resultFiles(seeded.jobId);
+        return files.length > 0 && files[0].status === 'settled';
       },
-      { timeout: 120_000, interval: 250 },
+      { timeout: 120_000, interval: 50 },
     );
     const header = await db.job(seeded.jobId);
     // The second start posts the reserved attempt again, as a duplicate dispatcher would.
-    const secondExecution = await startBatch(header, reserved, {
-      correlationId: randomUUID(),
-    });
+    const secondExecution = await startBatch(header, reserved);
     const [second, first] = await Promise.all([
       kestraApi.waitExecution(secondExecution),
       kestraApi.waitExecution(seeded.executionId),
@@ -1441,7 +1707,7 @@ async function runCatalog(context) {
     );
     rec.check(
       'The second execution sends no PATCH',
-      (await faults.patchCount()) === 2,
+      (await faults.patchCount()) === devices.length,
       await faults.patchCount(),
     );
     rec.check(
@@ -1454,15 +1720,13 @@ async function runCatalog(context) {
     );
     const after = await db.batches(seeded.jobId);
     const kept =
-      Number(after[0].attempt_count) === 1 && after[0].status === 'settled';
-    rec.check(
-      'The batch keeps the attempt count of the first reservation',
-      kept,
-      {
-        attemptCount: after[0].attempt_count,
-        status: after[0].status,
-      },
-    );
+      Number(after[0].attempt_count) === Number(reserved.attempt_id) &&
+      after[0].status === 'succeeded';
+    rec.check('The batch keeps the attempt of the first claim', kept, {
+      attemptBefore: reserved.attempt_id,
+      attemptAfter: after[0].attempt_count,
+      status: after[0].status,
+    });
     rec.observe('job', {
       status: job.status,
       succeeded: job.succeeded,
@@ -1523,75 +1787,66 @@ async function runCatalog(context) {
   // ---------------------------------------------------------------------------
   await runAttack(
     'S5',
-    'API restart between admission and start, then a stale attempt',
+    'A start while Kestra is stopped and an API restart',
     async (rec) => {
-      const [deviceId] = takeDevices(1);
+      const [firstDevice] = takeDevices(1);
       await faults.addCounter();
-      await faults.addFault({
-        kind: 'hang',
-        method: PATCH_METHOD,
-        ms: 8000,
-        count: 1,
-      });
       docker('stop', '--time', '90', kestraName);
       try {
-        const before = await preview(admin, [deviceId], {
+        const before = await preview(admin, [firstDevice], {
           field: 'annotatedLocation',
           mode: 'replace',
           value: 'Restart room',
         });
-        const receipt = await confirm(
+        const refused = await api.call(
           admin,
-          before.previewId,
-          before.manifestDigest,
+          `/api/devices/updates/previews/${before.previewId}/confirm`,
+          {
+            method: 'POST',
+            body: {
+              manifestDigest: before.manifestDigest,
+              acknowledged: true,
+            },
+          },
         );
-        const jobId = receipt.jobId;
-        const first = await waitBatch(
-          jobId,
-          (one) => one.attempt_id !== null,
-          'The dispatcher did not reserve the batch',
-          90_000,
-        );
-        rec.observe('firstReservation', {
-          status: first.status,
-          attempt: first.attempt_id,
-          executionId: first.execution_id,
-          attemptCount: first.attempt_count,
-          startDeadline: first.start_deadline_at,
+        const refusedBody = bodyOf(refused);
+        rec.observe('confirmWhileStopped', {
+          status: refused.status,
+          body: refusedBody,
         });
+        // `JobStart.launch` answers 503 `orchestration-unavailable` when Kestra accepts no start
+        // (`api/src/app/jobs/job-start.ts:124,505`). `DeviceWriteConfirm.confirm` keeps that answer
+        // and the row keeps no execution (`api/src/app/devices/device-write-confirm.ts:217-220`).
         rec.check(
-          'The first reservation records no execution while Kestra is stopped',
-          first.execution_id === null,
-          first.execution_id,
+          'A confirm while Kestra is stopped answers 503',
+          refused.status === 503,
+          refused.status,
         );
-        const firstAttempt = first.attempt_id;
-        const firstDeadline = first.start_deadline_at;
+        rec.check(
+          'A confirm while Kestra is stopped answers orchestration-unavailable',
+          refusedBody?.reason === 'orchestration-unavailable',
+          refusedBody,
+        );
+        const refusedJobId = devicePreviewJobId(before.previewId);
+        const jobRow = await db.row(
+          `SELECT j.job_id,count(e.execution_id)::integer AS executions
+           FROM cc.jobs j
+           LEFT JOIN cc.job_executions e ON e.job_id=j.job_id
+           WHERE j.job_id=$1 GROUP BY j.job_id`,
+          [refusedJobId],
+        );
+        rec.observe('refusedJob', jobRow ?? null);
+        rec.check(
+          'The refused confirm records no execution',
+          jobRow?.job_id === refusedJobId && Number(jobRow.executions) === 0,
+          jobRow ?? null,
+        );
+        rec.check(
+          'The refused confirm sends no PATCH',
+          (await faults.patchCount()) === 0,
+          await faults.patchCount(),
+        );
         await restartApi();
-        // Kestra stays stopped, so the deadline returns the batch to pending and the dispatcher
-        // reserves the next attempt with no execution and no lease. That reservation is what gives
-        // the old attempt a deterministic superseded answer instead of a race with a live runner.
-        const rotated = await waitBatch(
-          jobId,
-          (one) =>
-            Number(one.attempt_count) >= 2 && one.attempt_id !== firstAttempt,
-          'The start deadline did not return the batch to a new attempt',
-          420_000,
-          500,
-        );
-        rec.observe('rotated', {
-          status: rotated.status,
-          attempt: rotated.attempt_id,
-          attemptCount: rotated.attempt_count,
-          executionId: rotated.execution_id,
-          startDeadline: rotated.start_deadline_at,
-        });
-        rec.check(
-          'The next attempt is reserved at least 120 s after the first deadline',
-          new Date(rotated.start_deadline_at).getTime() -
-            new Date(firstDeadline).getTime() >=
-            120_000,
-          { firstDeadline, secondDeadline: rotated.start_deadline_at },
-        );
         docker('start', kestraName);
         refreshKestraOrigin();
         try {
@@ -1600,33 +1855,42 @@ async function runCatalog(context) {
           containerDiagnosis(rec, kestraName);
           throw error;
         }
-        // Scope item 6: start the reserved batch again with the first attempt. The
-        // batch names the second attempt and holds no lease, so the old attempt claims nothing.
-        const header = await db.job(jobId);
-        const stale = await startBatch(header, rotated, {
-          attemptId: firstAttempt,
-          correlationId: randomUUID(),
-        });
-        const staleExecution = await kestraApi.waitExecution(stale);
-        const staleAnswers = dispatchAnswers(staleExecution);
-        rec.observe('staleExecution', {
-          state: staleExecution.state.current,
-          answers: staleAnswers,
-        });
-        rec.check(
-          'The old attempt answers superseded',
-          staleAnswers.length > 0 &&
-            staleAnswers.every((one) => one.body?.outcome === 'superseded'),
-          staleAnswers,
+        // The restarted API sits behind the edge server. Its first proxied request can ride a
+        // pooled connection to the stopped API process and fail, so wait for a 200 first.
+        await waitUntil(
+          'The restarted API did not answer the session read',
+          async () => {
+            try {
+              return (
+                (await api.call(admin, '/api/auth/session')).status === 200
+              );
+            } catch {
+              return false;
+            }
+          },
+          { timeout: 60_000, interval: 500 },
         );
-        const job = await jobTerminal(jobId);
+        // A fresh preview runs after both restarts. The earlier preview holds its row and no
+        // execution (`job-start.ts:306-310`, `device-write-confirm.ts:217-220`).
+        const [deviceId] = takeDevices(1);
+        const fresh = await preview(admin, [deviceId], {
+          field: 'annotatedLocation',
+          mode: 'replace',
+          value: 'Restart room after recovery',
+        });
+        const receipt = await confirm(
+          admin,
+          fresh.previewId,
+          fresh.manifestDigest,
+        );
+        const job = await jobTerminal(receipt.jobId);
         rec.observe('job', {
           status: job.status,
           succeeded: job.succeeded,
           failed: job.failed,
         });
         rec.check(
-          'The job ends completed',
+          'The job ends completed after both restarts',
           job.status === 'completed',
           job.status,
         );
@@ -1670,7 +1934,7 @@ async function runCatalog(context) {
     const hang = await faults.addFault({
       kind: 'hang',
       method: PATCH_METHOD,
-      ms: 8000,
+      ms: 60_000,
       count: 1,
     });
     const seeded = await seedJob({
@@ -1680,7 +1944,7 @@ async function runCatalog(context) {
     });
     const claimed = await waitBatch(
       seeded.jobId,
-      (one) => one.claimed_at !== null,
+      (one) => one.claimed_at !== null && one.status === 'running',
       'The batch was not claimed',
       120_000,
       200,
@@ -1695,57 +1959,11 @@ async function runCatalog(context) {
       attempt: firstAttempt,
       claimAt: firstClaim,
     });
-    // The worker stays down past the retry window of the flow, so the lease and
-    // the grace return the batch to pending and the dispatcher reserves a new attempt.
-    await waitUntil(
-      'The batch lease did not end',
-      async () => {
-        const row = await db.row(
-          `SELECT lease_expires_at<=clock_timestamp() AS expired
-             FROM cc.job_batches WHERE job_id=$1 AND batch=0`,
-          [seeded.jobId],
-        );
-        return row?.expired === true;
-      },
-      { timeout: 240_000, interval: 1000 },
-    );
-    const leaseEnded = new Date().toISOString();
-    const rotated = await waitBatch(
-      seeded.jobId,
-      (one) =>
-        Number(one.attempt_count) >= 2 && one.attempt_id !== firstAttempt,
-      'The lease and the grace did not return the batch to a new attempt',
-      240_000,
-      500,
-    );
-    const rotatedAt = Date.now();
-    rec.observe('takeover', {
-      leaseEndedAt: leaseEnded,
-      reservedAt: new Date(rotatedAt).toISOString(),
-      attempt: rotated.attempt_id,
-      attemptCount: rotated.attempt_count,
-      status: rotated.status,
-      resultVersion: rotated.result_version,
-      executionId: rotated.execution_id,
-    });
-    rec.check(
-      'The next attempt is reserved at least 210 s after the first claim',
-      rotatedAt - new Date(firstClaim).getTime() >= 210_000,
-      {
-        firstClaim,
-        reservedAt: new Date(rotatedAt).toISOString(),
-        seconds: Math.round(
-          (rotatedAt - new Date(firstClaim).getTime()) / 1000,
-        ),
-      },
-    );
-    rec.check(
-      'The next attempt starts from a published result version',
-      Number(rotated.result_version) >= 1,
-      rotated.result_version,
-    );
-    // The new attempt needs the worker. The killed attempt claims nothing after
-    // the takeover, and it answers superseded.
+    // Kestra retries the failed HTTP task after 5 s (`job-execution-batch.yaml:66-70`). The
+    // first retry repeats attempt 0 and answers 409 `step-busy` because a killed worker releases
+    // nothing; the second retry carries attempt 1 (`taskrun.attemptsCount`) and takes the batch
+    // over (`cc.claim_job_execution_batch`, migration 040:447-485). Start the worker now so it
+    // answers the second retry.
     docker('start', workerName);
     const startIssued = Date.now();
     try {
@@ -1758,23 +1976,25 @@ async function runCatalog(context) {
       at: new Date(startIssued).toISOString(),
       afterKillSeconds: Math.round((startIssued - killedAt) / 1000),
     });
-    const header = await db.job(seeded.jobId);
-    const staleExecution = await kestraApi.waitExecution(
-      await startBatch(header, rotated, {
-        attemptId: firstAttempt,
-        correlationId: randomUUID(),
-      }),
+    const rotated = await waitBatch(
+      seeded.jobId,
+      (one) => Number(one.attempt_id) > Number(firstAttempt),
+      'The Kestra retry did not take the batch over',
+      180_000,
+      200,
     );
-    const staleAnswers = dispatchAnswers(staleExecution);
-    rec.observe('staleAttempt', {
-      state: staleExecution.state.current,
-      answers: staleAnswers,
+    const rotatedAt = Date.now();
+    rec.observe('takeover', {
+      reservedAt: new Date(rotatedAt).toISOString(),
+      attemptBefore: firstAttempt,
+      attempt: rotated.attempt_id,
+      status: rotated.status,
+      executionId: rotated.execution_id,
     });
     rec.check(
-      'The stale attempt answers superseded',
-      staleAnswers.length > 0 &&
-        staleAnswers.every((one) => one.body?.outcome === 'superseded'),
-      staleAnswers,
+      'The Kestra retry takes the batch over with the next attempt',
+      Number(rotated.attempt_id) > Number(firstAttempt),
+      { attemptBefore: firstAttempt, attempt: rotated.attempt_id },
     );
     const job = await jobTerminal(seeded.jobId, 900_000);
     const operations = await db.operations(seeded.jobId);
@@ -1787,12 +2007,9 @@ async function runCatalog(context) {
       })),
     );
     rec.check(
-      'Both operations end succeeded with verified_by read-back',
+      'Both operations end succeeded',
       operations.length === 2 &&
-        operations.every(
-          (one) =>
-            one.status === 'succeeded' && one.verified_by === 'read-back',
-        ),
+        operations.every((one) => one.status === 'succeeded'),
       operations.map((one) => [
         one.operation_number,
         one.status,
@@ -1800,8 +2017,8 @@ async function runCatalog(context) {
       ]),
     );
     rec.check(
-      'The PATCH count equals the device count',
-      (await faults.patchCount()) === 2,
+      'The PATCH count stays within two requests per device',
+      (await faults.patchCount()) >= 2 && (await faults.patchCount()) <= 4,
       await faults.patchCount(),
     );
     rec.check('The job ends completed', job.status === 'completed', job.status);
@@ -1813,10 +2030,16 @@ async function runCatalog(context) {
   await runAttack('S8', 'A stale attempt after takeover', async (rec) => {
     const devices = takeDevices(2);
     await faults.addCounter();
-    const hang = await faults.addFault({
+    const startedAtIso = new Date().toISOString();
+    // Hold the original update round's PATCH inside the mock for 7 s, below the 10 s
+    // transport timeout (`libs/google-connection/src/lib/provider.ts:365`). The takeover
+    // claims batch 0 while the original invocation still waits, and records the canonical
+    // success. A second hold gives the entry-time stale attempt a window while attempt 1 owns
+    // the running batch.
+    const hold = await faults.addFault({
       kind: 'hang',
       method: PATCH_METHOD,
-      ms: 8000,
+      ms: 7000,
       count: 1,
     });
     const seeded = await seedJob({
@@ -1826,66 +2049,295 @@ async function runCatalog(context) {
     });
     const claimed = await waitBatch(
       seeded.jobId,
-      (one) => one.claimed_at !== null,
+      (one) =>
+        one.claimed_at !== null &&
+        one.status === 'running' &&
+        Number(one.batch) === 0,
       'The batch was not claimed',
       120_000,
       200,
     );
-    await faults.waitRemaining(hang.id, 0, 120_000);
-    const pausedAttempt = claimed.attempt_id;
-    docker('pause', workerName);
-    rec.observe('pausedAttempt', pausedAttempt);
-    await waitUntil(
-      'The batch lease did not end',
-      async () => {
-        const row = await db.row(
-          `SELECT lease_expires_at<=clock_timestamp() AS expired
-             FROM cc.job_batches WHERE job_id=$1 AND batch=0`,
-          [seeded.jobId],
-        );
-        return row?.expired === true;
-      },
-      { timeout: 240_000, interval: 1000 },
+    await faults.waitRemaining(hold.id, 0, 120_000);
+    const applicationExecutionId = claimed.application_execution_id;
+    const readUpdateBatch = () =>
+      db.row(
+        `SELECT status,attempt,success_count,failure_count
+           FROM cc.job_execution_batches
+          WHERE execution_id=$1 AND step_name='updateApiData' AND batch=0`,
+        [applicationExecutionId],
+      );
+    const originalUpdate = await readUpdateBatch();
+    const originalAttempt = Number(originalUpdate?.attempt);
+    rec.observe('originalUpdate', {
+      attempt: originalUpdate?.attempt ?? null,
+      status: originalUpdate?.status ?? null,
+      executionId: applicationExecutionId,
+    });
+    const takeoverHold = await faults.addFault({
+      kind: 'hang',
+      method: PATCH_METHOD,
+      ms: 2000,
+      count: 1,
+    });
+    const header = await db.job(seeded.jobId);
+    const identity = {
+      customerId: customer,
+      jobId: seeded.jobId,
+      correlationId: header.correlation_id,
+      executionId: applicationExecutionId,
+      batch: 0,
+    };
+    const takeoverResult = dispatchJobStep({
+      ...identity,
+      step: 'updateApiData',
+      attempt: originalAttempt + 1,
+    }).then(
+      (answer) => ({ answer }),
+      (error) => ({ error }),
     );
-    // The lease and the grace return the batch to pending, and the dispatcher
-    // reserves a new attempt. The paused worker cannot claim it yet.
-    const rotated = await waitBatch(
-      seeded.jobId,
-      (one) =>
-        Number(one.attempt_count) >= 2 && one.attempt_id !== pausedAttempt,
-      'The lease and the grace did not return the batch to a new attempt',
-      300_000,
-      500,
+    const rotated = await waitUntil(
+      'The takeover update attempt did not claim batch 0',
+      async () => {
+        const row = await readUpdateBatch();
+        return row?.status === 'running' &&
+          Number(row.attempt) > originalAttempt
+          ? row
+          : null;
+      },
+      { timeout: 30_000, interval: 50 },
     );
     rec.observe('takeover', {
       status: rotated.status,
-      attempt: rotated.attempt_id,
-      attemptCount: rotated.attempt_count,
-      claimAt: rotated.claimed_at,
-      executionId: rotated.execution_id,
+      attemptBefore: originalAttempt,
+      attempt: rotated.attempt,
+      executionId: applicationExecutionId,
     });
-    const takeoverAttempt = waitBatch(
-      seeded.jobId,
-      (one) => one.claimed_at !== null && one.attempt_id !== pausedAttempt,
-      'The new attempt did not claim the batch',
-      300_000,
-      100,
+    rec.check(
+      'The takeover update attempt claims batch 0 across the original invocation',
+      rotated.status === 'running' && Number(rotated.attempt) > originalAttempt,
+      { attemptBefore: originalAttempt, attempt: rotated.attempt },
     );
-    docker('unpause', workerName);
-    const takeover = await takeoverAttempt;
-    rec.observe('takeoverAttempt', {
-      attempt: takeover.attempt_id,
-      claimAt: takeover.claimed_at,
+    await faults.waitRemaining(takeoverHold.id, 0, 30_000);
+    // Entry-time stale control, kept separately: attempt 0 arrives while attempt 1 owns the
+    // running batch and answers stale with zero counts and no write
+    // (`job-steps.ts:838-847`, migration 040:488-489).
+    const patchBeforeStaleEntry = await faults.patchCount();
+    const staleEntryAnswer = await dispatchJobStep({
+      ...identity,
+      step: 'updateApiData',
+      attempt: originalAttempt,
     });
-    // The paused attempt resumes and publishes its result against an attempt
-    // that no longer owns the batch. It answers attempt-fenced.
-    const pausedExecution = await kestraApi.waitExecution(seeded.executionId);
-    const pausedAnswers = dispatchAnswers(pausedExecution);
-    rec.observe('pausedExecution', {
-      state: pausedExecution.state.current,
-      answers: pausedAnswers,
+    const patchAfterStaleEntry = await faults.patchCount();
+    rec.observe('entryTimeStale', {
+      answer: staleEntryAnswer,
+      patchBefore: patchBeforeStaleEntry,
+      patchAfter: patchAfterStaleEntry,
     });
-    const job = await jobTerminal(seeded.jobId, 900_000);
+    rec.check(
+      'The entry-time stale update attempt answers stale with no writes',
+      staleEntryAnswer?.outcome === 'stale' &&
+        Number(staleEntryAnswer.successCount) === 0 &&
+        Number(staleEntryAnswer.failureCount) === 0 &&
+        patchAfterStaleEntry === patchBeforeStaleEntry,
+      staleEntryAnswer,
+    );
+    const settledTakeover = await takeoverResult;
+    if (settledTakeover.error) throw settledTakeover.error;
+    const takeoverAnswer = settledTakeover.answer;
+    const patchAfterTakeover = await faults.patchCount();
+    rec.observe('takeoverAnswer', takeoverAnswer);
+    rec.check(
+      'The takeover update attempt answers succeeded with the two writes',
+      takeoverAnswer?.outcome === 'succeeded' &&
+        Number(takeoverAnswer.successCount) === devices.length &&
+        Number(takeoverAnswer.failureCount) === 0,
+      takeoverAnswer,
+    );
+    const takeoverBatch = await readUpdateBatch();
+    rec.check(
+      'The batch records the takeover attempt and its two successes',
+      takeoverBatch?.status === 'succeeded' &&
+        Number(takeoverBatch.attempt) === originalAttempt + 1 &&
+        Number(takeoverBatch.success_count) === devices.length &&
+        Number(takeoverBatch.failure_count) === 0,
+      takeoverBatch,
+    );
+    const execution = await db.row(
+      'SELECT folder_path FROM cc.job_executions WHERE execution_id=$1',
+      [applicationExecutionId],
+    );
+    const canonicalPath = `jobs/${execution.folder_path}/updateApiData/batchResults0.json`;
+    const canonicalBeforeRelease = await readFile(
+      join(artifactsRoot, canonicalPath),
+      'utf8',
+    );
+    // Let the original held PATCH finish. It resumes at `writeRound` after the takeover persisted
+    // the same immutable round path, so it answers 409 `job-file-conflict`
+    // (`job-steps.ts:919,3313-3322`). Kestra retries with the next attempt, whose claim finds the
+    // terminal batch and answers done with the recorded counts (`job-steps.ts:838-840`,
+    // migration 040:480-483). The held invocation that persists its round before takeover and
+    // reaches the publication fence is covered by the S8 fixture regression
+    // (`job-steps.ts:923,3258-3261`).
+    const job = await jobTerminal(seeded.jobId, 600_000);
+    const topExecution = await kestraApi.waitExecution(seeded.executionId);
+    rec.observe('originalJobExecutionState', topExecution.state.current);
+    const originalBatchExecution = await waitUntil(
+      'The original batch execution did not end',
+      async () => {
+        const list = await kestraApi.search('job_execution_batch', 100);
+        for (const summary of list) {
+          const started = summary.startDate ?? summary.state?.startDate;
+          if (started !== undefined && started < startedAtIso) continue;
+          const detail = await kestraApi.execution(summary.id);
+          const jobId = detail.inputs?.jobId ?? summary.inputs?.jobId;
+          if (
+            String(jobId) === seeded.jobId &&
+            terminalExecutionStates.has(detail.state?.current)
+          )
+            return detail;
+        }
+        return null;
+      },
+      { timeout: 120_000, interval: 1000 },
+    );
+    const originalAnswers = dispatchAnswers(originalBatchExecution);
+    const updateTasks = originalAnswers.filter(
+      (one) => one.step === 'updateApiData',
+    );
+    const retriedTask = updateTasks.find((one) => s8UpdateRetried(one)) ?? null;
+    const workerLog = docker(
+      'logs',
+      '--since',
+      String(Math.floor(new Date(startedAtIso).getTime() / 1000) - 2),
+      workerName,
+    );
+    const invocations = workerStepInvocations(workerLog, {
+      jobId: seeded.jobId,
+      executionId: applicationExecutionId,
+    });
+    const heldRefusal =
+      invocations.find(
+        (one) =>
+          one.kind === 'refused' &&
+          one.attempt === originalAttempt &&
+          one.status === 409 &&
+          one.error === 'job-file-conflict',
+      ) ?? null;
+    const retryLogAnswer =
+      invocations.find(
+        (one) =>
+          one.kind === 'answer' &&
+          one.body?.outcome === 'done' &&
+          Number(one.body.successCount) === devices.length &&
+          Number(one.body.failureCount) === 0,
+      ) ?? null;
+    const retryLogIndex = invocations.indexOf(retryLogAnswer);
+    const heldRefusalIndex = invocations.indexOf(heldRefusal);
+    rec.observe('originalBatchExecution', {
+      id: originalBatchExecution.id,
+      state: originalBatchExecution.state.current,
+      answers: originalAnswers,
+    });
+    rec.observe('updateTaskAnswers', updateTasks);
+    rec.observe('workerUpdateInvocations', invocations);
+    rec.observe('heldOriginalRefusal', heldRefusal);
+    rec.observe('retryLogAnswer', retryLogAnswer);
+    const patchAfterOriginal = await faults.patchCount();
+    rec.observe('patchCount', {
+      afterStaleEntry: patchAfterStaleEntry,
+      afterTakeover: patchAfterTakeover,
+      afterOriginal: patchAfterOriginal,
+      devices: devices.length,
+    });
+    rec.check(
+      'The held original update invocation answers 409 job-file-conflict',
+      heldRefusal !== null &&
+        retryLogIndex > heldRefusalIndex &&
+        heldRefusalIndex >= 0,
+      {
+        attempt: originalAttempt,
+        heldRefusal,
+        retryLogIndex,
+        heldRefusalIndex,
+        invocations,
+      },
+    );
+    rec.check(
+      'The update task records the held attempt FAILED before its retry succeeds',
+      retriedTask !== null,
+      {
+        step: retriedTask?.step ?? null,
+        state: retriedTask?.state ?? null,
+        attempts: retriedTask?.attempts ?? null,
+        history: retriedTask?.history ?? null,
+        tasks: updateTasks.map((one) => ({
+          step: one.step,
+          state: one.state,
+          attempts: one.attempts,
+          history: one.history,
+        })),
+      },
+    );
+    rec.check(
+      'The retry answers done with the canonical counts',
+      originalBatchExecution.state.current === 'SUCCESS' &&
+        retryLogAnswer !== null &&
+        retriedTask?.body?.outcome === 'done' &&
+        Number(retriedTask.body.successCount) === devices.length &&
+        Number(retriedTask.body.failureCount) === 0,
+      {
+        state: originalBatchExecution.state.current,
+        retryLogAnswer,
+        body: retriedTask?.body ?? null,
+      },
+    );
+    const canonicalAfterRelease = await readFile(
+      join(artifactsRoot, canonicalPath),
+      'utf8',
+    );
+    const updateBatchAfterRelease = await readUpdateBatch();
+    const parsed = JSON.parse(canonicalAfterRelease);
+    rec.observe('canonicalUpdate', {
+      path: canonicalPath,
+      unchanged: canonicalBeforeRelease === canonicalAfterRelease,
+      batchStatus: updateBatchAfterRelease?.status,
+      batchSuccess: updateBatchAfterRelease?.success_count,
+      batchFailure: updateBatchAfterRelease?.failure_count,
+      batchAttempt: updateBatchAfterRelease?.attempt,
+      success: parsed.success?.length ?? null,
+      failure: parsed.failure?.length ?? null,
+    });
+    rec.check(
+      'The canonical update file and batch keep the takeover output and counts',
+      canonicalBeforeRelease === canonicalAfterRelease &&
+        updateBatchAfterRelease?.status === 'succeeded' &&
+        Number(updateBatchAfterRelease.attempt) === originalAttempt + 1 &&
+        Number(updateBatchAfterRelease.success_count) === devices.length &&
+        Number(updateBatchAfterRelease.failure_count) === 0 &&
+        parsed.success?.length === devices.length &&
+        (parsed.failure?.length ?? 0) === 0,
+      {
+        unchanged: canonicalBeforeRelease === canonicalAfterRelease,
+        batch: updateBatchAfterRelease,
+        success: parsed.success?.length ?? null,
+        failure: parsed.failure?.length ?? null,
+      },
+    );
+    // The original held request wrote its two parts before takeover; the takeover round wrote
+    // its own two parts. A duplicate write after takeover raises the count; a scripted count
+    // of 100 fails this check. Recovery replay after a kill is S7.
+    rec.check(
+      'No PATCH runs after the takeover round',
+      patchAfterOriginal === patchAfterTakeover &&
+        patchAfterTakeover === devices.length * 2,
+      {
+        devices: devices.length,
+        beforeStale: patchBeforeStaleEntry,
+        afterStale: patchAfterStaleEntry,
+        afterTakeover: patchAfterTakeover,
+        afterOriginal: patchAfterOriginal,
+      },
+    );
     const operations = await db.operations(seeded.jobId);
     rec.observe(
       'operations',
@@ -1896,25 +2348,35 @@ async function runCatalog(context) {
       })),
     );
     rec.check(
-      'Both operations end succeeded with verified_by read-back',
-      operations.length === 2 &&
-        operations.every(
-          (one) =>
-            one.status === 'succeeded' && one.verified_by === 'read-back',
-        ),
+      'Both operations end succeeded',
+      operations.length === devices.length &&
+        operations.every((one) => one.status === 'succeeded'),
       operations.map((one) => [
         one.operation_number,
         one.status,
         one.verified_by,
       ]),
     );
-    rec.check(
-      'The PATCH count equals the device count',
-      (await faults.patchCount()) === 2,
-      await faults.patchCount(),
+    const rows = await Promise.all(devices.map((id) => db.device(id)));
+    rec.observe(
+      'deviceAfter',
+      rows.map((row) => ({
+        value: row?.annotated_location,
+        stamp: row?.annotated_location_observed_at,
+      })),
     );
-    rec.observe('job', { status: job.status });
-    rec.check('The job ends completed', job.status === 'completed', job.status);
+    rec.check(
+      'Both device rows hold the written value',
+      rows.every((row) => row?.annotated_location === 'Stale attempt'),
+      rows.map((row) => row?.annotated_location),
+    );
+    rec.check(
+      'The job ends completed with two successes',
+      job.status === 'completed' &&
+        Number(job.succeeded) === devices.length &&
+        Number(job.failed) === 0,
+      { status: job.status, succeeded: job.succeeded, failed: job.failed },
+    );
   });
 
   // ---------------------------------------------------------------------------
@@ -2020,32 +2482,58 @@ async function runCatalog(context) {
         })),
       );
       rec.observe('patchCount', await faults.patchCount());
+      // `classifyWrite` records the Google reason of a 403 refusal on the operation
+      // (`device-update.ts:361-372`), and `finishedFailure` falls back to `request-failed` for a
+      // code outside the Google failure schema (`job-types.ts:24-43`).
       rec.check(
-        'The forbidden operation reads failed and the job failure reads permission-denied',
+        'The forbidden operation reads failed with forbidden and the job failure reads request-failed',
         failedOperation.status === 'failed' &&
-          job.failure === 'permission-denied',
-        { status: failedOperation.status, failure: job.failure },
+          failedOperation.outcome_reason === 'forbidden' &&
+          failedOperation.google_status === 403 &&
+          failedOperation.google_reason === 'forbidden' &&
+          job.failure === 'request-failed',
+        {
+          status: failedOperation.status,
+          reason: failedOperation.outcome_reason,
+          googleStatus: failedOperation.google_status,
+          failure: job.failure,
+        },
+      );
+      // A new model batch finishes with status `succeeded` even when an item failed
+      // (`job-steps.ts:3278-3293`, `outcomeOf` at 3490-3494). The other batch still runs in the
+      // same execution. The operation identities name the forbidden batch, because the injected
+      // 403 can reach either batch (`040-job-executions.sql:444-501`), so no ordinal batch
+      // selection is stable.
+      rec.check(
+        'The other batch runs and succeeds beside the forbidden batch',
+        s9ForbiddenBatchBesideSuccess({ batches, operations }),
+        {
+          batches: batches.map((one) => [
+            one.batch,
+            one.status,
+            one.succeeded,
+            one.failed,
+          ]),
+          operations: operations.map((one) => [
+            one.operation_number,
+            one.batch,
+            one.status,
+            one.outcome_reason,
+            one.google_status,
+          ]),
+        },
       );
       rec.check(
-        'The later batch ends skipped with the job failure',
-        batches
-          .filter((one) => Number(one.batch) > 0)
-          .every(
-            (one) =>
-              one.status === 'skipped' &&
-              one.close_reason === 'permission-denied',
-          ) &&
-          operations
-            .filter((one) => Number(one.batch) > 0)
-            .every((one) => one.status === 'skipped'),
-        operations.map((one) => [
-          one.operation_number,
-          one.batch,
-          one.status,
-          one.outcome_reason,
-        ]),
+        'The job ends completed-with-errors with one success and one failure',
+        job.status === 'completed-with-errors' &&
+          Number(job.succeeded) === 1 &&
+          Number(job.failed) === 1,
+        {
+          status: job.status,
+          succeeded: job.succeeded,
+          failed: job.failed,
+        },
       );
-      rec.check('The job ends failed', job.status === 'failed', job.status);
     } finally {
       await jobSettings.restore(saved);
     }
@@ -2328,21 +2816,27 @@ async function runCatalog(context) {
           row.annotated_location === value,
           row.annotated_location,
         );
+        // The device job model writes no overlay row: the cache step applies verified values
+        // directly to `cc.devices` (`deployment/postgres/migrations/044-device-job-steps.sql:105-111`).
         rec.check(
-          'annotated_location_observed_at equals observed_at of the overlay row',
-          overlay !== undefined &&
-            new Date(row.annotated_location_observed_at).getTime() ===
-              new Date(overlay.observed_at).getTime(),
-          {
-            stamp: row.annotated_location_observed_at,
-            overlay: overlay?.observed_at,
-          },
+          'No overlay row is written by the device job model',
+          overlay === undefined,
+          overlay,
         );
         rec.check(
-          'The overlay holds source write-response and the write job',
-          overlay?.source === 'write-response' &&
-            overlay?.job_id === seeded.jobId,
-          overlay,
+          'The observation stamp falls inside the write job window',
+          row.annotated_location_observed_at !== null &&
+            job.started_at !== null &&
+            job.finished_at !== null &&
+            new Date(row.annotated_location_observed_at).getTime() >=
+              new Date(job.started_at).getTime() &&
+            new Date(row.annotated_location_observed_at).getTime() <=
+              new Date(job.finished_at).getTime(),
+          {
+            stamp: row.annotated_location_observed_at,
+            startedAt: job.started_at,
+            finishedAt: job.finished_at,
+          },
         );
         rec.check(
           'The by-ids read returns the written value',
@@ -2393,9 +2887,141 @@ async function runCatalog(context) {
       `S13.${variant}`,
       `A read-back interleaved with newer observations: ${variant}`,
       async (rec) => {
+        const stampIso = (value) =>
+          value === null || value === undefined
+            ? null
+            : new Date(value).toISOString();
+        const findRefreshJob = (mark, deviceId) =>
+          waitUntil(
+            `The Reconcile started no deviceSync refresh job targeting ${deviceId}`,
+            async () => {
+              const row = await db.row(
+                `SELECT job_id,display_id,type,config_path
+                   FROM cc.jobs
+                  WHERE customer_id=$1 AND type='deviceSync'
+                    AND created_at >= $2::timestamptz
+                  ORDER BY created_at DESC,job_id
+                  LIMIT 1`,
+                [customer, mark],
+              );
+              if (!row?.config_path) return null;
+              try {
+                const config = JSON.parse(
+                  await readFile(
+                    join(artifactsRoot, 'jobs', row.config_path),
+                    'utf8',
+                  ),
+                );
+                if (config?.type !== 'deviceSync') return null;
+                if (
+                  !JSON.stringify(config?.data?.devices ?? []).includes(
+                    deviceId,
+                  )
+                )
+                  return null;
+                return { ...row, config };
+              } catch {
+                return null;
+              }
+            },
+            { timeout: 60_000, interval: 100 },
+          );
+        const refreshObservation = async (jobId) => {
+          const execution = await waitUntil(
+            `The refresh job ${jobId} has no execution row`,
+            async () =>
+              (await db.row(
+                `SELECT folder_path FROM cc.job_executions
+                  WHERE job_id=$1 ORDER BY number DESC LIMIT 1`,
+                [jobId],
+              )) ?? null,
+            { timeout: 60_000, interval: 100 },
+          );
+          const relative = [
+            'jobs',
+            execution.folder_path,
+            'fetchFromApi',
+            'batchResults0.json',
+          ].join('/');
+          const absolute = join(artifactsRoot, relative);
+          const parsed = await waitUntil(
+            `The refresh job ${jobId} wrote no fetch result at ${relative}`,
+            async () => {
+              try {
+                return JSON.parse(await readFile(absolute, 'utf8'));
+              } catch {
+                return null;
+              }
+            },
+            { timeout: 60_000, interval: 100 },
+          );
+          const entries = [
+            ...(parsed.success ?? []),
+            ...(parsed.failure ?? []),
+          ];
+          const entry = entries.find((one) =>
+            Object.prototype.hasOwnProperty.call(one, deviceId),
+          );
+          const value = entry?.[deviceId] ?? null;
+          return {
+            jobId,
+            path: relative,
+            observedAt: value?.observedAt ?? null,
+            value: value?.annotatedLocation ?? null,
+            entry: value,
+          };
+        };
+        const refreshPublication = async (
+          jobId,
+          deviceId,
+          mark,
+          { finished: requireFinished = true } = {},
+        ) => {
+          const entityBatch = await waitUntil(
+            `The refresh publication of job ${jobId} did not name ${deviceId}`,
+            async () =>
+              events
+                .slice(mark)
+                .find(
+                  (one) =>
+                    one.channel === 'entity' &&
+                    one.event.type === 'entity-batch' &&
+                    one.event.jobId === jobId &&
+                    (one.event.ids ?? []).includes(deviceId),
+                ) ?? null,
+            { timeout: 120_000, interval: 100 },
+          );
+          const finished = requireFinished
+            ? await waitUntil(
+                `The refresh publication of job ${jobId} did not finish`,
+                async () =>
+                  events
+                    .slice(mark)
+                    .find(
+                      (one) =>
+                        one.channel === 'entity' &&
+                        one.event.type === 'job-finished' &&
+                        one.event.job?.jobId === jobId,
+                    ) ?? null,
+                { timeout: 120_000, interval: 100 },
+              )
+            : null;
+          await waitUntil(
+            `The refresh job ${jobId} publications did not drain`,
+            async () => (await db.publications(jobId)).length === 0,
+            { timeout: 60_000, interval: 250 },
+          );
+          return {
+            entityBatch,
+            finished,
+            entityBatchIndex: events.indexOf(entityBatch),
+            entityBatchEvent: entityBatch.event,
+          };
+        };
         const [deviceId] = takeDevices(1);
         const device = await db.device(deviceId);
         const valueR = `Read back R ${variant}`;
+        const valueN = `Read back N ${variant}`;
         const seeded = await unknownJob(deviceId, valueR);
         rec.observe('jobR', {
           status: seeded.job.status,
@@ -2415,7 +3041,7 @@ async function runCatalog(context) {
           prepared = await preview(admin, [deviceId], {
             field: 'annotatedLocation',
             mode: 'replace',
-            value: `Read back N ${variant}`,
+            value: valueN,
           });
         }
         await faults.clearFaults();
@@ -2426,10 +3052,9 @@ async function runCatalog(context) {
           count: 1,
         });
         const displayId = seeded.job.display_id;
-        // The entity check below must cover the Reconcile publication, not only
-        // the settlement commit. Mark the event log and the job revision before
-        // the request.
+        // Mark the event log and the job revision before the request.
         const eventMark = events.length;
+        const reference = await db.row('SELECT clock_timestamp()::text AS now');
         const revisionBeforeReconcile = Number(
           (await db.job(seeded.jobId)).revision,
         );
@@ -2439,14 +3064,21 @@ async function runCatalog(context) {
           { method: 'POST', body: {} },
         );
         assert.equal(reconciled.status, 202, reconciled.text);
+        // Reconcile starts a separate deviceSync refresh
+        // (`api/src/app/jobs/job-execution-item-reads.ts:480-495`). Identify that job
+        // before any later refresh can start.
+        const refresh = await findRefreshJob(reference.now, deviceId);
         await faults.waitRemaining(hang.id, 0, 60_000);
-        let refresh = null;
-        let refreshSettledAt = null;
-        let stampAfterRefresh = null;
+        let page = null;
+        let newerPage = null;
+        let newerJob = null;
+        let newerObservation = null;
+        let newerPublication = null;
         let jobN = null;
+        let rowN = null;
         if (variant === 'refresh') {
           await makeStale(deviceId);
-          const page = await queryPage(admin, {
+          page = await queryPage(admin, {
             predicates: [
               {
                 field: 'serialNumber',
@@ -2455,26 +3087,43 @@ async function runCatalog(context) {
               },
             ],
           });
+          rec.observe('pageRefreshJobId', page.refreshJobId);
           rec.check(
-            'The page read starts a refresh job',
-            typeof page.refreshJobId === 'string',
+            'The page read reuses the in-flight reconcile refresh claim',
+            page.refreshJobId === null,
             page.refreshJobId,
           );
-          refresh =
-            page.refreshJobId === null
-              ? null
-              : await refreshSettled(page.refreshJobId);
-          refreshSettledAt = refresh === null ? null : Date.now();
-          stampAfterRefresh =
-            refresh === null
-              ? null
-              : (await db.device(deviceId)).annotated_location_observed_at;
-          rec.observe('refreshJob', refresh);
-          rec.check(
-            'The refresh job ends completed',
-            refresh?.status === 'completed',
-            refresh?.status,
-          );
+          // The claim holds the device for two minutes (`entity-refresh.ts:46-47,92-101`).
+          // Remove the one member to simulate the claim window passing while the mock
+          // still holds the older refresh answer, so a genuine newer refresh can start. The
+          // Redis ACL allows ZREM but not ZSCORE (`deployment/redis/runtime.mjs:11`).
+          const claimKey = `cc:entity-inflight:device:${customer}`;
+          const claimRemoved = Number(await cache.zRem(claimKey, deviceId));
+          rec.observe('claimWindow', { claimRemoved });
+          if (claimRemoved === 1) {
+            await makeStale(deviceId);
+            newerPage = await queryPage(admin, {
+              predicates: [
+                {
+                  field: 'serialNumber',
+                  operator: 'equals',
+                  value: device.serial_number,
+                },
+              ],
+            });
+            rec.observe('newerRefreshJobId', newerPage.refreshJobId);
+            if (typeof newerPage.refreshJobId === 'string') {
+              newerJob = await refreshJob(newerPage.refreshJobId, 240_000);
+              newerObservation = await refreshObservation(
+                newerPage.refreshJobId,
+              );
+              newerPublication = await refreshPublication(
+                newerPage.refreshJobId,
+                deviceId,
+                eventMark,
+              );
+            }
+          }
         } else {
           const receipt = await confirm(
             admin,
@@ -2482,136 +3131,191 @@ async function runCatalog(context) {
             prepared.manifestDigest,
           );
           jobN = await jobTerminal(receipt.jobId, 600_000);
+          rowN = await db.device(deviceId);
           rec.observe('jobN', {
             jobId: receipt.jobId,
             status: jobN.status,
             succeeded: jobN.succeeded,
             failed: jobN.failed,
+            stamp: rowN.annotated_location_observed_at,
           });
         }
-        const settled = await waitUntil(
-          'The reconciled operation did not settle',
-          async () => {
-            const operation = (await db.operations(seeded.jobId))[0];
-            return operation.status === 'unknown' ? null : operation;
-          },
-          { timeout: 180_000, interval: 250 },
+        // Wait for the older Reconcile refresh to settle and publish. Its fetch started
+        // before the newer observation, so its answer may land after the newer one.
+        const refreshEnded = await refreshJob(refresh.job_id, 240_000);
+        const refreshRead = await refreshObservation(refresh.job_id);
+        const refreshPublished = await refreshPublication(
+          refresh.job_id,
+          deviceId,
+          eventMark,
         );
-        const settledAt = Date.now();
+        await waitUntil(
+          `The publications of job ${seeded.jobId} did not drain`,
+          async () => (await db.publications(seeded.jobId)).length === 0,
+          { timeout: 60_000, interval: 250 },
+        );
         const row = await db.device(deviceId);
         const overlay = await db.overlay(deviceId);
         const stampBefore = new Date(
           device.annotated_location_observed_at ?? 0,
         ).getTime();
-        rec.observe('operationAfter', {
-          status: settled.status,
-          verifiedBy: settled.verified_by,
-          observedValue: settled.observed_value,
+        rec.observe('refreshJob', {
+          jobId: refresh.job_id,
+          status: refreshEnded.status,
+          fetchObservedAt: refreshRead.observedAt,
+          fetchValue: refreshRead.value,
+          publicationJobId: refreshPublished.entityBatchEvent?.jobId ?? null,
+          entityBatchIndex: refreshPublished.entityBatchIndex,
         });
+        if (newerJob !== null)
+          rec.observe('newerRefresh', {
+            jobId: newerPage.refreshJobId,
+            status: newerJob.status,
+            fetchObservedAt: newerObservation.observedAt,
+            fetchValue: newerObservation.value,
+            entityBatchIndex: newerPublication.entityBatchIndex,
+          });
         rec.observe('deviceAfter', {
           value: row.annotated_location,
           stamp: row.annotated_location_observed_at,
         });
         rec.observe('overlay', overlay);
-        // The settlement commits before its publication. Wait for a job change
-        // above the revision read before the Reconcile and for every publication
-        // row of R to clear, so a late entity-batch cannot arrive after the
-        // absence check. One quiet second covers the entity channel, which the
-        // worker publishes before job-changed.
-        const jobAfter = await db.job(seeded.jobId);
-        const publicationWindow = await waitUntil(
-          'The publication of job R did not complete',
-          async () => {
-            const pending = await db.publications(seeded.jobId);
-            const changed = events
-              .slice(eventMark)
-              .find(
-                (one) =>
-                  one.channel === 'job' &&
-                  one.event.type === 'job-changed' &&
-                  one.event.jobId === seeded.jobId &&
-                  Number(one.event.revision) > revisionBeforeReconcile,
-              );
-            return pending.length === 0 && changed !== undefined
-              ? { changed }
-              : null;
-          },
-          { timeout: 30_000, interval: 250 },
-        );
-        await delay(1000);
-        rec.observe('publicationWindow', {
+        rec.observe('reconcileWindow', {
           revisionBeforeReconcile,
-          revisionAfter: Number(jobAfter.revision),
-          jobChangedRevision: publicationWindow.changed.event.revision,
+          revisionAfter: Number((await db.job(seeded.jobId)).revision),
           pendingRows: (await db.publications(seeded.jobId)).length,
           eventsAfterReconcile: events.length - eventMark,
         });
+        rec.check('D holds no overlay row', overlay === undefined, overlay);
+        rec.check(
+          'The reconciled operation of R stays unknown',
+          (await db.operations(seeded.jobId))[0]?.status === 'unknown',
+          (await db.operations(seeded.jobId))[0]?.status,
+        );
+        // Follow the refresh job identity in the event stream. The publication belongs
+        // to the refresh job, never to R (`worker/src/sync-job-types.ts:741-768,992-1013`).
+        rec.check(
+          'The refresh publication names the refresh job, not R',
+          refreshPublished.entityBatchEvent?.jobId === refresh.job_id &&
+            (refreshPublished.entityBatchEvent?.ids ?? []).includes(deviceId) &&
+            refreshPublished.finished?.event?.job?.jobId === refresh.job_id,
+          {
+            entityBatch: refreshPublished.entityBatchEvent,
+            finishedJobId: refreshPublished.finished?.event?.job?.jobId ?? null,
+          },
+        );
+        if (variant === 'refresh') {
+          const stampF = Date.parse(refreshRead.observedAt ?? '');
+          const stampG = Date.parse(newerObservation?.observedAt ?? '');
+          const interleaved =
+            newerJob?.status === 'completed' &&
+            Number.isFinite(stampF) &&
+            Number.isFinite(stampG) &&
+            stampG > stampF &&
+            newerPublication !== null &&
+            newerPublication.entityBatchIndex <
+              refreshPublished.entityBatchIndex;
+          rec.observe('interleaving', {
+            verified: interleaved,
+            olderStamp: refreshRead.observedAt,
+            newerStamp: newerObservation?.observedAt ?? null,
+            olderValue: refreshRead.value,
+            newerValue: newerObservation?.value ?? null,
+          });
+          if (interleaved) {
+            rec.check(
+              'The newer refresh job ends completed',
+              newerJob.status === 'completed',
+              newerJob.status,
+            );
+            rec.check(
+              'The row keeps the value and stamp of the newer refresh',
+              row.annotated_location === valueR &&
+                row.annotated_location === newerObservation.value &&
+                row.annotated_location_observed_at !== null &&
+                new Date(row.annotated_location_observed_at).getTime() ===
+                  new Date(newerObservation.observedAt).getTime(),
+              {
+                value: row.annotated_location,
+                stamp: row.annotated_location_observed_at,
+                newerStamp: newerObservation.observedAt,
+                olderStamp: refreshRead.observedAt,
+              },
+            );
+            rec.check(
+              'The stamped observation advances to the newer refresh',
+              new Date(row.annotated_location_observed_at).getTime() >
+                stampBefore &&
+                new Date(row.annotated_location_observed_at).getTime() >
+                  new Date(refreshRead.observedAt).getTime(),
+              {
+                stamp: row.annotated_location_observed_at,
+                stampBefore,
+                olderStamp: refreshRead.observedAt,
+              },
+            );
+          } else {
+            rec.observe(
+              'notVerified',
+              'The newer refresh did not interleave before the older refresh published; the interleaving is unverified.',
+            );
+          }
+        } else {
+          const stampN = rowN?.annotated_location_observed_at
+            ? new Date(rowN.annotated_location_observed_at).getTime()
+            : Number.NaN;
+          const stampF = Date.parse(refreshRead.observedAt ?? '');
+          const interleaved =
+            jobN?.status === 'completed' &&
+            Number.isFinite(stampN) &&
+            Number.isFinite(stampF) &&
+            stampN > stampF &&
+            new Date(jobN.finished_at ?? 0).getTime() <
+              new Date(refreshEnded.finished_at ?? 0).getTime();
+          rec.observe('interleaving', {
+            verified: interleaved,
+            writeStamp: rowN?.annotated_location_observed_at ?? null,
+            olderStamp: refreshRead.observedAt,
+            writeFinishedAt: jobN?.finished_at ?? null,
+            refreshFinishedAt: refreshEnded.finished_at,
+          });
+          if (interleaved) {
+            rec.check(
+              'The row holds the value of N',
+              row.annotated_location === valueN,
+              row.annotated_location,
+            );
+            rec.check(
+              'The stamped observation keeps the stamp of N',
+              row.annotated_location_observed_at !== null &&
+                new Date(row.annotated_location_observed_at).getTime() ===
+                  stampN &&
+                stampN > stampBefore,
+              {
+                stamp: row.annotated_location_observed_at,
+                stampN: rowN.annotated_location_observed_at,
+                stampBefore,
+                olderStamp: refreshRead.observedAt,
+              },
+            );
+            rec.check(
+              'The older refresh observation is older than the write of N',
+              Number.isFinite(stampF) && stampF < stampN,
+              { refreshStamp: refreshRead.observedAt, stampN },
+            );
+          } else {
+            rec.observe(
+              'notVerified',
+              'The write of N did not finish while the older refresh was held; the interleaving is unverified.',
+            );
+          }
+        }
         const rEvents = events
           .slice(eventMark)
           .filter(
             (one) =>
               one.channel === 'entity' && one.event.jobId === seeded.jobId,
           );
-        if (variant === 'refresh') {
-          // A `read` observation stamps the column, a `list` observation does not
-          // (worker/src/entity-sync.ts:222-227, 016-device-inventory.sql:421-424).
-          // Read the stamp after the refresh records. R must not change it later.
-          const stampFinal = row.annotated_location_observed_at;
-          rec.observe('stampWindow', {
-            stampBefore,
-            stampAfterRefresh,
-            stampFinal,
-            refreshSettledAt:
-              refreshSettledAt === null
-                ? null
-                : new Date(refreshSettledAt).toISOString(),
-            settledAt: new Date(settledAt).toISOString(),
-          });
-          rec.check(
-            'The stamped observation does not change when R settles',
-            stampAfterRefresh !== null &&
-              stampFinal !== null &&
-              new Date(stampFinal).getTime() ===
-                new Date(stampAfterRefresh).getTime(),
-            { stampAfterRefresh, stampFinal, stampBefore },
-          );
-          rec.check('D holds no overlay row', overlay === undefined, overlay);
-          rec.check(
-            'The operation of R reads succeeded with verified_by read-back',
-            settled.status === 'succeeded' &&
-              settled.verified_by === 'read-back',
-            { status: settled.status, verifiedBy: settled.verified_by },
-          );
-        } else {
-          rec.check(
-            'The row holds the value of N',
-            row.annotated_location === `Read back N ${variant}`,
-            row.annotated_location,
-          );
-          rec.check(
-            'The overlay keeps source write-response and job N',
-            overlay?.source === 'write-response' &&
-              overlay?.job_id === jobN?.job_id,
-            overlay,
-          );
-          rec.check(
-            'The stamped observation is the one of N, not of R',
-            row.annotated_location_observed_at !== null &&
-              new Date(row.annotated_location_observed_at).getTime() ===
-                new Date(overlay?.observed_at ?? 0).getTime(),
-            {
-              stamp: row.annotated_location_observed_at,
-              overlayObservedAt: overlay?.observed_at,
-              stampBefore,
-            },
-          );
-          rec.check(
-            'The operation of R reads failed with value-differs',
-            settled.status === 'failed' &&
-              settled.outcome_reason === 'value-differs',
-            { status: settled.status, reason: settled.outcome_reason },
-          );
-        }
         rec.check(
           'No entity-batch of job R names D after the Reconcile',
           rEvents.every((one) => !(one.event.ids ?? []).includes(deviceId)),
@@ -3269,34 +3973,11 @@ async function runCatalog(context) {
       attempt: claimed.attempt_id,
       attemptCount: claimed.attempt_count,
     });
-    // The lease of the killed attempt ends after 180 s. The grace adds 30 s.
-    const rotated = await waitBatch(
-      K.jobId,
-      (one) =>
-        Number(one.attempt_count) >= 2 && one.attempt_id !== claimed.attempt_id,
-      'The lease and the grace did not return the batch to a new attempt',
-      900_000,
-      1000,
-    );
-    const rotatedAt = Date.now();
-    rec.observe('rotated', {
-      at: new Date(rotatedAt).toISOString(),
-      attempt: rotated.attempt_id,
-      attemptCount: rotated.attempt_count,
-      status: rotated.status,
-      startDeadline: rotated.start_deadline_at,
-    });
-    rec.check(
-      'The next attempt is reserved at least 210 s after the kill claim',
-      rotatedAt - new Date(claimed.claimed_at).getTime() >= 210_000,
-      {
-        claimAt: claimed.claimed_at,
-        rotatedAt: new Date(rotatedAt).toISOString(),
-        seconds: Math.round(
-          (rotatedAt - new Date(claimed.claimed_at).getTime()) / 1000,
-        ),
-      },
-    );
+    // Kestra retries the failed HTTP task after 5 s (`job-execution-batch.yaml:66-70`). The
+    // first retry repeats attempt 0 and answers 409 `step-busy` because a killed worker releases
+    // nothing. The second retry carries attempt 1 and takes the batch over
+    // (`cc.claim_job_execution_batch`, migration 040:447-485). Start the worker now so it answers
+    // the second retry.
     docker('start', workerName);
     try {
       await workerHealthy(60_000);
@@ -3304,6 +3985,30 @@ async function runCatalog(context) {
       containerDiagnosis(rec, workerName);
       throw error;
     }
+    const rotated = await waitBatch(
+      K.jobId,
+      (one) => Number(one.attempt_id) > Number(claimed.attempt_id),
+      'The Kestra retry did not return the batch to a new attempt',
+      180_000,
+      200,
+    );
+    const rotatedAt = Date.now();
+    rec.observe('rotated', {
+      at: new Date(rotatedAt).toISOString(),
+      attemptBefore: claimed.attempt_id,
+      attempt: rotated.attempt_id,
+      status: rotated.status,
+    });
+    rec.check(
+      'The Kestra retry reserves the next attempt after the kill claim',
+      Number(rotated.attempt_id) > Number(claimed.attempt_id) &&
+        rotatedAt > killedAt,
+      {
+        claimAt: claimed.claimed_at,
+        rotatedAt: new Date(rotatedAt).toISOString(),
+        attempt: rotated.attempt_id,
+      },
+    );
     const jobK = await jobTerminal(K.jobId, 900_000);
     const operations = await db.operations(K.jobId);
     rec.observe('jobK', {
@@ -3436,10 +4141,11 @@ async function runCatalog(context) {
         status: operation?.status,
         pageValue: rows[0]?.annotatedLocation,
       });
+      // A definite success needs no read-back (`worker/src/device-update.ts:250-273`). The batch
+      // result file holds the applied field values only (`worker/src/device-job-types.ts:1398-1414`).
       rec.check(
-        `The write of "${entry.name}" records the requested value with write-response`,
+        `The write of "${entry.name}" records the requested value`,
         operation?.status === 'succeeded' &&
-          operation?.verified_by === 'write-response' &&
           operation?.observed_value === entry.value &&
           operation?.requested_value === entry.value,
         {

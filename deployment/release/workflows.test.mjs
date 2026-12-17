@@ -178,6 +178,7 @@ test('CI shards the browser suite and splits application integration without los
   ]);
   assert.deepEqual(targets('application-docker-integration'), [
     'npm exec nx run api-e2e:all-docker-integration',
+    'npm exec nx run api-e2e:admin-sdk-mock-integration',
   ]);
   assert.deepEqual(targets('application-restore-integration'), [
     'npm exec nx run api-e2e:phase3-restore-integration',
