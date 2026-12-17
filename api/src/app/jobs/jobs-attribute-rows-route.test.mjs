@@ -1057,13 +1057,15 @@ test('the value rows route refuses a limit of 1,001 and a bad cursor before any 
 
 test('a caller outside the job visibility gets 404', async () => {
   const db = arrange([]);
+  jobStoreCalls = 0;
 
   const answer = await get('/api/jobs/UAT-002/attribute-rows');
 
   assert.equal(answer.status, 404);
   assert.deepEqual(answer.body, { reason: 'job-not-found' });
-  // The header decides the 404 before any result row read.
+  // The header decides the 404 before any result row read or job file read.
   assert.equal(statements(db, 'AS all_rows').length, 0);
+  assert.equal(jobStoreCalls, 0, 'the header opens no job file');
 });
 
 test('a typed UAT route reads its value rows from the job files and hides another caller job', async () => {
