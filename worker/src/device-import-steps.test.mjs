@@ -1584,6 +1584,38 @@ test('R12: same-answer replay control keeps the retained snapshot', () =>
     rejected: 0,
   }));
 
+test('the validateRows index counts the proposed lines of every batch', () => {
+  const definition = type({ database: database() });
+  const line = {
+    changeType: 'field',
+    field: 'notes',
+    mode: 'replace',
+    currentValue: 'old',
+    newValue: 'new',
+  };
+  const index = definition.stepIndex({
+    jobId,
+    executionId,
+    displayId: 'IMP-001',
+    options: {},
+    stepResults: new Map(),
+    resultBatches: [
+      {
+        success: [
+          { 'dev-a': { row: 2, lines: [line, line], warnings: [] } },
+          { 'dev-b': { row: 3, lines: [], warnings: [] } },
+        ],
+        failure: [{ 'dev-c': { error: 'row-rejected' } }],
+      },
+      {
+        success: [{ 'dev-d': { row: 4, lines: [line], warnings: [] } }],
+        failure: [],
+      },
+    ],
+  });
+  assert.deepEqual(index, { version: 1, proposedLines: [2, 1] });
+});
+
 let failed = 0;
 for (const { name, body } of tests) {
   try {

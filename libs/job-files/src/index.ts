@@ -11,6 +11,7 @@ export {
   jobConfigPath,
   parseJobFilePath,
   resultsPath,
+  stepIndexPath,
   uploadPath,
 } from './lib/job-files';
 export type {

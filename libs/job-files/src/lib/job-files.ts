@@ -30,6 +30,7 @@ const BATCH_RESULTS_ROUND_FILE =
 const JOB_CONFIG_FILE = 'jobConfig.json';
 const RESULTS_FILE = 'results.json';
 const EXPORT_FILE = 'export.csv';
+const STEP_INDEX_FILE = 'index.json';
 /** The uploaded import source of a job, under the 1 GiB cap (owner answer 1, card 9b ruling 1). */
 const UPLOAD_FILE = 'upload.csv';
 
@@ -85,6 +86,12 @@ export type JobFileParts =
       step: JobStepName;
       n: number;
       r: number;
+    }
+  | {
+      kind: 'step-index';
+      jobId: string;
+      executionId: string;
+      step: JobStepName;
     }
   | { kind: 'results'; jobId: string; executionId: string }
   | { kind: 'export'; jobId: string; executionId: string }
@@ -202,6 +209,15 @@ export function batchResultsRoundPath(
   return `${identity(jobId)}/${identity(executionId)}/${step(stepName)}/batchResults${number(n, NUMBER, 'batch number')}.round${number(r, ROUND, 'round number')}.json`;
 }
 
+/** `{jobId}/{executionId}/{stepName}/index.json`, the per-step index that `finalize` writes once. */
+export function stepIndexPath(
+  jobId: string,
+  executionId: string,
+  stepName: JobStepName,
+): string {
+  return `${identity(jobId)}/${identity(executionId)}/${step(stepName)}/${STEP_INDEX_FILE}`;
+}
+
 /** `{jobId}/{executionId}/results.json` */
 export function resultsPath(jobId: string, executionId: string): string {
   return `${identity(jobId)}/${identity(executionId)}/${RESULTS_FILE}`;
@@ -263,6 +279,8 @@ export function parseJobFilePath(relative: string): JobFileParts {
     const executionId = identity(segments[1]);
     const stepName = step(segments[2]);
     const name = segments[3];
+    if (name === STEP_INDEX_FILE)
+      return { kind: 'step-index', jobId, executionId, step: stepName };
     const round = BATCH_RESULTS_ROUND_FILE.exec(name);
     if (round)
       return {

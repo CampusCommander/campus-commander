@@ -27,6 +27,7 @@ import {
   jobConfigPath,
   parseJobFilePath,
   resultsPath,
+  stepIndexPath,
   uploadPath,
 } from './job-files.ts';
 
@@ -108,6 +109,19 @@ test('the builders and the stored config_path parse to their parts', () => {
     batchResultsRoundPath(jobId, executionId, 'updateApiData', 3, 1),
     `${jobId}/${executionId}/updateApiData/batchResults3.round1.json`,
   );
+  assert.equal(
+    stepIndexPath(jobId, executionId, 'validateRows'),
+    `${jobId}/${executionId}/validateRows/index.json`,
+  );
+  assert.deepEqual(
+    parseJobFilePath(stepIndexPath(jobId, executionId, 'validateRows')),
+    {
+      kind: 'step-index',
+      jobId,
+      executionId,
+      step: 'validateRows',
+    },
+  );
   assert.deepEqual(parseJobFilePath(resultsPath(jobId, executionId)), {
     kind: 'results',
     jobId,
@@ -154,6 +168,9 @@ test('parseJobFilePath refuses every other form', () => {
     `${jobId}/jobConfig.json\0`,
     `${jobId}/notes.json`,
     `${jobId}/${executionId}/summary.json`,
+    `${jobId}/${executionId}/index.json`,
+    `${jobId}/${executionId}/split/index.json/extra`,
+    `${jobId}/${executionId}/split/INDEX.JSON`,
     `${jobId}/${executionId}/results.json/extra`,
     `${jobId}/${executionId}/split/batches0.json`,
     `${jobId}/${executionId}/split/batchResults0.json/extra`,

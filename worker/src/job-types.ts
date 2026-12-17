@@ -402,6 +402,11 @@ export interface JobOutputsContext {
   readonly options: Readonly<Record<string, unknown>>;
   /** The batchResults of the result step and of each `after` step, by step name. */
   readonly stepResults: ReadonlyMap<JobStepName, JobStepArrays>;
+  /**
+   * The batchResults arrays of the result step, one per batch in batch order. A `stepIndex` hook
+   * reads the per-batch facts that the merged arrays no longer show (slice 9b, G19).
+   */
+  readonly resultBatches?: readonly JobStepArrays[];
 }
 
 export type JobStepHandler =
@@ -504,6 +509,12 @@ export interface JobTypeDefinition {
    * writes the answer as `outputs`, and an empty answer writes none.
    */
   outputs?(context: JobOutputsContext): Record<string, unknown>;
+  /**
+   * The optional per-step index that `finalize` writes once at `{resultStep}/index.json` before
+   * results.json (slice 9b, G19). A type whose report pages read result batches writes the per
+   * batch counts here, so a page reads the index and its own batches only.
+   */
+  stepIndex?(context: JobOutputsContext): Record<string, unknown>;
   /**
    * The status of the type, in place of the frame's `statusFor` (card 9b scope item 2, F6). It
    * answers `completed` or `completed-with-errors`; a cancel keeps `cancelled` and an unknown item

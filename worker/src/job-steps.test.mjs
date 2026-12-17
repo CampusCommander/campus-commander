@@ -54,6 +54,7 @@ import {
   batchResultsRoundPath,
   jobConfigPath,
   resultsPath,
+  stepIndexPath,
   uploadPath,
 } from '@campus/job-files';
 import { JobStepError, JobStepFrame } from './job-steps.ts';
@@ -6117,6 +6118,7 @@ function importFrameType(over = {}) {
           ? 'completed-with-errors'
           : 'completed';
       },
+      ...(over.stepIndex === undefined ? {} : { stepIndex: over.stepIndex }),
     },
   };
 }
@@ -6306,6 +6308,67 @@ test('F3: context.result answers the batchResults of an earlier step of the batc
   await batchCall(run, executionId, 'updateEntityCache', 0, 0);
   await batchCall(run, executionId, 'validateRows', 0, 0);
   assert.deepEqual(run.fixture.seen.validated, [2]);
+});
+
+test('F7: finalize writes the step index of the result batches before results.json', async () => {
+  const fixture = importFrameType({
+    stepIndex: (context) => ({
+      batches: (context.resultBatches ?? []).map(
+        (batch) => batch.success.length,
+      ),
+    }),
+  });
+  const run = await importScenario({
+    type: fixture,
+    statuses: { 'dev-1': true, 'dev-2': true },
+  });
+  const { executionId } = await beginRun(run);
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'selectStale', 0, 0);
+  await batchCall(run, executionId, 'fetchFromApi', 0, 0);
+  await batchCall(run, executionId, 'updateEntityCache', 0, 0);
+  await batchCall(run, executionId, 'validateRows', 0, 0);
+  const done = await finalizeRun(run, executionId);
+  assert.equal(done.status, 'completed');
+  assert.deepEqual(
+    await run.store.readJson(
+      stepIndexPath(run.jobId, executionId, 'validateRows'),
+      1_000_000,
+    ),
+    { batches: [2] },
+  );
+});
+
+test('F7: finalize keeps an existing step index file without failing', async () => {
+  const fixture = importFrameType({
+    stepIndex: () => ({ written: true }),
+  });
+  const run = await importScenario({
+    type: fixture,
+    statuses: { 'dev-1': true, 'dev-2': true },
+  });
+  const { executionId } = await beginRun(run);
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'selectStale', 0, 0);
+  await batchCall(run, executionId, 'fetchFromApi', 0, 0);
+  await batchCall(run, executionId, 'updateEntityCache', 0, 0);
+  await batchCall(run, executionId, 'validateRows', 0, 0);
+  await run.store.writeJson(
+    stepIndexPath(run.jobId, executionId, 'validateRows'),
+    { kept: true },
+    1_000_000,
+  );
+  const done = await finalizeRun(run, executionId);
+  assert.equal(done.status, 'completed');
+  assert.deepEqual(
+    await run.store.readJson(
+      stepIndexPath(run.jobId, executionId, 'validateRows'),
+      1_000_000,
+    ),
+    { kept: true },
+  );
 });
 
 test('F4: a refused before step writes no batch and ends the execution failed', async () => {

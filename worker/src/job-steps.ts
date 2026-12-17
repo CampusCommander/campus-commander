@@ -12,6 +12,7 @@ import {
   batchResultsRoundPath,
   jobConfigPath,
   resultsPath,
+  stepIndexPath,
   type JobFileStore,
   type JobStepName,
 } from '@campus/job-files';
@@ -26,6 +27,7 @@ import type {
   JobItemValue,
   JobListItemPage,
   JobListStep,
+  JobOutputsContext,
   JobSingleStep,
   JobPollContext,
   JobStepArrays,
@@ -2233,6 +2235,7 @@ export class JobStepFrame implements JobStepRunner {
         )
           throw new JobStepError(409, 'step-input-missing');
       arrays = { success: [], failure: [] };
+      const resultBatches: JobStepArrays[] = [];
       for (let batch = 0; batch < resultCount; batch += 1) {
         const file = await this.readArrays(
           batchResultsPath(
@@ -2242,6 +2245,7 @@ export class JobStepFrame implements JobStepRunner {
             batch,
           ),
         );
+        resultBatches.push(file);
         arrays.success.push(...file.success);
         arrays.failure.push(...file.failure);
         completedBatches += 1;
@@ -2254,13 +2258,22 @@ export class JobStepFrame implements JobStepRunner {
         definition.appliedStep !== undefined,
       );
       stepResults.set(definition.resultStep, arrays);
-      outputs = this.outputsOf(
+      const output = this.outputsOf(
         definition,
         job,
         config,
         request,
         stepResults,
-      ).outputs;
+        resultBatches,
+      );
+      outputs = output.outputs;
+      if (definition.stepIndex !== undefined)
+        await this.writeStepIndex(
+          request.jobId,
+          request.executionId,
+          definition.resultStep,
+          definition.stepIndex(output.context),
+        );
       const base = statusFor(arrays);
       // A type names its own status from its counts (card 9b scope item 2, F6). A cancel and an
       // unknown item keep the rule of the frame, so the hook never hides them.
@@ -2426,16 +2439,37 @@ export class JobStepFrame implements JobStepRunner {
     config: JobConfig,
     request: JobStepFinalizeRequest,
     stepResults: ReadonlyMap<JobStepName, JobStepArrays>,
-  ): { outputs?: Record<string, unknown> } {
-    if (definition.outputs === undefined) return {};
-    const outputs = definition.outputs({
+    resultBatches?: readonly JobStepArrays[],
+  ): { outputs?: Record<string, unknown>; context: JobOutputsContext } {
+    const context: JobOutputsContext = {
       jobId: request.jobId,
       executionId: request.executionId,
       displayId: job.displayId,
       options: config.options,
       stepResults,
-    });
-    return Object.keys(outputs).length === 0 ? {} : { outputs };
+      ...(resultBatches === undefined ? {} : { resultBatches }),
+    };
+    if (definition.outputs === undefined) return { context };
+    const outputs = definition.outputs(context);
+    return Object.keys(outputs).length === 0
+      ? { context }
+      : { outputs, context };
+  }
+
+  /** Write the per-step index once before results.json (slice 9b, G19). */
+  private async writeStepIndex(
+    jobId: string,
+    executionId: string,
+    step: JobStepName,
+    value: Record<string, unknown>,
+  ): Promise<void> {
+    const path = stepIndexPath(jobId, executionId, step);
+    if (await this.options.store.exists(path)) return;
+    try {
+      await this.options.store.writeJson(path, value, maximumJobConfigBytes);
+    } catch (error) {
+      if (!(error instanceof JobFileExistsError)) throw error;
+    }
   }
 
   /** Call the optional finish hook of the type. Its fault is logged and swallowed (ruling 6). */

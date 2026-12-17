@@ -599,6 +599,18 @@ export function importJobType(
     },
     splitItems: splitItems,
     outputs: importOutputs,
+    // Slice 9b G19: the report pages read the validateRows batch line counts once instead of
+    // scanning every batch of a 50,000-row job on each page request.
+    stepIndex: (context) => ({
+      version: 1,
+      proposedLines: (context.resultBatches ?? []).map((batch) =>
+        batch.success.reduce((total, item) => {
+          const value = valueOf(item);
+          const lines = Array.isArray(value['lines']) ? value['lines'] : [];
+          return total + lines.length;
+        }, 0),
+      ),
+    }),
     status: (arrays, outputs) => {
       const counts = outputs['counts'];
       const proposed =
