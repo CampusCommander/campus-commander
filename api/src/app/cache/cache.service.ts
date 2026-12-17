@@ -105,6 +105,32 @@ export class CacheService implements OnApplicationShutdown {
       client.set(key, owner, { EX: seconds, NX: true }),
     );
   }
+  /**
+   * Reserve a claim when it is free, or read the current owner in the same atomic script
+   * (review round 2, R5). The owner is the stored claim value when the key was occupied.
+   */
+  async reserveOrOwner(
+    key: string,
+    owner: string,
+    seconds: number,
+  ): Promise<{ reserved: boolean; owner: string | null }> {
+    const result = await this.execute((client) =>
+      client.eval(
+        "local current=redis.call('GET',KEYS[1]); if current==false then redis.call('SET',KEYS[1],ARGV[1],'EX',tonumber(ARGV[2])); return {1,''} end return {0,current}",
+        { keys: [key], arguments: [owner, String(seconds)] },
+      ),
+    );
+    const values = Array.isArray(result) ? result : [];
+    const reserved = Number(values[0]) === 1;
+    const current = values[1];
+    return {
+      reserved,
+      owner:
+        reserved || current === null || current === undefined || current === ''
+          ? null
+          : String(current),
+    };
+  }
   async release(key: string, owner: string) {
     return this.execute((client) =>
       client.eval(

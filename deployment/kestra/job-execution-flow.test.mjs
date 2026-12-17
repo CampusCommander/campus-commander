@@ -198,6 +198,7 @@ test('job_execution declares the three identities and the begin, split, and end 
       'afters',
       'tail',
       'finalize',
+      'followUps',
     ],
   );
   // The flow-level concurrency belongs to the batch flow, so one job holds only its own limit.
@@ -323,6 +324,52 @@ test('job_execution finalizes on both ends and holds no finally block', async ()
   assert.equal(/\nfinally:/.test(source), false);
 });
 
+test('job_execution runs one follow-up Subflow per finalize job ID and ignores an empty list', async () => {
+  const { definition, source } = await flow('job-execution.yaml');
+  const finalize = definition.tasks.find((task) => task.id === 'finalize');
+  const followUps = definition.tasks.find((task) => task.id === 'followUps');
+  assert.ok(followUps, 'the follow-up ForEach follows finalize');
+  assert.ok(
+    definition.tasks.indexOf(followUps) > definition.tasks.indexOf(finalize),
+  );
+  assert.equal(followUps.type, 'io.kestra.plugin.core.flow.ForEach');
+  assert.equal(
+    followUps.values,
+    '{{ fromJson(outputs.finalize.body).followUpJobIds ?? [] }}',
+  );
+  assert.equal(followUps.concurrencyLimit, 1);
+  // G8: a failed follow-up start leaves the status that finalize recorded.
+  assert.equal(followUps.allowFailure, true);
+  assert.equal(followUps.tasks.length, 1);
+  const [followUp] = followUps.tasks;
+  assert.equal(followUp.id, 'followUp');
+  assert.equal(followUp.type, 'io.kestra.plugin.core.flow.Subflow');
+  assert.equal(followUp.namespace, 'campus.application');
+  assert.equal(followUp.flowId, '{{ "job_execution" }}');
+  assert.equal(followUp.wait, false);
+  assert.deepEqual(Object.keys(followUp.inputs), [
+    'customerId',
+    'jobId',
+    'correlationId',
+  ]);
+  assert.equal(followUp.inputs.customerId, '{{ inputs.customerId }}');
+  assert.equal(followUp.inputs.jobId, '{{ taskrun.value }}');
+  assert.equal(followUp.inputs.correlationId, '{{ inputs.correlationId }}');
+  // The errors branch answers no follow-up and starts nothing.
+  assert.equal(
+    definition.errors.some((task) => task.id === 'followUps'),
+    false,
+  );
+  // The follow-up flow holds no type name and no step name.
+  for (const forbidden of [
+    'deviceFullSync',
+    'userFullSync',
+    'orgUnitSync',
+    'updateEntityCacheAggregate',
+  ])
+    assert.equal(source.includes(forbidden), false, forbidden);
+});
+
 test('neither flow holds a step list, a job type name, or a computed failure', async () => {
   for (const name of [
     'job-execution.yaml',
@@ -355,6 +402,9 @@ test('neither flow holds a step list, a job type name, or a computed failure', a
       'deviceExport',
       'deviceSync',
       'userSync',
+      'deviceFullSync',
+      'userFullSync',
+      'orgUnitSync',
       'userSchema',
       'userAttribute',
     ])

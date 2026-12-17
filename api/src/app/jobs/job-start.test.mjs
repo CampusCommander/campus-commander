@@ -168,13 +168,14 @@ async function jobConfig(location, jobId) {
   }
 }
 
-test('the production registry holds the sync, export, and full sync types', () => {
+test('the production registry holds the sync, export, directory sync, and full sync types', () => {
   assert.deepEqual(
     [...registry.JOB_WORKFLOWS],
     [
       ['deviceSync', 'job_execution'],
       ['deviceExport', 'job_execution'],
       ['userSync', 'job_execution'],
+      ['orgUnitSync', 'job_execution'],
       ['userSchemaChange', 'job_execution'],
       ['deviceFullSync', 'job_execution'],
       ['userFullSync', 'job_execution'],
@@ -240,17 +241,19 @@ test('G17: the entity refresh and the Access follow-up call JobStart.start', asy
     if (!source.includes('JobStart')) continue;
     const relative = file.slice(root.length);
     if (relative.endsWith('jobs/job-start.ts')) continue;
-    // The modules register the provider, and the confirmation switch holds its instance. The refresh,
-    // the Access follow-up, and the two sync routes call the start; every other holder only names
-    // the class for injection.
+    // The modules register the provider, and the confirmation switch holds its instance. The device
+    // tree controller builds the directory sync from it without a direct start call. The start
+    // itself runs through the directory sync and the two sync routes; every other holder only
+    // names the class for injection.
     const isModule =
       relative.endsWith('jobs/jobs.module.ts') ||
       relative.endsWith('jobs/job-start.module.ts') ||
       relative.endsWith('devices/devices.module.ts') ||
-      relative.endsWith('access/access.module.ts');
+      relative.endsWith('access/access.module.ts') ||
+      relative.endsWith('devices/device-updates.controller.ts');
     const isCaller =
       relative.endsWith('entity-kit/entity-refresh.ts') ||
-      relative.endsWith('access/org-unit-refresh-port.ts') ||
+      relative.endsWith('jobs/directory-sync.ts') ||
       relative.endsWith('devices/devices.service.ts') ||
       relative.endsWith('users/users.service.ts');
     assert.equal(
@@ -265,22 +268,23 @@ test('G17: the entity refresh and the Access follow-up call JobStart.start', asy
   }
   assert.deepEqual(callers.sort(), [
     'app/access/access.module.ts',
-    'app/access/org-unit-refresh-port.ts',
     'app/devices/device-exports.service.ts',
     'app/devices/device-exports.ts',
+    'app/devices/device-updates.controller.ts',
     'app/devices/device-write-confirm.ts',
     'app/devices/devices.module.ts',
     'app/devices/devices.service.ts',
     'app/entity-kit/entity-refresh.ts',
+    'app/jobs/directory-sync.ts',
     'app/jobs/job-start.module.ts',
     'app/jobs/jobs.module.ts',
     'app/users/users.module.ts',
     'app/users/users.service.ts',
   ]);
   assert.deepEqual(starters.sort(), [
-    'app/access/org-unit-refresh-port.ts',
     'app/devices/devices.service.ts',
     'app/entity-kit/entity-refresh.ts',
+    'app/jobs/directory-sync.ts',
     'app/users/users.service.ts',
   ]);
 });
