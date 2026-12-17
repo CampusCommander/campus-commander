@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 
 /**
- * Slice 6c1: the stateless device preview functions of migration 049.
+ * Slice 6c1: the stateless device preview functions of migration 054.
  * `cc.open_device_preview` takes the display number under the global access lock and writes no row.
  * `cc.begin_device_preview_confirm` keeps the order of the released begin checks on the summary
  * values that the API passes. `cc.finish_device_preview_confirm` repeats the permission and
