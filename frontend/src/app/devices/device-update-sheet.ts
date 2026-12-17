@@ -34,8 +34,8 @@ import {
   type DeviceUpdateJobReceipt,
   type DeviceUpdateMode,
   type DeviceUpdatePreview,
+  type DeviceUpdateSelectionChange,
   type DeviceUpdateTarget,
-  type GoogleFailure,
   type JobDetail,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
@@ -59,6 +59,7 @@ import {
   DeviceUpdateConfirmationStore,
   type SubmittedConfirmation,
 } from './device-update-confirmation.store';
+import { DevicePreviewRefresh } from './device-preview-refresh';
 import {
   FROZEN_TARGETS_SENTENCE,
   acknowledgementLabel,
@@ -210,6 +211,7 @@ export class DeviceUpdateSheet {
   protected readonly gridDraft = inject(DeviceGridDraftStore);
   private readonly flow = inject(DeviceUpdateFlow);
   private readonly confirmations = inject(DeviceUpdateConfirmationStore);
+  private readonly refreshes = inject(DevicePreviewRefresh);
   private readonly auth = inject(AuthStore);
   private readonly router = inject(Router);
   private readonly injector = inject(Injector);
@@ -237,6 +239,12 @@ export class DeviceUpdateSheet {
    * and an accepted cell describes the request that the job owns (B8).
    */
   private readonly frozenEdits = signal<DeviceUpdateEdit[]>([]);
+  private previewInput:
+    | { kind: 'selection'; changes: DeviceUpdateSelectionChange[] }
+    | { kind: 'edits'; edits: DeviceUpdateEdit[] }
+    | null = null;
+  private followedPreviewId: string | null = null;
+  private replacementPreviewId: string | null = null;
   /** The Edit step reads the stored selection at open. */
   protected readonly loadingSelection = signal(true);
   protected readonly selectionExpired = signal(false);
@@ -809,6 +817,10 @@ export class DeviceUpdateSheet {
   }
 
   private resetState(): void {
+    this.refreshes.stop();
+    this.previewInput = null;
+    this.followedPreviewId = null;
+    this.replacementPreviewId = null;
     this.step.set('edit');
     this.status.set('ready');
     this.problem.set(null);
@@ -846,6 +858,7 @@ export class DeviceUpdateSheet {
       this.close();
       return;
     }
+    this.beginPreview();
     this.step.set('prepare');
     this.status.set('loading');
     this.problem.set(null);
@@ -895,12 +908,7 @@ export class DeviceUpdateSheet {
         return;
       case 'problem':
         this.step.set('prepare');
-        this.showProblem(
-          preparation.answer,
-          preparation.expiresAt,
-          null,
-          preparation.failure ?? null,
-        );
+        this.showProblem(preparation.answer, preparation.expiresAt, null);
         return;
     }
   }
@@ -979,6 +987,7 @@ export class DeviceUpdateSheet {
     if (!this.open()) return;
     // A closed sheet abandons every answer of this opening.
     this.generation++;
+    this.refreshes.stop();
     this.pickerOpen.set(false);
     this.closed.emit();
   }
@@ -1094,11 +1103,13 @@ export class DeviceUpdateSheet {
       await this.prepareSingle();
       return;
     }
+    this.beginPreview();
     this.saving.set(true);
     this.saveError.set('');
     const generation = ++this.generation;
     const selection = this.selectionSignature();
-    const preparation = await this.confirmations.preparePreview();
+    const changes = this.draft.changes();
+    const preparation = await this.confirmations.preparePreview(changes);
     if (generation !== this.generation) return;
     this.saving.set(false);
     if (preparation.kind === 'receipt') {
@@ -1106,7 +1117,13 @@ export class DeviceUpdateSheet {
       return;
     }
     if (preparation.kind === 'preview') {
-      await this.showPreview(preparation.preview, selection, generation);
+      await this.showPreview(
+        preparation.preview,
+        selection,
+        generation,
+        [],
+        changes,
+      );
       return;
     }
     if (preparation.kind === 'uncertain') {
@@ -1134,6 +1151,7 @@ export class DeviceUpdateSheet {
   private async prepareSingle(): Promise<void> {
     const edits = this.singleDraft.edits();
     if (!edits.length) return;
+    this.beginPreview();
     this.saving.set(true);
     this.saveError.set('');
     const generation = ++this.generation;
@@ -1208,14 +1226,23 @@ export class DeviceUpdateSheet {
     }
     this.saveError.set(problemSummary(answer));
   }
-
+  private beginPreview(): void {
+    this.refreshes.stop();
+    this.followedPreviewId = null;
+    this.replacementPreviewId = null;
+  }
   /** Read the frozen targets and show the Review step. */
   private async showPreview(
     preview: DeviceUpdatePreview,
     selection: string | null,
     generation: number,
     submittedEdits: readonly DeviceUpdateEdit[] = [],
+    changes: readonly DeviceUpdateSelectionChange[] | null = null,
   ): Promise<void> {
+    this.previewInput =
+      changes !== null
+        ? { kind: 'selection', changes: [...changes] }
+        : { kind: 'edits', edits: [...submittedEdits] };
     this.preview.set(preview);
     this.frozenSelection.set(selection);
     this.targets.set([]);
@@ -1250,6 +1277,51 @@ export class DeviceUpdateSheet {
     if (this.source() === 'grid')
       this.gridDraft.applyPreview(targets.value, submittedEdits);
     this.status.set('ready');
+    this.watchPreview(preview);
+  }
+  private watchPreview(preview: DeviceUpdatePreview): void {
+    if (
+      preview.previewId === this.replacementPreviewId ||
+      !preview.refreshJobId
+    ) {
+      this.refreshes.stop();
+      this.followedPreviewId = null;
+      return;
+    }
+    if (this.followedPreviewId === preview.previewId) return;
+    this.followedPreviewId = preview.previewId;
+    this.refreshes.follow(preview.refreshJobId, () => {
+      void this.replacePreview(preview);
+    });
+  }
+  private async replacePreview(shown: DeviceUpdatePreview): Promise<void> {
+    if (!this.open() || this.step() !== 'review' || this.submitted()) return;
+    if (this.preview()?.previewId !== shown.previewId) return;
+    if (this.selectionChanged()) return;
+    const input = this.previewInput;
+    if (!input) return;
+    const preparation =
+      input.kind === 'selection'
+        ? await this.confirmations.preparePreview(input.changes)
+        : await this.confirmations.prepareEdits(input.edits);
+    if (preparation.kind !== 'preview') return;
+    const preview = preparation.preview;
+    const targets = await this.flow.readTargets(preview.previewId);
+    if (!targets.ok) return;
+    if (preview.selected > 0 && targets.value.length === 0) return;
+    if (!this.open() || this.step() !== 'review' || this.submitted()) return;
+    if (this.preview()?.previewId !== shown.previewId) return;
+    if (this.selectionChanged()) return;
+    this.replacementPreviewId = preview.previewId;
+    this.preview.set(preview);
+    this.targets.set(targets.value);
+    if (this.source() === 'grid')
+      this.gridDraft.applyPreview(targets.value, this.frozenEdits());
+    this.problem.set(null);
+    this.problemDetail.set('');
+    this.status.set('ready');
+    this.refreshes.stop();
+    this.followedPreviewId = null;
   }
 
   /** POST the digest and the acknowledgment. A duplicate answer opens the receipt. */
@@ -1298,6 +1370,7 @@ export class DeviceUpdateSheet {
         : submitted;
     this.submitted.set(record);
     this.confirmations.retain(record);
+    this.refreshes.stop();
     this.creating.set(true);
     const result = await this.flow.confirm(
       record.previewId,
@@ -1542,6 +1615,7 @@ export class DeviceUpdateSheet {
       return;
     }
     this.status.set('ready');
+    if (this.step() === 'review') this.watchPreview(summary.value);
   }
 
   /** Re-read the preview and targets of the Confirm step. */
@@ -1567,6 +1641,7 @@ export class DeviceUpdateSheet {
       this.goEdit();
       return;
     }
+    this.beginPreview();
     if (this.source() === 'device') {
       this.preparing.set(true);
       this.problemDetail.set('');
@@ -1615,7 +1690,8 @@ export class DeviceUpdateSheet {
     this.problemDetail.set('');
     const generation = ++this.generation;
     const selection = this.selectionSignature();
-    const preparation = await this.confirmations.preparePreview();
+    const changes = this.draft.changes();
+    const preparation = await this.confirmations.preparePreview(changes);
     if (generation !== this.generation) return;
     this.preparing.set(false);
     switch (preparation.kind) {
@@ -1623,7 +1699,13 @@ export class DeviceUpdateSheet {
         this.openReceipt(preparation.receipt, preparation.submitted ?? null);
         return;
       case 'preview':
-        await this.showPreview(preparation.preview, selection, generation);
+        await this.showPreview(
+          preparation.preview,
+          selection,
+          generation,
+          [],
+          changes,
+        );
         return;
       case 'uncertain':
         this.frozenSelection.set(selection);
@@ -1656,11 +1738,8 @@ export class DeviceUpdateSheet {
     kind: FlowProblemKind,
     expiresAt: string | null = null,
     displayId: string | null = null,
-    failure: GoogleFailure | null = null,
   ): void {
-    this.problem.set(
-      this.flow.problem(kind, { displayId, expiresAt, failure }),
-    );
+    this.problem.set(this.flow.problem(kind, { displayId, expiresAt }));
     this.status.set('problem');
   }
 
