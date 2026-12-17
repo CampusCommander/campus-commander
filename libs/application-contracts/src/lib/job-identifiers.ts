@@ -17,3 +17,7 @@ export type JobDisplayId = z.infer<typeof jobDisplayIdSchema>;
 /** The display ID of one device update preview. */
 export const previewDisplayIdSchema = z.string().regex(/^PV-\d{3,}$/);
 export type PreviewDisplayId = z.infer<typeof previewDisplayIdSchema>;
+
+/** The display ID of one job schedule (slice 11c). */
+export const scheduleDisplayIdSchema = z.string().regex(/^SCH-\d{3,}$/);
+export type ScheduleDisplayId = z.infer<typeof scheduleDisplayIdSchema>;

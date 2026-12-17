@@ -332,7 +332,8 @@ export async function qualifyUserApi({
       'K8 an empty category read stays current for its day',
       async () => {
         const clock = { now: Date.parse('2026-02-10T00:00:00.000Z') };
-        let googleReads = 0;
+        const starts = [];
+        let waits = 0;
         const route = new UserAttributeCategoriesRoute(
           {
             connection: async () => ({ customerId: customer, generation }),
@@ -341,40 +342,53 @@ export async function qualifyUserApi({
                 'SELECT cc.read_user_attribute_categories($1,$2) AS result',
                 [reader, 1],
               ),
-            credential: async () => ({ token: 'example' }),
-            read: async () => {
-              googleReads += 1;
-              return [];
+            startStale: async (...args) => {
+              starts.push(args);
             },
-            store: async (_session, customerId, categories, readAt) =>
-              result(
-                'SELECT cc.replace_user_attribute_categories($1,$2,$3,$4,$5) AS result',
-                [reader, 1, customerId, JSON.stringify(categories), readAt],
-              ),
+            refresh: async () => {
+              waits += 1;
+              return {
+                status: 'completed',
+                failure: null,
+                timedOut: false,
+                jobId: null,
+              };
+            },
           },
           { now: () => clock.now },
         );
-        // An empty snapshot from a day and an hour ago is stale.
+        // An empty snapshot from a day and an hour ago is stale. The tab read answers it at
+        // once and starts one background job; it reads no Google value inline (Ruling 5).
+        const staleAt = new Date(clock.now - 25 * 3_600_000).toISOString();
         await result(
           'SELECT cc.replace_user_attribute_categories($1,$2,$3,$4,$5) AS result',
-          [
-            reader,
-            1,
-            customer,
-            '[]',
-            new Date(clock.now - 25 * 3_600_000).toISOString(),
-          ],
+          [reader, 1, customer, '[]', staleAt],
         );
         const first = await route.read({});
-        assert.equal(googleReads, 1);
         assert.deepEqual(first.categories, []);
-        assert.equal(Date.parse(first.observedAt), clock.now);
+        assert.equal(Date.parse(first.observedAt), Date.parse(staleAt));
+        assert.equal(starts.length, 1);
+        assert.equal(starts[0][1], customer);
+        assert.match(starts[0][2], /^[0-9a-f-]{36}$/);
+        assert.equal(waits, 0);
+        // The completed job stores the empty snapshot with its read time. While it is current
+        // the tab read answers alone, with no new read and no new job.
+        await result(
+          'SELECT cc.replace_user_attribute_categories($1,$2,$3,$4,$5) AS result',
+          [reader, 1, customer, '[]', new Date(clock.now).toISOString()],
+        );
         const second = await route.read({});
-        assert.equal(googleReads, 1);
-        assert.equal(second.observedAt, first.observedAt);
+        assert.deepEqual(second.categories, []);
+        assert.equal(Date.parse(second.observedAt), clock.now);
+        assert.equal(starts.length, 1);
+        assert.equal(waits, 0);
+        // A day later the empty snapshot is stale again and starts one more job.
         clock.now += 24 * 3_600_000;
-        await route.read({});
-        assert.equal(googleReads, 2);
+        const third = await route.read({});
+        assert.deepEqual(third.categories, []);
+        assert.equal(Date.parse(third.observedAt), clock.now - 24 * 3_600_000);
+        assert.equal(starts.length, 2);
+        assert.equal(waits, 0);
       },
     );
 

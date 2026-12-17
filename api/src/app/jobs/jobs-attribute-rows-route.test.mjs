@@ -1,11 +1,20 @@
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createRequire, registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 import esbuild from 'esbuild';
 import { JOB_ACTION_LABELS } from '@campus/application-contracts';
+import {
+  batchPath,
+  batchResultsPath,
+  createJobFileStore,
+  jobConfigPath,
+} from '@campus/job-files';
 
 /**
  * The J4 routes of the category and value jobs: the list, the action filter, the detail rows of CA
@@ -172,8 +181,11 @@ let app;
 let origin;
 let currentSession;
 let activeDb;
+let artifactRoot;
+let jobStoreCalls = 0;
 
 before(async () => {
+  artifactRoot = await mkdtemp(join(tmpdir(), 'jobs-attribute-rows-route-'));
   const [
     controllerModule,
     securityModule,
@@ -205,11 +217,20 @@ before(async () => {
     JobsController,
   );
 
-  const jobs = new JobsService({
-    connection: {
-      query: (text, values) => activeDb.connection.query(text, values),
+  const jobs = new JobsService(
+    {
+      connection: {
+        query: (text, values) => activeDb.connection.query(text, values),
+      },
     },
-  });
+    {
+      location: artifactRoot,
+      store: async (location) => {
+        jobStoreCalls += 1;
+        return createJobFileStore({ location });
+      },
+    },
+  );
   // This suite holds no pipeline job, so a pipeline read is a fault.
   const unused = async () => {
     throw new Error('A category route reached a pipeline read.');
@@ -256,6 +277,8 @@ before(async () => {
 
 after(async () => {
   await app?.close();
+  if (artifactRoot !== undefined)
+    await rm(artifactRoot, { recursive: true, force: true });
 });
 
 const get = async (path) => {
@@ -335,6 +358,59 @@ test('the list names the category and value actions, their labels, and the scope
   assert.ok(counted[0].includes('cc.user_schema_change_jobs'));
   const [paged] = statements(db, 'ORDER BY j.created_at DESC');
   assert.ok(paged[0].includes('cc.user_category_plans'));
+});
+
+test('a typed CAT list row reads its scope name from the metadata column and opens no file', async () => {
+  const now = new Date();
+  activeDb = database([
+    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    [
+      'AS matching',
+      [{ matching: 1, observed_at: new Date(now.getTime() - 1000) }],
+    ],
+    [
+      'ORDER BY j.created_at DESC',
+      [
+        jobRow({
+          display_id: 'CAT-010',
+          kind: 'user-schema-change',
+          entity_type: 'user',
+          action: 'edit-category',
+          target_count: 1,
+          target_org_unit_paths: ['Student records'],
+          plan_action: null,
+          plan_scope_name: null,
+          type: 'userSchemaChange',
+          workflow: 'job_execution',
+          config_path: '11111111-1111-4111-8111-111111111111/jobConfig.json',
+          execution_id: '55555555-5555-4555-8555-555555555555',
+          execution_number: 1,
+          execution_status: 'completed',
+          execution_current_step: null,
+          execution_success_count: 1,
+          execution_failure_count: 0,
+          execution_failure: null,
+          execution_started_at: now,
+          execution_finished_at: now,
+          execution_cancel_requested_at: null,
+          execution_cancel_requested_by: null,
+          execution_cancel_requested_by_name: null,
+          execution_steps: [],
+        }),
+      ],
+    ],
+    ['FROM cc.job_execution_steps s', []],
+  ]);
+  currentSession = session();
+  jobStoreCalls = 0;
+
+  const answer = await get('/api/jobs');
+
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  assert.deepEqual(answer.body.jobs[0].category, {
+    scopeName: 'Student records',
+  });
+  assert.equal(jobStoreCalls, 0, 'the list opens no job file');
 });
 
 test('the action filter narrows each category action to its plan row', async () => {
@@ -735,6 +811,146 @@ test('a same-name replacement keeps the info type of each change', async () => {
   );
 });
 
+test('a typed same-name replacement keeps the info type of each change like the old form', async () => {
+  const jobId = '99999999-9999-4999-8999-999999999999';
+  const now = new Date();
+  const store = await createJobFileStore({ location: artifactRoot });
+  const changes = [
+    {
+      change: 'added',
+      fieldName: 'Example',
+      displayName: 'Example',
+      properties: [],
+    },
+    {
+      change: 'removed',
+      fieldId: 'fld-example-old',
+      fieldName: 'Example',
+      displayName: 'Example',
+      properties: [],
+      holders: 2,
+    },
+  ];
+  const body = {
+    schemaName: 'J4Swap',
+    displayName: 'J4 swap',
+    fields: [{ fieldName: 'Example', fieldType: 'BOOL' }],
+  };
+  await store.writeJson(
+    jobConfigPath(jobId),
+    {
+      type: 'userSchemaChange',
+      jobId,
+      batchSize: 500,
+      options: {
+        action: 'edit-category',
+        schemaName: 'J4Swap',
+        displayName: 'J4 swap',
+        body,
+        changes,
+        fieldTypes: { Example: 'BOOL' },
+        previousName: null,
+        scopeName: 'J4 swap',
+      },
+      data: {
+        categories: [
+          {
+            'schem=J4Swap': {
+              before: {
+                schemaId: 'schem=J4Swap',
+                schemaName: 'J4Swap',
+                displayName: 'J4 swap',
+                etag: 'etag-j4-swap',
+                fields: [
+                  {
+                    fieldId: 'fld-example-old',
+                    fieldName: 'Example',
+                    displayName: 'Example',
+                    fieldType: 'STRING',
+                    multiValued: false,
+                    indexed: true,
+                    readAccessType: 'ADMINS_AND_SELF',
+                    numericIndexingSpec: null,
+                    holders: 2,
+                  },
+                ],
+                holders: 2,
+                readAt: now,
+              },
+            },
+          },
+        ],
+      },
+    },
+    1024 * 1024,
+  );
+  const typedRow = jobRow({
+    job_id: jobId,
+    display_id: 'CAT-008',
+    kind: 'user-schema-change',
+    entity_type: 'user',
+    scope_kind: 'rows',
+    status: 'completed',
+    action: 'edit-category',
+    type: 'userSchemaChange',
+    workflow: 'job_execution',
+    config_path: `${jobId}/jobConfig.json`,
+    target_count: 1,
+    succeeded: 1,
+    failed: 0,
+    execution_id: '55555555-5555-4555-8555-555555555555',
+    execution_number: 1,
+    execution_status: 'completed',
+    execution_current_step: null,
+    execution_success_count: 1,
+    execution_failure_count: 0,
+    execution_failure: null,
+    execution_started_at: now,
+    execution_finished_at: now,
+    execution_cancel_requested_at: null,
+    execution_cancel_requested_by: null,
+    execution_cancel_requested_by_name: null,
+    execution_steps: [],
+  });
+  activeDb = database([
+    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['FROM cc.job_execution_steps s', []],
+    ['LEFT JOIN cc.device_update_jobs u', [typedRow]],
+  ]);
+  currentSession = session();
+  jobStoreCalls = 0;
+  const answer = await get('/api/jobs/CAT-008');
+
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  assert.deepEqual(
+    answer.body.category.rows.map((row) => [row.change, row.fieldType]),
+    [
+      ['added', 'BOOL'],
+      ['removed', 'STRING'],
+    ],
+  );
+  assert.equal(jobStoreCalls, 1);
+
+  arrange([
+    jobRow({
+      display_id: 'CAT-009',
+      plan_action: 'edit-category',
+      plan_scope_name: 'J4 swap',
+      plan_body: body,
+      plan_changes: changes,
+      // Migration 030 aligns one type with each change, not one type with each field name.
+      plan_field_types: [
+        { fieldName: 'Example', fieldType: 'BOOL' },
+        { fieldName: 'Example', fieldType: 'STRING' },
+      ],
+      status: 'completed',
+    }),
+  ]);
+  const oldAnswer = await get('/api/jobs/CAT-009');
+  assert.equal(oldAnswer.status, 200, JSON.stringify(oldAnswer.body));
+  assert.deepEqual(answer.body.category, oldAnswer.body.category);
+});
+
 test('the Effect facts distinguish each changed property list', async () => {
   arrange([
     jobRow({
@@ -981,11 +1197,142 @@ test('the value rows route refuses a limit of 1,001 and a bad cursor before any 
 
 test('a caller outside the job visibility gets 404', async () => {
   const db = arrange([]);
+  jobStoreCalls = 0;
 
   const answer = await get('/api/jobs/UAT-002/attribute-rows');
 
   assert.equal(answer.status, 404);
   assert.deepEqual(answer.body, { reason: 'job-not-found' });
-  // The header decides the 404 before any result row read.
+  // The header decides the 404 before any result row read or job file read.
   assert.equal(statements(db, 'AS all_rows').length, 0);
+  assert.equal(jobStoreCalls, 0, 'the header opens no job file');
+});
+
+test('a typed UAT route reads its value rows from the job files and hides another caller job', async () => {
+  const jobId = '11111111-1111-4111-8111-111111111111';
+  const executionId = '66666666-6666-4666-8666-666666666666';
+  const store = await createJobFileStore({ location: artifactRoot });
+  await store.writeJson(
+    jobConfigPath(jobId),
+    {
+      type: 'userAttributeUpdate',
+      jobId,
+      batchSize: 500,
+      options: { rowCount: 1 },
+      data: {
+        users: [
+          {
+            u1: {
+              primaryEmail: 'alex@example.org',
+              rows: [
+                {
+                  schemaName: 'StudentInfo',
+                  fieldName: 'Grade',
+                  before: 5,
+                  requested: 6,
+                },
+              ],
+            },
+          },
+        ],
+      },
+    },
+    1024 * 1024,
+  );
+  await store.writeJson(
+    batchPath(jobId, executionId, 'updateApiData', 0),
+    {
+      batch: 0,
+      users: [
+        {
+          u1: {
+            primaryEmail: 'alex@example.org',
+            rows: [
+              {
+                schemaName: 'StudentInfo',
+                fieldName: 'Grade',
+                before: 5,
+                requested: 6,
+              },
+            ],
+          },
+        },
+      ],
+    },
+    1024 * 1024,
+  );
+  await store.writeJson(
+    batchResultsPath(jobId, executionId, 'verifyApiData', 0),
+    {
+      success: [{ u1: { outcome: 'succeeded' } }],
+      failure: [],
+    },
+    1024 * 1024,
+  );
+  const typedRow = jobRow({
+    display_id: 'UAT-011',
+    kind: 'user-attribute-update',
+    entity_type: 'user',
+    target_count: 1,
+    succeeded: 0,
+    failed: 0,
+    action: null,
+    type: 'userAttributeUpdate',
+    execution_id: executionId,
+    execution_number: 1,
+    execution_status: 'completed',
+    execution_success_count: 1,
+    execution_failure_count: 0,
+    execution_started_at: new Date(Date.now() - 1000),
+    execution_finished_at: new Date(),
+  });
+  activeDb = database([
+    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['FROM cc.job_execution_steps s', []],
+    ['p.display_name AS requested_by_name', [typedRow]],
+    [
+      'FROM unnest($2::int[]',
+      (values) => [
+        {
+          input_index: 1,
+          user_name: 'Alex Rivera',
+          display_name: 'Grade',
+        },
+      ],
+    ],
+  ]);
+  currentSession = session();
+  jobStoreCalls = 0;
+  const answer = await get('/api/jobs/UAT-011/attribute-rows?limit=50');
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  assert.deepEqual(answer.body, {
+    rows: [
+      {
+        operation: 1,
+        userId: 'u1',
+        userName: 'Alex Rivera',
+        primaryEmail: 'alex@example.org',
+        attribute: 'attr:StudentInfo.Grade',
+        displayName: 'Grade',
+        currentValue: 5,
+        newValue: 6,
+        outcome: 'succeeded',
+        failureText: null,
+      },
+    ],
+    totals: { all: 1, failed: 0 },
+    nextCursor: null,
+  });
+  assert.equal(jobStoreCalls, 1);
+
+  jobStoreCalls = 0;
+  activeDb = database([
+    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['p.display_name AS requested_by_name', []],
+  ]);
+  currentSession = session();
+  const hidden = await get('/api/jobs/UAT-011/attribute-rows');
+  assert.equal(hidden.status, 404);
+  assert.deepEqual(hidden.body, { reason: 'job-not-found' });
+  assert.equal(jobStoreCalls, 0, 'the header read comes before the file read');
 });

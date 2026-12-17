@@ -27,6 +27,8 @@ import {
   jobConfigPath,
   parseJobFilePath,
   resultsPath,
+  stepIndexPath,
+  uploadPath,
 } from './job-files.ts';
 
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -46,7 +48,7 @@ async function withRoot(run) {
   }
 }
 
-test('the 15 step names are the names of design section 7.1 and slice 7', () => {
+test('the step names are the names of design section 7.1 and the import select step', () => {
   assert.deepEqual([...JOB_STEP_NAMES].sort(), [
     'aggregateDataset',
     'buildExport',
@@ -56,6 +58,7 @@ test('the 15 step names are the names of design section 7.1 and slice 7', () => 
     'listFromApi',
     'pollCommands',
     'readSource',
+    'selectStale',
     'split',
     'updateApiData',
     'updateEntityCache',
@@ -106,6 +109,19 @@ test('the builders and the stored config_path parse to their parts', () => {
     batchResultsRoundPath(jobId, executionId, 'updateApiData', 3, 1),
     `${jobId}/${executionId}/updateApiData/batchResults3.round1.json`,
   );
+  assert.equal(
+    stepIndexPath(jobId, executionId, 'validateRows'),
+    `${jobId}/${executionId}/validateRows/index.json`,
+  );
+  assert.deepEqual(
+    parseJobFilePath(stepIndexPath(jobId, executionId, 'validateRows')),
+    {
+      kind: 'step-index',
+      jobId,
+      executionId,
+      step: 'validateRows',
+    },
+  );
   assert.deepEqual(parseJobFilePath(resultsPath(jobId, executionId)), {
     kind: 'results',
     jobId,
@@ -115,6 +131,12 @@ test('the builders and the stored config_path parse to their parts', () => {
     kind: 'export',
     jobId,
     executionId,
+  });
+  // The uploaded import source of one job (card 9b scope item 1).
+  assert.equal(uploadPath(jobId), `${jobId}/upload.csv`);
+  assert.deepEqual(parseJobFilePath(uploadPath(jobId)), {
+    kind: 'upload',
+    jobId,
   });
   assert.equal(
     batchPath(jobId, executionId, 'split', 0),
@@ -146,6 +168,9 @@ test('parseJobFilePath refuses every other form', () => {
     `${jobId}/jobConfig.json\0`,
     `${jobId}/notes.json`,
     `${jobId}/${executionId}/summary.json`,
+    `${jobId}/${executionId}/index.json`,
+    `${jobId}/${executionId}/split/index.json/extra`,
+    `${jobId}/${executionId}/split/INDEX.JSON`,
     `${jobId}/${executionId}/results.json/extra`,
     `${jobId}/${executionId}/split/batches0.json`,
     `${jobId}/${executionId}/split/batchResults0.json/extra`,
@@ -160,6 +185,9 @@ test('parseJobFilePath refuses every other form', () => {
     `${jobId}/${executionId}/split/batchResults0.round01.json`,
     `${jobId}/${executionId}/split/batchResults0.round1.json.json`,
     `${jobId}/EXPORT.CSV`,
+    `${jobId}/UPLOAD.CSV`,
+    `${jobId}/upload.CSV`,
+    `${jobId}/export.csv`,
     `not-a-uuid/jobConfig.json`,
     `${jobId}/not-a-uuid/results.json`,
     `00000000-0000-4000-8000-00000000000Z/jobConfig.json`,

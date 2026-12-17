@@ -217,6 +217,10 @@ test('application routes require Phase 3 and exact methods and paths', async () 
       ['POST', '/api/jobs/UPD-001/schedule/pause', 'api'],
       ['POST', '/api/jobs/UPD-001/schedule/resume', 'api'],
       ['POST', '/api/jobs/UPD-001/schedule/delete', 'api'],
+      ['GET', '/api/job-schedules', 'api'],
+      ['GET', '/api/job-schedules/SCH-001', 'api'],
+      ['GET', '/api/jobs/UPD-001/executions', 'api'],
+      ['GET', '/api/jobs/UPD-001/targets', 'api'],
       ['POST', '/api/jobs/REF-001/cancel', 'api'],
       ['GET', '/api/jobs/CMD-001', 'api'],
       ['GET', '/api/jobs/CMD-001/operations', 'api'],
@@ -323,6 +327,18 @@ test('application routes require Phase 3 and exact methods and paths', async () 
       assert.equal(await response.text(), expected);
       assert.equal(response.headers.get('cache-control'), 'no-store');
     }
+    // G16: the new read paths admit GET and HEAD, and no write method.
+    for (const path of [
+      '/api/job-schedules',
+      '/api/job-schedules/SCH-001',
+      '/api/jobs/UPD-001/executions',
+      '/api/jobs/UPD-001/targets',
+    ]) {
+      const response = await fetch(`${origin(edge)}${path}`, {
+        method: 'HEAD',
+      });
+      assert.equal(response.status, 200, `HEAD ${path}`);
+    }
     for (const [method, path, status] of [
       ['POST', '/api/schools', 405],
       ['GET', '/api/devices', 404],
@@ -406,6 +422,15 @@ test('application routes require Phase 3 and exact methods and paths', async () 
       ['PUT', '/api/jobs/UPD-001/schedule', 405],
       ['POST', '/api/jobs/UPD-001/schedule/run', 404],
       ['POST', '/api/jobs/UPD-001/schedule/change/extra', 404],
+      // The schedule list and read of slice 11c1 are reads alone.
+      ['POST', '/api/job-schedules', 405],
+      ['POST', '/api/job-schedules/SCH-001', 405],
+      ['GET', '/api/job-schedules/abc', 404],
+      ['GET', '/api/job-schedules/SCH-01', 404],
+      ['POST', '/api/jobs/UPD-001/executions', 405],
+      ['POST', '/api/jobs/UPD-001/targets', 405],
+      ['GET', '/api/jobs/UPD-001/executions/extra', 404],
+      ['GET', '/api/jobs/UPD-001/targets/extra', 404],
       ['POST', '/api/customer/time-zone/extra', 404],
       ['GET', '/api/customer/time-zone/private', 404],
       ['POST', '/api/events', 405],

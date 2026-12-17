@@ -57,6 +57,53 @@ const scheduleRow = (overrides = {}) => ({
   ...overrides,
 });
 
+/** One joined reader row with the aliases of the 11c1 SQL reads. */
+const joinedRow = (overrides = {}) => {
+  const row = scheduleRow(overrides);
+  return {
+    schedule_id: row.scheduleId,
+    frequency: row.frequency,
+    weekdays: row.weekdays,
+    week_interval: row.weekInterval,
+    month_edge: row.monthEdge,
+    month_weekday: row.monthWeekday,
+    month_weekday_position: row.monthWeekdayPosition,
+    run_time: row.runTime,
+    timezone: row.timeZone,
+    start_date: row.startDate,
+    end_date: row.endDate,
+    enabled: row.enabled,
+    paused_reason: row.pausedReason,
+    system: overrides.system ?? false,
+    display_number: overrides.displayNumber ?? '1',
+    schedule_display_id: overrides.displayId ?? 'SCH-001',
+    created_at: row.createdAt,
+    changed_at: row.changedAt,
+    paused_at: overrides.pausedAt ?? null,
+    created_by_id: '44444444-4444-4444-8444-444444444444',
+    created_by_name: 'Grace Hopper',
+    changed_by_id: overrides.changedBy?.id ?? null,
+    changed_by_name: overrides.changedBy?.displayName ?? null,
+    paused_by_id: overrides.pausedBy?.id ?? null,
+    paused_by_name: overrides.pausedBy?.displayName ?? null,
+    job_display_id: DISPLAY,
+    job_kind: 'device-update',
+    job_type: 'deviceUpdate',
+    job_action: null,
+    job_detail_action: 'annotatedLocation',
+    job_entity_type: 'device',
+    job_target_count: 2,
+    job_device_count: null,
+    last_skip_due_at: row.lastSkip?.dueAt ?? null,
+    last_skip_reason: row.lastSkip?.reason ?? null,
+    last_run_number: overrides.lastRun?.number ?? null,
+    last_run_status: overrides.lastRun?.status ?? null,
+    last_run_created_at: overrides.lastRun?.createdAt ?? null,
+    last_run_started_at: overrides.lastRun?.startedAt ?? null,
+    last_run_finished_at: overrides.lastRun?.finishedAt ?? null,
+  };
+};
+
 const body = (patch = {}) => ({
   frequency: 'daily',
   runTime: '09:00',
@@ -144,13 +191,25 @@ function scheduleDatabase({
   const answer = (value) => {
     if (value === null || typeof value !== 'object' || Array.isArray(value))
       return value;
-    if ('schedule' in value && value.schedule !== null)
+    if ('schedule' in value && value.schedule !== null) {
+      const {
+        displayId: _displayId,
+        system: _system,
+        pausedBy: _pausedBy,
+        pausedAt: _pausedAt,
+        changedBy: _changedBy,
+        lastRun: _lastRun,
+        nextRunAt: _nextRunAt,
+        ...schedule
+      } = value.schedule;
       return {
         jobId: '55555555-5555-4555-8555-555555555555',
         correlationId: CORRELATION,
         settings: { batchConcurrency: 4 },
         ...value,
+        schedule,
       };
+    }
     return complete(value);
   };
   return database([
@@ -158,7 +217,15 @@ function scheduleDatabase({
     ['cc.job_schedule_time_zone', () => [{ result: zone?.timeZone ?? null }]],
     ['cc.lock_job_schedule_flow', [{ result: true }]],
     [
-      /cc.(?:create|change)_job_schedule|cc.read_job_schedule|cc.set_job_schedule_enabled|cc.delete_job_schedule/,
+      'AS schedule_display_id',
+      () => {
+        if (error) throw error;
+        if (result?.schedule === null) return [{ schedule_id: null }];
+        return [{ ...joinedRow(result?.schedule ?? {}) }];
+      },
+    ],
+    [
+      /cc.(?:create|change)_job_schedule|cc.set_job_schedule_enabled|cc.delete_job_schedule/,
       () => {
         if (error) throw error;
         return [{ result: answer(result) }];
@@ -314,16 +381,21 @@ const statements = (needle) =>
   );
 
 test('the read answers the schedule with its next run in the rule zone', async () => {
-  activeDb = database([
-    ['cc.job_schedule_customer', [{ result: CUSTOMER }]],
-    ['cc.read_job_schedule', [{ result: scheduleRow() }]],
-  ]);
+  activeDb = scheduleDatabase({ result: { schedule: scheduleRow() } });
   const answer = await request('GET', `/api/jobs/${DISPLAY}/schedule`);
   assert.equal(answer.status, 200);
   assert.equal(answer.body.schedule.timeZone, 'America/New_York');
   // 09:00 America/New_York on the test day is 14:00Z.
   assert.equal(answer.body.schedule.nextRunAt, '2026-12-13T14:00:00.000Z');
-  assert.deepEqual(statements('cc.read_job_schedule')[0][1], [
+  assert.equal(answer.body.schedule.displayId, 'SCH-001');
+  assert.equal(answer.body.schedule.status, 'active');
+  assert.deepEqual(answer.body.schedule.job, {
+    displayId: 'UPD-001',
+    action: 'update-device-annotations',
+    entityType: 'device',
+    targetCount: 2,
+  });
+  assert.deepEqual(statements('AS schedule_display_id')[0][1], [
     session.identity.id,
     1,
     CUSTOMER,
@@ -332,10 +404,7 @@ test('the read answers the schedule with its next run in the rule zone', async (
 });
 
 test('a job without a schedule answers { schedule: null }', async () => {
-  activeDb = database([
-    ['cc.job_schedule_customer', [{ result: CUSTOMER }]],
-    ['cc.read_job_schedule', [{ result: null }]],
-  ]);
+  activeDb = scheduleDatabase({ result: { schedule: null } });
   assert.deepEqual(await request('GET', `/api/jobs/${DISPLAY}/schedule`), {
     status: 200,
     body: { schedule: null },
@@ -343,7 +412,10 @@ test('a job without a schedule answers { schedule: null }', async () => {
 });
 
 test('a person who cannot see the job gets 404 job-not-found (G3)', async () => {
-  activeDb = scheduleDatabase({ error: refusal('job-not-found') });
+  activeDb = database([
+    ['cc.job_schedule_customer', [{ result: CUSTOMER }]],
+    ['AS schedule_display_id', []],
+  ]);
   const answer = await request('GET', `/api/jobs/${DISPLAY}/schedule`);
   assert.equal(answer.status, 404);
   assert.deepEqual(answer.body, { error: 'job-not-found' });
@@ -388,23 +460,10 @@ test('create passes the rule and takes the saved customer zone when the body has
 });
 
 test('create without a saved zone takes America/New_York', async () => {
-  activeDb = database([
-    ['cc.job_schedule_customer', [{ result: CUSTOMER }]],
-    ['cc.job_schedule_time_zone', [{ result: null }]],
-    [
-      'cc.create_job_schedule',
-      () => [
-        {
-          result: {
-            jobId: '55555555-5555-4555-8555-555555555555',
-            correlationId: CORRELATION,
-            settings: { batchConcurrency: 4 },
-            schedule: scheduleRow(),
-          },
-        },
-      ],
-    ],
-  ]);
+  activeDb = scheduleDatabase({
+    result: { schedule: scheduleRow() },
+    zone: null,
+  });
   const answer = await request(
     'POST',
     `/api/jobs/${DISPLAY}/schedule`,
@@ -529,6 +588,76 @@ test('change replaces the rule and pause and resume set the enabled flag (G16)',
   assert.equal(statements('cc.set_job_schedule_enabled')[0][1][4], true);
 });
 
+test('the change route answers the new run and changedBy, and pause and resume record the actor (G14)', async () => {
+  activeDb = scheduleDatabase({
+    result: {
+      schedule: scheduleRow({
+        runTime: '10:15',
+        changedBy: {
+          id: session.identity.id,
+          displayName: session.identity.displayName,
+        },
+      }),
+    },
+  });
+  const changed = await request(
+    'POST',
+    `/api/jobs/${DISPLAY}/schedule/change`,
+    body({ runTime: '10:15' }),
+  );
+  assert.equal(changed.status, 200);
+  assert.equal(changed.body.schedule.nextRunAt, '2026-12-13T15:15:00.000Z');
+  assert.equal(changed.body.schedule.displayId, 'SCH-001');
+  assert.equal(changed.body.schedule.status, 'active');
+  assert.deepEqual(changed.body.schedule.changedBy, {
+    id: session.identity.id,
+    displayName: session.identity.displayName,
+  });
+  assert.deepEqual(changed.body.schedule.job, {
+    displayId: DISPLAY,
+    action: 'update-device-annotations',
+    entityType: 'device',
+    targetCount: 2,
+  });
+
+  activeDb = scheduleDatabase({
+    result: {
+      schedule: scheduleRow({
+        enabled: false,
+        pausedBy: {
+          id: session.identity.id,
+          displayName: session.identity.displayName,
+        },
+        pausedAt: '2026-12-13T12:00:00.000Z',
+      }),
+    },
+  });
+  const paused = await request(
+    'POST',
+    `/api/jobs/${DISPLAY}/schedule/pause`,
+    {},
+  );
+  assert.equal(paused.status, 200);
+  assert.equal(paused.body.schedule.status, 'paused');
+  assert.equal(paused.body.schedule.nextRunAt, null);
+  assert.deepEqual(paused.body.schedule.pausedBy, {
+    id: session.identity.id,
+    displayName: session.identity.displayName,
+  });
+  assert.equal(paused.body.schedule.pausedAt, '2026-12-13T12:00:00.000Z');
+
+  activeDb = scheduleDatabase({ result: { schedule: scheduleRow() } });
+  const resumed = await request(
+    'POST',
+    `/api/jobs/${DISPLAY}/schedule/resume`,
+    {},
+  );
+  assert.equal(resumed.status, 200);
+  assert.equal(resumed.body.schedule.pausedBy, null);
+  assert.equal(resumed.body.schedule.pausedAt, null);
+  assert.equal(resumed.body.schedule.nextRunAt, '2026-12-13T14:00:00.000Z');
+});
+
 test('delete answers { schedule: null } and carries the correlation ID (G15)', async () => {
   activeDb = scheduleDatabase({
     result: {
@@ -563,10 +692,7 @@ test('a pause body with a field answers 400 and calls no writer', async () => {
 });
 
 test('the customer lookup uses the session principal, not a jobs:read gate (B4)', async () => {
-  activeDb = database([
-    ['cc.job_schedule_customer', [{ result: CUSTOMER }]],
-    ['cc.read_job_schedule', [{ result: scheduleRow() }]],
-  ]);
+  activeDb = scheduleDatabase({ result: { schedule: scheduleRow() } });
   const answer = await request('GET', `/api/jobs/${DISPLAY}/schedule`);
   assert.equal(answer.status, 200);
   assert.equal(statements('cc.job_reader').length, 0);
@@ -574,7 +700,7 @@ test('the customer lookup uses the session principal, not a jobs:read gate (B4)'
     session.identity.id,
     1,
   ]);
-  assert.deepEqual(statements('cc.read_job_schedule')[0][1], [
+  assert.deepEqual(statements('AS schedule_display_id')[0][1], [
     session.identity.id,
     1,
     CUSTOMER,
@@ -596,7 +722,7 @@ test('a stale session at the customer lookup answers 403 forbidden (B4)', async 
   const answer = await request('GET', `/api/jobs/${DISPLAY}/schedule`);
   assert.equal(answer.status, 403);
   assert.deepEqual(answer.body, { error: 'forbidden' });
-  assert.equal(statements('cc.read_job_schedule').length, 0);
+  assert.equal(statements('AS schedule_display_id').length, 0);
 });
 
 test('a display ID of another shape answers 400 and reads no job', async () => {
@@ -920,7 +1046,7 @@ test('delete takes the flow identity from the locked writer, not a pre-read (G5,
   );
   assert.deepEqual(answer, { status: 200, body: { schedule: null } });
   assert.equal(statements('cc.delete_job_schedule').length, 1);
-  assert.equal(statements('cc.read_job_schedule').length, 0);
+  assert.equal(statements('AS schedule_display_id').length, 0);
   const setIndex = activeDb.calls.findIndex(
     ([text]) => text === 'SET LOCAL idle_in_transaction_session_timeout = 0',
   );

@@ -55,12 +55,13 @@ import {
   createDeviceExportStore,
   type DeviceArtifactStore,
 } from './device-export-store';
-import {
-  DeviceImportJobs,
-  type DeviceImportAnswer,
-  type DeviceImportDatabase,
-  type DeviceImportRequest,
-} from './device-import';
+import { importJobType } from './device-import-steps';
+import type { DeviceSyncDatabase } from './device-sync';
+
+/** The pooled query and one transaction, shared by the frame, the batch runner, and the import. */
+interface JobDatabase extends DeviceSyncDatabase {
+  transaction<T>(run: (query: DeviceSyncDatabase) => Promise<T>): Promise<T>;
+}
 
 function secret(reference: SecretReference): Buffer {
   const path =
@@ -255,7 +256,8 @@ export class GoogleWorker {
         }),
       );
       // The directory types of this family register here (slice 7c1 Ruling 1). The credential
-      // cipher opens lazily per Google call. Only `orgUnitSync` registers in card 7c1.
+      // cipher opens lazily per Google call. Card 7c2 adds the category reader and the cache of
+      // the user schema sync type.
       defineJobTypes(
         ...createDirectorySyncJobTypes({
           database: this.importDatabase(pool),
@@ -263,6 +265,8 @@ export class GoogleWorker {
             open: (...args) => this.resources().cipher.open(...args),
           },
           reader: new GoogleDeviceReader(),
+          categories: new GoogleUserReader(),
+          cache: deferredEntityCache(() => this.cache()),
         }),
       );
       // The export type of the new model registers here too (slice 9a scope item 3): the frame
@@ -272,6 +276,33 @@ export class GoogleWorker {
           database: { query: (sql, values) => pool.query(sql, values) },
           drive: (access, runSignal) =>
             this.exportDrive(cipher, access, runSignal),
+        }),
+      );
+      // The import validation type of the new model (slice 9b scope item 3). The org unit tree read
+      // of the unit check stays the reader call of design section 6, and the Drive read mints the
+      // person token from the step credential. The refresh reads per-device states (ruling R6).
+      const importDeviceReader = new GoogleDeviceReader();
+      defineJobTypes(
+        importJobType({
+          database: this.importDatabase(pool),
+          cipher: {
+            open: (envelope, claim) =>
+              this.resources().cipher.open(envelope, claim),
+          },
+          reader: {
+            ...createEntityReader(),
+            deviceStates: (...args) => importDeviceReader.deviceStates(...args),
+          },
+          cache: (() => {
+            try {
+              return this.cache();
+            } catch {
+              return noEntityCache;
+            }
+          })(),
+          orgUnits: importDeviceReader,
+          drive: (credential, subject, runSignal) =>
+            personDriveClient(credential, subject, runSignal),
         }),
       );
       return new JobStepFrame({
@@ -347,7 +378,7 @@ export class GoogleWorker {
    * devices in one transaction (design section 6, step 10), so this port adds `transaction` to the
    * pool's query call.
    */
-  private importDatabase(pool: Pool): DeviceImportDatabase {
+  private importDatabase(pool: Pool): JobDatabase {
     return {
       query: (sql, values) => pool.query(sql, values),
       transaction: async (run) => {
@@ -367,28 +398,6 @@ export class GoogleWorker {
         }
       },
     };
-  }
-
-  /**
-   * One validation job, from its claim to its report and plan (design section 6). The store reads
-   * the uploaded file through the same artifact module that the export writes with. A Drive source
-   * mints the person's `drive.file` token for the subject of the job (design section 7).
-   */
-  async importDevices(
-    input: DeviceImportRequest,
-    signal: AbortSignal,
-  ): Promise<DeviceImportAnswer> {
-    const { pool, cipher } = this.resources();
-    return new DeviceImportJobs(
-      this.importDatabase(pool),
-      await this.exportStore(pool),
-      new GoogleDeviceReader(),
-      cipher,
-      {
-        drive: (credential, subject, runSignal) =>
-          personDriveClient(credential, subject, runSignal),
-      },
-    ).run(input, signal);
   }
 
   /**

@@ -6,7 +6,11 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { jobBatchInputFileSchema } from '@campus/application-contracts';
-import { createJobFileStore, jobConfigPath } from '@campus/job-files';
+import {
+  createJobFileStore,
+  jobConfigPath,
+  resultsPath,
+} from '@campus/job-files';
 import { JobDetailLoader } from './job-detail-loader.ts';
 import { JobDetailReads } from './job-detail-reads.ts';
 import { JobPlanner } from './job-planner.ts';
@@ -1334,4 +1338,156 @@ test('a new-model row without an execution shows accepted and counts nothing', a
   assert.equal(job.progress.succeeded, 0);
   assert.equal(job.progress.failed, 0);
   assert.equal(job.progress.pending, 3);
+});
+
+test('the activity panel hydrates a new-model validation row from its job files', async (t) => {
+  const location = await mkdtemp(join(tmpdir(), 'jobs-activity-import-'));
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const store = await createJobFileStore({ location });
+  const jobId = '84444444-4444-4444-8444-444444444444';
+  const executionId = '94444444-4444-4444-9444-444444444444';
+  await store.writeJson(
+    jobConfigPath(jobId),
+    {
+      type: 'deviceImportValidate',
+      options: {
+        mode: 'sync-changes',
+        source: { type: 'csv', name: 'devices.csv', sizeBytes: 2048 },
+      },
+      data: { devices: [] },
+    },
+    1024 * 1024,
+  );
+  await store.writeJson(
+    resultsPath(jobId, executionId),
+    {
+      outputs: {
+        counts: {
+          rows: 4,
+          unchanged: 1,
+          noChangeNeeded: 0,
+          proposed: 2,
+          rejected: 1,
+        },
+        refresh: { staleDevicesRead: 0, oldestObservedAt: null },
+        changes: {
+          fieldChanges: 1,
+          fieldChangeDevices: 1,
+          disable: 1,
+          reenable: 0,
+          deprovision: [],
+        },
+        warnings: 0,
+        refusal: null,
+        source: { name: 'devices.csv', sizeBytes: 2048, mode: 'sync-changes' },
+      },
+    },
+    1024 * 1024,
+  );
+  const recent = newModelRow({
+    job_id: jobId,
+    display_id: 'IMP-010',
+    kind: 'device-import',
+    type: 'deviceImportValidate',
+    workflow: 'job_execution',
+    action: 'sync-changes',
+    target_count: null,
+    execution_id: executionId,
+    execution_status: 'completed',
+    execution_current_step: null,
+    execution_success_count: 1,
+    execution_failure_count: 1,
+    execution_finished_at: new Date(Date.now() - 1_000),
+  });
+  const db = database([
+    [
+      'SELECT clock_timestamp() AS now',
+      [{ now: new Date('2026-12-01T12:05:00.000Z') }],
+    ],
+    ['SELECT seen_at FROM cc.job_activity_seen', []],
+    [
+      "j.status IN ('running','awaiting-devices')",
+      (values, text) =>
+        text.includes('count(*)::int AS count') ? [{ count: 0 }] : [],
+    ],
+    [
+      "j.status IN ('accepted','queued','held')",
+      (values, text) =>
+        text.includes('count(*)::int AS count') ? [{ count: 0 }] : [],
+    ],
+    [
+      'min(COALESCE(x.execution_finished_at, j.finished_at))',
+      [{ count: 1, next_expiry_at: new Date('2026-12-02T12:03:00.000Z') }],
+    ],
+    [
+      'ORDER BY COALESCE(x.execution_finished_at, j.finished_at) DESC',
+      (values, text) => [headerRow(text, recent)],
+    ],
+    ['SELECT EXISTS(SELECT 1 FROM cc.jobs j', [{ attention: false }]],
+    ['FROM cc.job_execution_steps s', []],
+  ]);
+  const reads = new JobDetailReads({
+    database: db,
+    location,
+    store: () => createJobFileStore({ location }),
+  });
+  const activity = await reads.activity(session(), CUSTOMER);
+  assert.deepEqual(activity.recent.jobs[0].importSummary, {
+    mode: 'sync-changes',
+    planState: 'open',
+    proposed: 2,
+    rejected: 1,
+    refusal: null,
+  });
+});
+
+test('the activity panel applies the scheduled-without-execution rule to every query and reads no file (G9)', async () => {
+  let reads = 0;
+  const db = database([
+    [
+      'SELECT clock_timestamp() AS now',
+      [{ now: new Date('2026-12-01T12:05:00.000Z') }],
+    ],
+    ['SELECT seen_at FROM cc.job_activity_seen', []],
+    [
+      "j.status IN ('running','awaiting-devices')",
+      (values, text) =>
+        text.includes('count(*)::int AS count') ? [{ count: 0 }] : [],
+    ],
+    [
+      "j.status IN ('accepted','queued','held')",
+      (values, text) =>
+        text.includes('count(*)::int AS count') ? [{ count: 0 }] : [],
+    ],
+    [
+      'min(COALESCE(x.execution_finished_at, j.finished_at))',
+      [{ count: 0, next_expiry_at: null }],
+    ],
+    ['ORDER BY COALESCE(x.execution_finished_at, j.finished_at) DESC', []],
+    ['SELECT EXISTS(SELECT 1 FROM cc.jobs j', [{ attention: false }]],
+  ]);
+  const readsService = new JobDetailReads({
+    database: db,
+    location: '/unused',
+    store: async () => {
+      reads += 1;
+      throw new Error('the activity panel read a job file');
+    },
+  });
+  const activity = await readsService.activity(session(), CUSTOMER);
+  assert.equal(activity.running.count, 0);
+  assert.equal(activity.waiting.count, 0);
+  assert.equal(activity.recent.count, 0);
+  assert.equal(reads, 0, 'the activity panel reads no file');
+  const visibility = db.calls.filter(([text]) =>
+    text.includes('cc.job_visible($1,$2,$3,j.requested_by)'),
+  );
+  assert.ok(visibility.length >= 7);
+  for (const [text] of visibility)
+    assert.ok(
+      text.includes(
+        'NOT EXISTS(SELECT 1 FROM cc.job_schedules s0 WHERE s0.job_id=j.job_id AND NOT EXISTS(SELECT 1 FROM cc.job_executions e0 WHERE e0.job_id=j.job_id))',
+      ),
+      text,
+    );
 });

@@ -8,15 +8,18 @@ import {
 } from '@nestjs/common';
 import { z } from 'zod';
 import {
+  deviceImportModeSchema,
   isAuthorized,
   jobAttributeRowsPageSchema,
   jobCancelRefusalSchema,
   jobCategoryDetailSchema,
   jobDetailSchema,
+  jobExecutionsPageSchema,
   jobListSchema,
   jobRequestersSchema,
   jobSeenSchema,
   jobSummarySchema,
+  jobTargetsPageSchema,
   userAttributeKey,
   userAttributeFailureText,
   type EntityType,
@@ -30,6 +33,8 @@ import {
   type JobCategoryRow,
   type JobCategorySummary,
   type JobDetail,
+  type JobExecution,
+  type JobExecutionsPage,
   type JobExportPurpose,
   type JobFailedActivityOperation,
   type JobImportSummary,
@@ -41,6 +46,8 @@ import {
   type JobSeen,
   type JobStatus,
   type JobSummary,
+  type JobTarget,
+  type JobTargetsPage,
   type JobUnknownActivityOperation,
   type SessionResponse,
 } from '@campus/application-contracts';
@@ -50,6 +57,7 @@ import { wireValue } from '../users/user-attribute-previews';
 import { createJobFileStore, type JobFileStore } from '@campus/job-files';
 import {
   attachExecutionExportPurposes as loadExecutionExportPurposes,
+  attachExecutionImportFacts as loadExecutionImportFacts,
   attachExecutionSteps as loadExecutionSteps,
   JOB_TYPE_READS,
   TERMINAL_EXECUTION_STATUSES,
@@ -58,10 +66,25 @@ import {
   readExecutionDeprovisionReason,
   readExecutionExportFile,
   readExecutionExportOptions,
+  readExecutionTargets,
   type ExecutionExportFile,
+  type ExecutionImportOutputs,
+  type ExecutionImportSource,
   type ExecutionStepState,
   type JobTypeRead,
 } from './job-execution-reads';
+import {
+  hasUserAttributeBatch,
+  readUserAttributeBatchRows,
+  readUserAttributeJobConfig,
+  readUserAttributeJobOutcomes,
+  readUserCategoryJobConfig,
+  userAttributeOutcome,
+  type UserAttributeFileRow,
+  type UserAttributeJobConfig,
+  type UserAttributeJobOutcomes,
+  type UserAttributeOutcome,
+} from './user-write-job-reads';
 
 /** One query result, as the API uses it. */
 interface QueryResult {
@@ -190,6 +213,28 @@ export function decodeCursor(
   throw new BadRequestException({ reason: 'invalid-cursor' });
 }
 
+/** The keyset cursor of one executions page: the last execution number of the previous page. */
+function decodeExecutionNumberCursor(
+  cursor: string | undefined,
+): number | null {
+  if (!cursor) return null;
+  if (/^[1-9]\d{0,17}$/.test(cursor)) {
+    const number = Number(cursor);
+    if (Number.isSafeInteger(number)) return number;
+  }
+  throw new BadRequestException({ reason: 'invalid-cursor' });
+}
+
+/** The index cursor of one target devices page: the index of the next item. */
+function decodeTargetCursor(cursor: string | undefined): number {
+  if (!cursor) return 0;
+  if (/^\d{1,9}$/.test(cursor)) {
+    const index = Number(cursor);
+    if (Number.isSafeInteger(index)) return index;
+  }
+  throw new BadRequestException({ reason: 'invalid-cursor' });
+}
+
 const actionKinds: Readonly<Record<JobAction, string>> = {
   'update-device-annotations': 'device-update',
   'refresh-inventory': 'inventory-refresh',
@@ -289,7 +334,7 @@ function storedActionOf(row: Record<string, unknown>): unknown {
  * action, or the value job. A typed category row stores its action in `cc.jobs.action`, and an old
  * category row stores it in its plan row (card J4).
  */
-function actionOf(row: Record<string, unknown>): JobAction {
+export function actionOf(row: Record<string, unknown>): JobAction {
   const kind = String(row['kind']);
   if (kind === 'inventory-refresh') return 'refresh-inventory';
   if (kind === 'device-export') return 'export-devices';
@@ -567,7 +612,7 @@ export function shownStatus(row: Record<string, unknown>): JobStatus {
 }
 
 /** The heading that the scope block shows: a validation job counts distinct devices. */
-function deviceCountOf(row: Record<string, unknown>): number | null {
+export function deviceCountOf(row: Record<string, unknown>): number | null {
   const total =
     row['target_count'] == null ? null : Number(row['target_count']);
   return row['kind'] === 'device-import-apply'
@@ -578,7 +623,7 @@ function deviceCountOf(row: Record<string, unknown>): number | null {
 }
 
 /** The progress block of one summary, from its six counters and its total. */
-function progressOf(
+export function progressOf(
   total: number | null,
   counters: {
     succeeded: number;
@@ -608,6 +653,16 @@ function progressOf(
   };
 }
 
+/** The schedule link of one summary row (slice 11c Ruling 11). The key stays absent for a job
+ * without a schedule, so every reader that does not join the schedule keeps its answer. */
+function scheduleRefOf(row: Record<string, unknown>): {
+  schedule?: { displayId: string };
+} {
+  return row['schedule_display_id'] == null
+    ? {}
+    : { schedule: { displayId: String(row['schedule_display_id']) } };
+}
+
 /**
  * The summary of one new-model job (ruling 3). Status, both times, both counts, the failure, and
  * the cancel request read the latest execution. The total, the action, the scope, and the job
@@ -617,6 +672,7 @@ function progressOf(
 export function executionJobSummary(
   row: Record<string, unknown>,
   reads: Readonly<Record<string, JobTypeRead>> = JOB_TYPE_READS,
+  now: number = Date.now(),
 ): JobSummary {
   const type = row['type'] == null ? null : String(row['type']);
   const status = String(row['execution_status'] ?? 'accepted') as JobStatus;
@@ -637,6 +693,18 @@ export function executionJobSummary(
   );
   // A stored request names the person from the header join of the execution cancel requester.
   const cancelAt = row['execution_cancel_requested_at'];
+  // A typed category row keeps its scope name in `target_org_unit_paths` at creation. The list
+  // reads that metadata column and opens no file (open point 1, eng-lead ruling).
+  const paths = row['target_org_unit_paths'];
+  const category =
+    type === 'userSchemaChange'
+      ? categorySummaryOf({
+          plan_scope_name:
+            Array.isArray(paths) && typeof paths[0] === 'string'
+              ? paths[0]
+              : null,
+        })
+      : undefined;
   return jobSummarySchema.parse({
     jobId: row['job_id'],
     displayId: row['display_id'],
@@ -645,6 +713,8 @@ export function executionJobSummary(
     status,
     entityType: row['entity_type'],
     scope: { kind: row['scope_kind'], deviceCount: deviceCountOf(row) },
+    ...scheduleRefOf(row),
+    ...(category === undefined ? {} : { category }),
     requestedBy: {
       id: row['requested_by'],
       displayName: row['requested_by_name'],
@@ -669,16 +739,21 @@ export function executionJobSummary(
             ? null
             : String(row['execution_current_step']),
         steps,
+        sourceType:
+          row['import_source_type'] == null
+            ? null
+            : String(row['import_source_type']),
       },
       reads,
     ),
-    // A new-model job holds no export or import detail row. The export purpose comes from its
-    // jobConfig, which the read attaches as the row's `export_purpose` (review R6).
+    // A new-model job holds no export or import detail row. The export purpose and the import
+    // facts come from its job files, which the read attaches as `export_purpose` and
+    // `import_outputs` (review R6, slice 9b scope item 8).
     exportSummary:
       row['export_purpose'] == null
         ? null
         : { purpose: row['export_purpose'] as JobExportPurpose },
-    importSummary: null,
+    importSummary: executionImportSummaryOf(row, status, now),
     failure: (row['execution_failure'] as JobSummary['failure']) ?? null,
     cancelRequest:
       cancelAt == null
@@ -693,13 +768,149 @@ export function executionJobSummary(
   });
 }
 
+/** The plan object that `cc.read_import_job` answers for a finished validation execution. */
+const importPlanReadSchema = z.object({
+  planId: z.uuid(),
+  revision: z.number().int().min(1),
+  state: z.string(),
+  expiresAt: z.unknown(),
+  changedBy: z.uuid().nullable(),
+  changedByDisplayName: z.string().nullable(),
+  changedAt: z.unknown(),
+});
+
+/**
+ * The source block of one new-model validation job detail (review R4). The jobConfig names the
+ * source; the outputs answer the row facts and the refusal text. A running job keeps zero rows.
+ */
+function executionImportSourceOf(
+  row: Record<string, unknown>,
+): JobDetail['importSource'] {
+  if (row['type'] !== 'deviceImportValidate') return null;
+  const source = row['import_source'] as
+    | ExecutionImportSource
+    | null
+    | undefined;
+  const outputs = row['import_outputs'] as
+    | ExecutionImportOutputs
+    | null
+    | undefined;
+  const name = source?.name ?? outputs?.source.name ?? null;
+  if (name === null) return null;
+  const counts = outputs?.counts;
+  const rowsRead = counts?.rows ?? 0;
+  const unchanged = counts?.unchanged ?? 0;
+  const sourceType =
+    source?.type ??
+    ('csv' as NonNullable<JobDetail['importSource']>['sourceType']);
+  return {
+    name,
+    sourceType: sourceType as NonNullable<
+      JobDetail['importSource']
+    >['sourceType'],
+    sizeBytes: source?.sizeBytes ?? outputs?.source.sizeBytes ?? 0,
+    rowsRead,
+    candidateRows: Math.max(0, rowsRead - unchanged),
+    tabTitle: source?.tabTitle ?? null,
+    refusalText: outputs?.refusal?.text ?? null,
+  };
+}
+
+/**
+ * The plan block of one new-model validation job detail (review R4 and ruling 4). The plan exists
+ * only when the execution ended completed or completed-with-errors with a proposed row. Its
+ * identity, revision, expiry, and change metadata come from `cc.read_import_job`.
+ */
+function executionImportPlanOf(
+  row: Record<string, unknown>,
+  now: number,
+): JobDetail['plan'] {
+  const parsed = importPlanReadSchema.safeParse(row['import_plan']);
+  if (!parsed.success) return null;
+  const outputs = row['import_outputs'] as
+    | ExecutionImportOutputs
+    | null
+    | undefined;
+  if (
+    outputs === null ||
+    outputs === undefined ||
+    outputs.counts.proposed === 0
+  )
+    return null;
+  const plan = parsed.data;
+  const expiresAt = measuredAt(plan.expiresAt);
+  const state: 'open' | 'expired' | 'cancelled' | 'executed' =
+    plan.state === 'cancelled' || plan.state === 'executed'
+      ? plan.state
+      : Date.parse(expiresAt) <= now
+        ? 'expired'
+        : 'open';
+  return {
+    planId: plan.planId,
+    revision: plan.revision,
+    state,
+    expiresAt,
+    changedBy:
+      plan.changedBy === null
+        ? null
+        : {
+            id: plan.changedBy,
+            displayName: plan.changedByDisplayName ?? '',
+          },
+    changedAt: measuredAtOrNull(plan.changedAt),
+  };
+}
+
+/**
+ * The import summary of a new-model validation job (slice 9b scope item 8). The mode is the job's
+ * stored action; the counts and the refusal code come from the `outputs` block of its results
+ * file. The plan exists only after a completed execution with a proposed row (ruling 4).
+ */
+function executionImportSummaryOf(
+  row: Record<string, unknown>,
+  status: JobStatus,
+  now: number,
+): JobImportSummary | null {
+  if (row['type'] !== 'deviceImportValidate') return null;
+  const outputs =
+    row['import_outputs'] == null
+      ? null
+      : (row['import_outputs'] as ExecutionImportOutputs);
+  const finished = status === 'completed' || status === 'completed-with-errors';
+  let planState: JobImportSummary['planState'] = null;
+  const proposed = outputs?.counts.proposed ?? 0;
+  if (finished && proposed > 0) {
+    const stored = row['import_plan_state'];
+    if (
+      stored === 'cancelled' ||
+      stored === 'executed' ||
+      stored === 'expired'
+    ) {
+      planState = stored;
+    } else {
+      const finishedAt = row['execution_finished_at'];
+      const expired =
+        finishedAt != null &&
+        Date.parse(measuredAt(finishedAt)) + 60 * 60 * 1000 <= now;
+      planState = expired ? 'expired' : 'open';
+    }
+  }
+  return {
+    mode: deviceImportModeSchema.parse(row['action']),
+    planState,
+    proposed,
+    rejected: outputs?.counts.rejected ?? 0,
+    refusal: outputs?.refusal?.code ?? null,
+  };
+}
+
 /** One job header row as a summary of section 2.5. A new-model row takes its own branch. */
 export function jobSummary(
   row: Record<string, unknown>,
   now: number = Date.now(),
 ): JobSummary {
   if (row['type'] !== null && row['type'] !== undefined)
-    return executionJobSummary(row);
+    return executionJobSummary(row, JOB_TYPE_READS, now);
   return pipelineJobSummary(row, now);
 }
 
@@ -753,6 +964,7 @@ function pipelineJobSummary(
     entityType: row['entity_type'],
     scope: { kind: row['scope_kind'], deviceCount },
     ...(category === undefined ? {} : { category }),
+    ...scheduleRefOf(row),
     requestedBy: {
       id: row['requested_by'],
       displayName: row['requested_by_name'],
@@ -1274,6 +1486,12 @@ export class Jobs {
         where.push(
           `${SHOWN_FINISHED_SQL}<=${add(filters.finishedTo)}::timestamptz`,
         );
+      // Ruling 11: a scheduled job without an execution stays out of the list, its matching count,
+      // and the activity panel. The predicate sits in this shared condition, so the count and the
+      // page apply the same rule.
+      where.push(
+        'NOT EXISTS(SELECT 1 FROM cc.job_schedules s0 WHERE s0.job_id=j.job_id AND NOT EXISTS(SELECT 1 FROM cc.job_executions e0 WHERE e0.job_id=j.job_id))',
+      );
       if (paged && after)
         where.push(
           `(j.created_at,j.display_id)<(${add(after.createdAt)}::timestamptz,${add(after.displayId)})`,
@@ -1307,6 +1525,7 @@ export class Jobs {
         COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
         e.purpose AS export_purpose,
         i.mode AS import_mode, i.plan_state, i.plan_expires_at, i.proposed, i.rejected, i.refusal,
+        CASE WHEN sch.schedule_id IS NULL THEN NULL ELSE cc.job_display_id('SCH',sch.display_number) END AS schedule_display_id,
         to_char(j.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at_cursor
         FROM cc.jobs j ${EXECUTION_JOIN_SQL}
         JOIN cc.application_principals p ON p.id=j.requested_by
@@ -1317,6 +1536,7 @@ export class Jobs {
         LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
         LEFT JOIN cc.device_export_jobs e ON e.job_id=j.job_id
         LEFT JOIN cc.device_import_jobs i ON i.job_id=j.job_id
+        LEFT JOIN cc.job_schedules sch ON sch.job_id=j.job_id
         WHERE ${pageQuery.where}
         ORDER BY j.created_at DESC, j.display_id DESC
         LIMIT $${pageQuery.values.length + 1}`,
@@ -1325,6 +1545,7 @@ export class Jobs {
     const page = rows.slice(0, pageSize);
     await this.attachExecutionSteps(actor, customerId, page);
     await this.attachExportPurposes(page);
+    await this.attachImportFacts(page, actor, customerId);
     // One clock read gives every row of the page one plan-expiry decision.
     const now = Date.now();
     return jobListSchema.parse({
@@ -1335,6 +1556,207 @@ export class Jobs {
           ? encodeCursor(page[page.length - 1])
           : null,
       observedAt: measuredAt(countedRow?.['observed_at']),
+    });
+  }
+
+  /**
+   * The executions of one visible job, newest first (slice 11c Ruling 9). The keyset is the
+   * execution number: `e.number < cursor`. The progress of every row follows the 10a mapping.
+   */
+  async executions(
+    session: SessionResponse,
+    customerId: string,
+    displayId: string,
+    cursor: string | undefined,
+    limit: number | undefined,
+  ): Promise<JobExecutionsPage> {
+    const actor = this.actor(session);
+    const pageSize = Math.min(Math.max(limit ?? 50, 1), 100);
+    const after = decodeExecutionNumberCursor(cursor);
+    const job = (
+      await this.rows(
+        `SELECT j.job_id, j.type,
+          to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS observed_at
+          FROM cc.jobs j
+          WHERE j.customer_id=$3 AND j.display_id=$4
+            AND cc.job_visible($1,$2,$3,j.requested_by)`,
+        [...actor, customerId, displayId],
+      )
+    )[0];
+    if (job === undefined)
+      throw new NotFoundException({ reason: 'job-not-found' });
+    const observedAt = measuredAt(job['observed_at']);
+    if (job['type'] === null || job['type'] === undefined)
+      return jobExecutionsPageSchema.parse({
+        executions: [],
+        matching: 0,
+        nextCursor: null,
+        observedAt,
+      });
+    const jobId = String(job['job_id']);
+    const countedRow = (
+      await this.rows(
+        `SELECT count(*)::int AS matching
+          FROM cc.job_executions e
+          JOIN cc.jobs j ON j.job_id=e.job_id
+          WHERE e.job_id=$4 AND j.customer_id=$3
+            AND cc.job_visible($1,$2,$3,j.requested_by)`,
+        [...actor, customerId, jobId],
+      )
+    )[0];
+    const pageValues: unknown[] = [...actor, customerId, jobId];
+    let afterSql = '';
+    if (after !== null) {
+      pageValues.push(after);
+      afterSql = ` AND e.number<$${pageValues.length}`;
+    }
+    pageValues.push(pageSize + 1);
+    const rows = await this.rows(
+      `SELECT e.execution_id, e.number, e.trigger, e.status, e.failure,
+        e.success_count, e.failure_count, e.current_step,
+        to_char(e.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at,
+        to_char(e.started_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS started_at,
+        to_char(e.finished_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS finished_at,
+        j.type, j.kind, j.target_count
+        FROM cc.job_executions e
+        JOIN cc.jobs j ON j.job_id=e.job_id
+        WHERE e.job_id=$4 AND j.customer_id=$3
+          AND cc.job_visible($1,$2,$3,j.requested_by)${afterSql}
+        ORDER BY e.number DESC
+        LIMIT $${pageValues.length}`,
+      pageValues,
+    );
+    const page = rows.slice(0, pageSize);
+    const active = page.filter(
+      (row) => !TERMINAL_EXECUTION_STATUSES.has(String(row['status'])),
+    );
+    if (active.length > 0)
+      await loadExecutionSteps(
+        (text, values) => this.rows(text, values ?? []),
+        actor,
+        customerId,
+        active,
+      );
+    const executions = page.map((row): JobExecution => {
+      const status = String(row['status']) as JobStatus;
+      const terminal = TERMINAL_EXECUTION_STATUSES.has(status);
+      const type = String(row['type']);
+      const total =
+        row['target_count'] == null ? null : Number(row['target_count']);
+      const steps = executionStepsOf(row);
+      const counts = executionProgressCounts(
+        {
+          type,
+          terminal,
+          successCount: counted(row['success_count']),
+          failureCount: counted(row['failure_count']),
+          steps,
+        },
+        this.reads,
+      );
+      return {
+        number: Number(row['number']),
+        trigger: String(row['trigger']) as JobExecution['trigger'],
+        status,
+        progress: progressOf(total, {
+          ...counts,
+          unknown: 0,
+          skipped: 0,
+          expired: 0,
+          cancelled: 0,
+        }),
+        failure: (row['failure'] as JobExecution['failure']) ?? null,
+        createdAt: measuredAt(row['created_at']),
+        startedAt: measuredAtOrNull(row['started_at']),
+        finishedAt: measuredAtOrNull(row['finished_at']),
+      };
+    });
+    return jobExecutionsPageSchema.parse({
+      executions,
+      matching: counted(countedRow?.['matching']),
+      nextCursor:
+        rows.length > pageSize && page.length > 0
+          ? String(page[page.length - 1]['number'])
+          : null,
+      observedAt,
+    });
+  }
+
+  /**
+   * The target devices of one visible job, in the order of `jobConfig.json` (slice 11c
+   * Ruling 10). The page reads the file once and attaches serial number and organization unit from
+   * the cache in one query. Full sync jobs and jobs without a devices list answer 409.
+   */
+  async targets(
+    session: SessionResponse,
+    customerId: string,
+    displayId: string,
+    cursor: string | undefined,
+    limit: number | undefined,
+  ): Promise<JobTargetsPage> {
+    const actor = this.actor(session);
+    const pageSize = Math.min(Math.max(limit ?? 50, 1), 100);
+    const start = decodeTargetCursor(cursor);
+    const job = (
+      await this.rows(
+        `SELECT j.job_id, j.type
+          FROM cc.jobs j
+          WHERE j.customer_id=$3 AND j.display_id=$4
+            AND cc.job_visible($1,$2,$3,j.requested_by)`,
+        [...actor, customerId, displayId],
+      )
+    )[0];
+    if (job === undefined)
+      throw new NotFoundException({ reason: 'job-not-found' });
+    const type = job['type'] == null ? null : String(job['type']);
+    if (type === 'deviceFullSync' || type === 'userFullSync')
+      throw new ConflictException({ reason: 'job-targets-unavailable' });
+    const jobId = String(job['job_id']);
+    let store;
+    try {
+      store = await this.store(this.location);
+    } catch (error) {
+      throw new ServiceUnavailableException(
+        { reason: 'job-store-unavailable' },
+        { cause: error },
+      );
+    }
+    const ids = await readExecutionTargets(store, jobId);
+    if (ids === null)
+      throw new ConflictException({ reason: 'job-targets-unavailable' });
+    const pageIds = ids.slice(start, start + pageSize);
+    const end = start + pageIds.length;
+    const cache = new Map<string, Record<string, unknown>>();
+    if (pageIds.length > 0) {
+      const deviceRows = await this.rows(
+        `SELECT d.device_id, d.serial_number, d.org_unit_path
+          FROM cc.devices d
+          JOIN cc.jobs j ON j.job_id=$4
+          WHERE d.customer_id=$3 AND j.customer_id=$3
+            AND cc.job_visible($1,$2,$3,j.requested_by)
+            AND d.device_id=ANY($5::text[])`,
+        [...actor, customerId, jobId, pageIds],
+      );
+      for (const device of deviceRows)
+        cache.set(String(device['device_id']), device);
+    }
+    return jobTargetsPageSchema.parse({
+      targets: pageIds.map((deviceId): JobTarget => {
+        const device = cache.get(deviceId);
+        return {
+          deviceId,
+          serialNumber:
+            device?.['serial_number'] == null
+              ? null
+              : String(device['serial_number']),
+          orgUnitPath:
+            device?.['org_unit_path'] == null
+              ? null
+              : String(device['org_unit_path']),
+        };
+      }),
+      matching: ids.length,
+      nextCursor: end < ids.length ? String(end) : null,
     });
   }
 
@@ -1408,6 +1830,7 @@ export class Jobs {
     if (row !== undefined) {
       await this.attachExecutionSteps(this.actor(session), customerId, [row]);
       await this.attachExportPurposes([row]);
+      await this.attachImportFacts([row], this.actor(session), customerId);
     }
     return row;
   }
@@ -1469,13 +1892,17 @@ export class Jobs {
       executed ? this.planJobs(job['job_id']) : Promise.resolve(null),
       executed ? this.executionCounts(job['job_id']) : Promise.resolve(null),
     ]);
+    const category =
+      job['type'] === 'userSchemaChange'
+        ? await this.executionCategoryDetail(job, query)
+        : categoryDetailOf(job, query);
     return jobDetailSchema.parse({
       ...(executionJob
         ? executionJobSummary(job, this.reads)
         : pipelineJobSummary(job, now)),
       // The category result table of a category job (card J4). It stays absent for another kind,
       // so the page of a caller of another kind changes no answer.
-      category: categoryDetailOf(job, query),
+      category,
       confirmedBy:
         job['confirmed_by'] == null
           ? null
@@ -1504,7 +1931,10 @@ export class Jobs {
           ? await this.executionDeprovisionReason(job)
           : null
         : (job['deprovision_reason'] ?? null),
-      targetOrgUnitPaths: job['target_org_unit_paths'] ?? null,
+      targetOrgUnitPaths:
+        job['type'] === 'userSchemaChange'
+          ? null
+          : (job['target_org_unit_paths'] ?? null),
       // The file of an export job (design sections 1 and 6). A Sheet keeps a null size and expiry,
       // and its link comes from the stored spreadsheet ID alone. A new-model export reads the
       // outputs of results.json (ruling 6).
@@ -1527,37 +1957,41 @@ export class Jobs {
                   ? null
                   : `https://docs.google.com/spreadsheets/d/${String(job['spreadsheet_id'])}/edit`,
             },
-      // The source of a validation job (design sections 1 and 7). A Drive source names its type,
-      // and a Sheet adds the title of its chosen tab.
+      // The source of a validation job (design sections 1 and 7). A new-model job reads jobConfig
+      // and the outputs (review R4); an old-model job keeps its detail columns.
       importSource:
-        job['source_name'] == null
-          ? null
-          : {
-              name: job['source_name'],
-              sourceType: job['source_type'],
-              sizeBytes: counted(job['source_size_bytes']),
-              rowsRead: counted(job['rows_read']),
-              candidateRows: counted(job['candidate_rows']),
-              tabTitle: (job['source_tab_title'] as string | null) ?? null,
-              refusalText: (job['refusal_text'] as string | null) ?? null,
-            },
+        job['type'] === 'deviceImportValidate'
+          ? executionImportSourceOf(job)
+          : job['source_name'] == null
+            ? null
+            : {
+                name: job['source_name'],
+                sourceType: job['source_type'],
+                sizeBytes: counted(job['source_size_bytes']),
+                rowsRead: counted(job['rows_read']),
+                candidateRows: counted(job['candidate_rows']),
+                tabTitle: (job['source_tab_title'] as string | null) ?? null,
+                refusalText: (job['refusal_text'] as string | null) ?? null,
+              },
       plan:
-        job['plan_id'] == null || planState === null
-          ? null
-          : {
-              planId: job['plan_id'],
-              revision: Number(job['plan_revision']),
-              state: planState,
-              expiresAt: measuredAt(job['plan_expires_at']),
-              changedBy:
-                job['plan_changed_by'] == null
-                  ? null
-                  : {
-                      id: job['plan_changed_by'],
-                      displayName: job['plan_changed_by_name'],
-                    },
-              changedAt: measuredAtOrNull(job['plan_changed_at']),
-            },
+        job['type'] === 'deviceImportValidate'
+          ? executionImportPlanOf(job, now)
+          : job['plan_id'] == null || planState === null
+            ? null
+            : {
+                planId: job['plan_id'],
+                revision: Number(job['plan_revision']),
+                state: planState,
+                expiresAt: measuredAt(job['plan_expires_at']),
+                changedBy:
+                  job['plan_changed_by'] == null
+                    ? null
+                    : {
+                        id: job['plan_changed_by'],
+                        displayName: job['plan_changed_by_name'],
+                      },
+                changedAt: measuredAtOrNull(job['plan_changed_at']),
+              },
       importDisplayId: job['import_display_id'] ?? null,
       planJobs:
         planJobs === null ? null : planJobs.map((row) => jobSummary(row, now)),
@@ -1630,6 +2064,65 @@ export class Jobs {
   }
 
   /**
+   * Attach the source type and terminal outputs of each new-model validation row of one answer
+   * (slice 9b scope item 8). The list, the header, and the activity panel call it before they map
+   * a row. A storage fault leaves the import facts absent, because the answers still open.
+   */
+  async attachImportFacts(
+    rows: Record<string, unknown>[],
+    actor?: [string, number],
+    customerId?: string,
+  ): Promise<void> {
+    const imports = rows.filter(
+      (row) => row['type'] === 'deviceImportValidate',
+    );
+    if (imports.length === 0) return;
+    try {
+      await loadExecutionImportFacts(await this.store(this.location), rows);
+    } catch {
+      // A row without import facts keeps the zero summary in this answer.
+    }
+    if (!actor || !customerId) return;
+    for (const row of imports) {
+      const displayId = row['display_id'];
+      if (typeof displayId !== 'string') continue;
+      try {
+        const result = (
+          await this.rows('SELECT cc.read_import_job($1,$2,$3,$4) AS result', [
+            actor[0],
+            actor[1],
+            customerId,
+            displayId,
+          ])
+        )[0]?.['result'] as { plan?: unknown } | null | undefined;
+        const outputs = row['import_outputs'] as
+          | ExecutionImportOutputs
+          | null
+          | undefined;
+        const plan = result?.plan;
+        const planState =
+          plan !== null &&
+          typeof plan === 'object' &&
+          'state' in plan &&
+          typeof (plan as { state?: unknown }).state === 'string'
+            ? (plan as { state: string }).state
+            : null;
+        if (
+          planState !== null &&
+          outputs !== null &&
+          outputs !== undefined &&
+          outputs.counts.proposed > 0
+        ) {
+          row['import_plan_state'] = planState;
+          if (row['type'] === 'deviceImportValidate') row['import_plan'] = plan;
+        }
+      } catch {
+        // A row without a plan state keeps the plan absent in this answer.
+      }
+    }
+  }
+
+  /**
    * The Deprovision reason of one new-model job, from the `options` block of its
    * `jobConfig.json` (eng-lead ruling E1). Only a typed `deprovision` detail calls this read. The
    * list, the header, the filters, and the activity panel read no file. A failed store or read
@@ -1650,6 +2143,223 @@ export class Jobs {
     }
   }
 
+  /** The category block of a typed CAT job from jobConfig options; a fault answers 503. */
+  private async executionCategoryDetail(
+    job: Record<string, unknown>,
+    query: unknown,
+  ): Promise<JobCategoryDetail | undefined> {
+    try {
+      const { options, beforeFieldTypes } = await readUserCategoryJobConfig(
+        await this.store(this.location),
+        String(job['job_id']),
+      );
+      const bodyFieldTypes = new Map<string, string>();
+      const bodyFields = options.body?.['fields'];
+      if (Array.isArray(bodyFields)) {
+        for (const field of bodyFields) {
+          if (typeof field !== 'object' || field === null) continue;
+          const record = field as Record<string, unknown>;
+          if (
+            typeof record['fieldName'] === 'string' &&
+            typeof record['fieldType'] === 'string'
+          )
+            bodyFieldTypes.set(record['fieldName'], record['fieldType']);
+        }
+      }
+      const storedTypes = (fieldName: string): string | undefined =>
+        Object.hasOwn(options.fieldTypes, fieldName)
+          ? options.fieldTypes[fieldName]
+          : undefined;
+      const types = options.changes.map((change) => {
+        const record =
+          typeof change === 'object' && change !== null
+            ? (change as Record<string, unknown>)
+            : {};
+        const fieldName = String(record['fieldName'] ?? '');
+        const changeKind = String(record['change'] ?? '');
+        return {
+          fieldName,
+          fieldType:
+            changeKind === 'removed'
+              ? (beforeFieldTypes.get(fieldName) ?? storedTypes(fieldName))
+              : (bodyFieldTypes.get(fieldName) ?? storedTypes(fieldName)),
+        };
+      });
+      return categoryDetailOf(
+        {
+          plan_changes: options.changes,
+          plan_scope_name: options.scopeName,
+          status: String(job['execution_status'] ?? 'accepted'),
+          plan_body: options.body,
+          plan_field_types: types,
+          plan_previous_name: options.previousName,
+        },
+        query,
+      );
+    } catch (error) {
+      if (
+        error instanceof BadRequestException ||
+        error instanceof ServiceUnavailableException
+      )
+        throw error;
+      throw new ServiceUnavailableException(
+        { reason: 'job-store-unavailable' },
+        { cause: error },
+      );
+    }
+  }
+
+  /**
+   * The value rows of a typed UAT job from its files, with the user name and display name of the
+   * database. The header read came first. PostgreSQL orders the rows and applies the cursor with
+   * its own collation, as the old reader does. A failed store or read answers 503
+   * `job-store-unavailable`.
+   */
+  private async executionAttributeRows(
+    job: Record<string, unknown>,
+    customerId: string,
+    view: JobAttributeRowView,
+    after: { ordinal: number; schemaName: string; fieldName: string } | null,
+    pageSize: number,
+  ): Promise<JobAttributeRowsPage> {
+    const jobId = String(job['job_id']);
+    const executionId =
+      job['execution_id'] == null ? null : String(job['execution_id']);
+    const targetCount =
+      job['target_count'] == null ? 0 : Number(job['target_count']);
+    let store: JobFileStore;
+    let config: UserAttributeJobConfig;
+    let outcomes: UserAttributeJobOutcomes;
+    try {
+      store = await this.store(this.location);
+      config = await readUserAttributeJobConfig(store, jobId);
+      outcomes = await readUserAttributeJobOutcomes(store, {
+        jobId,
+        executionId,
+        targetCount,
+        config,
+      });
+    } catch (error) {
+      if (error instanceof ServiceUnavailableException) throw error;
+      throw new ServiceUnavailableException(
+        { reason: 'job-store-unavailable' },
+        { cause: error },
+      );
+    }
+    const totals = {
+      all: counted(config.rowCount),
+      failed: counted(outcomes.failed),
+    };
+    if (executionId === null || targetCount <= 0)
+      return jobAttributeRowsPageSchema.parse({
+        rows: [],
+        totals,
+        nextCursor: null,
+      });
+    const batchCount = outcomes.byBatch.length;
+    const startBatch =
+      after === null
+        ? 0
+        : Math.min(Math.floor(after.ordinal / config.batchSize), batchCount);
+    const pageRows: Record<string, unknown>[] = [];
+    for (
+      let batch = startBatch;
+      batch < batchCount && pageRows.length <= pageSize;
+      batch += 1
+    ) {
+      let batchRows: UserAttributeFileRow[];
+      try {
+        if (!(await hasUserAttributeBatch(store, jobId, executionId, batch)))
+          continue;
+        batchRows = await readUserAttributeBatchRows(
+          store,
+          jobId,
+          executionId,
+          batch,
+          config.batchSize,
+        );
+      } catch (error) {
+        if (error instanceof ServiceUnavailableException) throw error;
+        throw new ServiceUnavailableException(
+          { reason: 'job-store-unavailable' },
+          { cause: error },
+        );
+      }
+      const outcomeMap = outcomes.byBatch[batch] ?? null;
+      const candidates: {
+        row: UserAttributeFileRow;
+        outcome: UserAttributeOutcome;
+      }[] = [];
+      for (const row of batchRows) {
+        const outcome = userAttributeOutcome(outcomeMap, row.userId);
+        if (view === 'failed' && outcome.outcome !== 'failed') continue;
+        candidates.push({ row, outcome });
+      }
+      if (candidates.length === 0) continue;
+      const details = await this.rows(
+        `SELECT p.i::int AS input_index, u.full_name AS user_name,
+          COALESCE(
+            (SELECT f->>'displayName' FROM jsonb_array_elements(c.fields) f
+              WHERE f->>'fieldName'=p.field_name LIMIT 1),
+            p.field_name
+          ) AS display_name
+        FROM unnest($2::int[],$3::text[],$4::text[],$5::text[])
+          WITH ORDINALITY AS p(ordinal,user_id,schema_name,field_name,i)
+        LEFT JOIN cc.users u ON u.customer_id=$1 AND u.user_id=p.user_id
+        LEFT JOIN cc.user_attribute_categories c
+          ON c.customer_id=$1 AND c.schema_name=p.schema_name
+        WHERE $6::integer IS NULL OR
+          (p.ordinal,p.schema_name,p.field_name)>($6::integer,$7::text,$8::text)
+        ORDER BY p.ordinal, p.schema_name, p.field_name
+        LIMIT $9`,
+        [
+          customerId,
+          candidates.map(({ row }) => row.ordinal),
+          candidates.map(({ row }) => row.userId),
+          candidates.map(({ row }) => row.schemaName),
+          candidates.map(({ row }) => row.fieldName),
+          after?.ordinal ?? null,
+          after?.schemaName ?? null,
+          after?.fieldName ?? null,
+          pageSize + 1 - pageRows.length,
+        ],
+      );
+      for (const detail of details) {
+        const candidate = candidates[Number(detail['input_index']) - 1];
+        if (candidate === undefined)
+          throw new ServiceUnavailableException({
+            reason: 'job-store-unavailable',
+          });
+        const { row, outcome } = candidate;
+        pageRows.push({
+          ordinal: row.ordinal,
+          operation: row.ordinal + 1,
+          user_id: row.userId,
+          primary_email: row.primaryEmail,
+          schema_name: row.schemaName,
+          field_name: row.fieldName,
+          current_value: row.before,
+          requested_value: row.requested,
+          outcome: outcome.outcome,
+          failure: outcome.failure,
+          google_reason: outcome.googleReason,
+          user_name: detail['user_name'] ?? null,
+          display_name: detail['display_name'] ?? row.fieldName,
+        });
+        if (pageRows.length > pageSize) break;
+      }
+    }
+    const page = pageRows.slice(0, pageSize);
+    return jobAttributeRowsPageSchema.parse({
+      rows: page.map((row) => attributeRow(row)),
+      totals,
+      nextCursor:
+        pageRows.length > pageSize && page.length > 0
+          ? attributeRowCursor(page[page.length - 1]!)
+          : null,
+    });
+  }
+
   /**
    * The value result rows of a value job (card J4, UM state 10). One row for each user and
    * attribute, with the totals of both views on every page. The read applies the job visibility of
@@ -1668,6 +2378,14 @@ export class Jobs {
     if (!job) throw new NotFoundException({ reason: 'job-not-found' });
     const pageSize = Math.min(Math.max(limit ?? 100, 1), 1000);
     const after = decodeAttributeRowCursor(cursor);
+    if (job['type'] === 'userAttributeUpdate')
+      return await this.executionAttributeRows(
+        job,
+        customerId,
+        view,
+        after,
+        pageSize,
+      );
     const values = [...this.actor(session), customerId, displayId];
     const totals = (
       await this.rows(
