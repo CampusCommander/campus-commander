@@ -224,19 +224,19 @@ export async function startKestraFixture({
     ).status,
     401,
   );
-  const workerPort = Number(
-    docker('port', workerName, '3001/tcp').split(':').at(-1),
-  );
-  let workerOrigin = `http://127.0.0.1:${workerPort}`;
+  // The published host port can change at each container start, so read it each time.
+  const workerOrigin = () =>
+    `http://127.0.0.1:${Number(
+      docker('port', workerName, '3001/tcp').split(':').at(-1),
+    )}`;
   const rotateWorker = async (replacement) => {
     await writeFile(join(directory, 'secrets/worker-dispatch'), replacement, {
       mode: 0o600,
     });
     docker('restart', workerName);
-    workerOrigin = `http://127.0.0.1:${Number(docker('port', workerName, '3001/tcp').split(':').at(-1))}`;
     for (let attempt = 0; attempt < 100; attempt++) {
       try {
-        if ((await fetch(`${workerOrigin}/health/live`)).ok) return;
+        if ((await fetch(`${workerOrigin()}/health/live`)).ok) return;
       } catch {
         /* Await worker restart. */
       }
@@ -261,11 +261,10 @@ export async function startKestraFixture({
   const restartWorker = async (environment = {}) => {
     docker('rm', '-f', workerName);
     startWorker(workerName, environment);
-    workerOrigin = `http://127.0.0.1:${Number(docker('port', workerName, '3001/tcp').split(':').at(-1))}`;
     for (let attempt = 0; attempt < 200; attempt++) {
       if (stopped?.()) break;
       try {
-        if ((await fetch(`${workerOrigin}/health/live`)).ok) return;
+        if ((await fetch(`${workerOrigin()}/health/live`)).ok) return;
       } catch {
         /* Await the worker restart. */
       }
@@ -281,7 +280,7 @@ export async function startKestraFixture({
     origin,
     authorization,
     get workerOrigin() {
-      return workerOrigin;
+      return workerOrigin();
     },
     async startWorkerReplica() {
       const name = `${workerName}-replica`;
@@ -297,6 +296,12 @@ export async function startKestraFixture({
         await delay(100);
       }
       assert.fail('The second worker did not start.');
+    },
+    async workerAuthorization() {
+      const token = (
+        await readFile(join(directory, 'secrets/worker-dispatch'), 'utf8')
+      ).trim();
+      return `Bearer ${token}`;
     },
     rotateWorker,
     rotateKestraDispatch,

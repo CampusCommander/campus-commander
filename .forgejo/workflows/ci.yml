@@ -155,6 +155,12 @@ jobs:
         env:
           NX_NO_CLOUD: 'true'
 
+      - name: Admin SDK mock integration
+        run: mkdir -p "$HOME/.cache/forgejo-ci" && flock -w 2400 "$HOME/.cache/forgejo-ci/application-integration.lock" npm exec nx run api-e2e:admin-sdk-mock-integration
+        env:
+          NX_NO_CLOUD: 'true'
+          CC_Q1_ATTACKS: '1'
+
       - name: Save evidence
         if: always()
         run: |
