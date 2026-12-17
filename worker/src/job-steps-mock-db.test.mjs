@@ -9,7 +9,7 @@
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -2404,3 +2404,101 @@ async function createCommandJob(over = {}) {
     identity: { customerId, jobId, correlationId },
   };
 }
+
+/** RFC 4122 version 5 over the DNS namespace: the derived ID of one follow-up job. */
+function derivedFollowUpId(executionId, type) {
+  const namespace = Buffer.from('6ba7b8109dad11d180b400c04fd430c8', 'hex');
+  const bytes = createHash('sha1')
+    .update(namespace)
+    .update(`${executionId}:${type}`)
+    .digest();
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x50;
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+  const hex = bytes.subarray(0, 16).toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+test(
+  'G6 and G7: the followUps hook creates one derived full sync of each type and a replay adds none',
+  { timeout: 180_000 },
+  async () => {
+    await migrator.query(
+      `INSERT INTO cc.application_grants(principal_id,action,scope)
+       VALUES($1,'devices:read',$2),($1,'users:read',$2)`,
+      [principal, '{"kind":"platform"}'],
+    );
+    try {
+      const job = await createJob({
+        items: [echoItem(1)],
+        batchSize: 1,
+        definition: (base) => ({
+          ...base,
+          followUps: async () => [
+            { type: 'deviceFullSync' },
+            { type: 'userFullSync' },
+          ],
+        }),
+      });
+      const begun = await beginJob(job);
+      const { executionId } = begun;
+      assert.equal((await splitJob(job, executionId)).status, 200);
+      await runBatches(job, executionId, [0]);
+      const first = await finalizeJob(job, executionId);
+      assert.equal(first.status, 200, JSON.stringify(first.body));
+      assert.equal(first.body.status, 'completed');
+      const deviceId = derivedFollowUpId(executionId, 'deviceFullSync');
+      const userId = derivedFollowUpId(executionId, 'userFullSync');
+      assert.deepEqual(first.body.followUpJobIds, [deviceId, userId]);
+      const rows = (
+        await migrator.query(
+          `SELECT job_id::text AS "jobId",type,customer_id AS "customerId",
+             requested_by::text AS "requestedBy",correlation_id::text AS "correlationId"
+           FROM cc.jobs WHERE job_id=ANY($1::uuid[]) ORDER BY type`,
+          [[deviceId, userId]],
+        )
+      ).rows;
+      assert.deepEqual(rows, [
+        {
+          jobId: deviceId,
+          type: 'deviceFullSync',
+          customerId,
+          requestedBy: principal,
+          correlationId: job.correlationId,
+        },
+        {
+          jobId: userId,
+          type: 'userFullSync',
+          customerId,
+          requestedBy: principal,
+          correlationId: job.correlationId,
+        },
+      ]);
+      for (const [type, id] of [
+        ['deviceFullSync', deviceId],
+        ['userFullSync', userId],
+      ]) {
+        const config = await store.readJson(`${id}/jobConfig.json`, 1_000_000);
+        assert.equal(config.type, type);
+        assert.deepEqual(config.options, {});
+        assert.deepEqual(config.data, {});
+        assert.equal(config.jobId, id);
+        assert.equal(config.customerId, customerId);
+        assert.equal(config.correlationId, job.correlationId);
+      }
+      const second = await finalizeJob(job, executionId);
+      assert.equal(second.status, 200, JSON.stringify(second.body));
+      assert.deepEqual(second.body, first.body);
+      const count = await one(
+        `SELECT count(*)::int AS "count" FROM cc.jobs
+         WHERE customer_id=$1 AND type IN ('deviceFullSync','userFullSync')`,
+        [customerId],
+      );
+      assert.equal(count.count, 2);
+    } finally {
+      await migrator.query(
+        `DELETE FROM cc.application_grants WHERE principal_id=$1`,
+        [principal],
+      );
+    }
+  },
+);

@@ -10,7 +10,6 @@ import { GOOGLE_SETUP_SCOPES } from '../libs/application-contracts/src/lib/googl
 import { qualifyDeviceWritesOnMock } from './device-write-mock.mjs';
 import {
   DEVICE_WRITE_ACCESS_DENIED_MESSAGE,
-  DEVICE_ORG_UNIT_TREE_DENIED_MESSAGE,
   deviceOrgUnitTreeMessage,
   deviceWriteAccessMessage,
 } from '../libs/application-contracts/src/lib/device-write-access-message.ts';
@@ -416,15 +415,29 @@ async function runAdminSdkMockIntegration({
 
   const counts = await mock.counts();
   assert.equal(state.deviceCount, counts.devices);
-  // S1-B2 O10: the full device sync refreshed the hierarchy through the lease wrapper.
-  const hierarchy = async () =>
-    (
+  // S1-B2 O10 (slice 7c1): the full sync no longer writes the hierarchy. The manual refresh
+  // route starts `orgUnitSync` through the job model and waits for its execution, so the next
+  // table read holds the row the device and user sync checks inspect.
+  const hierarchy = async () => {
+    const refreshed = await call('/api/access/org-units/refresh', {
+      method: 'POST',
+      headers: headers(),
+      body: {},
+    });
+    assert.equal(refreshed.status, 200, refreshed.text);
+    assert.equal(
+      JSON.parse(refreshed.text).state,
+      'granted',
+      'The orgUnitSync refresh did not complete.',
+    );
+    return (
       await migrator.query(
         `SELECT unit_count,failure,refreshed_at::text AS refreshed_at
          FROM cc.org_unit_hierarchy WHERE customer_id=$1`,
         [mock.customerId],
       )
     ).rows[0];
+  };
   const deviceHierarchy = await hierarchy();
   assert.equal(
     deviceHierarchy.unit_count,
@@ -1801,11 +1814,22 @@ async function runAdminSdkMockIntegration({
   {
     const orgUnitScope =
       'https://www.googleapis.com/auth/admin.directory.orgunit.readonly';
+    const refreshTree = async () => {
+      const refreshed = await call('/api/access/org-units/refresh', {
+        method: 'POST',
+        headers: headers(),
+        body: {},
+      });
+      assert.equal(refreshed.status, 200, refreshed.text);
+      return JSON.parse(refreshed.text);
+    };
     const tree = async () => {
       const response = await call('/api/devices/updates/org-units');
       assert.equal(response.status, 200, response.text);
       return JSON.parse(response.text);
     };
+    const firstRefresh = await refreshTree();
+    assert.equal(firstRefresh.state, 'granted', JSON.stringify(firstRefresh));
     const grantedTree = await tree();
     assert.equal(grantedTree.state, 'granted', JSON.stringify(grantedTree));
     assert.equal(grantedTree.scope, orgUnitScope);
@@ -1844,23 +1868,34 @@ async function runAdminSdkMockIntegration({
       'The answer carries no credential envelope.',
     );
 
-    // Removing the OU scope denies the tree with its scope-named message.
+    // Removing the OU scope denies the refresh answer.
     await addFault({
       kind: 'remove-scope',
       clientId: mock.key.client_id,
       scope: orgUnitScope,
     });
-    const deniedTree = await tree();
-    assert.equal(deniedTree.state, 'denied', JSON.stringify(deniedTree));
-    assert.equal(deniedTree.failure, 'delegation-not-authorized');
-    assert.equal(deniedTree.scope, orgUnitScope);
-    assert.equal(deniedTree.orgUnits, null);
+    const deniedRefresh = await refreshTree();
+    assert.equal(deniedRefresh.state, 'denied', JSON.stringify(deniedRefresh));
     assert.equal(
-      deviceOrgUnitTreeMessage(deniedTree),
-      DEVICE_ORG_UNIT_TREE_DENIED_MESSAGE,
-      'The denied answer carries the exact scope-named message.',
+      deniedRefresh.hierarchy.failure,
+      'delegation-not-authorized',
+      'The denied refresh carries delegation-not-authorized.',
     );
+    assert.equal(deniedRefresh.units.length, grantedTree.orgUnits.length);
+    // Ruling 8: a stored tree still answers granted; the denied state is on the refresh answer.
+    const cachedTree = await tree();
+    assert.equal(cachedTree.state, 'granted', JSON.stringify(cachedTree));
+    assert.equal(cachedTree.failure, null);
+    assert.equal(cachedTree.orgUnits.length, grantedTree.orgUnits.length);
+    assert.equal(deviceOrgUnitTreeMessage(cachedTree), null);
     await clearFaults();
+    const restoredRefresh = await refreshTree();
+    assert.equal(
+      restoredRefresh.state,
+      'granted',
+      'Clearing the scope fault grants the tree again.',
+    );
+    assert.equal(restoredRefresh.hierarchy.failure, null);
     const restoredTree = await tree();
     assert.equal(
       restoredTree.state,

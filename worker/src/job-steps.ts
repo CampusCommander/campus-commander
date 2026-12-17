@@ -3,7 +3,7 @@ import {
   JOB_RESULTS_MAX_BYTES,
   jobFailureSchema,
 } from '@campus/application-contracts';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   JobFileExistsError,
   JobFileNotFoundError,
@@ -21,6 +21,7 @@ import type {
   JobCacheStep,
   JobExternalStep,
   JobFinishedContext,
+  JobFollowUp,
   JobItem,
   JobItemValue,
   JobListItemPage,
@@ -57,6 +58,52 @@ export type JobBatchedStepName = Exclude<JobStepName, 'split' | 'finalize'>;
  * A file above the cap answers 503 and the batch retries, as a storage fault does.
  */
 const maximumJobConfigBytes = JOB_BATCH_INPUT_MAX_BYTES;
+
+/**
+ * The name-based UUID of one follow-up job (slice 7c1 Ruling 7): RFC 4122 version 5 over the
+ * execution ID and the type. A repeated `finalize` derives the same ID and finds the existing row.
+ */
+const followUpNamespace = Buffer.from(
+  '6ba7b8109dad11d180b400c04fd430c8',
+  'hex',
+);
+function followUpJobId(executionId: string, type: string): string {
+  const bytes = createHash('sha1')
+    .update(followUpNamespace)
+    .update(`${executionId}:${type}`)
+    .digest();
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x50;
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+  const hex = bytes.subarray(0, 16).toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+/** The full sync types enter through their admission wrapper, as in `JobStart` (slice 7b). */
+const fullSyncFollowUpTypes = new Set(['deviceFullSync', 'userFullSync']);
+const definitiveFollowUpRefusalDetails = new Set([
+  'permission-changed',
+  'connection-changed',
+  'job-type-unavailable',
+  'domain-scope-required',
+  'device-sync-running',
+  'user-sync-running',
+]);
+/**
+ * True only when the admission function refused the follow-up before any row insert. Any other
+ * create error can hide an accepted row, so the caller reconciles its deterministic job ID
+ * (review round 1, R2).
+ */
+function isDefinitiveFollowUpRefusal(error: unknown): boolean {
+  if (!isRecord(error)) return false;
+  const code = error['code'];
+  if (code === '22023' || code === '42501') return true;
+  if (code === 'P0001' || code === undefined) {
+    const detail = error['detail'];
+    return (
+      typeof detail === 'string' && definitiveFollowUpRefusalDetails.has(detail)
+    );
+  }
+  return false;
+}
 /**
  * The batch-file cap. Review round 2 R4b: the whole-job input bound admits a jobConfig whose
  * escaping expands past 64 MiB, and one batch of that file is still smaller than the whole file.
@@ -169,6 +216,8 @@ export interface JobStepFinalizeAnswer {
   readonly status: string;
   readonly successCount: number;
   readonly failureCount: number;
+  /** The follow-up job IDs that the type's `followUps` hook named (slice 7c1 Ruling 7). */
+  readonly followUpJobIds?: string[];
 }
 
 /** The answer of a step without batches. Every outcome answers 200 (eng-lead ruling 3). */
@@ -404,7 +453,6 @@ export class JobStepFrame implements JobStepRunner {
     const config = await this.jobConfig(job);
     const definition = this.definition(config.type);
     const dataStep = definition.steps[0];
-    if (dataStep === undefined) throw new JobStepError(409, 'step-unknown');
     const head = definition.head ?? [];
     const tail = definition.tail ?? [];
     const after = afterSteps(definition, config.options);
@@ -419,23 +467,28 @@ export class JobStepFrame implements JobStepRunner {
     ])
       if (!definition.handlers[step])
         throw new JobStepError(409, 'step-unknown');
-    const plan = definition.plan
-      ? await definition.plan({
-          jobId: request.jobId,
-          executionId: request.executionId,
-          customerId: request.customerId,
-          correlationId: request.correlationId,
-          batchSize: config.batchSize,
-          options: config.options,
-          data: config.data,
-          store: this.options.store,
-          signal: this.neverAborted,
-          log: (message) => this.log(request, message),
-        })
-      : defaultPlan(this.items(config, definition), config.batchSize);
+    // A type without a batched step (slice 7c1 Scope item 1) plans no batch. Its head and tail
+    // steps run around the empty batch list.
+    const plan: JobBatchPlan =
+      dataStep === undefined
+        ? { counts: [] }
+        : definition.plan
+          ? await definition.plan({
+              jobId: request.jobId,
+              executionId: request.executionId,
+              customerId: request.customerId,
+              correlationId: request.correlationId,
+              batchSize: config.batchSize,
+              options: config.options,
+              data: config.data,
+              store: this.options.store,
+              signal: this.neverAborted,
+              log: (message) => this.log(request, message),
+            })
+          : defaultPlan(this.items(config, definition), config.batchSize);
     // A plan that reads its own files writes none: the batch step reads the page file itself.
     if (plan.groups) {
-      if (definition.dataKey === undefined)
+      if (definition.dataKey === undefined || dataStep === undefined)
         throw new JobStepError(409, 'job-config-mismatch');
       await this.writeBatches(
         request.jobId,
@@ -1448,6 +1501,7 @@ export class JobStepFrame implements JobStepRunner {
     return {
       success: applied.success,
       failure: [...input.failure, ...applied.failure],
+      ...(applied.meta === undefined ? {} : { meta: applied.meta }),
     };
   }
 
@@ -1818,11 +1872,14 @@ export class JobStepFrame implements JobStepRunner {
     const config = await this.jobConfig(job);
     const definition = this.definition(config.type);
     const dataStep = definition.steps[0];
-    if (dataStep === undefined) throw new JobStepError(409, 'step-unknown');
     const items = this.items(config, definition);
-    const dataView = execution.steps.find((step) => step.name === dataStep);
+    const dataView =
+      dataStep === undefined
+        ? undefined
+        : execution.steps.find((step) => step.name === dataStep);
     const dataCount =
-      dataView?.batchCount ?? Math.ceil(items.length / config.batchSize);
+      dataView?.batchCount ??
+      (dataStep === undefined ? 0 : Math.ceil(items.length / config.batchSize));
     const resultView = execution.steps.find(
       (step) => step.name === definition.resultStep,
     );
@@ -1857,6 +1914,8 @@ export class JobStepFrame implements JobStepRunner {
       // Review round 1, R8. An earlier finalize can write results.json and fail its summary. The
       // call that completes the summary runs the finish hook, including this recovery path, and an
       // ordinary replay of a final execution runs none. A hook failure changes no answer.
+      let followCompleted = 0;
+      let followFailed = 0;
       if (summary.finalized) {
         const counts =
           request.failed === true
@@ -1869,6 +1928,8 @@ export class JobStepFrame implements JobStepRunner {
                 execution.cancelRequested,
               )
             : await this.resultCounts(request, definition, resultCount);
+        followCompleted = counts.completedBatches;
+        followFailed = counts.failedBatches;
         await this.finishHook(
           request,
           job,
@@ -1879,10 +1940,20 @@ export class JobStepFrame implements JobStepRunner {
           counts.failedBatches,
         );
       }
+      const followUps = await this.runFollowUps(
+        request,
+        job,
+        definition,
+        file,
+        dataCount,
+        followCompleted,
+        followFailed,
+      );
       return {
         status: file.status,
         successCount: file.success.length,
         failureCount: file.failure.length,
+        ...(followUps === undefined ? {} : { followUpJobIds: followUps }),
       };
     }
     let arrays: JobStepArrays;
@@ -2041,10 +2112,20 @@ export class JobStepFrame implements JobStepRunner {
         completedBatches,
         failedBatches,
       );
+    const followUps = await this.runFollowUps(
+      request,
+      job,
+      definition,
+      file,
+      dataCount,
+      completedBatches,
+      failedBatches,
+    );
     return {
       status: file.status,
       successCount: file.success.length,
       failureCount: file.failure.length,
+      ...(followUps === undefined ? {} : { followUpJobIds: followUps }),
     };
   }
 
@@ -2157,6 +2238,290 @@ export class JobStepFrame implements JobStepRunner {
         `finish-event-refused cause=${systemCode(error) ?? (error instanceof Error ? error.name : 'unknown')}`,
       );
     }
+  }
+
+  /**
+   * The optional follow-up jobs of a type (slice 7c1 Ruling 7). The hook names the jobs after
+   * results.json; each job ID derives from the execution ID and the type, so a repeated finalize
+   * finds the existing row and creates no second job. A definitive admission refusal skips an
+   * absent child; an accepted child that already exists is reconciled and its config verified or
+   * repaired (review round 2, R2). Hook faults, unresolved reads, config faults, and config
+   * mismatches propagate so Kestra retries without changing the parent's stored terminal result.
+   * The errors branch (`failed: true`) answers no follow-up.
+   */
+  private async runFollowUps(
+    request: JobStepFinalizeRequest,
+    job: JobRow,
+    definition: JobTypeDefinition,
+    file: ResultsFile,
+    batchCount: number,
+    completedBatches: number,
+    failedBatches: number,
+  ): Promise<string[] | undefined> {
+    if (definition.followUps === undefined) return undefined;
+    if (request.failed === true) return [];
+    let named: readonly JobFollowUp[];
+    try {
+      named = await definition.followUps({
+        jobId: request.jobId,
+        executionId: request.executionId,
+        customerId: request.customerId,
+        correlationId: request.correlationId,
+        status: file.status,
+        batchCount,
+        completedBatches,
+        failedBatches,
+        createdAt: job.createdAt ?? file.finishedAt,
+        finishedAt: file.finishedAt,
+        success: file.success,
+        failure: file.failure,
+        store: this.options.store,
+        log: (message) => this.log(request, message),
+      });
+    } catch (error) {
+      this.log(
+        request,
+        `follow-up hook failed cause=${systemCode(error) ?? (error instanceof Error ? error.name : 'unknown')}`,
+      );
+      throw error;
+    }
+    if (!Array.isArray(named)) return [];
+    const ids: string[] = [];
+    for (const followUp of named) {
+      if (
+        !isRecord(followUp) ||
+        typeof followUp.type !== 'string' ||
+        followUp.type.length === 0 ||
+        (followUp.options !== undefined && !isRecord(followUp.options)) ||
+        (followUp.data !== undefined && !isRecord(followUp.data))
+      ) {
+        this.log(request, 'follow-up named invalid');
+        continue;
+      }
+      const namedFollowUp = followUp as unknown as JobFollowUp;
+      const type = namedFollowUp.type;
+      const jobId = followUpJobId(request.executionId, type);
+      try {
+        const existing = await this.followUpRow(jobId, request.customerId);
+        if (existing !== null) {
+          if (existing.type !== type) {
+            this.log(request, `follow-up existing type-mismatch type=${type}`);
+            continue;
+          }
+          await this.writeFollowUpConfig(
+            namedFollowUp,
+            request.customerId,
+            jobId,
+            existing.createdAt,
+            existing.batchSize,
+            existing.requestedBy,
+            existing.correlationId,
+          );
+          ids.push(jobId);
+          continue;
+        }
+        const origin = await this.followUpOrigin(job.jobId, request.customerId);
+        if (origin === null) {
+          this.log(request, `follow-up requester unavailable type=${type}`);
+          continue;
+        }
+        let created: Record<string, unknown>;
+        try {
+          created = fullSyncFollowUpTypes.has(type)
+            ? await this.state('cc.create_full_sync_job', [
+                origin.actor,
+                origin.version,
+                request.customerId,
+                jobId,
+                type,
+                'job_execution',
+                request.correlationId,
+                null,
+              ])
+            : await this.state('cc.create_job', [
+                origin.actor,
+                origin.version,
+                request.customerId,
+                jobId,
+                type,
+                'job_execution',
+                null,
+                null,
+                request.correlationId,
+                null,
+                null,
+              ]);
+        } catch (error) {
+          if (isDefinitiveFollowUpRefusal(error)) {
+            // Review round 2, R2: admission can refuse because this deterministic child already
+            // committed (a delayed commit from an earlier finalize, or a running full sync of
+            // this ID). Reconcile before treating the refusal as an absent child. A lookup or
+            // config fault propagates so finalize answers 503 and the retry reconciles again.
+            const reconciled = await this.followUpRow(
+              jobId,
+              request.customerId,
+            );
+            if (reconciled === null) {
+              this.log(
+                request,
+                `follow-up create refused type=${type} cause=${systemCode(error) ?? 'unknown'}`,
+              );
+              continue;
+            }
+            if (reconciled.type !== type) {
+              this.log(
+                request,
+                `follow-up existing type-mismatch type=${type}`,
+              );
+              continue;
+            }
+            await this.writeFollowUpConfig(
+              namedFollowUp,
+              request.customerId,
+              jobId,
+              reconciled.createdAt,
+              reconciled.batchSize,
+              reconciled.requestedBy,
+              reconciled.correlationId,
+            );
+            ids.push(jobId);
+            continue;
+          }
+          // The create outcome is unknown: lose, reset, or a unique conflict may hide an accepted
+          // row. Reconcile by the deterministic ID and verify its config before returning the ID.
+          const reconciled = await this.followUpRow(jobId, request.customerId);
+          if (reconciled === null) throw error;
+          if (reconciled.type !== type) {
+            this.log(request, `follow-up existing type-mismatch type=${type}`);
+            continue;
+          }
+          await this.writeFollowUpConfig(
+            namedFollowUp,
+            request.customerId,
+            jobId,
+            reconciled.createdAt,
+            reconciled.batchSize,
+            reconciled.requestedBy,
+            reconciled.correlationId,
+          );
+          ids.push(jobId);
+          continue;
+        }
+        const batchSize = Number(created['batchSize']);
+        const createdAt =
+          typeof created['createdAt'] === 'string'
+            ? created['createdAt']
+            : file.finishedAt;
+        await this.writeFollowUpConfig(
+          namedFollowUp,
+          request.customerId,
+          jobId,
+          createdAt,
+          Number.isFinite(batchSize) ? batchSize : 4,
+          origin.actor,
+          request.correlationId,
+        );
+        ids.push(jobId);
+      } catch (error) {
+        this.log(
+          request,
+          `follow-up failed type=${type} cause=${systemCode(error) ?? 'unknown'}`,
+        );
+        throw error;
+      }
+    }
+    return ids;
+  }
+
+  private async followUpOrigin(
+    jobId: string,
+    customerId: string,
+  ): Promise<{ actor: string; version: number } | null> {
+    const rows = await this.query(
+      `SELECT p.id::text AS "actor",p.permission_version AS "version"
+        FROM cc.jobs j JOIN cc.application_principals p ON p.id=j.requested_by
+        WHERE j.job_id=$1 AND j.customer_id=$2`,
+      [jobId, customerId],
+    );
+    const row = rows[0];
+    if (!row) return null;
+    const version = Number(row['version']);
+    if (typeof row['actor'] !== 'string' || !Number.isInteger(version))
+      return null;
+    return { actor: row['actor'], version };
+  }
+
+  private async followUpRow(
+    jobId: string,
+    customerId: string,
+  ): Promise<{
+    type: string;
+    batchSize: number;
+    createdAt: string;
+    requestedBy: string;
+    correlationId: string;
+  } | null> {
+    const rows = await this.query(
+      `SELECT type,batch_size AS "batchSize",
+        to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "createdAt",
+        requested_by::text AS "requestedBy",correlation_id::text AS "correlationId"
+        FROM cc.jobs WHERE job_id=$1 AND customer_id=$2`,
+      [jobId, customerId],
+    );
+    const row = rows[0];
+    if (!row) return null;
+    const batchSize = Number(row['batchSize']);
+    if (
+      row['type'] === null ||
+      typeof row['type'] !== 'string' ||
+      typeof row['createdAt'] !== 'string' ||
+      typeof row['requestedBy'] !== 'string' ||
+      typeof row['correlationId'] !== 'string' ||
+      !Number.isFinite(batchSize)
+    )
+      return null;
+    return {
+      type: row['type'],
+      batchSize,
+      createdAt: row['createdAt'],
+      requestedBy: row['requestedBy'],
+      correlationId: row['correlationId'],
+    };
+  }
+
+  /** Write and verify the follow-up jobConfig in the design 5.3 shape of the 7b full sync start. */
+  private async writeFollowUpConfig(
+    followUp: JobFollowUp,
+    customerId: string,
+    jobId: string,
+    createdOn: string,
+    batchSize: number,
+    createdBy: string,
+    correlationId: string,
+  ): Promise<void> {
+    const path = jobConfigPath(jobId);
+    const config = {
+      type: followUp.type,
+      createdBy,
+      createdOn,
+      options: followUp.options ?? {},
+      data: followUp.data ?? {},
+      jobId,
+      customerId,
+      batchSize,
+      correlationId,
+    };
+    try {
+      await this.options.store.writeJson(path, config, maximumJobConfigBytes);
+    } catch (error) {
+      if (!(error instanceof JobFileExistsError)) throw error;
+    }
+    const stored = await this.options.store.readJson(
+      path,
+      maximumJobConfigBytes,
+    );
+    if (!sameJson(stored, config))
+      throw new Error('The follow-up jobConfig does not match the job.');
   }
 
   /**
@@ -2975,6 +3340,7 @@ export class JobStepFrame implements JobStepRunner {
       ...(Array.isArray(value['issued'])
         ? { issued: value['issued'] as JobItem[] }
         : {}),
+      ...(isRecord(value['meta']) ? { meta: value['meta'] } : {}),
     };
     for (const entry of [...arrays.success, ...arrays.failure]) entityId(entry);
     for (const entry of arrays.issued ?? []) entityId(entry);
