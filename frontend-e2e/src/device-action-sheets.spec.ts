@@ -2,7 +2,7 @@ import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
-import { installLiveStreams } from './live-streams';
+import { installLiveStreams, liveStreams } from './live-streams';
 
 const customerId = 'C0123456';
 const observedAt = '2026-10-21T12:00:00.000Z';
@@ -269,6 +269,10 @@ interface ApiOptions {
   replayFailure?: { status: number; reason?: string };
   /** The data scenario. Defaults to the regression scenario. */
   scenario?: Scenario;
+  /** The refresh job that the first stale Reboot preview starts. */
+  refreshJobId?: string;
+  /** The display ID of that refresh job. */
+  refreshDisplayId?: string;
 }
 
 /** The Devices page and the command and status routes the sheets read. */
@@ -300,6 +304,23 @@ async function mockApi(page: Page, options: ApiOptions = {}) {
     action: 'reboot',
     eligible: scenario.commandEligible,
   });
+  const refreshedCommandPreviewId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  const refreshedRebootPreview = preview({
+    previewId: refreshedCommandPreviewId,
+    displayId: 'PV-007',
+    action: 'reboot',
+    selected: scenario.selected,
+    eligible: scenario.commandEligible - 1,
+  });
+  const refreshedCommandTargets = scenario.commandTargets.map((item) =>
+    item.deviceId === 'synthetic-device-6'
+      ? {
+          ...item,
+          disposition: 'excluded' as const,
+          exclusionReason: 'removed',
+        }
+      : item,
+  );
   const wipePreview = previewFor({
     previewId: wipePreviewId,
     displayId: 'PV-010',
@@ -396,6 +417,21 @@ async function mockApi(page: Page, options: ApiOptions = {}) {
     deviceCount: scenario.deprovisionEligible,
     deprovisionReason: 'DEPROVISION_REASON_RETIRING_DEVICE',
   });
+  const refreshJob = options.refreshJobId
+    ? {
+        ...commandJob,
+        jobId: options.refreshJobId,
+        displayId: options.refreshDisplayId ?? 'REF-001',
+        action: 'refresh-inventory',
+        status: 'completed',
+        finishedAt: '2026-10-21T12:02:00.000Z',
+        confirmedBy: null,
+        previewDisplayId: null,
+        commandType: null,
+        statusAction: null,
+        targetOrgUnitPaths: null,
+      }
+    : null;
   const jobs: Record<string, unknown> = {
     'CMD-001': commandJob,
     'CMD-002': wipeJob,
@@ -403,6 +439,7 @@ async function mockApi(page: Page, options: ApiOptions = {}) {
     'STS-001': statusJob,
     'STS-002': deprovisionJob,
   };
+  if (refreshJob) jobs[refreshJob.displayId] = refreshJob;
   const commandPreviews: Record<string, unknown> = {
     REBOOT: rebootPreview,
     WIPE_USERS: wipePreview,
@@ -416,6 +453,8 @@ async function mockApi(page: Page, options: ApiOptions = {}) {
     return commandReceipt;
   };
   let confirmations = 0;
+  let commandPreviewPosts = 0;
+  let rebootAnswer: unknown = rebootPreview;
   await page.route('**/api/**', async (route) => {
     const request = route.request();
     const routePath = new URL(request.url()).pathname;
@@ -423,6 +462,19 @@ async function mockApi(page: Page, options: ApiOptions = {}) {
 
     if (method === 'POST' && routePath === '/api/devices/commands/previews') {
       const body = request.postDataJSON() as { commandType?: string };
+      if (options.refreshJobId && body.commandType === 'REBOOT') {
+        commandPreviewPosts++;
+        if (commandPreviewPosts === 1) {
+          rebootAnswer = {
+            ...rebootPreview,
+            stale: true,
+            refreshJobId: options.refreshJobId,
+          };
+          return route.fulfill({ status: 201, json: rebootAnswer });
+        }
+        rebootAnswer = refreshedRebootPreview;
+        return route.fulfill({ status: 201, json: refreshedRebootPreview });
+      }
       return route.fulfill({
         status: 201,
         json: commandPreviews[body.commandType ?? 'REBOOT'] ?? rebootPreview,
@@ -456,12 +508,17 @@ async function mockApi(page: Page, options: ApiOptions = {}) {
         return route.fulfill({
           json: { targets: scenario.deprovisionTargets, nextCursor: null },
         });
+      if (routePath.includes(refreshedCommandPreviewId))
+        return route.fulfill({
+          json: { targets: refreshedCommandTargets, nextCursor: null },
+        });
       return route.fulfill({
         json: { targets: scenario.commandTargets, nextCursor: null },
       });
     }
     const previewRoutes: Record<string, unknown> = {
-      [`/api/devices/commands/previews/${commandPreviewId}`]: rebootPreview,
+      [`/api/devices/commands/previews/${refreshedCommandPreviewId}`]:
+        refreshedRebootPreview,
       [`/api/devices/commands/previews/${wipePreviewId}`]: wipePreview,
       [`/api/devices/commands/previews/${powerwashPreviewId}`]:
         powerwashPreview,
@@ -470,6 +527,11 @@ async function mockApi(page: Page, options: ApiOptions = {}) {
       [`/api/devices/status-changes/previews/${reenablePreviewId}`]:
         reenablePreview,
     };
+    if (
+      method === 'GET' &&
+      routePath === `/api/devices/commands/previews/${commandPreviewId}`
+    )
+      return route.fulfill({ json: rebootAnswer });
     if (
       method === 'GET' &&
       routePath ===
@@ -649,6 +711,59 @@ async function expectNoAxeViolations(page: Page) {
     .analyze();
   expect(results.violations).toEqual([]);
 }
+
+test('follows the command preview refresh job and replaces the stale review', async ({
+  page,
+}) => {
+  const refreshJobId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  const refreshDisplayId = 'REF-001';
+  await page.setViewportSize({ width: 1440, height: 990 });
+  await mockApi(page, { refreshJobId, refreshDisplayId });
+  let previewPosts = 0;
+  page.on('request', (request) => {
+    if (
+      request.method() === 'POST' &&
+      new URL(request.url()).pathname === '/api/devices/commands/previews'
+    )
+      previewPosts++;
+  });
+  await openDevices(page);
+  const command = await openAction(page, 'command', 'Send command');
+  await command.getByRole('button', { name: 'Review Reboot' }).click();
+  await expect(
+    command.getByRole('heading', {
+      level: 1,
+      name: 'Review 6 Reboot commands',
+    }),
+  ).toBeVisible();
+  await expect(
+    command.getByText('8 devices · 6 commands · 2 excluded'),
+  ).toBeVisible();
+  await expect(
+    command.getByText('Some observed statuses are more than 24 hours old'),
+  ).toBeVisible();
+  await liveStreams(page).waitForOpen('/api/events');
+  await liveStreams(page).send('/api/events', 'job-changed', {
+    type: 'job-changed',
+    jobId: refreshJobId,
+    displayId: refreshDisplayId,
+    revision: 2,
+    requestedBy: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+  });
+  await expect(
+    command.getByRole('heading', {
+      level: 1,
+      name: 'Review 5 Reboot commands',
+    }),
+  ).toBeVisible();
+  await expect(
+    command.getByText('8 devices · 5 commands · 3 excluded'),
+  ).toBeVisible();
+  await expect(
+    command.getByText('Some observed statuses are more than 24 hours old'),
+  ).toHaveCount(0);
+  expect(previewPosts).toBe(2);
+});
 
 for (const theme of ['light', 'dark'] as const) {
   test(`walks Reboot, Disable, and Re-enable in the ${theme} theme`, async ({
