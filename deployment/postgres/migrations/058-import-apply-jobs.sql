@@ -188,6 +188,15 @@ BEGIN
   SELECT * INTO plan FROM cc.import_plans p WHERE p.job_id=p_job FOR UPDATE;
   PERFORM 1 FROM cc.application_principals p WHERE p.id=p_actor FOR KEY SHARE;
   PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
+  -- The apply job row takes the KEY SHARE lock of the plan foreign key here, before the final
+  -- checks and the clock read (review round 1, R6). A writer that holds that row can let the plan
+  -- expire while this call waits, so the expiry check below runs after the wait.
+  SELECT * INTO apply FROM cc.jobs a WHERE a.job_id=p_apply_job AND a.customer_id=p_customer
+    FOR KEY SHARE;
+  IF apply.job_id IS NULL OR apply.kind<>'device-import-apply' OR
+      apply.type IS DISTINCT FROM 'deviceImportApply' OR apply.requested_by<>p_actor THEN
+    RAISE EXCEPTION 'The apply job is invalid.' USING ERRCODE='22023';
+  END IF;
   -- Every check repeats after the last block and before the first write, so a requester disabled
   -- or a grant removed during a wait answers forbidden and writes no row.
   IF job.requested_by<>p_actor THEN
@@ -208,11 +217,6 @@ BEGIN
   END IF;
   IF NOT cc.job_visible(p_actor,p_version,p_customer,job.requested_by) THEN
     RETURN jsonb_build_object('outcome','not-found');
-  END IF;
-  SELECT * INTO apply FROM cc.jobs a WHERE a.job_id=p_apply_job AND a.customer_id=p_customer;
-  IF apply.job_id IS NULL OR apply.kind<>'device-import-apply' OR
-      apply.type IS DISTINCT FROM 'deviceImportApply' OR apply.requested_by<>p_actor THEN
-    RAISE EXCEPTION 'The apply job is invalid.' USING ERRCODE='22023';
   END IF;
   SELECT * INTO execution FROM cc.job_executions e WHERE e.job_id=p_job
     ORDER BY e.number DESC LIMIT 1;

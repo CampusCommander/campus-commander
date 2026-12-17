@@ -2627,3 +2627,212 @@ test('G19: a report page at 50,000 rows answers under 1,000 ms at p95', async ()
     console.log(`G19 p95 ${p95.toFixed(3)} ms over ${timings.length} requests`);
   assert.ok(p95 < 1000, `The 50,000-row report page p95 is ${p95} ms.`);
 });
+
+test('G19 executed plan: a report page at 50,000 rows through CHG facts answers under 1,000 ms at p95', async () => {
+  const seeded = await seedNew();
+  const applyJobId = '77777777-7777-4777-8777-777777777777';
+  const applyExecutionId = '88888888-8888-4888-8888-888888888888';
+  const applyDisplayId = 'CHG-900';
+  const outputs50k = {
+    ...outputs,
+    counts: {
+      rows: 50_000,
+      unchanged: 0,
+      noChangeNeeded: 0,
+      proposed: 50_000,
+      rejected: 0,
+    },
+    refresh: { staleDevicesRead: 50_000, oldestObservedAt: observedAt },
+    changes: {
+      fieldChanges: 50_000,
+      fieldChangeDevices: 50_000,
+      disable: 0,
+      reenable: 0,
+      deprovision: [],
+    },
+    warnings: 0,
+  };
+  await writeJson(resultsPath(seeded.jobId, seeded.executionId), {
+    outputs: outputs50k,
+  });
+  for (let batch = 0; batch < 50; batch += 1) {
+    const success = [];
+    for (let index = 0; index < 1000; index += 1) {
+      const offset = batch * 1000 + index;
+      success.push({
+        [`dev-${offset}`]: {
+          row: offset + 2,
+          lines: [
+            {
+              changeType: 'field',
+              field: 'notes',
+              mode: 'replace',
+              currentValue: 'old',
+              newValue: 'new',
+            },
+          ],
+          warnings: [],
+        },
+      });
+    }
+    await writeJson(
+      batchResultsPath(seeded.jobId, seeded.executionId, 'validateRows', batch),
+      { success, failure: [] },
+    );
+  }
+  await writeValidateRowsIndex(
+    seeded,
+    Array.from({ length: 50 }, () => 1000),
+  );
+  const job = newJobs.get(seeded.displayId);
+  job.plan = plan({
+    state: 'executed',
+    revision: 2,
+    changedBy: actor,
+    changedByDisplayName: 'Test person',
+    changedAt: at().toISOString(),
+  });
+  job.applyJob = {
+    jobId: applyJobId,
+    displayId: applyDisplayId,
+    targetCount: 50_000,
+  };
+  applyExecutions.set(applyJobId, {
+    execution_id: applyExecutionId,
+    status: 'completed',
+  });
+  const devices = [];
+  for (let offset = 0; offset < 50_000; offset += 1)
+    devices.push({ [`dev-${offset}`]: {} });
+  await writeJson(jobConfigPath(applyJobId), {
+    type: 'deviceImportApply',
+    jobId: applyJobId,
+    customerId: customer,
+    options: {
+      roundSize: 1000,
+      import: {
+        jobId: seeded.jobId,
+        displayId: seeded.displayId,
+        planId: plan().planId,
+      },
+      notRun: {
+        'dev-49996': { notes: 'changed-after-validation' },
+        'dev-49997': { notes: 'no-change-needed' },
+      },
+    },
+    data: { devices },
+    batchSize: 1000,
+  });
+  await writeJson(
+    batchResultsPath(applyJobId, applyExecutionId, 'verifyApiData', 49),
+    {
+      success: [
+        { 'dev-49990': { notes: 'new', observedAt } },
+        { 'dev-49991': { notes: 'new', observedAt } },
+      ],
+      failure: [
+        {
+          'dev-49992': {
+            error: 'unknown',
+            googleStatus: null,
+            googleReason: null,
+            parts: { fields: 'unknown' },
+          },
+        },
+        {
+          'dev-49993': {
+            error: 'rejected',
+            googleStatus: 400,
+            googleReason: 'bad',
+            parts: { fields: 'rejected' },
+          },
+        },
+        {
+          'dev-49994': {
+            error: 'cancelled',
+            googleStatus: null,
+            googleReason: null,
+            parts: { fields: 'cancelled' },
+          },
+        },
+        {
+          'dev-49995': {
+            error: 'rejected',
+            googleStatus: 400,
+            googleReason: 'bad',
+            parts: { fields: 'succeeded', status: 'rejected' },
+            applied: { notes: 'new' },
+            observedAt,
+          },
+        },
+      ],
+    },
+  );
+  readJsonPaths = [];
+  const warmUp = await request(
+    '/api/devices/imports/IMP-500/report?view=proposed&page=4999',
+  );
+  assert.equal(warmUp.status, 200, JSON.stringify(warmUp.body));
+  assert.equal(warmUp.body.plan.state, 'executed');
+  assert.equal(
+    readJsonPaths.some(
+      (entry) =>
+        entry.includes(applyJobId) && entry.endsWith('/jobConfig.json'),
+    ),
+    true,
+    'The report reads the CHG jobConfig of the executed plan.',
+  );
+  assert.equal(
+    readJsonPaths.some(
+      (entry) =>
+        entry.includes(applyExecutionId) &&
+        entry.endsWith('/verifyApiData/batchResults49.json'),
+    ),
+    true,
+    'The report reads the verify batch of the page through the plan execution.',
+  );
+  const timings = [];
+  for (let run = 0; run < 20; run += 1) {
+    const startedAt = performance.now();
+    const answer = await request(
+      '/api/devices/imports/IMP-500/report?view=proposed&page=4999',
+    );
+    timings.push(performance.now() - startedAt);
+    assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    assert.equal(answer.body.total, 50_000);
+    assert.equal(answer.body.page, 4999);
+    assert.equal(answer.body.lines.length, 10);
+    assert.deepEqual(
+      answer.body.lines.map((line) => [
+        line.deviceId,
+        line.row,
+        line.notRun?.reason ?? null,
+        line.jobDisplayId,
+        line.operationNumber,
+        line.outcome,
+      ]),
+      [
+        ['dev-49990', 49_992, null, 'CHG-900', 49_991, 'succeeded'],
+        ['dev-49991', 49_993, null, 'CHG-900', 49_992, 'succeeded'],
+        ['dev-49992', 49_994, null, 'CHG-900', 49_993, 'unknown'],
+        ['dev-49993', 49_995, null, 'CHG-900', 49_994, 'failed'],
+        ['dev-49994', 49_996, null, 'CHG-900', 49_995, 'cancelled'],
+        ['dev-49995', 49_997, null, 'CHG-900', 49_996, 'succeeded'],
+        ['dev-49996', 49_998, 'changed-after-validation', null, null, null],
+        ['dev-49997', 49_999, 'no-change-needed', null, null, null],
+        ['dev-49998', 50_000, null, 'CHG-900', 49_999, 'skipped'],
+        ['dev-49999', 50_001, null, 'CHG-900', 50_000, 'skipped'],
+      ],
+    );
+  }
+  timings.sort((left, right) => left - right);
+  const p95 = timings[Math.ceil(timings.length * 0.95) - 1];
+  if (process.env['CC_G19_TIMING'] !== undefined)
+    console.log(
+      `G19 executed p95 ${p95.toFixed(3)} ms over ${timings.length} requests`,
+    );
+  assert.ok(
+    p95 < 1000,
+    `The 50,000-row executed-plan report page p95 is ${p95} ms.`,
+  );
+});

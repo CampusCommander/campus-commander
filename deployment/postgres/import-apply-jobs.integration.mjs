@@ -14,11 +14,14 @@ export async function qualifyImportApplyJobs({
   migrator,
   issuer,
   connect,
+  close,
+  password,
 }) {
   const results = [];
   const failures = [];
   const principals = [];
   const jobs = [];
+  const devices = [];
   const admin = (text, values = []) =>
     migrator.query(text, values).then((rows) => rows.rows);
   const adminRow = (text, values = []) =>
@@ -757,9 +760,372 @@ export async function qualifyImportApplyJobs({
     },
   );
 
+  await check(
+    'R2 SQL: separate part observations keep an older field write from overwriting a newer one',
+    async () => {
+      const applyJob = await createJob(
+        actor,
+        'deviceImportApply',
+        'apply-device-import',
+        2,
+      );
+      const executionId = (
+        await adminRow(
+          'SELECT cc.create_job_execution($1,$2,$3,$4,$5) AS result',
+          [
+            customer,
+            applyJob.jobId,
+            'start',
+            randomUUID(),
+            ['updateEntityCache'],
+          ],
+        )
+      ).result.executionId;
+      await admin(
+        'SELECT cc.start_job_execution_step($1,$2,$3,$4::integer[])',
+        [customer, executionId, 'updateEntityCache', [1]],
+      );
+      devices.push('r2-interleave', 'r2-control');
+      await admin(
+        `INSERT INTO cc.devices(customer_id,device_id,serial_number,org_unit_path,status,
+          status_observed_at,notes,notes_observed_at,last_entity_sync)
+         VALUES($1,'r2-interleave','SN-r2-interleave','/Schools/A','ACTIVE',
+           '2026-12-12T09:00:00.000Z','newer-writer','2026-12-12T10:00:02.000Z',
+           clock_timestamp())`,
+        [customer],
+      );
+      await admin(
+        `INSERT INTO cc.devices(customer_id,device_id,serial_number,org_unit_path,status,
+          status_observed_at,notes,notes_observed_at,last_entity_sync)
+         VALUES($1,'r2-control','SN-r2-control','/Schools/A','ACTIVE',
+           '2026-12-12T09:00:00.000Z','stored-old','2026-12-12T09:59:59.000Z',
+           clock_timestamp())`,
+        [customer],
+      );
+      const answer = await call(
+        'SELECT cc.apply_device_job_values($1,$2,$3,$4::jsonb) AS result',
+        [
+          customer,
+          executionId,
+          0,
+          JSON.stringify([
+            {
+              deviceId: 'r2-interleave',
+              observedAt: '2026-12-12T10:00:01.000Z',
+              values: { notes: 'older-chg-field' },
+            },
+            {
+              deviceId: 'r2-interleave',
+              observedAt: '2026-12-12T10:00:03.000Z',
+              values: { status: 'DISABLED' },
+            },
+            {
+              deviceId: 'r2-control',
+              observedAt: '2026-12-12T10:00:01.000Z',
+              values: { notes: 'chg-field' },
+            },
+            {
+              deviceId: 'r2-control',
+              observedAt: '2026-12-12T10:00:03.000Z',
+              values: { status: 'DISABLED' },
+            },
+          ]),
+        ],
+      );
+      assert.equal(answer.applied, 4);
+      const rows = await admin(
+        `SELECT device_id,status,to_char(status_observed_at AT TIME ZONE 'UTC',
+          'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS status_at,notes,to_char(notes_observed_at AT TIME ZONE 'UTC',
+          'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS notes_at
+         FROM cc.devices WHERE customer_id=$1 AND device_id IN ('r2-control','r2-interleave')
+         ORDER BY device_id`,
+        [customer],
+      );
+      assert.deepEqual(rows, [
+        {
+          device_id: 'r2-control',
+          status: 'DISABLED',
+          status_at: '2026-12-12T10:00:03.000Z',
+          notes: 'chg-field',
+          notes_at: '2026-12-12T10:00:01.000Z',
+        },
+        {
+          device_id: 'r2-interleave',
+          status: 'DISABLED',
+          status_at: '2026-12-12T10:00:03.000Z',
+          notes: 'newer-writer',
+          notes_at: '2026-12-12T10:00:02.000Z',
+        },
+      ]);
+    },
+  );
+
+  await check(
+    'R6: a plan that expires during the apply-job lock wait answers expired without a write',
+    async () => {
+      const imp = await importJob();
+      const applyJob = await createJob(
+        actor,
+        'deviceImportApply',
+        'apply-device-import',
+        1,
+      );
+      await admin(
+        `UPDATE cc.job_executions SET finished_at=clock_timestamp()-interval '1 hour'+interval '1 second'
+         WHERE execution_id=$1`,
+        [imp.executionId],
+      );
+      const holder = await connect('cc-migrator', 'cc-app');
+      const waiter = await connect('cc-app', 'cc-app');
+      try {
+        await holder.query('BEGIN');
+        await holder.query('SELECT 1 FROM cc.jobs WHERE job_id=$1 FOR UPDATE', [
+          applyJob.jobId,
+        ]);
+        await waiter.query('BEGIN');
+        const holderPid = await backendPid(holder);
+        const waiterPid = await backendPid(waiter);
+        const pending = waiter.query(
+          'SELECT cc.execute_import_plan($1::uuid,$2::integer,$3::text,$4::uuid,$5::uuid,$6::integer,$7::text[],$8::uuid) AS result',
+          [
+            actor.id,
+            actor.version,
+            customer,
+            imp.jobId,
+            imp.executionId,
+            1,
+            [],
+            applyJob.jobId,
+          ],
+        );
+        await waitBlocked(waiterPid, holderPid);
+        const expired = async () => {
+          for (let round = 0; round < 200; round += 1) {
+            const past = (
+              await admin(
+                `SELECT clock_timestamp()>=(SELECT finished_at+interval '1 hour'
+                   FROM cc.job_executions WHERE execution_id=$1) AS past`,
+                [imp.executionId],
+              )
+            )[0].past;
+            if (past === true) return;
+            await new Promise((resolve) => setTimeout(resolve, 25));
+          }
+          throw new Error('The plan never expired during the wait.');
+        };
+        await expired();
+        await holder.query('COMMIT');
+        const answer = (await pending).rows[0].result;
+        await waiter.query('ROLLBACK');
+        assert.equal(answer.outcome, 'expired');
+        const row = await adminRow(
+          'SELECT 1 AS present FROM cc.import_plans WHERE job_id=$1',
+          [imp.jobId],
+        );
+        assert.equal(row, undefined);
+      } finally {
+        await holder.query('ROLLBACK').catch(() => undefined);
+        await waiter.query('ROLLBACK').catch(() => undefined);
+        await holder.end().catch(() => undefined);
+        await waiter.end().catch(() => undefined);
+      }
+    },
+  );
+
+  await check(
+    'R6 control: a valid plan that waits on the apply-job lock writes the executed plan',
+    async () => {
+      const imp = await importJob();
+      const applyJob = await createJob(
+        actor,
+        'deviceImportApply',
+        'apply-device-import',
+        1,
+      );
+      const holder = await connect('cc-migrator', 'cc-app');
+      const waiter = await connect('cc-app', 'cc-app');
+      try {
+        await holder.query('BEGIN');
+        await holder.query('SELECT 1 FROM cc.jobs WHERE job_id=$1 FOR UPDATE', [
+          applyJob.jobId,
+        ]);
+        await waiter.query('BEGIN');
+        const holderPid = await backendPid(holder);
+        const waiterPid = await backendPid(waiter);
+        const pending = waiter.query(
+          'SELECT cc.execute_import_plan($1::uuid,$2::integer,$3::text,$4::uuid,$5::uuid,$6::integer,$7::text[],$8::uuid) AS result',
+          [
+            actor.id,
+            actor.version,
+            customer,
+            imp.jobId,
+            imp.executionId,
+            1,
+            [],
+            applyJob.jobId,
+          ],
+        );
+        await waitBlocked(waiterPid, holderPid);
+        await holder.query('COMMIT');
+        const answer = (await pending).rows[0].result;
+        await waiter.query('COMMIT');
+        assert.equal(answer.outcome, 'executed');
+        assert.equal(answer.applyJob.jobId, applyJob.jobId);
+        const row = await adminRow(
+          'SELECT revision,state,apply_job_id FROM cc.import_plans WHERE job_id=$1',
+          [imp.jobId],
+        );
+        assert.deepEqual(row, {
+          revision: 2,
+          state: 'executed',
+          apply_job_id: applyJob.jobId,
+        });
+      } finally {
+        await holder.query('ROLLBACK').catch(() => undefined);
+        await waiter.query('ROLLBACK').catch(() => undefined);
+        await holder.end().catch(() => undefined);
+        await waiter.end().catch(() => undefined);
+      }
+    },
+  );
+
+  await check(
+    'R8: PUBLIC has no execute grant and an untrusted role is refused by the database',
+    async () => {
+      const acl = await admin(
+        `SELECT p.proname,p.proacl IS NOT NULL AS acl_set,
+          NOT EXISTS(SELECT 1 FROM aclexplode(p.proacl) a WHERE a.grantee=0) AS no_public_grant,
+          has_function_privilege('cc-app',p.oid,'EXECUTE') AS runtime
+         FROM pg_proc p WHERE p.oid IN (
+           to_regprocedure('cc.lock_import_plan(uuid,integer,text,uuid,uuid,integer,text[])'),
+           to_regprocedure('cc.execute_import_plan(uuid,integer,text,uuid,uuid,integer,text[],uuid)'),
+           to_regprocedure('cc.read_import_job(uuid,integer,text,text)')) ORDER BY p.proname`,
+      );
+      assert.deepEqual(acl, [
+        {
+          proname: 'execute_import_plan',
+          acl_set: true,
+          no_public_grant: true,
+          runtime: true,
+        },
+        {
+          proname: 'lock_import_plan',
+          acl_set: true,
+          no_public_grant: true,
+          runtime: true,
+        },
+        {
+          proname: 'read_import_job',
+          acl_set: true,
+          no_public_grant: true,
+          runtime: true,
+        },
+      ]);
+      const name = `cc-import-apply-outsider-${randomUUID().slice(0, 8)}`;
+      const adminSession = await connect('postgres', 'cc-app');
+      let outsider;
+      let created = false;
+      try {
+        await adminSession.query(
+          `CREATE ROLE "${name}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`,
+        );
+        created = true;
+        await adminSession.query(
+          `GRANT CONNECT ON DATABASE "cc-app" TO "${name}"`,
+        );
+        await adminSession.query(`GRANT USAGE ON SCHEMA cc TO "${name}"`);
+        outsider = await connect(name, 'cc-app');
+        const imp = await importJob();
+        const applyJob = await createJob(
+          actor,
+          'deviceImportApply',
+          'apply-device-import',
+          1,
+        );
+        const refused = async (query) => {
+          try {
+            await query;
+          } catch (error) {
+            assert.equal(error.code, '42501');
+            return error;
+          }
+          assert.fail('The untrusted role called the function.');
+        };
+        const lockDenied = await refused(
+          outsider.query(
+            'SELECT cc.lock_import_plan($1::uuid,$2::integer,$3::text,$4::uuid,$5::uuid,$6::integer,$7::text[]) AS result',
+            [
+              actor.id,
+              actor.version,
+              customer,
+              imp.jobId,
+              imp.executionId,
+              1,
+              [],
+            ],
+          ),
+        );
+        assert.match(
+          lockDenied.message,
+          /permission denied for function lock_import_plan/,
+        );
+        const executeDenied = await refused(
+          outsider.query(
+            'SELECT cc.execute_import_plan($1::uuid,$2::integer,$3::text,$4::uuid,$5::uuid,$6::integer,$7::text[],$8::uuid) AS result',
+            [
+              actor.id,
+              actor.version,
+              customer,
+              imp.jobId,
+              imp.executionId,
+              1,
+              [],
+              applyJob.jobId,
+            ],
+          ),
+        );
+        assert.match(
+          executeDenied.message,
+          /permission denied for function execute_import_plan/,
+        );
+        const readDenied = await refused(
+          outsider.query(
+            'SELECT cc.read_import_job($1::uuid,$2::integer,$3::text,$4::text) AS result',
+            [actor.id, actor.version, customer, imp.displayId],
+          ),
+        );
+        assert.match(
+          readDenied.message,
+          /permission denied for function read_import_job/,
+        );
+      } finally {
+        if (outsider !== undefined) await close(outsider);
+        if (created) {
+          await adminSession.query(
+            `REVOKE CONNECT ON DATABASE "cc-app" FROM "${name}"`,
+          );
+          await adminSession.query(`REVOKE USAGE ON SCHEMA cc FROM "${name}"`);
+          await adminSession.query(`DROP ROLE "${name}"`);
+        }
+        const remaining = (
+          await adminSession.query(
+            'SELECT rolname FROM pg_roles WHERE rolname=$1',
+            [name],
+          )
+        ).rowCount;
+        assert.equal(remaining, 0, 'the temporary role remains');
+        await close(adminSession);
+      }
+    },
+  );
+
   await admin('DELETE FROM cc.jobs WHERE job_id=ANY($1::uuid[])', [jobs]).catch(
     () => undefined,
   );
+  await admin(
+    'DELETE FROM cc.devices WHERE customer_id=$1 AND device_id=ANY($2::text[])',
+    [customer, devices],
+  ).catch(() => undefined);
   await admin(
     'DELETE FROM cc.application_principals WHERE id=ANY($1::uuid[])',
     [principals],

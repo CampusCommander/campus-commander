@@ -1,4 +1,5 @@
 import {
+  JOB_BATCH_FILE_LIMITS,
   boundedResultText,
   type DeviceStatusAction,
 } from '@campus/application-contracts';
@@ -45,6 +46,9 @@ import type {
  * The `updateApiData` step sends the field parts through the shared `deviceUpdate` handler first,
  * then the status parts through the shared `deviceStatus` handler, one call per action and reason
  * (Ruling 5). It answers one entry per device, as a success or merged failure entry (Ruling 6).
+ * A two-part success entry keeps one observation time per part, and a failure entry keeps the
+ * Google evidence of each failed part, so verification and cache projection keep per-part
+ * provenance. A frame-generated terminal entry takes the terminal code of all its parts.
  * The `verifyApiData` step reads back only the parts whose code is `unknown`, waits once per
  * batch, and merges the answers again. The `updateEntityCache` step applies the success entries
  * and the `applied` values of the failure entries through the shared cache handler (Ruling 7).
@@ -62,6 +66,37 @@ const STATUS_ORDER: readonly DeviceStatusAction[] = [
   'reenable',
   'deprovision',
 ];
+
+/**
+ * The encoded-byte bound of one variable text of a composite CHG failure entry (review round 1,
+ * R5). A complete failure entry holds the first failed part's code and Google reason, the code of
+ * every part, and the sibling evidence. Ruling 6 charges one success entry and one ordinary
+ * failure entry per item, so the contract bound of 1,024 bytes per text overflows that charge
+ * when every text takes the bound. Each text is truncated to this bound, which keeps every
+ * composite shape inside the admitted charge at full JSON escape width.
+ */
+const APPLY_TEXT_MAX_BYTES = 512;
+
+const applyTextEncoder = new TextEncoder();
+
+/** The JSON encoded byte width of one string value, without its enclosing quotes. */
+function applyTextBytes(value: string): number {
+  return applyTextEncoder.encode(JSON.stringify(value)).length - 2;
+}
+
+/** Truncate one variable text of a composite entry to APPLY_TEXT_MAX_BYTES encoded bytes. */
+function boundedApplyText(value: string): string {
+  if (applyTextBytes(value) <= APPLY_TEXT_MAX_BYTES) return value;
+  let low = 0;
+  let high = value.length;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (applyTextBytes(value.slice(0, middle)) <= APPLY_TEXT_MAX_BYTES)
+      low = middle;
+    else high = middle - 1;
+  }
+  return value.slice(0, low);
+}
 
 /** The applied values of one part, or the failure code of the part. */
 interface PartResult {
@@ -107,7 +142,12 @@ function partValues(
     };
   const values: Record<string, string | null> = {};
   for (const [field, observed] of Object.entries(value)) {
-    if (field === 'observedAt' || field === 'verifiedBy' || field === 'error')
+    if (
+      field === 'observedAt' ||
+      field === 'partObservedAt' ||
+      field === 'verifiedBy' ||
+      field === 'error'
+    )
       continue;
     values[field] = typeof observed === 'string' ? observed : null;
   }
@@ -171,6 +211,7 @@ function mergedEntry(
     throw new Error('The import apply item holds no change.');
   if (present.every((kind) => parts[kind]?.ok === true)) {
     const values: Record<string, string | null> = {};
+    const partObservedAt: Record<string, string> = {};
     let latest: string | null = null;
     for (const kind of present) {
       const part = parts[kind] as PartResult;
@@ -179,11 +220,20 @@ function mergedEntry(
         throw new Error(
           'The import apply success part holds no observation time.',
         );
+      partObservedAt[kind] = part.observedAt;
       if (latest === null || Date.parse(part.observedAt) > Date.parse(latest))
         latest = part.observedAt;
     }
+    // The entry keeps one observation time per part, so projection into the cache can apply each
+    // value with its own part time (review round 1, R2). A one-part entry keeps the single time.
     return {
-      success: { [deviceId]: { ...values, observedAt: latest as string } },
+      success: {
+        [deviceId]: {
+          ...values,
+          observedAt: latest as string,
+          ...(present.length > 1 ? { partObservedAt } : {}),
+        },
+      },
       failure: null,
     };
   }
@@ -195,16 +245,34 @@ function mergedEntry(
   const codes: Record<string, string> = {};
   for (const kind of present)
     codes[kind] =
-      parts[kind]?.ok === true ? 'succeeded' : (parts[kind] as PartResult).code;
+      parts[kind]?.ok === true
+        ? 'succeeded'
+        : boundedApplyText((parts[kind] as PartResult).code);
   const value: Record<string, unknown> = {
-    error: boundedResultText(first.code),
+    error: boundedApplyText(first.code),
     googleStatus: first.googleStatus,
     googleReason:
-      first.googleReason === null
-        ? null
-        : boundedResultText(first.googleReason),
+      first.googleReason === null ? null : boundedApplyText(first.googleReason),
     parts: codes,
   };
+  const rest = failed.slice(1);
+  if (rest.length > 0) {
+    // The top-level Google fields name the first failed part only. Each other failed part keeps
+    // its own Google evidence under its part key, so a later verification that resolves the first
+    // part keeps the remaining reason (review round 1, R4).
+    const partEvidence: Record<string, Record<string, unknown>> = {};
+    for (const kind of rest) {
+      const part = parts[kind] as PartResult;
+      partEvidence[kind] = {
+        googleStatus: part.googleStatus,
+        googleReason:
+          part.googleReason === null
+            ? null
+            : boundedApplyText(part.googleReason),
+      };
+    }
+    value['partEvidence'] = partEvidence;
+  }
   if (succeeded.length > 0) {
     const applied: Record<string, string | null> = {};
     let latest: string | null = null;
@@ -229,6 +297,12 @@ function storedParts(value: JobItemValue): MergedParts {
   if (!isRecord(coded))
     throw new Error('The import apply failure entry holds no part codes.');
   const applied = isRecord(value['applied']) ? value['applied'] : {};
+  const stamps = isRecord(value['partObservedAt'])
+    ? value['partObservedAt']
+    : null;
+  const evidence = isRecord(value['partEvidence'])
+    ? value['partEvidence']
+    : null;
   const observedAt =
     typeof value['observedAt'] === 'string' ? value['observedAt'] : null;
   const firstFailed =
@@ -243,6 +317,23 @@ function storedParts(value: JobItemValue): MergedParts {
     firstFailed !== null && typeof value['googleReason'] === 'string'
       ? value['googleReason']
       : null;
+  const googleOf = (
+    kind: 'fields' | 'status',
+  ): { googleStatus: number | null; googleReason: string | null } => {
+    if (kind === firstFailed) return { googleStatus, googleReason };
+    const own =
+      evidence !== null && isRecord(evidence[kind]) ? evidence[kind] : null;
+    return {
+      googleStatus:
+        own !== null && typeof own['googleStatus'] === 'number'
+          ? own['googleStatus']
+          : null,
+      googleReason:
+        own !== null && typeof own['googleReason'] === 'string'
+          ? own['googleReason']
+          : null,
+    };
+  };
   const parts: MergedParts = {};
   for (const kind of ['fields', 'status'] as const) {
     const code = coded[kind];
@@ -258,22 +349,27 @@ function storedParts(value: JobItemValue): MergedParts {
         values['status'] =
           typeof applied['status'] === 'string' ? applied['status'] : null;
       }
+      const stamp =
+        stamps !== null && typeof stamps[kind] === 'string'
+          ? stamps[kind]
+          : observedAt;
       parts[kind] = {
         ok: true,
         code,
         values,
-        observedAt,
+        observedAt: stamp,
         googleStatus: null,
         googleReason: null,
       };
     } else {
+      const google = googleOf(kind);
       parts[kind] = {
         ok: false,
         code,
         values: {},
         observedAt: null,
-        googleStatus: kind === firstFailed ? googleStatus : null,
-        googleReason: kind === firstFailed ? googleReason : null,
+        googleStatus: google.googleStatus,
+        googleReason: google.googleReason,
       };
     }
   }
@@ -329,6 +425,29 @@ function projectStatus(item: JobItem): JobItem {
       status: { before: value['status']['before'] ?? null },
     } as JobItemValue,
   };
+}
+
+/**
+ * The part results of one frame-generated terminal failure entry (review round 1, R1). The frame
+ * writes an unsent cancelled item, or an item without a recorded answer, as `{error: 'cancelled'}`
+ * or `{error: 'unknown'}` with no part codes. Every part of the item takes that terminal code, so
+ * verification keeps one disposition per change and never resends the item.
+ */
+function frameParts(item: JobItem, code: string): MergedParts {
+  const parts: MergedParts = {};
+  const failedPart = (): PartResult => ({
+    ok: false,
+    code: boundedApplyText(code),
+    values: {},
+    observedAt: null,
+    googleStatus: null,
+    googleReason: null,
+  });
+  if (projectFields(item) !== null) parts.fields = failedPart();
+  if (statusSpecOf(item) !== null) parts.status = failedPart();
+  if (parts.fields === undefined && parts.status === undefined)
+    throw new Error('The import apply item holds no change.');
+  return parts;
 }
 
 /** `updateApiData` of the import apply type: field parts first, then status parts (Ruling 5). */
@@ -465,17 +584,35 @@ class ImportApplyVerifyStep implements JobVerifyStep {
     context: JobStepContext,
   ): Promise<JobStepArrays> {
     const items = new Map(data.map((item) => [deviceIdOf(item), item]));
-    const unknown: { deviceId: string; value: JobItemValue }[] = [];
+    // Normalize the frame-generated terminal entries before the initial scan. Their `parts`
+    // records carry the terminal disposition of every part of the item, and the same array feeds
+    // the reconstruction loop below (review round 1, R1).
+    const failures: JobItem[] = [];
     for (const entry of input.failure) {
       const { deviceId, value } = entryValue(entry);
-      if (!isRecord(value['parts']))
+      if (isRecord(value['parts'])) {
+        failures.push(entry);
+        continue;
+      }
+      const code = value['error'];
+      if (typeof code !== 'string')
         throw new Error('The import apply failure entry holds no part codes.');
-      const parts = value['parts'];
+      const item = items.get(deviceId);
+      if (item === undefined)
+        throw new Error('The import apply failure entry holds no batch item.');
+      const merged = mergedEntry(deviceId, frameParts(item, code));
+      failures.push(merged.failure as JobItem);
+    }
+    const unknown: { deviceId: string; value: JobItemValue }[] = [];
+    for (const entry of failures) {
+      const { deviceId, value } = entryValue(entry);
+      const parts = value['parts'] as Record<string, unknown>;
       if (parts['fields'] === 'unknown' || parts['status'] === 'unknown')
         unknown.push({ deviceId, value });
     }
-    // No unknown part: no wait and no Google call. The output equals the input.
-    if (unknown.length === 0) return input;
+    // No unknown part: no wait and no Google call. Every entry keeps its disposition, and a frame
+    // entry arrives normalized with its part codes.
+    if (unknown.length === 0) return { ...input, failure: failures };
     const sleep = this.dependencies.sleep ?? sleepFor;
     const waited = await sleep(READ_BACK_WAIT_MS, context.signal);
     if (!waited) throw new Error('The job step read-back was aborted.');
@@ -549,7 +686,7 @@ class ImportApplyVerifyStep implements JobVerifyStep {
     }
     const success: JobItem[] = [...input.success];
     const failure: JobItem[] = [];
-    for (const entry of input.failure) {
+    for (const entry of failures) {
       const { deviceId, value } = entryValue(entry);
       const parts = storedParts(value);
       const rebuilt: MergedParts = {};
@@ -585,6 +722,119 @@ function collectParts(
   }
 }
 
+/**
+ * The cache items of one verified success entry (review round 1, R2). A two-part success entry
+ * holds each part's own observation time in `partObservedAt` and the later time in `observedAt`.
+ * One cache item per part carries that part's time, so an older field answer never acquires its
+ * status sibling's later timestamp.
+ */
+function successCacheItems(entry: JobItem): JobItem[] {
+  const { deviceId, value } = entryValue(entry);
+  const observedAt = value['observedAt'];
+  if (typeof observedAt !== 'string')
+    throw new Error(
+      'The import apply success entry holds no observation time.',
+    );
+  const stamps = isRecord(value['partObservedAt'])
+    ? value['partObservedAt']
+    : null;
+  const stampOf = (kind: 'fields' | 'status'): string =>
+    stamps !== null && typeof stamps[kind] === 'string'
+      ? stamps[kind]
+      : observedAt;
+  const fields: Record<string, string | null> = {};
+  let hasStatus = false;
+  let status: string | null = null;
+  for (const [key, observed] of Object.entries(value)) {
+    if (
+      key === 'observedAt' ||
+      key === 'partObservedAt' ||
+      key === 'verifiedBy' ||
+      key === 'error'
+    )
+      continue;
+    if (key === 'status') {
+      hasStatus = true;
+      status = typeof observed === 'string' ? observed : null;
+      continue;
+    }
+    fields[key] = typeof observed === 'string' ? observed : null;
+  }
+  const items: JobItem[] = [];
+  if (Object.keys(fields).length > 0)
+    items.push({ [deviceId]: { ...fields, observedAt: stampOf('fields') } });
+  if (hasStatus)
+    items.push({ [deviceId]: { status, observedAt: stampOf('status') } });
+  if (items.length === 0)
+    throw new Error('The import apply success entry holds no change.');
+  return items;
+}
+
+/**
+ * The cache items of one verified failure entry (review round 1, R2). Each succeeded part of the
+ * entry applies its own `applied` values with its own observation time.
+ */
+function appliedCacheItems(entry: JobItem): JobItem[] {
+  const { deviceId, value } = entryValue(entry);
+  const applied = value['applied'];
+  if (applied === undefined) return [];
+  if (!isRecord(applied))
+    throw new Error(
+      'The import apply failure entry holds malformed applied values.',
+    );
+  const observedAt = value['observedAt'];
+  if (typeof observedAt !== 'string')
+    throw new Error(
+      'The import apply failure entry holds applied values without an observation time.',
+    );
+  const parts = isRecord(value['parts']) ? value['parts'] : null;
+  const stamps = isRecord(value['partObservedAt'])
+    ? value['partObservedAt']
+    : null;
+  const stampOf = (kind: 'fields' | 'status'): string =>
+    stamps !== null && typeof stamps[kind] === 'string'
+      ? stamps[kind]
+      : observedAt;
+  const strings = (
+    source: Record<string, unknown>,
+  ): Record<string, string | null> => {
+    const values: Record<string, string | null> = {};
+    for (const [key, observed] of Object.entries(source))
+      values[key] = typeof observed === 'string' ? observed : null;
+    return values;
+  };
+  if (parts === null) {
+    const values = strings(applied);
+    return Object.keys(values).length > 0
+      ? [{ [deviceId]: { ...values, observedAt } }]
+      : [];
+  }
+  const items: JobItem[] = [];
+  if (parts['fields'] === 'succeeded') {
+    const fields: Record<string, unknown> = {};
+    for (const [key, observed] of Object.entries(applied))
+      if (key !== 'status') fields[key] = observed;
+    if (Object.keys(fields).length > 0)
+      items.push({
+        [deviceId]: { ...strings(fields), observedAt: stampOf('fields') },
+      });
+  }
+  if (parts['status'] === 'succeeded' && Object.hasOwn(applied, 'status'))
+    items.push({
+      [deviceId]: {
+        status:
+          typeof applied['status'] === 'string' ? applied['status'] : null,
+        observedAt: stampOf('status'),
+      },
+    });
+  if (items.length === 0) {
+    const values = strings(applied);
+    if (Object.keys(values).length > 0)
+      items.push({ [deviceId]: { ...values, observedAt } });
+  }
+  return items;
+}
+
 /** `updateEntityCache`: apply verified successes and the `applied` values of failures (Ruling 7). */
 class ImportApplyCacheStep implements JobCacheStep {
   readonly input = 'verifyApiData';
@@ -599,29 +849,18 @@ class ImportApplyCacheStep implements JobCacheStep {
     context: JobStepContext,
   ): Promise<JobStepArrays> {
     const verified = await context.result('verifyApiData');
-    const applied: JobItem[] = [];
-    for (const entry of verified?.failure ?? []) {
-      const { deviceId, value } = entryValue(entry);
-      const values = value['applied'];
-      if (values === undefined) continue;
-      if (!isRecord(values))
-        throw new Error(
-          'The import apply failure entry holds malformed applied values.',
-        );
-      const observedAt = value['observedAt'];
-      if (typeof observedAt !== 'string')
-        throw new Error(
-          'The import apply failure entry holds applied values without an observation time.',
-        );
-      const item: Record<string, unknown> = { ...values, observedAt };
-      applied.push({ [deviceId]: item as JobItemValue });
-    }
-    const combined = [...success, ...applied];
+    const combined: JobItem[] = [];
+    for (const entry of success) combined.push(...successCacheItems(entry));
+    for (const entry of verified?.failure ?? [])
+      combined.push(...appliedCacheItems(entry));
     if (combined.length === 0) return { success: [], failure: [] };
     // One shared cache call applies the verified successes and the applied values of the
-    // failures. The frame adds the verify failure entries back to the failure array, so this
-    // step answers only the verified success entries in `success`.
-    await this.cache.apply(combined, context);
+    // failures, with one element per part (review round 1, R2). The shared SQL function accepts
+    // at most 1000 elements, so a batch of two-part devices applies in chunks that never exceed
+    // that limit.
+    const chunk = JOB_BATCH_FILE_LIMITS.itemsPerBatch;
+    for (let start = 0; start < combined.length; start += chunk)
+      await this.cache.apply(combined.slice(start, start + chunk), context);
     return { success: [...success], failure: [] };
   }
 }
@@ -636,6 +875,11 @@ export function importApplyJobType(
     steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
     resultStep: 'verifyApiData',
     recordedOutcomeStep: 'updateApiData',
+    // G22: a completed CHG execution whose change failed ends completed-with-errors, even when
+    // every device holds a failed part and the success count is zero (review round 1, R3). The
+    // frame keeps cancelled and needs-review precedence before it calls this hook.
+    status: (arrays) =>
+      arrays.failure.length > 0 ? 'completed-with-errors' : 'completed',
     handlers: {
       updateApiData: new ImportApplyUpdateStep(dependencies),
       verifyApiData: new ImportApplyVerifyStep(dependencies),

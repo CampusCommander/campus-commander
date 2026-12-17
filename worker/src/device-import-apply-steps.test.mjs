@@ -1,20 +1,47 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+import { JOB_RESULT_FILE_LIMITS } from '@campus/application-contracts';
+import {
+  batchResultsPath,
+  createJobFileStore,
+  resultsPath,
+} from '@campus/job-files';
 import {
   DEVICE_IMPORT_APPLY_TYPE,
   importApplyJobType,
 } from './device-import-apply-steps.ts';
 import { READ_BACK_WAIT_MS } from './device-job-types.ts';
+import { JobStepFrame } from './job-steps.ts';
 
 /**
  * The three handlers of the import apply type on a fake database, reader, and publication cache
- * (slice 9c, design sections 4.6, 5.3, 5.5, 5.6, 6.2, 7.2).
+ * (slice 9c, design sections 4.6, 5.3, 5.5, 5.6, 6.2, 7.2), and registered-frame runs of the
+ * production `JobStepFrame`.
  *
  * G1  the field call completes before the first status call starts
  * G3  one status call per action and reason, in the fixed action order
  * G4  `verifyApiData` waits once per batch and reads only the `unknown` parts
  * G7  `updateEntityCache` applies the verified successes and the `applied` values of failures
+ * G14 a registered frame leaves a partial-only CHG execution completed-with-errors
+ * G22 one device with one failed part ends completed-with-errors, not failed
+ * R1  a frame-cancelled entry keeps its part disposition, completed siblings verify, and cache
+ *     applies them without resending the cancelled item (review round 1)
+ * R2  per-part observation times survive merging, verification, and cache projection
+ * R4  every failed part keeps its Google evidence through both merger callers
+ * R5  every composite failure entry fits the admitted per-item result charge
  */
+
+let frameLocation;
+before(async () => {
+  frameLocation = await mkdtemp(join(tmpdir(), 'cc-import-apply-'));
+});
+after(async () => {
+  if (frameLocation) await rm(frameLocation, { recursive: true, force: true });
+});
 
 const jobId = '11111111-1111-4111-8111-111111111111';
 const executionId = '22222222-2222-4222-8222-222222222222';
@@ -327,7 +354,12 @@ test('G1 and G3: updateApiData sends fields first, then one status call per acti
   );
   assert.deepEqual(arrays.success, [
     {
-      d1: { notes: 'new', status: 'DISABLED', observedAt },
+      d1: {
+        notes: 'new',
+        status: 'DISABLED',
+        observedAt,
+        partObservedAt: { fields: observedAt, status: observedAt },
+      },
     },
     { d3: { notes: 'new', observedAt } },
     { d4: { status: 'ACTIVE', observedAt } },
@@ -450,7 +482,14 @@ test('G4: verifyApiData waits once per batch and reads back only the unknown par
   );
   assert.deepEqual(verified.success, [
     { d0: { notes: 'done', observedAt } },
-    { d1: { notes: 'new', status: 'DISABLED', observedAt } },
+    {
+      d1: {
+        notes: 'new',
+        status: 'DISABLED',
+        observedAt,
+        partObservedAt: { fields: observedAt, status: observedAt },
+      },
+    },
   ]);
   assert.equal(verified.failure.length, 1);
   assert.deepEqual(verified.failure[0], input.failure[1]);
@@ -587,4 +626,1146 @@ test('G2 and G7: updateEntityCache applies the verified successes and the applie
   });
   assert.deepEqual(empty, { success: [], failure: [] });
   assert.equal(emptyDatabase.calls.length, 0);
+});
+
+const jsonBytes = (value) => Buffer.byteLength(JSON.stringify(value), 'utf8');
+
+test('R2: per-part observation times survive merging, verification, and cache projection', async () => {
+  const t1 = '2026-12-12T10:00:00.000Z';
+  const t3 = '2026-12-12T10:00:02.000Z';
+  const t5 = '2026-12-12T10:00:05.000Z';
+  const item = {
+    d1: {
+      notes: { before: 'old', requested: 'new' },
+      status: { before: 'ACTIVE', action: 'disable', reason: null },
+    },
+  };
+  const times = [new Date(t1), new Date(t3)];
+  let tick = 0;
+  const reader = readerOf({
+    patchDevices: (writes) => ({
+      succeeded: new Map(
+        writes.map((write) => [
+          write.deviceId,
+          [observation({ deviceId: write.deviceId, notes: 'new' })],
+        ]),
+      ),
+      failed: new Map(),
+    }),
+    changeDeviceStatus: () => ({
+      answers: [statusResult('d1')],
+      parts: [],
+    }),
+  });
+  const { dependencies } = dependenciesOf({
+    reader,
+    now: () => times[Math.min(tick++, times.length - 1)],
+  });
+  const definition = importApplyJobType(dependencies);
+  const arrays = await definition.handlers.updateApiData.sendRound(
+    [item],
+    contextOf(),
+  );
+  assert.deepEqual(arrays.success, [
+    {
+      d1: {
+        notes: 'new',
+        status: 'DISABLED',
+        observedAt: t3,
+        partObservedAt: { fields: t1, status: t3 },
+      },
+    },
+  ]);
+
+  // Cache projection: one element per part, each with the time of its own response.
+  const projected = [];
+  const cacheDatabase = databaseOf([
+    [
+      'cc.apply_device_job_values',
+      async (values) => {
+        const entities = JSON.parse(values[3]);
+        projected.push(...entities);
+        return [{ result: { applied: entities.length, publication: null } }];
+      },
+    ],
+  ]);
+  const cacheDeps = dependenciesOf({ database: cacheDatabase }).dependencies;
+  const cacheDefinition = importApplyJobType(cacheDeps);
+  const verified = { success: arrays.success, failure: [] };
+  const cached = await cacheDefinition.handlers.updateEntityCache.apply(
+    arrays.success,
+    contextOf({
+      step: 'updateEntityCache',
+      async result() {
+        return verified;
+      },
+    }),
+  );
+  assert.deepEqual(cached, { success: arrays.success, failure: [] });
+  assert.deepEqual(projected, [
+    { deviceId: 'd1', observedAt: t1, values: { notes: 'new' } },
+    { deviceId: 'd1', observedAt: t3, values: { status: 'DISABLED' } },
+  ]);
+
+  // Verification rebuild: rebuild a stored failure entry whose status part succeeded at t3 and
+  // whose fields part read back at t5. Each part keeps its own time.
+  const verifyReader = readerOf({
+    deviceStates: (ids) =>
+      ids.map((deviceId) => ({
+        deviceId,
+        status: 'found',
+        device: observation({ deviceId, notes: 'new' }),
+      })),
+  });
+  const verifyDeps = dependenciesOf({
+    reader: verifyReader,
+    now: () => new Date(t5),
+  }).dependencies;
+  const verifyDefinition = importApplyJobType(verifyDeps);
+  const rebuilt = await verifyDefinition.handlers.verifyApiData.verify(
+    {
+      success: [],
+      failure: [
+        {
+          d1: {
+            error: 'unknown',
+            googleStatus: null,
+            googleReason: 'ETIMEDOUT',
+            parts: { fields: 'unknown', status: 'succeeded' },
+            applied: { status: 'DISABLED' },
+            observedAt: t3,
+          },
+        },
+      ],
+    },
+    [item],
+    contextOf({ step: 'verifyApiData' }),
+  );
+  assert.deepEqual(rebuilt.success, [
+    {
+      d1: {
+        notes: 'new',
+        status: 'DISABLED',
+        observedAt: t5,
+        partObservedAt: { fields: t5, status: t3 },
+      },
+    },
+  ]);
+  assert.deepEqual(rebuilt.failure, []);
+});
+
+test('R4: every failed part keeps its Google evidence through both merger callers', async () => {
+  const item = {
+    d1: {
+      notes: { before: 'old', requested: 'new' },
+      status: { before: 'ACTIVE', action: 'disable', reason: null },
+    },
+  };
+  // Merger caller one: the update round. Fields return unknown with ETIMEDOUT; status returns a
+  // definite refusal with a Google reason. The top-level fields name fields; the status evidence
+  // stays under partEvidence.
+  const bothReader = readerOf({
+    patchDevices: () => ({
+      succeeded: new Map(),
+      failed: new Map([
+        [
+          'd1',
+          {
+            kind: 'transient',
+            status: 504,
+            reason: 'ETIMEDOUT',
+            attempts: { quota: 0, transient: 1 },
+            body: null,
+          },
+        ],
+      ]),
+    }),
+    changeDeviceStatus: () => ({
+      answers: [
+        statusResult('d1', 'failed', {
+          reason: 'invalid',
+          googleReason: 'status-policy-reason',
+        }),
+      ],
+      parts: [],
+    }),
+  });
+  const updated = await importApplyJobType(
+    dependenciesOf({ reader: bothReader }).dependencies,
+  ).handlers.updateApiData.sendRound([item], contextOf());
+  assert.deepEqual(updated.failure, [
+    {
+      d1: {
+        error: 'unknown',
+        googleStatus: 504,
+        googleReason: 'ETIMEDOUT',
+        parts: { fields: 'unknown', status: 'invalid' },
+        partEvidence: {
+          status: { googleStatus: null, googleReason: 'status-policy-reason' },
+        },
+      },
+    },
+  ]);
+
+  // Merger caller two: verification resolves the unknown fields part. The remaining failed status
+  // part keeps its Google reason.
+  const t5 = '2026-12-12T10:00:05.000Z';
+  const resolved = await importApplyJobType(
+    dependenciesOf({
+      reader: readerOf({
+        deviceStates: (ids) =>
+          ids.map((deviceId) => ({
+            deviceId,
+            status: 'found',
+            device: observation({ deviceId, notes: 'new' }),
+          })),
+      }),
+      now: () => new Date(t5),
+    }).dependencies,
+  ).handlers.verifyApiData.verify(
+    updated,
+    [item],
+    contextOf({ step: 'verifyApiData' }),
+  );
+  assert.deepEqual(resolved.success, []);
+  assert.deepEqual(resolved.failure, [
+    {
+      d1: {
+        error: 'invalid',
+        googleStatus: null,
+        googleReason: 'status-policy-reason',
+        parts: { fields: 'succeeded', status: 'invalid' },
+        applied: { notes: 'new' },
+        observedAt: t5,
+      },
+    },
+  ]);
+
+  // The other reconstruction branch: fields fail definitely with their Google reason and the
+  // status part is unknown. The read-back resolves the status part; the field evidence stays.
+  const reverseReader = readerOf({
+    patchDevices: () => ({
+      succeeded: new Map(),
+      failed: new Map([
+        [
+          'd1',
+          {
+            kind: 'rejected',
+            status: 403,
+            reason: 'field-policy-reason',
+            attempts: { quota: 0, transient: 0 },
+            body: null,
+          },
+        ],
+      ]),
+    }),
+    changeDeviceStatus: () => ({
+      answers: [statusResult('d1', 'unknown')],
+      parts: [],
+    }),
+    deviceStates: (ids) =>
+      ids.map((deviceId) => ({
+        deviceId,
+        status: 'found',
+        device: observation({ deviceId, status: 'DISABLED' }),
+      })),
+  });
+  const reverseUpdated = await importApplyJobType(
+    dependenciesOf({ reader: reverseReader }).dependencies,
+  ).handlers.updateApiData.sendRound([item], contextOf());
+  assert.deepEqual(reverseUpdated.failure, [
+    {
+      d1: {
+        error: 'field-policy-reason',
+        googleStatus: 403,
+        googleReason: 'field-policy-reason',
+        parts: { fields: 'field-policy-reason', status: 'unknown' },
+        partEvidence: {
+          status: { googleStatus: null, googleReason: null },
+        },
+      },
+    },
+  ]);
+  const reverseResolved = await importApplyJobType(
+    dependenciesOf({
+      reader: reverseReader,
+      now: () => new Date(t5),
+    }).dependencies,
+  ).handlers.verifyApiData.verify(
+    reverseUpdated,
+    [item],
+    contextOf({ step: 'verifyApiData' }),
+  );
+  assert.deepEqual(reverseResolved.success, []);
+  assert.deepEqual(reverseResolved.failure, [
+    {
+      d1: {
+        error: 'field-policy-reason',
+        googleStatus: 403,
+        googleReason: 'field-policy-reason',
+        parts: { fields: 'field-policy-reason', status: 'succeeded' },
+        applied: { status: 'DISABLED' },
+        observedAt: t5,
+      },
+    },
+  ]);
+});
+
+test('R5: every complete composite failure entry fits the admitted per-item charge', async () => {
+  const fieldMax = `${'\u0001'.repeat(170)}aaaa`;
+  const statusCodeMax = `${'\u0002'.repeat(170)}bbbb`;
+  const statusReasonMax = `${'\u0003'.repeat(170)}cccc`;
+  const item = {
+    d1: {
+      notes: { before: null, requested: 'x' },
+      status: { before: 'ACTIVE', action: 'disable', reason: null },
+    },
+  };
+  const charge =
+    JOB_RESULT_FILE_LIMITS.envelopeBytes +
+    jsonBytes(item) +
+    JOB_RESULT_FILE_LIMITS.successMetadataBytes +
+    JOB_RESULT_FILE_LIMITS.failureEntryBytes;
+  assert.equal(jsonBytes(fieldMax) - 2, 1024);
+  const expectBound = (value) =>
+    assert.ok(jsonBytes(value) - 2 <= 512, `${jsonBytes(value) - 2} bytes`);
+  const send = async (fieldsFailed, statusFailed) => {
+    const reader = readerOf({
+      patchDevices: () => ({
+        succeeded: fieldsFailed
+          ? new Map()
+          : new Map([
+              [
+                'd1',
+                [
+                  observation({
+                    deviceId: 'd1',
+                    notes: 'x',
+                  }),
+                ],
+              ],
+            ]),
+        failed: fieldsFailed
+          ? new Map([
+              [
+                'd1',
+                {
+                  kind: 'rejected',
+                  status: 400,
+                  reason: fieldMax,
+                  attempts: { quota: 0, transient: 0 },
+                  body: null,
+                },
+              ],
+            ])
+          : new Map(),
+      }),
+      changeDeviceStatus: () => ({
+        answers: [
+          statusFailed
+            ? statusResult('d1', 'failed', {
+                reason: statusCodeMax,
+                googleReason: statusReasonMax,
+              })
+            : statusResult('d1'),
+        ],
+        parts: [],
+      }),
+    });
+    const arrays = await importApplyJobType(
+      dependenciesOf({ reader }).dependencies,
+    ).handlers.updateApiData.sendRound([item], contextOf());
+    assert.equal(arrays.failure.length, 1);
+    const entry = arrays.failure[0];
+    assert.ok(
+      jsonBytes(entry) <= charge,
+      `entry ${jsonBytes(entry)} bytes exceeds charge ${charge}`,
+    );
+    return entry.d1;
+  };
+
+  const bothFailed = await send(true, true);
+  assert.ok(bothFailed.parts.fields.startsWith('\u0001'));
+  assert.ok(bothFailed.parts.status.startsWith('\u0002'));
+  assert.ok(bothFailed.partEvidence.status.googleReason.startsWith('\u0003'));
+  expectBound(bothFailed.error);
+  expectBound(bothFailed.googleReason);
+  expectBound(bothFailed.parts.fields);
+  expectBound(bothFailed.parts.status);
+  expectBound(bothFailed.partEvidence.status.googleReason);
+
+  const fieldsSucceeded = await send(false, true);
+  expectBound(fieldsSucceeded.error);
+  expectBound(fieldsSucceeded.googleReason);
+  expectBound(fieldsSucceeded.parts.status);
+  assert.deepEqual(fieldsSucceeded.applied, { notes: 'x' });
+
+  const fieldsFailed = await send(true, false);
+  expectBound(fieldsFailed.error);
+  expectBound(fieldsFailed.googleReason);
+  expectBound(fieldsFailed.parts.fields);
+  assert.deepEqual(fieldsFailed.applied, { status: 'DISABLED' });
+});
+
+const terminalExecution = new Set([
+  'completed',
+  'completed-with-errors',
+  'failed',
+  'needs-review',
+  'cancelled',
+]);
+const terminalStep = new Set(['succeeded', 'failed', 'cancelled', 'skipped']);
+const terminalBatch = new Set(['succeeded', 'failed', 'cancelled']);
+
+function frameDatabase(rows, hooks = {}) {
+  const calls = [];
+  const jobs = new Map(rows.map((row) => [row.jobId, row]));
+  const executions = new Map();
+  const kestraIds = new Map();
+  let numbers = 0;
+  let writes = 0;
+  let inTransaction = false;
+
+  const refuse = () => {
+    const error = new Error('refused');
+    error.code = '22023';
+    return error;
+  };
+  const executionOf = (customer, id) => {
+    const execution = executions.get(id);
+    if (!execution || customer !== execution.customerId) throw refuse();
+    return execution;
+  };
+  const batchOf = (execution, stepName, batch) =>
+    [...execution.batches.values()].find(
+      (entry) => entry.step === stepName && entry.batch === batch,
+    );
+  const stepOf = (execution, stepName) =>
+    execution.steps.find((entry) => entry.name === stepName);
+
+  const run = (name, values) => {
+    switch (name) {
+      case 'begin_job_execution': {
+        const [customerId, jobId, , kestraExecutionId, steps] = values;
+        const existing = kestraIds.get(kestraExecutionId);
+        if (existing)
+          return {
+            executionId: existing.executionId,
+            number: existing.number,
+            folderPath: existing.folderPath,
+            publication: null,
+          };
+        if (customerId !== jobs.get(jobId)?.customerId) throw refuse();
+        numbers += 1;
+        const id = randomUUID();
+        const execution = {
+          executionId: id,
+          jobId,
+          customerId,
+          number: numbers,
+          folderPath: `${jobId}/${id}`,
+          status: 'queued',
+          startedAt: null,
+          cancelRequested: false,
+          steps: steps.map((step, position) => ({
+            name: step,
+            position,
+            status: 'pending',
+            batchCount: null,
+            batchesDone: null,
+            attempt: null,
+            releasedAttempt: null,
+          })),
+          batches: new Map(),
+        };
+        executions.set(id, execution);
+        kestraIds.set(kestraExecutionId, execution);
+        writes += 1;
+        return {
+          executionId: id,
+          number: execution.number,
+          folderPath: execution.folderPath,
+          publication: { revision: writes },
+        };
+      }
+      case 'read_job_execution': {
+        const [customerId, id] = values;
+        const execution = executionOf(customerId, id);
+        return {
+          executionId: id,
+          jobId: execution.jobId,
+          status: execution.status,
+          startedAt: execution.startedAt,
+          cancelRequested: execution.cancelRequested,
+          steps: execution.steps.map((entry) => ({ ...entry })),
+        };
+      }
+      case 'start_job_execution_step': {
+        const [customerId, id, stepName, counts] = values;
+        const execution = executionOf(customerId, id);
+        const step = stepOf(execution, stepName);
+        if (!step) throw refuse();
+        if (step.status === 'running')
+          return {
+            outcome: 'running',
+            statusChanged: false,
+            publication: null,
+          };
+        if (step.status !== 'pending') throw refuse();
+        if (execution.status === 'queued') {
+          execution.status = 'running';
+          execution.startedAt = new Date().toISOString();
+        }
+        step.status = 'running';
+        step.batchCount = counts === null ? null : counts.length;
+        step.batchesDone = counts === null ? null : 0;
+        if (counts !== null)
+          counts.forEach((itemCount, batch) =>
+            execution.batches.set(`${stepName}:${batch}`, {
+              step: stepName,
+              batch,
+              itemCount,
+              status: 'pending',
+              attempt: null,
+              releasedAttempt: null,
+              successCount: 0,
+              failureCount: 0,
+            }),
+          );
+        writes += 1;
+        return {
+          outcome: 'running',
+          statusChanged: true,
+          publication: { revision: writes },
+        };
+      }
+      case 'claim_job_execution_batch': {
+        const [customerId, id, stepName, batch, attempt] = values;
+        const execution = executionOf(customerId, id);
+        if (terminalExecution.has(execution.status)) throw refuse();
+        const step = stepOf(execution, stepName);
+        if (!step || step.status !== 'running') throw refuse();
+        const entry = batchOf(execution, stepName, batch);
+        if (!entry) throw refuse();
+        hooks.onClaim?.(values, execution);
+        const cancelRequested = execution.cancelRequested;
+        if (terminalBatch.has(entry.status))
+          return {
+            outcome: 'done',
+            successCount: entry.successCount,
+            failureCount: entry.failureCount,
+            cancelRequested,
+          };
+        if (entry.status === 'running') {
+          if (entry.attempt === attempt)
+            return { outcome: 'running', cancelRequested };
+          if (entry.attempt === null || attempt < entry.attempt)
+            return { outcome: 'stale', cancelRequested };
+          entry.attempt = attempt;
+        } else {
+          entry.status = 'running';
+          entry.attempt = attempt;
+        }
+        writes += 1;
+        return {
+          outcome: 'running',
+          cancelRequested,
+          publication: { revision: writes },
+        };
+      }
+      case 'recover_job_execution_batch': {
+        const [customerId, id, , batch, attempt] = values;
+        const execution = executionOf(customerId, id);
+        if (terminalExecution.has(execution.status))
+          return { outcome: 'ended' };
+        const entry = batchOf(execution, values[2], batch);
+        if (!entry) throw refuse();
+        if (entry.status === 'running' && entry.attempt === attempt)
+          return {
+            outcome: entry.releasedAttempt === attempt ? 'recovered' : 'busy',
+          };
+        return { outcome: 'stale' };
+      }
+      case 'release_job_execution_batch': {
+        const [customerId, id, stepName, batch, attempt] = values;
+        const execution = executionOf(customerId, id);
+        const entry = batchOf(execution, stepName, batch);
+        if (entry && entry.status === 'running' && entry.attempt === attempt)
+          entry.releasedAttempt = attempt;
+        return { outcome: 'released' };
+      }
+      case 'finish_job_execution_batch': {
+        const [
+          customerId,
+          id,
+          stepName,
+          batch,
+          attempt,
+          status,
+          successCount,
+          failureCount,
+        ] = values;
+        const execution = executionOf(customerId, id);
+        const entry = batchOf(execution, stepName, batch);
+        if (!entry) throw refuse();
+        const cancelRequested = execution.cancelRequested;
+        if (terminalBatch.has(entry.status))
+          return {
+            outcome: 'done',
+            successCount: entry.successCount,
+            failureCount: entry.failureCount,
+            cancelRequested,
+          };
+        if (entry.status !== 'running' || entry.attempt !== attempt)
+          return { outcome: 'stale', cancelRequested };
+        if (successCount + failureCount > entry.itemCount) throw refuse();
+        entry.status = status;
+        entry.successCount = successCount;
+        entry.failureCount = failureCount;
+        stepOf(execution, stepName).batchesDone += 1;
+        writes += 1;
+        return {
+          outcome: status,
+          successCount,
+          failureCount,
+          cancelRequested,
+          publication: { revision: writes },
+        };
+      }
+      case 'finish_job_execution_step': {
+        const [customerId, id, stepName, status] = values;
+        const execution = executionOf(customerId, id);
+        const step = stepOf(execution, stepName);
+        if (!step) throw refuse();
+        const legal =
+          (step.status === 'running' &&
+            ['succeeded', 'failed', 'cancelled'].includes(status)) ||
+          (step.status === 'pending' &&
+            ['skipped', 'cancelled'].includes(status));
+        if (!legal) throw refuse();
+        if (
+          status === 'succeeded' &&
+          step.batchCount !== null &&
+          step.batchesDone !== step.batchCount
+        )
+          throw refuse();
+        step.status = status;
+        writes += 1;
+        return { outcome: status, publication: { revision: writes } };
+      }
+      case 'finalize_job_execution': {
+        const [customerId, id, status, successCount, failureCount, code] =
+          values;
+        const execution = executionOf(customerId, id);
+        if (terminalExecution.has(execution.status)) {
+          if (
+            execution.status === status &&
+            execution.successCount === successCount &&
+            execution.failureCount === failureCount &&
+            (execution.failure ?? null) === (code ?? null)
+          )
+            return { outcome: 'done', publication: null };
+          throw refuse();
+        }
+        if (
+          [
+            'completed',
+            'completed-with-errors',
+            'cancelled',
+            'needs-review',
+          ].includes(status) &&
+          execution.steps.some((entry) => !terminalStep.has(entry.status))
+        )
+          throw refuse();
+        if (status === 'completed' && (failureCount !== 0 || code !== null))
+          throw refuse();
+        if (status === 'completed-with-errors' && failureCount === 0)
+          throw refuse();
+        if (status === 'cancelled' && !execution.cancelRequested)
+          throw refuse();
+        execution.status = status;
+        execution.successCount = successCount;
+        execution.failureCount = failureCount;
+        execution.failure = code;
+        writes += 1;
+        return { outcome: 'done', status, publication: { revision: writes } };
+      }
+      case 'read_job_step_connection':
+        return { ...readyConnection, outcome: 'ready' };
+      case 'apply_device_job_values': {
+        const [customerId, id, , entities] = values;
+        executionOf(customerId, id);
+        const parsed = JSON.parse(entities);
+        hooks.applied?.push(parsed);
+        return { applied: parsed.length, publication: null };
+      }
+      default:
+        throw new Error(`unexpected function ${name}`);
+    }
+  };
+
+  return {
+    calls,
+    database: {
+      async query(text, values = []) {
+        if (text.includes('SET LOCAL idle_in_transaction_session_timeout')) {
+          calls.push({ name: 'idle-deadline-exempt', values, inTransaction });
+          return { rows: [] };
+        }
+        if (text.includes('FROM cc.jobs')) {
+          calls.push({ name: 'jobs', values, inTransaction });
+          const row = jobs.get(values[0]);
+          if (!row || row.customerId !== values[1]) return { rows: [] };
+          return {
+            rows: [
+              {
+                jobId: row.jobId,
+                customerId: row.customerId,
+                displayId: row.displayId ?? 'CHG-001',
+                type: row.type,
+                configPath: `${row.jobId}/jobConfig.json`,
+                batchSize: row.batchSize,
+                createdAt: null,
+              },
+            ],
+          };
+        }
+        const name = /cc\.([a-z_]+)\(/.exec(text)?.[1];
+        if (!name) throw new Error(`unexpected query ${text}`);
+        calls.push({ name, values, inTransaction });
+        return { rows: [{ result: run(name, values) }] };
+      },
+      async transaction(work) {
+        inTransaction = true;
+        try {
+          return await work(this);
+        } finally {
+          inTransaction = false;
+        }
+      },
+    },
+    executions,
+  };
+}
+
+async function frameRun({
+  items,
+  batchSize = items.length,
+  roundSize = 1,
+  reader,
+  hooks = {},
+}) {
+  const job = randomUUID();
+  const customer = 'C0123456';
+  const correlation = randomUUID();
+  const db = frameDatabase(
+    [
+      {
+        jobId: job,
+        customerId: customer,
+        type: DEVICE_IMPORT_APPLY_TYPE,
+        batchSize,
+      },
+    ],
+    hooks,
+  );
+  const store = await createJobFileStore({ location: frameLocation });
+  const { dependencies } = dependenciesOf({
+    database: db.database,
+    reader: reader ?? readerOf(),
+  });
+  const frame = new JobStepFrame({
+    database: db.database,
+    store,
+    types: new Map([
+      [DEVICE_IMPORT_APPLY_TYPE, importApplyJobType(dependencies)],
+    ]),
+    now: () => stamp,
+  });
+  await store.writeJson(
+    `${job}/jobConfig.json`,
+    {
+      type: DEVICE_IMPORT_APPLY_TYPE,
+      jobId: job,
+      customerId: customer,
+      batchSize,
+      correlationId: correlation,
+      options: { roundSize },
+      data: { devices: items },
+    },
+    10_000_000,
+  );
+  const call = (body) =>
+    frame.run(
+      {
+        jobId: job,
+        customerId: customer,
+        correlationId: correlation,
+        ...body,
+      },
+      AbortSignal.timeout(5_000),
+    );
+  const started = await call({
+    step: 'begin',
+    kestraExecutionId: randomUUID(),
+  });
+  const id = started.executionId;
+  const split = await call({ step: 'split', executionId: id });
+  return {
+    db,
+    store,
+    job,
+    started,
+    execution: id,
+    split,
+    batch: (step, batch = 0, attempt = 0) =>
+      call({ step, executionId: id, batch, attempt }),
+    finalize: () => call({ step: 'finalize', executionId: id }),
+    hooks,
+  };
+}
+
+test('R1: a frame-cancelled round keeps its entry, verifies completed siblings, and applies only them', async () => {
+  const items = [
+    { d1: { notes: { before: 'old', requested: 'new' } } },
+    { d2: { notes: { before: 'old', requested: 'new' } } },
+  ];
+  let updateClaims = 0;
+  const reader = readerOf({
+    patchDevices: (writes) => ({
+      succeeded: new Map(
+        writes.map((write) => [
+          write.deviceId,
+          [observation({ deviceId: write.deviceId, notes: 'new' })],
+        ]),
+      ),
+      failed: new Map(),
+    }),
+    deviceStates: () => {
+      throw new Error('verifyApiData read back a cancelled or confirmed item.');
+    },
+  });
+  const run = await frameRun({
+    items,
+    batchSize: 2,
+    roundSize: 1,
+    reader,
+    hooks: {
+      applied: [],
+      onClaim(values, execution) {
+        if (values[2] !== 'updateApiData') return;
+        updateClaims += 1;
+        if (updateClaims === 3) execution.cancelRequested = true;
+      },
+    },
+  });
+  assert.deepEqual(run.split, {
+    batches: [0],
+    steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
+    tail: [],
+    after: [],
+  });
+  assert.deepEqual(await run.batch('updateApiData'), {
+    outcome: 'cancelled',
+    successCount: 1,
+    failureCount: 1,
+  });
+  const updateFile = await run.store.readJson(
+    batchResultsPath(run.job, run.execution, 'updateApiData', 0),
+    10_000_000,
+  );
+  assert.deepEqual(updateFile.success, [{ d1: { notes: 'new', observedAt } }]);
+  assert.deepEqual(updateFile.failure, [{ d2: { error: 'cancelled' } }]);
+
+  assert.deepEqual(await run.batch('verifyApiData'), {
+    outcome: 'cancelled',
+    successCount: 1,
+    failureCount: 1,
+  });
+  assert.equal(
+    reader.calls.filter((call) => call.name === 'patchDevices').length,
+    1,
+  );
+  assert.equal(
+    reader.calls.filter((call) => call.name === 'deviceStates').length,
+    0,
+  );
+  const verifyFile = await run.store.readJson(
+    batchResultsPath(run.job, run.execution, 'verifyApiData', 0),
+    10_000_000,
+  );
+  assert.deepEqual(verifyFile.success, [{ d1: { notes: 'new', observedAt } }]);
+  assert.deepEqual(verifyFile.failure, [
+    {
+      d2: {
+        error: 'cancelled',
+        googleStatus: null,
+        googleReason: null,
+        parts: { fields: 'cancelled' },
+      },
+    },
+  ]);
+
+  assert.deepEqual(await run.batch('updateEntityCache'), {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 1,
+  });
+  assert.deepEqual(run.hooks.applied, [
+    [{ deviceId: 'd1', observedAt, values: { notes: 'new' } }],
+  ]);
+  assert.deepEqual(await run.finalize(), {
+    status: 'cancelled',
+    successCount: 1,
+    failureCount: 1,
+  });
+  const results = await run.store.readJson(
+    resultsPath(run.job, run.execution),
+    10_000_000,
+  );
+  assert.equal(results.status, 'cancelled');
+});
+
+test('R1: the reconstruction loop keeps a frame-cancelled entry while resolving an unknown sibling', async () => {
+  const items = [
+    { d1: { notes: { before: 'old', requested: 'new' } } },
+    {
+      d2: {
+        notes: { before: 'old', requested: 'new' },
+        status: { before: 'ACTIVE', action: 'disable', reason: null },
+      },
+    },
+    { d3: { notes: { before: 'old', requested: 'new' } } },
+  ];
+  let updateClaims = 0;
+  const reader = readerOf({
+    patchDevices: (writes) => ({
+      succeeded: new Map(
+        writes
+          .filter((write) => write.deviceId === 'd1')
+          .map((write) => [
+            write.deviceId,
+            [observation({ deviceId: write.deviceId, notes: 'new' })],
+          ]),
+      ),
+      failed: new Map(
+        writes
+          .filter((write) => write.deviceId === 'd2')
+          .map((write) => [
+            write.deviceId,
+            {
+              kind: 'transient',
+              status: 504,
+              reason: 'ETIMEDOUT',
+              attempts: { quota: 0, transient: 1 },
+              body: null,
+            },
+          ]),
+      ),
+    }),
+    changeDeviceStatus: (changes) => ({
+      answers: changes.map((change) => statusResult(change.deviceId)),
+      parts: [],
+    }),
+    deviceStates: (ids) =>
+      ids.map((deviceId) => ({
+        deviceId,
+        status: 'found',
+        device: observation({ deviceId, notes: 'new' }),
+      })),
+  });
+  const run = await frameRun({
+    items,
+    batchSize: 3,
+    roundSize: 2,
+    reader,
+    hooks: {
+      applied: [],
+      onClaim(values, execution) {
+        if (values[2] !== 'updateApiData') return;
+        updateClaims += 1;
+        if (updateClaims === 3) execution.cancelRequested = true;
+      },
+    },
+  });
+  assert.deepEqual(await run.batch('updateApiData'), {
+    outcome: 'cancelled',
+    successCount: 1,
+    failureCount: 2,
+  });
+  assert.deepEqual(await run.batch('verifyApiData'), {
+    outcome: 'cancelled',
+    successCount: 2,
+    failureCount: 1,
+  });
+  assert.deepEqual(
+    reader.calls.filter((call) => call.name === 'deviceStates')[0].ids,
+    ['d2'],
+  );
+  const verifyFile = await run.store.readJson(
+    batchResultsPath(run.job, run.execution, 'verifyApiData', 0),
+    10_000_000,
+  );
+  assert.deepEqual(verifyFile.success, [
+    { d1: { notes: 'new', observedAt } },
+    {
+      d2: {
+        notes: 'new',
+        status: 'DISABLED',
+        observedAt,
+        partObservedAt: { fields: observedAt, status: observedAt },
+      },
+    },
+  ]);
+  assert.deepEqual(verifyFile.failure, [
+    {
+      d3: {
+        error: 'cancelled',
+        googleStatus: null,
+        googleReason: null,
+        parts: { fields: 'cancelled' },
+      },
+    },
+  ]);
+  assert.deepEqual(await run.batch('updateEntityCache'), {
+    outcome: 'succeeded',
+    successCount: 2,
+    failureCount: 1,
+  });
+  assert.deepEqual(run.hooks.applied, [
+    [
+      { deviceId: 'd1', observedAt, values: { notes: 'new' } },
+      { deviceId: 'd2', observedAt, values: { notes: 'new' } },
+      { deviceId: 'd2', observedAt, values: { status: 'DISABLED' } },
+    ],
+  ]);
+  assert.deepEqual(await run.finalize(), {
+    status: 'cancelled',
+    successCount: 2,
+    failureCount: 1,
+  });
+});
+
+test('G14 and G22: a completed frame with one failed part ends completed-with-errors', async () => {
+  const items = [
+    {
+      d1: {
+        notes: { before: 'old', requested: 'new' },
+        status: { before: 'ACTIVE', action: 'disable', reason: null },
+      },
+    },
+  ];
+  const reader = readerOf({
+    patchDevices: (writes) => ({
+      succeeded: new Map(
+        writes.map((write) => [
+          write.deviceId,
+          [observation({ deviceId: write.deviceId, notes: 'new' })],
+        ]),
+      ),
+      failed: new Map(),
+    }),
+    changeDeviceStatus: () => ({
+      answers: [
+        statusResult('d1', 'failed', {
+          reason: 'invalid',
+          googleReason: 'status-policy-reason',
+        }),
+      ],
+      parts: [],
+    }),
+    deviceStates: () => {
+      throw new Error(
+        'no part is unknown, so verifyApiData reads nothing back.',
+      );
+    },
+  });
+  const run = await frameRun({
+    items,
+    batchSize: 1,
+    roundSize: 1,
+    reader,
+    hooks: { applied: [] },
+  });
+  assert.deepEqual(await run.batch('updateApiData'), {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 1,
+  });
+  assert.deepEqual(await run.batch('verifyApiData'), {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 1,
+  });
+  assert.deepEqual(await run.batch('updateEntityCache'), {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 1,
+  });
+  assert.deepEqual(run.hooks.applied, [
+    [{ deviceId: 'd1', observedAt, values: { notes: 'new' } }],
+  ]);
+  assert.deepEqual(await run.finalize(), {
+    status: 'completed-with-errors',
+    successCount: 0,
+    failureCount: 1,
+  });
+  const results = await run.store.readJson(
+    resultsPath(run.job, run.execution),
+    10_000_000,
+  );
+  assert.deepEqual(results.failure, [
+    {
+      d1: {
+        error: 'invalid',
+        googleStatus: null,
+        googleReason: 'status-policy-reason',
+        parts: { fields: 'succeeded', status: 'invalid' },
+        applied: { notes: 'new' },
+        observedAt,
+      },
+    },
+  ]);
+});
+
+test('G22: Unknown precedence stays needs-review when every part is unknown', async () => {
+  const items = [
+    { d1: { status: { before: 'ACTIVE', action: 'disable', reason: null } } },
+  ];
+  const reader = readerOf({
+    changeDeviceStatus: () => ({
+      answers: [statusResult('d1', 'unknown')],
+      parts: [],
+    }),
+    deviceStates: (ids) =>
+      ids.map((deviceId) => ({ deviceId, status: 'failed' })),
+  });
+  const run = await frameRun({
+    items,
+    batchSize: 1,
+    roundSize: 1,
+    reader,
+    hooks: { applied: [] },
+  });
+  assert.deepEqual(await run.batch('updateApiData'), {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 1,
+  });
+  assert.deepEqual(await run.batch('verifyApiData'), {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 1,
+  });
+  assert.deepEqual(await run.batch('updateEntityCache'), {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 1,
+  });
+  assert.deepEqual(run.hooks.applied, []);
+  assert.deepEqual(await run.finalize(), {
+    status: 'needs-review',
+    successCount: 0,
+    failureCount: 1,
+  });
 });

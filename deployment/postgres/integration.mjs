@@ -1102,6 +1102,8 @@ try {
       second: migrators[1],
       issuer,
       connect,
+      close,
+      password,
     })),
   );
   // Slice 7z2: the old sync objects are gone, and the replaced functions answer from the full
