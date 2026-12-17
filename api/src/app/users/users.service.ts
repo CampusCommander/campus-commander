@@ -1798,7 +1798,10 @@ export class UsersService {
       category.displayName !== displayName
         ? category.displayName
         : null;
-    const fieldTypes: Record<string, string> = {};
+    const fieldTypes: Record<string, string> = Object.create(null) as Record<
+      string,
+      string
+    >;
     if (category !== null)
       for (const field of category.fields)
         fieldTypes[field.fieldName] = field.fieldType;
@@ -1994,7 +1997,7 @@ export class UsersService {
       data: { categories: [{ [key]: { before: summary.before } }] },
       targetCount: 1,
       action: summary.kind,
-      targetOrgUnitPaths: null,
+      targetOrgUnitPaths: [summary.scopeName],
       correlationId,
     };
     let result: Record<string, unknown>;
