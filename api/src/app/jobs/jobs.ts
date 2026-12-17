@@ -62,6 +62,18 @@ import {
   type ExecutionStepState,
   type JobTypeRead,
 } from './job-execution-reads';
+import {
+  hasUserAttributeBatch,
+  readUserAttributeBatchRows,
+  readUserAttributeJobConfig,
+  readUserAttributeJobOutcomes,
+  readUserCategoryJobConfig,
+  userAttributeOutcome,
+  type UserAttributeFileRow,
+  type UserAttributeJobConfig,
+  type UserAttributeJobOutcomes,
+  type UserAttributeOutcome,
+} from './user-write-job-reads';
 
 /** One query result, as the API uses it. */
 interface QueryResult {
@@ -637,6 +649,18 @@ export function executionJobSummary(
   );
   // A stored request names the person from the header join of the execution cancel requester.
   const cancelAt = row['execution_cancel_requested_at'];
+  // A typed category row keeps its scope name in `target_org_unit_paths` at creation. The list
+  // reads that metadata column and opens no file (open point 1, eng-lead ruling).
+  const paths = row['target_org_unit_paths'];
+  const category =
+    type === 'userSchemaChange'
+      ? categorySummaryOf({
+          plan_scope_name:
+            Array.isArray(paths) && typeof paths[0] === 'string'
+              ? paths[0]
+              : null,
+        })
+      : undefined;
   return jobSummarySchema.parse({
     jobId: row['job_id'],
     displayId: row['display_id'],
@@ -645,6 +669,7 @@ export function executionJobSummary(
     status,
     entityType: row['entity_type'],
     scope: { kind: row['scope_kind'], deviceCount: deviceCountOf(row) },
+    ...(category === undefined ? {} : { category }),
     requestedBy: {
       id: row['requested_by'],
       displayName: row['requested_by_name'],
@@ -1469,13 +1494,17 @@ export class Jobs {
       executed ? this.planJobs(job['job_id']) : Promise.resolve(null),
       executed ? this.executionCounts(job['job_id']) : Promise.resolve(null),
     ]);
+    const category =
+      job['type'] === 'userSchemaChange'
+        ? await this.executionCategoryDetail(job, query)
+        : categoryDetailOf(job, query);
     return jobDetailSchema.parse({
       ...(executionJob
         ? executionJobSummary(job, this.reads)
         : pipelineJobSummary(job, now)),
       // The category result table of a category job (card J4). It stays absent for another kind,
       // so the page of a caller of another kind changes no answer.
-      category: categoryDetailOf(job, query),
+      category,
       confirmedBy:
         job['confirmed_by'] == null
           ? null
@@ -1504,7 +1533,10 @@ export class Jobs {
           ? await this.executionDeprovisionReason(job)
           : null
         : (job['deprovision_reason'] ?? null),
-      targetOrgUnitPaths: job['target_org_unit_paths'] ?? null,
+      targetOrgUnitPaths:
+        job['type'] === 'userSchemaChange'
+          ? null
+          : (job['target_org_unit_paths'] ?? null),
       // The file of an export job (design sections 1 and 6). A Sheet keeps a null size and expiry,
       // and its link comes from the stored spreadsheet ID alone. A new-model export reads the
       // outputs of results.json (ruling 6).
@@ -1650,6 +1682,223 @@ export class Jobs {
     }
   }
 
+  /** The category block of a typed CAT job from jobConfig options; a fault answers 503. */
+  private async executionCategoryDetail(
+    job: Record<string, unknown>,
+    query: unknown,
+  ): Promise<JobCategoryDetail | undefined> {
+    try {
+      const { options, beforeFieldTypes } = await readUserCategoryJobConfig(
+        await this.store(this.location),
+        String(job['job_id']),
+      );
+      const bodyFieldTypes = new Map<string, string>();
+      const bodyFields = options.body?.['fields'];
+      if (Array.isArray(bodyFields)) {
+        for (const field of bodyFields) {
+          if (typeof field !== 'object' || field === null) continue;
+          const record = field as Record<string, unknown>;
+          if (
+            typeof record['fieldName'] === 'string' &&
+            typeof record['fieldType'] === 'string'
+          )
+            bodyFieldTypes.set(record['fieldName'], record['fieldType']);
+        }
+      }
+      const storedTypes = (fieldName: string): string | undefined =>
+        Object.hasOwn(options.fieldTypes, fieldName)
+          ? options.fieldTypes[fieldName]
+          : undefined;
+      const types = options.changes.map((change) => {
+        const record =
+          typeof change === 'object' && change !== null
+            ? (change as Record<string, unknown>)
+            : {};
+        const fieldName = String(record['fieldName'] ?? '');
+        const changeKind = String(record['change'] ?? '');
+        return {
+          fieldName,
+          fieldType:
+            changeKind === 'removed'
+              ? (beforeFieldTypes.get(fieldName) ?? storedTypes(fieldName))
+              : (bodyFieldTypes.get(fieldName) ?? storedTypes(fieldName)),
+        };
+      });
+      return categoryDetailOf(
+        {
+          plan_changes: options.changes,
+          plan_scope_name: options.scopeName,
+          status: String(job['execution_status'] ?? 'accepted'),
+          plan_body: options.body,
+          plan_field_types: types,
+          plan_previous_name: options.previousName,
+        },
+        query,
+      );
+    } catch (error) {
+      if (
+        error instanceof BadRequestException ||
+        error instanceof ServiceUnavailableException
+      )
+        throw error;
+      throw new ServiceUnavailableException(
+        { reason: 'job-store-unavailable' },
+        { cause: error },
+      );
+    }
+  }
+
+  /**
+   * The value rows of a typed UAT job from its files, with the user name and display name of the
+   * database. The header read came first. PostgreSQL orders the rows and applies the cursor with
+   * its own collation, as the old reader does. A failed store or read answers 503
+   * `job-store-unavailable`.
+   */
+  private async executionAttributeRows(
+    job: Record<string, unknown>,
+    customerId: string,
+    view: JobAttributeRowView,
+    after: { ordinal: number; schemaName: string; fieldName: string } | null,
+    pageSize: number,
+  ): Promise<JobAttributeRowsPage> {
+    const jobId = String(job['job_id']);
+    const executionId =
+      job['execution_id'] == null ? null : String(job['execution_id']);
+    const targetCount =
+      job['target_count'] == null ? 0 : Number(job['target_count']);
+    let store: JobFileStore;
+    let config: UserAttributeJobConfig;
+    let outcomes: UserAttributeJobOutcomes;
+    try {
+      store = await this.store(this.location);
+      config = await readUserAttributeJobConfig(store, jobId);
+      outcomes = await readUserAttributeJobOutcomes(store, {
+        jobId,
+        executionId,
+        targetCount,
+        config,
+      });
+    } catch (error) {
+      if (error instanceof ServiceUnavailableException) throw error;
+      throw new ServiceUnavailableException(
+        { reason: 'job-store-unavailable' },
+        { cause: error },
+      );
+    }
+    const totals = {
+      all: counted(config.rowCount),
+      failed: counted(outcomes.failed),
+    };
+    if (executionId === null || targetCount <= 0)
+      return jobAttributeRowsPageSchema.parse({
+        rows: [],
+        totals,
+        nextCursor: null,
+      });
+    const batchCount = outcomes.byBatch.length;
+    const startBatch =
+      after === null
+        ? 0
+        : Math.min(Math.floor(after.ordinal / config.batchSize), batchCount);
+    const pageRows: Record<string, unknown>[] = [];
+    for (
+      let batch = startBatch;
+      batch < batchCount && pageRows.length <= pageSize;
+      batch += 1
+    ) {
+      let batchRows: UserAttributeFileRow[];
+      try {
+        if (!(await hasUserAttributeBatch(store, jobId, executionId, batch)))
+          continue;
+        batchRows = await readUserAttributeBatchRows(
+          store,
+          jobId,
+          executionId,
+          batch,
+          config.batchSize,
+        );
+      } catch (error) {
+        if (error instanceof ServiceUnavailableException) throw error;
+        throw new ServiceUnavailableException(
+          { reason: 'job-store-unavailable' },
+          { cause: error },
+        );
+      }
+      const outcomeMap = outcomes.byBatch[batch] ?? null;
+      const candidates: {
+        row: UserAttributeFileRow;
+        outcome: UserAttributeOutcome;
+      }[] = [];
+      for (const row of batchRows) {
+        const outcome = userAttributeOutcome(outcomeMap, row.userId);
+        if (view === 'failed' && outcome.outcome !== 'failed') continue;
+        candidates.push({ row, outcome });
+      }
+      if (candidates.length === 0) continue;
+      const details = await this.rows(
+        `SELECT p.i::int AS input_index, u.full_name AS user_name,
+          COALESCE(
+            (SELECT f->>'displayName' FROM jsonb_array_elements(c.fields) f
+              WHERE f->>'fieldName'=p.field_name LIMIT 1),
+            p.field_name
+          ) AS display_name
+        FROM unnest($2::int[],$3::text[],$4::text[],$5::text[])
+          WITH ORDINALITY AS p(ordinal,user_id,schema_name,field_name,i)
+        LEFT JOIN cc.users u ON u.customer_id=$1 AND u.user_id=p.user_id
+        LEFT JOIN cc.user_attribute_categories c
+          ON c.customer_id=$1 AND c.schema_name=p.schema_name
+        WHERE $6::integer IS NULL OR
+          (p.ordinal,p.schema_name,p.field_name)>($6::integer,$7::text,$8::text)
+        ORDER BY p.ordinal, p.schema_name, p.field_name
+        LIMIT $9`,
+        [
+          customerId,
+          candidates.map(({ row }) => row.ordinal),
+          candidates.map(({ row }) => row.userId),
+          candidates.map(({ row }) => row.schemaName),
+          candidates.map(({ row }) => row.fieldName),
+          after?.ordinal ?? null,
+          after?.schemaName ?? null,
+          after?.fieldName ?? null,
+          pageSize + 1 - pageRows.length,
+        ],
+      );
+      for (const detail of details) {
+        const candidate = candidates[Number(detail['input_index']) - 1];
+        if (candidate === undefined)
+          throw new ServiceUnavailableException({
+            reason: 'job-store-unavailable',
+          });
+        const { row, outcome } = candidate;
+        pageRows.push({
+          ordinal: row.ordinal,
+          operation: row.ordinal + 1,
+          user_id: row.userId,
+          primary_email: row.primaryEmail,
+          schema_name: row.schemaName,
+          field_name: row.fieldName,
+          current_value: row.before,
+          requested_value: row.requested,
+          outcome: outcome.outcome,
+          failure: outcome.failure,
+          google_reason: outcome.googleReason,
+          user_name: detail['user_name'] ?? null,
+          display_name: detail['display_name'] ?? row.fieldName,
+        });
+        if (pageRows.length > pageSize) break;
+      }
+    }
+    const page = pageRows.slice(0, pageSize);
+    return jobAttributeRowsPageSchema.parse({
+      rows: page.map((row) => attributeRow(row)),
+      totals,
+      nextCursor:
+        pageRows.length > pageSize && page.length > 0
+          ? attributeRowCursor(page[page.length - 1]!)
+          : null,
+    });
+  }
+
   /**
    * The value result rows of a value job (card J4, UM state 10). One row for each user and
    * attribute, with the totals of both views on every page. The read applies the job visibility of
@@ -1668,6 +1917,14 @@ export class Jobs {
     if (!job) throw new NotFoundException({ reason: 'job-not-found' });
     const pageSize = Math.min(Math.max(limit ?? 100, 1), 1000);
     const after = decodeAttributeRowCursor(cursor);
+    if (job['type'] === 'userAttributeUpdate')
+      return await this.executionAttributeRows(
+        job,
+        customerId,
+        view,
+        after,
+        pageSize,
+      );
     const values = [...this.actor(session), customerId, displayId];
     const totals = (
       await this.rows(
