@@ -171,13 +171,14 @@ export class DeviceOrgUnitTreeRoute {
     const after = await this.port.tree(context.customerId);
     if (after.hierarchy?.refreshedAt != null && after.units.length > 0)
       return this.granted(after);
-    // Ruling 8: without a tree, answer the failure state of the latest failed execution.
+    // Ruling 8: without a tree, answer the failure state of the latest failed execution. Review
+    // round 2, R8: the current timeout code wins over an earlier synthetic failure.
     return this.failed(
-      hierarchyFailureCode(
-        after.hierarchy?.failure ??
-          outcome.failure ??
-          (outcome.timedOut ? 'network-failure' : null),
-      ),
+      outcome.timedOut
+        ? hierarchyFailureCode(outcome.failure ?? 'network-failure')
+        : hierarchyFailureCode(
+            after.hierarchy?.failure ?? outcome.failure ?? null,
+          ),
     );
   }
 }

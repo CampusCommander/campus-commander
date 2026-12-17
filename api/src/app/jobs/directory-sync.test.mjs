@@ -72,6 +72,14 @@ function cacheDouble({ events = [], initial = {} } = {}) {
       values.set(key, token);
       return true;
     },
+    async reserveOrOwner(key, token, seconds) {
+      events.push('reserve');
+      this.reserveCalls.push({ key, token, seconds });
+      if (values.has(key))
+        return { reserved: false, owner: String(values.get(key)) };
+      values.set(key, token);
+      return { reserved: true, owner: null };
+    },
     async replace(key, expected, value) {
       events.push('replace');
       if (values.get(key) !== expected) return false;
@@ -169,7 +177,12 @@ test('a stale start reserves the claim, starts one orgUnitSync job, and stores i
       correlationId: CORRELATION,
     },
   ]);
-  assert.equal(cache.reserveCalls.length, 1);
+  assert.equal(
+    cache.reserveCalls.filter(
+      (call) => call.key === `cc:entity-inflight:orgUnitSync:${CUSTOMER}`,
+    ).length,
+    1,
+  );
   assert.equal(
     cache.reserveCalls[0].key,
     `cc:entity-inflight:orgUnitSync:${CUSTOMER}`,
@@ -179,7 +192,13 @@ test('a stale start reserves the claim, starts one orgUnitSync job, and stores i
     cache.values.get(`cc:entity-inflight:orgUnitSync:${CUSTOMER}`),
     JOB,
   );
-  assert.deepEqual(events, ['reserve', 'get', 'replace']);
+  const instanceKey = module.directorySyncInstanceKey(
+    'orgUnitSync',
+    CUSTOMER,
+    cache.reserveCalls[0].token.slice('starting:'.length),
+  );
+  assert.equal(cache.values.get(instanceKey), JOB);
+  assert.deepEqual(events, ['reserve', 'reserve', 'replace']);
 });
 
 test('a second stale start during the claim starts nothing (G9)', async () => {
@@ -193,7 +212,12 @@ test('a second stale start during the claim starts nothing (G9)', async () => {
   await sync.startStale(SESSION, CUSTOMER, CORRELATION);
   await sync.startStale(SESSION, CUSTOMER, CORRELATION);
   assert.equal(jobStart.calls.length, 1);
-  assert.equal(cache.reserveCalls.length, 2);
+  assert.equal(
+    cache.reserveCalls.filter(
+      (call) => call.key === `cc:entity-inflight:orgUnitSync:${CUSTOMER}`,
+    ).length,
+    2,
+  );
 });
 
 test('a start failure frees the claim and never fails a stale read (G10)', async () => {
@@ -245,8 +269,8 @@ test('a Refresh during a claim waits on the claimed job and starts no second job
   assert.equal(database.queries.length, 1);
   assert.deepEqual(database.queries[0].values, [JOB]);
   assert.equal(
-    cache.values.get(`cc:entity-inflight-completed:orgUnitSync:${CUSTOMER}`),
-    JOB,
+    cache.values.has(`cc:entity-inflight:orgUnitSync:${CUSTOMER}`),
+    false,
   );
 });
 
@@ -378,8 +402,17 @@ test('a Refresh releases the claim after its job ends (Ruling 6)', async () => {
   assert.deepEqual(cache.releaseCalls, [
     { key: `cc:entity-inflight:orgUnitSync:${CUSTOMER}`, expected: JOB },
   ]);
+  const ownerToken = cache.reserveCalls.find(
+    (call) => call.key === `cc:entity-inflight:orgUnitSync:${CUSTOMER}`,
+  ).token;
   assert.equal(
-    cache.values.get(`cc:entity-inflight-completed:orgUnitSync:${CUSTOMER}`),
+    cache.values.get(
+      module.directorySyncInstanceKey(
+        'orgUnitSync',
+        CUSTOMER,
+        ownerToken.slice('starting:'.length),
+      ),
+    ),
     JOB,
   );
   // A second Refresh starts a new job after the claim ended.
@@ -584,20 +617,31 @@ test('a joined Refresh keeps the completed job when the owner releases before it
   assert.equal(jobStart.calls.length, 1);
   assert.equal(secondAnswer.jobId, JOB);
   assert.equal(secondAnswer.status, 'completed');
+  const ownerToken = cache.reserveCalls.find(
+    (call) => call.key === claimKey,
+  ).token;
   assert.equal(
-    cache.values.get(`cc:entity-inflight-completed:orgUnitSync:${CUSTOMER}`),
+    cache.values.get(
+      module.directorySyncInstanceKey(
+        'orgUnitSync',
+        CUSTOMER,
+        ownerToken.slice('starting:'.length),
+      ),
+    ),
     JOB,
   );
 });
 
-test('a 30-second wait bounds successful execution reads and keeps the claim on timeout (R6)', async () => {
+test('a 30-second wait starts no read after the deadline and keeps the claim on timeout (R6a)', async () => {
   let clock = 0;
   let reads = 0;
+  const readStarts = [];
   const cache = cacheDouble();
   const sync = new module.DirectorySync({
     database: {
       connection: {
         async query() {
+          readStarts.push(clock);
           reads += 1;
           clock += 4_000;
           return { rows: [{ status: 'running', failure: null }] };
@@ -614,45 +658,355 @@ test('a 30-second wait bounds successful execution reads and keeps the claim on 
   const answer = await sync.refresh(SESSION, CUSTOMER, CORRELATION);
   assert.equal(answer.timedOut, true);
   assert.equal(answer.jobId, JOB);
-  assert.ok(clock <= 30_000, `elapsed ${clock} ms exceeds the deadline`);
-  assert.ok(reads >= 1);
+  assert.equal(reads, 6);
+  assert.ok(
+    readStarts.every((startedAt) => startedAt < 30_000),
+    `read started after the deadline: ${readStarts.join(',')}`,
+  );
   assert.equal(
     cache.values.get(`cc:entity-inflight:orgUnitSync:${CUSTOMER}`),
     JOB,
   );
 });
 
-test('a Refresh answers at its deadline while an awaited read is outstanding and keeps its claim (R6)', async () => {
-  const claimKey = `cc:entity-inflight:orgUnitSync:${CUSTOMER}`;
-  const held = deferred();
+test('a slow accepted start with a ready terminal execution finishes inside the budget (R6a)', async () => {
+  let clock = 0;
+  let reads = 0;
   const cache = cacheDouble();
   const sync = new module.DirectorySync({
     database: {
       connection: {
         async query() {
-          await held.promise;
+          reads += 1;
           return { rows: [{ status: 'completed', failure: null }] };
         },
       },
     },
     cache,
-    jobStart: jobStartDouble(),
+    jobStart: {
+      async start() {
+        clock += 16_000;
+        return { jobId: JOB, displayId: 'REF-001' };
+      },
+    },
+    now: () => clock,
+    sleep: async (milliseconds) => {
+      clock += milliseconds;
+    },
   });
-  const waiting = sync.refresh(SESSION, CUSTOMER, CORRELATION, 30);
+  const answer = await sync.refresh(SESSION, CUSTOMER, CORRELATION, 30_000);
+  assert.equal(answer.status, 'completed');
+  assert.equal(answer.timedOut, false);
+  assert.equal(answer.jobId, JOB);
+  assert.equal(reads, 1);
+  assert.ok(clock < 30_000, `elapsed ${clock} ms exceeds the budget`);
+  assert.equal(
+    cache.values.has(`cc:entity-inflight:orgUnitSync:${CUSTOMER}`),
+    false,
+  );
+});
+
+test('a slow accepted start finishes before a native deadline timer and reads the terminal execution (R6a)', async () => {
+  let reads = 0;
+  const cache = cacheDouble();
+  const sync = new module.DirectorySync({
+    database: {
+      connection: {
+        async query() {
+          reads += 1;
+          return { rows: [{ status: 'completed', failure: null }] };
+        },
+      },
+    },
+    cache,
+    jobStart: {
+      async start() {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        return { jobId: JOB, displayId: 'REF-001' };
+      },
+    },
+  });
+  const answer = await sync.refresh(SESSION, CUSTOMER, CORRELATION, 1_000);
+  assert.equal(answer.status, 'completed');
+  assert.equal(answer.timedOut, false);
+  assert.equal(reads, 1);
+});
+
+test('a Refresh answers at its deadline while an entered execution read is outstanding and keeps its claim (R6)', async () => {
+  const claimKey = `cc:entity-inflight:orgUnitSync:${CUSTOMER}`;
+  const entered = deferred();
+  const held = deferred();
+  let reads = 0;
+  const cache = cacheDouble();
+  const sync = new module.DirectorySync(
+    {
+      database: {
+        connection: {
+          async query() {
+            reads += 1;
+            entered.resolve();
+            await held.promise;
+            return { rows: [{ status: 'completed', failure: null }] };
+          },
+        },
+      },
+      cache,
+      jobStart: jobStartDouble(),
+    },
+    { sleep: async () => undefined },
+  );
+  const waiting = sync.refresh(SESSION, CUSTOMER, CORRELATION, 120);
+  await entered.promise;
   let fallback;
   const limit = new Promise((resolve) => {
     fallback = setTimeout(() => resolve('hung'), 2_000);
   });
   const answer = await Promise.race([waiting, limit]);
   clearTimeout(fallback);
-  held.resolve();
   assert.notEqual(answer, 'hung');
   assert.equal(answer.timedOut, true);
   assert.equal(answer.jobId, JOB);
+  assert.equal(reads, 1);
   assert.equal(cache.values.get(claimKey), JOB);
-  await new Promise((resolve) => setImmediate(resolve));
-  await new Promise((resolve) => setImmediate(resolve));
+  held.resolve();
+  for (let turn = 0; turn < 8; turn += 1)
+    await new Promise((resolve) => setImmediate(resolve));
   assert.equal(cache.values.get(claimKey), JOB);
+});
+
+test('a late successful reservation releases its placeholder and starts no job (R6b)', async () => {
+  const claimKey = `cc:entity-inflight:orgUnitSync:${CUSTOMER}`;
+  const entered = deferred();
+  const held = deferred();
+  const cache = cacheDouble();
+  const reserveOrOwner = cache.reserveOrOwner.bind(cache);
+  let starts = 0;
+  cache.reserveOrOwner = async (...args) => {
+    entered.resolve();
+    await held.promise;
+    return reserveOrOwner(...args);
+  };
+  const sync = new module.DirectorySync({
+    cache,
+    database: databaseDouble({
+      executions: [{ status: 'completed', failure: null }],
+    }),
+    jobStart: {
+      async start() {
+        starts += 1;
+        return { jobId: JOB, displayId: 'REF-001' };
+      },
+    },
+  });
+  const request = sync.refresh(SESSION, CUSTOMER, CORRELATION, 80);
+  await entered.promise;
+  const answer = await request;
+  assert.equal(answer.timedOut, true);
+  held.resolve();
+  for (let turn = 0; turn < 10 && cache.values.has(claimKey); turn += 1)
+    await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(starts, 0);
+  assert.equal(cache.values.has(claimKey), false);
+});
+
+test('a reservation that succeeds after the deadline releases only its token and starts no job (R6b)', async () => {
+  const claimKey = `cc:entity-inflight:orgUnitSync:${CUSTOMER}`;
+  let now = 0;
+  let starts = 0;
+  let reservations = 0;
+  const cache = cacheDouble({
+    initial: { [claimKey]: 'starting:failed-owner' },
+  });
+  const reserveOrOwner = cache.reserveOrOwner.bind(cache);
+  cache.reserveOrOwner = async (key, token, seconds) => {
+    reservations += 1;
+    if (reservations > 1) now += 2_000;
+    return reserveOrOwner(key, token, seconds);
+  };
+  const get = cache.get.bind(cache);
+  cache.get = async (key) => {
+    if (key === claimKey && now >= 28_000) cache.values.delete(key);
+    return get(key);
+  };
+  const sync = new module.DirectorySync({
+    cache,
+    database: databaseDouble({
+      executions: [{ status: 'completed', failure: null }],
+    }),
+    jobStart: {
+      async start() {
+        starts += 1;
+        return { jobId: JOB, displayId: 'REF-001' };
+      },
+    },
+    now: () => now,
+    sleep: async (milliseconds) => {
+      now += milliseconds;
+    },
+  });
+  const answer = await sync.refresh(SESSION, CUSTOMER, CORRELATION, 30_000);
+  assert.equal(answer.timedOut, true);
+  assert.equal(starts, 0);
+  assert.equal(cache.values.has(claimKey), false);
+});
+
+test('a late reservation leaves a replacement owner claim in place (R6b)', async () => {
+  const claimKey = `cc:entity-inflight:orgUnitSync:${CUSTOMER}`;
+  const replacement = 'starting:66666666-6666-4666-8666-666666666666';
+  let now = 0;
+  let starts = 0;
+  let reservations = 0;
+  const cache = cacheDouble({
+    initial: { [claimKey]: 'starting:failed-owner' },
+  });
+  const reserveOrOwner = cache.reserveOrOwner.bind(cache);
+  cache.reserveOrOwner = async (key, token, seconds) => {
+    reservations += 1;
+    if (reservations > 1) now += 2_000;
+    const result = await reserveOrOwner(key, token, seconds);
+    // A replacement owner supersedes the claim before this invocation releases its token.
+    if (reservations > 1 && result.reserved)
+      cache.values.set(claimKey, replacement);
+    return result;
+  };
+  const get = cache.get.bind(cache);
+  cache.get = async (key) => {
+    if (key === claimKey && now >= 28_000) cache.values.delete(key);
+    return get(key);
+  };
+  const sync = new module.DirectorySync({
+    cache,
+    database: databaseDouble({
+      executions: [{ status: 'completed', failure: null }],
+    }),
+    jobStart: {
+      async start() {
+        starts += 1;
+        return { jobId: JOB, displayId: 'REF-001' };
+      },
+    },
+    now: () => now,
+    sleep: async (milliseconds) => {
+      now += milliseconds;
+    },
+  });
+  const answer = await sync.refresh(SESSION, CUSTOMER, CORRELATION, 30_000);
+  assert.equal(answer.timedOut, true);
+  assert.equal(starts, 0);
+  assert.equal(cache.values.get(claimKey), replacement);
+});
+
+test('a start accepted after the response deadline keeps its job claim (R6b)', async () => {
+  const claimKey = `cc:entity-inflight:orgUnitSync:${CUSTOMER}`;
+  const entered = deferred();
+  const held = deferred();
+  const cache = cacheDouble();
+  const sync = new module.DirectorySync({
+    cache,
+    database: databaseDouble({
+      executions: [{ status: 'running', failure: null }],
+    }),
+    jobStart: {
+      async start() {
+        entered.resolve();
+        await held.promise;
+        return { jobId: JOB, displayId: 'REF-001' };
+      },
+    },
+  });
+  const request = sync.refresh(SESSION, CUSTOMER, CORRELATION, 80);
+  await entered.promise;
+  const answer = await request;
+  assert.equal(answer.timedOut, true);
+  held.resolve();
+  for (let turn = 0; turn < 20 && cache.values.get(claimKey) !== JOB; turn += 1)
+    await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(cache.values.get(claimKey), JOB);
+});
+
+test('a joiner keeps its original failed job when a later Refresh replaces the claim (R5)', async () => {
+  const JOB_B = '55555555-5555-4555-8555-555555555555';
+  for (const replacement of ['successful', 'failed']) {
+    const claimKey = `cc:entity-inflight:orgUnitSync:${CUSTOMER}`;
+    const cache = cacheDouble();
+    const sleepers = [];
+    let autoSleep = false;
+    const sleep = () =>
+      autoSleep
+        ? Promise.resolve()
+        : new Promise((resolve) => {
+            sleepers.push(resolve);
+          });
+    let starts = 0;
+    const jobStart = {
+      async start() {
+        starts += 1;
+        if (starts === 1) return { jobId: JOB, displayId: 'REF-001' };
+        if (replacement === 'successful')
+          return { jobId: JOB_B, displayId: 'REF-002' };
+        throw new Error('replacement start refused');
+      },
+    };
+    const database = {
+      connection: {
+        async query(text, values = []) {
+          const jobId = values[0];
+          if (jobId === JOB)
+            return { rows: [{ status: 'failed', failure: 'scope-mismatch' }] };
+          if (jobId === JOB_B)
+            return { rows: [{ status: 'completed', failure: null }] };
+          return { rows: [] };
+        },
+      },
+    };
+    const sync = new module.DirectorySync({
+      database,
+      cache,
+      jobStart,
+      now: () => 1_000_000,
+      sleep,
+    });
+    const owner = sync.refresh(SESSION, CUSTOMER, CORRELATION, 30_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(sleepers.length, 1, replacement);
+    const originalGet = cache.get.bind(cache);
+    let joinerRead = false;
+    const joinerAtRead = deferred();
+    const releaseJoiner = deferred();
+    cache.get = async function (key) {
+      if (!joinerRead && key === claimKey) {
+        joinerRead = true;
+        joinerAtRead.resolve();
+        await releaseJoiner.promise;
+      }
+      return originalGet(key);
+    };
+    const joiner = sync.refresh(SESSION, CUSTOMER, CORRELATION, 30_000);
+    await joinerAtRead.promise;
+    autoSleep = true;
+    sleepers.shift()();
+    const ownerAnswer = await owner;
+    assert.equal(ownerAnswer.status, 'failed', replacement);
+    assert.equal(ownerAnswer.failure, 'scope-mismatch', replacement);
+    assert.equal(cache.values.has(claimKey), false, replacement);
+    if (replacement === 'successful') {
+      const later = await sync.refresh(SESSION, CUSTOMER, CORRELATION, 30_000);
+      assert.equal(later.jobId, JOB_B);
+      assert.equal(later.status, 'completed');
+    } else {
+      await assert.rejects(
+        () => sync.refresh(SESSION, CUSTOMER, CORRELATION, 30_000),
+        /replacement start refused/,
+      );
+      assert.equal(cache.values.has(claimKey), false, replacement);
+    }
+    releaseJoiner.resolve();
+    const joinerAnswer = await joiner;
+    assert.equal(joinerAnswer.jobId, JOB, replacement);
+    assert.equal(joinerAnswer.status, 'failed', replacement);
+    assert.equal(joinerAnswer.failure, 'scope-mismatch', replacement);
+    assert.equal(starts, 2, replacement);
+  }
 });
 
 test('a stale Access read answers before a held orgUnitSync start completes (R4)', async () => {
@@ -790,3 +1144,67 @@ test('a stale device OrgUnit read answers before a held orgUnitSync start comple
     assert.deepEqual(answer.orgUnits, tree.units);
   }
 });
+
+for (const oldFailure of ['quota', 'scope-mismatch']) {
+  test(`an empty Access GET timeout supersedes an older ${oldFailure} failure (R8)`, async () => {
+    const connection = { customerId: CUSTOMER, generation: 1, active: true };
+    const timeout = {
+      status: 'timeout',
+      failure: 'network-failure',
+      timedOut: true,
+      jobId: JOB,
+    };
+    const database = {
+      connection: {
+        async query(sql) {
+          if (sql.includes('cc.access_connection('))
+            return { rows: [{ result: connection }] };
+          if (sql.includes('AS hierarchy')) return { rows: [] };
+          if (sql.includes('AS failure'))
+            return { rows: [{ failure: oldFailure }] };
+          throw new Error('unexpected query in the empty-cache fixture');
+        },
+      },
+    };
+    const service = new AccessService({ deployment: { phase: 3 } }, database, {
+      refresh: async () => timeout,
+      startStale: async () => undefined,
+    });
+    const answer = await service.orgUnits(SESSION);
+    assert.equal(answer.hierarchy.failure, 'network-failure');
+    assert.equal(answer.hierarchy.revision, 0);
+    assert.equal(answer.hierarchy.refreshedAt, null);
+    assert.equal(answer.hierarchy.unitCount, 0);
+    assert.deepEqual(answer.units, []);
+  });
+
+  test(`an empty Device GET timeout supersedes an older ${oldFailure} failure (R8)`, async () => {
+    const connection = { customerId: CUSTOMER, generation: 1, active: true };
+    const failedTree = {
+      hierarchy: {
+        revision: 0,
+        refreshedAt: null,
+        unitCount: 0,
+        failure: oldFailure,
+      },
+      units: [],
+    };
+    const timeout = {
+      status: 'timeout',
+      failure: 'network-failure',
+      timedOut: true,
+      jobId: JOB,
+    };
+    const route = new DeviceOrgUnitTreeRoute({
+      connection: async () => connection,
+      authorize: async () => undefined,
+      tree: async () => failedTree,
+      refresh: async () => timeout,
+      startStale: async () => undefined,
+    });
+    const answer = await route.read(SESSION, CORRELATION);
+    assert.equal(answer.failure, 'network-failure');
+    assert.equal(answer.state, 'unavailable');
+    assert.equal(answer.orgUnits, null);
+  });
+}

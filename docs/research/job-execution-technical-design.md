@@ -671,15 +671,19 @@ A failed start never fails a stale read.
 Ruling 5: `POST api/access/org-units/refresh` starts the job and waits up to 30 seconds for its terminal execution.
 The wait reads `cc.job_executions` at 250 ms and then every 1,500 ms.
 One absolute deadline bounds every awaited step of the wait.
-A refused start releases its claim. An accepted job keeps its claim after the response answers a timeout.
+The wait starts no read after the deadline and uses no earlier duration to predict a later read.
+A refused start releases its claim.
+An accepted job keeps its claim after the response answers a timeout.
+A reservation that lands after the deadline releases its token when no job was accepted.
 A job that does not end keeps running and the route answers `network-failure`.
 The response projects `network-failure` onto an existing cached hierarchy and keeps its units and timestamps.
 
 Ruling 6: one Redis claim per type and customer holds the job ID up to 120 seconds.
+A reservation returns the current claim owner in one atomic operation.
+The owner records the job ID under the claim instance before it replaces the placeholder.
+A joiner keeps the identity that blocked its reservation across a release and a later start.
 A Refresh during a claim waits on the claimed job.
 A Refresh releases the claim when the execution ends.
-It writes the terminal job ID to a handover key before the release.
-A joiner keeps that job identity when the release happens before its first claim read.
 A timeout keeps the claim because the job is in flight.
 A stale read during a claim starts no second job.
 Both stale read callers return the cache before their background start finishes.
@@ -695,6 +699,7 @@ The Access refresh answer `state` is `granted` after a completed job.
 It is `denied` for `delegation-not-authorized` and `scope-mismatch`.
 It is `unavailable` for every other failure.
 The device tree answers the cached tree with `granted` while a tree exists.
+An empty-cache timeout reports `network-failure` over an earlier synthetic failure.
 
 ## 8. Preview and staleness flow
 

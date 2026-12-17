@@ -73,16 +73,42 @@ export function directorySyncClaimKey(
   return `cc:entity-inflight:${type}:${customerId}`;
 }
 
+/** The claim placeholder prefix; its suffix names the claim instance. */
+const CLAIM_PLACEHOLDER = 'starting:';
+
+/** The claim value that blocked a reservation: a job ID or the claim instance placeholder. */
+type ClaimIdentity =
+  | { readonly kind: 'job'; readonly jobId: string }
+  | { readonly kind: 'instance'; readonly instance: string };
+
+/** Parse one claim key value into the identity that a joiner keeps across later starts. */
+function parseClaimValue(value: string | null): ClaimIdentity | null {
+  if (value === null) return null;
+  if (z.uuid().safeParse(value).success) return { kind: 'job', jobId: value };
+  if (value.startsWith(CLAIM_PLACEHOLDER)) {
+    const instance = value.slice(CLAIM_PLACEHOLDER.length);
+    if (z.uuid().safeParse(instance).success)
+      return { kind: 'instance', instance };
+  }
+  return null;
+}
+
 /**
- * The completed-job handover key of one type and customer. An owner writes the terminal job ID
- * before it releases the claim, so a refresh that already joined the claim keeps that job identity
- * even when the release happens before its first claim read (review round 1, R5).
+ * The job ID of one claim instance (review round 2, R5). The owner writes it before it replaces
+ * the placeholder in the claim key, and the key survives a later Refresh, so a joiner that kept
+ * the original instance still resolves its job after the claim is released and replaced.
  */
-export function directorySyncHandoverKey(
+export function directorySyncInstanceKey(
   type: string,
   customerId: string,
+  instance: string,
 ): string {
-  return `cc:entity-inflight-completed:${type}:${customerId}`;
+  return `cc:entity-inflight-instance:${type}:${customerId}:${instance}`;
+}
+
+/** The fallback owner record for restricted cache doubles without the atomic script. */
+function directorySyncOwnerKey(type: string, customerId: string): string {
+  return `cc:entity-inflight-owner:${type}:${customerId}`;
 }
 
 /** True when a hierarchy answer exists and its read time is older than 24 hours. */
@@ -105,9 +131,20 @@ export interface DirectorySyncDatabase {
   };
 }
 
+type DirectorySyncCache = Pick<
+  CacheService,
+  'reserve' | 'release' | 'replace' | 'get'
+> & {
+  reserveOrOwner?: (
+    key: string,
+    owner: string,
+    seconds: number,
+  ) => Promise<{ reserved: boolean; owner: string | null }>;
+};
+
 export interface DirectorySyncDependencies {
   readonly database: DirectorySyncDatabase;
-  readonly cache: Pick<CacheService, 'reserve' | 'release' | 'replace' | 'get'>;
+  readonly cache: DirectorySyncCache;
   readonly jobStart: Pick<JobStart, 'start'>;
   /** The clock of the wait and of the claim, for a fake clock in tests. */
   readonly now?: () => number;
@@ -214,10 +251,7 @@ export function hierarchyFailureCode(failure: string | null): string {
  */
 export class DirectorySync {
   private readonly database: DirectorySyncDatabase;
-  private readonly cache: Pick<
-    CacheService,
-    'reserve' | 'release' | 'replace' | 'get'
-  >;
+  private readonly cache: DirectorySyncCache;
   private readonly jobStart: Pick<JobStart, 'start'>;
   private readonly now: () => number;
   private readonly sleep: (milliseconds: number) => Promise<void>;
@@ -258,68 +292,125 @@ export class DirectorySync {
     return answer.jobId;
   }
 
-  /**
-   * Clear the completed-job handover of an older job once a new start owns the claim. A cache
-   * failure logs and keeps the read path alive.
-   */
-  private async clearHandover(
-    handoverKey: string,
+  /** Release only the token this invocation wrote. A replacement owner is never touched. */
+  private async releaseClaim(
+    key: string,
+    token: string,
     correlationId: string,
   ): Promise<void> {
     try {
-      const current = await this.cache.get(handoverKey);
-      if (current !== null) await this.cache.release(handoverKey, current);
+      await this.cache.release(key, token);
     } catch (error) {
       logSwallowedError('DirectorySync', error, correlationId);
     }
   }
 
   /**
-   * Record the completed job ID on the handover key. It is written before the claim is released,
-   * so a joiner that reads the claim after the release still keeps the joined job identity. A
-   * failed write keeps the claim in place until its TTL ends.
+   * Reserve the claim atomically and keep the owner that blocked the reservation (review round 2,
+   * R5). The atomic script returns the current claim value in the same operation. A restricted
+   * cache double without that script reads the fallback owner record that its owner published.
    */
-  private async recordHandover(
-    handoverKey: string,
-    jobId: string,
+  private async acquireClaim(
+    key: string,
+    token: string,
+    ownerKey: string,
+  ): Promise<{ reserved: boolean; owner: string | null }> {
+    const reserveOrOwner = this.cache.reserveOrOwner;
+    if (reserveOrOwner !== undefined)
+      return reserveOrOwner.call(
+        this.cache,
+        key,
+        token,
+        ENTITY_INFLIGHT_SECONDS,
+      );
+    const reserved = await this.cache.reserve(
+      key,
+      token,
+      ENTITY_INFLIGHT_SECONDS,
+    );
+    if (reserved) return { reserved: true, owner: null };
+    const owner = await this.cache.get(ownerKey);
+    return { reserved: false, owner: typeof owner === 'string' ? owner : null };
+  }
+
+  /** Keep the fallback owner record current for cache doubles without the atomic script. */
+  private async setOwnerIdentity(
+    ownerKey: string,
+    expected: string | null,
+    value: string,
     correlationId: string,
-  ): Promise<boolean> {
+  ): Promise<void> {
     try {
-      for (let attempt = 0; attempt < 4; attempt += 1) {
-        if (
-          await this.cache.reserve(handoverKey, jobId, ENTITY_INFLIGHT_SECONDS)
-        )
-          return true;
-        const current = await this.cache.get(handoverKey);
-        if (current === jobId) return true;
-        if (current === null) continue;
-        await this.cache.replace(handoverKey, current, jobId);
-        if ((await this.cache.get(handoverKey)) === jobId) return true;
+      if (expected === null) {
+        if (await this.cache.reserve(ownerKey, value, ENTITY_INFLIGHT_SECONDS))
+          return;
+        const current = await this.cache.get(ownerKey);
+        if (current === value) return;
+        if (typeof current === 'string')
+          await this.cache.replace(ownerKey, current, value);
+        else if (current === null)
+          await this.cache.reserve(ownerKey, value, ENTITY_INFLIGHT_SECONDS);
+        return;
       }
+      await this.cache.replace(ownerKey, expected, value);
     } catch (error) {
       logSwallowedError('DirectorySync', error, correlationId);
     }
-    return false;
   }
 
-  /** Hand the terminal job identity over and then release the claim. */
+  /**
+   * Bind the started job to its claim instance before the placeholder becomes the job ID. The
+   * instance key survives the release and later starts, so an older joiner keeps this identity
+   * (review round 2, R5).
+   */
+  private async recordInstance(
+    customerId: string,
+    token: string,
+    jobId: string,
+    correlationId: string,
+  ): Promise<void> {
+    if (!token.startsWith(CLAIM_PLACEHOLDER)) return;
+    const instance = token.slice(CLAIM_PLACEHOLDER.length);
+    const key = directorySyncInstanceKey(
+      DIRECTORY_SYNC_TYPE,
+      customerId,
+      instance,
+    );
+    try {
+      if (await this.cache.reserve(key, jobId, ENTITY_INFLIGHT_SECONDS)) return;
+      const current = await this.cache.get(key);
+      if (current !== jobId && typeof current === 'string')
+        await this.cache.replace(key, current, jobId);
+    } catch (error) {
+      logSwallowedError('DirectorySync', error, correlationId);
+    }
+  }
+
+  /** Record the accepted job under the instance key and replace the claim placeholder. */
+  private async publishStartedClaim(
+    key: string,
+    customerId: string,
+    token: string,
+    jobId: string,
+    correlationId: string,
+  ): Promise<string> {
+    await this.recordInstance(customerId, token, jobId, correlationId);
+    try {
+      const replaced = await this.cache.replace(key, token, jobId);
+      return replaced ? jobId : token;
+    } catch (error) {
+      logSwallowedError('DirectorySync', error, correlationId);
+      return token;
+    }
+  }
+
+  /** Release the claim this Refresh owned or joined. */
   private async finishClaim(
     key: string,
-    handoverKey: string,
-    jobId: string,
+    expected: string,
     correlationId: string,
   ): Promise<void> {
-    const recorded = await this.recordHandover(
-      handoverKey,
-      jobId,
-      correlationId,
-    );
-    if (!recorded) return;
-    try {
-      await this.cache.release(key, jobId);
-    } catch (error) {
-      logSwallowedError('DirectorySync', error, correlationId);
-    }
+    await this.releaseClaim(key, expected, correlationId);
   }
 
   /**
@@ -332,11 +423,7 @@ export class DirectorySync {
     correlationId: string,
   ): Promise<void> {
     const key = directorySyncClaimKey(DIRECTORY_SYNC_TYPE, customerId);
-    const handoverKey = directorySyncHandoverKey(
-      DIRECTORY_SYNC_TYPE,
-      customerId,
-    );
-    const token = `starting:${randomUUID()}`;
+    const token = `${CLAIM_PLACEHOLDER}${randomUUID()}`;
     let reserved: unknown;
     try {
       reserved = await this.cache.reserve(key, token, ENTITY_INFLIGHT_SECONDS);
@@ -345,20 +432,17 @@ export class DirectorySync {
       return;
     }
     if (!reserved) return;
-    await this.clearHandover(handoverKey, correlationId);
     try {
       const jobId = await this.startJob(session, customerId, correlationId);
-      try {
-        await this.cache.replace(key, token, jobId);
-      } catch (error) {
-        logSwallowedError('DirectorySync', error, correlationId);
-      }
+      await this.publishStartedClaim(
+        key,
+        customerId,
+        token,
+        jobId,
+        correlationId,
+      );
     } catch (error) {
-      try {
-        await this.cache.release(key, token);
-      } catch (releaseError) {
-        logSwallowedError('DirectorySync', releaseError, correlationId);
-      }
+      await this.releaseClaim(key, token, correlationId);
       logSwallowedError('DirectorySync', error, correlationId);
     }
   }
@@ -367,8 +451,7 @@ export class DirectorySync {
    * Start one job or join the claimed one, then wait for its latest execution to end (Rulings 5
    * and 6). A start failure frees the claim and answers the refusal of the start. The response
    * deadline bounds the answer, not the accepted background work: an accepted start keeps its
-   * claim and finishes its handover after the response has answered the timeout (review round 1,
-   * R6).
+   * claim after the response answers a timeout (review rounds 1 and 2, R6).
    */
   async refresh(
     session: SessionResponse,
@@ -378,17 +461,12 @@ export class DirectorySync {
   ): Promise<DirectorySyncOutcome> {
     const deadline = this.now() + deadlineMilliseconds;
     const key = directorySyncClaimKey(DIRECTORY_SYNC_TYPE, customerId);
-    const handoverKey = directorySyncHandoverKey(
-      DIRECTORY_SYNC_TYPE,
-      customerId,
-    );
     const progress: { jobId: string | null } = { jobId: null };
     const flow = this.refreshFlow(
       session,
       customerId,
       correlationId,
       key,
-      handoverKey,
       deadline,
       progress,
     );
@@ -419,69 +497,76 @@ export class DirectorySync {
     customerId: string,
     correlationId: string,
     key: string,
-    handoverKey: string,
     deadline: number,
     progress: { jobId: string | null },
   ): Promise<DirectorySyncOutcome> {
-    let longestOperation = 0;
+    // A read that starts inside the budget and answers after it expires the answer; the real
+    // timer also bounds every outstanding operation. No earlier duration predicts the next read
+    // (review round 2, R6a).
     const observe: Observe = async (run) => {
-      const remaining = deadline - this.now();
-      if (remaining <= 0) return EXPIRED;
-      // A completed awaited operation already consumed most of the remaining budget. Stop
-      // before the next operation that could overrun the deadline (review round 1, R6).
-      if (longestOperation > 0 && remaining <= longestOperation) return EXPIRED;
-      const startedAt = this.now();
+      if (this.now() >= deadline) return EXPIRED;
       const value = await run();
-      const spent = this.now() - startedAt;
-      if (spent > longestOperation) longestOperation = spent;
-      if (this.now() > deadline) return EXPIRED;
+      if (this.now() >= deadline) return EXPIRED;
       return value;
     };
+    // A reservation writes state. When it lands after the deadline, its caller must still release
+    // this invocation's token because no job was accepted yet (review round 2, R6b).
+    const reserveObserve: Observe = async (run) => {
+      if (this.now() >= deadline) return EXPIRED;
+      return run();
+    };
+    const ownerKey = directorySyncOwnerKey(DIRECTORY_SYNC_TYPE, customerId);
+    const atomicCapture = this.cache.reserveOrOwner !== undefined;
     let jobId: string | null = null;
+    let claimValue: string | null = null;
     for (;;) {
-      const token = `starting:${randomUUID()}`;
-      const reserved = await observe(() =>
-        this.cache.reserve(key, token, ENTITY_INFLIGHT_SECONDS),
+      const token = `${CLAIM_PLACEHOLDER}${randomUUID()}`;
+      const acquired = await reserveObserve(() =>
+        this.acquireClaim(key, token, ownerKey),
       );
-      if (reserved === EXPIRED) return timeoutOutcome(progress.jobId);
-      if (reserved) {
-        await this.clearHandover(handoverKey, correlationId);
+      if (acquired === EXPIRED) return timeoutOutcome(progress.jobId);
+      if (acquired.reserved) {
         if (this.now() >= deadline) {
-          await this.cache
-            .release(key, token)
-            .catch((error) =>
-              logSwallowedError('DirectorySync', error, correlationId),
-            );
+          await this.releaseClaim(key, token, correlationId);
           return timeoutOutcome(progress.jobId);
         }
-        const startedAt = this.now();
+        if (!atomicCapture)
+          await this.setOwnerIdentity(ownerKey, null, token, correlationId);
         let started: string;
         try {
           started = await this.startJob(session, customerId, correlationId);
         } catch (error) {
-          await this.cache
-            .release(key, token)
-            .catch((releaseError) =>
-              logSwallowedError('DirectorySync', releaseError, correlationId),
-            );
+          await this.releaseClaim(key, token, correlationId);
           throw error;
         }
-        const spent = this.now() - startedAt;
-        if (spent > longestOperation) longestOperation = spent;
         jobId = started;
         progress.jobId = started;
-        await this.cache.replace(key, token, started).catch((error) => {
-          logSwallowedError('DirectorySync', error, correlationId);
-        });
+        if (!atomicCapture)
+          await this.setOwnerIdentity(ownerKey, token, started, correlationId);
+        claimValue = await this.publishStartedClaim(
+          key,
+          customerId,
+          token,
+          started,
+          correlationId,
+        );
         // An accepted start keeps its claim even when the response deadline has passed.
         if (this.now() >= deadline) return timeoutOutcome(jobId);
         break;
       }
-      const claimed = await this.claimed(key, handoverKey, deadline, observe);
+      if (this.now() >= deadline) return timeoutOutcome(progress.jobId);
+      const claimed = await this.claimed(
+        key,
+        acquired.owner,
+        customerId,
+        deadline,
+        observe,
+      );
       if (claimed === EXPIRED) return timeoutOutcome(progress.jobId);
       if (claimed !== null) {
         jobId = claimed;
         progress.jobId = claimed;
+        claimValue = claimed;
         break;
       }
       // The claim is free again: a failed start released it. Reserve and start our own job.
@@ -491,33 +576,59 @@ export class DirectorySync {
     // The claim ends with the terminal execution. The key TTL still bounds a crashed refresh,
     // and a timeout keeps the claim because the job is still in flight (Ruling 6).
     if (!outcome.timedOut) {
-      await this.finishClaim(key, handoverKey, jobId, correlationId);
+      await this.finishClaim(key, claimValue ?? jobId, correlationId);
     }
     return outcome;
   }
 
-  /** The claimed job ID, or null when the claim is free again, or `expired` at the deadline. */
+  /**
+   * The claimed job ID, or null when the claim is free again, or `expired` at the deadline. The
+   * identity that blocked our reservation stays authoritative when a later Refresh has already
+   * replaced the claim and its evidence (review round 2, R5). The first claim read still runs to
+   * observe the current placeholder state.
+   */
   private async claimed(
     key: string,
-    handoverKey: string,
+    owner: string | null,
+    customerId: string,
     deadline: number,
     observe: Observe,
   ): Promise<string | null | Expired> {
-    let delay = DIRECTORY_SYNC_FIRST_READ_MILLISECONDS;
     const first = await observe(() => this.cache.get(key));
     if (first === EXPIRED) return EXPIRED;
+    const captured = parseClaimValue(owner);
+    if (captured?.kind === 'job') return captured.jobId;
+    let instance = captured?.kind === 'instance' ? captured.instance : null;
+    if (instance === null && typeof first === 'string') {
+      const current = parseClaimValue(first);
+      if (current?.kind === 'instance') instance = current.instance;
+    }
+    if (instance !== null)
+      return await this.resolveInstance(
+        key,
+        customerId,
+        instance,
+        first,
+        deadline,
+        observe,
+      );
+    let delay = DIRECTORY_SYNC_FIRST_READ_MILLISECONDS;
     let value: unknown = first;
     for (;;) {
-      if (value === null) {
-        // The owner may have released the claim after terminal completion before this read.
-        const handed = await observe(() => this.cache.get(handoverKey));
-        if (handed === EXPIRED) return EXPIRED;
-        if (typeof handed === 'string' && z.uuid().safeParse(handed).success)
-          return handed;
-        return null;
+      if (value === null) return null;
+      if (typeof value === 'string') {
+        const current = parseClaimValue(value);
+        if (current?.kind === 'job') return current.jobId;
+        if (current?.kind === 'instance')
+          return await this.resolveInstance(
+            key,
+            customerId,
+            current.instance,
+            value,
+            deadline,
+            observe,
+          );
       }
-      if (typeof value === 'string' && z.uuid().safeParse(value).success)
-        return value;
       const remaining = deadline - this.now();
       if (remaining <= 0) return EXPIRED;
       await this.sleep(Math.min(delay, remaining));
@@ -525,6 +636,44 @@ export class DirectorySync {
       const next = await observe(() => this.cache.get(key));
       if (next === EXPIRED) return EXPIRED;
       value = next;
+      delay = DIRECTORY_SYNC_POLL_MILLISECONDS;
+    }
+  }
+
+  /**
+   * Resolve one captured claim instance to its job ID from the instance key. Until the owner
+   * starts or fails its job, the claim key keeps this instance's placeholder. Any other value in
+   * the claim key means this instance ended without a job (its start failed or its reservation
+   * expired), so this caller reserves and starts its own job.
+   */
+  private async resolveInstance(
+    key: string,
+    customerId: string,
+    instance: string,
+    firstClaimValue: unknown,
+    deadline: number,
+    observe: Observe,
+  ): Promise<string | null | Expired> {
+    let delay = DIRECTORY_SYNC_FIRST_READ_MILLISECONDS;
+    let claimValue = firstClaimValue;
+    for (;;) {
+      const instanceKey = directorySyncInstanceKey(
+        DIRECTORY_SYNC_TYPE,
+        customerId,
+        instance,
+      );
+      const stored = await observe(() => this.cache.get(instanceKey));
+      if (stored === EXPIRED) return EXPIRED;
+      if (typeof stored === 'string' && z.uuid().safeParse(stored).success)
+        return stored;
+      if (claimValue !== `${CLAIM_PLACEHOLDER}${instance}`) return null;
+      const remaining = deadline - this.now();
+      if (remaining <= 0) return EXPIRED;
+      await this.sleep(Math.min(delay, remaining));
+      if (this.now() >= deadline) return EXPIRED;
+      const next = await observe(() => this.cache.get(key));
+      if (next === EXPIRED) return EXPIRED;
+      claimValue = next;
       delay = DIRECTORY_SYNC_POLL_MILLISECONDS;
     }
   }

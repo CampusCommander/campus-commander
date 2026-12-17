@@ -538,16 +538,23 @@ export class AccessService {
           hierarchy: after.hierarchy,
           units: after.units,
         });
+      // Review round 2, R8: a timeout from the bounded wait projects its current network-failure
+      // code, even when an earlier failed execution left a synthetic zero hierarchy.
+      const failure = outcome.timedOut
+        ? hierarchyFailureCode(outcome.failure ?? 'network-failure')
+        : (after.hierarchy?.failure ??
+          hierarchyFailureCode(outcome.failure ?? null));
       return accessOrgUnitsSchema.parse({
-        hierarchy: after.hierarchy ?? {
-          revision: 0,
-          refreshedAt: null,
-          unitCount: 0,
-          failure: hierarchyFailureCode(
-            outcome.failure ?? (outcome.timedOut ? 'network-failure' : null),
-          ),
-        },
-        units: [],
+        hierarchy:
+          after.hierarchy === null
+            ? {
+                revision: 0,
+                refreshedAt: null,
+                unitCount: 0,
+                failure,
+              }
+            : { ...after.hierarchy, failure },
+        units: after.units,
       });
     } catch (error) {
       if (error instanceof HttpException) throw error;

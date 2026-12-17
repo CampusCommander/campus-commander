@@ -2243,8 +2243,11 @@ export class JobStepFrame implements JobStepRunner {
   /**
    * The optional follow-up jobs of a type (slice 7c1 Ruling 7). The hook names the jobs after
    * results.json; each job ID derives from the execution ID and the type, so a repeated finalize
-   * finds the existing row and creates no second job. A refused create or a hook fault is logged
-   * and changes no answer. The errors branch (`failed: true`) answers no follow-up.
+   * finds the existing row and creates no second job. A definitive admission refusal skips an
+   * absent child; an accepted child that already exists is reconciled and its config verified or
+   * repaired (review round 2, R2). Hook faults, unresolved reads, config faults, and config
+   * mismatches propagate so Kestra retries without changing the parent's stored terminal result.
+   * The errors branch (`failed: true`) answers no follow-up.
    */
   private async runFollowUps(
     request: JobStepFinalizeRequest,
@@ -2350,10 +2353,38 @@ export class JobStepFrame implements JobStepRunner {
               ]);
         } catch (error) {
           if (isDefinitiveFollowUpRefusal(error)) {
-            this.log(
-              request,
-              `follow-up create refused type=${type} cause=${systemCode(error) ?? 'unknown'}`,
+            // Review round 2, R2: admission can refuse because this deterministic child already
+            // committed (a delayed commit from an earlier finalize, or a running full sync of
+            // this ID). Reconcile before treating the refusal as an absent child. A lookup or
+            // config fault propagates so finalize answers 503 and the retry reconciles again.
+            const reconciled = await this.followUpRow(
+              jobId,
+              request.customerId,
             );
+            if (reconciled === null) {
+              this.log(
+                request,
+                `follow-up create refused type=${type} cause=${systemCode(error) ?? 'unknown'}`,
+              );
+              continue;
+            }
+            if (reconciled.type !== type) {
+              this.log(
+                request,
+                `follow-up existing type-mismatch type=${type}`,
+              );
+              continue;
+            }
+            await this.writeFollowUpConfig(
+              namedFollowUp,
+              request.customerId,
+              jobId,
+              reconciled.createdAt,
+              reconciled.batchSize,
+              reconciled.requestedBy,
+              reconciled.correlationId,
+            );
+            ids.push(jobId);
             continue;
           }
           // The create outcome is unknown: lose, reset, or a unique conflict may hide an accepted
