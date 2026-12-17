@@ -214,3 +214,15 @@ it('ignores and clears a malformed record', () => {
   expect(store.pending()).toEqual([]);
   expect(sessionStorage.length).toBe(0);
 });
+
+it('forwards the replacement changes to the preview request', async () => {
+  const { store, prepareFromDraft } = setup();
+  const changes = [
+    { field: 'annotatedLocation', mode: 'replace', value: 'North lab' },
+  ] as const;
+  await expect(store.preparePreview(changes)).resolves.toEqual({
+    kind: 'preview',
+    preview,
+  });
+  expect(prepareFromDraft).toHaveBeenCalledWith(changes);
+});

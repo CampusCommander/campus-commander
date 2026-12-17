@@ -1,7 +1,15 @@
+import { signal } from '@angular/core';
+import { TestBed } from '@angular/core/testing';
+import { vi } from 'vitest';
 import type {
   DeviceUpdatePreview,
+  DeviceUpdateSelectionChange,
   DeviceUpdateTarget,
 } from '@campus/application-contracts';
+import { AuthStore } from '../auth.store';
+import { ConnectionStore } from '../google-connection/connection.store';
+import { DevicesStore } from './devices.store';
+import { DeviceUpdateDraftStore } from './device-update-draft.store';
 import {
   changeSentence,
   changeSentences,
@@ -11,6 +19,9 @@ import {
   sentenceText,
   targetGroups,
   unchangedSentence,
+  DeviceUpdateFlow,
+  flowAnswer,
+  flowProblem,
 } from './device-update-flow';
 
 const preview = (
@@ -127,6 +138,50 @@ it('counts the distinct fields of an edit list', () => {
   expect(unchangedSentence(editList)).toBe(
     'Annotated location, asset tag, annotated user, notes, and organization unit remain unchanged.',
   );
+});
+
+it('maps an unknown 503 to the generic preview problem (ruling 7)', () => {
+  expect(flowAnswer(503, { reason: 'unavailable' })).toBeNull();
+  const problem = flowProblem('preview-unavailable', {});
+  expect(problem.title).toBe('The preview is unavailable');
+  expect(problem.heading).toBe('Campus Commander could not read the preview');
+});
+
+it('requests a replacement preview with the same changes (ruling 1)', async () => {
+  const tabId = '6f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10';
+  const changes: DeviceUpdateSelectionChange[] = [
+    { field: 'annotatedLocation', mode: 'replace', value: 'North lab' },
+  ];
+  const request = vi.fn(async () =>
+    Response.json(preview({}), { status: 201 }),
+  );
+  TestBed.configureTestingModule({
+    providers: [
+      { provide: AuthStore, useValue: { request } },
+      { provide: ConnectionStore, useValue: { readable: signal(false) } },
+      { provide: DevicesStore, useValue: { selectionTab: tabId } },
+      {
+        provide: DeviceUpdateDraftStore,
+        useValue: { changes: signal(changes) },
+      },
+    ],
+  });
+  const flow = TestBed.inject(DeviceUpdateFlow);
+  await expect(flow.prepareFromDraft(changes)).resolves.toEqual({
+    ok: true,
+    value: preview({}),
+  });
+  expect(request).toHaveBeenCalledWith(
+    '/api/devices/updates/previews',
+    expect.objectContaining({ tabId, changes }),
+  );
+  // The default keeps the draft changes so the expired page still prepares a new preview.
+  await flow.prepareFromDraft();
+  expect(request).toHaveBeenLastCalledWith(
+    '/api/devices/updates/previews',
+    expect.objectContaining({ changes }),
+  );
+  TestBed.resetTestingModule();
 });
 
 /**

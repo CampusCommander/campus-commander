@@ -11,8 +11,10 @@ import {
  *
  * Ruling 1: one body kind, and a field of another kind refuses the body.
  * Ruling 2: every date is the local date in the schedule zone.
- * Ruling 7: the next run is computed from local dates with `Intl` only, with the two daylight
- * saving defaults. The search ends at `endDate`, or after 400 local days.
+ * Ruling 7 as the Kestra lane measured (Ruling 9, Acceptance item 6): the next run is computed
+ * from local dates with `Intl` only. A skipped local time runs nothing on that local date. A
+ * repeated local time runs once, at the earlier instant. The search ends at `endDate`, or after
+ * 400 local days.
  */
 
 /** A body that Ruling 1 refuses. The route answers 400 `invalid-schedule`. */
@@ -169,19 +171,20 @@ function offsetMilliseconds(instant: number, timeZone: string): number {
 }
 
 /**
- * The instant of one local date and time in one zone.
+ * The instant of one local date and time in one zone, or null when the clock skips that local
+ * time.
  *
- * Ruling 7: a skipped local time moves forward by the gap, and a repeated local time runs once,
- * at the earlier instant. The offset around the date is sampled at the wall clock as if it were
- * UTC and one day either side, which gives every offset of a daylight saving change. A candidate
- * whose wall clock equals the request is valid; a repeated clock has two, and the earlier one
- * wins. A skipped clock has none, and the earliest candidate after the request moves it forward.
+ * Ruling 9, aligned with the Kestra lane measurements of Acceptance item 6: a skipped local
+ * time has no run on that local date (Kestra 1.3.37 drops a cron date in a spring gap). A
+ * repeated local time has two instants, and the earlier one wins. The offset around the date
+ * is sampled at the wall clock as if it were UTC and one day either side, which gives every
+ * offset of a daylight saving change.
  */
 export function instantForLocalTime(
   day: number,
   minutes: number,
   timeZone: string,
-): number {
+): number | null {
   const desired = day * millisecondsPerDay + minutes * 60_000;
   const offsets = new Set([
     offsetMilliseconds(desired - millisecondsPerDay, timeZone),
@@ -192,12 +195,7 @@ export function instantForLocalTime(
     .map((offset) => desired - offset)
     .filter((instant) => wallMilliseconds(instant, timeZone) === desired)
     .sort((left, right) => left - right);
-  if (candidates.length > 0) return candidates[0];
-  const forward = [...offsets]
-    .map((offset) => desired - offset)
-    .filter((instant) => wallMilliseconds(instant, timeZone) > desired)
-    .sort((left, right) => left - right);
-  return forward[0] ?? desired;
+  return candidates[0] ?? null;
 }
 
 const pad = (value: number) => String(value).padStart(2, '0');
@@ -259,11 +257,10 @@ const minutesOf = (time: string) =>
  * Ruling 7. The next instant of the rule after `from`, as an ISO string with an offset, or null
  * when the rule ends before another run.
  *
- * The search starts one local day before today, because a skipped time on the previous local day
- * moves forward across midnight, and that pending run still belongs to the previous rule date.
- * It starts at the later of that date and `startDate`. It ends at `endDate`, or after 400 local
- * days. Each weekday has a fifth occurrence in at least four months of a year, so every rule kind
- * matches within 400 days.
+ * The search starts at the later of the start date and the local date of `from`. It ends at
+ * `endDate`, or after 400 local days. Each weekday has a fifth occurrence in at least four
+ * months of a year, so every rule kind matches within 400 days. A skipped local time matches no
+ * instant (Ruling 9).
  */
 export function nextRunAt(
   rule: ResolvedJobScheduleBody,
@@ -274,14 +271,15 @@ export function nextRunAt(
   const endDay = rule.endDate === undefined ? null : calendarDay(rule.endDate);
   if (endDay !== null && endDay < startDay) return null;
   const zoneAt = localDay(from.getTime(), rule.timeZone);
-  let day = Math.max(startDay, zoneAt - 1);
+  let day = Math.max(startDay, zoneAt);
   const minutes = minutesOf(rule.runTime);
   const lastSearched = day + 400;
   while (day <= lastSearched) {
     if (endDay !== null && day > endDay) return null;
     if (matchesRule(rule, day, startDay)) {
       const instant = instantForLocalTime(day, minutes, rule.timeZone);
-      if (instant > from.getTime()) return new Date(instant).toISOString();
+      if (instant !== null && instant > from.getTime())
+        return new Date(instant).toISOString();
     }
     day += 1;
   }

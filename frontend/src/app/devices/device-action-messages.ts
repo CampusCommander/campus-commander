@@ -900,7 +900,6 @@ export function actionProblem(
     // These answers belong to the device update preview. A command or status sheet never
     // receives one, so it shows the generic preview recovery.
     case 'save-too-large':
-    case 'device-read-failed':
     case 'preview-conflict':
       return {
         kind,

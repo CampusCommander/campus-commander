@@ -134,6 +134,23 @@ export interface JobStepIdentity {
 export interface JobStepBeginRequest extends JobStepIdentity {
   readonly step: 'begin';
   readonly kestraExecutionId: string;
+  /** Ruling 5: `start` (the default) or `schedule`. */
+  readonly trigger?: 'start' | 'schedule';
+}
+
+/** Ruling 2: the `scheduleClaim` request beside the step schemas. It is not a job step. */
+export interface JobStepScheduleClaimRequest {
+  readonly step: 'scheduleClaim';
+  readonly customerId: string;
+  readonly jobId: string;
+  readonly scheduleId: string;
+  readonly kestraExecutionId: string;
+  readonly dueAt: string;
+}
+
+export interface JobStepScheduleClaimAnswer {
+  readonly run: boolean;
+  readonly reason?: 'overlap' | 'paused' | 'gone' | 'ended';
 }
 
 export interface JobStepSplitRequest extends JobStepIdentity {
@@ -183,7 +200,14 @@ export type JobStepRequest =
   | JobStepBatchRequest
   | JobStepSingleRequest
   | JobStepPollRequest
-  | JobStepFinalizeRequest;
+  | JobStepFinalizeRequest
+  | JobStepScheduleClaimRequest;
+
+/** A request of a job step task, without the schedule claim. */
+type JobStepDispatchRequest = Exclude<
+  JobStepRequest,
+  JobStepScheduleClaimRequest
+>;
 
 export interface JobStepBeginAnswer {
   readonly executionId: string;
@@ -249,7 +273,8 @@ export type JobStepAnswer =
   | JobStepBatchAnswer
   | JobStepSingleAnswer
   | JobStepPollAnswer
-  | JobStepFinalizeAnswer;
+  | JobStepFinalizeAnswer
+  | JobStepScheduleClaimAnswer;
 
 /** The frame surface that the dispatch route calls, so a test passes a scripted runner. */
 export interface JobStepRunner {
@@ -374,7 +399,10 @@ export class JobStepFrame implements JobStepRunner {
   ): Promise<JobStepAnswer> {
     this.log(request, 'start');
     try {
-      const answer = await this.dispatch(request, signal);
+      const answer =
+        request.step === 'scheduleClaim'
+          ? await this.scheduleClaim(request)
+          : await this.dispatch(request, signal);
       this.log(request, `done ${JSON.stringify(answer)}`);
       return answer;
     } catch (error) {
@@ -382,8 +410,40 @@ export class JobStepFrame implements JobStepRunner {
     }
   }
 
+  /** Ruling 2: the run gate of one schedule trigger. It reads the SQL answer only. */
+  private async scheduleClaim(
+    request: JobStepScheduleClaimRequest,
+  ): Promise<JobStepScheduleClaimAnswer> {
+    try {
+      const answer = await this.state('cc.claim_job_schedule_run', [
+        request.customerId,
+        request.jobId,
+        request.scheduleId,
+        request.kestraExecutionId,
+        request.dueAt,
+      ]);
+      const reason = answer['reason'];
+      return {
+        run: answer['run'] === true,
+        ...(reason === 'overlap' ||
+        reason === 'paused' ||
+        reason === 'gone' ||
+        reason === 'ended'
+          ? { reason }
+          : {}),
+      };
+    } catch (error) {
+      const code = systemCode(error);
+      if (error instanceof JobStepError) throw error;
+      if (code === '22023') throw new JobStepError(409, 'job-state-refused');
+      if (code === '22P02' || code === '22007' || code === '22008')
+        throw new JobStepError(400, 'invalid-payload');
+      throw new JobStepError(503, 'job-step-unavailable');
+    }
+  }
+
   private async dispatch(
-    request: JobStepRequest,
+    request: JobStepDispatchRequest,
     signal: AbortSignal,
   ): Promise<JobStepAnswer> {
     switch (request.step) {
@@ -428,16 +488,70 @@ export class JobStepFrame implements JobStepRunner {
     const answer = await this.state('cc.begin_job_execution', [
       request.customerId,
       request.jobId,
-      'start',
+      request.trigger ?? 'start',
       request.kestraExecutionId,
       steps,
     ]);
+    const executionId = String(answer['executionId']);
+    const number = Number(answer['number']);
+    if (answer['failure'] === 'permission-changed') {
+      await this.refusedBegin(request, config, definition, executionId);
+      // Ruling 7: a refused run answers 200 with the execution ID and empty step lists.
+      return { executionId, number, head: [], before: [] };
+    }
     return {
-      executionId: String(answer['executionId']),
-      number: Number(answer['number']),
+      executionId,
+      number,
       head,
       before: beforeSteps(definition),
     };
+  }
+
+  /**
+   * Ruling 7: the run subject lost the authority at `begin`. The worker writes `results.json`
+   * with status `failed` and one `permission-changed` entry per item, records the summary as
+   * `failed` through `cc.finalize_job_execution`, and runs no step. A replay reads the winner's
+   * file so the same counts and code are recorded again.
+   */
+  private async refusedBegin(
+    request: JobStepBeginRequest,
+    config: JobConfig,
+    definition: JobTypeDefinition,
+    executionId: string,
+  ): Promise<void> {
+    const items = this.items(config, definition);
+    const path = resultsPath(request.jobId, executionId);
+    const written: ResultsFile = {
+      jobId: request.jobId,
+      executionId,
+      status: 'failed',
+      startedAt: null,
+      finishedAt: (this.options.now?.() ?? new Date()).toISOString(),
+      success: [],
+      failure: items.map((item) => ({
+        [entityId(item)]: { error: 'permission-changed' },
+      })),
+      failureCode: 'permission-changed',
+    };
+    let file: ResultsFile = written;
+    try {
+      await this.options.store.writeJson(
+        path,
+        written,
+        maximumResultsFileBytes,
+      );
+    } catch (error) {
+      if (!(error instanceof JobFileExistsError)) throw error;
+      file = await this.readResults(path);
+    }
+    await this.state('cc.finalize_job_execution', [
+      request.customerId,
+      executionId,
+      file.status,
+      file.success.length,
+      file.failure.length,
+      file.failureCode ?? 'permission-changed',
+    ]);
   }
 
   /** Design 6.2 step 1. */
@@ -445,11 +559,14 @@ export class JobStepFrame implements JobStepRunner {
     request: JobStepSplitRequest,
   ): Promise<JobStepSplitAnswer> {
     const job = await this.jobRow(request.jobId, request.customerId);
-    await this.execution(
+    const view = await this.execution(
       request.customerId,
       request.executionId,
       request.jobId,
     );
+    // Ruling 7: `split` of a terminal execution answers an empty plan and writes no file.
+    if (terminalStatuses.has(view.status))
+      return { batches: [], steps: [], tail: [], after: [] };
     const config = await this.jobConfig(job);
     const definition = this.definition(config.type);
     const dataStep = definition.steps[0];
@@ -3424,7 +3541,11 @@ export class JobStepFrame implements JobStepRunner {
 
   private log(request: JobStepRequest, message: string): void {
     const execution =
-      request.step === 'begin' ? '' : ` execution=${request.executionId}`;
+      request.step === 'begin' || request.step === 'scheduleClaim'
+        ? ''
+        : ` execution=${request.executionId}`;
+    const correlation =
+      'correlationId' in request ? ` correlation=${request.correlationId}` : '';
     const batch =
       'batch' in request
         ? ` batch=${request.batch} attempt=${request.attempt}`
@@ -3432,7 +3553,7 @@ export class JobStepFrame implements JobStepRunner {
           ? ` round=${request.round} attempt=${request.attempt}`
           : '';
     console.log(
-      `job-step step=${request.step} job=${request.jobId}${execution}${batch} correlation=${request.correlationId} ${message}`,
+      `job-step step=${request.step} job=${request.jobId}${execution}${batch}${correlation} ${message}`,
     );
   }
 }
