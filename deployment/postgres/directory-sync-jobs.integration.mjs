@@ -554,7 +554,7 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
         },
       }).map((definition) => [definition.type, definition]),
     );
-    return new JobStepFrame({ database, store, types, log: () => {} });
+    return new JobStepFrame({ database, store, types });
   };
 
   /** Run the real frame through the listing and aggregate steps. */
