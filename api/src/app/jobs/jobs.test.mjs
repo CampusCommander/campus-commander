@@ -3255,3 +3255,29 @@ test('the Jobs list reads no job file (G11)', async () => {
   assert.equal(page.jobs.length, 1);
   assert.equal(reads, 0);
 });
+
+test('the Jobs list reads no job file for a schedule-linked row (G11)', async () => {
+  let reads = 0;
+  const db = database([
+    [
+      'AS matching',
+      [{ matching: 1, observed_at: new Date('2026-10-06T12:10:00.000Z') }],
+    ],
+    [
+      'ORDER BY j.created_at DESC',
+      [executionJobRow({ schedule_display_id: 'SCH-012' })],
+    ],
+    ['FROM cc.job_execution_steps s', []],
+  ]);
+  const jobs = new Jobs(db, {
+    location: '/unused',
+    store: async () => {
+      reads += 1;
+      throw new Error('the list read a job file');
+    },
+  });
+  const page = await jobs.list(session(), 'C0123456', {}, undefined, 50);
+  assert.equal(page.jobs.length, 1);
+  assert.equal(page.jobs[0].schedule.displayId, 'SCH-012');
+  assert.equal(reads, 0, 'a schedule-linked row reads no file');
+});
