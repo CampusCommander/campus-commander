@@ -230,7 +230,7 @@ test('the API image packages the job and update flows', async () => {
   await packaged(layout, 'deployment/kestra/job-execution.yaml');
   await packaged(layout, 'deployment/kestra/job-batch.yaml');
   await packaged(layout, 'deployment/kestra/device-update-reconcile.yaml');
-  await packaged(layout, 'deployment/kestra/user-schema-change.yaml');
+  await packaged(layout, 'deployment/kestra/user-attribute-update.yaml');
 });
 
 test('the API image copies every flow that the service deploys', async () => {
@@ -415,47 +415,17 @@ test('startJobBatch deploys and starts the packaged job_batch flow', async () =>
   }
 });
 
-test('startUserSchemaChange deploys and starts the packaged user_schema_change flow', async () => {
-  const layout = await packagedLayout();
+test('the category flow start is removed; category jobs use startJobExecution', async () => {
   const stub = await kestraStub();
   try {
     const orchestration = await starter(stub);
-    process.chdir(layout);
-    let executionId;
-    try {
-      executionId = await orchestration.startUserSchemaChange(identity);
-    } catch (error) {
-      assert.fail(`startUserSchemaChange failed: ${error.message}`);
-    }
-    const flow = stub.requests.find(
-      (request) =>
-        request.method === 'POST' && request.url === '/api/v1/main/flows',
-    );
-    assert.ok(flow, 'The starter deployed the flow.');
-    assert.match(flow.body, /^id: user_schema_change$/m);
-    const [execution] = executionRequests(stub.requests);
-    assert.ok(execution, 'The starter started an execution.');
     assert.equal(
-      execution.url,
-      '/api/v1/main/executions/campus.application/user_schema_change',
+      ['startUser', 'SchemaChange'].join('') in orchestration,
+      false,
+      'The category job starts through JobStart and the generic job_execution flow.',
     );
-    assert.equal(
-      execution.contentType?.startsWith('multipart/form-data'),
-      true,
-    );
-    assert.equal(field(execution.body, 'customerId'), identity.customerId);
-    assert.equal(field(execution.body, 'jobId'), identity.jobId);
-    assert.equal(
-      field(execution.body, 'dispatchToken'),
-      identity.dispatchToken,
-    );
-    assert.equal(
-      field(execution.body, 'correlationId'),
-      identity.correlationId,
-    );
-    assert.equal(executionId, execution.executionId);
+    assert.equal(typeof orchestration.startJobExecution, 'function');
   } finally {
-    process.chdir(repo);
     await stub.close();
   }
 });

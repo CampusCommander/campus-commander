@@ -443,6 +443,12 @@ export interface JobTypeDefinition {
     context: JobFailedBatchContext,
   ): Promise<readonly JobItem[]>;
   /**
+   * The execution failure code from the failure entries (eng-lead ruling 6, slice 8a A1). A type
+   * that sets it owns the failure code of its terminal statuses. A type without it keeps the
+   * `failureCode` hook of the merged types, or `finishedFailure` when it sets neither.
+   */
+  executionFailure?(status: string, failure: readonly JobItem[]): string | null;
+  /**
    * The execution failure code from the failure entries (eng-lead ruling 6). A type without the
    * hook keeps the one-code rule of `finishedFailure`.
    */

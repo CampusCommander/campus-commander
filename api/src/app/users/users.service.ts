@@ -7,8 +7,11 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import type { PoolClient } from 'pg';
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
+  USER_ATTRIBUTE_CATEGORY_LIMIT,
+  USER_ATTRIBUTE_FIELD_LIMIT,
   userAttributeCategoriesSchema,
   userCustomSchemasSchema,
   userFleetStatusSchema,
@@ -19,6 +22,7 @@ import {
   userSyncStateSchema,
   type SessionResponse,
   type UserAttributeCategories,
+  type UserAttributeCategory,
   type UserAttributeCategoryJobReceipt,
   type UserAttributeCategoryPlan,
   type UserAttributeCategoryPlanConfirmRequest,
@@ -58,9 +62,15 @@ import {
 } from './user-attribute-previews';
 import {
   UserCategoryPlans,
+  projectCategoryPlan,
+  userCategoryJobId,
   userCategoryPlanBaseSchema,
+  userCategoryPlanSummarySchema,
   type UserCategoryPlanBase,
+  type UserCategoryPlanStore,
+  type UserCategoryPlanSummary,
 } from './user-category-plans';
+import { UserPreviewFiles } from './user-preview-files';
 import {
   selectionTargetsSql,
   userDescriptor,
@@ -159,6 +169,7 @@ export class UsersService {
     private readonly auth: AuthService,
     private readonly connection: GoogleConnectionService,
     private readonly jobStart: JobStart,
+    private readonly previewFiles?: UserPreviewFiles,
   ) {
     this.refresh = new EntityRefresh(
       userDescriptor,
@@ -227,45 +238,15 @@ export class UsersService {
           { kind: 'district', customerId },
           correlationId,
         ),
-      create: (session, plan) =>
-        this.result(
-          `SELECT cc.create_user_category_plan($1::uuid,$2::integer,$3::text,$4::integer,
-            $5::text,$6::text,$7::text,$8::text,$9::text,$10::jsonb,$11::jsonb,$12::text,
-            $13::text,$14::integer) AS result`,
-          [
-            session.identity.id,
-            session.identity.permissionVersion,
-            plan.customerId,
-            plan.generation,
-            plan.kind,
-            plan.schemaId,
-            plan.baseEtag,
-            plan.schemaName,
-            plan.displayName,
-            plan.body === null ? null : JSON.stringify(plan.body),
-            JSON.stringify(plan.changes),
-            plan.phrase,
-            plan.digest,
-            plan.expiresMinutes,
-          ],
-        ),
-      read: (session, planId) =>
-        this.result(
-          'SELECT cc.read_user_category_plan($1::uuid,$2::integer,$3::uuid) AS result',
-          [session.identity.id, session.identity.permissionVersion, planId],
-        ),
+      create: (session, plan) => this.writeCategoryPlan(session, plan),
+      read: (session, planId) => this.readCategoryPlan(session, planId),
       confirm: (session, planId, digest, phrase, correlationId) =>
-        this.result(
-          `SELECT cc.confirm_user_category_plan($1::uuid,$2::integer,$3::uuid,$4::text,
-            $5::text,$6::uuid) AS result`,
-          [
-            session.identity.id,
-            session.identity.permissionVersion,
-            planId,
-            digest,
-            phrase,
-            correlationId,
-          ],
+        this.confirmCategoryPlan(
+          session,
+          planId,
+          digest,
+          phrase,
+          correlationId,
         ),
     });
     this.previews = new UserAttributePreviews({
@@ -944,10 +925,416 @@ export class UsersService {
       .nullable()
       .parse(
         await this.result(
-          'SELECT cc.read_user_category_plan_base($1,$2) AS result',
+          'SELECT cc.read_category_plan_base($1,$2) AS result',
           this.actor(session),
         ),
       );
+  }
+
+  /** The preview file store, built lazily by the API module. */
+  private planFiles(): UserPreviewFiles {
+    if (!this.previewFiles)
+      throw new ServiceUnavailableException({
+        reason: 'user-schema-unavailable',
+      });
+    return this.previewFiles;
+  }
+
+  /** The database clock of one plan summary. */
+  private async categoryPlanClock(): Promise<string> {
+    const now = await this.result(
+      `SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC',
+        'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS result`,
+      [],
+    );
+    if (typeof now !== 'string' || Number.isNaN(Date.parse(now)))
+      throw new ServiceUnavailableException({
+        reason: 'user-schema-unavailable',
+      });
+    return now;
+  }
+
+  /** One result object of a transaction statement. */
+  private categoryStatementResult(value: unknown): Record<string, unknown> {
+    const parsed = z.record(z.string(), z.unknown()).safeParse(value);
+    if (!parsed.success)
+      throw new ServiceUnavailableException({
+        reason: 'user-schema-unavailable',
+      });
+    return parsed.data;
+  }
+
+  /**
+   * Re-read the cache, then write the summary file of one plan (C7, Ruling 3, Ruling 7). The file
+   * is the only plan record; PostgreSQL receives no row.
+   */
+  private async writeCategoryPlan(
+    session: SessionResponse,
+    plan: UserCategoryPlanStore,
+  ): Promise<unknown> {
+    const fresh = await this.categoryPlanBase(session);
+    if (!fresh) return { outcome: 'connection-changed' };
+    if (
+      fresh.customerId !== plan.customerId ||
+      fresh.generation !== plan.generation
+    )
+      return { outcome: 'connection-changed' };
+    let category: UserAttributeCategory | null = null;
+    let categories: number;
+    let attributes: number;
+    if (plan.kind === 'create-category') {
+      if (
+        fresh.categories.some(
+          (one) =>
+            one.schemaName.toLowerCase() === plan.schemaName.toLowerCase(),
+        )
+      )
+        return { outcome: 'name-in-use' };
+      const fields =
+        plan.body !== null && Array.isArray(plan.body['fields'])
+          ? plan.body['fields'].length
+          : 0;
+      categories = fresh.limits.categories + 1;
+      attributes = fresh.limits.attributes + fields;
+    } else {
+      const found = fresh.categories.find(
+        (one) => one.schemaId === plan.schemaId,
+      );
+      if (
+        !found ||
+        found.etag !== plan.baseEtag ||
+        found.schemaName !== plan.schemaName ||
+        (plan.kind === 'delete-category' &&
+          found.displayName !== plan.displayName)
+      )
+        return { outcome: 'category-changed' };
+      category = found;
+      const added =
+        plan.kind === 'edit-category'
+          ? plan.changes.filter((change) => change.change === 'added').length
+          : 0;
+      const removed =
+        plan.kind === 'delete-category'
+          ? found.fields.length
+          : plan.changes.filter((change) => change.change === 'removed').length;
+      categories =
+        fresh.limits.categories - (plan.kind === 'delete-category' ? 1 : 0);
+      attributes = fresh.limits.attributes - removed + added;
+    }
+    if (categories > USER_ATTRIBUTE_CATEGORY_LIMIT)
+      return {
+        outcome: 'category-limit',
+        limit: USER_ATTRIBUTE_CATEGORY_LIMIT,
+      };
+    if (attributes > USER_ATTRIBUTE_FIELD_LIMIT)
+      return { outcome: 'attribute-limit', limit: USER_ATTRIBUTE_FIELD_LIMIT };
+    const displayName =
+      plan.body !== null && typeof plan.body['displayName'] === 'string'
+        ? plan.body['displayName']
+        : (plan.phrase ?? plan.displayName);
+    const previousName =
+      plan.kind === 'edit-category' &&
+      category !== null &&
+      category.displayName !== displayName
+        ? category.displayName
+        : null;
+    const fieldTypes: Record<string, string> = {};
+    if (category !== null)
+      for (const field of category.fields)
+        fieldTypes[field.fieldName] = field.fieldType;
+    if (plan.body !== null && Array.isArray(plan.body['fields'])) {
+      for (const raw of plan.body['fields']) {
+        if (raw === null || typeof raw !== 'object' || Array.isArray(raw))
+          continue;
+        const field = raw as Record<string, unknown>;
+        if (
+          typeof field['fieldName'] === 'string' &&
+          typeof field['fieldType'] === 'string'
+        )
+          fieldTypes[field['fieldName']] = field['fieldType'];
+      }
+    }
+    const preparedAt = await this.categoryPlanClock();
+    const expiresAt = new Date(
+      Date.parse(preparedAt) + plan.expiresMinutes * 60_000,
+    ).toISOString();
+    const planId = randomUUID();
+    const limits = {
+      categories,
+      categoryLimit: USER_ATTRIBUTE_CATEGORY_LIMIT,
+      attributes,
+      attributeLimit: USER_ATTRIBUTE_FIELD_LIMIT,
+    };
+    const summary = userCategoryPlanSummarySchema.parse({
+      planId,
+      customerId: plan.customerId,
+      createdBy: session.identity.id,
+      permissionVersion: session.identity.permissionVersion,
+      generation: plan.generation,
+      kind: plan.kind,
+      method: plan.method,
+      schemaId: plan.schemaId,
+      schemaName: plan.schemaName,
+      displayName,
+      baseEtag: plan.baseEtag,
+      body: plan.body,
+      changes: plan.changes,
+      phrase: plan.phrase,
+      limits,
+      digest: plan.digest,
+      preparedAt,
+      expiresAt,
+      before: category,
+      fieldTypes,
+      previousName,
+      scopeName: displayName,
+      counts: { categories, attributes },
+    }) as UserCategoryPlanSummary;
+    try {
+      await this.planFiles().writePlan(planId, summary);
+    } catch {
+      throw new ServiceUnavailableException({
+        reason: 'user-schema-unavailable',
+      });
+    }
+    return { outcome: 'created', plan: projectCategoryPlan(summary) };
+  }
+
+  /** Read and validate one plan summary file. Null means the file does not exist. */
+  private async loadCategoryPlanSummary(
+    planId: string,
+  ): Promise<UserCategoryPlanSummary | null> {
+    let raw: Record<string, unknown> | null;
+    try {
+      raw = await this.planFiles().readPlan(planId);
+    } catch {
+      throw new ServiceUnavailableException({
+        reason: 'user-schema-unavailable',
+      });
+    }
+    if (raw === null) return null;
+    const parsed = userCategoryPlanSummarySchema.safeParse(raw);
+    if (!parsed.success)
+      throw new ServiceUnavailableException({
+        reason: 'user-schema-unavailable',
+      });
+    return parsed.data as UserCategoryPlanSummary;
+  }
+
+  /** The plan route read: creator only, unconfirmed expiry, and today's projection. */
+  private async readCategoryPlan(
+    session: SessionResponse,
+    planId: string,
+  ): Promise<unknown> {
+    const summary = await this.loadCategoryPlanSummary(planId);
+    if (!summary || summary.createdBy !== session.identity.id)
+      return { outcome: 'not-found' };
+    const expired = await this.result(
+      'SELECT (clock_timestamp()>=($1::text)::timestamptz) AS result',
+      [summary.expiresAt],
+    );
+    if (expired === true) {
+      const jobId = userCategoryJobId(summary.planId);
+      const existing = await this.result(
+        'SELECT 1 AS result FROM cc.jobs WHERE job_id=$1 AND customer_id=$2 AND type=$3',
+        [jobId, summary.customerId, 'userSchemaChange'],
+      );
+      if (existing === undefined)
+        return { outcome: 'plan-expired', expiresAt: summary.expiresAt };
+    }
+    return {
+      outcome: 'plan',
+      customerId: summary.customerId,
+      plan: projectCategoryPlan(summary),
+    };
+  }
+
+  /** The receipt of a category job, from the plan summary and the job row. */
+  private categoryReceipt(
+    summary: UserCategoryPlanSummary,
+    jobId: string,
+    displayId: string,
+  ): UserAttributeCategoryJobReceipt {
+    return {
+      jobId,
+      displayId,
+      status: 'accepted',
+      action: summary.kind,
+      changeCount: summary.changes.length,
+    };
+  }
+
+  /** The existing category job of a plan, for a concurrent confirm or a replay. */
+  private async existingCategoryJob(
+    jobId: string,
+    customerId: string,
+  ): Promise<{ jobId: string; displayId: string } | null> {
+    const value = await this.result(
+      `SELECT jsonb_build_object('jobId',j.job_id,'displayId',j.display_id) AS result
+        FROM cc.jobs j WHERE j.job_id=$1 AND j.customer_id=$2 AND j.type=$3`,
+      [jobId, customerId, 'userSchemaChange'],
+    );
+    const parsed = z
+      .object({ jobId: z.string(), displayId: z.string() })
+      .safeParse(value);
+    return parsed.success ? parsed.data : null;
+  }
+
+  /**
+   * Confirm one plan from its file: one transaction holds begin, `JobStart.create` with the
+   * derived job ID, and finish. `JobStart.launch` follows the commit (Ruling 8).
+   */
+  private async confirmCategoryPlan(
+    session: SessionResponse,
+    planId: string,
+    digest: string,
+    phrase: string | null,
+    correlationId: string,
+  ): Promise<unknown> {
+    const summary = await this.loadCategoryPlanSummary(planId);
+    if (!summary || summary.createdBy !== session.identity.id)
+      return { outcome: 'not-found' };
+    const actor = session.identity.id;
+    const version = session.identity.permissionVersion;
+    const jobId = userCategoryJobId(summary.planId);
+    const expectedPhrase =
+      summary.phrase === null ? null : summary.phrase.trim();
+    const digestMatches = digest === summary.digest;
+    const phraseMatches = phrase === expectedPhrase;
+    const planForSql = {
+      createdBy: summary.createdBy,
+      permissionVersion: summary.permissionVersion,
+      expiresAt: summary.expiresAt,
+      action: summary.kind,
+      schemaId: summary.schemaId,
+      schemaName: summary.schemaName,
+      baseEtag: summary.baseEtag,
+    };
+    const key =
+      summary.kind === 'create-category'
+        ? summary.schemaName
+        : (summary.schemaId as string);
+    const startInput = {
+      session,
+      jobId,
+      customerId: summary.customerId,
+      type: 'userSchemaChange',
+      options: {
+        action: summary.kind,
+        schemaId: summary.schemaId,
+        schemaName: summary.schemaName,
+        displayName: summary.displayName,
+        baseEtag: summary.baseEtag,
+        body: summary.body,
+        changes: summary.changes,
+        fieldTypes: summary.fieldTypes,
+        previousName: summary.previousName,
+        scopeName: summary.scopeName,
+      },
+      data: { categories: [{ [key]: { before: summary.before } }] },
+      targetCount: 1,
+      action: summary.kind,
+      targetOrgUnitPaths: null,
+      correlationId,
+    };
+    let result: Record<string, unknown>;
+    try {
+      result = await this.database.transaction(async (client) => {
+        const begin = this.categoryStatementResult(
+          (
+            await client.query(
+              `SELECT cc.begin_user_category_confirm($1::uuid,$2::integer,$3::text,
+                $4::integer,$5::uuid,$6::jsonb,$7::boolean,$8::boolean) AS result`,
+              [
+                actor,
+                version,
+                summary.customerId,
+                summary.generation,
+                jobId,
+                JSON.stringify(planForSql),
+                digestMatches,
+                phraseMatches,
+              ],
+            )
+          ).rows[0]?.['result'],
+        );
+        if (begin['outcome'] !== 'ready') return begin;
+        const creation = await this.jobStart.create(client, startInput);
+        const finished = this.categoryStatementResult(
+          (
+            await client.query(
+              `SELECT cc.finish_user_category_confirm($1::uuid,$2::integer,
+                $3::text,$4::uuid) AS result`,
+              [actor, version, summary.customerId, jobId],
+            )
+          ).rows[0]?.['result'],
+        );
+        if (finished['outcome'] !== 'finished')
+          throw new ServiceUnavailableException({
+            reason: 'user-schema-unavailable',
+          });
+        return {
+          outcome: 'created',
+          jobId: creation.jobId,
+          displayId: creation.displayId,
+          creation,
+        };
+      });
+    } catch (error) {
+      const raw =
+        error instanceof ServiceUnavailableException &&
+        typeof error === 'object' &&
+        error !== null &&
+        'cause' in error
+          ? ((error as { cause?: unknown }).cause ?? error)
+          : error;
+      const code =
+        typeof raw === 'object' && raw !== null && 'code' in raw
+          ? (raw as { code?: unknown }).code
+          : undefined;
+      if (code === '23505') {
+        const existing = await this.existingCategoryJob(
+          jobId,
+          summary.customerId,
+        );
+        if (existing !== null)
+          return {
+            outcome: 'existing',
+            receipt: this.categoryReceipt(
+              summary,
+              existing.jobId,
+              existing.displayId,
+            ),
+          };
+      }
+      if (code === '42501')
+        throw new ForbiddenException({ reason: 'forbidden' });
+      translate(error);
+    }
+    const outcome = String(result['outcome']);
+    if (outcome === 'created') {
+      const creation = result['creation'] as Parameters<JobStart['launch']>[0];
+      await this.jobStart.launch(creation, startInput);
+      return {
+        outcome: 'created',
+        receipt: this.categoryReceipt(
+          summary,
+          creation.jobId,
+          creation.displayId,
+        ),
+      };
+    }
+    if (outcome === 'existing') {
+      return {
+        outcome: 'existing',
+        receipt: this.categoryReceipt(
+          summary,
+          String(result['jobId']),
+          String(result['displayId']),
+        ),
+      };
+    }
+    return result;
   }
 
   /** Read schemas.list now and replace the cached set (B section 9). */

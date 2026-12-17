@@ -148,7 +148,8 @@ export async function loadMigrations() {
       '046-job-schedules',
       '046-full-sync-jobs',
       '047-job-execution-detail',
-      '048-job-schedule-runs',
+      '048-user-write-jobs',
+      '049-job-schedule-runs',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -662,7 +663,18 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.set_job_schedule_enabled(uuid,integer,text,text,boolean,uuid),
         cc.delete_job_schedule(uuid,integer,text,text,uuid) TO ${role}`);
     }
-    if (migrations.some(({ id }) => id === '048-job-schedule-runs')) {
+    if (migrations.some(({ id }) => id === '048-user-write-jobs')) {
+      // Design 6.2 steps 2b and 8 and Rulings 3 to 8. The runtime role applies one verified category
+      // item to the EntityCache and runs the two halves of the plan confirmation. The type row is
+      // data, so the runtime role holds no grant on `cc.job_type_kinds`, and every call is SECURITY
+      // DEFINER with the fixed search path.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.read_category_plan_base(uuid,integer),
+        cc.apply_user_category_job(text,uuid,integer,jsonb),
+        cc.begin_user_category_confirm(uuid,integer,text,integer,uuid,jsonb,boolean,boolean),
+        cc.finish_user_category_confirm(uuid,integer,text,uuid) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '049-job-schedule-runs')) {
       // Slice 11b Rulings 1, 2, 4, 7, 8, and 11. The worker gate claims one schedule trigger, the
       // worker `begin` reads the revalidated run, and the API startup ensures the two system
       // schedules. The runtime role holds no direct grant on `cc.job_schedules` or the reserved

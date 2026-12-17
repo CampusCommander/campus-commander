@@ -8,7 +8,7 @@ import { googleCustomerIdSchema } from '@campus/application-contracts';
 import type { GoogleWorker } from './google-connection';
 import { DeviceSyncError } from './device-sync';
 import { DeviceImportError, deviceImportRequestSchema } from './device-import';
-import { userSchemaChangeRequestSchema } from './user-schema-change';
+
 import { jobBatchRequestSchema } from './job-batch-runner';
 import { jobBatchReconcileRequestSchema } from './job-batch-reconcile';
 import { JOB_STEP_NAMES } from '@campus/job-files';
@@ -170,10 +170,6 @@ function rejected(
   return false;
 }
 
-const userSchemaChangeDispatchSchema = userSchemaChangeRequestSchema.extend({
-  executionId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
-});
-
 const userAttributeUpdateDispatchSchema =
   userAttributeUpdateRequestSchema.extend({
     executionId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
@@ -183,40 +179,6 @@ const userAttributeReconcileDispatchSchema =
   userAttributeReconcileRequestSchema.extend({
     executionId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
   });
-
-/**
- * The one call of one category job (design card K16, document B section 7.1). Every job outcome
- * answers 200, so the flow retries only a failed worker request.
- */
-export async function handleUserSchemaChangeDispatch(
-  request: IncomingMessage,
-  response: ServerResponse,
-  context: DispatchContext,
-  google: GoogleWorker,
-): Promise<boolean> {
-  if (
-    request.method !== 'POST' ||
-    request.url !== '/dispatch/user-schema-change'
-  )
-    return false;
-  if (rejected(request, response, context)) return true;
-  try {
-    const { executionId, ...input } = userSchemaChangeDispatchSchema.parse(
-      await readJson(request),
-    );
-    const answer = await google.changeUserSchema(input, context.signal);
-    respond(response, 200, {
-      executionId,
-      correlationId: input.correlationId,
-      status: answer.outcome === 'settled' ? 'completed' : answer.outcome,
-      ...(answer.outcome === 'settled' ? {} : answer),
-      ...(answer.outcome === 'settled' ? { jobStatus: answer.status } : {}),
-    });
-  } catch (error) {
-    respondUpdateError(response, error, 'user-schema-change-unavailable');
-  }
-  return true;
-}
 
 /**
  * The one run of one value job (design card K24, document B section 7.2). Every job outcome answers

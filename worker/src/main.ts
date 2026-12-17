@@ -13,7 +13,6 @@ import {
   handleJobBatchDispatch,
   handleJobStepDispatch,
   handleDeviceImportDispatch,
-  handleUserSchemaChangeDispatch,
   handleUserAttributeUpdateDispatch,
   handleUserAttributeReconcileDispatch,
   readDispatchSecret,
@@ -77,15 +76,6 @@ async function routeRequest(
 
   if (
     await handleGoogleDispatch(
-      request,
-      response,
-      { secret: dispatchSecret, signal: stopping.signal },
-      google,
-    )
-  )
-    return;
-  if (
-    await handleUserSchemaChangeDispatch(
       request,
       response,
       { secret: dispatchSecret, signal: stopping.signal },

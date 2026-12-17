@@ -33,7 +33,6 @@ import { qualifyJobRouteSwitch } from './job-route-switch.integration.mjs';
 import { qualifyDeviceWriteSwitch } from './device-write-switch.integration.mjs';
 import { qualifyDeviceWriteConfirm } from './device-write-confirm.integration.mjs';
 import { qualifyAccessScope } from './access-scope.integration.mjs';
-import { qualifySyncFollowUp } from './sync-follow-up.integration.mjs';
 import { qualifyAccessSaves } from './access-saves.integration.mjs';
 import { qualifyAccessRoutes } from './access-routes.integration.mjs';
 import { qualifyRestoredAccess } from './restore-access.integration.mjs';
@@ -52,6 +51,7 @@ import { qualifyDeviceJobSteps } from './device-job-steps.integration.mjs';
 import { qualifyJobSyncById } from './job-sync-by-id.integration.mjs';
 import { qualifyJobSyncStream } from './job-sync-stream.integration.mjs';
 import { qualifyFullSyncJobs } from './full-sync-jobs.integration.mjs';
+import { qualifyUserWriteJobs } from './user-write-jobs.integration.mjs';
 import { qualifyJobSchedules } from './job-schedules.integration.mjs';
 import { qualifyJobScheduleFlows } from './job-schedule-flows.integration.mjs';
 import assert from 'node:assert/strict';
@@ -725,6 +725,14 @@ try {
     })),
   );
   results.push(
+    ...(await qualifyUserWriteJobs({
+      runtime,
+      migrator: migrators[0],
+      second: migrators[1],
+      issuer,
+    })),
+  );
+  results.push(
     ...(await qualifyDeviceWriteJobs({
       runtime,
       migrator: migrators[0],
@@ -952,16 +960,6 @@ try {
   );
   results.push(
     ...(await qualifySessionContinuation({
-      runtime,
-      migrator: migrators[0],
-      connect,
-      close,
-      issuer,
-      password,
-    })),
-  );
-  results.push(
-    ...(await qualifySyncFollowUp({
       runtime,
       migrator: migrators[0],
       connect,

@@ -13,6 +13,8 @@ import {
   UserCategoryPlans,
   buildCategoryPlan,
   categoryPlanDigest,
+  projectCategoryPlan,
+  userCategoryJobId,
   userCategoryPlanBaseSchema,
 } from './user-category-plans.ts';
 
@@ -907,4 +909,80 @@ test('a function answer that is not an object answers 503', async () => {
       error instanceof ServiceUnavailableException &&
       error.getResponse().reason === 'user-schema-unavailable',
   );
+});
+
+test('A8: a category job ID is the version 5 UUID of the plan ID', () => {
+  const planId = '0e1f1a4e-6a0d-4f38-9f4c-2d2b5a3c1b7e';
+  const first = userCategoryJobId(planId);
+  assert.equal(first, userCategoryJobId(planId));
+  assert.match(
+    first,
+    /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+  );
+  assert.notEqual(first, planId);
+  assert.notEqual(
+    userCategoryJobId('11111111-1111-4111-8111-111111111111'),
+    first,
+  );
+  assert.throws(() => userCategoryJobId('not-a-uuid'), /plan UUID/);
+});
+
+test('A7: the projection carries only the plan route fields', () => {
+  const summary = {
+    planId: '0e1f1a4e-6a0d-4f38-9f4c-2d2b5a3c1b7e',
+    customerId: 'C01example',
+    createdBy: '11111111-1111-4111-8111-111111111111',
+    permissionVersion: 1,
+    generation: 4,
+    kind: 'create-category',
+    method: 'insert',
+    schemaId: null,
+    schemaName: 'NewCategory',
+    displayName: 'New category',
+    baseEtag: null,
+    body: { schemaName: 'NewCategory' },
+    changes: [
+      {
+        change: 'added',
+        fieldId: null,
+        fieldName: 'NewField',
+        displayName: 'New field',
+        properties: [],
+        holders: null,
+      },
+    ],
+    phrase: null,
+    limits: {
+      categories: 3,
+      categoryLimit: 100,
+      attributes: 4,
+      attributeLimit: 100,
+    },
+    digest: 'a'.repeat(64),
+    preparedAt: at,
+    expiresAt: '2026-11-17T12:15:00.000Z',
+    before: null,
+    fieldTypes: { NewField: 'STRING' },
+    previousName: null,
+    scopeName: 'New category',
+    counts: { categories: 3, attributes: 4 },
+  };
+  const projected = projectCategoryPlan(summary);
+  assert.deepEqual(Object.keys(projected).sort(), [
+    'baseEtag',
+    'changes',
+    'digest',
+    'displayName',
+    'expiresAt',
+    'kind',
+    'limits',
+    'method',
+    'phrase',
+    'planId',
+    'preparedAt',
+    'schemaId',
+    'schemaName',
+  ]);
+  assert.equal(projected.planId, summary.planId);
+  assert.equal(projected.limits.attributes, 4);
 });

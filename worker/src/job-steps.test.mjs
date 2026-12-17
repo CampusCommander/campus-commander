@@ -88,6 +88,19 @@ after(async () => {
 /** The abort signal of one frame call. */
 const signal = () => AbortSignal.timeout(5_000);
 
+/** Wait for one promise, and fail with `message` when it does not settle within `milliseconds`. */
+async function withBound(promise, milliseconds, message) {
+  let timer;
+  const bound = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), milliseconds);
+  });
+  try {
+    await Promise.race([promise, bound]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * A fake database of the seven 040 functions and the one 041 read. It holds the state machine of
  * the real functions: a claim that writes carries `publication`, a repeat of the same attempt
@@ -1538,6 +1551,48 @@ test('G9: four runs end completed, completed-with-errors, failed, and cancelled'
     assert.equal(file.status, entry.expected.status);
     assert.equal(file.success.length, entry.expected.successCount);
     assert.equal(file.failure.length, entry.expected.failureCount);
+  }
+});
+
+test('A1: finalize calls the executionFailure hook, else finishedFailure', async () => {
+  const cases = [
+    {
+      name: 'without hook',
+      add: {},
+      expected: 'request-failed',
+    },
+    {
+      name: 'with hook',
+      add: {
+        executionFailure(status, failure) {
+          assert.equal(status, 'failed');
+          assert.equal(failure.length, 2);
+          return 'name-in-use';
+        },
+      },
+      expected: 'name-in-use',
+    },
+  ];
+  for (const entry of cases) {
+    const run = await scenario({
+      items: [
+        echoItem(1, { fail: 'quota' }),
+        echoItem(2, { fail: 'not-found' }),
+      ],
+      batchSize: 2,
+      roundSize: 2,
+      add: entry.add,
+    });
+    const { executionId } = await beginRun(run);
+    await splitRun(run, executionId);
+    await batchCall(run, executionId, 'updateApiData', 0, 0);
+    await batchCall(run, executionId, 'updateEntityCache', 0, 0);
+    await finalizeRun(run, executionId);
+    assert.equal(
+      run.database.stateOf(executionId).failure,
+      entry.expected,
+      entry.name,
+    );
   }
 });
 
@@ -3026,15 +3081,22 @@ test('R1: a second unbatched call while the owner runs answers busy and reads no
   const original = handler.read.bind(handler);
   let release;
   const held = new Promise((resolve) => (release = resolve));
-  let entered = 0;
+  let markEntered;
+  const entered = new Promise((resolve) => (markEntered = resolve));
+  let entries = 0;
   handler.read = async (context) => {
-    entered += 1;
+    entries += 1;
+    if (entries === 1) markEntered();
     await held;
     return await original(context);
   };
   const owner = run.single('listFromApi', executionId);
-  await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.equal(entered, 1);
+  await withBound(
+    entered,
+    5_000,
+    'the owner did not enter handler.read within 5 s',
+  );
+  assert.equal(entries, 1);
   const second = run.single('listFromApi', executionId);
   second.catch(() => undefined);
   const answer = await Promise.race([
@@ -3098,31 +3160,38 @@ test('R1b: a duplicate that loses a busy answer keeps the live owner', async () 
   const original = handler.read.bind(handler);
   let release;
   const held = new Promise((resolve) => (release = resolve));
-  let entered = 0;
+  let markEntered;
+  const entered = new Promise((resolve) => (markEntered = resolve));
+  let entries = 0;
   handler.read = async (context) => {
-    entered += 1;
+    entries += 1;
+    if (entries === 1) markEntered();
     await held;
     return await original(context);
   };
   const owner = run.single('listFromApi', executionId);
-  await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.equal(entered, 1);
-  // The duplicate claim answers busy, then that answer is lost on the way back.
-  const originalQuery = run.database.query.bind(run.database);
-  let lost = true;
-  run.database.query = async (text, values = []) => {
-    if (lost && text.includes('cc.claim_job_execution_single')) {
-      await originalQuery(text, values);
-      lost = false;
-      throw new Error('busy answer lost');
-    }
-    return await originalQuery(text, values);
-  };
-  await assert.rejects(
-    run.single('listFromApi', executionId),
-    (error) => error instanceof JobStepError && error.statusCode === 503,
-  );
   try {
+    await withBound(
+      entered,
+      5_000,
+      'the owner did not enter handler.read within 5 s',
+    );
+    assert.equal(entries, 1);
+    // The duplicate claim answers busy, then that answer is lost on the way back.
+    const originalQuery = run.database.query.bind(run.database);
+    let lost = true;
+    run.database.query = async (text, values = []) => {
+      if (lost && text.includes('cc.claim_job_execution_single')) {
+        await originalQuery(text, values);
+        lost = false;
+        throw new Error('busy answer lost');
+      }
+      return await originalQuery(text, values);
+    };
+    await assert.rejects(
+      run.single('listFromApi', executionId),
+      (error) => error instanceof JobStepError && error.statusCode === 503,
+    );
     // The duplicate's release names its own token, so the live owner keeps the step.
     assert.equal(
       run.database.stateOf(executionId).steps[0].releasedAttempt,
@@ -3132,7 +3201,7 @@ test('R1b: a duplicate that loses a busy answer keeps the live owner', async () 
     assert.deepEqual(await run.single('listFromApi', executionId), {
       outcome: 'busy',
     });
-    assert.equal(entered, 1, 'a duplicate entered the handler');
+    assert.equal(entries, 1, 'a duplicate entered the handler');
   } finally {
     // A failure above still gives the held handler its release, so no promise outlives the test.
     release();

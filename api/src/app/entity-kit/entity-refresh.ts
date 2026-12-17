@@ -101,9 +101,10 @@ export class EntityRefresh {
     if (fresh.length === 0) return null;
     let targets: z.infer<typeof syncTargets>;
     try {
-      // The scope filter of the released `cc.create_entity_sync_job` (039:1690-1733). It keeps
-      // the IDs whose stored row lies on a read scope path of the person, raises 42501 when it
-      // keeps none, and answers the distinct OrgUnit paths of the kept IDs.
+      // The scope filter of the removed entity sync job function
+      // (039-ou-scoped-access.sql:1684). It keeps the IDs whose stored row lies on a read scope
+      // path of the person, raises 42501 when it keeps none, and answers the distinct OrgUnit
+      // paths of the kept IDs.
       targets = syncTargets.parse(
         await this.store(
           'SELECT cc.sync_job_targets($1,$2,$3,$4,$5) AS result',

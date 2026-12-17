@@ -1,0 +1,477 @@
+# The release gate on the local Forgejo runner (box-1-wsl, host mode).
+#
+# Host mode notes:
+# - No sudo and no Docker setup actions. Docker Desktop provides docker and docker compose.
+#   Its containerd image store is present (`io.containerd.snapshotter.v1`); the build steps do
+#   not depend on docker/setup-docker-action.
+# - Every job exports CI=true and TZ=UTC to match the GitHub-hosted Ubuntu runner.
+#   `users-drill-through.spec.ts` pins its clock and timezone.
+# - Nx shares its local cache across checkouts on this PC (`~/.nx/<workspace id>/cache`).
+#   Run 19's browser job replayed a previous run's cached e2e result (1 of 3 tasks hit)
+#   instead of executing the suite. Each job gets a fresh NX_CACHE_DIRECTORY under
+#   RUNNER_TEMP, so every job executes its targets as on a fresh GitHub runner.
+# - Checkout fetches the triggered branch, then detaches at the event SHA (`GITHUB_SHA`).
+#   The main job's checkout also fetches `main`, so its base selection finds the merge
+#   base of a release head with `main`.
+#   A queued run on a branch that has since moved forward still builds its own event commit.
+#   Forgejo refuses `git fetch <sha>`, so the branch fetch supplies the history and the
+#   checkout selects the immutable commit. A force-push that drops the event commit fails
+#   checkout with an explicit message.
+# - Ownership: each job installs `.forgejo/workflows/ci/docker-shim.sh` as `docker` ahead
+#   of the real binary. The shim labels containers, networks, volumes, and built images
+#   with cc.card, cc.ci_run, and cc.ci_job. Compose ignores CLI labels, so for `up`,
+#   `create`, and `run` the shim renders the resolved model and adds a generated override
+#   file that labels every service, volume, and network; if that override cannot be
+#   generated, the shim refuses the command instead of creating unowned resources.
+#   docker-args.mjs strips caller cc.card/cc.ci_run/cc.ci_job labels and appends the
+#   gate's labels last. Image-declared VOLUME paths and caller anonymous mounts become
+#   named volumes carrying the gate labels (cc.ci_anonymous_volume=1) mounted at the same
+#   path; `docker rm` removes those exact volumes after the container is removed.
+#   The `if: always()` Cleanup step runs `.forgejo/workflows/ci/cleanup.sh`, which removes
+#   containers, Compose projects, networks, volumes, and owned images by this run and job,
+#   then prints whatever is left. The Environment step runs
+#   `.forgejo/workflows/ci/selftest.mjs` against a CLI stub (no Docker daemon) to cover
+#   the label precedence, anonymous-volume ownership, teardown, cleanup, and Compose
+#   refusal paths.
+#   Docker Desktop can hold a published host port briefly after `docker rm`. Run 20's
+#   auth-image-integration failed to rebind its own Kestra port (127.0.0.1:37635) right
+#   after removing that container. The shim waits (bounded) for a removed container's
+#   published ports to leave the listener table before it returns.
+# - Application images: deployment/images/build.mjs tags campus-commander/{api,frontend,worker}:cc-6
+#   in daemon-global tags. The shim rewrites those three tags to cc-6-r<run id> and the
+#   application-integration job passes the matching CC_AUTH_*_IMAGE references, so a
+#   concurrent run cannot replace the images under test.
+# - The phase-3 operator CLI container joins the fixture's own bridge network and reaches
+#   PostgreSQL by its network alias, because Docker Desktop host-network containers
+#   cannot reach loopback-published ports. PostgreSQL stays published on 127.0.0.1 only.
+# - The fixture registry image starts an unused debug server on port 5001. A Firebase
+#   emulator owns 127.0.0.1:5001 on this PC, so a host-network registry exits. The shim
+#   disables that listener for the registry image only; api-e2e/registry-fixture.mjs stays
+#   unchanged.
+# - The three application-integration test steps take a per-host flock
+#   ($HOME/.cache/forgejo-ci/application-integration.lock). The all-Docker test chooses its
+#   public HTTPS port with a bind probe, then lets Docker bind it later. Two concurrent jobs
+#   can select and bind the same port, and one prepare or resume then fails. The registry
+#   fixture also binds a fixed debug port in host-network mode. The lock serializes only
+#   those steps; the other jobs of both runs still fill the runner slots.
+name: CI
+
+on:
+  push:
+    branches:
+      - 'codex/**'
+  workflow_dispatch:
+
+env:
+  NX_NO_CLOUD: 'true'
+  NX_DAEMON: 'false'
+  GIT_SSL_NO_VERIFY: 'true'
+  CC_CARD: t_1134f9d7
+  HERMES_KANBAN_TASK: t_1134f9d7
+  CC_CI_RUN_ID: ${{ github.run_id }}
+  CC_CI_RUN_TAG: cc-6-r${{ github.run_id }}
+  CI: 'true'
+  TZ: UTC
+
+jobs:
+  application-integration:
+    name: application-integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CC_CI_JOB: application-integration
+      CC_AUTH_API_IMAGE: campus-commander/api:cc-6-r${{ github.run_id }}
+      CC_AUTH_FRONTEND_IMAGE: campus-commander/frontend:cc-6-r${{ github.run_id }}
+      CC_AUTH_WORKER_IMAGE: campus-commander/worker:cc-6-r${{ github.run_id }}
+    steps:
+      - name: Checkout event revision
+        run: |
+          set -euo pipefail
+          askpass="$RUNNER_TEMP/askpass.sh"
+          printf '#!/bin/sh\nprintf "%%s\\\\n" "$CHECKOUT_TOKEN"\n' > "$askpass"
+          chmod 700 "$askpass"
+          export CHECKOUT_TOKEN="${GITHUB_TOKEN:?GITHUB_TOKEN is not set}"
+          export GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0
+          git init --quiet .
+          git remote add origin "https://oauth2@192.168.86.22:3000/${GITHUB_REPOSITORY}.git"
+          git -c http.sslVerify=false fetch --quiet --no-tags origin "+${GITHUB_REF}:refs/remotes/origin/ci"
+          if ! git cat-file -e "${GITHUB_SHA}^{commit}" 2>/dev/null; then
+            echo "event commit ${GITHUB_SHA} is not reachable from ${GITHUB_REF}" >&2
+            exit 1
+          fi
+          git checkout --quiet --detach "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          rm -f "$askpass"
+          git log --oneline -1
+
+      - name: Environment
+        run: |
+          set -euo pipefail
+          echo "$HOME/.nvm/versions/node/v24.19.0/bin" >> "$GITHUB_PATH"
+          nx_cache="$(mktemp -d "${RUNNER_TEMP}/nx-cache.XXXXXX")"
+          echo "NX_CACHE_DIRECTORY=$nx_cache" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/cc-bin" "$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}"
+          install -m 700 .forgejo/workflows/ci/docker-shim.sh "$RUNNER_TEMP/cc-bin/docker"
+          install -m 700 .forgejo/workflows/ci/cleanup.sh "$RUNNER_TEMP/cc-bin/cleanup.sh"
+          install -m 700 .forgejo/workflows/ci/select-base.sh "$RUNNER_TEMP/cc-bin/select-base.sh"
+          install -m 600 .forgejo/workflows/ci/compose-labels.mjs "$RUNNER_TEMP/cc-bin/compose-labels.mjs"
+          install -m 600 .forgejo/workflows/ci/docker-args.mjs "$RUNNER_TEMP/cc-bin/docker-args.mjs"
+          install -m 600 .forgejo/workflows/ci/selftest.mjs "$RUNNER_TEMP/cc-bin/selftest.mjs"
+          install -m 600 .forgejo/workflows/ci/selftest-stub.mjs "$RUNNER_TEMP/cc-bin/selftest-stub.mjs"
+          echo "CC_CI_STATE=$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}" >> "$GITHUB_ENV"
+          echo "CC_CI_CLEANUP=$RUNNER_TEMP/cc-bin/cleanup.sh" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"
+          "$HOME/.nvm/versions/node/v24.19.0/bin/node" "$RUNNER_TEMP/cc-bin/selftest.mjs"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Audit production dependencies
+        run: npm audit --omit=dev
+
+      - name: Install Chromium
+        run: npm exec -- playwright install chromium
+
+      - name: Build application images
+        id: application-images
+        run: npm exec nx run-many -- -t image -p api,frontend,worker --parallel=2
+        env:
+          NX_NO_CLOUD: 'true'
+          CC_IMAGE_VERSION: phase-2-ci
+
+      - name: Application image authorization tests
+        run: mkdir -p "$HOME/.cache/forgejo-ci" && flock -w 2400 "$HOME/.cache/forgejo-ci/application-integration.lock" npm exec nx run api-e2e:auth-image-integration
+        env:
+          NX_NO_CLOUD: 'true'
+
+      - name: Phase 3 authorization tests
+        run: mkdir -p "$HOME/.cache/forgejo-ci" && flock -w 2400 "$HOME/.cache/forgejo-ci/application-integration.lock" npm exec nx run api-e2e:phase3-auth-integration
+        env:
+          NX_NO_CLOUD: 'true'
+          CC_AUTH_PACKAGED_IMAGES: 'true'
+
+      - name: All-Docker application integration
+        run: mkdir -p "$HOME/.cache/forgejo-ci" && flock -w 2400 "$HOME/.cache/forgejo-ci/application-integration.lock" npm exec nx run api-e2e:all-docker-integration
+        env:
+          NX_NO_CLOUD: 'true'
+
+      - name: Save evidence
+        if: always()
+        run: |
+          destination="$HOME/.cache/forgejo-ci/evidence/${GITHUB_RUN_ID}/application-integration"
+          mkdir -p "$destination"
+          for directory in dist/phase-2-evidence dist/phase-3-evidence dist/phase-3-recovery; do
+            if [ -d "$directory" ]; then cp -a "$directory" "$destination/"; fi
+          done
+          echo "evidence directory: $destination"
+          du -sh "$destination" || true
+
+      - name: Cleanup
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/frontend-serve.pid" ]; then
+            kill -TERM -- "-$(cat "$RUNNER_TEMP/frontend-serve.pid")" 2>/dev/null || true
+            sleep 2
+            kill -KILL -- "-$(cat "$RUNNER_TEMP/frontend-serve.pid")" 2>/dev/null || true
+          fi
+          if [ -x "${CC_CI_CLEANUP:-}" ]; then
+            bash "$CC_CI_CLEANUP"
+          else
+            echo "cleanup script missing"
+          fi
+
+  browser:
+    name: browser
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CC_CI_JOB: browser
+    steps:
+      - name: Checkout event revision
+        run: |
+          set -euo pipefail
+          askpass="$RUNNER_TEMP/askpass.sh"
+          printf '#!/bin/sh\nprintf "%%s\\\\n" "$CHECKOUT_TOKEN"\n' > "$askpass"
+          chmod 700 "$askpass"
+          export CHECKOUT_TOKEN="${GITHUB_TOKEN:?GITHUB_TOKEN is not set}"
+          export GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0
+          git init --quiet .
+          git remote add origin "https://oauth2@192.168.86.22:3000/${GITHUB_REPOSITORY}.git"
+          git -c http.sslVerify=false fetch --quiet --no-tags origin "+${GITHUB_REF}:refs/remotes/origin/ci"
+          if ! git cat-file -e "${GITHUB_SHA}^{commit}" 2>/dev/null; then
+            echo "event commit ${GITHUB_SHA} is not reachable from ${GITHUB_REF}" >&2
+            exit 1
+          fi
+          git checkout --quiet --detach "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          rm -f "$askpass"
+          git log --oneline -1
+
+      - name: Environment
+        run: |
+          set -euo pipefail
+          echo "$HOME/.nvm/versions/node/v24.19.0/bin" >> "$GITHUB_PATH"
+          nx_cache="$(mktemp -d "${RUNNER_TEMP}/nx-cache.XXXXXX")"
+          echo "NX_CACHE_DIRECTORY=$nx_cache" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/cc-bin" "$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}"
+          install -m 700 .forgejo/workflows/ci/docker-shim.sh "$RUNNER_TEMP/cc-bin/docker"
+          install -m 700 .forgejo/workflows/ci/cleanup.sh "$RUNNER_TEMP/cc-bin/cleanup.sh"
+          install -m 700 .forgejo/workflows/ci/select-base.sh "$RUNNER_TEMP/cc-bin/select-base.sh"
+          install -m 600 .forgejo/workflows/ci/compose-labels.mjs "$RUNNER_TEMP/cc-bin/compose-labels.mjs"
+          install -m 600 .forgejo/workflows/ci/docker-args.mjs "$RUNNER_TEMP/cc-bin/docker-args.mjs"
+          install -m 600 .forgejo/workflows/ci/selftest.mjs "$RUNNER_TEMP/cc-bin/selftest.mjs"
+          install -m 600 .forgejo/workflows/ci/selftest-stub.mjs "$RUNNER_TEMP/cc-bin/selftest-stub.mjs"
+          echo "CC_CI_STATE=$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}" >> "$GITHUB_ENV"
+          echo "CC_CI_CLEANUP=$RUNNER_TEMP/cc-bin/cleanup.sh" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"
+          "$HOME/.nvm/versions/node/v24.19.0/bin/node" "$RUNNER_TEMP/cc-bin/selftest.mjs"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Chromium
+        run: npm exec -- playwright install chromium
+
+      - name: Serve frontend on a free port
+        run: |
+          set -euo pipefail
+          ready=0
+          port=$((4310 + RANDOM % 40))
+          for attempt in 1 2 3 4 5; do
+            if ss -ltn | awk '{print $4}' | grep -q ":${port}$"; then
+              port=$((port + 1))
+              continue
+            fi
+            setsid npm exec -- nx run frontend:serve --port="$port" > "$RUNNER_TEMP/frontend-serve.log" 2>&1 &
+            echo $! > "$RUNNER_TEMP/frontend-serve.pid"
+            server_pid="$(cat "$RUNNER_TEMP/frontend-serve.pid")"
+            ready=0
+            for tick in $(seq 1 90); do
+              if ! kill -0 "$server_pid" 2>/dev/null; then break; fi
+              if curl -fsS -o /dev/null "http://localhost:${port}/" 2>/dev/null; then ready=1; break; fi
+              sleep 1
+            done
+            if [ "$ready" = "1" ]; then break; fi
+            kill -TERM -- "-$server_pid" 2>/dev/null || true
+            sleep 2
+            port=$((port + 1))
+          done
+          if [ "$ready" != "1" ]; then
+            echo "frontend server failed to start"
+            tail -40 "$RUNNER_TEMP/frontend-serve.log" || true
+            exit 1
+          fi
+          echo "BASE_URL=http://localhost:${port}" >> "$GITHUB_ENV"
+          echo "frontend served at http://localhost:${port}"
+
+      - name: Browser tests
+        run: npm exec nx run frontend-e2e:e2e -- --args="--project=chromium --workers=8"
+        env:
+          NX_NO_CLOUD: 'true'
+
+      - name: Cleanup
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/frontend-serve.pid" ]; then
+            kill -TERM -- "-$(cat "$RUNNER_TEMP/frontend-serve.pid")" 2>/dev/null || true
+            sleep 2
+            kill -KILL -- "-$(cat "$RUNNER_TEMP/frontend-serve.pid")" 2>/dev/null || true
+          fi
+          if [ -x "${CC_CI_CLEANUP:-}" ]; then
+            bash "$CC_CI_CLEANUP"
+          else
+            echo "cleanup script missing"
+          fi
+
+  main:
+    name: main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CC_CI_JOB: main
+    steps:
+      - name: Checkout event revision
+        run: |
+          set -euo pipefail
+          askpass="$RUNNER_TEMP/askpass.sh"
+          printf '#!/bin/sh\nprintf "%%s\\\\n" "$CHECKOUT_TOKEN"\n' > "$askpass"
+          chmod 700 "$askpass"
+          export CHECKOUT_TOKEN="${GITHUB_TOKEN:?GITHUB_TOKEN is not set}"
+          export GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0
+          git init --quiet .
+          git remote add origin "https://oauth2@192.168.86.22:3000/${GITHUB_REPOSITORY}.git"
+          git -c http.sslVerify=false fetch --quiet --no-tags origin \
+            "+${GITHUB_REF}:refs/remotes/origin/ci" \
+            "+refs/heads/main:refs/remotes/origin/main"
+          if ! git cat-file -e "${GITHUB_SHA}^{commit}" 2>/dev/null; then
+            echo "event commit ${GITHUB_SHA} is not reachable from ${GITHUB_REF}" >&2
+            exit 1
+          fi
+          git checkout --quiet --detach "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          rm -f "$askpass"
+          git log --oneline -1
+
+      - name: Environment
+        run: |
+          set -euo pipefail
+          echo "$HOME/.nvm/versions/node/v24.19.0/bin" >> "$GITHUB_PATH"
+          nx_cache="$(mktemp -d "${RUNNER_TEMP}/nx-cache.XXXXXX")"
+          echo "NX_CACHE_DIRECTORY=$nx_cache" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/cc-bin" "$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}"
+          install -m 700 .forgejo/workflows/ci/docker-shim.sh "$RUNNER_TEMP/cc-bin/docker"
+          install -m 700 .forgejo/workflows/ci/cleanup.sh "$RUNNER_TEMP/cc-bin/cleanup.sh"
+          install -m 700 .forgejo/workflows/ci/select-base.sh "$RUNNER_TEMP/cc-bin/select-base.sh"
+          install -m 600 .forgejo/workflows/ci/compose-labels.mjs "$RUNNER_TEMP/cc-bin/compose-labels.mjs"
+          install -m 600 .forgejo/workflows/ci/docker-args.mjs "$RUNNER_TEMP/cc-bin/docker-args.mjs"
+          install -m 600 .forgejo/workflows/ci/selftest.mjs "$RUNNER_TEMP/cc-bin/selftest.mjs"
+          install -m 600 .forgejo/workflows/ci/selftest-stub.mjs "$RUNNER_TEMP/cc-bin/selftest-stub.mjs"
+          echo "CC_CI_STATE=$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}" >> "$GITHUB_ENV"
+          echo "CC_CI_CLEANUP=$RUNNER_TEMP/cc-bin/cleanup.sh" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"
+          "$HOME/.nvm/versions/node/v24.19.0/bin/node" "$RUNNER_TEMP/cc-bin/selftest.mjs"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Select comparison revision
+        env:
+          BASE_REVISION: ${{ github.event.before }}
+        run: bash "$RUNNER_TEMP/cc-bin/select-base.sh"
+
+      - name: Format check
+        run: npm exec nx format:check -- --base="$NX_BASE"
+
+      - name: Affected quality gates
+        run: npm exec nx affected -- -t lint,test,build,typecheck --base="$NX_BASE" --head=HEAD
+
+      - name: API end-to-end tests
+        run: npm exec nx run api-e2e:e2e
+
+      - name: Validate deployment examples
+        run: npm exec nx run deployment:validate-examples
+
+      - name: Affected infrastructure tests
+        run: npm exec nx affected -- -t redis-test,bootstrap-test,postgres-test,storage-test,release-test,installer-test,kubernetes-test,profiles-test,qualification-test,operations-test,google-proof-test,kestra-test --base="$NX_BASE" --head=HEAD
+
+      - name: Deferred infrastructure checks
+        run: npm exec nx run api-e2e:all-docker-faults-fixture-test
+
+      - name: Cleanup
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/frontend-serve.pid" ]; then
+            kill -TERM -- "-$(cat "$RUNNER_TEMP/frontend-serve.pid")" 2>/dev/null || true
+            sleep 2
+            kill -KILL -- "-$(cat "$RUNNER_TEMP/frontend-serve.pid")" 2>/dev/null || true
+          fi
+          if [ -x "${CC_CI_CLEANUP:-}" ]; then
+            bash "$CC_CI_CLEANUP"
+          else
+            echo "cleanup script missing"
+          fi
+
+  foundation-integration:
+    name: foundation-integration (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - qualify-redis
+          - postgres-integration
+          - storage-integration
+          - operations-integration
+          - operations-phase3-integration
+          - redis-acl-integration
+          - kestra-integration
+    env:
+      CC_CI_JOB: foundation-${{ matrix.target }}
+    steps:
+      - name: Checkout event revision
+        run: |
+          set -euo pipefail
+          askpass="$RUNNER_TEMP/askpass.sh"
+          printf '#!/bin/sh\nprintf "%%s\\\\n" "$CHECKOUT_TOKEN"\n' > "$askpass"
+          chmod 700 "$askpass"
+          export CHECKOUT_TOKEN="${GITHUB_TOKEN:?GITHUB_TOKEN is not set}"
+          export GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0
+          git init --quiet .
+          git remote add origin "https://oauth2@192.168.86.22:3000/${GITHUB_REPOSITORY}.git"
+          git -c http.sslVerify=false fetch --quiet --no-tags origin "+${GITHUB_REF}:refs/remotes/origin/ci"
+          if ! git cat-file -e "${GITHUB_SHA}^{commit}" 2>/dev/null; then
+            echo "event commit ${GITHUB_SHA} is not reachable from ${GITHUB_REF}" >&2
+            exit 1
+          fi
+          git checkout --quiet --detach "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          rm -f "$askpass"
+          git log --oneline -1
+
+      - name: Environment
+        run: |
+          set -euo pipefail
+          echo "$HOME/.nvm/versions/node/v24.19.0/bin" >> "$GITHUB_PATH"
+          nx_cache="$(mktemp -d "${RUNNER_TEMP}/nx-cache.XXXXXX")"
+          echo "NX_CACHE_DIRECTORY=$nx_cache" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/cc-bin" "$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}"
+          install -m 700 .forgejo/workflows/ci/docker-shim.sh "$RUNNER_TEMP/cc-bin/docker"
+          install -m 700 .forgejo/workflows/ci/cleanup.sh "$RUNNER_TEMP/cc-bin/cleanup.sh"
+          install -m 700 .forgejo/workflows/ci/select-base.sh "$RUNNER_TEMP/cc-bin/select-base.sh"
+          install -m 600 .forgejo/workflows/ci/compose-labels.mjs "$RUNNER_TEMP/cc-bin/compose-labels.mjs"
+          install -m 600 .forgejo/workflows/ci/docker-args.mjs "$RUNNER_TEMP/cc-bin/docker-args.mjs"
+          install -m 600 .forgejo/workflows/ci/selftest.mjs "$RUNNER_TEMP/cc-bin/selftest.mjs"
+          install -m 600 .forgejo/workflows/ci/selftest-stub.mjs "$RUNNER_TEMP/cc-bin/selftest-stub.mjs"
+          echo "CC_CI_STATE=$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}" >> "$GITHUB_ENV"
+          echo "CC_CI_CLEANUP=$RUNNER_TEMP/cc-bin/cleanup.sh" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"
+          "$HOME/.nvm/versions/node/v24.19.0/bin/node" "$RUNNER_TEMP/cc-bin/selftest.mjs"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Prepare Kestra integration images
+        if: matrix.target == 'kestra-integration'
+        run: |
+          npm exec nx run deployment:build
+          node --input-type=module -e '
+          import { execFileSync } from "node:child_process";
+          import { readFileSync } from "node:fs";
+          import { kestraImage, postgresImage } from "./deployment/profiles/all-docker/render.mjs";
+          const nodeImage = readFileSync("deployment/images/api.Dockerfile", "utf8").match(/^FROM (node:\S+)/m)[1];
+          for (const image of [kestraImage, postgresImage, nodeImage]) {
+            console.log(`Pulling ${image}`);
+            execFileSync("docker", ["pull", image], { stdio: "inherit" });
+          }
+          '
+        env:
+          NX_NO_CLOUD: 'true'
+
+      - name: Run integration target
+        run: npm exec nx run deployment:${{ matrix.target }}
+        env:
+          NX_NO_CLOUD: 'true'
+
+      - name: Save evidence
+        if: always() && matrix.target == 'operations-phase3-integration'
+        run: |
+          destination="$HOME/.cache/forgejo-ci/evidence/${GITHUB_RUN_ID}/operations-phase3-integration"
+          mkdir -p "$destination"
+          if [ -d dist/phase-3-recovery ]; then cp -a dist/phase-3-recovery "$destination/"; fi
+          echo "evidence directory: $destination"
+          du -sh "$destination" || true
+
+      - name: Cleanup
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/frontend-serve.pid" ]; then
+            kill -TERM -- "-$(cat "$RUNNER_TEMP/frontend-serve.pid")" 2>/dev/null || true
+            sleep 2
+            kill -KILL -- "-$(cat "$RUNNER_TEMP/frontend-serve.pid")" 2>/dev/null || true
+          fi
+          if [ -x "${CC_CI_CLEANUP:-}" ]; then
+            bash "$CC_CI_CLEANUP"
+          else
+            echo "cleanup script missing"
+          fi
