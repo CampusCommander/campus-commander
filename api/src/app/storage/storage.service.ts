@@ -73,14 +73,6 @@ interface StorageModule {
   }): Promise<ArtifactStore>;
 }
 
-/** One stored upload, with the size and the digest that the store computed while it wrote. */
-export interface StagedUpload {
-  artifactId: string;
-  attemptId: string;
-  sizeBytes: number;
-  sha256: string;
-}
-
 /** One artifact that a caller staged inside its own transaction. */
 export interface StagedArtifact {
   artifactId: string;
@@ -88,9 +80,6 @@ export interface StagedArtifact {
   sizeBytes: number;
   sha256: string;
 }
-
-/** The largest uploaded file. The edge refuses above it, and the store refuses a second time. */
-const UPLOAD_MAX_BYTES = 1_073_741_824;
 
 @Injectable()
 export class StorageService implements OnApplicationShutdown {
@@ -182,32 +171,6 @@ export class StorageService implements OnApplicationShutdown {
     artifactId: string,
   ): Promise<AsyncIterable<Buffer>> {
     return (await this.connection()).openReadWithin(client, artifactId);
-  }
-
-  /**
-   * Stage and publish one uploaded file (design section 4). The store computes the size and the
-   * SHA-256 while it writes, so the caller never holds the file. The file stays until the caller
-   * discards it.
-   */
-  async stageUpload(source: AsyncIterable<Buffer>): Promise<StagedUpload> {
-    const store = await this.connection();
-    const descriptor = await store.stageStream(
-      {
-        schemaVersion: 1,
-        maxBytes: UPLOAD_MAX_BYTES,
-      },
-      source,
-    );
-    await store.publish(descriptor);
-    return descriptor;
-  }
-
-  /** Remove one staged upload that a refused request leaves behind. */
-  async discardUpload(descriptor: {
-    artifactId: string;
-    attemptId: string;
-  }): Promise<unknown> {
-    return (await this.connection()).remove(descriptor);
   }
 
   async check(correlationId: string) {

@@ -10,6 +10,10 @@ import {
   JOB_RESULTS_MAX_BYTES,
   deprovisionReasonSchema,
   deviceExportFileName,
+  deviceImportChangeSummarySchema,
+  deviceImportCountsSchema,
+  deviceImportModeSchema,
+  deviceImportRefreshSchema,
   jobDisplayIdSchema,
   jobExportFileFormatSchema,
   jobExportPurposeSchema,
@@ -99,6 +103,20 @@ export const JOB_TYPE_READS: Readonly<Record<string, JobTypeRead>> =
       singleSteps: Object.freeze(['aggregateDataset', 'writeSheet']),
       exportOutputs: true,
     }),
+    // Slice 9b: the import validation reads its phases from its five steps, and its source kind
+    // decides the first phase (drive-read for a Drive source, else header-check). The rows live in
+    // the job files, so the import facts are attached from jobConfig and results.json.
+    deviceImportValidate: Object.freeze({
+      resultStep: 'validateRows',
+      phases: Object.freeze({
+        readSource: 'header-check',
+        selectStale: 'refresh',
+        fetchFromApi: 'refresh',
+        updateEntityCache: 'refresh',
+        validateRows: 'compare',
+      }),
+      singleSteps: Object.freeze(['readSource']),
+    }),
   });
 
 /** The five execution statuses that end an execution (design 4.2). */
@@ -172,6 +190,8 @@ export function executionPhase(
     status: JobStatus;
     currentStep: string | null;
     steps: readonly ExecutionStepState[];
+    /** The source kind of a validation job, from jobConfig `options.source.type`. */
+    sourceType?: string | null;
   },
   reads: Readonly<Record<string, JobTypeRead>> = JOB_TYPE_READS,
 ): JobPhase | null {
@@ -186,8 +206,37 @@ export function executionPhase(
     ? lastNamedStep(input.steps, phases)
     : input.steps.find((entry) => entry.step_name === input.currentStep);
   if (step === undefined) return null;
-  const name = phases[step.step_name];
+  // The readSource phase of a validation job names the Drive read when the source is a Drive
+  // file or Sheet tab (slice 9b scope item 8). Another source keeps the header check.
+  const name =
+    step.step_name === 'readSource' &&
+    (input.sourceType === 'drive-csv' || input.sourceType === 'drive-sheet')
+      ? 'drive-read'
+      : phases[step.step_name];
   if (name === undefined) return null;
+  // The refresh phase of a validation job reports one resumable step across the stale check and
+  // the Google read: done counts the devices of finished fetchFromApi batches, and total stays
+  // unknown until selectStale ends (scope item 8).
+  if (input.action === 'validate-device-import' && name === 'refresh') {
+    const selectStale = input.steps.find(
+      (entry) => entry.step_name === 'selectStale',
+    );
+    const fetch = input.steps.find(
+      (entry) => entry.step_name === 'fetchFromApi',
+    );
+    const selectStaleEnded =
+      selectStale !== undefined &&
+      (selectStale.status === 'succeeded' ||
+        selectStale.status === 'failed' ||
+        selectStale.status === 'cancelled');
+    const known =
+      selectStaleEnded && fetch !== undefined && fetch.batch_count !== null;
+    return {
+      name,
+      done: fetch === undefined ? 0 : fetch.success_sum + fetch.failure_sum,
+      total: known ? fetch.item_total : null,
+    };
+  }
   // A single step runs as one batch of one item, so its phase counts no total (scope item 8).
   const single =
     input.type !== null &&
@@ -199,6 +248,28 @@ export function executionPhase(
     total: single || step.batch_count === null ? null : step.item_total,
   };
 }
+
+/** The `outputs` block that `results.json` holds for a validation job (design 5.7, slice 9b). */
+export const executionImportOutputsSchema = z.strictObject({
+  counts: deviceImportCountsSchema,
+  refresh: deviceImportRefreshSchema,
+  changes: deviceImportChangeSummarySchema,
+  warnings: z.number().int().min(0),
+  refusal: z
+    .strictObject({
+      code: z.string().min(1).max(64),
+      text: z.string().min(1),
+    })
+    .nullable(),
+  source: z.strictObject({
+    name: z.string().min(1).max(512),
+    sizeBytes: z.number().int().min(0).nullable(),
+    mode: deviceImportModeSchema,
+  }),
+});
+export type ExecutionImportOutputs = z.infer<
+  typeof executionImportOutputsSchema
+>;
 
 /** The `outputs` block that `results.json` holds for an export (design 5.7, scope item 3). */
 export const executionExportOutputsSchema = z.strictObject({
@@ -376,6 +447,156 @@ export async function attachExecutionExportPurposes(
       if (options !== null) row['export_purpose'] = options.purpose;
     } catch {
       // A row without purpose keeps a null export summary in this answer.
+    }
+  }
+}
+
+/** The source facts of one validation job, from jobConfig `options.source` (slice 9b scope item 8). */
+export interface ExecutionImportSource {
+  type: string;
+  name: string | null;
+  sizeBytes: number | null;
+  tabTitle: string | null;
+}
+
+/**
+ * Read the source facts of one validation job from its jobConfig (slice 9b scope item 8). A
+ * missing file answers null; another fault answers 503.
+ */
+export async function readExecutionImportSource(
+  store: Pick<JobFileStore, 'readJson'>,
+  jobId: string,
+): Promise<ExecutionImportSource | null> {
+  let document: unknown;
+  try {
+    document = await store.readJson(
+      jobConfigPath(jobId),
+      maximumJobConfigBytes,
+    );
+  } catch (error) {
+    if (error instanceof JobFileNotFoundError) return null;
+    throw new ServiceUnavailableException(
+      { reason: 'job-store-unavailable' },
+      { cause: error },
+    );
+  }
+  const block = z
+    .object({
+      options: z.object({
+        source: z.object({
+          type: z.string().min(1),
+          name: z.string().min(1).max(255).optional(),
+          sizeBytes: z.number().int().min(0).nullable().optional(),
+          tabTitle: z.string().min(1).max(255).nullable().optional(),
+        }),
+      }),
+    })
+    .safeParse(document);
+  if (!block.success) return null;
+  const source = block.data.options.source;
+  return {
+    type: source.type,
+    name: source.name ?? null,
+    sizeBytes: source.sizeBytes ?? null,
+    tabTitle: source.tabTitle ?? null,
+  };
+}
+
+/**
+ * Read the source type of one validation job from its jobConfig (slice 9b scope item 8). A
+ * missing file answers null; another fault answers 503.
+ */
+export async function readExecutionImportSourceType(
+  store: Pick<JobFileStore, 'readJson'>,
+  jobId: string,
+): Promise<string | null> {
+  const source = await readExecutionImportSource(store, jobId);
+  return source === null ? null : source.type;
+}
+
+/**
+ * Read the `outputs` block of `results.json` of one validation execution. A failed, cancelled, or
+ * needs-review execution may hold no block; a completed execution without one is a fault.
+ */
+export async function readExecutionImportOutputs(
+  store: Pick<JobFileStore, 'readJson'>,
+  jobId: string,
+  executionId: string,
+  status: string,
+): Promise<ExecutionImportOutputs | null> {
+  const optional = status !== 'completed' && status !== 'completed-with-errors';
+  let document: unknown;
+  try {
+    document = await store.readJson(
+      resultsPath(jobId, executionId),
+      maximumResultsFileBytes,
+    );
+  } catch (error) {
+    if (optional && error instanceof JobFileNotFoundError) return null;
+    throw new ServiceUnavailableException(
+      { reason: 'job-store-unavailable' },
+      { cause: error },
+    );
+  }
+  if (
+    typeof document !== 'object' ||
+    document === null ||
+    Array.isArray(document)
+  )
+    throw new ServiceUnavailableException({ reason: 'job-store-unavailable' });
+  if (!Object.prototype.hasOwnProperty.call(document, 'outputs')) {
+    if (optional) return null;
+    throw new ServiceUnavailableException({ reason: 'job-store-unavailable' });
+  }
+  const block = z
+    .object({ outputs: executionImportOutputsSchema })
+    .safeParse(document);
+  if (!block.success)
+    throw new ServiceUnavailableException({ reason: 'job-store-unavailable' });
+  return block.data.outputs;
+}
+
+/**
+ * Attach the source type and the terminal outputs of each new-model validation row, so the Jobs
+ * grid, the activity read, and the job header build the import summary without touching an old
+ * detail row (slice 9b scope item 8). A read fault leaves the facts null; the list still opens.
+ */
+export async function attachExecutionImportFacts(
+  store: JobFileStore,
+  rows: Record<string, unknown>[],
+): Promise<void> {
+  for (const row of rows) {
+    if (row['type'] !== 'deviceImportValidate') continue;
+    try {
+      const source = await readExecutionImportSource(
+        store,
+        String(row['job_id']),
+      );
+      if (source !== null) {
+        row['import_source_type'] = source.type;
+        row['import_source'] = source;
+      }
+    } catch {
+      // A row without source facts keeps the header-check phase and no source blocks.
+    }
+    const executionId = row['execution_id'];
+    const status = String(row['execution_status'] ?? '');
+    if (
+      executionId === null ||
+      executionId === undefined ||
+      !TERMINAL_EXECUTION_STATUSES.has(status)
+    )
+      continue;
+    try {
+      const outputs = await readExecutionImportOutputs(
+        store,
+        String(row['job_id']),
+        String(executionId),
+        status,
+      );
+      if (outputs !== null) row['import_outputs'] = outputs;
+    } catch {
+      // A row without outputs keeps the zero summary in this answer.
     }
   }
 }

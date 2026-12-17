@@ -954,10 +954,6 @@ before(async () => {
   };
 
   const storage = {
-    stageUpload: async () => {
-      throw new Error('An import route stages no file here.');
-    },
-    discardUpload: async () => true,
     storeJsonStreamWithin: async (client, source) => {
       assert.equal(
         client.transaction,
@@ -981,7 +977,6 @@ before(async () => {
       return true;
     },
   };
-  const orchestration = { startDeviceImport: async () => 'execution-1' };
   const jobs = {
     dispatchBatches: async (customerId) => {
       dispatches.push(customerId);
@@ -1042,11 +1037,39 @@ before(async () => {
       { provide: DevicesService, useValue: devicesService },
       {
         provide: DeviceImportsService,
-        useValue: new DeviceImportsService(database, storage, orchestration, {
-          importSource: async () => {
-            throw new Error('The execute suite uses no Drive import.');
+        useValue: new DeviceImportsService(
+          database,
+          {
+            openRead: async () => {
+              throw new Error('The execute suite reads no job file.');
+            },
+            readJson: async () => {
+              throw new Error('The execute suite reads no job file.');
+            },
+            exists: async () => false,
+            write: async () => {
+              throw new Error('The execute suite writes no job file.');
+            },
           },
-        }),
+          {
+            create: async () => {
+              throw new Error('The execute suite creates no import job.');
+            },
+            launch: async () => {
+              throw new Error('The execute suite launches no import job.');
+            },
+          },
+          {
+            importSource: async () => {
+              throw new Error('The execute suite uses no Drive import.');
+            },
+          },
+          {
+            importReport: async () => {
+              throw new Error('The execute suite reads no import report.');
+            },
+          },
+        ),
       },
       {
         provide: DeviceImportExecuteService,

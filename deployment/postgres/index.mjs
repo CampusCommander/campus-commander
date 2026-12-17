@@ -154,6 +154,7 @@ export async function loadMigrations() {
       '051-system-schedule-start',
       '051-user-value-jobs',
       '052-directory-sync-jobs',
+      '053-import-validation-jobs',
       '054-device-preview-files',
       '055-user-schema-sync-jobs',
     ].map(async (id) => {
@@ -692,6 +693,14 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.apply_user_attribute_job_values(text,uuid,integer,jsonb),
         cc.begin_user_value_confirm(uuid,integer,text,integer,uuid,jsonb,boolean,boolean,boolean),
         cc.finish_user_value_confirm(uuid,integer,text,uuid,boolean) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '053-import-validation-jobs')) {
+      // Design section 14 slice 9b and scope items 5 and 7. The runtime role reads the import job
+      // and cancels its plan through the functions. The plan table and the type row take no direct
+      // grant. The two replaced execution functions keep the grant of 040.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.read_import_job(uuid,integer,text,text),
+        cc.cancel_import_plan(uuid,integer,text,uuid,uuid,integer) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '054-device-preview-files')) {
       // Design 6.2 steps 2b and 8, slice 6c1. The runtime role opens one stateless device preview
