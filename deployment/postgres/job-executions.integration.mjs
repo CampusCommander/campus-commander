@@ -3388,8 +3388,8 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
     const database = {
       connection: { query: (text, values) => runtime.query(text, values) },
     };
-    // The Deprovision detail reads its reason from jobConfig alone (review E1). The root is a
-    // fresh private folder, and every other read of this section reads no file.
+    // The Deprovision detail reads its reason from jobConfig alone (review E1), and a typed CAT
+    // detail reads its category block from jobConfig. The root is a fresh private folder.
     artifactsRoot = await mkdtemp(join(tmpdir(), 'cc-10a-reads-'));
     await chmod(artifactsRoot, 0o700);
     const jobStore = (location) => createJobFileStore({ location });
@@ -3513,7 +3513,9 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
     };
     /**
      * One typed job row, written as `cc.create_job` writes it: a stored `cc.jobs.action` and no old
-     * detail row. Review R1 needs the action source of a typed row alone.
+     * detail row. Review R1 needs the action source of a typed row alone. A typed CAT job also gets
+     * the valid `jobConfig.json` that its start writes, because its detail reads the category block
+     * from that file.
      */
     const typedJob = async ({
       kind,
@@ -3548,6 +3550,39 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         ],
       );
       jobs.push(jobId);
+      if (type === 'userSchemaChange') {
+        const scopeName = `${action} scope`;
+        await (
+          await jobStore(artifactsRoot)
+        ).writeJson(
+          jobConfigPath(jobId),
+          {
+            type,
+            createdBy: requestedBy,
+            createdOn: new Date().toISOString(),
+            options: {
+              action,
+              schemaName: 'StudentInfo',
+              displayName: scopeName,
+              body: {
+                schemaName: 'StudentInfo',
+                displayName: scopeName,
+                fields: [],
+              },
+              changes: [],
+              fieldTypes: {},
+              previousName: null,
+              scopeName,
+            },
+            data: { categories: [] },
+            jobId,
+            customerId,
+            batchSize: 1,
+            correlationId: randomUUID(),
+          },
+          64 * 1024 * 1024,
+        );
+      }
       return { jobId, displayId };
     };
 
