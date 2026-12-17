@@ -60,12 +60,16 @@ const staleTree = (refreshJobId: string | null = REFRESH_JOB_ID) => ({
 
 const freshTree = () => ({ ...orgUnitTree });
 
-function orgUnitJob(status: 'accepted' | 'completed') {
+function orgUnitJob(
+  status: 'accepted' | 'completed',
+  jobId = REFRESH_JOB_ID,
+  displayId = REFRESH_DISPLAY_ID,
+) {
   const done = status === 'completed';
   const total = 6;
   return jobDetailSchema.parse({
-    jobId: REFRESH_JOB_ID,
-    displayId: REFRESH_DISPLAY_ID,
+    jobId,
+    displayId,
     revision: done ? 2 : 1,
     action: 'update-device-annotations',
     status,
@@ -429,6 +433,12 @@ test('G8: one terminal job event reloads the tree once and clears the marker', a
   await page.route('**/api/jobs/REF-001', async (route) => {
     jobReads += 1;
     await route.fulfill({ json: orgUnitJob('completed') });
+  });
+  // Another job would settle too if the helper read its frame.
+  await page.route('**/api/jobs/REF-002', async (route) => {
+    await route.fulfill({
+      json: orgUnitJob('completed', OTHER_JOB_ID, 'REF-002'),
+    });
   });
   await openDevices(page);
   const sheet = await openSheet(page);
