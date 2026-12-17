@@ -3,9 +3,10 @@
 -- Conventions follow 046-job-schedules.sql: SECURITY DEFINER with the fixed search path, a
 -- customer fence before every other read, refusals raise SQLSTATE 22023 with a DETAIL that the
 -- route maps, and every new object is revoked from PUBLIC. The file drops no table and adds the
--- system flag, the reserved principal, the system-aware writers, the run gate, and the replaced
--- `cc.begin_job_execution`. `cc.claim_job_schedule_run`, `cc.ensure_system_schedules`, and the
--- replaced `cc.begin_job_execution` are granted to the runtime role only.
+-- system flag, the reserved principal on the first seed, the system-aware writers, the run gate,
+-- and the replaced `cc.begin_job_execution`. `cc.claim_job_schedule_run`,
+-- `cc.ensure_system_schedules`, and the replaced `cc.begin_job_execution` are granted to the
+-- runtime role only.
 
 -- Ruling 11: a seeded schedule is a system schedule. It holds no end date (the change writer
 -- refuses one with 400 `invalid-schedule`), and only pause, resume, and change reach it.
@@ -13,13 +14,11 @@ ALTER TABLE cc.job_schedules ADD COLUMN system boolean NOT NULL DEFAULT false;
 ALTER TABLE cc.job_schedules ADD CONSTRAINT job_schedules_system_end
   CHECK(NOT system OR end_date IS NULL);
 
--- Ruling 11: the reserved principal of the two seeded schedules. It holds no grant and cannot
--- sign in: it is disabled and its permission list is empty.
-INSERT INTO cc.application_principals(id,issuer,subject,display_name,enabled,permission_version,
-  permissions)
-VALUES('6b1e7c10-3f5a-4a2e-9d8c-1a2b3c4d5e6f','campus-commander','reserved-campus-commander',
-  'Campus Commander',false,1,ARRAY[]::text[])
-ON CONFLICT DO NOTHING;
+-- Ruling 11: the reserved principal of the two seeded schedules is created by
+-- `cc.ensure_system_schedules` when a customer connection exists. A fresh migration leaves
+-- `cc.application_principals` empty, so administrator enrollment and access initialize keep
+-- working. The reserved principal holds no grant and cannot sign in: it is disabled and its
+-- permission list is empty.
 
 -- Ruling 2: the run gate of one schedule trigger. The job row locks first, then the schedule row
 -- is read. A missing job or schedule, or another schedule ID, answers `gone` and writes nothing.
@@ -372,6 +371,13 @@ BEGIN
   -- Concurrent starts serialize on the customer key, so the existence check below cannot pass
   -- twice and create a second job, schedule, or flow.
   PERFORM pg_advisory_xact_lock(724017,hashtext(connection.customer_id||':system-schedules'));
+  -- The reserved principal exists only once a customer connection does, so a fresh install keeps
+  -- `cc.application_principals` empty for administrator enrollment.
+  INSERT INTO cc.application_principals(id,issuer,subject,display_name,enabled,permission_version,
+    permissions)
+    VALUES('6b1e7c10-3f5a-4a2e-9d8c-1a2b3c4d5e6f','campus-commander','reserved-campus-commander',
+      'Campus Commander',false,1,ARRAY[]::text[])
+    ON CONFLICT DO NOTHING;
   SELECT p.id INTO reserved_id FROM cc.application_principals p
     WHERE p.issuer='campus-commander' AND p.subject='reserved-campus-commander';
   IF reserved_id IS NULL THEN

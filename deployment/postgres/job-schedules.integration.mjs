@@ -1694,6 +1694,33 @@ export async function qualifyJobSchedules({
           ).count,
           2,
         );
+        const reserved = await adminRow(
+          `SELECT id,enabled,permission_version,permissions FROM cc.application_principals
+           WHERE issuer='campus-commander' AND subject='reserved-campus-commander'`,
+        );
+        assert.equal(reserved.enabled, false);
+        assert.equal(reserved.permission_version, 1);
+        assert.deepEqual(reserved.permissions, []);
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT count(*)::int AS count FROM cc.application_grants WHERE principal_id=$1',
+              [reserved.id],
+            )
+          ).count,
+          0,
+        );
+        assert.equal(
+          (
+            await adminRow(
+              `SELECT count(*)::int AS count FROM cc.job_schedules s
+                 JOIN cc.jobs j ON j.job_id=s.job_id
+                WHERE s.system AND j.requested_by=$1 AND s.created_by=$1`,
+              [reserved.id],
+            )
+          ).count,
+          2,
+        );
 
         const deviceEntry = entries.find(
           (entry) => entry.type === 'deviceFullSync',

@@ -42,6 +42,15 @@ export async function qualifyJobScheduleFlows({
   const migrator = new pg.Client(options('cc-migrator', fixtureName));
   await migrator.connect();
   await migrate(migrator, { runtimeRole: 'cc-app' });
+  assert.equal(
+    (
+      await migrator.query(
+        'SELECT count(*)::int AS count FROM cc.application_principals',
+      )
+    ).rows[0].count,
+    0,
+    'a fresh migration leaves no application principal before administrator enrollment',
+  );
   const closeFixture = async () => {
     await migrator.end().catch(() => undefined);
     await databaseAdmin

@@ -236,3 +236,13 @@ test('the three 017 migration files hold no statement in common', async () => {
           `${files[left].id} and ${files[right].id} share a statement: ${statement.slice(0, 80)}`,
         );
 });
+
+test('a fresh migration leaves application_principals empty for administrator enrollment', async () => {
+  const migrations = await loadMigrations();
+  for (const migration of migrations)
+    for (const statement of splitStatements(migration.sql))
+      assert.ok(
+        !/^\s*INSERT\s+INTO\s+cc\.application_principals\b/i.test(statement),
+        `${migration.id} seeds an application principal at migration time`,
+      );
+});
