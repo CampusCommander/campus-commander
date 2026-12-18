@@ -68,7 +68,7 @@ export class ScheduleDetailPage implements OnChanges, OnDestroy {
   private readonly router = inject(Router);
   private readonly injector = inject(Injector);
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
-  protected readonly clock = new Date();
+  protected readonly editNow = signal(new Date());
 
   protected readonly MANAGE_NOTE = MANAGE_NOTE;
   protected readonly editOpen = signal(false);
@@ -76,6 +76,11 @@ export class ScheduleDetailPage implements OnChanges, OnDestroy {
   protected readonly actionError = signal('');
   protected readonly editError = signal('');
   protected readonly deleteError = signal('');
+  /** Guards late write answers after the page or an editor instance is gone. */
+  private destroyed = false;
+  private pageGeneration = 0;
+  private editSession = 0;
+  private deleteSession = 0;
 
   protected readonly heading = computed(() => {
     const schedule = this.store.schedule();
@@ -91,7 +96,9 @@ export class ScheduleDetailPage implements OnChanges, OnDestroy {
   });
   protected readonly summaryMeta = computed(() => {
     const schedule = this.store.schedule();
-    return schedule ? scheduleSummaryMeta(schedule, this.clock) : '';
+    return schedule
+      ? scheduleSummaryMeta(schedule, this.store.observedAt())
+      : '';
   });
   protected readonly manageable = computed(() => {
     const schedule = this.store.schedule();
@@ -116,7 +123,7 @@ export class ScheduleDetailPage implements OnChanges, OnDestroy {
   protected readonly nextRunLines = computed(() => {
     const schedule = this.store.schedule();
     return schedule && schedule.status === 'active'
-      ? scheduleNextRunLines(schedule, this.clock)
+      ? scheduleNextRunLines(schedule, this.store.observedAt())
       : [];
   });
   protected readonly nextRunState = computed(() => {
@@ -136,10 +143,11 @@ export class ScheduleDetailPage implements OnChanges, OnDestroy {
   protected readonly runsRows = computed(() => {
     const schedule = this.store.schedule();
     if (!schedule) return [];
+    const now = this.store.observedAt();
     return this.store
       .runs()
       .map((execution) =>
-        scheduleRunRow(execution, schedule.job, schedule.timeZone, this.clock),
+        scheduleRunRow(execution, schedule.job, schedule.timeZone, now),
       );
   });
   protected readonly runsFooter = computed(() =>
@@ -171,6 +179,9 @@ export class ScheduleDetailPage implements OnChanges, OnDestroy {
 
   ngOnChanges(changes: SimpleChanges): void {
     if (!changes['scheduleDisplayId']) return;
+    this.pageGeneration++;
+    this.editSession++;
+    this.deleteSession++;
     this.editOpen.set(false);
     this.deleteOpen.set(false);
     this.actionError.set('');
@@ -180,6 +191,10 @@ export class ScheduleDetailPage implements OnChanges, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
+    this.pageGeneration++;
+    this.editSession++;
+    this.deleteSession++;
     this.store.leave();
   }
 
@@ -191,20 +206,26 @@ export class ScheduleDetailPage implements OnChanges, OnDestroy {
     if (this.store.busy()) return;
     const pause = this.store.schedule()?.status === 'active';
     this.actionError.set('');
+    const page = this.pageGeneration;
     void (async () => {
-      const error = await this.store.toggle(pause);
-      if (error) this.actionError.set(error);
+      const result = await this.store.toggle(pause);
+      if (this.destroyed || page !== this.pageGeneration) return;
+      if (result.status === 'error' || result.status === 'unconfirmed')
+        this.actionError.set(result.message);
     })();
   }
 
   protected openEdit(): void {
     if (this.store.busy() || !this.manageable()) return;
     this.editError.set('');
+    this.editNow.set(new Date());
+    this.editSession++;
     this.editOpen.set(true);
   }
 
   protected closeEdit(): void {
     if (this.store.busy()) return;
+    this.editSession++;
     this.editOpen.set(false);
     this.editError.set('');
     this.focusAfter('#schedule-edit', '#schedule-back');
@@ -213,25 +234,37 @@ export class ScheduleDetailPage implements OnChanges, OnDestroy {
   protected saveEdit(body: JobScheduleBody): void {
     if (this.store.busy()) return;
     this.editError.set('');
+    const page = this.pageGeneration;
+    const session = this.editSession;
     void (async () => {
-      const error = await this.store.change(body);
-      if (error) {
-        this.editError.set(error);
+      const result = await this.store.change(body);
+      if (
+        this.destroyed ||
+        page !== this.pageGeneration ||
+        session !== this.editSession
+      )
+        return;
+      if (result.status === 'confirmed') {
+        this.editSession++;
+        this.editOpen.set(false);
+        this.focusAfter('#schedule-edit', '#schedule-back');
         return;
       }
-      this.editOpen.set(false);
-      this.focusAfter('#schedule-edit', '#schedule-back');
+      if (result.status === 'error' || result.status === 'unconfirmed')
+        this.editError.set(result.message);
     })();
   }
 
   protected openDelete(): void {
     if (this.store.busy() || !this.deletable()) return;
     this.deleteError.set('');
+    this.deleteSession++;
     this.deleteOpen.set(true);
   }
 
   protected cancelDelete(): void {
     if (this.store.busy()) return;
+    this.deleteSession++;
     this.deleteOpen.set(false);
     this.deleteError.set('');
     this.focusAfter('#schedule-delete', '#schedule-edit');
@@ -240,16 +273,26 @@ export class ScheduleDetailPage implements OnChanges, OnDestroy {
   protected confirmDelete(): void {
     if (this.store.busy()) return;
     this.deleteError.set('');
+    const page = this.pageGeneration;
+    const session = this.deleteSession;
     void (async () => {
-      const error = await this.store.remove();
-      if (error) {
-        this.deleteError.set(error);
+      const result = await this.store.remove();
+      if (
+        this.destroyed ||
+        page !== this.pageGeneration ||
+        session !== this.deleteSession
+      )
+        return;
+      if (result.status === 'confirmed') {
+        this.deleteSession++;
+        this.deleteOpen.set(false);
+        void this.router.navigate(['/jobs'], {
+          queryParams: { view: 'schedules' },
+        });
         return;
       }
-      this.deleteOpen.set(false);
-      void this.router.navigate(['/jobs'], {
-        queryParams: { view: 'schedules' },
-      });
+      if (result.status === 'error' || result.status === 'unconfirmed')
+        this.deleteError.set(result.message);
     })();
   }
 
@@ -270,8 +313,10 @@ export class ScheduleDetailPage implements OnChanges, OnDestroy {
   }
 
   private focusAfter(selector: string, fallback: string): void {
+    const page = this.pageGeneration;
     afterNextRender(
       () => {
+        if (this.destroyed || page !== this.pageGeneration) return;
         const host = this.host.nativeElement;
         const target =
           host.querySelector<HTMLElement>(selector) ??

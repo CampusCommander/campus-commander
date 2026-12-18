@@ -258,14 +258,18 @@ export function scheduleDeleteLines(
   schedule: JobSchedule,
 ): ScheduleDeleteLines {
   const count = schedule.lastRun?.number ?? 0;
-  const jobs = count.toLocaleString('en-US');
-  const verb = count === 1 ? 'stays' : 'stay';
+  const runs = count.toLocaleString('en-US');
+  const job = schedule.job.displayId;
+  const stays =
+    count === 0
+      ? `Future runs stop. The job ${job} has no runs yet.`
+      : `Future runs stop. The job ${job} and its ${runs} ${
+          count === 1 ? 'run' : 'runs'
+        } stay on the Jobs page.`;
   return {
     title: `Delete schedule ${schedule.displayId}?`,
     summary: `${scheduleSummaryCore(scheduleRuleOf(schedule))} · ${scheduleDeleteAction(schedule.job)}.`,
-    stays: `Future runs stop. The ${jobs} ${
-      count === 1 ? 'job' : 'jobs'
-    } that already ran ${verb} on the Jobs page.`,
+    stays,
   };
 }
 
@@ -400,6 +404,15 @@ export function scheduleWriteMessage(
   if (kind === 'change') return 'The schedule did not save. Try again.';
   if (kind === 'delete') return 'The schedule was not deleted. Try again.';
   return 'The schedule did not change. Try again.';
+}
+
+/** An accepted answer whose schedule could not be validated leaves the outcome unconfirmed. */
+export function scheduleUnconfirmedMessage(kind: ScheduleWriteKind): string {
+  if (kind === 'change')
+    return 'We have not received a save confirmation. The save may have finished. Your draft is still here. Refresh the schedule to check it.';
+  if (kind === 'toggle')
+    return 'We have not received a change confirmation. The change may have finished. Refresh the schedule to check it.';
+  return 'We have not received a delete confirmation. Refresh the schedule to check it.';
 }
 
 /** The summary card meta: "Created by ..., Nov 20, 2026 · No end date · Runs as ...". */

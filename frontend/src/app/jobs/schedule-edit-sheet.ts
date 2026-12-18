@@ -1,6 +1,7 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  DestroyRef,
   ElementRef,
   Injector,
   afterNextRender,
@@ -46,8 +47,13 @@ export class ScheduleEditSheet {
   readonly save = output<JobScheduleBody>();
 
   private readonly injector = inject(Injector);
+  private readonly destroyRef = inject(DestroyRef);
+  private readonly width = signal(globalThis.innerWidth ?? 1024);
+  private readonly resize = () => this.width.set(globalThis.innerWidth);
   private readonly sheetTitle =
     viewChild<ElementRef<HTMLElement>>('sheetTitle');
+  /** Below 600 px the sheet is a modal with a trap and a scrim, as the bulk sheet. */
+  protected readonly modal = computed(() => this.width() < 600);
   protected readonly INTRO =
     'Change when this schedule runs. To change the devices or the command, delete this schedule and create a new one.';
   protected readonly syncMode = computed(() => {
@@ -81,6 +87,10 @@ export class ScheduleEditSheet {
   );
 
   constructor() {
+    globalThis.addEventListener?.('resize', this.resize);
+    this.destroyRef.onDestroy(() => {
+      globalThis.removeEventListener?.('resize', this.resize);
+    });
     effect(() => {
       if (this.open()) {
         afterNextRender(() => this.sheetTitle()?.nativeElement.focus(), {
@@ -95,6 +105,11 @@ export class ScheduleEditSheet {
   protected requestClose(): void {
     if (this.saving()) return;
     this.closed.emit();
+  }
+
+  /** A click on the scrim dismisses the modal sheet only. */
+  protected dismiss(): void {
+    if (this.modal()) this.requestClose();
   }
 
   protected submit(): void {

@@ -378,7 +378,7 @@
     [schedule]="store.schedule()"
     [saving]="store.busy()"
     [error]="editError()"
-    [now]="clock"
+    [now]="editNow()"
     (closed)="closeEdit()"
     (save)="saveEdit($event)"
   />

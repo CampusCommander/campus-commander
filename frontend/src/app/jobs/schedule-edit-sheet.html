@@ -1,10 +1,17 @@
 @if (open()) {
+<div
+  class="sheet-scrim"
+  [class.is-visible]="modal()"
+  aria-hidden="true"
+  (click)="dismiss()"
+></div>
 <section
   class="bulk-sheet is-open"
+  [class.is-modal]="modal()"
   role="dialog"
-  aria-modal="true"
+  [attr.aria-modal]="modal() ? 'true' : null"
   aria-labelledby="schedule-edit-title"
-  cdkTrapFocus
+  [cdkTrapFocus]="modal()"
   [cdkTrapFocusAutoCapture]="false"
   (keydown.escape)="requestClose()"
 >

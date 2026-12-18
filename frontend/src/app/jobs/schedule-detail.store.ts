@@ -22,9 +22,17 @@ import { LiveFeeds, type LiveFeedSubscription } from './live-feeds';
 import { type JobEventSource } from './job-stream';
 import {
   isFullSyncSchedule,
+  scheduleUnconfirmedMessage,
   scheduleWriteMessage,
   type ScheduleWriteKind,
 } from './schedule-fields';
+
+/** The result of one schedule write: confirmed, ignored, or refused/unconfirmed with copy. */
+export type ScheduleWriteResult =
+  | { status: 'confirmed' }
+  | { status: 'ignored' }
+  | { status: 'unconfirmed'; message: string }
+  | { status: 'error'; message: string };
 
 /** The Devices in each run card shows five rows a page (mockup 06). */
 export const TARGETS_PAGE_SIZE = 5;
@@ -59,6 +67,8 @@ export class ScheduleDetailStore {
   readonly stale = signal(false);
   readonly error = signal('');
   readonly missing = signal(false);
+  /** The time of the latest accepted read or write; times on the page use it. */
+  readonly observedAt = signal<Date>(new Date());
 
   readonly runs = signal<readonly JobExecution[]>([]);
   readonly runsMatching = signal(0);
@@ -87,6 +97,8 @@ export class ScheduleDetailStore {
   private identity: string | null = null;
   private away = false;
   private epoch = 0;
+  /** Increments when a confirmed write replaces the schedule, to fence older reads. */
+  private writeVersion = 0;
   private writeToken: symbol | null = null;
   private targetsJobId: string | null = null;
 
@@ -176,16 +188,16 @@ export class ScheduleDetailStore {
   }
 
   /** Pause or Resume. It sends no body beyond the empty object and needs no confirmation. */
-  async toggle(pause: boolean): Promise<string> {
+  async toggle(pause: boolean): Promise<ScheduleWriteResult> {
     return this.write(pause ? 'pause' : 'resume', 'toggle', undefined);
   }
 
   /** Edit changes timing only: the body carries the 11a rule fields alone. */
-  async change(body: JobScheduleBody): Promise<string> {
+  async change(body: JobScheduleBody): Promise<ScheduleWriteResult> {
     return this.write('change', 'change', body);
   }
 
-  async remove(): Promise<string> {
+  async remove(): Promise<ScheduleWriteResult> {
     return this.write('delete', 'delete', undefined);
   }
 
@@ -193,10 +205,11 @@ export class ScheduleDetailStore {
     action: 'pause' | 'resume' | 'change' | 'delete',
     kind: ScheduleWriteKind,
     body: JobScheduleBody | undefined,
-  ): Promise<string> {
+  ): Promise<ScheduleWriteResult> {
     const schedule = this.schedule();
-    if (!schedule || this.busy()) return '';
+    if (!schedule || this.busy()) return { status: 'ignored' };
     const displayId = schedule.displayId;
+    const scheduleId = schedule.scheduleId;
     const jobDisplayId = schedule.job.displayId;
     const epoch = this.epoch;
     const mount = this.mountGeneration;
@@ -215,28 +228,50 @@ export class ScheduleDetailStore {
         `/api/jobs/${encodeURIComponent(jobDisplayId)}/schedule/${action}`,
         body ?? {},
       );
-      if (!current()) return '';
+      if (!current()) return { status: 'ignored' };
       if (response.ok) {
-        if (kind === 'delete') return '';
+        if (kind === 'delete') return { status: 'confirmed' };
         const parsed = jobScheduleResponseSchema.safeParse(
           await response.json().catch(() => null),
         );
-        if (!current()) return '';
-        if (parsed.success && parsed.data.schedule)
-          this.schedule.set(parsed.data.schedule);
-        return '';
+        if (!current()) return { status: 'ignored' };
+        const next = parsed.success ? parsed.data.schedule : null;
+        if (
+          !next ||
+          next.scheduleId !== scheduleId ||
+          next.displayId !== displayId ||
+          next.job.displayId !== jobDisplayId
+        ) {
+          this.stale.set(true);
+          return {
+            status: 'unconfirmed',
+            message: scheduleUnconfirmedMessage(kind),
+          };
+        }
+        this.writeVersion += 1;
+        this.schedule.set(next);
+        this.stale.set(false);
+        this.observedAt.set(new Date());
+        return { status: 'confirmed' };
       }
       const reason = refusalReason(await response.json().catch(() => null));
-      if (!current()) return '';
+      if (!current()) return { status: 'ignored' };
       if (response.status === 404) void this.reader.request();
-      return scheduleWriteMessage(response.status, reason, kind);
+      return {
+        status: 'error',
+        message: scheduleWriteMessage(response.status, reason, kind),
+      };
     } catch {
-      if (!current()) return '';
-      return kind === 'change'
-        ? 'Cannot reach Campus Commander. The schedule did not save.'
-        : kind === 'delete'
-          ? 'Cannot reach Campus Commander. The schedule was not deleted.'
-          : 'Cannot reach Campus Commander. The schedule did not change.';
+      if (!current()) return { status: 'ignored' };
+      return {
+        status: 'error',
+        message:
+          kind === 'change'
+            ? 'Cannot reach Campus Commander. The schedule did not save.'
+            : kind === 'delete'
+              ? 'Cannot reach Campus Commander. The schedule was not deleted.'
+              : 'Cannot reach Campus Commander. The schedule did not change.',
+      };
     } finally {
       if (this.writeToken === token) {
         this.writeToken = null;
@@ -304,9 +339,12 @@ export class ScheduleDetailStore {
     if (!displayId) return [];
     const epoch = this.epoch;
     const identity = this.auth.session()?.identity.id ?? null;
+    const readWrite = this.writeVersion;
     const current = () =>
       epoch === this.epoch &&
       (this.auth.session()?.identity.id ?? null) === identity;
+    /** A read that started before a confirmed write must not replace its answer. */
+    const readCurrent = () => current() && this.writeVersion === readWrite;
     this.reading.set(true);
     try {
       let response: Response;
@@ -315,11 +353,11 @@ export class ScheduleDetailStore {
           `/api/job-schedules/${encodeURIComponent(displayId)}`,
         );
       } catch {
-        if (!current()) return [];
+        if (!readCurrent()) return [];
         this.failed(true);
         return null;
       }
-      if (!current()) return [];
+      if (!readCurrent()) return [];
       if (response.status === 404) {
         this.missingState();
         return [];
@@ -331,7 +369,7 @@ export class ScheduleDetailStore {
       const parsed = jobScheduleResponseSchema.safeParse(
         await response.json().catch(() => null),
       );
-      if (!current()) return [];
+      if (!readCurrent()) return [];
       if (!parsed.success) {
         this.failed(false);
         return null;
@@ -343,6 +381,7 @@ export class ScheduleDetailStore {
       const schedule = parsed.data.schedule;
       const jobChanged = this.targetsJobId !== schedule.job.displayId;
       this.schedule.set(schedule);
+      this.observedAt.set(new Date());
       this.loaded.set(true);
       this.loading.set(false);
       this.missing.set(false);
