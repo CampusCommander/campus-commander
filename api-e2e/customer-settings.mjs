@@ -215,7 +215,17 @@ export async function qualifyCustomerSettings({
     await page.getByRole('menuitem', { name: `Use ${theme} theme` }).click();
     await expect(page.getByRole('menu')).toHaveCount(0);
     await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
-    await expect(page.locator('mat-label')).toHaveCSS(
+    await expect(
+      page.getByText('Customer display name', { exact: true }),
+    ).toHaveCSS(
+      'color',
+      theme === 'dark' ? 'rgb(154, 160, 166)' : 'rgb(95, 99, 104)',
+    );
+    await expect(
+      page
+        .getByRole('region', { name: 'Default time zone' })
+        .locator('mat-label'),
+    ).toHaveCSS(
       'color',
       theme === 'dark' ? 'rgb(154, 160, 166)' : 'rgb(95, 99, 104)',
     );
@@ -262,9 +272,11 @@ export async function qualifyCustomerSettings({
     .fill('Unsaved name through recovery');
   await page.context().setOffline(true);
   await page.getByRole('button', { name: 'Refresh saved settings' }).click();
-  await expect(page.getByRole('alert')).toContainText(
-    'Saved customer settings are unavailable',
-  );
+  await expect(
+    page
+      .getByRole('alert')
+      .filter({ hasText: 'Saved customer settings are unavailable' }),
+  ).toContainText('Saved customer settings are unavailable');
   await expect(page.getByLabel('Customer display name')).toHaveValue(
     'Unsaved name through recovery',
   );
