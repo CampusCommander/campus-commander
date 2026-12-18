@@ -15,8 +15,6 @@ import { loadMigrations, migrate } from './index.mjs';
  *     names a removed object after its `--` comments are stripped.
  * G2  Fresh installation: `migrate()` on an empty database runs every migration and every grant
  *     block.
- * G4  Cancel: `cc.request_job_cancel` refuses an `inventory-refresh` row with 22023 and writes no
- *     row and no security event.
  * G5  OrgUnit publish: a changed path on a customer with no state rows creates no state row, and
  *     the answer and revision equal the hierarchy answer.
  * G6  State answer: a customer with an observation and no full sync job answers `ready` with null
@@ -34,6 +32,7 @@ const DROPPED_FUNCTIONS = [
   'cc.finish_entity_sync_batch',
   'cc.entity_sync_job_projection',
   'cc.request_device_sync',
+  'cc.request_job_cancel',
   'cc.abandon_device_sync',
   'cc.claim_device_sync',
   'cc.device_sync_lease',
@@ -419,58 +418,6 @@ export async function qualifySyncCleanup({
             true,
             `the fresh install grants ${signature}`,
           );
-      });
-    },
-  );
-
-  await check(
-    'G4: cancel refuses inventory-refresh and writes no row or event',
-    async () => {
-      await withScratch(async ({ sql, runtime: scratchRuntime }) => {
-        const { customer, principal } = await seedCustomer(sql, 'Cancel');
-        const job = randomUUID();
-        const correlation = randomUUID();
-        await sql.query(
-          `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,
-             requested_by,generation,target_count,correlation_id,created_at)
-           VALUES($1,'REF-001',$2,'inventory-refresh','all-devices','running',$3,1,NULL,$4,
-             clock_timestamp())`,
-          [job, customer, principal, correlation],
-        );
-        const before = (
-          await sql.query(
-            'SELECT to_jsonb(j) AS row FROM cc.jobs j WHERE j.job_id=$1',
-            [job],
-          )
-        ).rows[0].row;
-        await assert.rejects(
-          scratchRuntime.query(
-            'SELECT cc.request_job_cancel($1,$2,$3,$4,$5) AS result',
-            [principal, 1, customer, 'REF-001', correlation],
-          ),
-          (error) => {
-            assert.equal(error.code, '22023');
-            return true;
-          },
-        );
-        const after = (
-          await sql.query(
-            'SELECT to_jsonb(j) AS row FROM cc.jobs j WHERE j.job_id=$1',
-            [job],
-          )
-        ).rows[0].row;
-        assert.deepEqual(after, before, 'the cancel changes no job row');
-        assert.equal(
-          (
-            await sql.query(
-              `SELECT count(*)::int AS count FROM cc.security_events
-                WHERE actor_id=$1 OR correlation_id=$2`,
-              [principal, correlation],
-            )
-          ).rows[0].count,
-          0,
-          'the cancel writes no security event',
-        );
       });
     },
   );

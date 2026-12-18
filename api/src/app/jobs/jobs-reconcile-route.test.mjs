@@ -106,31 +106,11 @@ const pipelineRow = (overrides = {}) => ({
 });
 
 /**
- * One value operation row of a `user-attribute-update` job (design card K24). A value operation is
- * one user, so `user_id` names the device column and `primary_email` the serial column.
+ * A database for one value Reconcile: the connected customer and the two header reads of the
+ * route switch and the service. The typed value reconcile reads no operation row (removal C,
+ * Ruling 4 and G1).
  */
-const valueRow = (overrides = {}) => ({
-  user_id: 'user-1',
-  primary_email: 'user-1@example.org',
-  org_unit_path: '/Schools/A',
-  outcome: 'unknown',
-  outcome_reason: null,
-  google_status: null,
-  google_reason: null,
-  verified_by: null,
-  updated_at: new Date('2026-10-21T12:00:00.000Z'),
-  ...overrides,
-});
-
-/**
- * A database for one value Reconcile: the connected customer, the header, the value operation row,
- * and the read-back claim.
- */
-function valueReconcileDatabase({
-  job = {},
-  row = {},
-  claim = 'claimed',
-} = {}) {
+function valueReconcileDatabase({ job = {} } = {}) {
   return database([
     ['cc.job_reader', [{ customer_id: CUSTOMER }]],
     [
@@ -145,14 +125,12 @@ function valueReconcileDatabase({
         }),
       ],
     ],
-    ['row_number() OVER (ORDER BY o.ordinal)', [valueRow(row)]],
-    ['claim_user_attribute_verification_one', [{ result: { outcome: claim } }]],
   ]);
 }
 
-const valueClaimCount = (db) =>
+const headerReadCount = (db) =>
   db.calls.filter(([text]) =>
-    text.includes('claim_user_attribute_verification_one'),
+    text.includes('p.display_name AS requested_by_name'),
   ).length;
 
 /**
@@ -572,23 +550,30 @@ test('the reconcile route answers operation-not-found for a typed UAT job until 
   assert.equal(answer.status, 404);
   assert.deepEqual(answer.body, { reason: 'operation-not-found' });
   assert.equal(
-    db.calls.some(([sql]) =>
-      sql.includes('FROM cc.user_attribute_preview_targets'),
-    ),
-    false,
+    headerReadCount(db),
+    2,
+    'The route and the service each read one header.',
   );
-  assert.equal(valueClaimCount(db), 0);
+  assert.equal(
+    db.calls.length,
+    3,
+    'The reconcile reads the customer and two headers.',
+  );
 });
 
 test('the reconcile route answers operation-not-found for a settled typed UAT job', async () => {
-  const db = valueReconcileDatabase({ row: { outcome: 'succeeded' } });
+  const db = valueReconcileDatabase();
   arrange(db, ['jobs:read', 'users:write']);
 
   const answer = await reconcile('UAT-002');
 
   assert.equal(answer.status, 404);
   assert.deepEqual(answer.body, { reason: 'operation-not-found' });
-  assert.equal(valueClaimCount(db), 0);
+  assert.equal(
+    db.calls.length,
+    3,
+    'A settled job reads no operation row either.',
+  );
 });
 
 test('the reconcile route answers 403 without jobs:read and starts no value flow', async () => {
@@ -598,16 +583,15 @@ test('the reconcile route answers 403 without jobs:read and starts no value flow
   const answer = await reconcile('UAT-002');
 
   assert.equal(answer.status, 403);
-  assert.equal(valueClaimCount(db), 0);
+  assert.equal(headerReadCount(db), 0);
   assert.deepEqual(
     auditEvents.map((entry) => [entry[0], entry[3]]),
     [['access-denied', 'jobs:read']],
   );
   assert.equal(
-    db.calls.some(([sql]) =>
-      sql.includes('p.display_name AS requested_by_name'),
-    ),
-    false,
+    db.calls.length,
+    1,
+    'The permission refusal reads the customer and no job.',
   );
 });
 
@@ -619,7 +603,8 @@ test('the reconcile route answers operation-not-found for a typed UAT job with o
 
   assert.equal(answer.status, 404);
   assert.deepEqual(answer.body, { reason: 'operation-not-found' });
-  assert.equal(valueClaimCount(db), 0);
+  assert.equal(headerReadCount(db), 2);
+  assert.equal(db.calls.length, 3);
 });
 
 test('the reconcile route answers 404 for a value operation number the job does not hold', async () => {
@@ -636,7 +621,6 @@ test('the reconcile route answers 404 for a value operation number the job does 
         }),
       ],
     ],
-    ['row_number() OVER (ORDER BY o.ordinal)', []],
   ]);
   arrange(db, ['jobs:read', 'users:write']);
 
@@ -644,5 +628,5 @@ test('the reconcile route answers 404 for a value operation number the job does 
 
   assert.equal(answer.status, 404);
   assert.deepEqual(answer.body, { reason: 'operation-not-found' });
-  assert.equal(valueClaimCount(db), 0);
+  assert.equal(db.calls.length, 3);
 });

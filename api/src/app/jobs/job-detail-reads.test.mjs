@@ -245,18 +245,22 @@ test('a running pipeline job without a claim waits, and every waiting job shares
   );
   assert.equal(importJob.scope.deviceCount, null);
   assert.equal(importJob.progress.total, 12);
-  // Each activity list joins the principals and the category plan, and no per-kind detail row.
+  // Each activity list joins the principals and holds no retired category plan join.
   const lists = statements(db).filter(
     (text) =>
-      text.includes('cc.user_schema_change_jobs sj') &&
+      text.includes('p.display_name AS requested_by_name') &&
       !text.includes('count(*)'),
   );
   assert.equal(lists.length, 3);
-  for (const text of lists)
+  for (const text of lists) {
     assert.match(
       text,
-      /LEFT JOIN cc\.application_principals xcb ON xcb\.id=x\.execution_cancel_requested_by\s+LEFT JOIN cc\.user_schema_change_jobs sj ON sj\.job_id=j\.job_id/,
+      /LEFT JOIN cc\.application_principals xcb ON xcb\.id=x\.execution_cancel_requested_by\s+WHERE/,
     );
+    assert.ok(!text.includes('catp'));
+    assert.ok(!text.includes('plan_action'));
+    assert.ok(!text.includes('plan_scope_name'));
+  }
   const [runningCount] = db.calls.filter(([text]) =>
     text.includes("j.status IN ('running','awaiting-devices')"),
   );

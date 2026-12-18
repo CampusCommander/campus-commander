@@ -460,22 +460,29 @@ test('a missing heading answers job-not-found on the operations route', async ()
   );
 });
 
-test('a typeless job cancels through Jobs and never the execution cancel', async () => {
-  const {
-    switch: routes,
-    calls,
-    jobsCalls,
-    executionCancelCalls,
-  } = arrange({ header: { batch_count: 2 } });
+test('a typeless or missing header answers job-not-found and runs no SQL cancel', async () => {
+  for (const header of [{ batch_count: 2 }, undefined]) {
+    const {
+      switch: routes,
+      calls,
+      jobsCalls,
+      executionCancelCalls,
+    } = arrange({ header });
 
-  await routes.cancel(session, CUSTOMER, DISPLAY, CORRELATION);
+    await assert.rejects(
+      () => routes.cancel(session, CUSTOMER, DISPLAY, CORRELATION),
+      (error) =>
+        error?.getResponse?.().reason === 'job-not-found' &&
+        error?.getStatus?.() === 404,
+    );
 
-  assert.deepEqual(executionCancelCalls, []);
-  assert.deepEqual(calls, []);
-  assert.deepEqual(
-    jobsCalls.map(([name]) => name),
-    ['header', 'cancel'],
-  );
+    assert.deepEqual(executionCancelCalls, []);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(
+      jobsCalls.map(([name]) => name),
+      ['header'],
+    );
+  }
 });
 
 test('a reconcile checks the read before the routing read and hands a typeless job to Jobs.reconcile', async () => {

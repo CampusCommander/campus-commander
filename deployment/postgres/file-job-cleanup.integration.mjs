@@ -3,8 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { loadMigrations, migrate } from './index.mjs';
 
 /**
- * Slice 9d: the old file-job tables and functions are gone, the Sheet export credential stays,
- * and the cancel of a file job is refused (design sections 4.5, 4.6, and 14).
+ * Slice 9d and removal C: the old file-job tables and functions are gone, the Sheet export
+ * credential stays, and the cancel function is gone (design sections 4.5, 4.6, and 14).
  *
  * G1  Drop: `pg_proc` holds no function of Ruling 1, and `to_regclass` answers null for the six
  *     tables. No function body of schema `cc` names a dropped object after its `--` comments
@@ -13,9 +13,6 @@ import { loadMigrations, migrate } from './index.mjs';
  *     block.
  * G3  Export credential: the runtime role executes `cc.device_export_credential`. A person
  *     without the three export actions gets 42501. PUBLIC executes no function of the block.
- * G4  Cancel: `cc.request_job_cancel` refuses a typeless `device-export` row and a typeless
- *     `device-import` row with 22023. It writes no row and no security event. A typeless
- *     `user-attribute-update` row keeps its base answer.
  */
 
 const DROPPED_FUNCTIONS = [
@@ -35,6 +32,7 @@ const DROPPED_FUNCTIONS = [
   'cc.lock_device_import_plan',
   'cc.mark_device_import_changes',
   'cc.link_device_import_jobs',
+  'cc.request_job_cancel',
 ];
 
 const DROPPED_TABLES = [
@@ -151,54 +149,6 @@ export async function qualifyFileJobCleanup({
         JSON.stringify({ kind: 'district', customerId: customer }),
       ],
     );
-
-  /** One typeless header of the named kind, as an old-model row looks. */
-  const seedTypelessJob = async (
-    sql,
-    {
-      customer,
-      principal,
-      kind,
-      prefix,
-      sequence,
-      entityType = 'device',
-      scopeKind = 'rows',
-      status = 'running',
-    },
-  ) => {
-    const jobId = randomUUID();
-    const displayId = (
-      await sql.query(
-        `SELECT cc.job_display_id($1,nextval($2::regclass)) AS id`,
-        [prefix, sequence],
-      )
-    ).rows[0].id;
-    await sql.query(
-      `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,entity_type,status,
-         requested_by,generation,target_count,correlation_id,created_at)
-       VALUES($1,$2,$3,$4,$5,$6,$7,$8,1,1,$9,clock_timestamp())`,
-      [
-        jobId,
-        displayId,
-        customer,
-        kind,
-        scopeKind,
-        entityType,
-        status,
-        principal,
-        randomUUID(),
-      ],
-    );
-    return { jobId, displayId };
-  };
-
-  const jobSnapshot = async (sql, jobId) =>
-    (
-      await sql.query(
-        'SELECT to_jsonb(j) AS row FROM cc.jobs j WHERE j.job_id=$1',
-        [jobId],
-      )
-    ).rows[0].row;
 
   await check(
     'G1: no function or table of the removal list remains',
@@ -325,101 +275,6 @@ export async function qualifyFileJobCleanup({
             assert.equal(error.message, 'Export devices requires permission.');
             return true;
           },
-        );
-      });
-    },
-  );
-
-  await check(
-    'G4: the cancel refuses a typeless export and import row, writes nothing, and keeps the value-job answer',
-    async () => {
-      await withScratch(async ({ sql, runtime: scratchRuntime }) => {
-        const { customer, principal } = await seedCustomer(sql, 'Cancel');
-        const exported = await seedTypelessJob(sql, {
-          customer,
-          principal,
-          kind: 'device-export',
-          prefix: 'EXP',
-          sequence: 'cc.job_number_exp',
-        });
-        const imported = await seedTypelessJob(sql, {
-          customer,
-          principal,
-          kind: 'device-import',
-          prefix: 'IMP',
-          sequence: 'cc.job_number_imp',
-        });
-        for (const { jobId, displayId } of [exported, imported]) {
-          const before = await jobSnapshot(sql, jobId);
-          const correlation = randomUUID();
-          await assert.rejects(
-            () =>
-              scratchRuntime.query(
-                'SELECT cc.request_job_cancel($1,$2,$3,$4,$5) AS result',
-                [principal, 1, customer, displayId, correlation],
-              ),
-            (error) => {
-              assert.equal(error.code, '22023');
-              return true;
-            },
-          );
-          assert.deepEqual(
-            await jobSnapshot(sql, jobId),
-            before,
-            `${displayId} is unchanged`,
-          );
-          assert.equal(
-            (
-              await sql.query(
-                `SELECT count(*)::int AS count FROM cc.security_events
-                  WHERE actor_id=$1 OR correlation_id=$2`,
-                [principal, correlation],
-              )
-            ).rows[0].count,
-            0,
-            `${displayId} writes no security event`,
-          );
-        }
-        // A typeless value job keeps its base answer: the cancel reaches its kind branch and
-        // refuses because the job holds no eligible target, before any lock or write.
-        const valueJob = await seedTypelessJob(sql, {
-          customer,
-          principal,
-          kind: 'user-attribute-update',
-          prefix: 'UAT',
-          sequence: 'cc.job_number_uat',
-          entityType: 'user',
-          scopeKind: 'devices',
-        });
-        const beforeValue = await jobSnapshot(sql, valueJob.jobId);
-        const correlation = randomUUID();
-        await assert.rejects(
-          () =>
-            scratchRuntime.query(
-              'SELECT cc.request_job_cancel($1,$2,$3,$4,$5) AS result',
-              [principal, 1, customer, valueJob.displayId, correlation],
-            ),
-          (error) => {
-            assert.equal(error.code, 'P0001');
-            assert.equal(error.detail, 'nothing-to-stop');
-            return true;
-          },
-        );
-        assert.deepEqual(
-          await jobSnapshot(sql, valueJob.jobId),
-          beforeValue,
-          'the value job is unchanged',
-        );
-        assert.equal(
-          (
-            await sql.query(
-              `SELECT count(*)::int AS count FROM cc.security_events
-                WHERE actor_id=$1 OR correlation_id=$2`,
-              [principal, correlation],
-            )
-          ).rows[0].count,
-          0,
-          'the value-job refusal writes no security event',
         );
       });
     },

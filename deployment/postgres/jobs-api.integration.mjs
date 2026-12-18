@@ -35,7 +35,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
     { AuthGuard },
     { AuthService },
     { ApplicationExceptionFilter, securityHeaders },
-    { JobFileNotFoundError },
+    { JobFileNotFoundError, batchPath, batchResultsPath, jobConfigPath },
   ] = await Promise.all([
     load('api/src/app/jobs/jobs.ts'),
     load('api/src/app/devices/device-events.ts'),
@@ -1359,7 +1359,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
      * metadata, so this harness supplies the constructor tokens that the production build emits.
      * Authentication is a synthetic session; this checks routing and storage, not sign-in.
      */
-    const startJobRoutes = async () => {
+    const startJobRoutes = async (service = jobsService) => {
       const common = (await import('@nestjs/common')).default;
       const core = (await import('@nestjs/core')).default;
       class ConfigurationServiceToken {}
@@ -1374,11 +1374,17 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         AuthGuard,
       );
       class JobRoutesModule {}
+      const routesForService = new JobRouteSwitch({
+        jobs: service,
+        reads: {
+          activity: () => unusedPipeline('activity'),
+        },
+      });
       common.Module({
         controllers: [JobsController],
         providers: [
-          { provide: JobsService, useValue: jobsService },
-          { provide: JobRouteSwitch, useValue: routeSwitch },
+          { provide: JobsService, useValue: service },
+          { provide: JobRouteSwitch, useValue: routesForService },
           {
             provide: AuthService,
             useValue: {
@@ -1406,19 +1412,28 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
       };
     };
 
+    /** One in-memory job file store for the J4 jobConfig and batch files. */
+    const memoryJobStore = (files) => ({
+      exists: async (path) => Object.hasOwn(files, path),
+      readJson: async (path) => {
+        if (!Object.hasOwn(files, path)) throw new JobFileNotFoundError();
+        return files[path];
+      },
+    });
+    const jobsFromFiles = (files) =>
+      new JobsService(
+        {
+          connection: {
+            query: (text, values) => runtime.query(text, values),
+          },
+        },
+        { store: async () => memoryJobStore(files) },
+      );
+
     await check(
-      'J4 the value result route pages both views from ordinal zero with stable totals',
+      'J4 the typed value result route pages both views from ordinal zero with stable totals',
       async () => {
         await reset();
-        const previewId = randomUUID();
-        await admin(
-          `INSERT INTO cc.user_attribute_previews(preview_id,customer_id,created_by,permission_version,
-            generation,source,selection,selected,eligible,unchanged,conflicts,attribute_changes,
-            prepared_at,expires_at)
-           VALUES($1,$2,$3,1,$4,'selection','{"grid":"users","tab":"custom"}'::jsonb,2,2,0,0,4,
-             clock_timestamp(),clock_timestamp()+interval '15 minutes')`,
-          [previewId, customer, auditor, generation],
-        );
         const valueUsers = ['j4-value-a', 'j4-value-b'];
         for (const [ordinal, userId] of valueUsers.entries()) {
           await admin(
@@ -1434,36 +1449,6 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
               ordinal === 0 ? 'Ada Value' : 'Sam Value',
             ],
           );
-          await admin(
-            `INSERT INTO cc.user_attribute_preview_targets(preview_id,ordinal,user_id,primary_email,
-              disposition,observed_at,outcome,failure,google_reason)
-             VALUES($1,$2,$3,$4,'eligible',clock_timestamp(),$5,$6,$7)`,
-            [
-              previewId,
-              ordinal,
-              userId,
-              `${userId}@example.org`,
-              ordinal === 1 ? 'failed' : 'succeeded',
-              ordinal === 1 ? 'not-found' : null,
-              ordinal === 1 ? 'notFound' : null,
-            ],
-          );
-          for (const [fieldName, current, requested] of [
-            ['Grade', 5, 6],
-            ['Homeroom', 'B11', 'B12'],
-          ])
-            await admin(
-              `INSERT INTO cc.user_attribute_target_values(preview_id,ordinal,schema_name,field_name,
-                current_value,requested_value,disposition)
-               VALUES($1,$2,'ReviewInfo',$3,$4::jsonb,$5::jsonb,'eligible')`,
-              [
-                previewId,
-                ordinal,
-                fieldName,
-                JSON.stringify(current),
-                JSON.stringify(requested),
-              ],
-            );
         }
         const jobId = randomUUID();
         const displayId = (
@@ -1471,20 +1456,88 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
             `SELECT cc.job_display_id('UAT',nextval('cc.job_number_uat')) AS display_id`,
           )
         ).display_id;
+        const executionId = randomUUID();
         await admin(
           `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,entity_type,status,
-            requested_by,generation,target_count,correlation_id,succeeded,failed,finished_at)
+            requested_by,generation,target_count,correlation_id,succeeded,failed,finished_at,
+            type,workflow,config_path)
            VALUES($1,$2,$3,'user-attribute-update','devices','user','completed',$4,$5,2,$6,1,1,
-             clock_timestamp())`,
-          [jobId, displayId, customer, auditor, generation, randomUUID()],
+             clock_timestamp(),'userAttributeUpdate','job_execution',$7)`,
+          [
+            jobId,
+            displayId,
+            customer,
+            auditor,
+            generation,
+            randomUUID(),
+            `${jobId}/jobConfig.json`,
+          ],
         );
         await admin(
-          `INSERT INTO cc.user_attribute_update_jobs(job_id,preview_id,confirmed_by,
-            confirmer_permission_version) VALUES($1,$2,$3,1)`,
-          [jobId, previewId, auditor],
+          `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
+            status,folder_path,started_at,finished_at,success_count,failure_count)
+           VALUES($1,$2,1,'start',$3,'completed',$4,clock_timestamp(),clock_timestamp(),1,1)`,
+          [
+            executionId,
+            jobId,
+            `kestra-${executionId}`,
+            `${jobId}/${executionId}`,
+          ],
         );
-
-        const routes = await startJobRoutes();
+        const rows = [
+          {
+            schemaName: 'ReviewInfo',
+            fieldName: 'Grade',
+            before: 5,
+            requested: 6,
+          },
+          {
+            schemaName: 'ReviewInfo',
+            fieldName: 'Homeroom',
+            before: 'B11',
+            requested: 'B12',
+          },
+        ];
+        const configUsers = [
+          {
+            'j4-value-a': {
+              primaryEmail: 'j4-value-a@example.org',
+              rows,
+            },
+          },
+          {
+            'j4-value-b': {
+              primaryEmail: 'j4-value-b@example.org',
+              rows,
+            },
+          },
+        ];
+        const files = {
+          [jobConfigPath(jobId)]: {
+            type: 'userAttributeUpdate',
+            jobId,
+            batchSize: 500,
+            options: { rowCount: 4 },
+            data: { users: configUsers },
+          },
+          [batchPath(jobId, executionId, 'updateApiData', 0)]: {
+            batch: 0,
+            users: configUsers,
+          },
+          [batchResultsPath(jobId, executionId, 'verifyApiData', 0)]: {
+            success: [{ 'j4-value-a': { outcome: 'succeeded' } }],
+            failure: [
+              {
+                'j4-value-b': {
+                  outcome: 'failed',
+                  error: 'not-found',
+                  googleReason: 'notFound',
+                },
+              },
+            ],
+          },
+        };
+        const routes = await startJobRoutes(jobsFromFiles(files));
         try {
           // The All view follows its own cursor from the first page to the last. The first two
           // cursors end inside the first user's ordinal zero, and every page repeats both totals.
@@ -1574,7 +1627,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
     );
 
     await check(
-      'J4 a maximum category edit with a rename pages through the detail route',
+      'J4 a maximum typed category edit with a rename pages through the detail route',
       async () => {
         await reset();
         const changes = Array.from({ length: 200 }, (_, index) =>
@@ -1594,34 +1647,6 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
                 properties: [],
               },
         );
-        const planId = randomUUID();
-        await admin(
-          `INSERT INTO cc.user_category_plans(plan_id,customer_id,created_by,permission_version,
-            generation,action,schema_id,schema_name,base_etag,body,changes,limits,phrase,digest,
-            expires_at,previous_display_name,change_field_types)
-           VALUES($1,$2,$3,1,$4,'edit-category','schema-j4-bulk','J4Bulk','etag-j4-bulk',
-             $5::jsonb,$6::jsonb,'{}','Field0',$7,clock_timestamp()+interval '15 minutes',
-             'J4 bulk old',$8::jsonb)`,
-          [
-            planId,
-            customer,
-            auditor,
-            generation,
-            JSON.stringify({
-              schemaName: 'J4Bulk',
-              displayName: 'J4 bulk new',
-              fields: [],
-            }),
-            JSON.stringify(changes),
-            'd'.repeat(64),
-            JSON.stringify(
-              changes.map((change) => ({
-                fieldName: change.fieldName,
-                fieldType: 'STRING',
-              })),
-            ),
-          ],
-        );
         const jobId = randomUUID();
         const displayId = (
           await adminRow(
@@ -1630,18 +1655,45 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         ).display_id;
         await admin(
           `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,entity_type,status,
-            requested_by,generation,target_count,correlation_id,succeeded,finished_at)
+            requested_by,generation,target_count,correlation_id,succeeded,finished_at,action,
+            type,workflow,config_path)
            VALUES($1,$2,$3,'user-schema-change','devices','user','completed',$4,$5,1,$6,1,
-             clock_timestamp())`,
-          [jobId, displayId, customer, auditor, generation, randomUUID()],
+             clock_timestamp(),'edit-category','userSchemaChange','job_execution',$7)`,
+          [
+            jobId,
+            displayId,
+            customer,
+            auditor,
+            generation,
+            randomUUID(),
+            `${jobId}/jobConfig.json`,
+          ],
         );
-        await admin(
-          `INSERT INTO cc.user_schema_change_jobs(job_id,plan_id,confirmed_by,
-            confirmer_permission_version) VALUES($1,$2,$3,1)`,
-          [jobId, planId, auditor],
-        );
-
-        const routes = await startJobRoutes();
+        const files = {
+          [jobConfigPath(jobId)]: {
+            type: 'userSchemaChange',
+            jobId,
+            batchSize: 500,
+            options: {
+              action: 'edit-category',
+              schemaName: 'J4Bulk',
+              displayName: 'J4 bulk new',
+              body: {
+                schemaName: 'J4Bulk',
+                displayName: 'J4 bulk new',
+                fields: [],
+              },
+              changes,
+              fieldTypes: Object.fromEntries(
+                changes.map((change) => [change.fieldName, 'STRING']),
+              ),
+              previousName: 'J4 bulk old',
+              scopeName: 'J4 bulk new',
+            },
+            data: { categories: [] },
+          },
+        };
+        const routes = await startJobRoutes(jobsFromFiles(files));
         try {
           const first = await routes.get(`/api/jobs/${displayId}`);
           const firstPayload = await first.text();
@@ -1690,88 +1742,11 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
     );
 
     await check(
-      'J4 a stored same-name replacement reads each info type in the detail',
+      'J4 a typed same-name replacement reads each info type in the detail',
       async () => {
         await reset();
-        const planManager = await principal(`j4-schema-${randomUUID()}`, [
-          ['users:schema-manage', district()],
-        ]);
         const schemaId = `j4-swap-${randomUUID()}`;
         const schemaName = `J4Swap${randomUUID().replace(/-/g, '').slice(0, 8)}`;
-        await admin(
-          `INSERT INTO cc.user_attribute_categories(customer_id,schema_id,schema_name,display_name,
-            etag,fields,read_at)
-           VALUES($1,$2,$3,'J4 swap','etag-j4-swap',$4,clock_timestamp())`,
-          [
-            customer,
-            schemaId,
-            schemaName,
-            JSON.stringify([
-              {
-                fieldId: 'fld-j4-swap',
-                fieldName: 'Example',
-                displayName: 'Example',
-                fieldType: 'STRING',
-                multiValued: false,
-                indexed: true,
-                readAccessType: 'ADMINS_AND_SELF',
-                numericIndexingSpec: null,
-              },
-            ]),
-          ],
-        );
-        // The real plan store computes the types, so the read proves the stored shape.
-        const [planned] = await statement(
-          `SELECT cc.create_user_category_plan($1,1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) AS result`,
-          [
-            planManager,
-            customer,
-            generation,
-            'edit-category',
-            schemaId,
-            'etag-j4-swap',
-            schemaName,
-            'J4 swap',
-            JSON.stringify({
-              schemaName,
-              displayName: 'J4 swap',
-              fields: [
-                {
-                  fieldId: null,
-                  fieldName: 'Example',
-                  displayName: 'Example',
-                  fieldType: 'BOOL',
-                  multiValued: false,
-                  indexed: true,
-                  readAccessType: 'ADMINS_AND_SELF',
-                  numericIndexingSpec: null,
-                },
-              ],
-            }),
-            JSON.stringify([
-              {
-                change: 'removed',
-                fieldId: 'fld-j4-swap',
-                fieldName: 'Example',
-                displayName: 'Example',
-                properties: [],
-                holders: 2,
-              },
-              {
-                change: 'added',
-                fieldName: 'Example',
-                displayName: 'Example',
-                properties: [],
-                holders: null,
-              },
-            ]),
-            'Example',
-            'e'.repeat(64),
-            15,
-          ],
-        );
-        const plan = planned.result;
-        assert.equal(plan.outcome, 'created', JSON.stringify(plan));
         const jobId = randomUUID();
         const displayId = (
           await adminRow(
@@ -1780,18 +1755,94 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         ).display_id;
         await admin(
           `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,entity_type,status,
-            requested_by,generation,target_count,correlation_id,succeeded,finished_at)
+            requested_by,generation,target_count,correlation_id,succeeded,finished_at,action,
+            type,workflow,config_path)
            VALUES($1,$2,$3,'user-schema-change','devices','user','completed',$4,$5,1,$6,1,
-             clock_timestamp())`,
-          [jobId, displayId, customer, auditor, generation, randomUUID()],
+             clock_timestamp(),'edit-category','userSchemaChange','job_execution',$7)`,
+          [
+            jobId,
+            displayId,
+            customer,
+            auditor,
+            generation,
+            randomUUID(),
+            `${jobId}/jobConfig.json`,
+          ],
         );
-        await admin(
-          `INSERT INTO cc.user_schema_change_jobs(job_id,plan_id,confirmed_by,
-            confirmer_permission_version) VALUES($1,$2,$3,1)`,
-          [jobId, plan.plan.planId, auditor],
-        );
-
-        const routes = await startJobRoutes();
+        const files = {
+          [jobConfigPath(jobId)]: {
+            type: 'userSchemaChange',
+            jobId,
+            batchSize: 500,
+            options: {
+              action: 'edit-category',
+              schemaName,
+              displayName: 'J4 swap',
+              body: {
+                schemaName,
+                displayName: 'J4 swap',
+                fields: [
+                  {
+                    fieldId: null,
+                    fieldName: 'Example',
+                    displayName: 'Example',
+                    fieldType: 'BOOL',
+                    multiValued: false,
+                    indexed: true,
+                    readAccessType: 'ADMINS_AND_SELF',
+                    numericIndexingSpec: null,
+                  },
+                ],
+              },
+              changes: [
+                {
+                  change: 'removed',
+                  fieldId: 'fld-j4-swap',
+                  fieldName: 'Example',
+                  displayName: 'Example',
+                  properties: [],
+                  holders: 2,
+                },
+                {
+                  change: 'added',
+                  fieldName: 'Example',
+                  displayName: 'Example',
+                  properties: [],
+                  holders: null,
+                },
+              ],
+              fieldTypes: { Example: 'BOOL' },
+              previousName: null,
+              scopeName: 'J4 swap',
+            },
+            data: {
+              categories: [
+                {
+                  [schemaId]: {
+                    before: {
+                      schemaName,
+                      displayName: 'J4 swap',
+                      etag: 'etag-j4-swap',
+                      fields: [
+                        {
+                          fieldId: 'fld-j4-swap',
+                          fieldName: 'Example',
+                          displayName: 'Example',
+                          fieldType: 'STRING',
+                          multiValued: false,
+                          indexed: true,
+                          readAccessType: 'ADMINS_AND_SELF',
+                          numericIndexingSpec: null,
+                        },
+                      ],
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        };
+        const routes = await startJobRoutes(jobsFromFiles(files));
         try {
           const answer = await routes.get(`/api/jobs/${displayId}`);
           const payload = await answer.text();
@@ -1811,10 +1862,6 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         } finally {
           await routes.close();
         }
-        await admin(
-          'DELETE FROM cc.user_attribute_categories WHERE customer_id=$1 AND schema_id=$2',
-          [customer, schemaId],
-        );
       },
     );
 

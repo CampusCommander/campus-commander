@@ -19,7 +19,6 @@ export async function qualifyDeviceWriteSwitch({ runtime, migrator }) {
   const results = [];
   const failures = [];
   const jobs = [];
-  const userPreviews = [];
   const principals = [];
   const admin = (text, values = []) =>
     migrator.query(text, values).then((answer) => answer.rows);
@@ -30,7 +29,6 @@ export async function qualifyDeviceWriteSwitch({ runtime, migrator }) {
   const check = async (name, body) => {
     const marks = {
       jobs: jobs.length,
-      userPreviews: userPreviews.length,
       principals: principals.length,
     };
     try {
@@ -43,12 +41,6 @@ export async function qualifyDeviceWriteSwitch({ runtime, migrator }) {
     for (const jobId of jobs.splice(marks.jobs))
       await migrator
         .query('DELETE FROM cc.jobs WHERE job_id=$1', [jobId])
-        .catch(() => undefined);
-    for (const previewId of userPreviews.splice(marks.userPreviews))
-      await migrator
-        .query('DELETE FROM cc.user_attribute_previews WHERE preview_id=$1', [
-          previewId,
-        ])
         .catch(() => undefined);
     for (const id of principals.splice(marks.principals)) {
       await migrator
@@ -144,45 +136,6 @@ export async function qualifyDeviceWriteSwitch({ runtime, migrator }) {
     jobs.push(jobId);
     return { jobId, displayId };
   };
-  /** One user-attribute-update job with its edit-list preview and detail row. */
-  const makeUserJob = async ({
-    status = 'accepted',
-    requestedBy = null,
-  } = {}) => {
-    const confirmer =
-      requestedBy === null
-        ? await makePrincipal({ grants: [district('jobs:read')] })
-        : {
-            id: requestedBy,
-            version: (
-              await adminRow(
-                'SELECT permission_version FROM cc.application_principals WHERE id=$1',
-                [requestedBy],
-              )
-            ).permission_version,
-          };
-    const previewId = randomUUID();
-    await admin(
-      `INSERT INTO cc.user_attribute_previews(preview_id,customer_id,created_by,
-        permission_version,generation,source,selected,eligible,unchanged,conflicts,expires_at)
-      VALUES($1,$2,$3,$4,$5,'edit-list',1,1,0,0,clock_timestamp()+interval '1 hour')`,
-      [previewId, customer, confirmer.id, confirmer.version, generation],
-    );
-    userPreviews.push(previewId);
-    const job = await makeJobHeader({
-      kind: 'user-attribute-update',
-      status,
-      targetCount: 1,
-      requestedBy: confirmer.id,
-    });
-    await admin(
-      `INSERT INTO cc.user_attribute_update_jobs(job_id,preview_id,confirmed_by,
-        confirmer_permission_version)
-      VALUES($1,$2,$3,$4)`,
-      [job.jobId, previewId, confirmer.id, confirmer.version],
-    );
-    return job;
-  };
   const jobRow = (jobId) =>
     adminRow(
       `SELECT status,target_count,batch_count,batch_size FROM cc.jobs WHERE job_id=$1`,
@@ -222,34 +175,6 @@ export async function qualifyDeviceWriteSwitch({ runtime, migrator }) {
         assert.match(index.indexdef, /user-schema-change/);
         assert.match(index.indexdef, /user-attribute-update/);
         assert.doesNotMatch(index.indexdef, /batch_count|device-/);
-      },
-    );
-
-    await check(
-      'a running device job leaves a queued user job free to take admission',
-      async () => {
-        const actor = await makePrincipal({ grants: [district('jobs:read')] });
-        const job = await makeJobHeader({
-          requestedBy: actor.id,
-          batchCount: 2,
-        });
-        const admittedJob = await makeUserJob({
-          status: 'accepted',
-          requestedBy: actor.id,
-        });
-        await admin(
-          `UPDATE cc.jobs SET target_count=1,created_at=clock_timestamp()-interval '100 years'
-            WHERE job_id=$1`,
-          [admittedJob.jobId],
-        );
-        const admitted = await result(
-          'SELECT cc.admit_device_update_job($1) AS result',
-          [customer],
-        );
-        assert.equal(admitted?.jobId, admittedJob.jobId);
-        assert.equal((await jobRow(admittedJob.jobId)).status, 'running');
-        // The device job took no admission state and holds no write slot.
-        assert.equal((await jobRow(job.jobId)).status, 'running');
       },
     );
 
