@@ -6,7 +6,9 @@ import { qualifyUserApi } from './user-api.integration.mjs';
 import { qualifyUserApiHttp } from './user-api-http.integration.mjs';
 import { qualifyUserAttributeCategories } from './user-attribute-categories.integration.mjs';
 import { qualifyUserCategoryPlanHttp } from './user-category-plan-http.integration.mjs';
+import { qualifyUserCategoryJobs } from './user-category-jobs.integration.mjs';
 import { qualifyUserAttributeValues } from './user-attribute-values.integration.mjs';
+import { qualifyUserAttributePreviewRoutes } from './user-attribute-preview-routes.integration.mjs';
 import { qualifyDeviceWriteJobs } from './device-write-jobs.integration.mjs';
 import { qualifyDeviceWriteAccess } from './device-write-access.integration.mjs';
 import { qualifyDeviceUpdates } from './device-updates.integration.mjs';
@@ -682,10 +684,22 @@ try {
     })),
   );
   results.push(
+    ...(await qualifyUserCategoryJobs({
+      runtime,
+      migrator: migrators[0],
+      issuer,
+    })),
+  );
+  results.push(
     ...(await qualifyUserAttributeValues({
       runtime,
       migrator: migrators[0],
       issuer,
+    })),
+  );
+  results.push(
+    ...(await qualifyUserAttributePreviewRoutes({
+      migrator: migrators[0],
     })),
   );
   results.push(
