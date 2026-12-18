@@ -8,6 +8,7 @@ import {
 } from '@angular/core';
 import {
   customerTimeZoneResponseSchema,
+  type CustomerTimeZoneReceipt,
   type CustomerTimeZoneState,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
@@ -41,10 +42,45 @@ export class TimeZoneStore {
   }
 
   ensureLoaded(): Promise<void> {
-    if (this.pending) return this.pending;
-    if (this.attempted) return Promise.resolve();
+    if (this.attempted) return this.pending ?? Promise.resolve();
+    return this.load();
+  }
+
+  /**
+   * Applies a confirmed save receipt before the post-save reread. An older read in flight
+   * captured the prior setting, so it is dropped instead of superseding the receipt or
+   * satisfying the reread.
+   */
+  applyReceipt(receipt: CustomerTimeZoneReceipt): void {
+    this.epoch += 1;
+    this.pending = null;
+    this.attempted = true;
+    this.loading.set(false);
+    this.failed.set(false);
+    this.state.set({
+      customerId: receipt.customerId,
+      timeZone: receipt.timeZone,
+      isDefault: false,
+      revision: receipt.revision,
+      lastRequestId: receipt.requestId,
+      savedAt: receipt.savedAt,
+    });
+    this.loaded.set(true);
+  }
+
+  /** Rereads the setting after a confirmed save or an explicit refresh of saved settings. */
+  refresh(): Promise<void> {
+    return this.load(true);
+  }
+
+  private load(force = false): Promise<void> {
+    if (this.pending && !force) return this.pending;
     const identity = this.auth.session()?.identity.id ?? null;
     if (identity === null) return Promise.resolve();
+    if (force) {
+      this.epoch += 1;
+      this.pending = null;
+    }
     this.attempted = true;
     const epoch = this.epoch;
     this.loading.set(true);

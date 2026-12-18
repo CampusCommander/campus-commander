@@ -16,6 +16,7 @@ import { FormsModule } from '@angular/forms';
 import { RouterLink } from '@angular/router';
 import { MatButtonModule } from '@angular/material/button';
 import { MatFormFieldModule } from '@angular/material/form-field';
+import { MatIconModule } from '@angular/material/icon';
 import { MatInputModule } from '@angular/material/input';
 import { z } from 'zod';
 import {
@@ -26,6 +27,15 @@ import {
   type CustomerSettingsReceipt,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
+import { TimeZoneField } from '../jobs/time-zone-field';
+import { TimeZoneSaveStore } from '../jobs/time-zone-save.store';
+import { TimeZoneStore } from '../jobs/time-zone.store';
+import {
+  zoneCityText,
+  zoneDisplayName,
+  zoneOffsetText,
+} from '../jobs/schedule-text';
+import { isPlatformAdministrator } from '../platform-administrator';
 import { CustomerStore } from './customer.store';
 
 type PendingSave = z.infer<typeof customerSettingsWriteSchema>;
@@ -38,14 +48,19 @@ type PendingSave = z.infer<typeof customerSettingsWriteSchema>;
     RouterLink,
     MatButtonModule,
     MatFormFieldModule,
+    MatIconModule,
     MatInputModule,
+    TimeZoneField,
   ],
+  providers: [TimeZoneSaveStore],
   templateUrl: './customer-settings.html',
   styleUrl: './customer-settings.css',
 })
 export class CustomerSettingsPage implements OnDestroy, OnInit {
   protected readonly auth = inject(AuthStore);
   protected readonly store = inject(CustomerStore);
+  protected readonly timeZones = inject(TimeZoneStore);
+  protected readonly zoneSave = inject(TimeZoneSaveStore);
   protected readonly name = signal('');
   protected readonly baseRevision = signal<number | null>(null);
   protected readonly dirty = signal(false);
@@ -67,6 +82,70 @@ export class CustomerSettingsPage implements OnDestroy, OnInit {
       })
     );
   });
+  /** Mirrors cc.full_platform_administrator; the server stays the authority on a write. */
+  protected readonly platformAdministrator = computed(() => {
+    const session = this.auth.session();
+    return (
+      !this.auth.interrupted() &&
+      !!session &&
+      isPlatformAdministrator(session.identity.grants)
+    );
+  });
+  protected readonly zone = signal('');
+  private readonly zoneEdited = signal(false);
+  protected readonly savedZone = computed(() => this.timeZones.defaultZone());
+  protected readonly savedZoneLabel = computed(() => {
+    const zone = this.savedZone();
+    return zone
+      ? `${zoneDisplayName(zone, this.reference)} — ${zoneCityText(zone)}`
+      : '';
+  });
+  protected readonly savedZoneOffset = computed(() => {
+    const zone = this.savedZone();
+    return zone ? zoneOffsetText(zone, this.reference) : '';
+  });
+  protected readonly zoneDirty = computed(() => {
+    const saved = this.savedZone();
+    return this.zoneEdited() && saved !== null && this.zone() !== saved;
+  });
+  protected readonly zoneConflict = computed(() => {
+    const revision = this.zoneSave.conflictRevision();
+    return revision !== null && revision === this.timeZones.state()?.revision;
+  });
+  protected readonly zoneSaveDisabled = computed(
+    () =>
+      !this.platformAdministrator() ||
+      !this.timeZones.state() ||
+      !this.zoneDirty() ||
+      this.busy() ||
+      this.zoneSave.busy() ||
+      !!this.zoneSave.pending() ||
+      this.store.stale() ||
+      this.store.loading() ||
+      this.timeZones.loading() ||
+      this.timeZones.failed() ||
+      this.zoneConflict() ||
+      this.auth.interrupted(),
+  );
+  protected readonly zoneDiscardDisabled = computed(
+    () =>
+      !this.timeZones.state() ||
+      this.busy() ||
+      this.zoneSave.busy() ||
+      !!this.zoneSave.pending() ||
+      this.store.stale() ||
+      this.store.loading() ||
+      this.timeZones.failed() ||
+      this.auth.interrupted(),
+  );
+  protected readonly zoneRetryDisabled = computed(
+    () =>
+      !this.platformAdministrator() ||
+      this.zoneSave.busy() ||
+      !this.timeZones.state() ||
+      this.timeZones.loading() ||
+      this.auth.interrupted(),
+  );
   protected readonly valid = computed(
     () =>
       customerSettingsSchema.safeParse({ displayName: this.name() }).success,
@@ -75,6 +154,7 @@ export class CustomerSettingsPage implements OnDestroy, OnInit {
   private readonly injector = inject(Injector);
   private readonly principal = this.auth.session()?.identity.id ?? '';
   private readonly storageKey = `cc.customer-settings.pending.${this.principal}`;
+  private readonly reference = new Date();
   private operation = 0;
   private destroyed = false;
   private sessionKey = '';
@@ -118,10 +198,29 @@ export class CustomerSettingsPage implements OnDestroy, OnInit {
         this.load(customer);
       });
     });
+    const pendingZone = this.zoneSave.pending();
+    if (pendingZone) {
+      this.zone.set(pendingZone.timeZone);
+      this.zoneEdited.set(true);
+    }
+    effect(() => {
+      const state = this.timeZones.state();
+      untracked(() => {
+        if (!state || this.zoneSave.pending() || this.zoneDirty()) return;
+        this.zone.set(state.timeZone);
+        this.zoneEdited.set(false);
+      });
+    });
+    effect(() => {
+      const state = this.timeZones.state();
+      if (state && !this.timeZones.failed())
+        untracked(() => this.zoneSave.acknowledgeState(state.revision));
+    });
   }
 
   ngOnInit() {
     void this.store.refresh();
+    void this.timeZones.ensureLoaded();
   }
 
   ngOnDestroy() {
@@ -217,6 +316,62 @@ export class CustomerSettingsPage implements OnDestroy, OnInit {
       keepName
         ? 'Check your edited name, then save when you are ready.'
         : 'Loaded the saved customer name.',
+    );
+  }
+
+  protected refresh() {
+    if (!this.store.readable()) return;
+    void this.store.refresh();
+    void this.timeZones.refresh();
+  }
+
+  protected zoneLabel(zone: string): string {
+    return `${zoneDisplayName(zone, this.reference)} — ${zoneCityText(zone)}`;
+  }
+
+  protected chooseZone(zone: string) {
+    if (this.zoneSave.busy() || this.zoneSave.pending()) return;
+    this.zone.set(zone);
+    this.zoneEdited.set(true);
+  }
+
+  protected discardZone() {
+    if (this.zoneDiscardDisabled()) return;
+    const saved = this.savedZone();
+    if (saved !== null) this.zone.set(saved);
+    this.zoneEdited.set(false);
+  }
+
+  protected async saveZone() {
+    const retrying = !!this.zoneSave.pending();
+    if (retrying ? this.zoneRetryDisabled() : this.zoneSaveDisabled()) return;
+    this.error.set('');
+    this.message.set(
+      retrying
+        ? 'Retrying the default time zone save.'
+        : 'Saving default time zone.',
+    );
+    const outcome = await this.zoneSave.save(this.zone());
+    this.message.set(outcome === 'saved' ? 'Default time zone saved.' : '');
+    afterNextRender(
+      () => {
+        if (this.destroyed) return;
+        const selector =
+          outcome === 'saved'
+            ? '#settings-status'
+            : this.zoneSave.pending()
+              ? '#zone-pending-title'
+              : this.zoneSave.error()
+                ? '#zone-error'
+                : this.zoneSave.storageError()
+                  ? '#zone-storage-error'
+                  : null;
+        if (selector)
+          this.element.nativeElement
+            .querySelector<HTMLElement>(selector)
+            ?.focus();
+      },
+      { injector: this.injector },
     );
   }
 

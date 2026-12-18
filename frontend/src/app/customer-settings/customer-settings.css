@@ -41,6 +41,27 @@ dd {
     400 12px / 16px 'Roboto Mono',
     monospace;
 }
+app-time-zone-field {
+  display: block;
+  margin-block: var(--cc-space-lg);
+}
+.permission-note {
+  display: flex;
+  align-items: center;
+  gap: var(--cc-space-sm);
+  margin-block-start: var(--cc-space-xs);
+  color: var(--cc-text-secondary);
+}
+.permission-note mat-icon {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  font-size: 16px;
+  line-height: 16px;
+}
+.pending-zone h3 {
+  margin-block-end: var(--cc-space-sm);
+}
 .skeleton {
   height: var(--cc-space-xl);
   margin-block: var(--cc-space-md);
