@@ -9,6 +9,7 @@ import {
   type DeviceActionPreview,
   type DeviceActionPreviewRequest,
   type DeviceActionTarget,
+  type JobScheduleBody,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
 import type { DeviceActionFamily } from './device-action-messages';
@@ -164,6 +165,7 @@ export class DeviceActionFlow {
     previewId: string,
     manifestDigest: string,
     typedPhrase?: string,
+    schedule?: JobScheduleBody,
   ): Promise<FlowRead<DeviceActionJobReceipt>> {
     try {
       const response = await this.auth.request(
@@ -173,6 +175,8 @@ export class DeviceActionFlow {
           acknowledged: true,
           // An action without a phrase requires an absent field (section 1).
           ...(typedPhrase === undefined ? {} : { typedPhrase }),
+          // Absent means run now (slice 11c2).
+          ...(schedule === undefined ? {} : { schedule }),
         },
       );
       const body: unknown = await response.json().catch(() => null);

@@ -38,15 +38,20 @@ import {
   type DeviceUpdateSelectionChange,
   type DeviceUpdateTarget,
   type JobDetail,
+  type JobScheduleBody,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
 import { formatTimestamp } from '../jobs/job-fields';
 import {
   RECEIPT_HEADING,
   RECEIPT_NEXT_STEP,
+  SCHEDULE_RECEIPT_HEADING,
   receiptCountLine,
   receiptSubtitle,
+  scheduleReceiptLine,
 } from '../jobs/job-receipt-messages';
+import type { ScheduleFormState } from '../jobs/schedule-text';
+import { WhenToRun, type WhenChoice } from '../jobs/when-to-run';
 import { DevicesStore } from './devices.store';
 import { DEVICE_GRID_ID } from './device-descriptor';
 import {
@@ -193,6 +198,7 @@ class ValueErrorMatcher implements ErrorStateMatcher {
     DeviceOrgUnitPicker,
     DevicePathText,
     DeviceUpdateProblem,
+    WhenToRun,
   ],
   templateUrl: './device-update-sheet.html',
   styleUrl: './bulk-action-sheet.css',
@@ -300,7 +306,9 @@ export class DeviceUpdateSheet {
   protected readonly orgUnitStale = computed(() => this.orgUnitTree.stale());
   protected readonly staleText = STALE_MARKER_TEXT;
   protected readonly staleShowDelay = STALE_MARKER_SHOW_DELAY_MS;
-  protected readonly receiptHeading = RECEIPT_HEADING;
+  protected readonly receiptHeading = computed(() =>
+    this.receipt()?.schedule ? SCHEDULE_RECEIPT_HEADING : RECEIPT_HEADING,
+  );
   protected readonly nextStep = RECEIPT_NEXT_STEP;
   protected readonly observed = observedValueText;
   protected readonly approved = approvedValueText;
@@ -664,8 +672,27 @@ export class DeviceUpdateSheet {
     () =>
       this.acknowledged() &&
       !this.creating() &&
-      (this.preview()?.eligible ?? 0) > 0,
+      (this.preview()?.eligible ?? 0) > 0 &&
+      (!this.showSchedule() || this.scheduleBody() !== null),
   );
+  /** The When to run choice of the Confirm step (slice 12a). */
+  protected readonly when = signal<WhenChoice>('now');
+  protected readonly scheduleState = signal<ScheduleFormState | null>(null);
+  protected readonly scheduleBody = signal<JobScheduleBody | null>(null);
+  protected readonly showSchedule = computed(() => this.when() === 'schedule');
+  protected readonly primaryLabel = computed(() =>
+    this.showSchedule() ? 'Create schedule' : 'Create update job',
+  );
+  protected readonly createBusyLabel = computed(() =>
+    this.showSchedule() ? 'Creating the schedule…' : 'Creating update job…',
+  );
+  /** The approved count of the preview, for the run note of a schedule. */
+  protected readonly scheduleRunNote = computed(() => {
+    const count = this.preview()?.eligible ?? 0;
+    return `Each run checks these ${count.toLocaleString('en-US')} ${
+      count === 1 ? 'device' : 'devices'
+    } and your permissions again before it starts.`;
+  });
   /** The current selection, independent of the frozen preview. */
   private readonly selectionSignature = computed(() => {
     const spec = this.store.selection.spec();
@@ -694,6 +721,8 @@ export class DeviceUpdateSheet {
     this.submitted() ? 'Retrying confirmation…' : 'Preparing preview…',
   );
   protected readonly receiptLine = computed(() => {
+    const schedule = this.receipt()?.schedule;
+    if (schedule) return scheduleReceiptLine(schedule);
     const job = this.job();
     // The receipt names the frozen preview's field changes; a replayed receipt has none.
     return job
@@ -868,6 +897,9 @@ export class DeviceUpdateSheet {
     this.problem.set(null);
     this.problemDetail.set('');
     this.preview.set(null);
+    this.when.set('now');
+    this.scheduleState.set(null);
+    this.scheduleBody.set(null);
     this.targets.set([]);
     this.retainedDuplicates.set([]);
     this.frozenSelection.set(null);
@@ -1390,6 +1422,8 @@ export class DeviceUpdateSheet {
     // or fields that the job covers, even after the sheet closed (B3).
     const carriesEntries =
       this.source() === 'grid' || this.source() === 'device';
+    const schedule = this.showSchedule() ? this.scheduleBody() : null;
+    if (this.showSchedule() && !schedule) return;
     await this.submit(
       {
         previewId: preview.previewId,
@@ -1397,6 +1431,7 @@ export class DeviceUpdateSheet {
         source: this.source(),
         ...(carriesEntries && entries.length ? { entries } : {}),
         ...(duplicates.length ? { duplicates } : {}),
+        ...(schedule === null ? {} : { schedule }),
       },
       false,
     );
@@ -1427,6 +1462,7 @@ export class DeviceUpdateSheet {
     const result = await this.flow.confirm(
       record.previewId,
       record.manifestDigest,
+      record.schedule,
     );
     if (result.ok) {
       // The previous person's record stays under that person's prefix (B5).

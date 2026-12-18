@@ -213,68 +213,21 @@ app-device-export-help {
   font-weight: 500;
 }
 
-/* Option cards: mat-radio-button in a CSS card. */
-.option-cards {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: var(--cc-space-sm);
-}
+/* Option cards come from `option-cards.css`, shared with When to run. */
 
-.option-card {
-  display: flex;
-  min-height: 56px;
-  padding: var(--cc-space-sm) var(--cc-space-lg) var(--cc-space-sm)
-    var(--cc-space-xs);
-  border: 1px solid var(--cc-border);
-  border-radius: var(--cc-radius-control);
-  background: var(--cc-surface-card);
-}
-
-.option-card ::ng-deep .mdc-form-field {
-  align-items: flex-start;
-  width: 100%;
-}
-
-.option-card ::ng-deep .mdc-label {
-  padding-block: 10px;
-}
-
-/* The checked format card takes the approved accent border and selected surface (state 02).
-   Material marks the checked host with `mat-mdc-radio-checked`. */
-.option-card.mat-mdc-radio-checked {
-  border-color: var(--cc-accent);
-  box-shadow: inset 0 0 0 1px var(--cc-accent);
-  background: var(--cc-surface-selected);
-}
-
-.option-card.mat-mdc-radio-disabled {
-  border-color: var(--cc-border);
-  background: var(--cc-surface-app);
-}
-
-.option-label {
-  display: block;
-  color: var(--cc-text-primary);
-  font-size: 14px;
-  line-height: 20px;
-  font-weight: 500;
-}
-
-.option-line {
-  display: block;
+/* The run note of a scheduled export (slice 12a, screen 13). */
+.run-note {
+  margin: var(--cc-space-md) 0 0;
   color: var(--cc-text-secondary);
   font-size: 12px;
   line-height: 16px;
 }
 
-.option-card.mat-mdc-radio-disabled .option-label {
-  color: var(--cc-text-disabled);
-  font-weight: 400;
-}
-
-/* The note of a disabled choice keeps the secondary color, so it stays readable. */
-.option-card.mat-mdc-radio-disabled .option-line.why {
-  color: var(--cc-text-secondary);
+/* The receipt line of a schedule created from the dialog. */
+.schedule-receipt {
+  margin: 0;
+  font-size: 16px;
+  line-height: 24px;
 }
 
 /* The report columns: plain chips in grid order, with no state layer. */

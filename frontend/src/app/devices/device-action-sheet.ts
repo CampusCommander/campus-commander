@@ -35,6 +35,7 @@ import {
   type DeviceActionPreview,
   type DeviceActionTarget,
   type JobDetail,
+  type JobScheduleBody,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
 import { ConnectionStore } from '../google-connection/connection.store';
@@ -42,8 +43,12 @@ import { formatTimestamp } from '../jobs/job-fields';
 import {
   RECEIPT_HEADING,
   RECEIPT_NEXT_STEP,
+  SCHEDULE_RECEIPT_HEADING,
   receiptSubtitle,
+  scheduleReceiptLine,
 } from '../jobs/job-receipt-messages';
+import type { ScheduleFormState } from '../jobs/schedule-text';
+import { WhenToRun, type WhenChoice } from '../jobs/when-to-run';
 import {
   ACTION_FROZEN_TARGETS,
   ACTION_LABELS,
@@ -168,6 +173,7 @@ class PhraseErrorMatcher implements ErrorStateMatcher {
     MatRadioModule,
     MatSelectModule,
     DeviceUpdateProblem,
+    WhenToRun,
   ],
   templateUrl: './device-action-sheet.html',
   styleUrls: ['./bulk-action-sheet.css', './device-action-sheet.css'],
@@ -193,6 +199,10 @@ export class DeviceActionSheet {
   private readonly width = signal(globalThis.innerWidth ?? 1024);
   private readonly resize = () => this.width.set(globalThis.innerWidth);
   protected readonly step = signal<ActionSheetStep>('choose');
+  /** The When to run choice of a Reboot confirmation (slice 12a). */
+  protected readonly when = signal<WhenChoice>('now');
+  protected readonly scheduleState = signal<ScheduleFormState | null>(null);
+  protected readonly scheduleBody = signal<JobScheduleBody | null>(null);
   protected readonly status = signal<'loading' | 'ready' | 'problem'>('ready');
   protected readonly problem = signal<FlowProblem | null>(null);
   protected readonly problemDetail = signal('');
@@ -245,7 +255,9 @@ export class DeviceActionSheet {
   protected readonly frozen = ACTION_FROZEN_TARGETS;
   protected readonly excludedHelp = EXCLUDED_HELP;
   protected readonly selectionChangedNote = ACTION_SELECTION_CHANGED_NOTE;
-  protected readonly receiptHeading = RECEIPT_HEADING;
+  protected readonly receiptHeading = computed(() =>
+    this.receipt()?.schedule ? SCHEDULE_RECEIPT_HEADING : RECEIPT_HEADING,
+  );
   protected readonly nextStep = RECEIPT_NEXT_STEP;
   protected readonly device = targetDeviceText;
   protected readonly note = targetNote;
@@ -409,9 +421,26 @@ export class DeviceActionSheet {
   protected readonly confirmButton = computed(() => {
     const preview = this.preview();
     const action = this.selected();
+    if (this.repeatable() && this.when() === 'schedule')
+      return 'Create schedule';
     return preview && action
       ? confirmationButton(action, preview.eligible)
       : 'Send';
+  });
+  /** Only a Reboot confirmation of Send command can repeat (build ruling 2). */
+  protected readonly repeatable = computed(
+    () => this.family() === 'command' && this.selected() === 'reboot',
+  );
+  /** True while the Reboot confirmation owns the schedule choice. */
+  protected readonly showSchedule = computed(
+    () => this.repeatable() && this.when() === 'schedule',
+  );
+  /** The approved count of the preview, for the run note of a schedule. */
+  protected readonly scheduleRunNote = computed(() => {
+    const count = this.preview()?.eligible ?? 0;
+    return `Each run checks these ${count.toLocaleString('en-US')} ${
+      count === 1 ? 'device' : 'devices'
+    } and your permissions again before it starts.`;
   });
   /** The destructive actions of the filled destructive button (UI-05). */
   protected readonly destructive = computed(() => {
@@ -428,7 +457,8 @@ export class DeviceActionSheet {
       !this.creating() &&
       (this.preview()?.eligible ?? 0) > 0 &&
       (this.acknowledgement() === null || this.acknowledged()) &&
-      this.phraseMatches(),
+      this.phraseMatches() &&
+      (!this.showSchedule() || this.scheduleBody() !== null),
   );
   /** The current selection, independent of the frozen preview. */
   private readonly selectionSignature = computed(() => {
@@ -454,10 +484,14 @@ export class DeviceActionSheet {
   protected readonly busyLabel = computed(() =>
     this.submitted() ? 'Retrying confirmation…' : 'Preparing preview…',
   );
-  protected readonly createBusyLabel = computed(
-    () => `Creating ${this.copy().jobNoun}…`,
+  protected readonly createBusyLabel = computed(() =>
+    this.showSchedule()
+      ? 'Creating the schedule…'
+      : `Creating ${this.copy().jobNoun}…`,
   );
   protected readonly receiptLine = computed(() => {
+    const schedule = this.receipt()?.schedule;
+    if (schedule) return scheduleReceiptLine(schedule);
     const job = this.job();
     // A recovered receipt opens without a chosen option, so the job names the action.
     const action = this.selected() ?? actionOfJob(job);
@@ -468,11 +502,13 @@ export class DeviceActionSheet {
   );
   /** The reason line of a Deprovision receipt (D12). */
   protected readonly receiptReasonLine = computed(() =>
-    deprovisionReasonLine(
-      this.job()?.deprovisionReason ??
-        this.preview()?.deprovisionReason ??
-        null,
-    ),
+    this.receipt()?.schedule
+      ? ''
+      : deprovisionReasonLine(
+          this.job()?.deprovisionReason ??
+            this.preview()?.deprovisionReason ??
+            null,
+        ),
   );
   protected readonly targetColumn = computed(() => {
     const action = this.selected();
@@ -612,6 +648,9 @@ export class DeviceActionSheet {
     this.submitted.set(null);
     this.reason.set(null);
     this.phrase.set('');
+    this.when.set('now');
+    this.scheduleState.set(null);
+    this.scheduleBody.set(null);
     this.selectionExpired.set(false);
     this.selectionError.set('');
     this.chooseOffline.set(false);
@@ -937,6 +976,8 @@ export class DeviceActionSheet {
     if (!preview || !this.canCreate()) return;
     const action = this.selected();
     const phrase = action ? typedPhrase(action) : null;
+    const schedule = this.showSchedule() ? this.scheduleBody() : null;
+    if (this.showSchedule() && !schedule) return;
     await this.submit(
       {
         family: this.family(),
@@ -944,6 +985,7 @@ export class DeviceActionSheet {
         manifestDigest: preview.manifestDigest,
         // The client trims the phrase; the API compares it exactly (D7).
         ...(phrase === null ? {} : { typedPhrase: this.phrase().trim() }),
+        ...(schedule === null ? {} : { schedule }),
       },
       false,
     );
@@ -967,6 +1009,7 @@ export class DeviceActionSheet {
       submitted.previewId,
       submitted.manifestDigest,
       submitted.typedPhrase,
+      submitted.schedule,
     );
     if (result.ok) {
       // The answer settles the retained record even after the sheet closed.

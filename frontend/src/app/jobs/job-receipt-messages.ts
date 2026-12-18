@@ -1,6 +1,7 @@
-import type { JobDetail } from '@campus/application-contracts';
+import type { JobDetail, JobSchedule } from '@campus/application-contracts';
 import { deviceCountText } from '../devices/device-update-messages';
 import { JOB_STATUS_LABELS } from './job-fields';
+import { scheduleSummary } from './schedule-text';
 
 /** "Job UPD-006 · Accepted". */
 export function receiptSubtitle(job: JobDetail): string {
@@ -47,3 +48,11 @@ export function receiptCompletionSentence(job: JobDetail): string {
 export const RECEIPT_HEADING = 'Your job is saved';
 export const RECEIPT_NEXT_STEP =
   'You can close this panel and follow progress in Jobs.';
+
+/** The heading of a schedule receipt (slice 12a, build ruling 6). */
+export const SCHEDULE_RECEIPT_HEADING = 'Schedule created';
+
+/** "<SCH-NNN> · <summary line>" (slice 12a, build ruling 6). */
+export function scheduleReceiptLine(schedule: JobSchedule): string {
+  return `${schedule.displayId} · ${scheduleSummary(schedule)}`;
+}

@@ -17,6 +17,7 @@ import {
   type DeviceUpdatePreviewRequest,
   type DeviceUpdateSelectionChange,
   type DeviceUpdateTarget,
+  type JobScheduleBody,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
 import { ConnectionStore } from '../google-connection/connection.store';
@@ -984,10 +985,13 @@ export class DeviceUpdateFlow {
   async confirm(
     previewId: string,
     manifestDigest: string,
+    schedule?: JobScheduleBody,
   ): Promise<FlowRead<DeviceUpdateJobReceipt>> {
     const request: DeviceUpdateConfirmRequest = {
       manifestDigest,
       acknowledged: true,
+      // Absent means run now (slice 11c2).
+      ...(schedule === undefined ? {} : { schedule }),
     };
     try {
       const response = await this.auth.request(
