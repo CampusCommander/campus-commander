@@ -13,6 +13,7 @@ import { qualifyUserAttributePreviewRoutes } from './user-attribute-preview-rout
 import { qualifyUserAttributeJobs } from './user-attribute-jobs.integration.mjs';
 import { qualifyDeviceWriteJobs } from './device-write-jobs.integration.mjs';
 import { qualifyDeviceWriteAccess } from './device-write-access.integration.mjs';
+import { qualifyDeviceUpdates } from './device-updates.integration.mjs';
 import { qualifyDeviceActions } from './device-actions.integration.mjs';
 import { qualifyDevicePreviewCleanup } from './device-preview-cleanup.integration.mjs';
 import { qualifyDeviceStatusJobs } from './device-status-jobs.integration.mjs';
@@ -746,6 +747,14 @@ try {
   );
   results.push(
     ...(await qualifyDeviceWriteAccess({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      issuer,
+    })),
+  );
+  results.push(
+    ...(await qualifyDeviceUpdates({
       runtime,
       migrator: migrators[0],
       connect,

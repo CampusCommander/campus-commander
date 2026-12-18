@@ -401,6 +401,59 @@ export async function qualifyDevicePreviewCleanup({
             `a read stamps ${field}`,
           );
 
+        const listAfterRead = new Date(readAt.getTime() + 60 * 1000);
+        assert.equal(
+          await call('SELECT cc.upsert_devices($1,$2,$3,$4) AS result', [
+            customer,
+            JSON.stringify([
+              page({
+                serialNumber: 'SN-4',
+                model: 'Chromebook 4',
+                assetTag: 'ASSET-4',
+                orgUnitPath: '/Schools/D',
+                lastContact: new Date(base + 30 * 1000).toISOString(),
+                autoUpdateThrough: support30,
+                annotatedLocation: 'Room 4',
+                annotatedUser: 'user4@example.org',
+                notes: 'Note 4',
+                status: 'ACTIVE',
+              }),
+            ]),
+            listAfterRead,
+            'list',
+          ]),
+          1,
+          'a list after the stamped read updates the device',
+        );
+        current = await row('dv-g3-1');
+        assert.equal(current.serial_number, 'SN-4');
+        assert.equal(current.model, 'Chromebook 4');
+        assert.equal(current.asset_tag, 'ASSET-4');
+        assert.equal(current.org_unit_path, '/Schools/D');
+        assert.equal(current.last_contact.getTime(), base + 30 * 1000);
+        assert.equal(current.auto_update_through, support30);
+        assert.equal(current.annotated_location, 'Room 4');
+        assert.equal(current.annotated_user, 'user4@example.org');
+        assert.equal(current.notes, 'Note 4');
+        assert.equal(current.status, 'ACTIVE');
+        assert.equal(
+          current.last_entity_sync.getTime(),
+          listAfterRead.getTime(),
+        );
+        for (const field of [
+          'annotated_location_observed_at',
+          'asset_tag_observed_at',
+          'annotated_user_observed_at',
+          'notes_observed_at',
+          'org_unit_path_observed_at',
+          'status_observed_at',
+        ])
+          assert.equal(
+            current[field]?.getTime(),
+            readAt.getTime(),
+            `a list after the read keeps ${field}`,
+          );
+
         assert.equal(
           await call('SELECT cc.upsert_devices($1,$2,$3,$4) AS result', [
             customer,
