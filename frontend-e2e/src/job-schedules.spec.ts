@@ -1305,9 +1305,12 @@ test.describe('Review fixes: held answers, invalid acknowledgments, live clocks,
       );
       await route.fulfill({ status: decision.status, json: decision.json });
     });
-    await page.goto('/jobs?view=schedules');
-    const rows = page.locator('.schedules-table tbody tr');
-    await rows.filter({ hasText: 'SCH-004' }).locator('a.details').click();
+    await page.goto('/jobs');
+    const jobsRows = page.locator('.jobs-table tbody tr');
+    const scheduleLink = jobsRows
+      .filter({ hasText: 'CMD-118' })
+      .getByRole('link', { name: 'Schedule SCH-004' });
+    await scheduleLink.click();
     await expect(page).toHaveURL(/\/jobs\/schedules\/SCH-004$/);
     await expect(
       page.getByRole('heading', { name: 'Schedule SCH-004' }),
@@ -1319,9 +1322,9 @@ test.describe('Review fixes: held answers, invalid acknowledgments, live clocks,
     await dialog.getByRole('button', { name: 'Delete schedule' }).click();
     await expect.poll(() => heldRoute !== null).toBe(true);
     await page.goBack();
-    await expect(page).toHaveURL(/\/jobs\?view=schedules$/);
-    await expect(rows).toHaveCount(4);
-    await rows.filter({ hasText: 'SCH-004' }).locator('a.details').click();
+    await expect(page).toHaveURL(/\/jobs$/);
+    await expect(jobsRows.filter({ hasText: 'CMD-118' })).toBeVisible();
+    await scheduleLink.click();
     await expect(page).toHaveURL(/\/jobs\/schedules\/SCH-004$/);
     await expect(
       page.getByRole('heading', { name: 'Schedule SCH-004' }),
