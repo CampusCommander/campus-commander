@@ -23,27 +23,13 @@ import {
 } from './jobs';
 import type { JobDetailLoader } from './job-detail-loader';
 import {
-  DEVICE_IMPORT_FAILED_OUTCOMES,
-  DEVICE_IMPORT_NOT_RUN_TEXTS,
-  DEVICE_IMPORT_REPORT_PAGE_SIZE,
-  deprovisionReasonSchema,
-  deviceEditUnescapeCell,
-  deviceImportNotRunReasonSchema,
-  deviceImportReportLineSchema,
   jobActivitySchema,
   jobDetailSchema,
-  jobExecutionCountsSchema,
   jobOperationsPageSchema,
-  type DeviceImportChange,
-  type DeviceImportReportLine,
-  type DeviceStatusAction,
-  type DeviceUpdateField,
   type JobActivity,
   type JobDetail,
-  type JobExecutionCounts,
   type JobOperation,
   type JobOperationsPage,
-  type JobOutcome,
   type SessionResponse,
 } from '@campus/application-contracts';
 
@@ -58,122 +44,6 @@ import {
 export interface JobDetailReadsOptions extends JobsOptions {
   database: JobsDatabase;
   loader: JobDetailLoader;
-}
-
-/** One page of the import report, with its server total, as wj section 8 shows it. */
-export interface JobImportReportLines {
-  total: number;
-  page: number;
-  pageCount: number;
-  lines: DeviceImportReportLine[];
-}
-
-/** The report of one import (design section 8): the change lines, the failed lines, and the
- * execution counts of the plan. */
-export interface JobImportReport {
-  displayId: string;
-  pageSize: number;
-  changes: JobImportReportLines;
-  failed: JobImportReportLines;
-  executionCounts: JobExecutionCounts;
-}
-
-/** One change line, joined with its device and the detail row of the operation that runs it. */
-const changeLineSql = `SELECT c.source_row,c.device_id,left(d.serial_number,256) AS serial_number,
-  c.change_type,c.field,c.mode,c.status_action,c.deprovision_reason,c.current_value,c.new_value,
-  c.not_run_reason,j.display_id AS linked_display_id,c.operation_number,o.outcome AS operation_status
-  FROM cc.device_import_changes c
-  LEFT JOIN cc.devices d ON d.customer_id=$1 AND d.device_id=c.device_id
-  LEFT JOIN cc.jobs j ON j.job_id=c.linked_job_id
-  LEFT JOIN LATERAL (
-    SELECT i.outcome FROM cc.job_detail_items i
-    WHERE i.job_id=c.linked_job_id AND i.operation_number=c.operation_number
-    ORDER BY i.field_position LIMIT 1) o ON true
-  WHERE c.job_id=$2
-  ORDER BY c.source_row,c.ordinal LIMIT $3 OFFSET $4`;
-
-/** The Failed tab joins each change with its operation and lists only the failed outcomes. */
-const failedLineSql = `SELECT c.source_row,c.device_id,left(d.serial_number,256) AS serial_number,
-  c.change_type,c.field,c.mode,c.status_action,c.deprovision_reason,c.current_value,c.new_value,
-  c.not_run_reason,j.display_id AS linked_display_id,c.operation_number,o.outcome AS operation_status
-  FROM cc.device_import_changes c
-  LEFT JOIN cc.devices d ON d.customer_id=$1 AND d.device_id=c.device_id
-  LEFT JOIN cc.jobs j ON j.job_id=c.linked_job_id
-  JOIN LATERAL (
-    SELECT i.outcome FROM cc.job_detail_items i
-    WHERE i.job_id=c.linked_job_id AND i.operation_number=c.operation_number
-    ORDER BY i.field_position LIMIT 1) o ON true
-  WHERE c.job_id=$2 AND o.outcome=ANY($5::text[])
-  ORDER BY c.source_row,c.ordinal LIMIT $3 OFFSET $4`;
-
-/** The execution counts of an import (design section 8), from the detail rows of its jobs. A
- * change that Execute never ran holds no link and counts as not run alone, never as pending. */
-const executionCountsSql = `SELECT
-  count(*) FILTER (WHERE c.linked_job_id IS NULL)::int AS not_run,
-  count(*) FILTER (WHERE o.outcome='succeeded')::int AS succeeded,
-  count(*) FILTER (WHERE o.outcome='failed')::int AS failed,
-  count(*) FILTER (WHERE o.outcome='unknown')::int AS unknown,
-  count(*) FILTER (WHERE o.outcome='skipped')::int AS skipped,
-  count(*) FILTER (WHERE o.outcome='expired')::int AS expired,
-  count(*) FILTER (WHERE o.outcome='cancelled')::int AS cancelled,
-  count(*) FILTER (WHERE c.linked_job_id IS NOT NULL
-    AND (o.outcome IS NULL OR o.outcome IN ('pending','issued')))::int AS pending
-  FROM cc.device_import_changes c
-  LEFT JOIN LATERAL (
-    SELECT i.outcome FROM cc.job_detail_items i
-    WHERE i.job_id=c.linked_job_id AND i.operation_number=c.operation_number
-    ORDER BY i.field_position LIMIT 1) o ON true
-  WHERE c.job_id=$1`;
-
-/** The stored outcome of each detail row (design section 8). */
-const OPERATION_OUTCOMES: Readonly<Record<string, JobOutcome>> = Object.freeze({
-  pending: 'pending',
-  issued: 'pending',
-  succeeded: 'succeeded',
-  failed: 'failed',
-  unknown: 'unknown',
-  skipped: 'skipped',
-  expired: 'expired',
-  cancelled: 'cancelled',
-});
-
-/** The outcome of one operation. A null outcome names a change that no operation ran. */
-function operationOutcome(status: unknown): JobOutcome | null {
-  if (status === null || status === undefined) return null;
-  const outcome = OPERATION_OUTCOMES[String(status)];
-  if (!outcome)
-    throw new Error(`The operation status ${String(status)} is unknown.`);
-  return outcome;
-}
-
-/** A stored text value, or null for a column that holds no value. */
-function textOrNull(value: unknown): string | null {
-  return typeof value === 'string' ? value : null;
-}
-
-/** One proposed change of a report line (design section 1). */
-function changeOf(row: Record<string, unknown>): DeviceImportChange {
-  const currentValue = textOrNull(row['current_value']);
-  const newValue = textOrNull(row['new_value']);
-  if (row['change_type'] === 'field')
-    return {
-      type: 'field',
-      field: row['field'] as DeviceUpdateField,
-      operation: row['mode'] as 'replace' | 'clear' | 'move',
-      currentValue,
-      newValue,
-    };
-  const reason = row['deprovision_reason'];
-  return {
-    type: 'status',
-    action: row['status_action'] as DeviceStatusAction,
-    reason:
-      reason === null || reason === undefined
-        ? null
-        : deprovisionReasonSchema.parse(reason),
-    currentValue,
-    newValue,
-  };
 }
 
 export class JobDetailReads {
@@ -225,11 +95,6 @@ export class JobDetailReads {
     return jobDetailSchema.parse({
       ...answer,
       latestActivity: latestActivity(header, failed, unknown, displayId),
-      // The counts of an executed plan read the table, as the import report does (item 5).
-      executionCounts:
-        answer.executionCounts === null
-          ? null
-          : await this.executionCounts(jobId),
     });
   }
 
@@ -334,9 +199,7 @@ export class JobDetailReads {
         cb.display_name AS cancel_requested_by_name,
         xcb.display_name AS execution_cancel_requested_by_name,
         catp.action AS plan_action,
-        COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
-        e.purpose AS export_purpose,
-        i.mode AS import_mode, i.plan_state, i.plan_expires_at, i.proposed, i.rejected, i.refusal
+        COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name
         FROM cc.jobs j ${EXECUTION_JOIN_SQL}
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
@@ -344,8 +207,6 @@ export class JobDetailReads {
         LEFT JOIN cc.device_update_jobs u ON u.job_id=j.job_id
         LEFT JOIN cc.user_schema_change_jobs sj ON sj.job_id=j.job_id
         LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
-        LEFT JOIN cc.device_export_jobs e ON e.job_id=j.job_id
-        LEFT JOIN cc.device_import_jobs i ON i.job_id=j.job_id
         WHERE ${visible} AND ${runningRule}
         ORDER BY j.created_at DESC, j.display_id DESC LIMIT ${ACTIVITY_RUNNING_ROWS}`,
       [...actor, customerId],
@@ -362,9 +223,7 @@ export class JobDetailReads {
         cb.display_name AS cancel_requested_by_name,
         xcb.display_name AS execution_cancel_requested_by_name,
         catp.action AS plan_action,
-        COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
-        e.purpose AS export_purpose,
-        i.mode AS import_mode, i.plan_state, i.plan_expires_at, i.proposed, i.rejected, i.refusal
+        COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name
         FROM cc.jobs j ${EXECUTION_JOIN_SQL}
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
@@ -372,8 +231,6 @@ export class JobDetailReads {
         LEFT JOIN cc.device_update_jobs u ON u.job_id=j.job_id
         LEFT JOIN cc.user_schema_change_jobs sj ON sj.job_id=j.job_id
         LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
-        LEFT JOIN cc.device_export_jobs e ON e.job_id=j.job_id
-        LEFT JOIN cc.device_import_jobs i ON i.job_id=j.job_id
         WHERE ${visible} AND ${waitingRule}
         ORDER BY j.created_at ASC, j.display_id ASC
         LIMIT ${ACTIVITY_WAITING_ROWS}`,
@@ -394,9 +251,7 @@ export class JobDetailReads {
         cb.display_name AS cancel_requested_by_name,
         xcb.display_name AS execution_cancel_requested_by_name,
         catp.action AS plan_action,
-        COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
-        e.purpose AS export_purpose,
-        i.mode AS import_mode, i.plan_state, i.plan_expires_at, i.proposed, i.rejected, i.refusal
+        COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name
         FROM cc.jobs j ${EXECUTION_JOIN_SQL}
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
@@ -404,8 +259,6 @@ export class JobDetailReads {
         LEFT JOIN cc.device_update_jobs u ON u.job_id=j.job_id
         LEFT JOIN cc.user_schema_change_jobs sj ON sj.job_id=j.job_id
         LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
-        LEFT JOIN cc.device_export_jobs e ON e.job_id=j.job_id
-        LEFT JOIN cc.device_import_jobs i ON i.job_id=j.job_id
         WHERE ${visible} AND ${finished} IS NOT NULL
           AND ${finished} >= clock_timestamp() - interval '${ACTIVITY_WINDOW}'
         ORDER BY ${finished} DESC LIMIT ${ACTIVITY_RECENT_ROWS}`,
@@ -460,160 +313,6 @@ export class JobDetailReads {
     });
   }
 
-  /** The report of one import: the change lines, the failed lines, and the execution counts. */
-  async importReport(
-    session: SessionResponse,
-    customerId: string,
-    displayId: string,
-    page = 0,
-  ): Promise<JobImportReport> {
-    const row = (
-      await this.rows(
-        `SELECT j.job_id,j.display_id,cc.job_visible($1,$2,$3,j.requested_by) AS visible
-          FROM cc.jobs j
-          WHERE j.customer_id=$3 AND j.display_id=$4 AND j.kind='device-import'`,
-        [...this.actor(session), customerId, displayId],
-      )
-    )[0];
-    if (!row || row['visible'] !== true)
-      throw new NotFoundException({ reason: 'job-not-found' });
-    const jobId = String(row['job_id']);
-    // Each linked pipeline job loads first, so every change reads a current outcome.
-    const linked = await this.linkedPipelineJobs(jobId);
-    for (const link of linked)
-      await this.loader.load(customerId, String(link['job_id']));
-    const changeTotal = Number(
-      (
-        await this.rows(
-          'SELECT count(*)::int AS total FROM cc.device_import_changes WHERE job_id=$1',
-          [jobId],
-        )
-      )[0]?.['total'] ?? 0,
-    );
-    const failedTotal = Number(
-      (
-        await this.rows(
-          `SELECT count(*)::int AS total FROM cc.device_import_changes c
-            JOIN LATERAL (
-              SELECT i.outcome FROM cc.job_detail_items i
-              WHERE i.job_id=c.linked_job_id AND i.operation_number=c.operation_number
-              ORDER BY i.field_position LIMIT 1) o ON true
-            WHERE c.job_id=$1 AND o.outcome=ANY($2::text[])`,
-          [jobId, [...DEVICE_IMPORT_FAILED_OUTCOMES]],
-        )
-      )[0]?.['total'] ?? 0,
-    );
-    const changePage = Math.max(
-      0,
-      Math.min(
-        page,
-        Math.ceil(changeTotal / DEVICE_IMPORT_REPORT_PAGE_SIZE) - 1,
-      ),
-    );
-    const failedPage = Math.max(
-      0,
-      Math.min(
-        page,
-        Math.ceil(failedTotal / DEVICE_IMPORT_REPORT_PAGE_SIZE) - 1,
-      ),
-    );
-    return {
-      displayId,
-      pageSize: DEVICE_IMPORT_REPORT_PAGE_SIZE,
-      changes: {
-        total: changeTotal,
-        page: changePage,
-        pageCount: Math.max(
-          1,
-          Math.ceil(changeTotal / DEVICE_IMPORT_REPORT_PAGE_SIZE),
-        ),
-        lines: (
-          await this.rows(changeLineSql, [
-            customerId,
-            jobId,
-            DEVICE_IMPORT_REPORT_PAGE_SIZE,
-            changePage * DEVICE_IMPORT_REPORT_PAGE_SIZE,
-          ])
-        ).map((line) => this.changeLine(line)),
-      },
-      failed: {
-        total: failedTotal,
-        page: failedPage,
-        pageCount: Math.max(
-          1,
-          Math.ceil(failedTotal / DEVICE_IMPORT_REPORT_PAGE_SIZE),
-        ),
-        lines: (
-          await this.rows(failedLineSql, [
-            customerId,
-            jobId,
-            DEVICE_IMPORT_REPORT_PAGE_SIZE,
-            failedPage * DEVICE_IMPORT_REPORT_PAGE_SIZE,
-            [...DEVICE_IMPORT_FAILED_OUTCOMES],
-          ])
-        ).map((line) => this.changeLine(line)),
-      },
-      executionCounts: await this.executionCounts(jobId),
-    };
-  }
-
-  /**
-   * The execution counts of one pipeline import, or null for another import (card B9b item 3).
-   * Each linked pipeline job loads first, so every change reads a current outcome. An import never
-   * mixes the two kinds, because one Execute creates every job of a plan in one transaction.
-   */
-  async importCounts(
-    session: SessionResponse,
-    customerId: string,
-    displayId: string,
-  ): Promise<JobExecutionCounts | null> {
-    const row = (
-      await this.rows(
-        `SELECT j.job_id,j.display_id,cc.job_visible($1,$2,$3,j.requested_by) AS visible
-          FROM cc.jobs j
-          WHERE j.customer_id=$3 AND j.display_id=$4 AND j.kind='device-import'`,
-        [...this.actor(session), customerId, displayId],
-      )
-    )[0];
-    if (!row || row['visible'] !== true)
-      throw new NotFoundException({ reason: 'job-not-found' });
-    const jobId = String(row['job_id']);
-    const linked = await this.linkedPipelineJobs(jobId);
-    if (linked.length === 0) return null;
-    for (const link of linked)
-      await this.loader.load(customerId, String(link['job_id']));
-    return this.executionCounts(jobId);
-  }
-
-  /** The linked jobs of one import that run through the batch pipeline. */
-  private async linkedPipelineJobs(
-    jobId: string,
-  ): Promise<Record<string, unknown>[]> {
-    return this.rows(
-      `SELECT DISTINCT c.linked_job_id AS job_id
-        FROM cc.device_import_changes c
-        JOIN cc.jobs j ON j.job_id=c.linked_job_id
-        WHERE c.job_id=$1 AND c.linked_job_id IS NOT NULL AND j.batch_count IS NOT NULL
-        ORDER BY 1`,
-      [jobId],
-    );
-  }
-
-  /** The change counts of one import, as `Jobs.executionCounts` counts them. */
-  private async executionCounts(jobId: string): Promise<JobExecutionCounts> {
-    const row = (await this.rows(executionCountsSql, [jobId]))[0];
-    return jobExecutionCountsSchema.parse({
-      succeeded: counted(row?.['succeeded']),
-      failed: counted(row?.['failed']),
-      unknown: counted(row?.['unknown']),
-      skipped: counted(row?.['skipped']),
-      expired: counted(row?.['expired']),
-      cancelled: counted(row?.['cancelled']),
-      pending: counted(row?.['pending']),
-      notRun: counted(row?.['not_run']),
-    });
-  }
-
   /** The three samples of one outcome, newest first, one row per operation (wj section 2.5). */
   private async samples(
     jobId: unknown,
@@ -631,41 +330,6 @@ export class JobDetailReads {
         ORDER BY s.updated_at DESC, s.operation_number ASC LIMIT 3`,
       [jobId, outcome],
     );
-  }
-
-  /** One change line, with its job, operation, and outcome after Execute. */
-  private changeLine(row: Record<string, unknown>): DeviceImportReportLine {
-    const notRunReason = textOrNull(row['not_run_reason']);
-    const reason =
-      notRunReason === null
-        ? null
-        : deviceImportNotRunReasonSchema.parse(notRunReason);
-    return deviceImportReportLineSchema.parse({
-      row: Number(row['source_row']),
-      deviceId: row['device_id'],
-      serialNumber:
-        typeof row['serial_number'] === 'string'
-          ? deviceEditUnescapeCell(row['serial_number'])
-          : null,
-      change: changeOf(row),
-      column: null,
-      submittedValue: null,
-      reason: null,
-      notRun:
-        reason === null
-          ? null
-          : { reason, text: DEVICE_IMPORT_NOT_RUN_TEXTS[reason] },
-      jobDisplayId:
-        typeof row['linked_display_id'] === 'string'
-          ? row['linked_display_id']
-          : null,
-      operationNumber:
-        row['operation_number'] === null ||
-        row['operation_number'] === undefined
-          ? null
-          : Number(row['operation_number']),
-      outcome: operationOutcome(row['operation_status']),
-    });
   }
 
   /**

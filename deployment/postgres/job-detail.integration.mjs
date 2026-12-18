@@ -411,30 +411,6 @@ export async function qualifyJobDetail({
       'SELECT count(*)::int AS count FROM cc.job_detail_loads WHERE job_id=$1',
       [jobId],
     );
-  /** One device-import header row, for the report checks. */
-  const makeImport = async () => {
-    const jobId = randomUUID();
-    jobs.push(jobId);
-    await admin(
-      `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
-        generation,target_count,correlation_id,changed_at)
-        VALUES($1,cc.job_display_id('IMP',nextval('cc.job_number_imp')),$2,'device-import','rows',
-          'running',$3,$4,2,$5,$6)`,
-      [
-        jobId,
-        customer,
-        requester,
-        connection.generation,
-        randomUUID(),
-        new Date('2026-12-01T12:00:00.000Z'),
-      ],
-    );
-    const display = (
-      await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [jobId])
-    ).display_id;
-    return { jobId, display };
-  };
-
   const requester = await makePrincipal([['jobs:read', district]]);
 
   await check(
@@ -1133,83 +1109,6 @@ export async function qualifyJobDetail({
         1,
       );
       assert.equal(storage.reads.length, 2);
-    },
-  );
-
-  await check(
-    'the import report reads each linked change and never counts a not-run change as pending',
-    async () => {
-      const pipeline = await makeJob({
-        targetCount: 1,
-        batchCount: 1,
-        succeeded: 0,
-        failed: 1,
-      });
-      await makeBatch(pipeline.jobId, 0, {
-        items: [
-          updateItem(1, [
-            { field: 'notes', baselineValue: 'old', requestedValue: 'new' },
-          ]),
-        ],
-        results: [
-          resultOf(1, 'failed', [{ field: 'notes', observedValue: null }], {
-            googleStatus: 503,
-            googleReason: 'Backend error',
-            reason: 'provider-unavailable',
-          }),
-        ],
-      });
-      const imported = await makeImport();
-      await admin(
-        `INSERT INTO cc.device_import_changes(job_id,ordinal,source_row,device_id,change_type,
-          field,mode,current_value,new_value,linked_job_id,operation_number)
-          VALUES($1,0,1,'device-1','field','notes','replace','old','new',$2,1)`,
-        [imported.jobId, pipeline.jobId],
-      );
-      await admin(
-        `INSERT INTO cc.device_import_changes(job_id,ordinal,source_row,device_id,change_type,
-          status_action,current_value,new_value,not_run_reason)
-          VALUES($1,1,2,'device-2','status','disable','ENABLED','DISABLED','removed')`,
-        [imported.jobId],
-      );
-      const reader = session(requester, [['jobs:read', district]]);
-      const report = await readsWith(countingStorage()).importReport(
-        reader,
-        customer,
-        imported.display,
-        0,
-      );
-      // The linked change reads its failed outcome from the table of the pipeline job.
-      assert.deepEqual(
-        report.changes.lines.map((line) => [
-          line.row,
-          line.outcome,
-          line.jobDisplayId,
-          line.operationNumber,
-        ]),
-        [
-          [1, 'failed', pipeline.display, 1],
-          [2, null, null, null],
-        ],
-      );
-      assert.equal(report.changes.lines[1].notRun.reason, 'removed');
-      assert.deepEqual(
-        report.failed.lines.map((line) => line.row),
-        [1],
-      );
-      assert.equal(report.changes.total, 2);
-      assert.equal(report.failed.total, 1);
-      // The unlinked change counts as not run alone. Pending counts only linked changes.
-      assert.deepEqual(report.executionCounts, {
-        succeeded: 0,
-        failed: 1,
-        unknown: 0,
-        skipped: 0,
-        expired: 0,
-        cancelled: 0,
-        pending: 0,
-        notRun: 1,
-      });
     },
   );
 

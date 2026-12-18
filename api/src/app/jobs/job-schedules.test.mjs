@@ -57,6 +57,21 @@ const scheduleRow = (overrides = {}) => ({
   ...overrides,
 });
 
+/** One created entry of cc.ensure_system_schedules. */
+const seededEntry = (overrides = {}) => ({
+  type: 'deviceFullSync',
+  customerId: CUSTOMER,
+  jobId: '66666666-6666-4666-8666-666666666666',
+  displayId: 'FULL-001',
+  requestedBy: '77777777-7777-4777-8777-777777777777',
+  correlationId: '88888888-8888-4888-8888-888888888888',
+  batchSize: 500,
+  batchConcurrency: 6,
+  createdOn: '2026-12-13T11:00:00.000Z',
+  schedule: scheduleRow(),
+  ...overrides,
+});
+
 /** One joined reader row with the aliases of the 11c1 SQL reads. */
 const joinedRow = (overrides = {}) => {
   const row = scheduleRow(overrides);
@@ -253,6 +268,8 @@ let activeDb;
 let orchestrationCalls;
 let writtenFiles;
 let orchestrationFailAt = null;
+let orchestrationReject = false;
+let orchestrationHold = null;
 let orchestrationMatches = true;
 let orchestrationMatchResults = [];
 let serviceInstance;
@@ -261,6 +278,8 @@ const resetActivity = () => {
   orchestrationCalls.length = 0;
   writtenFiles.length = 0;
   orchestrationFailAt = null;
+  orchestrationReject = false;
+  orchestrationHold = null;
   orchestrationMatches = true;
   orchestrationMatchResults = [];
 };
@@ -287,12 +306,17 @@ before(async () => {
   const orchestration = {
     deployJobFlows: async (limit) => {
       orchestrationCalls.push(['deployJobFlows', limit]);
-      if (orchestrationFailAt === 'deployJobFlows')
+      if (orchestrationHold !== null) await orchestrationHold;
+      if (orchestrationReject || orchestrationFailAt === 'deployJobFlows')
         throw new Error('Kestra failed.');
     },
     deployDetailExpiryFlow: async () => {
       orchestrationCalls.push(['deployDetailExpiryFlow']);
-      if (orchestrationFailAt === 'deployDetailExpiryFlow')
+      if (orchestrationHold !== null) await orchestrationHold;
+      if (
+        orchestrationReject ||
+        orchestrationFailAt === 'deployDetailExpiryFlow'
+      )
         throw new Error('Kestra failed.');
     },
     putScheduleFlow: async (id, document) => {
@@ -1261,6 +1285,12 @@ test('ensureSystemSchedules deletes each uploaded flow once after a commit fault
   );
 });
 
+/** Run the start hook and wait for the start-time Kestra work when the service exposes it. */
+const bootstrap = async (instance) => {
+  await instance.onApplicationBootstrap();
+  await instance.startupSettled?.();
+};
+
 test('onApplicationBootstrap logs an ensure fault and does not stop startup (Ruling 11)', async () => {
   resetActivity();
   activeDb = scheduleDatabase({
@@ -1277,7 +1307,7 @@ test('onApplicationBootstrap logs an ensure fault and does not stop startup (Rul
   };
   console.error = (message) => messages.push(String(message));
   try {
-    await serviceInstance.onApplicationBootstrap();
+    await bootstrap(serviceInstance);
   } finally {
     console.error = originalError;
     configuration.deployment = originalDeployment;
@@ -1300,7 +1330,7 @@ test('onApplicationBootstrap uploads the detail expiry flow once (G13)', async (
     services: { kestra: true, applicationDatabase: true },
   };
   try {
-    await serviceInstance.onApplicationBootstrap();
+    await bootstrap(serviceInstance);
   } finally {
     configuration.deployment = originalDeployment;
   }
@@ -1325,7 +1355,7 @@ test('a detail expiry deploy fault logs its cause and leaves the system schedule
   };
   console.error = (message) => messages.push(String(message));
   try {
-    await serviceInstance.onApplicationBootstrap();
+    await bootstrap(serviceInstance);
   } finally {
     console.error = originalError;
     configuration.deployment = originalDeployment;
@@ -1334,4 +1364,100 @@ test('a detail expiry deploy fault logs its cause and leaves the system schedule
   assert.deepEqual(orchestrationCalls, [['deployDetailExpiryFlow']]);
   assert.equal(messages.length, 1);
   assert.match(messages[0], /^Detail expiry flow deploy failed cause=Error$/);
+});
+
+test('onApplicationBootstrap returns while the Kestra client never answers (Q1b S5)', async () => {
+  resetActivity();
+  let releaseOrchestration;
+  orchestrationHold = new Promise((resolve) => {
+    releaseOrchestration = resolve;
+  });
+  activeDb = database([
+    [
+      'cc.ensure_system_schedules',
+      [{ result: { ready: true, created: [seededEntry()] } }],
+    ],
+  ]);
+  const configuration = serviceInstance.configuration;
+  const originalDeployment = configuration.deployment;
+  const originalConcurrency = configuration.jobBatchConcurrency;
+  const originalError = console.error;
+  const messages = [];
+  configuration.deployment = {
+    phase: 3,
+    artifacts: { location: '/tmp/artifacts' },
+    services: { kestra: true, applicationDatabase: true },
+  };
+  configuration.jobBatchConcurrency = 6;
+  console.error = (message) => messages.push(String(message));
+  let hook;
+  let timer;
+  try {
+    hook = Promise.resolve(serviceInstance.onApplicationBootstrap());
+    const outcome = await Promise.race([
+      hook.then(() => 'returned'),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve('blocked'), 100);
+      }),
+    ]);
+    assert.equal(
+      outcome,
+      'returned',
+      'onApplicationBootstrap waited for the Kestra client.',
+    );
+  } finally {
+    clearTimeout(timer);
+    releaseOrchestration();
+    await hook;
+    await serviceInstance.startupSettled?.();
+    orchestrationHold = null;
+    console.error = originalError;
+    configuration.deployment = originalDeployment;
+    configuration.jobBatchConcurrency = originalConcurrency;
+  }
+  assert.equal(statements('cc.ensure_system_schedules').length, 1);
+  assert.deepEqual(
+    orchestrationCalls.map(([name]) => name),
+    ['deployJobFlows', 'putScheduleFlow', 'deployDetailExpiryFlow'],
+  );
+  assert.equal(messages.length, 0);
+});
+
+test('onApplicationBootstrap logs both Kestra faults and completes while the Kestra client rejects', async () => {
+  resetActivity();
+  orchestrationReject = true;
+  activeDb = database([
+    [
+      'cc.ensure_system_schedules',
+      [{ result: { ready: true, created: [seededEntry()] } }],
+    ],
+  ]);
+  const configuration = serviceInstance.configuration;
+  const originalDeployment = configuration.deployment;
+  const originalConcurrency = configuration.jobBatchConcurrency;
+  const originalError = console.error;
+  const messages = [];
+  configuration.deployment = {
+    phase: 3,
+    artifacts: { location: '/tmp/artifacts' },
+    services: { kestra: true, applicationDatabase: true },
+  };
+  configuration.jobBatchConcurrency = 6;
+  console.error = (message) => messages.push(String(message));
+  try {
+    await bootstrap(serviceInstance);
+  } finally {
+    console.error = originalError;
+    configuration.deployment = originalDeployment;
+    configuration.jobBatchConcurrency = originalConcurrency;
+  }
+  assert.equal(statements('cc.ensure_system_schedules').length, 1);
+  assert.deepEqual(
+    orchestrationCalls.map(([name]) => name),
+    ['deployJobFlows', 'deployDetailExpiryFlow'],
+  );
+  assert.deepEqual(messages, [
+    'System schedule ensure failed cause=ServiceUnavailableException',
+    'Detail expiry flow deploy failed cause=Error',
+  ]);
 });

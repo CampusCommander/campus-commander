@@ -35,6 +35,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
     { AuthGuard },
     { AuthService },
     { ApplicationExceptionFilter, securityHeaders },
+    { JobFileNotFoundError },
   ] = await Promise.all([
     load('api/src/app/jobs/jobs.ts'),
     load('api/src/app/devices/device-events.ts'),
@@ -47,6 +48,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
     load('api/src/app/auth/auth.guard.ts'),
     load('api/src/app/auth/auth.service.ts'),
     load('api/src/app/security.ts'),
+    load('libs/job-files/src/index.ts'),
   ]);
   const connection = (
     await migrator.query('SELECT * FROM cc.google_connection')
@@ -165,6 +167,8 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
     kind = 'device-update',
     scope = 'devices',
     status = 'completed',
+    type = null,
+    action = null,
     requestedBy,
     targetCount = 1,
     displayId = null,
@@ -180,9 +184,11 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
     const jobId = randomUUID();
     const [row] = await admin(
       `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,generation,
-        target_count,succeeded,failed,unknown,skipped,failure,correlation_id,created_at,started_at,finished_at)
+        target_count,succeeded,failed,unknown,skipped,failure,correlation_id,created_at,started_at,finished_at,
+        type,workflow,config_path,action)
       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,
-        COALESCE($16,clock_timestamp()),COALESCE($17,$16,clock_timestamp()),$18)
+        COALESCE($16,clock_timestamp()),COALESCE($17,$16,clock_timestamp()),$18,
+        $19,CASE WHEN $19::text IS NULL THEN NULL ELSE 'job_execution' END,$21,$20)
       RETURNING *`,
       [
         jobId,
@@ -203,6 +209,9 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         createdAt,
         startedAt,
         finishedAt,
+        type,
+        action,
+        type === null ? null : `${jobId}/jobConfig.json`,
       ],
     );
     return row;
@@ -1070,42 +1079,56 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
     );
 
     // IMP-2 addendum sections 7 and 9: one import job counts distinct devices in its heading and
-    // items in its progress, and the validation job names it as the one plan job.
+    // its plan jobs, and the validation job names it as the one plan job.
     await check(
-      'an import job counts devices in its heading, items in its progress, and is the one plan job',
+      'an import job counts devices in its heading, and is the one plan job of its validation job',
       async () => {
         await reset();
+        const executionId = randomUUID();
         const plan = await header({
           kind: 'device-import',
+          type: 'deviceImportValidate',
+          action: 'sync-changes',
           scope: 'rows',
           requestedBy: owner,
-          targetCount: 13,
-          status: 'running',
-          finishedAt: null,
+          targetCount: null,
+          status: 'completed',
+          startedAt: new Date(),
+          finishedAt: new Date(),
         });
+        assert.match(plan.display_id, /^IMP-/);
         await admin(
-          `INSERT INTO cc.device_import_jobs(job_id,mode,source_type,source_name,
-            source_size_bytes,rows_read,candidate_rows,proposed,rejected,plan_id,plan_revision,
-            plan_state,plan_expires_at,plan_changed_by,plan_changed_at)
-          VALUES($1,'sync-changes','csv','example.csv',100,0,0,0,0,$2,1,'executed',
-            clock_timestamp()+interval '1 hour',$3,clock_timestamp())`,
-          [plan.job_id, randomUUID(), owner],
+          `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
+            status,folder_path,started_at,finished_at,success_count,failure_count)
+          VALUES($1,$2,1,'start',$3,'completed',$4,clock_timestamp(),clock_timestamp(),0,0)`,
+          [
+            executionId,
+            plan.job_id,
+            `kestra-${executionId}`,
+            `${plan.job_id}/${executionId}`,
+          ],
         );
-        // Ten field items and three status items on twelve devices.
         const importJob = await header({
           kind: 'device-import-apply',
+          type: 'deviceImportApply',
+          action: 'apply-device-import',
           requestedBy: owner,
-          targetCount: 13,
+          targetCount: 12,
           status: 'running',
           startedAt: new Date(),
           finishedAt: null,
         });
         assert.match(importJob.display_id, /^CHG-/);
         await admin(
+          `INSERT INTO cc.import_plans(job_id,revision,state,changed_by,changed_at,apply_job_id)
+          VALUES($1,2,'executed',$2,clock_timestamp(),$3)`,
+          [plan.job_id, owner, importJob.job_id],
+        );
+        await admin(
           `INSERT INTO cc.device_update_jobs(job_id,preview_id,action,confirmed_by,
-            confirmer_permission_version,delegated_subject,device_count,import_job_id)
-          VALUES($1,NULL,'import-changes',$2,1,'admin@example.org',12,$3)`,
-          [importJob.job_id, owner, plan.job_id],
+            confirmer_permission_version,delegated_subject,device_count)
+          VALUES($1,NULL,'import-changes',$2,1,'admin@example.org',12)`,
+          [importJob.job_id, owner],
         );
         const update = await writeJob({
           requestedBy: owner,
@@ -1125,7 +1148,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           'apply-device-import',
         );
         assert.equal(listed.get(importJob.job_id).scope.deviceCount, 12);
-        assert.equal(listed.get(importJob.job_id).progress.total, 13);
+        assert.equal(listed.get(importJob.job_id).progress.total, 12);
         // Every other job keeps the item count as its heading.
         assert.equal(listed.get(update.job_id).scope.deviceCount, 5);
         const importDetail = await jobs.detail(
@@ -1134,7 +1157,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           importJob.display_id,
         );
         assert.equal(importDetail.scope.deviceCount, 12);
-        assert.equal(importDetail.progress.total, 13);
+        assert.equal(importDetail.progress.total, 12);
         assert.equal(importDetail.action, 'apply-device-import');
         const updateDetail = await jobs.detail(
           auditorSession,
@@ -1143,7 +1166,55 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         );
         assert.equal(updateDetail.scope.deviceCount, 5);
         // The validation job detail names the one import job, and its counts stay as built.
-        const planDetail = await jobs.detail(
+        const files = {
+          [`${plan.job_id}/${executionId}/results.json`]: {
+            outputs: {
+              counts: {
+                rows: 12,
+                unchanged: 0,
+                noChangeNeeded: 0,
+                proposed: 12,
+                rejected: 0,
+              },
+              refresh: { staleDevicesRead: 0, oldestObservedAt: null },
+              changes: {
+                fieldChanges: 0,
+                fieldChangeDevices: 0,
+                disable: 0,
+                reenable: 0,
+                deprovision: [],
+              },
+              warnings: 0,
+              refusal: null,
+              source: {
+                name: 'example.csv',
+                sizeBytes: 100,
+                mode: 'sync-changes',
+              },
+            },
+          },
+          [`${importJob.job_id}/jobConfig.json`]: {
+            batchSize: 1,
+            options: {},
+            data: { devices: [] },
+          },
+        };
+        const store = {
+          readJson: async (path) => {
+            if (Object.prototype.hasOwnProperty.call(files, path))
+              return files[path];
+            throw new JobFileNotFoundError();
+          },
+        };
+        const importJobs = new Jobs(
+          {
+            connection: {
+              query: (text, values) => runtime.query(text, values),
+            },
+          },
+          { store: async () => store },
+        );
+        const planDetail = await importJobs.detail(
           auditorSession,
           customer,
           plan.display_id,
@@ -1153,7 +1224,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           [[importJob.display_id, 'apply-device-import']],
         );
         assert.equal(planDetail.planJobs[0].scope.deviceCount, 12);
-        assert.equal(planDetail.planJobs[0].progress.total, 13);
+        assert.equal(planDetail.planJobs[0].progress.total, 12);
         assert.deepEqual(planDetail.executionCounts, {
           succeeded: 0,
           failed: 0,

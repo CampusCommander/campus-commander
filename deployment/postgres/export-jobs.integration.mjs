@@ -203,13 +203,6 @@ export async function qualifyExportJobs({
       assert.equal(row.status, 'accepted');
       assert.equal(row.target_count, 2);
       assert.equal(row.config_path, `${created.jobId}/jobConfig.json`);
-      // Guard G15: the new model writes one job row and no row of the two old tables.
-      const oldRows = await admin(
-        `SELECT (SELECT count(*) FROM cc.device_export_jobs WHERE job_id=$1)::integer AS details,
-          (SELECT count(*) FROM cc.device_export_targets WHERE job_id=$1)::integer AS targets`,
-        [created.jobId],
-      );
-      assert.deepEqual(oldRows[0], { details: 0, targets: 0 });
     },
   );
 
@@ -400,10 +393,6 @@ export async function qualifyExportJobs({
       const before = await snapshot();
       assert.equal(before.executions.length, 1);
       for (const [name, text] of [
-        [
-          'cc.recover_device_file_jobs',
-          'SELECT cc.recover_device_file_jobs($1)',
-        ],
         [
           'cc.recover_user_attribute_jobs',
           'SELECT cc.recover_user_attribute_jobs($1)',

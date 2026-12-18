@@ -1,8 +1,5 @@
 import { NotFoundException } from '@nestjs/common';
-import {
-  jobDetailSchema,
-  jobOperationsPageSchema,
-} from '@campus/application-contracts';
+import { jobOperationsPageSchema } from '@campus/application-contracts';
 import type {
   JobActivity,
   JobDetail,
@@ -81,12 +78,6 @@ export interface JobRouteSwitchReads {
     numbers?: readonly number[],
   ): Promise<JobOperationsPage>;
   activity(session: SessionResponse, customerId: string): Promise<JobActivity>;
-  /** The counts of one pipeline import, or null for another import (card B9b item 3). */
-  importCounts(
-    session: SessionResponse,
-    customerId: string,
-    displayId: string,
-  ): Promise<JobDetail['executionCounts']>;
 }
 
 export interface JobRouteSwitchOptions {
@@ -186,23 +177,7 @@ export class JobRouteSwitch {
       return this.reads.detail(session, customerId, displayId, query);
     if (this.executions !== undefined && this.itemJob(job))
       return this.executions.detail(session, customerId, displayId, query);
-    const answer = await this.jobs.detail(
-      session,
-      customerId,
-      displayId,
-      query,
-    );
-    // Only an executed import holds counts. A pipeline import takes them from the detail table
-    // after each linked job loads; another import keeps today's counts (item 3).
-    if (answer.executionCounts === null || executionJob(job)) return answer;
-    const counts = await this.reads.importCounts(
-      session,
-      customerId,
-      displayId,
-    );
-    return counts === null
-      ? answer
-      : jobDetailSchema.parse({ ...answer, executionCounts: counts });
+    return this.jobs.detail(session, customerId, displayId, query);
   }
 
   /**

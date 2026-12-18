@@ -195,7 +195,7 @@ test('the customers query keeps every kind and status and reads no hold', async 
   );
 });
 
-test('the tick calls none of the old file, category, or value recovery functions', async () => {
+test('the tick calls none of the old category or value recovery functions', async () => {
   const database = tickDatabase();
   const orchestration = orchestrationOf();
   const service = serviceOf({
@@ -205,7 +205,6 @@ test('the tick calls none of the old file, category, or value recovery functions
   });
   await service.tick();
   for (const name of [
-    'cc.recover_device_file_jobs',
     'cc.recover_user_schema_change_jobs',
     'cc.recover_user_attribute_jobs',
   ])
@@ -217,7 +216,7 @@ test('the tick calls none of the old file, category, or value recovery functions
   assert.deepEqual(orchestration.calls, []);
 });
 
-test('a recover call runs no old file, category, or value recovery', async () => {
+test('a recover call runs no old category or value recovery', async () => {
   const database = databaseOf([
     ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
     ['SELECT p.publication_id', () => []],
@@ -230,7 +229,6 @@ test('a recover call runs no old file, category, or value recovery', async () =>
   });
   assert.equal(await service.recover(CUSTOMER), false);
   for (const name of [
-    'cc.recover_device_file_jobs',
     'cc.recover_user_schema_change_jobs',
     'cc.recover_user_attribute_jobs',
   ])

@@ -845,7 +845,7 @@ test('the list answers a next cursor when more rows exist', async () => {
   });
 });
 
-test('the list filters both new actions and carries their blocks', async () => {
+test('the list joins no file-job tables and a typeless row carries no export or import block', async () => {
   const db = database([
     [
       'AS matching',
@@ -860,16 +860,6 @@ test('the list filters both new actions and carries their blocks', async () => {
           scope_kind: 'rows',
           status: 'completed',
           target_count: 30,
-          phase: 'report',
-          phase_done: 11,
-          phase_total: 11,
-          import_mode: 'sync-all-rows',
-          // The plan stays open in the store and expired on the read clock.
-          plan_state: 'open',
-          plan_expires_at: new Date(Date.now() - 60_000),
-          proposed: 11,
-          rejected: 0,
-          refusal: null,
         }),
         jobRow({
           kind: 'device-export',
@@ -878,10 +868,6 @@ test('the list filters both new actions and carries their blocks', async () => {
           status: 'completed',
           target_count: 48,
           succeeded: 48,
-          phase: 'prepare-download',
-          phase_done: 0,
-          phase_total: null,
-          export_purpose: 'edit',
         }),
       ],
     ],
@@ -897,26 +883,14 @@ test('the list filters both new actions and carries their blocks', async () => {
     page.jobs.map((job) => job.displayId),
     ['IMP-002', 'EXP-001'],
   );
-  assert.deepEqual(page.jobs[0].importSummary, {
-    mode: 'sync-all-rows',
-    planState: 'expired',
-    proposed: 11,
-    rejected: 0,
-    refusal: null,
-  });
-  assert.deepEqual(page.jobs[1].exportSummary, { purpose: 'edit' });
+  assert.equal(page.jobs[0].importSummary, null);
+  assert.equal(page.jobs[1].exportSummary, null);
   const [counted, countedValues] = db.calls[0];
   assert.ok(counted.includes('j.kind=ANY($4::text[])'));
   assert.deepEqual(countedValues[3], ['device-export', 'device-import']);
   const [paged, pagedValues] = db.calls[1];
-  assert.ok(
-    paged.includes('LEFT JOIN cc.device_export_jobs e ON e.job_id=j.job_id'),
-  );
-  assert.ok(
-    paged.includes('LEFT JOIN cc.device_import_jobs i ON i.job_id=j.job_id'),
-  );
-  assert.ok(paged.includes('e.purpose AS export_purpose'));
-  assert.ok(paged.includes('i.mode AS import_mode'));
+  assert.ok(!paged.includes('export_purpose'));
+  assert.ok(!paged.includes('import_mode'));
   assert.deepEqual(pagedValues[3], ['device-export', 'device-import']);
 });
 
@@ -961,217 +935,117 @@ test('the detail joins the write fields and passes empty samples to Latest activ
   assert.deepEqual(detail.latestActivity.unknown.operations, []);
 });
 
-test('the detail carries the file of a completed export', async () => {
-  const stored = jobRow({
-    kind: 'device-export',
-    display_id: 'EXP-001',
-    scope_kind: 'rows',
-    status: 'completed',
-    target_count: 48,
-    succeeded: 48,
-    phase: 'prepare-download',
-    phase_done: 0,
-    phase_total: null,
-    export_purpose: 'edit',
-    export_format: 'csv',
-    file_name: 'devices-for-editing-EXP-001.csv',
-    file_size_bytes: 7987,
-    file_row_count: 48,
-    file_column_count: 10,
-    file_expires_at: new Date('2026-11-27T15:31:00.000Z'),
-    spreadsheet_id: null,
-  });
-  const db = database([
-    [
-      'LEFT JOIN cc.device_update_jobs u',
-      (values, text) => [headerRow(text, stored)],
-    ],
-    ['WHERE job_id=$1 AND status=$2', []],
-  ]);
-  const detail = await new Jobs(db).detail(session(), 'C0123456', 'EXP-001');
-  assert.deepEqual(detail.exportFile, {
-    name: 'devices-for-editing-EXP-001.csv',
-    format: 'csv',
-    sizeBytes: 7987,
-    rows: 48,
-    columns: 10,
-    expiresAt: '2026-11-27T15:31:00.000Z',
-    sheetUrl: null,
-  });
-  assert.deepEqual(detail.exportSummary, { purpose: 'edit' });
-  assert.deepEqual(detail.phase, {
-    name: 'prepare-download',
-    done: 0,
-    total: null,
-  });
-  assert.equal(detail.importSource, null);
-  assert.equal(detail.plan, null);
-  assert.equal(detail.planJobs, null);
-  assert.equal(detail.executionCounts, null);
-});
-
-test('the detail builds a Sheet link from the stored spreadsheet ID', async () => {
-  const stored = jobRow({
-    kind: 'device-export',
-    display_id: 'EXP-002',
-    scope_kind: 'rows',
-    status: 'completed',
-    target_count: 48,
-    succeeded: 48,
-    phase: 'create-sheet',
-    phase_done: 0,
-    phase_total: null,
-    export_purpose: 'edit',
-    export_format: 'sheet',
-    file_name: 'Devices for editing EXP-002',
-    // A Sheet carries no size, no expiry, and no artifact (design section 6).
-    file_size_bytes: null,
-    file_row_count: 48,
-    file_column_count: 10,
-    file_expires_at: null,
-    spreadsheet_id: '1Abc_def-ghi',
-  });
-  const db = database([
-    [
-      'LEFT JOIN cc.device_update_jobs u',
-      (values, text) => [headerRow(text, stored)],
-    ],
-    ['WHERE job_id=$1 AND status=$2', []],
-  ]);
-  const detail = await new Jobs(db).detail(session(), 'C0123456', 'EXP-002');
-  assert.deepEqual(detail.exportFile, {
-    name: 'Devices for editing EXP-002',
-    format: 'sheet',
-    sizeBytes: null,
-    rows: 48,
-    columns: 10,
-    expiresAt: null,
-    sheetUrl: 'https://docs.google.com/spreadsheets/d/1Abc_def-ghi/edit',
-  });
-  assert.deepEqual(detail.phase, {
-    name: 'create-sheet',
-    done: 0,
-    total: null,
-  });
-  // The link comes from the stored ID alone, so the header must read both columns.
-  const [header] = db.calls;
-  assert.ok(header[0].includes('e.format AS export_format'));
-  assert.ok(header[0].includes('e.spreadsheet_id'));
-});
-
-test('the detail names the source type and the tab of each Drive source', async () => {
-  const cases = [
-    {
-      stored: {
-        source_type: 'drive-sheet',
-        source_name: 'Devices for editing',
-        source_tab_title: 'Devices',
-        source_size_bytes: 21504,
-        rows_read: 48,
-        candidate_rows: 13,
-        refusal: null,
-        refusal_text: null,
-      },
-      expected: {
-        name: 'Devices for editing',
-        sourceType: 'drive-sheet',
-        sizeBytes: 21504,
-        rowsRead: 48,
-        candidateRows: 13,
-        tabTitle: 'Devices',
-        refusalText: null,
-      },
-    },
-    {
-      stored: {
-        source_type: 'drive-csv',
-        source_name: 'devices-for-editing.csv',
-        source_tab_title: null,
-        source_size_bytes: 8020,
-        rows_read: 48,
-        candidate_rows: 13,
-        refusal: null,
-        refusal_text: null,
-      },
-      expected: {
-        name: 'devices-for-editing.csv',
-        sourceType: 'drive-csv',
-        sizeBytes: 8020,
-        rowsRead: 48,
-        candidateRows: 13,
-        tabTitle: null,
-        refusalText: null,
-      },
-    },
-    {
-      // A lost Drive read stores its sentence for state 13 (design section 7).
-      stored: {
-        source_type: 'drive-sheet',
-        source_name: 'Devices for editing',
-        source_tab_title: 'Devices',
-        source_size_bytes: 21504,
-        rows_read: 0,
-        candidate_rows: 0,
-        refusal: 'drive-source-unavailable',
-        refusal_text:
-          'Google Drive did not return the file Devices for editing.',
-      },
-      expected: {
-        name: 'Devices for editing',
-        sourceType: 'drive-sheet',
-        sizeBytes: 21504,
-        rowsRead: 0,
-        candidateRows: 0,
-        tabTitle: 'Devices',
-        refusalText:
-          'Google Drive did not return the file Devices for editing.',
-      },
-    },
-  ];
-  for (const { stored, expected } of cases) {
-    const row = jobRow({
-      kind: 'device-import',
-      display_id: 'IMP-010',
+test('a typeless export row carries no file and no Sheet link', async () => {
+  for (const stored of [
+    jobRow({
+      kind: 'device-export',
+      display_id: 'EXP-001',
       scope_kind: 'rows',
-      status: 'failed',
-      target_count: null,
-      phase: 'drive-read',
+      status: 'completed',
+      target_count: 48,
+      succeeded: 48,
+      phase: 'prepare-download',
       phase_done: 0,
       phase_total: null,
-      import_mode: 'sync-changes',
-      plan_id: null,
-      plan_revision: null,
-      plan_state: null,
-      plan_expires_at: null,
-      plan_changed_by: null,
-      plan_changed_at: null,
-      proposed: 0,
-      rejected: 0,
-      ...stored,
-    });
+      export_purpose: 'edit',
+      export_format: 'csv',
+      file_name: 'devices-for-editing-EXP-001.csv',
+      file_size_bytes: 7987,
+      file_row_count: 48,
+      file_column_count: 10,
+      file_expires_at: new Date('2026-11-27T15:31:00.000Z'),
+      spreadsheet_id: null,
+    }),
+    jobRow({
+      kind: 'device-export',
+      display_id: 'EXP-002',
+      scope_kind: 'rows',
+      status: 'completed',
+      target_count: 48,
+      succeeded: 48,
+      phase: 'create-sheet',
+      phase_done: 0,
+      phase_total: null,
+      export_purpose: 'edit',
+      export_format: 'sheet',
+      file_name: 'Devices for editing EXP-002',
+      file_size_bytes: null,
+      file_row_count: 48,
+      file_column_count: 10,
+      file_expires_at: null,
+      spreadsheet_id: '1Abc_def-ghi',
+    }),
+  ]) {
     const db = database([
       [
         'LEFT JOIN cc.device_update_jobs u',
-        (values, text) => [headerRow(text, row)],
+        (values, text) => [headerRow(text, stored)],
       ],
       ['WHERE job_id=$1 AND status=$2', []],
     ]);
-    const detail = await new Jobs(db).detail(session(), 'C0123456', 'IMP-010');
-    assert.deepEqual(
-      detail.importSource,
-      expected,
-      `${stored.source_type} carries its source block.`,
+    const detail = await new Jobs(db).detail(
+      session(),
+      'C0123456',
+      stored.display_id,
     );
     assert.equal(detail.exportFile, null);
-    assert.equal(detail.importSummary.refusal, stored.refusal);
+    assert.equal(detail.exportSummary, null);
+    assert.equal(detail.importSource, null);
+    assert.equal(detail.plan, null);
+    assert.equal(detail.planJobs, null);
+    assert.equal(detail.executionCounts, null);
     const [header] = db.calls;
-    assert.ok(header[0].includes('i.source_type'));
-    assert.ok(header[0].includes('i.source_tab_title'));
+    assert.ok(!header[0].includes('export_format'));
+    assert.ok(!header[0].includes('spreadsheet_id'));
   }
 });
 
-test('the detail carries the source and the open plan of a validation job', async () => {
-  const planId = '77777777-7777-4777-8777-777777777777';
+test('a typeless import row carries no source, no plan, and no summary', async () => {
+  const stored = jobRow({
+    kind: 'device-import',
+    display_id: 'IMP-010',
+    scope_kind: 'rows',
+    status: 'failed',
+    target_count: null,
+    phase: 'drive-read',
+    phase_done: 0,
+    phase_total: null,
+    import_mode: 'sync-changes',
+    source_type: 'drive-sheet',
+    source_name: 'Devices for editing',
+    source_tab_title: 'Devices',
+    source_size_bytes: 21504,
+    rows_read: 48,
+    candidate_rows: 13,
+    refusal: null,
+    refusal_text: null,
+    plan_id: '77777777-7777-4777-8777-777777777777',
+    plan_revision: 1,
+    plan_state: 'open',
+    plan_expires_at: new Date(Date.now() + 3_600_000),
+    plan_changed_by: null,
+    plan_changed_at: null,
+    proposed: 7,
+    rejected: 0,
+  });
+  const db = database([
+    [
+      'LEFT JOIN cc.device_update_jobs u',
+      (values, text) => [headerRow(text, stored)],
+    ],
+    ['WHERE job_id=$1 AND status=$2', []],
+  ]);
+  const detail = await new Jobs(db).detail(session(), 'C0123456', 'IMP-010');
+  assert.equal(detail.importSummary, null);
+  assert.equal(detail.importSource, null);
+  assert.equal(detail.plan, null);
+  assert.equal(detail.exportFile, null);
+  const [header] = db.calls;
+  assert.ok(!header[0].includes('i.source_type'));
+  assert.ok(!header[0].includes('i.plan_state'));
+});
+
+test('a typeless validation row carries no source and no open plan', async () => {
   const stored = jobRow({
     kind: 'device-import',
     display_id: 'IMP-001',
@@ -1190,10 +1064,9 @@ test('the detail carries the source and the open plan of a validation job', asyn
     candidate_rows: 13,
     refusal: null,
     refusal_text: null,
-    plan_id: planId,
+    plan_id: '77777777-7777-4777-8777-777777777777',
     plan_revision: 1,
     plan_state: 'open',
-    // The plan is still open on the read clock.
     plan_expires_at: new Date(Date.now() + 3_600_000),
     plan_changed_by: null,
     plan_changed_at: null,
@@ -1208,40 +1081,15 @@ test('the detail carries the source and the open plan of a validation job', asyn
     ['WHERE job_id=$1 AND status=$2', []],
   ]);
   const detail = await new Jobs(db).detail(session(), 'C0123456', 'IMP-001');
-  assert.deepEqual(detail.importSummary, {
-    mode: 'sync-changes',
-    planState: 'open',
-    proposed: 7,
-    rejected: 0,
-    refusal: null,
-  });
-  assert.deepEqual(detail.importSource, {
-    name: 'devices-for-editing-EXP-001.csv',
-    sourceType: 'csv',
-    sizeBytes: 7987,
-    rowsRead: 48,
-    candidateRows: 13,
-    tabTitle: null,
-    refusalText: null,
-  });
-  assert.equal(detail.plan.planId, planId);
-  assert.equal(detail.plan.revision, 1);
-  assert.equal(detail.plan.state, 'open');
-  assert.deepEqual(detail.plan.changedBy, null);
-  assert.equal(detail.plan.changedAt, null);
+  assert.equal(detail.importSummary, null);
+  assert.equal(detail.importSource, null);
+  assert.equal(detail.plan, null);
   assert.equal(detail.exportFile, null);
-  // An open plan holds no job and no result yet.
   assert.equal(detail.planJobs, null);
   assert.equal(detail.executionCounts, null);
-  assert.equal(
-    db.calls.some(([text]) => text.includes('FROM cc.device_import_changes c')),
-    false,
-    'An open plan reads no execution counts.',
-  );
 });
 
-test('the import detail and cancel answer carry both stored summary counts', async () => {
-  // The counts are nonzero and differ, so a missing projection reads 0 in place of each one.
+test('a typeless import detail and cancel carry no summary block and read one header each', async () => {
   const stored = jobRow({
     kind: 'device-import',
     display_id: 'IMP-008',
@@ -1278,131 +1126,63 @@ test('the import detail and cancel answer carry both stored summary counts', asy
     ['cc.request_job_cancel', [{ result: { outcome: 'requested' } }]],
   ]);
   const jobs = new Jobs(db);
-  // The detail route of design section 1.
   const detail = await jobs.detail(session(), 'C0123456', 'IMP-008');
-  assert.equal(detail.importSummary.proposed, 7);
-  assert.equal(detail.importSummary.rejected, 2);
-  // The cancel route builds its summary from the same header.
+  assert.equal(detail.importSummary, null);
+  assert.equal(detail.importSource, null);
+  assert.equal(detail.plan, null);
   const cancelled = await jobs.cancel(
     session(),
     'C0123456',
     'IMP-008',
     '55555555-5555-4555-8555-555555555555',
   );
-  assert.equal(cancelled.importSummary.proposed, 7);
-  assert.equal(cancelled.importSummary.rejected, 2);
+  assert.equal(cancelled.importSummary, null);
   const headers = db.calls.filter(([text]) =>
     text.includes('LEFT JOIN cc.device_update_jobs u'),
   );
   assert.equal(headers.length, 2, 'Detail and cancel each read one header.');
+  for (const [text] of headers) assert.ok(!text.includes('import_mode'));
 });
 
-test('the detail of an executed plan carries the one import job and the counts of state 17b', async () => {
+test('a typeless executed import row carries no plan, no jobs, and no counts', async () => {
+  const stored = jobRow({
+    kind: 'device-import',
+    display_id: 'IMP-001',
+    scope_kind: 'rows',
+    status: 'completed',
+    target_count: 13,
+    phase: 'report',
+    phase_done: 11,
+    phase_total: 11,
+    import_mode: 'sync-changes',
+    source_name: 'devices-for-editing-EXP-001.csv',
+    source_size_bytes: 7987,
+    rows_read: 48,
+    candidate_rows: 13,
+    refusal: null,
+    refusal_text: null,
+    plan_id: '77777777-7777-4777-8777-777777777777',
+    plan_revision: 2,
+    plan_state: 'executed',
+    plan_expires_at: new Date(Date.now() - 3_600_000),
+    plan_changed_by: ACTOR,
+    plan_changed_by_name: 'Review administrator',
+    plan_changed_at: new Date(Date.now() - 3_600_000),
+    proposed: 11,
+    rejected: 0,
+  });
   const db = database([
     [
       'LEFT JOIN cc.device_update_jobs u',
-      [
-        jobRow({
-          kind: 'device-import',
-          display_id: 'IMP-001',
-          scope_kind: 'rows',
-          status: 'completed',
-          target_count: 13,
-          phase: 'report',
-          phase_done: 11,
-          phase_total: 11,
-          import_mode: 'sync-changes',
-          source_name: 'devices-for-editing-EXP-001.csv',
-          source_size_bytes: 7987,
-          rows_read: 48,
-          candidate_rows: 13,
-          refusal: null,
-          refusal_text: null,
-          plan_id: '77777777-7777-4777-8777-777777777777',
-          plan_revision: 2,
-          plan_state: 'executed',
-          plan_expires_at: new Date(Date.now() - 3_600_000),
-          plan_changed_by: ACTOR,
-          plan_changed_by_name: 'Review administrator',
-          plan_changed_at: new Date(Date.now() - 3_600_000),
-          proposed: 11,
-          rejected: 0,
-        }),
-      ],
+      (values, text) => [headerRow(text, stored)],
     ],
-    [
-      'FROM cc.device_update_jobs u',
-      [
-        jobRow({
-          job_id: '88888888-8888-4888-8888-888888888881',
-          display_id: 'CHG-001',
-          kind: 'device-import-apply',
-          action: 'import-changes',
-          status: 'running',
-          target_count: 13,
-          device_count: 12,
-          succeeded: 0,
-          failed: 0,
-          finished_at: null,
-        }),
-      ],
-    ],
-    [
-      'FROM cc.device_import_changes c',
-      [
-        {
-          not_run: 3,
-          pending: 8,
-        },
-      ],
-    ],
+    ['WHERE job_id=$1 AND status=$2', []],
   ]);
   const detail = await new Jobs(db).detail(session(), 'C0123456', 'IMP-001');
-  assert.equal(detail.plan.state, 'executed');
-  assert.deepEqual(
-    detail.planJobs.map((job) => [job.displayId, job.action, job.status]),
-    [['CHG-001', 'apply-device-import', 'running']],
-  );
-  // The heading of the import job counts devices, and its progress counts items.
-  assert.equal(detail.planJobs[0].scope.deviceCount, 12);
-  assert.equal(detail.planJobs[0].progress.total, 13);
-  // Plan jobs no longer put the update job first, and they read the one import job.
-  const [[planSql]] = db.calls.filter(([text]) =>
-    text.includes('FROM cc.device_update_jobs u'),
-  );
-  assert.ok(!planSql.includes('ORDER BY CASE WHEN j.kind'));
-  assert.match(planSql, /j\.kind='device-import-apply'/);
-  assert.match(planSql, /u\.device_count/);
-  // Card B10a item 3: a linked change counts as pending, and the operation table is gone.
-  assert.deepEqual(detail.executionCounts, {
-    succeeded: 0,
-    failed: 0,
-    unknown: 0,
-    skipped: 0,
-    expired: 0,
-    cancelled: 0,
-    pending: 8,
-    notRun: 3,
-  });
-  const counts = detail.executionCounts;
-  assert.equal(
-    counts.succeeded +
-      counts.failed +
-      counts.unknown +
-      counts.skipped +
-      counts.expired +
-      counts.cancelled +
-      counts.pending +
-      counts.notRun,
-    11,
-    'The eight terms sum to the 11 changes of state 17b.',
-  );
-  const queries = db.calls.filter(([text]) =>
-    text.includes('FROM cc.device_import_changes c'),
-  );
-  assert.equal(queries.length, 1, 'One aggregate query fills the counts.');
-  for (const term of ['c.linked_job_id IS NULL', 'c.linked_job_id IS NOT NULL'])
-    assert.ok(queries[0][0].includes(term), `The aggregate counts ${term}.`);
+  assert.equal(detail.plan, null);
+  assert.equal(detail.planJobs, null);
+  assert.equal(detail.executionCounts, null);
+  assert.equal(detail.importSummary, null);
 });
 
 test('a write job of an import names its import', async () => {
@@ -5283,8 +5063,7 @@ test('a validation detail of an executed plan reads its CHG job and outcome coun
       ],
     ],
     ['FROM cc.job_execution_steps s', []],
-    ['FROM cc.import_plans ip', [applyRow]],
-    ['FROM cc.import_plans p', [{ job_id: applyJobId, display_id: 'CHG-777' }]],
+    ['j.job_id=$1 AND j.customer_id=$2', [applyRow]],
     [
       'SELECT execution_id,status FROM cc.job_executions WHERE job_id=$1',
       [{ execution_id: applyExecutionId, status: 'running' }],
