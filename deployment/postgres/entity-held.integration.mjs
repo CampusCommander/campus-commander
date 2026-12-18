@@ -195,22 +195,23 @@ export async function qualifyEntityHeld({ runtime, migrator, connect, close }) {
     await check(
       'G2: the release-step batches that ended are released and a running batch is not',
       async () => {
-        const jobId = await makeJob();
+        const jobId = await makeJob({ target: 7, batchSize: 2 });
         const executionId = await makeExecution(jobId, { status: 'running' });
         await admin(
           `INSERT INTO cc.job_execution_steps(execution_id,step_name,position,status,
             batch_count,batches_done,started_at)
-           VALUES($1,'updateEntityCache',0,'running',3,1,clock_timestamp()),
+           VALUES($1,'updateEntityCache',0,'running',4,2,clock_timestamp()),
              ($1,'verifyApiData',1,'running',1,1,clock_timestamp())`,
           [executionId],
         );
         await makeBatch(executionId, 'updateEntityCache', 0, 'succeeded', 2);
         await makeBatch(executionId, 'updateEntityCache', 1, 'failed', 2);
-        await makeBatch(executionId, 'updateEntityCache', 2, 'running', 1);
+        await makeBatch(executionId, 'updateEntityCache', 2, 'running', 2);
+        await makeBatch(executionId, 'updateEntityCache', 3, 'cancelled', 1);
         await makeBatch(executionId, 'verifyApiData', 0, 'succeeded', 2);
         const rows = await held();
         assert.equal(rows.length, 1);
-        assert.deepEqual(rows[0].released, [0, 1]);
+        assert.deepEqual(rows[0].released, [0, 1, 3]);
       },
     );
 
