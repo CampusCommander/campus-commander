@@ -2,7 +2,7 @@
 
 Status: on 2026-12-11 the owner approved this specification. Owner: "That is correct go ahead".
 He approved it with the reading of answer 4 in [section 2.5](#25-approval-2026-12-11).
-No slice of this design is built.
+Slices 1 to 12 of [section 14](#14-delivery-slices) are merged at `3c77b1d`.
 
 Code citations hold at `origin/main` `04028dc`.
 `mig/` means `deployment/postgres/migrations/`. `kestra/` means `deployment/kestra/`.
@@ -830,7 +830,7 @@ the cache step. A failed listing leaves the cached categories unchanged.
 - `updateEntityCache` adds the changed entity IDs to that row. The grid then refetches those rows, as today.
 - The Jobs page and the job page read the job, its executions, and the step and batch counts. Per-item detail comes from the batchResults files through the J17 cache.
 - No new event type exists. `job-changed` and `entity-batch` keep their contracts (`libs/application-contracts/src/lib/jobs.ts:662`, `libs/application-contracts/src/lib/entity-cache.ts:110`).
-- A scheduled job shows one row per execution on the job page. The layout needs a mockup [Q2].
+- A scheduled job shows one row per execution on the job page. The approved job schedule mockup draws the layout [Q2].
 - A running execution holds some entities [Answer 4, Approval]. The grid cell of such an entity shows the pending marker over the cached value. The marker comes from the jobConfig data and the batch state of each running execution. Section 13 holds its read path.
 
 ## 10. Authorization
@@ -877,14 +877,14 @@ The engineering rulings are engineering choices, not owner decisions.
 
 ## 13. Open items
 
-1. Schedule screens. No approved frame draws the Run now or Schedule choice or the execution list of the job page.
-   Slice 12 waits for owner-approved mockups. [Gap G28](../workflow-gaps.md#remaining-product-and-interaction-gaps) records it.
+1. Schedule screens. On 2026-12-13 the owner approved the [job schedule mockup](../ui/designs/2026-12-13-job-schedule-notes.md). His answer: "all recommended".
+   No approved frame draws the schedule start flow of user attribute updates. [Gap G28](../workflow-gaps.md#remaining-product-and-interaction-gaps) records it.
 2. Smart sync. Answer 7 places rule-based dynamic lists after v0. [Gap G29](../workflow-gaps.md#remaining-product-and-interaction-gaps) records it.
 3. Kestra spike, slice 1. Rulings Q6 and Q10 depend on it.
    It checks the `ForEach` outputs, the `Subflow` queue order, and the `LoopUntil` duration.
    It also checks the per-flow `Schedule` deploy and the `errors` branch. Q10 falls back to a scheduled poll job when the spike fails.
-4. Pending marker. Slice 10 settles how a grid read finds the entities that running executions hold.
-   No approved frame draws a pending cell over a cached value. The screen card checks the approved grid frames first.
+4. Pending marker. On 2026-12-14 the owner ruled that a pending record shows the approved [stale cell marker](../ui/designs/2026-12-12-stale-cell-marker-notes.md). Owner: "Didnt we alrady cover a pending record. It updates the "eye" icon with a refresh icon with a light yellow shimmer."
+   A grid read sets the stale flag on each row that an unfinished execution holds. Slice 10c built the flag (PR #467, `api/src/app/entity-kit/entity-held.ts`).
 
 ## 14. Delivery slices
 
@@ -907,11 +907,11 @@ Slices, not cards. Sizes: S up to 2 days, M up to 5 days, L more than 5 days.
 | 13  | Documentation: rewrite the architecture job sections and the fan-out design. Section 15 lists the parts, and their superseded notes exist. | 6               | S    | All            |
 
 Slices 6 to 9 run in parallel after slice 5.
-Slice 12 waits for the owner's mockup approval.
+The owner approved the slice 12 mockup on 2026-12-13 (section 13, item 1).
 
 ## 15. Superseded designs
 
-This design supersedes these parts where they conflict, and each document carries a note at its top.
+This design supersedes these parts where they conflict. Each document carries a note at its top. Each fan-out design part of the first table carries its own note. Slice 13 rewrote the architecture parts of the second table. Their citations name the text before the rewrite, at `3c77b1d`.
 
 | Fan-out design part         | Superseded by                                                                                                                                               |
 | --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
