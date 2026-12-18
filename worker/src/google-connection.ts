@@ -41,25 +41,11 @@ import {
   type ExportSheetAccess,
   type ExportSheetClient,
 } from './device-export-steps';
-import {
-  JobBatchRunner,
-  type JobBatchAnswer,
-  type JobBatchRequest,
-} from './job-batch-runner';
-import {
-  JobBatchReconcile,
-  type JobBatchReconcileAnswer,
-  type JobBatchReconcileRequest,
-} from './job-batch-reconcile';
-import {
-  createDeviceExportStore,
-  type DeviceArtifactStore,
-} from './device-export-store';
 import { importJobType } from './device-import-steps';
 import { importApplyJobType } from './device-import-apply-steps';
 import type { DeviceSyncDatabase } from './device-sync';
 
-/** The pooled query and one transaction, shared by the frame, the batch runner, and the import. */
+/** The pooled query and one transaction, shared by the frame and the import. */
 interface JobDatabase extends DeviceSyncDatabase {
   transaction<T>(run: (query: DeviceSyncDatabase) => Promise<T>): Promise<T>;
 }
@@ -81,7 +67,6 @@ export class GoogleWorker {
   private pool?: Pool;
   private config?: DeploymentConfig;
   private redis?: WorkerRedis;
-  private artifacts?: Promise<DeviceArtifactStore>;
   private steps?: Promise<JobStepFrame>;
 
   /** Redis for records, in-flight IDs, and events. The worker user shares the application password. */
@@ -343,30 +328,6 @@ export class GoogleWorker {
   }
 
   /**
-   * The artifact store of the export and validation handlers (design section 4, "Worker access").
-   * The worker container mounts the artifacts volume, so it imports the store module as the API
-   * does.
-   */
-  private exportStore(pool: Pool): Promise<DeviceArtifactStore> {
-    this.artifacts ??= (async () => {
-      const config = this.config;
-      if (!config) throw new Error('connection-store-unavailable');
-      return createDeviceExportStore({
-        pool,
-        location: config.artifacts.location,
-        backend:
-          config.artifacts.kind === 'shared-filesystem'
-            ? 'shared-filesystem'
-            : 'local',
-      });
-    })().catch((error: unknown) => {
-      this.artifacts = undefined;
-      throw error;
-    });
-    return this.artifacts;
-  }
-
-  /**
    * The Drive client of one Sheet export (design section 4). The worker opens the connection
    * credential that the claim carries and mints the person's one `drive.file` token itself, so no
    * API answer ever hands a token to a job.
@@ -411,48 +372,7 @@ export class GoogleWorker {
     };
   }
 
-  /**
-   * One job batch of the fan-out pipeline (addendum sections 6.1 to 6.4): the claim, the input
-   * file and the current version, the rounds, the versions, and the settlement. The runner uses
-   * the batch size of the claim settings, never the device update setting.
-   */
-  async runJobBatch(
-    input: JobBatchRequest,
-    signal: AbortSignal,
-  ): Promise<JobBatchAnswer> {
-    const { pool, cipher } = this.resources();
-    const store = await this.exportStore(pool);
-    return new JobBatchRunner(
-      this.importDatabase(pool),
-      cipher,
-      store,
-      deferredEntityCache(() => this.cache()),
-      new GoogleDeviceReader(),
-    ).run(input, signal);
-  }
-
-  /**
-   * One read-back reconcile of one settled job batch (addendum section 10.4): the verify lease,
-   * the input file and the current version, one GET per target item, the settlements of write
-   * jobs design section 5.7, and one new version.
-   */
-  async reconcileJobBatch(
-    input: JobBatchReconcileRequest,
-    signal: AbortSignal,
-  ): Promise<JobBatchReconcileAnswer> {
-    const { pool, cipher } = this.resources();
-    const store = await this.exportStore(pool);
-    return new JobBatchReconcile(
-      this.importDatabase(pool),
-      cipher,
-      store,
-      deferredEntityCache(() => this.cache()),
-      new GoogleDeviceReader(),
-    ).run(input, signal);
-  }
-
   async close() {
-    await this.artifacts?.then((store) => store.close()).catch(() => undefined);
     await Promise.all([this.pool?.end(), this.redis?.close()]);
   }
 }

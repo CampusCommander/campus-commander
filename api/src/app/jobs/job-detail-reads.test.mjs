@@ -1,19 +1,14 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { ForbiddenException, NotFoundException } from '@nestjs/common';
-import { jobBatchInputFileSchema } from '@campus/application-contracts';
 import {
   createJobFileStore,
   jobConfigPath,
   resultsPath,
 } from '@campus/job-files';
-import { JobDetailLoader } from './job-detail-loader.ts';
 import { JobDetailReads } from './job-detail-reads.ts';
-import { JobPlanner } from './job-planner.ts';
 
 const JOB = '11111111-1111-4111-8111-111111111111';
 const REQUESTER = '33333333-3333-4333-8333-333333333333';
@@ -173,518 +168,6 @@ function database(routes) {
 
 const statements = (db) => db.calls.map(([text]) => text);
 
-/** The loader over the same database. Its begin answers no changed batch, so the table is warm. */
-function loaderOf(
-  db,
-  store = {
-    reads: [],
-    openReadWithin: () => assert.fail('no file read'),
-  },
-) {
-  return new JobDetailLoader({
-    database: db,
-    transaction: (run) => run(db.connection),
-    storage: store,
-  });
-}
-
-/** The routes of a warm load: begin answers no changed batch, and finish sets the read time. */
-const warmLoaderRoutes = () => [
-  ['cc.begin_job_detail_load', []],
-  ['cc.finish_job_detail_load', [{ result: '2026-12-01T12:00:01.000Z' }]],
-];
-
-/** The job row that the service reads before it loads. */
-const pipelineRow = (overrides = {}) =>
-  headerRow('j.batch_count,j.changed_at,j.failed,j.unknown', jobRow(overrides));
-
-test('detail loads first, then answers the header with the samples of the table', async () => {
-  const failed = [
-    {
-      operation_number: 4,
-      field_position: 1,
-      device_id: 'device-4',
-      serial_number: 'SN-4',
-      outcome_reason: 'google-permission-denied',
-      google_status: 403,
-      google_reason: 'The caller lacks the permission.',
-      updated_at: new Date('2026-12-01T12:02:00.000Z'),
-    },
-  ];
-  const unknown = [
-    {
-      operation_number: 2,
-      device_id: 'device-2',
-      serial_number: 'SN-2',
-      outcome_reason: null,
-      google_status: null,
-      google_reason: null,
-      updated_at: new Date('2026-12-01T12:01:00.000Z'),
-    },
-  ];
-  const db = database([
-    ['j.batch_count,j.changed_at,j.failed,j.unknown', [pipelineRow()]],
-    ...warmLoaderRoutes(),
-    [
-      'LEFT JOIN cc.device_update_jobs u',
-      (values, text) => [headerRow(text, jobRow())],
-    ],
-    [
-      'FROM cc.job_detail_items i',
-      (values) => (values[1] === 'failed' ? failed : unknown),
-    ],
-  ]);
-  const reads = new JobDetailReads({ database: db, loader: loaderOf(db) });
-  const detail = await reads.detail(session(), CUSTOMER, 'UPD-006');
-  const order = statements(db);
-  // The visibility read and the load come before the header read.
-  assert.match(order[0], /j\.batch_count,j\.changed_at/);
-  assert.match(order[1], /cc\.begin_job_detail_load/);
-  assert.match(order[2], /cc\.finish_job_detail_load/);
-  assert.match(order[3], /LEFT JOIN cc\.device_update_jobs u/);
-  // The samples read the table, not the old operations table.
-  assert.equal(
-    order.filter((text) => text.includes('FROM cc.job_detail_items i')).length,
-    2,
-  );
-  assert.deepEqual(
-    detail.latestActivity.failed.operations.map((operation) => [
-      operation.operationId,
-      operation.deviceId,
-      operation.serialNumber,
-      operation.outcomeReason,
-      operation.googleStatus,
-    ]),
-    [['UPD-006-4', 'device-4', 'SN-4', 'google-permission-denied', 403]],
-  );
-  assert.deepEqual(detail.latestActivity.unknown.operations, [
-    {
-      operationId: 'UPD-006-2',
-      deviceId: 'device-2',
-      serialNumber: 'SN-2',
-      updatedAt: '2026-12-01T12:01:00.000Z',
-    },
-  ]);
-  // The counters come from the header, never from the samples.
-  assert.equal(detail.latestActivity.failed.count, 1);
-  assert.equal(detail.latestActivity.unknown.count, 1);
-});
-
-test('a failed status sample names its action, and a field or command sample names none', async () => {
-  const sample = (overrides) => ({
-    device_id: 'device-2',
-    serial_number: 'SN-2',
-    outcome_reason: 'google-invalid-request',
-    google_status: 400,
-    google_reason: 'The request is invalid.',
-    updated_at: new Date('2026-12-01T12:02:00.000Z'),
-    ...overrides,
-  });
-  const failed = [
-    sample({
-      operation_number: 3,
-      field_position: 0,
-      field: null,
-      requested_value: 'ACTIVE',
-    }),
-    sample({
-      operation_number: 4,
-      field_position: 1,
-      field: 'notes',
-      requested_value: 'Room 4',
-    }),
-    sample({
-      operation_number: 5,
-      field_position: 0,
-      field: null,
-      requested_value: null,
-    }),
-  ];
-  const header = jobRow({
-    kind: 'device-import-apply',
-    display_id: 'CHG-003',
-    action: 'import-changes',
-    target_count: 13,
-    device_count: 12,
-    failed: 3,
-  });
-  const db = database([
-    [
-      'j.batch_count,j.changed_at,j.failed,j.unknown',
-      [
-        pipelineRow({
-          kind: 'device-import-apply',
-          display_id: 'CHG-003',
-          action: 'import-changes',
-        }),
-      ],
-    ],
-    ...warmLoaderRoutes(),
-    [
-      'LEFT JOIN cc.device_update_jobs u',
-      (values, text) => [headerRow(text, header)],
-    ],
-    [
-      'FROM cc.job_detail_items i',
-      (values) => (values[1] === 'failed' ? failed : []),
-    ],
-  ]);
-  const reads = new JobDetailReads({ database: db, loader: loaderOf(db) });
-  const detail = await reads.detail(session(), CUSTOMER, 'CHG-003');
-  assert.deepEqual(
-    detail.latestActivity.failed.operations.map((operation) => [
-      operation.operationId,
-      operation.statusAction,
-    ]),
-    [
-      ['CHG-003-3', 'reenable'],
-      ['CHG-003-4', null],
-      ['CHG-003-5', null],
-    ],
-  );
-  // The detail heading of the import job counts devices, and its progress counts items.
-  assert.equal(detail.scope.deviceCount, 12);
-  assert.equal(detail.progress.total, 13);
-  // The samples statement reads the item type and the value that names a status action.
-  const [[sampleSql]] = db.calls.filter(([text]) =>
-    text.includes('FROM cc.job_detail_items i'),
-  );
-  assert.match(sampleSql, /i\.field/);
-  assert.match(sampleSql, /i\.requested_value/);
-});
-
-test('detail answers one header snapshot when the header moves during the load', async () => {
-  // The visibility read sees a settled count of zero. The header moves while the load runs, and
-  // the header that `Jobs.detail` reads after the load is the one snapshot of the answer.
-  const before = pipelineRow({
-    failed: 0,
-    unknown: 0,
-    changed_at: new Date('2026-12-01T12:00:00.000Z'),
-  });
-  const after = jobRow({
-    failed: 1,
-    unknown: 0,
-    changed_at: new Date('2026-12-01T12:10:00.000Z'),
-  });
-  const failed = [
-    {
-      operation_number: 4,
-      device_id: 'device-4',
-      serial_number: 'SN-4',
-      outcome_reason: 'google-permission-denied',
-      google_status: 403,
-      google_reason: 'The caller lacks the permission.',
-      updated_at: new Date('2026-12-01T12:09:00.000Z'),
-    },
-  ];
-  const db = database([
-    ['j.batch_count,j.changed_at,j.failed,j.unknown', [before]],
-    ...warmLoaderRoutes(),
-    [
-      'LEFT JOIN cc.device_update_jobs u',
-      (values, text) => [headerRow(text, after)],
-    ],
-    [
-      'FROM cc.job_detail_items i',
-      (values) => (values[1] === 'failed' ? failed : []),
-    ],
-  ]);
-  const reads = new JobDetailReads({ database: db, loader: loaderOf(db) });
-  const detail = await reads.detail(session(), CUSTOMER, 'UPD-006');
-  // The counters and the time name the header that the response carries, not the earlier read.
-  assert.equal(detail.progress.failed, 1);
-  assert.equal(detail.latestActivity.failed.count, 1);
-  assert.equal(detail.latestActivity.unknown.count, 0);
-  assert.equal(detail.latestActivity.at, '2026-12-01T12:10:00.000Z');
-  assert.equal(detail.latestActivity.failed.operations.length, 1);
-  assert.equal(
-    detail.latestActivity.failed.operations[0].operationId,
-    'UPD-006-4',
-  );
-});
-
-test('detail answers 404 for a job without a batch count and loads nothing', async () => {
-  const db = database([
-    [
-      'j.batch_count,j.changed_at,j.failed,j.unknown',
-      [pipelineRow({ batch_count: null })],
-    ],
-  ]);
-  const reads = new JobDetailReads({ database: db, loader: loaderOf(db) });
-  await assert.rejects(
-    () => reads.detail(session(), CUSTOMER, 'UPD-006'),
-    (error) => error instanceof NotFoundException,
-  );
-  assert.equal(
-    statements(db).filter((text) => text.includes('cc.begin_job_detail_load'))
-      .length,
-    0,
-  );
-});
-
-test('a caller outside the job visibility answers 404 and loads nothing', async () => {
-  const db = database([['j.batch_count,j.changed_at,j.failed,j.unknown', []]]);
-  const reads = new JobDetailReads({ database: db, loader: loaderOf(db) });
-  await assert.rejects(
-    () =>
-      reads.operations(session(), CUSTOMER, 'UPD-006', false, undefined, 100),
-    (error) => error instanceof NotFoundException,
-  );
-  assert.equal(
-    statements(db).filter((text) => text.includes('cc.begin_job_detail_load'))
-      .length,
-    0,
-  );
-});
-
-test('a refused detail table read answers forbidden', async () => {
-  const db = database([
-    ['j.batch_count,j.changed_at,j.failed,j.unknown', [pipelineRow()]],
-    ...warmLoaderRoutes(),
-    [
-      'LEFT JOIN cc.device_update_jobs u',
-      () => {
-        throw Object.assign(new Error('permission denied'), { code: '42501' });
-      },
-    ],
-  ]);
-  const reads = new JobDetailReads({ database: db, loader: loaderOf(db) });
-  await assert.rejects(
-    () => reads.detail(session(), CUSTOMER, 'UPD-006'),
-    (error) => error instanceof ForbiddenException,
-  );
-});
-
-test('operations pages by operation number and position', async () => {
-  const rows = [
-    {
-      operation_number: 4,
-      field_position: 1,
-      device_id: 'device-4',
-      serial_number: 'SN-4',
-      org_unit_path: '/Schools/A',
-      field: 'annotatedLocation',
-      baseline_value: '/Schools/A',
-      requested_value: '/Schools/B',
-      observed_value: '/Schools/B',
-      field_baseline_value: '/Schools/A',
-      field_requested_value: '/Schools/B',
-      field_observed_value: '/Schools/B',
-      status: 'succeeded',
-      outcome_reason: null,
-      google_status: 200,
-      google_reason: null,
-      verified_by: 'read-back',
-      command_id: null,
-      command_state: null,
-      command_expires_at: null,
-      command_executed_at: null,
-      updated_at: new Date('2026-12-01T12:02:00.000Z'),
-      action: 'annotated-location',
-    },
-    {
-      operation_number: 4,
-      field_position: 4,
-      device_id: 'device-4',
-      serial_number: 'SN-4',
-      org_unit_path: '/Schools/A',
-      field: 'notes',
-      baseline_value: 'old',
-      requested_value: 'new',
-      observed_value: 'new',
-      field_baseline_value: 'old',
-      field_requested_value: 'new',
-      field_observed_value: 'new',
-      status: 'succeeded',
-      outcome_reason: null,
-      google_status: 200,
-      google_reason: null,
-      verified_by: 'read-back',
-      command_id: null,
-      command_state: null,
-      command_expires_at: null,
-      command_executed_at: null,
-      updated_at: new Date('2026-12-01T12:02:00.000Z'),
-      action: 'annotated-location',
-    },
-  ];
-  const db = database([
-    ['j.batch_count,j.changed_at,j.failed,j.unknown', [pipelineRow()]],
-    ...warmLoaderRoutes(),
-    ['FROM cc.job_detail_items d', rows],
-  ]);
-  const reads = new JobDetailReads({ database: db, loader: loaderOf(db) });
-  // One row over the limit answers the cursor of the last returned row.
-  const first = await reads.operations(
-    session(),
-    CUSTOMER,
-    'UPD-006',
-    true,
-    '2:0',
-    1,
-    [4],
-  );
-  assert.equal(first.operations.length, 1);
-  assert.equal(first.operations[0].operationId, 'UPD-006-4-annotatedLocation');
-  assert.equal(first.operations[0].baselineValue, '/Schools/A');
-  assert.equal(first.operations[0].requestedValue, '/Schools/B');
-  assert.equal(first.operations[0].observedValue, '/Schools/B');
-  assert.equal(first.nextCursor, '4:1');
-  const page = db.calls.find(([text]) =>
-    text.includes('FROM cc.job_detail_items d'),
-  );
-  // Attention, the number list, the cursor, and one over the page size reach the statement.
-  assert.deepEqual(page[1].slice(4), [true, [4], 2, 0, 2]);
-});
-
-test('operations keeps the default of 100 and the limit of 1,000', async () => {
-  const db = database([
-    ['j.batch_count,j.changed_at,j.failed,j.unknown', [pipelineRow()]],
-    ...warmLoaderRoutes(),
-    ['FROM cc.job_detail_items d', []],
-  ]);
-  const reads = new JobDetailReads({ database: db, loader: loaderOf(db) });
-  await reads.operations(session(), CUSTOMER, 'UPD-006');
-  await reads.operations(
-    session(),
-    CUSTOMER,
-    'UPD-006',
-    false,
-    undefined,
-    5000,
-  );
-  const pages = db.calls
-    .filter(([text]) => text.includes('FROM cc.job_detail_items d'))
-    .map(([, values]) => values[8]);
-  assert.deepEqual(pages, [101, 1001]);
-});
-
-test('a planned import Re-enable row reads the reenable operation', async () => {
-  // The row comes from a real planImport call, so its requested value is the one that the planner
-  // writes (`STATUS_REQUEST` in job-planner.ts). A hand-written fixture could hide a mismatch
-  // between the planner and the read, as the ENABLED/ACTIVE defect did (review R1).
-  const PREVIEW = '66666666-6666-4666-8666-666666666666';
-  const files = new Map();
-  const storage = {
-    async storeJsonStreamWithin(_client, source) {
-      const chunks = [];
-      for await (const chunk of source) chunks.push(Buffer.from(chunk));
-      const bytes = Buffer.concat(chunks);
-      const artifactId = randomUUID();
-      files.set(artifactId, bytes);
-      return {
-        artifactId,
-        attemptId: randomUUID(),
-        sizeBytes: bytes.length,
-        sha256: 'b'.repeat(64),
-      };
-    },
-  };
-  const plannerDb = database([
-    ['cc.job_settings(', [{ settings: { jobBatchSize: 500 } }]],
-    [
-      'FROM cc.device_update_previews p',
-      [
-        {
-          preview_id: PREVIEW,
-          customer_id: CUSTOMER,
-          created_by: REQUESTER,
-          action: 'reenable',
-          deprovision_reason: null,
-          action_version: 1,
-          manifest_digest: 'a'.repeat(64),
-          job_id: null,
-        },
-      ],
-    ],
-    ['FROM cc.device_update_target_fields f', []],
-    [
-      'FROM cc.device_update_preview_targets t',
-      [
-        {
-          preview_id: PREVIEW,
-          ordinal: 0,
-          device_id: 'device-1',
-          serial_number: 'SN-1',
-          org_unit_path: '/Schools/A',
-          observed_value: 'DISABLED',
-          action: 'reenable',
-          deprovision_reason: null,
-        },
-      ],
-    ],
-    [
-      'cc.create_import_job_plan(',
-      [{ result: { displayId: 'CHG-001', deviceCount: 1 } }],
-    ],
-  ]);
-  const plan = await new JobPlanner(storage).planImport(
-    { query: plannerDb.connection.query },
-    {
-      customerId: CUSTOMER,
-      previewIds: [PREVIEW],
-      confirmerId: ACTOR,
-      permissionVersion: 1,
-      correlationId: '77777777-7777-4777-8777-777777777777',
-    },
-  );
-  const input = jobBatchInputFileSchema.parse(
-    JSON.parse(files.get(plan.batches[0].inputArtifactId).toString('utf8')),
-  );
-  const item = input.items[0];
-  assert.equal(item.statusAction, 'reenable');
-  assert.equal(item.requestedValue, 'ACTIVE');
-  const db = database([
-    [
-      'j.batch_count,j.changed_at,j.failed,j.unknown',
-      [
-        pipelineRow({
-          display_id: plan.displayId,
-          kind: 'device-import-apply',
-          batch_count: 1,
-        }),
-      ],
-    ],
-    ...warmLoaderRoutes(),
-    [
-      'FROM cc.job_detail_items d',
-      [
-        {
-          operation_number: item.operationNumber,
-          field_position: 0,
-          device_id: item.entityId,
-          serial_number: item.serialNumber,
-          org_unit_path: item.orgUnitPath,
-          field: null,
-          baseline_value: item.baselineValue,
-          requested_value: item.requestedValue,
-          observed_value: null,
-          field_baseline_value: null,
-          field_requested_value: null,
-          field_observed_value: null,
-          status: 'pending',
-          outcome_reason: null,
-          google_status: null,
-          google_reason: null,
-          verified_by: null,
-          command_id: null,
-          command_state: null,
-          command_expires_at: null,
-          command_executed_at: null,
-          updated_at: new Date('2026-12-01T12:02:00.000Z'),
-          action: 'import-changes',
-        },
-      ],
-    ],
-  ]);
-  const reads = new JobDetailReads({ database: db, loader: loaderOf(db) });
-  const page = await reads.operations(session(), CUSTOMER, plan.displayId);
-  assert.equal(page.operations.length, 1);
-  assert.equal(page.operations[0].operation, 'reenable');
-  assert.equal(page.operations[0].operationId, `${plan.displayId}-1`);
-  assert.equal(page.operations[0].requestedValue, 'ACTIVE');
-});
-
 test('a running pipeline job without a claim waits, and every waiting job shares one order', async () => {
   const old = jobRow({
     job_id: '66666666-6666-4666-8666-666666666666',
@@ -743,7 +226,7 @@ test('a running pipeline job without a claim waits, and every waiting job shares
     ],
     ['SELECT EXISTS(SELECT 1 FROM cc.jobs j', [{ attention: false }]],
   ]);
-  const reads = new JobDetailReads({ database: db, loader: loaderOf(db) });
+  const reads = new JobDetailReads({ database: db });
   const activity = await reads.activity(session(), CUSTOMER);
   // The claimed job is the only running job, and the run count matches its rows.
   assert.deepEqual(
@@ -772,24 +255,13 @@ test('a running pipeline job without a claim waits, and every waiting job shares
   const [runningCount] = db.calls.filter(([text]) =>
     text.includes("j.status IN ('running','awaiting-devices')"),
   );
-  assert.match(
-    runningCount[0],
-    /NOT \(j\.batch_count IS NOT NULL AND j\.started_at IS NULL\)/,
-  );
+  assert.match(runningCount[0], /j\.type IS NOT NULL AND/);
   const [waitingList] = db.calls.filter(
     ([text]) =>
       text.includes("j.status IN ('accepted','queued','held')") &&
       !text.includes('count(*)'),
   );
-  assert.match(
-    waitingList[0],
-    /OR \(j\.status='running' AND j\.batch_count IS NOT NULL AND j\.started_at IS NULL\)/,
-  );
   assert.match(waitingList[0], /ORDER BY j\.created_at ASC, j\.display_id ASC/);
-  assert.ok(
-    !waitingList[0].includes('j.batch_count IS NULL THEN'),
-    'A waiting job is never ordered by the engine that runs it.',
-  );
 });
 
 test('the activity panel attaches the export purpose in every bucket', async (t) => {
@@ -889,7 +361,6 @@ test('the activity panel attaches the export purpose in every bucket', async (t)
   ]);
   const reads = new JobDetailReads({
     database: db,
-    loader: loaderOf(db),
     location,
     store: () => createJobFileStore({ location }),
   });
@@ -1097,7 +568,7 @@ test('the activity panel counts and times a new-model row from its latest execut
   );
   assert.ok(
     runningList.includes(
-      "OR (j.type IS NOT NULL AND (CASE WHEN j.type IS NOT NULL THEN COALESCE(x.execution_status,'accepted') WHEN j.status='running' AND j.batch_count IS NOT NULL AND j.started_at IS NULL THEN 'queued' ELSE j.status END) IN ('running','awaiting-devices'))",
+      "OR (j.type IS NOT NULL AND (CASE WHEN j.type IS NOT NULL THEN COALESCE(x.execution_status,'accepted') ELSE j.status END) IN ('running','awaiting-devices'))",
     ),
     'A new-model row joins Running by the status of its latest execution.',
   );
@@ -1108,7 +579,7 @@ test('the activity panel counts and times a new-model row from its latest execut
   );
   assert.ok(
     waitingList.includes(
-      "OR (j.type IS NOT NULL AND (CASE WHEN j.type IS NOT NULL THEN COALESCE(x.execution_status,'accepted') WHEN j.status='running' AND j.batch_count IS NOT NULL AND j.started_at IS NULL THEN 'queued' ELSE j.status END) IN ('accepted','queued','held'))",
+      "OR (j.type IS NOT NULL AND (CASE WHEN j.type IS NOT NULL THEN COALESCE(x.execution_status,'accepted') ELSE j.status END) IN ('accepted','queued','held'))",
     ),
     'A new-model row joins Waiting by the status of its latest execution.',
   );

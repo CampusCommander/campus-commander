@@ -11,12 +11,6 @@ import {
   type ResolvedJobScheduleBody,
 } from '@campus/application-contracts';
 import {
-  JobPlanner,
-  type JobImportPlan,
-  type PlannerQueryClient,
-  type PlannerStagedArtifact,
-} from '../jobs/job-planner';
-import {
   JobStart,
   type JobCreation,
   type JobStartInput,
@@ -61,8 +55,9 @@ export const DEVICE_START_PORT = Symbol('device-start-port');
  * update and device action confirmations and from the import execution.
  *
  * Slice 6a adds the confirm switch: an update or status action creates a new-model job and starts
- * the generic execution workflow (scope item 9). Every other action keeps the planner path, so a
- * command confirm and an import Execute stay on the dispatcher until card 6b and slice 9.
+ * the generic execution workflow (scope item 9). A command confirm and a scheduled confirmation
+ * create their new-model job and start their workflow as well. No action uses the retired batch
+ * pipeline.
  */
 
 /**
@@ -76,17 +71,15 @@ defineJobWorkflows([
   ['deviceCommand', 'job_execution_poll'],
 ]);
 
-export interface WriteConfirmDatabase {
-  connection: PlannerQueryClient;
-  transaction<T>(run: (client: PlannerQueryClient) => Promise<T>): Promise<T>;
+export interface ConfirmQueryResult {
+  rows: Record<string, unknown>[];
 }
-
-/** The files of a plan that a rolled-back transaction leaves behind. */
-export interface WriteConfirmStorage {
-  discardStaged(descriptor: {
-    artifactId: string;
-    attemptId: string;
-  }): Promise<unknown>;
+export interface ConfirmQueryClient {
+  query(text: string, values?: unknown[]): Promise<ConfirmQueryResult>;
+}
+export interface WriteConfirmDatabase {
+  connection: ConfirmQueryClient;
+  transaction<T>(run: (client: ConfirmQueryClient) => Promise<T>): Promise<T>;
 }
 
 /** One confirmation request. The actor and the customer name the session of the route. */
@@ -108,33 +101,7 @@ export interface WriteConfirmation {
   existing: boolean;
 }
 
-/** One preview of one import confirmation, in the order of the confirmation calls. */
-export interface ImportConfirmPreview {
-  previewId: string;
-  manifestDigest: string;
-  /** The trimmed typed phrase of the action, or null for an action without a phrase. */
-  typedPhrase: string | null;
-}
-
-/**
- * The confirmation request of the one import job (IMP-2 addendum section 3). Every preview of the
- * plan confirms the one job, so the caller names its whole preview list once.
- */
-export interface ImportConfirmRequest {
-  actorId: string;
-  permissionVersion: number;
-  customerId: string;
-  previews: ImportConfirmPreview[];
-}
-
-/** The answer of one import confirmation: the one job that the planner wrote. */
-export interface ImportConfirmation {
-  plan: JobImportPlan;
-}
-
 export interface ConfirmWithinOptions {
-  /** The files staged before this call, for `discardStaged` after a rollback. */
-  staged?: PlannerStagedArtifact[];
   /**
    * The candidate job ID of this confirmation attempt. Absent keeps the derived preview job ID;
    * a retry after an orphan jobConfig file passes a later attempt (Ruling 5).
@@ -151,10 +118,6 @@ export interface ConfirmWithinOptions {
   onScheduleUploaded?: (uploaded: ScheduleUploadedFlow) => void;
 }
 
-const beginSql =
-  'SELECT cc.begin_device_write_confirm($1::uuid,$2::integer,$3::text,$4::uuid,$5::text,$6::text) AS result';
-const finishSql =
-  'SELECT cc.finish_device_write_confirm($1::uuid,$2::integer,$3::text,$4::uuid,$5::uuid) AS result';
 const beginPreviewSql =
   'SELECT cc.begin_device_preview_confirm($1::uuid,$2::integer,$3::text,$4::uuid,$5::jsonb,$6::boolean,$7::text) AS result';
 const finishPreviewSql =
@@ -229,8 +192,6 @@ function receiptOf(value: unknown): DeviceUpdateJobReceipt {
 
 export class DeviceWriteConfirm {
   private readonly database: WriteConfirmDatabase;
-  private readonly planner: JobPlanner;
-  private readonly storage: WriteConfirmStorage;
   private readonly jobStart: JobStart;
   private readonly previews: DevicePreviewFiles;
   private readonly scheduleOption?: ScheduleConfirmDeps;
@@ -240,8 +201,6 @@ export class DeviceWriteConfirm {
 
   constructor(
     database: WriteConfirmDatabase,
-    planner: JobPlanner,
-    storage: WriteConfirmStorage,
     jobStart: JobStart,
     previews: DevicePreviewFiles,
     options: {
@@ -250,8 +209,6 @@ export class DeviceWriteConfirm {
     } = {},
   ) {
     this.database = database;
-    this.planner = planner;
-    this.storage = storage;
     this.jobStart = jobStart;
     this.previews = previews;
     this.scheduleOption = options.schedule;
@@ -299,7 +256,7 @@ export class DeviceWriteConfirm {
   /**
    * The confirmation of section 3 in one transaction: the begin check, the job creation, and the
    * finish check. A refusal maps through `deviceWriteFunctionError`. A throw rolls the transaction
-   * back, and each staged file goes to `discardStaged`, as the import path does.
+   * back; a commit fault cleans up an uploaded schedule flow.
    *
    * The summary file is read before the transaction. A new-model job writes its jobConfig and
    * starts its workflow after the commit, because the row must hold no execution when either call
@@ -315,7 +272,6 @@ export class DeviceWriteConfirm {
     let confirmation: WriteConfirmation | undefined;
     let pendingLaunch: (() => Promise<void>) | undefined;
     for (let attempt = 0; confirmation === undefined; attempt += 1) {
-      const staged: PlannerStagedArtifact[] = [];
       const pending: { launch?: () => Promise<void> } = {};
       let uploaded: ScheduleUploadedFlow | undefined;
       try {
@@ -331,7 +287,6 @@ export class DeviceWriteConfirm {
             request.actorId,
           );
           return this.confirmWithin(client, request, frozen, {
-            staged,
             schedule,
             jobId: committed ?? confirmationAttemptJobId(baseJobId, attempt),
             onScheduleUploaded: (flow) => {
@@ -347,8 +302,6 @@ export class DeviceWriteConfirm {
         const retryable =
           error instanceof ConfirmationOrphanError || isJobFileExists(error);
         if (retryable && attempt + 1 < MAX_CONFIRM_ATTEMPTS) continue;
-        for (const descriptor of staged)
-          await this.storage.discardStaged(descriptor).catch(() => undefined);
         if (uploaded !== undefined)
           await discardConfirmSchedule(await this.scheduleDeps(), uploaded);
         if (error instanceof ConfirmationOrphanError)
@@ -394,7 +347,7 @@ export class DeviceWriteConfirm {
    * preview to one job (Ruling 4). An orphan jobConfig moves the retry to a new job ID (Ruling 5).
    */
   async confirmWithin(
-    client: PlannerQueryClient,
+    client: ConfirmQueryClient,
     request: WriteConfirmRequest,
     frozen: DevicePreviewSummary,
     options: ConfirmWithinOptions = {},
@@ -445,68 +398,6 @@ export class DeviceWriteConfirm {
   }
 
   /**
-   * The one confirmation of an Execute (IMP-2 addendum section 3): `cc.begin_device_write_confirm`
-   * for every preview in the order of the request, one `planImport` call, and
-   * `cc.finish_device_write_confirm` for every preview with the one job. Every begin answer must be
-   * `ready` and every finish answer must be `created`. The preview targets stay for the caller's
-   * import link, which runs before the caller's one drop. A throw rolls the transaction back, and
-   * each staged file goes to `discardStaged`, as the separate confirmation does.
-   */
-  async confirmImportWithin(
-    client: PlannerQueryClient,
-    request: ImportConfirmRequest,
-    options: ConfirmWithinOptions = {},
-  ): Promise<ImportConfirmation> {
-    if (request.previews.length < 1 || request.previews.length > 7)
-      throw new Error('The import confirmation names one to seven previews.');
-    // Step 1: every preview passes its own begin check, in the order of the request. Each preview
-    // keeps its own action, so each keeps its own permission and phrase check.
-    for (const preview of request.previews) {
-      const begun = await this.call(client, beginSql, [
-        request.actorId,
-        request.permissionVersion,
-        request.customerId,
-        preview.previewId,
-        preview.manifestDigest,
-        preview.typedPhrase,
-      ]);
-      const outcome = String(begun['outcome']);
-      if (outcome === 'ready') continue;
-      // An import preview is fresh in its Execute transaction, so a job here is a programming
-      // fault. A refusal maps through the confirmation vocabulary.
-      if (outcome === 'existing')
-        throw new Error('The import confirmation found a confirmed preview.');
-      deviceWriteFunctionError(begun);
-    }
-    // Step 2: one planner call reads every preview target and writes the one job.
-    const plan = await this.planner.planImport(
-      client,
-      {
-        customerId: request.customerId,
-        previewIds: request.previews.map((preview) => preview.previewId),
-        confirmerId: request.actorId,
-        permissionVersion: request.permissionVersion,
-        // A new correlation ID for the one job, as the separate confirmation passes one.
-        correlationId: randomUUID(),
-      },
-      { staged: options.staged },
-    );
-    // Step 3: every preview holds the one job, and each finish check answers `created`.
-    for (const preview of request.previews) {
-      const finished = await this.call(client, finishSql, [
-        request.actorId,
-        request.permissionVersion,
-        request.customerId,
-        preview.previewId,
-        plan.jobId,
-      ]);
-      if (String(finished['outcome']) !== 'created')
-        deviceWriteFunctionError(finished);
-    }
-    return { plan };
-  }
-
-  /**
    * The confirmation of slice 6a scope item 9 on the stateless preview files. One transaction holds
    * the begin check, the eligible read of the target files, `cc.create_job` with the derived job
    * ID, and the finish check. The jobConfig write and the Kestra start run after the commit through
@@ -516,7 +407,7 @@ export class DeviceWriteConfirm {
    * G13). The round size is frozen from `googleBatchLimit` at confirm time (guard G2).
    */
   private async confirmDeviceWithin(
-    client: PlannerQueryClient,
+    client: ConfirmQueryClient,
     request: WriteConfirmRequest,
     frozen: DevicePreviewSummary,
     jobId: string,
@@ -669,7 +560,7 @@ export class DeviceWriteConfirm {
   }
 
   private async call(
-    client: PlannerQueryClient,
+    client: ConfirmQueryClient,
     text: string,
     values: unknown[],
   ): Promise<Record<string, unknown>> {

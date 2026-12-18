@@ -201,10 +201,6 @@ let currentSession;
 let activeDb;
 /** The audit rows that the production authorization wrote. */
 let auditEvents;
-/** The pipeline cancel calls of the current test, and the summary they answer. */
-let pipelineCancelCalls;
-let pipelineCancelAnswer;
-let jobSummary;
 
 before(async () => {
   const [
@@ -214,9 +210,7 @@ before(async () => {
     jobsServiceModule,
     authModule,
     authzModule,
-    orchestrationModule,
     routeSwitchModule,
-    jobsModule,
     executionCancelModule,
   ] = await Promise.all([
     import('./jobs.controller.ts'),
@@ -225,9 +219,7 @@ before(async () => {
     import('./jobs.service.ts'),
     import('../auth/auth.service.ts'),
     import('../auth/authorize-action.ts'),
-    import('../orchestration/orchestration.service.ts'),
     import('./job-route-switch.ts'),
-    import('./jobs.ts'),
     import('./job-execution-cancel.ts'),
   ]);
   const { JobsController } = controllerModule;
@@ -236,27 +228,23 @@ before(async () => {
   const { JobsService } = jobsServiceModule;
   const { AuthService } = authModule;
   const { authorizeAction } = authzModule;
-  const { OrchestrationService } = orchestrationModule;
   const { JobRouteSwitch } = routeSwitchModule;
   const { JobExecutionCancel } = executionCancelModule;
-  jobSummary = jobsModule.jobSummary;
 
   // esbuild does not emit decorator metadata, so the harness names the constructor tokens.
   Reflect.defineMetadata(
     'design:paramtypes',
-    [JobsService, AuthService, OrchestrationService, JobRouteSwitch],
+    [JobsService, AuthService, JobRouteSwitch],
     JobsController,
   );
 
   auditEvents = [];
-  pipelineCancelCalls = [];
   const jobs = new JobsService({
     // The production service decides; each test names the rows that PostgreSQL answers.
     connection: {
       query: (text, values) => activeDb.connection.query(text, values),
     },
   });
-  // The pipeline services are doubles. A pipeline job must never reach today's cancel function.
   // The execution cancel is the production service: the new-model branch runs it end to end.
   const executionCancel = new JobExecutionCancel({
     database: {
@@ -269,28 +257,8 @@ before(async () => {
   const routes = new JobRouteSwitch({
     jobs,
     reads: {
-      detail: async () => {
-        throw new Error('The cancel route read a pipeline detail.');
-      },
-      operations: async () => {
-        throw new Error('The cancel route read pipeline operations.');
-      },
       activity: async () => {
         throw new Error('The cancel route read the activity panel.');
-      },
-      importCounts: async () => {
-        throw new Error('The cancel route read pipeline import counts.');
-      },
-    },
-    batchCancel: {
-      cancel: async (...args) => {
-        pipelineCancelCalls.push(args);
-        return pipelineCancelAnswer;
-      },
-    },
-    batchReconcile: {
-      reconcile: async () => {
-        throw new Error('The cancel route ran a pipeline reconcile.');
       },
     },
     executionCancel,
@@ -318,12 +286,6 @@ before(async () => {
               resource,
               correlationId,
             ),
-        },
-      },
-      {
-        provide: OrchestrationService,
-        useValue: {
-          startDeviceUpdateReconcile: async () => 'execution',
         },
       },
     ],
@@ -375,8 +337,6 @@ function arrange(db, actions) {
   activeDb = db;
   currentSession = session(actions);
   auditEvents = [];
-  pipelineCancelCalls = [];
-  pipelineCancelAnswer = jobSummary(jobRow({ batch_count: 2 }));
 }
 
 const statements = (db, needle) =>
@@ -429,33 +389,26 @@ test('the cancel route answers 200 with the summary and passes the actor and per
   assert.deepEqual(auditEvents, []);
 });
 
-test('a pipeline job cancels through the batch cancel and never calls the old function', async () => {
-  const db = cancelDatabase({ row: { batch_count: 2 } });
-  arrange(db, ['jobs:read']);
-  pipelineCancelAnswer = jobSummary(
-    jobRow({
+test('a typeless job with an old batch count cancels through the old cancel function', async () => {
+  const db = cancelDatabase({
+    row: {
       batch_count: 2,
       status: 'cancelled',
       cancelled: 3,
       finished_at: new Date('2026-10-26T12:06:01.000Z'),
       revision: 5,
       ...request,
-    }),
-  );
+    },
+  });
+  arrange(db, ['jobs:read']);
 
   const answer = await cancel();
 
   assert.equal(answer.status, 200);
   jobSummarySchema.parse(answer.body);
   assert.equal(answer.body.status, 'cancelled');
-  // The routing read chose the pipeline service, and the old cancel function ran nowhere.
-  assert.equal(statements(db, 'cc.request_job_cancel').length, 0);
-  assert.equal(pipelineCancelCalls.length, 1);
-  const [call] = pipelineCancelCalls;
-  assert.equal(call[0].identity.id, ACTOR);
-  assert.equal(call[1], CUSTOMER);
-  assert.equal(call[2], 'UPD-001');
-  assert.equal(call[3], answer.correlationId);
+  assert.equal(statements(db, 'cc.request_job_cancel').length, 1);
+  assert.equal(statements(db, 'cc.request_job_execution_cancel').length, 0);
 });
 
 test('a new-model job cancels through the execution cancel and calls no old function', async () => {
@@ -503,7 +456,6 @@ test('a new-model job cancels through the execution cancel and calls no old func
   ]);
   // No old path runs, and the SQL function writes the audit row.
   assert.equal(statements(db, 'cc.request_job_cancel').length, 0);
-  assert.equal(pipelineCancelCalls.length, 0);
   assert.deepEqual(auditEvents, []);
 });
 

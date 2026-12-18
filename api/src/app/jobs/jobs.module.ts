@@ -10,13 +10,7 @@ import { DatabaseModule } from '../database/database.module';
 import { deviceDescriptor } from '../devices/device-query';
 import { DevicesModule } from '../devices/devices.module';
 import { EntityRefresh } from '../entity-kit/entity-refresh';
-import { OrchestrationService } from '../orchestration/orchestration.service';
-import { OrchestrationModule } from '../orchestration/orchestration.module';
-import { StorageService } from '../storage/storage.service';
 import { StorageModule } from '../storage/storage.module';
-import { JobBatchCancel } from './job-batch-cancel';
-import { JobBatchReconcile } from './job-batch-reconcile';
-import { JobDetailLoader } from './job-detail-loader';
 import { JobDetailReads } from './job-detail-reads';
 import { JobExecutionCancel } from './job-execution-cancel';
 import { JobExecutionItemReads } from './job-execution-item-reads';
@@ -47,7 +41,6 @@ import { translate } from './jobs';
     DevicesModule,
     JobServiceModule,
     JobStartModule,
-    OrchestrationModule,
     StorageModule,
   ],
   controllers: [
@@ -100,33 +93,21 @@ import { translate } from './jobs';
         ),
       inject: [ConfigurationService, DatabaseService, JobScheduleReads],
     },
-    // One loader serves the pipeline reads, the reconcile, and the route switch of this module.
-    {
-      provide: JobDetailLoader,
-      useFactory: (database: DatabaseService, storage: StorageService) =>
-        new JobDetailLoader({
-          database,
-          transaction: (run) => database.transaction((client) => run(client)),
-          storage,
-        }),
-      inject: [DatabaseService, StorageService],
-    },
+    // The activity panel of the list page. It reads both models and the one export purpose store.
     {
       provide: JobDetailReads,
       useFactory: (
         database: DatabaseService,
-        loader: JobDetailLoader,
         configuration: ConfigurationService,
       ) =>
         new JobDetailReads({
           database,
-          loader,
           // The activity panel attaches the export purpose from jobConfig, so it reads the same
           // store as the JobsService factory above (review R6).
           location: configuration.deployment?.artifacts.location ?? '',
           store: (location) => createJobFileStore({ location }),
         }),
-      inject: [DatabaseService, JobDetailLoader, ConfigurationService],
+      inject: [DatabaseService, ConfigurationService],
     },
     // The item load of a new-model job (slice 10b). The store opens on first use, not at boot.
     {
@@ -185,12 +166,6 @@ import { translate } from './jobs';
       ],
     },
     {
-      provide: JobBatchCancel,
-      useFactory: (database: DatabaseService, jobs: JobsService) =>
-        new JobBatchCancel({ database, jobs }),
-      inject: [DatabaseService, JobsService],
-    },
-    {
       provide: JobExecutionCancel,
       useFactory: (database: DatabaseService, jobs: JobsService) =>
         new JobExecutionCancel({ database, jobs }),
@@ -199,44 +174,23 @@ import { translate } from './jobs';
     // The start path of the job execution pattern lives in JobStartModule, so this module and the
     // entity family modules share one provider.
     {
-      provide: JobBatchReconcile,
-      useFactory: (
-        database: DatabaseService,
-        jobs: JobsService,
-        loader: JobDetailLoader,
-        orchestration: OrchestrationService,
-      ) => new JobBatchReconcile({ database, jobs, loader, orchestration }),
-      inject: [
-        DatabaseService,
-        JobsService,
-        JobDetailLoader,
-        OrchestrationService,
-      ],
-    },
-    {
       provide: JobRouteSwitch,
       useFactory: (
         jobs: JobsService,
         reads: JobDetailReads,
-        batchCancel: JobBatchCancel,
         executionCancel: JobExecutionCancel,
-        batchReconcile: JobBatchReconcile,
         executionReads: JobExecutionItemReads,
       ) =>
         new JobRouteSwitch({
           jobs,
           reads,
-          batchCancel,
           executionCancel,
-          batchReconcile,
           executionReads,
         }),
       inject: [
         JobsService,
         JobDetailReads,
-        JobBatchCancel,
         JobExecutionCancel,
-        JobBatchReconcile,
         JobExecutionItemReads,
       ],
     },

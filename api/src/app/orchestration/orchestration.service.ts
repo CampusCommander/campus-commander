@@ -234,43 +234,6 @@ export class OrchestrationService {
   }
 
   /**
-   * Start one job batch. The flow carries identities and file references only (addendum section 5,
-   * rule J8). The dispatcher counts the batch slots, so the flow sets no concurrency limit.
-   */
-  async startJobBatch(input: {
-    customerId: string;
-    jobId: string;
-    kind: string;
-    batch: number;
-    attemptId: string;
-    inputArtifactId: string;
-    correlationId: string;
-  }): Promise<string> {
-    const values = z
-      .strictObject({
-        customerId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
-        jobId: z.uuid(),
-        kind: z.string().regex(/^[a-z][a-z-]{0,63}$/),
-        // The batch number runs from 0. The batch count is bounded by the planner.
-        batch: z.number().int().min(0).max(99_999),
-        attemptId: z.uuid(),
-        inputArtifactId: z.string().min(1).max(256),
-        correlationId: z.uuid(),
-      })
-      .parse(input);
-    await this.deployFlow('job-batch.yaml', 'job_batch');
-    return this.execute('job_batch', {
-      customerId: values.customerId,
-      jobId: values.jobId,
-      kind: values.kind,
-      batch: String(values.batch),
-      attemptId: values.attemptId,
-      inputArtifactId: values.inputArtifactId,
-      correlationId: values.correlationId,
-    });
-  }
-
-  /**
    * Start one execution of one job (design 6.2 and 6.4, slice 5 scope item 4). The batch flow
    * deploys first, so the job flow always finds its subflow. Both flows take the effective
    * "Parallel batches" setting in their concurrency fields.
@@ -329,43 +292,6 @@ export class OrchestrationService {
         cause: error,
       });
     }
-  }
-
-  async startDeviceUpdateReconcile(input: {
-    customerId: string;
-    jobId: string;
-    operationNumber: number | 'all';
-    /** The batch of a fan-out reconcile (addendum section 10.4). */
-    batch: number;
-    verifyAttempt: string;
-    correlationId: string;
-  }): Promise<string> {
-    const values = z
-      .strictObject({
-        customerId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
-        jobId: z.uuid(),
-        operationNumber: z.union([
-          z.literal('all'),
-          z.number().int().min(1).max(2147483647),
-        ]),
-        /** The batch number runs from 0. The batch count is bounded by the planner. */
-        batch: z.number().int().min(0).max(99_999),
-        verifyAttempt: z.uuid(),
-        correlationId: z.uuid(),
-      })
-      .parse(input);
-    await this.deployFlow(
-      'device-update-reconcile.yaml',
-      'device_update_reconcile',
-    );
-    return this.execute('device_update_reconcile', {
-      customerId: values.customerId,
-      jobId: values.jobId,
-      operationNumber: String(values.operationNumber),
-      verifyAttempt: values.verifyAttempt,
-      batch: String(values.batch),
-      correlationId: values.correlationId,
-    });
   }
 
   async check(correlationId: string) {

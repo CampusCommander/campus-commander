@@ -161,6 +161,7 @@ export async function loadMigrations() {
       '058-import-apply-jobs',
       '059-entity-held',
       '060-file-job-cleanup',
+      '061-batch-pipeline-cleanup',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -433,32 +434,9 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.abandon_user_attribute_start(text,uuid,uuid) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '031-job-batches')) {
-      await client.query(`GRANT INSERT, SELECT ON cc.job_audit_files TO ${role};
-        GRANT EXECUTE ON FUNCTION cc.job_settings(text,integer),
-        cc.reserve_job_batches(text,integer),
-        cc.claim_job_batch(text,uuid,integer,uuid,text),
-        cc.renew_job_batch_lease(text,uuid,integer,uuid),
-        cc.publish_job_batch_version(text,uuid,integer,uuid,integer,text,jsonb,boolean,timestamptz) TO ${role}`);
-    }
-    if (migrations.some(({ id }) => id === '032-job-planner')) {
-      await client.query(`GRANT EXECUTE ON FUNCTION
-        cc.create_job_plan(text,uuid,uuid,uuid,integer,uuid,text,integer,jsonb),
-        cc.create_import_job_plan(text,jsonb,uuid,uuid,integer,uuid,text,integer,jsonb),
-        cc.drop_confirmed_preview_targets(jsonb) TO ${role}`);
-    }
-    if (migrations.some(({ id }) => id === '033-job-batch-dispatch')) {
-      await client.query(`GRANT EXECUTE ON FUNCTION
-        cc.record_job_batch_start(text,uuid,integer,uuid,text),
-        cc.recover_job_batches(text),
-        cc.close_job_batch(text,uuid,integer,integer,text,jsonb,timestamptz) TO ${role}`);
-    }
-    if (migrations.some(({ id }) => id === '034-job-batch-runner')) {
-      await client.query(`GRANT EXECUTE ON FUNCTION
-        cc.read_job_batch_run(text,uuid,integer,uuid),
-        cc.publish_job_batch_result(text,uuid,integer,uuid,integer,text,jsonb,boolean,timestamptz,jsonb),
-        cc.release_job_batch(text,uuid,integer,uuid),
-        cc.record_job_batch_failure(text,uuid,integer,uuid,text,text),
-        cc.start_job_batch_polls(text) TO ${role}`);
+      await client.query(
+        `GRANT EXECUTE ON FUNCTION cc.job_settings(text,integer) TO ${role}`,
+      );
     }
     if (migrations.some(({ id }) => id === '035-job-settings')) {
       await client.query(`GRANT EXECUTE ON FUNCTION
@@ -467,35 +445,14 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.read_job_settings_receipt(uuid,integer,uuid) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '036-job-detail')) {
-      // The read cache of addendum section 10.1. The application role reads the detail rows and
-      // the batch rows. Only the loader functions write the detail table, so it holds no INSERT,
-      // UPDATE, or DELETE grant (section 10.2).
+      // The read cache of addendum section 10.1. The application role reads the detail rows. Only
+      // the loader functions write the detail table, so it holds no INSERT, UPDATE, or DELETE
+      // grant (section 10.2).
       await client.query(`GRANT SELECT ON cc.job_detail_items, cc.job_detail_loads,
-        cc.job_detail_reads, cc.job_batches TO ${role};
+        cc.job_detail_reads TO ${role};
         GRANT EXECUTE ON FUNCTION
-        cc.begin_job_detail_load(text,uuid),
-        cc.replace_job_detail_batch(uuid,integer,integer,text,jsonb),
         cc.finish_job_detail_load(uuid),
         cc.expire_job_details() TO ${role}`);
-    }
-    if (migrations.some(({ id }) => id === '037-job-batch-cancel-reconcile')) {
-      // The batch cancel transaction of addendum section 11 and the reconcile functions of section
-      // 10.4. The entity application stays private, because only
-      // `cc.publish_job_batch_reconcile` calls it.
-      await client.query(`GRANT EXECUTE ON FUNCTION
-        cc.request_job_batch_cancel(uuid,integer,text,text,uuid),
-        cc.claim_job_batch_verification(text,uuid,integer,integer,uuid),
-        cc.read_job_batch_verification(text,uuid,integer,uuid),
-        cc.renew_job_batch_verification(text,uuid,integer,uuid),
-        cc.publish_job_batch_reconcile(text,uuid,integer,uuid,integer,text,jsonb,jsonb) TO ${role}`);
-    }
-    if (migrations.some(({ id }) => id === '038-device-write-switch')) {
-      // The two halves of the planner confirmation of section 3. Both keep their released grant.
-      // The receipt stays private beneath its callers, as it was in 017. Only SECURITY DEFINER
-      // functions run it, so the application role takes no direct EXECUTE grant.
-      await client.query(`GRANT EXECUTE ON FUNCTION
-        cc.begin_device_write_confirm(uuid,integer,text,uuid,text,text),
-        cc.finish_device_write_confirm(uuid,integer,text,uuid,uuid) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '039-ou-scoped-access')) {
       // The hierarchy and scope reads of the access pages, the six definition tables of the save

@@ -570,25 +570,10 @@ test('a scheduled update confirmation creates one job and one schedule, writes j
   );
   const reads = fakeReads();
   const previews = await seededPreview();
-  const result = await new DeviceWriteConfirm(
-    database,
-    {
-      async planImport() {
-        throw new Error('No plan.');
-      },
-      async plan() {
-        throw new Error('No plan.');
-      },
-    },
-    {
-      async discardStaged() {
-        return true;
-      },
-    },
-    jobStart,
-    previews,
-    { schedule: { schedules, jobStart }, reads },
-  ).confirm({
+  const result = await new DeviceWriteConfirm(database, jobStart, previews, {
+    schedule: { schedules, jobStart },
+    reads,
+  }).confirm({
     actorId: actor,
     permissionVersion: 4,
     customerId: customer,
@@ -678,25 +663,10 @@ test('a scheduled confirmation without timeZone stores the customer effective zo
   );
   const previews = await seededPreview();
   const { timeZone: _omitted, ...withoutZone } = requestSchedule;
-  await new DeviceWriteConfirm(
-    database,
-    {
-      async planImport() {
-        throw new Error('No plan.');
-      },
-      async plan() {
-        throw new Error('No plan.');
-      },
-    },
-    {
-      async discardStaged() {
-        return true;
-      },
-    },
-    jobStart,
-    previews,
-    { schedule: { schedules, jobStart }, reads: fakeReads() },
-  ).confirm({
+  await new DeviceWriteConfirm(database, jobStart, previews, {
+    schedule: { schedules, jobStart },
+    reads: fakeReads(),
+  }).confirm({
     actorId: actor,
     permissionVersion: 4,
     customerId: customer,
@@ -725,25 +695,10 @@ test('a Kestra fault during a scheduled confirmation answers 503 orchestration-u
   );
   const previews = await seededPreview();
   const error = await captureError(() =>
-    new DeviceWriteConfirm(
-      database,
-      {
-        async planImport() {
-          throw new Error('No plan.');
-        },
-        async plan() {
-          throw new Error('No plan.');
-        },
-      },
-      {
-        async discardStaged() {
-          return true;
-        },
-      },
-      jobStart,
-      previews,
-      { schedule: { schedules, jobStart }, reads: fakeReads() },
-    ).confirm({
+    new DeviceWriteConfirm(database, jobStart, previews, {
+      schedule: { schedules, jobStart },
+      reads: fakeReads(),
+    }).confirm({
       actorId: actor,
       permissionVersion: 4,
       customerId: customer,
@@ -783,25 +738,10 @@ test('a jobConfig file fault during a scheduled confirmation answers 503 job-sto
   );
   const previews = await seededPreview();
   const error = await captureError(() =>
-    new DeviceWriteConfirm(
-      database,
-      {
-        async planImport() {
-          throw new Error('No plan.');
-        },
-        async plan() {
-          throw new Error('No plan.');
-        },
-      },
-      {
-        async discardStaged() {
-          return true;
-        },
-      },
-      jobStart,
-      previews,
-      { schedule: { schedules, jobStart }, reads: fakeReads() },
-    ).confirm({
+    new DeviceWriteConfirm(database, jobStart, previews, {
+      schedule: { schedules, jobStart },
+      reads: fakeReads(),
+    }).confirm({
       actorId: actor,
       permissionVersion: 4,
       customerId: customer,
@@ -843,25 +783,10 @@ test('a commit fault after a scheduled upload deletes the schedule flow once and
   );
   const previews = await seededPreview();
   const error = await captureError(() =>
-    new DeviceWriteConfirm(
-      database,
-      {
-        async planImport() {
-          throw new Error('No plan.');
-        },
-        async plan() {
-          throw new Error('No plan.');
-        },
-      },
-      {
-        async discardStaged() {
-          return true;
-        },
-      },
-      jobStart,
-      previews,
-      { schedule: { schedules, jobStart }, reads: fakeReads() },
-    ).confirm({
+    new DeviceWriteConfirm(database, jobStart, previews, {
+      schedule: { schedules, jobStart },
+      reads: fakeReads(),
+    }).confirm({
       actorId: actor,
       permissionVersion: 4,
       customerId: customer,
@@ -908,25 +833,10 @@ test('after a Kestra fault the same scheduled confirmation identity creates a ne
   );
   const previews = await seededPreview();
   const confirm = () =>
-    new DeviceWriteConfirm(
-      database,
-      {
-        async planImport() {
-          throw new Error('No plan.');
-        },
-        async plan() {
-          throw new Error('No plan.');
-        },
-      },
-      {
-        async discardStaged() {
-          return true;
-        },
-      },
-      jobStart,
-      previews,
-      { schedule: { schedules, jobStart }, reads: fakeReads() },
-    ).confirm({
+    new DeviceWriteConfirm(database, jobStart, previews, {
+      schedule: { schedules, jobStart },
+      reads: fakeReads(),
+    }).confirm({
       actorId: actor,
       permissionVersion: 4,
       customerId: customer,
@@ -1028,25 +938,10 @@ test('a scheduled Reboot confirmation retry after a Kestra fault uses a new job 
     schedule: requestSchedule,
   };
   const confirm = () =>
-    new DeviceWriteConfirm(
-      database,
-      {
-        async planImport() {
-          throw new Error('No plan.');
-        },
-        async plan() {
-          throw new Error('No plan.');
-        },
-      },
-      {
-        async discardStaged() {
-          return true;
-        },
-      },
-      jobStart,
-      previews,
-      { schedule: { schedules, jobStart }, reads: fakeReads() },
-    ).confirm(request);
+    new DeviceWriteConfirm(database, jobStart, previews, {
+      schedule: { schedules, jobStart },
+      reads: fakeReads(),
+    }).confirm(request);
   const first = await captureError(confirm);
   assert.equal(first.getStatus(), 503);
   assert.deepEqual(first.getResponse(), { error: 'orchestration-unavailable' });
@@ -1115,25 +1010,10 @@ test('a schedule SQL refusal in a scheduled confirmation maps to its 409 refusal
   );
   const previews = await seededPreview();
   const error = await captureError(() =>
-    new DeviceWriteConfirm(
-      database,
-      {
-        async planImport() {
-          throw new Error('No plan.');
-        },
-        async plan() {
-          throw new Error('No plan.');
-        },
-      },
-      {
-        async discardStaged() {
-          return true;
-        },
-      },
-      jobStart,
-      previews,
-      { schedule: { schedules, jobStart }, reads: fakeReads() },
-    ).confirm({
+    new DeviceWriteConfirm(database, jobStart, previews, {
+      schedule: { schedules, jobStart },
+      reads: fakeReads(),
+    }).confirm({
       actorId: actor,
       permissionVersion: 4,
       customerId: customer,
@@ -1184,25 +1064,10 @@ test('a repeated scheduled confirmation answers the stored job and schedule, wri
   };
   const reads = fakeReads((displayId) => scheduleAnswer(displayId));
   const previews = await seededPreview();
-  const result = await new DeviceWriteConfirm(
-    database,
-    {
-      async planImport() {
-        throw new Error('No plan.');
-      },
-      async plan() {
-        throw new Error('No plan.');
-      },
-    },
-    {
-      async discardStaged() {
-        return true;
-      },
-    },
-    jobStart,
-    previews,
-    { schedule: { schedules, jobStart }, reads },
-  ).confirm({
+  const result = await new DeviceWriteConfirm(database, jobStart, previews, {
+    schedule: { schedules, jobStart },
+    reads,
+  }).confirm({
     actorId: actor,
     permissionVersion: 4,
     customerId: customer,
@@ -1255,25 +1120,10 @@ test('a repeated scheduled update confirmation without a schedule key answers it
   };
   const reads = fakeReads((displayId) => scheduleAnswer(displayId));
   const previews = await seededPreview();
-  const result = await new DeviceWriteConfirm(
-    database,
-    {
-      async planImport() {
-        throw new Error('No plan.');
-      },
-      async plan() {
-        throw new Error('No plan.');
-      },
-    },
-    {
-      async discardStaged() {
-        return true;
-      },
-    },
-    jobStart,
-    previews,
-    { schedule: { schedules, jobStart }, reads },
-  ).confirm({
+  const result = await new DeviceWriteConfirm(database, jobStart, previews, {
+    schedule: { schedules, jobStart },
+    reads,
+  }).confirm({
     actorId: actor,
     permissionVersion: 4,
     customerId: customer,
@@ -1312,25 +1162,9 @@ test('a repeated run-now confirmation without a schedule answers no schedule key
   const jobStart = jobStartOf({ database, orchestration, store, order });
   const reads = fakeReads(() => null);
   const previews = await seededPreview();
-  const result = await new DeviceWriteConfirm(
-    database,
-    {
-      async planImport() {
-        throw new Error('No plan.');
-      },
-      async plan() {
-        throw new Error('No plan.');
-      },
-    },
-    {
-      async discardStaged() {
-        return true;
-      },
-    },
-    jobStart,
-    previews,
-    { reads },
-  ).confirm({
+  const result = await new DeviceWriteConfirm(database, jobStart, previews, {
+    reads,
+  }).confirm({
     actorId: actor,
     permissionVersion: 4,
     customerId: customer,
@@ -1392,19 +1226,6 @@ for (const action of ['annotated-location', 'reboot']) {
       const previews = await seededPreview({ action });
       const result = await new DeviceWriteConfirm(
         database,
-        {
-          async planImport() {
-            throw new Error('No plan.');
-          },
-          async plan() {
-            throw new Error('No plan.');
-          },
-        },
-        {
-          async discardStaged() {
-            return true;
-          },
-        },
         jobStart,
         previews,
         { schedule: { schedules, jobStart }, reads },

@@ -7,14 +7,12 @@ import { ConfigurationModule } from '../configuration/configuration.module';
 import { DatabaseService } from '../database/database.service';
 import { DatabaseModule } from '../database/database.module';
 import { DriveService } from '../drive/drive.service';
-import { JobPlanner } from '../jobs/job-planner';
 import { JobStartModule } from '../jobs/job-start.module';
 import { JobServiceModule } from '../jobs/job-service.module';
 import { JobStart } from '../jobs/job-start';
 import { ConfigurationService } from '../configuration/configuration.service';
 import { OrchestrationService } from '../orchestration/orchestration.service';
 import { OrchestrationModule } from '../orchestration/orchestration.module';
-import { StorageService } from '../storage/storage.service';
 import { StorageModule } from '../storage/storage.module';
 import { UserPreviewFiles } from '../users/user-preview-files';
 import { DeviceEventsService } from './device-events.service';
@@ -150,12 +148,6 @@ import { DevicesService } from './devices.service';
       useExisting: JobStart,
     },
     DeviceWriteAccessService,
-    // The planner stages the manifest and the batch input files on the confirmation transaction.
-    {
-      provide: JobPlanner,
-      useFactory: (storage: StorageService) => new JobPlanner(storage),
-      inject: [StorageService],
-    },
     // One confirmation transaction: the begin check, the confirmation switch, and the finish
     // check (card B9c, slice 6a). The switch runs its own JobStart instance, so the devices module
     // needs no import from the jobs module, as the detail reads above.
@@ -178,19 +170,10 @@ import { DevicesService } from './devices.service';
       provide: DeviceWriteConfirm,
       useFactory: (
         database: DatabaseService,
-        planner: JobPlanner,
-        storage: StorageService,
         jobStart: JobStart,
         previews: DevicePreviewFiles,
-      ) =>
-        new DeviceWriteConfirm(database, planner, storage, jobStart, previews),
-      inject: [
-        DatabaseService,
-        JobPlanner,
-        StorageService,
-        JobStart,
-        DevicePreviewFiles,
-      ],
+      ) => new DeviceWriteConfirm(database, jobStart, previews),
+      inject: [DatabaseService, JobStart, DevicePreviewFiles],
     },
     // The export and import routes run the Drive exchange of this service, and the Drive module
     // declares its controller against it.

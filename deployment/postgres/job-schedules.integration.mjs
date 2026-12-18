@@ -2320,16 +2320,6 @@ export async function qualifyJobSchedules({
           const reads = new JobScheduleReads(database);
           const confirmations = new DeviceWriteConfirm(
             database,
-            {
-              async planImport() {
-                throw new Error('No plan.');
-              },
-            },
-            {
-              async discardStaged() {
-                return true;
-              },
-            },
             jobStart,
             previews,
             { schedule: { schedules, jobStart }, reads },

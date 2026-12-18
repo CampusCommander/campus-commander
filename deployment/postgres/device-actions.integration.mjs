@@ -55,7 +55,6 @@ const load = async () => {
   const auth = await module('api/src/app/auth/auth.service.ts');
   const database = await module('api/src/app/database/database.service.ts');
   const confirm = await module('api/src/app/devices/device-write-confirm.ts');
-  const planner = await module('api/src/app/jobs/job-planner.ts');
   const start = await module('api/src/app/jobs/job-start.ts');
   const files = await module('libs/job-files/src/index.ts');
   const previewFiles = await module(
@@ -70,7 +69,6 @@ const load = async () => {
     DevicePreviewFiles: previewFiles.DevicePreviewFiles,
     UserPreviewFiles: userPreviewFiles.UserPreviewFiles,
     devicePreviewJobId: previewFiles.devicePreviewJobId,
-    JobPlanner: planner.JobPlanner,
     JobStart: start.JobStart,
     createJobFileStore: files.createJobFileStore,
     COMMAND_PREVIEW_FAMILY: actions.COMMAND_PREVIEW_FAMILY,
@@ -106,7 +104,6 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
     DevicePreviewFiles,
     UserPreviewFiles,
     devicePreviewJobId,
-    JobPlanner,
     JobStart,
     createJobFileStore,
     COMMAND_PREVIEW_FAMILY,
@@ -170,37 +167,7 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
         'utf8',
       ),
     );
-  const storePool = {
-    async connect() {
-      return {
-        query: (text, values) => runtime.query(text, values),
-        release: async () => undefined,
-      };
-    },
-    query: (text, values) => runtime.query(text, values),
-  };
-  const { createArtifactStore } = await import(
-    pathToFileURL(resolve(process.cwd(), 'deployment/storage/index.mjs')).href
-  );
-  const artifactStore = await createArtifactStore({
-    pool: storePool,
-    root: artifactDirectory,
-    backend: 'local',
-  });
   const stagings = [];
-  const plannerStorage = {
-    async storeJsonStreamWithin(client, source, maxBytes) {
-      const descriptor = await artifactStore.stageStreamWithin(
-        client,
-        { schemaVersion: 1, maxBytes },
-        source,
-      );
-      stagings.push(descriptor);
-      artifacts.add(descriptor.artifactId);
-      return descriptor;
-    },
-    discardStaged: (descriptor) => artifactStore.discardStaged(descriptor),
-  };
   const database = {
     connection: { query: (text, values) => runtime.query(text, values) },
     async transaction(run) {
@@ -236,13 +203,7 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
     ]),
     store: async (location) => createJobFileStore({ location }),
   });
-  const confirmations = new DeviceWriteConfirm(
-    database,
-    new JobPlanner(plannerStorage),
-    plannerStorage,
-    jobStart,
-    previews,
-  );
+  const confirmations = new DeviceWriteConfirm(database, jobStart, previews);
   const actions = new DeviceActions(database, cache, confirmations, {
     previews,
     jobStart,
@@ -1357,8 +1318,7 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
         // Card 6b: the confirmation writes one new-model command job, and the launch starts the
         // poll workflow after the commit. No old dispatcher batch row exists.
         const pipeline = await adminRow(
-          `SELECT j.status,j.kind,j.target_count,j.batch_count,j.type,j.workflow,
-            (SELECT count(*)::integer FROM cc.job_batches b WHERE b.job_id=j.job_id) AS batches
+          `SELECT j.status,j.kind,j.target_count,j.batch_count,j.type,j.workflow
           FROM cc.jobs j WHERE j.job_id=$1`,
           [accepted.receipt.jobId],
         );
@@ -1369,7 +1329,6 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
           batch_count: null,
           type: 'deviceCommand',
           workflow: 'job_execution_poll',
-          batches: 0,
         });
         assert.equal(executionStarts.length, 1);
         assert.equal(executionStarts[0].workflow, 'job_execution_poll');
@@ -1395,7 +1354,6 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
       [customer, generation],
     );
     await cleanup().catch(() => undefined);
-    await artifactStore.close().catch(() => undefined);
     await rm(artifactDirectory, { recursive: true, force: true });
   }
   if (failures.length)

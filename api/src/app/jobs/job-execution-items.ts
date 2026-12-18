@@ -64,7 +64,7 @@ export const JOB_EXECUTION_ITEM_READS: Readonly<
   }),
 });
 
-/** The status that a status action requests (`api/src/app/jobs/job-planner.ts` STATUS_REQUEST). */
+/** The status that a status action requests (the retired planner STATUS_REQUEST). */
 const STATUS_REQUESTS: Readonly<Record<string, string>> = Object.freeze({
   disable: 'DISABLED',
   reenable: 'ACTIVE',

@@ -3411,8 +3411,6 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             'cc.admit_device_update_job',
             'SELECT cc.admit_device_update_job($1)',
           ],
-          ['cc.recover_job_batches', 'SELECT cc.recover_job_batches($1)'],
-          ['cc.start_job_batch_polls', 'SELECT cc.start_job_batch_polls($1)'],
         ]) {
           await call(`${text} AS result`, [customerId]);
           assert.equal(
@@ -3910,7 +3908,7 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
     );
 
     await check(
-      'G5: the status filter compares the shown status of both models and counts every page',
+      'G5: the status filter reads the stored status of a typeless row and the latest execution of a typed row',
       async () => {
         const notStarted = await pipelineJob({
           status: 'running',
@@ -3930,10 +3928,10 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         );
         assert.deepEqual(
           queuedPage.jobs.map((job) => job.displayId).sort(),
-          [notStarted.displayId, queued.displayId].sort(),
-          'a not-started pipeline job and a queued execution share the filter',
+          [queued.displayId].sort(),
+          'a typeless row with an old batch count keeps its stored status',
         );
-        assert.equal(queuedPage.matching, 2);
+        assert.equal(queuedPage.matching, 1);
         const runningPage = await reads.list(
           readerOf(requester),
           customerId,
@@ -3942,11 +3940,11 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           50,
         );
         assert.deepEqual(
-          runningPage.jobs.map((job) => job.displayId),
-          [runningJob.displayId],
-          'the not-started pipeline job is not running',
+          runningPage.jobs.map((job) => job.displayId).sort(),
+          [notStarted.displayId, runningJob.displayId].sort(),
+          'the typeless row and the running execution share the running filter',
         );
-        assert.equal(runningPage.matching, 1);
+        assert.equal(runningPage.matching, 2);
       },
     );
 
@@ -4407,25 +4405,13 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         // reader. The job was requested by `requester`, and a district reader sees it.
         const controllerReader = await principal('reads-controller');
         await grantAt(controllerReader, 'jobs:read', districtScope());
-        const unusedCancel = {
-          cancel: async () => {
-            throw new Error('The R1 check calls no cancel route.');
-          },
-        };
         const routeSwitch = new JobRouteSwitch({
           jobs: service,
           reads: panel,
-          batchCancel: unusedCancel,
-          batchReconcile: {
-            reconcile: async () => {
-              throw new Error('The R1 check calls no reconcile route.');
-            },
-          },
         });
         const controller = new JobsController(
           service,
           { authorize: async () => undefined },
-          {},
           routeSwitch,
         );
         const controllerAnswer = await controller.detail(
