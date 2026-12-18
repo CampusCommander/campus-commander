@@ -9,6 +9,7 @@
       spellcheck="false"
       aria-autocomplete="list"
       [value]="inputText()"
+      [disabled]="disabled()"
       [attr.aria-expanded]="open()"
       [attr.aria-controls]="open() ? listId : null"
       [attr.aria-activedescendant]="activeId()"
@@ -31,7 +32,7 @@
   </mat-form-field>
 
   @if (open()) {
-  <div class="tz-panel">
+  <div class="tz-panel" [class.is-inline]="inline()">
     <ul class="tz-list" role="listbox" aria-label="Time zones" [id]="listId">
       @for (option of matches(); track option.id; let index = $index) {
       <li

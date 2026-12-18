@@ -142,4 +142,45 @@ describe('TimeZoneStore', () => {
     expect(request).not.toHaveBeenCalled();
     expect(store.loaded()).toBe(false);
   });
+
+  it('rereads the setting on refresh and replaces the cached default', async () => {
+    const { store, request } = setup(
+      vi
+        .fn()
+        .mockResolvedValueOnce(Response.json(zone('America/New_York', true)))
+        .mockResolvedValueOnce(
+          Response.json(zone('America/Chicago', false, 1)),
+        ),
+    );
+
+    await store.ensureLoaded();
+    expect(store.defaultZone()).toBe('America/New_York');
+    expect(store.isDefault()).toBe(true);
+
+    await store.refresh();
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(store.defaultZone()).toBe('America/Chicago');
+    expect(store.isDefault()).toBe(false);
+    expect(store.state()?.revision).toBe(1);
+    expect(store.failed()).toBe(false);
+  });
+
+  it('retries a failed read on refresh while ensureLoaded keeps its first answer', async () => {
+    const { store, request } = setup(
+      vi
+        .fn()
+        .mockResolvedValueOnce(new Response(null, { status: 503 }))
+        .mockResolvedValueOnce(Response.json(zone('America/Denver', false))),
+    );
+
+    await store.ensureLoaded();
+    expect(store.failed()).toBe(true);
+    await store.ensureLoaded();
+    expect(request).toHaveBeenCalledTimes(1);
+
+    await store.refresh();
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(store.failed()).toBe(false);
+    expect(store.defaultZone()).toBe('America/Denver');
+  });
 });

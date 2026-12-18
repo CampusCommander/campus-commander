@@ -41,8 +41,17 @@ export class TimeZoneStore {
   }
 
   ensureLoaded(): Promise<void> {
+    if (this.attempted) return this.pending ?? Promise.resolve();
+    return this.load();
+  }
+
+  /** Rereads the setting after a confirmed save or an explicit refresh of saved settings. */
+  refresh(): Promise<void> {
+    return this.load();
+  }
+
+  private load(): Promise<void> {
     if (this.pending) return this.pending;
-    if (this.attempted) return Promise.resolve();
     const identity = this.auth.session()?.identity.id ?? null;
     if (identity === null) return Promise.resolve();
     this.attempted = true;
