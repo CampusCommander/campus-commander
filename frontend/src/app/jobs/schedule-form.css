@@ -1,0 +1,205 @@
+:host {
+  display: block;
+  min-width: 0;
+}
+
+.intro {
+  margin: 0 0 var(--cc-space-lg);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.schedule-form {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+mat-form-field {
+  width: 100%;
+}
+
+.row {
+  display: grid;
+  gap: var(--cc-space-md);
+  margin-top: var(--cc-space-sm);
+  min-width: 0;
+}
+
+.row > * {
+  min-width: 0;
+}
+
+.every-row {
+  grid-template-columns: 148px;
+}
+
+.every-row mat-form-field {
+  width: 148px;
+}
+
+.every-row input[type='number'] {
+  width: 100%;
+  min-width: 0;
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+
+.every-row input[type='number']::-webkit-inner-spin-button,
+.every-row input[type='number']::-webkit-outer-spin-button {
+  margin: 0;
+  -webkit-appearance: none;
+}
+
+.time-row {
+  grid-template-columns: 124px minmax(0, 1fr);
+}
+
+.two-col {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: start;
+}
+
+.unit {
+  flex: none;
+  padding-right: var(--cc-space-lg);
+  color: var(--cc-text-secondary);
+  font-size: 14px;
+  white-space: nowrap;
+}
+
+.sub-label {
+  margin: var(--cc-space-lg) 0 0;
+  color: var(--cc-text-secondary);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+/* One segmented group Sun to Sat. A chosen day takes the selected surface and a check. */
+.days {
+  display: flex;
+  margin-top: var(--cc-space-sm);
+  border: 1px solid var(--cc-border-control);
+  border-radius: var(--cc-radius-chip);
+  overflow: hidden;
+}
+
+.day {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-width: 0;
+  height: 40px;
+  padding: 0;
+  border: 0;
+  border-left: 1px solid var(--cc-border-control);
+  background: transparent;
+  color: var(--cc-text-primary);
+  font:
+    500 13px / 20px Roboto,
+    sans-serif;
+  cursor: pointer;
+}
+
+.day:first-child {
+  border-left: 0;
+}
+
+.day.is-on {
+  background: var(--cc-surface-selected);
+  color: var(--cc-text-link);
+}
+
+.day-check {
+  font-size: 16px;
+  width: 16px;
+  height: 16px;
+}
+
+.day:focus-visible {
+  outline: 2px solid var(--cc-accent);
+  outline-offset: -2px;
+}
+
+.field-error {
+  color: var(--cc-status-error-text);
+}
+
+.day + .field-error,
+.day ~ .field-error,
+.schedule-form > .field-error {
+  margin: var(--cc-space-xs) 0 0;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.days + .field-error {
+  margin: var(--cc-space-xs) 0 0;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.sched-summary {
+  margin-top: 20px;
+  padding: var(--cc-space-md) var(--cc-space-lg);
+  border-left: 3px solid var(--cc-status-info);
+  border-radius: var(--cc-radius-control);
+  background: var(--cc-surface-selected);
+}
+
+.sched-summary .sum {
+  display: flex;
+  gap: var(--cc-space-sm);
+  font-weight: 500;
+}
+
+.sched-summary .sum .material-symbols-outlined {
+  color: var(--cc-text-link);
+  width: 20px;
+  height: 20px;
+  font-size: 20px;
+}
+
+.sched-summary .nr-label {
+  margin: 10px 0 2px;
+  color: var(--cc-text-secondary);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.sched-summary ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.sched-summary ol li {
+  padding: 2px 0;
+}
+
+.skip-note {
+  display: flex;
+  gap: var(--cc-space-sm);
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--cc-border);
+  color: var(--cc-text-primary);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.skip-note .material-symbols-outlined {
+  color: var(--cc-text-secondary);
+  width: 16px;
+  height: 16px;
+  font-size: 16px;
+}
+
+@media (max-width: 420px) {
+  .two-col {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
