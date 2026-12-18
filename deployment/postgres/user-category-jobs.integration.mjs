@@ -2232,12 +2232,11 @@ export async function qualifyUserCategoryJobs({
     );
 
     await check(
-      'B10e the application role holds the admission, the cancel, and the link, the receipt stays private, and PUBLIC holds none',
+      'B10e the application role holds the admission and the cancel, the receipt stays private, and PUBLIC holds none',
       async () => {
         const signatures = [
           'cc.admit_device_update_job(text)',
           'cc.request_job_cancel(uuid,integer,text,text,uuid)',
-          'cc.link_device_import_jobs(uuid,integer,text,uuid,uuid,jsonb,jsonb,uuid)',
         ];
         for (const signature of signatures)
           assert.equal(
@@ -2278,7 +2277,6 @@ export async function qualifyUserCategoryJobs({
                 [
                   'admit_device_update_job',
                   'request_job_cancel',
-                  'link_device_import_jobs',
                   'device_update_receipt',
                 ],
               ],

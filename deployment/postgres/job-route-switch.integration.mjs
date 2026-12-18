@@ -547,49 +547,6 @@ export async function qualifyJobRouteSwitch({
         assert.equal(await loads(job.jobId), 1);
       },
     );
-
-    await check(
-      'an import counts its changes from the detail rows of the linked pipeline job',
-      async () => {
-        await clean();
-        const job = await makeJob({ succeeded: 1, targetCount: 1 });
-        await makeBatch(job.jobId, 0, {
-          items: [item(1)],
-          results: [resultOf(1, 'succeeded')],
-        });
-        const importJob = await makeJob({
-          kind: 'device-import',
-          status: 'completed',
-          batchCount: null,
-          displayPrefix: 'IMP',
-          sequence: 'cc.job_number_imp',
-        });
-        await admin(
-          `INSERT INTO cc.device_import_changes(job_id,ordinal,source_row,device_id,change_type,
-            field,mode,current_value,new_value,linked_job_id,operation_number)
-            VALUES($1,0,2,'device-1','field','notes','replace',null,'Front desk',$2,1)`,
-          [importJob.jobId, job.jobId],
-        );
-
-        const counts = await reads.importCounts(
-          session,
-          customer,
-          importJob.display,
-        );
-
-        assert.deepEqual(counts, {
-          succeeded: 1,
-          failed: 0,
-          unknown: 0,
-          skipped: 0,
-          expired: 0,
-          cancelled: 0,
-          pending: 0,
-          notRun: 0,
-        });
-        assert.equal(await loads(job.jobId), 1);
-      },
-    );
   } finally {
     await clean();
     if (wasActive !== true)

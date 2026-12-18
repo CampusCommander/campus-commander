@@ -985,14 +985,7 @@ test('G18: validateRows writes no per-row row to PostgreSQL', async () => {
     ),
   );
   assert.equal(answer.success.length + answer.failure.length, 1);
-  const forbidden = [
-    'store_device_import_lines',
-    'device_import_jobs',
-    'device_import_changes',
-    'device_import_rejections',
-    'device_import_warnings',
-    'cc.artifacts',
-  ];
+  const forbidden = ['cc.artifacts'];
   for (const query of queries) {
     assert.match(query.sql.trim(), /^SELECT/i, query.sql);
     for (const table of forbidden)

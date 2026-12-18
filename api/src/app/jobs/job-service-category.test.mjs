@@ -80,7 +80,6 @@ test('a recovered category admission starts no flow in JobService', async () => 
   };
   const database = databaseOf([
     ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
-    ['SELECT cc.recover_device_file_jobs', () => [{ result: { failed: [] } }]],
     [
       'SELECT cc.recover_user_attribute_jobs',
       () => [{ result: { starts: [admitted] } }],
@@ -114,7 +113,6 @@ test('a tick ignores an untyped category admission and starts no flow', async ()
       () => [{ customer_id: CUSTOMER }],
     ],
     ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
-    ['SELECT cc.recover_device_file_jobs', () => [{ result: { failed: [] } }]],
     [
       'SELECT cc.recover_user_attribute_jobs',
       () => [{ result: { starts: [] } }],

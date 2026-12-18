@@ -149,14 +149,9 @@ let writeMaxBytes;
 let headers;
 let newJobs;
 let applyExecutions;
-let oldJobs;
 let serials;
 let people;
 let cancelNewResult;
-let cancelOldResult;
-let report;
-let pipelineImport;
-let reportReads;
 let driveCalls;
 let driveSource;
 let driveFails;
@@ -208,21 +203,6 @@ function answer(text, values) {
   }
   if (text.includes('cc.cancel_import_plan'))
     return { rows: [{ result: cancelNewResult }] };
-  if (text.includes('cc.cancel_device_import_plan'))
-    return { rows: [{ result: cancelOldResult }] };
-  if (text.includes('FROM cc.jobs j JOIN cc.device_import_jobs i'))
-    if (
-      text.includes(
-        'LEFT JOIN cc.application_principals p ON p.id=i.plan_changed_by',
-      )
-    ) {
-      const displayId = values[3];
-      const job = oldJobs.get(displayId);
-      if (!job || job.customerId !== values[2]) return { rows: [] };
-      return { rows: [jobRow(job)] };
-    } else {
-      return { rows: [] };
-    }
   if (
     text.includes('FROM cc.jobs j WHERE j.customer_id=$1 AND j.display_id=$2')
   ) {
@@ -243,34 +223,6 @@ function answer(text, values) {
     const person = people.get(values[0]);
     return { rows: person ? [person] : [] };
   }
-  if (text.includes('AS pipeline'))
-    return { rows: [{ pipeline: pipelineImport }] };
-  if (text.includes('count(*)::integer AS total')) {
-    if (text.includes('FROM cc.device_import_rejections'))
-      return { rows: [{ total: report.rejections.length }] };
-    if (text.includes('FROM cc.device_import_warnings'))
-      return { rows: [{ total: report.warnings.length }] };
-    return { rows: [{ total: report.changes.length }] };
-  }
-  if (text.includes('field_changes')) return { rows: [report.summary] };
-  if (text.includes('FROM cc.device_import_changes c')) {
-    if (/WHERE c\.job_id=\$\d+ AND false/.test(text)) return { rows: [] };
-    const limit = values[values.length - 2];
-    const offset = values[values.length - 1];
-    return {
-      rows: [...report.changes]
-        .sort(
-          (left, right) =>
-            left.source_row - right.source_row || left.ordinal - right.ordinal,
-        )
-        .slice(offset, offset + limit),
-    };
-  }
-  if (text.includes('string_agg(r.reason')) return { rows: report.fileRows };
-  if (text.includes('FROM cc.device_import_rejections r'))
-    return { rows: report.rejections };
-  if (text.includes('FROM cc.device_import_warnings w'))
-    return { rows: report.warnings };
   throw new Error(`The test answered no statement: ${text}`);
 }
 
@@ -357,7 +309,6 @@ let controllerModule;
 let serviceClass;
 let startClass;
 let executeClass;
-let reportReadsObject;
 
 before(async () => {
   const [
@@ -394,12 +345,6 @@ before(async () => {
 
   dir = await mkdtemp(path.join(tmpdir(), 'cc-import-'));
   activeStore = await createJobFileStore({ location: dir });
-  reportReadsObject = {
-    importReport: async (...args) => {
-      reportReads.calls.push(args);
-      return reportReads.answer;
-    },
-  };
   const jobStart = new JobStart({
     database,
     orchestration,
@@ -442,13 +387,7 @@ before(async () => {
       {
         provide: DeviceImportsService,
         useFactory: () =>
-          new DeviceImportsService(
-            database,
-            files,
-            jobStart,
-            drive,
-            reportReadsObject,
-          ),
+          new DeviceImportsService(database, files, jobStart, drive),
       },
       { provide: DeviceImportExecuteService, useValue: executeService },
       { provide: AuthService, useValue: auth },
@@ -498,7 +437,6 @@ async function reset(options = {}) {
   headers = new Map();
   newJobs = new Map();
   applyExecutions = new Map();
-  oldJobs = new Map();
   serials = new Map([
     ['dev2', 'SN-2'],
     ['dev3', 'SN-3'],
@@ -516,32 +454,6 @@ async function reset(options = {}) {
       changedAt: at().toISOString(),
     },
   };
-  cancelOldResult = {
-    outcome: 'cancelled',
-    plan: {
-      planId: '66666666-6666-4666-8666-666666666666',
-      revision: 2,
-      state: 'cancelled',
-      expiresAt: at(HOUR).toISOString(),
-      changedBy: actor,
-      changedAt: at().toISOString(),
-    },
-  };
-  report = {
-    summary: {
-      field_changes: 0,
-      field_change_devices: 0,
-      disable: 0,
-      reenable: 0,
-      deprovision: [],
-    },
-    changes: [],
-    rejections: [],
-    warnings: [],
-    fileRows: [],
-  };
-  pipelineImport = false;
-  reportReads = { calls: [], answer: null };
   driveCalls = [];
   driveSource = {
     subject: 'person@example.org',
@@ -949,84 +861,8 @@ async function seedStreamingReport() {
   return seeded;
 }
 
-const changeRow = (overrides = {}) => ({
-  source_row: 2,
-  ordinal: 1,
-  device_id: 'dev2',
-  serial_number: 'SN-2',
-  change_type: 'field',
-  field: 'notes',
-  mode: 'replace',
-  status_action: null,
-  deprovision_reason: null,
-  current_value: 'old',
-  new_value: 'new',
-  not_run_reason: null,
-  linked_display_id: null,
-  operation_number: null,
-  operation_status: null,
-  ...overrides,
-});
-
-function oldJob(overrides = {}) {
-  return {
-    customerId: customer,
-    jobId: '44444444-4444-4444-8444-444444444444',
-    status: 'completed',
-    visible: true,
-    mode: 'sync-changes',
-    sourceName: 'devices.csv',
-    sourceSizeBytes: 2048,
-    rowsRead: 1,
-    unchanged: 0,
-    noChangeNeeded: 0,
-    proposed: 1,
-    rejected: 0,
-    staleDevicesRead: 2,
-    oldestObservedAt: observedAt,
-    statusPermissions: ['disable', 'reenable', 'deprovision'],
-    plan: {
-      planId: '66666666-6666-4666-8666-666666666666',
-      revision: 1,
-      state: 'open',
-      expiresAt: at(HOUR).toISOString(),
-      changedBy: null,
-      changedAt: null,
-    },
-    ...overrides,
-  };
-}
-
-function jobRow(job) {
-  const stored = job.plan;
-  return {
-    customerId: job.customerId,
-    job_id: job.jobId,
-    display_id: 'IMP-001',
-    status: job.status,
-    mode: job.mode,
-    source_name: job.sourceName,
-    source_size_bytes: String(job.sourceSizeBytes),
-    rows_read: job.rowsRead,
-    unchanged: job.unchanged,
-    no_change_needed: job.noChangeNeeded,
-    proposed: job.proposed,
-    rejected: job.rejected,
-    stale_devices_read: job.staleDevicesRead,
-    oldest_observed_at: job.oldestObservedAt,
-    plan_id: stored?.planId ?? null,
-    plan_revision: stored?.revision ?? null,
-    plan_state: stored?.state ?? null,
-    plan_expires_at: stored?.expiresAt ?? null,
-    plan_changed_at: stored?.changedAt ?? null,
-    plan_changed_by_id: stored?.changedBy?.id ?? null,
-    plan_changed_by_name: stored?.changedBy?.displayName ?? null,
-    status_permissions: job.statusPermissions,
-    visible: job.visible,
-  };
-}
-
-async function seedOld(displayId = 'IMP-001') {
+/** A typeless import header: a job row with no execution-model type. */
+function seedTypeless(displayId = 'IMP-001') {
   headers.set(displayId, {
     customerId: customer,
     job_id: '44444444-4444-4444-8444-444444444444',
@@ -1036,7 +872,6 @@ async function seedOld(displayId = 'IMP-001') {
     status: 'completed',
     visible: true,
   });
-  oldJobs.set(displayId, oldJob());
 }
 
 // ---------------------------------------------------------------------------
@@ -1983,14 +1818,6 @@ test('G15: a new-model plan cancels to revision 2 and answers conflict and expir
     id: actor,
     displayName: 'Test person',
   });
-  assert.equal(
-    statements.some(({ text }) =>
-      text.includes('cc.cancel_device_import_plan'),
-    ),
-    false,
-    'A new-model cancel never calls the old function.',
-  );
-
   cancelNewResult = {
     outcome: 'conflict',
     plan: { ...cancelNewResult.plan, revision: 2 },
@@ -2150,11 +1977,11 @@ test('G17: revalidate names the old source path and the requester current status
   assert.deepEqual(config.options.statusPermissions, []);
 });
 
-test('G17: revalidate of an old-model job or a missing upload answers 410 source-expired', async () => {
-  await seedOld();
-  const old = await post('/api/devices/imports/IMP-001/revalidate', {});
-  assert.equal(old.status, 410);
-  assert.deepEqual(old.body, { reason: 'source-expired' });
+test('G17: revalidate of a typeless job answers 404 job-not-found and a missing upload answers 410 source-expired', async () => {
+  await seedTypeless();
+  const typeless = await post('/api/devices/imports/IMP-001/revalidate', {});
+  assert.equal(typeless.status, 404);
+  assert.deepEqual(typeless.body, { reason: 'job-not-found' });
   assert.equal(created.length, 0);
 
   await reset();
@@ -2168,50 +1995,37 @@ test('G17: revalidate of an old-model job or a missing upload answers 410 source
 // Coexistence and interim Execute
 // ---------------------------------------------------------------------------
 
-test('G20: an old-model IMP row keeps its report, rejected file, and plan cancel', async () => {
-  await seedOld();
-  report = {
-    summary: {
-      field_changes: 1,
-      field_change_devices: 1,
-      disable: 0,
-      reenable: 0,
-      deprovision: [],
-    },
-    changes: [changeRow()],
-    rejections: [],
-    warnings: [],
-    fileRows: [
-      {
-        source_row: 2,
-        template_cells: DEVICE_EDIT_TEMPLATE_HEADERS.map((_, index) =>
-          index === 0 ? 'dev1' : index === 1 ? 'SN-1' : '',
-        ),
-        reasons: 'The serial number is missing.',
-      },
-    ],
-  };
-  const answer = await request(
+test('G5: a typeless import row answers 404 job-not-found on the report, the rejected download, the plan cancel, and the revalidate', async () => {
+  await seedTypeless();
+  const reportAnswer = await request(
     '/api/devices/imports/IMP-001/report?view=proposed',
   );
-  assert.equal(answer.status, 200, JSON.stringify(answer.body));
-  assert.equal(answer.body.lines.length, 1);
-  assert.equal(answer.body.lines[0].serialNumber, 'SN-2');
-  assert.equal(answer.body.plan.state, 'open');
+  assert.equal(reportAnswer.status, 404);
+  assert.deepEqual(reportAnswer.body, { reason: 'job-not-found' });
+  assert.equal(
+    statements.some(({ text }) => /FROM cc\.jobs j\s+JOIN cc\./.test(text)),
+    false,
+    'A typeless report reads no old-model detail join.',
+  );
 
   const file = await request('/api/devices/imports/IMP-001/rejected');
-  assert.equal(file.status, 200);
-  assert.match(file.body, /The serial number is missing\./);
+  assert.equal(file.status, 404);
+  assert.deepEqual(file.body, { reason: 'job-not-found' });
 
   const cancel = await post('/api/devices/imports/IMP-001/cancel', {
     planId: '66666666-6666-4666-8666-666666666666',
     planRevision: 1,
   });
-  assert.equal(cancel.status, 201, JSON.stringify(cancel.body));
-  assert.equal(cancel.body.plan.state, 'cancelled');
+  assert.equal(cancel.status, 404);
+  assert.deepEqual(cancel.body, { reason: 'job-not-found' });
+
+  const revalidate = await post('/api/devices/imports/IMP-001/revalidate', {});
+  assert.equal(revalidate.status, 404);
+  assert.deepEqual(revalidate.body, { reason: 'job-not-found' });
   assert.equal(
-    statements.some(({ text }) => text.includes('cc.cancel_import_plan')),
+    statements.some(({ text }) => text.includes('cancel_import_plan')),
     false,
+    'A typeless row reaches no plan function.',
   );
 });
 
@@ -2306,9 +2120,9 @@ function serialQueries(jobId) {
   );
 }
 
-test('G13: the new-model report equals the old-model report for the same file', async () => {
+test('G13: the new-model report pins the counts, refresh, change summary, and all four views', async () => {
   const expiresAt = at(HOUR).toISOString();
-  const sharedPlan = {
+  const plan = {
     planId: '66666666-6666-4666-8666-666666666666',
     revision: 1,
     state: 'open',
@@ -2317,111 +2131,136 @@ test('G13: the new-model report equals the old-model report for the same file', 
     changedAt: null,
   };
   await seedCompleted({
-    planValue: { ...sharedPlan, changedByDisplayName: null },
+    planValue: { ...plan, changedByDisplayName: null },
   });
-  await seedOld();
-  oldJobs.set(
-    'IMP-001',
-    oldJob({
-      rowsRead: 4,
+  const base = {
+    column: null,
+    submittedValue: null,
+    reason: null,
+    notRun: null,
+    jobDisplayId: null,
+    operationNumber: null,
+    outcome: null,
+  };
+  const expected = {
+    proposed: {
+      total: 2,
+      lines: [
+        {
+          ...base,
+          row: 2,
+          deviceId: 'dev2',
+          serialNumber: 'SN-2',
+          change: {
+            type: 'field',
+            field: 'notes',
+            operation: 'replace',
+            currentValue: 'old',
+            newValue: 'new',
+          },
+        },
+        {
+          ...base,
+          row: 3,
+          deviceId: 'dev3',
+          serialNumber: 'SN-3',
+          change: {
+            type: 'status',
+            action: 'disable',
+            reason: null,
+            currentValue: 'ACTIVE',
+            newValue: 'DISABLED',
+          },
+        },
+      ],
+    },
+    failed: { total: 0, lines: [] },
+    rejected: {
+      total: 3,
+      lines: [
+        {
+          ...base,
+          row: 4,
+          deviceId: 'bad-4',
+          serialNumber: 'SN-4',
+          change: null,
+          column: 'Device ID',
+          submittedValue: 'bad-4',
+          reason: 'Device ID must identify one device.',
+        },
+        {
+          ...base,
+          row: 4,
+          deviceId: 'bad-4',
+          serialNumber: 'SN-4',
+          change: null,
+          column: 'Device ID',
+          submittedValue: 'bad-4',
+          reason: 'The Device ID is unknown.',
+        },
+        {
+          ...base,
+          row: 5,
+          deviceId: 'dev5',
+          serialNumber: 'SN-5',
+          change: null,
+          column: 'Model',
+          submittedValue: 'X',
+          reason: 'The model is unknown.',
+        },
+      ],
+    },
+    warnings: {
+      total: 2,
+      lines: [
+        {
+          ...base,
+          row: null,
+          deviceId: null,
+          serialNumber: null,
+          change: null,
+          reason: 'A header column was ignored.',
+        },
+        {
+          ...base,
+          row: 3,
+          deviceId: 'dev3',
+          serialNumber: null,
+          change: null,
+          reason: 'A change was ignored.',
+        },
+      ],
+    },
+  };
+  for (const view of ['proposed', 'failed', 'rejected', 'warnings']) {
+    const answer = await request(
+      `/api/devices/imports/IMP-500/report?view=${view}`,
+    );
+    assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    assert.equal(answer.body.view, view);
+    assert.equal(answer.body.page, 0);
+    assert.equal(answer.body.pageCount, 1);
+    assert.equal(answer.body.total, expected[view].total);
+    assert.deepEqual(answer.body.lines, expected[view].lines, view);
+    assert.deepEqual(answer.body.counts, {
+      rows: 4,
       unchanged: 1,
       noChangeNeeded: 0,
       proposed: 2,
       rejected: 1,
+    });
+    assert.deepEqual(answer.body.refresh, {
       staleDevicesRead: 2,
       oldestObservedAt: observedAt,
-      plan: sharedPlan,
-    }),
-  );
-  report = {
-    summary: {
-      field_changes: 1,
-      field_change_devices: 1,
+    });
+    assert.deepEqual(answer.body.changes, {
+      fieldChanges: 1,
+      fieldChangeDevices: 1,
       disable: 1,
       reenable: 0,
       deprovision: [],
-    },
-    changes: [
-      changeRow({
-        source_row: 2,
-        ordinal: 1,
-        device_id: 'dev2',
-        serial_number: 'SN-2',
-      }),
-      changeRow({
-        source_row: 3,
-        ordinal: 1,
-        device_id: 'dev3',
-        serial_number: 'SN-3',
-        change_type: 'status',
-        field: null,
-        mode: null,
-        status_action: 'disable',
-        current_value: 'ACTIVE',
-        new_value: 'DISABLED',
-      }),
-    ],
-    rejections: [
-      {
-        source_row: 4,
-        device_id: 'bad-4',
-        column_name: 'Device ID',
-        submitted_value: 'bad-4',
-        reason: 'Device ID must identify one device.',
-        serial_number: 'SN-4',
-      },
-      {
-        source_row: 4,
-        device_id: 'bad-4',
-        column_name: 'Device ID',
-        submitted_value: 'bad-4',
-        reason: 'The Device ID is unknown.',
-        serial_number: 'SN-4',
-      },
-      {
-        source_row: 5,
-        device_id: 'dev5',
-        column_name: 'Model',
-        submitted_value: 'X',
-        reason: 'The model is unknown.',
-        serial_number: 'SN-5',
-      },
-    ],
-    warnings: [
-      {
-        source_row: null,
-        device_id: null,
-        warning: 'A header column was ignored.',
-      },
-      { source_row: 3, device_id: 'dev3', warning: 'A change was ignored.' },
-    ],
-    fileRows: [],
-  };
-  for (const view of ['proposed', 'failed', 'rejected', 'warnings']) {
-    const oldAnswer = await request(
-      `/api/devices/imports/IMP-001/report?view=${view}`,
-    );
-    const newAnswer = await request(
-      `/api/devices/imports/IMP-500/report?view=${view}`,
-    );
-    assert.equal(oldAnswer.status, 200, JSON.stringify(oldAnswer.body));
-    assert.equal(newAnswer.status, 200, JSON.stringify(newAnswer.body));
-    for (const key of [
-      'view',
-      'page',
-      'pageCount',
-      'counts',
-      'refresh',
-      'changes',
-      'lines',
-      'total',
-      'plan',
-    ])
-      assert.deepEqual(
-        newAnswer.body[key],
-        oldAnswer.body[key],
-        `${view} ${key} differs between the paths`,
-      );
+    });
+    assert.deepEqual(answer.body.plan, plan);
   }
 });
 
