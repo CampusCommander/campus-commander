@@ -160,6 +160,7 @@ export async function loadMigrations() {
       '057-job-schedule-reads',
       '058-import-apply-jobs',
       '059-entity-held',
+      '060-file-job-cleanup',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -329,27 +330,8 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.read_device_update_preview_manifest(uuid,integer,text,uuid) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '017-device-file-jobs')) {
-      await client.query(`GRANT SELECT ON cc.device_export_jobs, cc.device_export_targets,
-        cc.device_import_jobs, cc.device_import_changes, cc.device_import_rejections,
-        cc.device_import_warnings TO ${role};
-        GRANT EXECUTE ON FUNCTION
-        cc.cancel_device_import_plan(uuid,integer,text,uuid,uuid,integer),
-        cc.lock_device_import_plan(uuid,integer,text,uuid,uuid,integer),
-        cc.mark_device_import_changes(uuid,integer,text,uuid,uuid,jsonb,jsonb),
-        cc.link_device_import_jobs(uuid,integer,text,uuid,uuid,jsonb,jsonb,uuid),
-        cc.create_device_export_job(uuid,integer,text,text,text,text,text,text[],jsonb,uuid,text),
-        cc.device_export_credential(uuid,integer,text,integer),
-        cc.create_device_import_job(uuid,integer,text,text,text,text,bigint,text[],uuid,text,text,integer,text,text),
-        cc.claim_device_export_job(text,uuid,uuid),
-        cc.claim_device_import_job(text,uuid,uuid),
-        cc.renew_device_export_job(text,uuid,uuid,text,integer,integer),
-        cc.renew_device_import_job(text,uuid,uuid,integer,text,integer,integer),
-        cc.store_device_import_lines(text,uuid,uuid,integer,jsonb),
-        cc.store_device_import_source(text,uuid,uuid,integer,text,bigint),
-        cc.start_device_export_sheet(text,uuid,uuid),
-        cc.finish_device_export_job(text,uuid,uuid,jsonb,text),
-        cc.finish_device_import_job(text,uuid,uuid,integer,jsonb,text,text,text),
-        cc.recover_device_file_jobs(text) TO ${role}`);
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.device_export_credential(uuid,integer,text,integer) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '018-device-write-access')) {
       await client.query(`GRANT EXECUTE ON FUNCTION
