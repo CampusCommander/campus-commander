@@ -4721,6 +4721,15 @@ it('shows When to run on Confirm and creates a schedule from Update devices', as
   await acknowledge();
   expect(sheetButton(element, 'Create schedule')?.disabled).toBe(false);
 
+  chosen?.click();
+  await settle();
+  expect(element.textContent).toContain('Select at least one weekday.');
+  expect(sheetButton(element, 'Create schedule')?.disabled).toBe(true);
+  chosen?.click();
+  await settle();
+  expect(element.querySelector('.field-error[role="alert"]')).toBeNull();
+  expect(sheetButton(element, 'Create schedule')?.disabled).toBe(false);
+
   sheetButton(element, 'Create schedule')?.click();
   await settle();
 

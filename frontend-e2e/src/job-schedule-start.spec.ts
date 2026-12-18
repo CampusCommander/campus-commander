@@ -855,6 +855,14 @@ test.describe('job schedule start flows', () => {
     await expect(create).toBeDisabled();
     await sheet.getByRole('checkbox').check();
     await expect(create).toBeEnabled();
+    await chosenDay.click();
+    await expect(sheet.getByText('Select at least one weekday.')).toBeVisible();
+    await expect(create).toBeDisabled();
+    await sheet.locator('app-schedule-form .days .day').nth(1).click();
+    await expect(
+      sheet.locator('app-schedule-form .field-error[role="alert"]'),
+    ).toHaveCount(0);
+    await expect(create).toBeEnabled();
     await expectNoAxeViolations(page);
   });
 

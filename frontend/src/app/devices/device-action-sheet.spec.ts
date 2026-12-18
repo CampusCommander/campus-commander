@@ -2417,6 +2417,15 @@ it('creates a schedule from Reboot and shows the Schedule created receipt', asyn
   await acknowledge();
   expect(button('Create schedule')?.disabled).toBe(false);
 
+  chosen?.click();
+  await settle();
+  expect(element.textContent).toContain('Select at least one weekday.');
+  expect(button('Create schedule')?.disabled).toBe(true);
+  chosen?.click();
+  await settle();
+  expect(element.querySelector('.field-error[role="alert"]')).toBeNull();
+  expect(button('Create schedule')?.disabled).toBe(false);
+
   button('Create schedule')?.click();
   await settle();
 
