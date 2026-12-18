@@ -230,6 +230,7 @@ test('the API image packages the job and update flows', async () => {
   await packaged(layout, 'deployment/kestra/job-execution.yaml');
   await packaged(layout, 'deployment/kestra/job-batch.yaml');
   await packaged(layout, 'deployment/kestra/device-update-reconcile.yaml');
+  await packaged(layout, 'deployment/kestra/job-detail-expiry.yaml');
 });
 
 test('the API image copies every flow that the service deploys', async () => {
@@ -686,6 +687,39 @@ test('scheduleFlowMatches answers true only for the exact uploaded source', asyn
     );
     await assert.rejects(() => orchestration.scheduleFlowMatches(id, ''));
   } finally {
+    await stub.close();
+  }
+});
+
+test('deployDetailExpiryFlow uploads the packaged expiry schedule flow once (G13)', async () => {
+  const layout = await packagedLayout();
+  const stub = await kestraStub();
+  try {
+    const orchestration = await starter(stub);
+    process.chdir(layout);
+    await orchestration.deployDetailExpiryFlow();
+    const posts = stub.requests.filter(
+      (request) =>
+        request.method === 'POST' && request.url === '/api/v1/main/flows',
+    );
+    assert.equal(posts.length, 1);
+    assert.match(posts[0].body, /^id: job_detail_expiry$/m);
+    assert.match(
+      posts[0].body,
+      /type: io\.kestra\.plugin\.core\.trigger\.Schedule/,
+    );
+    assert.match(posts[0].body, /cron: '\*\/5 \* \* \* \*'/);
+    assert.equal(
+      stub.requests.filter(
+        (request) =>
+          request.method === 'GET' &&
+          request.url ===
+            '/api/v1/main/flows/campus.application/job_detail_expiry',
+      ).length,
+      1,
+    );
+  } finally {
+    process.chdir(repo);
     await stub.close();
   }
 });

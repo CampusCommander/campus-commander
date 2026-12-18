@@ -95,15 +95,11 @@ const batchDependencies = () => ({
 });
 
 /**
- * One tick with one customer and no work, plus the files, starts, polls, and expiry given. Extra
+ * One tick with one customer and no work, plus the files, starts, and polls given. Extra
  * routes let one test serve the tick and the relay from the same database.
  */
 const tickDatabase = (
-  {
-    publications = [],
-    expire = () => [{ result: 0 }],
-    reserve = () => [{ result: [] }],
-  } = {},
+  { publications = [], reserve = () => [{ result: [] }] } = {},
   extraRoutes = [],
 ) =>
   databaseOf([
@@ -115,12 +111,11 @@ const tickDatabase = (
     ['SELECT p.publication_id,p.job_id', () => publications],
     ['SELECT cc.complete_job_publications', () => [{ result: 1 }]],
     ['SELECT cc.recover_job_batches', () => [{ result: [] }]],
-    ['SELECT cc.expire_job_details()', expire],
     ['SELECT cc.reserve_job_batches', reserve],
     ...extraRoutes,
   ]);
 
-test('a tick runs the batch steps and the expiry pass with no old recovery or admission', async () => {
+test('a tick runs the batch steps with no expiry pass, old recovery, or admission', async () => {
   const database = tickDatabase();
   const cache = cacheOf();
   const service = serviceOf({
@@ -132,11 +127,7 @@ test('a tick runs the batch steps and the expiry pass with no old recovery or ad
   await service.tick();
   const statements = database.calls.map((call) => call.text);
   const at = (match) => statements.findIndex((text) => text.includes(match));
-  const order = [
-    'cc.recover_job_batches',
-    'cc.reserve_job_batches',
-    'cc.expire_job_details()',
-  ].map(at);
+  const order = ['cc.recover_job_batches', 'cc.reserve_job_batches'].map(at);
   assert.ok(
     order.every((position) => position >= 0),
     `The tick ran every step in order: ${JSON.stringify(order)}`,
@@ -145,6 +136,11 @@ test('a tick runs the batch steps and the expiry pass with no old recovery or ad
     [...order].sort((left, right) => left - right),
     order,
     'The tick runs its steps in the documented order.',
+  );
+  assert.equal(
+    statements.filter((text) => text.includes('cc.expire_job_details')).length,
+    0,
+    'G12: the tick makes no expiry call.',
   );
   assert.equal(
     statements.filter((text) => text.includes('admit_device_update')).length,
@@ -517,45 +513,6 @@ test('a slow tick never delays the relay', async () => {
   }
 });
 
-test('the tick expires the job detail rows once, after the customer work', async () => {
-  const database = tickDatabase();
-  const service = serviceOf({
-    database,
-    cache: cacheOf(),
-    orchestration: orchestrationOf(),
-    ...batchDependencies(),
-  });
-  await service.tick();
-  const expired = database.calls.filter((call) =>
-    call.text.includes('cc.expire_job_details'),
-  );
-  // One pass covers every customer, so a tick with two customers still calls once.
-  assert.equal(expired.length, 1);
-  const lastBatchStep = database.calls.findLastIndex((call) =>
-    call.text.includes('cc.reserve_job_batches'),
-  );
-  assert.ok(database.calls.indexOf(expired[0]) > lastBatchStep);
-});
-
-test('a failed expiry pass leaves the customer work done for the next tick', async () => {
-  const database = tickDatabase({
-    expire: () => {
-      throw new Error('job detail expiry unavailable');
-    },
-  });
-  const service = serviceOf({
-    database,
-    cache: cacheOf(),
-    orchestration: orchestrationOf(),
-    ...batchDependencies(),
-  });
-  await service.tick();
-  // The failed step does not undo the dispatch pass of the same tick.
-  assert.ok(
-    database.calls.some((call) => call.text.includes('cc.reserve_job_batches')),
-  );
-});
-
 test('the customers read names the awaiting-devices status', async () => {
   const database = tickDatabase();
   const service = serviceOf({
@@ -681,7 +638,6 @@ const closingTick = (batchRow, claim = { outcome: 'claimed' }) =>
     ['SELECT j.kind,b.result_version,b.unknown', () => [batchRow]],
     ['SELECT cc.claim_job_batch_verification', () => [{ result: claim }]],
     ['SELECT cc.reserve_job_batches', () => [{ result: [] }]],
-    ['SELECT cc.expire_job_details()', () => [{ result: 0 }]],
   ]);
 
 test('a closing write with an unknown item starts one `all` reconcile of the batch', async () => {

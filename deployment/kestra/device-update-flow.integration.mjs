@@ -48,6 +48,7 @@ const flows = [
   'job-execution-poll.yaml',
   'job-execution-batch.yaml',
   'job-execution.yaml',
+  'job-detail-expiry.yaml',
 ];
 const runtime = JSON.parse(
   await readFile('deployment/kestra/runtime.json', 'utf8'),
@@ -567,6 +568,25 @@ test('the harness starts Kestra with the pinned runtime image and uploads every 
   for (const name of flows) await fixture.upload(name);
 });
 
+test('G11: one manual execution of job_detail_expiry posts one expireJobDetails request with the bearer token', async () => {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  const recordsBefore = (await fixture.records()).length;
+  const executionId = await fixture.start('job_detail_expiry', {});
+  await fixture.waitForState(executionId, 'SUCCESS');
+  const records = (await fixture.records()).slice(recordsBefore);
+  const dispatches = records.filter(
+    (record) =>
+      record.path === '/dispatch/job-step' &&
+      record.body?.step === 'expireJobDetails',
+  );
+  assert.equal(dispatches.length, 1, JSON.stringify(records));
+  const [dispatch] = dispatches;
+  assert.equal(dispatch.method, 'POST');
+  assert.equal(dispatch.status, 200);
+  assert.equal(dispatch.authorized, true);
+  assert.deepEqual(dispatch.body, { step: 'expireJobDetails' });
+});
+
 test('Kestra runs job_batch with the seven inputs and no item data', async () => {
   assert.ok(fixture, 'The Kestra fixture did not start.');
   const jobId = randomUUID();
@@ -715,7 +735,11 @@ test('a reconcile start without its batch or its verify attempt is refused', asy
 
 /** Every step request of one run, in log order. */
 const stepCalls = (records) =>
-  records.filter((record) => record.path === '/dispatch/job-step');
+  records.filter(
+    (record) =>
+      record.path === '/dispatch/job-step' &&
+      record.body?.step !== 'expireJobDetails',
+  );
 
 /** The keys of one step form of the frame (slice 4 names). */
 const STEP_KEYS = {

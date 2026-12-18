@@ -598,6 +598,78 @@ test('a bad scheduleClaim body answers 400 and reaches no runner', async () => {
   }
 });
 
+test('G9: expireJobDetails reaches its runner with the token, refuses an extra key, and requires the token', async () => {
+  const body = { step: 'expireJobDetails' };
+  const answer = response();
+  let received;
+  assert.equal(
+    await handleJobStepDispatch(
+      request('/dispatch/job-step', body),
+      answer,
+      { secret, signal: AbortSignal.timeout(5000) },
+      {
+        async run(input) {
+          received = input;
+          return { removed: 4 };
+        },
+      },
+    ),
+    true,
+  );
+  assert.equal(answer.status, 200);
+  assert.deepEqual(JSON.parse(answer.body), { removed: 4 });
+  assert.deepEqual(received, body);
+
+  for (const bad of [
+    { ...body, extra: true },
+    { ...body, jobId: randomUUID() },
+  ]) {
+    const rejected = response();
+    let called = false;
+    await handleJobStepDispatch(
+      request('/dispatch/job-step', bad),
+      rejected,
+      { secret, signal: AbortSignal.timeout(5000) },
+      {
+        async run() {
+          called = true;
+          return { removed: 0 };
+        },
+      },
+    );
+    assert.equal(rejected.status, 400);
+    assert.deepEqual(JSON.parse(rejected.body), { error: 'invalid-payload' });
+    assert.equal(called, false);
+  }
+
+  const anonymousAnswer = response();
+  const text = JSON.stringify(body);
+  const anonymous = {
+    ...request('/dispatch/job-step', body),
+    headers: {
+      'content-type': 'application/json',
+      'content-length': String(Buffer.byteLength(text)),
+    },
+  };
+  let anonymousCalled = false;
+  await handleJobStepDispatch(
+    anonymous,
+    anonymousAnswer,
+    { secret, signal: AbortSignal.timeout(5000) },
+    {
+      async run() {
+        anonymousCalled = true;
+        return { removed: 0 };
+      },
+    },
+  );
+  assert.equal(anonymousAnswer.status, 401);
+  assert.deepEqual(JSON.parse(anonymousAnswer.body), {
+    error: 'unauthorized',
+  });
+  assert.equal(anonymousCalled, false);
+});
+
 test('a begin trigger accepts start and schedule and refuses any other value', async () => {
   for (const trigger of ['start', 'schedule']) {
     const body = { ...jobStepBeginBody(), trigger };

@@ -122,7 +122,6 @@ test('a tick ignores an untyped category admission and starts no flow', async ()
     ['SELECT p.publication_id,p.job_id', () => []],
     ['SELECT cc.recover_job_batches', () => [{ result: [] }]],
     ['SELECT cc.reserve_job_batches', () => [{ result: [] }]],
-    ['SELECT cc.expire_job_details()', () => [{ result: 0 }]],
   ]);
   const orchestration = orchestrationOf();
   const service = serviceOf(database, orchestration);

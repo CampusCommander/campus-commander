@@ -268,6 +268,14 @@ export const jobScheduleClaimSchema = z.strictObject({
     .transform((value) => value.replace(/\[[^\]]+\]$/, '')),
 });
 
+/**
+ * Ruling 10: the detail cache expiry body of `/dispatch/job-step`. It sits beside the schedule
+ * claim and stays out of the job step name list. The strict form refuses an extra key.
+ */
+export const jobExpireDetailsSchema = z.strictObject({
+  step: z.literal('expireJobDetails'),
+});
+
 const jobStepSplitSchema = z.strictObject({
   step: z.literal('split'),
   ...jobStepIdentity,
@@ -341,14 +349,16 @@ export async function handleJobStepDispatch(
   if (rejected(request, response, context)) return true;
   try {
     const body = await readJson(request);
-    if (
-      body !== null &&
-      typeof body === 'object' &&
-      !Array.isArray(body) &&
-      (body as Record<string, unknown>)['step'] === 'scheduleClaim'
-    ) {
+    const record =
+      body !== null && typeof body === 'object' && !Array.isArray(body)
+        ? (body as Record<string, unknown>)
+        : null;
+    if (record?.['step'] === 'scheduleClaim') {
       const claim = jobScheduleClaimSchema.parse(body);
       respond(response, 200, await steps.run(claim, context.signal));
+    } else if (record?.['step'] === 'expireJobDetails') {
+      const expiry = jobExpireDetailsSchema.parse(body);
+      respond(response, 200, await steps.run(expiry, context.signal));
     } else {
       const input = parseJobStepRequest(body);
       respond(response, 200, await steps.run(input, context.signal));

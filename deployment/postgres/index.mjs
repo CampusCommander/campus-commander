@@ -159,6 +159,7 @@ export async function loadMigrations() {
       '055-user-schema-sync-jobs',
       '057-job-schedule-reads',
       '058-import-apply-jobs',
+      '059-entity-held',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -606,6 +607,12 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
       await client.query(`GRANT EXECUTE ON FUNCTION
         cc.user_attribute_category_fingerprint(text),
         cc.apply_user_schema_sync(text,uuid,jsonb,timestamptz,text) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '059-entity-held')) {
+      // Design section 2.5 and the 2026-12-17 ruling. The runtime role reads held execution state
+      // for its grid pages. It holds no direct SELECT on cc.jobs or the execution tables.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.entity_held_executions(text,text[],text) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '058-import-apply-jobs')) {
       // Design section 14 slice 9c and scope item 3. The runtime role locks an import plan, writes

@@ -157,6 +157,11 @@ export class OrchestrationService {
     return source === document;
   }
 
+  /** Upload the detail cache expiry flow of design section 6.7 and the 2026-12-17 ruling. */
+  async deployDetailExpiryFlow() {
+    await this.deployFlow('job-detail-expiry.yaml', 'job_detail_expiry');
+  }
+
   /** Upload both generic job flows with the effective "Parallel batches" setting. */
   async deployJobFlows(batchConcurrency: number) {
     const limit = z.number().int().min(1).max(64).parse(batchConcurrency);

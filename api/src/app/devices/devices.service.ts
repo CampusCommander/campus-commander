@@ -35,7 +35,9 @@ import {
   type SessionResponse,
 } from '@campus/application-contracts';
 import { CacheService } from '../cache/cache.service';
+import { ConfigurationService } from '../configuration/configuration.service';
 import { DatabaseService } from '../database/database.service';
+import { createJobFileStore, type JobFileStore } from '@campus/job-files';
 import { jobReadable } from '../jobs/jobs';
 import { JobStart } from '../jobs/job-start';
 import { OrchestrationService } from '../orchestration/orchestration.service';
@@ -51,6 +53,7 @@ import {
   EntityNotFoundError,
   inventory,
 } from '../entity-kit/entity-browse';
+import { EntityHeld } from '../entity-kit/entity-held';
 import { EntityPager } from '../entity-kit/entity-pager';
 import { EntityRefresh } from '../entity-kit/entity-refresh';
 import {
@@ -102,6 +105,8 @@ export class DevicesService {
     DeviceRow,
     DeviceDetail
   >;
+  private held?: EntityHeld;
+  private heldStore?: Promise<JobFileStore>;
 
   constructor(
     private readonly database: DatabaseService,
@@ -110,6 +115,7 @@ export class DevicesService {
     _orchestration: OrchestrationService,
     private readonly cache: CacheService,
     private readonly jobStart: JobStart,
+    private readonly configuration?: ConfigurationService,
   ) {
     this.refresh = new EntityRefresh(
       deviceDescriptor,
@@ -329,13 +335,54 @@ export class DevicesService {
       read.stale,
       correlationId,
     );
+    const rows = await this.heldRows(read.customerId, read.rows);
     return devicePageSchema.parse({
-      rows: read.rows,
+      rows,
       matching: read.matching,
       total: read.total,
       observedAt: read.observedAt,
       refreshJobId,
     });
+  }
+
+  private heldReader(): EntityHeld {
+    if (!this.held) {
+      this.held = new EntityHeld({
+        entity: 'device',
+        query: (sql, values) => this.database.connection.query(sql, values),
+        store: () => {
+          if (!this.heldStore) {
+            const opening = createJobFileStore({
+              location:
+                this.configuration?.deployment?.artifacts.location ?? '',
+            }).catch((error: unknown) => {
+              if (this.heldStore === opening) this.heldStore = undefined;
+              throw error;
+            });
+            this.heldStore = opening;
+          }
+          return this.heldStore;
+        },
+      });
+    }
+    return this.held;
+  }
+
+  private async heldRows(
+    customerId: string,
+    rows: readonly DeviceRow[],
+  ): Promise<DeviceRow[]> {
+    if (rows.length === 0) return [...rows];
+    const held = new Set(
+      await this.heldReader().heldIds(
+        customerId,
+        rows.map((row) => row.deviceId),
+      ),
+    );
+    if (held.size === 0) return [...rows];
+    return rows.map((row) =>
+      held.has(row.deviceId) ? { ...row, stale: true } : row,
+    );
   }
 
   async groups(
@@ -506,12 +553,16 @@ export class DevicesService {
     session: SessionResponse,
     deviceIds: readonly string[],
   ): Promise<DeviceRow[]> {
-    return this.read(
+    const read = await this.read(
       session,
-      async (client, customerId, _generation, scope) =>
-        this.browse.rowsById(scope, client, customerId, deviceIds),
-      [],
+      async (client, customerId, _generation, scope) => ({
+        customerId,
+        rows: await this.browse.rowsById(scope, client, customerId, deviceIds),
+      }),
+      null,
     );
+    if (!read) return [];
+    return this.heldRows(read.customerId, read.rows);
   }
 
   /** Stale devices in a result set, and whether a refresh job runs (D11). */
