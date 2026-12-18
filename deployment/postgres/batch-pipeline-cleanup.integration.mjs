@@ -203,6 +203,12 @@ export async function qualifyBatchPipelineCleanup({
     },
   );
 
-  const summary = `${failures.length ? `FAIL (${failures.join(', ')})` : 'pass'} (${results.length} checks)`;
-  return [...results, `batch pipeline cleanup: ${summary}`];
+  if (failures.length)
+    throw new Error(
+      `Batch pipeline cleanup checks failed: ${failures.join(' | ')}`,
+    );
+  return [
+    ...results,
+    `batch pipeline cleanup: pass (${results.length} checks)`,
+  ];
 }
