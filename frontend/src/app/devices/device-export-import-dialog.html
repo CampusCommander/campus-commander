@@ -93,7 +93,7 @@
     <div class="export-main">
       <div class="export-body">
         @switch (step()) { @case ('configure') {
-        <div class="step">
+        <div class="step configure">
           @if (overLimit()) {
           <div class="action-note error" role="alert">
             <p>{{ limitText() }}</p>
@@ -142,6 +142,21 @@
             </ol>
           </section>
           }
+          <app-when-to-run
+            class="when-block"
+            [choice]="when()"
+            (choiceChange)="when.set($event)"
+            [initial]="scheduleState()"
+            (scheduleStateChange)="scheduleState.set($event)"
+            (scheduleBodyChange)="scheduleBody.set($event)"
+          />
+          @if (when() === 'schedule') {
+          <p class="run-note">{{ scheduleRunNote() }}</p>
+          }
+        </div>
+        } @case ('schedule') {
+        <div class="step">
+          <p class="schedule-receipt">{{ scheduleReceiptLine() }}</p>
         </div>
         } @case ('monitor') {
         <div class="step">
@@ -1187,7 +1202,13 @@
         [disabled]="primaryDisabled()"
         (click)="submit()"
       >
-        {{ submitting() ? 'Starting the export…' : actionLabel() }}
+        {{ submitting() ? busyLabel() : actionLabel() }}
+      </button>
+      } @case ('schedule') {
+      <span class="export-state"></span>
+      <button mat-button type="button" (click)="done()">Done</button>
+      <button mat-flat-button type="button" (click)="viewScheduleJob()">
+        View job
       </button>
       } @case ('monitor') {
       <div class="export-state">

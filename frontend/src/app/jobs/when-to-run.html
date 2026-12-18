@@ -1,0 +1,29 @@
+<div class="when-to-run">
+  <p class="list-label" [id]="labelId">When to run</p>
+  <mat-radio-group
+    class="option-cards"
+    [attr.aria-labelledby]="labelId"
+    [value]="choice()"
+    (change)="choose($event.value)"
+  >
+    <mat-radio-button class="option-card" value="now">
+      <span class="option-label">Run now</span>
+      <span class="option-line">Create one job when you confirm.</span>
+    </mat-radio-button>
+    <mat-radio-button class="option-card" value="schedule">
+      <span class="option-label">Repeat on a schedule</span>
+      <span class="option-line">Each run starts this job again.</span>
+    </mat-radio-button>
+  </mat-radio-group>
+
+  @if (choice() === 'schedule') {
+  <app-schedule-form
+    [hideEnd]="hideEnd()"
+    [intro]="intro()"
+    [initial]="initial()"
+    [now]="now()"
+    (stateChange)="scheduleStateChange.emit($event)"
+    (bodyChange)="scheduleBodyChange.emit($event)"
+  />
+  }
+</div>

@@ -184,6 +184,7 @@ const RESULT_BUCKETS: readonly {
   templateUrl: './user-attribute-bulk-dialog.html',
   styleUrls: [
     '../devices/device-dialog.css',
+    '../devices/option-cards.css',
     '../devices/device-export-import-dialog.css',
     '../devices/device-import-dialog.css',
     '../devices/device-results-dialog.css',

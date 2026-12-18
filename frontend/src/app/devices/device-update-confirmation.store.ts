@@ -2,6 +2,7 @@ import { Injectable, inject } from '@angular/core';
 import {
   deviceUpdateFieldSchema,
   deviceUpdateModeSchema,
+  jobScheduleBodySchema,
   type DeviceUpdateEdit,
   type DeviceUpdateJobReceipt,
   type DeviceUpdatePreview,
@@ -35,6 +36,7 @@ const submittedConfirmationSchema = z.strictObject({
   source: z.enum(['selection', 'grid', 'device']).optional(),
   /** The person who confirmed. A late answer settles only under this principal (B5). */
   submittedBy: z.uuid().optional(),
+  schedule: jobScheduleBodySchema.optional(),
   entries: z
     .array(
       z.strictObject({
@@ -245,10 +247,14 @@ export class DeviceUpdateConfirmationStore {
   private async replay(
     submitted: SubmittedConfirmation,
   ): Promise<ConfirmationReplay> {
-    const result = await this.flow.confirm(
-      submitted.previewId,
-      submitted.manifestDigest,
-    );
+    const result =
+      submitted.schedule === undefined
+        ? await this.flow.confirm(submitted.previewId, submitted.manifestDigest)
+        : await this.flow.confirm(
+            submitted.previewId,
+            submitted.manifestDigest,
+            submitted.schedule,
+          );
     if (result.ok) {
       this.release(submitted.previewId);
       return { kind: 'receipt', receipt: result.value, submitted };

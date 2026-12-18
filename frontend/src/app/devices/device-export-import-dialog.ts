@@ -2,12 +2,15 @@ import {
   ChangeDetectionStrategy,
   Component,
   computed,
+  effect,
   inject,
   input,
   output,
+  signal,
+  untracked,
 } from '@angular/core';
 import { CdkTrapFocus } from '@angular/cdk/a11y';
-import { RouterLink } from '@angular/router';
+import { Router, RouterLink } from '@angular/router';
 import { MatButtonModule } from '@angular/material/button';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
@@ -30,14 +33,24 @@ import {
   type DeviceImportReportLine,
   type DeviceImportReportView,
   type JobPhase,
+  type JobScheduleBody,
 } from '@campus/application-contracts';
 import {
   JOB_STATUS_LABELS,
   exportRows,
   formatTimestamp,
 } from '../jobs/job-fields';
+import {
+  SCHEDULE_RECEIPT_HEADING,
+  scheduleReceiptLine,
+} from '../jobs/job-receipt-messages';
+import type { ScheduleFormState } from '../jobs/schedule-text';
+import { WhenToRun, type WhenChoice } from '../jobs/when-to-run';
 import { expiryClock } from '../expiry-clock';
-import { DeviceExportImportStore } from './device-export-import.store';
+import {
+  DeviceExportImportStore,
+  type DeviceExportDialogStep,
+} from './device-export-import.store';
 import { DeviceExportHelp } from './device-export-help';
 import {
   CREATE_REPORT_LABEL,
@@ -63,6 +76,7 @@ import {
   exportFileFactList,
   exportLimitText,
   exportOmittedText,
+  exportScheduleRunNote,
 } from './device-export-messages';
 import {
   CANCEL_IMPORT_LABEL,
@@ -191,11 +205,13 @@ const thousands = (value: number) => value.toLocaleString('en-US');
     MatTabsModule,
     MatTooltipModule,
     DeviceExportHelp,
+    WhenToRun,
   ],
   templateUrl: './device-export-import-dialog.html',
   styleUrls: [
     './device-dialog.css',
     './device-value-token.css',
+    './option-cards.css',
     './device-export-import-dialog.css',
     './device-import-dialog.css',
     './device-results-dialog.css',
@@ -204,6 +220,35 @@ const thousands = (value: number) => value.toLocaleString('en-US');
 })
 export class DeviceExportImportDialog {
   protected readonly store = inject(DeviceExportImportStore);
+  private readonly router = inject(Router);
+  protected readonly when = signal<WhenChoice>('now');
+  protected readonly scheduleState = signal<ScheduleFormState | null>(null);
+  protected readonly scheduleBody = signal<JobScheduleBody | null>(null);
+  private lastOpen = false;
+  private lastStep: DeviceExportDialogStep | null = null;
+  constructor() {
+    effect(() => {
+      const open = this.store.open();
+      const step = this.store.step();
+      untracked(() => {
+        if (!open) {
+          this.lastOpen = false;
+          this.lastStep = null;
+          return;
+        }
+        const entered =
+          !this.lastOpen ||
+          (step === 'configure' && this.lastStep !== 'configure');
+        this.lastOpen = true;
+        this.lastStep = step;
+        if (entered) {
+          this.when.set('now');
+          this.scheduleState.set(null);
+          this.scheduleBody.set(null);
+        }
+      });
+    });
+  }
   /** The clock that flips a ready file to Expired at its deadline (UI-08). */
   private readonly now = expiryClock(
     () => this.store.job()?.exportFile?.expiresAt ?? null,
@@ -264,6 +309,7 @@ export class DeviceExportImportDialog {
   protected readonly step = this.store.step;
   protected readonly title = computed(() => {
     const step = this.store.step();
+    if (step === 'schedule') return SCHEDULE_RECEIPT_HEADING;
     if (
       step === 'import' ||
       step === 'validation' ||
@@ -274,6 +320,13 @@ export class DeviceExportImportDialog {
       return IMPORT_TITLE;
     return this.store.purpose() === 'report' ? REPORT_TITLE : EXPORT_TITLE;
   });
+  protected readonly scheduleReceiptLine = computed(() => {
+    const schedule = this.store.scheduleReceipt();
+    return schedule ? scheduleReceiptLine(schedule) : '';
+  });
+  protected readonly scheduleRunNote = computed(() =>
+    exportScheduleRunNote(this.store.count()),
+  );
   /** The job ID of the subtitle, which links to the job page (states 04, 05, and 12). */
   protected readonly subtitleJob = computed(() => {
     const job = this.store.job();
@@ -288,6 +341,7 @@ export class DeviceExportImportDialog {
   });
   /** The selection line of a step that has no job yet (states 02, 07, and 09). */
   protected readonly subtitleText = computed(() => {
+    if (this.store.step() === 'schedule') return '';
     if (this.store.step() === 'import')
       return this.store.importSource() === 'drive'
         ? IMPORT_DRIVE_SUBMITTED_LINE
@@ -334,13 +388,21 @@ export class DeviceExportImportDialog {
   protected readonly limitText = computed(() =>
     exportLimitText(this.store.count()),
   );
-  protected readonly actionLabel = computed(() =>
-    this.store.purpose() === 'report'
+  protected readonly actionLabel = computed(() => {
+    if (this.when() === 'schedule') return 'Create schedule';
+    return this.store.purpose() === 'report'
       ? CREATE_REPORT_LABEL
-      : exportActionLabel(this.store.count()),
-  );
+      : exportActionLabel(this.store.count());
+  });
+  protected readonly busyLabel = computed(() => {
+    if (this.when() === 'schedule') return 'Creating the schedule…';
+    return 'Starting the export…';
+  });
   protected readonly primaryDisabled = computed(
-    () => this.store.overLimit() || this.store.submitting(),
+    () =>
+      this.store.overLimit() ||
+      this.store.submitting() ||
+      (this.when() === 'schedule' && this.scheduleBody() === null),
   );
   protected readonly submitting = this.store.submitting;
   protected readonly submitError = this.store.submitError;
@@ -939,8 +1001,18 @@ export class DeviceExportImportDialog {
     this.closed.emit();
   }
 
+  protected viewScheduleJob(): void {
+    const displayId = this.store.scheduleReceipt()?.job.displayId;
+    if (!displayId) return;
+    this.store.done();
+    this.closed.emit();
+    void this.router.navigate(['/jobs', displayId]);
+  }
+
   protected submit(): void {
     if (this.primaryDisabled()) return;
+    const schedule = this.when() === 'schedule' ? this.scheduleBody() : null;
+    if (this.when() === 'schedule' && !schedule) return;
     void this.store.submit({
       gridId: this.gridId(),
       tabId: this.tabId(),
@@ -949,6 +1021,7 @@ export class DeviceExportImportDialog {
       sort: this.sort(),
       columns:
         this.store.purpose() === 'report' ? [...this.store.columns()] : [],
+      ...(schedule ? { schedule } : {}),
     });
   }
 

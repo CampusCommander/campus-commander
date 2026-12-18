@@ -1,0 +1,194 @@
+@if (intro()) {
+<p class="intro">{{ intro() }}</p>
+}
+<div class="schedule-form">
+  <mat-form-field appearance="outline" subscriptSizing="dynamic">
+    <mat-label>Repeats</mat-label>
+    <mat-select
+      [value]="repeats()"
+      (selectionChange)="repeats.set($event.value)"
+    >
+      @for (option of repeatOptions; track option.value) {
+      <mat-option [value]="option.value">{{ option.label }}</mat-option>
+      }
+    </mat-select>
+  </mat-form-field>
+  @switch (repeats()) { @case ('weekly') {
+  <div class="row every-row">
+    <mat-form-field appearance="outline" subscriptSizing="dynamic">
+      <mat-label>Repeat every</mat-label>
+      <input
+        matInput
+        type="number"
+        min="1"
+        step="1"
+        inputmode="numeric"
+        [value]="intervalText()"
+        [attr.aria-invalid]="errors().weekInterval ? 'true' : null"
+        (input)="intervalText.set($any($event.target).value)"
+      />
+      <span matSuffix class="unit">{{ intervalUnit() }}</span>
+      @if (errors().weekInterval; as message) {
+      <mat-hint class="field-error">{{ message }}</mat-hint>
+      }
+    </mat-form-field>
+  </div>
+  <p class="sub-label" [id]="daysLabelId">On these days</p>
+  <div
+    class="days"
+    role="group"
+    [attr.aria-labelledby]="daysLabelId"
+    [attr.aria-describedby]="errors().weekdays ? daysLabelId + '-error' : null"
+  >
+    @for (day of weekdaysList; track day.iso) {
+    <button
+      type="button"
+      class="day"
+      [class.is-on]="weekdays().includes(day.iso)"
+      [attr.aria-pressed]="weekdays().includes(day.iso)"
+      [attr.aria-label]="day.long"
+      (click)="toggleDay(day.iso)"
+    >
+      @if (weekdays().includes(day.iso)) {
+      <span class="material-symbols-outlined day-check" aria-hidden="true"
+        >check</span
+      >
+      }
+      <span aria-hidden="true">{{ day.short }}</span>
+    </button>
+    }
+  </div>
+  @if (errors().weekdays; as message) {
+  <p class="field-error" role="alert" [id]="daysLabelId + '-error'">
+    {{ message }}
+  </p>
+  } } @case ('monthly-weekday') {
+  <div class="row two-col">
+    <mat-form-field appearance="outline" subscriptSizing="dynamic">
+      <mat-label>Which</mat-label>
+      <mat-select
+        [value]="monthPosition()"
+        (selectionChange)="monthPosition.set($event.value)"
+      >
+        @for (option of positionOptions; track option.value) {
+        <mat-option [value]="option.value">{{ option.label }}</mat-option>
+        }
+      </mat-select>
+    </mat-form-field>
+    <mat-form-field appearance="outline" subscriptSizing="dynamic">
+      <mat-label>Day</mat-label>
+      <mat-select
+        [value]="monthWeekday()"
+        (selectionChange)="monthWeekday.set($event.value)"
+      >
+        @for (day of weekdaysList; track day.iso) {
+        <mat-option [value]="day.iso">{{ day.long }}</mat-option>
+        }
+      </mat-select>
+    </mat-form-field>
+  </div>
+  } }
+  <div class="row time-row">
+    <mat-form-field appearance="outline" subscriptSizing="dynamic">
+      <mat-label>Time</mat-label>
+      <input
+        matInput
+        [matTimepicker]="timePicker"
+        [value]="timeValue()"
+        (valueChange)="setTime($event)"
+        [attr.aria-invalid]="errors().runTime ? 'true' : null"
+      />
+      <mat-timepicker-toggle
+        matIconSuffix
+        [for]="timePicker"
+        aria-label="Choose a time"
+      ></mat-timepicker-toggle>
+      <mat-timepicker #timePicker></mat-timepicker>
+      @if (errors().runTime; as message) {
+      <mat-hint class="field-error">{{ message }}</mat-hint>
+      }
+    </mat-form-field>
+    <app-time-zone-field
+      class="zone-field"
+      [value]="timeZone()"
+      [hint]="zoneHint()"
+      (valueChange)="chooseZone($event)"
+    />
+  </div>
+  <div class="row two-col">
+    <mat-form-field appearance="outline" subscriptSizing="dynamic">
+      <mat-label>Start date</mat-label>
+      <input
+        #startDateInput
+        #startPickerInput="matDatepickerInput"
+        matInput
+        [matDatepicker]="startPicker"
+        [value]="startDateValue()"
+        (dateChange)="dateChosen('start', $event.value)"
+        (input)="readDateText('start', startPickerInput, startDateInput)"
+        [attr.aria-invalid]="errors().startDate ? 'true' : null"
+      />
+      <mat-datepicker-toggle
+        matIconSuffix
+        [for]="startPicker"
+      ></mat-datepicker-toggle>
+      <mat-datepicker #startPicker></mat-datepicker>
+      @if (errors().startDate; as message) {
+      <mat-hint class="field-error">{{ message }}</mat-hint>
+      }
+    </mat-form-field>
+    @if (!hideEnd()) {
+    <mat-form-field
+      appearance="outline"
+      subscriptSizing="dynamic"
+      floatLabel="always"
+    >
+      <mat-label>End date</mat-label>
+      <input
+        #endDateInput
+        #endPickerInput="matDatepickerInput"
+        matInput
+        placeholder="No end date"
+        [matDatepicker]="endPicker"
+        [value]="endDateValue()"
+        (dateChange)="dateChosen('end', $event.value)"
+        (input)="readDateText('end', endPickerInput, endDateInput)"
+        [attr.aria-invalid]="errors().endDate ? 'true' : null"
+      />
+      <mat-datepicker-toggle
+        matIconSuffix
+        [for]="endPicker"
+      ></mat-datepicker-toggle>
+      <mat-datepicker #endPicker></mat-datepicker>
+      @if (errors().endDate; as message) {
+      <mat-hint class="field-error">{{ message }}</mat-hint>
+      } @else {
+      <mat-hint>Optional</mat-hint>
+      }
+    </mat-form-field>
+    }
+  </div>
+  @if (textRule(); as rule) {
+  <div class="sched-summary" role="status">
+    <div class="sum">
+      <span class="material-symbols-outlined" aria-hidden="true"
+        >event_repeat</span
+      >
+      <span>{{ summary() }}</span>
+    </div>
+    <div class="nr-label">{{ runLabel() }}</div>
+    @if (runLines().length > 0) {
+    <ol>
+      @for (line of runLines(); track $index) {
+      <li>{{ line }}</li>
+      }
+    </ol>
+    } @if (skipNote(); as note) {
+    <div class="skip-note">
+      <span class="material-symbols-outlined" aria-hidden="true">info</span>
+      <span>{{ note }}</span>
+    </div>
+    }
+  </div>
+  }
+</div>

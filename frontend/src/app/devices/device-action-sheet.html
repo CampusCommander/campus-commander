@@ -266,6 +266,14 @@
       <p class="meta">{{ expiry() }}</p>
       @if (selectionChanged()) {
       <p class="notice" role="status">{{ selectionChangedNote }}</p>
+      } @if (repeatable()) {
+      <app-when-to-run
+        [choice]="when()"
+        (choiceChange)="when.set($event)"
+        [initial]="scheduleState()"
+        (scheduleStateChange)="scheduleState.set($event)"
+        (scheduleBodyChange)="scheduleBody.set($event)"
+      />
       } @if (acknowledgement(); as label) {
       <mat-checkbox
         class="acknowledgement"
@@ -275,6 +283,8 @@
       >
         {{ label }}
       </mat-checkbox>
+      } @if (showSchedule()) {
+      <p class="run-note">{{ scheduleRunNote() }}</p>
       } @if (phraseLabelText(); as label) {
       <div class="field-block">
         <mat-form-field appearance="outline" subscriptSizing="dynamic">
@@ -320,7 +330,7 @@
     </section>
     } @else if (job()) {
     <section [attr.aria-labelledby]="id('receipt')">
-      <h2 [id]="id('receipt')">{{ receiptHeading }}</h2>
+      <h2 [id]="id('receipt')">{{ receiptHeading() }}</h2>
       <p class="mt-md">{{ receiptLine() }}</p>
       @if (receiptReasonLine()) {
       <p class="mt-md">{{ receiptReasonLine() }}</p>

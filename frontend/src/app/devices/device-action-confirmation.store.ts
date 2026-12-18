@@ -1,5 +1,8 @@
 import { Injectable, inject } from '@angular/core';
-import type { DeviceActionJobReceipt } from '@campus/application-contracts';
+import {
+  jobScheduleBodySchema,
+  type DeviceActionJobReceipt,
+} from '@campus/application-contracts';
 import { z } from 'zod';
 import { AuthStore } from '../auth.store';
 import { DeviceActionFlow } from './device-action-flow';
@@ -19,6 +22,7 @@ const submittedActionSchema = z.strictObject({
   manifestDigest: z.string().regex(/^[a-f0-9]{64}$/),
   /** The trimmed phrase of an action that requires one (D7). */
   typedPhrase: z.string().max(64).optional(),
+  schedule: jobScheduleBodySchema.optional(),
 });
 export type SubmittedActionConfirmation = z.infer<typeof submittedActionSchema>;
 
@@ -125,12 +129,21 @@ export class DeviceActionConfirmationStore {
   private async replay(
     submitted: SubmittedActionConfirmation,
   ): Promise<ActionConfirmationReplay> {
-    const result = await this.flow.confirm(
-      submitted.family,
-      submitted.previewId,
-      submitted.manifestDigest,
-      submitted.typedPhrase,
-    );
+    const result =
+      submitted.schedule === undefined
+        ? await this.flow.confirm(
+            submitted.family,
+            submitted.previewId,
+            submitted.manifestDigest,
+            submitted.typedPhrase,
+          )
+        : await this.flow.confirm(
+            submitted.family,
+            submitted.previewId,
+            submitted.manifestDigest,
+            submitted.typedPhrase,
+            submitted.schedule,
+          );
     if (result.ok) {
       this.release(submitted.family, submitted.previewId);
       return { kind: 'receipt', receipt: result.value };

@@ -473,6 +473,13 @@
       @if (selectionChanged()) {
       <p class="notice" role="status">{{ SELECTION_CHANGED_NOTE }}</p>
       }
+      <app-when-to-run
+        [choice]="when()"
+        (choiceChange)="when.set($event)"
+        [initial]="scheduleState()"
+        (scheduleStateChange)="scheduleState.set($event)"
+        (scheduleBodyChange)="scheduleBody.set($event)"
+      />
       <mat-checkbox
         class="acknowledgement"
         [checked]="acknowledged()"
@@ -481,6 +488,9 @@
       >
         {{ label() }}
       </mat-checkbox>
+      @if (showSchedule()) {
+      <p class="run-note">{{ scheduleRunNote() }}</p>
+      }
     </section>
     } } @else if (step() === 'done') { @if (problem(); as activeProblem) {
     <app-device-update-problem
@@ -502,7 +512,7 @@
     </section>
     } @else if (job(); as activeJob) {
     <section aria-labelledby="receipt-heading">
-      <h2 id="receipt-heading">{{ receiptHeading }}</h2>
+      <h2 id="receipt-heading">{{ receiptHeading() }}</h2>
       <p class="mt-md">{{ receiptLine() }}</p>
       @for (line of receiptDuplicates(); track $index) {
       <p class="note" role="status">{{ line }}</p>
@@ -569,7 +579,7 @@
       [attr.aria-busy]="creating()"
       (click)="create()"
     >
-      {{ creating() ? 'Creating update job…' : 'Create update job' }}
+      {{ creating() ? createBusyLabel() : primaryLabel() }}
     </button>
     <button
       mat-button

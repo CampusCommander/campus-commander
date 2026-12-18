@@ -1229,14 +1229,20 @@ test.describe('Export, Reports, and Import', () => {
     await expect(dialog(page)).toContainText('Google Sheet');
     await expect(dialog(page)).toContainText('Saved in your Google Drive');
     await expect(
-      dialog(page).locator('mat-radio-button.option-card'),
+      dialog(page).locator(
+        'section[aria-labelledby="format-label"] mat-radio-button.option-card',
+      ),
     ).toHaveCount(2);
     await expect(
       dialog(page).getByRole('button', { name: 'Export 6 devices' }),
     ).toBeEnabled();
     // The checked CSV card carries the approved accent border and selected surface (state 02).
     await expect(
-      dialog(page).locator('mat-radio-button.option-card').first(),
+      dialog(page)
+        .locator(
+          'section[aria-labelledby="format-label"] mat-radio-button.option-card',
+        )
+        .first(),
     ).toHaveCSS('border-color', 'rgb(26, 115, 232)');
     await shot(page, '02-export-dialog');
   });
@@ -1261,7 +1267,9 @@ test.describe('Export, Reports, and Import', () => {
   }) => {
     await openDevices(page);
     await openEntry(page, 'Export');
-    const cards = dialog(page).locator('mat-radio-button.option-card');
+    const cards = dialog(page).locator(
+      'section[aria-labelledby="format-label"] mat-radio-button.option-card',
+    );
     await expect(cards).toHaveCount(2);
     await expect(cards.nth(0)).toContainText('CSV file');
     await expect(cards.nth(1)).toContainText('Google Sheet');
@@ -1278,7 +1286,12 @@ test.describe('Export, Reports, and Import', () => {
   }) => {
     await openDevices(page);
     await openEntry(page, 'Export');
-    await dialog(page).locator('mat-radio-button.option-card').nth(1).click();
+    await dialog(page)
+      .locator(
+        'section[aria-labelledby="format-label"] mat-radio-button.option-card',
+      )
+      .nth(1)
+      .click();
     const posted = page.waitForRequest(
       (request) =>
         request.url().endsWith('/api/devices/exports') &&
@@ -1308,7 +1321,12 @@ test.describe('Export, Reports, and Import', () => {
   }) => {
     const state = await openDevices(page);
     await openEntry(page, 'Export');
-    await dialog(page).locator('mat-radio-button.option-card').nth(1).click();
+    await dialog(page)
+      .locator(
+        'section[aria-labelledby="format-label"] mat-radio-button.option-card',
+      )
+      .nth(1)
+      .click();
     await dialog(page)
       .getByRole('button', { name: 'Export 6 devices' })
       .click();
@@ -1342,7 +1360,9 @@ test.describe('Export, Reports, and Import', () => {
   }) => {
     await openDevices(page, { sheet: 'delegation' });
     await openEntry(page, 'Export');
-    const cards = dialog(page).locator('mat-radio-button.option-card');
+    const cards = dialog(page).locator(
+      'section[aria-labelledby="format-label"] mat-radio-button.option-card',
+    );
     await expect(cards.nth(1).locator('input')).toBeDisabled();
     await expect(cards.nth(1)).toContainText('Google denied Drive access.');
     await expect(cards.nth(1)).toContainText(
@@ -1364,7 +1384,12 @@ test.describe('Export, Reports, and Import', () => {
     });
     await openDevices(page, { holdExport: hold });
     await openEntry(page, 'Export');
-    await dialog(page).locator('mat-radio-button.option-card').nth(1).click();
+    await dialog(page)
+      .locator(
+        'section[aria-labelledby="format-label"] mat-radio-button.option-card',
+      )
+      .nth(1)
+      .click();
     await dialog(page)
       .getByRole('button', { name: 'Export 6 devices' })
       .click();
@@ -1393,7 +1418,12 @@ test.describe('Export, Reports, and Import', () => {
     const hold = exportHold(503, { reason: 'google-unavailable' });
     await openDevices(page, { holdExport: hold });
     await openEntry(page, 'Export');
-    await dialog(page).locator('mat-radio-button.option-card').nth(1).click();
+    await dialog(page)
+      .locator(
+        'section[aria-labelledby="format-label"] mat-radio-button.option-card',
+      )
+      .nth(1)
+      .click();
     await dialog(page)
       .getByRole('button', { name: 'Export 6 devices' })
       .click();
@@ -1420,7 +1450,9 @@ test.describe('Export, Reports, and Import', () => {
   }) => {
     await openDevices(page, { theme: 'dark' });
     await openEntry(page, 'Export');
-    const cards = dialog(page).locator('mat-radio-button.option-card');
+    const cards = dialog(page).locator(
+      'section[aria-labelledby="format-label"] mat-radio-button.option-card',
+    );
     await expect(cards).toHaveCount(2);
     await cards.nth(1).click();
     await expect(cards.nth(1).locator('input')).toBeChecked();

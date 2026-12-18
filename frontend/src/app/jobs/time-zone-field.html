@@ -1,0 +1,69 @@
+<div class="tz-field">
+  <mat-form-field appearance="outline" subscriptSizing="dynamic">
+    <mat-label>{{ label() }}</mat-label>
+    <input
+      matInput
+      type="text"
+      role="combobox"
+      autocomplete="off"
+      spellcheck="false"
+      aria-autocomplete="list"
+      [value]="inputText()"
+      [attr.aria-expanded]="open()"
+      [attr.aria-controls]="open() ? listId : null"
+      [attr.aria-activedescendant]="activeId()"
+      [attr.aria-describedby]="hint() ? hintId : null"
+      (input)="typed($event)"
+      (focus)="openList()"
+      (click)="openList()"
+      (keydown)="keydown($event)"
+      (blur)="closeList()"
+    />
+    <span
+      matIconSuffix
+      class="material-symbols-outlined tz-icon"
+      aria-hidden="true"
+      >{{ open() ? 'search' : 'arrow_drop_down' }}</span
+    >
+    @if (hint()) {
+    <mat-hint [id]="hintId">{{ hint() }}</mat-hint>
+    }
+  </mat-form-field>
+
+  @if (open()) {
+  <div class="tz-panel">
+    <ul class="tz-list" role="listbox" aria-label="Time zones" [id]="listId">
+      @for (option of matches(); track option.id; let index = $index) {
+      <li
+        role="option"
+        [id]="optionId(index)"
+        [attr.aria-selected]="option.id === value()"
+        [class.is-active]="index === active()"
+        tabindex="-1"
+        (mousedown)="$event.preventDefault()"
+        (click)="choose(option)"
+        (keydown.enter)="choose(option)"
+        (mousemove)="setActive(index)"
+      >
+        <span class="tz-label"
+          >@for (part of highlight(option.label); track $index) {@if
+          (part.match) {<strong>{{ part.text }}</strong>} @else {<span
+            >{{ part.text }}</span
+          >}}</span
+        >
+        <span class="tz-meta"
+          >{{ option.offset }} ·
+          <code class="tz-id">{{ option.id }}</code></span
+        >
+      </li>
+      }
+    </ul>
+    @if (matches().length === 0) {
+    <p class="tz-empty">No time zones match.</p>
+    }
+    <p class="tz-footer" role="status">
+      {{ matches().length }} matches. Type a city or a time zone name.
+    </p>
+  </div>
+  }
+</div>

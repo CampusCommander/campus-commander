@@ -1,9 +1,14 @@
 import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import { provideRouter } from '@angular/router';
-import type { JobDetail } from '@campus/application-contracts';
+import { provideRouter, Router } from '@angular/router';
+import type {
+  JobDetail,
+  JobSchedule,
+  JobScheduleBody,
+} from '@campus/application-contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuthStore } from '../auth.store';
+import { scheduleReceiptLine } from '../jobs/job-receipt-messages';
 import { DeviceExportImportDialog } from './device-export-import-dialog';
 import { DeviceExportImportStore } from './device-export-import.store';
 
@@ -1052,7 +1057,9 @@ describe('DeviceExportImportDialog', () => {
     store.openExport(6);
     await render();
     const cards = [
-      ...(panel()?.querySelectorAll('mat-radio-button.option-card') ?? []),
+      ...(panel()?.querySelectorAll(
+        'mat-radio-group[aria-labelledby="format-label"] mat-radio-button.option-card',
+      ) ?? []),
     ];
     expect(cards).toHaveLength(2);
     expect(cards[0].classList.contains('mat-mdc-radio-checked')).toBe(true);
@@ -1390,4 +1397,292 @@ describe('DeviceExportImportDialog', () => {
       omittedCount: 0,
     });
   });
+
+  it('sends Run now with the built label and no schedule key', async () => {
+    const { store, render, panel, request } = setup();
+    store.openExport(48);
+    await render();
+
+    const primary = panel()?.querySelector<HTMLButtonElement>(
+      '.export-actions button[mat-flat-button]',
+    );
+    expect(primary?.textContent?.trim()).toBe('Export 48 devices');
+    primary?.click();
+    await render();
+
+    const submit = request.mock.calls.find(
+      ([path]) => path === '/api/devices/exports',
+    );
+    expect(submit).toBeDefined();
+    expect(submit?.[1]).not.toHaveProperty('schedule');
+    expect(submit?.[1]).toMatchObject({ purpose: 'edit', format: 'csv' });
+  });
+
+  it('shows When to run after the configure groups and creates a scheduled export', async () => {
+    let captured: JobScheduleBody | null = null;
+    let answer: JobSchedule | null = null;
+    const session = () => ({ identity: { id: person.id } });
+    const { store, render, panel, text, request } = setup(
+      exportDetail(),
+      exportScheduleAnswers((body) => {
+        captured = (body as { schedule?: JobScheduleBody }).schedule ?? null;
+        if (!captured)
+          return response({
+            jobId,
+            displayId: 'EXP-001',
+            status: 'accepted',
+            rows: 48,
+          });
+        answer = exportScheduleAnswer(captured);
+        return response({
+          jobId,
+          displayId: 'EXP-001',
+          status: 'accepted',
+          rows: 48,
+          schedule: answer,
+        });
+      }),
+      session,
+    );
+    store.openExport(48);
+    await render();
+
+    const block = panel()?.querySelector<HTMLElement>('app-when-to-run');
+    expect(block).not.toBeNull();
+    expect(text()).toContain('When to run');
+    expect(text()).toContain('Each run starts this job again.');
+    const step = panel()?.querySelector<HTMLElement>('.step');
+    const groups = step?.querySelectorAll('section.group') ?? [];
+    expect(groups.length).toBeGreaterThan(0);
+    expect(
+      groups[groups.length - 1].compareDocumentPosition(block!) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(text()).not.toContain('Each run exports these 48 devices again.');
+
+    const primary = () =>
+      panel()?.querySelector<HTMLButtonElement>(
+        '.export-actions button[mat-flat-button]',
+      );
+    expect(primary()?.textContent?.trim()).toBe('Export 48 devices');
+    const formatRadios = [
+      ...(panel()?.querySelectorAll<HTMLInputElement>(
+        'mat-radio-group[aria-labelledby="format-label"] input',
+      ) ?? []),
+    ];
+    expect(formatRadios).toHaveLength(2);
+    expect(formatRadios[0].checked).toBe(true);
+    const whenRadios = () => [
+      ...(panel()?.querySelectorAll<HTMLInputElement>(
+        'app-when-to-run mat-radio-button.option-card input',
+      ) ?? []),
+    ];
+    expect(whenRadios()).toHaveLength(2);
+    expect(whenRadios()[0].checked).toBe(true);
+
+    whenRadios()[1].click();
+    await render();
+    await render();
+    expect(panel()?.querySelector('app-schedule-form')).not.toBeNull();
+    expect(primary()?.textContent?.trim()).toBe('Create schedule');
+    expect(text()).toContain(
+      'Each run exports these 48 devices again. The download expires 30 days after the export.',
+    );
+    expect(text()).toContain('Eastern Time');
+    expect(
+      request.mock.calls.some(([path]) => path === '/api/customer/time-zone'),
+    ).toBe(true);
+    const zoneField = panel()?.querySelector<HTMLElement>(
+      'app-time-zone-field',
+    );
+    expect(zoneField?.querySelector<HTMLInputElement>('input')?.value).toBe(
+      'Eastern Time',
+    );
+    expect(zoneField?.querySelector('mat-hint')?.textContent?.trim()).toBe(
+      'New York · organization default',
+    );
+
+    // G10: an empty weekday list blocks Create schedule and shows the field error.
+    const days = [
+      ...(panel()?.querySelectorAll<HTMLButtonElement>(
+        'app-schedule-form .days .day',
+      ) ?? []),
+    ];
+    const chosen = days.find(
+      (day) => day.getAttribute('aria-pressed') === 'true',
+    );
+    expect(chosen).toBeDefined();
+    chosen?.click();
+    await render();
+    expect(text()).toContain('Select at least one weekday.');
+    expect(primary()?.disabled).toBe(true);
+    chosen?.click();
+    await render();
+    expect(panel()?.querySelector('.field-error[role="alert"]')).toBeNull();
+    expect(primary()?.disabled).toBe(false);
+
+    primary()?.click();
+    await render();
+
+    const submit = request.mock.calls.find(
+      ([path]) => path === '/api/devices/exports',
+    );
+    expect(submit?.[1]).toMatchObject({
+      purpose: 'edit',
+      format: 'csv',
+      gridId: 'devices',
+      tabId: '6f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+      columns: [],
+      schedule: exportDefaultScheduleBody(),
+    });
+    expect(captured).toEqual(exportDefaultScheduleBody());
+    expect(answer).not.toBeNull();
+    expect(store.step()).toBe('schedule');
+    expect(store.open()).toBe(true);
+    expect(panel()?.querySelector('h2')?.textContent?.trim()).toBe(
+      'Schedule created',
+    );
+    expect(
+      panel()?.querySelector('.schedule-receipt')?.textContent?.trim(),
+    ).toBe(scheduleReceiptLine(answer!));
+    const actions = [
+      ...(panel()?.querySelectorAll<HTMLButtonElement>(
+        '.export-actions button',
+      ) ?? []),
+    ].map((button) => button.textContent?.replace(/\s+/g, ' ').trim());
+    expect(actions).toEqual(['Done', 'View job']);
+
+    const router = TestBed.inject(Router);
+    const navigate = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+    panel()
+      ?.querySelector<HTMLButtonElement>(
+        '.export-actions button[mat-flat-button]',
+      )
+      ?.click();
+    await render();
+    expect(navigate).toHaveBeenCalledWith(['/jobs', 'EXP-001']);
+    expect(store.open()).toBe(false);
+  });
+
+  it('shows When to run in a report export as well as an edit export', async () => {
+    const { store, render, panel } = setup();
+    store.openReport(48, ['serialNumber']);
+    await render();
+
+    expect(store.purpose()).toBe('report');
+    expect(panel()?.querySelector('app-when-to-run')).not.toBeNull();
+    const radios = [
+      ...(panel()?.querySelectorAll<HTMLInputElement>(
+        'app-when-to-run mat-radio-button.option-card input',
+      ) ?? []),
+    ];
+    expect(radios).toHaveLength(2);
+    expect(radios[0].checked).toBe(true);
+    radios[1].click();
+    await render();
+    await render();
+    expect(panel()?.querySelector('app-schedule-form')).not.toBeNull();
+    expect(
+      panel()
+        ?.querySelector<HTMLButtonElement>(
+          '.export-actions button[mat-flat-button]',
+        )
+        ?.textContent?.trim(),
+    ).toBe('Create schedule');
+  });
 });
+
+/** The built-in default time zone answer of GET api/customer/time-zone. */
+function exportTimeZoneAnswer() {
+  return {
+    timeZone: {
+      customerId: 'C0123456',
+      timeZone: 'America/New_York',
+      isDefault: true,
+      revision: 0,
+      lastRequestId: null,
+      savedAt: null,
+    },
+  };
+}
+
+/** The schedule answer that a scheduled export start returns. */
+function exportScheduleAnswer(
+  body: JobScheduleBody,
+  displayId = 'SCH-010',
+): JobSchedule {
+  const now = new Date();
+  const detail = exportDetail();
+  return {
+    scheduleId: '7f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+    frequency: body.frequency,
+    weekdays: body.weekdays ?? null,
+    weekInterval: body.weekInterval ?? null,
+    monthEdge: body.monthEdge ?? null,
+    monthWeekday: body.monthWeekday ?? null,
+    monthWeekdayPosition: body.monthWeekdayPosition ?? null,
+    runTime: body.runTime,
+    timeZone: body.timeZone ?? 'America/New_York',
+    startDate: body.startDate,
+    endDate: body.endDate ?? null,
+    enabled: true,
+    pausedReason: null,
+    lastSkip: null,
+    createdAt: now.toISOString(),
+    changedAt: now.toISOString(),
+    nextRunAt: now.toISOString(),
+    displayId,
+    system: false,
+    status: 'active',
+    job: {
+      displayId: detail.displayId,
+      action: detail.action,
+      entityType: detail.entityType,
+      targetCount: detail.scope.deviceCount,
+    },
+    createdBy: { id: person.id, displayName: person.displayName },
+    changedBy: null,
+    pausedBy: null,
+    pausedAt: null,
+    lastRun: null,
+  };
+}
+
+/** The default schedule body relative to the test clock. */
+function exportDefaultScheduleBody(): JobScheduleBody {
+  const tomorrow = new Date();
+  tomorrow.setHours(12, 0, 0, 0);
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  const pad = (value: number) => String(value).padStart(2, '0');
+  const weekday = ((tomorrow.getDay() + 6) % 7) + 1;
+  return {
+    frequency: 'weekly',
+    runTime: '06:00',
+    timeZone: 'America/New_York',
+    startDate: `${tomorrow.getFullYear()}-${pad(tomorrow.getMonth() + 1)}-${pad(tomorrow.getDate())}`,
+    weekdays: [weekday],
+    weekInterval: 1,
+  };
+}
+
+/** The export dialog's request stub with the customer time zone read. */
+function exportScheduleAnswers(
+  onSubmit?: (body: unknown) => Promise<Response> | Response,
+): (path: string, body?: unknown) => Promise<Response> {
+  return (path, body) => {
+    if (path === '/api/customer/time-zone')
+      return Promise.resolve(response(exportTimeZoneAnswer()));
+    if (path === '/api/devices/exports') {
+      if (onSubmit) return Promise.resolve(onSubmit(body));
+      return Promise.resolve(
+        response({
+          jobId,
+          displayId: 'EXP-001',
+          status: 'accepted',
+          rows: 48,
+        }),
+      );
+    }
+    return Promise.resolve(response(exportDetail()));
+  };
+}
