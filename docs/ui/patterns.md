@@ -350,3 +350,19 @@ Require explicit preview and confirmation for every mutation path.
 - Name the details action first: `Open details for <entity name>. Out of date. Updating now.` A stale details button has no `title`.
 - Data cells of a stale row get no stale marker. Draft and conflict cells keep their DRAFT-02 marker.
 - A form field with an edit or conflict marker drops the ring and the shimmer. Its tooltip stays. The field keeps its `border/control` outline.
+
+## Job schedules
+
+**SCHED-01 — Job schedule.** Repeat one approved job on a timing rule.
+
+- Source: `docs/ui/designs/2026-12-13-job-schedule-notes.md` and its PNGs, approved by the owner on 2026-12-13.
+- Offer "Run now" or "Repeat on a schedule" in the step that creates the job. Run now stays the default.
+- A schedule passes the same preview, acknowledgment, and confirmation as one run (UI-07, WRITE-01).
+- Use one schedule form for every entry point. Order: Repeats, rule fields, Time, Time zone, Start date, End date.
+- Show one summary line and the next 3 runs below the fields. A fifth-weekday rule adds the skip note.
+- Show each schedule time in the schedule time zone, with the generic zone name.
+- Start the Time zone field with the organization default. Without a default, start with the browser zone.
+- List schedules on the Schedules tab of the Jobs page in a read-only grid (JOB-03).
+- Manage a schedule on its own page (JOB-04). Edit changes the timing only.
+- Pause and Resume need no confirmation. Delete uses the outlined, then the filled destructive button (UI-05).
+- A run keeps the job status labels (JOB-01). The Requested by cell adds a link line "Schedule SCH-NNN".
