@@ -1,9 +1,18 @@
-import { provideRouter } from '@angular/router';
+import { provideRouter, Router } from '@angular/router';
 import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
-import type { JobSettingsState } from '@campus/application-contracts';
+import {
+  grantsForPreset,
+  type Grant,
+  type JobSchedule,
+  type JobScheduleList,
+  type JobSettingsState,
+} from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
+import type { JobEventSource } from '../jobs/job-stream';
+import { SchedulesStore } from '../jobs/schedules.store';
+import { TimeZoneStore } from '../jobs/time-zone.store';
 import { JobSettingsStore } from './job-settings.store';
 import { JobSettingsPage } from './job-settings';
 
@@ -68,6 +77,9 @@ interface MountOptions {
   pending?: PendingRecord;
   request?: RequestHandler;
   refresh?: () => Promise<void>;
+  grants?: readonly unknown[];
+  phase?: number;
+  timeZone?: boolean;
 }
 
 const defaultRequest: RequestHandler = async (path, body) =>
@@ -83,13 +95,19 @@ async function mount(options: MountOptions = {}) {
   await TestBed.configureTestingModule({
     imports: [JobSettingsPage],
     providers: [
-      provideRouter([]),
+      provideRouter([{ path: '', children: [] }]),
       {
         provide: AuthStore,
         useValue: {
           request,
-          session: () => ({ identity, csrfToken: 'session' }),
-          metadata: () => ({ phase: 3 }),
+          session: () => ({
+            identity: {
+              ...identity,
+              grants: options.grants ?? identity.grants,
+            },
+            csrfToken: 'session',
+          }),
+          metadata: () => ({ phase: options.phase ?? 3 }),
           interrupted: () => false,
           can: () => options.canWrite !== false,
         },
@@ -106,6 +124,18 @@ async function mount(options: MountOptions = {}) {
           refresh,
         },
       },
+      ...(options.timeZone
+        ? [
+            {
+              provide: TimeZoneStore,
+              useValue: {
+                defaultZone: signal('America/New_York'),
+                browserZone: () => 'America/New_York',
+                ensureLoaded: vi.fn(async () => undefined),
+              },
+            },
+          ]
+        : []),
     ],
   }).compileComponents();
   if (options.pending)
@@ -825,4 +855,366 @@ it('rejects a fractional text after an edit of the quota field', async () => {
   expect(page.button('Save job settings').hasAttribute('disabled')).toBe(true);
   await page.submit();
   expect(page.request).not.toHaveBeenCalled();
+});
+
+const reservedPerson = {
+  id: '6b1e7c10-3f5a-4a2e-9d8c-1a2b3c4d5e6f',
+  displayName: 'Campus Commander',
+};
+
+const syncSchedule = (overrides: Partial<JobSchedule> = {}): JobSchedule => ({
+  scheduleId: '22222222-2222-4222-8222-222222222221',
+  displayId: 'SCH-001',
+  system: true,
+  status: 'active',
+  enabled: true,
+  frequency: 'daily',
+  weekdays: null,
+  weekInterval: null,
+  monthEdge: null,
+  monthWeekday: null,
+  monthWeekdayPosition: null,
+  runTime: '02:00',
+  timeZone: 'America/New_York',
+  startDate: '2026-12-01',
+  endDate: null,
+  pausedReason: null,
+  lastSkip: null,
+  nextRunAt: '2026-12-14T07:00:00.000Z',
+  createdAt: '2026-12-01T00:00:00.000Z',
+  changedAt: '2026-12-01T00:00:00.000Z',
+  createdBy: reservedPerson,
+  changedBy: reservedPerson,
+  pausedBy: null,
+  pausedAt: null,
+  job: {
+    displayId: 'REF-231',
+    action: 'refresh-inventory',
+    entityType: 'device',
+    targetCount: null,
+  },
+  lastRun: {
+    number: 1,
+    status: 'completed',
+    createdAt: '2026-12-13T07:00:00.000Z',
+    startedAt: '2026-12-13T07:00:00.000Z',
+    finishedAt: '2026-12-13T07:14:00.000Z',
+  },
+  ...overrides,
+});
+
+const syncUserSchedule = syncSchedule({
+  scheduleId: '22222222-2222-4222-8222-222222222222',
+  displayId: 'SCH-002',
+  runTime: '03:00',
+  nextRunAt: '2026-12-14T08:00:00.000Z',
+  job: {
+    displayId: 'REF-232',
+    action: 'refresh-inventory',
+    entityType: 'user',
+    targetCount: null,
+  },
+  lastRun: {
+    number: 1,
+    status: 'completed',
+    createdAt: '2026-12-13T08:00:00.000Z',
+    startedAt: '2026-12-13T08:00:00.000Z',
+    finishedAt: '2026-12-13T08:14:00.000Z',
+  },
+});
+
+const syncList = (
+  schedules: JobSchedule[],
+  matching = schedules.length,
+): JobScheduleList => ({
+  schedules,
+  matching,
+  nextCursor: null,
+  observedAt: '2026-12-13T15:00:00.000Z',
+});
+
+const SYNC_LIST_PATH = '/api/job-schedules?system=true&limit=50';
+
+class FakeSyncStream {
+  readyState = 0;
+  addEventListener(): void {}
+  close(): void {
+    this.readyState = 2;
+  }
+}
+
+const jobsReadGrants: Grant[] = [
+  { action: 'job-settings:read', scope: { kind: 'platform' } },
+  { action: 'jobs:read', scope: { kind: 'district', customerId: 'C0123456' } },
+];
+
+const jobsManageGrants: Grant[] = [
+  { action: 'job-settings:read', scope: { kind: 'platform' } },
+  {
+    action: 'jobs:manage',
+    scope: { kind: 'district', customerId: 'C0123456' },
+  },
+];
+
+function syncRequest(
+  state: {
+    device?: JobSchedule;
+    failList?: 'network' | 'server' | null;
+    change?: (body: unknown) => JobSchedule | null;
+  } = {},
+): RequestHandler {
+  let device = state.device ?? syncSchedule();
+  return async (path, body) => {
+    if (path === SYNC_LIST_PATH) {
+      if (state.failList === 'network') throw new TypeError('Failed to fetch');
+      if (state.failList === 'server')
+        return new Response(null, { status: 500 });
+      return Response.json(syncList([device, syncUserSchedule], 2));
+    }
+    if (path === '/api/jobs/REF-231/schedule/change' && body) {
+      const next = state.change?.(body);
+      if (next) device = next;
+      return Response.json({ schedule: next ?? device });
+    }
+    return new Response(null, { status: 404 });
+  };
+}
+
+async function openSyncTab(page: Awaited<ReturnType<typeof mount>>) {
+  const store = page.fixture.debugElement.injector.get(SchedulesStore);
+  store.eventSource = () => new FakeSyncStream() as unknown as JobEventSource;
+  page.element.querySelector<HTMLButtonElement>('#sync-schedules-tab')!.click();
+  await page.flush();
+  await page.flush();
+}
+
+describe('Job settings Sync schedules tab', () => {
+  it('hides the tab bar from a reader without a jobs grant (G10)', async () => {
+    const page = await mount();
+    expect(page.element.querySelector('mat-tab-nav-bar')).toBeNull();
+    expect(page.element.querySelector('#sync-schedules-tab')).toBeNull();
+    expect(page.element.querySelector('h1')?.textContent?.trim()).toBe(
+      'Job settings',
+    );
+    expect(page.input('batchConcurrency').value).toBe('8');
+  });
+
+  it('hides the tab bar from a school-scope jobs:read holder (G10)', async () => {
+    const page = await mount({
+      grants: [
+        { action: 'job-settings:read', scope: { kind: 'platform' } },
+        {
+          action: 'jobs:read',
+          scope: {
+            kind: 'school',
+            customerId: 'C0123456',
+            schoolId: '33333333-3333-4333-8333-333333333333',
+          },
+        },
+      ],
+    });
+    expect(page.element.querySelector('mat-tab-nav-bar')).toBeNull();
+    expect(page.element.querySelector('#sync-schedules-tab')).toBeNull();
+  });
+
+  it('shows both tabs and puts view=sync in the query when Sync schedules opens', async () => {
+    const page = await mount({
+      grants: jobsReadGrants,
+      request: syncRequest(),
+    });
+    const router = TestBed.inject(Router);
+    const navigate = vi.spyOn(router, 'navigate');
+    const tabs = [
+      ...page.element.querySelectorAll<HTMLElement>('button[mat-tab-link]'),
+    ];
+    expect(tabs.map((tab) => tab.textContent?.trim())).toEqual([
+      'Job limits',
+      'Sync schedules',
+    ]);
+    expect(
+      page.element
+        .querySelector('#job-limits-tab')
+        ?.getAttribute('aria-selected'),
+    ).toBe('true');
+    expect(page.element.querySelector('form')).not.toBeNull();
+    await openSyncTab(page);
+    expect(
+      page.element
+        .querySelector('#sync-schedules-tab')
+        ?.getAttribute('aria-selected'),
+    ).toBe('true');
+    expect(navigate).toHaveBeenCalledWith(
+      [],
+      expect.objectContaining({ queryParams: { view: 'sync' } }),
+    );
+    expect(page.element.querySelector('form')).toBeNull();
+  });
+
+  it('reads system=true, shows two rows with no Delete, and opens the sync sheet without End date (G6)', async () => {
+    const page = await mount({
+      grants: jobsManageGrants,
+      request: syncRequest(),
+      timeZone: true,
+    });
+    await openSyncTab(page);
+    expect(page.request).toHaveBeenCalledWith(SYNC_LIST_PATH);
+    expect(
+      [...page.element.querySelectorAll('.sync-table thead th')].map((th) =>
+        th.textContent?.trim(),
+      ),
+    ).toEqual(['Sync', 'Repeats', 'Next run', 'Last run', 'Status', 'Actions']);
+    const rows = [...page.element.querySelectorAll('.sync-table tbody tr')];
+    expect(rows).toHaveLength(2);
+    expect(rows[0].textContent).toContain('Full device sync');
+    expect(rows[0].textContent).toContain('SCH-001 · Refresh inventory');
+    expect(rows[0].textContent).toContain('Every day at 2:00 AM Eastern');
+    expect(rows[0].textContent).toContain('Mon, Dec 14');
+    expect(rows[0].textContent).toContain('Completed');
+    expect(rows[0].textContent).toContain('Active');
+    expect(rows[1].textContent).toContain('Full user sync');
+    expect(rows[1].textContent).toContain('SCH-002 · Refresh inventory');
+    expect(rows[1].textContent).toContain('Every day at 3:00 AM Eastern');
+    expect(
+      page.element
+        .querySelector('.sync-grid .footer-count')
+        ?.textContent?.trim(),
+    ).toBe('2 sync schedules');
+    expect(page.element.textContent).not.toContain('Delete');
+    expect(
+      page.element.querySelector('.sync-table a.details')?.getAttribute('href'),
+    ).toBe('/jobs/schedules/SCH-001');
+
+    page.element
+      .querySelector<HTMLButtonElement>('#edit-schedule-SCH-001')!
+      .click();
+    await page.flush();
+    await page.flush();
+    const sheet = page.element.querySelector('app-schedule-edit-sheet');
+    expect(sheet).not.toBeNull();
+    expect(sheet!.textContent).toContain(
+      'SCH-001 · Full device sync · All devices',
+    );
+    expect(sheet!.textContent).toContain(
+      'Change when Campus Commander reads every device from Google.',
+    );
+    expect(sheet!.textContent).not.toContain('End date');
+    expect(sheet!.textContent).not.toContain('Delete');
+  });
+
+  it('shows Edit schedule to a platform administrator (G7)', async () => {
+    const page = await mount({
+      grants: grantsForPreset('platform-administrator', { kind: 'platform' }),
+      request: syncRequest(),
+    });
+    await openSyncTab(page);
+    expect(
+      page.element.querySelectorAll('button[id^="edit-schedule-"]'),
+    ).toHaveLength(2);
+  });
+
+  it('shows Edit schedule to a jobs:manage holder (G7)', async () => {
+    const page = await mount({
+      grants: jobsManageGrants,
+      request: syncRequest(),
+    });
+    await openSyncTab(page);
+    expect(
+      page.element.querySelectorAll('button[id^="edit-schedule-"]'),
+    ).toHaveLength(2);
+  });
+
+  it('hides Edit schedule from a jobs:read holder (G7)', async () => {
+    const page = await mount({
+      grants: jobsReadGrants,
+      request: syncRequest(),
+    });
+    await openSyncTab(page);
+    expect(page.element.querySelectorAll('.sync-table tbody tr')).toHaveLength(
+      2,
+    );
+    expect(
+      page.element.querySelectorAll('button[id^="edit-schedule-"]'),
+    ).toHaveLength(0);
+  });
+
+  it('saves the timing body, rereads the rows, and returns focus to Edit schedule', async () => {
+    const changeBodies: unknown[] = [];
+    const page = await mount({
+      grants: jobsManageGrants,
+      timeZone: true,
+      request: syncRequest({
+        change: (body) => {
+          changeBodies.push(body);
+          return syncSchedule({
+            runTime: '04:00',
+            nextRunAt: '2026-12-14T09:00:00.000Z',
+            changedAt: '2026-12-13T15:00:00.000Z',
+          });
+        },
+      }),
+    });
+    const store = page.fixture.debugElement.injector.get(SchedulesStore);
+    store.eventSource = () => new FakeSyncStream() as unknown as JobEventSource;
+    page.element
+      .querySelector<HTMLButtonElement>('#sync-schedules-tab')!
+      .click();
+    await page.flush();
+    await page.flush();
+    page.element
+      .querySelector<HTMLButtonElement>('#edit-schedule-SCH-001')!
+      .click();
+    await page.flush();
+    const save = page.button('Save schedule') as HTMLButtonElement;
+    expect(save.hasAttribute('disabled')).toBe(false);
+    save.click();
+    await page.flush();
+    await page.flush();
+    await page.flush();
+    expect(changeBodies).toEqual([
+      {
+        frequency: 'daily',
+        runTime: '02:00',
+        timeZone: 'America/New_York',
+        startDate: '2026-12-01',
+      },
+    ]);
+    expect(
+      page.request.mock.calls.filter(([path]) => path === SYNC_LIST_PATH),
+    ).toHaveLength(2);
+    expect(page.element.querySelector('app-schedule-edit-sheet')).toBeNull();
+    const rows = [...page.element.querySelectorAll('.sync-table tbody tr')];
+    expect(rows[0].textContent).toContain('Every day at 4:00 AM Eastern');
+    expect(document.activeElement?.id).toBe('edit-schedule-SCH-001');
+
+    page.element
+      .querySelector<HTMLButtonElement>('#edit-schedule-SCH-001')!
+      .click();
+    await page.flush();
+    page.button('Cancel').click();
+    await page.flush();
+    expect(page.element.querySelector('app-schedule-edit-sheet')).toBeNull();
+    expect(document.activeElement?.id).toBe('edit-schedule-SCH-001');
+    expect(changeBodies).toHaveLength(1);
+  });
+
+  it('shows the offline and stale states of the Schedules grid', async () => {
+    const state: { failList?: 'network' | 'server' | null } = {
+      failList: null,
+    };
+    const page = await mount({
+      grants: jobsReadGrants,
+      request: syncRequest(state),
+    });
+    await openSyncTab(page);
+    const store = page.fixture.debugElement.injector.get(SchedulesStore);
+    state.failList = 'network';
+    await store.refresh();
+    await page.flush();
+    expect(page.element.textContent).toContain('Offline');
+    state.failList = 'server';
+    await store.refresh();
+    await page.flush();
+    expect(page.element.textContent).toContain('Schedule state is stale');
+    expect(page.button('Refresh')).not.toBeNull();
+  });
 });

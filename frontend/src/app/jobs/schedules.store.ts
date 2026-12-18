@@ -38,6 +38,8 @@ export class SchedulesStore {
   eventSource: (url: string) => JobEventSource = (url) => new EventSource(url);
 
   readonly filters = signal<ScheduleFilter[]>([]);
+  /** The Sync schedules tab of Job settings reads the seeded `system` schedules alone. */
+  readonly systemOnly = signal(false);
   readonly page = signal<JobScheduleList | null>(null);
   readonly loading = signal(true);
   readonly loaded = signal(false);
@@ -212,7 +214,11 @@ export class SchedulesStore {
     const epoch = this.epoch;
     const index = this.pageIndex();
     const cursor = this.cursors()[index] ?? null;
-    const query = scheduleFilterQuery(this.filters(), cursor);
+    const query = scheduleFilterQuery(
+      this.filters(),
+      cursor,
+      this.systemOnly(),
+    );
     const path = query
       ? `/api/job-schedules?${query}&limit=${SCHEDULES_PAGE_SIZE}`
       : `/api/job-schedules?limit=${SCHEDULES_PAGE_SIZE}`;

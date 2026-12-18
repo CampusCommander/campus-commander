@@ -385,6 +385,10 @@ describe('schedule text and fields', () => {
       `status=active%2Cpaused&createdBy=${dana.id}&cursor=cursor-2`,
     );
     expect(scheduleFilterQuery([], null)).toBe('');
+    expect(scheduleFilterQuery([], null, true)).toBe('system=true');
+    expect(scheduleFilterQuery(filters, 'cursor-2', true)).toBe(
+      `system=true&status=active%2Cpaused&createdBy=${dana.id}&cursor=cursor-2`,
+    );
     expect(sameScheduleFilters(filters, [...filters])).toBe(true);
     expect(sameScheduleFilters(filters, [])).toBe(false);
   });

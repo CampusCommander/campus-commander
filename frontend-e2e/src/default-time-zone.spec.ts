@@ -1,5 +1,11 @@
 import AxeBuilder from '@axe-core/playwright';
-import { expect, test, type Page, type Route } from '@playwright/test';
+import {
+  expect,
+  test,
+  type Locator,
+  type Page,
+  type Route,
+} from '@playwright/test';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import {
@@ -7,7 +13,9 @@ import {
   GOOGLE_HEALTH_CAPABILITY_IDS,
   customerTimeZoneWriteSchema,
   grantsForPreset,
+  jobScheduleBodySchema,
   type CustomerTimeZoneState,
+  type JobSchedule,
 } from '@campus/application-contracts';
 import { installLiveStreams } from './live-streams';
 
@@ -58,6 +66,94 @@ const unsetZone = (): CustomerTimeZoneState =>
     lastRequestId: null,
     savedAt: null,
   });
+
+const reservedPerson = {
+  id: '6b1e7c10-3f5a-4a2e-9d8c-1a2b3c4d5e6f',
+  displayName: 'Campus Commander',
+};
+
+const syncDeviceSchedule = (): JobSchedule => ({
+  scheduleId: '44444444-4444-4444-8444-444444444441',
+  displayId: 'SCH-001',
+  system: true,
+  status: 'active',
+  enabled: true,
+  frequency: 'daily',
+  weekdays: null,
+  weekInterval: null,
+  monthEdge: null,
+  monthWeekday: null,
+  monthWeekdayPosition: null,
+  runTime: '02:00',
+  timeZone: 'America/New_York',
+  startDate: '2026-12-01',
+  endDate: null,
+  pausedReason: null,
+  lastSkip: null,
+  nextRunAt: '2026-12-14T07:00:00.000Z',
+  createdAt: '2026-12-01T00:00:00.000Z',
+  changedAt: '2026-12-01T00:00:00.000Z',
+  createdBy: reservedPerson,
+  changedBy: reservedPerson,
+  pausedBy: null,
+  pausedAt: null,
+  job: {
+    displayId: 'REF-231',
+    action: 'refresh-inventory',
+    entityType: 'device',
+    targetCount: null,
+  },
+  lastRun: {
+    number: 17,
+    status: 'completed',
+    createdAt: '2026-12-13T07:00:00.000Z',
+    startedAt: '2026-12-13T07:00:00.000Z',
+    finishedAt: '2026-12-13T07:14:00.000Z',
+  },
+});
+
+const syncUserSchedule = (): JobSchedule => ({
+  ...syncDeviceSchedule(),
+  scheduleId: '44444444-4444-4444-8444-444444444442',
+  displayId: 'SCH-002',
+  runTime: '03:00',
+  nextRunAt: '2026-12-14T08:00:00.000Z',
+  job: {
+    displayId: 'REF-232',
+    action: 'refresh-inventory',
+    entityType: 'user',
+    targetCount: null,
+  },
+  lastRun: {
+    number: 12,
+    status: 'completed',
+    createdAt: '2026-12-13T08:00:00.000Z',
+    startedAt: '2026-12-13T08:00:00.000Z',
+    finishedAt: '2026-12-13T08:14:00.000Z',
+  },
+});
+
+const jobSettingsState = {
+  customerId,
+  revision: 2,
+  lastRequestId: null,
+  settings: {
+    batchConcurrency: 8,
+    jobBatchSize: 500,
+    googleBatchLimit: 250,
+    quotaTimeLimitSeconds: 900,
+    quotaMaxWaitSeconds: 60,
+  },
+  effective: {
+    batchConcurrency: 8,
+    jobBatchSize: 500,
+    googleBatchLimit: 250,
+    quotaTimeLimitSeconds: 900,
+    quotaMaxWaitSeconds: 60,
+  },
+  installerBatchConcurrency: 4,
+  lastChange: null,
+};
 
 const personOf = (persona: Persona) =>
   persona === 'platform-admin'
@@ -151,6 +247,10 @@ interface Control {
   requests: string[];
   zoneRead: () => Answer;
   save: (input: ZoneSave) => Answer | Promise<Answer>;
+  schedules: JobSchedule[];
+  scheduleQueries: string[];
+  scheduleWrites: { path: string; body: unknown }[];
+  listAnswer: ((url: URL) => Answer | null) | null;
 }
 
 const commit = (control: Control, input: ZoneSave): Answer => {
@@ -198,10 +298,15 @@ async function signIn(
     requests: [],
     zoneRead: () => ({ status: 200, json: { timeZone: control.zone } }),
     save: (input) => commit(control, input),
+    schedules: [syncDeviceSchedule(), syncUserSchedule()],
+    scheduleQueries: [],
+    scheduleWrites: [],
+    listAnswer: null,
   };
   await page.route('**/api/**', async (route) => {
     const request = route.request();
-    const routePath = new URL(request.url()).pathname;
+    const url = new URL(request.url());
+    const routePath = url.pathname;
     const method = request.method();
     control.requests.push(`${method} ${routePath}`);
     if (routePath === '/api/application')
@@ -244,6 +349,60 @@ async function signIn(
       const input = customerTimeZoneWriteSchema.parse(request.postDataJSON());
       control.writes.push(input);
       return answer(route, await control.save(input));
+    }
+    if (routePath === '/api/job-settings' && method === 'GET')
+      return route.fulfill({ json: jobSettingsState });
+    if (routePath === '/api/job-schedules' && method === 'GET') {
+      control.scheduleQueries.push(url.search);
+      const override = control.listAnswer?.(url);
+      if (override) return answer(route, override);
+      const system = url.searchParams.get('system');
+      const rows = control.schedules.filter(
+        (schedule) => system !== 'true' || schedule.system,
+      );
+      return route.fulfill({
+        json: {
+          schedules: rows,
+          matching: rows.length,
+          nextCursor: null,
+          observedAt: mockupNow,
+        },
+      });
+    }
+    const changeMatch = /^\/api\/jobs\/([^/]+)\/schedule\/change$/.exec(
+      routePath,
+    );
+    if (changeMatch && method === 'POST') {
+      const body = jobScheduleBodySchema.parse(request.postDataJSON());
+      control.scheduleWrites.push({ path: routePath, body });
+      const schedule = control.schedules.find(
+        (row) => row.job.displayId === changeMatch[1],
+      );
+      if (!schedule)
+        return route.fulfill({
+          status: 404,
+          json: { reason: 'job-not-found' },
+        });
+      schedule.frequency = body.frequency;
+      schedule.runTime = body.runTime;
+      if (body.timeZone) schedule.timeZone = body.timeZone;
+      schedule.startDate = body.startDate;
+      schedule.endDate = body.endDate ?? null;
+      schedule.weekdays = body.weekdays ?? null;
+      schedule.weekInterval = body.weekInterval ?? null;
+      schedule.monthEdge = body.monthEdge ?? null;
+      schedule.monthWeekday = body.monthWeekday ?? null;
+      schedule.monthWeekdayPosition = body.monthWeekdayPosition ?? null;
+      schedule.changedAt = mockupNow;
+      schedule.changedBy = {
+        id: person.id,
+        displayName: person.displayName,
+      };
+      const [hours, minutes] = schedule.runTime.split(':').map(Number);
+      schedule.nextRunAt = new Date(
+        Date.UTC(2026, 11, 14, hours + 5, minutes),
+      ).toISOString();
+      return route.fulfill({ json: { schedule } });
     }
     if (routePath === '/api/google-connection')
       return route.fulfill({
@@ -382,6 +541,21 @@ async function openSettings(page: Page) {
   await expect(page.getByLabel('Customer display name')).toHaveValue(
     'Lakeview Unified',
   );
+}
+
+async function openJobSettings(page: Page, view?: 'sync') {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(
+    view === 'sync' ? '/job-settings?view=sync' : '/job-settings',
+  );
+  await expect(
+    page.getByRole('heading', { name: 'Job settings', exact: true }),
+  ).toBeVisible();
+}
+
+async function commitField(input: Locator, value: string) {
+  await input.fill(value);
+  await input.press('Tab');
 }
 
 const zoneInput = (page: Page) =>
@@ -805,5 +979,237 @@ test.describe('default time zone in Customer settings', () => {
       )
       .toBe(true);
     await expect(zoneCard(page)).toBeVisible();
+  });
+});
+
+test.describe('sync schedules tab in Job settings', () => {
+  test('shows the Sync schedules tab at full width and captures light and dark (G9)', async ({
+    page,
+  }) => {
+    const control = await signIn(page);
+    await openJobSettings(page);
+
+    const tabs = page.locator('button[mat-tab-link]');
+    await expect(tabs).toHaveText(['Job limits', 'Sync schedules']);
+    await expect(page.locator('#job-limits-tab')).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    const formBox = await page.locator('.settings-form').boundingBox();
+    expect(Math.round(formBox!.width)).toBe(720);
+
+    await page.locator('#sync-schedules-tab').click();
+    await expect(page).toHaveURL(/view=sync/);
+    await expect(page.locator('#sync-schedules-tab')).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    await expect(page.locator('.sync-intro')).toHaveText(
+      'Campus Commander reads every device and every user from Google on these schedules. The Refresh menus still read on demand.',
+    );
+    const gridBox = await page.locator('.sync-grid').boundingBox();
+    expect(gridBox!.width).toBeGreaterThan(720);
+    await expect(page.locator('.sync-table thead th')).toHaveText([
+      'Sync',
+      'Repeats',
+      'Next run',
+      'Last run',
+      'Status',
+      'Actions',
+    ]);
+    const rows = page.locator('.sync-table tbody tr');
+    await expect(rows).toHaveCount(2);
+    const deviceCells = rows.nth(0).locator('td');
+    await expect(deviceCells.nth(0)).toContainText('Full device sync');
+    await expect(deviceCells.nth(0)).toContainText(
+      'SCH-001 · Refresh inventory',
+    );
+    await expect(deviceCells.nth(1)).toHaveText('Every day at 2:00 AM Eastern');
+    await expect(deviceCells.nth(2)).toContainText('Mon, Dec 14');
+    await expect(deviceCells.nth(2)).toContainText('2:00 AM');
+    await expect(deviceCells.nth(3)).toContainText('Completed');
+    await expect(deviceCells.nth(3)).toContainText('REF-231 · Dec 13');
+    await expect(deviceCells.nth(4)).toContainText('Active');
+    const userCells = rows.nth(1).locator('td');
+    await expect(userCells.nth(0)).toContainText('Full user sync');
+    await expect(userCells.nth(0)).toContainText('SCH-002 · Refresh inventory');
+    await expect(userCells.nth(1)).toHaveText('Every day at 3:00 AM Eastern');
+    await expect(userCells.nth(2)).toContainText('Mon, Dec 14');
+    await expect(userCells.nth(2)).toContainText('3:00 AM');
+    await expect(userCells.nth(3)).toContainText('REF-232 · Dec 13');
+    await expect(userCells.nth(4)).toContainText('Active');
+    await expect(page.locator('.sync-grid .footer-count')).toHaveText(
+      '2 sync schedules',
+    );
+    await expect(page.locator('#edit-schedule-SCH-001')).toHaveText(
+      'Edit schedule',
+    );
+    await expect(page.locator('#edit-schedule-SCH-002')).toHaveText(
+      'Edit schedule',
+    );
+    await expect(
+      page.locator('.sync-grid').getByRole('button', { name: /Delete/ }),
+    ).toHaveCount(0);
+    await expect(
+      rows.nth(0).getByRole('link', {
+        name: 'Open details for schedule SCH-001',
+      }),
+    ).toHaveAttribute('href', '/jobs/schedules/SCH-001');
+    expect(control.scheduleQueries).toEqual(['?system=true&limit=50']);
+
+    await page.mouse.move(700, 860);
+    await page.waitForTimeout(500);
+    await screenshot(page, '11-sync-schedules-job-settings-light.png');
+    await expectNoAxeViolations(page);
+    await page.evaluate(() => {
+      document.documentElement.dataset['theme'] = 'dark';
+    });
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+    await screenshot(page, '11-sync-schedules-job-settings-dark.png');
+    await expectNoAxeViolations(page);
+  });
+
+  test('captures the sync edit sheet light and dark and returns focus on Cancel', async ({
+    page,
+  }) => {
+    const control = await signIn(page);
+    await openJobSettings(page, 'sync');
+    await expect(page.locator('#sync-schedules-tab')).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    await expect(page.locator('.sync-table tbody tr')).toHaveCount(2);
+    const edit = page.locator('#edit-schedule-SCH-001');
+    await edit.click();
+
+    const sheet = page.locator('app-schedule-edit-sheet .bulk-sheet');
+    await expect(sheet).toBeVisible();
+    await expect(
+      sheet.getByRole('heading', { name: 'Edit schedule' }),
+    ).toBeVisible();
+    await expect(sheet.locator('.subtitle')).toHaveText(
+      'SCH-001 · Full device sync · All devices',
+    );
+    await expect(sheet).toContainText(
+      'Change when Campus Commander reads every device from Google.',
+    );
+    await expect(sheet).toContainText('Every day');
+    await expect(
+      sheet.getByRole('combobox', { name: 'Time', exact: true }),
+    ).toHaveValue('2:00 AM');
+    await expect(
+      sheet.getByRole('combobox', { name: 'Time zone', exact: true }),
+    ).toHaveValue('Eastern Time');
+    await expect(
+      sheet.getByText('New York · organization default'),
+    ).toBeVisible();
+    await expect(sheet).not.toContainText('End date');
+    await expect(sheet.getByRole('button', { name: /Delete/ })).toHaveCount(0);
+
+    await page.mouse.move(700, 860);
+    await screenshot(page, '12-sync-schedule-edit-light.png');
+    await expectNoAxeViolations(page);
+    await page.evaluate(() => {
+      document.documentElement.dataset['theme'] = 'dark';
+    });
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+    await screenshot(page, '12-sync-schedule-edit-dark.png');
+
+    await sheet.getByRole('button', { name: 'Cancel' }).click();
+    await expect(sheet).toHaveCount(0);
+    await expect(edit).toBeFocused();
+    expect(control.scheduleWrites).toEqual([]);
+  });
+
+  test('saves a sync schedule change, rereads both rows, and returns focus (Scope 5)', async ({
+    page,
+  }) => {
+    const control = await signIn(page);
+    await openJobSettings(page, 'sync');
+    await expect(page.locator('.sync-table tbody tr')).toHaveCount(2);
+    const readsBeforeSave = control.scheduleQueries.length;
+    expect(readsBeforeSave).toBeGreaterThanOrEqual(1);
+
+    await page.locator('#edit-schedule-SCH-001').click();
+    const sheet = page.locator('app-schedule-edit-sheet .bulk-sheet');
+    await expect(sheet).toBeVisible();
+    const time = sheet.getByRole('combobox', { name: 'Time', exact: true });
+    await commitField(time, '4:00 AM');
+    await sheet.getByRole('button', { name: 'Save schedule' }).click();
+    await expect(sheet).toHaveCount(0);
+
+    expect(control.scheduleWrites).toEqual([
+      {
+        path: '/api/jobs/REF-231/schedule/change',
+        body: {
+          frequency: 'daily',
+          runTime: '04:00',
+          timeZone: 'America/New_York',
+          startDate: '2026-12-01',
+        },
+      },
+    ]);
+    await expect
+      .poll(() => control.scheduleQueries.length)
+      .toBeGreaterThan(readsBeforeSave);
+    expect(
+      control.scheduleQueries.every((query) => query.includes('system=true')),
+    ).toBe(true);
+    const row = page.locator('.sync-table tbody tr').nth(0);
+    await expect(row).toContainText('Every day at 4:00 AM Eastern');
+    await expect(row.locator('td').nth(2)).toContainText('4:00 AM');
+    await expect(page.locator('#edit-schedule-SCH-001')).toBeFocused();
+
+    await page.locator('#edit-schedule-SCH-001').click();
+    await expect(sheet).toBeVisible();
+    await sheet.getByRole('button', { name: 'Cancel' }).click();
+    await expect(sheet).toHaveCount(0);
+    await expect(page.locator('#edit-schedule-SCH-001')).toBeFocused();
+    expect(control.scheduleWrites).toHaveLength(1);
+
+    await page.reload();
+    await expect(page.locator('#sync-schedules-tab')).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    await expect(page.locator('.sync-table tbody tr').nth(0)).toContainText(
+      'Every day at 4:00 AM Eastern',
+    );
+  });
+
+  test('shows the loading state and the unavailable answer of the Sync grid', async ({
+    page,
+  }) => {
+    const control = await signIn(page);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let hold = true;
+    await page.route('**/api/job-schedules**', async (route) => {
+      if (hold) await held;
+      return route.fallback();
+    });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/job-settings?view=sync');
+    await expect(
+      page.getByRole('heading', { name: 'Loading schedules' }),
+    ).toBeVisible();
+    await expect(
+      page.getByText('Retrieving schedules and their next runs.'),
+    ).toBeVisible();
+    release();
+    await expect(page.locator('.sync-table tbody tr')).toHaveCount(2);
+
+    hold = false;
+    control.listAnswer = () => ({
+      status: 503,
+      json: { error: 'unavailable' },
+    });
+    await page.reload();
+    await expect(page.getByRole('alert')).toHaveText(
+      'Schedule state is unavailable.',
+    );
+    await expect(page.locator('.sync-table tbody tr')).toHaveCount(0);
   });
 });

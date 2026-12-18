@@ -82,8 +82,10 @@ export function scheduleFilterLabel(filter: ScheduleFilter): string {
 export function scheduleFilterQuery(
   filters: readonly ScheduleFilter[],
   cursor: string | null,
+  system = false,
 ): string {
   const params = new URLSearchParams();
+  if (system) params.set('system', 'true');
   for (const filter of filters) {
     if (filter.field === 'status') {
       if (filter.values.length) params.set('status', filter.values.join(','));

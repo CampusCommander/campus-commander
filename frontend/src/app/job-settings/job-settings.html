@@ -1,4 +1,4 @@
-<div class="settings-content">
+<div class="settings-content" [class.is-sync]="showSync()">
   <div class="title-row">
     <h1>Job settings</h1>
     <a
@@ -9,177 +9,372 @@
       ><mat-icon fontSet="material-symbols-outlined">info</mat-icon></a
     >
   </div>
-  @if (error()) {
-  <p class="error" role="alert">{{ error() }}</p>
-  } @if (store.error()) {
-  <p class="error" role="alert">{{ store.error() }}</p>
-  } @if (storageError()) {
-  <p class="error" role="alert">{{ storageError() }}</p>
-  }
-  <p id="settings-status" tabindex="-1" role="status">{{ statusText() }}</p>
-  @if (!store.readable() && !auth.interrupted()) {
-  <p role="alert">
-    You do not have permission to view these settings. Contact your
-    administrator for access.
-  </p>
-  <a routerLink="/account">Return to your account</a>
-  }
-  <button
-    mat-stroked-button
-    type="button"
-    (click)="refresh()"
-    [disabled]="refreshDisabled()"
-    [disabledInteractive]="refreshDisabled()"
+  @if (syncVisible()) {
+  <nav
+    mat-tab-nav-bar
+    class="tabs"
+    [mat-stretch-tabs]="false"
+    [tabPanel]="settingsView"
+    aria-label="Job settings views"
   >
-    Refresh saved settings
-  </button>
-  @if (readOnly()) {
-  <p>
-    You can view these settings. Ask your administrator for permission to edit
-    them.
-  </p>
-  } @if (store.stale() && store.loaded()) {
-  <p>These settings are out of date. Refresh them before saving.</p>
-  } @if (store.loading() && !store.loaded()) {
-  <section aria-label="Loading job settings" aria-busy="true">
-    <p role="status">Loading saved job settings.</p>
-    <div class="skeleton" aria-hidden="true"></div>
-    <div class="skeleton" aria-hidden="true"></div>
-  </section>
-  } @if (store.state()) {
-  <form class="settings-form" aria-label="Job settings" (ngSubmit)="save()">
-    @for (card of cards; track card.id) {
-    <section class="card" [attr.aria-labelledby]="card.id + '-title'">
-      <h2 [id]="card.id + '-title'">{{ card.title }}</h2>
-      @if (readOnly()) {
-      <dl>
-        @for (field of card.fields; track field.key) {
-        <dt>{{ field.label }}</dt>
-        <dd class="value">{{ valueOf(field.key) }}</dd>
-        }
-      </dl>
-      } @else { @for (field of card.fields; track field.key) {
-      <mat-form-field
-        appearance="outline"
-        subscriptSizing="dynamic"
-        [class.is-changed]="changedOf(field.key) && !errorOf(field.key)"
-        [class.is-invalid]="!!errorOf(field.key)"
-      >
-        <mat-label>{{ field.label }}</mat-label>
-        <input
-          matInput
-          type="text"
-          inputmode="numeric"
-          autocomplete="off"
-          spellcheck="false"
-          [id]="field.key"
-          [name]="field.key"
-          [ngModel]="drafts()[field.key]"
-          (ngModelChange)="edit(field.key, $event)"
-          [readonly]="frozen()"
-          [attr.aria-invalid]="errorOf(field.key) ? 'true' : null"
-        />
-        <span matTextSuffix class="unit">{{ field.unit }}</span>
-        @if (errorOf(field.key); as message) {
-        <mat-hint class="field-error" [id]="field.key + '-error'"
-          >{{ message }}</mat-hint
-        >
-        } @else {
-        <mat-hint [id]="field.key + '-hint'">{{ hintOf(field) }}</mat-hint>
-        } @if (endHintOf(field.key); as end) {
-        <mat-hint align="end" [id]="field.key + '-end'">{{ end }}</mat-hint>
-        }
-      </mat-form-field>
-      } @if (card.id === 'all') {
-      <button
-        mat-button
-        type="button"
-        (click)="useInstaller()"
-        [disabled]="installerMode() || frozen()"
-        [disabledInteractive]="installerMode() || frozen()"
-      >
-        Use installer value
-      </button>
-      } }
-    </section>
-    } @if (!readOnly() && !pendingVisible()) {
-    <div class="actions">
-      <button mat-flat-button type="submit" [disabled]="saveDisabled()">
-        Save job settings
-      </button>
-      <button
-        mat-button
-        type="button"
-        (click)="discard()"
-        [disabled]="discardDisabled()"
-      >
-        Discard edits
-      </button>
-      <p class="save-state" [class.error]="errorCount() > 0" role="status">
-        {{ stateText() }}
+    <button
+      id="job-limits-tab"
+      mat-tab-link
+      type="button"
+      [active]="tab() === 'limits'"
+      (click)="selectTab('limits')"
+    >
+      Job limits
+    </button>
+    <button
+      id="sync-schedules-tab"
+      mat-tab-link
+      type="button"
+      [active]="tab() === 'sync'"
+      (click)="selectTab('sync')"
+    >
+      Sync schedules
+    </button>
+  </nav>
+  <mat-tab-nav-panel #settingsView class="view">
+    @if (showSync()) {
+    <section class="sync-panel" aria-label="Sync schedules">
+      <p class="sync-intro">
+        Campus Commander reads every device and every user from Google on these
+        schedules. The Refresh menus still read on demand.
       </p>
-    </div>
+      @if (sync.offline()) {
+      <section class="banner" aria-labelledby="sync-offline-title">
+        <h2 id="sync-offline-title">
+          <strong>Offline</strong> · Showing the last received job state
+        </h2>
+        <p>
+          Reconnect to receive current outcomes. Existing schedules continue on
+          the server.
+        </p>
+      </section>
+      } @else if (sync.stale()) {
+      <section class="banner" aria-labelledby="sync-stale-title">
+        <h2 id="sync-stale-title">Schedule state is stale</h2>
+        <p>
+          Showing the last received schedule state. Current data stays visible
+          during refresh.
+        </p>
+        <button
+          mat-stroked-button
+          type="button"
+          [disabled]="sync.refreshing()"
+          (click)="syncRefresh()"
+        >
+          Refresh
+        </button>
+      </section>
+      } @if (sync.error()) {
+      <p class="error" role="alert">{{ sync.error() }}</p>
+      }
+      <div class="grid-region sync-grid">
+        <div class="table-scroll" [attr.aria-busy]="sync.reading()">
+          <table class="jobs-table sync-table">
+            <caption class="visually-hidden">
+              Sync schedules
+            </caption>
+            <thead>
+              <tr>
+                <th scope="col">Sync</th>
+                <th scope="col">Repeats</th>
+                <th scope="col">Next run</th>
+                <th scope="col">Last run</th>
+                <th scope="col">Status</th>
+                <th scope="col">
+                  <span class="visually-hidden">Actions</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              @if (sync.loading() && !sync.page()) {
+              <tr class="message-row">
+                <td colspan="6">
+                  <div class="grid-message" role="status">
+                    <h2>Loading schedules</h2>
+                    <p>Retrieving schedules and their next runs.</p>
+                  </div>
+                </td>
+              </tr>
+              } @for (row of syncRows(); track row.schedule.scheduleId) {
+              <tr>
+                <td>
+                  <div class="job-cell">
+                    <a
+                      class="details"
+                      [routerLink]="[
+                        '/jobs/schedules',
+                        row.schedule.displayId
+                      ]"
+                      [attr.aria-label]="
+                        'Open details for schedule ' + row.schedule.displayId
+                      "
+                    >
+                      <span class="material-symbols-outlined" aria-hidden="true"
+                        >visibility</span
+                      >
+                    </a>
+                    <div class="job-text">
+                      <span class="job-id">{{ row.name }}</span>
+                      <span class="line">{{ row.line }}</span>
+                    </div>
+                  </div>
+                </td>
+                <td>
+                  <span>{{ row.repeats }}</span>
+                </td>
+                <td>
+                  @if (row.nextDate) {
+                  <span>{{ row.nextDate }}</span>
+                  <span class="line">{{ row.nextTime }}</span>
+                  } @else {
+                  <span>None</span>
+                  }
+                </td>
+                <td>
+                  @if (row.lastRun; as last) {
+                  <span [class]="'status-chip last-chip tone-' + last.tone">
+                    <span class="dot" aria-hidden="true"></span>{{ last.label }}
+                  </span>
+                  <span class="line last-run-line">
+                    <a [routerLink]="['/jobs', last.jobId]"
+                      >{{ last.linkText }}</a
+                    >
+                  </span>
+                  } @else {
+                  <span>No runs yet</span>
+                  }
+                </td>
+                <td>
+                  <span [class]="'status-chip tone-' + row.statusTone">
+                    <span class="dot" aria-hidden="true"></span>{{
+                    row.statusLabel }}
+                  </span>
+                  @if (row.statusLine) {
+                  <span class="line status-line">{{ row.statusLine }}</span>
+                  }
+                </td>
+                <td class="sync-action">
+                  @if (canEditSync()) {
+                  <button
+                    [id]="'edit-schedule-' + row.schedule.displayId"
+                    mat-button
+                    type="button"
+                    [disabled]="editSaving()"
+                    (click)="openEdit(row.schedule)"
+                  >
+                    Edit schedule
+                  </button>
+                  }
+                </td>
+              </tr>
+              }
+            </tbody>
+          </table>
+        </div>
+        <footer class="grid-footer">
+          <span class="footer-count" role="status">{{ syncFooter() }}</span>
+        </footer>
+      </div>
+    </section>
+    } @else {
+    <ng-container [ngTemplateOutlet]="limitsView" />
     }
-  </form>
-  @if (conflict()) {
-  <section aria-labelledby="conflict-title">
-    <h3 id="conflict-title" tabindex="-1">Review the latest saved settings</h3>
-    <p>
-      Someone saved a change since you opened this form. Compare the saved
-      settings with your edits before saving.
+  </mat-tab-nav-panel>
+  } @else {
+  <ng-container [ngTemplateOutlet]="limitsView" />
+  }
+  <ng-template #limitsView>
+    @if (error()) {
+    <p class="error" role="alert">{{ error() }}</p>
+    } @if (store.error()) {
+    <p class="error" role="alert">{{ store.error() }}</p>
+    } @if (storageError()) {
+    <p class="error" role="alert">{{ storageError() }}</p>
+    }
+    <p id="settings-status" tabindex="-1" role="status">{{ statusText() }}</p>
+    @if (!store.readable() && !auth.interrupted()) {
+    <p role="alert">
+      You do not have permission to view these settings. Contact your
+      administrator for access.
     </p>
+    <a routerLink="/account">Return to your account</a>
+    }
     <button
       mat-stroked-button
       type="button"
-      (click)="keepEdits()"
-      [disabled]="busy() || store.stale() || store.loading()"
+      (click)="refresh()"
+      [disabled]="refreshDisabled()"
+      [disabledInteractive]="refreshDisabled()"
     >
-      Keep my edits
+      Refresh saved settings
     </button>
-  </section>
-  } @if (pendingVisible()) {
-  <section aria-labelledby="pending-title">
-    <h3 id="pending-title" tabindex="-1">Check whether your changes saved</h3>
+    @if (readOnly()) {
     <p>
-      We have not received a save confirmation. Check the save status before
-      making more changes.
+      You can view these settings. Ask your administrator for permission to edit
+      them.
     </p>
-    @if (notice()) {
-    <p class="save-state" role="status">{{ notice() }}</p>
-    }
-    <div class="actions">
-      <button
-        mat-flat-button
-        type="button"
-        (click)="checkReceipt()"
-        [disabled]="busy() || auth.interrupted() || !store.readable()"
-      >
-        Check save status
-      </button>
-      @if (canWrite()) {
+    } @if (store.stale() && store.loaded()) {
+    <p>These settings are out of date. Refresh them before saving.</p>
+    } @if (store.loading() && !store.loaded()) {
+    <section aria-label="Loading job settings" aria-busy="true">
+      <p role="status">Loading saved job settings.</p>
+      <div class="skeleton" aria-hidden="true"></div>
+      <div class="skeleton" aria-hidden="true"></div>
+    </section>
+    } @if (store.state()) {
+    <form class="settings-form" aria-label="Job settings" (ngSubmit)="save()">
+      @for (card of cards; track card.id) {
+      <section class="card" [attr.aria-labelledby]="card.id + '-title'">
+        <h2 [id]="card.id + '-title'">{{ card.title }}</h2>
+        @if (readOnly()) {
+        <dl>
+          @for (field of card.fields; track field.key) {
+          <dt>{{ field.label }}</dt>
+          <dd class="value">{{ valueOf(field.key) }}</dd>
+          }
+        </dl>
+        } @else { @for (field of card.fields; track field.key) {
+        <mat-form-field
+          appearance="outline"
+          subscriptSizing="dynamic"
+          [class.is-changed]="changedOf(field.key) && !errorOf(field.key)"
+          [class.is-invalid]="!!errorOf(field.key)"
+        >
+          <mat-label>{{ field.label }}</mat-label>
+          <input
+            matInput
+            type="text"
+            inputmode="numeric"
+            autocomplete="off"
+            spellcheck="false"
+            [id]="field.key"
+            [name]="field.key"
+            [ngModel]="drafts()[field.key]"
+            (ngModelChange)="edit(field.key, $event)"
+            [readonly]="frozen()"
+            [attr.aria-invalid]="errorOf(field.key) ? 'true' : null"
+          />
+          <span matTextSuffix class="unit">{{ field.unit }}</span>
+          @if (errorOf(field.key); as message) {
+          <mat-hint class="field-error" [id]="field.key + '-error'"
+            >{{ message }}</mat-hint
+          >
+          } @else {
+          <mat-hint [id]="field.key + '-hint'">{{ hintOf(field) }}</mat-hint>
+          } @if (endHintOf(field.key); as end) {
+          <mat-hint align="end" [id]="field.key + '-end'">{{ end }}</mat-hint>
+          }
+        </mat-form-field>
+        } @if (card.id === 'all') {
+        <button
+          mat-button
+          type="button"
+          (click)="useInstaller()"
+          [disabled]="installerMode() || frozen()"
+          [disabledInteractive]="installerMode() || frozen()"
+        >
+          Use installer value
+        </button>
+        } }
+      </section>
+      } @if (!readOnly() && !pendingVisible()) {
+      <div class="actions">
+        <button mat-flat-button type="submit" [disabled]="saveDisabled()">
+          Save job settings
+        </button>
+        <button
+          mat-button
+          type="button"
+          (click)="discard()"
+          [disabled]="discardDisabled()"
+        >
+          Discard edits
+        </button>
+        <p class="save-state" [class.error]="errorCount() > 0" role="status">
+          {{ stateText() }}
+        </p>
+      </div>
+      }
+    </form>
+    @if (conflict()) {
+    <section aria-labelledby="conflict-title">
+      <h3 id="conflict-title" tabindex="-1">
+        Review the latest saved settings
+      </h3>
+      <p>
+        Someone saved a change since you opened this form. Compare the saved
+        settings with your edits before saving.
+      </p>
       <button
         mat-stroked-button
         type="button"
-        (click)="save()"
-        [disabled]="busy() || !canWrite() || store.stale() || store.loading()"
+        (click)="keepEdits()"
+        [disabled]="busy() || store.stale() || store.loading()"
       >
-        Retry save
+        Keep my edits
       </button>
+    </section>
+    } @if (pendingVisible()) {
+    <section aria-labelledby="pending-title">
+      <h3 id="pending-title" tabindex="-1">Check whether your changes saved</h3>
+      <p>
+        We have not received a save confirmation. Check the save status before
+        making more changes.
+      </p>
+      @if (notice()) {
+      <p class="save-state" role="status">{{ notice() }}</p>
       }
-    </div>
-  </section>
-  } @if (confirmed().length) {
-  <section aria-labelledby="receipt-title">
-    <h3 id="receipt-title" tabindex="-1">Save confirmed</h3>
-    <ul class="saved-changes">
-      @for (item of confirmed(); track item.key) {
-      <li>{{ item.text }} <span class="when">{{ item.timing }}</span></li>
-      }
-    </ul>
-  </section>
-  } } @else if (store.loaded()) {
-  <p>Connect your Google Workspace account before saving these settings.</p>
-  @if (auth.can('connection:read', { kind: 'platform' })) {
-  <a routerLink="/google-connection">Connect Google customer</a>
-  } }
+      <div class="actions">
+        <button
+          mat-flat-button
+          type="button"
+          (click)="checkReceipt()"
+          [disabled]="busy() || auth.interrupted() || !store.readable()"
+        >
+          Check save status
+        </button>
+        @if (canWrite()) {
+        <button
+          mat-stroked-button
+          type="button"
+          (click)="save()"
+          [disabled]="busy() || !canWrite() || store.stale() || store.loading()"
+        >
+          Retry save
+        </button>
+        }
+      </div>
+    </section>
+    } @if (confirmed().length) {
+    <section aria-labelledby="receipt-title">
+      <h3 id="receipt-title" tabindex="-1">Save confirmed</h3>
+      <ul class="saved-changes">
+        @for (item of confirmed(); track item.key) {
+        <li>{{ item.text }} <span class="when">{{ item.timing }}</span></li>
+        }
+      </ul>
+    </section>
+    } } @else if (store.loaded()) {
+    <p>Connect your Google Workspace account before saving these settings.</p>
+    @if (auth.can('connection:read', { kind: 'platform' })) {
+    <a routerLink="/google-connection">Connect Google customer</a>
+    } }
+  </ng-template>
+  @if (editOpen()) {
+  <app-schedule-edit-sheet
+    [open]="editOpen()"
+    [schedule]="editing()"
+    [sync]="true"
+    [saving]="editSaving()"
+    [error]="editError()"
+    [now]="editNow()"
+    (closed)="closeEdit()"
+    (save)="saveEdit($event)"
+  />
+  }
 </div>
