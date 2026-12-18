@@ -58,6 +58,7 @@ import { qualifyUserWriteJobs } from './user-write-jobs.integration.mjs';
 import { qualifyJobSchedules } from './job-schedules.integration.mjs';
 import { qualifyImportValidationJobs } from './import-validation-jobs.integration.mjs';
 import { qualifyImportApplyJobs } from './import-apply-jobs.integration.mjs';
+import { qualifyEntityHeld } from './entity-held.integration.mjs';
 import { qualifyJobScheduleFlows } from './job-schedule-flows.integration.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -1123,6 +1124,16 @@ try {
       migrator: migrators[0],
       issuer,
       password,
+    })),
+  );
+  // The held row read of slice 10c: terminal statuses, the release-step batches, the customer
+  // fence, and the function grants.
+  results.push(
+    ...(await qualifyEntityHeld({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
     })),
   );
   const broken = [
