@@ -32,7 +32,6 @@ const DROPPED_FUNCTIONS = [
   'cc.lock_device_import_plan',
   'cc.mark_device_import_changes',
   'cc.link_device_import_jobs',
-  'cc.request_job_cancel',
 ];
 
 const DROPPED_TABLES = [

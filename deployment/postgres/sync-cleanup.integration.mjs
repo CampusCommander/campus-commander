@@ -32,7 +32,6 @@ const DROPPED_FUNCTIONS = [
   'cc.finish_entity_sync_batch',
   'cc.entity_sync_job_projection',
   'cc.request_device_sync',
-  'cc.request_job_cancel',
   'cc.abandon_device_sync',
   'cc.claim_device_sync',
   'cc.device_sync_lease',
