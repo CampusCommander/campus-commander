@@ -143,9 +143,7 @@
 .sync-grid .table-scroll {
   flex: none;
 }
-.jobs-table.sync-table th:nth-child(1) {
-  width: 24%;
-}
+.jobs-table.sync-table th:nth-child(1),
 .jobs-table.sync-table th:nth-child(2) {
   width: 24%;
 }
@@ -155,15 +153,9 @@
 .jobs-table.sync-table th:nth-child(4) {
   width: 15%;
 }
-.jobs-table.sync-table th:nth-child(5) {
-  width: 12%;
-}
+.jobs-table.sync-table th:nth-child(5),
 .jobs-table.sync-table th:nth-child(6) {
   width: 12%;
-}
-.jobs-table.sync-table th,
-.jobs-table.sync-table td {
-  padding-inline: var(--cc-space-md);
 }
 .sync-action,
 .sync-action button {
