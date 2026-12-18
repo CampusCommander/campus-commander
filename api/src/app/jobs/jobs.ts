@@ -1447,11 +1447,10 @@ export class Jobs {
           .map((action) => storedActions[action])
           .filter((action): action is string => action !== undefined);
         if (stored.length > 0)
-          // A typed row reads the stored action of `cc.jobs.action`; an old row keeps the detail
-          // row (review R1).
+          // Both models read the stored action of `cc.jobs.action`.
           where.push(
             `(j.kind NOT IN ('device-command','device-status') OR ` +
-              `(CASE WHEN j.type IS NOT NULL THEN j.action ELSE u.action END)=ANY(${add(stored)}::text[]))`,
+              `j.action=ANY(${add(stored)}::text[]))`,
           );
         // The three category actions share one kind. The stored action narrows each single action
         // of a typed row, and the plan row narrows an old row (review R1).
