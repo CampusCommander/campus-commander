@@ -1550,7 +1550,7 @@ describe('DeviceExportImportDialog', () => {
         '.export-actions button',
       ) ?? []),
     ].map((button) => button.textContent?.replace(/\s+/g, ' ').trim());
-    expect(actions).toEqual(['Done', 'View job']);
+    expect(actions).toEqual(['Done', 'View schedule']);
 
     const router = TestBed.inject(Router);
     const navigate = vi.spyOn(router, 'navigate').mockResolvedValue(true);
@@ -1560,7 +1560,10 @@ describe('DeviceExportImportDialog', () => {
       )
       ?.click();
     await render();
-    expect(navigate).toHaveBeenCalledWith(['/jobs', 'EXP-001']);
+    expect(navigate).toHaveBeenCalledWith([
+      '/jobs/schedules',
+      answer!.displayId,
+    ]);
     expect(store.open()).toBe(false);
   });
 

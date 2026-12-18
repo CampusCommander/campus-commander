@@ -1,0 +1,395 @@
+<div class="job-detail schedule-detail">
+  <header class="page-header">
+    <h1>{{ heading() }}</h1>
+    @if (subtitle()) {
+    <p class="subtitle">{{ subtitle() }}</p>
+    }
+  </header>
+
+  @if (store.schedule(); as schedule) {
+  <div class="toolbar">
+    <a
+      id="schedule-back"
+      mat-stroked-button
+      routerLink="/jobs"
+      [queryParams]="{ view: 'schedules' }"
+      >Back to schedules</a
+    >
+    <div class="toolbar-actions">
+      @if (manageable()) { @if (canToggle()) {
+      <button
+        id="schedule-toggle"
+        mat-stroked-button
+        type="button"
+        [disabled]="store.busy()"
+        (click)="toggle()"
+      >
+        <span class="material-symbols-outlined" aria-hidden="true"
+          >{{ toggleIcon() }}</span
+        >
+        {{ toggleLabel() }}
+      </button>
+      }
+      <button
+        id="schedule-edit"
+        mat-stroked-button
+        type="button"
+        [disabled]="store.busy()"
+        (click)="openEdit()"
+      >
+        <span class="material-symbols-outlined" aria-hidden="true">edit</span>
+        Edit schedule
+      </button>
+      @if (deletable()) {
+      <button
+        id="schedule-delete"
+        mat-stroked-button
+        class="destructive"
+        type="button"
+        [disabled]="store.busy()"
+        (click)="openDelete()"
+      >
+        <span class="material-symbols-outlined" aria-hidden="true">delete</span>
+        Delete schedule
+      </button>
+      } }
+    </div>
+  </div>
+
+  @if (!manageable()) {
+  <p class="manage-note">{{ MANAGE_NOTE }}</p>
+  } @if (actionError()) {
+  <p class="error" role="alert">{{ actionError() }}</p>
+  } @if (store.offline()) {
+  <section class="banner" aria-labelledby="schedule-offline-title">
+    <h2 id="schedule-offline-title">
+      <strong>Offline</strong> · Showing the last received schedule state
+    </h2>
+    <p>
+      Reconnect to receive current outcomes. Existing schedules continue on the
+      server.
+    </p>
+  </section>
+  } @else if (store.stale()) {
+  <section class="banner" aria-labelledby="schedule-stale-title">
+    <h2 id="schedule-stale-title">Schedule state is stale</h2>
+    <p>
+      Showing the last received schedule state. Current data stays visible
+      during refresh.
+    </p>
+    <button
+      mat-stroked-button
+      type="button"
+      [disabled]="store.refreshing()"
+      (click)="refresh()"
+    >
+      Refresh
+    </button>
+  </section>
+  }
+
+  <section class="identity card" aria-labelledby="schedule-summary-title">
+    <div class="identity-head">
+      <h2 id="schedule-summary-title">{{ summary() }}</h2>
+      <span [class]="'status-chip tone-' + statusTone(schedule.status)">
+        <span class="dot" aria-hidden="true"></span>{{
+        statusLabel(schedule.status) }}
+      </span>
+    </div>
+    <p class="identity-meta">{{ summaryMeta() }}</p>
+  </section>
+
+  <div class="schedule-cards">
+    <section class="card schedule-card" aria-labelledby="next-runs-title">
+      <h2 id="next-runs-title">Next runs</h2>
+      @if (nextRunState()) {
+      <p class="next-state">{{ nextRunState() }}</p>
+      } @else {
+      <ul class="next-runs">
+        @for (line of nextRunLines(); track line) {
+        <li>
+          <span class="material-symbols-outlined" aria-hidden="true"
+            >event_repeat</span
+          ><span>{{ line }}</span>
+        </li>
+        }
+      </ul>
+      <p class="next-note">{{ permissionNote() }}</p>
+      }
+    </section>
+
+    <section class="card schedule-card" aria-labelledby="targets-title">
+      <h2 id="targets-title">Devices in each run</h2>
+      @if (scopeCardText()) {
+      <p class="scope-text">{{ scopeCardText() }}</p>
+      } @else { @if (store.targetsError()) {
+      <p class="error" role="alert">
+        {{ store.targetsError() }}
+        <button
+          mat-button
+          type="button"
+          [disabled]="store.targetsLoading()"
+          (click)="reloadTargets()"
+        >
+          Retry
+        </button>
+      </p>
+      } @else if (store.targetsLoading() && store.targets().length === 0) {
+      <p class="targets-state" role="status">Loading devices</p>
+      } @else if (store.targets().length === 0) {
+      <p class="targets-state">No devices in this run.</p>
+      } @else {
+      <table class="targets-table">
+        <caption class="visually-hidden">
+          Devices in each run
+        </caption>
+        <thead>
+          <tr>
+            <th scope="col">Serial number</th>
+            <th scope="col">Organization unit</th>
+          </tr>
+        </thead>
+        <tbody>
+          @for (target of store.targets(); track target.deviceId) {
+          <tr>
+            <td>{{ target.serialNumber ?? '—' }}</td>
+            <td>{{ target.orgUnitPath ?? '—' }}</td>
+          </tr>
+          }
+        </tbody>
+      </table>
+      } @if (!store.targetsError() && !(store.targetsLoading() &&
+      store.targets().length === 0)) {
+      <footer class="targets-footer">
+        <span class="range" role="status">{{ targetsFooter() }}</span>
+        <div class="target-paging">
+          <button
+            type="button"
+            class="page-button small"
+            aria-label="Previous devices page"
+            [disabled]="!store.targetsHasPrevious() || store.targetsLoading()"
+            (click)="previousTargets()"
+          >
+            <span class="material-symbols-outlined" aria-hidden="true"
+              >chevron_left</span
+            >
+          </button>
+          <button
+            type="button"
+            class="page-button small"
+            aria-label="Next devices page"
+            [disabled]="!store.targetsHasNext() || store.targetsLoading()"
+            (click)="nextTargets()"
+          >
+            <span class="material-symbols-outlined" aria-hidden="true"
+              >chevron_right</span
+            >
+          </button>
+        </div>
+      </footer>
+      } }
+    </section>
+  </div>
+
+  <section class="runs-section" aria-labelledby="runs-title">
+    <h2 id="runs-title">Runs from this schedule</h2>
+    <div class="grid-region runs-region">
+      <div
+        class="table-scroll"
+        tabindex="0"
+        role="region"
+        aria-label="Runs table"
+        [attr.aria-busy]="store.runsLoading()"
+      >
+        <table class="runs-table">
+          <caption class="visually-hidden">
+            Runs from schedule {{ schedule.displayId }}, newest first
+          </caption>
+          <thead>
+            <tr>
+              <th scope="col">Job</th>
+              <th scope="col">Status</th>
+              <th scope="col">Progress</th>
+              <th scope="col" aria-sort="descending">
+                Created<svg
+                  class="sort-icon"
+                  aria-hidden="true"
+                  viewBox="0 0 24 24"
+                  width="14"
+                  height="14"
+                >
+                  <path d="M12 4l-6 6h4v10h4V10h4z" fill="currentColor" />
+                </svg>
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            @if (store.runsError()) {
+            <tr class="message-row">
+              <td colspan="4">
+                <div class="grid-message" role="alert">
+                  <p>
+                    {{ store.runsError() }}
+                    <button
+                      mat-button
+                      type="button"
+                      [disabled]="store.runsLoading()"
+                      (click)="reloadRuns()"
+                    >
+                      Retry
+                    </button>
+                  </p>
+                </div>
+              </td>
+            </tr>
+            } @else if (store.runsLoading() && store.runs().length === 0) {
+            <tr class="message-row">
+              <td colspan="4">
+                <div class="grid-message" role="status">
+                  <p>Loading runs</p>
+                </div>
+              </td>
+            </tr>
+            } @else if (store.runs().length === 0) {
+            <tr class="message-row">
+              <td colspan="4">
+                <div class="grid-message" role="status">
+                  <p>No runs yet</p>
+                </div>
+              </td>
+            </tr>
+            } @for (run of runsRows(); track run.number) {
+            <tr>
+              <td>
+                <div class="job-cell">
+                  <a
+                    class="details"
+                    [routerLink]="['/jobs', run.jobId]"
+                    [attr.aria-label]="'Open details for job ' + run.jobId"
+                  >
+                    <span class="material-symbols-outlined" aria-hidden="true"
+                      >visibility</span
+                    >
+                  </a>
+                  <div class="job-text">
+                    <span class="job-id">Run {{ run.number }}</span>
+                    <span class="line"
+                      >{{ run.jobId }} · {{ run.actionText }}</span
+                    >
+                  </div>
+                </div>
+              </td>
+              <td>
+                <span [class]="'status-chip tone-' + run.tone">
+                  <span class="dot" aria-hidden="true"></span>{{ run.statusLabel
+                  }}
+                </span>
+              </td>
+              <td class="progress">
+                <span>{{ run.progress[0] }}</span>
+                <span class="line">{{ run.progress[1] }}</span>
+              </td>
+              <td>
+                <span>{{ run.created }}</span>
+                <span class="line">{{ run.duration }}</span>
+              </td>
+            </tr>
+            }
+          </tbody>
+        </table>
+      </div>
+      <footer class="grid-footer">
+        <span class="footer-count" role="status">{{ runsFooter() }}</span>
+      </footer>
+    </div>
+  </section>
+  } @else if (store.missing()) {
+  <section class="card state" aria-labelledby="schedule-missing-title">
+    <h2 id="schedule-missing-title">Schedule not found</h2>
+    <p>This schedule does not exist or was removed.</p>
+    <div class="actions">
+      <a
+        id="schedule-missing-back"
+        mat-stroked-button
+        routerLink="/jobs"
+        [queryParams]="{ view: 'schedules' }"
+        >Back to schedules</a
+      >
+    </div>
+  </section>
+  } @else if (store.offline()) {
+  <section class="card state" aria-labelledby="schedule-offline-state-title">
+    <h2 id="schedule-offline-state-title">Cannot reach Campus Commander</h2>
+    <p>
+      Schedule details need a connection. Existing schedules continue on the
+      server.
+    </p>
+    <div class="actions">
+      <a
+        mat-stroked-button
+        routerLink="/jobs"
+        [queryParams]="{ view: 'schedules' }"
+        >Back to schedules</a
+      >
+      <button
+        mat-flat-button
+        type="button"
+        [disabled]="store.reading()"
+        (click)="refresh()"
+      >
+        Retry
+      </button>
+    </div>
+  </section>
+  } @else if (store.error()) {
+  <section class="card state" aria-labelledby="schedule-unavailable-title">
+    <h2 id="schedule-unavailable-title">Schedule details are unavailable</h2>
+    <p>The schedule read did not complete. Check the connection and retry.</p>
+    <div class="actions">
+      <a
+        mat-stroked-button
+        routerLink="/jobs"
+        [queryParams]="{ view: 'schedules' }"
+        >Back to schedules</a
+      >
+      <button
+        mat-flat-button
+        type="button"
+        [disabled]="store.reading()"
+        (click)="refresh()"
+      >
+        Retry
+      </button>
+    </div>
+  </section>
+  } @else {
+  <section
+    class="card state"
+    aria-label="Loading the schedule"
+    aria-busy="true"
+  >
+    <p role="status">Loading schedule</p>
+    <div class="skeleton" aria-hidden="true"></div>
+    <div class="skeleton short" aria-hidden="true"></div>
+  </section>
+  } @if (editOpen()) {
+  <app-schedule-edit-sheet
+    [open]="editOpen()"
+    [schedule]="store.schedule()"
+    [saving]="store.busy()"
+    [error]="editError()"
+    [now]="editNow()"
+    (closed)="closeEdit()"
+    (save)="saveEdit($event)"
+  />
+  } @if (deleteOpen()) {
+  <app-schedule-delete-dialog
+    [open]="deleteOpen()"
+    [schedule]="store.schedule()"
+    [busy]="store.busy()"
+    [error]="deleteError()"
+    (cancelled)="cancelDelete()"
+    (confirmed)="confirmDelete()"
+  />
+  }
+</div>

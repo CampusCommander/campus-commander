@@ -89,14 +89,32 @@ it('declares the Jobs page beside Devices', () => {
   expect(paths).toContain('devices');
 });
 
-it('allows the Jobs list and the job detail with users:read alone', () => {
+it('allows the Jobs list, the schedule page, and the job detail with users:read alone', () => {
   // Owner ruling 2026-12-13: a Users reader opens the Jobs page and its own job page.
   expect(guardResult(['users:read'], 'jobs')).toBe(true);
+  expect(guardResult(['users:read'], 'jobs/schedules/:scheduleDisplayId')).toBe(
+    true,
+  );
   expect(guardResult(['users:read'], 'jobs/:displayId')).toBe(true);
 });
 
+it('declares the schedule page with its title beside the Jobs routes', () => {
+  const paths = shellPaths();
+  expect(paths).toContain('jobs/schedules/:scheduleDisplayId');
+  expect(paths.indexOf('jobs/schedules/:scheduleDisplayId')).toBeLessThan(
+    paths.indexOf('jobs/:displayId'),
+  );
+  const route = shellRoute('jobs/schedules/:scheduleDisplayId');
+  expect(route?.title).toBe('Schedule details · Campus Commander');
+  expect(route?.canActivate).toHaveLength(1);
+});
+
 it('sends a person without a read action from Jobs to the account page', () => {
-  for (const path of ['jobs', 'jobs/:displayId']) {
+  for (const path of [
+    'jobs',
+    'jobs/schedules/:scheduleDisplayId',
+    'jobs/:displayId',
+  ]) {
     const result = guardResult(['schools:read'], path);
     expect(result).toBeInstanceOf(UrlTree);
     expect(result instanceof UrlTree ? result.toString() : '').toBe('/account');

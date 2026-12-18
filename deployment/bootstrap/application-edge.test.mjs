@@ -255,6 +255,7 @@ test('application routes require Phase 3 and exact methods and paths', async () 
       ['POST', `/api/devices/status-changes/previews/${id}/confirm`, 'api'],
       ['GET', '/jobs', 'frontend'],
       ['GET', '/jobs/UPD-001', 'frontend'],
+      ['GET', '/jobs/schedules/SCH-004', 'frontend'],
       // The job page of the one import job (IMP-2 addendum G2).
       ['GET', '/jobs/CHG-001', 'frontend'],
       // The export and import paths of design section 1.
@@ -343,6 +344,7 @@ test('application routes require Phase 3 and exact methods and paths', async () 
       ['POST', '/api/schools', 405],
       ['GET', '/api/devices', 404],
       ['GET', '/jobs/UPD-001/receipt', 404],
+      ['GET', '/jobs/schedules/abc', 404],
       ['GET', '/devices/update', 404],
       ['GET', `/devices/update/previews/${id}`, 404],
       ['GET', `/devices/update/previews/${id}/confirm`, 404],

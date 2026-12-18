@@ -250,6 +250,100 @@ export function scheduleSummary(rule: ScheduleTextRule): string {
     rule.timeZone,
   )}, starting ${formatDateText(rule.startDate)}${until}`;
 }
+/** The summary without its start clause, with the full zone name. */
+export function scheduleSummaryCore(rule: ScheduleTextRule): string {
+  return `${ruleText(rule)} at ${formatTimeText(rule.runTime)} ${zoneDisplayName(
+    rule.timeZone,
+  )}`;
+}
+/** The summary without its start clause, with the generic zone name less " Time". */
+export function scheduleRepeatsText(rule: ScheduleTextRule): string {
+  return `${ruleText(rule)} at ${formatTimeText(
+    rule.runTime,
+  )} ${scheduleZoneName(rule.timeZone)}`;
+}
+/** "Eastern Time" reads "Eastern" in the Schedules grid. */
+export function scheduleZoneName(timeZone: string): string {
+  return zoneDisplayName(timeZone).replace(/\s+Time$/, '');
+}
+/** "Starting Nov 27, 2026", plus " · until Jan 31, 2027" when the rule ends. */
+export function scheduleStartText(rule: ScheduleTextRule): string {
+  const until = rule.endDate ? ` · until ${formatDateText(rule.endDate)}` : '';
+  return `Starting ${formatDateText(rule.startDate)}${until}`;
+}
+/** The hour and minute of one instant in the schedule zone: "6:00 AM". */
+export function scheduleZoneTime(iso: string, timeZone: string): string {
+  return zoneTimeText(new Date(iso), timeZone);
+}
+function zoneYearOf(iso: string, timeZone: string): string {
+  return civilDateInZone(iso, timeZone).slice(0, 4);
+}
+/** "Mon, Dec 14"; the year joins when it differs from the current year in the zone. */
+export function scheduleNextRunDate(
+  iso: string,
+  timeZone: string,
+  now: Date,
+): string {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  }).formatToParts(new Date(iso));
+  const value = (type: string) =>
+    parts.find((part) => part.type === type)?.value ?? '';
+  const year =
+    value('year') === zoneYearOf(now.toISOString(), timeZone)
+      ? ''
+      : `, ${value('year')}`;
+  return `${value('weekday')}, ${value('month')} ${value('day')}${year}`;
+}
+/** "Dec 11"; the year joins when it differs from the current year in the zone. */
+export function scheduleShortDate(
+  iso: string,
+  timeZone: string,
+  now: Date,
+): string {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  }).formatToParts(new Date(iso));
+  const value = (type: string) =>
+    parts.find((part) => part.type === type)?.value ?? '';
+  const year =
+    value('year') === zoneYearOf(now.toISOString(), timeZone)
+      ? ''
+      : `, ${value('year')}`;
+  return `${value('month')} ${value('day')}${year}`;
+}
+/** "Dec 11, 6:00 AM" in the schedule zone. */
+export function scheduleTimestamp(
+  iso: string,
+  timeZone: string,
+  now: Date,
+): string {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  }).formatToParts(new Date(iso));
+  const value = (type: string) =>
+    parts.find((part) => part.type === type)?.value ?? '';
+  const year =
+    value('year') === zoneYearOf(now.toISOString(), timeZone)
+      ? ''
+      : `, ${value('year')}`;
+  return `${value('month')} ${value('day')}${year}, ${value(
+    'hour',
+  )}:${value('minute')} ${value('dayPeriod')}`;
+}
 export function scheduleReceiptLine(
   displayId: string,
   schedule: ScheduleTextRule,

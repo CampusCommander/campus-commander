@@ -118,6 +118,17 @@ export const routes: Routes = [
         loadComponent: () => import('./jobs/jobs').then((m) => m.JobsPage),
       },
       {
+        path: 'jobs/schedules/:scheduleDisplayId',
+        title: 'Schedule details · Campus Commander',
+        canActivate: [
+          () =>
+            jobsReadable(inject(AuthStore)) ||
+            inject(Router).parseUrl('/account'),
+        ],
+        loadComponent: () =>
+          import('./jobs/schedule-detail').then((m) => m.ScheduleDetailPage),
+      },
+      {
         path: 'jobs/:displayId',
         title: 'Job details · Campus Commander',
         canActivate: [
