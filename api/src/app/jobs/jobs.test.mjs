@@ -1688,7 +1688,7 @@ test('each command and status action filter narrows its stored action in both qu
       } else {
         assert.ok(
           text.includes(
-            "(j.kind NOT IN ('device-command','device-status') OR (CASE WHEN j.type IS NOT NULL THEN j.action ELSE u.action END)=ANY($5::text[]))",
+            "(j.kind NOT IN ('device-command','device-status') OR j.action=ANY($5::text[]))",
           ),
         );
         assert.deepEqual(values[4], selection.stored);
@@ -1723,11 +1723,7 @@ test('the filter reboot-devices excludes a Powerwash job', async () => {
     ['reboot-devices'],
   );
   // The kind selects every command job, and the stored action removes the Powerwash job.
-  assert.ok(
-    db.calls[0][0].includes(
-      '(CASE WHEN j.type IS NOT NULL THEN j.action ELSE u.action END)=ANY($5::text[])',
-    ),
-  );
+  assert.ok(db.calls[0][0].includes('j.action=ANY($5::text[])'));
   assert.deepEqual(db.calls[0][1][4], ['reboot']);
   assert.deepEqual(db.calls[1][1][4], ['reboot']);
 });
