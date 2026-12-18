@@ -722,19 +722,28 @@ async function screenshotFormCard(page: Page, form: Locator, name: string) {
   mkdirSync(evidenceDir, { recursive: true });
   await page.evaluate(() => document.fonts.ready);
   await form.evaluate((element) => {
-    element.scrollIntoView({ block: 'center' });
+    const scroller = element.closest('.sheet-body, .export-body');
+    if (!scroller) return;
+    // Leave 10 px above the form so the floating label over the first field stays visible.
+    const offset =
+      element.getBoundingClientRect().top -
+      scroller.getBoundingClientRect().top -
+      10;
+    scroller.scrollTop += offset;
   });
   const box = await form.boundingBox();
   if (!box) throw new Error('The schedule form is not visible.');
+  const viewport = page.viewportSize();
+  if (!viewport) throw new Error('The page has no viewport.');
   const x = Math.max(0, Math.floor(box.x - 16));
-  const y = Math.max(0, Math.floor(box.y - 16));
+  const y = Math.max(0, Math.floor(box.y - 10));
   await page.screenshot({
     path: path.join(evidenceDir, name),
     clip: {
       x,
       y,
-      width: Math.min(1440 - x, Math.ceil(box.width + 32)),
-      height: Math.min(900 - y, Math.ceil(box.height + 24)),
+      width: Math.min(viewport.width - x, Math.ceil(box.width + 32)),
+      height: Math.min(viewport.height - y, Math.ceil(box.height + 16)),
     },
     animations: 'disabled',
     caret: 'hide',
@@ -946,6 +955,103 @@ test.describe('job schedule start flows', () => {
     expect(confirmCalls[1].body).toEqual(confirmCalls[0].body);
     expect(confirmCalls[1].body).toHaveProperty('schedule');
     expect(previewPosts.commands).toBe(previewsBeforeReload);
+  });
+
+  test('R2 keeps invalid Start date and End date text through Back to preview', async ({
+    page,
+  }) => {
+    await mockApi(page);
+    await openDevices(page);
+    const sheet = await openCommand(page);
+    await reachRebootConfirm(page, sheet);
+    await chooseSchedule(page, sheet.locator('app-when-to-run'));
+
+    const form = () => sheet.locator('app-schedule-form');
+    const start = () =>
+      form().getByRole('textbox', { name: 'Start date', exact: true });
+    const end = () =>
+      form().getByRole('textbox', { name: 'End date', exact: true });
+    const create = () => sheet.getByRole('button', { name: 'Create schedule' });
+    const backToPreview = async () => {
+      await sheet.getByRole('button', { name: 'Back to preview' }).click();
+      await expect(
+        sheet.getByRole('button', { name: 'Continue to confirmation' }),
+      ).toBeVisible();
+    };
+    const continueToConfirm = async () => {
+      await sheet
+        .getByRole('button', { name: 'Continue to confirmation' })
+        .click();
+      await expect(
+        sheet.getByRole('heading', {
+          name: /Reboot interrupts active sessions/,
+        }),
+      ).toBeVisible();
+    };
+    const checkAcknowledgment = async () => {
+      const box = sheet.getByRole('checkbox');
+      if (!(await box.isChecked())) await box.check();
+    };
+
+    // The valid-input control: a valid Start date survives the round trip.
+    await checkAcknowledgment();
+    await setDate(form(), 'Start date', 'Jan 8, 2027');
+    await expect(form().locator('.sched-summary .sum')).toContainText(
+      'starting Jan 8, 2027',
+    );
+    await expect(create()).toBeEnabled();
+    await backToPreview();
+    await continueToConfirm();
+    await checkAcknowledgment();
+    await expect(start()).toHaveValue('Jan 8, 2027');
+    await expect(form().locator('.sched-summary .sum')).toContainText(
+      'starting Jan 8, 2027',
+    );
+    await expect(create()).toBeEnabled();
+
+    // An invalid Start date keeps its raw text, its error, and the disabled button.
+    await start().fill('invalid date');
+    await expect(form().getByText('Choose a start date.')).toBeVisible();
+    await expect(create()).toBeDisabled();
+    await backToPreview();
+    await continueToConfirm();
+    await checkAcknowledgment();
+    await expect(start()).toHaveValue('invalid date');
+    await expect(form().getByText('Choose a start date.')).toBeVisible();
+    await expect(create()).toBeDisabled();
+    await expect(form().locator('.sched-summary')).toHaveCount(0);
+
+    // A corrected Start date restores the body and the button.
+    await start().fill('Jan 8, 2027');
+    await start().press('Tab');
+    await expect(form().getByText('Choose a start date.')).toHaveCount(0);
+    await expect(create()).toBeEnabled();
+
+    // A valid End date survives the round trip.
+    await setDate(form(), 'End date', 'Jun 18, 2027');
+    await expect(form().locator('.sched-summary .sum')).toContainText(
+      'until Jun 18, 2027',
+    );
+    await backToPreview();
+    await continueToConfirm();
+    await checkAcknowledgment();
+    await expect(end()).toHaveValue('Jun 18, 2027');
+
+    // An invalid End date keeps its raw text, its error, and the disabled button.
+    await end().fill('invalid date');
+    await expect(
+      form().getByText('Choose an end date or leave it empty.'),
+    ).toBeVisible();
+    await expect(create()).toBeDisabled();
+    await backToPreview();
+    await continueToConfirm();
+    await checkAcknowledgment();
+    await expect(end()).toHaveValue('invalid date');
+    await expect(
+      form().getByText('Choose an end date or leave it empty.'),
+    ).toBeVisible();
+    await expect(create()).toBeDisabled();
+    await expect(form().locator('.sched-summary')).toHaveCount(0);
   });
 
   test('G1 shows no schedule block for Wipe user data, Powerwash, or Change status', async ({

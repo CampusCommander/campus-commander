@@ -5,7 +5,7 @@
 - The owner approved this mockup on 2026-12-13, verbatim: "all recommended".
 - That answer accepts the recommendations of questions 1 to 6 and 8 to 10 below.
 - Question 7 holds this answer: the effective default zone is `America/New_York` (Eastern) until a platform administrator saves another zone. The schedule form then starts from the saved default or `America/New_York`.
-- The two sync schedules exist from the first start: full device sync every day at 2:00 AM, full user sync every day at 3:00 AM. Their first zone is UTC.
+- The two sync schedules exist from the first start: full device sync every day at 2:00 AM, full user sync every day at 3:00 AM. Their first zone is the effective default zone (`America/New_York` on a fresh installation).
 - The repository stores each PNG of the Files table as `2026-12-13-job-schedule-<file name>`.
 - The repository does not store `mockup.html`. Its embedded font data fails the forbidden-term scan.
 - Build ruling 1: a schedule repeats one job, and each run is an execution of that job (owner rule 4).

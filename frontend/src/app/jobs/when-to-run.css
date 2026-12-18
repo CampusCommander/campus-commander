@@ -3,17 +3,23 @@
   min-width: 0;
 }
 .when-to-run {
-  margin-top: var(--cc-space-xl);
   min-width: 0;
 }
 .list-label {
   margin: 0 0 var(--cc-space-sm);
-  color: var(--cc-text-secondary);
-  font-size: 12px;
-  line-height: 16px;
+  font-size: 14px;
+  line-height: 20px;
   font-weight: 500;
 }
 app-schedule-form {
   display: block;
   margin-top: 20px;
+}
+/* The approved When to run card holds two text lines in 64 px: the 10 px top pad sits
+   on the label, with no extra block padding under the option line. */
+.option-cards .option-card ::ng-deep .mdc-label {
+  padding-block: 0;
+}
+.option-cards .option-card .option-label {
+  padding-top: 10px;
 }

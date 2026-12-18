@@ -1,6 +1,8 @@
 import {
+  AfterViewInit,
   ChangeDetectionStrategy,
   Component,
+  ElementRef,
   OnInit,
   computed,
   effect,
@@ -9,6 +11,7 @@ import {
   output,
   signal,
   untracked,
+  viewChild,
 } from '@angular/core';
 import {
   MatDatepickerInput,
@@ -103,7 +106,7 @@ function timeText(date: Date | null | undefined): string {
   ],
   providers: [provideNativeDateAdapter(SCHEDULE_DATE_FORMATS)],
 })
-export class ScheduleForm implements OnInit {
+export class ScheduleForm implements OnInit, AfterViewInit {
   readonly hideEnd = input(false);
   readonly intro = input('');
   readonly initial = input<ScheduleFormState | null>(null);
@@ -131,8 +134,14 @@ export class ScheduleForm implements OnInit {
   protected readonly timeZone = signal('');
   protected readonly startDate = signal('');
   protected readonly endDate = signal<string | null>(null);
+  protected readonly startDateRaw = signal<string | null>(null);
   protected readonly startDateInvalid = signal(false);
+  protected readonly endDateRaw = signal<string | null>(null);
   protected readonly endDateInvalid = signal(false);
+  private readonly startDateInput =
+    viewChild<ElementRef<HTMLInputElement>>('startDateInput');
+  private readonly endDateInput =
+    viewChild<ElementRef<HTMLInputElement>>('endDateInput');
 
   protected readonly state = computed<ScheduleFormState>(() => ({
     repeats: this.repeats(),
@@ -144,20 +153,17 @@ export class ScheduleForm implements OnInit {
     timeZone: this.timeZone(),
     startDate: this.startDate(),
     endDate: this.endDate(),
+    startDateRaw: this.startDateRaw(),
+    startDateInvalid: this.startDateInvalid(),
+    endDateRaw: this.endDateRaw(),
+    endDateInvalid: this.endDateInvalid(),
   }));
 
-  protected readonly errors = computed(() => {
-    const errors = { ...scheduleFormErrors(this.state()) };
-    if (this.startDateInvalid()) errors.startDate = 'Choose a start date.';
-    if (this.endDateInvalid())
-      errors.endDate = 'Choose an end date or leave it empty.';
-    return errors;
-  });
+  protected readonly errors = computed(() => scheduleFormErrors(this.state()));
 
-  protected readonly body = computed<JobScheduleBody | null>(() => {
-    if (this.startDateInvalid() || this.endDateInvalid()) return null;
-    return bodyFromForm(this.state());
-  });
+  protected readonly body = computed<JobScheduleBody | null>(() =>
+    bodyFromForm(this.state()),
+  );
 
   protected readonly textRule = computed(() => {
     const body = this.body();
@@ -251,6 +257,14 @@ export class ScheduleForm implements OnInit {
       this.timeZone.set(initial.timeZone);
       this.startDate.set(initial.startDate);
       this.endDate.set(initial.endDate);
+      this.startDateRaw.set(
+        initial.startDateInvalid ? (initial.startDateRaw ?? '') : null,
+      );
+      this.startDateInvalid.set(initial.startDateInvalid ?? false);
+      this.endDateRaw.set(
+        initial.endDateInvalid ? (initial.endDateRaw ?? '') : null,
+      );
+      this.endDateInvalid.set(initial.endDateInvalid ?? false);
       this.zoneTouched = true;
     } else {
       const tomorrow = new Date(
@@ -268,6 +282,15 @@ export class ScheduleForm implements OnInit {
     }
     this.ready.set(true);
     void this.timeZones.ensureLoaded();
+  }
+
+  ngAfterViewInit(): void {
+    const start = this.startDateInput()?.nativeElement;
+    if (start && this.startDateInvalid() && this.startDateRaw() !== null)
+      start.value = this.startDateRaw() ?? '';
+    const end = this.endDateInput()?.nativeElement;
+    if (end && this.endDateInvalid() && this.endDateRaw() !== null)
+      end.value = this.endDateRaw() ?? '';
   }
 
   protected toggleDay(iso: number): void {
@@ -298,20 +321,26 @@ export class ScheduleForm implements OnInit {
     if (kind === 'start') {
       if (text === '') {
         this.startDate.set('');
+        this.startDateRaw.set(null);
         this.startDateInvalid.set(false);
       } else if (valid) {
         this.startDate.set(localDateText(date));
+        this.startDateRaw.set(null);
         this.startDateInvalid.set(false);
       } else {
+        this.startDateRaw.set(text);
         this.startDateInvalid.set(true);
       }
     } else if (text === '') {
       this.endDate.set(null);
+      this.endDateRaw.set(null);
       this.endDateInvalid.set(false);
     } else if (valid) {
       this.endDate.set(localDateText(date));
+      this.endDateRaw.set(null);
       this.endDateInvalid.set(false);
     } else {
+      this.endDateRaw.set(text);
       this.endDateInvalid.set(true);
     }
   }
@@ -320,9 +349,11 @@ export class ScheduleForm implements OnInit {
     if (!value || Number.isNaN(value.getTime())) return;
     if (kind === 'start') {
       this.startDate.set(localDateText(value));
+      this.startDateRaw.set(null);
       this.startDateInvalid.set(false);
     } else {
       this.endDate.set(localDateText(value));
+      this.endDateRaw.set(null);
       this.endDateInvalid.set(false);
     }
   }

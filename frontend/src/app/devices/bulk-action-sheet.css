@@ -507,3 +507,7 @@ mat-form-field {
   font-size: 12px;
   line-height: 16px;
 }
+app-when-to-run {
+  display: block;
+  margin-block-start: 20px;
+}

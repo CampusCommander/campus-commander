@@ -28,6 +28,14 @@ export interface ScheduleFormState {
   timeZone: string;
   startDate: string;
   endDate: string | null;
+  /** Raw Start date input text while it is not a date; null otherwise. */
+  startDateRaw?: string | null;
+  /** True while the Start date input holds text that is not a date. */
+  startDateInvalid?: boolean;
+  /** Raw End date input text while it is not a date; null otherwise. */
+  endDateRaw?: string | null;
+  /** True while the End date input holds text that is not a date. */
+  endDateInvalid?: boolean;
 }
 export interface ScheduleTextRule {
   frequency: JobScheduleFrequency;
@@ -428,11 +436,14 @@ export function scheduleFormErrors(
   if (!isSupportedTimeZone(state.timeZone))
     errors.timeZone = 'Choose a time zone.';
   const start = calendarDay(state.startDate);
-  if (start === null) errors.startDate = 'Choose a start date.';
-  if (state.endDate !== null) {
+  if (state.startDateInvalid || start === null)
+    errors.startDate = 'Choose a start date.';
+  if (state.endDateInvalid) {
+    errors.endDate = 'Choose an end date or leave it empty.';
+  } else if (state.endDate !== null) {
     const end = calendarDay(state.endDate);
     if (end === null) errors.endDate = 'Choose an end date or leave it empty.';
-    else if (start !== null && end < start)
+    else if (!state.startDateInvalid && start !== null && end < start)
       errors.endDate = 'The end date is before the start date.';
   }
   return errors;

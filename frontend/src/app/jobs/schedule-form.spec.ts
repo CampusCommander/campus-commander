@@ -508,4 +508,129 @@ describe('ScheduleForm', () => {
       1,
     );
   });
+
+  it('round-trips a valid Start date and End date through a saved state', () => {
+    const initial: ScheduleFormState = {
+      repeats: 'weekly',
+      weekInterval: 1,
+      weekdays: [1],
+      monthWeekdayPosition: '1',
+      monthWeekday: 1,
+      runTime: '06:00',
+      timeZone: 'America/New_York',
+      startDate: '2027-01-08',
+      endDate: '2027-06-18',
+    };
+    const { fixture, lastBody } = setup({
+      savedZone: 'America/New_York',
+      initial,
+    });
+
+    expect(inputByLabel(fixture, 'Start date').value).toBe('Jan 8, 2027');
+    expect(inputByLabel(fixture, 'End date').value).toBe('Jun 18, 2027');
+    expect(lastBody()).toEqual({
+      frequency: 'weekly',
+      weekInterval: 1,
+      weekdays: [1],
+      runTime: '06:00',
+      timeZone: 'America/New_York',
+      startDate: '2027-01-08',
+      endDate: '2027-06-18',
+    });
+  });
+
+  it('keeps raw invalid Start date text, its error, and no body through a remount', () => {
+    const first = setup({ savedZone: 'America/New_York' });
+    const input = inputByLabel(first.fixture, 'Start date');
+    expect(input.value).toBe('Dec 14, 2026');
+
+    input.value = 'invalid date';
+    input.dispatchEvent(new Event('input'));
+    settle(first.fixture);
+
+    expect(first.lastBody()).toBeNull();
+    const state = first.states[first.states.length - 1];
+    expect(state.startDateRaw).toBe('invalid date');
+    expect(state.startDateInvalid).toBe(true);
+    expect(
+      fieldByLabel(first.fixture, 'Start date')
+        .querySelector('mat-hint')
+        ?.textContent?.trim(),
+    ).toBe('Choose a start date.');
+
+    first.fixture.destroy();
+    TestBed.resetTestingModule();
+    const remount = setup({
+      savedZone: 'America/New_York',
+      initial: state,
+    });
+
+    expect(inputByLabel(remount.fixture, 'Start date').value).toBe(
+      'invalid date',
+    );
+    expect(remount.lastBody()).toBeNull();
+    expect(
+      fieldByLabel(remount.fixture, 'Start date')
+        .querySelector('mat-hint')
+        ?.textContent?.trim(),
+    ).toBe('Choose a start date.');
+    expect(element(remount.fixture).querySelector('.sched-summary')).toBeNull();
+
+    const corrected = inputByLabel(remount.fixture, 'Start date');
+    corrected.value = 'Jan 8, 2027';
+    corrected.dispatchEvent(new Event('input'));
+    settle(remount.fixture);
+    expect(remount.lastBody()?.startDate).toBe('2027-01-08');
+    expect(
+      element(remount.fixture).querySelector('.sched-summary .sum')
+        ?.textContent,
+    ).toContain('starting Jan 8, 2027');
+  });
+
+  it('keeps raw invalid End date text, its error, and no body through a remount', () => {
+    const first = setup({ savedZone: 'America/New_York' });
+    const input = inputByLabel(first.fixture, 'End date');
+    input.value = 'Jun 18, 2027';
+    input.dispatchEvent(new Event('input'));
+    settle(first.fixture);
+    expect(first.lastBody()?.endDate).toBe('2027-06-18');
+
+    input.value = 'invalid date';
+    input.dispatchEvent(new Event('input'));
+    settle(first.fixture);
+
+    expect(first.lastBody()).toBeNull();
+    const state = first.states[first.states.length - 1];
+    expect(state.endDateRaw).toBe('invalid date');
+    expect(state.endDateInvalid).toBe(true);
+    expect(
+      fieldByLabel(first.fixture, 'End date')
+        .querySelector('mat-hint')
+        ?.textContent?.trim(),
+    ).toBe('Choose an end date or leave it empty.');
+
+    first.fixture.destroy();
+    TestBed.resetTestingModule();
+    const remount = setup({
+      savedZone: 'America/New_York',
+      initial: state,
+    });
+
+    expect(inputByLabel(remount.fixture, 'End date').value).toBe(
+      'invalid date',
+    );
+    expect(remount.lastBody()).toBeNull();
+    expect(
+      fieldByLabel(remount.fixture, 'End date')
+        .querySelector('mat-hint')
+        ?.textContent?.trim(),
+    ).toBe('Choose an end date or leave it empty.');
+    expect(element(remount.fixture).querySelector('.sched-summary')).toBeNull();
+
+    const corrected = inputByLabel(remount.fixture, 'End date');
+    corrected.value = 'Jun 18, 2027';
+    corrected.dispatchEvent(new Event('input'));
+    settle(remount.fixture);
+    expect(remount.lastBody()?.endDate).toBe('2027-06-18');
+  });
 });

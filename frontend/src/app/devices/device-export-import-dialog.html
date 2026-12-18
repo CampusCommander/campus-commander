@@ -93,7 +93,7 @@
     <div class="export-main">
       <div class="export-body">
         @switch (step()) { @case ('configure') {
-        <div class="step">
+        <div class="step configure">
           @if (overLimit()) {
           <div class="action-note error" role="alert">
             <p>{{ limitText() }}</p>
@@ -143,6 +143,7 @@
           </section>
           }
           <app-when-to-run
+            class="when-block"
             [choice]="when()"
             (choiceChange)="when.set($event)"
             [initial]="scheduleState()"

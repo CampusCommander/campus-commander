@@ -141,6 +141,10 @@ describe('WhenToRun', () => {
       timeZone: 'America/New_York',
       startDate: '2026-12-14',
       endDate: null,
+      startDateRaw: null,
+      startDateInvalid: false,
+      endDateRaw: null,
+      endDateInvalid: false,
     });
     expect(element.querySelector('.sched-summary .sum')?.textContent).toContain(
       'Every Monday at 6:00 AM Eastern Time, starting Dec 14, 2026',

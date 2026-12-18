@@ -8,6 +8,11 @@
 }
 mat-form-field {
   width: 100%;
+  --mat-form-field-container-text-size: 16px;
+  --mat-form-field-container-text-line-height: 24px;
+  --mat-form-field-subscript-text-size: 12px;
+  --mat-form-field-subscript-text-line-height: 16px;
+  --mat-form-field-subscript-text-tracking: 0px;
 }
 .tz-icon {
   color: var(--cc-text-secondary);

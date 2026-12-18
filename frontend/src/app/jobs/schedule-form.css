@@ -14,12 +14,20 @@
 }
 mat-form-field {
   width: 100%;
+  --mat-form-field-container-text-size: 16px;
+  --mat-form-field-container-text-line-height: 24px;
+  --mat-select-trigger-text-size: 16px;
+  --mat-select-trigger-text-line-height: 24px;
+  --mat-form-field-subscript-text-size: 12px;
+  --mat-form-field-subscript-text-line-height: 16px;
+  --mat-form-field-subscript-text-tracking: 0px;
 }
 .row {
   display: grid;
   gap: var(--cc-space-md);
-  margin-top: var(--cc-space-sm);
+  margin-top: 20px;
   min-width: 0;
+  align-items: start;
 }
 .row > * {
   min-width: 0;
@@ -52,7 +60,8 @@ mat-form-field {
   flex: none;
   padding-right: var(--cc-space-lg);
   color: var(--cc-text-secondary);
-  font-size: 14px;
+  font-size: 16px;
+  line-height: 24px;
   white-space: nowrap;
 }
 .sub-label {

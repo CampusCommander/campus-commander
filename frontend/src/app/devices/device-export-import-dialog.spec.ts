@@ -1421,6 +1421,7 @@ describe('DeviceExportImportDialog', () => {
   it('shows When to run after the configure groups and creates a scheduled export', async () => {
     let captured: JobScheduleBody | null = null;
     let answer: JobSchedule | null = null;
+    const session = () => ({ identity: { id: person.id } });
     const { store, render, panel, text, request } = setup(
       exportDetail(),
       exportScheduleAnswers((body) => {
@@ -1441,6 +1442,7 @@ describe('DeviceExportImportDialog', () => {
           schedule: answer,
         });
       }),
+      session,
     );
     store.openExport(48);
     await render();
@@ -1487,6 +1489,18 @@ describe('DeviceExportImportDialog', () => {
       'Each run exports these 48 devices again. The download expires 30 days after the export.',
     );
     expect(text()).toContain('Eastern Time');
+    expect(
+      request.mock.calls.some(([path]) => path === '/api/customer/time-zone'),
+    ).toBe(true);
+    const zoneField = panel()?.querySelector<HTMLElement>(
+      'app-time-zone-field',
+    );
+    expect(zoneField?.querySelector<HTMLInputElement>('input')?.value).toBe(
+      'Eastern Time',
+    );
+    expect(zoneField?.querySelector('mat-hint')?.textContent?.trim()).toBe(
+      'New York · organization default',
+    );
 
     // G10: an empty weekday list blocks Create schedule and shows the field error.
     const days = [

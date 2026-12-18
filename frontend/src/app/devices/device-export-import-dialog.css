@@ -200,6 +200,21 @@ app-device-export-help {
   gap: var(--cc-space-xl);
   min-width: 0;
 }
+/* The configure step keeps the 24 px gap between its format and report groups.
+   The When to run block takes its approved 20 px above its label and 12 px to its
+   run note, so each separation applies once. */
+.step.configure {
+  gap: 0;
+}
+.step.configure > * + * {
+  margin-block-start: var(--cc-space-xl);
+}
+.step.configure > app-when-to-run.when-block {
+  margin-block-start: 20px;
+}
+.step.configure > app-when-to-run + .run-note {
+  margin-block-start: var(--cc-space-md);
+}
 
 .group {
   min-width: 0;
