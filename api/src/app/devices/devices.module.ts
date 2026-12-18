@@ -7,8 +7,6 @@ import { ConfigurationModule } from '../configuration/configuration.module';
 import { DatabaseService } from '../database/database.service';
 import { DatabaseModule } from '../database/database.module';
 import { DriveService } from '../drive/drive.service';
-import { JobDetailLoader } from '../jobs/job-detail-loader';
-import { JobDetailReads } from '../jobs/job-detail-reads';
 import { JobPlanner } from '../jobs/job-planner';
 import { JobStartModule } from '../jobs/job-start.module';
 import { JobServiceModule } from '../jobs/job-service.module';
@@ -99,7 +97,6 @@ import { DevicesService } from './devices.service';
         database: DatabaseService,
         jobStart: JobStart,
         drive: DriveService,
-        reportReads: JobDetailReads,
         configuration: ConfigurationService,
       ) =>
         new DeviceImportsService(
@@ -110,15 +107,8 @@ import { DevicesService } from './devices.service';
           ),
           jobStart,
           drive,
-          reportReads,
         ),
-      inject: [
-        DatabaseService,
-        JobStart,
-        DriveService,
-        JobDetailReads,
-        ConfigurationService,
-      ],
+      inject: [DatabaseService, JobStart, DriveService, ConfigurationService],
     },
     // Execute builds its CHG job on the JobStart seam and reads the validation and plan files from
     // the job folder (slice 9c scope item 6.10). The store opens on the first call, as the other
@@ -205,29 +195,6 @@ import { DevicesService } from './devices.service';
     // The export and import routes run the Drive exchange of this service, and the Drive module
     // declares its controller against it.
     DriveService,
-    // The import report reads the change outcomes of the detail table (card B9b item 4). The
-    // factory builds its own loader, so the module needs no import from the jobs module.
-    {
-      provide: JobDetailReads,
-      useFactory: (
-        database: DatabaseService,
-        storage: StorageService,
-        configuration: ConfigurationService,
-      ) =>
-        new JobDetailReads({
-          database,
-          loader: new JobDetailLoader({
-            database,
-            transaction: (run) => database.transaction((client) => run(client)),
-            storage,
-          }),
-          // The activity read attaches the export purpose from jobConfig (review R6), as the
-          // jobs module factory does for the same reader.
-          location: configuration.deployment?.artifacts.location ?? '',
-          store: (location) => createJobFileStore({ location }),
-        }),
-      inject: [DatabaseService, StorageService, ConfigurationService],
-    },
   ],
   // One subscriber connection serves the devices stream and the jobs stream.
   exports: [DeviceEventsService, DevicesService, DriveService],

@@ -1,6 +1,5 @@
 import { DatabaseService } from '../database/database.service';
 import { DriveService } from '../drive/drive.service';
-import { JobDetailReads } from '../jobs/job-detail-reads';
 import { JobStart } from '../jobs/job-start';
 import { DeviceImports, type ImportFiles } from './device-imports';
 
@@ -11,8 +10,7 @@ export class DeviceImportsService extends DeviceImports {
     files: ImportFiles,
     jobStart: JobStart,
     drive: DriveService,
-    reportReads: JobDetailReads,
   ) {
-    super(database, files, jobStart, drive, reportReads);
+    super(database, files, jobStart, drive);
   }
 }
