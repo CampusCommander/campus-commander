@@ -29,6 +29,8 @@ export async function qualifyJobDetail({
     migrator.query(text, values).then((answer) => answer.rows);
   const adminRow = (text, values = []) =>
     migrator.query(text, values).then((answer) => answer.rows[0]);
+  const result = (text, values = []) =>
+    runtime.query(text, values).then((answer) => answer.rows[0].result);
   const count = async (text, values = []) =>
     Number((await adminRow(text, values)).count);
   const check = async (name, body) => {
@@ -136,6 +138,130 @@ export async function qualifyJobDetail({
             (await rowCount(table, recent)) > 0,
             `${table} kept for the recent read.`,
           );
+        }
+      },
+    );
+
+    await check(
+      'expiry rechecks a refreshed job after it takes the job lock',
+      async () => {
+        const one = await makeJob();
+        const two = await makeJob();
+        await seedDetail(one, { lastRead: '31 minutes' });
+        await seedDetail(two, { lastRead: '31 minutes' });
+        // The pass visits the rows in job_id order. Hold the first job's item row so the pass
+        // stops there, refresh the other job, then release the pass.
+        const order = await admin(
+          'SELECT job_id FROM cc.job_detail_reads WHERE job_id=ANY($1::uuid[]) ORDER BY job_id',
+          [[one, two]],
+        );
+        assert.equal(order.length, 2);
+        const firstId = order[0].job_id;
+        const secondId = firstId === one ? two : one;
+        const blocker = await connect('cc-migrator', 'cc-app');
+        let expiry = null;
+        try {
+          await blocker.query('BEGIN');
+          await blocker.query(
+            'SELECT 1 FROM cc.job_detail_items WHERE job_id=$1 FOR UPDATE',
+            [firstId],
+          );
+          const blockerPid = (
+            await blocker.query('SELECT pg_backend_pid() AS pid')
+          ).rows[0].pid;
+          expiry = result('SELECT cc.expire_job_details() AS result');
+          expiry.catch(() => undefined);
+          let blocked = false;
+          for (let attempt = 0; attempt < 200; attempt += 1) {
+            // The expiry session waits on the blocker's transaction. pg_blocking_pids names it,
+            // because another role cannot read the query text of the expiry session.
+            const waiting = await count(
+              'SELECT count(*)::int AS count FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))',
+              [blockerPid],
+            );
+            if (waiting > 0) {
+              blocked = true;
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          assert.ok(blocked, 'The expiry pass reached the held job row.');
+          // A warm read of the other job moves its read time while the pass is blocked.
+          const refresher = await connect('cc-app', 'cc-app');
+          try {
+            await refresher.query(
+              'SELECT cc.finish_job_detail_load($1) AS result',
+              [secondId],
+            );
+          } finally {
+            await close(refresher);
+          }
+          assert.equal(
+            await count(
+              "SELECT count(*)::int AS count FROM cc.job_detail_reads WHERE job_id=$1 AND last_read_at>clock_timestamp()-interval '30 minutes'",
+              [secondId],
+            ),
+            1,
+          );
+          await blocker.query('COMMIT');
+          assert.equal(await expiry, 1);
+        } finally {
+          await blocker.query('ROLLBACK').catch(() => undefined);
+          if (expiry) await expiry.catch(() => undefined);
+          await close(blocker);
+        }
+        // The refreshed job keeps every row. The other job expires.
+        for (const table of [
+          'job_detail_items',
+          'job_detail_loads',
+          'job_execution_detail_loads',
+          'job_detail_reads',
+        ]) {
+          assert.equal(
+            await rowCount(table, secondId),
+            1,
+            `${table} kept for the refreshed read.`,
+          );
+          assert.equal(
+            await rowCount(table, firstId),
+            0,
+            `${table} removed for the expired job.`,
+          );
+        }
+      },
+    );
+
+    await check(
+      'expiry skips a job whose advisory lock another transaction holds',
+      async () => {
+        const job = await makeJob();
+        await seedDetail(job, { lastRead: '31 minutes' });
+        const holder = await connect('cc-migrator', 'cc-app');
+        try {
+          await holder.query('BEGIN');
+          await holder.query(
+            "SELECT pg_advisory_xact_lock(hashtextextended('cc.job-detail:'||$1::text,0))",
+            [job],
+          );
+          assert.equal(
+            await result('SELECT cc.expire_job_details() AS result'),
+            0,
+          );
+          for (const table of [
+            'job_detail_items',
+            'job_detail_loads',
+            'job_execution_detail_loads',
+            'job_detail_reads',
+          ])
+            assert.equal(
+              await rowCount(table, job),
+              1,
+              `${table} kept while the job lock is held.`,
+            );
+          await holder.query('COMMIT');
+        } finally {
+          await holder.query('ROLLBACK').catch(() => undefined);
+          await close(holder);
         }
       },
     );
