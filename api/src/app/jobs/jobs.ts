@@ -340,10 +340,8 @@ export function actionOf(row: Record<string, unknown>): JobAction {
   if (kind === 'device-import-apply') return 'apply-device-import';
   if (kind === 'user-attribute-update') return 'set-attributes';
   if (kind === 'user-schema-change') {
-    // A typed category row reads the stored action. An old row reads the plan row, which holds no
-    // value for a typed row (review R1).
-    const typed = row['type'] !== null && row['type'] !== undefined;
-    const categoryAction = typed ? row['action'] : row['plan_action'];
+    // Every category job row stores its action in `cc.jobs.action`; the old plan join is gone.
+    const categoryAction = row['action'];
     return (
       categoryActions[String(categoryAction)] ?? 'update-device-annotations'
     );
@@ -1452,15 +1450,14 @@ export class Jobs {
             `(j.kind NOT IN ('device-command','device-status') OR ` +
               `j.action=ANY(${add(stored)}::text[]))`,
           );
-        // The three category actions share one kind. The stored action narrows each single action
-        // of a typed row, and the plan row narrows an old row (review R1).
+        // The three category actions share one kind. The stored action narrows each single action.
         const categoryPlan = filters.action
           .map((action) => categoryActions[action])
           .filter((action): action is JobAction => action !== undefined);
         if (categoryPlan.length > 0)
           where.push(
             `(j.kind<>'user-schema-change' OR ` +
-              `(CASE WHEN j.type IS NOT NULL THEN j.action ELSE catp.action END)=ANY(${add(categoryPlan)}::text[]))`,
+              `j.action=ANY(${add(categoryPlan)}::text[]))`,
           );
       }
       // The entity type of the job names what the count counts (document A section 5).
@@ -1504,8 +1501,6 @@ export class Jobs {
       await this.rows(
         `SELECT count(*)::int AS matching, clock_timestamp() AS observed_at
           FROM cc.jobs j ${countedJoin}
-          LEFT JOIN cc.user_schema_change_jobs sj ON sj.job_id=j.job_id
-          LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
           WHERE ${countedQuery.where}`,
         countedQuery.values,
       )
@@ -1515,16 +1510,12 @@ export class Jobs {
       `SELECT j.*, x.*, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name,
         xcb.display_name AS execution_cancel_requested_by_name,
-        catp.action AS plan_action,
-        COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
         CASE WHEN sch.schedule_id IS NULL THEN NULL ELSE cc.job_display_id('SCH',sch.display_number) END AS schedule_display_id,
         to_char(j.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at_cursor
         FROM cc.jobs j ${EXECUTION_JOIN_SQL}
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
         LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
-        LEFT JOIN cc.user_schema_change_jobs sj ON sj.job_id=j.job_id
-        LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
         LEFT JOIN cc.job_schedules sch ON sch.job_id=j.job_id
         WHERE ${pageQuery.where}
         ORDER BY j.created_at DESC, j.display_id DESC
@@ -1776,18 +1767,11 @@ export class Jobs {
       await this.rows(
         `SELECT j.*, x.*, p.display_name AS requested_by_name,
           cb.display_name AS cancel_requested_by_name,
-          xcb.display_name AS execution_cancel_requested_by_name,
-          catp.action AS plan_action,
-          COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
-          catp.body AS plan_body,
-          catp.changes AS plan_changes, catp.previous_display_name AS plan_previous_name,
-          catp.change_field_types AS plan_field_types
+          xcb.display_name AS execution_cancel_requested_by_name
         FROM cc.jobs j ${EXECUTION_JOIN_SQL}
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
         LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
-        LEFT JOIN cc.user_schema_change_jobs sj ON sj.job_id=j.job_id
-        LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
         WHERE j.customer_id=$3 AND j.display_id=$4
           AND cc.job_visible($1,$2,$3,j.requested_by)`,
         [...this.actor(session), customerId, displayId],
@@ -2344,67 +2328,11 @@ export class Jobs {
         after,
         pageSize,
       );
-    const values = [...this.actor(session), customerId, displayId];
-    const totals = (
-      await this.rows(
-        `SELECT count(*)::int AS all_rows,
-          count(*) FILTER (WHERE COALESCE(t.outcome,'pending')='failed')::int AS failed_rows
-        FROM cc.user_attribute_preview_targets t
-        JOIN cc.user_attribute_update_jobs u ON u.preview_id=t.preview_id
-        JOIN cc.jobs j ON j.job_id=u.job_id
-        JOIN cc.user_attribute_target_values v
-          ON v.preview_id=t.preview_id AND v.ordinal=t.ordinal AND v.disposition='eligible'
-        WHERE j.customer_id=$3 AND j.display_id=$4
-          AND cc.job_visible($1,$2,$3,j.requested_by) AND t.disposition='eligible'`,
-        values,
-      )
-    )[0];
-    const rows = await this.rows(
-      `SELECT t.ordinal, t.operation, t.user_id, cu.full_name AS user_name, t.primary_email,
-        v.schema_name, v.field_name, v.current_value, v.requested_value,
-        COALESCE(t.outcome,'pending') AS outcome, t.failure, t.google_reason,
-        COALESCE((SELECT a->>'displayName'
-          FROM cc.user_attribute_categories c, LATERAL jsonb_array_elements(c.fields) a
-          WHERE c.customer_id=$3 AND c.schema_name=v.schema_name
-            AND a->>'fieldName'=v.field_name
-          LIMIT 1), v.field_name) AS display_name
-      FROM (
-        SELECT o.preview_id, o.ordinal, o.user_id, o.primary_email, o.outcome, o.failure,
-          o.google_reason, row_number() OVER (ORDER BY o.ordinal)::int AS operation
-        FROM cc.user_attribute_preview_targets o
-        JOIN cc.user_attribute_update_jobs u ON u.preview_id=o.preview_id
-        JOIN cc.jobs j ON j.job_id=u.job_id
-        WHERE j.customer_id=$3 AND j.display_id=$4
-          AND cc.job_visible($1,$2,$3,j.requested_by) AND o.disposition='eligible'
-      ) t
-      JOIN cc.user_attribute_target_values v
-        ON v.preview_id=t.preview_id AND v.ordinal=t.ordinal AND v.disposition='eligible'
-      LEFT JOIN cc.users cu ON cu.customer_id=$3 AND cu.user_id=t.user_id
-      WHERE ($5::boolean IS NOT TRUE OR COALESCE(t.outcome,'pending')='failed')
-        AND ($6::integer IS NULL OR (t.ordinal,v.schema_name,v.field_name)>
-          ($6::integer,$7::text,$8::text))
-      ORDER BY t.ordinal, v.schema_name, v.field_name
-      LIMIT $9`,
-      [
-        ...values,
-        view === 'failed',
-        after?.ordinal ?? null,
-        after?.schemaName ?? null,
-        after?.fieldName ?? null,
-        pageSize + 1,
-      ],
-    );
-    const page = rows.slice(0, pageSize);
+    // Ruling 5: a job of another type answers the empty page with zero totals and reads no table.
     return jobAttributeRowsPageSchema.parse({
-      rows: page.map((row) => attributeRow(row)),
-      totals: {
-        all: counted(totals?.['all_rows']),
-        failed: counted(totals?.['failed_rows']),
-      },
-      nextCursor:
-        rows.length > pageSize && page.length > 0
-          ? attributeRowCursor(page[page.length - 1]!)
-          : null,
+      rows: [],
+      totals: { all: 0, failed: 0 },
+      nextCursor: null,
     });
   }
 
@@ -2426,42 +2354,6 @@ export class Jobs {
     const job = await this.header(session, customerId, displayId);
     if (!job) throw new NotFoundException({ reason: 'job-not-found' });
     throw new NotFoundException({ reason: 'operation-not-found' });
-  }
-
-  /**
-   * Request the cancel of one job (design section 5). The SQL function decides every refusal, so
-   * the API reads nothing before it answers. A stored request answers its current summary, also
-   * after the job ends, and writes no second audit row.
-   */
-  async cancel(
-    session: SessionResponse,
-    customerId: string,
-    displayId: string,
-    correlationId: string,
-  ): Promise<JobSummary> {
-    let rows: Record<string, unknown>[];
-    try {
-      rows = (
-        await this.database.connection.query(
-          'SELECT cc.request_job_cancel($1,$2,$3,$4,$5) AS result',
-          [...this.actor(session), customerId, displayId, correlationId],
-        )
-      ).rows;
-    } catch (error) {
-      translateCancel(error);
-    }
-    const result = rows[0]?.['result'];
-    const outcome =
-      result && typeof result === 'object' && 'outcome' in result
-        ? result.outcome
-        : null;
-    if (outcome !== 'requested' && outcome !== 'repeated')
-      throw new ServiceUnavailableException({
-        reason: 'job-store-unavailable',
-      });
-    const job = await this.header(session, customerId, displayId);
-    if (!job) throw new NotFoundException({ reason: 'job-not-found' });
-    return jobSummary(job);
   }
 
   async seen(session: SessionResponse): Promise<JobSeen> {

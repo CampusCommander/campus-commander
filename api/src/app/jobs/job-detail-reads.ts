@@ -91,15 +91,11 @@ export class JobDetailReads {
     const running = await this.rows(
       `SELECT j.*, x.*, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name,
-        xcb.display_name AS execution_cancel_requested_by_name,
-        catp.action AS plan_action,
-        COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name
+        xcb.display_name AS execution_cancel_requested_by_name
         FROM cc.jobs j ${EXECUTION_JOIN_SQL}
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
         LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
-        LEFT JOIN cc.user_schema_change_jobs sj ON sj.job_id=j.job_id
-        LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
         WHERE ${visible} AND ${runningRule}
         ORDER BY j.created_at DESC, j.display_id DESC LIMIT ${ACTIVITY_RUNNING_ROWS}`,
       [...actor, customerId],
@@ -114,15 +110,11 @@ export class JobDetailReads {
     const waiting = await this.rows(
       `SELECT j.*, x.*, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name,
-        xcb.display_name AS execution_cancel_requested_by_name,
-        catp.action AS plan_action,
-        COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name
+        xcb.display_name AS execution_cancel_requested_by_name
         FROM cc.jobs j ${EXECUTION_JOIN_SQL}
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
         LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
-        LEFT JOIN cc.user_schema_change_jobs sj ON sj.job_id=j.job_id
-        LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
         WHERE ${visible} AND ${waitingRule}
         ORDER BY j.created_at ASC, j.display_id ASC
         LIMIT ${ACTIVITY_WAITING_ROWS}`,
@@ -141,15 +133,11 @@ export class JobDetailReads {
     const recent = await this.rows(
       `SELECT j.*, x.*, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name,
-        xcb.display_name AS execution_cancel_requested_by_name,
-        catp.action AS plan_action,
-        COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name
+        xcb.display_name AS execution_cancel_requested_by_name
         FROM cc.jobs j ${EXECUTION_JOIN_SQL}
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
         LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
-        LEFT JOIN cc.user_schema_change_jobs sj ON sj.job_id=j.job_id
-        LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
         WHERE ${visible} AND ${finished} IS NOT NULL
           AND ${finished} >= clock_timestamp() - interval '${ACTIVITY_WINDOW}'
         ORDER BY ${finished} DESC LIMIT ${ACTIVITY_RECENT_ROWS}`,
