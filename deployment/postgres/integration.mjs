@@ -13,8 +13,8 @@ import { qualifyUserAttributePreviewRoutes } from './user-attribute-preview-rout
 import { qualifyUserAttributeJobs } from './user-attribute-jobs.integration.mjs';
 import { qualifyDeviceWriteJobs } from './device-write-jobs.integration.mjs';
 import { qualifyDeviceWriteAccess } from './device-write-access.integration.mjs';
-import { qualifyDeviceUpdates } from './device-updates.integration.mjs';
 import { qualifyDeviceActions } from './device-actions.integration.mjs';
+import { qualifyDevicePreviewCleanup } from './device-preview-cleanup.integration.mjs';
 import { qualifyDeviceStatusJobs } from './device-status-jobs.integration.mjs';
 import { qualifyEntityEntries } from './entity-entries.integration.mjs';
 import { qualifyJobsApi } from './jobs-api.integration.mjs';
@@ -753,14 +753,6 @@ try {
     })),
   );
   results.push(
-    ...(await qualifyDeviceUpdates({
-      runtime,
-      migrator: migrators[0],
-      connect,
-      issuer,
-    })),
-  );
-  results.push(
     ...(await qualifyDeviceActions({
       runtime,
       migrator: migrators[0],
@@ -1073,6 +1065,16 @@ try {
   // Slice 5 removal A: the old batch pipeline tables and functions are gone.
   results.push(
     ...(await qualifyBatchPipelineCleanup({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+    })),
+  );
+  // Slice 5 removal B: the stored device previews, the old device write job table, and the write
+  // overlays are gone, and the kept preview functions keep their grants.
+  results.push(
+    ...(await qualifyDevicePreviewCleanup({
       runtime,
       migrator: migrators[0],
       connect,

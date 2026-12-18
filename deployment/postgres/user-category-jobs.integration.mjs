@@ -217,16 +217,7 @@ export async function qualifyUserCategoryJobs({
    * new model, so no admission or write slot applies to it.
    */
   const pipelineJob = async () => {
-    const previewId = randomUUID();
     const jobId = randomUUID();
-    await migrator.query(
-      `INSERT INTO cc.device_update_previews(preview_id,display_id,customer_id,created_by,
-        permission_version,generation,action,action_version,selected,eligible,unchanged,excluded,
-        manifest_digest,expires_at)
-       VALUES($1,cc.job_display_id('PV',nextval('cc.preview_number_pv')),$2,$3,1,$4,
-        'annotated-location',1,1,1,0,0,'manifest-digest',clock_timestamp()+interval '1 hour')`,
-      [previewId, customer, manager, generation],
-    );
     const row = (
       await migrator.query(
         `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
@@ -237,14 +228,8 @@ export async function qualifyUserCategoryJobs({
         [jobId, customer, manager, generation, randomUUID()],
       )
     ).rows[0];
-    await migrator.query(
-      `INSERT INTO cc.device_update_jobs(job_id,preview_id,action,confirmed_by,
-        confirmer_permission_version,delegated_subject)
-       VALUES($1,$2,'annotated-location',$3,1,'admin@example.org')`,
-      [jobId, previewId, manager],
-    );
     pipelineJobs.push(jobId);
-    return { jobId, previewId, displayId: row.display_id };
+    return { jobId, displayId: row.display_id };
   };
   const claim = (jobId, token, attempt = randomUUID()) =>
     result('SELECT cc.claim_user_schema_change($1,$2,$3,$4) AS result', [
@@ -2163,63 +2148,6 @@ export async function qualifyUserCategoryJobs({
         assert.deepEqual(
           (
             await migrator.query(
-              `SELECT column_name FROM information_schema.columns
-               WHERE table_schema='cc' AND table_name='device_update_jobs'
-                 AND column_name=ANY($1::text[]) ORDER BY column_name`,
-              [
-                [
-                  'backoff_attempt',
-                  'backoff_reported_at',
-                  'backoff_sequence',
-                  'batch_count',
-                  'batch_size',
-                  'dispatch_count',
-                  'dispatch_token',
-                  'first_claimed_at',
-                  'hold_attempt',
-                  'hold_cleaned_at',
-                  'hold_sequence',
-                  'hold_written_at',
-                  'kestra_execution_id',
-                  'poll_execution_id',
-                  'poll_lease_expires_at',
-                  'poll_lease_id',
-                  'result_artifact_id',
-                  'start_deadline_at',
-                  'wait_for_job_id',
-                ],
-              ],
-            )
-          ).rows,
-          [],
-        );
-        assert.equal(
-          (
-            await one(
-              `SELECT count(*)::integer AS n FROM information_schema.columns
-               WHERE table_schema='cc' AND table_name='device_update_jobs'
-                 AND column_name=ANY($1::text[])`,
-              [
-                [
-                  'preview_id',
-                  'import_job_id',
-                  'action',
-                  'confirmed_by',
-                  'confirmer_permission_version',
-                  'delegated_subject',
-                  'heartbeat_at',
-                  'manifest_artifact_id',
-                  'scope_observations',
-                  'scope_failure',
-                ],
-              ],
-            )
-          ).n,
-          10,
-        );
-        assert.deepEqual(
-          (
-            await migrator.query(
               `SELECT indexname FROM pg_indexes WHERE schemaname='cc' AND
                 indexname IN ('jobs_one_running','jobs_admission',
                   'device_update_jobs_waiting','jobs_admission_value') ORDER BY indexname`,
@@ -2296,18 +2224,9 @@ export async function qualifyUserCategoryJobs({
       [customer, wasActive],
     );
     if (pipelineJobs.length) {
-      // The preview rows of these jobs name their creator, so they leave before the principal row.
-      const previews = await migrator.query(
-        'SELECT preview_id FROM cc.device_update_jobs WHERE job_id=ANY($1::uuid[])',
-        [pipelineJobs],
-      );
       await migrator.query('DELETE FROM cc.jobs WHERE job_id=ANY($1::uuid[])', [
         pipelineJobs,
       ]);
-      await migrator.query(
-        'DELETE FROM cc.device_update_previews WHERE preview_id=ANY($1::uuid[])',
-        [previews.rows.map((row) => row.preview_id)],
-      );
     }
     await migrator.query(
       `DELETE FROM cc.jobs WHERE job_id IN (SELECT job_id FROM cc.user_schema_change_jobs

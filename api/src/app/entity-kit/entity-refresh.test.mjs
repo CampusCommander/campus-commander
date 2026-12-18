@@ -2,13 +2,12 @@
  * The shared refresh request on the job execution pattern (design 2.4 answer 7, design 7.2 rows
  * `deviceSync` and `userSync`).
  *
- * The descriptor decides the claim key, the job type, the data key, the two 503 reasons, and the
- * logger context, so no kit branch names an entity (eng-lead rule 2).
+ * The descriptor decides the claim key, the job type, the data key, and the two 503 reasons, so
+ * no kit branch names an entity (eng-lead rule 2).
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  Logger,
   ForbiddenException,
   ServiceUnavailableException,
 } from '@nestjs/common';
@@ -31,7 +30,6 @@ function fakes(
   {
     added = (members) => members,
     startFails = false,
-    purgeFails = false,
     addFails = false,
     targetsFail = false,
     targets = (ids) => ({ ids, paths: [] }),
@@ -61,8 +59,6 @@ function fakes(
   const store = async (sql, values) => {
     const name = /cc\.(\w+)/.exec(sql)[1];
     calls.push({ name, values });
-    if (name === 'purge_jobs' && purgeFails) throw new Error('store down');
-    if (name === 'purge_jobs') return 0;
     if (name === 'sync_job_targets' && targetsFail)
       throw new Error('store down');
     if (name === 'sync_job_targets') return targets(JSON.parse(values[4]));
@@ -101,12 +97,12 @@ test('the claim key and the job type come from the descriptor', async () => {
     assert.equal(jobId, JOB_ID);
     assert.deepEqual(
       calls.map((call) => call.name),
-      ['purge_jobs', 'addMembers', 'sync_job_targets', 'start'],
+      ['addMembers', 'sync_job_targets', 'start'],
     );
-    assert.equal(calls[1].key, key);
-    assert.equal(calls[1].seconds, 120);
-    assert.equal(calls[2].values[3], descriptor.type);
-    const input = calls[3].input;
+    assert.equal(calls[0].key, key);
+    assert.equal(calls[0].seconds, 120);
+    assert.equal(calls[1].values[3], descriptor.type);
+    const input = calls[2].input;
     assert.equal(input.type, type);
     assert.deepEqual(input.options, {});
     assert.deepEqual(input.data, { [dataKey]: [{ x1: {} }] });
@@ -193,7 +189,6 @@ test('a scope refusal of the store keeps its own status and frees the claim', as
   };
   const store = async (sql) => {
     calls.push({ name: /cc\.(\w+)/.exec(sql)[1] });
-    if (sql.includes('purge_jobs')) return 0;
     throw new ForbiddenException({ reason: 'permission-changed' });
   };
   const refresh = new EntityRefresh(deviceDescriptor, cache, jobStart, store);
@@ -207,31 +202,34 @@ test('a scope refusal of the store keeps its own status and frees the claim', as
   assert.equal(calls.at(-1).name, 'removeMembers');
 });
 
-test('a purge failure logs the context of its entity and still starts the job', async (t) => {
-  const written = [];
-  const original = Logger.prototype.warn;
-  Logger.prototype.warn = function warn(message) {
-    written.push({ context: this.context, message });
+test('a stale row read starts one sync job and calls only the scope store path', async () => {
+  const calls = [];
+  const cache = {
+    async addMembers(key, members) {
+      calls.push({ name: 'addMembers', key, members });
+      return [...members];
+    },
+    async removeMembers(key, members) {
+      calls.push({ name: 'removeMembers', key, members });
+    },
   };
-  t.after(() => {
-    Logger.prototype.warn = original;
-  });
-  for (const [descriptor, context] of [
-    [deviceDescriptor, 'DeviceRefresh'],
-    [userDescriptor, 'UserRefresh'],
-  ]) {
-    written.length = 0;
-    const { refresh } = fakes(descriptor, { purgeFails: true });
-    const jobId = await refresh.request(
-      session,
-      'C0123456',
-      ['x1'],
-      correlation,
-    );
-    assert.equal(jobId, JOB_ID);
-    assert.equal(written.length, 1);
-    assert.equal(written[0].context, context);
-  }
+  const jobStart = {
+    async start() {
+      calls.push({ name: 'start' });
+      return { jobId: JOB_ID, displayId: 'REF-001', kestraExecutionId: 'x' };
+    },
+  };
+  const store = async (sql, values) => {
+    calls.push({ name: /cc\.(\w+)/.exec(sql)[1], values });
+    return { ids: JSON.parse(values[4]), paths: [] };
+  };
+  const refresh = new EntityRefresh(deviceDescriptor, cache, jobStart, store);
+  const jobId = await refresh.request(session, 'C0123456', ['d1'], correlation);
+  assert.equal(jobId, JOB_ID);
+  assert.deepEqual(
+    calls.map((call) => call.name),
+    ['addMembers', 'sync_job_targets', 'start'],
+  );
 });
 
 test('every ID already claimed answers null and starts nothing', async () => {
@@ -242,7 +240,7 @@ test('every ID already claimed answers null and starts nothing', async () => {
   );
   assert.deepEqual(
     calls.map((call) => call.name),
-    ['purge_jobs', 'addMembers'],
+    ['addMembers'],
   );
 });
 

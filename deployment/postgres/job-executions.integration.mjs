@@ -4294,10 +4294,9 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           rows.push({ entry, job: await typedJob(entry) });
         const rowOf = (action) =>
           rows.find(({ entry }) => entry.action === action);
-        // Every typed job holds no old detail row, so only `cc.jobs.action` can name its action.
+        // Every typed job holds no old category detail row, so only `cc.jobs.action` can name its action.
         const oldDetails = await adminRow(
-          `SELECT ((SELECT count(*) FROM cc.device_update_jobs WHERE job_id=ANY($1::uuid[]))
-            + (SELECT count(*) FROM cc.user_schema_change_jobs WHERE job_id=ANY($1::uuid[])))::int AS n`,
+          'SELECT count(*)::int AS n FROM cc.user_schema_change_jobs WHERE job_id=ANY($1::uuid[])',
           [rows.map(({ job }) => job.jobId)],
         );
         assert.equal(

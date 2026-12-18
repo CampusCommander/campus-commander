@@ -712,11 +712,7 @@ test('G1 and G16: Execute builds the CHG jobConfig from the validation files in 
   ]);
   // No per-row change table appears in the statements (guard G18).
   for (const entry of db.state.statements)
-    for (const banned of [
-      'cc.device_update_previews',
-      'cc.open_device_update_preview',
-      'cc.artifacts',
-    ])
+    for (const banned of ['cc.artifacts'])
       assert.ok(!entry.text.includes(banned), banned);
 });
 

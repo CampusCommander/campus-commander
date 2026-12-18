@@ -19,7 +19,6 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
   const failures = [];
   const jobs = [];
   const principals = [];
-  const previews = [];
   const devices = [];
   const seeded = { connection: false, credential: null, principal: null };
   const issuer = 'https://device-job-steps.example.test';
@@ -214,7 +213,6 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
   }
 
   let display = 990100;
-  let previewDisplay = 880100;
   const makeJob = async ({
     type = 'deviceUpdate',
     kind = 'device-update',
@@ -253,40 +251,6 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
       ['updateApiData', 'verifyApiData', 'updateEntityCache'],
     ]);
 
-  const makePreview = async ({
-    action = 'annotated-location',
-    job = null,
-  } = {}) => {
-    const previewId = randomUUID();
-    const fields = action === 'annotated-location' ? 1 : 0;
-    previewDisplay += 1;
-    await admin(
-      `INSERT INTO cc.device_update_previews(preview_id,display_id,customer_id,created_by,
-        permission_version,generation,action,selected,eligible,unchanged,excluded,conflicts,
-        field_changes,manifest_digest,expires_at,job_id)
-       VALUES($1,$2,$3,$4,$5,(SELECT generation FROM cc.google_connection WHERE customer_id=$3),
-        $6,1,1,0,0,0,$7,$8,clock_timestamp()+interval '1 hour',$9)`,
-      [
-        previewId,
-        `PV-${previewDisplay}`,
-        customerId,
-        requester,
-        (
-          await adminRow(
-            'SELECT permission_version FROM cc.application_principals WHERE id=$1',
-            [requester],
-          )
-        ).permission_version,
-        action,
-        fields,
-        'b'.repeat(64),
-        job,
-      ],
-    );
-    previews.push(previewId);
-    return previewId;
-  };
-
   const makeDevice = async (deviceId, over = {}) => {
     await admin(
       `INSERT INTO cc.devices(customer_id,device_id,serial_number,org_unit_path,status,
@@ -312,11 +276,6 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
     // The access suites toggle the singleton connection, and the connection read refuses an
     // inactive row, so every check runs against an active connection.
     await admin('UPDATE cc.google_connection SET active=true');
-    for (const preview of previews.splice(0)) {
-      await admin('DELETE FROM cc.device_update_previews WHERE preview_id=$1', [
-        preview,
-      ]);
-    }
     for (const job of jobs.splice(0)) {
       await admin('DELETE FROM cc.job_executions WHERE job_id=$1', [job]);
       await admin('DELETE FROM cc.job_publications WHERE job_id=$1', [job]);
@@ -1250,83 +1209,7 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
   });
 
   await check(
-    'G14: the confirmation link writes one job per preview',
-    async () => {
-      const jobId = await makeJob();
-      const previewA = await makePreview();
-      const previewB = await makePreview();
-      assert.deepEqual(
-        await call('SELECT cc.link_device_write_job($1,$2) AS result', [
-          previewA,
-          jobId,
-        ]),
-        { outcome: 'linked', jobId },
-      );
-      assert.equal(
-        (
-          await adminRow(
-            'SELECT job_id FROM cc.device_update_previews WHERE preview_id=$1',
-            [previewA],
-          )
-        ).job_id,
-        jobId,
-      );
-      // A second link on the same preview refuses, and the other preview keeps no job.
-      await rejectCode(
-        call('SELECT cc.link_device_write_job($1,$2) AS result', [
-          previewA,
-          randomUUID(),
-        ]),
-        '22023',
-      );
-      assert.equal(
-        (
-          await adminRow(
-            'SELECT job_id FROM cc.device_update_previews WHERE preview_id=$1',
-            [previewB],
-          )
-        ).job_id,
-        null,
-      );
-    },
-  );
-
-  await check(
-    'G14: the confirmation link refuses a job of another customer',
-    async () => {
-      const preview = await makePreview();
-      // `cc.jobs.customer_id` references `cc.google_connection(customer_id)`, and that table holds
-      // one singleton row, so a job of another customer cannot exist in this database. The link
-      // keeps its fence as defense in depth; this check proves the reachable refusal, a second link.
-      const jobId = await makeJob();
-      assert.deepEqual(
-        await call('SELECT cc.link_device_write_job($1,$2) AS result', [
-          preview,
-          jobId,
-        ]),
-        { outcome: 'linked', jobId },
-      );
-      await rejectCode(
-        call('SELECT cc.link_device_write_job($1,$2) AS result', [
-          preview,
-          jobId,
-        ]),
-        '22023',
-      );
-      assert.equal(
-        (
-          await adminRow(
-            'SELECT job_id FROM cc.device_update_previews WHERE preview_id=$1',
-            [preview],
-          )
-        ).job_id,
-        jobId,
-      );
-    },
-  );
-
-  await check(
-    'G13: the runtime role holds the three functions and no device table grant',
+    'G13: the runtime role holds the two job step functions and no device table grant',
     async () => {
       const role = (await runtimeRow('SELECT current_user AS role')).role;
       const entries = await admin(
@@ -1334,12 +1217,11 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
         has_function_privilege('public',p.oid,'EXECUTE') AS world
         FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
         WHERE n.nspname='cc' AND p.proname IN ('read_job_step_connection',
-          'apply_device_job_values','link_device_write_job') ORDER BY p.proname`,
+          'apply_device_job_values') ORDER BY p.proname`,
         [role],
       );
       assert.deepEqual(entries, [
         { proname: 'apply_device_job_values', allowed: true, world: false },
-        { proname: 'link_device_write_job', allowed: true, world: false },
         { proname: 'read_job_step_connection', allowed: true, world: false },
       ]);
       // The runtime role keeps no direct table privilege on the EntityCache table, so every device

@@ -336,15 +336,16 @@ test('an import apply summary reads the CHG- action whatever its detail row stor
   assert.equal(summary.action, 'apply-device-import');
 });
 
-test('an import job counts distinct devices in its heading and items in its progress', async () => {
+test('an import job counts its devices in its heading and its items in its progress', async () => {
   const row = jobRow({
     kind: 'device-import-apply',
+    type: 'deviceImportApply',
     display_id: 'CHG-003',
     action: 'import-changes',
     status: 'running',
-    // Ten field items and three status items on twelve devices (IMP-2 addendum section 7).
-    target_count: 13,
-    device_count: 12,
+    // One item per eligible device, so the target count is the device count (IMP-2 addendum
+    // section 2.1).
+    target_count: 12,
   });
   const db = database([
     ['AS matching', [{ matching: 1, observed_at: new Date() }]],
@@ -358,15 +359,12 @@ test('an import job counts distinct devices in its heading and items in its prog
     50,
   );
   assert.equal(page.jobs[0].scope.deviceCount, 12);
-  assert.equal(page.jobs[0].progress.total, 13);
-  // The page query projects the distinct device count of the detail row.
-  assert.match(db.calls[1][0], /u\.device_count/);
+  assert.equal(page.jobs[0].progress.total, 12);
+  // The page query projects the target count that the heading and the progress both read.
+  assert.match(db.calls[1][0], /j\.\*,\s*x\.\*/);
 
   const detailDb = database([
-    [
-      'LEFT JOIN cc.device_update_jobs u',
-      (values, text) => [headerRow(text, row)],
-    ],
+    ['j.display_id=$4', (values, text) => [headerRow(text, row)]],
   ]);
   const detail = await new Jobs(detailDb).detail(
     session(),
@@ -374,9 +372,9 @@ test('an import job counts distinct devices in its heading and items in its prog
     'CHG-003',
   );
   assert.equal(detail.scope.deviceCount, 12);
-  assert.equal(detail.progress.total, 13);
-  // The header query projects the same column.
-  assert.match(detailDb.calls[0][0], /u\.device_count/);
+  assert.equal(detail.progress.total, 12);
+  // The header query reads the same row columns.
+  assert.match(detailDb.calls[0][0], /j\.\*,\s*x\.\*/);
 });
 
 test('every other job keeps the item count as its heading', () => {
@@ -430,7 +428,7 @@ test('a summary names the entity type that its scope counts', () => {
 test('the detail of a user refresh names the user entity type', async () => {
   const db = database([
     [
-      'LEFT JOIN cc.device_update_jobs u',
+      'j.display_id=$4',
       [jobRow({ display_id: 'REF-004', entity_type: 'user', target_count: 4 })],
     ],
   ]);
@@ -879,10 +877,10 @@ test('the list joins no file-job tables and a typeless row carries no export or 
   assert.deepEqual(pagedValues[3], ['device-export', 'device-import']);
 });
 
-test('the detail joins the write fields and passes empty samples to Latest activity', async () => {
+test('the detail answers no write join fields and passes empty samples to Latest activity', async () => {
   const db = database([
     [
-      'LEFT JOIN cc.device_update_jobs u',
+      'j.display_id=$4',
       [
         jobRow({
           kind: 'device-update',
@@ -892,12 +890,6 @@ test('the detail joins the write fields and passes empty samples to Latest activ
           succeeded: 297,
           failed: 1,
           unknown: 2,
-          confirmed_by: '55555555-5555-4555-8555-555555555555',
-          confirmed_by_name: 'Katherine Johnson',
-          changes: [
-            { field: 'annotatedLocation', mode: 'replace', value: 'Room 10' },
-          ],
-          preview_display_id: 'PV-006',
         }),
       ],
     ],
@@ -907,11 +899,10 @@ test('the detail joins the write fields and passes empty samples to Latest activ
   // Until the cancel route lands, every detail reports no request and no cancelled count.
   assert.equal(detail.cancelRequest, null);
   assert.equal(detail.progress.cancelled, 0);
-  assert.equal(detail.confirmedBy.displayName, 'Katherine Johnson');
-  assert.equal(detail.previewDisplayId, 'PV-006');
-  assert.deepEqual(detail.changes, [
-    { field: 'annotatedLocation', mode: 'replace', value: 'Room 10' },
-  ]);
+  // The details of the dropped write rows answer empty for a typeless row.
+  assert.equal(detail.confirmedBy, null);
+  assert.equal(detail.previewDisplayId, null);
+  assert.equal(detail.changes, null);
   // The counters come from the header, and the page samples are empty (card B10a item 3).
   assert.equal(detail.latestActivity.at, '2026-10-06T12:05:00.000Z');
   assert.equal(detail.latestActivity.failed.count, 1);
@@ -962,10 +953,7 @@ test('a typeless export row carries no file and no Sheet link', async () => {
     }),
   ]) {
     const db = database([
-      [
-        'LEFT JOIN cc.device_update_jobs u',
-        (values, text) => [headerRow(text, stored)],
-      ],
+      ['j.display_id=$4', (values, text) => [headerRow(text, stored)]],
       ['WHERE job_id=$1 AND status=$2', []],
     ]);
     const detail = await new Jobs(db).detail(
@@ -1014,10 +1002,7 @@ test('a typeless import row carries no source, no plan, and no summary', async (
     rejected: 0,
   });
   const db = database([
-    [
-      'LEFT JOIN cc.device_update_jobs u',
-      (values, text) => [headerRow(text, stored)],
-    ],
+    ['j.display_id=$4', (values, text) => [headerRow(text, stored)]],
     ['WHERE job_id=$1 AND status=$2', []],
   ]);
   const detail = await new Jobs(db).detail(session(), 'C0123456', 'IMP-010');
@@ -1059,10 +1044,7 @@ test('a typeless validation row carries no source and no open plan', async () =>
     rejected: 0,
   });
   const db = database([
-    [
-      'LEFT JOIN cc.device_update_jobs u',
-      (values, text) => [headerRow(text, stored)],
-    ],
+    ['j.display_id=$4', (values, text) => [headerRow(text, stored)]],
     ['WHERE job_id=$1 AND status=$2', []],
   ]);
   const detail = await new Jobs(db).detail(session(), 'C0123456', 'IMP-001');
@@ -1103,10 +1085,7 @@ test('a typeless import detail and cancel carry no summary block and read one he
     rejected: 2,
   });
   const db = database([
-    [
-      'LEFT JOIN cc.device_update_jobs u',
-      (values, text) => [headerRow(text, stored)],
-    ],
+    ['j.display_id=$4', (values, text) => [headerRow(text, stored)]],
     ['WHERE job_id=$1 AND status=$2', []],
     ['cc.request_job_cancel', [{ result: { outcome: 'requested' } }]],
   ]);
@@ -1122,9 +1101,7 @@ test('a typeless import detail and cancel carry no summary block and read one he
     '55555555-5555-4555-8555-555555555555',
   );
   assert.equal(cancelled.importSummary, null);
-  const headers = db.calls.filter(([text]) =>
-    text.includes('LEFT JOIN cc.device_update_jobs u'),
-  );
+  const headers = db.calls.filter(([text]) => text.includes('j.display_id=$4'));
   assert.equal(headers.length, 2, 'Detail and cancel each read one header.');
   for (const [text] of headers) assert.ok(!text.includes('import_mode'));
 });
@@ -1157,10 +1134,7 @@ test('a typeless executed import row carries no plan, no jobs, and no counts', a
     rejected: 0,
   });
   const db = database([
-    [
-      'LEFT JOIN cc.device_update_jobs u',
-      (values, text) => [headerRow(text, stored)],
-    ],
+    ['j.display_id=$4', (values, text) => [headerRow(text, stored)]],
     ['WHERE job_id=$1 AND status=$2', []],
   ]);
   const detail = await new Jobs(db).detail(session(), 'C0123456', 'IMP-001');
@@ -1170,10 +1144,10 @@ test('a typeless executed import row carries no plan, no jobs, and no counts', a
   assert.equal(detail.importSummary, null);
 });
 
-test('a write job of an import names its import', async () => {
+test('a write job of an import answers no import link', async () => {
   const db = database([
     [
-      'LEFT JOIN cc.device_update_jobs u',
+      'j.display_id=$4',
       [
         jobRow({
           kind: 'device-status',
@@ -1183,22 +1157,22 @@ test('a write job of an import names its import', async () => {
           target_count: 1,
           succeeded: 0,
           failed: 1,
-          import_display_id: 'IMP-001',
         }),
       ],
     ],
     ['WHERE job_id=$1 AND status=$2', []],
   ]);
   const detail = await new Jobs(db).detail(session(), 'C0123456', 'STS-002');
-  assert.equal(detail.importDisplayId, 'IMP-001');
+  assert.equal(detail.action, 'reenable-devices');
+  assert.equal(detail.importDisplayId, null);
   assert.equal(detail.planJobs, null);
   assert.equal(detail.executionCounts, null);
 });
 
-test('an update job of an import names its import', async () => {
+test('an update job of an import answers no import link', async () => {
   const db = database([
     [
-      'LEFT JOIN cc.device_update_jobs u',
+      'j.display_id=$4',
       [
         jobRow({
           kind: 'device-update',
@@ -1207,18 +1181,18 @@ test('an update job of an import names its import', async () => {
           status: 'completed',
           target_count: 6,
           succeeded: 6,
-          import_display_id: 'IMP-001',
         }),
       ],
     ],
     ['WHERE job_id=$1 AND status=$2', []],
   ]);
   const detail = await new Jobs(db).detail(session(), 'C0123456', 'UPD-001');
-  assert.equal(detail.importDisplayId, 'IMP-001');
+  assert.equal(detail.action, 'update-device-annotations');
+  assert.equal(detail.importDisplayId, null);
 });
 
 test('an unknown or purged job answers 404', async () => {
-  const db = database([['LEFT JOIN cc.device_update_jobs u', []]]);
+  const db = database([['j.display_id=$4', []]]);
   await assert.rejects(
     new Jobs(db).detail(session(), 'C0123456', 'UPD-999'),
     (error) => error instanceof NotFoundException,
@@ -1233,35 +1207,37 @@ test('a Powerwash job detail answers powerwash-devices and REMOTE_POWERWASH', as
     status: 'awaiting-devices',
     target_count: 1,
   });
-  const db = database([['pr.deprovision_reason', [row]]]);
+  const db = database([['j.display_id=$4', [row]]]);
   const detail = await new Jobs(db).detail(session(), 'C0123456', 'CMD-002');
   assert.equal(detail.action, 'powerwash-devices');
   assert.equal(detail.commandType, 'REMOTE_POWERWASH');
   assert.equal(detail.statusAction, null);
   assert.equal(detail.deprovisionReason, null);
   assert.ok(
-    db.calls[0][0].includes('pr.deprovision_reason'),
-    'The header reads the reason from the preview.',
+    db.calls[0][0].includes('j.display_id=$4'),
+    'The header reads the stored action with the job row.',
   );
 });
 
-test('a Deprovision job detail answers deprovision and its reason', async () => {
-  const reason = 'DEPROVISION_REASON_SAME_MODEL_REPLACEMENT';
+test('a typeless job detail keeps its fields and carries no dropped preview reason', async () => {
   const row = jobRow({
     kind: 'device-status',
     display_id: 'STS-002',
-    action: 'deprovision',
+    action: null,
     status: 'completed',
-    deprovision_reason: reason,
-    preview_display_id: 'PV-002',
+    target_count: 2,
+    succeeded: 2,
   });
-  const db = database([['pr.deprovision_reason', [row]]]);
+  const db = database([['j.display_id=$4', [row]]]);
   const detail = await new Jobs(db).detail(session(), 'C0123456', 'STS-002');
-  assert.equal(detail.action, 'deprovision-devices');
-  assert.equal(detail.statusAction, 'deprovision');
+  assert.equal(detail.displayId, 'STS-002');
+  assert.equal(detail.status, 'completed');
+  assert.equal(detail.progress.total, 2);
+  assert.equal(detail.action, 'update-device-annotations');
+  assert.equal(detail.statusAction, null);
   assert.equal(detail.commandType, null);
-  assert.equal(detail.deprovisionReason, reason);
-  assert.equal(detail.previewDisplayId, 'PV-002');
+  assert.equal(detail.deprovisionReason, null);
+  assert.equal(detail.previewDisplayId, null);
 });
 
 test('the operations route schema accepts the cursor format the route answers', () => {
@@ -2184,7 +2160,7 @@ test('a row without a type answers the summary of the old pipeline unchanged', (
   assert.deepEqual(jobSummary(jobRow({ type: null })), summary);
 });
 
-test('a typed row names its stored action and an old row keeps its detail source', () => {
+test('a typed row names its stored action and an old row reads the stored column or the category plan', () => {
   // A typed category row reads the stored `cc.jobs.action`; its plan row is absent (review R1).
   assert.equal(
     jobSummary(
@@ -2208,26 +2184,33 @@ test('a typed row names its stored action and an old row keeps its detail source
     ).action,
     'delete-category',
   );
-  // An old write row reads the detail column, which the statements alias as `detail_action`. The
-  // null `cc.jobs.action` of an old row never decides its label.
+  // An old write row reads the stored `cc.jobs.action`, as a typed row does.
+  assert.equal(
+    jobSummary(
+      jobRow({
+        kind: 'device-command',
+        action: 'powerwash',
+      }),
+    ).action,
+    'powerwash-devices',
+  );
+  // An old write row without a stored action answers the released default.
   assert.equal(
     jobSummary(
       jobRow({
         kind: 'device-command',
         action: null,
-        detail_action: 'powerwash',
       }),
     ).action,
-    'powerwash-devices',
+    'update-device-annotations',
   );
-  // A typed write row reads `cc.jobs.action`, and a null detail column does not overwrite it.
+  // A typed write row reads `cc.jobs.action`.
   assert.equal(
     jobSummary(
       executionJobRow({
         kind: 'device-status',
         type: 'deviceStatus',
         action: 'deprovision',
-        detail_action: null,
       }),
     ).action,
     'deprovision-devices',

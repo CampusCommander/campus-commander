@@ -185,7 +185,6 @@ function databaseOf({ rows = ['u1', 'u2', 'u3'] } = {}) {
         statements.push({ text, values, connection: true, inTransaction });
         if (text.includes('cc.entity_held_executions'))
           return { rows: [heldRow] };
-        if (text.includes('cc.purge_jobs')) return { rows: [{ result: null }] };
         if (text.includes('cc.sync_job_targets'))
           return {
             rows: [

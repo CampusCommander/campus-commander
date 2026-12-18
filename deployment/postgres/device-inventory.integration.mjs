@@ -734,41 +734,16 @@ export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
     );
 
     await check(
-      'a removal keeps a live overlay, and the list controls still move and converge it',
+      'a removal keeps its fence for a stale read and a newer list restores the device',
       async () => {
-        const id = 'dfence-overlay';
+        const id = 'dfence-list';
         await fullSync([device(id, { annotatedLocation: 'Library' })]);
-        const { rows: headers } = await migrator.query(
-          'SELECT job_id FROM cc.jobs WHERE customer_id=$1 ORDER BY created_at DESC LIMIT 1',
-          [customer],
-        );
-        await migrator.query(
-          `INSERT INTO cc.device_write_overlays(customer_id,device_id,field,value,observed_at,source,
-             job_id,expires_at)
-           VALUES($1,$2,'annotatedLocation','Library',clock_timestamp(),'write-response',$3,
-             clock_timestamp()+interval '36 hours')`,
-          [customer, id, headers[0].job_id],
-        );
-        const overlay = async () =>
-          (
-            await migrator.query(
-              `SELECT value,source,job_id FROM cc.device_write_overlays
-               WHERE customer_id=$1 AND device_id=$2 AND field='annotatedLocation'`,
-              [customer, id],
-            )
-          ).rows[0];
         await fullSync([]);
         assert.ok(
           (await removalOf(id)) instanceof Date,
           'The newer full sync removes the device.',
         );
-        assert.equal(
-          (await overlay())?.value,
-          'Library',
-          'The removal keeps the accepted write.',
-        );
         // A read of the removed device carries an older stamp and still cannot restore the row.
-        // The stamp is an hour old, so the moved overlay stays live for the list below.
         assert.equal(
           await upsertAt(
             [device(id, { annotatedLocation: 'Library' })],
@@ -780,15 +755,16 @@ export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
           (await removalOf(id)) instanceof Date,
           'The stale read keeps the removal.',
         );
-        assert.ok(await overlay(), 'The stale read keeps the accepted write.');
-        // A list observation that answers the overlay value converges it and restores the device.
+        // A newer list observation restores the device and writes its value.
         await fullSync([device(id, { annotatedLocation: 'Library' })]);
         assert.equal(await removalOf(id), null);
-        assert.equal(
-          await overlay(),
-          undefined,
-          'The list converges the accepted write.',
-        );
+        const restored = (
+          await migrator.query(
+            'SELECT annotated_location FROM cc.devices WHERE customer_id=$1 AND device_id=$2',
+            [customer, id],
+          )
+        ).rows[0];
+        assert.equal(restored.annotated_location, 'Library');
       },
     );
 
@@ -862,12 +838,8 @@ export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
       'dfence-held',
       'dfence-absent',
       'dfence-repeat',
-      'dfence-overlay',
+      'dfence-list',
     ];
-    await migrator.query(
-      'DELETE FROM cc.device_write_overlays WHERE customer_id=$1 AND device_id=ANY($2::text[])',
-      [customer, fenceIds],
-    );
     await migrator.query(
       'DELETE FROM cc.devices WHERE customer_id=$1 AND device_id=ANY($2::text[])',
       [customer, fenceIds],
