@@ -1,0 +1,30 @@
+id: job_detail_expiry
+namespace: campus.application
+# The detail cache expiry of design section 6.7 and the 2026-12-17 ruling. Every five minutes
+# Kestra asks the worker step endpoint to run cc.expire_job_details(), which covers every
+# customer. The flow holds no input and no customer ID.
+triggers:
+  - id: everyFiveMinutes
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: '*/5 * * * *'
+    recoverMissedSchedules: NONE
+tasks:
+  - id: expire
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/dispatch/job-step'
+    method: POST
+    contentType: application/json
+    headers:
+      Authorization: "Bearer {{ secret('CC_WORKER_DISPATCH_TOKEN') }}"
+    body: |
+      {"step":"expireJobDetails"}
+    timeout: PT1H
+    options:
+      timeout:
+        connectTimeout: PT3S
+        readIdleTimeout: PT1H
+    retry:
+      type: constant
+      interval: PT5S
+      maxAttempts: 3
+      warningOnRetry: false

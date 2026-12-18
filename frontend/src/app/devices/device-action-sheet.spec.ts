@@ -2440,8 +2440,13 @@ it('creates a schedule from Reboot and shows the Schedule created receipt', asyn
   );
   expect(element.textContent).toContain(scheduleReceiptLine(answer!));
   expect(element.textContent).not.toContain('Your job is saved');
-  expect(button('View job')).toBeDefined();
+  expect(button('View schedule')).toBeDefined();
   expect(button('Done')).toBeDefined();
+  const router = TestBed.inject(Router);
+  const navigate = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+  button('View schedule')?.click();
+  await settle();
+  expect(navigate).toHaveBeenCalledWith(['/jobs/schedules', answer!.displayId]);
 });
 
 it('retains the schedule body and replays one identical scheduled confirm', async () => {

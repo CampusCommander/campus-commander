@@ -897,7 +897,9 @@ test.describe('job schedule start flows', () => {
         'SCH-004 · Every Monday at 6:00 AM Eastern Time, starting Dec 14, 2026',
       ),
     ).toBeVisible();
-    await expect(sheet.getByRole('button', { name: 'View job' })).toBeVisible();
+    await expect(
+      sheet.getByRole('button', { name: 'View schedule' }),
+    ).toBeVisible();
     await expect(sheet.getByRole('button', { name: 'Done' })).toBeVisible();
     expect(confirmCalls).toHaveLength(1);
     expect(confirmCalls[0].body).toEqual({
@@ -1204,7 +1206,7 @@ test.describe('job schedule start flows', () => {
     );
     await expect(dialog.getByRole('button', { name: 'Done' })).toBeVisible();
     await expect(
-      dialog.getByRole('button', { name: 'View job' }),
+      dialog.getByRole('button', { name: 'View schedule' }),
     ).toBeVisible();
     expect(confirmCalls).toHaveLength(1);
     expect(confirmCalls[0].body).toMatchObject({

@@ -170,7 +170,9 @@ const deviceActionRead = new RegExp(
 const deviceActionWrite = new RegExp(
   `^/api/devices/(?:commands|status-changes)/previews(?:/${previewIdPath}/confirm)?$`,
 );
-const jobPage = new RegExp(`^/jobs(?:/${jobDisplayIdPath})?$`);
+const jobPage = new RegExp(
+  `^/jobs(?:/${jobDisplayIdPath}|/schedules/SCH-\\d{3,})?$`,
+);
 const finish = (response, status, message) => {
   // The request deadline can answer a slow body first. That answer owns the connection, so a
   // later refusal must not write a second status line.

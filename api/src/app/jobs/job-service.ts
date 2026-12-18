@@ -162,14 +162,7 @@ export class JobService {
         await this.step(() => this.closeBatchesLocked(customer, closing ?? []));
         await this.step(() => this.dispatchBatchesLocked(customer));
       }
-      // Section 10.2 step 4: one expiry pass per tick. A failed pass waits for the next tick.
-      await this.step(() => this.expireDetailsLocked());
     });
-  }
-
-  /** Delete the detail rows of each job unread for 30 minutes (section 10.2 step 4). */
-  private async expireDetailsLocked(): Promise<void> {
-    await this.rows('SELECT cc.expire_job_details() AS result');
   }
 
   /**
