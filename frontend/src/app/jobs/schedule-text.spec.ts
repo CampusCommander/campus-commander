@@ -8,6 +8,7 @@ import {
   bodyFromForm,
   formatRunLine,
   formStateFromBody,
+  localDateText,
   monthHasWeekday,
   resolveScheduleRule,
   scheduleFormErrors,
@@ -264,6 +265,11 @@ describe('schedule text', () => {
       ).toEqual(card.runs);
       expect(scheduleSkipNote(rule, NOW, 3), card.name).toBe(card.skip ?? '');
     }
+  });
+
+  it('keeps a local civil date on both sides of midnight', () => {
+    expect(localDateText(new Date(2026, 11, 18, 0, 30))).toBe('2026-12-18');
+    expect(localDateText(new Date(2026, 11, 18, 23, 30))).toBe('2026-12-18');
   });
 
   it('compares weekday presence in a month', () => {
