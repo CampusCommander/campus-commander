@@ -213,9 +213,8 @@ export async function qualifyUserCategoryJobs({
   const admit = () =>
     result('SELECT cc.admit_device_update_job($1) AS result', [customer]);
   /**
-   * One running pipeline write job, as `cc.create_job_plan` and the first batch claim write it. The
-   * header holds the batch count, so the route switch reads the job as a pipeline job and no
-   * admission or write slot applies to it.
+   * One running typeless write job with an old batch count header. The row is inert in the
+   * new model, so no admission or write slot applies to it.
    */
   const pipelineJob = async () => {
     const previewId = randomUUID();

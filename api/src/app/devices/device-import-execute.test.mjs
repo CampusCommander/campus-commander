@@ -715,7 +715,6 @@ test('G1 and G16: Execute builds the CHG jobConfig from the validation files in 
     for (const banned of [
       'cc.device_update_previews',
       'cc.open_device_update_preview',
-      'cc.job_batches',
       'cc.artifacts',
     ])
       assert.ok(!entry.text.includes(banned), banned);

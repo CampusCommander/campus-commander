@@ -29,7 +29,6 @@ import {
   Jobs,
   operationCursor,
   operationCursorSchema,
-  PIPELINE_QUEUED_SQL,
   SHOWN_STATUS_SQL,
   seesEveryJob,
   shownStatus,
@@ -275,41 +274,27 @@ test('a refresh summary reads the REF- action, its requester, and its counters',
   assert.equal(summary.revision, 4);
 });
 
-test('the shown status names a pipeline job before its first claim as queued', () => {
-  // SO-2 A and design decision 1: a job shows in Waiting while no batch of it has started.
-  // The stored status stays `running`, so a batch can claim the job.
-  const pipeline = (overrides = {}) => ({
+test('the shown status of a typeless job keeps its stored status', () => {
+  const old = (overrides = {}) => ({
     status: 'running',
     batch_count: 2,
     started_at: null,
     ...overrides,
   });
-  // A not-started pipeline job reads as queued.
-  assert.equal(shownStatus(pipeline()), 'queued');
-  // The first batch claim stores the start, so the same job reads as running.
-  assert.equal(
-    shownStatus(pipeline({ started_at: new Date('2026-10-06T12:00:00.000Z') })),
-    'running',
-  );
+  // A typeless job keeps its stored running status even with an old batch count.
+  assert.equal(shownStatus(old()), 'running');
   // A finished job keeps its stored outcome whatever the start column holds.
-  assert.equal(shownStatus(pipeline({ status: 'completed' })), 'completed');
-  // An export job holds no batch count, so it keeps its stored running status (D4).
-  assert.equal(
-    shownStatus(pipeline({ status: 'running', batch_count: null })),
-    'running',
-  );
+  assert.equal(shownStatus(old({ status: 'completed' })), 'completed');
   // A queued user job stores its status and keeps it.
   assert.equal(
-    shownStatus(
-      pipeline({ status: 'queued', batch_count: null, started_at: null }),
-    ),
+    shownStatus(old({ status: 'queued', batch_count: null, started_at: null })),
     'queued',
   );
   // The summary and the SQL filter share the one rule.
   assert.equal(
     jobSummary(jobRow({ status: 'running', batch_count: 2, started_at: null }))
       .status,
-    'queued',
+    'running',
   );
 });
 
@@ -764,8 +749,8 @@ test('the list applies every filter, the keyset, and the page limit', async () =
   );
   const [counted] = db.calls;
   assert.ok(counted[0].includes('cc.job_visible($1,$2,$3,j.requested_by)'));
-  // The status filter compares the shown status of both models, so a not-started pipeline job
-  // counts as queued and a new-model row reads its latest execution (slice 10a).
+  // The status filter compares the shown status of both models: a typeless row compares its
+  // stored status, and a new-model row reads its latest execution (slice 10a).
   assert.ok(counted[0].includes(`${SHOWN_STATUS_SQL}=ANY($4::text[])`));
   assert.ok(counted[0].includes('j.kind=ANY($5::text[])'));
   assert.ok(counted[0].includes('j.requested_by=ANY($6::uuid[])'));
@@ -1417,11 +1402,8 @@ function authorizer(grants) {
   return authorize;
 }
 
-const reconcileOrchestration = () => ({ started: [] });
-
 test('reconcile refuses a caller without jobs:read before it reads the job', async () => {
   const db = database([]);
-  const orchestration = reconcileOrchestration();
   const authorize = authorizer(['update', 'status']);
   await assert.rejects(
     new Jobs(db).reconcile(
@@ -1430,14 +1412,12 @@ test('reconcile refuses a caller without jobs:read before it reads the job', asy
       'UPD-001',
       1,
       '55555555-5555-4555-8555-555555555555',
-      orchestration,
       authorize,
     ),
     (error) => error instanceof ForbiddenException && error.getStatus() === 403,
   );
   assert.deepEqual(authorize.checks, ['read']);
   assert.deepEqual(db.calls, []);
-  assert.deepEqual(orchestration.started, []);
 });
 
 test('reconcile of a job that is not a value job answers operation-not-found', async () => {
@@ -1459,7 +1439,6 @@ test('reconcile of a job that is not a value job answers operation-not-found', a
         ],
       ],
     ]);
-    const orchestration = reconcileOrchestration();
     const authorize = authorizer(['read', 'update', 'status']);
     await assert.rejects(
       new Jobs(db).reconcile(
@@ -1468,7 +1447,6 @@ test('reconcile of a job that is not a value job answers operation-not-found', a
         'UPD-001',
         1,
         '55555555-5555-4555-8555-555555555555',
-        orchestration,
         authorize,
       ),
       (error) =>
@@ -1495,7 +1473,6 @@ test('reconcile of a job that is not a value job answers operation-not-found', a
       false,
       `A ${kind} job reads no legacy user value table.`,
     );
-    assert.deepEqual(orchestration.started, []);
   }
 });
 

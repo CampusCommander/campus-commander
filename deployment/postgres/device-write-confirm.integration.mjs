@@ -6,9 +6,8 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 // The B9c checks of design section 3 and section 4.1: the production confirmation classes write a
-// pipeline job with its batches in one transaction, and the production job service dispatcher
-// starts one execution per reserved batch. Every check runs against the integration PostgreSQL
-// instance through the runtime role and a real artifact store. No check calls Google.
+// new-model job in one transaction and start its generic execution workflow. Every check runs
+// against the integration PostgreSQL instance through the runtime role. No check calls Google.
 const workspace = resolve(import.meta.dirname, '../..');
 const load = (path) => import(pathToFileURL(resolve(workspace, path)).href);
 
@@ -51,12 +50,9 @@ export async function qualifyDeviceWriteConfirm({
     { DeviceWriteConfirm },
     { DevicePreviewFiles, devicePreviewJobId },
     { UserPreviewFiles },
-    { JobPlanner },
     { JobStart },
-    { JobService },
     { DeviceImportExecute },
     { createJobFileStore },
-    { createArtifactStore },
   ] = await Promise.all([
     load('api/src/app/devices/device-updates.ts'),
     load('api/src/app/devices/device-actions.ts'),
@@ -65,12 +61,9 @@ export async function qualifyDeviceWriteConfirm({
     load('api/src/app/devices/device-write-confirm.ts'),
     load('api/src/app/devices/device-preview-files.ts'),
     load('api/src/app/users/user-preview-files.ts'),
-    load('api/src/app/jobs/job-planner.ts'),
     load('api/src/app/jobs/job-start.ts'),
-    load('api/src/app/jobs/job-service.ts'),
     load('api/src/app/devices/device-import-execute.ts'),
     load('libs/job-files/src/index.ts'),
-    load('deployment/storage/index.mjs'),
   ]);
   const connection = (
     await migrator.query('SELECT * FROM cc.google_connection')
@@ -173,57 +166,6 @@ export async function qualifyDeviceWriteConfirm({
         'utf8',
       ),
     );
-  const storePool = {
-    async connect() {
-      const client = await connect('cc-app', 'cc-app');
-      return {
-        query: (text, values) => client.query(text, values),
-        release: async () => {
-          await client.end().catch(() => undefined);
-        },
-      };
-    },
-    async query(text, values) {
-      const client = await connect('cc-app', 'cc-app');
-      try {
-        return await client.query(text, values);
-      } finally {
-        await client.end().catch(() => undefined);
-      }
-    },
-  };
-  const artifactStore = await createArtifactStore({
-    pool: storePool,
-    root: artifactDirectory,
-    backend: 'local',
-  });
-  const createdArtifacts = new Set();
-  const stagings = [];
-  /**
-   * A hook that runs before each staging call of one confirmation. The count restarts at each
-   * `setStageHook`, so a check names the stage of its own confirmation.
-   */
-  let stageHook = null;
-  let hookStage = 0;
-  const setStageHook = (hook) => {
-    stageHook = hook;
-    hookStage = 0;
-  };
-  const plannerStorage = {
-    async storeJsonStreamWithin(client, source, maxBytes) {
-      const index = hookStage++;
-      if (stageHook) await stageHook(index);
-      const descriptor = await artifactStore.stageStreamWithin(
-        client,
-        { schemaVersion: 1, maxBytes },
-        source,
-      );
-      stagings.push(descriptor);
-      createdArtifacts.add(descriptor.artifactId);
-      return descriptor;
-    },
-    discardStaged: (descriptor) => artifactStore.discardStaged(descriptor),
-  };
   const databaseFor = (client) => ({
     connection: { query: (text, values) => client.query(text, values) },
     async transaction(run) {
@@ -239,7 +181,6 @@ export async function qualifyDeviceWriteConfirm({
     },
   });
   const database = databaseFor(runtime);
-  const planner = new JobPlanner(plannerStorage);
   // Slice 6a: the update and status confirmations start the generic execution workflow through
   // `JobStart`. The double records the start and can fail it, and no flow runs.
   const executionStarts = [];
@@ -274,13 +215,7 @@ export async function qualifyDeviceWriteConfirm({
           }
         : createJobFileStore({ location }),
   });
-  const confirmations = new DeviceWriteConfirm(
-    database,
-    planner,
-    plannerStorage,
-    jobStart,
-    previews,
-  );
+  const confirmations = new DeviceWriteConfirm(database, jobStart, previews);
   const updates = new DeviceUpdates(database, cache, confirmations, {
     previews,
     jobStart,
@@ -289,34 +224,6 @@ export async function qualifyDeviceWriteConfirm({
     previews,
     jobStart,
   });
-  const starts = [];
-  let startFails = false;
-  const orchestration = {
-    startJobBatch: async (input) => {
-      if (startFails) throw new Error('The orchestration is unavailable.');
-      starts.push(input);
-      return `execution-${randomUUID()}`;
-    },
-  };
-  const jobs = new JobService({
-    database,
-    cache: {
-      get: async () => null,
-      set: async () => undefined,
-      release: async () => undefined,
-      publish: async () => 1,
-      increment: async () => 1,
-    },
-    orchestration,
-    storage: {},
-    transaction: async () => {
-      throw new Error('The dispatcher pass opens no transaction.');
-    },
-  });
-  const filesOf = async (artifactId) =>
-    (await readdir(artifactDirectory)).filter((name) =>
-      name.startsWith(`${artifactId}.`),
-    );
   // Slice 6c: the stateless preview confirms through the derived job ID; no preview row exists.
   const newJobRows = async (previewId) =>
     (
@@ -338,78 +245,7 @@ export async function qualifyDeviceWriteConfirm({
         'utf8',
       ),
     );
-  /**
-   * Save one job-settings revision with the batch concurrency that a check needs. Earlier suites
-   * leave their own revision, so a check that needs two free batch slots saves its own.
-   */
-  const ensureConcurrency = async (batchConcurrency) => {
-    const revision = Number(
-      (
-        await migrator.query(
-          'SELECT COALESCE(max(revision),0)+1 AS revision FROM cc.job_settings_revisions WHERE customer_id=$1',
-          [customer],
-        )
-      ).rows[0].revision,
-    );
-    await migrator.query(
-      `INSERT INTO cc.job_settings_revisions(request_id,customer_id,revision,settings,actor_id,
-         actor_version,correlation_id)
-       VALUES($1,$2,$3,$4,$5,1,$6)`,
-      [
-        randomUUID(),
-        customer,
-        revision,
-        JSON.stringify({
-          batchConcurrency,
-          jobBatchSize: 500,
-          googleBatchLimit: 250,
-          quotaTimeLimitSeconds: 900,
-          quotaMaxWaitSeconds: 60,
-        }),
-        actor,
-        randomUUID(),
-      ],
-    );
-  };
-  /** End every pipeline job of the customer except the named ones, so a pass owns its batch slots. */
-  const cancelOtherPipelineJobs = async (keep = []) => {
-    await migrator.query(
-      `UPDATE cc.jobs SET status='cancelled',cancel_requested_at=clock_timestamp(),
-         cancel_requested_by=$2
-        WHERE customer_id=$1 AND batch_count IS NOT NULL AND status='running'
-          AND NOT (job_id=ANY($3::uuid[]))`,
-      [customer, actor, keep],
-    );
-    await migrator.query(
-      `UPDATE cc.job_batches b SET status='cancelled',close_reason='cancelled'
-         FROM cc.jobs j
-        WHERE j.job_id=b.job_id AND j.customer_id=$1 AND b.status IN ('pending','starting')
-          AND NOT (j.job_id=ANY($2::uuid[]))`,
-      [customer, keep],
-    );
-  };
-  /** The items of one batch input file, as the planner staged them. */
-  const inputItems = async (jobId) => {
-    const artifactId = (
-      await migrator.query(
-        'SELECT input_artifact_id FROM cc.job_batches WHERE job_id=$1 AND batch=0',
-        [jobId],
-      )
-    ).rows[0].input_artifact_id;
-    const chunks = [];
-    for await (const chunk of await artifactStore.openRead(artifactId))
-      chunks.push(chunk);
-    return JSON.parse(Buffer.concat(chunks).toString()).items;
-  };
   const cleanup = async () => {
-    await migrator.query(
-      'DELETE FROM cc.job_audit_files WHERE job_id IN (SELECT job_id FROM cc.jobs WHERE requested_by=$1)',
-      [actor],
-    );
-    await migrator.query(
-      'DELETE FROM cc.job_batches WHERE job_id IN (SELECT job_id FROM cc.jobs WHERE requested_by=$1)',
-      [actor],
-    );
     await migrator.query(
       'DELETE FROM cc.device_update_jobs WHERE job_id IN (SELECT job_id FROM cc.jobs WHERE requested_by=$1)',
       [actor],
@@ -437,11 +273,6 @@ export async function qualifyDeviceWriteConfirm({
       "DELETE FROM cc.devices WHERE customer_id=$1 AND device_id LIKE 'b9c-%'",
       [customer],
     );
-    if (createdArtifacts.size)
-      await migrator.query(
-        'DELETE FROM cc.artifacts WHERE id=ANY($1::text[])',
-        [[...createdArtifacts]],
-      );
   };
   try {
     await migrator.query('UPDATE cc.google_connection SET active=true');
@@ -471,7 +302,6 @@ export async function qualifyDeviceWriteConfirm({
           ],
         });
         assert.equal(preview.eligible, 3);
-        const beforeStagings = stagings.length;
         const beforeStarts = executionStarts.length;
         const answer = await updates.confirm(
           session,
@@ -497,11 +327,7 @@ export async function qualifyDeviceWriteConfirm({
         assert.equal(Number(rows[0].target_count), 3);
         assert.equal(rows[0].batch_count, null);
         // Slice 6a writes no old-model row, so nothing but the job and its file hold the plan.
-        for (const table of [
-          'cc.job_batches',
-          'cc.device_update_jobs',
-          'cc.job_audit_files',
-        ]) {
+        for (const table of ['cc.device_update_jobs']) {
           assert.equal(
             (
               await migrator.query(
@@ -513,8 +339,7 @@ export async function qualifyDeviceWriteConfirm({
             `${table} holds no row of the new model.`,
           );
         }
-        // The confirmation stages no artifact. The job file store holds the one jobConfig.
-        assert.equal(stagings.length, beforeStagings);
+        // The confirmation writes no staging file. The job file store holds the one jobConfig.
         const config = await jobConfigOf(rows[0].job_id);
         assert.equal(config.type, 'deviceUpdate');
         assert.equal(config.createdBy, actor);
@@ -536,7 +361,7 @@ export async function qualifyDeviceWriteConfirm({
     await check(
       'B9c a repeated confirmation answers the stored receipt and starts nothing',
       async () => {
-        const beforeStagings = stagings.length;
+        const beforeFiles = await tree();
         const beforeStarts = executionStarts.length;
         const answer = await updates.confirm(
           session,
@@ -549,7 +374,7 @@ export async function qualifyDeviceWriteConfirm({
         );
         assert.equal(answer.existing, true);
         assert.equal(answer.receipt.jobId, receipt.jobId);
-        assert.equal(stagings.length, beforeStagings);
+        assert.deepEqual(await tree(), beforeFiles);
         // Slice 6a launches once, at the confirmation that creates the job.
         assert.equal(executionStarts.length, beforeStarts);
         assert.equal((await newJobRows(preview.previewId)).length, 1);
@@ -567,7 +392,6 @@ export async function qualifyDeviceWriteConfirm({
           undefined,
           'DEPROVISION_REASON_RETIRING_DEVICE',
         );
-        const before = stagings.length;
         const beforeFiles = await tree();
         await rejects(
           actions.confirm(
@@ -584,7 +408,6 @@ export async function qualifyDeviceWriteConfirm({
           422,
           'phrase-mismatch',
         );
-        assert.equal(stagings.length, before);
         assert.deepEqual(
           await tree(),
           beforeFiles,
@@ -665,7 +488,7 @@ export async function qualifyDeviceWriteConfirm({
           preparedAt: new Date(Date.now() - 20 * 60 * 1000).toISOString(),
           expiresAt: new Date(Date.now() - 1000).toISOString(),
         });
-        const before = stagings.length;
+        const beforeFiles = await tree();
         await rejects(
           actions.confirm(
             session,
@@ -681,7 +504,7 @@ export async function qualifyDeviceWriteConfirm({
           410,
           'preview-expired',
         );
-        assert.equal(stagings.length, before);
+        assert.deepEqual(await tree(), beforeFiles);
         assert.equal((await jobRows(expiredId)).length, 0);
       },
     );
@@ -1050,29 +873,9 @@ export async function qualifyDeviceWriteConfirm({
     );
 
     await check(
-      'B9c the dispatcher pass leaves every new-model job alone',
+      'B9c a new-model job stays accepted with no old batch count and no old batch row',
       async () => {
         const job = (await newJobRows(preview.previewId))[0];
-        const before = starts.length;
-        const beforeStarts = executionStarts.length;
-        await jobs.dispatchBatches(customer);
-        // A new-model job holds no `cc.job_batches` row, so the pass neither reserves nor starts
-        // one, and its row keeps the accepted status (slice 5 ruling 2).
-        assert.equal(
-          starts.slice(before).filter((input) => input.jobId === job.job_id)
-            .length,
-          0,
-        );
-        assert.equal(executionStarts.length, beforeStarts);
-        assert.equal(
-          (
-            await migrator.query(
-              'SELECT count(*)::integer AS count FROM cc.job_batches WHERE job_id=$1',
-              [job.job_id],
-            )
-          ).rows[0].count,
-          0,
-        );
         assert.deepEqual(
           (
             await migrator.query(
@@ -1211,8 +1014,7 @@ export async function qualifyDeviceWriteConfirm({
           jobStart,
           {},
         );
-        startFails = false;
-        const before = starts.length;
+        const before = executionStarts.length;
         await assert.rejects(
           () =>
             execute.execute(
@@ -1228,7 +1030,7 @@ export async function qualifyDeviceWriteConfirm({
             return true;
           },
         );
-        assert.equal(starts.slice(before).length, 0);
+        assert.equal(executionStarts.length, before);
       },
     );
   } finally {
@@ -1244,7 +1046,6 @@ export async function qualifyDeviceWriteConfirm({
     await cleanup().catch((error) =>
       process.stderr.write(`cleanup: ${error.message}\n`),
     );
-    await artifactStore.close().catch(() => undefined);
     await rm(artifactDirectory, { recursive: true, force: true });
   }
   return finish();

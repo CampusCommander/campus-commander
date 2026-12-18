@@ -96,10 +96,6 @@ const load = async () => {
       resolve(process.cwd(), 'api/src/app/devices/device-write-confirm.ts'),
     ).href
   );
-  const plannerModule = await import(
-    pathToFileURL(resolve(process.cwd(), 'api/src/app/jobs/job-planner.ts'))
-      .href
-  );
   const startModule = await import(
     pathToFileURL(resolve(process.cwd(), 'api/src/app/jobs/job-start.ts')).href
   );
@@ -119,7 +115,6 @@ const load = async () => {
     DevicePreviewFiles: previewFiles.DevicePreviewFiles,
     UserPreviewFiles: userPreviewFiles.UserPreviewFiles,
     devicePreviewJobId: previewFiles.devicePreviewJobId,
-    JobPlanner: plannerModule.JobPlanner,
     JobStart: startModule.JobStart,
     manifestDigest: updates.manifestDigest,
     targetDocument: updates.targetDocument,
@@ -127,7 +122,6 @@ const load = async () => {
     deviceDescriptor: query.deviceDescriptor,
     requireDeviceUpdateActions: actions.requireDeviceUpdateActions,
     authorizeAction: authorize.authorizeAction,
-    createArtifactStore: store.createArtifactStore,
     DeviceUpdatesController: controller.DeviceUpdatesController,
     DevicesService: devices.DevicesService,
     AuthService: auth.AuthService,
@@ -156,7 +150,6 @@ export async function qualifyDeviceUpdates({
     DevicePreviewFiles,
     UserPreviewFiles,
     devicePreviewJobId,
-    JobPlanner,
     JobStart,
     manifestDigest,
     targetDocument,
@@ -164,7 +157,6 @@ export async function qualifyDeviceUpdates({
     deviceDescriptor,
     requireDeviceUpdateActions,
     authorizeAction,
-    createArtifactStore,
     DeviceUpdatesController,
     DevicesService,
     AuthService,
@@ -189,10 +181,6 @@ export async function qualifyDeviceUpdates({
       if (held) for (const id of ids) held.delete(id);
     },
   };
-  const createdArtifacts = new Set();
-  // R1-F4: the real artifact store writes cc.artifacts and the filesystem, so the reference
-  // protocol is tested against both instead of a Map. Card B9c stages the job files here, inside
-  // the confirmation transaction.
   const artifactDirectory = await mkdtemp(join(tmpdir(), 'cc-b3-artifacts-'));
   await chmod(artifactDirectory, 0o700);
   const previewFilesStore = new UserPreviewFiles(artifactDirectory);
@@ -213,46 +201,6 @@ export async function qualifyDeviceUpdates({
         'utf8',
       ),
     );
-  const storePool = {
-    async connect() {
-      const client = await connect('cc-app', 'cc-app');
-      return {
-        query: (text, values) => client.query(text, values),
-        release: async () => {
-          await client.end().catch(() => undefined);
-        },
-      };
-    },
-    async query(text, values) {
-      const client = await connect('cc-app', 'cc-app');
-      try {
-        return await client.query(text, values);
-      } finally {
-        await client.end().catch(() => undefined);
-      }
-    },
-  };
-  const artifactStore = await createArtifactStore({
-    pool: storePool,
-    root: artifactDirectory,
-    backend: 'local',
-  });
-  /** The files that the planner staged in this suite. */
-  const stagings = [];
-  const plannerStorage = {
-    async storeJsonStreamWithin(client, source, maxBytes) {
-      const descriptor = await artifactStore.stageStreamWithin(
-        client,
-        { schemaVersion: 1, maxBytes },
-        source,
-      );
-      stagings.push(descriptor);
-      createdArtifacts.add(descriptor.artifactId);
-      return descriptor;
-    },
-    discardStaged: (descriptor) => artifactStore.discardStaged(descriptor),
-  };
-  const planner = new JobPlanner(plannerStorage);
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const databaseFor = (client) => ({
     connection: { query: (text, values) => client.query(text, values) },
@@ -284,16 +232,10 @@ export async function qualifyDeviceUpdates({
         ['deviceSync', 'job_execution'],
       ]),
     });
-  const confirmationsFor = (target, storage = plannerStorage) =>
-    new DeviceWriteConfirm(
-      target,
-      new JobPlanner(storage),
-      storage,
-      jobStartFor(target),
-      previews,
-    );
-  const updatesFor = (target, storage = plannerStorage) =>
-    new DeviceUpdates(target, cache, confirmationsFor(target, storage), {
+  const confirmationsFor = (target) =>
+    new DeviceWriteConfirm(target, jobStartFor(target), previews);
+  const updatesFor = (target) =>
+    new DeviceUpdates(target, cache, confirmationsFor(target), {
       previews,
       jobStart: jobStartFor(target),
     });
@@ -414,15 +356,7 @@ export async function qualifyDeviceUpdates({
     ...session,
     identity: { ...session.identity, id, permissionVersion: version, grants },
   });
-  const recordingStorage = () => {
-    const before = stagings.length;
-    return {
-      get stored() {
-        return { length: stagings.length - before };
-      },
-      storage: plannerStorage,
-    };
-  };
+  const recordingStorage = () => ({ stored: [], storage: {} });
   const cleanup = async () => {
     await migrator.query(
       'DELETE FROM cc.device_update_jobs WHERE job_id IN (SELECT job_id FROM cc.jobs WHERE requested_by=$1)',
@@ -452,11 +386,6 @@ export async function qualifyDeviceUpdates({
       "DELETE FROM cc.devices WHERE customer_id=$1 AND device_id LIKE 'ib5-%'",
       [customer],
     );
-    if (createdArtifacts.size)
-      await migrator.query(
-        'DELETE FROM cc.artifacts WHERE id=ANY($1::text[])',
-        [[...createdArtifacts]],
-      );
   };
   try {
     await migrator.query('UPDATE cc.google_connection SET active=true');
@@ -558,8 +487,7 @@ export async function qualifyDeviceUpdates({
         const job = (
           await migrator.query(
             `SELECT j.status,j.kind,j.type,j.workflow,j.target_count,j.batch_count,j.batch_size,
-              j.action,
-              (SELECT count(*)::integer FROM cc.job_batches b WHERE b.job_id=j.job_id) AS batches
+              j.action
             FROM cc.jobs j WHERE j.job_id=$1`,
             [confirmed.receipt.jobId],
           )
@@ -573,7 +501,6 @@ export async function qualifyDeviceUpdates({
           batch_count: null,
           batch_size: 500,
           action: 'annotated-location',
-          batches: 0,
         });
         assert.equal(
           confirmed.receipt.jobId,
@@ -1007,13 +934,7 @@ export async function qualifyDeviceUpdates({
         const failing = new DeviceUpdates(
           database,
           cache,
-          new DeviceWriteConfirm(
-            database,
-            new JobPlanner(plannerStorage),
-            plannerStorage,
-            failingStart,
-            previews,
-          ),
+          new DeviceWriteConfirm(database, failingStart, previews),
           { previews, jobStart: failingStart },
         );
         const before = (
@@ -1364,7 +1285,7 @@ export async function qualifyDeviceUpdates({
           assert.equal(
             recorder.stored.length,
             0,
-            'The begin check refuses before the planner stages a file.',
+            'The begin check refuses before any job file is written.',
           );
         } finally {
           await migrator.query(
@@ -2342,7 +2263,6 @@ export async function qualifyDeviceUpdates({
       [customer, generation],
     );
     await cleanup().catch(() => undefined);
-    await artifactStore.close().catch(() => undefined);
     await rm(artifactDirectory, { recursive: true, force: true });
   }
   if (failures.length)

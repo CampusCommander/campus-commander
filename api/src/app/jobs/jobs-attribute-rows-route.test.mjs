@@ -192,7 +192,6 @@ before(async () => {
     guardModule,
     jobsServiceModule,
     authModule,
-    orchestrationModule,
     routeSwitchModule,
   ] = await Promise.all([
     import('./jobs.controller.ts'),
@@ -200,7 +199,6 @@ before(async () => {
     import('../auth/auth.guard.ts'),
     import('./jobs.service.ts'),
     import('../auth/auth.service.ts'),
-    import('../orchestration/orchestration.service.ts'),
     import('./job-route-switch.ts'),
   ]);
   const { JobsController } = controllerModule;
@@ -208,12 +206,11 @@ before(async () => {
   const { AuthGuard } = guardModule;
   const { JobsService } = jobsServiceModule;
   const { AuthService } = authModule;
-  const { OrchestrationService } = orchestrationModule;
   const { JobRouteSwitch } = routeSwitchModule;
 
   Reflect.defineMetadata(
     'design:paramtypes',
-    [JobsService, AuthService, OrchestrationService, JobRouteSwitch],
+    [JobsService, AuthService, JobRouteSwitch],
     JobsController,
   );
 
@@ -238,13 +235,8 @@ before(async () => {
   const routes = new JobRouteSwitch({
     jobs,
     reads: {
-      detail: unused,
-      operations: unused,
       activity: unused,
-      importCounts: unused,
     },
-    batchCancel: { cancel: unused },
-    batchReconcile: { reconcile: unused },
   });
 
   class JobsJ4Module {}
@@ -254,7 +246,6 @@ before(async () => {
       { provide: JobsService, useValue: jobs },
       { provide: JobRouteSwitch, useValue: routes },
       { provide: AuthService, useValue: {} },
-      { provide: OrchestrationService, useValue: {} },
     ],
   })(JobsJ4Module);
 

@@ -11,7 +11,6 @@ import { z } from 'zod';
 import { jobSettingsWriteSchema } from '@campus/application-contracts';
 import { AuthGuard, type AuthenticatedRequest } from '../auth/auth.guard';
 import { AuthService } from '../auth/auth.service';
-import { JobService } from './job-service';
 import { JobSettingsService } from './job-settings.service';
 
 /**
@@ -25,7 +24,6 @@ export class JobSettingsController {
   constructor(
     private readonly settings: JobSettingsService,
     private readonly auth: AuthService,
-    private readonly jobs: JobService,
   ) {}
 
   @Get()
@@ -50,14 +48,6 @@ export class JobSettingsController {
       { kind: 'district', customerId: input.customerId },
       request.correlationId,
     );
-    const receipt = await this.settings.save(
-      request.session,
-      input,
-      request.correlationId,
-    );
-    // Section 4.1: a settings change applies at the next dispatcher pass. A failed pass does not
-    // fail the save.
-    await this.jobs.dispatchBatches(input.customerId).catch(() => undefined);
-    return receipt;
+    return this.settings.save(request.session, input, request.correlationId);
   }
 }

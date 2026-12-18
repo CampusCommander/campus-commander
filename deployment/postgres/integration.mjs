@@ -20,15 +20,11 @@ import { qualifyEntityEntries } from './entity-entries.integration.mjs';
 import { qualifyJobsApi } from './jobs-api.integration.mjs';
 import { qualifyJobService } from './job-service.integration.mjs';
 import { qualifyFileJobCleanup } from './file-job-cleanup.integration.mjs';
+import { qualifyBatchPipelineCleanup } from './batch-pipeline-cleanup.integration.mjs';
 import { qualifyExportJobs } from './export-jobs.integration.mjs';
-import { qualifyJobBatches } from './job-batches.integration.mjs';
-import { qualifyJobPlanner } from './job-planner.integration.mjs';
-import { qualifyJobBatchDispatch } from './job-batch-dispatch.integration.mjs';
-import { qualifyJobBatchRunner } from './job-batch-runner.integration.mjs';
 import { qualifyJobSettings } from './job-settings.integration.mjs';
 import { qualifyJobDetail } from './job-detail.integration.mjs';
 import { qualifyJobExecutionDetail } from './job-execution-detail.integration.mjs';
-import { qualifyJobBatchCancelReconcile } from './job-batch-cancel-reconcile.integration.mjs';
 import { qualifyJobRouteSwitch } from './job-route-switch.integration.mjs';
 import { qualifyDeviceWriteSwitch } from './device-write-switch.integration.mjs';
 import { qualifyDeviceWriteConfirm } from './device-write-confirm.integration.mjs';
@@ -808,40 +804,6 @@ try {
     })),
   );
   results.push(
-    ...(await qualifyJobBatches({
-      runtime,
-      migrator: migrators[0],
-      connect,
-      close,
-      password,
-    })),
-  );
-  results.push(
-    ...(await qualifyJobPlanner({
-      runtime,
-      migrator: migrators[0],
-      connect,
-      close,
-    })),
-  );
-  results.push(
-    ...(await qualifyJobBatchDispatch({
-      runtime,
-      migrator: migrators[0],
-      connect,
-      close,
-      password,
-    })),
-  );
-  results.push(
-    ...(await qualifyJobBatchRunner({
-      runtime,
-      migrator: migrators[0],
-      connect,
-      password,
-    })),
-  );
-  results.push(
     ...(await qualifyJobSettings({
       runtime,
       migrator: migrators[0],
@@ -868,15 +830,6 @@ try {
       connect,
       close,
       issuer,
-    })),
-  );
-  results.push(
-    ...(await qualifyJobBatchCancelReconcile({
-      runtime,
-      migrator: migrators[0],
-      connect,
-      close,
-      password,
     })),
   );
   results.push(
@@ -1111,6 +1064,15 @@ try {
   // Slice 9d: the old file-job tables and functions are gone, and the export credential stays.
   results.push(
     ...(await qualifyFileJobCleanup({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+    })),
+  );
+  // Slice 5 removal A: the old batch pipeline tables and functions are gone.
+  results.push(
+    ...(await qualifyBatchPipelineCleanup({
       runtime,
       migrator: migrators[0],
       connect,

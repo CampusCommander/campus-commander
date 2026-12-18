@@ -350,21 +350,15 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
   const jobsService = new JobsService({
     connection: { query: (text, values) => runtime.query(text, values) },
   });
-  // Every fixture job of this suite runs on today's objects, so the route switch keeps today's
-  // reads. A pipeline read here would mean a fixture gained a batch_count by mistake.
+  // Every fixture job of this suite runs on the retained reads of the jobs store.
   const unusedPipeline = async (route) => {
-    throw new Error(`The ${route} route reached a pipeline read.`);
+    throw new Error(`The ${route} route reached a removed read.`);
   };
   const routeSwitch = new JobRouteSwitch({
     jobs: jobsService,
     reads: {
-      detail: () => unusedPipeline('detail'),
-      operations: () => unusedPipeline('operations'),
       activity: () => unusedPipeline('activity'),
-      importCounts: () => unusedPipeline('import-counts'),
     },
-    batchCancel: { cancel: () => unusedPipeline('cancel') },
-    batchReconcile: { reconcile: () => unusedPipeline('reconcile') },
   });
   const runtimeStore = () => ({
     connection: { query: (text, values) => runtime.query(text, values) },
@@ -1369,7 +1363,6 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         const controller = new JobsController(
           jobsService,
           streamAuth,
-          {},
           routeSwitch,
         );
         const request = {
@@ -1408,11 +1401,10 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
     const startJobRoutes = async () => {
       const common = (await import('@nestjs/common')).default;
       const core = (await import('@nestjs/core')).default;
-      class OrchestrationServiceToken {}
       class ConfigurationServiceToken {}
       Reflect.defineMetadata(
         'design:paramtypes',
-        [JobsService, AuthService, OrchestrationServiceToken, JobRouteSwitch],
+        [JobsService, AuthService, JobRouteSwitch],
         JobsController,
       );
       Reflect.defineMetadata(
@@ -1437,7 +1429,6 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
             provide: ConfigurationServiceToken,
             useValue: { auth: { publicOrigin: 'http://127.0.0.1' } },
           },
-          { provide: OrchestrationServiceToken, useValue: {} },
           { provide: core.Reflector, useValue: new core.Reflector() },
         ],
       })(JobRoutesModule);

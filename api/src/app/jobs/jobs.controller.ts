@@ -23,7 +23,6 @@ import {
 import { AuthGuard, type AuthenticatedRequest } from '../auth/auth.guard';
 import { AuthService } from '../auth/auth.service';
 import { requireReconcileActions } from '../devices/device-updates-actions';
-import { OrchestrationService } from '../orchestration/orchestration.service';
 import { JobRouteSwitch } from './job-route-switch';
 import { JobsService } from './jobs.service';
 import { attributeRowCursorSchema, operationCursorSchema } from './jobs';
@@ -127,7 +126,6 @@ export class JobsController {
   constructor(
     private readonly jobs: JobsService,
     private readonly auth: AuthService,
-    private readonly orchestration: OrchestrationService,
     private readonly routes: JobRouteSwitch,
   ) {}
 
@@ -301,7 +299,6 @@ export class JobsController {
       id,
       number,
       request.correlationId,
-      this.orchestration,
       (check) =>
         requireReconcileActions(
           this.auth,

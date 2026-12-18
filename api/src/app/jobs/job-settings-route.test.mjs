@@ -151,10 +151,6 @@ let activeDb;
 let configuration;
 /** The audit rows that the production authorization wrote. */
 let auditEvents;
-/** The dispatcher passes that the next save requested. */
-let dispatched;
-/** The dispatcher failure of the next save. */
-let dispatchFailure;
 
 before(async () => {
   const [
@@ -162,7 +158,6 @@ before(async () => {
     securityModule,
     guardModule,
     settingsServiceModule,
-    jobServiceModule,
     authModule,
     authzModule,
   ] = await Promise.all([
@@ -170,7 +165,6 @@ before(async () => {
     import('../security.ts'),
     import('../auth/auth.guard.ts'),
     import('./job-settings.service.ts'),
-    import('./job-service.ts'),
     import('../auth/auth.service.ts'),
     import('../auth/authorize-action.ts'),
   ]);
@@ -178,14 +172,13 @@ before(async () => {
   const { ApplicationExceptionFilter, securityHeaders } = securityModule;
   const { AuthGuard } = guardModule;
   const { JobSettingsService } = settingsServiceModule;
-  const { JobService } = jobServiceModule;
   const { AuthService } = authModule;
   const { authorizeAction } = authzModule;
 
   // esbuild does not emit decorator metadata, so the harness names the constructor tokens.
   Reflect.defineMetadata(
     'design:paramtypes',
-    [JobSettingsService, AuthService, JobService],
+    [JobSettingsService, AuthService],
     JobSettingsController,
   );
 
@@ -219,16 +212,6 @@ before(async () => {
               resource,
               correlationId,
             ),
-        },
-      },
-      {
-        provide: JobService,
-        useValue: {
-          dispatchBatches: async (customerId) => {
-            dispatched.push(customerId);
-            if (dispatchFailure) throw dispatchFailure;
-            return 0;
-          },
         },
       },
     ],
@@ -285,15 +268,13 @@ async function readReceipt(requestId) {
   return { status: response.status, body: await response.json() };
 }
 
-/** Name one test's caller, rows, and dispatcher. */
+/** Name one test's caller and rows. */
 function arrange(db, actions = ['job-settings:read', 'job-settings:manage']) {
   activeDb = db;
   currentSession = session(actions);
   configuration.deployment = { phase: 3 };
   configuration.jobBatchConcurrency = INSTALLER;
   auditEvents = [];
-  dispatched = [];
-  dispatchFailure = undefined;
 }
 
 const statements = (db, needle) =>
@@ -375,7 +356,7 @@ test('an unknown read failure answers 503 with the store reason', async () => {
   assert.deepEqual(answer.body, { reason: 'job-settings-store-unavailable' });
 });
 
-test('the save route answers the receipt, passes the actor and version, and runs one dispatcher pass', async () => {
+test('the save route answers the receipt and passes the actor and version', async () => {
   const db = settingsDatabase();
   arrange(db);
 
@@ -398,8 +379,6 @@ test('the save route answers the receipt, passes the actor and version, and runs
     JSON.stringify(settings),
     answer.correlationId,
   ]);
-  // Section 4.1: the settings save runs one dispatcher pass after its commit.
-  assert.deepEqual(dispatched, [CUSTOMER]);
   // The controller decision wrote no access-denied row.
   assert.deepEqual(auditEvents, []);
 });
@@ -419,7 +398,6 @@ test('a job-settings:read holder receives 403 on save, calls no function, and ad
   assert.equal(statements(db, 'cc.read_job_settings(').length, 0);
   assert.equal(statements(db, 'cc.save_job_settings(').length, 0);
   assert.equal(statements(db, 'cc.read_job_settings_receipt(').length, 0);
-  assert.deepEqual(dispatched, []);
   // The controller decision wrote the access-denied row, and the SQL function was not reached.
   assert.deepEqual(auditEvents, [
     ['access-denied', answer.correlationId, ACTOR, 'job-settings:manage'],
@@ -451,7 +429,6 @@ test('a grant of another district receives 403 on save and adds no revision', as
 
   assert.equal(answer.status, 403);
   assert.equal(statements(db, 'cc.save_job_settings(').length, 0);
-  assert.deepEqual(dispatched, []);
 });
 
 test('each save refusal answers its status and reason', async () => {
@@ -483,8 +460,6 @@ test('each save refusal answers its status and reason', async () => {
 
     assert.equal(answer.status, status, error.code);
     assert.deepEqual(answer.body, body, error.code);
-    // A failed save requests no dispatcher pass.
-    assert.deepEqual(dispatched, [], error.code);
   }
 });
 
@@ -505,23 +480,6 @@ test('a repeated request identifier answers the stored receipt', async () => {
   assert.deepEqual(second.body, first.body);
   // Both requests reach the SQL function; it decides the replay and adds one revision.
   assert.equal(statements(db, 'cc.save_job_settings(').length, 2);
-});
-
-test('a failed dispatcher pass does not fail the save', async () => {
-  const db = settingsDatabase();
-  arrange(db);
-  dispatchFailure = new Error('The dispatcher is unavailable.');
-
-  const answer = await saveSettings({
-    requestId: REQUEST_ID,
-    customerId: CUSTOMER,
-    expectedRevision: 3,
-    settings,
-  });
-
-  assert.equal(answer.status, 201);
-  assert.deepEqual(answer.body, receipt);
-  assert.deepEqual(dispatched, [CUSTOMER]);
 });
 
 test('the receipt route answers one receipt for a reader', async () => {
@@ -607,6 +565,5 @@ test('a save body outside the schema answers 400 and calls no function', async (
     assert.equal(answer.status, 400);
     assert.equal(answer.body.code, 'invalid-request');
     assert.equal(statements(db, 'cc.save_job_settings(').length, 0);
-    assert.deepEqual(dispatched, []);
   }
 });

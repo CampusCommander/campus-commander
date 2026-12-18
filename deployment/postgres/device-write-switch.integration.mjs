@@ -1,19 +1,14 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 
-// The device write switch of card B9a: the write slot, the admission, the import link, the receipt,
-// and the two confirm checks of addendum sections 2.1, 3, and 16. Every check calls the functions
-// directly, as the card asks. No check calls Google.
-export async function qualifyDeviceWriteSwitch({
-  runtime,
-  migrator,
-  connect,
-  close,
-  password,
-}) {
+// The retained device write checks of card B9a: the write slot covers only the user kinds, and a
+// running device job takes no write slot. The old planner confirmation halves of card B9a are gone
+// with the batch pipeline; the preview confirmation covers the confirmation checks. Every check
+// runs against the integration PostgreSQL instance through the runtime role. No check calls Google.
+export async function qualifyDeviceWriteSwitch({ runtime, migrator }) {
   const connection = (
     await migrator.query(
-      'SELECT customer_id,generation,active,credential_id FROM cc.google_connection',
+      'SELECT customer_id,generation,active FROM cc.google_connection',
     )
   ).rows[0];
   const customer = connection.customer_id;
@@ -21,63 +16,22 @@ export async function qualifyDeviceWriteSwitch({
   const wasActive = connection.active;
   if (wasActive !== true)
     await migrator.query('UPDATE cc.google_connection SET active=true');
-  const subject = (
-    await migrator.query(
-      'SELECT delegated_subject FROM cc.google_credentials WHERE id=$1',
-      [connection.credential_id],
-    )
-  ).rows[0]?.delegated_subject;
-  assert.ok(subject, 'The shared fixture holds one delegated subject.');
   const results = [];
   const failures = [];
   const jobs = [];
-  const previews = [];
   const userPreviews = [];
-  const artifacts = [];
   const principals = [];
-  const devices = [];
   const admin = (text, values = []) =>
     migrator.query(text, values).then((answer) => answer.rows);
   const adminRow = (text, values = []) =>
     migrator.query(text, values).then((answer) => answer.rows[0]);
   const result = (text, values = []) =>
     runtime.query(text, values).then((answer) => answer.rows[0].result);
-  const callOn = (client, text, values = []) =>
-    client.query(text, values).then((answer) => answer.rows[0].result);
-  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const backendPid = async (client) =>
-    (await client.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
-  /** Wait until a session of another connection blocks on a row or advisory lock. */
-  const waitBlocked = async (pid, rounds = 250) => {
-    for (let round = 0; round < rounds; round += 1) {
-      const state = await adminRow(
-        'SELECT cardinality(pg_blocking_pids($1))>0 AS blocked',
-        [pid],
-      );
-      if (state?.blocked === true) return true;
-      await sleep(20);
-    }
-    return false;
-  };
-  /**
-   * The lock a blocked session waits on, read after `waitBlocked` answers true. An advisory wait
-   * proves the begin reaches the global access lock before any row lock.
-   */
-  const waitLockType = async (pid) =>
-    (
-      await adminRow(
-        'SELECT locktype FROM pg_locks WHERE pid=$1 AND NOT granted ORDER BY locktype LIMIT 1',
-        [pid],
-      )
-    )?.locktype;
   const check = async (name, body) => {
     const marks = {
       jobs: jobs.length,
-      previews: previews.length,
       userPreviews: userPreviews.length,
-      artifacts: artifacts.length,
       principals: principals.length,
-      devices: devices.length,
     };
     try {
       await body();
@@ -86,25 +40,9 @@ export async function qualifyDeviceWriteSwitch({
       failures.push(name);
       results.push(`${name}: FAIL ${error.message}`);
     }
-    // The preview row references the job, so the link clears first. Each check removes the rows it
-    // added, so its jobs never hold jobs_one_running for the next check.
-    const removedJobs = jobs.splice(marks.jobs);
-    if (removedJobs.length)
-      await migrator
-        .query(
-          'UPDATE cc.device_update_previews SET job_id=NULL WHERE job_id=ANY($1::uuid[])',
-          [removedJobs],
-        )
-        .catch(() => undefined);
-    for (const jobId of removedJobs)
+    for (const jobId of jobs.splice(marks.jobs))
       await migrator
         .query('DELETE FROM cc.jobs WHERE job_id=$1', [jobId])
-        .catch(() => undefined);
-    for (const previewId of previews.splice(marks.previews))
-      await migrator
-        .query('DELETE FROM cc.device_update_previews WHERE preview_id=$1', [
-          previewId,
-        ])
         .catch(() => undefined);
     for (const previewId of userPreviews.splice(marks.userPreviews))
       await migrator
@@ -113,7 +51,6 @@ export async function qualifyDeviceWriteSwitch({
         ])
         .catch(() => undefined);
     for (const id of principals.splice(marks.principals)) {
-      // The audit rows reference the principal, and the access-change rows keep no cascade.
       await migrator
         .query(
           'DELETE FROM cc.security_events WHERE actor_id=$1 OR target_id=$1',
@@ -133,53 +70,11 @@ export async function qualifyDeviceWriteSwitch({
         .query('DELETE FROM cc.application_principals WHERE id=$1', [id])
         .catch(() => undefined);
     }
-    for (const id of artifacts.splice(marks.artifacts))
-      await migrator
-        .query('DELETE FROM cc.artifacts WHERE id=$1', [id])
-        .catch(() => undefined);
-    for (const deviceId of devices.splice(marks.devices))
-      await migrator
-        .query('DELETE FROM cc.devices WHERE customer_id=$1 AND device_id=$2', [
-          customer,
-          deviceId,
-        ])
-        .catch(() => undefined);
     process.stderr.write(`check ${results.at(-1)}\n`);
   };
-  /** One published job file: ready, inactive, with a digest and a size. */
-  const publishArtifact = async () => {
-    const id = `b9a-artifact-${randomUUID()}`;
-    await admin(
-      `INSERT INTO cc.artifacts(id,backend,locator,schema_version,attempt_id,sha256,size_bytes,
-        publication_state,active,reference_count)
-      VALUES($1,'s3',gen_random_uuid()::text,1,$2,$3,1,'ready',false,0)`,
-      [id, randomUUID(), 'a'.repeat(64)],
-    );
-    artifacts.push(id);
-    return id;
-  };
-  /** One test-clock time, relative to the clock that the later SQL calls compare as text. */
-  const testTime = async (seconds) => {
-    const row = await adminRow(
-      `SELECT (clock_timestamp()+($1||' seconds')::interval)::text AS at`,
-      [String(seconds)],
-    );
-    return row.at;
-  };
-  const makeDevice = async (deviceId) => {
-    await admin(
-      `INSERT INTO cc.devices(customer_id,device_id,serial_number,model,org_unit_path,last_entity_sync)
-        VALUES($1,$2,$3,'B9A model','/B9A School',clock_timestamp())`,
-      [customer, deviceId, `SN-${deviceId}`],
-    );
-    devices.push(deviceId);
-    return deviceId;
-  };
+
   const prefix = {
     'device-update': ['UPD', 'cc.job_number_upd'],
-    'device-command': ['CMD', 'cc.job_number_cmd'],
-    'device-status': ['STS', 'cc.job_number_sts'],
-    'device-import': ['IMP', 'cc.job_number_imp'],
     'user-attribute-update': ['UAT', 'cc.job_number_uat'],
   };
   const nextDisplay = async (kind) => {
@@ -191,13 +86,12 @@ export async function qualifyDeviceWriteSwitch({
       ])
     ).id;
   };
-  /** One principal with its grants. The district scope names the fixture customer. */
-  const makePrincipal = async ({ grants = [], enabled = true } = {}) => {
+  const makePrincipal = async ({ grants = [] } = {}) => {
     const id = randomUUID();
     await admin(
       `INSERT INTO cc.application_principals(id,issuer,subject,display_name,enabled)
-        VALUES($1,'device-write-switch',$2,$2,$3)`,
-      [id, `${randomUUID()}@example.org`, enabled],
+        VALUES($1,'device-write-switch',$2,$2,true)`,
+      [id, `${randomUUID()}@example.org`],
     );
     principals.push(id);
     for (const [action, scope] of grants)
@@ -215,29 +109,8 @@ export async function qualifyDeviceWriteSwitch({
     action,
     { kind: 'district', customerId: customer },
   ];
-  const digestOf = () => 'a'.repeat(64);
-  const writeActor = async () =>
-    makePrincipal({
-      grants: [
-        district('devices:write'),
-        district('devices:bulk-actions'),
-        district('devices:commands'),
-        district('devices:wipe'),
-        district('devices:status'),
-        district('devices:deprovision'),
-        district('jobs:read'),
-      ],
-    });
-  /** A full platform administrator, the actor of the production access change. */
-  const makeAdministrator = async () => {
-    const actions = (
-      await admin('SELECT action FROM cc.application_actions ORDER BY action')
-    ).map((row) => row.action);
-    return makePrincipal({
-      grants: actions.map((action) => [action, { kind: 'platform' }]),
-    });
-  };
-  /** One job header. A pipeline job picks its own identity and adds batch rows below. */
+
+  /** One job header. */
   const makeJobHeader = async ({
     kind = 'device-update',
     status = 'running',
@@ -246,19 +119,13 @@ export async function qualifyDeviceWriteSwitch({
     requestedBy,
     batchCount = null,
     batchSize = null,
-    finished = false,
-    cancel = false,
   }) => {
     const jobId = randomUUID();
     const displayId = await nextDisplay(kind);
     await admin(
       `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
-        generation,target_count,correlation_id,batch_size,batch_count,
-        cancel_requested_at,cancel_requested_by,finished_at)
-      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,
-        CASE WHEN $13 THEN clock_timestamp() ELSE NULL END,
-        CASE WHEN $13 THEN $7::uuid ELSE NULL END,
-        CASE WHEN $14 THEN clock_timestamp() ELSE NULL END)`,
+        generation,target_count,correlation_id,batch_size,batch_count)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
       [
         jobId,
         displayId,
@@ -272,183 +139,16 @@ export async function qualifyDeviceWriteSwitch({
         randomUUID(),
         batchSize,
         batchCount,
-        cancel,
-        finished,
       ],
     );
     jobs.push(jobId);
     return { jobId, displayId };
   };
-  /**
-   * One frozen preview with its targets. Tests insert the preview rows directly, as the card
-   * acceptance allows. `targets` overrides the generated list for the import-link check.
-   */
-  const makePreview = async ({
-    action = 'annotated-location',
-    actionVersion = action === 'annotated-location' ? 3 : 1,
-    digest = 'a'.repeat(64),
-    expiresSeconds = 3600,
-    createdBy,
-    jobId = null,
-    eligible = 2,
-    excluded = 0,
-    conflicts = 0,
-    previewGeneration = generation,
-    targets = null,
-    fields = [],
-  }) => {
-    const previewId = randomUUID();
-    await admin(
-      `INSERT INTO cc.device_update_previews(preview_id,display_id,customer_id,created_by,
-        permission_version,generation,action,action_version,selected,eligible,unchanged,excluded,
-        conflicts,field_changes,manifest_digest,expires_at,job_id)
-      VALUES($1,cc.job_display_id('PV',nextval('cc.preview_number_pv')),$2,$3,$4,$5,$6,$7,$8,$9,0,
-        $10,$11,$12,$13,clock_timestamp()+($14||' seconds')::interval,$15)`,
-      [
-        previewId,
-        customer,
-        createdBy.id,
-        createdBy.version,
-        previewGeneration,
-        action,
-        actionVersion,
-        eligible + excluded + conflicts,
-        eligible,
-        excluded,
-        conflicts,
-        fields.length ? eligible * fields.length : 0,
-        digest,
-        String(expiresSeconds),
-        jobId,
-      ],
-    );
-    previews.push(previewId);
-    const rows =
-      targets ??
-      Array.from({ length: eligible + excluded + conflicts }, (_, index) => ({
-        ordinal: index,
-        deviceId: `b9a-device-${randomUUID().slice(0, 8)}`,
-        disposition:
-          index < excluded
-            ? 'excluded'
-            : index < excluded + conflicts
-              ? 'conflict'
-              : 'eligible',
-        exclusionReason: index < excluded ? 'not-selected' : null,
-      }));
-    for (const row of rows)
-      await admin(
-        `INSERT INTO cc.device_update_preview_targets(preview_id,ordinal,device_id,serial_number,
-          org_unit_path,observed_value,observed_at,disposition,exclusion_reason)
-        VALUES($1,$2,$3,$4,'/B9A School','ACTIVE',clock_timestamp(),$5,$6)`,
-        [
-          previewId,
-          row.ordinal,
-          row.deviceId,
-          `SERIAL-${row.deviceId}`,
-          row.disposition,
-          row.exclusionReason ?? null,
-        ],
-      );
-    for (const row of rows)
-      for (const field of fields)
-        await admin(
-          `INSERT INTO cc.device_update_target_fields(preview_id,ordinal,field,requested_value,
-            baseline_value,observed_value,disposition)
-          VALUES($1,$2,$3,$4,$5,NULL,$6)`,
-          [
-            previewId,
-            row.ordinal,
-            field.field,
-            field.requested ?? 'b9a-note',
-            field.baseline ?? 'b9a-old-note',
-            row.disposition === 'eligible'
-              ? (field.disposition ?? 'eligible')
-              : row.disposition,
-          ],
-        );
-    return { previewId, eligible, excluded, conflicts };
-  };
-  /**
-   * One pipeline write job with its preview and pending batches. The production planner writes the
-   * header, the detail row, and the batches, so no fixture names a column that card B10e removes.
-   */
-  const makePipelineWriteJob = async ({
-    action = 'annotated-location',
-    batches = 2,
-    itemCount = 2,
-    targetCount = null,
-    requestedBy = null,
-    preview = null,
-    targets = null,
-    fields = [],
-  }) => {
-    const actor =
-      requestedBy === null
-        ? await makePrincipal({ grants: [district('jobs:read')] })
-        : { id: requestedBy, version: null };
-    const confirmer =
-      actor.version === null
-        ? {
-            id: actor.id,
-            version: (
-              await adminRow(
-                'SELECT permission_version FROM cc.application_principals WHERE id=$1',
-                [actor.id],
-              )
-            ).permission_version,
-          }
-        : actor;
-    const frozen =
-      preview ??
-      (await makePreview({
-        action,
-        createdBy: confirmer,
-        eligible: batches * itemCount,
-        targets,
-        fields,
-      }));
-    const planBatches = [];
-    for (let index = 0; index < batches; index += 1)
-      planBatches.push({
-        batch: index,
-        firstItem: index * itemCount + 1,
-        itemCount,
-        inputArtifactId: await publishArtifact(),
-      });
-    const jobId = randomUUID();
-    const manifest = await publishArtifact();
-    const planned = (
-      await adminRow(
-        `SELECT cc.create_job_plan($1::text,$2::uuid,$3::uuid,$4::uuid,$5::integer,$6::uuid,
-          $7::text,$8::integer,$9::jsonb) AS result`,
-        [
-          customer,
-          frozen.previewId,
-          jobId,
-          confirmer.id,
-          confirmer.version,
-          randomUUID(),
-          manifest,
-          itemCount,
-          JSON.stringify(planBatches),
-        ],
-      )
-    ).result;
-    jobs.push(jobId);
-    if (targetCount !== null)
-      await admin('UPDATE cc.jobs SET target_count=$2 WHERE job_id=$1', [
-        jobId,
-        targetCount,
-      ]);
-    return { jobId, displayId: planned.displayId, previewId: frozen.previewId };
-  };
   /** One user-attribute-update job with its edit-list preview and detail row. */
   const makeUserJob = async ({
     status = 'accepted',
     requestedBy = null,
-    withDetail = true,
-  }) => {
+  } = {}) => {
     const confirmer =
       requestedBy === null
         ? await makePrincipal({ grants: [district('jobs:read')] })
@@ -475,37 +175,19 @@ export async function qualifyDeviceWriteSwitch({
       targetCount: 1,
       requestedBy: confirmer.id,
     });
-    if (withDetail)
-      await admin(
-        `INSERT INTO cc.user_attribute_update_jobs(job_id,preview_id,confirmed_by,
-          confirmer_permission_version)
-        VALUES($1,$2,$3,$4)`,
-        [job.jobId, previewId, confirmer.id, confirmer.version],
-      );
+    await admin(
+      `INSERT INTO cc.user_attribute_update_jobs(job_id,preview_id,confirmed_by,
+        confirmer_permission_version)
+      VALUES($1,$2,$3,$4)`,
+      [job.jobId, previewId, confirmer.id, confirmer.version],
+    );
     return job;
   };
   const jobRow = (jobId) =>
     adminRow(
-      `SELECT status,cancel_requested_at::text AS cancel_requested_at,cancel_requested_by,
-        finished_at::text AS finished_at,batch_count,batch_size,target_count
-      FROM cc.jobs WHERE job_id=$1`,
+      `SELECT status,target_count,batch_count,batch_size FROM cc.jobs WHERE job_id=$1`,
       [jobId],
     );
-  const beginSql =
-    'SELECT cc.begin_device_write_confirm($1,$2,$3,$4,$5,$6) AS result';
-  const begin = (actor, previewId, digest = 'a'.repeat(64), phrase = null) =>
-    result(beginSql, [
-      actor.id,
-      actor.version,
-      customer,
-      previewId,
-      digest,
-      phrase,
-    ]);
-  const finishSql =
-    'SELECT cc.finish_device_write_confirm($1,$2,$3,$4,$5) AS result';
-  const finish = (actor, previewId, jobId) =>
-    result(finishSql, [actor.id, actor.version, customer, previewId, jobId]);
   const receipt = (jobId) =>
     adminRow('SELECT cc.device_update_receipt($1) AS result', [jobId]).then(
       (row) => row.result,
@@ -514,22 +196,25 @@ export async function qualifyDeviceWriteSwitch({
 
   try {
     await check(
-      'the write slot covers the user kinds only, so two running pipeline jobs run together',
+      'the write slot covers the user kinds only, so two running device jobs run together',
       async () => {
         const actor = await makePrincipal({ grants: [district('jobs:read')] });
-        const first = await makePipelineWriteJob({ requestedBy: actor.id });
-        const second = await makePipelineWriteJob({ requestedBy: actor.id });
+        const first = await makeJobHeader({
+          requestedBy: actor.id,
+          batchCount: 2,
+        });
+        const second = await makeJobHeader({
+          requestedBy: actor.id,
+          batchCount: 2,
+        });
         const running = await count(
           `SELECT count(*)::integer AS n FROM cc.jobs
-            WHERE customer_id=$1 AND kind='device-update' AND status='running' AND
-              batch_count IS NOT NULL`,
+            WHERE customer_id=$1 AND kind='device-update' AND status='running'`,
           [customer],
         );
-        assert.ok(running >= 2, 'two pipeline jobs hold running at once');
-        assert.notEqual((await jobRow(first.jobId)).status, 'completed');
-        assert.notEqual((await jobRow(second.jobId)).status, 'completed');
-        // Card B10e narrowed the index to the two user kinds, so no device kind and no batch filter
-        // appears in it.
+        assert.ok(running >= 2, 'two device jobs hold running at once');
+        assert.equal((await jobRow(first.jobId)).status, 'running');
+        assert.equal((await jobRow(second.jobId)).status, 'running');
         const index = await adminRow(
           `SELECT indexdef FROM pg_indexes WHERE schemaname='cc' AND
             indexname='jobs_one_running'`,
@@ -541,17 +226,17 @@ export async function qualifyDeviceWriteSwitch({
     );
 
     await check(
-      'a running pipeline job leaves a queued user job free to take admission',
+      'a running device job leaves a queued user job free to take admission',
       async () => {
         const actor = await makePrincipal({ grants: [district('jobs:read')] });
-        const pipeline = await makePipelineWriteJob({ requestedBy: actor.id });
+        const job = await makeJobHeader({
+          requestedBy: actor.id,
+          batchCount: 2,
+        });
         const admittedJob = await makeUserJob({
           status: 'accepted',
           requestedBy: actor.id,
         });
-        // The admission takes the candidate with the lowest target count, then the oldest row. Another
-        // suite of this run may leave a pending user job of the same customer, so the fixture moves this
-        // job ahead of every row that this run created.
         await admin(
           `UPDATE cc.jobs SET target_count=1,created_at=clock_timestamp()-interval '100 years'
             WHERE job_id=$1`,
@@ -563,438 +248,24 @@ export async function qualifyDeviceWriteSwitch({
         );
         assert.equal(admitted?.jobId, admittedJob.jobId);
         assert.equal((await jobRow(admittedJob.jobId)).status, 'running');
-        // The pipeline job took no admission state and holds no write slot.
-        assert.equal((await jobRow(pipeline.jobId)).status, 'running');
+        // The device job took no admission state and holds no write slot.
+        assert.equal((await jobRow(job.jobId)).status, 'running');
       },
     );
 
     await check(
-      'the receipt counts the target count of a pipeline job',
+      'the receipt counts the target count of a device job',
       async () => {
         const actor = await makePrincipal({ grants: [district('jobs:read')] });
-        const pipeline = await makePipelineWriteJob({
+        const job = await makeJobHeader({
           requestedBy: actor.id,
-          batches: 2,
-          itemCount: 3,
           targetCount: 7,
+          batchCount: 2,
         });
-        const pipelineReceipt = await receipt(pipeline.jobId);
-        assert.equal(pipelineReceipt.status, 'accepted');
-        assert.equal(pipelineReceipt.deviceCount, 7);
-        assert.equal(pipelineReceipt.updateCount, 7);
-      },
-    );
-
-    await check(
-      'the begin check answers each refusal of the confirmation, existing, and ready',
-      async () => {
-        const actor = await writeActor();
-        const digest = 'a'.repeat(64);
-        // Every fixture comes first, so the row-count assertions count only what the checks write.
-        const ready = await makePreview({ createdBy: actor, eligible: 2 });
-        const staleAction = await makePreview({
-          createdBy: actor,
-          actionVersion: 2,
-        });
-        const unsealed = await makePreview({ createdBy: actor, digest: null });
-        const conflicted = await makePreview({
-          createdBy: actor,
-          eligible: 1,
-          conflicts: 1,
-        });
-        const confirmed = await makePipelineWriteJob({
-          requestedBy: actor.id,
-          batches: 1,
-          itemCount: 2,
-          targetCount: 2,
-        });
-        const expired = await makePreview({
-          createdBy: actor,
-          expiresSeconds: -60,
-        });
-        const phrasePreview = await makePreview({
-          createdBy: actor,
-          action: 'wipe-users',
-        });
-        const frozen = await makePreview({
-          createdBy: actor,
-          previewGeneration: generation + 1,
-        });
-        const empty = await makePreview({ createdBy: actor, eligible: 0 });
-        const before = {
-          jobs: await count('SELECT count(*)::integer AS n FROM cc.jobs'),
-          targets: await count(
-            'SELECT count(*)::integer AS n FROM cc.device_update_preview_targets',
-          ),
-          events: await count(
-            'SELECT count(*)::integer AS n FROM cc.security_events',
-          ),
-        };
-        // not-found: an unknown preview answers before any lock.
-        const missing = randomUUID();
-        assert.equal(
-          (await begin(actor, missing, digest)).outcome,
-          'not-found',
-        );
-        // ready: a sealed, eligible, live preview.
-        assert.deepEqual(await begin(actor, ready.previewId, digest), {
-          outcome: 'ready',
-        });
-        // permission-changed: a stale permission version refuses the call.
-        const stale = { ...actor, version: actor.version + 1 };
-        assert.equal(
-          (await begin(stale, ready.previewId, digest)).outcome,
-          'permission-changed',
-        );
-        // preview-changed: the frozen action version is no longer current.
-        assert.equal(
-          (await begin(actor, staleAction.previewId, digest)).outcome,
-          'preview-changed',
-        );
-        // preview-unsealed: no digest matches an unsealed preview.
-        assert.equal(
-          (await begin(actor, unsealed.previewId, digest)).outcome,
-          'preview-unsealed',
-        );
-        // preview-conflict: a frozen conflict device never confirms.
-        assert.equal(
-          (await begin(actor, conflicted.previewId, digest)).outcome,
-          'preview-conflict',
-        );
-        // existing: a preview that holds a job answers the same receipt.
-        const existingBegin = await begin(actor, confirmed.previewId, digest);
-        assert.equal(existingBegin.outcome, 'existing');
-        assert.equal(existingBegin.receipt.jobId, confirmed.jobId);
-        assert.equal(existingBegin.receipt.updateCount, 2);
-        // preview-expired: the fast path refuses an expired preview.
-        const expiredBegin = await begin(actor, expired.previewId, digest);
-        assert.equal(expiredBegin.outcome, 'preview-expired');
-        assert.ok(expiredBegin.expiresAt);
-        // preview-changed: a different digest refuses the call.
-        assert.equal(
-          (await begin(actor, ready.previewId, 'c'.repeat(64))).outcome,
-          'preview-changed',
-        );
-        // phrase-mismatch: the typed phrase of the action.
-        assert.equal(
-          (await begin(actor, phrasePreview.previewId, digest, 'WRONG'))
-            .outcome,
-          'phrase-mismatch',
-        );
-        // connection-changed: a preview that froze another generation.
-        assert.equal(
-          (await begin(actor, frozen.previewId, digest)).outcome,
-          'connection-changed',
-        );
-        // nothing-to-update: an eligible count of zero.
-        assert.equal(
-          (await begin(actor, empty.previewId, digest)).outcome,
-          'nothing-to-update',
-        );
-        // The checks write no row.
-        assert.equal(
-          await count('SELECT count(*)::integer AS n FROM cc.jobs'),
-          before.jobs,
-        );
-        assert.equal(
-          await count(
-            'SELECT count(*)::integer AS n FROM cc.device_update_preview_targets',
-          ),
-          before.targets,
-        );
-        assert.equal(
-          await count('SELECT count(*)::integer AS n FROM cc.security_events'),
-          before.events,
-        );
-      },
-    );
-
-    await check(
-      'the finish check refuses after the expiry, a revoked grant, a disabled person, or a connection change',
-      async () => {
-        const actor = await writeActor();
-        const digest = 'a'.repeat(64);
-        // Every fixture comes first, so the row-count assertions count only what the checks write.
-        const createdPreview = await makePreview({
-          createdBy: actor,
-          eligible: 2,
-        });
-        const createdJob = await makePipelineWriteJob({
-          requestedBy: actor.id,
-          batches: 1,
-          itemCount: 2,
-          targetCount: 2,
-          preview: createdPreview,
-        });
-        const latePreview = await makePreview({
-          createdBy: actor,
-          eligible: 2,
-        });
-        const lateJob = await makePipelineWriteJob({
-          requestedBy: actor.id,
-          batches: 1,
-          itemCount: 2,
-          preview: latePreview,
-        });
-        await admin(
-          `UPDATE cc.device_update_previews SET expires_at=clock_timestamp()-interval '1 second'
-            WHERE preview_id=$1`,
-          [latePreview.previewId],
-        );
-        const grantPreview = await makePreview({
-          createdBy: actor,
-          eligible: 2,
-        });
-        const grantJob = await makePipelineWriteJob({
-          requestedBy: actor.id,
-          batches: 1,
-          itemCount: 2,
-          preview: grantPreview,
-        });
-        const frozen = await makePreview({
-          createdBy: actor,
-          eligible: 2,
-          previewGeneration: generation + 1,
-        });
-        const frozenJob = await makePipelineWriteJob({
-          requestedBy: actor.id,
-          batches: 1,
-          itemCount: 2,
-          preview: frozen,
-        });
-        const before = {
-          jobs: await count('SELECT count(*)::integer AS n FROM cc.jobs'),
-          events: await count(
-            'SELECT count(*)::integer AS n FROM cc.security_events',
-          ),
-        };
-        const created = await finish(
-          actor,
-          createdPreview.previewId,
-          createdJob.jobId,
-        );
-        assert.equal(created.outcome, 'created');
-        assert.equal(created.receipt.jobId, createdJob.jobId);
-        assert.equal(created.receipt.updateCount, 2);
-        // The preview must hold the job that the planner wrote.
-        assert.equal(
-          (await finish(actor, createdPreview.previewId, randomUUID())).outcome,
-          'preview-changed',
-        );
-        // The expiry reads the clock again.
-        assert.equal(
-          (await finish(actor, latePreview.previewId, lateJob.jobId)).outcome,
-          'preview-expired',
-        );
-        // A revoked write grant refuses the finish.
-        await admin(
-          `DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='devices:bulk-actions'`,
-          [actor.id],
-        );
-        assert.equal(
-          (await finish(actor, grantPreview.previewId, grantJob.jobId)).outcome,
-          'permission-changed',
-        );
-        await admin(
-          `INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,'devices:bulk-actions',$2)`,
-          [
-            actor.id,
-            JSON.stringify({ kind: 'district', customerId: customer }),
-          ],
-        );
-        // A disabled person refuses the finish.
-        await admin(
-          'UPDATE cc.application_principals SET enabled=false WHERE id=$1',
-          [actor.id],
-        );
-        assert.equal(
-          (await finish(actor, grantPreview.previewId, grantJob.jobId)).outcome,
-          'permission-changed',
-        );
-        await admin(
-          'UPDATE cc.application_principals SET enabled=true WHERE id=$1',
-          [actor.id],
-        );
-        // A connection change refuses the finish.
-        assert.equal(
-          (await finish(actor, frozen.previewId, frozenJob.jobId)).outcome,
-          'connection-changed',
-        );
-        // The refused calls write nothing.
-        assert.equal(
-          await count('SELECT count(*)::integer AS n FROM cc.jobs'),
-          before.jobs,
-        );
-        assert.equal(
-          await count('SELECT count(*)::integer AS n FROM cc.security_events'),
-          before.events,
-        );
-      },
-    );
-
-    await check(
-      'a revoked write grant refuses the begin that waited behind the access change',
-      async () => {
-        const administrator = await makeAdministrator();
-        const actor = await writeActor();
-        const pendingPreview = await makePreview({
-          createdBy: actor,
-          eligible: 2,
-        });
-        const previewId = pendingPreview.previewId;
-        const holder = await connect('cc-migrator', 'cc-app');
-        const confirmer = await connect('cc-app', 'cc-app');
-        const confirmerPid = await backendPid(confirmer);
-        let pending = null;
-        try {
-          await holder.query('BEGIN');
-          // The production access change takes the global access lock, and the begin takes it first
-          // (017 rule G). Session A therefore takes it before the preview row, as the access change
-          // does, and holds the preview row while session B begins.
-          await holder.query('SELECT pg_advisory_xact_lock(7240173008)');
-          await holder.query(
-            'SELECT 1 FROM cc.device_update_previews WHERE preview_id=$1 FOR UPDATE',
-            [previewId],
-          );
-          pending = callOn(confirmer, beginSql, [
-            actor.id,
-            actor.version,
-            customer,
-            previewId,
-            digestOf(),
-            null,
-          ]);
-          pending.catch(() => undefined);
-          assert.equal(
-            await waitBlocked(confirmerPid),
-            true,
-            'The begin waits on the global access lock.',
-          );
-          // The wait is an advisory-lock wait, so the begin takes the global access lock before the
-          // preview row. A begin that took the row first would wait on the transaction instead.
-          assert.equal(
-            await waitLockType(confirmerPid),
-            'advisory',
-            'The begin reaches the global access lock before the preview row.',
-          );
-          // S1 design 3.7: the review refuses this asset grant proposal, so the fixture statement revokes
-          // the two write grants and advances the permission version. The begin then refuses.
-          await holder.query(
-            "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action IN ('devices:write','devices:bulk-actions')",
-            [actor.id],
-          );
-          await holder.query(
-            'UPDATE cc.application_principals SET permission_version=permission_version+1 WHERE id=$1',
-            [actor.id],
-          );
-          await holder.query('COMMIT');
-          const answer = await pending;
-          assert.equal(answer.outcome, 'permission-changed');
-          const row = await adminRow(
-            'SELECT job_id FROM cc.device_update_previews WHERE preview_id=$1',
-            [previewId],
-          );
-          assert.equal(row.job_id, null);
-          assert.equal(
-            await count(
-              `SELECT count(*)::integer AS n FROM cc.jobs WHERE requested_by=$1 AND status='running'`,
-              [actor.id],
-            ),
-            0,
-          );
-        } finally {
-          await holder.query('ROLLBACK').catch(() => undefined);
-          await pending?.catch(() => undefined);
-          await Promise.allSettled([holder.end(), confirmer.end()]);
-        }
-        // The control run answers ready.
-        const controlActor = await writeActor();
-        const controlPreview = await makePreview({
-          createdBy: controlActor,
-          eligible: 2,
-        });
-        assert.equal(
-          (await begin(controlActor, controlPreview.previewId, digestOf()))
-            .outcome,
-          'ready',
-        );
-      },
-    );
-
-    await check(
-      'the application role executes the two new functions and another role is refused',
-      async () => {
-        for (const signature of [
-          'cc.begin_device_write_confirm(uuid,integer,text,uuid,text,text)',
-          'cc.finish_device_write_confirm(uuid,integer,text,uuid,uuid)',
-        ])
-          assert.equal(
-            (
-              await adminRow(
-                'SELECT has_function_privilege($1,$2,$3) AS granted',
-                ['cc-app', signature, 'EXECUTE'],
-              )
-            ).granted,
-            true,
-            `${signature} is executable by the application role.`,
-          );
-        // The replaced functions keep their released grants.
-        for (const signature of [
-          'cc.admit_device_update_job(text)',
-          'cc.reserve_job_batches(text,integer)',
-          'cc.request_job_batch_cancel(uuid,integer,text,text,uuid)',
-        ])
-          assert.equal(
-            (
-              await adminRow(
-                'SELECT has_function_privilege($1,$2,$3) AS granted',
-                ['cc-app', signature, 'EXECUTE'],
-              )
-            ).granted,
-            true,
-            `${signature} keeps its application grant.`,
-          );
-        const role = `cc-b9a-probe-${randomUUID().slice(0, 8)}`;
-        const superuser = await connect('postgres', 'cc-app');
-        try {
-          await superuser.query(
-            `CREATE ROLE "${role}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`,
-          );
-          await superuser.query(
-            `GRANT CONNECT ON DATABASE "cc-app" TO "${role}"`,
-          );
-          await superuser.query(`GRANT USAGE ON SCHEMA cc TO "${role}"`);
-          const outsider = await connect(role, 'cc-app');
-          try {
-            for (const [text, values] of [
-              [
-                'SELECT cc.begin_device_write_confirm($1,$2,$3,$4,$5,$6)',
-                [randomUUID(), 1, customer, randomUUID(), 'a'.repeat(64), null],
-              ],
-              [
-                'SELECT cc.finish_device_write_confirm($1,$2,$3,$4,$5)',
-                [randomUUID(), 1, customer, randomUUID(), randomUUID()],
-              ],
-            ])
-              await assert.rejects(
-                () => outsider.query(text, values),
-                (error) => error.code === '42501',
-              );
-          } finally {
-            await close(outsider);
-          }
-        } finally {
-          await superuser
-            .query(`REVOKE ALL ON DATABASE "cc-app" FROM "${role}"`)
-            .catch(() => undefined);
-          await superuser
-            .query(`REVOKE ALL ON SCHEMA cc FROM "${role}"`)
-            .catch(() => undefined);
-          await superuser
-            .query(`DROP ROLE IF EXISTS "${role}"`)
-            .catch(() => undefined);
-          await close(superuser);
-        }
+        const answer = await receipt(job.jobId);
+        assert.equal(answer.status, 'accepted');
+        assert.equal(answer.deviceCount, 7);
+        assert.equal(answer.updateCount, 7);
       },
     );
   } finally {

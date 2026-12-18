@@ -142,8 +142,8 @@ async function storedCommands({ mock, token, customer, deviceId, limit = 24 }) {
  * Each check creates its write job through the production preview and confirm routes, as a person
  * does. An update or status confirmation starts the generic `job_execution` workflow itself, the
  * real worker writes to admin-sdk-mock through the step endpoints, and each check reads the
- * execution row and the results file. A command confirmation still runs `job_batch`, so the command
- * checks keep the job route, the operations route, and the batch rows.
+ * execution row and the results file. A command confirmation runs the generic poll flow, so the
+ * command checks read the job route and the operations route.
  */
 export async function qualifyDeviceWritesOnMock({
   migrator,

@@ -9,8 +9,6 @@ import { createServer as createSecureServer } from 'node:https';
 import {
   handleSyntheticDispatch,
   handleGoogleDispatch,
-  handleDeviceUpdateReconcileDispatch,
-  handleJobBatchDispatch,
   handleJobStepDispatch,
   readDispatchSecret,
 } from './dispatch';
@@ -73,24 +71,6 @@ async function routeRequest(
 
   if (
     await handleGoogleDispatch(
-      request,
-      response,
-      { secret: dispatchSecret, signal: stopping.signal },
-      google,
-    )
-  )
-    return;
-  if (
-    await handleDeviceUpdateReconcileDispatch(
-      request,
-      response,
-      { secret: dispatchSecret, signal: stopping.signal },
-      google,
-    )
-  )
-    return;
-  if (
-    await handleJobBatchDispatch(
       request,
       response,
       { secret: dispatchSecret, signal: stopping.signal },

@@ -40,9 +40,8 @@ import { JOB_WORKFLOWS } from './job-workflows';
  * The jobConfig size cap of the step frame (`worker/src/job-steps.ts`, design 5.3). Review round 1
  * R4: the old 64 MiB cap refused a supported preview after its confirmation committed. The cap is
  * now the largest one-batch input of the shared contracts, so the API writer and the worker reader
- * derive it from one place and a raised bound moves both together (the precedent of the batch input
- * bound, `api/src/app/jobs/job-planner.ts:163`). A confirmation above it is refused before the job
- * row commits.
+ * derive it from one place and a raised bound moves both together. A confirmation above it is
+ * refused before the job row commits.
  */
 export const MAXIMUM_JOB_CONFIG_BYTES = JOB_BATCH_INPUT_MAX_BYTES;
 

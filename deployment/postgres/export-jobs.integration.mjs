@@ -402,8 +402,6 @@ export async function qualifyExportJobs({
           'SELECT cc.recover_user_schema_change_jobs($1)',
         ],
         ['cc.admit_device_update_job', 'SELECT cc.admit_device_update_job($1)'],
-        ['cc.recover_job_batches', 'SELECT cc.recover_job_batches($1)'],
-        ['cc.start_job_batch_polls', 'SELECT cc.start_job_batch_polls($1)'],
       ]) {
         await statement(`${text} AS result`, [customer]);
         assert.deepEqual(

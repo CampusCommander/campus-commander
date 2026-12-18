@@ -51,7 +51,6 @@ import {
   type JobUnknownActivityOperation,
   type SessionResponse,
 } from '@campus/application-contracts';
-import type { JobServiceOrchestration } from './job-service';
 import type { ReconcileCheck } from '../devices/device-updates-actions';
 import { importApplyExecutionCounts } from '../devices/device-imports';
 import { wireValue } from '../users/user-attribute-previews';
@@ -556,16 +555,6 @@ function numberOrNull(value: unknown): number | null {
 }
 
 /**
- * The shown status of SO-2 A and design decision 1: a job sits in Waiting while no batch of it has
- * started, so a pipeline job reads as `queued` until its first batch claim. The stored status stays
- * `running`, because the batch reservation claims only a running job and the planner, the cancel,
- * the recovery, and the fan-in read that stored status. The SQL fragment and the function below
- * are the one rule in its two forms.
- */
-export const PIPELINE_QUEUED_SQL =
-  "j.status='running' AND j.batch_count IS NOT NULL AND j.started_at IS NULL";
-
-/**
  * The latest execution of a new-model job, as the lateral join `x` of every job read (ruling 2).
  * A row without a type joins no execution, so the old rows keep their columns. Every column
  * carries the `execution_` prefix, so `SELECT j.*, x.*` answers one row without a duplicate name.
@@ -583,12 +572,11 @@ export const EXECUTION_JOIN_SQL = `LEFT JOIN LATERAL (
 
 /**
  * The status that one job row shows (rulings 2 and 3). A new-model row shows the status of its
- * latest execution, or `accepted` before the first execution. An old row keeps the rule of
- * `PIPELINE_QUEUED_SQL`. The SQL fragment and the summary functions are the one rule in its forms.
+ * latest execution, or `accepted` before the first execution. A typeless row shows its stored
+ * status. The SQL fragment and the summary functions are the one rule in its forms.
  */
 export const SHOWN_STATUS_SQL =
-  "(CASE WHEN j.type IS NOT NULL THEN COALESCE(x.execution_status,'accepted') WHEN " +
-  `${PIPELINE_QUEUED_SQL} THEN 'queued' ELSE j.status END)`;
+  "(CASE WHEN j.type IS NOT NULL THEN COALESCE(x.execution_status,'accepted') ELSE j.status END)";
 
 /** The end time that one job row shows (ruling 3). A new-model row reads its execution. */
 export const SHOWN_FINISHED_SQL =
@@ -602,13 +590,8 @@ function executionStepsOf(
   return Array.isArray(value) ? (value as ExecutionStepState[]) : [];
 }
 
-/** The status that one job row shows. See `PIPELINE_QUEUED_SQL` for the same rule in SQL. */
+/** The status that one typeless job row shows: its stored status. */
 export function shownStatus(row: Record<string, unknown>): JobStatus {
-  const hasBatch =
-    row['batch_count'] !== null && row['batch_count'] !== undefined;
-  const notStarted =
-    row['started_at'] === null || row['started_at'] === undefined;
-  if (row['status'] === 'running' && hasBatch && notStarted) return 'queued';
   return row['status'] as JobStatus;
 }
 
@@ -1132,8 +1115,8 @@ export function attributeRowCursor(row: Record<string, unknown>): string {
 }
 
 /**
- * The status action that an import job row requests, from the value that the planner wrote
- * (`job-planner.ts` `STATUS_REQUEST`). The one import job stores one action for every row, so a
+ * The status action that an import job row requests, from the value that the retired planner
+ * wrote (STATUS_REQUEST). The one import job stores one action for every row, so a
  * status row names its own action by its requested value (IMP-2 addendum section 9).
  */
 const importStatusOperations: Readonly<
@@ -1257,8 +1240,8 @@ export function jobOperation(
 
 /**
  * The status action of one failed sample. A status row names its action by the requested value
- * that the planner wrote (`job-planner.ts` `STATUS_REQUEST`). A field row and a command row name
- * none (IMP-2 addendum section 9).
+ * that the retired planner wrote (STATUS_REQUEST). A field row and a command row name none
+ * (IMP-2 addendum section 9).
  */
 function sampleStatusAction(
   row: Record<string, unknown>,
@@ -1453,9 +1436,8 @@ export class Jobs {
       };
       if (filters.jobId) where.push(`j.display_id=${add(filters.jobId)}`);
       if (filters.status?.length)
-        // The filter compares the shown status of both models (ruling 2 and 3), so `queued`
-        // selects a not-started pipeline job and a queued execution, and `running` leaves the
-        // not-started pipeline job out.
+        // The filter compares the shown status of both models (ruling 2 and 3): a typeless row
+        // compares its stored status, and a new-model row compares its latest execution.
         where.push(`${SHOWN_STATUS_SQL}=ANY(${add(filters.status)}::text[])`);
       if (filters.action?.length) {
         const kinds = [
@@ -2455,7 +2437,6 @@ export class Jobs {
     displayId: string,
     _operationNumber: number,
     _correlationId: string,
-    _orchestration: JobServiceOrchestration,
     authorize: ReconcileAuthorizer,
   ): Promise<JobOperation> {
     // The job read comes first, so a caller without it learns nothing about the job.
