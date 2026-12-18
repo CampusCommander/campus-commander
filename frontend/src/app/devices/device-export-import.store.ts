@@ -167,7 +167,6 @@ export class DeviceExportImportStore {
   readonly open = signal(false);
   readonly purpose = signal<JobExportPurpose>('edit');
   readonly step = signal<DeviceExportDialogStep>('configure');
-  /** The schedule of an export that created one (slice 12a). Null on the other steps. */
   readonly scheduleReceipt = signal<JobSchedule | null>(null);
   /** The selected device count of the configure step (states 02 and 07). */
   readonly count = signal(0);
@@ -1229,7 +1228,6 @@ export class DeviceExportImportStore {
       }
       // The accepted job belongs to its entry, even after the dialog moved on.
       if (receipt.data.schedule) {
-        // A scheduled export creates a schedule, not a file to monitor (slice 12a).
         if (!sameEntry()) return true;
         this.scheduleReceipt.set(receipt.data.schedule);
         this.step.set('schedule');

@@ -89,17 +89,13 @@ export const CREATE_REPORT_LABEL = 'Create report';
 export const DOWNLOAD_CSV_LABEL = 'Download CSV';
 export const START_VALIDATION_LABEL = 'Start validation';
 
-/** The download lifetime of an export, in days. */
 export const EXPORT_DOWNLOAD_DAYS = 30;
-
-/** The run note of a scheduled export (slice 12a, screen 13). */
 export function exportScheduleRunNote(count: number): string {
   const devices = count.toLocaleString('en-US');
   return `Each run exports these ${devices} ${
     count === 1 ? 'device' : 'devices'
   } again. The download expires ${EXPORT_DOWNLOAD_DAYS} days after the export.`;
 }
-
 /** The phases of an export (design section 2, state 04). A Sheet export writes its Sheet last,
  * after the rows are staged (Drive slice design section 6). */
 export const EXPORT_PHASE_LABELS: Readonly<Record<string, string>> =

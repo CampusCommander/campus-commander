@@ -501,8 +501,6 @@ mat-form-field {
   clip: rect(0 0 0 0);
   white-space: nowrap;
 }
-
-/* The run note of a scheduled confirmation (slice 12a, screen 01). */
 .run-note {
   margin: var(--cc-space-md) 0 0;
   color: var(--cc-text-secondary);

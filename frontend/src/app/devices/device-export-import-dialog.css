@@ -212,10 +212,6 @@ app-device-export-help {
   line-height: 16px;
   font-weight: 500;
 }
-
-/* Option cards come from `option-cards.css`, shared with When to run. */
-
-/* The run note of a scheduled export (slice 12a, screen 13). */
 .run-note {
   margin: var(--cc-space-md) 0 0;
   color: var(--cc-text-secondary);
@@ -223,7 +219,6 @@ app-device-export-help {
   line-height: 16px;
 }
 
-/* The receipt line of a schedule created from the dialog. */
 .schedule-receipt {
   margin: 0;
   font-size: 16px;

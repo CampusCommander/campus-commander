@@ -10,22 +10,14 @@ import {
   type ResolvedJobScheduleBody,
 } from '@campus/application-contracts';
 
-/**
- * The schedule text of design section 14 slice 12a (design D2 and D3, mockup 2026-12-13).
- * Every summary line, run line, skip note, and form-to-body mapping reads the shared rule
- * module. This file holds no copy of the next-run math.
- */
-
+/** The schedule text of design section 14 slice 12a (mockup 2026-12-13). */
 export type ScheduleRepeats =
   | 'daily'
   | 'weekly'
   | 'first'
   | 'last'
   | 'monthly-weekday';
-
 export type SchedulePosition = '1' | '2' | '3' | '4' | '5' | 'last';
-
-/** The state of the one schedule form. Dates are plain civil date strings in the schedule zone. */
 export interface ScheduleFormState {
   repeats: ScheduleRepeats;
   weekInterval: number;
@@ -37,8 +29,6 @@ export interface ScheduleFormState {
   startDate: string;
   endDate: string | null;
 }
-
-/** The rule fields that the text of a summary and of its next runs reads. */
 export interface ScheduleTextRule {
   frequency: JobScheduleFrequency;
   weekdays?: number[] | null;
@@ -51,7 +41,6 @@ export interface ScheduleTextRule {
   startDate: string;
   endDate?: string | null;
 }
-
 export interface ScheduleFormErrors {
   weekdays?: string;
   weekInterval?: string;
@@ -60,7 +49,6 @@ export interface ScheduleFormErrors {
   startDate?: string;
   endDate?: string;
 }
-
 export interface TimeZoneOption {
   id: string;
   name: string;
@@ -69,7 +57,6 @@ export interface TimeZoneOption {
   label: string;
   search: string;
 }
-
 export const WEEKDAYS_SUNDAY_FIRST: readonly {
   iso: number;
   short: string;
@@ -83,7 +70,6 @@ export const WEEKDAYS_SUNDAY_FIRST: readonly {
   { iso: 5, short: 'Fri', long: 'Friday' },
   { iso: 6, short: 'Sat', long: 'Saturday' },
 ]);
-
 const WEEKDAY_NAMES: Readonly<Record<number, string>> = Object.freeze({
   1: 'Monday',
   2: 'Tuesday',
@@ -93,7 +79,6 @@ const WEEKDAY_NAMES: Readonly<Record<number, string>> = Object.freeze({
   6: 'Saturday',
   7: 'Sunday',
 });
-
 const MONTH_SHORT = [
   'Jan',
   'Feb',
@@ -108,7 +93,6 @@ const MONTH_SHORT = [
   'Nov',
   'Dec',
 ];
-
 const POSITION_LABELS: Readonly<Record<SchedulePosition, string>> =
   Object.freeze({
     '1': '1st',
@@ -118,7 +102,6 @@ const POSITION_LABELS: Readonly<Record<SchedulePosition, string>> =
     '5': '5th',
     last: 'last',
   });
-
 const pad = (value: number) => String(value).padStart(2, '0');
 
 /** A local Date as its civil `YYYY-MM-DD` text. It never passes the date through UTC. */
@@ -127,27 +110,14 @@ export function localDateText(date: Date): string {
     date.getDate(),
   )}`;
 }
-
-/** A civil `YYYY-MM-DD` date as local midnight, or null when the calendar does not hold it. */
 export function dateFromText(text: string): Date | null {
   if (calendarDay(text) === null) return null;
   const [year, month, day] = text.split('-').map(Number);
   return new Date(year, month - 1, day);
 }
-
-/** The civil date tomorrow in the browser time zone. */
-export function tomorrowDateText(now: Date): string {
-  return localDateText(
-    new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1),
-  );
-}
-
-/** The ISO weekday 1 (Monday) to 7 (Sunday) of a local Date. */
 export function isoWeekdayOf(date: Date): number {
   return ((date.getDay() + 6) % 7) + 1;
 }
-
-/** The civil date of one instant in one time zone, as `YYYY-MM-DD`. */
 export function civilDateInZone(iso: string, timeZone: string): string {
   const parts = new Intl.DateTimeFormat('en-US', {
     timeZone,
@@ -159,7 +129,6 @@ export function civilDateInZone(iso: string, timeZone: string): string {
     parts.find((part) => part.type === type)?.value ?? '';
   return `${value('year')}-${value('month')}-${value('day')}`;
 }
-
 function civilParts(
   text: string,
 ): { year: number; month: number; day: number } | null {
@@ -167,26 +136,19 @@ function civilParts(
   const [year, month, day] = text.split('-').map(Number);
   return { year, month, day };
 }
-
-/** "Dec 14, 2026" for a civil date. */
 export function formatDateText(text: string): string {
   const parts = civilParts(text);
   if (!parts) return text;
   return `${MONTH_SHORT[parts.month - 1]} ${parts.day}, ${parts.year}`;
 }
-
-/** "6:00 AM" for a wall-clock `HH:MM` time. */
 export function formatTimeText(time: string): string {
   const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(time);
   if (!match) return time;
   const hours = Number(match[1]);
-  const minutes = Number(match[2]);
   const period = hours < 12 ? 'AM' : 'PM';
   const hour = hours % 12 === 0 ? 12 : hours % 12;
-  return `${hour}:${pad(minutes)} ${period}`;
+  return `${hour}:${pad(Number(match[2]))} ${period}`;
 }
-
-/** The generic zone name, for example "Eastern Time". */
 export function zoneDisplayName(
   timeZone: string,
   reference: Date = new Date(),
@@ -203,14 +165,9 @@ export function zoneDisplayName(
     return timeZone;
   }
 }
-
-/** The city of a zone ID: its last segment with spaces for underscores. */
 export function zoneCityText(timeZone: string): string {
-  const segment = timeZone.split('/').pop() ?? timeZone;
-  return segment.replace(/_/g, ' ');
+  return (timeZone.split('/').pop() ?? timeZone).replace(/_/g, ' ');
 }
-
-/** The zone offset at one instant as `UTC−05:00`. */
 export function zoneOffsetText(
   timeZone: string,
   at: Date = new Date(),
@@ -228,8 +185,6 @@ export function zoneOffsetText(
     return '';
   }
 }
-
-/** Every supported zone with its generic name, city, offset, and search text. */
 export function timeZoneOptions(at: Date = new Date()): TimeZoneOption[] {
   const zones =
     typeof Intl.supportedValuesOf === 'function'
@@ -250,19 +205,16 @@ export function timeZoneOptions(at: Date = new Date()): TimeZoneOption[] {
     })
     .sort((left, right) => left.label.localeCompare(right.label, 'en-US'));
 }
-
 function listJoin(items: readonly string[]): string {
   if (items.length < 2) return items.join('');
   if (items.length === 2) return `${items[0]} and ${items[1]}`;
   return `${items.slice(0, -1).join(', ')}, and ${items[items.length - 1]}`;
 }
-
 function ruleText(rule: ScheduleTextRule): string {
   switch (rule.frequency) {
     case 'daily':
       return 'Every day';
     case 'weekly': {
-      // The form lists days Sunday to Saturday, so the summary keeps that order.
       const days = [...(rule.weekdays ?? [])]
         .sort((left, right) => (left % 7) - (right % 7))
         .map((day) => WEEKDAY_NAMES[day] ?? '')
@@ -284,24 +236,18 @@ function ruleText(rule: ScheduleTextRule): string {
     }
   }
 }
-
-/** "Every other Friday at 6:00 AM Eastern Time, starting Jan 8, 2027". */
 export function scheduleSummary(rule: ScheduleTextRule): string {
   const until = rule.endDate ? `, until ${formatDateText(rule.endDate)}` : '';
   return `${ruleText(rule)} at ${formatTimeText(rule.runTime)} ${zoneDisplayName(
     rule.timeZone,
   )}, starting ${formatDateText(rule.startDate)}${until}`;
 }
-
-/** The receipt line of one schedule: `SCH-004 · Every other Friday at ...`. */
 export function scheduleReceiptLine(
   displayId: string,
   schedule: ScheduleTextRule,
 ): string {
   return `${displayId} · ${scheduleSummary(schedule)}`;
 }
-
-/** The tail of a run line in the schedule zone: `6:00 AM`. */
 function zoneTimeText(instant: Date, timeZone: string): string {
   const parts = new Intl.DateTimeFormat('en-US', {
     timeZone,
@@ -309,13 +255,10 @@ function zoneTimeText(instant: Date, timeZone: string): string {
     minute: '2-digit',
     hour12: true,
   }).formatToParts(instant);
-  const hour = parts.find((part) => part.type === 'hour')?.value ?? '';
-  const minute = parts.find((part) => part.type === 'minute')?.value ?? '00';
-  const period = parts.find((part) => part.type === 'dayPeriod')?.value ?? '';
-  return `${hour}:${minute} ${period}`;
+  const value = (type: string) =>
+    parts.find((part) => part.type === type)?.value ?? '';
+  return `${value('hour')}:${value('minute') || '00'} ${value('dayPeriod')}`;
 }
-
-/** `Fri, Jan 8, 2027 · 6:00 AM` in the schedule zone. */
 export function formatRunLine(iso: string, timeZone: string): string {
   const instant = new Date(iso);
   const parts = new Intl.DateTimeFormat('en-US', {
@@ -331,8 +274,6 @@ export function formatRunLine(iso: string, timeZone: string): string {
     'day',
   )}, ${value('year')} · ${zoneTimeText(instant, timeZone)}`;
 }
-
-/** The stored rule fields of a form state or a schedule, ready for the shared rule module. */
 export function resolveScheduleRule(
   rule: ScheduleTextRule,
 ): ResolvedJobScheduleBody {
@@ -359,8 +300,6 @@ export function resolveScheduleRule(
       : {}),
   };
 }
-
-/** The next `count` runs of one rule after `from`, from the shared rule module. */
 export function scheduleNextRuns(
   rule: ScheduleTextRule,
   from: Date,
@@ -368,47 +307,20 @@ export function scheduleNextRuns(
 ): string[] {
   return nextRuns(resolveScheduleRule(rule), from, count);
 }
-
-/** The run lines of the summary box, in the schedule zone. */
-export function scheduleRunLines(
-  rule: ScheduleTextRule,
-  from: Date,
-  count = 3,
-): string[] {
-  return scheduleNextRuns(rule, from, count).map((iso) =>
-    formatRunLine(iso, rule.timeZone),
-  );
-}
-
 function daysInMonth(year: number, month: number): number {
   return new Date(Date.UTC(year, month, 0)).getUTCDate();
 }
-
-/** The UI weekday of a civil month's day: Sunday 0 to Saturday 6. */
-function firstUiWeekday(year: number, month: number): number {
-  return new Date(Date.UTC(year, month - 1, 1)).getUTCDay();
-}
-
-/** Whether a civil month holds the nth occurrence of a weekday. */
 export function monthHasWeekday(
   year: number,
   month: number,
   position: '1' | '2' | '3' | '4' | '5',
   isoWeekday: number,
 ): boolean {
-  if (position === '5') {
-    const first = firstUiWeekday(year, month);
-    const target = isoWeekday % 7;
-    const date = 1 + ((target - first + 7) % 7) + 28;
-    return date <= daysInMonth(year, month);
-  }
-  return true;
+  if (position !== '5') return true;
+  const first = new Date(Date.UTC(year, month - 1, 1)).getUTCDay();
+  const date = 1 + (((isoWeekday % 7) - first + 7) % 7) + 28;
+  return date <= daysInMonth(year, month);
 }
-
-/**
- * The skipped months of a 5th-weekday rule: each month from the start date through the third
- * listed run that has no 5th occurrence of the weekday.
- */
 export function skippedFifthMonths(
   rule: ScheduleTextRule,
   from: Date,
@@ -452,8 +364,6 @@ export function skippedFifthMonths(
   }
   return months;
 }
-
-/** The skip note of a 5th-weekday rule, or an empty string for every other rule. */
 export function scheduleSkipNote(
   rule: ScheduleTextRule,
   from: Date,
@@ -471,14 +381,11 @@ export function scheduleSkipNote(
   const list = skipped.length ? ` Skipped months: ${skipped.join(', ')}.` : '';
   return `A month without a 5th ${day} has no run.${list}`;
 }
-
 function cleanBody<T extends object>(value: T): T {
   return Object.fromEntries(
     Object.entries(value).filter(([, item]) => item !== undefined),
   ) as T;
 }
-
-/** The form state of an 11a body. Unused fields take their first valid value. */
 export function formStateFromBody(body: JobScheduleBody): ScheduleFormState {
   let repeats: ScheduleRepeats;
   if (body.frequency === 'daily') repeats = 'daily';
@@ -498,8 +405,6 @@ export function formStateFromBody(body: JobScheduleBody): ScheduleFormState {
     endDate: body.endDate ?? null,
   };
 }
-
-/** The field errors of a form state. Each error is the text under its field. */
 export function scheduleFormErrors(
   state: ScheduleFormState,
 ): ScheduleFormErrors {
@@ -532,11 +437,8 @@ export function scheduleFormErrors(
   }
   return errors;
 }
-
-/** The 11a body of a form state, or null while any field has an error. */
 export function bodyFromForm(state: ScheduleFormState): JobScheduleBody | null {
-  const errors = scheduleFormErrors(state);
-  if (Object.keys(errors).length > 0) return null;
+  if (Object.keys(scheduleFormErrors(state)).length > 0) return null;
   const common = {
     runTime: state.runTime,
     timeZone: state.timeZone,

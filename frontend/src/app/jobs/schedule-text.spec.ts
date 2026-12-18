@@ -13,7 +13,6 @@ import {
   scheduleFormErrors,
   scheduleNextRuns,
   scheduleReceiptLine,
-  scheduleRunLines,
   scheduleSkipNote,
   scheduleSummary,
   timeZoneOptions,
@@ -258,12 +257,11 @@ describe('schedule text', () => {
       expect(scheduleNextRuns(rule, NOW, 3), card.name).toEqual(
         nextRuns(card.rule, NOW, 3),
       );
-      expect(scheduleRunLines(rule, NOW, 3), card.name).toEqual(card.runs);
-      expect(scheduleRunLines(rule, NOW, 3), card.name).toEqual(
-        nextRuns(card.rule, NOW, 3).map((iso) =>
-          formatRunLine(iso, card.rule.timeZone),
-        ),
-      );
+      const runs = nextRuns(card.rule, NOW, 3);
+      expect(
+        runs.map((iso) => formatRunLine(iso, card.rule.timeZone)),
+        card.name,
+      ).toEqual(card.runs);
       expect(scheduleSkipNote(rule, NOW, 3), card.name).toBe(card.skip ?? '');
     }
   });

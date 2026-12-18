@@ -36,7 +36,6 @@ const submittedConfirmationSchema = z.strictObject({
   source: z.enum(['selection', 'grid', 'device']).optional(),
   /** The person who confirmed. A late answer settles only under this principal (B5). */
   submittedBy: z.uuid().optional(),
-  /** The schedule body of a scheduled update confirmation (slice 11c2, slice 12a). */
   schedule: jobScheduleBodySchema.optional(),
   entries: z
     .array(

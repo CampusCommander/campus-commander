@@ -12,32 +12,18 @@ import {
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
 
-/**
- * The customer default time zone of design 12 Q5 and slice 12a scope item 3.
- *
- * One read of `GET api/customer/time-zone` runs per session. The store resets on a sign-in of
- * another person, so a late answer of the earlier person never sets the next person's default.
- * A failed read leaves the default null, and the form then starts from the browser zone.
- */
+/** One read of `GET api/customer/time-zone` runs per session and resets on another person. */
 @Injectable({ providedIn: 'root' })
 export class TimeZoneStore {
   private readonly auth = inject(AuthStore);
-  /** Tests replace the browser zone. */
   browserZone: () => string = () =>
     Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-
-  /** The answer of the one read: the effective default, or null. */
   readonly state = signal<CustomerTimeZoneState | null>(null);
-  /** The one read has settled, one way or another. */
   readonly loaded = signal(false);
   readonly loading = signal(false);
-  /** The read failed or answered a shape that the client cannot read. */
   readonly failed = signal(false);
-  /** The saved or built-in organization default, or null when no read answered it. */
   readonly defaultZone = computed(() => this.state()?.timeZone ?? null);
-  /** True while the install holds no saved row and answers America/New_York. */
   readonly isDefault = computed(() => this.state()?.isDefault ?? false);
-
   private epoch = 0;
   private identity: string | null = null;
   private attempted = false;
@@ -54,7 +40,6 @@ export class TimeZoneStore {
     });
   }
 
-  /** One read per session. A second call waits for or returns the first read. */
   ensureLoaded(): Promise<void> {
     if (this.pending) return this.pending;
     if (this.attempted) return Promise.resolve();

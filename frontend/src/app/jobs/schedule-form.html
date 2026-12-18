@@ -1,20 +1,18 @@
 @if (intro()) {
 <p class="intro">{{ intro() }}</p>
 }
-
 <div class="schedule-form">
   <mat-form-field appearance="outline" subscriptSizing="dynamic">
     <mat-label>Repeats</mat-label>
     <mat-select
       [value]="repeats()"
-      (selectionChange)="setRepeats($event.value)"
+      (selectionChange)="repeats.set($event.value)"
     >
       @for (option of repeatOptions; track option.value) {
       <mat-option [value]="option.value">{{ option.label }}</mat-option>
       }
     </mat-select>
   </mat-form-field>
-
   @switch (repeats()) { @case ('weekly') {
   <div class="row every-row">
     <mat-form-field appearance="outline" subscriptSizing="dynamic">
@@ -27,7 +25,7 @@
         inputmode="numeric"
         [value]="intervalText()"
         [attr.aria-invalid]="errors().weekInterval ? 'true' : null"
-        (input)="setInterval($any($event.target).value)"
+        (input)="intervalText.set($any($event.target).value)"
       />
       <span matSuffix class="unit">{{ intervalUnit() }}</span>
       @if (errors().weekInterval; as message) {
@@ -35,7 +33,6 @@
       }
     </mat-form-field>
   </div>
-
   <p class="sub-label" [id]="daysLabelId">On these days</p>
   <div
     class="days"
@@ -71,7 +68,7 @@
       <mat-label>Which</mat-label>
       <mat-select
         [value]="monthPosition()"
-        (selectionChange)="setPosition($event.value)"
+        (selectionChange)="monthPosition.set($event.value)"
       >
         @for (option of positionOptions; track option.value) {
         <mat-option [value]="option.value">{{ option.label }}</mat-option>
@@ -82,7 +79,7 @@
       <mat-label>Day</mat-label>
       <mat-select
         [value]="monthWeekday()"
-        (selectionChange)="setMonthWeekday($event.value)"
+        (selectionChange)="monthWeekday.set($event.value)"
       >
         @for (day of weekdaysList; track day.iso) {
         <mat-option [value]="day.iso">{{ day.long }}</mat-option>
@@ -91,7 +88,6 @@
     </mat-form-field>
   </div>
   } }
-
   <div class="row time-row">
     <mat-form-field appearance="outline" subscriptSizing="dynamic">
       <mat-label>Time</mat-label>
@@ -112,7 +108,6 @@
       <mat-hint class="field-error">{{ message }}</mat-hint>
       }
     </mat-form-field>
-
     <app-time-zone-field
       class="zone-field"
       [value]="timeZone()"
@@ -120,7 +115,6 @@
       (valueChange)="chooseZone($event)"
     />
   </div>
-
   <div class="row two-col">
     <mat-form-field appearance="outline" subscriptSizing="dynamic">
       <mat-label>Start date</mat-label>
@@ -130,8 +124,8 @@
         matInput
         [matDatepicker]="startPicker"
         [value]="startDateValue()"
-        (dateChange)="startChosen($event.value)"
-        (input)="startText(startPickerInput, startDateInput)"
+        (dateChange)="dateChosen('start', $event.value)"
+        (input)="readDateText('start', startPickerInput, startDateInput)"
         [attr.aria-invalid]="errors().startDate ? 'true' : null"
       />
       <mat-datepicker-toggle
@@ -143,7 +137,6 @@
       <mat-hint class="field-error">{{ message }}</mat-hint>
       }
     </mat-form-field>
-
     @if (!hideEnd()) {
     <mat-form-field
       appearance="outline"
@@ -158,8 +151,8 @@
         placeholder="No end date"
         [matDatepicker]="endPicker"
         [value]="endDateValue()"
-        (dateChange)="endChosen($event.value)"
-        (input)="endText(endPickerInput, endDateInput)"
+        (dateChange)="dateChosen('end', $event.value)"
+        (input)="readDateText('end', endPickerInput, endDateInput)"
         [attr.aria-invalid]="errors().endDate ? 'true' : null"
       />
       <mat-datepicker-toggle
@@ -175,7 +168,6 @@
     </mat-form-field>
     }
   </div>
-
   @if (textRule(); as rule) {
   <div class="sched-summary" role="status">
     <div class="sum">

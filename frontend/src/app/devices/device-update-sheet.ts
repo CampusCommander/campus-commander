@@ -675,7 +675,6 @@ export class DeviceUpdateSheet {
       (this.preview()?.eligible ?? 0) > 0 &&
       (!this.showSchedule() || this.scheduleBody() !== null),
   );
-  /** The When to run choice of the Confirm step (slice 12a). */
   protected readonly when = signal<WhenChoice>('now');
   protected readonly scheduleState = signal<ScheduleFormState | null>(null);
   protected readonly scheduleBody = signal<JobScheduleBody | null>(null);
@@ -686,7 +685,6 @@ export class DeviceUpdateSheet {
   protected readonly createBusyLabel = computed(() =>
     this.showSchedule() ? 'Creating the schedule…' : 'Creating update job…',
   );
-  /** The approved count of the preview, for the run note of a schedule. */
   protected readonly scheduleRunNote = computed(() => {
     const count = this.preview()?.eligible ?? 0;
     return `Each run checks these ${count.toLocaleString('en-US')} ${

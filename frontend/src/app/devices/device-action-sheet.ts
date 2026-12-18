@@ -199,7 +199,6 @@ export class DeviceActionSheet {
   private readonly width = signal(globalThis.innerWidth ?? 1024);
   private readonly resize = () => this.width.set(globalThis.innerWidth);
   protected readonly step = signal<ActionSheetStep>('choose');
-  /** The When to run choice of a Reboot confirmation (slice 12a). */
   protected readonly when = signal<WhenChoice>('now');
   protected readonly scheduleState = signal<ScheduleFormState | null>(null);
   protected readonly scheduleBody = signal<JobScheduleBody | null>(null);
@@ -427,15 +426,12 @@ export class DeviceActionSheet {
       ? confirmationButton(action, preview.eligible)
       : 'Send';
   });
-  /** Only a Reboot confirmation of Send command can repeat (build ruling 2). */
   protected readonly repeatable = computed(
     () => this.family() === 'command' && this.selected() === 'reboot',
   );
-  /** True while the Reboot confirmation owns the schedule choice. */
   protected readonly showSchedule = computed(
     () => this.repeatable() && this.when() === 'schedule',
   );
-  /** The approved count of the preview, for the run note of a schedule. */
   protected readonly scheduleRunNote = computed(() => {
     const count = this.preview()?.eligible ?? 0;
     return `Each run checks these ${count.toLocaleString('en-US')} ${

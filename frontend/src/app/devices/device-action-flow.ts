@@ -175,7 +175,6 @@ export class DeviceActionFlow {
           acknowledged: true,
           // An action without a phrase requires an absent field (section 1).
           ...(typedPhrase === undefined ? {} : { typedPhrase }),
-          // Absent means run now (slice 11c2).
           ...(schedule === undefined ? {} : { schedule }),
         },
       );

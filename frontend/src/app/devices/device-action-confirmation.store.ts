@@ -22,7 +22,6 @@ const submittedActionSchema = z.strictObject({
   manifestDigest: z.string().regex(/^[a-f0-9]{64}$/),
   /** The trimmed phrase of an action that requires one (D7). */
   typedPhrase: z.string().max(64).optional(),
-  /** The schedule body of a Reboot confirmation (slice 11c2, slice 12a). Absent means run now. */
   schedule: jobScheduleBodySchema.optional(),
 });
 export type SubmittedActionConfirmation = z.infer<typeof submittedActionSchema>;

@@ -990,7 +990,6 @@ export class DeviceUpdateFlow {
     const request: DeviceUpdateConfirmRequest = {
       manifestDigest,
       acknowledged: true,
-      // Absent means run now (slice 11c2).
       ...(schedule === undefined ? {} : { schedule }),
     };
     try {

@@ -88,11 +88,6 @@ function timeText(date: Date | null | undefined): string {
   return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-/**
- * The one job schedule form of slice 12a (mockup 2026-12-13, screen 02). It computes its
- * summary and its next runs through the shared rule module of 11c, and it reports its 11a
- * body or null while a field is invalid.
- */
 @Component({
   selector: 'app-schedule-form',
   templateUrl: './schedule-form.html',
@@ -109,17 +104,11 @@ function timeText(date: Date | null | undefined): string {
   providers: [provideNativeDateAdapter(SCHEDULE_DATE_FORMATS)],
 })
 export class ScheduleForm implements OnInit {
-  /** True hides the End date field, as the sync schedules do. */
   readonly hideEnd = input(false);
-  /** The line above the fields. */
   readonly intro = input('');
-  /** A saved form state, so a remount keeps the values of the open sheet. */
   readonly initial = input<ScheduleFormState | null>(null);
-  /** Tests inject a fixed clock. */
   readonly now = input<Date | null>(null);
-  /** The 11a body, or null while a field is invalid. */
   readonly bodyChange = output<JobScheduleBody | null>();
-  /** The current form state, for a parent that remounts the form. */
   readonly stateChange = output<ScheduleFormState>();
 
   private readonly timeZones = inject(TimeZoneStore);
@@ -170,7 +159,6 @@ export class ScheduleForm implements OnInit {
     return bodyFromForm(this.state());
   });
 
-  /** The body with its zone resolved, for the summary and the next runs. */
   protected readonly textRule = computed(() => {
     const body = this.body();
     if (!body) return null;
@@ -204,7 +192,6 @@ export class ScheduleForm implements OnInit {
   protected readonly intervalUnit = computed(() =>
     Number(this.intervalText()) === 1 ? 'week' : 'weeks',
   );
-
   protected readonly startDateValue = computed(() =>
     dateFromText(this.startDate()),
   );
@@ -214,7 +201,6 @@ export class ScheduleForm implements OnInit {
   });
   protected readonly timeValue = computed(() => timeDate(this.runTime()));
 
-  /** The hint names the city and the source of the zone. */
   protected readonly zoneHint = computed(() => {
     const zone = this.timeZone();
     if (!zone) return '';
@@ -233,7 +219,6 @@ export class ScheduleForm implements OnInit {
   });
 
   constructor() {
-    // The read can settle after the form opens. An untouched zone follows the default.
     effect(() => {
       const defaultZone = this.timeZones.defaultZone();
       if (!this.ready()) return;
@@ -285,14 +270,6 @@ export class ScheduleForm implements OnInit {
     void this.timeZones.ensureLoaded();
   }
 
-  protected setRepeats(value: ScheduleRepeats): void {
-    this.repeats.set(value);
-  }
-
-  protected setInterval(value: string): void {
-    this.intervalText.set(value);
-  }
-
   protected toggleDay(iso: number): void {
     this.weekdays.update((days) =>
       days.includes(iso)
@@ -301,17 +278,8 @@ export class ScheduleForm implements OnInit {
     );
   }
 
-  protected setPosition(value: SchedulePosition): void {
-    this.monthPosition.set(value);
-  }
-
-  protected setMonthWeekday(value: number): void {
-    this.monthWeekday.set(value);
-  }
-
   protected setTime(value: Date | null): void {
-    const text = timeText(value);
-    this.runTime.set(text);
+    this.runTime.set(timeText(value));
   }
 
   protected chooseZone(zone: string): void {
@@ -319,24 +287,10 @@ export class ScheduleForm implements OnInit {
     this.timeZone.set(zone);
   }
 
-  protected startText(
-    picker: MatDatepickerInput<Date>,
-    input: HTMLInputElement,
-  ): void {
-    this.readDateText(picker, input, 'start');
-  }
-
-  protected endText(
-    picker: MatDatepickerInput<Date>,
-    input: HTMLInputElement,
-  ): void {
-    this.readDateText(picker, input, 'end');
-  }
-
-  private readDateText(
-    picker: MatDatepickerInput<Date>,
-    input: HTMLInputElement,
+  protected readDateText(
     kind: 'start' | 'end',
+    picker: MatDatepickerInput<Date>,
+    input: HTMLInputElement,
   ): void {
     const text = input.value.trim();
     const date = picker.value;
@@ -351,28 +305,18 @@ export class ScheduleForm implements OnInit {
       } else {
         this.startDateInvalid.set(true);
       }
+    } else if (text === '') {
+      this.endDate.set(null);
+      this.endDateInvalid.set(false);
+    } else if (valid) {
+      this.endDate.set(localDateText(date));
+      this.endDateInvalid.set(false);
     } else {
-      if (text === '') {
-        this.endDate.set(null);
-        this.endDateInvalid.set(false);
-      } else if (valid) {
-        this.endDate.set(localDateText(date));
-        this.endDateInvalid.set(false);
-      } else {
-        this.endDateInvalid.set(true);
-      }
+      this.endDateInvalid.set(true);
     }
   }
 
-  protected startChosen(value: Date | null): void {
-    this.dateChosen(value, 'start');
-  }
-
-  protected endChosen(value: Date | null): void {
-    this.dateChosen(value, 'end');
-  }
-
-  private dateChosen(value: Date | null, kind: 'start' | 'end'): void {
+  protected dateChosen(kind: 'start' | 'end', value: Date | null): void {
     if (!value || Number.isNaN(value.getTime())) return;
     if (kind === 'start') {
       this.startDate.set(localDateText(value));

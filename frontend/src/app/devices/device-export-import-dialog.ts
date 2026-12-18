@@ -221,14 +221,12 @@ const thousands = (value: number) => value.toLocaleString('en-US');
 export class DeviceExportImportDialog {
   protected readonly store = inject(DeviceExportImportStore);
   private readonly router = inject(Router);
-  /** The When to run choice of the configure step (slice 12a). */
   protected readonly when = signal<WhenChoice>('now');
   protected readonly scheduleState = signal<ScheduleFormState | null>(null);
   protected readonly scheduleBody = signal<JobScheduleBody | null>(null);
   private lastOpen = false;
   private lastStep: DeviceExportDialogStep | null = null;
   constructor() {
-    // A fresh configure step starts from Run now, as the built flow does.
     effect(() => {
       const open = this.store.open();
       const step = this.store.step();
@@ -322,12 +320,10 @@ export class DeviceExportImportDialog {
       return IMPORT_TITLE;
     return this.store.purpose() === 'report' ? REPORT_TITLE : EXPORT_TITLE;
   });
-  /** The "<SCH-NNN> · <summary>" line of a created schedule (slice 12a). */
   protected readonly scheduleReceiptLine = computed(() => {
     const schedule = this.store.scheduleReceipt();
     return schedule ? scheduleReceiptLine(schedule) : '';
   });
-  /** The run note of a scheduled export (slice 12a, screen 13). */
   protected readonly scheduleRunNote = computed(() =>
     exportScheduleRunNote(this.store.count()),
   );
@@ -398,7 +394,6 @@ export class DeviceExportImportDialog {
       ? CREATE_REPORT_LABEL
       : exportActionLabel(this.store.count());
   });
-  /** The busy label of the primary action, by the choice. */
   protected readonly busyLabel = computed(() => {
     if (this.when() === 'schedule') return 'Creating the schedule…';
     return 'Starting the export…';
@@ -1006,7 +1001,6 @@ export class DeviceExportImportDialog {
     this.closed.emit();
   }
 
-  /** The View job of a schedule receipt opens the job page. */
   protected viewScheduleJob(): void {
     const displayId = this.store.scheduleReceipt()?.job.displayId;
     if (!displayId) return;

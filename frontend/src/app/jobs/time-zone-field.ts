@@ -14,11 +14,6 @@ import { timeZoneOptions, type TimeZoneOption } from './schedule-text';
 
 let nextId = 0;
 
-/**
- * The time zone field of slice 12a (mockup 2026-12-13, screen 09). It shows the generic zone
- * name and searches by zone name, city, or ID. `jschedui-c` reuses it in Customer settings, so
- * the hint is an input.
- */
 @Component({
   selector: 'app-time-zone-field',
   templateUrl: './time-zone-field.html',
@@ -27,13 +22,9 @@ let nextId = 0;
   imports: [MatFormFieldModule, MatInputModule],
 })
 export class TimeZoneField {
-  /** The field label. */
   readonly label = input('Time zone');
-  /** The selected zone ID. */
   readonly value = input('');
-  /** The hint under the field. */
   readonly hint = input('');
-  /** Tests replace the reference clock that sets the offsets. */
   readonly at = input<Date | null>(null);
   readonly valueChange = output<string>();
 
@@ -41,7 +32,6 @@ export class TimeZoneField {
   private readonly openedAt = new Date();
   protected readonly listId = `${this.identifier}-list`;
   protected readonly hintId = `${this.identifier}-hint`;
-
   protected readonly open = signal(false);
   protected readonly query = signal('');
   protected readonly active = signal(0);
@@ -49,6 +39,7 @@ export class TimeZoneField {
   protected readonly options = computed<TimeZoneOption[]>(() =>
     timeZoneOptions(this.at() ?? this.openedAt),
   );
+
   protected readonly matches = computed<TimeZoneOption[]>(() => {
     const query = this.query().trim().toLowerCase();
     if (!query) return this.options();
@@ -57,10 +48,10 @@ export class TimeZoneField {
       tokens.every((token) => option.search.includes(token)),
     );
   });
+
   protected readonly selected = computed(
     () => this.options().find((option) => option.id === this.value()) ?? null,
   );
-  /** Closed shows the generic zone name; open shows the search text. */
   protected readonly inputText = computed(() =>
     this.open() ? this.query() : (this.selected()?.name ?? this.value()),
   );
@@ -72,13 +63,11 @@ export class TimeZoneField {
   });
 
   constructor() {
-    // The keyboard moves the active option; it stays inside the scrollable list.
     effect(() => {
       const id = this.activeId();
       untracked(() => {
         if (!id || typeof document === 'undefined') return;
-        const item = document.getElementById(id);
-        item?.scrollIntoView?.({ block: 'nearest' });
+        document.getElementById(id)?.scrollIntoView?.({ block: 'nearest' });
       });
     });
   }
@@ -140,7 +129,6 @@ export class TimeZoneField {
     this.active.set(index);
   }
 
-  /** The parts of one label with the matched query segments marked. */
   protected highlight(text: string): { text: string; match: boolean }[] {
     const query = this.query().trim();
     if (!query) return [{ text, match: false }];
