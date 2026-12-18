@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import esbuild from 'esbuild';
 import { randomUUID } from 'node:crypto';
+import { userQuerySchema } from '@campus/application-contracts';
 import { createJobFileStore, jobConfigPath } from '@campus/job-files';
 
 registerHooks({
@@ -34,7 +35,6 @@ registerHooks({
 
 const { UsersService } = await import('./users.service.ts');
 const { userDescriptor } = await import('./user-query.ts');
-const { userQuerySchema } = await import('@campus/application-contracts');
 
 const customer = 'C0123456';
 const actor = ['11111111-1111-4111-8111-111111111111', 3];
