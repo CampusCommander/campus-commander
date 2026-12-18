@@ -417,6 +417,9 @@ export async function qualifyDeviceWriteJobs({
       return false;
     };
 
+    const pidOf = async (client) =>
+      (await client.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+
     // A bounded version of waitsFor, for a probe whose wait must not outlast a short lease.
     const waitsBriefly = async (blockedPid, holderPid) => {
       for (let round = 0; round < 80; round += 1) {
@@ -445,8 +448,23 @@ export async function qualifyDeviceWriteJobs({
       async () => {
         const write = await makeJob({ devices: ['a1'], status: 'completed' });
         await migrator.query(
-          "UPDATE cc.jobs SET finished_at=finished_at-interval '8 days' WHERE job_id=$1",
+          "UPDATE cc.jobs SET finished_at=clock_timestamp()-interval '8 days' WHERE job_id=$1",
           [write.jobId],
+        );
+        const agedWrite = await adminRow(
+          `SELECT status,finished_at,finished_at<clock_timestamp()-interval '7 days' AS aged
+            FROM cc.jobs WHERE job_id=$1`,
+          [write.jobId],
+        );
+        assert.equal(agedWrite.status, 'completed');
+        assert.ok(
+          agedWrite.finished_at instanceof Date,
+          'The write job has a finish time.',
+        );
+        assert.equal(
+          agedWrite.aged,
+          true,
+          'The write job finished more than seven days ago.',
         );
         const refresh = randomUUID();
         await result(
@@ -468,6 +486,21 @@ export async function qualifyDeviceWriteJobs({
         await migrator.query(
           "UPDATE cc.jobs SET status='completed',finished_at=clock_timestamp()-interval '8 days' WHERE job_id=$1",
           [refresh],
+        );
+        const agedRefresh = await adminRow(
+          `SELECT status,finished_at,finished_at<clock_timestamp()-interval '7 days' AS aged
+            FROM cc.jobs WHERE job_id=$1`,
+          [refresh],
+        );
+        assert.equal(agedRefresh.status, 'completed');
+        assert.ok(
+          agedRefresh.finished_at instanceof Date,
+          'The refresh job has a finish time.',
+        );
+        assert.equal(
+          agedRefresh.aged,
+          true,
+          'The refresh job finished more than seven days ago.',
         );
         const previewId = randomUUID();
         await admin(
@@ -647,8 +680,10 @@ export async function qualifyDeviceWriteJobs({
       },
     );
 
+    // The fixture seeds the accepted Asset tag, its stamp, and its overlay with SQL. This case
+    // measures the list rule of cc.upsert_devices against that accepted write.
     await check(
-      'an Asset tag write publishes the tag, its stamp, and its overlay, and a lagged list keeps it',
+      'an accepted Asset tag write keeps its tag, stamp, and overlay through a lagged list',
       async () => {
         const listed = new Date(Date.now() - 60 * 60 * 1000);
         await upsert(
@@ -1317,7 +1352,122 @@ export async function qualifyDeviceWriteJobs({
       },
     );
 
-    // Section 5.8: a lock-contended observation waits for the publication and then sees its overlay.
+    // Section 5.8: a lock-contended observation waits for the settlement and then sees its overlay.
+    await check(
+      'a list blocked behind a settlement keeps the accepted value and its overlay',
+      async () => {
+        await upsert(
+          [device('n1', { annotatedLocation: 'Old' })],
+          new Date(Date.now() - 60 * 60 * 1000),
+        );
+        const job = await makeJob({ devices: ['n1'] });
+        const settledAt = new Date();
+        const writer = await connect('cc-migrator', 'cc-app');
+        const lister = await connect('cc-app', 'cc-app');
+        let pending = null;
+        try {
+          const writerPid = await pidOf(writer);
+          const listerPid = await pidOf(lister);
+          await writer.query('BEGIN');
+          await writer.query(
+            `UPDATE cc.devices SET annotated_location='Room 12',annotated_location_observed_at=$2
+              WHERE customer_id=$1 AND device_id='n1'`,
+            [customer, settledAt],
+          );
+          await writer.query(
+            `INSERT INTO cc.device_write_overlays(customer_id,device_id,field,value,observed_at,source,job_id,expires_at)
+              VALUES($1,'n1','annotatedLocation','Room 12',$2::timestamptz,'write-response',$3,$2::timestamptz+interval '36 hours')`,
+            [customer, settledAt, job.jobId],
+          );
+          pending = lister.query(
+            'SELECT cc.upsert_devices($1,$2,$3,$4) AS result',
+            [
+              customer,
+              JSON.stringify([device('n1', { annotatedLocation: 'Old' })]),
+              new Date(),
+              'list',
+            ],
+          );
+          pending.catch(() => undefined);
+          assert.equal(
+            await waitsFor(listerPid, writerPid),
+            true,
+            'The list waits for the settlement.',
+          );
+          await writer.query('COMMIT');
+          await pending;
+          assert.equal((await deviceRow('n1')).annotated_location, 'Room 12');
+          assert.equal((await overlay('n1')).value, 'Room 12');
+        } finally {
+          await writer.query('ROLLBACK').catch(() => undefined);
+          if (pending) await pending.catch(() => undefined);
+          await Promise.allSettled([writer.end(), lister.end()]);
+        }
+      },
+    );
+
+    await check(
+      'a read blocked behind a settlement applies its newer stamp to the row and the overlay',
+      async () => {
+        await upsert(
+          [device('n2', { annotatedLocation: 'Old' })],
+          new Date(Date.now() - 60 * 60 * 1000),
+        );
+        const job = await makeJob({ devices: ['n2'] });
+        const settledAt = new Date();
+        const readAt = new Date(settledAt.getTime() + 5000);
+        const writer = await connect('cc-migrator', 'cc-app');
+        const readSession = await connect('cc-app', 'cc-app');
+        let pending = null;
+        try {
+          const writerPid = await pidOf(writer);
+          const readerPid = await pidOf(readSession);
+          await writer.query('BEGIN');
+          await writer.query(
+            `UPDATE cc.devices SET annotated_location='Room 12',annotated_location_observed_at=$2
+              WHERE customer_id=$1 AND device_id='n2'`,
+            [customer, settledAt],
+          );
+          await writer.query(
+            `INSERT INTO cc.device_write_overlays(customer_id,device_id,field,value,observed_at,source,job_id,expires_at)
+              VALUES($1,'n2','annotatedLocation','Room 12',$2::timestamptz,'write-response',$3,$2::timestamptz+interval '36 hours')`,
+            [customer, settledAt, job.jobId],
+          );
+          pending = readSession.query(
+            'SELECT cc.upsert_devices($1,$2,$3,$4) AS result',
+            [
+              customer,
+              JSON.stringify([device('n2', { annotatedLocation: 'Room 9' })]),
+              readAt,
+              'read',
+            ],
+          );
+          pending.catch(() => undefined);
+          assert.equal(
+            await waitsFor(readerPid, writerPid),
+            true,
+            'The read waits for the settlement.',
+          );
+          await writer.query('COMMIT');
+          await pending;
+          const row = await deviceRow('n2');
+          assert.equal(row.annotated_location, 'Room 9');
+          assert.equal(
+            row.annotated_location_observed_at.getTime(),
+            readAt.getTime(),
+          );
+          const written = await overlay('n2');
+          assert.equal(written.value, 'Room 9');
+          assert.equal(written.source, 'refresh-read');
+          assert.equal(written.observed_at.getTime(), readAt.getTime());
+        } finally {
+          await writer.query('ROLLBACK').catch(() => undefined);
+          if (pending) await pending.catch(() => undefined);
+          await Promise.allSettled([writer.end(), readSession.end()]);
+        }
+      },
+    );
+
     await check(
       'a failure names its requester and the projection hides another principal failure',
       async () => {
@@ -1503,9 +1653,6 @@ export async function qualifyDeviceWriteJobs({
     );
 
     // Shared locks and probes for the retained checks.
-
-    const pidOf = async (client) =>
-      (await client.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
 
     const heldDevice = (deviceId) => [
       'SELECT 1 FROM cc.devices WHERE customer_id=$1 AND device_id=$2 FOR UPDATE',
