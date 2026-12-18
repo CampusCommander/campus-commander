@@ -9,7 +9,8 @@ import {
 
 // The route switch over the production controller and a real PostgreSQL. Each check inserts its
 // own typeless job and calls the production `JobsController`. A typeless job holds no execution
-// reads, so every route answers through `Jobs`. No check calls Google.
+// reads, so every read answers through `Jobs`; its cancel answers `job-not-found`. No check
+// calls Google.
 
 const workspace = resolve(import.meta.dirname, '../..');
 const load = (path) => import(pathToFileURL(resolve(workspace, path)).href);
@@ -206,7 +207,7 @@ export async function qualifyJobRouteSwitch({ runtime, migrator }) {
     );
 
     await check(
-      'the cancel route cancels a typeless category job through Jobs and repeats the answer',
+      'the cancel route answers job-not-found for a typeless category job and leaves it unchanged',
       async () => {
         await clean();
         const job = await makeJob({
@@ -217,17 +218,20 @@ export async function qualifyJobRouteSwitch({ runtime, migrator }) {
           status: 'accepted',
         });
 
-        const first = await controller.cancel(request, job.display, {});
-        assert.equal(first.status, 'cancelled');
-        assert.equal(first.displayId, job.display);
-        const second = await controller.cancel(request, job.display, {});
-        assert.equal(second.status, 'cancelled');
+        await assert.rejects(
+          () => controller.cancel(request, job.display, {}),
+          (error) => {
+            assert.equal(error.getStatus(), 404);
+            assert.equal(error.getResponse().reason, 'job-not-found');
+            return true;
+          },
+        );
         assert.equal(
           await count(
             'SELECT count(*)::int AS count FROM cc.jobs WHERE job_id=$1 AND cancel_requested_at IS NOT NULL',
             [job.jobId],
           ),
-          1,
+          0,
         );
       },
     );
