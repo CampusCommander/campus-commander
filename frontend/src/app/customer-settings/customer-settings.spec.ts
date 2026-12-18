@@ -2,7 +2,12 @@ import { provideRouter } from '@angular/router';
 import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
+import {
+  grantsForPreset,
+  type CustomerTimeZoneState,
+} from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
+import { TimeZoneStore } from '../jobs/time-zone.store';
 import { CustomerStore } from './customer.store';
 import { CustomerSettingsPage } from './customer-settings';
 
@@ -164,3 +169,203 @@ it.each([201, 400])(
     sessionStorage.clear();
   },
 );
+
+const platformGrants = grantsForPreset('platform-administrator', {
+  kind: 'platform',
+});
+const districtGrants = grantsForPreset('district-administrator', {
+  kind: 'district',
+  customerId: customer.customerId,
+});
+
+const zoneState = (
+  overrides: Partial<CustomerTimeZoneState> = {},
+): CustomerTimeZoneState => ({
+  customerId: customer.customerId,
+  timeZone: 'America/New_York',
+  isDefault: false,
+  revision: 1,
+  lastRequestId: null,
+  savedAt: '2026-12-13T15:00:00.000Z',
+  ...overrides,
+});
+
+async function renderPage(
+  grants: typeof identity.grants | typeof platformGrants,
+  zone: CustomerTimeZoneState | null,
+  options: { failed?: boolean; loading?: boolean; loaded?: boolean } = {},
+) {
+  const state = signal<CustomerTimeZoneState | null>(zone);
+  const timeZones = {
+    state,
+    loading: signal(options.loading ?? false),
+    loaded: signal(options.loaded ?? true),
+    failed: signal(options.failed ?? false),
+    defaultZone: () => state()?.timeZone ?? null,
+    isDefault: () => state()?.isDefault ?? true,
+    ensureLoaded: vi.fn(async () => undefined),
+    refresh: vi.fn(async () => undefined),
+  };
+  await TestBed.configureTestingModule({
+    imports: [CustomerSettingsPage],
+    providers: [
+      provideRouter([]),
+      {
+        provide: AuthStore,
+        useValue: {
+          request: vi.fn(),
+          interrupted: signal(false),
+          session: signal({
+            identity: { ...identity, grants },
+            csrfToken: 'csrf',
+          }),
+          can: vi.fn(() => true),
+        },
+      },
+      {
+        provide: CustomerStore,
+        useValue: {
+          customer: signal(customer),
+          loaded: signal(true),
+          loading: signal(false),
+          stale: signal(false),
+          error: signal(''),
+          readable: () => true,
+          refresh: vi.fn(),
+        },
+      },
+      { provide: TimeZoneStore, useValue: timeZones },
+    ],
+  }).compileComponents();
+  const fixture = TestBed.createComponent(CustomerSettingsPage);
+  fixture.detectChanges();
+  TestBed.tick();
+  fixture.detectChanges();
+  return {
+    fixture,
+    element: fixture.nativeElement as HTMLElement,
+    timeZones,
+  };
+}
+
+const buttonNamed = (element: HTMLElement, name: string) =>
+  [...element.querySelectorAll('button')].find(
+    (button) => button.textContent?.trim() === name,
+  );
+
+it('shows the editable default time zone to a platform administrator', async () => {
+  const { fixture, element, timeZones } = await renderPage(
+    platformGrants,
+    zoneState(),
+  );
+
+  expect(timeZones.ensureLoaded).toHaveBeenCalled();
+  expect(element.textContent).toContain(
+    'Saved time zone: Eastern Time — New York',
+  );
+  expect(element.textContent).toMatch(
+    /\(America\/New_York, UTC[−+]\d{2}:\d{2}\)/,
+  );
+  const input = element.querySelector<HTMLInputElement>(
+    'app-time-zone-field input',
+  );
+  expect(input?.value).toBe('Eastern Time');
+  expect(input?.disabled).toBe(false);
+  expect(buttonNamed(element, 'Save time zone')?.disabled).toBe(true);
+  expect(buttonNamed(element, 'Discard edits')?.disabled).toBe(false);
+  expect(element.querySelector('form app-time-zone-field')).not.toBeNull();
+  expect(element.textContent).not.toContain(
+    'Only platform administrators can change the default time zone.',
+  );
+  fixture.destroy();
+});
+
+it('shows the read-only default time zone to a customer writer who is not a platform administrator', async () => {
+  const { fixture, element } = await renderPage(districtGrants, zoneState());
+
+  const terms = [...element.querySelectorAll('dl dt')].map((node) =>
+    node.textContent?.trim(),
+  );
+  expect(terms).toContain('Default time zone');
+  const definition = [...element.querySelectorAll('dl dd')].find(
+    (node) => node.textContent?.trim() === 'Eastern Time — New York',
+  );
+  expect(definition).toBeDefined();
+  expect(element.textContent).toContain(
+    'Only platform administrators can change the default time zone.',
+  );
+  expect(element.querySelector('app-time-zone-field')).toBeNull();
+  expect(buttonNamed(element, 'Save time zone')).toBeUndefined();
+  expect(buttonNamed(element, 'Retry save')).toBeUndefined();
+  fixture.destroy();
+});
+
+it('shows the built-in default to a platform administrator before any save', async () => {
+  const { fixture, element } = await renderPage(
+    platformGrants,
+    zoneState({ isDefault: true, revision: 0, savedAt: null }),
+  );
+
+  expect(element.textContent).toContain(
+    'No default time zone is saved. New schedules start with Eastern Time — New York (America/New_York,',
+  );
+  expect(element.textContent).not.toContain('Saved time zone:');
+  const input = element.querySelector<HTMLInputElement>(
+    'app-time-zone-field input',
+  );
+  expect(input?.value).toBe('Eastern Time');
+  expect(buttonNamed(element, 'Save time zone')?.disabled).toBe(true);
+  fixture.destroy();
+});
+
+it('shows the read-only built-in default to a person without platform administrator access', async () => {
+  const { fixture, element } = await renderPage(
+    districtGrants,
+    zoneState({ isDefault: true, revision: 0, savedAt: null }),
+  );
+
+  expect(element.textContent).toContain('Eastern Time — New York');
+  expect(element.textContent).not.toContain('No default time zone is saved.');
+  expect(element.textContent).toContain(
+    'Only platform administrators can change the default time zone.',
+  );
+  fixture.destroy();
+});
+
+it('shows the loading state of the default time zone', async () => {
+  const { fixture, element } = await renderPage(platformGrants, null, {
+    loading: true,
+    loaded: false,
+  });
+
+  expect(element.textContent).toContain('Loading the default time zone.');
+  expect(element.querySelector('app-time-zone-field')).toBeNull();
+  fixture.destroy();
+});
+
+it('shows the default time zone read error without a saved value', async () => {
+  const { fixture, element } = await renderPage(platformGrants, null, {
+    failed: true,
+  });
+
+  expect(element.textContent).toContain(
+    'The default time zone is unavailable. Check your connection and access, then refresh.',
+  );
+  expect(element.querySelector('app-time-zone-field')).toBeNull();
+  fixture.destroy();
+});
+
+it('keeps the saved default time zone and reports a failed refresh', async () => {
+  const { fixture, element } = await renderPage(platformGrants, zoneState(), {
+    failed: true,
+  });
+
+  expect(element.textContent).toContain(
+    'The saved default time zone could not be refreshed. Check your connection and access, then refresh.',
+  );
+  expect(element.textContent).toContain(
+    'Saved time zone: Eastern Time — New York',
+  );
+  expect(buttonNamed(element, 'Save time zone')?.disabled).toBe(true);
+  fixture.destroy();
+});

@@ -3,6 +3,7 @@ import { test, expect, type Page } from '@playwright/test';
 import type {
   CustomerState,
   CustomerSettingsReceipt,
+  CustomerTimeZoneState,
 } from '@campus/application-contracts';
 import { customerSettingsWriteSchema } from '@campus/application-contracts';
 
@@ -62,6 +63,17 @@ async function fixture(page: Page, write = true, phase = 3) {
     interrupted
       ? route.fulfill({ status: 401, json: { code: 'access-changed' } })
       : route.fulfill({ json: { customer } }),
+  );
+  const timeZone: CustomerTimeZoneState = {
+    customerId: 'C0123456',
+    timeZone: 'America/New_York',
+    isDefault: true,
+    revision: 0,
+    lastRequestId: null,
+    savedAt: null,
+  };
+  await page.route('**/api/customer/time-zone', (route) =>
+    route.fulfill({ json: { timeZone } }),
   );
   await page.goto('/customer-settings');
   if (phase === 3)

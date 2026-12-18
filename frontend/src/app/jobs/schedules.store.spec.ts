@@ -344,4 +344,37 @@ describe('SchedulesStore', () => {
     await vi.waitFor(() => expect(store.loaded()).toBe(true));
     expect(store.page()?.schedules[0].displayId).toBe('SCH-101');
   });
+
+  it('reads the seeded system schedules alone when systemOnly is set', async () => {
+    const system = schedule({
+      displayId: 'SCH-001',
+      system: true,
+      frequency: 'daily',
+      weekdays: null,
+      weekInterval: null,
+      runTime: '02:00',
+      startDate: '2026-12-01',
+      createdBy: {
+        id: '6b1e7c10-3f5a-4a2e-9d8c-1a2b3c4d5e6f',
+        displayName: 'Campus Commander',
+      },
+      job: {
+        displayId: 'REF-231',
+        action: 'refresh-inventory',
+        entityType: 'device',
+        targetCount: null,
+      },
+    });
+    const { store, requestMock } = setup(async () => list([system], null, 2));
+    store.systemOnly.set(true);
+    store.setFilters([{ field: 'status', values: ['active'] }]);
+    await flush();
+    expect(requestMock).toHaveBeenLastCalledWith(
+      `/api/job-schedules?system=true&status=active&limit=${SCHEDULES_PAGE_SIZE}`,
+    );
+    expect(store.page()?.schedules.map((item) => item.displayId)).toEqual([
+      'SCH-001',
+    ]);
+    store.leave();
+  });
 });

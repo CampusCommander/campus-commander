@@ -25,6 +25,9 @@ export class TimeZoneField {
   readonly label = input('Time zone');
   readonly value = input('');
   readonly hint = input('');
+  readonly disabled = input(false);
+  /** Keeps the open list in the card flow, so content below it moves down instead of hiding. */
+  readonly inline = input(false);
   readonly at = input<Date | null>(null);
   readonly valueChange = output<string>();
 
@@ -77,19 +80,21 @@ export class TimeZoneField {
   }
 
   protected openList(): void {
-    if (this.open()) return;
+    if (this.disabled() || this.open()) return;
     this.query.set('');
     this.active.set(0);
     this.open.set(true);
   }
 
   protected typed(event: Event): void {
+    if (this.disabled()) return;
     this.open.set(true);
     this.query.set((event.target as HTMLInputElement).value);
     this.active.set(0);
   }
 
   protected keydown(event: KeyboardEvent): void {
+    if (this.disabled()) return;
     const count = this.matches().length;
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();

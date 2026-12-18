@@ -12,6 +12,8 @@ const NOW = new Date('2026-12-13T15:00:00.000Z');
   template: `<app-time-zone-field
     [value]="value()"
     [hint]="hint()"
+    [disabled]="disabled()"
+    [inline]="inline()"
     [at]="now"
     (valueChange)="value.set($event)"
   />`,
@@ -19,6 +21,8 @@ const NOW = new Date('2026-12-13T15:00:00.000Z');
 class HostComponent {
   readonly value = signal('America/New_York');
   readonly hint = signal('New York · organization default');
+  readonly disabled = signal(false);
+  readonly inline = signal(false);
   readonly now = NOW;
 }
 
@@ -221,5 +225,37 @@ describe('TimeZoneField', () => {
     expect(
       fixture.nativeElement.querySelector('mat-hint').textContent.trim(),
     ).toBe('New York · organization default');
+  });
+
+  it('keeps the list closed and the value fixed while disabled', () => {
+    const { fixture, input } = setup();
+    fixture.componentInstance.disabled.set(true);
+    fixture.detectChanges();
+
+    expect(input.disabled).toBe(true);
+    input.dispatchEvent(new Event('focus'));
+    input.dispatchEvent(new Event('click'));
+    input.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }),
+    );
+    fixture.detectChanges();
+
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+    expect(fixture.nativeElement.querySelector('[role="listbox"]')).toBeNull();
+    expect(input.value).toBe('Eastern Time');
+    expect(fixture.componentInstance.value()).toBe('America/New_York');
+  });
+
+  it('keeps the open list in the card flow when inline', () => {
+    const { fixture, input } = setup();
+    fixture.componentInstance.inline.set(true);
+    fixture.detectChanges();
+    open(fixture, input);
+
+    expect(
+      fixture.nativeElement
+        .querySelector('.tz-panel')
+        .classList.contains('is-inline'),
+    ).toBe(true);
   });
 });
