@@ -163,6 +163,7 @@ export async function loadMigrations() {
       '060-file-job-cleanup',
       '061-batch-pipeline-cleanup',
       '062-device-preview-cleanup',
+      '063-user-write-cleanup',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -351,75 +352,14 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.user_attribute_number(text),
         cc.user_attribute_has_value(jsonb) TO ${role}`);
     }
-    if (migrations.some(({ id }) => id === '024-user-attribute-categories')) {
-      await client.query(
-        `GRANT SELECT ON cc.user_category_plans, cc.user_schema_change_jobs TO ${role}`,
-      );
-    }
-    if (migrations.some(({ id }) => id === '025-user-category-plan-routes')) {
-      await client.query(`GRANT EXECUTE ON FUNCTION
-        cc.read_user_category_plan_base(uuid,integer),
-        cc.create_user_category_plan(uuid,integer,text,integer,text,text,text,text,text,jsonb,jsonb,text,text,integer),
-        cc.read_user_category_plan(uuid,integer,uuid),
-        cc.confirm_user_category_plan(uuid,integer,uuid,text,text,uuid) TO ${role}`);
-    }
-    if (migrations.some(({ id }) => id === '026-user-category-jobs')) {
-      await client.query(`GRANT EXECUTE ON FUNCTION
-        cc.record_user_schema_change_start(text,uuid,uuid,text),
-        cc.abandon_user_schema_change_start(text,uuid,uuid),
-        cc.claim_user_schema_change(text,uuid,uuid,uuid),
-        cc.begin_user_schema_change_write(text,uuid,uuid,uuid),
-        cc.settle_user_schema_change(text,uuid,uuid,uuid,text,text,text,jsonb,jsonb,timestamptz),
-        cc.recover_user_schema_change_jobs(text) TO ${role}`);
-    }
-    if (migrations.some(({ id }) => id === '027-user-attribute-values')) {
-      await client.query(
-        `GRANT SELECT ON cc.user_attribute_previews, cc.user_attribute_preview_changes,
-          cc.user_attribute_preview_targets, cc.user_attribute_target_values,
-          cc.user_attribute_update_jobs TO ${role}`,
-      );
-    }
     if (
       migrations.some(({ id }) => id === '028-user-attribute-preview-routes')
     ) {
-      await client.query(`GRANT SELECT ON cc.user_attribute_preview_categories TO ${role};
-        GRANT EXECUTE ON FUNCTION
-        cc.user_attribute_writer(uuid,integer),
-        cc.read_user_attribute_preview_base(uuid,integer),
-        cc.user_value_credential(uuid,integer,text,integer),
-        cc.user_attribute_preview_projection(cc.user_attribute_previews),
-        cc.create_user_attribute_preview(uuid,integer,text,integer,text,jsonb,jsonb,jsonb,integer),
-        cc.append_user_attribute_preview_targets(uuid,integer,uuid,jsonb),
-        cc.complete_user_attribute_preview(uuid,integer,uuid,text),
-        cc.read_user_attribute_preview(uuid,integer,uuid),
-        cc.read_user_attribute_preview_targets(uuid,integer,uuid,text,integer,text,text,integer),
-        cc.user_attribute_job_receipt(uuid),
-        cc.confirm_user_attribute_preview(uuid,integer,uuid,text,uuid) TO ${role}`);
-    }
-    if (migrations.some(({ id }) => id === '029-user-attribute-jobs')) {
-      await client.query(`GRANT SELECT ON cc.user_attribute_preview_targets TO ${role};
-        GRANT EXECUTE ON FUNCTION
-        cc.admit_device_update_job(text),
-        cc.request_job_cancel(uuid,integer,text,text,uuid),
-        cc.begin_user_attribute_write(text,uuid,uuid,uuid),
-        cc.extend_user_attribute_attempt(text,uuid,uuid,uuid),
-        cc.stop_user_attribute_job(text,uuid,uuid,uuid,text,boolean),
-        cc.user_attribute_terminal_status(uuid),
-        cc.refresh_user_attribute_counters(uuid),
-        cc.user_attribute_stop_reason(text,uuid,integer,integer,boolean),
-        cc.user_attribute_work_fields(uuid),
-        cc.user_attribute_work_row(cc.user_attribute_preview_targets,uuid),
-        cc.claim_user_attribute_updates(text,uuid,uuid,uuid,integer),
-        cc.settle_user_attribute_updates(text,uuid,uuid,uuid,jsonb,timestamptz,text),
-        cc.finish_user_attribute_job(text,uuid,uuid,uuid,text),
-        cc.claim_user_attribute_verification(text,uuid,uuid,jsonb,integer),
-        cc.skip_user_attribute_pending(uuid,text),
-        cc.recover_user_attribute_jobs(text),
-        cc.claim_user_attribute_verification_one(text,uuid,uuid,integer),
-        cc.settle_user_attribute_verification(text,uuid,uuid,integer,text,text,text,integer,text,jsonb,timestamptz),
-        cc.read_user_attribute_verification(text,uuid,uuid,integer),
-        cc.record_user_attribute_start(text,uuid,uuid,text),
-        cc.abandon_user_attribute_start(text,uuid,uuid) TO ${role}`);
+      // Slice 5 removal C: the preview tables and their readers left in 063. The writer gate keeps
+      // its released grant for the value and category plan writers.
+      await client.query(
+        `GRANT EXECUTE ON FUNCTION cc.user_attribute_writer(uuid,integer) TO ${role}`,
+      );
     }
     if (migrations.some(({ id }) => id === '031-job-batches')) {
       await client.query(

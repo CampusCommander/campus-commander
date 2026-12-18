@@ -18,11 +18,13 @@ const workspace = resolve(import.meta.dirname, '../..');
 const load = (path) => import(pathToFileURL(resolve(workspace, path)).href);
 
 export async function qualifyJobService({ runtime, migrator, issuer }) {
-  const [{ JobService }, { CacheService }, { Jobs }] = await Promise.all([
-    load('api/src/app/jobs/job-service.ts'),
-    load('api/src/app/cache/cache.service.ts'),
-    load('api/src/app/jobs/jobs.ts'),
-  ]);
+  const [{ JobService }, { CacheService }, { Jobs }, { JobRouteSwitch }] =
+    await Promise.all([
+      load('api/src/app/jobs/job-service.ts'),
+      load('api/src/app/cache/cache.service.ts'),
+      load('api/src/app/jobs/jobs.ts'),
+      load('api/src/app/jobs/job-route-switch.ts'),
+    ]);
   const connection = (
     await migrator.query('SELECT * FROM cc.google_connection')
   ).rows[0];
@@ -335,6 +337,7 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
     );
   };
   const jobs = new Jobs(database);
+  const routes = new JobRouteSwitch({ jobs, reads: {} });
 
   await startRedis();
   try {
@@ -506,7 +509,7 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
       async () => {
         await quiet();
         await assert.rejects(
-          () => jobs.cancel(ownerSession, customer, 'REF-999', randomUUID()),
+          () => routes.cancel(ownerSession, customer, 'REF-999', randomUUID()),
           (error) => {
             assert.equal(error.getStatus(), 404);
             assert.equal(error.getResponse().reason, 'job-not-found');

@@ -368,9 +368,6 @@ before(async () => {
     async userReadCredential() {
       return { customerId: customer, generation: 1, accessToken: 'x' };
     },
-    async userValueCredential() {
-      return { customerId: customer, generation: 1, accessToken: 'x' };
-    },
   };
   const jobStart = {
     async create(_client, input) {

@@ -3382,7 +3382,7 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
     );
 
     await check(
-      'G16: every tick SQL step leaves a new-model job, its execution, and its publications unchanged',
+      'G16: the expiry pass leaves a new-model job, its execution, and its publications unchanged',
       async () => {
         const jobId = await makeJob();
         const execution = await createExecution(jobId);
@@ -3398,37 +3398,6 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             jobId,
           ])
         ).display_id;
-        for (const [name, text] of [
-          [
-            'cc.recover_user_attribute_jobs',
-            'SELECT cc.recover_user_attribute_jobs($1)',
-          ],
-          [
-            'cc.recover_user_schema_change_jobs',
-            'SELECT cc.recover_user_schema_change_jobs($1)',
-          ],
-          [
-            'cc.admit_device_update_job',
-            'SELECT cc.admit_device_update_job($1)',
-          ],
-        ]) {
-          await call(`${text} AS result`, [customerId]);
-          assert.equal(
-            await jobText(jobId),
-            before.job,
-            `${name} changed the job row`,
-          );
-          assert.equal(
-            await executionText(execution.executionId),
-            before.execution,
-            `${name} changed the execution row`,
-          );
-          assert.equal(
-            await publications(jobId),
-            before.publications,
-            `${name} changed the publication count`,
-          );
-        }
         await call('SELECT cc.expire_job_details() AS result');
         assert.equal(
           await jobText(jobId),
@@ -4294,16 +4263,7 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           rows.push({ entry, job: await typedJob(entry) });
         const rowOf = (action) =>
           rows.find(({ entry }) => entry.action === action);
-        // Every typed job holds no old category detail row, so only `cc.jobs.action` can name its action.
-        const oldDetails = await adminRow(
-          'SELECT count(*)::int AS n FROM cc.user_schema_change_jobs WHERE job_id=ANY($1::uuid[])',
-          [rows.map(({ job }) => job.jobId)],
-        );
-        assert.equal(
-          oldDetails.n,
-          0,
-          'every typed job holds no old detail row',
-        );
+        // Every typed job names its action from `cc.jobs.action`.
         // One row of each panel list carries a stored action: Running, Waiting, and Recent.
         await startRunningJob(rowOf('reboot').job);
         await finishJob(rowOf('create-category').job, 'completed', 3, 0);

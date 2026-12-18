@@ -334,11 +334,6 @@ export async function qualifyUserCategoryPlanHttp({
         assert.equal(summary.phrase, 'Student info');
         assert.equal(summary.digest, plan.digest);
         assert.equal(await jobCount(plan.planId), 0);
-        const legacy = await one(
-          'SELECT count(*)::integer AS n FROM cc.user_category_plans WHERE created_by=$1',
-          [actor],
-        );
-        assert.equal(legacy.n, 0);
         const read = await request('GET', `/${plan.planId}`);
         assert.equal(read.status, 200, JSON.stringify(read.body));
         assert.equal(
@@ -471,11 +466,6 @@ export async function qualifyUserCategoryPlanHttp({
         assert.equal(row.customer_id, customer);
         assert.equal(row.target_count, 1);
         assert.equal(row.workflow, 'job_execution');
-        const legacy = await one(
-          'SELECT count(*)::integer AS n FROM cc.user_schema_change_jobs WHERE job_id=$1',
-          [receipt.jobId],
-        );
-        assert.equal(legacy.n, 0);
         const config = await jobConfigOf(receipt.jobId);
         assert.equal(config.jobId, receipt.jobId);
         assert.equal(config.customerId, customer);

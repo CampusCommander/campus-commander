@@ -158,7 +158,7 @@ export function userCategoryJobId(planId: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-/** Today's plan projection (`cc.user_category_plan_projection`, 025:42-63) from a summary. */
+/** The plan projection of the category plan route from a summary. */
 export function projectCategoryPlan(
   summary: UserCategoryPlanSummary,
 ): UserAttributeCategoryPlan {

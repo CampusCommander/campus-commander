@@ -5,17 +5,16 @@ import { qualifyUserInventory } from './user-inventory.integration.mjs';
 import { qualifyUserApi } from './user-api.integration.mjs';
 import { qualifyUserApiHttp } from './user-api-http.integration.mjs';
 import { qualifyUserAttributeCategories } from './user-attribute-categories.integration.mjs';
-import { qualifyUserCategoryPlans } from './user-category-plan-routes.integration.mjs';
 import { qualifyUserCategoryPlanHttp } from './user-category-plan-http.integration.mjs';
 import { qualifyUserCategoryJobs } from './user-category-jobs.integration.mjs';
 import { qualifyUserAttributeValues } from './user-attribute-values.integration.mjs';
 import { qualifyUserAttributePreviewRoutes } from './user-attribute-preview-routes.integration.mjs';
-import { qualifyUserAttributeJobs } from './user-attribute-jobs.integration.mjs';
 import { qualifyDeviceWriteJobs } from './device-write-jobs.integration.mjs';
 import { qualifyDeviceWriteAccess } from './device-write-access.integration.mjs';
 import { qualifyDeviceUpdates } from './device-updates.integration.mjs';
 import { qualifyDeviceActions } from './device-actions.integration.mjs';
 import { qualifyDevicePreviewCleanup } from './device-preview-cleanup.integration.mjs';
+import { qualifyUserWriteCleanup } from './user-write-cleanup.integration.mjs';
 import { qualifyDeviceStatusJobs } from './device-status-jobs.integration.mjs';
 import { qualifyEntityEntries } from './entity-entries.integration.mjs';
 import { qualifyJobsApi } from './jobs-api.integration.mjs';
@@ -673,18 +672,8 @@ try {
   );
   results.push(
     ...(await qualifyUserAttributeCategories({
-      runtime,
       migrator: migrators[0],
       issuer,
-    })),
-  );
-  results.push(
-    ...(await qualifyUserCategoryPlans({
-      runtime,
-      migrator: migrators[0],
-      issuer,
-      connect,
-      close,
     })),
   );
   results.push(
@@ -699,8 +688,6 @@ try {
       runtime,
       migrator: migrators[0],
       issuer,
-      connect,
-      close,
     })),
   );
   results.push(
@@ -712,19 +699,7 @@ try {
   );
   results.push(
     ...(await qualifyUserAttributePreviewRoutes({
-      runtime,
       migrator: migrators[0],
-      issuer,
-      connect,
-    })),
-  );
-  results.push(
-    ...(await qualifyUserAttributeJobs({
-      runtime,
-      migrator: migrators[0],
-      issuer,
-      connect,
-      close,
     })),
   );
   results.push(
@@ -1084,6 +1059,14 @@ try {
   // overlays are gone, and the kept preview functions keep their grants.
   results.push(
     ...(await qualifyDevicePreviewCleanup({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+    })),
+  );
+  results.push(
+    ...(await qualifyUserWriteCleanup({
       runtime,
       migrator: migrators[0],
       connect,

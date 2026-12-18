@@ -163,22 +163,6 @@ const attributeDetailsQuery = (names, display) => (values) => {
   }));
 };
 
-/** The old-form result query of a value job, with the pinned database's collation. */
-const oldAttributeRowsQuery = (allRows) => (values) => {
-  const viewFailed = values[4] === true;
-  const [cursorOrdinal, cursorSchema, cursorField] = values.slice(5, 8);
-  let rows = allRows.filter((row) => !viewFailed || row.outcome === 'failed');
-  if (cursorOrdinal !== null)
-    rows = rows.filter((row) => {
-      if (row.ordinal !== cursorOrdinal) return row.ordinal > cursorOrdinal;
-      const schema = databaseTextOrder(row.schema_name, cursorSchema);
-      if (schema !== 0) return schema > 0;
-      return databaseTextOrder(row.field_name, cursorField) > 0;
-    });
-  rows.sort(compareAttributeTuple);
-  return rows.slice(0, Number(values[8]));
-};
-
 /** The columns `j.*` expands in a job statement. */
 const jobColumns = new Set([
   'job_id',
@@ -1056,7 +1040,7 @@ test('a typeless validation row carries no source and no open plan', async () =>
   assert.equal(detail.executionCounts, null);
 });
 
-test('a typeless import detail and cancel carry no summary block and read one header each', async () => {
+test('a typeless import detail carries no summary block and reads one header', async () => {
   const stored = jobRow({
     kind: 'device-import',
     display_id: 'IMP-008',
@@ -1087,22 +1071,19 @@ test('a typeless import detail and cancel carry no summary block and read one he
   const db = database([
     ['j.display_id=$4', (values, text) => [headerRow(text, stored)]],
     ['WHERE job_id=$1 AND status=$2', []],
-    ['cc.request_job_cancel', [{ result: { outcome: 'requested' } }]],
   ]);
   const jobs = new Jobs(db);
   const detail = await jobs.detail(session(), 'C0123456', 'IMP-008');
   assert.equal(detail.importSummary, null);
   assert.equal(detail.importSource, null);
   assert.equal(detail.plan, null);
-  const cancelled = await jobs.cancel(
-    session(),
-    'C0123456',
-    'IMP-008',
-    '55555555-5555-4555-8555-555555555555',
+  assert.equal(
+    'cancel' in jobs,
+    false,
+    'Jobs holds no typeless cancel (removal C Ruling 4).',
   );
-  assert.equal(cancelled.importSummary, null);
   const headers = db.calls.filter(([text]) => text.includes('j.display_id=$4'));
-  assert.equal(headers.length, 2, 'Detail and cancel each read one header.');
+  assert.equal(headers.length, 1, 'Detail reads one header.');
   for (const [text] of headers) assert.ok(!text.includes('import_mode'));
 });
 
@@ -2156,7 +2137,7 @@ test('a row without a type answers the summary of the old pipeline unchanged', (
   assert.deepEqual(jobSummary(jobRow({ type: null })), summary);
 });
 
-test('a typed row names its stored action and an old row reads the stored column or the category plan', () => {
+test('a typed row names its stored action and every category row reads the stored column', () => {
   // A typed category row reads the stored `cc.jobs.action`; its plan row is absent (review R1).
   assert.equal(
     jobSummary(
@@ -2164,21 +2145,29 @@ test('a typed row names its stored action and an old row reads the stored column
         kind: 'user-schema-change',
         type: 'userSchemaChange',
         action: 'edit-category',
-        plan_action: null,
       }),
     ).action,
     'edit-category',
   );
-  // An old row keeps the plan action unchanged.
+  // A category row reads the stored action, typed or not.
+  assert.equal(
+    jobSummary(
+      jobRow({
+        kind: 'user-schema-change',
+        action: 'delete-category',
+      }),
+    ).action,
+    'delete-category',
+  );
+  // A category row without a stored category action answers the released default.
   assert.equal(
     jobSummary(
       jobRow({
         kind: 'user-schema-change',
         action: null,
-        plan_action: 'delete-category',
       }),
     ).action,
-    'delete-category',
+    'update-device-annotations',
   );
   // An old write row reads the stored `cc.jobs.action`, as a typed row does.
   assert.equal(
@@ -3083,7 +3072,7 @@ test('the Jobs list reads no job file for a schedule-linked row (G11)', async ()
   assert.equal(reads, 0, 'a schedule-linked row reads no file');
 });
 
-test('a typed CAT detail reads its category block from jobConfig like the old form', async (t) => {
+test('a typed CAT detail reads its category block from jobConfig', async (t) => {
   const location = await mkdtemp(join(tmpdir(), 'jobs-typed-cat-'));
   t.after(() => rm(location, { recursive: true, force: true }));
   const factory = () => createJobFileStore({ location });
@@ -3274,41 +3263,6 @@ test('a typed CAT detail reads its category block from jobConfig like the old fo
     ['failed', 'failed', 'failed', 'failed'],
   );
 
-  const oldStored = jobRow({
-    job_id: jobId,
-    display_id: 'CAT-002',
-    kind: 'user-schema-change',
-    entity_type: 'user',
-    scope_kind: 'rows',
-    status: 'completed',
-    action: null,
-    plan_action: 'edit-category',
-    plan_changes: changes,
-    plan_scope_name: 'Student details',
-    plan_body: body,
-    plan_field_types: [
-      { fieldName: 'Homeroom', fieldType: 'STRING' },
-      { fieldName: '__proto__', fieldType: 'STRING' },
-      { fieldName: 'OldRoom', fieldType: 'INT64' },
-    ],
-    plan_previous_name: 'Student info',
-    target_count: 1,
-    succeeded: 1,
-    failed: 0,
-  });
-  const oldDb = database([
-    [
-      'p.display_name AS requested_by_name',
-      (values, text) => [headerRow(text, oldStored)],
-    ],
-  ]);
-  const oldDetail = await new Jobs(oldDb).detail(
-    session(),
-    'C0123456',
-    'CAT-002',
-  );
-  assert.deepEqual(completed.category, oldDetail.category);
-
   const missingLocation = await mkdtemp(
     join(tmpdir(), 'jobs-typed-cat-missing-'),
   );
@@ -3344,7 +3298,7 @@ test('a typed CAT detail reads its category block from jobConfig like the old fo
   assert.equal(storeCalls, 0, 'the header read comes before the file read');
 });
 
-test('a typed CAT list row keeps its scope name from job metadata and matches the old form', () => {
+test('a typed CAT list row keeps its scope name from job metadata', () => {
   const now = new Date();
   const typed = executionJobRow({
     kind: 'user-schema-change',
@@ -3360,20 +3314,18 @@ test('a typed CAT list row keeps its scope name from job metadata and matches th
   });
   const summary = jobSummary(typed);
   assert.deepEqual(summary.category, { scopeName: 'Student details' });
-  const old = jobRow({
+  // A typeless category row reads no plan row and carries no category block.
+  const typeless = jobRow({
     kind: 'user-schema-change',
     entity_type: 'user',
     display_id: 'CAT-011',
-    action: null,
-    plan_action: 'create-category',
-    plan_scope_name: 'Student details',
+    action: 'create-category',
     target_count: 1,
-    target_org_unit_paths: null,
     status: 'completed',
     started_at: now,
     finished_at: now,
   });
-  assert.deepEqual(summary.category, jobSummary(old).category);
+  assert.equal('category' in jobSummary(typeless), false);
   assert.equal(
     'category' in
       jobSummary(
@@ -3389,7 +3341,7 @@ test('a typed CAT list row keeps its scope name from job metadata and matches th
   );
 });
 
-test('a typed UAT page reads its rows and outcomes from the job files like the old form', async (t) => {
+test('a typed UAT page reads its rows and outcomes from the job files', async (t) => {
   const location = await mkdtemp(join(tmpdir(), 'jobs-typed-uat-'));
   t.after(() => rm(location, { recursive: true, force: true }));
   const factory = () => createJobFileStore({ location });
@@ -3669,113 +3621,6 @@ test('a typed UAT page reads its rows and outcomes from the job files like the o
   assert.equal(failedPage.nextCursor, null);
   assert.deepEqual(failedPage.rows[0], expectedRows[2]);
 
-  const oldStored = jobRow({
-    job_id: jobId,
-    display_id: 'UAT-002',
-    kind: 'user-attribute-update',
-    entity_type: 'user',
-    scope_kind: 'rows',
-    status: 'completed',
-    target_count: 3,
-  });
-  const oldRows = [
-    {
-      ordinal: 0,
-      operation: 1,
-      user_id: 'user-a',
-      user_name: 'Alice Example',
-      primary_email: 'a@example.org',
-      schema_name: 'StudentInfo',
-      field_name: 'Grade',
-      current_value: 9,
-      requested_value: 10,
-      outcome: 'succeeded',
-      failure: null,
-      google_reason: null,
-      display_name: 'Grade level',
-    },
-    {
-      ordinal: 0,
-      operation: 1,
-      user_id: 'user-a',
-      user_name: 'Alice Example',
-      primary_email: 'a@example.org',
-      schema_name: 'StudentInfo',
-      field_name: 'Homeroom',
-      current_value: 'A',
-      requested_value: 'B',
-      outcome: 'succeeded',
-      failure: null,
-      google_reason: null,
-      display_name: 'Home room',
-    },
-    {
-      ordinal: 1,
-      operation: 2,
-      user_id: 'user-b',
-      user_name: 'Bob Example',
-      primary_email: 'b@example.org',
-      schema_name: 'StudentInfo',
-      field_name: 'Nickname',
-      current_value: null,
-      requested_value: 'Bee',
-      outcome: 'failed',
-      failure: 'not-found',
-      google_reason: 'notFound',
-      display_name: 'Nickname label',
-    },
-    {
-      ordinal: 2,
-      operation: 3,
-      user_id: 'user-c',
-      user_name: null,
-      primary_email: 'c@example.org',
-      schema_name: 'StaffInfo',
-      field_name: 'Department',
-      current_value: 'Math',
-      requested_value: 'Science',
-      outcome: 'unknown',
-      failure: 'network-failure',
-      google_reason: null,
-      display_name: 'Work department',
-    },
-    {
-      ordinal: 2,
-      operation: 3,
-      user_id: 'user-c',
-      user_name: null,
-      primary_email: 'c@example.org',
-      schema_name: 'StudentInfo',
-      field_name: 'Grade',
-      current_value: 1,
-      requested_value: 2,
-      outcome: 'unknown',
-      failure: 'network-failure',
-      google_reason: null,
-      display_name: 'Grade level',
-    },
-  ];
-  const oldDb = database([
-    [
-      'FROM cc.user_attribute_preview_targets t',
-      [{ all_rows: 5, failed_rows: 1 }],
-    ],
-    ['FROM cc.user_attribute_preview_targets o', oldRows],
-    [
-      'p.display_name AS requested_by_name',
-      (values, text) => [headerRow(text, oldStored)],
-    ],
-  ]);
-  const oldPage = await new Jobs(oldDb).attributeRows(
-    session(),
-    'C0123456',
-    'UAT-002',
-    'all',
-    undefined,
-    4,
-  );
-  assert.deepEqual(firstPage, oldPage);
-
   const missingLocation = await mkdtemp(
     join(tmpdir(), 'jobs-typed-uat-missing-'),
   );
@@ -3842,7 +3687,7 @@ test('a typed UAT page reads its rows and outcomes from the job files like the o
   );
 });
 
-test('a typed UAT page keeps mixed-case field order and labels like the old form', async (t) => {
+test('a typed UAT page keeps mixed-case field order and labels', async (t) => {
   const location = await mkdtemp(join(tmpdir(), 'jobs-typed-uat-fields-'));
   t.after(() => rm(location, { recursive: true, force: true }));
   const factory = () => createJobFileStore({ location });
@@ -3956,118 +3801,6 @@ test('a typed UAT page keeps mixed-case field order and labels like the old form
     ['FROM unnest($2::int[]', attributeDetailsQuery(names, display)],
   ]);
   const jobs = new Jobs(db, { location, store: factory });
-  const oldStored = jobRow({
-    job_id: jobId,
-    display_id: 'UAT-021',
-    kind: 'user-attribute-update',
-    entity_type: 'user',
-    scope_kind: 'rows',
-    status: 'completed-with-errors',
-    target_count: 2,
-  });
-  const row = (
-    ordinal,
-    operation,
-    userId,
-    userName,
-    email,
-    fieldName,
-    before,
-    requested,
-    outcome,
-    failure,
-    googleReason,
-    displayName,
-  ) => ({
-    ordinal,
-    operation,
-    user_id: userId,
-    user_name: userName,
-    primary_email: email,
-    schema_name: 'StudentInfo',
-    field_name: fieldName,
-    current_value: before,
-    requested_value: requested,
-    outcome,
-    failure,
-    google_reason: googleReason,
-    display_name: displayName,
-  });
-  // The pinned database orders the mixed-case field names with apple before Zebra.
-  const oldRows = [
-    row(
-      0,
-      1,
-      'user-a',
-      'Alice Example',
-      'a@example.org',
-      'apple',
-      'old-a',
-      'new-a',
-      'succeeded',
-      null,
-      null,
-      'Apple label',
-    ),
-    row(
-      0,
-      1,
-      'user-a',
-      'Alice Example',
-      'a@example.org',
-      'Zebra',
-      'old-z',
-      'new-z',
-      'succeeded',
-      null,
-      null,
-      'Zebra label',
-    ),
-    row(
-      1,
-      2,
-      'user-b',
-      'Bob Example',
-      'b@example.org',
-      'apple',
-      'fail-a',
-      'next-a',
-      'failed',
-      'not-found',
-      'notFound',
-      'Apple label',
-    ),
-    row(
-      1,
-      2,
-      'user-b',
-      'Bob Example',
-      'b@example.org',
-      'Zebra',
-      'fail-z',
-      'next-z',
-      'failed',
-      'not-found',
-      'notFound',
-      'Zebra label',
-    ),
-  ];
-  const oldDb = database([
-    [
-      'p.display_name AS requested_by_name',
-      (values, text) => [headerRow(text, oldStored)],
-    ],
-    [
-      'FROM cc.user_attribute_preview_targets t',
-      [{ all_rows: 4, failed_rows: 2 }],
-    ],
-    [
-      'FROM cc.user_attribute_preview_targets o',
-      oldAttributeRowsQuery(oldRows),
-    ],
-  ]);
-  const oldJobs = new Jobs(oldDb);
-
   const firstPage = await jobs.attributeRows(
     session(),
     'C0123456',
@@ -4076,24 +3809,13 @@ test('a typed UAT page keeps mixed-case field order and labels like the old form
     undefined,
     4,
   );
-  const oldFirstPage = await oldJobs.attributeRows(
-    session(),
-    'C0123456',
-    'UAT-021',
-    'all',
-    undefined,
-    4,
-  );
-  assert.deepEqual(firstPage, oldFirstPage);
   assert.deepEqual(
     firstPage.rows.map((entry) => entry.displayName),
     ['Apple label', 'Zebra label', 'Apple label', 'Zebra label'],
   );
 
   const typedPages = [];
-  const oldPages = [];
   let cursor;
-  let oldCursor;
   for (let page = 0; page < 10; page += 1) {
     const typed = await jobs.attributeRows(
       session(),
@@ -4103,24 +3825,12 @@ test('a typed UAT page keeps mixed-case field order and labels like the old form
       cursor,
       1,
     );
-    const old = await oldJobs.attributeRows(
-      session(),
-      'C0123456',
-      'UAT-021',
-      'all',
-      oldCursor,
-      1,
-    );
-    assert.deepEqual(typed, old);
     typedPages.push(
       `${typed.rows[0]?.displayName}:${typed.rows[0]?.attribute}`,
     );
-    oldPages.push(`${old.rows[0]?.displayName}:${old.rows[0]?.attribute}`);
     cursor = typed.nextCursor ?? undefined;
-    oldCursor = old.nextCursor ?? undefined;
-    if (typed.nextCursor === null && old.nextCursor === null) break;
+    if (typed.nextCursor === null) break;
   }
-  assert.deepEqual(typedPages, oldPages);
   assert.deepEqual(typedPages, [
     'Apple label:attr:StudentInfo.apple',
     'Zebra label:attr:StudentInfo.Zebra',
@@ -4136,22 +3846,13 @@ test('a typed UAT page keeps mixed-case field order and labels like the old form
     undefined,
     100,
   );
-  const oldFailedPage = await oldJobs.attributeRows(
-    session(),
-    'C0123456',
-    'UAT-021',
-    'failed',
-    undefined,
-    100,
-  );
-  assert.deepEqual(failedPage, oldFailedPage);
   assert.deepEqual(
     failedPage.rows.map((entry) => entry.displayName),
     ['Apple label', 'Zebra label'],
   );
 });
 
-test('a typed UAT page keeps mixed-case schema order and cursor pages like the old form', async (t) => {
+test('a typed UAT page keeps mixed-case schema order and cursor pages', async (t) => {
   const location = await mkdtemp(join(tmpdir(), 'jobs-typed-uat-schemas-'));
   t.after(() => rm(location, { recursive: true, force: true }));
   const factory = () => createJobFileStore({ location });
@@ -4265,118 +3966,6 @@ test('a typed UAT page keeps mixed-case schema order and cursor pages like the o
     ['FROM unnest($2::int[]', attributeDetailsQuery(names, display)],
   ]);
   const jobs = new Jobs(db, { location, store: factory });
-  const oldStored = jobRow({
-    job_id: jobId,
-    display_id: 'UAT-031',
-    kind: 'user-attribute-update',
-    entity_type: 'user',
-    scope_kind: 'rows',
-    status: 'completed-with-errors',
-    target_count: 2,
-  });
-  const row = (
-    ordinal,
-    operation,
-    userId,
-    userName,
-    email,
-    schemaName,
-    before,
-    requested,
-    outcome,
-    failure,
-    googleReason,
-    displayName,
-  ) => ({
-    ordinal,
-    operation,
-    user_id: userId,
-    user_name: userName,
-    primary_email: email,
-    schema_name: schemaName,
-    field_name: 'Grade',
-    current_value: before,
-    requested_value: requested,
-    outcome,
-    failure,
-    google_reason: googleReason,
-    display_name: displayName,
-  });
-  // The pinned database orders the mixed-case schema names with aInfo before ZInfo.
-  const oldRows = [
-    row(
-      0,
-      1,
-      'user-a',
-      'Alice Example',
-      'a@example.org',
-      'aInfo',
-      3,
-      4,
-      'succeeded',
-      null,
-      null,
-      'Lower schema label',
-    ),
-    row(
-      0,
-      1,
-      'user-a',
-      'Alice Example',
-      'a@example.org',
-      'ZInfo',
-      1,
-      2,
-      'succeeded',
-      null,
-      null,
-      'Upper schema label',
-    ),
-    row(
-      1,
-      2,
-      'user-b',
-      'Bob Example',
-      'b@example.org',
-      'aInfo',
-      7,
-      8,
-      'failed',
-      'not-found',
-      'notFound',
-      'Lower schema label',
-    ),
-    row(
-      1,
-      2,
-      'user-b',
-      'Bob Example',
-      'b@example.org',
-      'ZInfo',
-      5,
-      6,
-      'failed',
-      'not-found',
-      'notFound',
-      'Upper schema label',
-    ),
-  ];
-  const oldDb = database([
-    [
-      'p.display_name AS requested_by_name',
-      (values, text) => [headerRow(text, oldStored)],
-    ],
-    [
-      'FROM cc.user_attribute_preview_targets t',
-      [{ all_rows: 4, failed_rows: 2 }],
-    ],
-    [
-      'FROM cc.user_attribute_preview_targets o',
-      oldAttributeRowsQuery(oldRows),
-    ],
-  ]);
-  const oldJobs = new Jobs(oldDb);
-
   const firstPage = await jobs.attributeRows(
     session(),
     'C0123456',
@@ -4385,15 +3974,6 @@ test('a typed UAT page keeps mixed-case schema order and cursor pages like the o
     undefined,
     4,
   );
-  const oldFirstPage = await oldJobs.attributeRows(
-    session(),
-    'C0123456',
-    'UAT-031',
-    'all',
-    undefined,
-    4,
-  );
-  assert.deepEqual(firstPage, oldFirstPage);
   assert.deepEqual(
     firstPage.rows.map((entry) => entry.displayName),
     [
@@ -4406,7 +3986,6 @@ test('a typed UAT page keeps mixed-case schema order and cursor pages like the o
 
   const typedPages = [];
   let cursor;
-  let oldCursor;
   for (let page = 0; page < 10; page += 1) {
     const typed = await jobs.attributeRows(
       session(),
@@ -4416,21 +3995,11 @@ test('a typed UAT page keeps mixed-case schema order and cursor pages like the o
       cursor,
       1,
     );
-    const old = await oldJobs.attributeRows(
-      session(),
-      'C0123456',
-      'UAT-031',
-      'all',
-      oldCursor,
-      1,
-    );
-    assert.deepEqual(typed, old);
     typedPages.push(
       `${typed.rows[0]?.displayName}:${typed.rows[0]?.attribute}`,
     );
     cursor = typed.nextCursor ?? undefined;
-    oldCursor = old.nextCursor ?? undefined;
-    if (typed.nextCursor === null && old.nextCursor === null) break;
+    if (typed.nextCursor === null) break;
   }
   assert.deepEqual(typedPages, [
     'Lower schema label:attr:aInfo.Grade',
@@ -4447,15 +4016,6 @@ test('a typed UAT page keeps mixed-case schema order and cursor pages like the o
     undefined,
     100,
   );
-  const oldFailedPage = await oldJobs.attributeRows(
-    session(),
-    'C0123456',
-    'UAT-031',
-    'failed',
-    undefined,
-    100,
-  );
-  assert.deepEqual(failedPage, oldFailedPage);
   assert.deepEqual(
     failedPage.rows.map((entry) => entry.displayName),
     ['Lower schema label', 'Upper schema label'],

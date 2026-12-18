@@ -19,7 +19,7 @@ import {
  * The route switch of the device write jobs (fan-out addendum section 10.3, card B9b). Each route
  * reads the job header through `Jobs.header`, which applies `cc.job_visible` after `Jobs.customer`,
  * and chooses the new-model read for a job with a type and an item map entry. A job without a type
- * reads and cancels through `Jobs`.
+ * reads through `Jobs`, and its cancel answers `job-not-found` (removal C Ruling 4).
  */
 
 /** The header read of `Jobs`, so one statement decides every route. */
@@ -35,12 +35,6 @@ export interface JobRouteSwitchJobs {
     displayId: string,
     query?: unknown,
   ): Promise<JobDetail>;
-  cancel(
-    session: SessionResponse,
-    customerId: string,
-    displayId: string,
-    correlationId: string,
-  ): Promise<JobSummary>;
   reconcile(
     session: SessionResponse,
     customerId: string,
@@ -174,7 +168,10 @@ export class JobRouteSwitch {
     });
   }
 
-  /** Request the cancel of one job. The SQL function of the job kind decides every refusal. */
+  /**
+   * Request the cancel of one job. A typed job takes the execution cancel, and every other job
+   * answers `job-not-found` without a SQL cancel call (removal C Ruling 4).
+   */
   async cancel(
     session: SessionResponse,
     customerId: string,
@@ -182,14 +179,14 @@ export class JobRouteSwitch {
     correlationId: string,
   ): Promise<JobSummary> {
     const job = await this.jobs.header(session, customerId, displayId);
-    if (executionJob(job))
-      return this.executionCancel.cancel(
-        session,
-        customerId,
-        displayId,
-        correlationId,
-      );
-    return this.jobs.cancel(session, customerId, displayId, correlationId);
+    if (!executionJob(job))
+      throw new NotFoundException({ reason: 'job-not-found' });
+    return this.executionCancel.cancel(
+      session,
+      customerId,
+      displayId,
+      correlationId,
+    );
   }
 
   /**

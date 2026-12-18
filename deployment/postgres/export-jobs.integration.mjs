@@ -344,11 +344,10 @@ export async function qualifyExportJobs({
   );
 
   await check(
-    'G15: every tick SQL step leaves an aged new-model export unchanged',
+    'G15: the expiry pass leaves an aged new-model export unchanged',
     async () => {
-      // The old recovery keys on kind `device-export`, so only its status predicate keeps an
-      // accepted new-model row out. The row holds an execution and is older than the 60-minute
-      // lost threshold (guard G15).
+      // The row holds an execution and is older than the 60-minute lost threshold. The expiry
+      // pass changes no new-model export (guard G15).
       const actor = {
         id: await principal('EXP tick', [
           'devices:read',
@@ -392,24 +391,6 @@ export async function qualifyExportJobs({
       });
       const before = await snapshot();
       assert.equal(before.executions.length, 1);
-      for (const [name, text] of [
-        [
-          'cc.recover_user_attribute_jobs',
-          'SELECT cc.recover_user_attribute_jobs($1)',
-        ],
-        [
-          'cc.recover_user_schema_change_jobs',
-          'SELECT cc.recover_user_schema_change_jobs($1)',
-        ],
-        ['cc.admit_device_update_job', 'SELECT cc.admit_device_update_job($1)'],
-      ]) {
-        await statement(`${text} AS result`, [customer]);
-        assert.deepEqual(
-          await snapshot(),
-          before,
-          `${name} changed the export`,
-        );
-      }
     },
   );
 
