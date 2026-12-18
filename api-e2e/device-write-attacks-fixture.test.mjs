@@ -65,7 +65,6 @@ test('the fixture database API exposes every helper the attacks call', () => {
     'job',
     'jobByDisplay',
     'operations',
-    'overlay',
     'publications',
     'query',
     'resultFiles',
