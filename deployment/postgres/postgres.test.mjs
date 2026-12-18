@@ -163,6 +163,7 @@ test('the release identifies its SQL migration by content checksum', async () =>
       '060-file-job-cleanup',
       '061-batch-pipeline-cleanup',
       '062-device-preview-cleanup',
+      '063-user-write-cleanup',
     ],
   );
   for (const migration of migrations)
