@@ -21,6 +21,7 @@ import {
   userAttributeCategoryPlanSchema,
   userAttributeCategorySchema,
   userAttributeLimitsSchema,
+  jsonDictionarySchema,
   type SessionResponse,
   type UserAttributeCategory,
   type UserAttributeCategoryDraftField,
@@ -123,7 +124,7 @@ export const userCategoryPlanSummarySchema = z.object({
   preparedAt: z.string().min(1),
   expiresAt: z.string().min(1),
   before: userAttributeCategorySchema.nullable(),
-  fieldTypes: z.record(z.string(), z.string()),
+  fieldTypes: jsonDictionarySchema(z.string()),
   previousName: z.string().nullable(),
   scopeName: z.string(),
   counts: z.object({
@@ -143,11 +144,12 @@ const CATEGORY_JOB_NAMESPACE = Buffer.from(
  * or concurrent confirm derives the same job ID, so the job row is the idempotence fence.
  */
 export function userCategoryJobId(planId: string): string {
-  if (!z.uuid().safeParse(planId).success)
+  const normalized = planId.toLowerCase();
+  if (!z.uuid().safeParse(normalized).success)
     throw new Error('The category job ID needs a plan UUID.');
   const hash = createHash('sha1')
     .update(CATEGORY_JOB_NAMESPACE)
-    .update(Buffer.from(planId, 'utf8'))
+    .update(Buffer.from(normalized, 'utf8'))
     .digest();
   const bytes = Buffer.from(hash.subarray(0, 16));
   bytes[6] = (bytes[6] & 0x0f) | 0x50;
@@ -156,7 +158,7 @@ export function userCategoryJobId(planId: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-/** Today's plan projection (`cc.user_category_plan_projection`, 025:42-63) from a summary. */
+/** The plan projection of the category plan route from a summary. */
 export function projectCategoryPlan(
   summary: UserCategoryPlanSummary,
 ): UserAttributeCategoryPlan {

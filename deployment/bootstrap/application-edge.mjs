@@ -145,8 +145,10 @@ export const importUploadLimit = 1073741824;
  */
 export const requestDeadlines = { request: 10000, importUpload: 1800000 };
 const jobRead = new RegExp(
-  `^/api/jobs(?:/(?:activity|requesters|${jobDisplayIdPath}(?:/operations|/attribute-rows|/schedule)?))?$`,
+  `^/api/jobs(?:/(?:activity|requesters|${jobDisplayIdPath}(?:/operations|/attribute-rows|/schedule|/executions|/targets)?))?$`,
 );
+// The schedule list and the read by schedule ID of slice 11c1 (Ruling 6 and Ruling 2).
+const scheduleRead = /^\/api\/job-schedules(?:\/SCH-\d{3,})?$/;
 // An operation number is a whole number from 1. The route rejects the rest. The cancel route
 // takes no part of the path after the display ID. The schedule writes of slice 11a are the create
 // and the four POST actions of Ruling 6.
@@ -168,7 +170,9 @@ const deviceActionRead = new RegExp(
 const deviceActionWrite = new RegExp(
   `^/api/devices/(?:commands|status-changes)/previews(?:/${previewIdPath}/confirm)?$`,
 );
-const jobPage = new RegExp(`^/jobs(?:/${jobDisplayIdPath})?$`);
+const jobPage = new RegExp(
+  `^/jobs(?:/${jobDisplayIdPath}|/schedules/SCH-\\d{3,})?$`,
+);
 const finish = (response, status, message) => {
   // The request deadline can answer a slow body first. That answer owns the connection, so a
   // later refusal must not write a second status line.
@@ -257,6 +261,7 @@ export async function proxyApplication(
         userRead.test(pathname) ||
         schoolRead.test(pathname) ||
         jobRead.test(pathname) ||
+        scheduleRead.test(pathname) ||
         deviceUpdateRead.test(pathname) ||
         deviceActionRead.test(pathname) ||
         deviceExportFile.test(pathname) ||

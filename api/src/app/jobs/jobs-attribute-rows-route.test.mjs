@@ -1,11 +1,20 @@
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createRequire, registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 import esbuild from 'esbuild';
 import { JOB_ACTION_LABELS } from '@campus/application-contracts';
+import {
+  batchPath,
+  batchResultsPath,
+  createJobFileStore,
+  jobConfigPath,
+} from '@campus/job-files';
 
 /**
  * The J4 routes of the category and value jobs: the list, the action filter, the detail rows of CA
@@ -86,13 +95,6 @@ const jobRow = (overrides = {}) => ({
   proposed: null,
   rejected: null,
   refusal: null,
-  // The category plan of the job (migration 030) and the value rows' display names.
-  plan_action: null,
-  plan_scope_name: null,
-  plan_body: null,
-  plan_changes: null,
-  plan_previous_name: null,
-  plan_field_types: null,
   ...overrides,
 });
 
@@ -150,37 +152,21 @@ const session = () => ({
   csrfToken: 'a'.repeat(64),
 });
 
-/** One frozen user and attribute row of a value job. */
-const valueRow = (overrides = {}) => ({
-  ordinal: 1,
-  user_id: 'u1',
-  user_name: 'Alex Rivera',
-  primary_email: 'alex@example.org',
-  schema_name: 'StudentInfo',
-  field_name: 'Grade',
-  current_value: 5,
-  requested_value: 6,
-  outcome: 'succeeded',
-  failure: null,
-  google_reason: null,
-  display_name: 'Grade',
-  operation: 1,
-  ...overrides,
-});
-
 let app;
 let origin;
 let currentSession;
 let activeDb;
+let artifactRoot;
+let jobStoreCalls = 0;
 
 before(async () => {
+  artifactRoot = await mkdtemp(join(tmpdir(), 'jobs-attribute-rows-route-'));
   const [
     controllerModule,
     securityModule,
     guardModule,
     jobsServiceModule,
     authModule,
-    orchestrationModule,
     routeSwitchModule,
   ] = await Promise.all([
     import('./jobs.controller.ts'),
@@ -188,7 +174,6 @@ before(async () => {
     import('../auth/auth.guard.ts'),
     import('./jobs.service.ts'),
     import('../auth/auth.service.ts'),
-    import('../orchestration/orchestration.service.ts'),
     import('./job-route-switch.ts'),
   ]);
   const { JobsController } = controllerModule;
@@ -196,20 +181,28 @@ before(async () => {
   const { AuthGuard } = guardModule;
   const { JobsService } = jobsServiceModule;
   const { AuthService } = authModule;
-  const { OrchestrationService } = orchestrationModule;
   const { JobRouteSwitch } = routeSwitchModule;
 
   Reflect.defineMetadata(
     'design:paramtypes',
-    [JobsService, AuthService, OrchestrationService, JobRouteSwitch],
+    [JobsService, AuthService, JobRouteSwitch],
     JobsController,
   );
 
-  const jobs = new JobsService({
-    connection: {
-      query: (text, values) => activeDb.connection.query(text, values),
+  const jobs = new JobsService(
+    {
+      connection: {
+        query: (text, values) => activeDb.connection.query(text, values),
+      },
     },
-  });
+    {
+      location: artifactRoot,
+      store: async (location) => {
+        jobStoreCalls += 1;
+        return createJobFileStore({ location });
+      },
+    },
+  );
   // This suite holds no pipeline job, so a pipeline read is a fault.
   const unused = async () => {
     throw new Error('A category route reached a pipeline read.');
@@ -217,13 +210,8 @@ before(async () => {
   const routes = new JobRouteSwitch({
     jobs,
     reads: {
-      detail: unused,
-      operations: unused,
       activity: unused,
-      importCounts: unused,
     },
-    batchCancel: { cancel: unused },
-    batchReconcile: { reconcile: unused },
   });
 
   class JobsJ4Module {}
@@ -233,7 +221,6 @@ before(async () => {
       { provide: JobsService, useValue: jobs },
       { provide: JobRouteSwitch, useValue: routes },
       { provide: AuthService, useValue: {} },
-      { provide: OrchestrationService, useValue: {} },
     ],
   })(JobsJ4Module);
 
@@ -256,6 +243,8 @@ before(async () => {
 
 after(async () => {
   await app?.close();
+  if (artifactRoot !== undefined)
+    await rm(artifactRoot, { recursive: true, force: true });
 });
 
 const get = async (path) => {
@@ -270,6 +259,7 @@ const readDatabase = (
 ) =>
   database([
     ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['FROM cc.job_execution_steps s', []],
     [
       'AS matching',
       [{ matching, observed_at: new Date('2026-11-18T12:10:00.000Z') }],
@@ -277,7 +267,7 @@ const readDatabase = (
     ['ORDER BY j.created_at DESC', rows],
     ['AS all_rows', totals ?? [{ all_rows: 0, failed_rows: 0 }]],
     ['row_number() OVER (ORDER BY o.ordinal)', values],
-    ['LEFT JOIN cc.device_update_jobs u', rows],
+    ['j.display_id=$4', rows],
   ]);
 
 const arrange = (rows, options) => {
@@ -289,26 +279,107 @@ const arrange = (rows, options) => {
 const statements = (db, needle) =>
   db.calls.filter(([text]) => text.includes(needle));
 
+/** One typed job row with its execution columns for the list, the detail, and the value rows. */
+const typedRow = (overrides = {}) => {
+  const jobId = overrides.job_id ?? '11111111-1111-4111-8111-111111111111';
+  return jobRow({
+    kind: 'user-schema-change',
+    entity_type: 'user',
+    scope_kind: 'rows',
+    status: 'completed',
+    action: null,
+    type: 'userSchemaChange',
+    workflow: 'job_execution',
+    execution_id: '55555555-5555-4555-8555-555555555555',
+    execution_number: 1,
+    execution_status: 'completed',
+    execution_current_step: null,
+    execution_success_count: 1,
+    execution_failure_count: 0,
+    execution_failure: null,
+    execution_started_at: new Date('2026-11-18T12:00:00.000Z'),
+    execution_finished_at: new Date('2026-11-18T12:02:00.000Z'),
+    execution_cancel_requested_at: null,
+    execution_cancel_requested_by: null,
+    execution_cancel_requested_by_name: null,
+    execution_steps: [],
+    ...overrides,
+    config_path: overrides.config_path ?? `${jobId}/jobConfig.json`,
+  });
+};
+
+let categoryJobSequence = 0;
+
+/** Write the jobConfig of one typed category job and return its header row. */
+async function seedCategoryJob({
+  displayId,
+  action,
+  scopeName,
+  previousName = null,
+  body = null,
+  changes,
+  fieldTypes,
+  categories = [],
+  executionStatus = 'completed',
+}) {
+  categoryJobSequence += 1;
+  const jobId = `aaaaaaaa-aaaa-4aaa-8aaa-${String(categoryJobSequence).padStart(12, '0')}`;
+  const store = await createJobFileStore({ location: artifactRoot });
+  await store.writeJson(
+    jobConfigPath(jobId),
+    {
+      type: 'userSchemaChange',
+      jobId,
+      batchSize: 500,
+      options: {
+        action,
+        schemaName: body?.schemaName ?? 'StudentInfo',
+        displayName: scopeName,
+        body,
+        changes,
+        fieldTypes,
+        previousName,
+        scopeName,
+      },
+      data: { categories },
+    },
+    1024 * 1024,
+  );
+  return typedRow({
+    job_id: jobId,
+    display_id: displayId,
+    action,
+    target_org_unit_paths: [scopeName],
+    status: executionStatus,
+    execution_status: executionStatus,
+  });
+}
+
 test('the list names the category and value actions, their labels, and the scope name', async () => {
   const db = arrange([
-    jobRow({
+    typedRow({
       display_id: 'CAT-001',
       kind: 'user-schema-change',
-      plan_action: 'create-category',
-      plan_scope_name: 'Student info',
+      action: 'create-category',
+      target_org_unit_paths: ['Student info'],
       status: 'completed',
+      execution_status: 'completed',
     }),
-    jobRow({
+    typedRow({
       job_id: '55555555-5555-4555-8555-555555555555',
       display_id: 'UAT-002',
       kind: 'user-attribute-update',
       entity_type: 'user',
+      scope_kind: 'devices',
+      type: 'userAttributeUpdate',
+      action: null,
       target_count: 18,
       succeeded: 0,
-      pending: 0,
-      status: 'running',
-      plan_action: null,
-      plan_scope_name: null,
+      failed: 0,
+      status: 'completed',
+      execution_status: 'completed',
+      execution_success_count: 0,
+      execution_failure_count: 0,
     }),
   ]);
 
@@ -330,15 +401,47 @@ test('the list names the category and value actions, their labels, and the scope
     kind: 'devices',
     deviceCount: 18,
   });
-  // The list joins the plan row in the counted statement, and the plan itself in the page.
+  // The counted statement and the page join no retired category plan.
   const [counted] = statements(db, 'AS matching');
-  assert.ok(counted[0].includes('cc.user_schema_change_jobs'));
+  assert.ok(!counted[0].includes('catp'));
+  assert.ok(!counted[0].includes('plan_action'));
   const [paged] = statements(db, 'ORDER BY j.created_at DESC');
-  assert.ok(paged[0].includes('cc.user_category_plans'));
+  assert.ok(!paged[0].includes('catp'));
+  assert.ok(!paged[0].includes('plan_scope_name'));
 });
 
-test('the action filter narrows each category action to its plan row', async () => {
-  const db = arrange([jobRow({ plan_action: 'create-category' })]);
+test('a typed CAT list row reads its scope name from target paths and opens no file', async () => {
+  const now = new Date();
+  const row = typedRow({
+    display_id: 'CAT-010',
+    action: 'edit-category',
+    target_org_unit_paths: ['Student records'],
+    execution_started_at: now,
+    execution_finished_at: now,
+  });
+  activeDb = database([
+    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['FROM cc.job_execution_steps s', []],
+    [
+      'AS matching',
+      [{ matching: 1, observed_at: new Date(now.getTime() - 1000) }],
+    ],
+    ['ORDER BY j.created_at DESC', [row]],
+  ]);
+  currentSession = session();
+  jobStoreCalls = 0;
+
+  const answer = await get('/api/jobs');
+
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  assert.deepEqual(answer.body.jobs[0].category, {
+    scopeName: 'Student records',
+  });
+  assert.equal(jobStoreCalls, 0, 'the list opens no job file');
+});
+
+test('the action filter narrows each category action to the stored action', async () => {
+  const db = arrange([typedRow({ action: 'create-category' })]);
 
   for (const action of [
     'create-category',
@@ -354,41 +457,49 @@ test('the action filter narrows each category action to its plan row', async () 
   assert.deepEqual(values[3], ['user-schema-change']);
   assert.ok(
     counted.includes(
-      "j.kind<>'user-schema-change' OR (CASE WHEN j.type IS NOT NULL THEN j.action ELSE catp.action END)=ANY($5::text[])",
+      "j.kind<>'user-schema-change' OR j.action=ANY($5::text[])",
     ),
   );
   assert.deepEqual(values[4], ['delete-category']);
 
-  // A value job filter selects the value kind alone, with no plan predicate.
-  const valueDb = arrange([jobRow({ display_id: 'UAT-002' })]);
+  // A value job filter selects the value kind alone, with no stored action predicate.
+  const valueDb = arrange([
+    typedRow({
+      job_id: '55555555-5555-4555-8555-555555555555',
+      display_id: 'UAT-002',
+      kind: 'user-attribute-update',
+      entity_type: 'user',
+      type: 'userAttributeUpdate',
+      action: null,
+    }),
+  ]);
   assert.equal((await get('/api/jobs?action=set-attributes')).status, 200);
   const [valueCounted, valueValues] = statements(valueDb, 'AS matching')[0];
   assert.deepEqual(valueValues[3], ['user-attribute-update']);
-  assert.ok(!valueCounted.includes('catp.action=ANY'));
+  assert.ok(!valueCounted.includes('j.action=ANY'));
 });
 
 test('the detail of a category job carries the state 07 row of a create', async () => {
-  arrange([
-    jobRow({
-      display_id: 'CAT-001',
-      plan_action: 'create-category',
-      plan_scope_name: 'Student info',
-      plan_body: {
-        displayName: 'Student info',
-        fields: [{ fieldName: 'Homeroom', fieldType: 'STRING' }],
+  const row = await seedCategoryJob({
+    displayId: 'CAT-001',
+    action: 'create-category',
+    scopeName: 'Student info',
+    body: {
+      schemaName: 'StudentInfo',
+      displayName: 'Student info',
+      fields: [{ fieldName: 'Homeroom', fieldType: 'STRING' }],
+    },
+    changes: [
+      {
+        change: 'added',
+        fieldName: 'Homeroom',
+        displayName: 'Homeroom',
+        properties: [],
       },
-      plan_changes: [
-        {
-          change: 'added',
-          fieldName: 'Homeroom',
-          displayName: 'Homeroom',
-          properties: [],
-        },
-      ],
-      plan_field_types: [{ fieldName: 'Homeroom', fieldType: 'STRING' }],
-      status: 'completed',
-    }),
-  ]);
+    ],
+    fieldTypes: { Homeroom: 'STRING' },
+  });
+  arrange([row]);
 
   const answer = await get('/api/jobs/CAT-001');
 
@@ -415,43 +526,40 @@ test('the detail of a category job carries the state 07 row of a create', async 
 });
 
 test('the detail carries the rename, the range, the holders, and the outcome', async () => {
-  arrange([
-    jobRow({
-      display_id: 'CAT-002',
-      plan_action: 'edit-category',
-      plan_scope_name: 'Student records',
-      plan_previous_name: 'Student info',
-      plan_body: {
-        displayName: 'Student records',
-        fields: [
-          {
-            fieldName: 'Grade',
-            fieldType: 'INT64',
-            numericIndexingSpec: { minValue: 1, maxValue: 12 },
-          },
-        ],
-      },
-      plan_changes: [
+  const row = await seedCategoryJob({
+    displayId: 'CAT-002',
+    action: 'edit-category',
+    scopeName: 'Student records',
+    previousName: 'Student info',
+    body: {
+      schemaName: 'StudentInfo',
+      displayName: 'Student records',
+      fields: [
         {
-          change: 'changed',
           fieldName: 'Grade',
-          displayName: 'Grade',
-          properties: ['numericIndexingSpec'],
-        },
-        {
-          change: 'removed',
-          fieldName: 'Homeroom',
-          displayName: 'Homeroom',
-          holders: 0,
+          fieldType: 'INT64',
+          numericIndexingSpec: { minValue: 1, maxValue: 12 },
         },
       ],
-      plan_field_types: [
-        { fieldName: 'Grade', fieldType: 'INT64' },
-        { fieldName: 'Homeroom', fieldType: 'STRING' },
-      ],
-      status: 'failed',
-    }),
-  ]);
+    },
+    changes: [
+      {
+        change: 'changed',
+        fieldName: 'Grade',
+        displayName: 'Grade',
+        properties: ['numericIndexingSpec'],
+      },
+      {
+        change: 'removed',
+        fieldName: 'Homeroom',
+        displayName: 'Homeroom',
+        holders: 0,
+      },
+    ],
+    fieldTypes: { Grade: 'INT64', Homeroom: 'STRING' },
+    executionStatus: 'failed',
+  });
+  arrange([row]);
 
   const answer = await get('/api/jobs/CAT-002');
 
@@ -496,24 +604,23 @@ test('the detail carries the rename, the range, the holders, and the outcome', a
 });
 
 test('the detail of a delete job keeps the cached scope name and reads cancelled', async () => {
-  arrange([
-    jobRow({
-      display_id: 'CAT-003',
-      plan_action: 'delete-category',
-      plan_scope_name: 'Student records',
-      plan_body: null,
-      plan_changes: [
-        {
-          change: 'removed',
-          fieldName: 'Grade',
-          displayName: 'Grade',
-          holders: 12,
-        },
-      ],
-      plan_field_types: [{ fieldName: 'Grade', fieldType: 'INT64' }],
-      status: 'cancelled',
-    }),
-  ]);
+  const row = await seedCategoryJob({
+    displayId: 'CAT-003',
+    action: 'delete-category',
+    scopeName: 'Student records',
+    body: null,
+    changes: [
+      {
+        change: 'removed',
+        fieldName: 'Grade',
+        displayName: 'Grade',
+        holders: 12,
+      },
+    ],
+    fieldTypes: { Grade: 'INT64' },
+    executionStatus: 'cancelled',
+  });
+  arrange([row]);
 
   const answer = await get('/api/jobs/CAT-003');
 
@@ -543,8 +650,6 @@ test('the category page never changes a device job answer', async () => {
       display_id: 'UPD-001',
       kind: 'device-update',
       entity_type: 'device',
-      plan_action: null,
-      plan_changes: null,
     }),
   ]);
 
@@ -566,8 +671,6 @@ test('a repeated category page key never changes a non-category job answer', asy
       display_id: 'UPD-001',
       kind: 'device-update',
       entity_type: 'device',
-      plan_action: null,
-      plan_changes: null,
     }),
   ]);
 
@@ -586,8 +689,6 @@ test('a repeated category page key never changes a non-category job answer', asy
       display_id: 'UAT-009',
       kind: 'user-attribute-update',
       entity_type: 'user',
-      plan_action: null,
-      plan_changes: null,
     }),
   ]);
 
@@ -603,18 +704,19 @@ test('a repeated category page key never changes a non-category job answer', asy
 });
 
 test('a repeated category page key of a category job is refused', async () => {
-  arrange([
-    jobRow({
-      display_id: 'CAT-008',
-      plan_action: 'edit-category',
-      plan_scope_name: 'Student records',
-      plan_body: { displayName: 'Student records', fields: [] },
-      plan_changes: [
-        { change: 'added', fieldName: 'House', displayName: 'House' },
-      ],
-      plan_field_types: [{ fieldName: 'House', fieldType: 'STRING' }],
-    }),
-  ]);
+  const row = await seedCategoryJob({
+    displayId: 'CAT-008',
+    action: 'edit-category',
+    scopeName: 'Student records',
+    body: {
+      schemaName: 'StudentInfo',
+      displayName: 'Student records',
+      fields: [],
+    },
+    changes: [{ change: 'added', fieldName: 'House', displayName: 'House' }],
+    fieldTypes: { House: 'STRING' },
+  });
+  arrange([row]);
 
   const repeatedLimit = await get('/api/jobs/CAT-008?limit=1&limit=2');
   const repeatedCursor = await get('/api/jobs/CAT-008?cursor=0&cursor=1');
@@ -626,41 +728,43 @@ test('a repeated category page key of a category job is refused', async () => {
 });
 
 test('the detail pages the category table with a cursor and the logical total', async () => {
-  arrange([
-    jobRow({
-      display_id: 'CAT-004',
-      plan_action: 'edit-category',
-      plan_scope_name: 'Student records',
-      plan_body: { displayName: 'Student records', fields: [] },
-      plan_changes: [
-        {
-          change: 'changed',
-          fieldName: 'Grade',
-          displayName: 'Grade',
-          properties: ['indexed'],
-        },
-        {
-          change: 'added',
-          fieldName: 'House',
-          displayName: 'House',
-          properties: [],
-        },
-        {
-          change: 'removed',
-          fieldName: 'Homeroom',
-          displayName: 'Homeroom',
-          properties: [],
-          holders: 2,
-        },
-      ],
-      plan_field_types: [
-        { fieldName: 'Grade', fieldType: 'INT64' },
-        { fieldName: 'House', fieldType: 'STRING' },
-        { fieldName: 'Homeroom', fieldType: 'STRING' },
-      ],
-      status: 'completed',
-    }),
-  ]);
+  const row = await seedCategoryJob({
+    displayId: 'CAT-004',
+    action: 'edit-category',
+    scopeName: 'Student records',
+    body: {
+      schemaName: 'StudentInfo',
+      displayName: 'Student records',
+      fields: [],
+    },
+    changes: [
+      {
+        change: 'changed',
+        fieldName: 'Grade',
+        displayName: 'Grade',
+        properties: ['indexed'],
+      },
+      {
+        change: 'added',
+        fieldName: 'House',
+        displayName: 'House',
+        properties: [],
+      },
+      {
+        change: 'removed',
+        fieldName: 'Homeroom',
+        displayName: 'Homeroom',
+        properties: [],
+        holders: 2,
+      },
+    ],
+    fieldTypes: {
+      Grade: 'INT64',
+      House: 'STRING',
+      Homeroom: 'STRING',
+    },
+  });
+  arrange([row]);
 
   const first = await get('/api/jobs/CAT-004?limit=1');
   assert.equal(first.status, 200, JSON.stringify(first.body));
@@ -688,88 +792,39 @@ test('the detail pages the category table with a cursor and the logical total', 
   assert.deepEqual(badCursor.body, { reason: 'invalid-cursor' });
 });
 
-test('a same-name replacement keeps the info type of each change', async () => {
-  arrange([
-    jobRow({
-      display_id: 'CAT-005',
-      plan_action: 'edit-category',
-      plan_scope_name: 'Student info',
-      plan_body: {
-        displayName: 'Student info',
-        fields: [{ fieldName: 'Example', fieldType: 'BOOL' }],
-      },
-      plan_changes: [
-        {
-          change: 'removed',
-          fieldId: 'fld-example-old',
-          fieldName: 'Example',
-          displayName: 'Example',
-          properties: [],
-          holders: 4,
-        },
-        {
-          change: 'added',
-          fieldName: 'Example',
-          displayName: 'Example',
-          properties: [],
-        },
-      ],
-      // Migration 030 aligns one type with each change, not one type with each field name.
-      plan_field_types: [
-        { fieldName: 'Example', fieldType: 'STRING' },
-        { fieldName: 'Example', fieldType: 'BOOL' },
-      ],
-      status: 'completed',
-    }),
-  ]);
-
-  const answer = await get('/api/jobs/CAT-005');
-
-  assert.equal(answer.status, 200, JSON.stringify(answer.body));
-  assert.deepEqual(
-    answer.body.category.rows.map((row) => [row.change, row.fieldType]),
-    [
-      ['removed', 'STRING'],
-      ['added', 'BOOL'],
-    ],
-  );
-});
-
 test('the Effect facts distinguish each changed property list', async () => {
-  arrange([
-    jobRow({
-      display_id: 'CAT-006',
-      plan_action: 'edit-category',
-      plan_scope_name: 'Student info',
-      plan_body: { displayName: 'Student info', fields: [] },
-      plan_changes: [
-        {
-          change: 'changed',
-          fieldName: 'Grade',
-          displayName: 'Grade',
-          properties: ['indexed'],
-        },
-        {
-          change: 'changed',
-          fieldName: 'House',
-          displayName: 'House',
-          properties: ['readAccessType'],
-        },
-        {
-          change: 'changed',
-          fieldName: 'Club',
-          displayName: 'Club',
-          properties: ['displayName', 'multiValued'],
-        },
-      ],
-      plan_field_types: [
-        { fieldName: 'Grade', fieldType: 'INT64' },
-        { fieldName: 'House', fieldType: 'STRING' },
-        { fieldName: 'Club', fieldType: 'STRING' },
-      ],
-      status: 'completed',
-    }),
-  ]);
+  const row = await seedCategoryJob({
+    displayId: 'CAT-006',
+    action: 'edit-category',
+    scopeName: 'Student info',
+    body: {
+      schemaName: 'StudentInfo',
+      displayName: 'Student info',
+      fields: [],
+    },
+    changes: [
+      {
+        change: 'changed',
+        fieldName: 'Grade',
+        displayName: 'Grade',
+        properties: ['indexed'],
+      },
+      {
+        change: 'changed',
+        fieldName: 'House',
+        displayName: 'House',
+        properties: ['readAccessType'],
+      },
+      {
+        change: 'changed',
+        fieldName: 'Club',
+        displayName: 'Club',
+        properties: ['displayName', 'multiValued'],
+      },
+    ],
+    fieldTypes: { Grade: 'INT64', House: 'STRING', Club: 'STRING' },
+  });
+  arrange([row]);
 
   const answer = await get('/api/jobs/CAT-006');
 
@@ -788,21 +843,22 @@ test('a maximum edit with a rename stays retrievable across its two pages', asyn
     properties: [],
     ...(index < 100 ? { holders: 0 } : {}),
   }));
-  arrange([
-    jobRow({
-      display_id: 'CAT-007',
-      plan_action: 'edit-category',
-      plan_scope_name: 'Student records',
-      plan_previous_name: 'Student info',
-      plan_body: { displayName: 'Student records', fields: [] },
-      plan_changes: changes,
-      plan_field_types: changes.map((change) => ({
-        fieldName: change.fieldName,
-        fieldType: 'STRING',
-      })),
-      status: 'completed',
-    }),
-  ]);
+  const row = await seedCategoryJob({
+    displayId: 'CAT-007',
+    action: 'edit-category',
+    scopeName: 'Student records',
+    previousName: 'Student info',
+    body: {
+      schemaName: 'StudentInfo',
+      displayName: 'Student records',
+      fields: [],
+    },
+    changes,
+    fieldTypes: Object.fromEntries(
+      changes.map((change) => [change.fieldName, 'STRING']),
+    ),
+  });
+  arrange([row]);
 
   const first = await get('/api/jobs/CAT-007?limit=200');
   assert.equal(first.status, 200, JSON.stringify(first.body));
@@ -819,148 +875,67 @@ test('a maximum edit with a rename stays retrievable across its two pages', asyn
   assert.equal(second.body.category.nextCursor, null);
 });
 
-test('the value rows page answers both views, their totals, and a cursor', async () => {
-  const totals = [{ all_rows: 4, failed_rows: 1 }];
-  const db = arrange(
-    [
-      jobRow({
-        display_id: 'UAT-002',
-        kind: 'user-attribute-update',
-        entity_type: 'user',
-      }),
-    ],
-    {
-      totals,
-      values: [
-        valueRow(),
-        valueRow({
-          ordinal: 2,
-          user_id: 'u2',
-          user_name: 'Sam Lee',
-          primary_email: 'sam@example.org',
-          operation: 2,
-        }),
-        valueRow({
-          ordinal: 2,
-          user_id: 'u2',
-          user_name: 'Sam Lee',
-          primary_email: 'sam@example.org',
-          field_name: 'Homeroom',
-          display_name: 'Homeroom',
-          current_value: 'B11',
-          requested_value: 'B12',
-          operation: 2,
-        }),
-      ],
-    },
-  );
+test('a job without a value type answers the empty value page and runs no value query', async () => {
+  const db = arrange([
+    jobRow({
+      display_id: 'UAT-002',
+      kind: 'user-attribute-update',
+      entity_type: 'user',
+    }),
+  ]);
 
   const all = await get('/api/jobs/UAT-002/attribute-rows?limit=2');
 
   assert.equal(all.status, 200, JSON.stringify(all.body));
-  assert.deepEqual(all.body.totals, { all: 4, failed: 1 });
-  assert.deepEqual(all.body.nextCursor, '2:StudentInfo.Grade');
-  assert.deepEqual(all.body.rows, [
-    {
-      operation: 1,
-      userId: 'u1',
-      userName: 'Alex Rivera',
-      primaryEmail: 'alex@example.org',
-      attribute: 'attr:StudentInfo.Grade',
-      displayName: 'Grade',
-      currentValue: 5,
-      newValue: 6,
-      outcome: 'succeeded',
-      failureText: null,
-    },
-    {
-      operation: 2,
-      userId: 'u2',
-      userName: 'Sam Lee',
-      primaryEmail: 'sam@example.org',
-      attribute: 'attr:StudentInfo.Grade',
-      displayName: 'Grade',
-      currentValue: 5,
-      newValue: 6,
-      outcome: 'succeeded',
-      failureText: null,
-    },
-  ]);
-  const [paged, pagedValues] = statements(
-    db,
-    'row_number() OVER (ORDER BY o.ordinal)',
-  )[0];
-  // The All view passes false, and the page reads one row beyond its limit.
-  assert.equal(pagedValues[4], false);
-  assert.equal(pagedValues[8], 3);
-
-  // The Failed view passes true, and its next cursor is the row that ended the page.
-  const failed = await get(
-    '/api/jobs/UAT-002/attribute-rows?view=failed&limit=2',
+  assert.deepEqual(all.body, {
+    rows: [],
+    totals: { all: 0, failed: 0 },
+    nextCursor: null,
+  });
+  assert.equal(statements(db, 'row_number() OVER').length, 0);
+  assert.equal(statements(db, 'AS all_rows').length, 0);
+  const afterHeader = db.calls.filter(
+    ([text]) =>
+      !text.includes('cc.job_reader') &&
+      !text.includes('p.display_name AS requested_by_name'),
   );
-  assert.equal(failed.status, 200, JSON.stringify(failed.body));
-  const [failedQuery, failedValues] = statements(
-    db,
-    'row_number() OVER (ORDER BY o.ordinal)',
-  ).at(-1);
-  assert.ok(failedQuery.includes("COALESCE(t.outcome,'pending')='failed'"));
-  assert.equal(failedValues[4], true);
-
-  // A cursor page binds the ordinal, the schema, and the field.
-  const next = await get(
-    '/api/jobs/UAT-002/attribute-rows?cursor=2:StudentInfo.Grade',
-  );
-  assert.equal(next.status, 200, JSON.stringify(next.body));
-  const [cursorQuery, cursorValues] = statements(
-    db,
-    'row_number() OVER (ORDER BY o.ordinal)',
-  ).at(-1);
-  assert.ok(cursorQuery.includes('(t.ordinal,v.schema_name,v.field_name)>'));
-  assert.deepEqual(cursorValues.slice(5, 8), [2, 'StudentInfo', 'Grade']);
-
-  // A stored target ordinal starts at zero, so the first user's cursor continues the page.
-  const firstUser = await get(
-    '/api/jobs/UAT-002/attribute-rows?cursor=0:StudentInfo.Grade',
-  );
-  assert.equal(firstUser.status, 200, JSON.stringify(firstUser.body));
-  const [, firstUserValues] = statements(
-    db,
-    'row_number() OVER (ORDER BY o.ordinal)',
-  ).at(-1);
-  assert.deepEqual(firstUserValues.slice(5, 8), [0, 'StudentInfo', 'Grade']);
-  // The cursor encoder reads the stored ordinal, so the query must project it.
-  assert.ok(
-    paged.includes('SELECT t.ordinal, t.operation'),
-    'The result query projects the cursor ordinal.',
-  );
+  assert.deepEqual(afterHeader, []);
 });
 
-test('a failed row names the drafted text, or the Google reason', async () => {
-  arrange([jobRow({ display_id: 'UAT-002', kind: 'user-attribute-update' })], {
-    totals: [{ all_rows: 2, failed_rows: 2 }],
-    values: [
-      valueRow({
-        outcome: 'failed',
-        failure: 'not-found',
-        google_reason: 'notFound',
-      }),
-      valueRow({
-        ordinal: 2,
-        user_id: 'u2',
-        outcome: 'failed',
-        failure: 'some-new-code',
-        google_reason: 'reasonText',
-      }),
-    ],
+test('a typed job of another type answers the empty value page and runs no value query', async () => {
+  const row = typedRow({
+    display_id: 'UPD-001',
+    kind: 'device-update',
+    entity_type: 'device',
+    scope_kind: 'devices',
+    type: 'deviceUpdate',
+    action: 'annotated-location',
+    target_count: 3,
+    succeeded: 0,
+    failed: 0,
+    execution_status: 'completed',
+    execution_success_count: 0,
+    execution_failure_count: 0,
   });
+  const db = arrange([row]);
 
-  const answer = await get('/api/jobs/UAT-002/attribute-rows?view=failed');
+  const answer = await get('/api/jobs/UPD-001/attribute-rows');
 
   assert.equal(answer.status, 200, JSON.stringify(answer.body));
-  assert.deepEqual(
-    answer.body.rows.map((row) => row.failureText),
-    ['Google could not find this user.', 'reasonText'],
+  assert.deepEqual(answer.body, {
+    rows: [],
+    totals: { all: 0, failed: 0 },
+    nextCursor: null,
+  });
+  assert.equal(statements(db, 'row_number() OVER').length, 0);
+  assert.equal(statements(db, 'AS all_rows').length, 0);
+  const afterHeader = db.calls.filter(
+    ([text]) =>
+      !text.includes('cc.job_reader') &&
+      !text.includes('p.display_name AS requested_by_name') &&
+      !text.includes('FROM cc.job_execution_steps s'),
   );
+  assert.deepEqual(afterHeader, []);
 });
 
 test('the value rows route refuses a limit of 1,001 and a bad cursor before any read', async () => {
@@ -981,11 +956,263 @@ test('the value rows route refuses a limit of 1,001 and a bad cursor before any 
 
 test('a caller outside the job visibility gets 404', async () => {
   const db = arrange([]);
+  jobStoreCalls = 0;
 
   const answer = await get('/api/jobs/UAT-002/attribute-rows');
 
   assert.equal(answer.status, 404);
   assert.deepEqual(answer.body, { reason: 'job-not-found' });
-  // The header decides the 404 before any result row read.
+  // The header decides the 404 before any result row read or job file read.
   assert.equal(statements(db, 'AS all_rows').length, 0);
+  assert.equal(jobStoreCalls, 0, 'the header opens no job file');
+});
+
+test('a typed same-name replacement keeps the info type of each change', async () => {
+  const jobId = '99999999-9999-4999-8999-999999999999';
+  const now = new Date();
+  const store = await createJobFileStore({ location: artifactRoot });
+  const changes = [
+    {
+      change: 'added',
+      fieldName: 'Example',
+      displayName: 'Example',
+      properties: [],
+    },
+    {
+      change: 'removed',
+      fieldId: 'fld-example-old',
+      fieldName: 'Example',
+      displayName: 'Example',
+      properties: [],
+      holders: 2,
+    },
+  ];
+  const body = {
+    schemaName: 'J4Swap',
+    displayName: 'J4 swap',
+    fields: [{ fieldName: 'Example', fieldType: 'BOOL' }],
+  };
+  await store.writeJson(
+    jobConfigPath(jobId),
+    {
+      type: 'userSchemaChange',
+      jobId,
+      batchSize: 500,
+      options: {
+        action: 'edit-category',
+        schemaName: 'J4Swap',
+        displayName: 'J4 swap',
+        body,
+        changes,
+        fieldTypes: { Example: 'BOOL' },
+        previousName: null,
+        scopeName: 'J4 swap',
+      },
+      data: {
+        categories: [
+          {
+            'schem=J4Swap': {
+              before: {
+                schemaId: 'schem=J4Swap',
+                schemaName: 'J4Swap',
+                displayName: 'J4 swap',
+                etag: 'etag-j4-swap',
+                fields: [
+                  {
+                    fieldId: 'fld-example-old',
+                    fieldName: 'Example',
+                    displayName: 'Example',
+                    fieldType: 'STRING',
+                    multiValued: false,
+                    indexed: true,
+                    readAccessType: 'ADMINS_AND_SELF',
+                    numericIndexingSpec: null,
+                    holders: 2,
+                  },
+                ],
+                holders: 2,
+                readAt: now,
+              },
+            },
+          },
+        ],
+      },
+    },
+    1024 * 1024,
+  );
+  const typedRow = jobRow({
+    job_id: jobId,
+    display_id: 'CAT-008',
+    kind: 'user-schema-change',
+    entity_type: 'user',
+    scope_kind: 'rows',
+    status: 'completed',
+    action: 'edit-category',
+    type: 'userSchemaChange',
+    workflow: 'job_execution',
+    config_path: `${jobId}/jobConfig.json`,
+    target_count: 1,
+    succeeded: 1,
+    failed: 0,
+    execution_id: '55555555-5555-4555-8555-555555555555',
+    execution_number: 1,
+    execution_status: 'completed',
+    execution_current_step: null,
+    execution_success_count: 1,
+    execution_failure_count: 0,
+    execution_failure: null,
+    execution_started_at: now,
+    execution_finished_at: now,
+    execution_cancel_requested_at: null,
+    execution_cancel_requested_by: null,
+    execution_cancel_requested_by_name: null,
+    execution_steps: [],
+  });
+  activeDb = database([
+    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['FROM cc.job_execution_steps s', []],
+    ['j.display_id=$4', [typedRow]],
+  ]);
+  currentSession = session();
+  jobStoreCalls = 0;
+  const answer = await get('/api/jobs/CAT-008');
+
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  assert.deepEqual(
+    answer.body.category.rows.map((row) => [row.change, row.fieldType]),
+    [
+      ['added', 'BOOL'],
+      ['removed', 'STRING'],
+    ],
+  );
+  assert.equal(jobStoreCalls, 1);
+});
+
+test('a typed UAT route reads its value rows from the job files and hides another caller job', async () => {
+  const jobId = '11111111-1111-4111-8111-111111111111';
+  const executionId = '66666666-6666-4666-8666-666666666666';
+  const store = await createJobFileStore({ location: artifactRoot });
+  await store.writeJson(
+    jobConfigPath(jobId),
+    {
+      type: 'userAttributeUpdate',
+      jobId,
+      batchSize: 500,
+      options: { rowCount: 1 },
+      data: {
+        users: [
+          {
+            u1: {
+              primaryEmail: 'alex@example.org',
+              rows: [
+                {
+                  schemaName: 'StudentInfo',
+                  fieldName: 'Grade',
+                  before: 5,
+                  requested: 6,
+                },
+              ],
+            },
+          },
+        ],
+      },
+    },
+    1024 * 1024,
+  );
+  await store.writeJson(
+    batchPath(jobId, executionId, 'updateApiData', 0),
+    {
+      batch: 0,
+      users: [
+        {
+          u1: {
+            primaryEmail: 'alex@example.org',
+            rows: [
+              {
+                schemaName: 'StudentInfo',
+                fieldName: 'Grade',
+                before: 5,
+                requested: 6,
+              },
+            ],
+          },
+        },
+      ],
+    },
+    1024 * 1024,
+  );
+  await store.writeJson(
+    batchResultsPath(jobId, executionId, 'verifyApiData', 0),
+    {
+      success: [{ u1: { outcome: 'succeeded' } }],
+      failure: [],
+    },
+    1024 * 1024,
+  );
+  const typedRow = jobRow({
+    display_id: 'UAT-011',
+    kind: 'user-attribute-update',
+    entity_type: 'user',
+    target_count: 1,
+    succeeded: 0,
+    failed: 0,
+    action: null,
+    type: 'userAttributeUpdate',
+    execution_id: executionId,
+    execution_number: 1,
+    execution_status: 'completed',
+    execution_success_count: 1,
+    execution_failure_count: 0,
+    execution_started_at: new Date(Date.now() - 1000),
+    execution_finished_at: new Date(),
+  });
+  activeDb = database([
+    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['FROM cc.job_execution_steps s', []],
+    ['p.display_name AS requested_by_name', [typedRow]],
+    [
+      'FROM unnest($2::int[]',
+      (values) => [
+        {
+          input_index: 1,
+          user_name: 'Alex Rivera',
+          display_name: 'Grade',
+        },
+      ],
+    ],
+  ]);
+  currentSession = session();
+  jobStoreCalls = 0;
+  const answer = await get('/api/jobs/UAT-011/attribute-rows?limit=50');
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  assert.deepEqual(answer.body, {
+    rows: [
+      {
+        operation: 1,
+        userId: 'u1',
+        userName: 'Alex Rivera',
+        primaryEmail: 'alex@example.org',
+        attribute: 'attr:StudentInfo.Grade',
+        displayName: 'Grade',
+        currentValue: 5,
+        newValue: 6,
+        outcome: 'succeeded',
+        failureText: null,
+      },
+    ],
+    totals: { all: 1, failed: 0 },
+    nextCursor: null,
+  });
+  assert.equal(jobStoreCalls, 1);
+
+  jobStoreCalls = 0;
+  activeDb = database([
+    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['p.display_name AS requested_by_name', []],
+  ]);
+  currentSession = session();
+  const hidden = await get('/api/jobs/UAT-011/attribute-rows');
+  assert.equal(hidden.status, 404);
+  assert.deepEqual(hidden.body, { reason: 'job-not-found' });
+  assert.equal(jobStoreCalls, 0, 'the header read comes before the file read');
 });

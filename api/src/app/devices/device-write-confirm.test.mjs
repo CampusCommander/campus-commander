@@ -1,15 +1,41 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { after, test } from 'node:test';
-import { DeviceWriteConfirm } from './device-write-confirm.ts';
-import { JobStart } from '../jobs/job-start.ts';
-import {
-  DevicePreviewFiles,
-  devicePreviewJobId,
-} from './device-preview-files.ts';
-import { previewFreezeSummary } from './device-updates.ts';
+import esbuild from 'esbuild';
+
+/** Compile the API sources for this test, as the other service suites do. */
+registerHooks({
+  load(url, context, nextLoad) {
+    if (url.endsWith('.ts') && url.includes('/api/src/')) {
+      const file = fileURLToPath(url);
+      const { code } = esbuild.transformSync(readFileSync(file, 'utf8'), {
+        loader: 'ts',
+        format: 'esm',
+        target: 'node22',
+        tsconfigRaw: {
+          compilerOptions: {
+            experimentalDecorators: true,
+            useDefineForClassFields: false,
+          },
+        },
+        sourcefile: file,
+      });
+      return { format: 'module', shortCircuit: true, source: code };
+    }
+    return nextLoad(url, context);
+  },
+});
+const { DeviceWriteConfirm } = await import('./device-write-confirm.ts');
+const { JobStart } = await import('../jobs/job-start.ts');
+const { DevicePreviewFiles, devicePreviewJobId } = await import(
+  './device-preview-files.ts'
+);
+const { previewFreezeSummary } = await import('./device-updates.ts');
 
 /** The roots that the capacity fits of this file create. */
 const roots = [];
@@ -60,6 +86,9 @@ const databaseOf = (routes) => {
       events.push(fragment);
       return { rows: await answer(values, text) };
     }
+    // The confirmation identity lock and its committed-candidate lookup (slice 11c2 R7/R9).
+    if (text.includes('pg_advisory_xact_lock')) return { rows: [] };
+    if (text.includes('FROM cc.jobs')) return { rows: [] };
     throw new Error(`Unexpected statement: ${text}`);
   };
   return {
@@ -77,41 +106,6 @@ const databaseOf = (routes) => {
         steps.push('rollback');
         throw error;
       }
-    },
-  };
-};
-
-const stagedOf = (id) => ({
-  artifactId: `artifact-${id}`,
-  attemptId: `attempt-${id}`,
-  sizeBytes: 10,
-  sha256: 'b'.repeat(64),
-});
-
-/** A planner double that answers `planImport` and records its options. */
-const plannerOf = (staged, plan = { jobId, displayId: 'UPD-001' }) => {
-  const calls = [];
-  return {
-    calls,
-    async planImport(_client, input, options) {
-      calls.push({ input, options });
-      const descriptor = stagedOf(calls.length);
-      options.staged?.push(descriptor);
-      return { ...plan, files: [descriptor] };
-    },
-    async plan() {
-      throw new Error('A stateless device confirmation calls no plan.');
-    },
-  };
-};
-
-const storageOf = () => {
-  const discarded = [];
-  return {
-    discarded,
-    async discardStaged(descriptor) {
-      discarded.push(descriptor);
-      return true;
     },
   };
 };
@@ -154,14 +148,6 @@ const begin = (result) => [
 ];
 const finish = (result) => [
   'cc.finish_device_preview_confirm',
-  async () => [{ result }],
-];
-const importBegin = (result) => [
-  'cc.begin_device_write_confirm',
-  async () => [{ result }],
-];
-const importFinish = (result) => [
-  'cc.finish_device_write_confirm',
   async () => [{ result }],
 ];
 const settings = (googleBatchLimit = 250) => [
@@ -310,27 +296,32 @@ test('an existing preview answers its receipt and plans nothing', async () => {
       receipt: receiptOf({ displayId: 'UPD-007' }),
     }),
   ]);
-  const planner = plannerOf([]);
-  const storage = storageOf();
   const jobStart = jobStartOf();
-  const result = await new DeviceWriteConfirm(
-    database,
-    planner,
-    storage,
-    jobStart,
-    previews,
-  ).confirm(requestOf());
+  const reads = {
+    calls: [],
+    async readByJob(...args) {
+      this.calls.push(args);
+      return null;
+    },
+  };
+  const result = await new DeviceWriteConfirm(database, jobStart, previews, {
+    reads,
+  }).confirm(requestOf());
 
   assert.deepEqual(result, {
     receipt: receiptOf({ displayId: 'UPD-007' }),
     existing: true,
   });
-  assert.deepEqual(planner.calls, []);
-  assert.deepEqual(storage.discarded, []);
+  assert.equal('schedule' in result.receipt, false);
   assert.deepEqual(jobStart.calls.create, []);
   assert.deepEqual(database.steps, ['begin', 'commit']);
-  assert.equal(database.calls[0].values[3], devicePreviewJobId(previewId));
-  assert.equal(database.calls[0].values[5], true, 'The digest matches.');
+  assert.equal(reads.calls.length, 1);
+  assert.equal(reads.calls[0][2], 'UPD-007');
+  const beginCall = database.calls.find((call) =>
+    call.text.includes('cc.begin_device_preview_confirm'),
+  );
+  assert.equal(beginCall.values[3], devicePreviewJobId(previewId));
+  assert.equal(beginCall.values[5], true, 'The digest matches.');
 });
 
 test('a preview of another person or another customer answers 404 before any check', async () => {
@@ -340,13 +331,7 @@ test('a preview of another person or another customer answers 404 before any che
     const database = databaseOf([]);
     const jobStart = jobStartOf();
     await assert.rejects(
-      new DeviceWriteConfirm(
-        database,
-        plannerOf([]),
-        storageOf(),
-        jobStart,
-        previews,
-      ).confirm(requestOf()),
+      new DeviceWriteConfirm(database, jobStart, previews).confirm(requestOf()),
       (error) => {
         assert.equal(error.getStatus(), 404);
         assert.deepEqual(error.getResponse(), { reason: 'preview-not-found' });
@@ -372,20 +357,19 @@ test('a mismatched digest passes false to the begin check and its refusal return
   const database = databaseOf([begin({ outcome: 'preview-changed' })]);
   const jobStart = jobStartOf();
   await assert.rejects(
-    new DeviceWriteConfirm(
-      database,
-      plannerOf([]),
-      storageOf(),
-      jobStart,
-      previews,
-    ).confirm(requestOf({ manifestDigest: 'b'.repeat(64) })),
+    new DeviceWriteConfirm(database, jobStart, previews).confirm(
+      requestOf({ manifestDigest: 'b'.repeat(64) }),
+    ),
     (error) => {
       assert.equal(error.getStatus(), 409);
       assert.equal(error.getResponse()?.reason, 'preview-changed');
       return true;
     },
   );
-  assert.equal(database.calls[0].values[5], false, 'The digest differs.');
+  const beginCall = database.calls.find((call) =>
+    call.text.includes('cc.begin_device_preview_confirm'),
+  );
+  assert.equal(beginCall.values[5], false, 'The digest differs.');
   assert.deepEqual(database.steps, ['begin', 'rollback']);
   assert.deepEqual(jobStart.calls.create, []);
 });
@@ -414,17 +398,9 @@ test('every begin refusal answers today status and reason without a plan', async
   ];
   for (const [result, status, reason] of cases) {
     const database = databaseOf([begin(result)]);
-    const planner = plannerOf([]);
-    const storage = storageOf();
     const jobStart = jobStartOf();
     await assert.rejects(
-      new DeviceWriteConfirm(
-        database,
-        planner,
-        storage,
-        jobStart,
-        previews,
-      ).confirm(requestOf()),
+      new DeviceWriteConfirm(database, jobStart, previews).confirm(requestOf()),
       (error) => {
         assert.equal(error.getStatus(), status, `${result.outcome} status.`);
         assert.equal(
@@ -435,16 +411,10 @@ test('every begin refusal answers today status and reason without a plan', async
         return true;
       },
     );
-    assert.deepEqual(planner.calls, [], `${result.outcome} plans nothing.`);
     assert.deepEqual(
       jobStart.calls.create,
       [],
       `${result.outcome} starts nothing.`,
-    );
-    assert.deepEqual(
-      storage.discarded,
-      [],
-      `${result.outcome} stages nothing.`,
     );
     assert.deepEqual(database.steps, ['begin', 'rollback']);
     assert.equal(
@@ -454,78 +424,6 @@ test('every begin refusal answers today status and reason without a plan', async
       false,
     );
   }
-});
-
-test('the import confirmation runs its begin checks, one plan, and its finish checks', async () => {
-  const database = databaseOf([
-    importBegin({ outcome: 'ready' }),
-    importFinish({ outcome: 'created' }),
-  ]);
-  const planner = plannerOf([]);
-  const storage = storageOf();
-  const { previews } = await seededPreview();
-  const confirmations = new DeviceWriteConfirm(
-    database,
-    planner,
-    storage,
-    jobStartOf(),
-    previews,
-  );
-  const staged = [];
-  const result = await confirmations.confirmImportWithin(
-    database.connection,
-    {
-      actorId: actor,
-      permissionVersion: 4,
-      customerId: customer,
-      previews: [
-        { previewId, manifestDigest: digest, typedPhrase: 'DEPROVISION' },
-      ],
-    },
-    { staged },
-  );
-
-  assert.equal(result.plan.jobId, jobId);
-  assert.equal(planner.calls.length, 1);
-  assert.equal(planner.calls[0].input.customerId, customer);
-  assert.deepEqual(planner.calls[0].input.previewIds, [previewId]);
-  assert.equal(planner.calls[0].input.confirmerId, actor);
-  assert.equal(planner.calls[0].input.permissionVersion, 4);
-  assert.match(
-    planner.calls[0].input.correlationId,
-    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
-  );
-  assert.equal(planner.calls[0].options.staged, staged);
-  assert.equal(database.calls[0].values[5], 'DEPROVISION');
-  assert.equal(database.calls[1].values[4], jobId);
-  assert.deepEqual(database.steps, []);
-  assert.deepEqual(storage.discarded, []);
-});
-
-test('an import begin refusal maps its status and starts no plan', async () => {
-  const database = databaseOf([importBegin({ outcome: 'preview-changed' })]);
-  const planner = plannerOf([]);
-  const { previews } = await seededPreview();
-  await assert.rejects(
-    new DeviceWriteConfirm(
-      database,
-      planner,
-      storageOf(),
-      jobStartOf(),
-      previews,
-    ).confirmImportWithin(database.connection, {
-      actorId: actor,
-      permissionVersion: 4,
-      customerId: customer,
-      previews: [{ previewId, manifestDigest: digest, typedPhrase: null }],
-    }),
-    (error) => {
-      assert.equal(error.getStatus(), 409);
-      assert.equal(error.getResponse()?.reason, 'preview-changed');
-      return true;
-    },
-  );
-  assert.deepEqual(planner.calls, []);
 });
 
 test('an update action creates the deviceUpdate job and launches it after the commit', async () => {
@@ -540,19 +438,15 @@ test('an update action creates the deviceUpdate job and launches it after the co
     settings(100),
     finish({ outcome: 'created', receipt: receiptOf() }),
   ]);
-  const planner = plannerOf([]);
   const jobStart = jobStartOf();
   const result = await new DeviceWriteConfirm(
     database,
-    planner,
-    storageOf(),
     jobStart,
     previews,
   ).confirm(requestOf());
 
   assert.equal(result.existing, false);
   assert.deepEqual(result.receipt, receiptOf());
-  assert.deepEqual(planner.calls, []);
   assert.equal(jobStart.calls.create.length, 1);
   const input = jobStart.calls.create[0].input;
   assert.equal(input.jobId, devicePreviewJobId(previewId));
@@ -610,13 +504,7 @@ test('R4: a jobConfig above the cap is refused before the job row and the finish
     maximumJobConfigBytes: 4_096,
   });
   await assert.rejects(
-    new DeviceWriteConfirm(
-      database,
-      plannerOf([]),
-      storageOf(),
-      jobStart,
-      previews,
-    ).confirm(requestOf()),
+    new DeviceWriteConfirm(database, jobStart, previews).confirm(requestOf()),
     (error) => {
       assert.equal(error.getStatus(), 413);
       assert.deepEqual(error.getResponse(), { reason: 'selection-too-large' });
@@ -674,8 +562,6 @@ test('R4: a supported confirmation above 64 MiB passes the capacity check and co
   });
   const result = await new DeviceWriteConfirm(
     database,
-    plannerOf([]),
-    storageOf(),
     jobStart,
     previews,
   ).confirm(requestOf());
@@ -738,13 +624,7 @@ test('R4a: the exact stored bytes fit and one byte less refuses before the row',
       inputs,
       creations,
       request: requestOf({ previewId: id }),
-      confirm: new DeviceWriteConfirm(
-        database,
-        plannerOf([]),
-        storageOf(),
-        start,
-        previews,
-      ),
+      confirm: new DeviceWriteConfirm(database, start, previews),
     };
   };
 
@@ -836,13 +716,9 @@ test('R4c: the aggregate results bound refuses before the job row and the finish
     measured.push(value);
     return value;
   };
-  await new DeviceWriteConfirm(
-    databaseOf(routes()),
-    plannerOf([]),
-    storageOf(),
-    capture,
-    previews,
-  ).confirm(requestOf());
+  await new DeviceWriteConfirm(databaseOf(routes()), capture, previews).confirm(
+    requestOf(),
+  );
   assert.equal(measured.length, 1);
   const bound = measured[0];
   assert.ok(
@@ -853,8 +729,6 @@ test('R4c: the aggregate results bound refuses before the job row and the finish
   const fit = startOf(fitDatabase, bound);
   const result = await new DeviceWriteConfirm(
     fitDatabase,
-    plannerOf([]),
-    storageOf(),
     fit,
     previews,
   ).confirm(requestOf());
@@ -870,13 +744,7 @@ test('R4c: the aggregate results bound refuses before the job row and the finish
   const shortDatabase = databaseOf(routes());
   const short = startOf(shortDatabase, bound - 1);
   await assert.rejects(
-    new DeviceWriteConfirm(
-      shortDatabase,
-      plannerOf([]),
-      storageOf(),
-      short,
-      previews,
-    ).confirm(requestOf()),
+    new DeviceWriteConfirm(shortDatabase, short, previews).confirm(requestOf()),
     (error) => {
       assert.equal(error.getStatus(), 413);
       assert.deepEqual(error.getResponse(), { reason: 'selection-too-large' });
@@ -910,30 +778,22 @@ test('G13: a target without an eligible field is no item of the job', async () =
     finish({ outcome: 'created', receipt: receiptOf() }),
   ]);
   const jobStart = jobStartOf();
-  await new DeviceWriteConfirm(
-    database,
-    plannerOf([]),
-    storageOf(),
-    jobStart,
-    previews,
-  ).confirm(requestOf());
+  await new DeviceWriteConfirm(database, jobStart, previews).confirm(
+    requestOf(),
+  );
   const input = jobStart.calls.create[0].input;
   assert.equal(input.targetCount, 1);
   assert.deepEqual(input.data, {
     devices: [{ d1: { notes: { before: null, requested: 'New note' } } }],
   });
   assert.equal(
-    database.calls.some((call) =>
-      call.text.includes('device_update_preview_targets'),
+    database.calls.every((call) =>
+      /cc\.(begin_device_preview_confirm|finish_device_preview_confirm|job_settings)\b|pg_advisory_xact_lock|FROM cc\.jobs/.test(
+        call.text,
+      ),
     ),
-    false,
+    true,
     'The eligible rows come from the preview target files.',
-  );
-  assert.equal(
-    database.calls.some((call) =>
-      call.text.includes('device_update_target_fields'),
-    ),
-    false,
   );
 });
 
@@ -965,13 +825,9 @@ test('G12: jobConfig holds only eligible targets and eligible fields, never excl
     }),
   ]);
   const jobStart = jobStartOf();
-  await new DeviceWriteConfirm(
-    database,
-    plannerOf([]),
-    storageOf(),
-    jobStart,
-    previews,
-  ).confirm(requestOf());
+  await new DeviceWriteConfirm(database, jobStart, previews).confirm(
+    requestOf(),
+  );
 
   const input = jobStart.calls.create[0].input;
   assert.deepEqual(input.data, {
@@ -1008,14 +864,15 @@ test('a status action creates the deviceStatus job with the frozen action', asyn
   const jobStart = jobStartOf();
   const result = await new DeviceWriteConfirm(
     database,
-    plannerOf([]),
-    storageOf(),
     jobStart,
     previews,
   ).confirm(requestOf({ typedPhrase: 'DEPROVISION' }));
 
   assert.deepEqual(result.receipt, receiptOf({ updateCount: 2 }));
-  assert.equal(database.calls[0].values[6], 'DEPROVISION');
+  const beginCall = database.calls.find((call) =>
+    call.text.includes('cc.begin_device_preview_confirm'),
+  );
+  assert.equal(beginCall.values[6], 'DEPROVISION');
   const input = jobStart.calls.create[0].input;
   assert.equal(input.type, 'deviceStatus');
   assert.equal(input.action, 'deprovision');
@@ -1031,16 +888,12 @@ test('a status action creates the deviceStatus job with the frozen action', asyn
     ],
   });
   assert.equal(
-    database.calls.some((call) =>
-      call.text.includes('cc.device_update_changes'),
+    database.calls.every((call) =>
+      /cc\.(begin_device_preview_confirm|finish_device_preview_confirm|job_settings)\b|pg_advisory_xact_lock|FROM cc\.jobs/.test(
+        call.text,
+      ),
     ),
-    false,
-  );
-  assert.equal(
-    database.calls.some((call) =>
-      call.text.includes('cc.device_update_target_fields'),
-    ),
-    false,
+    true,
   );
   const summaryValues = JSON.parse(
     database.calls.find((call) =>
@@ -1060,13 +913,7 @@ test('a refused create rolls back every row and starts nothing', async () => {
   const refused = new Error('The job creation was refused.');
   const jobStart = jobStartOf({ create: refused });
   await assert.rejects(
-    new DeviceWriteConfirm(
-      database,
-      plannerOf([]),
-      storageOf(),
-      jobStart,
-      previews,
-    ).confirm(requestOf()),
+    new DeviceWriteConfirm(database, jobStart, previews).confirm(requestOf()),
     (error) => {
       // `JobStart.create` owns the answer of a refusal (job-start.test.mjs).
       assert.equal(error, refused);
@@ -1094,13 +941,7 @@ test('a failed finish rolls back the created row and starts no job', async () =>
   ]);
   const jobStart = jobStartOf();
   await assert.rejects(
-    new DeviceWriteConfirm(
-      database,
-      plannerOf([]),
-      storageOf(),
-      jobStart,
-      previews,
-    ).confirm(requestOf()),
+    new DeviceWriteConfirm(database, jobStart, previews).confirm(requestOf()),
     (error) => {
       assert.equal(error.getStatus(), 409);
       assert.equal(error.getResponse()?.reason, 'preview-changed');
@@ -1124,13 +965,7 @@ test('a failed launch answers 503 and leaves the committed job row', async () =>
     launch: new Error('orchestration-unavailable'),
   });
   await assert.rejects(
-    new DeviceWriteConfirm(
-      database,
-      plannerOf([]),
-      storageOf(),
-      jobStart,
-      previews,
-    ).confirm(requestOf()),
+    new DeviceWriteConfirm(database, jobStart, previews).confirm(requestOf()),
     /orchestration-unavailable/,
   );
   assert.deepEqual(database.steps, ['begin', 'commit']);
@@ -1144,13 +979,7 @@ test('a preview whose stored target holds no value answers nothing-to-update', a
   const database = databaseOf([begin({ outcome: 'ready' }), settings()]);
   const jobStart = jobStartOf();
   await assert.rejects(
-    new DeviceWriteConfirm(
-      database,
-      plannerOf([]),
-      storageOf(),
-      jobStart,
-      previews,
-    ).confirm(requestOf()),
+    new DeviceWriteConfirm(database, jobStart, previews).confirm(requestOf()),
     (error) => {
       assert.equal(error.getStatus(), 422);
       assert.equal(error.getResponse()?.reason, 'nothing-to-update');
@@ -1174,8 +1003,6 @@ test('a command action creates the deviceCommand job with the frozen action', as
   const jobStart = jobStartOf();
   const result = await new DeviceWriteConfirm(
     database,
-    plannerOf([]),
-    storageOf(),
     jobStart,
     previews,
   ).confirm(requestOf({ typedPhrase: 'POWERWASH' }));
@@ -1187,16 +1014,12 @@ test('a command action creates the deviceCommand job with the frozen action', as
   assert.deepEqual(input.options, { action: 'powerwash', roundSize: 100 });
   assert.deepEqual(input.data, { devices: [{ d1: {} }, { d2: {} }] });
   assert.equal(
-    database.calls.some((call) =>
-      call.text.includes('cc.device_update_changes'),
+    database.calls.every((call) =>
+      /cc\.(begin_device_preview_confirm|finish_device_preview_confirm|job_settings)\b|pg_advisory_xact_lock|FROM cc\.jobs/.test(
+        call.text,
+      ),
     ),
-    false,
-  );
-  assert.equal(
-    database.calls.some((call) =>
-      call.text.includes('cc.device_update_target_fields'),
-    ),
-    false,
+    true,
   );
 });
 
@@ -1217,13 +1040,7 @@ test('a preview store read failure answers 503 device-store-unavailable', async 
     },
   });
   await assert.rejects(
-    new DeviceWriteConfirm(
-      database,
-      plannerOf([]),
-      storageOf(),
-      jobStartOf(),
-      broken,
-    ).confirm(requestOf()),
+    new DeviceWriteConfirm(database, jobStartOf(), broken).confirm(requestOf()),
     (error) => {
       assert.equal(error.getStatus(), 503);
       assert.equal(error.getResponse()?.reason, 'device-store-unavailable');
@@ -1238,4 +1055,186 @@ test('the command type registers the poll workflow', async () => {
   assert.equal(JOB_WORKFLOWS.get('deviceCommand'), 'job_execution_poll');
   assert.equal(JOB_WORKFLOWS.get('deviceUpdate'), 'job_execution');
   assert.equal(JOB_WORKFLOWS.get('deviceStatus'), 'job_execution');
+});
+
+test('a null schedule is refused with 400 before any SQL call', async () => {
+  const { previews } = await seededPreview(updateSummary, {
+    changes: [{ field: 'notes', mode: 'replace', value: 'New note' }],
+  });
+  const database = databaseOf([]);
+  const jobStart = jobStartOf();
+  await assert.rejects(
+    new DeviceWriteConfirm(database, jobStart, previews).confirm(
+      requestOf({ schedule: null }),
+    ),
+    (error) => {
+      assert.equal(error.getStatus(), 400);
+      assert.deepEqual(error.getResponse(), { error: 'invalid-schedule' });
+      return true;
+    },
+  );
+  assert.deepEqual(database.steps, []);
+  assert.deepEqual(jobStart.calls.create, []);
+  assert.deepEqual(jobStart.calls.launch, []);
+});
+
+test('a schedule on a status action refuses 409 job-type-unschedulable before SQL', async () => {
+  const { previews } = await seededPreview([actionTargetOf(0, 'd1')], {
+    action: 'disable',
+  });
+  const database = databaseOf([]);
+  const jobStart = jobStartOf();
+  await assert.rejects(
+    new DeviceWriteConfirm(database, jobStart, previews).confirm(
+      requestOf({
+        schedule: {
+          frequency: 'daily',
+          runTime: '09:00',
+          timeZone: 'America/New_York',
+          startDate: '2026-12-01',
+        },
+      }),
+    ),
+    (error) => {
+      assert.equal(error.getStatus(), 409);
+      assert.deepEqual(error.getResponse(), {
+        error: 'job-type-unschedulable',
+        type: 'deviceStatus',
+        action: 'disable',
+      });
+      return true;
+    },
+  );
+  assert.deepEqual(database.steps, []);
+  assert.deepEqual(jobStart.calls.create, []);
+});
+
+test('a schedule on a non-Reboot command refuses 409 job-type-unschedulable before SQL', async () => {
+  const { previews } = await seededPreview([actionTargetOf(0, 'd1')], {
+    action: 'wipe-users',
+  });
+  const database = databaseOf([]);
+  const jobStart = jobStartOf();
+  await assert.rejects(
+    new DeviceWriteConfirm(database, jobStart, previews).confirm(
+      requestOf({
+        typedPhrase: 'WIPE USERS',
+        schedule: {
+          frequency: 'daily',
+          runTime: '09:00',
+          timeZone: 'America/New_York',
+          startDate: '2026-12-01',
+        },
+      }),
+    ),
+    (error) => {
+      assert.equal(error.getStatus(), 409);
+      assert.deepEqual(error.getResponse(), {
+        error: 'job-type-unschedulable',
+        type: 'deviceCommand',
+        action: 'wipe-users',
+      });
+      return true;
+    },
+  );
+  assert.deepEqual(database.steps, []);
+});
+
+test('a scheduled confirmation with a daily rule that names weekdays refuses 400 invalid-schedule before any SQL call', async () => {
+  const { previews } = await seededPreview(updateSummary, {
+    changes: [{ field: 'notes', mode: 'replace', value: 'New note' }],
+  });
+  const database = databaseOf([]);
+  const jobStart = jobStartOf();
+  await assert.rejects(
+    new DeviceWriteConfirm(database, jobStart, previews).confirm(
+      requestOf({
+        schedule: {
+          frequency: 'daily',
+          weekdays: [1],
+          runTime: '09:00',
+          timeZone: 'America/New_York',
+          startDate: '2026-12-01',
+        },
+      }),
+    ),
+    (error) => {
+      assert.equal(error.getStatus(), 400);
+      assert.deepEqual(error.getResponse(), { error: 'invalid-schedule' });
+      return true;
+    },
+  );
+  assert.deepEqual(database.steps, []);
+  assert.deepEqual(database.calls, []);
+  assert.deepEqual(jobStart.calls.create, []);
+  assert.deepEqual(jobStart.calls.launch, []);
+});
+
+test('a run-now confirmation answers no schedule key', async () => {
+  const { previews } = await seededPreview(updateSummary, {
+    changes: [
+      { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
+      { field: 'notes', mode: 'replace', value: 'New note' },
+    ],
+  });
+  let launched = 0;
+  const database = databaseOf([
+    begin({ outcome: 'ready' }),
+    settings(250),
+    finish({ outcome: 'created', receipt: receiptOf() }),
+  ]);
+  const jobStart = jobStartOf();
+  jobStart.launch = async () => {
+    launched += 1;
+  };
+  const result = await new DeviceWriteConfirm(
+    database,
+    jobStart,
+    previews,
+  ).confirm(requestOf());
+  assert.equal(result.existing, false);
+  assert.deepEqual(result.receipt, receiptOf());
+  assert.equal(Object.hasOwn(result.receipt, 'schedule'), false);
+  assert.equal(launched, 1);
+});
+
+test('a repeated Reboot confirmation without a schedule key answers its stored schedule', async () => {
+  const { previews } = await seededPreview([actionTargetOf(0, 'd1')], {
+    action: 'reboot',
+  });
+  const storedReceipt = receiptOf({ displayId: 'CMD-004' });
+  const database = databaseOf([
+    begin({ outcome: 'existing', receipt: storedReceipt }),
+  ]);
+  const calls = [];
+  const storedSchedule = {
+    scheduleId: '77777777-7777-4777-8777-777777777777',
+    displayId: 'SCH-009',
+  };
+  const result = await new DeviceWriteConfirm(
+    database,
+    jobStartOf(),
+    previews,
+    {
+      reads: {
+        async readByJob(sessionArg, customerId, displayId) {
+          calls.push({ session: sessionArg, customerId, displayId });
+          return storedSchedule;
+        },
+      },
+    },
+  ).confirm(requestOf());
+  assert.equal(result.existing, true);
+  assert.deepEqual(result.receipt, {
+    ...storedReceipt,
+    schedule: storedSchedule,
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].displayId, 'CMD-004');
+  assert.equal(calls[0].customerId, customer);
+  assert.deepEqual(database.steps, ['begin', 'commit']);
+  assert.equal(
+    database.calls.some((call) => call.text.includes('cc.create_job_schedule')),
+    false,
+  );
 });

@@ -15,10 +15,18 @@ import {
   userAttributeKeySchema,
   userAttributeRowValueSchema,
 } from './users';
-import { jobDisplayIdSchema, previewDisplayIdSchema } from './job-identifiers';
+import {
+  jobDisplayIdSchema,
+  previewDisplayIdSchema,
+  scheduleDisplayIdSchema,
+} from './job-identifiers';
 
-export { jobDisplayIdSchema, previewDisplayIdSchema };
-export type { JobDisplayId, PreviewDisplayId } from './job-identifiers';
+export { jobDisplayIdSchema, previewDisplayIdSchema, scheduleDisplayIdSchema };
+export type {
+  JobDisplayId,
+  PreviewDisplayId,
+  ScheduleDisplayId,
+} from './job-identifiers';
 
 const timestamp = z.iso.datetime({ offset: true });
 const count = z.number().int().min(0);
@@ -287,6 +295,13 @@ export const jobCategorySummarySchema = z.strictObject({
 });
 export type JobCategorySummary = z.infer<typeof jobCategorySummarySchema>;
 
+/** The schedule link of one Jobs row (slice 11c Ruling 11). The key stays absent on a row without
+ * a schedule. */
+export const jobScheduleRefSchema = z.strictObject({
+  displayId: scheduleDisplayIdSchema,
+});
+export type JobScheduleRef = z.infer<typeof jobScheduleRefSchema>;
+
 /** One job row of the Jobs grid (section 2.5). */
 export const jobSummarySchema = z
   .strictObject({
@@ -300,6 +315,8 @@ export const jobSummarySchema = z
     scope: jobScopeSchema,
     /** The category of a category job (card J4). It stays absent for another kind of job. */
     category: jobCategorySummarySchema.optional(),
+    /** The schedule of a scheduled job (slice 11c Ruling 11). It stays absent on another row. */
+    schedule: jobScheduleRefSchema.optional(),
     requestedBy: jobPersonSchema,
     createdAt: timestamp,
     startedAt: timestamp.nullable(),
@@ -335,6 +352,50 @@ export const jobSummarySchema = z
     { message: 'Only an export or a validation job carries a phase.' },
   );
 export type JobSummary = z.infer<typeof jobSummarySchema>;
+
+/** The trigger of one execution: a person or parent workflow, or the schedule (design 4.2). */
+export const jobExecutionTriggerSchema = z.enum(['start', 'schedule']);
+export type JobExecutionTrigger = z.infer<typeof jobExecutionTriggerSchema>;
+
+/** One execution of a scheduled or started job, as the schedule runs list answers it (slice 11c
+ * Ruling 9). The progress mapping is the 10a mapping of the job summary. */
+export const jobExecutionSchema = z.strictObject({
+  number: z.number().int().min(1),
+  trigger: jobExecutionTriggerSchema,
+  status: jobStatusSchema,
+  progress: jobProgressSchema,
+  failure: jobFailureSchema.nullable(),
+  createdAt: timestamp,
+  startedAt: timestamp.nullable(),
+  finishedAt: timestamp.nullable(),
+});
+export type JobExecution = z.infer<typeof jobExecutionSchema>;
+
+/** One keyset page of the executions of one job, newest first (slice 11c Ruling 9). */
+export const jobExecutionsPageSchema = z.strictObject({
+  executions: z.array(jobExecutionSchema),
+  matching: count,
+  nextCursor: z.string().min(1).max(64).nullable(),
+  observedAt: timestamp,
+});
+export type JobExecutionsPage = z.infer<typeof jobExecutionsPageSchema>;
+
+/** One device that a job targets, with its serial number and organization unit from the cache
+ * (slice 11c Ruling 10). Both null when the cache holds no row for the device. */
+export const jobTargetSchema = z.strictObject({
+  deviceId: z.string().min(1).max(128),
+  serialNumber: z.string().max(256).nullable(),
+  orgUnitPath: z.string().min(1).max(4096).startsWith('/').nullable(),
+});
+export type JobTarget = z.infer<typeof jobTargetSchema>;
+
+/** One index page of the target devices of one job, in file order (slice 11c Ruling 10). */
+export const jobTargetsPageSchema = z.strictObject({
+  targets: z.array(jobTargetSchema),
+  matching: count,
+  nextCursor: z.string().min(1).max(64).nullable(),
+});
+export type JobTargetsPage = z.infer<typeof jobTargetsPageSchema>;
 
 /** The four refusals of the cancel route (design section 1). */
 export const jobCancelRefusalSchema = z.enum([

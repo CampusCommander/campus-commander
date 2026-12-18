@@ -4,11 +4,9 @@ import {
   DEVICE_UPDATE_FIELD_ORDER,
   DEVICE_UPDATE_SELECTION_FIELDS,
   ENTITY_FRESHNESS_HOURS,
-  GOOGLE_HEALTH_RECOVERY,
   deviceUpdateJobReceiptSchema,
   deviceUpdatePreviewSchema,
   deviceUpdateTargetsPageSchema,
-  googleFailureSchema,
   type DeviceUpdateChange,
   type DeviceUpdateConfirmRequest,
   type DeviceUpdateEdit,
@@ -17,8 +15,9 @@ import {
   type DeviceUpdateMode,
   type DeviceUpdatePreview,
   type DeviceUpdatePreviewRequest,
+  type DeviceUpdateSelectionChange,
   type DeviceUpdateTarget,
-  type GoogleFailure,
+  type JobScheduleBody,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
 import { ConnectionStore } from '../google-connection/connection.store';
@@ -46,8 +45,6 @@ export type FlowAnswerKind =
   | 'nothing-selected'
   /** The request body is above the edit route's 98,304-byte cap (addendum section 7). */
   | 'save-too-large'
-  /** The edit route could not read the edited devices from Google (addendum section 4). */
-  | 'device-read-failed'
   /** The frozen preview holds a conflict device, so it never confirms (section 2). */
   | 'preview-conflict';
 
@@ -92,8 +89,6 @@ export interface FlowProblemContext {
   displayId?: string | null;
   /** The expiry of a `410 preview-expired` answer. */
   expiresAt?: string | null;
-  /** The Google failure code of a `503 device-read-failed` answer. */
-  failure?: GoogleFailure | null;
   /** The person may open the Google connection page. */
   canOpenConnection?: boolean;
 }
@@ -136,8 +131,6 @@ export function flowAnswer(
   const reason = (body as { reason?: unknown } | null)?.reason;
   // The edge answers a body above the edit route's cap as plain text (addendum section 7).
   if (status === 413) return 'save-too-large';
-  if (status === 503 && reason === 'device-read-failed')
-    return 'device-read-failed';
   if (status === 410 && reason === 'preview-expired') return 'preview-expired';
   if (status === 404 && reason === 'preview-not-found')
     return 'preview-not-found';
@@ -160,20 +153,6 @@ export function flowAnswer(
   if (status === 422 && reason === 'nothing-selected')
     return 'nothing-selected';
   return null;
-}
-
-/** The Google failure code of a `503 device-read-failed` answer, or null. */
-export function flowFailure(body: unknown): GoogleFailure | null {
-  const failure = (body as { failure?: unknown } | null)?.failure;
-  const parsed = googleFailureSchema.safeParse(failure);
-  return parsed.success ? parsed.data : null;
-}
-
-/** The plain sentence of one Google failure, in the recovery copy of the product. */
-export function googleFailureText(failure: GoogleFailure | null): string {
-  if (!failure) return '';
-  const entry = GOOGLE_HEALTH_RECOVERY[failure];
-  return entry ? `${entry.label}. ${entry.recovery}` : '';
 }
 
 /** The expiry of a `410 preview-expired` answer. */
@@ -335,21 +314,6 @@ export function flowProblem(
         ],
         actions: [backToDevices(true)],
       };
-    case 'device-read-failed': {
-      const failure = googleFailureText(context.failure ?? null);
-      return {
-        kind,
-        title: 'The devices could not be read from Google',
-        subtitle: PRESERVED,
-        heading: 'Prepare a new preview to try again',
-        paragraphs: [
-          failure ||
-            'Google did not answer the read of the edited devices, or the read took longer than 25 seconds.',
-          'Your draft remains available. A new save reads the devices again.',
-        ],
-        actions: [backToDevices(), prepareNewPreview],
-      };
-    }
     case 'preview-conflict':
       return {
         kind,
@@ -877,8 +841,6 @@ export type FlowRead<T> =
       ok: false;
       answer: FlowProblemKind;
       expiresAt: string | null;
-      /** The Google failure code of a `503 device-read-failed` answer. */
-      failure?: GoogleFailure | null;
     };
 
 export interface PreviewData {
@@ -972,12 +934,14 @@ export class DeviceUpdateFlow {
   }
 
   /** A new preview from the durable draft. The expired page uses it (design 2.4). */
-  async prepareFromDraft(): Promise<FlowRead<DeviceUpdatePreview>> {
+  async prepareFromDraft(
+    changes: readonly DeviceUpdateSelectionChange[] = this.draft.changes(),
+  ): Promise<FlowRead<DeviceUpdatePreview>> {
     const key = { gridId: DEVICE_GRID_ID, tabId: this.devices.selectionTab };
     // One change per changed field, in contract order.
     const request: DeviceUpdatePreviewRequest = {
       ...key,
-      changes: this.draft.changes(),
+      changes: [...changes],
     };
     return this.postPreview('/api/devices/updates/previews', request);
   }
@@ -1021,10 +985,12 @@ export class DeviceUpdateFlow {
   async confirm(
     previewId: string,
     manifestDigest: string,
+    schedule?: JobScheduleBody,
   ): Promise<FlowRead<DeviceUpdateJobReceipt>> {
     const request: DeviceUpdateConfirmRequest = {
       manifestDigest,
       acknowledged: true,
+      ...(schedule === undefined ? {} : { schedule }),
     };
     try {
       const response = await this.auth.request(
@@ -1057,7 +1023,6 @@ export class DeviceUpdateFlow {
       ok: false,
       answer: flowAnswer(status, body) ?? fallback,
       expiresAt: flowExpiry(body),
-      failure: flowFailure(body),
     };
   }
 }

@@ -1,18 +1,16 @@
 import { Injectable } from '@nestjs/common';
 import { DatabaseService } from '../database/database.service';
-import { JobService } from '../jobs/job-service';
-import { StorageService } from '../storage/storage.service';
+import { JobStart } from '../jobs/job-start';
 import { DeviceImportExecute } from './device-import-execute';
-import { DeviceWriteConfirm } from './device-write-confirm';
+import type { ImportFiles } from './device-imports';
 
 @Injectable()
 export class DeviceImportExecuteService extends DeviceImportExecute {
   constructor(
     database: DatabaseService,
-    storage: StorageService,
-    jobs: JobService,
-    confirmations: DeviceWriteConfirm,
+    jobStart: JobStart,
+    files: ImportFiles,
   ) {
-    super(database, storage, jobs, { confirm: confirmations });
+    super(database, jobStart, files);
   }
 }

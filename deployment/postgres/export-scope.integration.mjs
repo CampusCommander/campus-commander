@@ -497,51 +497,8 @@ export async function qualifyExportScope({
       `SELECT count(*)::integer AS rows FROM cc.jobs WHERE requested_by=$1`,
       [actor],
     );
-    const details = await sql(
-      `SELECT count(*)::integer AS rows FROM cc.device_export_jobs e
-        JOIN cc.jobs j ON j.job_id=e.job_id WHERE j.requested_by=$1`,
-      [actor],
-    );
-    const targets = await sql(
-      `SELECT count(*)::integer AS rows FROM cc.device_export_targets t
-        JOIN cc.jobs j ON j.job_id=t.job_id WHERE j.requested_by=$1`,
-      [actor],
-    );
-    return {
-      jobs: jobs.rows[0].rows,
-      details: details.rows[0].rows,
-      targets: targets.rows[0].rows,
-    };
+    return { jobs: jobs.rows[0].rows };
   };
-  const createSql =
-    'SELECT cc.create_device_export_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS result';
-  const createExport = (
-    {
-      actor,
-      version,
-      devices,
-      purpose = 'edit',
-      format = 'csv',
-      columns = [],
-      sort = { field: 'serialNumber', direction: 'asc' },
-      subject = null,
-      target = customer,
-    },
-    client = runtime,
-  ) =>
-    answer(client, createSql, [
-      actor,
-      version,
-      target,
-      purpose,
-      format,
-      sort.field,
-      sort.direction,
-      columns,
-      JSON.stringify(devices),
-      correlation(),
-      subject,
-    ]);
   // The new-model start of 046. Its SQL takes the device IDs of the request; the API turns the
   // kept list into the keyed jobConfig items. The lead's condition on the 046 replacement of
   // `cc.create_job` needs the scoped and outside-scope answers of this suite on that function.
@@ -577,15 +534,11 @@ export async function qualifyExportScope({
       subject,
       null,
     ]);
+  const createSql = createNewSql;
+  const createExport = (input, client = runtime) =>
+    createNewExport(input, client);
   const credentialSql =
     'SELECT cc.device_export_credential($1,$2,$3,$4) AS result';
-  const targetRows = async (jobId) =>
-    (
-      await sql(
-        'SELECT ordinal,device_id FROM cc.device_export_targets WHERE job_id=$1 ORDER BY ordinal',
-        [jobId],
-      )
-    ).rows;
   const jobHeader = async (jobId) =>
     (
       await sql(
@@ -662,14 +615,9 @@ export async function qualifyExportScope({
         assert.equal(scoped.receipt.rows, 2);
         assert.equal(scoped.receipt.omittedCount, 0);
         assert.deepEqual(
-          (await targetRows(scoped.receipt.jobId)).map((row) => row.device_id),
+          scoped.devices,
           ['s1b8-dev-u1b', 's1b8-dev-u1a'],
           'The kept list holds the U1 devices in input order.',
-        );
-        assert.deepEqual(
-          (await targetRows(scoped.receipt.jobId)).map((row) => row.ordinal),
-          [0, 1],
-          'The ordinals run from zero in kept order.',
         );
 
         // Coverage all keeps every input ID, an unknown one included, as at the base.
@@ -682,10 +630,11 @@ export async function qualifyExportScope({
         jobs.push(wide.receipt.jobId);
         assert.equal(wide.receipt.rows, 3);
         assert.equal(wide.receipt.omittedCount, 0);
-        assert.deepEqual(
-          (await targetRows(wide.receipt.jobId)).map((row) => row.device_id),
-          ['s1b8-dev-u2a', 'unknown-device', 's1b8-dev-u1a'],
-        );
+        assert.deepEqual(wide.devices, [
+          's1b8-dev-u2a',
+          'unknown-device',
+          's1b8-dev-u1a',
+        ]);
       },
     );
 
@@ -727,7 +676,7 @@ export async function qualifyExportScope({
           );
           assert.deepEqual(
             await jobCounts(actor),
-            { jobs: 0, details: 0, targets: 0 },
+            { jobs: 0 },
             'A refused caller writes no job row.',
           );
         }
@@ -831,16 +780,10 @@ export async function qualifyExportScope({
         });
         assert.equal(created.outcome, 'created', JSON.stringify(created));
         jobs.push(created.receipt.jobId);
-        const targets = await targetRows(created.receipt.jobId);
         assert.deepEqual(
-          targets.map((row) => row.device_id),
+          created.devices,
           ['s1b8-dev-u1a', 's1b8-dev-u1b'],
           'The kept list holds the U1 devices in input order.',
-        );
-        assert.deepEqual(
-          targets.map((row) => row.ordinal),
-          [0, 1],
-          'The ordinals run from zero in kept order.',
         );
         assert.equal(created.receipt.rows, 2);
         assert.equal(
@@ -873,7 +816,7 @@ export async function qualifyExportScope({
       jobs.push(none.receipt.jobId);
       assert.equal(none.receipt.rows, 0);
       assert.equal(none.receipt.omittedCount, 2);
-      assert.deepEqual(await targetRows(none.receipt.jobId), []);
+      assert.deepEqual(none.devices, []);
 
       // A third assignment adds devices:export on U1, so the U1 device passes every action and the
       // U2 device fails the bulk action alone.
@@ -895,7 +838,7 @@ export async function qualifyExportScope({
       assert.equal(kept.outcome, 'created', JSON.stringify(kept));
       jobs.push(kept.receipt.jobId);
       assert.deepEqual(
-        (await targetRows(kept.receipt.jobId)).map((row) => row.device_id),
+        kept.devices,
         ['s1b8-dev-u1a'],
         'The U2 device is left out and the U1 device is kept.',
       );
@@ -931,7 +874,7 @@ export async function qualifyExportScope({
         assert.equal(created.outcome, 'created', JSON.stringify(created));
         jobs.push(created.receipt.jobId);
         assert.deepEqual(
-          (await targetRows(created.receipt.jobId)).map((row) => row.device_id),
+          created.devices,
           ['s1b8-dev-u1a'],
           'The child unit and the other principal path are left out.',
         );
@@ -1170,7 +1113,7 @@ export async function qualifyExportScope({
         });
         assert.equal(created.outcome, 'created', JSON.stringify(created));
         jobs.push(created.receipt.jobId);
-        assert.deepEqual(await targetRows(created.receipt.jobId), []);
+        assert.deepEqual(created.devices, []);
         assert.equal(created.receipt.rows, 0);
         assert.equal(
           created.receipt.omittedCount,
@@ -1222,6 +1165,7 @@ export async function qualifyExportScope({
             actor,
             (await versionOf(actor)).permission_version,
             customer,
+            randomUUID(),
             'edit',
             'csv',
             'serialNumber',
@@ -1229,6 +1173,7 @@ export async function qualifyExportScope({
             [],
             JSON.stringify(['s1b8-dev-u1a', 's1b8-dev-u1b']),
             randomUUID(),
+            null,
             null,
           ]),
         );
@@ -1248,7 +1193,7 @@ export async function qualifyExportScope({
         );
         assert.deepEqual(
           await jobCounts(actor),
-          { jobs: 0, details: 0, targets: 0 },
+          { jobs: 0 },
           'The refused create writes no job row.',
         );
       } finally {
@@ -1283,6 +1228,7 @@ export async function qualifyExportScope({
             keeper,
             before,
             customer,
+            randomUUID(),
             'edit',
             'csv',
             'serialNumber',
@@ -1290,6 +1236,7 @@ export async function qualifyExportScope({
             [],
             JSON.stringify(['s1b8-dev-u1a', 's1b8-dev-u1b']),
             randomUUID(),
+            null,
             null,
           ]),
         );
@@ -1389,6 +1336,7 @@ export async function qualifyExportScope({
             actor,
             1,
             'C0s1b8noconnection',
+            randomUUID(),
             'edit',
             'csv',
             'serialNumber',
@@ -1396,6 +1344,7 @@ export async function qualifyExportScope({
             [],
             JSON.stringify(['s1b8-dev-u1a']),
             randomUUID(),
+            null,
             null,
           ]);
           assert.equal(refused.outcome, 'connection-changed');

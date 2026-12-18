@@ -6,9 +6,6 @@ import {
 } from '@campus/google-connection';
 import { googleCustomerIdSchema } from '@campus/application-contracts';
 import type { GoogleWorker } from './google-connection';
-import { DeviceSyncError } from './device-sync';
-import { jobBatchRequestSchema } from './job-batch-runner';
-import { jobBatchReconcileRequestSchema } from './job-batch-reconcile';
 import { JOB_STEP_NAMES } from '@campus/job-files';
 import {
   JobStepError,
@@ -164,62 +161,6 @@ function rejected(
   return false;
 }
 
-/**
- * One reconcile read of one job batch (addendum section 10.4). The flow requires `batch` and
- * `verifyAttempt`, so a body without a numeric `batch` answers 400 `invalid-payload`.
- */
-export async function handleDeviceUpdateReconcileDispatch(
-  request: IncomingMessage,
-  response: ServerResponse,
-  context: DispatchContext,
-  google: GoogleWorker,
-): Promise<boolean> {
-  if (
-    request.method !== 'POST' ||
-    request.url !== '/dispatch/device-update-reconcile'
-  )
-    return false;
-  if (rejected(request, response, context)) return true;
-  try {
-    const input = jobBatchReconcileRequestSchema.parse(await readJson(request));
-    const answer = await google.reconcileJobBatch(input, context.signal);
-    respond(response, 200, {
-      executionId: input.executionId,
-      correlationId: input.correlationId,
-      status: answer.outcome,
-      ...answer,
-    });
-  } catch (error) {
-    respondUpdateError(response, error, 'device-update-unavailable');
-  }
-  return true;
-}
-
-/** One job batch of the fan-out pipeline. Every runner outcome answers 200 with its `outcome`. */
-export async function handleJobBatchDispatch(
-  request: IncomingMessage,
-  response: ServerResponse,
-  context: DispatchContext,
-  google: GoogleWorker,
-): Promise<boolean> {
-  if (request.method !== 'POST' || request.url !== '/dispatch/job-batch')
-    return false;
-  if (rejected(request, response, context)) return true;
-  try {
-    const input = jobBatchRequestSchema.parse(await readJson(request));
-    const answer = await google.runJobBatch(input, context.signal);
-    respond(response, 200, {
-      executionId: input.executionId,
-      correlationId: input.correlationId,
-      status: answer.outcome,
-      ...answer,
-    });
-  } catch (error) {
-    respondUpdateError(response, error, 'job-batch-unavailable');
-  }
-  return true;
-}
-
 /** The batched step names: every library step except the three frame steps. */
 const jobBatchedStepNames = JOB_STEP_NAMES.filter(
   (name) => name !== 'split' && name !== 'finalize',
@@ -266,6 +207,14 @@ export const jobScheduleClaimSchema = z.strictObject({
       /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})(\[[A-Za-z0-9_+\-/]+\])?$/,
     )
     .transform((value) => value.replace(/\[[^\]]+\]$/, '')),
+});
+
+/**
+ * Ruling 10: the detail cache expiry body of `/dispatch/job-step`. It sits beside the schedule
+ * claim and stays out of the job step name list. The strict form refuses an extra key.
+ */
+export const jobExpireDetailsSchema = z.strictObject({
+  step: z.literal('expireJobDetails'),
 });
 
 const jobStepSplitSchema = z.strictObject({
@@ -341,14 +290,16 @@ export async function handleJobStepDispatch(
   if (rejected(request, response, context)) return true;
   try {
     const body = await readJson(request);
-    if (
-      body !== null &&
-      typeof body === 'object' &&
-      !Array.isArray(body) &&
-      (body as Record<string, unknown>)['step'] === 'scheduleClaim'
-    ) {
+    const record =
+      body !== null && typeof body === 'object' && !Array.isArray(body)
+        ? (body as Record<string, unknown>)
+        : null;
+    if (record?.['step'] === 'scheduleClaim') {
       const claim = jobScheduleClaimSchema.parse(body);
       respond(response, 200, await steps.run(claim, context.signal));
+    } else if (record?.['step'] === 'expireJobDetails') {
+      const expiry = jobExpireDetailsSchema.parse(body);
+      respond(response, 200, await steps.run(expiry, context.signal));
     } else {
       const input = parseJobStepRequest(body);
       respond(response, 200, await steps.run(input, context.signal));
@@ -363,22 +314,6 @@ export async function handleJobStepDispatch(
     else respond(response, 503, { error: 'job-step-unavailable' });
   }
   return true;
-}
-
-function respondUpdateError(
-  response: ServerResponse,
-  error: unknown,
-  unavailable: string,
-): void {
-  if (error instanceof DispatchError)
-    respond(response, error.statusCode, { error: error.code });
-  else if (error instanceof z.ZodError)
-    respond(response, 400, { error: 'invalid-payload' });
-  else if (error instanceof DeviceSyncError && error.code === 'attempt-fenced')
-    respond(response, 200, { outcome: 'attempt-fenced', status: 'completed' });
-  else if (error instanceof DeviceSyncError)
-    respond(response, 503, { error: error.code });
-  else respond(response, 503, { error: unavailable });
 }
 
 export function readDispatchSecret(path: string): string {

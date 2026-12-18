@@ -76,7 +76,7 @@ function setup(options: {
   error?: string;
   hasPrevious?: boolean;
   shownIndex?: number;
-  grants?: { action: string }[];
+  grants?: { action: string; scope?: { kind: string } }[];
 }) {
   const pageSignal = signal<JobList | null>(options.page ?? null);
   const filters = signal<JobFilter[]>(options.filters ?? []);
@@ -105,9 +105,10 @@ function setup(options: {
   };
   const grants =
     options.grants ??
-    ([{ action: 'jobs:read' }, { action: 'devices:read' }] as {
-      action: string;
-    }[]);
+    ([
+      { action: 'jobs:read', scope: { kind: 'district' } },
+      { action: 'devices:read', scope: { kind: 'district' } },
+    ] as { action: string; scope?: { kind: string } }[]);
   TestBed.configureTestingModule({
     providers: [
       provideRouter([]),
@@ -155,6 +156,46 @@ function setup(options: {
     );
   return { store, element, button, headers, link, label, fixture };
 }
+
+it('shows the Jobs and Schedules tabs and the schedule link line in Requested by', () => {
+  const { element } = setup({
+    page: page([
+      job({
+        displayId: 'CMD-118',
+        schedule: { displayId: 'SCH-004' },
+      }),
+      job({ jobId: '1f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10' }),
+    ]),
+  });
+  expect(
+    [...element.querySelectorAll('button[mat-tab-link]')].map((tab) =>
+      tab.textContent?.trim(),
+    ),
+  ).toEqual(['Jobs', 'Schedules']);
+  expect(element.querySelector('.subtitle')?.textContent?.trim()).toBe(
+    'District activity · Updates, commands, imports and exports',
+  );
+  const rows = [...element.querySelectorAll('.jobs-table tbody tr')];
+  const scheduleLink =
+    rows[0].querySelector<HTMLAnchorElement>('.schedule-line a');
+  expect(scheduleLink?.textContent?.trim()).toBe('Schedule SCH-004');
+  expect(scheduleLink?.getAttribute('href')).toBe('/jobs/schedules/SCH-004');
+  expect(
+    rows[0]
+      .querySelector('.schedule-line .material-symbols-outlined')
+      ?.textContent?.trim(),
+  ).toBe('event_repeat');
+  expect(rows[1].querySelector('.schedule-line')).toBeNull();
+});
+
+it('shows the own-view subtitle for a viewer without district jobs access', () => {
+  const { element } = setup({
+    grants: [{ action: 'devices:read', scope: { kind: 'district' } }],
+  });
+  expect(element.querySelector('.subtitle')?.textContent?.trim()).toBe(
+    'Your activity · Jobs and schedules that you started',
+  );
+});
 
 it('shows the eight fields in the six-column frame composition', () => {
   const { element, headers, link } = setup({

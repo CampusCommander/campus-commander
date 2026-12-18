@@ -7,8 +7,8 @@ import { jobSummary, translateCancel, type JobsDatabase } from './jobs';
 
 /**
  * The cancel service of a new-model job (design 6.5 and section 10, slice 5 scope item 7). The
- * `cc.request_job_execution_cancel` function decides every refusal, as `cc.request_job_cancel`
- * does, so the service reads nothing before it answers. The function writes the execution cancel
+ * `cc.request_job_execution_cancel` function decides every refusal, so the service reads nothing
+ * before it answers. The function writes the execution cancel
  * columns only: it calls no Kestra API, Kestra runs the remaining steps, and `finalize` writes
  * results.json (eng-lead ruling 9).
  *

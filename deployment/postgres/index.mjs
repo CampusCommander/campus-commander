@@ -156,6 +156,14 @@ export async function loadMigrations() {
       '052-directory-sync-jobs',
       '053-import-validation-jobs',
       '054-device-preview-files',
+      '055-user-schema-sync-jobs',
+      '057-job-schedule-reads',
+      '058-import-apply-jobs',
+      '059-entity-held',
+      '060-file-job-cleanup',
+      '061-batch-pipeline-cleanup',
+      '062-device-preview-cleanup',
+      '063-user-write-cleanup',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -307,45 +315,13 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.record_job_change(uuid,boolean,jsonb,jsonb,integer),
         cc.read_job_publications(text,integer),
         cc.complete_job_publications(text,jsonb),
-        cc.purge_jobs(text,integer),
         cc.job_reader(uuid,integer),
         cc.read_google_drive_access(uuid,integer),
         cc.record_job_activity_seen(uuid,integer) TO ${role}`);
     }
-    if (migrations.some(({ id }) => id === '017-device-write-jobs')) {
-      await client.query(`GRANT SELECT ON cc.device_update_previews,
-        cc.device_update_preview_targets, cc.device_update_changes, cc.device_update_target_fields,
-        cc.device_update_jobs, cc.device_write_overlays TO ${role};
-        GRANT EXECUTE ON FUNCTION
-        cc.create_device_update_preview(uuid,integer,text,integer,text,jsonb,text,jsonb,integer,text),
-        cc.open_device_update_preview(uuid,integer,text,integer,text,jsonb,integer,text),
-        cc.add_device_update_preview_targets(uuid,integer,text,uuid,jsonb),
-        cc.seal_device_update_preview(uuid,integer,text,uuid,text),
-        cc.read_device_update_preview_manifest_page(uuid,integer,text,uuid,integer),
-        cc.read_device_update_preview_manifest(uuid,integer,text,uuid) TO ${role}`);
-    }
     if (migrations.some(({ id }) => id === '017-device-file-jobs')) {
-      await client.query(`GRANT SELECT ON cc.device_export_jobs, cc.device_export_targets,
-        cc.device_import_jobs, cc.device_import_changes, cc.device_import_rejections,
-        cc.device_import_warnings TO ${role};
-        GRANT EXECUTE ON FUNCTION
-        cc.cancel_device_import_plan(uuid,integer,text,uuid,uuid,integer),
-        cc.lock_device_import_plan(uuid,integer,text,uuid,uuid,integer),
-        cc.mark_device_import_changes(uuid,integer,text,uuid,uuid,jsonb,jsonb),
-        cc.link_device_import_jobs(uuid,integer,text,uuid,uuid,jsonb,jsonb,uuid),
-        cc.create_device_export_job(uuid,integer,text,text,text,text,text,text[],jsonb,uuid,text),
-        cc.device_export_credential(uuid,integer,text,integer),
-        cc.create_device_import_job(uuid,integer,text,text,text,text,bigint,text[],uuid,text,text,integer,text,text),
-        cc.claim_device_export_job(text,uuid,uuid),
-        cc.claim_device_import_job(text,uuid,uuid),
-        cc.renew_device_export_job(text,uuid,uuid,text,integer,integer),
-        cc.renew_device_import_job(text,uuid,uuid,integer,text,integer,integer),
-        cc.store_device_import_lines(text,uuid,uuid,integer,jsonb),
-        cc.store_device_import_source(text,uuid,uuid,integer,text,bigint),
-        cc.start_device_export_sheet(text,uuid,uuid),
-        cc.finish_device_export_job(text,uuid,uuid,jsonb,text),
-        cc.finish_device_import_job(text,uuid,uuid,integer,jsonb,text,text,text),
-        cc.recover_device_file_jobs(text) TO ${role}`);
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.device_export_credential(uuid,integer,text,integer) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '018-device-write-access')) {
       await client.query(`GRANT EXECUTE ON FUNCTION
@@ -376,103 +352,19 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.user_attribute_number(text),
         cc.user_attribute_has_value(jsonb) TO ${role}`);
     }
-    if (migrations.some(({ id }) => id === '024-user-attribute-categories')) {
-      await client.query(
-        `GRANT SELECT ON cc.user_category_plans, cc.user_schema_change_jobs TO ${role}`,
-      );
-    }
-    if (migrations.some(({ id }) => id === '025-user-category-plan-routes')) {
-      await client.query(`GRANT EXECUTE ON FUNCTION
-        cc.read_user_category_plan_base(uuid,integer),
-        cc.create_user_category_plan(uuid,integer,text,integer,text,text,text,text,text,jsonb,jsonb,text,text,integer),
-        cc.read_user_category_plan(uuid,integer,uuid),
-        cc.confirm_user_category_plan(uuid,integer,uuid,text,text,uuid) TO ${role}`);
-    }
-    if (migrations.some(({ id }) => id === '026-user-category-jobs')) {
-      await client.query(`GRANT EXECUTE ON FUNCTION
-        cc.record_user_schema_change_start(text,uuid,uuid,text),
-        cc.abandon_user_schema_change_start(text,uuid,uuid),
-        cc.claim_user_schema_change(text,uuid,uuid,uuid),
-        cc.begin_user_schema_change_write(text,uuid,uuid,uuid),
-        cc.settle_user_schema_change(text,uuid,uuid,uuid,text,text,text,jsonb,jsonb,timestamptz),
-        cc.recover_user_schema_change_jobs(text) TO ${role}`);
-    }
-    if (migrations.some(({ id }) => id === '027-user-attribute-values')) {
-      await client.query(
-        `GRANT SELECT ON cc.user_attribute_previews, cc.user_attribute_preview_changes,
-          cc.user_attribute_preview_targets, cc.user_attribute_target_values,
-          cc.user_attribute_update_jobs TO ${role}`,
-      );
-    }
     if (
       migrations.some(({ id }) => id === '028-user-attribute-preview-routes')
     ) {
-      await client.query(`GRANT SELECT ON cc.user_attribute_preview_categories TO ${role};
-        GRANT EXECUTE ON FUNCTION
-        cc.user_attribute_writer(uuid,integer),
-        cc.read_user_attribute_preview_base(uuid,integer),
-        cc.user_value_credential(uuid,integer,text,integer),
-        cc.user_attribute_preview_projection(cc.user_attribute_previews),
-        cc.create_user_attribute_preview(uuid,integer,text,integer,text,jsonb,jsonb,jsonb,integer),
-        cc.append_user_attribute_preview_targets(uuid,integer,uuid,jsonb),
-        cc.complete_user_attribute_preview(uuid,integer,uuid,text),
-        cc.read_user_attribute_preview(uuid,integer,uuid),
-        cc.read_user_attribute_preview_targets(uuid,integer,uuid,text,integer,text,text,integer),
-        cc.user_attribute_job_receipt(uuid),
-        cc.confirm_user_attribute_preview(uuid,integer,uuid,text,uuid) TO ${role}`);
-    }
-    if (migrations.some(({ id }) => id === '029-user-attribute-jobs')) {
-      await client.query(`GRANT SELECT ON cc.user_attribute_preview_targets TO ${role};
-        GRANT EXECUTE ON FUNCTION
-        cc.admit_device_update_job(text),
-        cc.request_job_cancel(uuid,integer,text,text,uuid),
-        cc.begin_user_attribute_write(text,uuid,uuid,uuid),
-        cc.extend_user_attribute_attempt(text,uuid,uuid,uuid),
-        cc.stop_user_attribute_job(text,uuid,uuid,uuid,text,boolean),
-        cc.user_attribute_terminal_status(uuid),
-        cc.refresh_user_attribute_counters(uuid),
-        cc.user_attribute_stop_reason(text,uuid,integer,integer,boolean),
-        cc.user_attribute_work_fields(uuid),
-        cc.user_attribute_work_row(cc.user_attribute_preview_targets,uuid),
-        cc.claim_user_attribute_updates(text,uuid,uuid,uuid,integer),
-        cc.settle_user_attribute_updates(text,uuid,uuid,uuid,jsonb,timestamptz,text),
-        cc.finish_user_attribute_job(text,uuid,uuid,uuid,text),
-        cc.claim_user_attribute_verification(text,uuid,uuid,jsonb,integer),
-        cc.skip_user_attribute_pending(uuid,text),
-        cc.recover_user_attribute_jobs(text),
-        cc.claim_user_attribute_verification_one(text,uuid,uuid,integer),
-        cc.settle_user_attribute_verification(text,uuid,uuid,integer,text,text,text,integer,text,jsonb,timestamptz),
-        cc.read_user_attribute_verification(text,uuid,uuid,integer),
-        cc.record_user_attribute_start(text,uuid,uuid,text),
-        cc.abandon_user_attribute_start(text,uuid,uuid) TO ${role}`);
+      // Slice 5 removal C: the preview tables and their readers left in 063. The writer gate keeps
+      // its released grant for the value and category plan writers.
+      await client.query(
+        `GRANT EXECUTE ON FUNCTION cc.user_attribute_writer(uuid,integer) TO ${role}`,
+      );
     }
     if (migrations.some(({ id }) => id === '031-job-batches')) {
-      await client.query(`GRANT INSERT, SELECT ON cc.job_audit_files TO ${role};
-        GRANT EXECUTE ON FUNCTION cc.job_settings(text,integer),
-        cc.reserve_job_batches(text,integer),
-        cc.claim_job_batch(text,uuid,integer,uuid,text),
-        cc.renew_job_batch_lease(text,uuid,integer,uuid),
-        cc.publish_job_batch_version(text,uuid,integer,uuid,integer,text,jsonb,boolean,timestamptz) TO ${role}`);
-    }
-    if (migrations.some(({ id }) => id === '032-job-planner')) {
-      await client.query(`GRANT EXECUTE ON FUNCTION
-        cc.create_job_plan(text,uuid,uuid,uuid,integer,uuid,text,integer,jsonb),
-        cc.create_import_job_plan(text,jsonb,uuid,uuid,integer,uuid,text,integer,jsonb),
-        cc.drop_confirmed_preview_targets(jsonb) TO ${role}`);
-    }
-    if (migrations.some(({ id }) => id === '033-job-batch-dispatch')) {
-      await client.query(`GRANT EXECUTE ON FUNCTION
-        cc.record_job_batch_start(text,uuid,integer,uuid,text),
-        cc.recover_job_batches(text),
-        cc.close_job_batch(text,uuid,integer,integer,text,jsonb,timestamptz) TO ${role}`);
-    }
-    if (migrations.some(({ id }) => id === '034-job-batch-runner')) {
-      await client.query(`GRANT EXECUTE ON FUNCTION
-        cc.read_job_batch_run(text,uuid,integer,uuid),
-        cc.publish_job_batch_result(text,uuid,integer,uuid,integer,text,jsonb,boolean,timestamptz,jsonb),
-        cc.release_job_batch(text,uuid,integer,uuid),
-        cc.record_job_batch_failure(text,uuid,integer,uuid,text,text),
-        cc.start_job_batch_polls(text) TO ${role}`);
+      await client.query(
+        `GRANT EXECUTE ON FUNCTION cc.job_settings(text,integer) TO ${role}`,
+      );
     }
     if (migrations.some(({ id }) => id === '035-job-settings')) {
       await client.query(`GRANT EXECUTE ON FUNCTION
@@ -481,35 +373,14 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.read_job_settings_receipt(uuid,integer,uuid) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '036-job-detail')) {
-      // The read cache of addendum section 10.1. The application role reads the detail rows and
-      // the batch rows. Only the loader functions write the detail table, so it holds no INSERT,
-      // UPDATE, or DELETE grant (section 10.2).
+      // The read cache of addendum section 10.1. The application role reads the detail rows. Only
+      // the loader functions write the detail table, so it holds no INSERT, UPDATE, or DELETE
+      // grant (section 10.2).
       await client.query(`GRANT SELECT ON cc.job_detail_items, cc.job_detail_loads,
-        cc.job_detail_reads, cc.job_batches TO ${role};
+        cc.job_detail_reads TO ${role};
         GRANT EXECUTE ON FUNCTION
-        cc.begin_job_detail_load(text,uuid),
-        cc.replace_job_detail_batch(uuid,integer,integer,text,jsonb),
         cc.finish_job_detail_load(uuid),
         cc.expire_job_details() TO ${role}`);
-    }
-    if (migrations.some(({ id }) => id === '037-job-batch-cancel-reconcile')) {
-      // The batch cancel transaction of addendum section 11 and the reconcile functions of section
-      // 10.4. The entity application stays private, because only
-      // `cc.publish_job_batch_reconcile` calls it.
-      await client.query(`GRANT EXECUTE ON FUNCTION
-        cc.request_job_batch_cancel(uuid,integer,text,text,uuid),
-        cc.claim_job_batch_verification(text,uuid,integer,integer,uuid),
-        cc.read_job_batch_verification(text,uuid,integer,uuid),
-        cc.renew_job_batch_verification(text,uuid,integer,uuid),
-        cc.publish_job_batch_reconcile(text,uuid,integer,uuid,integer,text,jsonb,jsonb) TO ${role}`);
-    }
-    if (migrations.some(({ id }) => id === '038-device-write-switch')) {
-      // The two halves of the planner confirmation of section 3. Both keep their released grant.
-      // The receipt stays private beneath its callers, as it was in 017. Only SECURITY DEFINER
-      // functions run it, so the application role takes no direct EXECUTE grant.
-      await client.query(`GRANT EXECUTE ON FUNCTION
-        cc.begin_device_write_confirm(uuid,integer,text,uuid,text,text),
-        cc.finish_device_write_confirm(uuid,integer,text,uuid,uuid) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '039-ou-scoped-access')) {
       // The hierarchy and scope reads of the access pages, the six definition tables of the save
@@ -596,6 +467,30 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.org_unit_tree_fingerprint(text),
         cc.apply_org_unit_sync(text,uuid,jsonb,timestamptz,text) TO ${role}`);
     }
+    if (migrations.some(({ id }) => id === '055-user-schema-sync-jobs')) {
+      // Design 7.2. The worker applies one complete user schema category listing. The type row is
+      // data, so the runtime role holds no grant on `cc.job_type_kinds`. The confirm replacement
+      // keeps its released grants.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.user_attribute_category_fingerprint(text),
+        cc.apply_user_schema_sync(text,uuid,jsonb,timestamptz,text) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '059-entity-held')) {
+      // Design section 2.5 and the 2026-12-17 ruling. The runtime role reads held execution state
+      // for its grid pages. It holds no direct SELECT on cc.jobs or the execution tables.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.entity_held_executions(text,text[],text) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '058-import-apply-jobs')) {
+      // Design section 14 slice 9c and scope item 3. The runtime role locks an import plan, writes
+      // the executed plan row with its apply job, and reads the import job with its apply job. The
+      // job type row and the plan table take no direct grant. `cc.read_import_job` replaces the 9b
+      // function and keeps its EXECUTE grant through CREATE OR REPLACE.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.lock_import_plan(uuid,integer,text,uuid,uuid,integer,text[]),
+        cc.execute_import_plan(uuid,integer,text,uuid,uuid,integer,text[],uuid),
+        cc.read_import_job(uuid,integer,text,text) TO ${role}`);
+    }
     if (migrations.some(({ id }) => id === '043-sync-by-id-jobs')) {
       // Design 7.2. The API filters a refresh selection by read coverage before it starts a job, and
       // the worker opens the Google credential of its execution generation. The grid banner reads
@@ -613,8 +508,7 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
       // tables, and every call is SECURITY DEFINER with the fixed search path.
       await client.query(`GRANT EXECUTE ON FUNCTION
         cc.read_job_step_connection(text,uuid),
-        cc.apply_device_job_values(text,uuid,integer,jsonb),
-        cc.link_device_write_job(uuid,uuid) TO ${role}`);
+        cc.apply_device_job_values(text,uuid,integer,jsonb) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '046-export-jobs')) {
       // Design 6.2 step 0, slice 9a scope items 5 and 7. The runtime role admits one export job,
@@ -701,6 +595,20 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.open_device_preview(uuid,integer,text,text,integer),
         cc.begin_device_preview_confirm(uuid,integer,text,uuid,jsonb,boolean,text),
         cc.finish_device_preview_confirm(uuid,integer,text,uuid,jsonb) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '057-job-schedule-reads')) {
+      // Slice 11c1 Ruling 4. The runtime role reads both schedule tables through plain joins, and
+      // holds SELECT only. It formats the SCH display IDs with `cc.job_display_id`. The replaced
+      // and new trigger functions keep EXECUTE only for the runtime role.
+      await client.query(
+        `GRANT SELECT ON cc.job_schedules, cc.job_schedule_skips TO ${role}`,
+      );
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.job_display_id(text,bigint),
+        cc.enforce_job_schedule_update(),
+        cc.record_job_schedule_pause(),
+        cc.job_schedule_changed(),
+        cc.set_job_schedule_enabled(uuid,integer,text,text,boolean,uuid) TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);

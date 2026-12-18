@@ -5,12 +5,9 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import {
   handleJobStepDispatch,
-  handleDeviceUpdateReconcileDispatch,
   handleGoogleDispatch,
-  handleJobBatchDispatch,
   handleSyntheticDispatch,
 } from './dispatch.ts';
-import { DeviceSyncError } from './device-sync.ts';
 import { JobStepError } from './job-steps.ts';
 
 const secret = 'fixture-dispatch-secret-000000000000';
@@ -52,243 +49,6 @@ function response() {
   };
   return answer;
 }
-
-/** The eight keys of the job batch flow body. */
-const jobBatchBody = () => ({
-  executionId: 'execution-1',
-  customerId,
-  jobId: randomUUID(),
-  kind: 'device-update',
-  batch: 0,
-  attemptId: randomUUID(),
-  inputArtifactId: 'batch-input-0',
-  correlationId: randomUUID(),
-});
-
-test('the job batch dispatch answers every runner outcome with 200', async () => {
-  for (const outcome of [
-    'superseded',
-    'stopped',
-    'busy',
-    'done',
-    'input-mismatch',
-    'settled',
-    'awaiting-devices',
-    'released',
-    'attempt-fenced',
-  ]) {
-    const answer = response();
-    const body = jobBatchBody();
-    const handled = await handleJobBatchDispatch(
-      request('/dispatch/job-batch', body),
-      answer,
-      { secret, signal: AbortSignal.timeout(5000) },
-      {
-        async runJobBatch(received) {
-          assert.deepEqual(received, body);
-          return { outcome, failure: null, versions: 1 };
-        },
-      },
-    );
-    assert.equal(handled, true);
-    assert.equal(answer.status, 200);
-    assert.deepEqual(JSON.parse(answer.body), {
-      executionId: body.executionId,
-      correlationId: body.correlationId,
-      status: outcome,
-      outcome,
-      failure: null,
-      versions: 1,
-    });
-  }
-});
-
-test('a bad job batch body answers 400 and never reaches the runner', async () => {
-  for (const body of [
-    { ...jobBatchBody(), extra: true },
-    { ...jobBatchBody(), kind: 'device-export' },
-    { ...jobBatchBody(), batch: -1 },
-    { ...jobBatchBody(), jobId: 'not-a-uuid' },
-  ]) {
-    const answer = response();
-    let called = false;
-    const handled = await handleJobBatchDispatch(
-      request('/dispatch/job-batch', body),
-      answer,
-      { secret, signal: AbortSignal.timeout(5000) },
-      {
-        async runJobBatch() {
-          called = true;
-          return { outcome: 'settled' };
-        },
-      },
-    );
-    assert.equal(handled, true);
-    assert.equal(answer.status, 400);
-    assert.deepEqual(JSON.parse(answer.body), { error: 'invalid-payload' });
-    assert.equal(called, false);
-  }
-});
-
-test('a store failure of the job batch answers 503', async () => {
-  const answer = response();
-  const handled = await handleJobBatchDispatch(
-    request('/dispatch/job-batch', jobBatchBody()),
-    answer,
-    { secret, signal: AbortSignal.timeout(5000) },
-    {
-      async runJobBatch() {
-        throw new DeviceSyncError('store-unavailable');
-      },
-    },
-  );
-  assert.equal(handled, true);
-  assert.equal(answer.status, 503);
-  assert.deepEqual(JSON.parse(answer.body), { error: 'store-unavailable' });
-});
-
-test('the job batch dispatch refuses another route and another method', async () => {
-  const answer = response();
-  const handled = await handleJobBatchDispatch(
-    request('/dispatch/device-export', jobBatchBody()),
-    answer,
-    { secret, signal: AbortSignal.timeout(5000) },
-    {},
-  );
-  assert.equal(handled, false);
-  const wrongMethod = {
-    ...request('/dispatch/job-batch', jobBatchBody()),
-    method: 'GET',
-  };
-  const second = response();
-  assert.equal(
-    await handleJobBatchDispatch(
-      wrongMethod,
-      second,
-      { secret, signal: AbortSignal.timeout(5000) },
-      {},
-    ),
-    false,
-  );
-  assert.equal(second.status, 0);
-});
-
-/** The seven keys of the batch reconcile body. */
-const batchReconcileBody = () => ({
-  executionId: 'execution-1',
-  customerId,
-  jobId: randomUUID(),
-  batch: 0,
-  operationNumber: 'all',
-  verifyAttempt: randomUUID(),
-  correlationId: randomUUID(),
-});
-
-test('a numeric batch runs the batch reconcile and answers its outcome', async () => {
-  for (const outcome of [
-    'superseded',
-    'version-changed',
-    'nothing-to-do',
-    'attempt-fenced',
-    'settled',
-  ]) {
-    const answer = response();
-    const body = batchReconcileBody();
-    const handled = await handleDeviceUpdateReconcileDispatch(
-      request('/dispatch/device-update-reconcile', body),
-      answer,
-      { secret, signal: AbortSignal.timeout(5000) },
-      {
-        async reconcileJobBatch(received) {
-          assert.deepEqual(received, body);
-          return { outcome, verified: 2, settled: 1 };
-        },
-      },
-    );
-    assert.equal(handled, true);
-    assert.equal(answer.status, 200);
-    assert.deepEqual(JSON.parse(answer.body), {
-      executionId: body.executionId,
-      correlationId: body.correlationId,
-      status: outcome,
-      outcome,
-      verified: 2,
-      settled: 1,
-    });
-  }
-});
-
-test('a reconcile body without a numeric batch answers 400 and reaches no read', async () => {
-  for (const body of [
-    (() => {
-      const { batch, ...rest } = batchReconcileBody();
-      return { ...rest, operationNumber: 3 };
-    })(),
-    // A null value names no batch either.
-    { ...batchReconcileBody(), batch: null, operationNumber: 3 },
-    // Kestra renders the INT input as a JSON number, so text is a bad payload.
-    { ...batchReconcileBody(), batch: '3', operationNumber: 3 },
-  ]) {
-    const answer = response();
-    let called = false;
-    const handled = await handleDeviceUpdateReconcileDispatch(
-      request('/dispatch/device-update-reconcile', body),
-      answer,
-      { secret, signal: AbortSignal.timeout(5000) },
-      {
-        async reconcileJobBatch() {
-          called = true;
-          return { outcome: 'settled' };
-        },
-      },
-    );
-    assert.equal(handled, true);
-    assert.equal(answer.status, 400);
-    assert.deepEqual(JSON.parse(answer.body), { error: 'invalid-payload' });
-    assert.equal(called, false);
-  }
-});
-
-test('a bad batch reconcile body answers 400 and never reaches a reconcile', async () => {
-  for (const body of [
-    { ...batchReconcileBody(), extra: true },
-    { ...batchReconcileBody(), batch: -1 },
-    { ...batchReconcileBody(), verifyAttempt: 'not-a-uuid' },
-    { ...batchReconcileBody(), operationNumber: 'ALL' },
-  ]) {
-    const answer = response();
-    const handled = await handleDeviceUpdateReconcileDispatch(
-      request('/dispatch/device-update-reconcile', body),
-      answer,
-      { secret, signal: AbortSignal.timeout(5000) },
-      {
-        async reconcileJobBatch() {
-          assert.fail('A bad body must not reach the batch reconcile.');
-        },
-      },
-    );
-    assert.equal(handled, true);
-    assert.equal(answer.status, 400);
-    assert.deepEqual(JSON.parse(answer.body), { error: 'invalid-payload' });
-  }
-});
-
-test('a store failure of the batch reconcile answers 503', async () => {
-  const answer = response();
-  const handled = await handleDeviceUpdateReconcileDispatch(
-    request('/dispatch/device-update-reconcile', batchReconcileBody()),
-    answer,
-    { secret, signal: AbortSignal.timeout(5000) },
-    {
-      async reconcileJobBatch() {
-        throw new DeviceSyncError('store-unavailable');
-      },
-    },
-  );
-  assert.equal(handled, true);
-  assert.equal(answer.status, 503);
-  assert.deepEqual(JSON.parse(answer.body), { error: 'store-unavailable' });
-});
 
 /** The identity keys of one job step body (design 6.1, J8). */
 const jobStepIdentity = () => ({
@@ -513,7 +273,7 @@ test('the job step dispatch refuses another route and another method', async () 
   const answer = response();
   assert.equal(
     await handleJobStepDispatch(
-      request('/dispatch/job-batch', jobStepBatchBody()),
+      request('/dispatch/removed-route', jobStepBatchBody()),
       answer,
       { secret, signal: AbortSignal.timeout(5000) },
       {},
@@ -598,6 +358,78 @@ test('a bad scheduleClaim body answers 400 and reaches no runner', async () => {
   }
 });
 
+test('G9: expireJobDetails reaches its runner with the token, refuses an extra key, and requires the token', async () => {
+  const body = { step: 'expireJobDetails' };
+  const answer = response();
+  let received;
+  assert.equal(
+    await handleJobStepDispatch(
+      request('/dispatch/job-step', body),
+      answer,
+      { secret, signal: AbortSignal.timeout(5000) },
+      {
+        async run(input) {
+          received = input;
+          return { removed: 4 };
+        },
+      },
+    ),
+    true,
+  );
+  assert.equal(answer.status, 200);
+  assert.deepEqual(JSON.parse(answer.body), { removed: 4 });
+  assert.deepEqual(received, body);
+
+  for (const bad of [
+    { ...body, extra: true },
+    { ...body, jobId: randomUUID() },
+  ]) {
+    const rejected = response();
+    let called = false;
+    await handleJobStepDispatch(
+      request('/dispatch/job-step', bad),
+      rejected,
+      { secret, signal: AbortSignal.timeout(5000) },
+      {
+        async run() {
+          called = true;
+          return { removed: 0 };
+        },
+      },
+    );
+    assert.equal(rejected.status, 400);
+    assert.deepEqual(JSON.parse(rejected.body), { error: 'invalid-payload' });
+    assert.equal(called, false);
+  }
+
+  const anonymousAnswer = response();
+  const text = JSON.stringify(body);
+  const anonymous = {
+    ...request('/dispatch/job-step', body),
+    headers: {
+      'content-type': 'application/json',
+      'content-length': String(Buffer.byteLength(text)),
+    },
+  };
+  let anonymousCalled = false;
+  await handleJobStepDispatch(
+    anonymous,
+    anonymousAnswer,
+    { secret, signal: AbortSignal.timeout(5000) },
+    {
+      async run() {
+        anonymousCalled = true;
+        return { removed: 0 };
+      },
+    },
+  );
+  assert.equal(anonymousAnswer.status, 401);
+  assert.deepEqual(JSON.parse(anonymousAnswer.body), {
+    error: 'unauthorized',
+  });
+  assert.equal(anonymousCalled, false);
+});
+
 test('a begin trigger accepts start and schedule and refuses any other value', async () => {
   for (const trigger of ['start', 'schedule']) {
     const body = { ...jobStepBeginBody(), trigger };
@@ -642,9 +474,7 @@ test('a begin trigger accepts start and schedule and refuses any other value', a
 const handlers = [
   handleSyntheticDispatch,
   handleGoogleDispatch,
-  handleJobBatchDispatch,
   handleJobStepDispatch,
-  handleDeviceUpdateReconcileDispatch,
 ];
 
 test('T5: the removed user value and category dispatch routes answer 404 not-found', async () => {
@@ -686,9 +516,9 @@ test('T5: the removed user value and category dispatch routes answer 404 not-fou
 });
 
 test('an unclaimed dispatch path answers as any unknown path does', async () => {
-  // The removed batch and finish routes are gone from the router, so no handler claims their
-  // path. The route table holds no line that names them, and each handler leaves an unclaimed
-  // path to the worker, which answers 404 not-found.
+  // The removed routes are gone from the router, so no handler claims their path. The route
+  // table holds no line that names them, and each handler leaves an unclaimed path to the worker,
+  // which answers 404 not-found.
   const body = {
     customerId,
     jobId: randomUUID(),

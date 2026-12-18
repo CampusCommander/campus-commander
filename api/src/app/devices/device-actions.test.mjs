@@ -979,12 +979,10 @@ test('Ruling 6: a stale status-excluded Re-enable target refreshes once after th
   );
   assert.equal(
     calls.some((call) =>
-      /create_device_update_preview|device_update_previews|device_update_preview_targets|device_update_changes|device_update_target_fields/.test(
-        call.text,
-      ),
+      /(?:INSERT\s+INTO|UPDATE\s+cc\.|DELETE\s+FROM)/i.test(call.text),
     ),
     false,
-    'No preview row or preview table is read or written.',
+    'No preview row is written to the database.',
   );
 });
 
@@ -1279,4 +1277,133 @@ test('a command preview of 1,000 targets at the 4,096-character path bound write
   } finally {
     await rm(location, { recursive: true, force: true });
   }
+});
+
+test('a Reboot confirmation forwards its schedule to the write confirmer', async () => {
+  const calls = [];
+  const schedule = {
+    frequency: 'daily',
+    runTime: '09:00',
+    timeZone: 'America/New_York',
+    startDate: '2026-12-01',
+  };
+  const { previews } = await seededPreview({ action: 'reboot' });
+  const actions = new DeviceActions(
+    databaseOf(async () => ({ rows: [] })),
+    cacheOf(),
+    {
+      async confirm(request) {
+        calls.push(request);
+        return { receipt: receipt(), existing: false };
+      },
+    },
+    { previews, jobStart: jobStartStub },
+  );
+  await actions.confirm(
+    session,
+    current,
+    previewId,
+    { manifestDigest: 'a'.repeat(64), acknowledged: true, schedule },
+    COMMAND_PREVIEW_FAMILY,
+  );
+  assert.deepEqual(calls, [
+    {
+      actorId: actor,
+      permissionVersion: 1,
+      customerId: customer,
+      previewId,
+      manifestDigest: 'a'.repeat(64),
+      typedPhrase: null,
+      schedule,
+    },
+  ]);
+});
+
+test('a status schedule and a non-Reboot command schedule refuse 409 before the confirmer', async () => {
+  const schedule = {
+    frequency: 'daily',
+    runTime: '09:00',
+    timeZone: 'America/New_York',
+    startDate: '2026-12-01',
+  };
+  for (const [action, family, type] of [
+    ['disable', STATUS_PREVIEW_FAMILY, 'deviceStatus'],
+    ['reenable', STATUS_PREVIEW_FAMILY, 'deviceStatus'],
+    ['deprovision', STATUS_PREVIEW_FAMILY, 'deviceStatus'],
+    ['wipe-users', COMMAND_PREVIEW_FAMILY, 'deviceCommand'],
+    ['powerwash', COMMAND_PREVIEW_FAMILY, 'deviceCommand'],
+  ]) {
+    let confirmed = 0;
+    const { previews } = await seededPreview({ action });
+    const actions = new DeviceActions(
+      databaseOf(async () => ({ rows: [] })),
+      cacheOf(),
+      {
+        async confirm() {
+          confirmed += 1;
+          return { receipt: receipt(), existing: false };
+        },
+      },
+      { previews, jobStart: jobStartStub },
+    );
+    await assert.rejects(
+      actions.confirm(
+        session,
+        current,
+        previewId,
+        { manifestDigest: 'a'.repeat(64), acknowledged: true, schedule },
+        family,
+      ),
+      (error) => {
+        assert.equal(error.getStatus(), 409);
+        assert.deepEqual(error.getResponse(), {
+          error: 'job-type-unschedulable',
+          type,
+          action,
+        });
+        return true;
+      },
+    );
+    assert.equal(confirmed, 0);
+    const runNow = await actions.confirm(
+      session,
+      current,
+      previewId,
+      { manifestDigest: 'a'.repeat(64), acknowledged: true },
+      family,
+    );
+    assert.equal(confirmed, 1);
+    assert.equal('schedule' in runNow.receipt, false);
+  }
+});
+
+test('a null schedule refuses 400 before the confirmer', async () => {
+  let confirmed = 0;
+  const { previews } = await seededPreview({ action: 'reboot' });
+  const actions = new DeviceActions(
+    databaseOf(async () => ({ rows: [] })),
+    cacheOf(),
+    {
+      async confirm() {
+        confirmed += 1;
+        return { receipt: receipt(), existing: false };
+      },
+    },
+    { previews, jobStart: jobStartStub },
+  );
+  await assert.rejects(
+    actions.confirm(
+      session,
+      current,
+      previewId,
+      { manifestDigest: 'a'.repeat(64), acknowledged: true, schedule: null },
+      COMMAND_PREVIEW_FAMILY,
+    ),
+    (error) => {
+      assert.equal(error.getStatus(), 400);
+      assert.deepEqual(error.getResponse(), { error: 'invalid-schedule' });
+      return true;
+    },
+  );
+  assert.equal(confirmed, 0);
 });

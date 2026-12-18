@@ -224,194 +224,32 @@ async function deployedFlows() {
   );
 }
 
-test('the API image packages the job and update flows', async () => {
+test('the API image packages the job execution, poll, and expiry flows', async () => {
   const layout = await packagedLayout();
   // The parser must see the kestra COPY line, so a missing match fails here.
   await packaged(layout, 'deployment/kestra/job-execution.yaml');
-  await packaged(layout, 'deployment/kestra/job-batch.yaml');
-  await packaged(layout, 'deployment/kestra/device-update-reconcile.yaml');
+  await packaged(layout, 'deployment/kestra/job-execution-batch.yaml');
+  await packaged(layout, 'deployment/kestra/job-execution-poll.yaml');
+  await packaged(layout, 'deployment/kestra/job-detail-expiry.yaml');
 });
 
 test('the API image copies every flow that the service deploys', async () => {
   const flows = await deployedFlows();
   // The service holds one single-line and one multi-line deployFlow call.
   assert.ok(
-    flows.includes('device-update-reconcile.yaml') &&
+    flows.includes('job-execution-batch.yaml') &&
       flows.includes('job-execution.yaml'),
     `The flow reader found both call shapes: ${flows.join(', ')}`,
   );
+  assert.deepEqual([...new Set(flows)].sort(), [
+    'job-detail-expiry.yaml',
+    'job-execution-batch.yaml',
+    'job-execution-poll.yaml',
+    'job-execution.yaml',
+    'phase2-connection.yaml',
+  ]);
   const layout = await packagedLayout();
   for (const flow of flows) await packaged(layout, `deployment/kestra/${flow}`);
-});
-
-test('startDeviceUpdateReconcile deploys and starts the packaged reconcile flow', async () => {
-  const layout = await packagedLayout();
-  const stub = await kestraStub();
-  try {
-    const orchestration = await starter(stub);
-    const verifyAttempt = randomUUID();
-    process.chdir(layout);
-    let executionId;
-    try {
-      executionId = await orchestration.startDeviceUpdateReconcile({
-        customerId: identity.customerId,
-        jobId: identity.jobId,
-        operationNumber: 3,
-        batch: 0,
-        verifyAttempt,
-        correlationId: identity.correlationId,
-      });
-    } catch (error) {
-      assert.fail(`startDeviceUpdateReconcile failed: ${error.message}`);
-    }
-    const flow = stub.requests.find(
-      (request) =>
-        request.method === 'POST' && request.url === '/api/v1/main/flows',
-    );
-    assert.ok(flow, 'The starter deployed the flow.');
-    assert.match(flow.body, /^id: device_update_reconcile$/m);
-    const [execution] = executionRequests(stub.requests);
-    assert.ok(execution, 'The starter started an execution.');
-    assert.equal(
-      execution.url,
-      '/api/v1/main/executions/campus.application/device_update_reconcile',
-    );
-    assert.equal(field(execution.body, 'customerId'), identity.customerId);
-    assert.equal(field(execution.body, 'jobId'), identity.jobId);
-    assert.equal(field(execution.body, 'operationNumber'), '3');
-    assert.equal(field(execution.body, 'batch'), '0');
-    assert.equal(field(execution.body, 'verifyAttempt'), verifyAttempt);
-    assert.equal(
-      field(execution.body, 'correlationId'),
-      identity.correlationId,
-    );
-    assert.equal(executionId, execution.executionId);
-  } finally {
-    process.chdir(repo);
-    await stub.close();
-  }
-});
-
-test('startDeviceUpdateReconcile carries the fan-out batch for an `all` reconcile', async () => {
-  const layout = await packagedLayout();
-  const stub = await kestraStub();
-  try {
-    const orchestration = await starter(stub);
-    const verifyAttempt = randomUUID();
-    process.chdir(layout);
-    let executionId;
-    try {
-      executionId = await orchestration.startDeviceUpdateReconcile({
-        customerId: identity.customerId,
-        jobId: identity.jobId,
-        operationNumber: 'all',
-        batch: 4,
-        verifyAttempt,
-        correlationId: identity.correlationId,
-      });
-    } catch (error) {
-      assert.fail(`startDeviceUpdateReconcile failed: ${error.message}`);
-    }
-    const [execution] = executionRequests(stub.requests);
-    assert.ok(execution, 'The starter started an execution.');
-    assert.equal(field(execution.body, 'operationNumber'), 'all');
-    assert.equal(field(execution.body, 'batch'), '4');
-    assert.equal(field(execution.body, 'verifyAttempt'), verifyAttempt);
-    assert.equal(executionId, execution.executionId);
-    // The packaged flow declares the required INT input and sends it in the body.
-    const flow = await packaged(
-      layout,
-      'deployment/kestra/device-update-reconcile.yaml',
-    );
-    assert.match(flow, /\n {2}- id: batch\n {4}type: INT\n/);
-    assert.doesNotMatch(flow, /required: false/);
-    assert.match(flow, /"batch": inputs\.batch/);
-  } finally {
-    process.chdir(repo);
-    await stub.close();
-  }
-});
-
-test('startDeviceUpdateReconcile refuses a batch or an attempt that is missing', async () => {
-  const stub = await kestraStub();
-  try {
-    const orchestration = await starter(stub);
-    const base = {
-      customerId: identity.customerId,
-      jobId: identity.jobId,
-      operationNumber: 'all',
-      batch: 0,
-      verifyAttempt: randomUUID(),
-      correlationId: identity.correlationId,
-    };
-    for (const input of [
-      { ...base, verifyAttempt: undefined },
-      { ...base, batch: undefined },
-    ]) {
-      await assert.rejects(
-        () => orchestration.startDeviceUpdateReconcile(input),
-        (error) => error?.name === 'ZodError',
-      );
-    }
-    // The refusal comes before the flow start.
-    assert.equal(executionRequests(stub.requests).length, 0);
-  } finally {
-    await stub.close();
-  }
-});
-
-test('startJobBatch deploys and starts the packaged job_batch flow', async () => {
-  const layout = await packagedLayout();
-  const stub = await kestraStub();
-  try {
-    const orchestration = await starter(stub);
-    const attemptId = randomUUID();
-    process.chdir(layout);
-    let executionId;
-    try {
-      executionId = await orchestration.startJobBatch({
-        customerId: identity.customerId,
-        jobId: identity.jobId,
-        kind: 'device-update',
-        batch: 3,
-        attemptId,
-        inputArtifactId: 'batch-input-3',
-        correlationId: identity.correlationId,
-      });
-    } catch (error) {
-      assert.fail(`startJobBatch failed: ${error.message}`);
-    }
-    const flow = stub.requests.find(
-      (request) =>
-        request.method === 'POST' && request.url === '/api/v1/main/flows',
-    );
-    assert.ok(flow, 'The starter deployed the flow.');
-    assert.match(flow.body, /^id: job_batch$/m);
-    const [execution] = executionRequests(stub.requests);
-    assert.ok(execution, 'The starter started an execution.');
-    assert.equal(
-      execution.url,
-      '/api/v1/main/executions/campus.application/job_batch',
-    );
-    assert.equal(
-      execution.contentType?.startsWith('multipart/form-data'),
-      true,
-    );
-    assert.equal(field(execution.body, 'customerId'), identity.customerId);
-    assert.equal(field(execution.body, 'jobId'), identity.jobId);
-    assert.equal(field(execution.body, 'kind'), 'device-update');
-    assert.equal(field(execution.body, 'batch'), '3');
-    assert.equal(field(execution.body, 'attemptId'), attemptId);
-    assert.equal(field(execution.body, 'inputArtifactId'), 'batch-input-3');
-    assert.equal(
-      field(execution.body, 'correlationId'),
-      identity.correlationId,
-    );
-    assert.equal(executionId, execution.executionId);
-  } finally {
-    process.chdir(repo);
-    await stub.close();
-  }
 });
 
 test('the category flow start is removed; category jobs use startJobExecution', async () => {
@@ -686,6 +524,39 @@ test('scheduleFlowMatches answers true only for the exact uploaded source', asyn
     );
     await assert.rejects(() => orchestration.scheduleFlowMatches(id, ''));
   } finally {
+    await stub.close();
+  }
+});
+
+test('deployDetailExpiryFlow uploads the packaged expiry schedule flow once (G13)', async () => {
+  const layout = await packagedLayout();
+  const stub = await kestraStub();
+  try {
+    const orchestration = await starter(stub);
+    process.chdir(layout);
+    await orchestration.deployDetailExpiryFlow();
+    const posts = stub.requests.filter(
+      (request) =>
+        request.method === 'POST' && request.url === '/api/v1/main/flows',
+    );
+    assert.equal(posts.length, 1);
+    assert.match(posts[0].body, /^id: job_detail_expiry$/m);
+    assert.match(
+      posts[0].body,
+      /type: io\.kestra\.plugin\.core\.trigger\.Schedule/,
+    );
+    assert.match(posts[0].body, /cron: '\*\/5 \* \* \* \*'/);
+    assert.equal(
+      stub.requests.filter(
+        (request) =>
+          request.method === 'GET' &&
+          request.url ===
+            '/api/v1/main/flows/campus.application/job_detail_expiry',
+      ).length,
+      1,
+    );
+  } finally {
+    process.chdir(repo);
     await stub.close();
   }
 });

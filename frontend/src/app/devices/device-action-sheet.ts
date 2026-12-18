@@ -35,6 +35,7 @@ import {
   type DeviceActionPreview,
   type DeviceActionTarget,
   type JobDetail,
+  type JobScheduleBody,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
 import { ConnectionStore } from '../google-connection/connection.store';
@@ -42,8 +43,12 @@ import { formatTimestamp } from '../jobs/job-fields';
 import {
   RECEIPT_HEADING,
   RECEIPT_NEXT_STEP,
+  SCHEDULE_RECEIPT_HEADING,
   receiptSubtitle,
+  scheduleReceiptLine,
 } from '../jobs/job-receipt-messages';
+import type { ScheduleFormState } from '../jobs/schedule-text';
+import { WhenToRun, type WhenChoice } from '../jobs/when-to-run';
 import {
   ACTION_FROZEN_TARGETS,
   ACTION_LABELS,
@@ -83,6 +88,7 @@ import {
   type DeviceActionFamily,
 } from './device-action-messages';
 import { DeviceActionFlow } from './device-action-flow';
+import { DevicePreviewRefresh } from './device-preview-refresh';
 import {
   DeviceActionConfirmationStore,
   type SubmittedActionConfirmation,
@@ -167,6 +173,7 @@ class PhraseErrorMatcher implements ErrorStateMatcher {
     MatRadioModule,
     MatSelectModule,
     DeviceUpdateProblem,
+    WhenToRun,
   ],
   templateUrl: './device-action-sheet.html',
   styleUrls: ['./bulk-action-sheet.css', './device-action-sheet.css'],
@@ -192,6 +199,9 @@ export class DeviceActionSheet {
   private readonly width = signal(globalThis.innerWidth ?? 1024);
   private readonly resize = () => this.width.set(globalThis.innerWidth);
   protected readonly step = signal<ActionSheetStep>('choose');
+  protected readonly when = signal<WhenChoice>('now');
+  protected readonly scheduleState = signal<ScheduleFormState | null>(null);
+  protected readonly scheduleBody = signal<JobScheduleBody | null>(null);
   protected readonly status = signal<'loading' | 'ready' | 'problem'>('ready');
   protected readonly problem = signal<FlowProblem | null>(null);
   protected readonly problemDetail = signal('');
@@ -223,6 +233,11 @@ export class DeviceActionSheet {
   private readonly frozenSelection = signal<string | null>(null);
   /** Late answers for an earlier open or step entry are dropped. */
   private generation = 0;
+  /** A destroyed component drops every pending replacement and stops its follower. */
+  private destroyed = false;
+  private readonly refreshes = inject(DevicePreviewRefresh);
+  private followedPreviewId: string | null = null;
+  private replacementPreviewId: string | null = null;
 
   protected readonly modal = computed(() => this.width() < 600);
   protected readonly copy = computed(() => FAMILY_COPY[this.family()]);
@@ -239,7 +254,9 @@ export class DeviceActionSheet {
   protected readonly frozen = ACTION_FROZEN_TARGETS;
   protected readonly excludedHelp = EXCLUDED_HELP;
   protected readonly selectionChangedNote = ACTION_SELECTION_CHANGED_NOTE;
-  protected readonly receiptHeading = RECEIPT_HEADING;
+  protected readonly receiptHeading = computed(() =>
+    this.receipt()?.schedule ? SCHEDULE_RECEIPT_HEADING : RECEIPT_HEADING,
+  );
   protected readonly nextStep = RECEIPT_NEXT_STEP;
   protected readonly device = targetDeviceText;
   protected readonly note = targetNote;
@@ -403,9 +420,23 @@ export class DeviceActionSheet {
   protected readonly confirmButton = computed(() => {
     const preview = this.preview();
     const action = this.selected();
+    if (this.repeatable() && this.when() === 'schedule')
+      return 'Create schedule';
     return preview && action
       ? confirmationButton(action, preview.eligible)
       : 'Send';
+  });
+  protected readonly repeatable = computed(
+    () => this.family() === 'command' && this.selected() === 'reboot',
+  );
+  protected readonly showSchedule = computed(
+    () => this.repeatable() && this.when() === 'schedule',
+  );
+  protected readonly scheduleRunNote = computed(() => {
+    const count = this.preview()?.eligible ?? 0;
+    return `Each run checks these ${count.toLocaleString('en-US')} ${
+      count === 1 ? 'device' : 'devices'
+    } and your permissions again before it starts.`;
   });
   /** The destructive actions of the filled destructive button (UI-05). */
   protected readonly destructive = computed(() => {
@@ -422,7 +453,8 @@ export class DeviceActionSheet {
       !this.creating() &&
       (this.preview()?.eligible ?? 0) > 0 &&
       (this.acknowledgement() === null || this.acknowledged()) &&
-      this.phraseMatches(),
+      this.phraseMatches() &&
+      (!this.showSchedule() || this.scheduleBody() !== null),
   );
   /** The current selection, independent of the frozen preview. */
   private readonly selectionSignature = computed(() => {
@@ -448,10 +480,14 @@ export class DeviceActionSheet {
   protected readonly busyLabel = computed(() =>
     this.submitted() ? 'Retrying confirmation…' : 'Preparing preview…',
   );
-  protected readonly createBusyLabel = computed(
-    () => `Creating ${this.copy().jobNoun}…`,
+  protected readonly createBusyLabel = computed(() =>
+    this.showSchedule()
+      ? 'Creating the schedule…'
+      : `Creating ${this.copy().jobNoun}…`,
   );
   protected readonly receiptLine = computed(() => {
+    const schedule = this.receipt()?.schedule;
+    if (schedule) return scheduleReceiptLine(schedule);
     const job = this.job();
     // A recovered receipt opens without a chosen option, so the job names the action.
     const action = this.selected() ?? actionOfJob(job);
@@ -462,11 +498,13 @@ export class DeviceActionSheet {
   );
   /** The reason line of a Deprovision receipt (D12). */
   protected readonly receiptReasonLine = computed(() =>
-    deprovisionReasonLine(
-      this.job()?.deprovisionReason ??
-        this.preview()?.deprovisionReason ??
-        null,
-    ),
+    this.receipt()?.schedule
+      ? ''
+      : deprovisionReasonLine(
+          this.job()?.deprovisionReason ??
+            this.preview()?.deprovisionReason ??
+            null,
+        ),
   );
   protected readonly targetColumn = computed(() => {
     const action = this.selected();
@@ -542,9 +580,14 @@ export class DeviceActionSheet {
 
   constructor() {
     globalThis.addEventListener?.('resize', this.resize);
-    this.destroyRef.onDestroy(() =>
-      globalThis.removeEventListener?.('resize', this.resize),
-    );
+    this.destroyRef.onDestroy(() => {
+      globalThis.removeEventListener?.('resize', this.resize);
+      this.destroyed = true;
+      this.generation++;
+      this.followedPreviewId = null;
+      this.replacementPreviewId = null;
+      this.refreshes.stop();
+    });
     effect(() => {
       if (!this.open()) return;
       untracked(() => this.start());
@@ -583,6 +626,9 @@ export class DeviceActionSheet {
   /** Open at Choose with the one command, or with no status action. */
   private start(): void {
     this.generation++;
+    this.refreshes.stop();
+    this.followedPreviewId = null;
+    this.replacementPreviewId = null;
     this.step.set('choose');
     this.status.set('ready');
     this.problem.set(null);
@@ -598,6 +644,9 @@ export class DeviceActionSheet {
     this.submitted.set(null);
     this.reason.set(null);
     this.phrase.set('');
+    this.when.set('now');
+    this.scheduleState.set(null);
+    this.scheduleBody.set(null);
     this.selectionExpired.set(false);
     this.selectionError.set('');
     this.chooseOffline.set(false);
@@ -690,6 +739,7 @@ export class DeviceActionSheet {
    * option without its count; the Review step reports the answer.
    */
   private async preparePreviews(generation: number): Promise<void> {
+    this.beginPreview();
     this.preparing.set(true);
     await Promise.all(
       this.actions()
@@ -711,6 +761,7 @@ export class DeviceActionSheet {
   private async prepareReasonedPreview(): Promise<void> {
     const generation = this.generation;
     const selection = this.selectionSignature();
+    this.beginPreview();
     this.preparing.set(true);
     const prepared = await this.flow.prepare(
       this.family(),
@@ -746,6 +797,7 @@ export class DeviceActionSheet {
     if (!this.open()) return;
     // A closed sheet abandons every answer of this opening.
     this.generation++;
+    this.refreshes.stop();
     this.closed.emit();
   }
 
@@ -815,6 +867,7 @@ export class DeviceActionSheet {
     action: DeviceAction,
     generation: number,
   ): Promise<void> {
+    this.beginPreview();
     this.problem.set(null);
     this.problemDetail.set('');
     this.targets.set([]);
@@ -919,6 +972,8 @@ export class DeviceActionSheet {
     if (!preview || !this.canCreate()) return;
     const action = this.selected();
     const phrase = action ? typedPhrase(action) : null;
+    const schedule = this.showSchedule() ? this.scheduleBody() : null;
+    if (this.showSchedule() && !schedule) return;
     await this.submit(
       {
         family: this.family(),
@@ -926,6 +981,7 @@ export class DeviceActionSheet {
         manifestDigest: preview.manifestDigest,
         // The client trims the phrase; the API compares it exactly (D7).
         ...(phrase === null ? {} : { typedPhrase: this.phrase().trim() }),
+        ...(schedule === null ? {} : { schedule }),
       },
       false,
     );
@@ -942,12 +998,14 @@ export class DeviceActionSheet {
     const generation = this.generation;
     this.submitted.set(submitted);
     this.confirmations.retain(submitted);
+    this.refreshes.stop();
     this.creating.set(true);
     const result = await this.flow.confirm(
       submitted.family,
       submitted.previewId,
       submitted.manifestDigest,
       submitted.typedPhrase,
+      submitted.schedule,
     );
     if (result.ok) {
       // The answer settles the retained record even after the sheet closed.
@@ -1029,6 +1087,11 @@ export class DeviceActionSheet {
   }
 
   protected viewJob(): void {
+    const schedule = this.receipt()?.schedule;
+    if (schedule) {
+      void this.router.navigate(['/jobs/schedules', schedule.displayId]);
+      return;
+    }
     const displayId = this.jobDisplayId();
     if (!displayId) return;
     void this.router.navigate(['/jobs', displayId]);
@@ -1124,6 +1187,7 @@ export class DeviceActionSheet {
     // The frozen signature is the selection that prepared this preview. A frozen
     // reread must not adopt a newer selection.
     this.frozenSelection.set(selection);
+    if (this.step() === 'review') this.watchPreview(summary.value);
     if (summary.value.eligible === 0) {
       // The no-eligible state is not an error, and it lists every selected device.
       this.showProblem('nothing-to-update', generation, {
@@ -1155,6 +1219,7 @@ export class DeviceActionSheet {
     }
     this.targets.set(targets.value);
     this.frozenSelection.set(selection);
+    if (this.step() === 'review') this.watchPreview(preview);
     if (preview.eligible === 0) {
       this.showProblem('nothing-to-update', generation, {
         displayId: preview.displayId,
@@ -1163,6 +1228,75 @@ export class DeviceActionSheet {
       return;
     }
     this.status.set('ready');
+  }
+  private beginPreview(): void {
+    this.refreshes.stop();
+    this.followedPreviewId = null;
+    this.replacementPreviewId = null;
+  }
+  private watchPreview(preview: DeviceActionPreview): void {
+    if (
+      preview.previewId === this.replacementPreviewId ||
+      !preview.refreshJobId
+    ) {
+      this.refreshes.stop();
+      this.followedPreviewId = null;
+      return;
+    }
+    if (this.followedPreviewId === preview.previewId) return;
+    this.followedPreviewId = preview.previewId;
+    this.refreshes.follow(preview.refreshJobId, () => {
+      void this.replacePreview(preview);
+    });
+  }
+  private async replacePreview(shown: DeviceActionPreview): Promise<void> {
+    if (!this.canReplace(shown)) return;
+    const generation = this.generation;
+    const action = this.selected();
+    if (!action) return;
+    const selection = this.frozenSelection();
+    const prepared = await this.flow.prepare(
+      this.family(),
+      action,
+      this.reason(),
+    );
+    if (generation !== this.generation || !this.canReplace(shown)) return;
+    if (!prepared.ok) return;
+    const preview = prepared.value;
+    const targets = await this.flow.readTargets(
+      this.family(),
+      preview.previewId,
+    );
+    if (generation !== this.generation || !this.canReplace(shown)) return;
+    if (!targets.ok) return;
+    this.replacementPreviewId = preview.previewId;
+    this.storePreview(preview, selection);
+    this.targets.set(targets.value);
+    this.frozenSelection.set(selection);
+    this.problem.set(null);
+    this.problemDetail.set('');
+    if (preview.eligible === 0) {
+      this.showProblem('nothing-to-update', generation, {
+        displayId: preview.displayId,
+        keepTargets: true,
+      });
+    } else {
+      this.status.set('ready');
+    }
+    this.refreshes.stop();
+    this.followedPreviewId = null;
+  }
+
+  /** True while the sheet still shows this preview, before confirmation starts. */
+  private canReplace(shown: DeviceActionPreview): boolean {
+    return (
+      !this.destroyed &&
+      this.open() &&
+      this.step() === 'review' &&
+      !this.submitted() &&
+      this.preview()?.previewId === shown.previewId &&
+      !this.selectionChanged()
+    );
   }
 
   /** The prepared preview of one action, or null. A stale reason does not count (D12). */

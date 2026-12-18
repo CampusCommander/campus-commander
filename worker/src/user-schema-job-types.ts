@@ -677,17 +677,26 @@ class CategoryCacheStep extends CategoryStep implements JobCacheStep {
    * failure leaves the next category read and user query to fill both; it never fails the step.
    */
   private async publishSchemaChange(customerId: string): Promise<void> {
-    try {
-      await this.dependencies.cache.increment(
-        queryGenerationKey('user', customerId),
-      );
-      await this.dependencies.cache.publish(
-        entityEventsChannel(customerId),
-        JSON.stringify({ type: 'schema-change', entityType: 'user' }),
-      );
-    } catch {
-      // The next read fills the cache.
-    }
+    await publishUserSchemaChange(this.dependencies.cache, customerId);
+  }
+}
+
+/**
+ * Publish one schema change on the entity channel and invalidate the user query cache. A Redis
+ * failure leaves the next category read and user query to fill both; it never fails the step.
+ */
+export async function publishUserSchemaChange(
+  cache: Pick<EntityCache, 'increment' | 'publish'>,
+  customerId: string,
+): Promise<void> {
+  try {
+    await cache.increment(queryGenerationKey('user', customerId));
+    await cache.publish(
+      entityEventsChannel(customerId),
+      JSON.stringify({ type: 'schema-change', entityType: 'user' }),
+    );
+  } catch {
+    // The next read fills the cache.
   }
 }
 

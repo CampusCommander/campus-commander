@@ -155,6 +155,15 @@ export interface JobStepScheduleClaimAnswer {
   readonly reason?: 'overlap' | 'paused' | 'gone' | 'ended';
 }
 
+/** Ruling 10: the detail cache expiry request beside the step schemas. It is not a job step. */
+export interface JobStepExpireDetailsRequest {
+  readonly step: 'expireJobDetails';
+}
+
+export interface JobStepExpireDetailsAnswer {
+  readonly removed: number;
+}
+
 export interface JobStepSplitRequest extends JobStepIdentity {
   readonly step: 'split';
   readonly executionId: string;
@@ -203,12 +212,13 @@ export type JobStepRequest =
   | JobStepSingleRequest
   | JobStepPollRequest
   | JobStepFinalizeRequest
-  | JobStepScheduleClaimRequest;
+  | JobStepScheduleClaimRequest
+  | JobStepExpireDetailsRequest;
 
-/** A request of a job step task, without the schedule claim. */
+/** A request of a job step task, without the schedule claim or the expiry call. */
 type JobStepDispatchRequest = Exclude<
   JobStepRequest,
-  JobStepScheduleClaimRequest
+  JobStepScheduleClaimRequest | JobStepExpireDetailsRequest
 >;
 
 export interface JobStepBeginAnswer {
@@ -276,7 +286,8 @@ export type JobStepAnswer =
   | JobStepSingleAnswer
   | JobStepPollAnswer
   | JobStepFinalizeAnswer
-  | JobStepScheduleClaimAnswer;
+  | JobStepScheduleClaimAnswer
+  | JobStepExpireDetailsAnswer;
 
 /** The frame surface that the dispatch route calls, so a test passes a scripted runner. */
 export interface JobStepRunner {
@@ -404,7 +415,9 @@ export class JobStepFrame implements JobStepRunner {
       const answer =
         request.step === 'scheduleClaim'
           ? await this.scheduleClaim(request)
-          : await this.dispatch(request, signal);
+          : request.step === 'expireJobDetails'
+            ? await this.expireJobDetails()
+            : await this.dispatch(request, signal);
       this.log(request, `done ${JSON.stringify(answer)}`);
       return answer;
     } catch (error) {
@@ -442,6 +455,19 @@ export class JobStepFrame implements JobStepRunner {
         throw new JobStepError(400, 'invalid-payload');
       throw new JobStepError(503, 'job-step-unavailable');
     }
+  }
+
+  /** Ruling 10: the detail cache expiry of design section 6.7. It calls the granted function once. */
+  private async expireJobDetails(): Promise<JobStepExpireDetailsAnswer> {
+    const rows = await this.query('SELECT cc.expire_job_details() AS result');
+    const removed = rows[0]?.['result'];
+    if (
+      typeof removed !== 'number' ||
+      !Number.isInteger(removed) ||
+      removed < 0
+    )
+      throw new JobStepError(503, 'job-step-unavailable');
+    return { removed };
   }
 
   private async dispatch(
@@ -3722,11 +3748,14 @@ export class JobStepFrame implements JobStepRunner {
 
   private log(request: JobStepRequest, message: string): void {
     const execution =
-      request.step === 'begin' || request.step === 'scheduleClaim'
+      request.step === 'begin' ||
+      request.step === 'scheduleClaim' ||
+      request.step === 'expireJobDetails'
         ? ''
         : ` execution=${request.executionId}`;
     const correlation =
       'correlationId' in request ? ` correlation=${request.correlationId}` : '';
+    const job = 'jobId' in request ? ` job=${request.jobId}` : '';
     const batch =
       'batch' in request
         ? ` batch=${request.batch} attempt=${request.attempt}`
@@ -3734,7 +3763,7 @@ export class JobStepFrame implements JobStepRunner {
           ? ` round=${request.round} attempt=${request.attempt}`
           : '';
     console.log(
-      `job-step step=${request.step} job=${request.jobId}${execution}${batch}${correlation} ${message}`,
+      `job-step step=${request.step}${job}${execution}${batch}${correlation} ${message}`,
     );
   }
 }

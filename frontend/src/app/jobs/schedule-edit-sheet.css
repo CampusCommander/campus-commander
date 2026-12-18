@@ -1,0 +1,8 @@
+:host {
+  display: contents;
+}
+.edit-error {
+  margin: var(--cc-space-md) 0 0;
+  font-size: 14px;
+  line-height: 20px;
+}

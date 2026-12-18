@@ -182,6 +182,14 @@ describe('jobsReadable', () => {
   });
 });
 
+it('keeps the schedule display ID of a scheduled job row', async () => {
+  const { store } = setup(async () =>
+    list([job({ schedule: { displayId: 'SCH-004' } })]),
+  );
+  await store.init();
+  expect(store.page()?.jobs[0]?.schedule?.displayId).toBe('SCH-004');
+});
+
 it('opens the Jobs stream and reads the first page without a filter', async () => {
   const { store, stream, requestMock } = setup();
   await store.init();

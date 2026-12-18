@@ -2,7 +2,7 @@
 
 Status: on 2026-12-11 the owner approved this specification. Owner: "That is correct go ahead".
 He approved it with the reading of answer 4 in [section 2.5](#25-approval-2026-12-11).
-No slice of this design is built.
+Slices 1 to 12 of [section 14](#14-delivery-slices) are merged at `3c77b1d`.
 
 Code citations hold at `origin/main` `04028dc`.
 `mig/` means `deployment/postgres/migrations/`. `kestra/` means `deployment/kestra/`.
@@ -426,6 +426,16 @@ Note, 2026-12-15 (slice 9b, Rulings 1 and 2, owner answers 1 and 2): a validatio
 The job row `action` holds the mode.
 The IMP steps refresh stale cache rows before `validateRows` compares them.
 
+Note, 2026-12-17 (slice 9c, Rulings 3, 4, 6, and 10): a CHG jobConfig holds one item per device.
+Each item holds field parts as `{before, requested}` and one status part as `{before, action, reason}`.
+`options.notRun` maps a device ID and a change key to its not-run reason.
+PostgreSQL holds no not-run row and no change row.
+The CHG step merges the part answers into one success entry or one failure entry per device.
+A failure entry holds the code of each part and the applied values.
+The results cap charges each item one success entry and one failure entry.
+The operation number of a change is the one-based position of its device item in `data.devices`.
+The field change and the status change of one device share that number.
+
 - `options` holds the requested change in the action contract: field, mode, and value (today's manifest `changes`, `api/src/app/jobs/job-planner.ts:404-420`).
 - `data` holds each target entity and its current EntityCache values. These values are the before values for audit.
 - The shape of `data` follows the job type, as R12 permits. A step transforms it into the Google request.
@@ -684,6 +694,13 @@ The upload route writes the raw upload text to the same path.
 Only a stale candidate row goes to Google.
 The validation job reports `completed-with-errors` when no row proposes and a row rejects.
 
+Note, 2026-12-17 (slice 9c, Rulings 3, 4, 6, and 10): the `deviceImportApply` row reads its data from the validation results file.
+Execute writes one CHG job through `JobStart.create` and `JobStart.launch`.
+The CHG jobConfig holds one item per eligible device in source row order.
+`options.notRun` holds every left-out change with its reason.
+The merged entry of a device holds its field part and its status part.
+The operation number of a change is the one-based item position in `data.devices`.
+
 Every flow file under `kestra/` that a row names leaves, with `kestra/job-batch.yaml` and `device-update-reconcile.yaml`.
 Section 12 states the reconcile replacement [Q9].
 
@@ -712,7 +729,7 @@ No entity field enters that table. Entity evidence stays in job files.
 A retried read of the same job replays its accepted decision.
 A listing with a changed baseline answers `baselineChanged` so the worker recomputes the changed fields.
 It publishes the complete tree through `cc.publish_org_units` and records `org-units-refreshed`.
-The hierarchy failure comes from the latest failed `orgUnitSync` execution (Ruling 8).
+The hierarchy failure comes from the latest failed `orgUnitSync` execution (Ruling 8). `userSchemaSync` follows the stale, Refresh, and claim rules of that note, and the categories answer carries no stale flag.
 No new write sets `cc.org_unit_hierarchy.failure`.
 
 Ruling 4: a read answers the cache and starts one job when the cache is stale.
@@ -813,7 +830,7 @@ the cache step. A failed listing leaves the cached categories unchanged.
 - `updateEntityCache` adds the changed entity IDs to that row. The grid then refetches those rows, as today.
 - The Jobs page and the job page read the job, its executions, and the step and batch counts. Per-item detail comes from the batchResults files through the J17 cache.
 - No new event type exists. `job-changed` and `entity-batch` keep their contracts (`libs/application-contracts/src/lib/jobs.ts:662`, `libs/application-contracts/src/lib/entity-cache.ts:110`).
-- A scheduled job shows one row per execution on the job page. The layout needs a mockup [Q2].
+- A scheduled job shows one row per execution on the job page. The approved job schedule mockup draws the layout [Q2].
 - A running execution holds some entities [Answer 4, Approval]. The grid cell of such an entity shows the pending marker over the cached value. The marker comes from the jobConfig data and the batch state of each running execution. Section 13 holds its read path.
 
 ## 10. Authorization
@@ -860,14 +877,14 @@ The engineering rulings are engineering choices, not owner decisions.
 
 ## 13. Open items
 
-1. Schedule screens. No approved frame draws the Run now or Schedule choice or the execution list of the job page.
-   Slice 12 waits for owner-approved mockups. [Gap G28](../workflow-gaps.md#remaining-product-and-interaction-gaps) records it.
+1. Schedule screens. On 2026-12-13 the owner approved the [job schedule mockup](../ui/designs/2026-12-13-job-schedule-notes.md). His answer: "all recommended".
+   No approved frame draws the schedule start flow of user attribute updates. [Gap G28](../workflow-gaps.md#remaining-product-and-interaction-gaps) records it.
 2. Smart sync. Answer 7 places rule-based dynamic lists after v0. [Gap G29](../workflow-gaps.md#remaining-product-and-interaction-gaps) records it.
 3. Kestra spike, slice 1. Rulings Q6 and Q10 depend on it.
    It checks the `ForEach` outputs, the `Subflow` queue order, and the `LoopUntil` duration.
    It also checks the per-flow `Schedule` deploy and the `errors` branch. Q10 falls back to a scheduled poll job when the spike fails.
-4. Pending marker. Slice 10 settles how a grid read finds the entities that running executions hold.
-   No approved frame draws a pending cell over a cached value. The screen card checks the approved grid frames first.
+4. Pending marker. On 2026-12-14 the owner ruled that a pending record shows the approved [stale cell marker](../ui/designs/2026-12-12-stale-cell-marker-notes.md). Owner: "Didnt we alrady cover a pending record. It updates the "eye" icon with a refresh icon with a light yellow shimmer."
+   A grid read sets the stale flag on each row that an unfinished execution holds. Slice 10c built the flag (PR #467, `api/src/app/entity-kit/entity-held.ts`).
 
 ## 14. Delivery slices
 
@@ -890,11 +907,11 @@ Slices, not cards. Sizes: S up to 2 days, M up to 5 days, L more than 5 days.
 | 13  | Documentation: rewrite the architecture job sections and the fan-out design. Section 15 lists the parts, and their superseded notes exist. | 6               | S    | All            |
 
 Slices 6 to 9 run in parallel after slice 5.
-Slice 12 waits for the owner's mockup approval.
+The owner approved the slice 12 mockup on 2026-12-13 (section 13, item 1).
 
 ## 15. Superseded designs
 
-This design supersedes these parts where they conflict, and each document carries a note at its top.
+This design supersedes these parts where they conflict. Each document carries a note at its top. Each fan-out design part of the first table carries its own note. Slice 13 rewrote the architecture parts of the second table. Their citations name the text before the rewrite, at `3c77b1d`.
 
 | Fan-out design part         | Superseded by                                                                                                                                               |
 | --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |

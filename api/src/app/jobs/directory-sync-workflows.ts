@@ -8,4 +8,5 @@
  */
 export const directorySyncWorkflows: readonly (readonly [string, string])[] = [
   ['orgUnitSync', 'job_execution'],
+  ['userSchemaSync', 'job_execution'],
 ];

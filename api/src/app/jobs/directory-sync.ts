@@ -22,6 +22,15 @@ import type { JobStart } from './job-start';
  */
 
 export const DIRECTORY_SYNC_TYPE = 'orgUnitSync';
+export const USER_SCHEMA_SYNC_TYPE = 'userSchemaSync';
+export type DirectorySyncType =
+  | typeof DIRECTORY_SYNC_TYPE
+  | typeof USER_SCHEMA_SYNC_TYPE;
+/** The whole-collection job data key of each directory sync type (design 5.3). */
+const directorySyncDataKeys: Record<DirectorySyncType, string> = {
+  orgUnitSync: 'orgUnits',
+  userSchemaSync: 'categories',
+};
 export const DIRECTORY_SYNC_DEADLINE_MILLISECONDS = 30_000;
 export const DIRECTORY_SYNC_FIRST_READ_MILLISECONDS = 250;
 export const DIRECTORY_SYNC_POLL_MILLISECONDS = 1_500;
@@ -149,6 +158,8 @@ export interface DirectorySyncDependencies {
   readonly database: DirectorySyncDatabase;
   readonly cache: DirectorySyncCache;
   readonly jobStart: Pick<JobStart, 'start'>;
+  /** The sync type of this helper. The default is the 7c1 tree type. */
+  readonly type?: DirectorySyncType;
   /** The clock of the wait and of the claim, for a fake clock in tests. */
   readonly now?: () => number;
   readonly sleep?: (milliseconds: number) => Promise<void>;
@@ -256,6 +267,7 @@ export class DirectorySync {
   private readonly database: DirectorySyncDatabase;
   private readonly cache: DirectorySyncCache;
   private readonly jobStart: Pick<JobStart, 'start'>;
+  private readonly type: DirectorySyncType;
   private readonly now: () => number;
   private readonly sleep: (milliseconds: number) => Promise<void>;
 
@@ -269,6 +281,7 @@ export class DirectorySync {
     this.database = dependencies.database;
     this.cache = dependencies.cache;
     this.jobStart = dependencies.jobStart;
+    this.type = dependencies.type ?? DIRECTORY_SYNC_TYPE;
     this.now = options.now ?? dependencies.now ?? (() => Date.now());
     this.sleep =
       options.sleep ??
@@ -285,9 +298,9 @@ export class DirectorySync {
     const answer = await this.jobStart.start({
       session,
       customerId,
-      type: DIRECTORY_SYNC_TYPE,
+      type: this.type,
       options: {},
-      data: { orgUnits: [] },
+      data: { [directorySyncDataKeys[this.type]]: [] },
       targetCount: null,
       targetOrgUnitPaths: null,
       correlationId,
@@ -371,11 +384,7 @@ export class DirectorySync {
   ): Promise<boolean> {
     if (!token.startsWith(CLAIM_PLACEHOLDER)) return true;
     const instance = token.slice(CLAIM_PLACEHOLDER.length);
-    const key = directorySyncInstanceKey(
-      DIRECTORY_SYNC_TYPE,
-      customerId,
-      instance,
-    );
+    const key = directorySyncInstanceKey(this.type, customerId, instance);
     if (await this.cache.reserve(key, jobId, ENTITY_INFLIGHT_SECONDS))
       return true;
     const current = await this.cache.get(key);
@@ -480,24 +489,26 @@ export class DirectorySync {
   }
 
   /**
-   * Start one job in the background for a stale read (Rulings 4 and 6). A start failure or a
-   * refused start logs and frees the claim; the call never throws.
+   * Start one job in the background for a stale read and answer its job ID (Rulings 4 and 6).
+   * A start failure or a refused start logs and frees the claim; the call never throws. When
+   * another start holds the claim, the answer is its job ID once the claim carries one.
    */
   async startStale(
     session: SessionResponse,
     customerId: string,
     correlationId: string,
-  ): Promise<void> {
-    const key = directorySyncClaimKey(DIRECTORY_SYNC_TYPE, customerId);
+  ): Promise<string | null> {
+    const key = directorySyncClaimKey(this.type, customerId);
     const token = `${CLAIM_PLACEHOLDER}${randomUUID()}`;
     let reserved: unknown;
     try {
       reserved = await this.cache.reserve(key, token, ENTITY_INFLIGHT_SECONDS);
     } catch (error) {
       logSwallowedError('DirectorySync', error, correlationId);
-      return;
+      return null;
     }
-    if (!reserved) return;
+    if (!reserved)
+      return await this.claimedStartJobId(key, customerId, correlationId);
     try {
       const jobId = await this.startJob(session, customerId, correlationId);
       await this.publishStartedClaim(
@@ -507,9 +518,36 @@ export class DirectorySync {
         jobId,
         correlationId,
       );
+      return jobId;
     } catch (error) {
       await this.releaseClaim(key, token, correlationId);
       logSwallowedError('DirectorySync', error, correlationId);
+      return null;
+    }
+  }
+
+  /** The job ID that a held claim already publishes, or null while its start has none. */
+  private async claimedStartJobId(
+    key: string,
+    customerId: string,
+    correlationId: string,
+  ): Promise<string | null> {
+    try {
+      const value = await this.cache.get(key);
+      if (typeof value !== 'string') return null;
+      const claim = parseClaimValue(value);
+      if (claim?.kind === 'job') return claim.jobId;
+      if (claim?.kind !== 'instance') return null;
+      const instance = await this.cache.get(
+        directorySyncInstanceKey(this.type, customerId, claim.instance),
+      );
+      return typeof instance === 'string' &&
+        z.uuid().safeParse(instance).success
+        ? instance
+        : null;
+    } catch (error) {
+      logSwallowedError('DirectorySync', error, correlationId);
+      return null;
     }
   }
 
@@ -526,7 +564,7 @@ export class DirectorySync {
     deadlineMilliseconds: number = DIRECTORY_SYNC_DEADLINE_MILLISECONDS,
   ): Promise<DirectorySyncOutcome> {
     const deadline = this.now() + deadlineMilliseconds;
-    const key = directorySyncClaimKey(DIRECTORY_SYNC_TYPE, customerId);
+    const key = directorySyncClaimKey(this.type, customerId);
     const progress: { jobId: string | null } = { jobId: null };
     // When the response timer wins, the background flow must see an expired deadline even if
     // the wall clock reads a fraction of a millisecond before the stored instant.
@@ -588,7 +626,7 @@ export class DirectorySync {
       if (pastDeadline()) return EXPIRED;
       return run();
     };
-    const ownerKey = directorySyncOwnerKey(DIRECTORY_SYNC_TYPE, customerId);
+    const ownerKey = directorySyncOwnerKey(this.type, customerId);
     const atomicCapture = this.cache.reserveOrOwner !== undefined;
     let jobId: string | null = null;
     let claimValue: string | null = null;
@@ -742,7 +780,7 @@ export class DirectorySync {
     let claimValue = firstClaimValue;
     for (;;) {
       const instanceKey = directorySyncInstanceKey(
-        DIRECTORY_SYNC_TYPE,
+        this.type,
         customerId,
         instance,
       );

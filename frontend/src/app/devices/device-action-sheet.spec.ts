@@ -7,11 +7,17 @@ import type {
   DeviceActionTarget,
   DeviceSelectionSpec,
   JobDetail,
+  JobSchedule,
+  JobScheduleBody,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
+import { scheduleReceiptLine } from '../jobs/job-receipt-messages';
 import { ConnectionStore } from '../google-connection/connection.store';
 import { ACTION_CONFIRMATION_PREFIX } from './device-action-confirmation.store';
 import { DeviceActionSheet } from './device-action-sheet';
+import { DevicePreviewRefresh } from './device-preview-refresh';
+import { LiveFeeds } from '../jobs/live-feeds';
+import type { JobEventSource } from '../jobs/job-stream';
 import { DevicesStore } from './devices.store';
 
 const principal = '4f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10';
@@ -213,6 +219,28 @@ const replacementDisable = {
   displayId: 'PV-008',
 };
 
+/** A fake EventSource for the preview refresh helper. */
+class FakeActionRefreshSource {
+  readyState = 0;
+  readonly listeners = new Map<string, ((event: Event) => void)[]>();
+  readonly source = this as unknown as JobEventSource;
+
+  addEventListener(name: string, listener: (event: Event) => void): void {
+    const list = this.listeners.get(name) ?? [];
+    list.push(listener);
+    this.listeners.set(name, list);
+  }
+
+  close(): void {
+    this.readyState = 2;
+  }
+
+  emit(name: string, data: unknown): void {
+    const event = new MessageEvent(name, { data: JSON.stringify(data) });
+    for (const listener of this.listeners.get(name) ?? []) listener(event);
+  }
+}
+
 type RequestHandler = (
   path: string,
   body?: unknown,
@@ -367,6 +395,13 @@ async function setup(options: SetupOptions = {}) {
   const navigate = vi
     .spyOn(TestBed.inject(Router), 'navigate')
     .mockResolvedValue(true);
+  const refreshSources: FakeActionRefreshSource[] = [];
+  TestBed.inject(DevicePreviewRefresh).eventSource = () => {
+    const source = new FakeActionRefreshSource();
+    refreshSources.push(source);
+    return source.source;
+  };
+  TestBed.inject(LiveFeeds).timeout = 0;
   const fixture = TestBed.createComponent(DeviceActionSheet);
   fixture.componentRef.setInput('family', options.family ?? 'command');
   fixture.componentRef.setInput('open', options.open ?? true);
@@ -382,6 +417,24 @@ async function setup(options: SetupOptions = {}) {
     fixture.detectChanges();
   };
   await settle();
+  /** Send one `job-changed` frame to every fake stream that the sheet opened. */
+  const emitRefreshJob = async (
+    jobId: string,
+    displayId = 'REF-001',
+  ): Promise<void> => {
+    for (const source of refreshSources) {
+      source.emit('job-changed', {
+        type: 'job-changed',
+        jobId,
+        displayId,
+        revision: 2,
+        requestedBy: principal,
+      });
+    }
+    await settle();
+    await settle();
+    await settle();
+  };
   const button = (name: string) =>
     [...element.querySelectorAll('button')].find(
       (candidate) =>
@@ -416,6 +469,8 @@ async function setup(options: SetupOptions = {}) {
     acknowledge,
     rows,
     settle,
+    emitRefreshJob,
+    refreshSources,
   };
 }
 
@@ -1515,4 +1570,954 @@ it('requires the acknowledgment and the phrase of Wipe and Powerwash (D8)', asyn
   expect(button('Send Powerwash to 6 devices')?.disabled).toBe(true);
   await typePhrase(element, settle, 'POWERWASH');
   expect(button('Send Powerwash to 6 devices')?.disabled).toBe(false);
+});
+
+/** The refresh job that a stale action preview started (design section 8). */
+const actionRefreshJobId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+const actionSecondRefreshJobId = '99999999-9999-4999-8999-999999999999';
+const actionRefreshDisplayId = 'REF-001';
+const actionSecondRefreshDisplayId = 'REF-002';
+const refreshedCommandPreviewId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+const refreshedDisablePreviewId = 'dddddddd-dddd-4ddd-8ddd-dddddddddd01';
+
+const actionRefreshJob = (
+  status: JobDetail['status'] = 'completed',
+  overrides: Partial<JobDetail> = {},
+): JobDetail => ({
+  ...commandJob,
+  jobId: actionRefreshJobId,
+  displayId: actionRefreshDisplayId,
+  action: 'refresh-inventory',
+  status,
+  finishedAt: status === 'running' ? null : '2026-10-20T19:04:00.000Z',
+  confirmedBy: null,
+  previewDisplayId: null,
+  changes: null,
+  commandType: null,
+  statusAction: null,
+  deprovisionReason: null,
+  targetOrgUnitPaths: null,
+  ...overrides,
+});
+
+const staleCommandPreview: DeviceActionPreview = {
+  ...commandPreview,
+  stale: true,
+  refreshJobId: actionRefreshJobId,
+};
+
+const freshCommandPreview: DeviceActionPreview = {
+  ...preview(refreshedCommandPreviewId, 'reboot', 8, 5),
+  displayId: 'PV-007',
+  stale: false,
+  refreshJobId: null,
+};
+
+const freshCommandTargets: DeviceActionTarget[] = commandTargets.map((item) =>
+  item.deviceId === 'synthetic-device-6'
+    ? {
+        ...item,
+        disposition: 'excluded' as const,
+        exclusionReason: 'removed',
+      }
+    : item,
+);
+
+const staleDisablePreview: DeviceActionPreview = {
+  ...disablePreview,
+  stale: true,
+  refreshJobId: actionRefreshJobId,
+};
+
+const freshDisablePreview: DeviceActionPreview = {
+  ...preview(refreshedDisablePreviewId, 'disable', 8, 5),
+  displayId: 'PV-008',
+  stale: false,
+  refreshJobId: null,
+};
+
+const freshDisableTargets: DeviceActionTarget[] = commandTargets.map((item) =>
+  item.deviceId === 'synthetic-device-6'
+    ? {
+        ...item,
+        disposition: 'excluded' as const,
+        exclusionReason: 'removed',
+      }
+    : item,
+);
+
+const staleZeroCommandPreview: DeviceActionPreview = {
+  ...commandPreview,
+  eligible: 0,
+  excluded: 8,
+  stale: true,
+  refreshJobId: actionRefreshJobId,
+};
+
+const zeroCommandTargets: DeviceActionTarget[] = commandTargets.map((item) => ({
+  ...item,
+  disposition: 'excluded' as const,
+  exclusionReason: 'removed',
+}));
+
+interface ActionRefreshAnswers {
+  family?: 'command' | 'status';
+  previews: readonly DeviceActionPreview[];
+  bodies: unknown[];
+  jobReads: string[];
+  job: (displayId: string) => JobDetail;
+  targetFor?: (previewId: string) => DeviceActionTarget[];
+  /** The first watched preview request answers a server problem. */
+  failFirst?: boolean;
+  /** The second watched preview request waits for this answer. */
+  heldSecond?: () => Promise<DeviceActionPreview>;
+  confirm?: () => Promise<Response> | Response;
+}
+
+/** The routes of a command or status preview whose refresh job the sheet follows. */
+function actionRefreshAnswers(state: ActionRefreshAnswers): RequestHandler {
+  const family = state.family ?? 'command';
+  const base =
+    family === 'status'
+      ? '/api/devices/status-changes/previews'
+      : '/api/devices/commands/previews';
+  let watchedPosts = 0;
+  let answerIndex = 0;
+  return (path, body) => {
+    if (path === base) {
+      const request = body as
+        | { commandType?: string; statusAction?: string }
+        | undefined;
+      const key =
+        family === 'status' ? request?.statusAction : request?.commandType;
+      if (key !== (family === 'status' ? 'disable' : 'REBOOT'))
+        return Response.json(
+          family === 'status' ? reenablePreview : commandPreview,
+          { status: 201 },
+        );
+      watchedPosts++;
+      state.bodies.push(body);
+      if (state.failFirst && watchedPosts === 1)
+        return Response.json({ reason: 'unavailable' }, { status: 503 });
+      if (watchedPosts === 2 && state.heldSecond)
+        return state
+          .heldSecond()
+          .then((answer) => Response.json(answer, { status: 201 }));
+      const answer =
+        state.previews[Math.min(answerIndex, state.previews.length - 1)];
+      answerIndex++;
+      return Response.json(answer, { status: 201 });
+    }
+    if (path.includes('/targets')) {
+      if (!path.startsWith(`${base}/`))
+        return Response.json({}, { status: 404 });
+      const id = path.slice(base.length + 1, path.indexOf('/targets'));
+      return Response.json({
+        targets: state.targetFor ? state.targetFor(id) : commandTargets,
+        nextCursor: null,
+      });
+    }
+    if (path.startsWith('/api/jobs/')) {
+      state.jobReads.push(path);
+      return Response.json(state.job(path.slice('/api/jobs/'.length)));
+    }
+    if (path.endsWith('/confirm')) {
+      if (state.confirm) return state.confirm();
+      return Response.json(family === 'status' ? statusReceipt : receipt, {
+        status: 201,
+      });
+    }
+    if (path.startsWith(`${base}/`)) {
+      const id = path.slice(base.length + 1);
+      const found =
+        state.previews.find((item) => item.previewId === id) ??
+        state.previews[0];
+      return Response.json(found);
+    }
+    return Response.json({}, { status: 404 });
+  };
+}
+
+/** Deliver one refresh event and wait for the resulting reads without rendering. */
+async function deliverActionRefreshJob(
+  sources: readonly FakeActionRefreshSource[],
+  jobId: string,
+  displayId: string,
+): Promise<void> {
+  for (const source of sources) {
+    source.emit('job-changed', {
+      type: 'job-changed',
+      jobId,
+      displayId,
+      revision: 2,
+      requestedBy: principal,
+    });
+  }
+  for (let index = 0; index < 4; index++)
+    await new Promise((resolve) => setTimeout(resolve));
+}
+
+it('replaces a stale command preview once when its refresh job completes', async () => {
+  const state: ActionRefreshAnswers = {
+    previews: [staleCommandPreview, freshCommandPreview],
+    bodies: [],
+    jobReads: [],
+    job: () => actionRefreshJob('completed'),
+    targetFor: (id) =>
+      id === refreshedCommandPreviewId ? freshCommandTargets : commandTargets,
+  };
+  const ui = await setup({ request: actionRefreshAnswers(state) });
+  const { element, button, settle, emitRefreshJob, refreshSources } = ui;
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Choose a device command',
+  );
+  expect(state.bodies).toHaveLength(1);
+  button('Review Reboot')?.click();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 6 Reboot commands',
+  );
+  expect(element.textContent).toContain(
+    'Some observed statuses are more than 24 hours old',
+  );
+  expect(refreshSources).toHaveLength(1);
+
+  await emitRefreshJob(actionRefreshJobId, actionRefreshDisplayId);
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 5 Reboot commands',
+  );
+  expect(element.querySelector('.stale')).toBeNull();
+  expect(state.bodies).toHaveLength(2);
+  expect(JSON.parse(JSON.stringify(state.bodies[1]))).toEqual(
+    JSON.parse(JSON.stringify(state.bodies[0])),
+  );
+  expect(state.jobReads).toEqual([`/api/jobs/${actionRefreshDisplayId}`]);
+});
+
+it('stops following the replacement action preview refresh job (ruling 1)', async () => {
+  const staleReplacement: DeviceActionPreview = {
+    ...freshCommandPreview,
+    stale: true,
+    refreshJobId: actionSecondRefreshJobId,
+  };
+  const state: ActionRefreshAnswers = {
+    previews: [staleCommandPreview, staleReplacement],
+    bodies: [],
+    jobReads: [],
+    job: (displayId) =>
+      displayId === actionSecondRefreshDisplayId
+        ? actionRefreshJob('completed', {
+            jobId: actionSecondRefreshJobId,
+            displayId: actionSecondRefreshDisplayId,
+          })
+        : actionRefreshJob('completed'),
+    targetFor: (id) =>
+      id === refreshedCommandPreviewId ? freshCommandTargets : commandTargets,
+  };
+  const ui = await setup({ request: actionRefreshAnswers(state) });
+  const { element, button, settle, emitRefreshJob, refreshSources } = ui;
+  button('Review Reboot')?.click();
+  await settle();
+  await emitRefreshJob(actionRefreshJobId, actionRefreshDisplayId);
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 5 Reboot commands',
+  );
+  expect(element.querySelector('.stale')).not.toBeNull();
+  expect(state.bodies).toHaveLength(2);
+  expect(refreshSources).toHaveLength(1);
+
+  await emitRefreshJob(actionSecondRefreshJobId, actionSecondRefreshDisplayId);
+  expect(state.jobReads).toEqual([`/api/jobs/${actionRefreshDisplayId}`]);
+  expect(state.bodies).toHaveLength(2);
+  expect(refreshSources).toHaveLength(1);
+});
+
+it('keeps the confirm step when the refresh job completes after Continue (ruling 2)', async () => {
+  const state: ActionRefreshAnswers = {
+    previews: [staleCommandPreview, freshCommandPreview],
+    bodies: [],
+    jobReads: [],
+    job: () => actionRefreshJob('completed'),
+  };
+  const ui = await setup({ request: actionRefreshAnswers(state) });
+  const { element, button, settle, emitRefreshJob } = ui;
+  button('Review Reboot')?.click();
+  await settle();
+  button('Continue to confirmation')?.click();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Reboot 6 devices',
+  );
+
+  await emitRefreshJob(actionRefreshJobId, actionRefreshDisplayId);
+  expect(state.jobReads).toHaveLength(1);
+  expect(state.bodies).toHaveLength(1);
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Reboot 6 devices',
+  );
+});
+
+it('opens no action subscription when the preview has no refresh job (ruling 5)', async () => {
+  const ui = await setup();
+  const { element, button, settle, refreshSources } = ui;
+  button('Review Reboot')?.click();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 6 Reboot commands',
+  );
+  expect(refreshSources).toHaveLength(0);
+});
+
+it('replaces a stale Disable status preview once when its refresh job completes', async () => {
+  const state: ActionRefreshAnswers = {
+    family: 'status',
+    previews: [staleDisablePreview, freshDisablePreview],
+    bodies: [],
+    jobReads: [],
+    job: () => actionRefreshJob('completed'),
+    targetFor: (id) =>
+      id === refreshedDisablePreviewId ? freshDisableTargets : commandTargets,
+  };
+  const ui = await setup({
+    family: 'status',
+    request: actionRefreshAnswers(state),
+  });
+  const { element, button, choose, settle, emitRefreshJob, refreshSources } =
+    ui;
+  await choose(0);
+  button('Review Disable')?.click();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 6 Disable status changes',
+  );
+  expect(element.textContent).toContain(
+    '8 devices · 6 status changes · 2 excluded',
+  );
+  expect(element.textContent).toContain(
+    'Some observed statuses are more than 24 hours old',
+  );
+  expect(state.bodies).toHaveLength(1);
+  expect(refreshSources).toHaveLength(1);
+
+  await emitRefreshJob(actionRefreshJobId, actionRefreshDisplayId);
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 5 Disable status changes',
+  );
+  expect(element.textContent).toContain(
+    '8 devices · 5 status changes · 3 excluded',
+  );
+  expect(element.querySelector('.stale')).toBeNull();
+  expect(state.bodies).toHaveLength(2);
+  expect(JSON.parse(JSON.stringify(state.bodies[1]))).toEqual(
+    JSON.parse(JSON.stringify(state.bodies[0])),
+  );
+  expect(state.jobReads).toEqual([`/api/jobs/${actionRefreshDisplayId}`]);
+});
+
+it('stops following the replacement Disable status preview refresh job (ruling 1)', async () => {
+  const staleStatusReplacement: DeviceActionPreview = {
+    ...freshDisablePreview,
+    stale: true,
+    refreshJobId: actionSecondRefreshJobId,
+  };
+  const state: ActionRefreshAnswers = {
+    family: 'status',
+    previews: [staleDisablePreview, staleStatusReplacement],
+    bodies: [],
+    jobReads: [],
+    job: (displayId) =>
+      displayId === actionSecondRefreshDisplayId
+        ? actionRefreshJob('completed', {
+            jobId: actionSecondRefreshJobId,
+            displayId: actionSecondRefreshDisplayId,
+          })
+        : actionRefreshJob('completed'),
+    targetFor: (id) =>
+      id === refreshedDisablePreviewId ? freshDisableTargets : commandTargets,
+  };
+  const ui = await setup({
+    family: 'status',
+    request: actionRefreshAnswers(state),
+  });
+  const { element, button, choose, settle, emitRefreshJob, refreshSources } =
+    ui;
+  await choose(0);
+  button('Review Disable')?.click();
+  await settle();
+  await emitRefreshJob(actionRefreshJobId, actionRefreshDisplayId);
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 5 Disable status changes',
+  );
+  expect(element.querySelector('.stale')).not.toBeNull();
+  expect(state.bodies).toHaveLength(2);
+  expect(refreshSources).toHaveLength(1);
+
+  await emitRefreshJob(actionSecondRefreshJobId, actionSecondRefreshDisplayId);
+  expect(state.jobReads).toEqual([`/api/jobs/${actionRefreshDisplayId}`]);
+  expect(state.bodies).toHaveLength(2);
+  expect(refreshSources).toHaveLength(1);
+});
+
+it('keeps the confirm step when the Disable status refresh job completes after Continue (ruling 2)', async () => {
+  const state: ActionRefreshAnswers = {
+    family: 'status',
+    previews: [staleDisablePreview, freshDisablePreview],
+    bodies: [],
+    jobReads: [],
+    job: () => actionRefreshJob('completed'),
+    targetFor: (id) =>
+      id === refreshedDisablePreviewId ? freshDisableTargets : commandTargets,
+  };
+  const ui = await setup({
+    family: 'status',
+    request: actionRefreshAnswers(state),
+  });
+  const { element, button, choose, settle, emitRefreshJob } = ui;
+  await choose(0);
+  button('Review Disable')?.click();
+  await settle();
+  button('Continue to confirmation')?.click();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Disable 6 devices',
+  );
+
+  await emitRefreshJob(actionRefreshJobId, actionRefreshDisplayId);
+  expect(state.jobReads).toHaveLength(1);
+  expect(state.bodies).toHaveLength(1);
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Disable 6 devices',
+  );
+});
+
+it('keeps the first Disable confirmation identity after the first confirm request (ruling 2)', async () => {
+  let confirmations = 0;
+  const state: ActionRefreshAnswers = {
+    family: 'status',
+    previews: [staleDisablePreview, freshDisablePreview],
+    bodies: [],
+    jobReads: [],
+    job: () => actionRefreshJob('completed'),
+    targetFor: (id) =>
+      id === refreshedDisablePreviewId ? freshDisableTargets : commandTargets,
+    confirm: () => {
+      confirmations++;
+      throw new TypeError('offline');
+    },
+  };
+  const ui = await setup({
+    family: 'status',
+    request: actionRefreshAnswers(state),
+  });
+  const { element, button, choose, settle, emitRefreshJob } = ui;
+  await choose(0);
+  button('Review Disable')?.click();
+  await settle();
+  button('Continue to confirmation')?.click();
+  await settle();
+  button('Disable 6 devices')?.click();
+  await settle();
+  expect(confirmations).toBe(1);
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'The confirmation did not finish',
+  );
+  const key = `${ACTION_CONFIRMATION_PREFIX}${principal}.status.${disablePreviewId}`;
+  const stored = JSON.parse(sessionStorage.getItem(key) ?? '{}') as {
+    previewId?: string;
+  };
+  expect(stored.previewId).toBe(disablePreviewId);
+
+  await emitRefreshJob(actionRefreshJobId, actionRefreshDisplayId);
+  expect(state.bodies).toHaveLength(1);
+  expect(state.jobReads).toHaveLength(0);
+  expect(
+    (
+      JSON.parse(sessionStorage.getItem(key) ?? '{}') as {
+        previewId?: string;
+      }
+    ).previewId,
+  ).toBe(disablePreviewId);
+});
+
+it('follows a stale no-eligible command preview through the frozen review (ruling 1)', async () => {
+  const state: ActionRefreshAnswers = {
+    previews: [staleZeroCommandPreview, freshCommandPreview],
+    bodies: [],
+    jobReads: [],
+    job: () => actionRefreshJob('completed'),
+    targetFor: (id) =>
+      id === refreshedCommandPreviewId
+        ? freshCommandTargets
+        : zeroCommandTargets,
+  };
+  const ui = await setup({ request: actionRefreshAnswers(state) });
+  const { element, button, settle, emitRefreshJob, refreshSources } = ui;
+  button('Review Reboot')?.click();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Nothing to reboot',
+  );
+  expect(state.bodies).toHaveLength(1);
+  expect(refreshSources).toHaveLength(1);
+  expect(state.jobReads).toHaveLength(0);
+
+  await emitRefreshJob(actionRefreshJobId, actionRefreshDisplayId);
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 5 Reboot commands',
+  );
+  expect(element.textContent).toContain('8 devices · 5 commands · 3 excluded');
+  expect(element.querySelector('.stale')).toBeNull();
+  expect(state.jobReads).toEqual([`/api/jobs/${actionRefreshDisplayId}`]);
+  expect(state.bodies).toHaveLength(2);
+  expect(JSON.parse(JSON.stringify(state.bodies[1]))).toEqual(
+    JSON.parse(JSON.stringify(state.bodies[0])),
+  );
+  expect(refreshSources).toHaveLength(1);
+});
+
+it('follows a stale no-eligible command preview through the prepared review (ruling 1)', async () => {
+  const state: ActionRefreshAnswers = {
+    failFirst: true,
+    previews: [staleZeroCommandPreview, freshCommandPreview],
+    bodies: [],
+    jobReads: [],
+    job: () => actionRefreshJob('completed'),
+    targetFor: (id) =>
+      id === refreshedCommandPreviewId
+        ? freshCommandTargets
+        : zeroCommandTargets,
+  };
+  const ui = await setup({ request: actionRefreshAnswers(state) });
+  const { element, button, settle, emitRefreshJob, refreshSources } = ui;
+  button('Review Reboot')?.click();
+  await settle();
+  expect(state.bodies).toHaveLength(2);
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Nothing to reboot',
+  );
+  expect(refreshSources).toHaveLength(1);
+
+  await emitRefreshJob(actionRefreshJobId, actionRefreshDisplayId);
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 5 Reboot commands',
+  );
+  expect(element.textContent).toContain('8 devices · 5 commands · 3 excluded');
+  expect(element.querySelector('.stale')).toBeNull();
+  expect(state.bodies).toHaveLength(3);
+  expect(state.jobReads).toEqual([`/api/jobs/${actionRefreshDisplayId}`]);
+  expect(refreshSources).toHaveLength(1);
+});
+
+it('stops following the action refresh job when the sheet is destroyed (ruling 2)', async () => {
+  const state: ActionRefreshAnswers = {
+    previews: [staleCommandPreview, freshCommandPreview],
+    bodies: [],
+    jobReads: [],
+    job: () => actionRefreshJob('completed'),
+    targetFor: (id) =>
+      id === refreshedCommandPreviewId ? freshCommandTargets : commandTargets,
+  };
+  const ui = await setup({ request: actionRefreshAnswers(state) });
+  const { element, button, settle, refreshSources, fixture } = ui;
+  button('Review Reboot')?.click();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 6 Reboot commands',
+  );
+  expect(refreshSources).toHaveLength(1);
+  expect(state.bodies).toHaveLength(1);
+
+  fixture.destroy();
+  await deliverActionRefreshJob(
+    refreshSources,
+    actionRefreshJobId,
+    actionRefreshDisplayId,
+  );
+  expect(state.jobReads).toHaveLength(0);
+  expect(state.bodies).toHaveLength(1);
+});
+
+it('drops a held replacement action preview when the sheet is destroyed (ruling 2)', async () => {
+  let release: (preview: DeviceActionPreview) => void = () => undefined;
+  let freshTargetReads = 0;
+  const state: ActionRefreshAnswers = {
+    previews: [staleCommandPreview, freshCommandPreview],
+    bodies: [],
+    jobReads: [],
+    job: () => actionRefreshJob('completed'),
+    heldSecond: () =>
+      new Promise<DeviceActionPreview>((resolve) => {
+        release = resolve;
+      }),
+    targetFor: (id) => {
+      if (id === refreshedCommandPreviewId) freshTargetReads++;
+      return id === refreshedCommandPreviewId
+        ? freshCommandTargets
+        : commandTargets;
+    },
+  };
+  const ui = await setup({ request: actionRefreshAnswers(state) });
+  const { element, button, settle, refreshSources, fixture } = ui;
+  button('Review Reboot')?.click();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 6 Reboot commands',
+  );
+
+  await deliverActionRefreshJob(
+    refreshSources,
+    actionRefreshJobId,
+    actionRefreshDisplayId,
+  );
+  expect(state.jobReads).toEqual([`/api/jobs/${actionRefreshDisplayId}`]);
+  expect(state.bodies).toHaveLength(2);
+  const component = fixture.componentInstance as unknown as {
+    preview: () => DeviceActionPreview | null;
+  };
+  expect(component.preview()?.previewId).toBe(commandPreviewId);
+
+  fixture.destroy();
+  release(freshCommandPreview);
+  for (let index = 0; index < 4; index++)
+    await new Promise((resolve) => setTimeout(resolve));
+  expect(component.preview()?.previewId).toBe(commandPreviewId);
+  expect(freshTargetReads).toBe(0);
+});
+
+/** The built-in default time zone answer of GET api/customer/time-zone. */
+function timeZoneAnswer() {
+  return {
+    timeZone: {
+      customerId: DISTRICT_CUSTOMER,
+      timeZone: 'America/New_York',
+      isDefault: true,
+      revision: 0,
+      lastRequestId: null,
+      savedAt: null,
+    },
+  };
+}
+
+/** The schedule answer that a scheduled confirm returns. */
+function scheduleAnswer(
+  body: JobScheduleBody,
+  person: string,
+  displayId = 'SCH-004',
+): JobSchedule {
+  const now = new Date();
+  const next = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate() + 2,
+    6,
+    0,
+    0,
+  );
+  return {
+    scheduleId: '5f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+    frequency: body.frequency,
+    weekdays: body.weekdays ?? null,
+    weekInterval: body.weekInterval ?? null,
+    monthEdge: body.monthEdge ?? null,
+    monthWeekday: body.monthWeekday ?? null,
+    monthWeekdayPosition: body.monthWeekdayPosition ?? null,
+    runTime: body.runTime,
+    timeZone: body.timeZone ?? 'America/New_York',
+    startDate: body.startDate,
+    endDate: body.endDate ?? null,
+    enabled: true,
+    pausedReason: null,
+    lastSkip: null,
+    createdAt: now.toISOString(),
+    changedAt: now.toISOString(),
+    nextRunAt: next.toISOString(),
+    displayId,
+    system: false,
+    status: 'active',
+    job: {
+      displayId: 'CMD-001',
+      action: 'reboot-devices',
+      entityType: 'device',
+      targetCount: 6,
+    },
+    createdBy: { id: person, displayName: 'Maya Chen' },
+    changedBy: null,
+    pausedBy: null,
+    pausedAt: null,
+    lastRun: null,
+  };
+}
+
+/** The default schedule body relative to the test clock. */
+function defaultScheduleBody(): JobScheduleBody {
+  const tomorrow = new Date();
+  tomorrow.setHours(12, 0, 0, 0);
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  const pad = (value: number) => String(value).padStart(2, '0');
+  const weekday = ((tomorrow.getDay() + 6) % 7) + 1;
+  return {
+    frequency: 'weekly',
+    runTime: '06:00',
+    timeZone: 'America/New_York',
+    startDate: `${tomorrow.getFullYear()}-${pad(tomorrow.getMonth() + 1)}-${pad(tomorrow.getDate())}`,
+    weekdays: [weekday],
+    weekInterval: 1,
+  };
+}
+
+it('shows When to run only for Reboot among the command flows', async () => {
+  const { element, button, choose, settle } = await setup({
+    actions: [...DEFAULT_ACTIONS, 'devices:wipe'],
+  });
+
+  await choose(1);
+  button('Review Wipe user data')?.click();
+  await settle();
+  button('Continue to confirmation')?.click();
+  await settle();
+  expect(element.querySelector('app-when-to-run')).toBeNull();
+  expect(element.textContent).not.toContain('When to run');
+
+  button('Back to preview')?.click();
+  await settle();
+  button('Back to command')?.click();
+  await settle();
+  await choose(2);
+  button('Review Powerwash')?.click();
+  await settle();
+  button('Continue to confirmation')?.click();
+  await settle();
+  expect(element.querySelector('app-when-to-run')).toBeNull();
+  expect(element.textContent).not.toContain('When to run');
+
+  button('Back to preview')?.click();
+  await settle();
+  button('Back to command')?.click();
+  await settle();
+  await choose(0);
+  button('Review Reboot')?.click();
+  await settle();
+  button('Continue to confirmation')?.click();
+  await settle();
+  expect(element.querySelector('app-when-to-run')).not.toBeNull();
+  expect(element.textContent).toContain('When to run');
+  expect(element.textContent).toContain('Each run starts this job again.');
+});
+
+it('shows no When to run block in Change status', async () => {
+  const { element, button, choose, settle } = await setup({
+    family: 'status',
+  });
+
+  await choose(0);
+  button('Review Disable')?.click();
+  await settle();
+  button('Continue to confirmation')?.click();
+  await settle();
+
+  expect(element.querySelector('app-when-to-run')).toBeNull();
+  expect(element.textContent).not.toContain('When to run');
+});
+
+it('sends Run now with the built label and no schedule key', async () => {
+  const { element, button, acknowledge, settle, request } = await setup();
+
+  button('Review Reboot')?.click();
+  await settle();
+  button('Continue to confirmation')?.click();
+  await settle();
+  expect(element.querySelector('app-when-to-run')).not.toBeNull();
+  expect(button('Send Reboot to 6 devices')?.disabled).toBe(true);
+  await acknowledge();
+  expect(button('Send Reboot to 6 devices')?.disabled).toBe(false);
+  button('Send Reboot to 6 devices')?.click();
+  await settle();
+
+  const call = request.mock.calls.find(
+    ([path]) =>
+      path === `/api/devices/commands/previews/${commandPreviewId}/confirm`,
+  );
+  expect(call).toBeDefined();
+  expect(call?.[1]).toEqual({
+    manifestDigest: commandPreview.manifestDigest,
+    acknowledged: true,
+  });
+  expect(call?.[1]).not.toHaveProperty('schedule');
+});
+
+it('creates a schedule from Reboot and shows the Schedule created receipt', async () => {
+  const ordinary = standardRequest(reenablePreview, reenableTargets);
+  let captured: JobScheduleBody | null = null;
+  let answer: JobSchedule | null = null;
+  const { element, button, radios, acknowledge, settle, request } = await setup(
+    {
+      request: (path, body) => {
+        if (path === '/api/customer/time-zone')
+          return Response.json(timeZoneAnswer());
+        if (
+          path === `/api/devices/commands/previews/${commandPreviewId}/confirm`
+        ) {
+          captured = (body as { schedule?: JobScheduleBody }).schedule ?? null;
+          answer = captured ? scheduleAnswer(captured, principal) : null;
+          return Response.json(
+            { ...receipt, ...(answer ? { schedule: answer } : {}) },
+            { status: 201 },
+          );
+        }
+        return ordinary(path, body);
+      },
+    },
+  );
+
+  button('Review Reboot')?.click();
+  await settle();
+  button('Continue to confirmation')?.click();
+  await settle();
+  expect(radios()).toHaveLength(2);
+  expect(element.textContent).toContain('When to run');
+  expect(radios()[0].checked).toBe(true);
+
+  radios()[1].click();
+  await settle();
+  expect(element.querySelector('app-schedule-form')).not.toBeNull();
+  expect(button('Send Reboot to 6 devices')).toBeUndefined();
+  expect(button('Create schedule')?.disabled).toBe(true);
+
+  // G10: an empty weekday list blocks Create schedule and shows the field error.
+  const days = [
+    ...element.querySelectorAll<HTMLButtonElement>(
+      'app-schedule-form .days .day',
+    ),
+  ];
+  const chosen = days.find(
+    (day) => day.getAttribute('aria-pressed') === 'true',
+  );
+  expect(chosen).toBeDefined();
+  chosen?.click();
+  await settle();
+  expect(element.textContent).toContain('Select at least one weekday.');
+  expect(button('Create schedule')?.disabled).toBe(true);
+  chosen?.click();
+  await settle();
+  expect(element.querySelector('.field-error[role="alert"]')).toBeNull();
+
+  // G8: the Reboot acknowledgment still gates Create schedule.
+  expect(button('Create schedule')?.disabled).toBe(true);
+  expect(element.textContent).toContain(
+    'Each run checks these 6 devices and your permissions again before it starts.',
+  );
+  const note = element.querySelector('.run-note');
+  const acknowledgment = element.querySelector('mat-checkbox');
+  expect(note).not.toBeNull();
+  expect(acknowledgment).not.toBeNull();
+  expect(
+    acknowledgment!.compareDocumentPosition(note!) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+  await acknowledge();
+  expect(button('Create schedule')?.disabled).toBe(false);
+
+  chosen?.click();
+  await settle();
+  expect(element.textContent).toContain('Select at least one weekday.');
+  expect(button('Create schedule')?.disabled).toBe(true);
+  chosen?.click();
+  await settle();
+  expect(element.querySelector('.field-error[role="alert"]')).toBeNull();
+  expect(button('Create schedule')?.disabled).toBe(false);
+
+  button('Create schedule')?.click();
+  await settle();
+
+  expect(
+    request.mock.calls.some(([path]) => path === '/api/customer/time-zone'),
+  ).toBe(true);
+  expect(captured).toEqual(defaultScheduleBody());
+  expect(captured).not.toHaveProperty('endDate');
+  expect(answer).not.toBeNull();
+  expect(element.querySelector('h2')?.textContent?.trim()).toBe(
+    'Schedule created',
+  );
+  expect(element.textContent).toContain(scheduleReceiptLine(answer!));
+  expect(element.textContent).not.toContain('Your job is saved');
+  expect(button('View schedule')).toBeDefined();
+  expect(button('Done')).toBeDefined();
+  const router = TestBed.inject(Router);
+  const navigate = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+  button('View schedule')?.click();
+  await settle();
+  expect(navigate).toHaveBeenCalledWith(['/jobs/schedules', answer!.displayId]);
+});
+
+it('retains the schedule body and replays one identical scheduled confirm', async () => {
+  const ordinary = standardRequest(reenablePreview, reenableTargets);
+  let confirmations = 0;
+  let answer: JobSchedule | null = null;
+  const { fixture, element, button, radios, acknowledge, settle, request } =
+    await setup({
+      request: (path, body) => {
+        if (path === '/api/customer/time-zone')
+          return Response.json(timeZoneAnswer());
+        if (path.endsWith('/confirm')) {
+          confirmations++;
+          if (confirmations === 1)
+            return Promise.reject(new TypeError('The connection closed.'));
+          const captured = (body as { schedule: JobScheduleBody }).schedule;
+          answer = scheduleAnswer(captured, principal);
+          return Response.json(
+            { ...receipt, schedule: answer },
+            { status: 201 },
+          );
+        }
+        return ordinary(path, body);
+      },
+    });
+
+  button('Review Reboot')?.click();
+  await settle();
+  button('Continue to confirmation')?.click();
+  await settle();
+  radios()[1].click();
+  await settle();
+  await acknowledge();
+  button('Create schedule')?.click();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'The confirmation did not finish',
+  );
+  const key = `${ACTION_CONFIRMATION_PREFIX}${principal}.command.${commandPreviewId}`;
+  const stored = JSON.parse(sessionStorage.getItem(key) ?? '{}') as {
+    schedule?: JobScheduleBody;
+  };
+  expect(stored.schedule).toEqual(defaultScheduleBody());
+  const confirmed = () =>
+    request.mock.calls.filter(([path]) => path.endsWith('/confirm'));
+  expect(confirmed()).toHaveLength(1);
+  const previewPosts = request.mock.calls.filter(
+    ([path]) => path === '/api/devices/commands/previews',
+  ).length;
+
+  fixture.componentRef.setInput('open', false);
+  fixture.detectChanges();
+  fixture.componentRef.setInput('open', true);
+  await settle();
+
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Command job created',
+  );
+  expect(element.querySelector('h2')?.textContent?.trim()).toBe(
+    'Schedule created',
+  );
+  expect(answer).not.toBeNull();
+  expect(element.textContent).toContain(scheduleReceiptLine(answer!));
+  expect(confirmed()).toHaveLength(2);
+  const [first, second] = confirmed();
+  expect(second?.[0]).toBe(first?.[0]);
+  expect(second?.[1]).toEqual(first?.[1]);
+  expect(second?.[1]).toHaveProperty('schedule');
+  expect(
+    request.mock.calls.filter(
+      ([path]) => path === '/api/devices/commands/previews',
+    ),
+  ).toHaveLength(previewPosts);
 });

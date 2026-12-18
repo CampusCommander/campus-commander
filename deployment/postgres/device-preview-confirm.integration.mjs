@@ -237,26 +237,6 @@ export async function qualifyDevicePreviewConfirm({
         )
       ).rows[0].count,
     );
-  const previewRows = async () =>
-    Object.fromEntries(
-      await Promise.all(
-        [
-          'cc.device_update_previews',
-          'cc.device_update_changes',
-          'cc.device_update_preview_targets',
-          'cc.device_update_target_fields',
-        ].map(async (table) => [
-          table,
-          Number(
-            (
-              await migrator.query(
-                `SELECT count(*)::integer AS count FROM ${table}`,
-              )
-            ).rows[0].count,
-          ),
-        ]),
-      ),
-    );
   const waitForBlock = async (waiterPid, holderPid) => {
     for (let round = 0; round < 200; round += 1) {
       const held = (
@@ -284,7 +264,6 @@ export async function qualifyDevicePreviewConfirm({
     await check(
       'open keeps its checks, advances one PV number, and writes no preview row',
       async () => {
-        const before = await previewRows();
         const first = await open(writer, 1);
         const second = await open(writer, 1, 'reboot', 1);
         assert.equal(first.outcome, 'opened', JSON.stringify(first));
@@ -308,11 +287,6 @@ export async function qualifyDevicePreviewConfirm({
         );
         assert.equal(first.outcome, 'opened');
         assert.equal(second.outcome, 'opened');
-        assert.deepEqual(
-          await previewRows(),
-          before,
-          'No preview row is written.',
-        );
         assert.deepEqual(await open(reader, 1), { outcome: 'forbidden' });
         assert.deepEqual(await open(writer, 2), { outcome: 'forbidden' });
         await migrator.query(

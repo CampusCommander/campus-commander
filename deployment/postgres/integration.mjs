@@ -5,30 +5,26 @@ import { qualifyUserInventory } from './user-inventory.integration.mjs';
 import { qualifyUserApi } from './user-api.integration.mjs';
 import { qualifyUserApiHttp } from './user-api-http.integration.mjs';
 import { qualifyUserAttributeCategories } from './user-attribute-categories.integration.mjs';
-import { qualifyUserCategoryPlans } from './user-category-plan-routes.integration.mjs';
 import { qualifyUserCategoryPlanHttp } from './user-category-plan-http.integration.mjs';
 import { qualifyUserCategoryJobs } from './user-category-jobs.integration.mjs';
 import { qualifyUserAttributeValues } from './user-attribute-values.integration.mjs';
 import { qualifyUserAttributePreviewRoutes } from './user-attribute-preview-routes.integration.mjs';
-import { qualifyUserAttributeJobs } from './user-attribute-jobs.integration.mjs';
 import { qualifyDeviceWriteJobs } from './device-write-jobs.integration.mjs';
 import { qualifyDeviceWriteAccess } from './device-write-access.integration.mjs';
 import { qualifyDeviceUpdates } from './device-updates.integration.mjs';
 import { qualifyDeviceActions } from './device-actions.integration.mjs';
+import { qualifyDevicePreviewCleanup } from './device-preview-cleanup.integration.mjs';
+import { qualifyUserWriteCleanup } from './user-write-cleanup.integration.mjs';
 import { qualifyDeviceStatusJobs } from './device-status-jobs.integration.mjs';
 import { qualifyEntityEntries } from './entity-entries.integration.mjs';
 import { qualifyJobsApi } from './jobs-api.integration.mjs';
 import { qualifyJobService } from './job-service.integration.mjs';
-import { qualifyDeviceExportImport } from './device-export-import.integration.mjs';
+import { qualifyFileJobCleanup } from './file-job-cleanup.integration.mjs';
+import { qualifyBatchPipelineCleanup } from './batch-pipeline-cleanup.integration.mjs';
 import { qualifyExportJobs } from './export-jobs.integration.mjs';
-import { qualifyJobBatches } from './job-batches.integration.mjs';
-import { qualifyJobPlanner } from './job-planner.integration.mjs';
-import { qualifyJobBatchDispatch } from './job-batch-dispatch.integration.mjs';
-import { qualifyJobBatchRunner } from './job-batch-runner.integration.mjs';
 import { qualifyJobSettings } from './job-settings.integration.mjs';
 import { qualifyJobDetail } from './job-detail.integration.mjs';
 import { qualifyJobExecutionDetail } from './job-execution-detail.integration.mjs';
-import { qualifyJobBatchCancelReconcile } from './job-batch-cancel-reconcile.integration.mjs';
 import { qualifyJobRouteSwitch } from './job-route-switch.integration.mjs';
 import { qualifyDeviceWriteSwitch } from './device-write-switch.integration.mjs';
 import { qualifyDeviceWriteConfirm } from './device-write-confirm.integration.mjs';
@@ -57,6 +53,8 @@ import { qualifySyncCleanup } from './sync-cleanup.integration.mjs';
 import { qualifyUserWriteJobs } from './user-write-jobs.integration.mjs';
 import { qualifyJobSchedules } from './job-schedules.integration.mjs';
 import { qualifyImportValidationJobs } from './import-validation-jobs.integration.mjs';
+import { qualifyImportApplyJobs } from './import-apply-jobs.integration.mjs';
+import { qualifyEntityHeld } from './entity-held.integration.mjs';
 import { qualifyJobScheduleFlows } from './job-schedule-flows.integration.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -674,18 +672,8 @@ try {
   );
   results.push(
     ...(await qualifyUserAttributeCategories({
-      runtime,
       migrator: migrators[0],
       issuer,
-    })),
-  );
-  results.push(
-    ...(await qualifyUserCategoryPlans({
-      runtime,
-      migrator: migrators[0],
-      issuer,
-      connect,
-      close,
     })),
   );
   results.push(
@@ -700,8 +688,6 @@ try {
       runtime,
       migrator: migrators[0],
       issuer,
-      connect,
-      close,
     })),
   );
   results.push(
@@ -713,19 +699,7 @@ try {
   );
   results.push(
     ...(await qualifyUserAttributePreviewRoutes({
-      runtime,
       migrator: migrators[0],
-      issuer,
-      connect,
-    })),
-  );
-  results.push(
-    ...(await qualifyUserAttributeJobs({
-      runtime,
-      migrator: migrators[0],
-      issuer,
-      connect,
-      close,
     })),
   );
   results.push(
@@ -798,55 +772,11 @@ try {
     })),
   );
   results.push(
-    ...(await qualifyDeviceExportImport({
-      runtime,
-      migrator: migrators[0],
-      connect,
-      close,
-      issuer,
-      password,
-    })),
-  );
-  results.push(
     ...(await qualifyExportJobs({
       runtime,
       migrator: migrators[0],
       issuer,
       connect,
-    })),
-  );
-  results.push(
-    ...(await qualifyJobBatches({
-      runtime,
-      migrator: migrators[0],
-      connect,
-      close,
-      password,
-    })),
-  );
-  results.push(
-    ...(await qualifyJobPlanner({
-      runtime,
-      migrator: migrators[0],
-      connect,
-      close,
-    })),
-  );
-  results.push(
-    ...(await qualifyJobBatchDispatch({
-      runtime,
-      migrator: migrators[0],
-      connect,
-      close,
-      password,
-    })),
-  );
-  results.push(
-    ...(await qualifyJobBatchRunner({
-      runtime,
-      migrator: migrators[0],
-      connect,
-      password,
     })),
   );
   results.push(
@@ -876,15 +806,6 @@ try {
       connect,
       close,
       issuer,
-    })),
-  );
-  results.push(
-    ...(await qualifyJobBatchCancelReconcile({
-      runtime,
-      migrator: migrators[0],
-      connect,
-      close,
-      password,
     })),
   );
   results.push(
@@ -1093,6 +1014,18 @@ try {
       connect,
     })),
   );
+  // The import apply family of slice 9c: the kind row, the plan lock and write, and the cascade.
+  results.push(
+    ...(await qualifyImportApplyJobs({
+      runtime,
+      migrator: migrators[0],
+      second: migrators[1],
+      issuer,
+      connect,
+      close,
+      password,
+    })),
+  );
   // Slice 7z2: the old sync objects are gone, and the replaced functions answer from the full
   // sync job model.
   results.push(
@@ -1104,12 +1037,58 @@ try {
       password,
     })),
   );
+  // Slice 9d: the old file-job tables and functions are gone, and the export credential stays.
+  results.push(
+    ...(await qualifyFileJobCleanup({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+    })),
+  );
+  // Slice 5 removal A: the old batch pipeline tables and functions are gone.
+  results.push(
+    ...(await qualifyBatchPipelineCleanup({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+    })),
+  );
+  // Slice 5 removal B: the stored device previews, the old device write job table, and the write
+  // overlays are gone, and the kept preview functions keep their grants.
+  results.push(
+    ...(await qualifyDevicePreviewCleanup({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+    })),
+  );
+  results.push(
+    ...(await qualifyUserWriteCleanup({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+    })),
+  );
   // The production schedule adapter, its statement deadlines, and the locked delete identity.
   results.push(
     ...(await qualifyJobScheduleFlows({
       migrator: migrators[0],
       issuer,
       password,
+    })),
+  );
+  // The held row read of slice 10c: terminal statuses, the release-step batches, the customer
+  // fence, and the function grants.
+  results.push(
+    ...(await qualifyEntityHeld({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
     })),
   );
   const broken = [

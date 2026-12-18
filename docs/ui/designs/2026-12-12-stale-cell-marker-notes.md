@@ -9,7 +9,7 @@
 - Open point 2: the Users grid draws a stroke `sync` icon in the style of its eye icon.
 - Open point 3: the details cell uses the Material tooltip. It shows centered below the cell.
 - Open points 4 and 5 predate this mockup. They stay out of scope.
-- The organization unit picker field waits for a stale flag on its tree read.
+- The organization unit picker field is the Destination field of the update sheet. It keeps the label Destination.
 
 # Stale cell marker: revised mockup
 

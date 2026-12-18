@@ -83,7 +83,6 @@ function fakes(rowKey, groups = false) {
           },
         ],
       };
-    if (text.includes('cc.purge_jobs')) return { rows: [{ result: 0 }] };
     if (text.includes('cc.sync_job_targets')) throw connectionFailure;
     return { rows: [] };
   };

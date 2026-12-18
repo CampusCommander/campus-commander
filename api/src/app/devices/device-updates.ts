@@ -1049,6 +1049,7 @@ export class DeviceUpdates {
       previewId,
       manifestDigest: input.manifestDigest,
       typedPhrase: null,
+      ...(input.schedule === undefined ? {} : { schedule: input.schedule }),
     });
   }
 }

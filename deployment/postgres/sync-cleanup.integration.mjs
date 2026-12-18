@@ -15,9 +15,6 @@ import { loadMigrations, migrate } from './index.mjs';
  *     names a removed object after its `--` comments are stripped.
  * G2  Fresh installation: `migrate()` on an empty database runs every migration and every grant
  *     block.
- * G3  Purge: `cc.purge_jobs` closes no job and removes the expired preview and overlay.
- * G4  Cancel: `cc.request_job_cancel` refuses an `inventory-refresh` row with 22023 and writes no
- *     row and no security event.
  * G5  OrgUnit publish: a changed path on a customer with no state rows creates no state row, and
  *     the answer and revision equal the hierarchy answer.
  * G6  State answer: a customer with an observation and no full sync job answers `ready` with null
@@ -91,7 +88,6 @@ const KEPT_FUNCTIONS = [
   'cc.record_job_change(uuid,boolean,jsonb,jsonb,integer)',
   'cc.read_job_publications(text,integer)',
   'cc.complete_job_publications(text,jsonb)',
-  'cc.purge_jobs(text,integer)',
   'cc.job_reader(uuid,integer)',
   'cc.read_google_drive_access(uuid,integer)',
   'cc.record_job_activity_seen(uuid,integer)',
@@ -421,131 +417,6 @@ export async function qualifySyncCleanup({
             true,
             `the fresh install grants ${signature}`,
           );
-      });
-    },
-  );
-
-  await check(
-    'G3: purge closes no job and removes the expired preview and overlay',
-    async () => {
-      await withScratch(async ({ sql, runtime: scratchRuntime }) => {
-        const { customer, principal } = await seedCustomer(sql, 'Purge');
-        const job = randomUUID();
-        await sql.query(
-          `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,
-             requested_by,generation,target_count,correlation_id,created_at)
-           VALUES($1,'REF-001',$2,'inventory-refresh','devices','running',$3,1,3,$4,
-             clock_timestamp()-interval '2 hours')`,
-          [job, customer, principal, randomUUID()],
-        );
-        const preview = randomUUID();
-        await sql.query(
-          `INSERT INTO cc.device_update_previews(preview_id,display_id,customer_id,
-             created_by,permission_version,generation,action,selected,eligible,unchanged,
-             excluded,conflicts,prepared_at,expires_at,job_id)
-           VALUES($1,'PV-001',$2,$3,1,1,'reboot',0,0,0,0,0,
-             clock_timestamp()-interval '26 hours',
-             clock_timestamp()-interval '25 hours',NULL)`,
-          [preview, customer, principal],
-        );
-        await sql.query(
-          `INSERT INTO cc.device_write_overlays(customer_id,device_id,field,value,
-             observed_at,source,job_id,expires_at)
-           VALUES($1,'ghost-device','annotatedLocation','Room 1',clock_timestamp(),
-             'write-response',$2,clock_timestamp()-interval '1 hour')`,
-          [customer, job],
-        );
-        const before = (
-          await sql.query(
-            'SELECT to_jsonb(j) AS row FROM cc.jobs j WHERE j.job_id=$1',
-            [job],
-          )
-        ).rows[0].row;
-        const answer = (
-          await scratchRuntime.query('SELECT cc.purge_jobs($1,$2) AS result', [
-            customer,
-            100,
-          ])
-        ).rows[0].result;
-        assert.equal(answer, 0);
-        const after = (
-          await sql.query(
-            'SELECT to_jsonb(j) AS row FROM cc.jobs j WHERE j.job_id=$1',
-            [job],
-          )
-        ).rows[0].row;
-        assert.deepEqual(after, before, 'the running job stays unchanged');
-        assert.equal(
-          (
-            await sql.query(
-              'SELECT count(*)::int AS count FROM cc.device_update_previews WHERE preview_id=$1',
-              [preview],
-            )
-          ).rows[0].count,
-          0,
-        );
-        assert.equal(
-          (
-            await sql.query(
-              `SELECT count(*)::int AS count FROM cc.device_write_overlays
-                WHERE customer_id=$1 AND device_id='ghost-device'`,
-              [customer],
-            )
-          ).rows[0].count,
-          0,
-        );
-      });
-    },
-  );
-
-  await check(
-    'G4: cancel refuses inventory-refresh and writes no row or event',
-    async () => {
-      await withScratch(async ({ sql, runtime: scratchRuntime }) => {
-        const { customer, principal } = await seedCustomer(sql, 'Cancel');
-        const job = randomUUID();
-        const correlation = randomUUID();
-        await sql.query(
-          `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,
-             requested_by,generation,target_count,correlation_id,created_at)
-           VALUES($1,'REF-001',$2,'inventory-refresh','all-devices','running',$3,1,NULL,$4,
-             clock_timestamp())`,
-          [job, customer, principal, correlation],
-        );
-        const before = (
-          await sql.query(
-            'SELECT to_jsonb(j) AS row FROM cc.jobs j WHERE j.job_id=$1',
-            [job],
-          )
-        ).rows[0].row;
-        await assert.rejects(
-          scratchRuntime.query(
-            'SELECT cc.request_job_cancel($1,$2,$3,$4,$5) AS result',
-            [principal, 1, customer, 'REF-001', correlation],
-          ),
-          (error) => {
-            assert.equal(error.code, '22023');
-            return true;
-          },
-        );
-        const after = (
-          await sql.query(
-            'SELECT to_jsonb(j) AS row FROM cc.jobs j WHERE j.job_id=$1',
-            [job],
-          )
-        ).rows[0].row;
-        assert.deepEqual(after, before, 'the cancel changes no job row');
-        assert.equal(
-          (
-            await sql.query(
-              `SELECT count(*)::int AS count FROM cc.security_events
-                WHERE actor_id=$1 OR correlation_id=$2`,
-              [principal, correlation],
-            )
-          ).rows[0].count,
-          0,
-          'the cancel writes no security event',
-        );
       });
     },
   );

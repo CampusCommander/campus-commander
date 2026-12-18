@@ -1,0 +1,50 @@
+.option-cards {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--cc-space-sm);
+}
+.option-card {
+  display: flex;
+  min-height: 56px;
+  padding: var(--cc-space-sm) var(--cc-space-lg) var(--cc-space-sm)
+    var(--cc-space-xs);
+  border: 1px solid var(--cc-border);
+  border-radius: var(--cc-radius-control);
+  background: var(--cc-surface-card);
+}
+.option-card ::ng-deep .mdc-form-field {
+  align-items: flex-start;
+  width: 100%;
+}
+.option-card ::ng-deep .mdc-label {
+  padding-block: 10px;
+}
+.option-card.mat-mdc-radio-checked {
+  border-color: var(--cc-accent);
+  box-shadow: inset 0 0 0 1px var(--cc-accent);
+  background: var(--cc-surface-selected);
+}
+.option-card.mat-mdc-radio-disabled {
+  border-color: var(--cc-border);
+  background: var(--cc-surface-app);
+}
+.option-label {
+  display: block;
+  color: var(--cc-text-primary);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+}
+.option-line {
+  display: block;
+  color: var(--cc-text-secondary);
+  font-size: 12px;
+  line-height: 16px;
+}
+.option-card.mat-mdc-radio-disabled .option-label {
+  color: var(--cc-text-disabled);
+  font-weight: 400;
+}
+.option-card.mat-mdc-radio-disabled .option-line.why {
+  color: var(--cc-text-secondary);
+}

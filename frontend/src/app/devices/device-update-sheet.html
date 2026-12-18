@@ -250,7 +250,18 @@
 
           @if (draftMode('orgUnitPath') === 'move' && draftValue('orgUnitPath'))
           {
-          <mat-form-field appearance="outline" subscriptSizing="dynamic">
+          <mat-form-field
+            #destinationField
+            appearance="outline"
+            subscriptSizing="dynamic"
+            [class.cc-stale-field]="orgUnitStale()"
+            [matTooltip]="orgUnitStale() ? staleText : ''"
+            [matTooltipDisabled]="!orgUnitStale()"
+            [matTooltipShowDelay]="staleShowDelay"
+            matTooltipPosition="below"
+            matTooltipClass="cc-stale-tooltip"
+            #destinationTooltip="matTooltip"
+          >
             <mat-label>Destination</mat-label>
             <textarea
               matInput
@@ -259,6 +270,7 @@
               [cdkAutosizeMinRows]="1"
               readonly
               [value]="draftValue('orgUnitPath')"
+              [attr.aria-describedby]="orgUnitStale() ? 'orgUnitPath-stale' : null"
             ></textarea>
             <button
               #destinationPicker
@@ -267,6 +279,7 @@
               type="button"
               aria-label="Choose organization unit"
               [disabled]="orgUnitDisabled()"
+              [attr.aria-describedby]="orgUnitStale() ? 'orgUnitPath-stale' : null"
               (click)="openPicker('destination')"
             >
               <mat-icon fontSet="material-symbols-outlined" aria-hidden="true"
@@ -274,7 +287,11 @@
               >
             </button>
           </mat-form-field>
-          } @if (orgUnitNote(); as note) {
+          @if (orgUnitStale()) {
+          <span id="orgUnitPath-stale" class="visually-hidden"
+            >{{ staleText }}</span
+          >
+          } } @if (orgUnitNote(); as note) {
           <div
             class="action-note"
             [class.error]="note.error"
@@ -456,6 +473,13 @@
       @if (selectionChanged()) {
       <p class="notice" role="status">{{ SELECTION_CHANGED_NOTE }}</p>
       }
+      <app-when-to-run
+        [choice]="when()"
+        (choiceChange)="when.set($event)"
+        [initial]="scheduleState()"
+        (scheduleStateChange)="scheduleState.set($event)"
+        (scheduleBodyChange)="scheduleBody.set($event)"
+      />
       <mat-checkbox
         class="acknowledgement"
         [checked]="acknowledged()"
@@ -464,6 +488,9 @@
       >
         {{ label() }}
       </mat-checkbox>
+      @if (showSchedule()) {
+      <p class="run-note">{{ scheduleRunNote() }}</p>
+      }
     </section>
     } } @else if (step() === 'done') { @if (problem(); as activeProblem) {
     <app-device-update-problem
@@ -485,7 +512,7 @@
     </section>
     } @else if (job(); as activeJob) {
     <section aria-labelledby="receipt-heading">
-      <h2 id="receipt-heading">{{ receiptHeading }}</h2>
+      <h2 id="receipt-heading">{{ receiptHeading() }}</h2>
       <p class="mt-md">{{ receiptLine() }}</p>
       @for (line of receiptDuplicates(); track $index) {
       <p class="note" role="status">{{ line }}</p>
@@ -552,7 +579,7 @@
       [attr.aria-busy]="creating()"
       (click)="create()"
     >
-      {{ creating() ? 'Creating update job…' : 'Create update job' }}
+      {{ creating() ? createBusyLabel() : primaryLabel() }}
     </button>
     <button
       mat-button
@@ -565,7 +592,9 @@
   </div>
   } @else if (step() === 'done' && status() === 'ready' && !problem()) {
   <div class="sheet-foot">
-    <button mat-flat-button type="button" (click)="viewJob()">View job</button>
+    <button mat-flat-button type="button" (click)="viewJob()">
+      {{ receipt()?.schedule ? 'View schedule' : 'View job' }}
+    </button>
     @if (deviceSource()) {
     <button mat-button type="button" (click)="backToDevice()">
       Back to device

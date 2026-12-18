@@ -8,13 +8,20 @@ import {
 } from '@nestjs/common';
 import { z } from 'zod';
 import {
+  DEFAULT_CUSTOMER_TIME_ZONE,
   customerTimeZoneReceiptSchema,
+  customerTimeZoneSchema,
   customerTimeZoneStateSchema,
   customerTimeZoneWriteSchema,
   type SessionResponse,
 } from '@campus/application-contracts';
 import { ConfigurationService } from '../configuration/configuration.service';
 import { DatabaseService } from '../database/database.service';
+
+/** The read also accepts an absent zone, so the default of Ruling 13 has one home. */
+const readStateSchema = customerTimeZoneStateSchema
+  .extend({ timeZone: customerTimeZoneSchema.nullable() })
+  .nullable();
 
 /**
  * The customer time zone setting of design 12 Q5 and the eng-lead ruling of 2026-12-13. The
@@ -74,7 +81,14 @@ export class CustomerTimeZoneService {
       'SELECT cc.read_customer_time_zone($1,$2) AS result',
       this.actor(session),
     );
-    return customerTimeZoneStateSchema.nullable().parse(result);
+    const parsed = readStateSchema.parse(result);
+    if (parsed === null) return null;
+    const timeZone = parsed.timeZone ?? DEFAULT_CUSTOMER_TIME_ZONE;
+    return customerTimeZoneStateSchema.parse({
+      ...parsed,
+      timeZone,
+      isDefault: parsed.timeZone === null ? true : parsed.isDefault,
+    });
   }
 
   async save(

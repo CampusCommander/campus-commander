@@ -21,6 +21,7 @@ import {
   readExecutionExportFile,
   readExecutionExportOptions,
   readExecutionImportOutputs,
+  readExecutionTargets,
 } from './job-execution-reads.ts';
 
 const JOB = '11111111-1111-4111-8111-111111111111';
@@ -56,6 +57,7 @@ const EXPORT_READS = Object.freeze({
 test('the read map names the result step of every family', () => {
   assert.deepEqual(Object.keys(JOB_TYPE_READS).sort(), [
     'deviceExport',
+    'deviceImportApply',
     'deviceImportValidate',
     'deviceStatus',
     'deviceSync',
@@ -78,6 +80,8 @@ test('the read map names the result step of every family', () => {
   assert.equal(JOB_TYPE_READS.deviceExport.exportOutputs, true);
   // Slice 9b: the validation type reads its phases from its five steps and its source kind.
   assert.equal(JOB_TYPE_READS.deviceImportValidate.resultStep, 'validateRows');
+  // Slice 9c: the CHG type reads back with verifyApiData, as the device write types do.
+  assert.equal(JOB_TYPE_READS.deviceImportApply.resultStep, 'verifyApiData');
   assert.deepEqual(JOB_TYPE_READS.deviceImportValidate.singleSteps, [
     'readSource',
   ]);
@@ -733,6 +737,55 @@ test('an outputs block outside the schema answers 503 job-store-unavailable', as
         });
         return true;
       },
+    );
+  }
+});
+
+test('the target reader answers device IDs in file order and null without a devices key (G11)', async (t) => {
+  const store = await jobRoot(t);
+  await store.writeJson(
+    jobConfigPath(JOB),
+    { data: { devices: [{ 'dev-1': {} }, { 'dev-2': {} }, { 'dev-3': {} }] } },
+    1024 * 1024,
+  );
+  assert.deepEqual(await readExecutionTargets(store, JOB), [
+    'dev-1',
+    'dev-2',
+    'dev-3',
+  ]);
+  const other = await jobRoot(t);
+  await other.writeJson(
+    jobConfigPath(JOB),
+    { data: { users: [] } },
+    1024 * 1024,
+  );
+  assert.equal(await readExecutionTargets(other, JOB), null);
+});
+
+test('a missing or invalid jobConfig answers 503 job-store-unavailable (G11)', async (t) => {
+  const missing = await jobRoot(t);
+  await assert.rejects(readExecutionTargets(missing, JOB), (error) => {
+    assert.ok(error instanceof ServiceUnavailableException);
+    assert.deepEqual(error.getResponse(), {
+      reason: 'job-store-unavailable',
+    });
+    return true;
+  });
+  for (const document of [
+    { data: { devices: 'dev-1' } },
+    { data: { devices: ['dev-1'] } },
+    { data: { devices: [{ 'dev-1': {}, 'dev-2': {} }] } },
+    { data: { devices: [{ ['x'.repeat(129)]: {} }] } },
+    [],
+  ]) {
+    const store = await jobRoot(t);
+    await store.writeJson(jobConfigPath(JOB), document, 1024 * 1024);
+    await assert.rejects(
+      readExecutionTargets(store, JOB),
+      (error) =>
+        error instanceof ServiceUnavailableException &&
+        error.getResponse().reason === 'job-store-unavailable',
+      JSON.stringify(document),
     );
   }
 });

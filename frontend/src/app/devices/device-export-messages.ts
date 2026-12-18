@@ -89,6 +89,13 @@ export const CREATE_REPORT_LABEL = 'Create report';
 export const DOWNLOAD_CSV_LABEL = 'Download CSV';
 export const START_VALIDATION_LABEL = 'Start validation';
 
+export const EXPORT_DOWNLOAD_DAYS = 30;
+export function exportScheduleRunNote(count: number): string {
+  const devices = count.toLocaleString('en-US');
+  return `Each run exports these ${devices} ${
+    count === 1 ? 'device' : 'devices'
+  } again. The download expires ${EXPORT_DOWNLOAD_DAYS} days after the export.`;
+}
 /** The phases of an export (design section 2, state 04). A Sheet export writes its Sheet last,
  * after the rows are staged (Drive slice design section 6). */
 export const EXPORT_PHASE_LABELS: Readonly<Record<string, string>> =
@@ -233,7 +240,7 @@ export const EXPORT_HELP_RULES: readonly string[] = Object.freeze([
 
 export const EXPORT_HELP_LIMITS: readonly string[] = Object.freeze([
   'An edit export holds at most 50,000 devices.',
-  'The download expires 30 days after the export.',
+  `The download expires ${EXPORT_DOWNLOAD_DAYS} days after the export.`,
 ]);
 
 export const REPORT_HELP_INTRO =
@@ -241,7 +248,7 @@ export const REPORT_HELP_INTRO =
 
 export const REPORT_HELP_LIMITS: readonly string[] = Object.freeze([
   'A report holds at most 50,000 devices.',
-  'The download expires 30 days after the export.',
+  `The download expires ${EXPORT_DOWNLOAD_DAYS} days after the export.`,
 ]);
 
 /** The help topics that this dialog builds (states 06, 07, 11, and 13 to 15). */

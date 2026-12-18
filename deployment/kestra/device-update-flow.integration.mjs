@@ -43,11 +43,10 @@ const { scheduleFlowDocument, scheduleFlowId } = await import(
  * worker belongs to card P2.
  */
 const flows = [
-  'device-update-reconcile.yaml',
-  'job-batch.yaml',
   'job-execution-poll.yaml',
   'job-execution-batch.yaml',
   'job-execution.yaml',
+  'job-detail-expiry.yaml',
 ];
 const runtime = JSON.parse(
   await readFile('deployment/kestra/runtime.json', 'utf8'),
@@ -567,145 +566,23 @@ test('the harness starts Kestra with the pinned runtime image and uploads every 
   for (const name of flows) await fixture.upload(name);
 });
 
-test('Kestra runs job_batch with the seven inputs and no item data', async () => {
+test('G11: one manual execution of job_detail_expiry posts one expireJobDetails request with the bearer token', async () => {
   assert.ok(fixture, 'The Kestra fixture did not start.');
-  const jobId = randomUUID();
-  const attemptId = randomUUID();
-  const correlationId = randomUUID();
   const recordsBefore = (await fixture.records()).length;
-  const executionId = await fixture.start('job_batch', {
-    customerId: 'C0123456',
-    jobId,
-    kind: 'device-update',
-    batch: 4,
-    attemptId,
-    inputArtifactId: 'batch-input-4',
-    correlationId,
-  });
+  const executionId = await fixture.start('job_detail_expiry', {});
   await fixture.waitForState(executionId, 'SUCCESS');
   const records = (await fixture.records()).slice(recordsBefore);
   const dispatches = records.filter(
-    (record) => record.path === '/dispatch/job-batch',
+    (record) =>
+      record.path === '/dispatch/job-step' &&
+      record.body?.step === 'expireJobDetails',
   );
-  assert.equal(dispatches.length, 1, 'One execution posts one batch request.');
+  assert.equal(dispatches.length, 1, JSON.stringify(records));
   const [dispatch] = dispatches;
   assert.equal(dispatch.method, 'POST');
   assert.equal(dispatch.status, 200);
-  assert.equal(dispatch.body.executionId, executionId);
-  assert.equal(dispatch.body.customerId, 'C0123456');
-  assert.equal(dispatch.body.jobId, jobId);
-  assert.equal(dispatch.body.kind, 'device-update');
-  // The INT input reaches the worker as a JSON number.
-  assert.equal(dispatch.body.batch, 4);
-  assert.equal(dispatch.body.attemptId, attemptId);
-  assert.equal(dispatch.body.inputArtifactId, 'batch-input-4');
-  assert.equal(dispatch.body.correlationId, correlationId);
-  // The flow carries identities and file references only (rule J8).
-  assert.deepEqual(Object.keys(dispatch.body).sort(), [
-    'attemptId',
-    'batch',
-    'correlationId',
-    'customerId',
-    'executionId',
-    'inputArtifactId',
-    'jobId',
-    'kind',
-  ]);
-  process.stdout.write(
-    `${JSON.stringify({
-      scenario: 'job_batch',
-      executionId,
-      dispatchRequests: dispatches.length,
-    })}\n`,
-  );
-});
-
-test('the reconcile flow posts one request with its inputs', async () => {
-  assert.ok(fixture, 'The Kestra fixture did not start.');
-  const jobId = randomUUID();
-  const verifyAttempt = randomUUID();
-  const recordsBefore = (await fixture.records()).length;
-  const executionId = await fixture.start('device_update_reconcile', {
-    customerId: 'C0123456',
-    jobId,
-    operationNumber: '3',
-    verifyAttempt,
-    batch: 0,
-    correlationId: randomUUID(),
-  });
-  await fixture.waitForState(executionId, 'SUCCESS');
-  let records = (await fixture.records()).slice(recordsBefore);
-  let reconciles = records.filter(
-    (record) => record.path === '/dispatch/device-update-reconcile',
-  );
-  assert.equal(reconciles.length, 1);
-  assert.equal(reconciles[0].body.operationNumber, '3');
-  assert.equal(reconciles[0].body.verifyAttempt, verifyAttempt);
-  assert.equal(reconciles[0].body.jobId, jobId);
-  // The INT input reaches the worker as a JSON number.
-  assert.equal(reconciles[0].body.batch, 0);
-
-  // The batch body carries the batch and the verify attempt, and no other input.
-  const batchJobId = randomUUID();
-  const batchAttempt = randomUUID();
-  const batchBefore = (await fixture.records()).length;
-  const batchExecution = await fixture.start('device_update_reconcile', {
-    customerId: 'C0123456',
-    jobId: batchJobId,
-    operationNumber: 'all',
-    verifyAttempt: batchAttempt,
-    batch: 3,
-    correlationId: randomUUID(),
-  });
-  await fixture.waitForState(batchExecution, 'SUCCESS');
-  records = (await fixture.records()).slice(batchBefore);
-  reconciles = records.filter(
-    (record) => record.path === '/dispatch/device-update-reconcile',
-  );
-  assert.equal(reconciles.length, 1);
-  assert.equal(reconciles[0].body.operationNumber, 'all');
-  assert.equal(reconciles[0].body.batch, 3);
-  assert.equal(reconciles[0].body.verifyAttempt, batchAttempt);
-  assert.equal(reconciles[0].body.jobId, batchJobId);
-  process.stdout.write(
-    `${JSON.stringify({
-      scenario: 'device_update_reconcile',
-      executionId,
-      batchExecution,
-      reconcileRequests: 2,
-    })}\n`,
-  );
-});
-
-test('a reconcile start without its batch or its verify attempt is refused', async () => {
-  assert.ok(fixture, 'The Kestra fixture did not start.');
-  const complete = {
-    customerId: 'C0123456',
-    jobId: randomUUID(),
-    operationNumber: '3',
-    verifyAttempt: randomUUID(),
-    batch: 0,
-    correlationId: randomUUID(),
-  };
-  for (const field of ['batch', 'verifyAttempt']) {
-    const inputs = { ...complete };
-    delete inputs[field];
-    const recordsBefore = (await fixture.records()).length;
-    const response = await fixture.startRefused(
-      'device_update_reconcile',
-      inputs,
-    );
-    const detail = await response.text();
-    assert.ok(
-      response.status >= 400 && response.status < 500,
-      `A reconcile start without ${field} answers a refusal.\n${response.status} ${detail}`,
-    );
-    assert.equal(
-      (await fixture.records()).slice(recordsBefore).length,
-      0,
-      `A refused start without ${field} sends no dispatch request.`,
-    );
-  }
+  assert.equal(dispatch.authorized, true);
+  assert.deepEqual(dispatch.body, { step: 'expireJobDetails' });
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -715,7 +592,11 @@ test('a reconcile start without its batch or its verify attempt is refused', asy
 
 /** Every step request of one run, in log order. */
 const stepCalls = (records) =>
-  records.filter((record) => record.path === '/dispatch/job-step');
+  records.filter(
+    (record) =>
+      record.path === '/dispatch/job-step' &&
+      record.body?.step !== 'expireJobDetails',
+  );
 
 /** The keys of one step form of the frame (slice 4 names). */
 const STEP_KEYS = {

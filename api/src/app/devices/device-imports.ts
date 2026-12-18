@@ -11,6 +11,7 @@ import {
   DEVICE_ACTION_PERMISSIONS,
   DEVICE_EDIT_TEMPLATE_COLUMNS,
   DEVICE_EDIT_TEMPLATE_HEADERS,
+  DEVICE_IMPORT_FAILED_OUTCOMES,
   DEVICE_IMPORT_NOT_RUN_TEXTS,
   DEVICE_IMPORT_REPORT_PAGE_SIZE,
   createCsvReader,
@@ -18,8 +19,6 @@ import {
   deprovisionReasonSchema,
   deviceEditEscapeCell,
   deviceEditUnescapeCell,
-  deviceImportChangeSummarySchema,
-  deviceImportCountsSchema,
   deviceImportModeSchema,
   deviceImportNotRunReasonSchema,
   deviceImportPlanCancelAnswerSchema,
@@ -38,8 +37,9 @@ import {
   type DeviceEditColumnKey,
   type DeviceImportChange,
   type DeviceImportChangeSummary,
-  type DeviceImportCounts,
   type DeviceImportMode,
+  type DeviceImportNotRun,
+  type DeviceImportNotRunReason,
   type DeviceImportPlanCancelAnswer,
   type DeviceImportPlanCancelRequest,
   type DeviceImportReceipt,
@@ -49,7 +49,6 @@ import {
   type DeviceImportReportView,
   type DeviceStatusAction,
   type DeviceSyncState,
-  type DeviceUpdateField,
   type GoogleDriveImportReceipt,
   type GoogleDriveImportRequest,
   type JobImportPlan,
@@ -57,7 +56,6 @@ import {
   type JobPerson,
   type SessionResponse,
 } from '@campus/application-contracts';
-import type { JobDetailReads } from '../jobs/job-detail-reads';
 import { measuredAt } from './device-updates';
 import {
   JobFileNotFoundError,
@@ -75,6 +73,7 @@ import {
   type JobStartInput,
 } from '../jobs/job-start';
 import {
+  TERMINAL_EXECUTION_STATUSES,
   maximumJobConfigBytes,
   readExecutionImportOutputs,
   type ExecutionImportOutputs,
@@ -131,7 +130,7 @@ export const deviceImportEmptyBodySchema = z.strictObject({});
 interface QueryResult {
   rows: Record<string, unknown>[];
 }
-interface QueryClient {
+export interface QueryClient {
   query(text: string, values?: unknown[]): Promise<QueryResult>;
 }
 export interface ImportsDatabase {
@@ -210,27 +209,9 @@ export interface DeviceImportRejectedFile {
   chunks: AsyncIterable<Buffer>;
 }
 
-/** The import report reads of the detail table (card B9b item 4). */
-export type DeviceImportReportReads = Pick<JobDetailReads, 'importReport'>;
-
-/**
- * The job, its detail row, its plan, and the caller's visibility, in one statement. The customer
- * predicate keeps another customer's display ID out of the answer, so the caller reads a missing
- * job.
- */
-const jobSql = `SELECT j.job_id,j.display_id,j.status,i.mode,i.source_name,i.source_size_bytes,
-  i.rows_read,i.unchanged,i.no_change_needed,i.proposed,i.rejected,i.stale_devices_read,
-  i.oldest_observed_at,i.plan_id,i.plan_revision,i.plan_state,i.plan_expires_at,i.plan_changed_at,
-  i.status_permissions,
-  p.id AS plan_changed_by_id,p.display_name AS plan_changed_by_name,
-  cc.job_visible($1,$2,$3,j.requested_by) AS visible
-  FROM cc.jobs j JOIN cc.device_import_jobs i ON i.job_id=j.job_id
-  LEFT JOIN cc.application_principals p ON p.id=i.plan_changed_by
-  WHERE j.customer_id=$3 AND j.display_id=$4 AND j.kind='device-import'`;
-
 /**
  * The header of one visible job of the connected customer in the job execution pattern (040). The
- * type tells the new-model path from the old one.
+ * type tells a new-model validation job from any other import row.
  */
 const jobHeaderSql = `SELECT j.job_id,j.display_id,j.type,j.action,j.status,
   cc.job_visible($3,$4,$1,j.requested_by) AS visible
@@ -247,102 +228,9 @@ const cancelImportPlanSql =
 const importDeviceSerialSql = `SELECT device_id,left(serial_number,256) AS serial_number
   FROM cc.devices WHERE customer_id=$1 AND device_id=ANY($2::text[])`;
 
-const cancelPlanSql =
-  'SELECT cc.cancel_device_import_plan($1,$2,$3,$4,$5,$6) AS result';
-
 /** The person behind one plan change. The plan columns keep the principal ID alone. */
 const planPersonSql =
   'SELECT p.id,p.display_name FROM cc.application_principals p WHERE p.id=$1';
-
-/** The field changes and the status actions of one report (state 13). */
-const changeSummarySql = `SELECT count(*) FILTER (WHERE change_type='field')::integer AS field_changes,
-  count(DISTINCT device_id) FILTER (WHERE change_type='field')::integer AS field_change_devices,
-  count(*) FILTER (WHERE change_type='status' AND status_action='disable')::integer AS disable,
-  count(*) FILTER (WHERE change_type='status' AND status_action='reenable')::integer AS reenable,
-  COALESCE((SELECT jsonb_agg(jsonb_build_object('reason',d.reason,'devices',d.devices) ORDER BY d.reason)
-    FROM (SELECT deprovision_reason AS reason,count(*)::integer AS devices
-      FROM cc.device_import_changes WHERE job_id=$1 AND change_type='status'
-        AND status_action='deprovision' GROUP BY deprovision_reason) d),'[]'::jsonb) AS deprovision
-  FROM cc.device_import_changes WHERE job_id=$1`;
-
-/** True when one import links a job with a `batch_count` (card B9b items 3 and 4). */
-const pipelineImportSql = `SELECT EXISTS(
-    SELECT 1 FROM cc.device_import_changes c
-    JOIN cc.jobs j ON j.job_id=c.linked_job_id
-    WHERE c.job_id=$1 AND c.linked_job_id IS NOT NULL AND j.batch_count IS NOT NULL
-  ) AS pipeline`;
-
-/** One change line, joined with its device and the job that runs it (design section 8). The
- * statement pages in source-row and ordinal order, so every page of a view is stable. Card B10a
- * removes the operation read, so an outcome reads null. */
-const changeLineSql = `SELECT c.source_row,c.device_id,left(d.serial_number,256) AS serial_number,
-  c.change_type,c.field,c.mode,c.status_action,c.deprovision_reason,c.current_value,c.new_value,
-  c.not_run_reason,j.display_id AS linked_display_id,c.operation_number,NULL::text AS operation_status
-  FROM cc.device_import_changes c
-  LEFT JOIN cc.devices d ON d.customer_id=$1 AND d.device_id=c.device_id
-  LEFT JOIN cc.jobs j ON j.job_id=c.linked_job_id
-  WHERE c.job_id=$2
-  ORDER BY c.source_row,c.ordinal LIMIT $3 OFFSET $4`;
-
-/**
- * The Failed tab of an import that does not run through the pipeline. Such an import links no job
- * and holds no operation outcome, so the view answers no line (card B10a item 5).
- */
-const failedLineSql = `SELECT c.source_row,c.device_id,left(d.serial_number,256) AS serial_number,
-  c.change_type,c.field,c.mode,c.status_action,c.deprovision_reason,c.current_value,c.new_value,
-  c.not_run_reason,j.display_id AS linked_display_id,c.operation_number,NULL::text AS operation_status
-  FROM cc.device_import_changes c
-  LEFT JOIN cc.devices d ON d.customer_id=$1 AND d.device_id=c.device_id
-  LEFT JOIN cc.jobs j ON j.job_id=c.linked_job_id
-  WHERE c.job_id=$2 AND false
-  ORDER BY c.source_row,c.ordinal LIMIT $3 OFFSET $4`;
-
-const rejectedLineSql = `SELECT r.source_row,left(r.device_id_cell,128) AS device_id,r.column_name,
-  r.submitted_value,r.reason,left(r.template_cells[2],256) AS serial_number
-  FROM cc.device_import_rejections r WHERE r.job_id=$1
-  ORDER BY r.source_row,r.ordinal LIMIT $2 OFFSET $3`;
-
-const warningLineSql = `SELECT w.source_row,w.device_id,w.warning FROM cc.device_import_warnings w
-  WHERE w.job_id=$1 ORDER BY w.ordinal LIMIT $2 OFFSET $3`;
-
-/** One source row of the rejected file: its ten template cells and every reason of the row. */
-const rejectedFileSql = `SELECT r.source_row,
-  (SELECT rr.template_cells FROM cc.device_import_rejections rr WHERE rr.job_id=r.job_id
-    AND rr.source_row=r.source_row AND rr.template_cells IS NOT NULL ORDER BY rr.ordinal LIMIT 1)
-    AS template_cells,
-  string_agg(r.reason,'; ' ORDER BY r.ordinal) AS reasons
-  FROM cc.device_import_rejections r WHERE r.job_id=$1
-  GROUP BY r.job_id,r.source_row ORDER BY r.source_row LIMIT $2 OFFSET $3`;
-
-/** The rows of one rejected-file page. */
-const REJECTED_FILE_PAGE = 1_000;
-
-/** The stored operation status of each outcome that the API shows (design section 8). */
-const OPERATION_OUTCOMES: Readonly<Record<string, JobOutcome>> = Object.freeze({
-  pending: 'pending',
-  dispatched: 'pending',
-  issued: 'pending',
-  succeeded: 'succeeded',
-  failed: 'failed',
-  unknown: 'unknown',
-  skipped: 'skipped',
-  expired: 'expired',
-  cancelled: 'cancelled',
-});
-
-/** The outcome of one operation status. A null status names a change that no operation ran. */
-function operationOutcome(status: unknown): JobOutcome | null {
-  if (status === null || status === undefined) return null;
-  const outcome = OPERATION_OUTCOMES[String(status)];
-  if (!outcome)
-    throw new Error(`The operation status ${String(status)} is unknown.`);
-  return outcome;
-}
-
-/** A stored text value, or null for a column that holds no value. */
-function textOrNull(value: unknown): string | null {
-  return typeof value === 'string' ? value : null;
-}
 
 /** Parse an upload query. A refused query names its first issue, as the export route does. */
 export function deviceImportUploadInput(
@@ -382,8 +270,16 @@ function sourceOf(
   return parsed.data;
 }
 
+/** The apply job pointer of an executed plan (slice 9c, `cc.read_import_job`). */
+const readImportApplyJobSchema = z.object({
+  jobId: z.uuid(),
+  displayId: z.string().min(1),
+  targetCount: z.number().int().min(0),
+});
+export type ImportApplyPointer = z.infer<typeof readImportApplyJobSchema>;
+
 /** The stored facts of one new-model import job as `cc.read_import_job` answers them. */
-const readImportJobSchema = z.object({
+export const readImportJobSchema = z.object({
   jobId: z.uuid(),
   displayId: z.string(),
   visible: z.literal(true),
@@ -406,8 +302,10 @@ const readImportJobSchema = z.object({
       changedAt: z.unknown(),
     })
     .nullable(),
+  /** The apply job of an executed plan, or null before Execute. */
+  applyJob: readImportApplyJobSchema.nullable().optional(),
 });
-type StoredImportJob = z.infer<typeof readImportJobSchema>;
+export type StoredImportJob = z.infer<typeof readImportJobSchema>;
 
 /** One rejection reason of the parse or compare pass. */
 const rejectionReasonSchema = z.object({
@@ -418,7 +316,7 @@ const rejectionReasonSchema = z.object({
 type RejectionReasonValue = z.infer<typeof rejectionReasonSchema>;
 
 /** One change line of a compared row, as `validateRows` writes it. */
-const changeLineSchema = z.object({
+export const changeLineSchema = z.object({
   changeType: z.enum(['field', 'status']),
   field: deviceUpdateFieldSchema.optional(),
   mode: z.enum(['replace', 'clear', 'move']).optional(),
@@ -427,7 +325,7 @@ const changeLineSchema = z.object({
   currentValue: z.string().nullable(),
   newValue: z.string().nullable(),
 });
-type ChangeLineValue = z.infer<typeof changeLineSchema>;
+export type ChangeLineValue = z.infer<typeof changeLineSchema>;
 
 /** The parse-pass counts of `readSource`; the rows stream in its record file (review R10). */
 const sourceEntrySchema = z.object({
@@ -483,16 +381,378 @@ const validateFailureSchema = z.object({
 });
 
 /** One batchResults file of `validateRows`. */
-const validateBatchSchema = z.object({
+export const validateBatchSchema = z.object({
   success: z.array(z.record(z.string(), validateSuccessSchema)),
   failure: z.array(z.record(z.string(), validateFailureSchema)),
 });
+export type ValidateBatchValue = z.infer<typeof validateBatchSchema>;
 
 /** The `validateRows` step index: one proposed change-line count per batch (slice 9b, G19). */
 const proposedIndexSchema = z.strictObject({
   version: z.literal(1),
   proposedLines: z.array(z.number().int().min(0)),
 });
+
+/** The CHG jobConfig that Execute writes (slice 9c Rulings 3 and 4). */
+const applyConfigSchema = z.object({
+  batchSize: z.number().int().min(1),
+  options: z.object({
+    notRun: z
+      .record(z.string(), z.record(z.string(), deviceImportNotRunReasonSchema))
+      .optional(),
+  }),
+  data: z.object({
+    devices: z.array(z.record(z.string(), z.unknown())),
+  }),
+});
+
+/** One batchResults file of `verifyApiData` of the CHG job. */
+const verifyBatchSchema = z.object({
+  success: z.array(z.record(z.string(), z.unknown())),
+  failure: z.array(z.record(z.string(), z.record(z.string(), z.unknown()))),
+});
+type VerifyEntry = { ok: true } | { ok: false; value: Record<string, unknown> };
+
+/** The not-run reasons that answer the `excluded` count of the Execute answer. */
+const STATUS_EXCLUSION_REASONS: ReadonlySet<DeviceImportNotRunReason> = new Set(
+  [
+    'status-unknown',
+    'device-deprovisioned',
+    'device-active',
+    'device-disabled',
+  ],
+);
+
+/** The facts of one executed plan that the report and the detail derive from its CHG files. */
+export interface ImportApplyFacts {
+  readonly applyJobId: string;
+  readonly applyDisplayId: string;
+  readonly batchSize: number;
+  readonly operationNumbers: ReadonlyMap<string, number>;
+  readonly notRun: ReadonlyMap<
+    string,
+    ReadonlyMap<string, DeviceImportNotRunReason>
+  >;
+  readonly executionId: string | null;
+  readonly executionStatus: string | null;
+}
+
+/** The report facts of one proposed change after Execute. */
+export interface ApplyChangeState {
+  readonly notRun: DeviceImportNotRun | null;
+  readonly jobDisplayId: string | null;
+  readonly operationNumber: number | null;
+  readonly outcome: JobOutcome | null;
+}
+
+/** One failed proposed change of the failed view after Execute. */
+interface FailedChange {
+  row: number;
+  deviceId: string;
+  line: ChangeLineValue;
+  state: ApplyChangeState & { outcome: JobOutcome };
+}
+
+/** The counts of one executed plan by the outcome of the change. */
+export interface ImportExecutionCounts {
+  succeeded: number;
+  failed: number;
+  unknown: number;
+  skipped: number;
+  expired: number;
+  cancelled: number;
+  pending: number;
+  notRun: number;
+}
+
+/** The service-unavailable fault of one job store read or write. */
+export function storeFaultOf(error: unknown): ServiceUnavailableException {
+  if (error instanceof ServiceUnavailableException) return error;
+  return new ServiceUnavailableException(
+    { reason: 'job-store-unavailable' },
+    { cause: error },
+  );
+}
+
+/** The CHG jobConfig of one apply job: its batch size, item order, and not-run changes. */
+async function readApplyConfig(
+  files: Pick<JobFileStore, 'readJson'>,
+  applyJobId: string,
+): Promise<{
+  batchSize: number;
+  operationNumbers: Map<string, number>;
+  notRun: Map<string, Map<string, DeviceImportNotRunReason>>;
+}> {
+  let document: unknown;
+  try {
+    document = await files.readJson(
+      jobConfigPath(applyJobId),
+      maximumJobConfigBytes,
+    );
+  } catch (error) {
+    throw storeFaultOf(error);
+  }
+  const parsed = applyConfigSchema.safeParse(document);
+  if (!parsed.success) throw storeFaultOf(parsed.error);
+  const operationNumbers = new Map<string, number>();
+  parsed.data.data.devices.forEach((item, index) => {
+    const keys = Object.keys(item);
+    if (keys.length !== 1)
+      throw storeFaultOf(new Error('The apply job item names no one device.'));
+    operationNumbers.set(keys[0] as string, index + 1);
+  });
+  const notRun = new Map<string, Map<string, DeviceImportNotRunReason>>();
+  for (const [deviceId, changes] of Object.entries(
+    parsed.data.options.notRun ?? {},
+  ))
+    notRun.set(deviceId, new Map(Object.entries(changes)));
+  return { batchSize: parsed.data.batchSize, operationNumbers, notRun };
+}
+
+/**
+ * Load the report facts of one executed plan: the CHG jobConfig and the latest execution of the
+ * CHG job. The jobConfig holds the operation numbers, the not-run changes, and the batch size; the
+ * execution status decides whether a missing verify entry is `pending` or `skipped`.
+ */
+export async function loadImportApplyFacts(
+  source: QueryClient,
+  files: Pick<JobFileStore, 'readJson'>,
+  apply: { jobId: string; displayId: string },
+): Promise<ImportApplyFacts> {
+  const config = await readApplyConfig(files, apply.jobId);
+  const row = (
+    await source.query(
+      'SELECT execution_id,status FROM cc.job_executions WHERE job_id=$1 ORDER BY number DESC LIMIT 1',
+      [apply.jobId],
+    )
+  ).rows[0];
+  return {
+    applyJobId: apply.jobId,
+    applyDisplayId: apply.displayId,
+    batchSize: config.batchSize,
+    operationNumbers: config.operationNumbers,
+    notRun: config.notRun,
+    executionId: row === undefined ? null : String(row['execution_id']),
+    executionStatus: row === undefined ? null : String(row['status']),
+  };
+}
+
+/** The conflicts and excluded changes of one `options.notRun`, as the Execute answer counts them. */
+export function importNotRunCounts(
+  notRun: ReadonlyMap<string, ReadonlyMap<string, DeviceImportNotRunReason>>,
+): { conflicts: number; excluded: number } {
+  let conflicts = 0;
+  let excluded = 0;
+  for (const changes of notRun.values())
+    for (const reason of changes.values()) {
+      if (reason === 'changed-after-validation') conflicts += 1;
+      else if (STATUS_EXCLUSION_REASONS.has(reason)) excluded += 1;
+    }
+  return { conflicts, excluded };
+}
+
+/** One batchResults file of `validateRows`, or null when the batch wrote none. */
+export async function readImportValidationBatch(
+  files: Pick<JobFileStore, 'readJson'>,
+  jobId: string,
+  executionId: string,
+  batch: number,
+): Promise<ValidateBatchValue | null> {
+  let document: unknown;
+  try {
+    document = await files.readJson(
+      batchResultsPath(jobId, executionId, 'validateRows', batch),
+      MAXIMUM_JOB_RESULTS_BYTES,
+    );
+  } catch (error) {
+    if (error instanceof JobFileNotFoundError) return null;
+    throw storeFaultOf(error);
+  }
+  const parsed = validateBatchSchema.safeParse(document);
+  if (!parsed.success) throw storeFaultOf(parsed.error);
+  return parsed.data;
+}
+
+/** The `validateRows` step index: one proposed change-line count per batch (slice 9b, G19). */
+export async function readProposedLineCounts(
+  files: Pick<JobFileStore, 'readJson'>,
+  jobId: string,
+  executionId: string,
+): Promise<number[]> {
+  let document: unknown;
+  try {
+    document = await files.readJson(
+      stepIndexPath(jobId, executionId, 'validateRows'),
+      MAXIMUM_JOB_RESULTS_BYTES,
+    );
+  } catch (error) {
+    throw storeFaultOf(error);
+  }
+  const parsed = proposedIndexSchema.safeParse(document);
+  if (!parsed.success) throw storeFaultOf(parsed.error);
+  return parsed.data.proposedLines;
+}
+
+/** Every proposed change line of one validation execution, in source row and line order. */
+export async function* importProposedLines(
+  files: Pick<JobFileStore, 'readJson'>,
+  jobId: string,
+  executionId: string,
+): AsyncGenerator<{ row: number; deviceId: string; line: ChangeLineValue }> {
+  for (let batch = 0; ; batch += 1) {
+    const document = await readImportValidationBatch(
+      files,
+      jobId,
+      executionId,
+      batch,
+    );
+    if (document === null) return;
+    for (const item of document.success)
+      for (const [deviceId, value] of Object.entries(item))
+        for (const line of value.lines)
+          yield { row: value.row, deviceId, line };
+  }
+}
+
+/** The verify entries of one CHG batch, read once per report request. */
+async function verifyEntriesOf(
+  files: Pick<JobFileStore, 'readJson'>,
+  facts: ImportApplyFacts,
+  cache: Map<number, Map<string, VerifyEntry> | null>,
+  batch: number,
+): Promise<Map<string, VerifyEntry> | null> {
+  if (cache.has(batch)) return cache.get(batch) ?? null;
+  if (facts.executionId === null) {
+    cache.set(batch, null);
+    return null;
+  }
+  let document: unknown;
+  try {
+    document = await files.readJson(
+      batchResultsPath(
+        facts.applyJobId,
+        facts.executionId,
+        'verifyApiData',
+        batch,
+      ),
+      MAXIMUM_JOB_RESULTS_BYTES,
+    );
+  } catch (error) {
+    if (error instanceof JobFileNotFoundError) {
+      cache.set(batch, null);
+      return null;
+    }
+    throw storeFaultOf(error);
+  }
+  const parsed = verifyBatchSchema.safeParse(document);
+  if (!parsed.success) throw storeFaultOf(parsed.error);
+  const entries = new Map<string, VerifyEntry>();
+  for (const item of parsed.data.success)
+    for (const deviceId of Object.keys(item))
+      entries.set(deviceId, { ok: true });
+  for (const item of parsed.data.failure)
+    for (const [deviceId, value] of Object.entries(item))
+      entries.set(deviceId, { ok: false, value });
+  cache.set(batch, entries);
+  return entries;
+}
+
+/** The outcome of one change from the verify entry of its batch (scope item 7). */
+function verifiedOutcome(
+  entry: VerifyEntry | undefined,
+  changeType: 'field' | 'status',
+  finished: boolean,
+): JobOutcome {
+  if (entry === undefined) return finished ? 'skipped' : 'pending';
+  if (entry.ok) return 'succeeded';
+  const parts = entry.value['parts'];
+  const code =
+    typeof parts === 'object' && parts !== null && !Array.isArray(parts)
+      ? (parts as Record<string, unknown>)[
+          changeType === 'field' ? 'fields' : 'status'
+        ]
+      : undefined;
+  if (code === 'succeeded' || code === 'unknown' || code === 'cancelled')
+    return code;
+  return 'failed';
+}
+
+/** One proposed change after Execute: its not-run reason or its CHG outcome. */
+async function applyChangeOutcome(
+  files: Pick<JobFileStore, 'readJson'>,
+  facts: ImportApplyFacts,
+  cache: Map<number, Map<string, VerifyEntry> | null>,
+  deviceId: string,
+  line: ChangeLineValue,
+): Promise<ApplyChangeState> {
+  const key = line.changeType === 'field' ? (line.field ?? '') : 'status';
+  const reason = facts.notRun.get(deviceId)?.get(key);
+  if (reason !== undefined)
+    return {
+      notRun: { reason, text: DEVICE_IMPORT_NOT_RUN_TEXTS[reason] },
+      jobDisplayId: null,
+      operationNumber: null,
+      outcome: null,
+    };
+  const operationNumber = facts.operationNumbers.get(deviceId);
+  if (operationNumber === undefined)
+    throw storeFaultOf(
+      new Error('The CHG jobConfig holds no item for one proposed device.'),
+    );
+  const batch = Math.floor((operationNumber - 1) / facts.batchSize);
+  const entries = await verifyEntriesOf(files, facts, cache, batch);
+  const finished =
+    facts.executionStatus !== null &&
+    TERMINAL_EXECUTION_STATUSES.has(facts.executionStatus);
+  return {
+    notRun: null,
+    jobDisplayId: facts.applyDisplayId,
+    operationNumber,
+    outcome: verifiedOutcome(entries?.get(deviceId), line.changeType, finished),
+  };
+}
+
+/**
+ * The execution counts of one executed new-model plan (slice 9c scope item 8). Every proposed
+ * change counts once: a left-out change counts as `notRun` only, and every other change counts by
+ * the outcome of the report rule.
+ */
+export async function importApplyExecutionCounts(
+  source: QueryClient,
+  files: Pick<JobFileStore, 'readJson'>,
+  impJobId: string,
+  impExecutionId: string,
+  apply: { jobId: string; displayId: string },
+): Promise<ImportExecutionCounts> {
+  const facts = await loadImportApplyFacts(source, files, apply);
+  const counts: ImportExecutionCounts = {
+    succeeded: 0,
+    failed: 0,
+    unknown: 0,
+    skipped: 0,
+    expired: 0,
+    cancelled: 0,
+    pending: 0,
+    notRun: 0,
+  };
+  const cache = new Map<number, Map<string, VerifyEntry> | null>();
+  for await (const change of importProposedLines(
+    files,
+    impJobId,
+    impExecutionId,
+  )) {
+    const state = await applyChangeOutcome(
+      files,
+      facts,
+      cache,
+      change.deviceId,
+      change.line,
+    );
+    if (state.notRun !== null) counts.notRun += 1;
+    else if (state.outcome !== null) counts[state.outcome] += 1;
+  }
+  return counts;
+}
 
 /** One compared change line, as the report schema shows it. */
 function changeOfLine(line: ChangeLineValue): DeviceImportChange {
@@ -544,31 +804,6 @@ function changeLineCount(summary: DeviceImportChangeSummary): number {
     summary.reenable +
     summary.deprovision.reduce((sum, entry) => sum + entry.devices, 0)
   );
-}
-
-/** One proposed change of a report line (design section 1). */
-function changeOf(row: Record<string, unknown>): DeviceImportChange {
-  const currentValue = textOrNull(row['current_value']);
-  const newValue = textOrNull(row['new_value']);
-  if (row['change_type'] === 'field')
-    return {
-      type: 'field',
-      field: row['field'] as DeviceUpdateField,
-      operation: row['mode'] as 'replace' | 'clear' | 'move',
-      currentValue,
-      newValue,
-    };
-  const reason = row['deprovision_reason'];
-  return {
-    type: 'status',
-    action: row['status_action'] as DeviceStatusAction,
-    reason:
-      reason === null || reason === undefined
-        ? null
-        : deprovisionReasonSchema.parse(reason),
-    currentValue,
-    newValue,
-  };
 }
 
 /**
@@ -640,7 +875,6 @@ export class DeviceImports {
   private readonly files: ImportFiles;
   private readonly start: ImportsStart;
   private readonly drive: ImportsDrive;
-  private readonly reportReads: DeviceImportReportReads;
   private readonly clock: () => number;
 
   constructor(
@@ -648,14 +882,12 @@ export class DeviceImports {
     files: ImportFiles,
     start: ImportsStart,
     drive: ImportsDrive,
-    reportReads: DeviceImportReportReads,
     clock: () => number = () => Date.now(),
   ) {
     this.database = database;
     this.files = files;
     this.start = start;
     this.drive = drive;
-    this.reportReads = reportReads;
     this.clock = clock;
   }
 
@@ -677,14 +909,8 @@ export class DeviceImports {
     );
   }
 
-  /**
-   * Resolve the named job of the connected customer that the caller may see. Another customer's
-   * display ID, an invisible job, and a display ID of another kind all read as a missing job.
-   */
-  /**
-   * The row of one visible job in the job execution pattern (040). The type tells the new-model
-   * path from the old one, and `config_path` names the jobConfig of a new-model job.
-   */
+  /** The row of one visible job in the job execution pattern (040). The type tells a new-model
+   * validation job from any other import row. */
   private async jobHeader(
     session: SessionResponse,
     current: DeviceSyncState,
@@ -703,34 +929,6 @@ export class DeviceImports {
     if (!row || row['visible'] === false)
       throw new NotFoundException({ reason: 'job-not-found' });
     return row;
-  }
-
-  /** The old-model detail row of one visible import job. */
-  private async namedJob(
-    session: SessionResponse,
-    current: DeviceSyncState,
-    displayId: string,
-  ): Promise<Record<string, unknown>> {
-    if (!importDisplayId.test(displayId))
-      throw new NotFoundException({ reason: 'job-not-found' });
-    const row = (
-      await this.database.connection.query(jobSql, [
-        session.identity.id,
-        session.identity.permissionVersion,
-        current.customerId,
-        displayId,
-      ])
-    ).rows[0];
-    if (!row || row['visible'] !== true)
-      throw new NotFoundException({ reason: 'job-not-found' });
-    return row;
-  }
-
-  /** A job holds a report only in a final state with one (design section 6). */
-  private requireReport(row: Record<string, unknown>): void {
-    const status = String(row['status']);
-    if (!REPORT_STATUSES.includes(status))
-      throw new ConflictException({ reason: 'report-not-ready', status });
   }
 
   /** The jobConfig options of one new-model job. */
@@ -758,11 +956,7 @@ export class DeviceImports {
 
   /** Map a job file read fault to the 503 of the routes. */
   private storeFault(error: unknown): ServiceUnavailableException {
-    if (error instanceof ServiceUnavailableException) return error;
-    return new ServiceUnavailableException(
-      { reason: 'job-store-unavailable' },
-      { cause: error },
-    );
+    return storeFaultOf(error);
   }
 
   /** The stored facts of one new-model validation job, with the visibility check. */
@@ -942,18 +1136,7 @@ export class DeviceImports {
     jobId: string,
     executionId: string,
   ): Promise<number[]> {
-    let document: unknown;
-    try {
-      document = await this.files.readJson(
-        stepIndexPath(jobId, executionId, 'validateRows'),
-        MAXIMUM_JOB_RESULTS_BYTES,
-      );
-    } catch (error) {
-      throw this.storeFault(error);
-    }
-    const parsed = proposedIndexSchema.safeParse(document);
-    if (!parsed.success) throw this.storeFault(parsed.error);
-    return parsed.data.proposedLines;
+    return await readProposedLineCounts(this.files, jobId, executionId);
   }
 
   /** One batchResults file of `validateRows`, or null when the batch wrote none. */
@@ -961,20 +1144,13 @@ export class DeviceImports {
     jobId: string,
     executionId: string,
     batch: number,
-  ): Promise<z.infer<typeof validateBatchSchema> | null> {
-    let document: unknown;
-    try {
-      document = await this.files.readJson(
-        batchResultsPath(jobId, executionId, 'validateRows', batch),
-        MAXIMUM_JOB_RESULTS_BYTES,
-      );
-    } catch (error) {
-      if (error instanceof JobFileNotFoundError) return null;
-      throw this.storeFault(error);
-    }
-    const parsed = validateBatchSchema.safeParse(document);
-    if (!parsed.success) throw this.storeFault(parsed.error);
-    return parsed.data;
+  ): Promise<ValidateBatchValue | null> {
+    return await readImportValidationBatch(
+      this.files,
+      jobId,
+      executionId,
+      batch,
+    );
   }
 
   /** The mode and the stored upload path of one new-model job. */
@@ -1134,8 +1310,9 @@ export class DeviceImports {
 
   /**
    * Revalidate the stored file of a named job (state 19). A new-model job points the new
-   * jobConfig at the old source path; its file stays where the first job wrote it. A job of the
-   * old model, or a new-model job without its upload, answers 410 `source-expired`.
+   * jobConfig at the old source path; its file stays where the first job wrote it. A typeless
+   * import job answers 404 `job-not-found`. A new-model job without its upload answers 410
+   * `source-expired`.
    */
   async revalidate(
     session: SessionResponse,
@@ -1145,7 +1322,7 @@ export class DeviceImports {
   ): Promise<DeviceImportReceipt> {
     const job = await this.jobHeader(session, current, displayId);
     if (String(job['type']) !== IMPORT_JOB_TYPE)
-      throw new GoneException({ reason: 'source-expired' });
+      throw new NotFoundException({ reason: 'job-not-found' });
     const jobId = String(job['job_id']);
     const options = await this.optionsOf(jobId);
     const stored = sourceOf(options);
@@ -1301,69 +1478,9 @@ export class DeviceImports {
     query: DeviceImportReportQuery,
   ): Promise<DeviceImportReport> {
     const header = await this.jobHeader(session, current, displayId);
-    if (String(header['type']) === IMPORT_JOB_TYPE)
-      return await this.newReport(session, current, displayId, query);
-    const job = await this.namedJob(session, current, displayId);
-    this.requireReport(job);
-    const jobId = String(job['job_id']);
-    const counts: DeviceImportCounts = deviceImportCountsSchema.parse({
-      rows: Number(job['rows_read']),
-      unchanged: Number(job['unchanged']),
-      noChangeNeeded: Number(job['no_change_needed']),
-      proposed: Number(job['proposed']),
-      rejected: Number(job['rejected']),
-    });
-    const refresh = {
-      staleDevicesRead: Number(job['stale_devices_read']),
-      oldestObservedAt: measuredAt(job['oldest_observed_at']),
-    };
-    // A pipeline import takes the proposed and failed views from the detail table (card B9b
-    // item 4). The other views, the counts, and the plan keep today's statements.
-    if (
-      (query.view === 'proposed' || query.view === 'failed') &&
-      (await this.pipelineImport(jobId))
-    ) {
-      const table = await this.reportReads.importReport(
-        session,
-        current.customerId,
-        displayId,
-        query.page,
-      );
-      const lines = query.view === 'proposed' ? table.changes : table.failed;
-      return deviceImportReportSchema.parse({
-        jobId,
-        displayId,
-        view: query.view,
-        page: lines.page,
-        pageCount: lines.pageCount,
-        counts,
-        refresh,
-        changes: await this.changeSummary(jobId),
-        lines: lines.lines,
-        total: lines.total,
-        plan: this.plan(job),
-      });
-    }
-    const total = await this.viewTotal(jobId, query.view);
-    const pageCount = Math.max(
-      1,
-      Math.ceil(total / DEVICE_IMPORT_REPORT_PAGE_SIZE),
-    );
-    // A page past the last page answers the last page (ruling 2).
-    const page = Math.min(query.page, pageCount - 1);
-    return deviceImportReportSchema.parse({
-      jobId,
-      displayId,
-      view: query.view,
-      page,
-      pageCount,
-      counts,
-      refresh,
-      changes: await this.changeSummary(jobId),
-      lines: await this.viewLines(current.customerId, jobId, query.view, page),
-      total,
-      plan: this.plan(job),
-    });
+    if (String(header['type']) !== IMPORT_JOB_TYPE)
+      throw new NotFoundException({ reason: 'job-not-found' });
+    return await this.newReport(session, current, displayId, query);
   }
 
   /** The report of one new-model validation job, from its results and step files. */
@@ -1376,6 +1493,10 @@ export class DeviceImports {
     const job = await this.readImportJob(session, current, displayId);
     const { status, executionId } = this.newReportStatus(job);
     const outputs = await this.outputsOf(job.jobId, executionId, status);
+    const applyFacts =
+      job.plan?.state === 'executed' && job.applyJob != null
+        ? await this.applyFactsOf(job.applyJob)
+        : null;
     const sourceEntry =
       query.view === 'rejected' || query.view === 'warnings'
         ? await this.sourceEntryOf(job.jobId, executionId)
@@ -1386,6 +1507,15 @@ export class DeviceImports {
       rejected: 0,
       warnings: outputs.warnings,
     };
+    let failedChanges: FailedChange[] | null = null;
+    if (query.view === 'failed' && applyFacts !== null) {
+      failedChanges = await this.newFailedChanges(
+        job.jobId,
+        executionId,
+        applyFacts,
+      );
+      totals.failed = failedChanges.length;
+    }
     if (query.view === 'rejected' && sourceEntry !== null)
       totals.rejected = await this.rejectionTotal(
         job.jobId,
@@ -1407,6 +1537,7 @@ export class DeviceImports {
           job.jobId,
           executionId,
           offset,
+          applyFacts,
         );
         break;
       case 'rejected':
@@ -1426,7 +1557,16 @@ export class DeviceImports {
         );
         break;
       case 'failed':
-        lines = [];
+        lines =
+          failedChanges === null
+            ? []
+            : await this.failedLinesOf(
+                current.customerId,
+                failedChanges.slice(
+                  offset,
+                  offset + DEVICE_IMPORT_REPORT_PAGE_SIZE,
+                ),
+              );
         break;
       default:
         throw new Error(`The report view ${String(query.view)} is unknown.`);
@@ -1445,6 +1585,102 @@ export class DeviceImports {
       plan:
         outputs.counts.proposed > 0 ? this.storedImportPlan(job.plan) : null,
     });
+  }
+
+  /** The CHG facts of one executed plan, from its jobConfig and latest execution. */
+  private async applyFactsOf(
+    apply: ImportApplyPointer,
+  ): Promise<ImportApplyFacts> {
+    try {
+      return await loadImportApplyFacts(this.database.connection, this.files, {
+        jobId: apply.jobId,
+        displayId: apply.displayId,
+      });
+    } catch (error) {
+      throw this.storeFault(error);
+    }
+  }
+
+  /** The report fact of one proposed change after Execute. */
+  private async changeStateOf(
+    facts: ImportApplyFacts,
+    cache: Map<number, Map<string, VerifyEntry> | null>,
+    deviceId: string,
+    line: ChangeLineValue,
+  ): Promise<ApplyChangeState> {
+    try {
+      return await applyChangeOutcome(this.files, facts, cache, deviceId, line);
+    } catch (error) {
+      throw this.storeFault(error);
+    }
+  }
+
+  /** Every proposed change of the failed view, in source row and line order. */
+  private async newFailedChanges(
+    jobId: string,
+    executionId: string,
+    facts: ImportApplyFacts,
+  ): Promise<FailedChange[]> {
+    const cache = new Map<number, Map<string, VerifyEntry> | null>();
+    const failures: FailedChange[] = [];
+    try {
+      for await (const entry of importProposedLines(
+        this.files,
+        jobId,
+        executionId,
+      )) {
+        const state = await applyChangeOutcome(
+          this.files,
+          facts,
+          cache,
+          entry.deviceId,
+          entry.line,
+        );
+        const outcome = state.outcome;
+        if (outcome !== null && DEVICE_IMPORT_FAILED_OUTCOMES.includes(outcome))
+          failures.push({
+            row: entry.row,
+            deviceId: entry.deviceId,
+            line: entry.line,
+            state: {
+              notRun: state.notRun,
+              jobDisplayId: state.jobDisplayId,
+              operationNumber: state.operationNumber,
+              outcome,
+            },
+          });
+      }
+    } catch (error) {
+      throw this.storeFault(error);
+    }
+    return failures;
+  }
+
+  /** One page of the failed view, from its already selected failures. */
+  private async failedLinesOf(
+    customerId: string,
+    changes: readonly FailedChange[],
+  ): Promise<DeviceImportReportLine[]> {
+    if (changes.length === 0) return [];
+    const serials = await this.serialNumbersOf(
+      customerId,
+      changes.map((entry) => entry.deviceId),
+    );
+    return changes.map((entry) =>
+      deviceImportReportLineSchema.parse({
+        row: entry.row,
+        deviceId: entry.deviceId,
+        serialNumber: serials.get(entry.deviceId) ?? null,
+        change: changeOfLine(entry.line),
+        column: null,
+        submittedValue: null,
+        reason: null,
+        notRun: entry.state.notRun,
+        jobDisplayId: entry.state.jobDisplayId,
+        operationNumber: entry.state.operationNumber,
+        outcome: entry.state.outcome,
+      }),
+    );
   }
 
   /** The stored plan of one new-model job in the wire shape. */
@@ -1474,6 +1710,7 @@ export class DeviceImports {
     jobId: string,
     executionId: string,
     offset: number,
+    applyFacts: ImportApplyFacts | null = null,
   ): Promise<DeviceImportReportLine[]> {
     const counts = await this.proposedLineCounts(jobId, executionId);
     // The index names the line count of every batch, so a page reads its own batches only.
@@ -1516,8 +1753,27 @@ export class DeviceImports {
       customerId,
       picked.map((entry) => entry.deviceId),
     );
-    return picked.map((entry) =>
-      deviceImportReportLineSchema.parse({
+    const cache = new Map<number, Map<string, VerifyEntry> | null>();
+    const states: ApplyChangeState[] = [];
+    for (const entry of picked)
+      states.push(
+        applyFacts === null
+          ? {
+              notRun: null,
+              jobDisplayId: null,
+              operationNumber: null,
+              outcome: null,
+            }
+          : await this.changeStateOf(
+              applyFacts,
+              cache,
+              entry.deviceId,
+              entry.line,
+            ),
+      );
+    return picked.map((entry, index) => {
+      const state = states[index] as ApplyChangeState;
+      return deviceImportReportLineSchema.parse({
         row: entry.row,
         deviceId: entry.deviceId,
         serialNumber: serials.get(entry.deviceId) ?? null,
@@ -1525,12 +1781,12 @@ export class DeviceImports {
         column: null,
         submittedValue: null,
         reason: null,
-        notRun: null,
-        jobDisplayId: null,
-        operationNumber: null,
-        outcome: null,
-      }),
-    );
+        notRun: state.notRun,
+        jobDisplayId: state.jobDisplayId,
+        operationNumber: state.operationNumber,
+        outcome: state.outcome,
+      });
+    });
   }
 
   /** The validateRows failure entries in source-row order. */
@@ -1788,205 +2044,6 @@ export class DeviceImports {
     );
   }
 
-  /** True when one import links a job that runs through the batch pipeline. */
-  private async pipelineImport(jobId: string): Promise<boolean> {
-    const row = (
-      await this.database.connection.query(pipelineImportSql, [jobId])
-    ).rows[0];
-    return row?.['pipeline'] === true;
-  }
-
-  /** The field changes and each status action of the plan, as state 13 shows them. */
-  private async changeSummary(
-    jobId: string,
-  ): Promise<DeviceImportChangeSummary> {
-    const row = (
-      await this.database.connection.query(changeSummarySql, [jobId])
-    ).rows[0];
-    return deviceImportChangeSummarySchema.parse({
-      fieldChanges: Number(row?.['field_changes'] ?? 0),
-      fieldChangeDevices: Number(row?.['field_change_devices'] ?? 0),
-      disable: Number(row?.['disable'] ?? 0),
-      reenable: Number(row?.['reenable'] ?? 0),
-      deprovision: row?.['deprovision'] ?? [],
-    });
-  }
-
-  /** The plan facts of the job, with `expired` derived from the expiry (design section 1). */
-  private plan(row: Record<string, unknown>): JobImportPlan | null {
-    if (typeof row['plan_id'] !== 'string') return null;
-    const expiresAt = measuredAt(row['plan_expires_at']);
-    if (expiresAt === null) return null;
-    const changedBy =
-      typeof row['plan_changed_by_id'] === 'string'
-        ? {
-            id: row['plan_changed_by_id'],
-            displayName: String(row['plan_changed_by_name']),
-          }
-        : null;
-    return wirePlan(
-      row['plan_id'],
-      row['plan_revision'],
-      row['plan_state'],
-      expiresAt,
-      changedBy,
-      measuredAt(row['plan_changed_at']),
-      this.clock(),
-    );
-  }
-
-  /** The lines of one view. The failed view lists only the outcomes of its constant. */
-  private async viewTotal(
-    jobId: string,
-    view: DeviceImportReportView,
-  ): Promise<number> {
-    const count = async (
-      text: string,
-      values: unknown[] = [jobId],
-    ): Promise<number> =>
-      Number(
-        (await this.database.connection.query(text, values)).rows[0]?.[
-          'total'
-        ] ?? 0,
-      );
-    switch (view) {
-      case 'proposed':
-        return count(
-          'SELECT count(*)::integer AS total FROM cc.device_import_changes WHERE job_id=$1',
-        );
-      case 'failed':
-        // An import that does not run through the pipeline links no job, so it holds no failed
-        // outcome (card B10a item 5).
-        return 0;
-      case 'rejected':
-        return count(
-          'SELECT count(*)::integer AS total FROM cc.device_import_rejections WHERE job_id=$1',
-        );
-      case 'warnings':
-        return count(
-          'SELECT count(*)::integer AS total FROM cc.device_import_warnings WHERE job_id=$1',
-        );
-      default:
-        throw new Error(`The report view ${String(view)} is unknown.`);
-    }
-  }
-
-  /** The lines of one view and page, ten at most (ruling 2). */
-  private async viewLines(
-    customerId: string,
-    jobId: string,
-    view: DeviceImportReportView,
-    page: number,
-  ): Promise<DeviceImportReportLine[]> {
-    const offset = page * DEVICE_IMPORT_REPORT_PAGE_SIZE;
-    const rows = async (text: string, values: unknown[]) =>
-      (await this.database.connection.query(text, values)).rows;
-    switch (view) {
-      case 'proposed':
-        return (
-          await rows(changeLineSql, [
-            customerId,
-            jobId,
-            DEVICE_IMPORT_REPORT_PAGE_SIZE,
-            offset,
-          ])
-        ).map((row) => this.changeLine(row));
-      case 'failed':
-        return (
-          await rows(failedLineSql, [
-            customerId,
-            jobId,
-            DEVICE_IMPORT_REPORT_PAGE_SIZE,
-            offset,
-          ])
-        ).map((row) => this.changeLine(row));
-      case 'rejected':
-        return (
-          await rows(rejectedLineSql, [
-            jobId,
-            DEVICE_IMPORT_REPORT_PAGE_SIZE,
-            offset,
-          ])
-        ).map((row) =>
-          deviceImportReportLineSchema.parse({
-            row: Number(row['source_row']),
-            deviceId: row['device_id'] ?? null,
-            serialNumber:
-              typeof row['serial_number'] === 'string'
-                ? deviceEditUnescapeCell(row['serial_number'])
-                : null,
-            change: null,
-            column: row['column_name'] ?? null,
-            submittedValue: row['submitted_value'] ?? null,
-            reason: row['reason'],
-            notRun: null,
-            jobDisplayId: null,
-            operationNumber: null,
-            outcome: null,
-          }),
-        );
-      case 'warnings':
-        return (
-          await rows(warningLineSql, [
-            jobId,
-            DEVICE_IMPORT_REPORT_PAGE_SIZE,
-            offset,
-          ])
-        ).map((row) =>
-          deviceImportReportLineSchema.parse({
-            row:
-              row['source_row'] === null || row['source_row'] === undefined
-                ? null
-                : Number(row['source_row']),
-            deviceId: row['device_id'] ?? null,
-            serialNumber: null,
-            change: null,
-            column: null,
-            submittedValue: null,
-            reason: row['warning'],
-            notRun: null,
-            jobDisplayId: null,
-            operationNumber: null,
-            outcome: null,
-          }),
-        );
-      default:
-        throw new Error(`The report view ${String(view)} is unknown.`);
-    }
-  }
-
-  /** One proposed change line, with its job, operation, and outcome after Execute. */
-  private changeLine(row: Record<string, unknown>): DeviceImportReportLine {
-    const notRunReason = textOrNull(row['not_run_reason']);
-    const reason =
-      notRunReason === null
-        ? null
-        : deviceImportNotRunReasonSchema.parse(notRunReason);
-    return deviceImportReportLineSchema.parse({
-      row: Number(row['source_row']),
-      deviceId: row['device_id'],
-      serialNumber: row['serial_number'] ?? null,
-      change: changeOf(row),
-      column: null,
-      submittedValue: null,
-      reason: null,
-      notRun:
-        reason === null
-          ? null
-          : { reason, text: DEVICE_IMPORT_NOT_RUN_TEXTS[reason] },
-      jobDisplayId:
-        typeof row['linked_display_id'] === 'string'
-          ? row['linked_display_id']
-          : null,
-      operationNumber:
-        row['operation_number'] === null ||
-        row['operation_number'] === undefined
-          ? null
-          : Number(row['operation_number']),
-      outcome: operationOutcome(row['operation_status']),
-    });
-  }
-
   /**
    * The rejected rows as a CSV file (design section 1). The header takes the ten template columns,
    * then Row and Reason. One source row carries every reason of its row, and the file streams a
@@ -1998,19 +2055,13 @@ export class DeviceImports {
     displayId: string,
   ): Promise<DeviceImportRejectedFile> {
     const header = await this.jobHeader(session, current, displayId);
-    if (String(header['type']) === IMPORT_JOB_TYPE) {
-      const job = await this.readImportJob(session, current, displayId);
-      const { executionId } = this.newReportStatus(job);
-      return {
-        name: `device-import-${displayId}-rejected.csv`,
-        chunks: this.rejectedCsvNew(job.jobId, executionId),
-      };
-    }
-    const job = await this.namedJob(session, current, displayId);
-    this.requireReport(job);
+    if (String(header['type']) !== IMPORT_JOB_TYPE)
+      throw new NotFoundException({ reason: 'job-not-found' });
+    const job = await this.readImportJob(session, current, displayId);
+    const { executionId } = this.newReportStatus(job);
     return {
       name: `device-import-${displayId}-rejected.csv`,
-      chunks: this.rejectedCsv(String(job['job_id'])),
+      chunks: this.rejectedCsvNew(job.jobId, executionId),
     };
   }
 
@@ -2057,43 +2108,6 @@ export class DeviceImports {
     }
   }
 
-  private async *rejectedCsv(jobId: string): AsyncIterable<Buffer> {
-    const writer = createCsvWriter();
-    yield Buffer.from(writer.start());
-    yield Buffer.from(
-      writer.row([...DEVICE_EDIT_TEMPLATE_HEADERS, 'Row', 'Reason']),
-    );
-    for (let offset = 0; ; offset += REJECTED_FILE_PAGE) {
-      const rows = (
-        await this.database.connection.query(rejectedFileSql, [
-          jobId,
-          REJECTED_FILE_PAGE,
-          offset,
-        ])
-      ).rows;
-      for (const row of rows) {
-        const stored = Array.isArray(row['template_cells'])
-          ? row['template_cells']
-          : [];
-        const cells = stored
-          .slice(0, DEVICE_EDIT_TEMPLATE_HEADERS.length)
-          .map((cell) => deviceEditUnescapeCell(String(cell)));
-        while (cells.length < DEVICE_EDIT_TEMPLATE_HEADERS.length)
-          cells.push('');
-        // The download escapes every cell again, so a stored value that starts a formula stays
-        // text in a spreadsheet (design section 6.4). Every template column takes the same rule.
-        yield Buffer.from(
-          writer.row(
-            [...cells, String(row['source_row']), String(row['reasons'])].map(
-              (cell) => deviceEditEscapeCell(cell),
-            ),
-          ),
-        );
-      }
-      if (rows.length < REJECTED_FILE_PAGE) return;
-    }
-  }
-
   /**
    * The status permissions that the job recorded at submission (design section 6, step 1). Execute
    * rechecks each one before it locks the plan (design section 7, step 1). A display ID that names
@@ -2104,30 +2118,11 @@ export class DeviceImports {
     current: DeviceSyncState,
     displayId: string,
   ): Promise<DeviceStatusAction[]> {
-    let stored: unknown;
-    if (importDisplayId.test(displayId)) {
-      const old = (
-        await this.database.connection.query(jobSql, [
-          session.identity.id,
-          session.identity.permissionVersion,
-          current.customerId,
-          displayId,
-        ])
-      ).rows[0];
-      if (old) {
-        if (old['visible'] !== true)
-          throw new NotFoundException({ reason: 'job-not-found' });
-        stored = old['status_permissions'];
-      } else {
-        const header = await this.jobHeader(session, current, displayId);
-        if (String(header['type']) !== IMPORT_JOB_TYPE)
-          throw new NotFoundException({ reason: 'job-not-found' });
-        const options = await this.optionsOf(String(header['job_id']));
-        stored = options['statusPermissions'];
-      }
-    } else {
+    const header = await this.jobHeader(session, current, displayId);
+    if (String(header['type']) !== IMPORT_JOB_TYPE)
       throw new NotFoundException({ reason: 'job-not-found' });
-    }
+    const options = await this.optionsOf(String(header['job_id']));
+    const stored = options['statusPermissions'];
     if (!Array.isArray(stored)) return [];
     return DEVICE_IMPORT_STATUS_ACTIONS.filter((action) =>
       stored.includes(action),
@@ -2142,49 +2137,36 @@ export class DeviceImports {
     input: DeviceImportPlanCancelRequest,
   ): Promise<DeviceImportPlanCancelAnswer> {
     const header = await this.jobHeader(session, current, displayId);
-    let result: Record<string, unknown> | undefined;
-    if (String(header['type']) === IMPORT_JOB_TYPE) {
-      const job = await this.readImportJob(session, current, displayId);
-      let planId = input.planId;
-      const status = job.execution?.status;
-      if (
-        job.execution !== null &&
-        (status === 'completed' || status === 'completed-with-errors')
-      ) {
-        const outputs = await this.outputsOf(
-          job.jobId,
-          job.execution.executionId,
-          status,
-        );
-        // Ruling 4 and review R5: a validation with no proposed row has no plan. The SQL guard
-        // answers the no-plan conflict without a write; a non-matching ID keeps every authority
-        // check and the lock order of the function while it returns that conflict.
-        if (outputs.counts.proposed === 0)
-          planId = '00000000-0000-0000-0000-000000000000';
-      }
-      result = (
-        await this.database.connection.query(cancelImportPlanSql, [
-          session.identity.id,
-          session.identity.permissionVersion,
-          current.customerId,
-          header['job_id'],
-          planId,
-          input.planRevision,
-        ])
-      ).rows[0]?.['result'] as Record<string, unknown> | undefined;
-    } else {
-      const job = await this.namedJob(session, current, displayId);
-      result = (
-        await this.database.connection.query(cancelPlanSql, [
-          session.identity.id,
-          session.identity.permissionVersion,
-          current.customerId,
-          job['job_id'],
-          input.planId,
-          input.planRevision,
-        ])
-      ).rows[0]?.['result'] as Record<string, unknown> | undefined;
+    if (String(header['type']) !== IMPORT_JOB_TYPE)
+      throw new NotFoundException({ reason: 'job-not-found' });
+    const job = await this.readImportJob(session, current, displayId);
+    let planId = input.planId;
+    const status = job.execution?.status;
+    if (
+      job.execution !== null &&
+      (status === 'completed' || status === 'completed-with-errors')
+    ) {
+      const outputs = await this.outputsOf(
+        job.jobId,
+        job.execution.executionId,
+        status,
+      );
+      // Ruling 4 and review R5: a validation with no proposed row has no plan. The SQL guard
+      // answers the no-plan conflict without a write; a non-matching ID keeps every authority
+      // check and the lock order of the function while it returns that conflict.
+      if (outputs.counts.proposed === 0)
+        planId = '00000000-0000-0000-0000-000000000000';
     }
+    const result = (
+      await this.database.connection.query(cancelImportPlanSql, [
+        session.identity.id,
+        session.identity.permissionVersion,
+        current.customerId,
+        header['job_id'],
+        planId,
+        input.planRevision,
+      ])
+    ).rows[0]?.['result'] as Record<string, unknown> | undefined;
     if (!result)
       throw new Error('The plan cancel function returned no result.');
     return await this.cancelAnswer(result);

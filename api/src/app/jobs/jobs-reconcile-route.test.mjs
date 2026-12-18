@@ -106,31 +106,11 @@ const pipelineRow = (overrides = {}) => ({
 });
 
 /**
- * One value operation row of a `user-attribute-update` job (design card K24). A value operation is
- * one user, so `user_id` names the device column and `primary_email` the serial column.
+ * A database for one value Reconcile: the connected customer and the two header reads of the
+ * route switch and the service. The typed value reconcile reads no operation row (removal C,
+ * Ruling 4 and G1).
  */
-const valueRow = (overrides = {}) => ({
-  user_id: 'user-1',
-  primary_email: 'user-1@example.org',
-  org_unit_path: '/Schools/A',
-  outcome: 'unknown',
-  outcome_reason: null,
-  google_status: null,
-  google_reason: null,
-  verified_by: null,
-  updated_at: new Date('2026-10-21T12:00:00.000Z'),
-  ...overrides,
-});
-
-/**
- * A database for one value Reconcile: the connected customer, the header, the value operation row,
- * and the read-back claim.
- */
-function valueReconcileDatabase({
-  job = {},
-  row = {},
-  claim = 'claimed',
-} = {}) {
+function valueReconcileDatabase({ job = {} } = {}) {
   return database([
     ['cc.job_reader', [{ customer_id: CUSTOMER }]],
     [
@@ -145,14 +125,12 @@ function valueReconcileDatabase({
         }),
       ],
     ],
-    ['row_number() OVER (ORDER BY o.ordinal)', [valueRow(row)]],
-    ['claim_user_attribute_verification_one', [{ result: { outcome: claim } }]],
   ]);
 }
 
-const valueClaimCount = (db) =>
+const headerReadCount = (db) =>
   db.calls.filter(([text]) =>
-    text.includes('claim_user_attribute_verification_one'),
+    text.includes('p.display_name AS requested_by_name'),
   ).length;
 
 /**
@@ -223,11 +201,6 @@ let currentSession;
 let activeDb;
 /** The permission checks that the production authorization ran, and the audit rows it wrote. */
 let auditEvents;
-/** The reconcile flows that the production controller started. */
-let startedFlows;
-/** The pipeline reconcile calls of the current test, and the operation row they answer. */
-let pipelineReconcileCalls;
-let pipelineOperation;
 /** The execution reconcile calls of the current test, and the grants it passed. */
 let executionReconcileCalls;
 let executionGrants;
@@ -241,7 +214,6 @@ before(async () => {
     jobsServiceModule,
     authModule,
     authzModule,
-    orchestrationModule,
     routeSwitchModule,
     jobsModule,
   ] = await Promise.all([
@@ -251,7 +223,6 @@ before(async () => {
     import('./jobs.service.ts'),
     import('../auth/auth.service.ts'),
     import('../auth/authorize-action.ts'),
-    import('../orchestration/orchestration.service.ts'),
     import('./job-route-switch.ts'),
     import('./jobs.ts'),
   ]);
@@ -261,20 +232,17 @@ before(async () => {
   const { JobsService } = jobsServiceModule;
   const { AuthService } = authModule;
   const { authorizeAction } = authzModule;
-  const { OrchestrationService } = orchestrationModule;
   const { JobRouteSwitch } = routeSwitchModule;
   jobOperation = jobsModule.jobOperation;
 
   // esbuild does not emit decorator metadata, so the harness names the constructor tokens.
   Reflect.defineMetadata(
     'design:paramtypes',
-    [JobsService, AuthService, OrchestrationService, JobRouteSwitch],
+    [JobsService, AuthService, JobRouteSwitch],
     JobsController,
   );
 
   auditEvents = [];
-  startedFlows = [];
-  pipelineReconcileCalls = [];
   executionReconcileCalls = [];
   executionGrants = [];
   const jobs = new JobsService({
@@ -283,32 +251,11 @@ before(async () => {
       query: (text, values) => activeDb.connection.query(text, values),
     },
   });
-  // The pipeline services are doubles. A pipeline job must never reach today's claim.
   const routes = new JobRouteSwitch({
     jobs,
     reads: {
-      detail: async () => {
-        throw new Error('The reconcile route read a pipeline detail.');
-      },
-      operations: async () => {
-        throw new Error('The reconcile route read pipeline operations.');
-      },
       activity: async () => {
         throw new Error('The reconcile route read the activity panel.');
-      },
-      importCounts: async () => {
-        throw new Error('The reconcile route read pipeline import counts.');
-      },
-    },
-    batchCancel: {
-      cancel: async () => {
-        throw new Error('The reconcile route ran a pipeline cancel.');
-      },
-    },
-    batchReconcile: {
-      reconcile: async (...args) => {
-        pipelineReconcileCalls.push(args);
-        return pipelineOperation;
       },
     },
     // The new-model reads of a job with an item map entry (slice 10b). The double runs the real
@@ -357,15 +304,6 @@ before(async () => {
             ),
         },
       },
-      {
-        provide: OrchestrationService,
-        useValue: {
-          startDeviceUpdateReconcile: async (input) => {
-            startedFlows.push(input);
-            return 'execution';
-          },
-        },
-      },
     ],
   })(ReconcileRouteModule);
 
@@ -410,11 +348,8 @@ function arrange(db, actions) {
   activeDb = db;
   currentSession = session(actions);
   auditEvents = [];
-  startedFlows = [];
-  pipelineReconcileCalls = [];
   executionReconcileCalls = [];
   executionGrants = [];
-  pipelineOperation = jobOperation(pipelineRow(), 'UPD-007');
 }
 
 test('the reconcile route answers 404 operation-not-found for a job that is not a value job', async () => {
@@ -448,11 +383,10 @@ test('the reconcile route answers 404 operation-not-found for a job that is not 
       ),
       false,
     );
-    assert.deepEqual(startedFlows, []);
   }
 });
 
-test('a pipeline job reconciles through the batch reconcile and claims on no old row', async () => {
+test('a typeless job with an old batch count answers operation-not-found', async () => {
   const db = database([
     ['cc.job_reader', [{ customer_id: CUSTOMER }]],
     [
@@ -464,23 +398,15 @@ test('a pipeline job reconciles through the batch reconcile and claims on no old
 
   const answer = await reconcile('UPD-007');
 
-  assert.equal(answer.status, 202);
-  jobOperationSchema.parse(answer.body);
+  assert.equal(answer.status, 404);
+  assert.deepEqual(answer.body, { reason: 'operation-not-found' });
   assert.equal(
     db.calls.some(([text]) =>
       text.includes('claim_device_update_verification'),
     ),
     false,
-    'A pipeline job claims on no old row.',
+    'A typeless job claims on no old row.',
   );
-  assert.equal(pipelineReconcileCalls.length, 1);
-  const [call] = pipelineReconcileCalls;
-  assert.equal(call[0].identity.id, ACTOR);
-  assert.equal(call[1], CUSTOMER);
-  assert.equal(call[2], 'UPD-007');
-  assert.equal(call[3], 1);
-  assert.equal(call[4], answer.correlationId);
-  assert.deepEqual(startedFlows, [], 'The old flow starter is not called.');
 });
 
 test('a new-model job with an item map entry reconciles through the execution read', async () => {
@@ -511,8 +437,6 @@ test('a new-model job with an item map entry reconciles through the execution re
   assert.equal(call[4], answer.correlationId);
   // The real authorizer passed both grants of a status operation.
   assert.deepEqual(executionGrants, ['read', 'status']);
-  assert.equal(pipelineReconcileCalls.length, 0);
-  assert.deepEqual(startedFlows, []);
   assert.equal(
     db.calls.some(([text]) =>
       text.includes('claim_device_update_verification'),
@@ -542,7 +466,6 @@ test('a new-model job reconciles no operation without the action grant', async (
   const answer = await reconcile('STS-007');
 
   assert.equal(answer.status, 403);
-  assert.deepEqual(startedFlows, []);
   assert.equal(executionReconcileCalls.length, 1);
   // The real authorizer refused the status grant, so no flow started.
   assert.deepEqual(executionGrants, ['read']);
@@ -566,7 +489,6 @@ test('the reconcile route answers 403 without jobs:read before it reads the job'
     auditEvents.map((entry) => [entry[0], entry[3]]),
     [['access-denied', 'jobs:read']],
   );
-  assert.deepEqual(startedFlows, []);
 });
 
 /**
@@ -628,25 +550,30 @@ test('the reconcile route answers operation-not-found for a typed UAT job until 
   assert.equal(answer.status, 404);
   assert.deepEqual(answer.body, { reason: 'operation-not-found' });
   assert.equal(
-    db.calls.some(([sql]) =>
-      sql.includes('FROM cc.user_attribute_preview_targets'),
-    ),
-    false,
+    headerReadCount(db),
+    2,
+    'The route and the service each read one header.',
   );
-  assert.equal(valueClaimCount(db), 0);
-  assert.deepEqual(startedFlows, []);
+  assert.equal(
+    db.calls.length,
+    3,
+    'The reconcile reads the customer and two headers.',
+  );
 });
 
 test('the reconcile route answers operation-not-found for a settled typed UAT job', async () => {
-  const db = valueReconcileDatabase({ row: { outcome: 'succeeded' } });
+  const db = valueReconcileDatabase();
   arrange(db, ['jobs:read', 'users:write']);
 
   const answer = await reconcile('UAT-002');
 
   assert.equal(answer.status, 404);
   assert.deepEqual(answer.body, { reason: 'operation-not-found' });
-  assert.equal(valueClaimCount(db), 0);
-  assert.deepEqual(startedFlows, []);
+  assert.equal(
+    db.calls.length,
+    3,
+    'A settled job reads no operation row either.',
+  );
 });
 
 test('the reconcile route answers 403 without jobs:read and starts no value flow', async () => {
@@ -656,17 +583,15 @@ test('the reconcile route answers 403 without jobs:read and starts no value flow
   const answer = await reconcile('UAT-002');
 
   assert.equal(answer.status, 403);
-  assert.equal(valueClaimCount(db), 0);
-  assert.deepEqual(startedFlows, []);
+  assert.equal(headerReadCount(db), 0);
   assert.deepEqual(
     auditEvents.map((entry) => [entry[0], entry[3]]),
     [['access-denied', 'jobs:read']],
   );
   assert.equal(
-    db.calls.some(([sql]) =>
-      sql.includes('p.display_name AS requested_by_name'),
-    ),
-    false,
+    db.calls.length,
+    1,
+    'The permission refusal reads the customer and no job.',
   );
 });
 
@@ -678,8 +603,8 @@ test('the reconcile route answers operation-not-found for a typed UAT job with o
 
   assert.equal(answer.status, 404);
   assert.deepEqual(answer.body, { reason: 'operation-not-found' });
-  assert.equal(valueClaimCount(db), 0);
-  assert.deepEqual(startedFlows, []);
+  assert.equal(headerReadCount(db), 2);
+  assert.equal(db.calls.length, 3);
 });
 
 test('the reconcile route answers 404 for a value operation number the job does not hold', async () => {
@@ -696,7 +621,6 @@ test('the reconcile route answers 404 for a value operation number the job does 
         }),
       ],
     ],
-    ['row_number() OVER (ORDER BY o.ordinal)', []],
   ]);
   arrange(db, ['jobs:read', 'users:write']);
 
@@ -704,6 +628,5 @@ test('the reconcile route answers 404 for a value operation number the job does 
 
   assert.equal(answer.status, 404);
   assert.deepEqual(answer.body, { reason: 'operation-not-found' });
-  assert.equal(valueClaimCount(db), 0);
-  assert.deepEqual(startedFlows, []);
+  assert.equal(db.calls.length, 3);
 });

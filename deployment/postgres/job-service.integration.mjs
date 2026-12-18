@@ -18,11 +18,13 @@ const workspace = resolve(import.meta.dirname, '../..');
 const load = (path) => import(pathToFileURL(resolve(workspace, path)).href);
 
 export async function qualifyJobService({ runtime, migrator, issuer }) {
-  const [{ JobService }, { CacheService }, { Jobs }] = await Promise.all([
-    load('api/src/app/jobs/job-service.ts'),
-    load('api/src/app/cache/cache.service.ts'),
-    load('api/src/app/jobs/jobs.ts'),
-  ]);
+  const [{ JobService }, { CacheService }, { Jobs }, { JobRouteSwitch }] =
+    await Promise.all([
+      load('api/src/app/jobs/job-service.ts'),
+      load('api/src/app/cache/cache.service.ts'),
+      load('api/src/app/jobs/jobs.ts'),
+      load('api/src/app/jobs/job-route-switch.ts'),
+    ]);
   const connection = (
     await migrator.query('SELECT * FROM cc.google_connection')
   ).rows[0];
@@ -222,31 +224,12 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
   const database = {
     connection: { query: (text, values) => runtime.query(text, values) },
   };
-  const calls = [];
-  const orchestration = {
-    startDeviceUpdateReconcile: async (input) => {
-      calls.push({ name: 'startDeviceUpdateReconcile', input });
-      return `execution-${randomUUID()}`;
-    },
-    startJobBatch: async (input) => {
-      calls.push({ name: 'startJobBatch', input });
-      return `execution-${randomUUID()}`;
-    },
-    startJobBatchPoll: async (input) => {
-      calls.push({ name: 'startJobBatchPoll', input });
-      return `execution-${randomUUID()}`;
-    },
-  };
   const cacheFacade = (override = {}) => ({
     publish: (channel, message) => cache.publish(channel, message),
     increment: (key) => cache.increment(key),
     ...override,
   });
-  const service = new JobService({
-    database,
-    cache: cacheFacade(),
-    orchestration,
-  });
+  const service = new JobService({ database, cache: cacheFacade() });
   /** A job service whose publisher fails the way a Redis outage fails it. */
   const failingPublisher = () =>
     new JobService({
@@ -256,17 +239,6 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
           throw new Error('redis unavailable');
         },
       }),
-      orchestration,
-    });
-  // The batch dispatcher needs a store and a transaction to exist. An empty database reads no
-  // artifact, so this module passes placeholders that a closing write never reaches.
-  const batchService = () =>
-    new JobService({
-      database,
-      cache: cacheFacade(),
-      orchestration,
-      storage: {},
-      transaction: async () => undefined,
     });
 
   /** End every open job of the customer and clear the publication rows before a check. */
@@ -283,7 +255,6 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
       customer,
     ]);
     events.length = 0;
-    calls.length = 0;
   };
   const jobRow = (jobId) =>
     adminRow('SELECT * FROM cc.jobs WHERE job_id=$1', [jobId]);
@@ -305,18 +276,6 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
       jobId,
       !progress,
     ]);
-    return { jobId, displayId: row.display_id };
-  };
-  /** One queued typeless import job, which the cancel request still accepts. */
-  const importJob = async () => {
-    const jobId = randomUUID();
-    const row = await adminRow(
-      `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,generation,
-        target_count,correlation_id,created_at)
-      VALUES($1,cc.job_display_id('IMP',nextval('cc.job_number_imp')),$2,'device-import','rows','queued',$3,$4,
-        NULL,$5,clock_timestamp()) RETURNING display_id`,
-      [jobId, customer, owner, generation, randomUUID()],
-    );
     return { jobId, displayId: row.display_id };
   };
   /**
@@ -378,6 +337,7 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
     );
   };
   const jobs = new Jobs(database);
+  const routes = new JobRouteSwitch({ jobs, reads: {} });
 
   await startRedis();
   try {
@@ -389,34 +349,23 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
         const job = await categoryJob();
         assert.equal('admit' in service, false);
         assert.equal('admitLocked' in service, false);
-        assert.equal(
-          calls.some((call) => call.input?.jobId === job.jobId),
-          false,
-          JSON.stringify(calls),
-        );
         assert.equal((await jobRow(job.jobId)).status, 'accepted');
-        assert.equal('startUserSchemaChange' in orchestration, false);
-        assert.equal('startUserAttributeUpdate' in orchestration, false);
-        assert.equal('startUserAttributeReconcile' in orchestration, false);
       },
     );
 
     await check(
-      'a tick leaves typed category and value jobs outside the legacy batch start',
+      'the service keeps only the relay and leaves typed category and value jobs accepted',
       async () => {
         await quiet();
         const category = await categoryJob();
         const value = await valueJob();
-        await batchService().tick();
-        assert.equal(
-          calls.some(
-            (call) =>
-              call.input?.jobId === category.jobId ||
-              call.input?.jobId === value.jobId,
-          ),
-          false,
-          JSON.stringify(calls),
-        );
+        for (const removed of ['tick', 'customers', 'recover', 'changed'])
+          assert.equal(
+            removed in service,
+            false,
+            `${removed} is on JobService.`,
+          );
+        await service.relay();
         assert.equal((await jobRow(category.jobId)).status, 'accepted');
         assert.equal((await jobRow(value.jobId)).status, 'accepted');
         assert.match(value.displayId, /^UAT-[0-9]+$/);
@@ -556,52 +505,11 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
     );
 
     await check(
-      'a cancel request ends a queued import job as Cancelled with one audit row',
-      async () => {
-        await quiet();
-        const { displayId } = await importJob();
-        const summary = await jobs.cancel(
-          ownerSession,
-          customer,
-          displayId,
-          randomUUID(),
-        );
-        assert.equal(summary.status, 'cancelled');
-        const row = await adminRow(
-          'SELECT status,finished_at FROM cc.jobs WHERE display_id=$1',
-          [displayId],
-        );
-        assert.equal(row.status, 'cancelled');
-        assert.ok(row.finished_at instanceof Date);
-        const audit = await adminRow(
-          'SELECT count(*)::int AS n FROM cc.security_events WHERE event=$1 AND detail=$2',
-          ['job-cancel-requested', displayId],
-        );
-        assert.equal(audit.n, 1);
-      },
-    );
-
-    await check(
-      'a repeated cancel request writes no second audit row',
-      async () => {
-        await quiet();
-        const { displayId } = await importJob();
-        await jobs.cancel(ownerSession, customer, displayId, randomUUID());
-        await jobs.cancel(ownerSession, customer, displayId, randomUUID());
-        const audit = await adminRow(
-          'SELECT count(*)::int AS n FROM cc.security_events WHERE event=$1 AND detail=$2',
-          ['job-cancel-requested', displayId],
-        );
-        assert.equal(audit.n, 1);
-      },
-    );
-
-    await check(
       'a cancel request of a missing job answers job-not-found',
       async () => {
         await quiet();
         await assert.rejects(
-          () => jobs.cancel(ownerSession, customer, 'REF-999', randomUUID()),
+          () => routes.cancel(ownerSession, customer, 'REF-999', randomUUID()),
           (error) => {
             assert.equal(error.getStatus(), 404);
             assert.equal(error.getResponse().reason, 'job-not-found');

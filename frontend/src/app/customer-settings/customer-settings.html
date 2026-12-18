@@ -18,7 +18,7 @@
   }
   <button
     mat-stroked-button
-    (click)="store.refresh()"
+    (click)="refresh()"
     [disabled]="store.loading() || busy() || !store.readable()"
   >
     Refresh saved settings
@@ -154,6 +154,101 @@
       </p>
       <p>This records an earlier save. The current name appears above.</p>
     </section>
+    }
+  </section>
+  <section class="card" aria-labelledby="time-zone-title">
+    <h2 id="time-zone-title">Default time zone</h2>
+    @if (timeZones.loading() && !timeZones.loaded()) {
+    <p role="status">Loading the default time zone.</p>
+    <div class="skeleton" aria-hidden="true"></div>
+    } @else if (timeZones.state()) { @if (timeZones.failed()) {
+    <p class="error" role="alert">
+      The saved default time zone could not be refreshed. Check your connection
+      and access, then refresh.
+    </p>
+    } @if (platformAdministrator()) { @if (timeZones.isDefault()) {
+    <p>
+      No default time zone is saved. New schedules start with
+      <strong>{{ savedZoneLabel() }}</strong> ({{ savedZone() }}, {{
+      savedZoneOffset() }}).
+    </p>
+    } @else {
+    <p>
+      Saved time zone: <strong>{{ savedZoneLabel() }}</strong> ({{ savedZone()
+      }}, {{ savedZoneOffset() }}).
+    </p>
+    }
+    <form (ngSubmit)="saveZone()">
+      <app-time-zone-field
+        label="Default time zone"
+        [value]="zone()"
+        [inline]="true"
+        [disabled]="
+          zoneSave.busy() || !!zoneSave.pending() || auth.interrupted()
+        "
+        (valueChange)="chooseZone($event)"
+      />
+      @if (zoneSave.storageError()) {
+      <p id="zone-storage-error" class="error" role="alert" tabindex="-1">
+        {{ zoneSave.storageError() }}
+      </p>
+      } @if (zoneSave.error() && !zoneSave.pending()) {
+      <p id="zone-error" class="error" role="alert" tabindex="-1">
+        {{ zoneSave.error() }}
+      </p>
+      } @if (zoneSave.pending(); as pendingZone) {
+      <section class="pending-zone" aria-labelledby="zone-pending-title">
+        <h3 id="zone-pending-title" tabindex="-1">Save not confirmed</h3>
+        <p class="error" role="alert">
+          We have not received a save answer. Select Retry save to send the same
+          request again.
+        </p>
+        <p>Requested time zone: {{ zoneLabel(pendingZone.timeZone) }}</p>
+        <div class="actions">
+          <button
+            mat-flat-button
+            type="button"
+            (click)="saveZone()"
+            [disabled]="zoneRetryDisabled()"
+          >
+            Retry save
+          </button>
+        </div>
+      </section>
+      } @else {
+      <div class="actions">
+        <button mat-flat-button type="submit" [disabled]="zoneSaveDisabled()">
+          Save time zone
+        </button>
+        <button
+          mat-button
+          type="button"
+          (click)="discardZone()"
+          [disabled]="zoneDiscardDisabled()"
+        >
+          Discard edits
+        </button>
+      </div>
+      }
+    </form>
+    } @else {
+    <dl>
+      <dt>Default time zone</dt>
+      <dd>{{ savedZoneLabel() }}</dd>
+    </dl>
+    <p class="permission-note">
+      <mat-icon fontSet="material-symbols-outlined" aria-hidden="true"
+        >info</mat-icon
+      >
+      <span
+        >Only platform administrators can change the default time zone.</span
+      >
+    </p>
+    } } @else if (timeZones.loaded()) {
+    <p class="error" role="alert">
+      The default time zone is unavailable. Check your connection and access,
+      then refresh.
+    </p>
     }
   </section>
   <section class="card" aria-labelledby="progress-title">

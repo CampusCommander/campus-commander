@@ -19,6 +19,7 @@ import type {
   DeviceExportReceipt,
   DeviceSyncState,
 } from '@campus/application-contracts';
+import { validateConfirmSchedule } from '../jobs/job-schedule-confirm';
 import { AuthGuard, type AuthenticatedRequest } from '../auth/auth.guard';
 import { AuthService } from '../auth/auth.service';
 import {
@@ -65,14 +66,17 @@ export class DeviceExportsController {
   async create(
     @Req() request: AuthenticatedRequest,
     @Body() body: unknown,
+    @Res({ passthrough: true }) response?: Response,
   ): Promise<DeviceExportReceipt> {
     const input = deviceExportInput(body);
+    // Ruling 2: the body check runs before the connection read and every SQL call.
+    validateConfirmSchedule(input.schedule);
     const current = await this.current(request, DEVICE_EXPORT_ACTIONS);
     // The selection reads under the caller's read scope, so a gated read without a row refuses
     // before any selection statement (S1 design 3.3, EC11).
     const scope = await this.devices.readScope(request.session);
     if (!scope) throw new ConflictException({ reason: 'connection-required' });
-    return this.exports.request(
+    const result = await this.exports.request(
       request.session,
       current,
       scope,
@@ -80,6 +84,8 @@ export class DeviceExportsController {
       request.correlationId,
       request.headers.cookie,
     );
+    if (result.existing) response?.status(200);
+    return result.receipt;
   }
 
   /**

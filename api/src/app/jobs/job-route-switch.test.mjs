@@ -169,6 +169,7 @@ function arrange({
   const calls = [];
   const jobsCalls = [];
   const executionCalls = [];
+  const executionCancelCalls = [];
   const jobs = {
     header: async (...args) => {
       jobsCalls.push(['header', ...args]);
@@ -209,16 +210,10 @@ function arrange({
       return countsAnswer;
     },
   };
-  const batchCancel = {
+  const executionCancel = {
     cancel: async (...args) => {
-      calls.push(['cancel', ...args]);
+      executionCancelCalls.push(args);
       return { displayId: DISPLAY, status: 'cancelled' };
-    },
-  };
-  const batchReconcile = {
-    reconcile: async (...args) => {
-      calls.push(['reconcile', ...args]);
-      return operation;
     },
   };
   // The new-model reads of a job with an item map entry (slice 10b). They record in their own
@@ -241,37 +236,30 @@ function arrange({
     switch: new JobRouteSwitch({
       jobs,
       reads,
-      batchCancel,
-      batchReconcile,
+      executionCancel,
       executionReads,
       ...(itemReads === undefined ? {} : { itemReads }),
     }),
     calls,
     jobsCalls,
     executionCalls,
+    executionCancelCalls,
   };
 }
-
-test('a pipeline detail reads the detail table and never the old job read', async () => {
+test('a typeless job with an old batch count reads through Jobs and no pipeline read', async () => {
   const {
     switch: routes,
     calls,
     jobsCalls,
-  } = arrange({
-    header: { batch_count: 2 },
-  });
+  } = arrange({ header: { batch_count: 2 } });
 
   const answer = await routes.detail(session, CUSTOMER, DISPLAY, {});
 
   assert.deepEqual(answer, detail);
-  assert.deepEqual(
-    calls.map(([name]) => name),
-    ['detail'],
-  );
-  assert.deepEqual(calls[0][1], session);
+  assert.deepEqual(calls, []);
   assert.deepEqual(
     jobsCalls.map(([name]) => name),
-    ['header'],
+    ['header', 'detail'],
   );
 });
 
@@ -280,9 +268,7 @@ test('a heading without batch_count keeps the old detail read and the old order'
     switch: routes,
     calls,
     jobsCalls,
-  } = arrange({
-    header: { batch_count: null },
-  });
+  } = arrange({ header: { batch_count: null } });
 
   const answer = await routes.detail(session, CUSTOMER, DISPLAY, {});
 
@@ -304,36 +290,20 @@ test('a missing heading keeps the old detail refusal', async () => {
       detail: async () => {
         throw notFound;
       },
-      operations: async () =>
-        assert.fail('A missing job reached the old read.'),
       cancel: async () => assert.fail('A missing job reached the old cancel.'),
       reconcile: async () =>
         assert.fail('A missing job reached the old reconcile.'),
     },
     reads: {
-      detail: async () =>
-        assert.fail('A missing job reached the pipeline read.'),
-      operations: async () =>
-        assert.fail('A missing job reached the pipeline read.'),
       activity: async () =>
-        assert.fail('A missing job reached the pipeline read.'),
-      importCounts: async () =>
-        assert.fail('A missing job reached the pipeline read.'),
-    },
-    batchCancel: {
-      cancel: async () =>
-        assert.fail('A missing job reached the batch cancel.'),
-    },
-    batchReconcile: {
-      reconcile: async () =>
-        assert.fail('A missing job reached the batch reconcile.'),
+        assert.fail('A missing job reached the activity read.'),
     },
   });
 
   await assert.rejects(routes.detail(session, CUSTOMER, DISPLAY, {}), notFound);
 });
 
-test('an executed import takes its counts from the detail table', async () => {
+test('a typeless import keeps the detail counts and asks no pipeline count read', async () => {
   const {
     switch: routes,
     calls,
@@ -346,14 +316,55 @@ test('an executed import takes its counts from the detail table', async () => {
 
   const answer = await routes.detail(session, CUSTOMER, DISPLAY, {});
 
-  assert.deepEqual(answer.executionCounts, counts);
-  assert.deepEqual(
-    calls.map(([name]) => name),
-    ['importCounts'],
-  );
+  assert.deepEqual(answer, executedImport);
+  assert.deepEqual(calls, []);
   assert.deepEqual(
     jobsCalls.map(([name]) => name),
     ['header', 'detail'],
+  );
+});
+
+test('a new-model import detail keeps its CHG counts and asks no pipeline count read', async () => {
+  const {
+    switch: routes,
+    calls,
+    jobsCalls,
+  } = arrange({
+    header: { type: 'deviceImportValidate', batch_count: null },
+    jobsAnswer: executedImport,
+    counts,
+  });
+
+  const answer = await routes.detail(session, CUSTOMER, DISPLAY, {});
+
+  assert.deepEqual(answer.executionCounts, executedImport.executionCounts);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(
+    jobsCalls.map(([name]) => name),
+    ['header', 'detail'],
+  );
+});
+
+test('a new-model CHG job cancel reaches the execution cancel route', async () => {
+  const {
+    switch: routes,
+    calls,
+    jobsCalls,
+    executionCancelCalls,
+  } = arrange({
+    header: { type: 'deviceImportApply', batch_count: null },
+  });
+
+  const answer = await routes.cancel(session, CUSTOMER, DISPLAY, CORRELATION);
+
+  assert.deepEqual(answer, { displayId: DISPLAY, status: 'cancelled' });
+  assert.deepEqual(executionCancelCalls, [
+    [session, CUSTOMER, DISPLAY, CORRELATION],
+  ]);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(
+    jobsCalls.map(([name]) => name),
+    ['header'],
   );
 });
 
@@ -369,14 +380,29 @@ test('another import keeps today’s counts when no change links a pipeline job'
   assert.deepEqual(answer, executedImport);
 });
 
-test('a pipeline job takes the operations read with the route arguments', async () => {
-  const { switch: routes, calls } = arrange({ header: { batch_count: 2 } });
+test('a typeless job with an old batch count answers the empty operations page', async () => {
+  const {
+    switch: routes,
+    calls,
+    jobsCalls,
+  } = arrange({ header: { batch_count: 2 } });
 
-  await routes.operations(session, CUSTOMER, DISPLAY, true, '1:1', 5, [1, 2]);
+  const answer = await routes.operations(
+    session,
+    CUSTOMER,
+    DISPLAY,
+    true,
+    '1:1',
+    5,
+    [1, 2],
+  );
 
-  assert.deepEqual(calls, [
-    ['operations', session, CUSTOMER, DISPLAY, true, '1:1', 5, [1, 2]],
-  ]);
+  assert.deepEqual(answer, { operations: [], nextCursor: null });
+  assert.deepEqual(calls, []);
+  assert.deepEqual(
+    jobsCalls.map(([name]) => name),
+    ['header'],
+  );
 });
 
 test('a job without a batch answers the empty operations page', async () => {
@@ -434,25 +460,34 @@ test('a missing heading answers job-not-found on the operations route', async ()
   );
 });
 
-test('a pipeline cancel uses the batch cancel, and another job the old cancel', async () => {
-  const pipeline = arrange({ header: { batch_count: 2 } });
-  await pipeline.switch.cancel(session, CUSTOMER, DISPLAY, CORRELATION);
-  assert.deepEqual(pipeline.calls, [
-    ['cancel', session, CUSTOMER, DISPLAY, CORRELATION],
-  ]);
+test('a typeless or missing header answers job-not-found and runs no SQL cancel', async () => {
+  for (const header of [{ batch_count: 2 }, undefined]) {
+    const {
+      switch: routes,
+      calls,
+      jobsCalls,
+      executionCancelCalls,
+    } = arrange({ header });
 
-  const old = arrange({ header: { batch_count: null } });
-  await old.switch.cancel(session, CUSTOMER, DISPLAY, CORRELATION);
-  assert.deepEqual(old.calls, []);
-  assert.deepEqual(
-    old.jobsCalls.map(([name]) => name),
-    ['header', 'cancel'],
-  );
+    await assert.rejects(
+      () => routes.cancel(session, CUSTOMER, DISPLAY, CORRELATION),
+      (error) =>
+        error?.getResponse?.().reason === 'job-not-found' &&
+        error?.getStatus?.() === 404,
+    );
+
+    assert.deepEqual(executionCancelCalls, []);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(
+      jobsCalls.map(([name]) => name),
+      ['header'],
+    );
+  }
 });
 
-test('a reconcile checks the read before the routing read and then uses the batch service', async () => {
+test('a reconcile checks the read before the routing read and hands a typeless job to Jobs.reconcile', async () => {
   const order = [];
-  const calls = [];
+  const reconcileCalls = [];
   const routes = new JobRouteSwitch({
     jobs: {
       header: async () => {
@@ -460,52 +495,31 @@ test('a reconcile checks the read before the routing read and then uses the batc
         return { batch_count: 2 };
       },
       detail: async () => assert.fail('A reconcile reached the detail read.'),
-      operations: async () =>
-        assert.fail('A reconcile reached the operations read.'),
       cancel: async () => assert.fail('A reconcile reached the cancel.'),
-      reconcile: async () =>
-        assert.fail('A pipeline job reached the old reconcile.'),
-    },
-    reads: {
-      detail: async () => assert.fail('A reconcile reached the detail read.'),
-      operations: async () =>
-        assert.fail('A reconcile reached the operations read.'),
-      activity: async () =>
-        assert.fail('A reconcile reached the activity read.'),
-      importCounts: async () =>
-        assert.fail('A reconcile reached the counts read.'),
-    },
-    batchCancel: {
-      cancel: async () => assert.fail('A reconcile reached the cancel.'),
-    },
-    batchReconcile: {
       reconcile: async (...args) => {
-        calls.push(args);
+        reconcileCalls.push(args);
+        order.push('reconcile');
         return operation;
       },
+    },
+    reads: {
+      activity: async () =>
+        assert.fail('A reconcile reached the activity read.'),
     },
   });
   const authorize = async (action) => {
     order.push(`authorize:${action}`);
   };
 
-  await routes.reconcile(
-    session,
-    CUSTOMER,
-    DISPLAY,
-    1,
-    CORRELATION,
-    { startDeviceUpdateReconcile: async () => 'flow' },
-    authorize,
-  );
+  await routes.reconcile(session, CUSTOMER, DISPLAY, 1, CORRELATION, authorize);
 
-  assert.deepEqual(order, ['authorize:read', 'header']);
-  assert.deepEqual(calls, [
+  assert.deepEqual(order, ['authorize:read', 'header', 'reconcile']);
+  assert.deepEqual(reconcileCalls, [
     [session, CUSTOMER, DISPLAY, 1, CORRELATION, authorize],
   ]);
 });
 
-test('another job hands the reconcile to Jobs.reconcile with the orchestration service', async () => {
+test('another job hands the reconcile to Jobs.reconcile with the authorize callback', async () => {
   const {
     switch: routes,
     calls,
@@ -514,35 +528,20 @@ test('another job hands the reconcile to Jobs.reconcile with the orchestration s
     header: { batch_count: null },
   });
   const authorize = async () => undefined;
-  const orchestration = { startDeviceUpdateReconcile: async () => 'flow' };
 
-  await routes.reconcile(
-    session,
-    CUSTOMER,
-    DISPLAY,
-    1,
-    CORRELATION,
-    orchestration,
-    authorize,
-  );
+  await routes.reconcile(session, CUSTOMER, DISPLAY, 1, CORRELATION, authorize);
 
   assert.deepEqual(calls, []);
   assert.deepEqual(
     jobsCalls.map(([name]) => name),
     ['header', 'reconcile'],
   );
-  assert.equal(jobsCalls[1][6], orchestration);
-  assert.equal(jobsCalls[1][7], authorize);
+  assert.equal(jobsCalls[1][6], authorize);
+  assert.equal(jobsCalls[1].length, 7);
 });
 
 test('the activity route reads one list for every job', async () => {
-  const {
-    switch: routes,
-    calls,
-    jobsCalls,
-  } = arrange({
-    header: { batch_count: 2 },
-  });
+  const { switch: routes, calls, jobsCalls } = arrange({ header: {} });
 
   const answer = await routes.activity(session, CUSTOMER);
 
@@ -607,7 +606,7 @@ test('a new-model job without an item map entry keeps the released detail and pa
   );
 });
 
-test('a pipeline job of an item type keeps the pipeline table', async () => {
+test('a typed item job takes the execution read and ignores an old batch count', async () => {
   const {
     switch: routes,
     calls,
@@ -618,10 +617,10 @@ test('a pipeline job of an item type keeps the pipeline table', async () => {
 
   await routes.detail(session, CUSTOMER, DISPLAY, {});
   assert.deepEqual(
-    calls.map(([name]) => name),
+    executionCalls.map(([name]) => name),
     ['detail'],
   );
-  assert.deepEqual(executionCalls, []);
+  assert.deepEqual(calls, []);
 });
 
 test('the item map is a parameter, so another family routes its own type', async () => {
@@ -658,17 +657,8 @@ test('a new-model job with an item map entry hands Reconcile to the execution re
     header: { type: 'deviceUpdate', batch_count: null },
   });
   const authorize = async () => undefined;
-  const orchestration = { startDeviceUpdateReconcile: async () => 'flow' };
 
-  await routes.reconcile(
-    session,
-    CUSTOMER,
-    DISPLAY,
-    7,
-    CORRELATION,
-    orchestration,
-    authorize,
-  );
+  await routes.reconcile(session, CUSTOMER, DISPLAY, 7, CORRELATION, authorize);
 
   assert.deepEqual(executionCalls, [
     ['reconcile', session, CUSTOMER, DISPLAY, 7, CORRELATION, authorize],

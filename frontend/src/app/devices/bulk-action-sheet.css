@@ -501,3 +501,13 @@ mat-form-field {
   clip: rect(0 0 0 0);
   white-space: nowrap;
 }
+.run-note {
+  margin: var(--cc-space-md) 0 0;
+  color: var(--cc-text-secondary);
+  font-size: 12px;
+  line-height: 16px;
+}
+app-when-to-run {
+  display: block;
+  margin-block-start: 20px;
+}

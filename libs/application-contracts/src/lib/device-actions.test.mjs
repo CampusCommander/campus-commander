@@ -284,6 +284,78 @@ test('a target carries its cached status and one of two dispositions', () => {
   );
 });
 
+const scheduleBody = {
+  frequency: 'weekly',
+  weekdays: [1, 3],
+  weekInterval: 1,
+  runTime: '09:00',
+  startDate: '2026-12-01',
+};
+const scheduleAnswer = {
+  scheduleId: '22222222-2222-4222-8222-222222222223',
+  displayId: 'SCH-002',
+  frequency: 'weekly',
+  weekdays: [1, 3],
+  weekInterval: 1,
+  monthEdge: null,
+  monthWeekday: null,
+  monthWeekdayPosition: null,
+  runTime: '09:00',
+  timeZone: 'America/New_York',
+  startDate: '2026-12-01',
+  endDate: null,
+  enabled: true,
+  pausedReason: null,
+  lastSkip: null,
+  createdAt: '2026-12-17T12:00:00.000Z',
+  changedAt: '2026-12-17T12:00:00.000Z',
+  nextRunAt: null,
+  system: false,
+  status: 'active',
+  job: {
+    displayId: 'CMD-001',
+    action: 'reboot-devices',
+    entityType: 'device',
+    targetCount: 3,
+  },
+  createdBy: {
+    id: '11111111-1111-4111-8111-111111111111',
+    displayName: 'Grace Hopper',
+  },
+  changedBy: null,
+  pausedBy: null,
+  pausedAt: null,
+  lastRun: null,
+};
+
+test('the confirm body takes an optional schedule and the shared receipt carries its answer', () => {
+  const body = {
+    manifestDigest: digest,
+    acknowledged: true,
+    schedule: scheduleBody,
+  };
+  assert.deepEqual(deviceActionConfirmRequestSchema.parse(body), body);
+  assert.equal(
+    deviceActionConfirmRequestSchema.safeParse({ ...body, schedule: null })
+      .success,
+    false,
+  );
+  const receipt = {
+    jobId: '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0',
+    displayId: 'CMD-001',
+    status: 'accepted',
+    deviceCount: 3,
+    updateCount: 2,
+  };
+  assert.deepEqual(
+    deviceActionJobReceiptSchema.parse({
+      ...receipt,
+      schedule: scheduleAnswer,
+    }),
+    { ...receipt, schedule: scheduleAnswer },
+  );
+});
+
 test('the confirm body and the receipt reuse the step 4 shapes', () => {
   assert.deepEqual(
     deviceActionConfirmRequestSchema.parse({

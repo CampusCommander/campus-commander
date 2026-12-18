@@ -23,7 +23,6 @@ export async function qualifyUserWriteJobs({
   const failures = [];
   const principals = [];
   const jobIds = [];
-  const previewIds = [];
   const schemaIds = [];
   const userIds = [];
   const admin = (text, values = []) =>
@@ -205,12 +204,6 @@ export async function qualifyUserWriteJobs({
       ]);
     }
     jobIds.length = 0;
-    if (previewIds.length > 0)
-      await admin(
-        'DELETE FROM cc.user_attribute_previews WHERE preview_id=ANY($1::uuid[])',
-        [previewIds],
-      );
-    previewIds.length = 0;
     if (schemaIds.length > 0)
       await admin(
         'DELETE FROM cc.user_attribute_categories WHERE customer_id=$1 AND schema_id=ANY($2::text[])',
@@ -324,65 +317,6 @@ export async function qualifyUserWriteJobs({
           assert.equal(row?.open, false, `${name} PUBLIC`);
           assert.equal(row?.other, false, `${name} another role`);
         }
-        const sql = await adminRow(
-          `SELECT p.prosecdef, EXISTS(SELECT 1 FROM unnest(p.proconfig) c
-              WHERE c LIKE 'search_path=%') AS fixed
-             FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
-            WHERE n.nspname='cc' AND p.proname='admit_device_update_job'`,
-        );
-        assert.equal(sql.prosecdef, true);
-        assert.equal(sql.fixed, true);
-      },
-    );
-
-    await check(
-      'W2: admission ignores a typed category job and still starts an untyped value job',
-      async () => {
-        const typedJob = await createCategoryJob('create-category');
-        const previewId = randomUUID();
-        previewIds.push(previewId);
-        await admin(
-          `INSERT INTO cc.user_attribute_previews(preview_id,customer_id,created_by,
-            permission_version,generation,source,selected,eligible,unchanged,conflicts,expires_at)
-           VALUES($1,$2,$3,1,$4,'edit-list',1,1,0,0,clock_timestamp()+interval '15 minutes')`,
-          [previewId, customer, actor, generation],
-        );
-        const untypedJob = randomUUID();
-        jobIds.push(untypedJob);
-        await admin(
-          `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,entity_type,status,
-            requested_by,generation,target_count,correlation_id)
-           VALUES($1,cc.job_display_id('UAT',nextval('cc.job_number_uat')),$2,
-             'user-attribute-update','devices','user','accepted',$3,$4,1,$5)`,
-          [untypedJob, customer, actor, generation, randomUUID()],
-        );
-        await admin(
-          `INSERT INTO cc.user_attribute_update_jobs(job_id,preview_id,confirmed_by,
-            confirmer_permission_version) VALUES($1,$2,$3,1)`,
-          [untypedJob, previewId, actor],
-        );
-        const admitted = await call(
-          'SELECT cc.admit_device_update_job($1) AS result',
-          [customer],
-        );
-        assert.equal(admitted.jobId, untypedJob);
-        assert.equal(admitted.kind, 'user-attribute-update');
-        const rows = await admin(
-          'SELECT job_id,status,admitted_at FROM cc.jobs WHERE job_id=ANY($1::uuid[])',
-          [[typedJob, untypedJob]],
-        );
-        const byId = new Map(rows.map((row) => [row.job_id, row]));
-        assert.equal(byId.get(untypedJob).status, 'running');
-        assert.ok(byId.get(untypedJob).admitted_at);
-        assert.equal(byId.get(typedJob).status, 'accepted');
-        assert.equal(byId.get(typedJob).admitted_at, null);
-        const typedDetail = await adminRow(
-          'SELECT count(*)::integer AS n FROM cc.user_schema_change_jobs WHERE job_id=$1',
-          [typedJob],
-        );
-        assert.equal(typedDetail.n, 0);
-        await closeJob(untypedJob);
-        await closeJob(typedJob);
       },
     );
 
@@ -653,7 +587,7 @@ export async function qualifyUserWriteJobs({
     );
 
     await check(
-      'W7: the confirm transaction creates one typed CAT job with begin, create, and finish, and adds no plan row',
+      'W7: the confirm transaction creates one typed CAT job with begin, create, and finish',
       async () => {
         const jobId = randomUUID();
         const planValue = plan();
@@ -701,16 +635,6 @@ export async function qualifyUserWriteJobs({
         assert.equal(row.scope_kind, 'devices');
         assert.equal(row.status, 'accepted');
         assert.equal(row.action, 'create-category');
-        const oldRows = await adminRow(
-          'SELECT count(*)::integer AS n FROM cc.user_category_plans WHERE created_by=$1',
-          [actor],
-        );
-        assert.equal(oldRows.n, 0);
-        const oldDetail = await adminRow(
-          'SELECT count(*)::integer AS n FROM cc.user_schema_change_jobs WHERE job_id=$1',
-          [jobId],
-        );
-        assert.equal(oldDetail.n, 0);
         await rejectCode(
           call(
             'SELECT cc.finish_user_category_confirm($1,$2,$3,$4) AS result',
@@ -820,11 +744,6 @@ export async function qualifyUserWriteJobs({
           [refusedId],
         );
         assert.equal(absent.n, 0);
-        const planRows = await adminRow(
-          'SELECT count(*)::integer AS n FROM cc.user_category_plans WHERE created_by=$1',
-          [actor],
-        );
-        assert.equal(planRows.n, 0);
         await admin(
           `INSERT INTO cc.application_grants(principal_id,action,scope)
            VALUES($1,'users:schema-manage',$2)
@@ -922,7 +841,7 @@ export async function qualifyUserWriteJobs({
     });
 
     await check(
-      'U1: the userAttributeUpdate type row and its four new functions carry the required definer grants, and the old preview and admission functions remain',
+      'U1: the userAttributeUpdate type row and its four new functions carry the required definer grants',
       async () => {
         const row = await adminRow(
           `SELECT kind,entity_type,display_prefix AS "displayPrefix",
@@ -967,13 +886,6 @@ export async function qualifyUserWriteJobs({
           assert.equal(grant?.open, false, `${name} PUBLIC`);
           assert.equal(grant?.other, false, `${name} another role`);
         }
-        const kept = await adminRow(
-          `SELECT
-             to_regprocedure('cc.confirm_user_attribute_preview(uuid,integer,uuid,text,uuid)') IS NOT NULL AS confirm,
-             to_regprocedure('cc.read_user_attribute_preview_base(uuid,integer)') IS NOT NULL AS base,
-             to_regprocedure('cc.admit_device_update_job(text)') IS NOT NULL AS admission`,
-        );
-        assert.deepEqual(kept, { confirm: true, base: true, admission: true });
         const tables = await adminRow(
           `SELECT count(*)::integer AS n FROM information_schema.tables
             WHERE table_schema='cc' AND table_name LIKE 'user_value_preview%'`,
@@ -1111,7 +1023,7 @@ export async function qualifyUserWriteJobs({
     );
 
     await check(
-      'U3: begin, create_job, and finish commit one typed UAT job with UAT display ID and no legacy detail row',
+      'U3: begin, create_job, and finish commit one typed UAT job with UAT display ID',
       async () => {
         await seedCategory('schema=r8b-cat', 'r8bCat', '"v1"', [
           'Homeroom',
@@ -1146,12 +1058,6 @@ export async function qualifyUserWriteJobs({
         assert.equal(row.status, 'accepted');
         assert.equal(row.action, null);
         assert.equal(row.admitted_at, null);
-        const oldPreview = await adminRow(
-          `SELECT (SELECT count(*)::integer FROM cc.user_attribute_previews WHERE created_by=$1) AS previews,
-            (SELECT count(*)::integer FROM cc.user_attribute_update_jobs WHERE job_id=$2) AS old_detail`,
-          [valueActor, jobId],
-        );
-        assert.deepEqual(oldPreview, { previews: 0, old_detail: 0 });
         await rejectCode(valueFinish(valueActor, randomUUID(), true), '22023');
       },
     );

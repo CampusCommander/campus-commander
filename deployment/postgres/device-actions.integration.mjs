@@ -55,7 +55,6 @@ const load = async () => {
   const auth = await module('api/src/app/auth/auth.service.ts');
   const database = await module('api/src/app/database/database.service.ts');
   const confirm = await module('api/src/app/devices/device-write-confirm.ts');
-  const planner = await module('api/src/app/jobs/job-planner.ts');
   const start = await module('api/src/app/jobs/job-start.ts');
   const files = await module('libs/job-files/src/index.ts');
   const previewFiles = await module(
@@ -70,7 +69,6 @@ const load = async () => {
     DevicePreviewFiles: previewFiles.DevicePreviewFiles,
     UserPreviewFiles: userPreviewFiles.UserPreviewFiles,
     devicePreviewJobId: previewFiles.devicePreviewJobId,
-    JobPlanner: planner.JobPlanner,
     JobStart: start.JobStart,
     createJobFileStore: files.createJobFileStore,
     COMMAND_PREVIEW_FAMILY: actions.COMMAND_PREVIEW_FAMILY,
@@ -106,7 +104,6 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
     DevicePreviewFiles,
     UserPreviewFiles,
     devicePreviewJobId,
-    JobPlanner,
     JobStart,
     createJobFileStore,
     COMMAND_PREVIEW_FAMILY,
@@ -170,37 +167,7 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
         'utf8',
       ),
     );
-  const storePool = {
-    async connect() {
-      return {
-        query: (text, values) => runtime.query(text, values),
-        release: async () => undefined,
-      };
-    },
-    query: (text, values) => runtime.query(text, values),
-  };
-  const { createArtifactStore } = await import(
-    pathToFileURL(resolve(process.cwd(), 'deployment/storage/index.mjs')).href
-  );
-  const artifactStore = await createArtifactStore({
-    pool: storePool,
-    root: artifactDirectory,
-    backend: 'local',
-  });
   const stagings = [];
-  const plannerStorage = {
-    async storeJsonStreamWithin(client, source, maxBytes) {
-      const descriptor = await artifactStore.stageStreamWithin(
-        client,
-        { schemaVersion: 1, maxBytes },
-        source,
-      );
-      stagings.push(descriptor);
-      artifacts.add(descriptor.artifactId);
-      return descriptor;
-    },
-    discardStaged: (descriptor) => artifactStore.discardStaged(descriptor),
-  };
   const database = {
     connection: { query: (text, values) => runtime.query(text, values) },
     async transaction(run) {
@@ -236,13 +203,7 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
     ]),
     store: async (location) => createJobFileStore({ location }),
   });
-  const confirmations = new DeviceWriteConfirm(
-    database,
-    new JobPlanner(plannerStorage),
-    plannerStorage,
-    jobStart,
-    previews,
-  );
+  const confirmations = new DeviceWriteConfirm(database, jobStart, previews);
   const actions = new DeviceActions(database, cache, confirmations, {
     previews,
     jobStart,
@@ -342,14 +303,6 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
     return id;
   };
   const removePrincipal = async (id) => {
-    await migrator.query(
-      'DELETE FROM cc.device_update_jobs WHERE job_id IN (SELECT job_id FROM cc.jobs WHERE requested_by=$1)',
-      [id],
-    );
-    await migrator.query(
-      'DELETE FROM cc.device_update_previews WHERE created_by=$1',
-      [id],
-    );
     await migrator.query('DELETE FROM cc.jobs WHERE requested_by=$1', [id]);
     await migrator.query(
       'DELETE FROM cc.application_grants WHERE principal_id=$1',
@@ -364,10 +317,6 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
       'DELETE FROM cc.security_events WHERE actor_id=ANY($1::uuid[])',
       [createdPrincipals],
     );
-    await migrator.query(
-      "DELETE FROM cc.device_write_overlays WHERE customer_id=$1 AND device_id LIKE 'b3a-%'",
-      [customer],
-    );
     for (const id of createdPrincipals.slice(1)) await removePrincipal(id);
     await removePrincipal(actor);
     for (const id of artifacts)
@@ -379,42 +328,13 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
       [customer],
     );
   };
-  const directPreview = async (
-    principal,
-    action,
-    digest,
-    targets,
-    reason = null,
-  ) =>
-    (
-      await runtime.query(
-        `SELECT cc.create_device_update_preview($1::uuid,$2::integer,$3::text,$4::integer,
-           $5::text,$6::jsonb,$7::text,$8::jsonb,$9::integer,$10::text) AS result`,
-        [
-          principal,
-          1,
-          customer,
-          generation,
-          action,
-          // A command or status preview carries no change (card U6).
-          null,
-          digest,
-          JSON.stringify(targets),
-          15,
-          reason,
-        ],
+  const directOpen = (principal, action, expiresMinutes = 15) =>
+    runtime
+      .query(
+        'SELECT cc.open_device_preview($1::uuid,$2::integer,$3::text,$4::text,$5::integer) AS result',
+        [principal, 1, customer, action, expiresMinutes],
       )
-    ).rows[0].result;
-  const target = (device) => ({
-    ordinal: 0,
-    device_id: device,
-    serial_number: `SN-${device}`,
-    org_unit_path: '/B3A School',
-    observed_value: 'ACTIVE',
-    observed_at: null,
-    disposition: 'eligible',
-    exclusion_reason: null,
-  });
+      .then((answer) => answer.rows[0].result);
   const routeRequest = (id, names, correlationId = randomUUID()) => ({
     session: sessionFor(id, names),
     correlationId,
@@ -700,20 +620,9 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
         assert.deepEqual(events, [
           { actor_id: limited, detail: 'devices:commands' },
         ]);
-        const answer = await directPreview(limited, 'reboot', 'a'.repeat(64), [
-          target('b3a-active'),
-        ]);
-        assert.deepEqual(answer, { outcome: 'forbidden' });
-        assert.equal(
-          (
-            await migrator.query(
-              'SELECT count(*)::integer AS count FROM cc.device_update_previews WHERE created_by=$1',
-              [limited],
-            )
-          ).rows[0].count,
-          0,
-          'The SQL refusal stores no preview.',
-        );
+        assert.deepEqual(await directOpen(limited, 'reboot'), {
+          outcome: 'forbidden',
+        });
       },
     );
 
@@ -750,12 +659,9 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
         assert.deepEqual(events, [
           { actor_id: operator, detail: 'devices:status' },
         ]);
-        assert.deepEqual(
-          await directPreview(operator, 'reenable', 'a'.repeat(64), [
-            target('b3a-disabled'),
-          ]),
-          { outcome: 'forbidden' },
-        );
+        assert.deepEqual(await directOpen(operator, 'reenable'), {
+          outcome: 'forbidden',
+        });
       },
     );
 
@@ -802,14 +708,9 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
           events.map((row) => row.detail),
           ['devices:bulk-actions', 'devices:bulk-actions'],
         );
-        for (const [action, deviceId] of [
-          ['reboot', 'b3a-active'],
-          ['disable', 'b3a-active'],
-        ])
+        for (const action of ['reboot', 'disable'])
           assert.deepEqual(
-            await directPreview(limitedBulk, action, 'a'.repeat(64), [
-              target(deviceId),
-            ]),
+            await directOpen(limitedBulk, action),
             { outcome: 'forbidden' },
             `SQL refuses ${action} without Bulk Actions.`,
           );
@@ -871,77 +772,77 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
     ]);
     const adminRow = (text, values = []) =>
       migrator.query(text, values).then((answer) => answer.rows[0]);
-    const call = (text, values = []) =>
-      runtime.query(text, values).then((answer) => answer.rows[0].result);
-    const digest = 'c'.repeat(64);
     const RETIRING = 'DEPROVISION_REASON_RETIRING_DEVICE';
     const SAME_MODEL = 'DEPROVISION_REASON_SAME_MODEL_REPLACEMENT';
-    const previewOf = (actorId, action, deviceId, reason = null) =>
-      directPreview(actorId, action, digest, [target(deviceId)], reason);
-    const manifestOf = (actorId, previewId) =>
-      call(
-        'SELECT cc.read_device_update_preview_manifest($1,$2,$3,$4) AS result',
-        [actorId, 1, customer, previewId],
+    const wipePreviewNames = [
+      'devices:read',
+      'devices:bulk-actions',
+      'devices:wipe',
+      'devices:deprovision',
+    ];
+    const rejectBody = (family, body, message) =>
+      assert.rejects(
+        controllerFor(family).preview(
+          routeRequest(wipeActor, wipePreviewNames),
+          { ...key, ...body },
+        ),
+        (error) => {
+          assert.equal(error.name, 'ZodError', `${message}: ${error.message}`);
+          return true;
+        },
       );
     await check(
       "B3 a Deprovision preview needs one of Google's four reasons, and no other action carries one",
       async () => {
-        const rejected = (action, reason, message) =>
-          assert.rejects(
-            previewOf(wipeActor, action, 'b3a-deprovision', reason),
-            (error) => {
-              assert.equal(error.code, '22023', `${message}: ${error.message}`);
-              return true;
-            },
-          );
-        await rejected(
-          'deprovision',
-          null,
+        await rejectBody(
+          'status',
+          { statusAction: 'deprovision' },
           'A Deprovision preview without a reason',
         );
-        await rejected(
-          'deprovision',
-          'DEPROVISION_REASON_OTHER',
+        await rejectBody(
+          'status',
+          {
+            statusAction: 'deprovision',
+            deprovisionReason: 'DEPROVISION_REASON_OTHER',
+          },
           'A fifth reason value',
         );
-        await rejected(
-          'powerwash',
-          RETIRING,
+        await rejectBody(
+          'commands',
+          {
+            commandType: 'REMOTE_POWERWASH',
+            deprovisionReason: RETIRING,
+          },
           'A Powerwash preview with a reason',
         );
-        await rejected('disable', RETIRING, 'A Disable preview with a reason');
-        await rejected(
-          'reenable',
-          RETIRING,
+        await rejectBody(
+          'status',
+          { statusAction: 'disable', deprovisionReason: RETIRING },
+          'A Disable preview with a reason',
+        );
+        await rejectBody(
+          'status',
+          { statusAction: 'reenable', deprovisionReason: RETIRING },
           'A Re-enable preview with a reason',
         );
-        assert.equal(
-          (
-            await adminRow(
-              'SELECT count(*)::integer AS count FROM cc.device_update_previews WHERE created_by=$1',
-              [wipeActor],
-            )
-          ).count,
-          0,
-          'A refused preview stores no row.',
+        freshFor(wipeActor, ['b6-active']);
+        const stored = await controllerFor('status').preview(
+          routeRequest(wipeActor, wipePreviewNames),
+          {
+            ...key,
+            statusAction: 'deprovision',
+            deprovisionReason: RETIRING,
+          },
         );
-        const stored = await previewOf(
-          wipeActor,
-          'deprovision',
-          'b3a-deprovision',
-          RETIRING,
+        assert.equal(stored.action, 'deprovision');
+        assert.equal(stored.deprovisionReason, RETIRING);
+        freshFor(wipeActor, ['b6-active']);
+        const command = await controllerFor('commands').preview(
+          routeRequest(wipeActor, wipePreviewNames),
+          { ...key, commandType: 'REMOTE_POWERWASH' },
         );
-        assert.equal(stored.outcome, 'created');
-        assert.equal(stored.preview.action, 'deprovision');
-        assert.equal(stored.preview.action_version, 1);
-        assert.equal(stored.preview.deprovision_reason, RETIRING);
-        const command = await previewOf(
-          wipeActor,
-          'powerwash',
-          'b3a-powerwash',
-        );
-        assert.equal(command.outcome, 'created');
-        assert.equal(command.preview.deprovision_reason, null);
+        assert.equal(command.action, 'powerwash');
+        assert.equal(command.deprovisionReason, null);
       },
     );
 
@@ -955,9 +856,7 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
         ]);
         for (const action of ['powerwash', 'wipe-users'])
           assert.deepEqual(
-            await directPreview(limited, action, digest, [
-              target('b3a-powerwash'),
-            ]),
+            await directOpen(limited, action),
             { outcome: 'forbidden' },
             `SQL refuses ${action} without devices:wipe.`,
           );
@@ -971,16 +870,6 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
         assert.equal(await capable(limited, 'powerwash'), false);
         assert.equal(await capable(limited, 'wipe-users'), false);
         assert.equal(await capable(limited, 'deprovision'), false);
-        assert.equal(
-          (
-            await adminRow(
-              'SELECT count(*)::integer AS count FROM cc.device_update_previews WHERE created_by=$1',
-              [limited],
-            )
-          ).count,
-          0,
-          'The refusal stores no preview.',
-        );
         assert.equal(await capable(wipeActor, 'powerwash'), true);
         assert.equal(await capable(wipeActor, 'wipe-users'), true);
         assert.equal(await capable(wipeActor, 'deprovision'), true);
@@ -991,35 +880,29 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
     await check(
       'B3 the preview manifest carries the Deprovision reason and no command reason',
       async () => {
-        const deprovision = await previewOf(
-          wipeActor,
-          'deprovision',
-          'b3a-deprovision',
-          SAME_MODEL,
+        freshFor(wipeActor, ['b6-active']);
+        const deprovision = await controllerFor('status').preview(
+          routeRequest(wipeActor, wipePreviewNames),
+          {
+            ...key,
+            statusAction: 'deprovision',
+            deprovisionReason: SAME_MODEL,
+          },
         );
-        assert.equal(deprovision.outcome, 'created');
-        const manifest = await manifestOf(
-          wipeActor,
-          deprovision.preview.preview_id,
+        assert.equal(deprovision.action, 'deprovision');
+        const manifest = await previews.summary(deprovision.previewId);
+        assert.equal(manifest.deprovisionReason, SAME_MODEL);
+        freshFor(wipeActor, ['b6-active']);
+        const command = await controllerFor('commands').preview(
+          routeRequest(wipeActor, wipePreviewNames),
+          { ...key, commandType: 'REMOTE_POWERWASH' },
         );
-        assert.equal(manifest.outcome, 'manifest');
-        assert.equal(manifest.manifest.preview.action, 'deprovision');
-        assert.equal(manifest.manifest.preview.deprovisionReason, SAME_MODEL);
-        const command = await previewOf(
-          wipeActor,
-          'powerwash',
-          'b3a-powerwash',
-        );
-        assert.equal(command.outcome, 'created');
-        const commandManifest = await manifestOf(
-          wipeActor,
-          command.preview.preview_id,
-        );
-        assert.equal(commandManifest.outcome, 'manifest');
+        assert.equal(command.action, 'powerwash');
+        const commandManifest = await previews.summary(command.previewId);
         assert.equal(
-          commandManifest.manifest.preview.deprovisionReason,
+          commandManifest.deprovisionReason,
           null,
-          'A command manifest carries no reason.',
+          'A command summary carries no reason.',
         );
       },
     );
@@ -1027,39 +910,24 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
     await check(
       'B3 the preview function keeps PUBLIC out and grants the runtime',
       async () => {
+        const signature = 'open_device_preview(uuid,integer,text,text,integer)';
         assert.ok(
-          (
-            await adminRow(
-              `SELECT to_regprocedure('cc.create_device_update_preview(uuid,integer,text,integer,text,jsonb,text,jsonb,integer,text)') AS found`,
-            )
-          ).found,
-          'The preview function carries its new signature.',
+          (await adminRow(`SELECT to_regprocedure('cc.${signature}') AS found`))
+            .found,
+          'The preview function carries its signature.',
         );
-        for (const old of [
-          'cc.create_device_update_preview(uuid,integer,text,integer,text,jsonb,text,jsonb,integer)',
-        ])
-          assert.equal(
-            (await adminRow('SELECT to_regprocedure($1) AS found', [old]))
-              .found,
-            null,
-            `${old} no longer exists.`,
-          );
-        for (const signature of [
-          'create_device_update_preview(uuid,integer,text,integer,text,jsonb,text,jsonb,integer,text)',
-        ]) {
-          const row = await adminRow(
-            `SELECT COALESCE(bool_or(a.grantee=0),false) AS public_grant,
-              COALESCE(bool_or(a.grantee=(SELECT oid FROM pg_roles WHERE rolname='cc-app')),false) AS app_grant
-             FROM pg_proc p LEFT JOIN aclexplode(p.proacl) a ON true
-             WHERE p.oid=to_regprocedure('cc.${signature}')`,
-          );
-          assert.equal(
-            row.public_grant,
-            false,
-            `${signature} grants PUBLIC EXECUTE.`,
-          );
-          assert.equal(row.app_grant, true, `${signature} runtime grant`);
-        }
+        const row = await adminRow(
+          `SELECT COALESCE(bool_or(a.grantee=0),false) AS public_grant,
+            COALESCE(bool_or(a.grantee=(SELECT oid FROM pg_roles WHERE rolname='cc-app')),false) AS app_grant
+           FROM pg_proc p LEFT JOIN aclexplode(p.proacl) a ON true
+           WHERE p.oid=to_regprocedure('cc.${signature}')`,
+        );
+        assert.equal(
+          row.public_grant,
+          false,
+          `${signature} grants PUBLIC EXECUTE.`,
+        );
+        assert.equal(row.app_grant, true, `${signature} runtime grant`);
       },
     );
 
@@ -1123,9 +991,7 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
           'The route checks the Powerwash permission after the family guard.',
         );
         assert.deepEqual(
-          await directPreview(commandsOnly, 'powerwash', digest, [
-            target('b6-active'),
-          ]),
+          await directOpen(commandsOnly, 'powerwash'),
           { outcome: 'forbidden' },
           'SQL refuses the Powerwash preview without devices:wipe.',
         );
@@ -1162,13 +1028,7 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
           ['devices:deprovision'],
         );
         assert.deepEqual(
-          await directPreview(
-            statusOnly,
-            'deprovision',
-            digest,
-            [target('b6-deprovision-target')],
-            RETIRING,
-          ),
+          await directOpen(statusOnly, 'deprovision'),
           { outcome: 'forbidden' },
           'SQL refuses the Deprovision preview without devices:deprovision.',
         );
@@ -1218,16 +1078,6 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
         new ApplicationExceptionFilter().catch(rejection, host);
         assert.equal(response.code, 400);
         assert.equal(response.body.code, 'invalid-request');
-        assert.equal(
-          (
-            await migrator.query(
-              'SELECT count(*)::integer AS count FROM cc.device_update_previews WHERE created_by=$1',
-              [statusOnly],
-            )
-          ).rows[0].count,
-          0,
-          'The refused body stores no preview.',
-        );
       },
     );
 
@@ -1357,8 +1207,7 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
         // Card 6b: the confirmation writes one new-model command job, and the launch starts the
         // poll workflow after the commit. No old dispatcher batch row exists.
         const pipeline = await adminRow(
-          `SELECT j.status,j.kind,j.target_count,j.batch_count,j.type,j.workflow,
-            (SELECT count(*)::integer FROM cc.job_batches b WHERE b.job_id=j.job_id) AS batches
+          `SELECT j.status,j.kind,j.target_count,j.batch_count,j.type,j.workflow
           FROM cc.jobs j WHERE j.job_id=$1`,
           [accepted.receipt.jobId],
         );
@@ -1369,7 +1218,6 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
           batch_count: null,
           type: 'deviceCommand',
           workflow: 'job_execution_poll',
-          batches: 0,
         });
         assert.equal(executionStarts.length, 1);
         assert.equal(executionStarts[0].workflow, 'job_execution_poll');
@@ -1395,7 +1243,6 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
       [customer, generation],
     );
     await cleanup().catch(() => undefined);
-    await artifactStore.close().catch(() => undefined);
     await rm(artifactDirectory, { recursive: true, force: true });
   }
   if (failures.length)

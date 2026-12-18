@@ -11,22 +11,39 @@ import {
   signal,
   untracked,
 } from '@angular/core';
-import { formatDate } from '@angular/common';
+import { formatDate, NgTemplateOutlet } from '@angular/common';
 import { FormsModule } from '@angular/forms';
-import { RouterLink } from '@angular/router';
+import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { MatButtonModule } from '@angular/material/button';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatIconModule } from '@angular/material/icon';
 import { MatInputModule } from '@angular/material/input';
+import { MatTabsModule } from '@angular/material/tabs';
+import type { Subscription } from 'rxjs';
 import { z } from 'zod';
 import {
+  jobScheduleResponseSchema,
   jobSettingsReceiptSchema,
   jobSettingsWriteSchema,
+  type JobSchedule,
+  type JobScheduleBody,
   type JobSettings,
   type JobSettingsReceipt,
   type JobSettingsState,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
+import { ScheduleEditSheet } from '../jobs/schedule-edit-sheet';
+import { SchedulesStore } from '../jobs/schedules.store';
+import {
+  scheduleUnconfirmedMessage,
+  scheduleWriteMessage,
+} from '../jobs/schedule-fields';
+import {
+  canEditSyncSchedules,
+  syncScheduleGridRow,
+  syncSchedulesFooter,
+  syncSchedulesVisible,
+} from './sync-schedules';
 import { errorCountText } from '../users/user-category-messages';
 import {
   JOB_SETTINGS_CARDS,
@@ -48,6 +65,7 @@ import { JobSettingsStore } from './job-settings.store';
 type PendingSave = z.infer<typeof jobSettingsWriteSchema>;
 type SettingKey = keyof JobSettings;
 type Drafts = Record<SettingKey, string>;
+type SettingsTab = 'limits' | 'sync';
 
 interface ConfirmedChange {
   readonly key: SettingKey;
@@ -91,18 +109,51 @@ const EMPTY_DRAFTS: Drafts = {
   selector: 'app-job-settings',
   imports: [
     FormsModule,
+    NgTemplateOutlet,
     RouterLink,
     MatButtonModule,
     MatFormFieldModule,
     MatIconModule,
     MatInputModule,
+    MatTabsModule,
+    ScheduleEditSheet,
   ],
+  providers: [SchedulesStore],
   templateUrl: './job-settings.html',
-  styleUrl: './job-settings.css',
+  styleUrls: ['../jobs/jobs.css', './job-settings.css'],
 })
 export class JobSettingsPage implements OnDestroy, OnInit {
   protected readonly auth = inject(AuthStore);
   protected readonly store = inject(JobSettingsStore);
+  /** The Sync schedules tab reads the seeded `system` schedules through its own list store. */
+  protected readonly sync = inject(SchedulesStore);
+  protected readonly tab = signal<SettingsTab>('limits');
+  protected readonly syncVisible = computed(() =>
+    syncSchedulesVisible(this.auth),
+  );
+  protected readonly showSync = computed(
+    () => this.syncVisible() && this.tab() === 'sync',
+  );
+  protected readonly canEditSync = computed(() =>
+    canEditSyncSchedules(this.auth),
+  );
+  protected readonly syncRows = computed(() =>
+    (this.sync.page()?.schedules ?? []).map((schedule) =>
+      syncScheduleGridRow(schedule, this.clock),
+    ),
+  );
+  protected readonly syncFooter = computed(() => {
+    const page = this.sync.page();
+    if (page) return syncSchedulesFooter(page.matching);
+    if (this.sync.loading()) return 'Loading schedules';
+    // An unavailable list has no observed count; never report it as zero (R2).
+    return 'Sync schedules unavailable';
+  });
+  protected readonly editOpen = signal(false);
+  protected readonly editing = signal<JobSchedule | null>(null);
+  protected readonly editError = signal('');
+  protected readonly editNow = signal(new Date());
+  protected readonly editSaving = signal(false);
   protected readonly cards = JOB_SETTINGS_CARDS.map((card) => ({
     ...card,
     fields: JOB_SETTINGS_FIELDS.filter((field) => field.card === card.id),
@@ -195,6 +246,9 @@ export class JobSettingsPage implements OnDestroy, OnInit {
     () => this.store.loading() || this.busy() || !this.store.readable(),
   );
 
+  private readonly router = inject(Router);
+  private readonly route = inject(ActivatedRoute);
+  private readonly clock = new Date();
   private readonly element = inject<ElementRef<HTMLElement>>(ElementRef);
   private readonly injector = inject(Injector);
   private readonly principal = this.auth.session()?.identity.id ?? '';
@@ -202,6 +256,9 @@ export class JobSettingsPage implements OnDestroy, OnInit {
   private operation = 0;
   private destroyed = false;
   private sessionKey = '';
+  private querySubscription: Subscription | null = null;
+  private syncOpen = false;
+  private editSession = 0;
 
   constructor() {
     try {
@@ -241,15 +298,27 @@ export class JobSettingsPage implements OnDestroy, OnInit {
         if (state) this.syncState(state);
       });
     });
+    effect(() => {
+      if (!this.syncVisible()) untracked(() => this.openTab('limits'));
+    });
   }
 
   ngOnInit() {
+    this.sync.systemOnly.set(true);
+    this.querySubscription = this.route.queryParamMap.subscribe((params) => {
+      this.openTab(
+        params.get('view') === 'sync' && this.syncVisible() ? 'sync' : 'limits',
+      );
+    });
     void this.store.refresh();
   }
 
   ngOnDestroy() {
     this.destroyed = true;
     this.operation += 1;
+    this.editSession += 1;
+    this.querySubscription?.unsubscribe();
+    this.sync.leave();
   }
 
   protected hintOf(field: JobSettingField): string {
@@ -646,4 +715,129 @@ export class JobSettingsPage implements OnDestroy, OnInit {
     this.persistPending(null);
     await this.store.refresh();
   }
+
+  protected selectTab(next: SettingsTab) {
+    if (this.tab() === next) return;
+    this.openTab(next);
+    void this.router.navigate([], {
+      relativeTo: this.route,
+      queryParams: next === 'sync' ? { view: 'sync' } : { view: null },
+      queryParamsHandling: 'merge',
+    });
+  }
+
+  private openTab(next: SettingsTab) {
+    if (this.tab() === next && (next === 'limits' || this.syncOpen)) return;
+    this.tab.set(next);
+    this.editSession++;
+    this.editOpen.set(false);
+    this.editError.set('');
+    if (next === 'sync') {
+      this.syncOpen = true;
+      void this.sync.init();
+    } else if (this.syncOpen) {
+      this.syncOpen = false;
+      this.sync.leave();
+    }
+  }
+
+  protected syncRefresh() {
+    void this.sync.refresh();
+  }
+
+  protected openEdit(schedule: JobSchedule) {
+    if (!this.canEditSync() || this.editSaving()) return;
+    this.editError.set('');
+    this.editNow.set(new Date());
+    this.editing.set(schedule);
+    this.editSession++;
+    this.editOpen.set(true);
+  }
+
+  protected closeEdit() {
+    if (this.editSaving()) return;
+    this.finishEdit();
+  }
+
+  private finishEdit() {
+    const schedule = this.editing();
+    this.editSession++;
+    this.editOpen.set(false);
+    this.editError.set('');
+    if (schedule) this.focusEditButton(schedule.displayId);
+  }
+
+  /** Edit schedule changes timing only; a confirmed save rereads the two rows (Scope 5). */
+  protected saveEdit(body: JobScheduleBody) {
+    const schedule = this.editing();
+    if (!schedule || this.editSaving()) return;
+    this.editError.set('');
+    const session = this.editSession;
+    const principal = this.principal;
+    const current = () =>
+      !this.destroyed &&
+      session === this.editSession &&
+      !this.auth.interrupted() &&
+      this.auth.session()?.identity.id === principal;
+    this.editSaving.set(true);
+    void (async () => {
+      try {
+        const response = await this.auth.request(
+          `/api/jobs/${encodeURIComponent(schedule.job.displayId)}/schedule/change`,
+          body,
+        );
+        if (!current()) return;
+        if (response.ok) {
+          const parsed = jobScheduleResponseSchema.safeParse(
+            await response.json().catch(() => null),
+          );
+          if (!current()) return;
+          const next = parsed.success ? parsed.data.schedule : null;
+          if (
+            !next ||
+            next.scheduleId !== schedule.scheduleId ||
+            next.displayId !== schedule.displayId ||
+            next.job.displayId !== schedule.job.displayId
+          ) {
+            this.editError.set(scheduleUnconfirmedMessage('change'));
+            return;
+          }
+          this.finishEdit();
+          void this.sync.refresh();
+          return;
+        }
+        const refusal = refusalReason(await response.json().catch(() => null));
+        if (!current()) return;
+        if (response.status === 404) void this.sync.refresh();
+        this.editError.set(
+          scheduleWriteMessage(response.status, refusal, 'change'),
+        );
+      } catch {
+        if (current())
+          this.editError.set(
+            'Cannot reach Campus Commander. The schedule did not save.',
+          );
+      } finally {
+        this.editSaving.set(false);
+      }
+    })();
+  }
+
+  private focusEditButton(displayId: string) {
+    afterNextRender(
+      () => {
+        if (this.destroyed) return;
+        this.element.nativeElement
+          .querySelector<HTMLElement>(`#edit-schedule-${displayId}`)
+          ?.focus();
+      },
+      { injector: this.injector },
+    );
+  }
+}
+
+function refusalReason(value: unknown): string | null {
+  if (!value || typeof value !== 'object') return null;
+  const reason = (value as { reason?: unknown }).reason;
+  return typeof reason === 'string' ? reason : null;
 }

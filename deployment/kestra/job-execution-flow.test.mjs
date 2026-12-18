@@ -11,7 +11,7 @@ import { parse } from 'yaml';
  * value: the `split` answer names the steps and the worker decides every outcome.
  */
 
-/** The request form that every task copies from `deployment/kestra/job-batch.yaml:24-53`. */
+/** The request form that every task uses. */
 const requestForm = {
   type: 'io.kestra.plugin.core.http.Request',
   method: 'POST',
@@ -120,7 +120,7 @@ function bodyKeys(task) {
   );
 }
 
-/** Assert the request form that every task copies from `job-batch.yaml:24-53`. */
+/** Assert the request form that every task uses. */
 function assertRequestForm(task) {
   const label = task.id;
   assert.equal(task.type, requestForm.type, label);

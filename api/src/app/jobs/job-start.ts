@@ -40,9 +40,8 @@ import { JOB_WORKFLOWS } from './job-workflows';
  * The jobConfig size cap of the step frame (`worker/src/job-steps.ts`, design 5.3). Review round 1
  * R4: the old 64 MiB cap refused a supported preview after its confirmation committed. The cap is
  * now the largest one-batch input of the shared contracts, so the API writer and the worker reader
- * derive it from one place and a raised bound moves both together (the precedent of the batch input
- * bound, `api/src/app/jobs/job-planner.ts:163`). A confirmation above it is refused before the job
- * row commits.
+ * derive it from one place and a raised bound moves both together. A confirmation above it is
+ * refused before the job row commits.
  */
 export const MAXIMUM_JOB_CONFIG_BYTES = JOB_BATCH_INPUT_MAX_BYTES;
 
@@ -88,6 +87,9 @@ export interface JobStartInput {
   targetOrgUnitPaths: readonly string[] | null;
   correlationId: string;
 }
+
+/** The configuration input of one confirmation transaction, without the start class name. */
+export type ScheduledStartInput = JobStartInput;
 
 /** The job row of one `cc.create_job` call, before its jobConfig exists. */
 export interface JobCreation {
@@ -398,9 +400,10 @@ export class JobStart {
 
   /**
    * The one jobConfig write of a start, under the cap of the step frame (design 5.3). A fault after
-   * the commit answers 503, as the start path always answers it.
+   * the commit answers 503, as the start path always answers it. Slice 11c2 calls it inside a
+   * scheduled confirmation transaction, so it is public (Ruling 8).
    */
-  private async writeConfig(
+  async writeConfig(
     creation: JobCreation,
     input: JobStartInput,
   ): Promise<void> {
@@ -423,6 +426,14 @@ export class JobStart {
         { cause: error },
       );
     }
+  }
+
+  /**
+   * Whether a jobConfig already exists at the job ID. A rolled-back confirmation keeps its file,
+   * so a retry moves to a new job ID instead of writing onto that orphan (slice 11c2 Ruling 5).
+   */
+  async configExists(jobId: string): Promise<boolean> {
+    return await (await this.store(this.location)).exists(jobConfigPath(jobId));
   }
 
   /**

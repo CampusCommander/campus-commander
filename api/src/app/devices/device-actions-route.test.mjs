@@ -123,8 +123,6 @@ let confirmRequests;
 let confirmAnswer;
 /** A refusal that the next confirmation raises. */
 let confirmFailure;
-/** The dispatcher passes that the job service double ran. */
-let dispatched;
 
 before(async () => {
   const [
@@ -135,7 +133,6 @@ before(async () => {
     actionsModule,
     serviceModule,
     authModule,
-    jobsModule,
   ] = await Promise.all([
     import('./device-actions.controller.ts'),
     import('../security.ts'),
@@ -144,7 +141,6 @@ before(async () => {
     import('./device-actions.ts'),
     import('./device-actions.service.ts'),
     import('../auth/auth.service.ts'),
-    import('../jobs/job-service.ts'),
   ]);
   const { DeviceCommandsController, DeviceStatusChangesController } =
     controllerModule;
@@ -154,7 +150,6 @@ before(async () => {
   const { DeviceActions } = actionsModule;
   const { DeviceActionsService } = serviceModule;
   const { AuthService } = authModule;
-  const { JobService } = jobsModule;
   const [{ DevicePreviewFiles }, { UserPreviewFiles }] = await Promise.all([
     import('./device-preview-files.ts'),
     import('../users/user-preview-files.ts'),
@@ -168,7 +163,6 @@ before(async () => {
   syncAnswer = connected;
   serviceCalls = 0;
   confirmRequests = [];
-  dispatched = [];
   confirmFailure = null;
   confirmAnswer = {
     receipt: {
@@ -232,7 +226,7 @@ before(async () => {
   ])
     Reflect.defineMetadata(
       'design:paramtypes',
-      [DevicesService, DeviceActionsService, AuthService, JobService],
+      [DevicesService, DeviceActionsService, AuthService],
       controller,
     );
 
@@ -243,15 +237,6 @@ before(async () => {
       { provide: DevicesService, useValue: { sync: async () => syncAnswer } },
       { provide: DeviceActionsService, useValue: actions },
       { provide: AuthService, useValue: auth },
-      {
-        provide: JobService,
-        useValue: {
-          dispatchBatches: async (customerId) => {
-            dispatched.push(customerId);
-            return 0;
-          },
-        },
-      },
     ],
   })(ActionRoutesModule);
 
@@ -590,7 +575,6 @@ test('WIPE on a Powerwash preview answers the phrase refusal of the confirmer', 
   checks = [];
   allowed = new Set(['devices:read', 'devices:bulk-actions', 'devices:wipe']);
   confirmRequests.length = 0;
-  dispatched.length = 0;
   confirmFailure = new UnprocessableEntityException({
     reason: 'phrase-mismatch',
   });
@@ -605,11 +589,6 @@ test('WIPE on a Powerwash preview answers the phrase refusal of the confirmer', 
     confirmRequests.map((request) => request.typedPhrase),
     ['WIPE'],
     'The confirmer compares the typed phrase in its begin function.',
-  );
-  assert.deepEqual(
-    dispatched,
-    [],
-    'A refused confirmation dispatches nothing.',
   );
   assert.deepEqual(checks, [
     'devices:read',
@@ -627,7 +606,6 @@ test('a trimmed DEPROVISION phrase reaches the status confirmation', async () =>
     'devices:deprovision',
   ]);
   confirmRequests.length = 0;
-  dispatched.length = 0;
   confirmAnswer = {
     receipt: { ...confirmAnswer.receipt, displayId: 'STS-001' },
     existing: false,
@@ -649,11 +627,6 @@ test('a trimmed DEPROVISION phrase reaches the status confirmation', async () =>
     'DEPROVISION',
     'The route trims the phrase.',
   );
-  assert.deepEqual(
-    dispatched,
-    [],
-    'The status confirmation starts its job inside the confirmation (slice 6a).',
-  );
   confirmAnswer = {
     receipt: { ...confirmAnswer.receipt, displayId: 'CMB-001' },
     existing: false,
@@ -668,7 +641,6 @@ test('a Reboot confirm forwards its typed phrase and answers the refusal', async
     'devices:commands',
   ]);
   confirmRequests.length = 0;
-  dispatched.length = 0;
   confirmFailure = new UnprocessableEntityException({
     reason: 'phrase-mismatch',
   });

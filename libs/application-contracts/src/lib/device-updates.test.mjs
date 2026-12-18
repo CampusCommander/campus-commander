@@ -758,6 +758,78 @@ test('confirmation requires the digest and the acknowledgment', () => {
   );
 });
 
+const scheduleBody = {
+  frequency: 'daily',
+  runTime: '09:00',
+  timeZone: 'America/New_York',
+  startDate: '2026-12-01',
+};
+const scheduleAnswer = {
+  scheduleId: '22222222-2222-4222-8222-222222222222',
+  displayId: 'SCH-001',
+  frequency: 'daily',
+  weekdays: null,
+  weekInterval: null,
+  monthEdge: null,
+  monthWeekday: null,
+  monthWeekdayPosition: null,
+  runTime: '09:00',
+  timeZone: 'America/New_York',
+  startDate: '2026-12-01',
+  endDate: null,
+  enabled: true,
+  pausedReason: null,
+  lastSkip: null,
+  createdAt: '2026-12-17T12:00:00.000Z',
+  changedAt: '2026-12-17T12:00:00.000Z',
+  nextRunAt: null,
+  system: false,
+  status: 'active',
+  job: {
+    displayId: 'UPD-006',
+    action: 'update-device-annotations',
+    entityType: 'device',
+    targetCount: 12,
+  },
+  createdBy: {
+    id: '11111111-1111-4111-8111-111111111111',
+    displayName: 'Grace Hopper',
+  },
+  changedBy: null,
+  pausedBy: null,
+  pausedAt: null,
+  lastRun: null,
+};
+
+test('the confirmation body takes an optional schedule and the receipt carries its answer', () => {
+  const body = {
+    manifestDigest: digest,
+    acknowledged: true,
+    schedule: scheduleBody,
+  };
+  assert.deepEqual(deviceUpdateConfirmRequestSchema.parse(body), body);
+  assert.equal(
+    deviceUpdateConfirmRequestSchema.safeParse({ ...body, schedule: null })
+      .success,
+    false,
+  );
+  const receipt = {
+    jobId,
+    displayId: 'UPD-006',
+    status: 'accepted',
+    deviceCount: 12,
+    updateCount: 10,
+  };
+  assert.deepEqual(deviceUpdateJobReceiptSchema.parse(receipt), receipt);
+  assert.deepEqual(
+    deviceUpdateJobReceiptSchema.parse({
+      ...receipt,
+      schedule: scheduleAnswer,
+    }),
+    { ...receipt, schedule: scheduleAnswer },
+  );
+});
+
 test('write access reports the four states', () => {
   for (const state of ['granted', 'denied', 'unavailable', 'unchecked'])
     assert.equal(

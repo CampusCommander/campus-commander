@@ -47,11 +47,12 @@ import {
   type UserSelectionSpec,
   type UserSyncState,
 } from '@campus/application-contracts';
-import { GoogleUserReader } from '@campus/google-connection';
 import { AuthService } from '../auth/auth.service';
 import { GoogleConnectionService } from '../auth/google-connection.service';
 import { CacheService } from '../cache/cache.service';
+import { ConfigurationService } from '../configuration/configuration.service';
 import { DatabaseService } from '../database/database.service';
+import { createJobFileStore, type JobFileStore } from '@campus/job-files';
 import { UserAttributeCategoriesRoute } from './user-attribute-categories';
 import {
   UserAttributePreviews,
@@ -87,10 +88,12 @@ import {
   EntityNotFoundError,
   inventory,
 } from '../entity-kit/entity-browse';
+import { EntityHeld } from '../entity-kit/entity-held';
 import { EntityPager } from '../entity-kit/entity-pager';
 import { EntityDomainRefresh } from '../entity-kit/entity-domain-refresh';
 import { EntityRefresh } from '../entity-kit/entity-refresh';
 import { JobStart } from '../jobs/job-start';
+import { DirectorySync } from '../jobs/directory-sync';
 import { OrchestrationService } from '../orchestration/orchestration.service';
 import {
   EntitySelectionRefresh,
@@ -219,7 +222,6 @@ const previewMeasuredAt = (value: unknown): string | null =>
 
 @Injectable()
 export class UsersService {
-  private readonly reader = new GoogleUserReader();
   private readonly refresh: EntityRefresh;
   private readonly selectionRefresh: EntitySelectionRefresh<
     UserPredicate,
@@ -241,6 +243,8 @@ export class UsersService {
     UserDetail
   >;
   readonly domainRefresh: EntityDomainRefresh<UserSyncState>;
+  private held?: EntityHeld;
+  private heldStore?: Promise<JobFileStore>;
 
   constructor(
     private readonly database: DatabaseService,
@@ -252,6 +256,7 @@ export class UsersService {
     private readonly connection: GoogleConnectionService,
     private readonly jobStart: JobStart,
     private readonly previewFiles?: UserPreviewFiles,
+    private readonly configuration?: ConfigurationService,
   ) {
     this.refresh = new EntityRefresh(
       userDescriptor,
@@ -267,6 +272,12 @@ export class UsersService {
     );
     this.pager = new EntityPager(userDescriptor, cache);
     this.browse = new EntityBrowse(userDescriptor, this.pager, cache);
+    const directory = new DirectorySync({
+      database,
+      cache,
+      jobStart,
+      type: 'userSchemaSync',
+    });
     this.categoriesRoute = new UserAttributeCategoriesRoute({
       connection: (session) =>
         this.read(
@@ -278,12 +289,16 @@ export class UsersService {
           null,
         ),
       cached: (session) => this.categories(session),
-      credential: (session, customerId, generation) =>
-        this.connection.userReadCredential(session, customerId, generation),
-      read: (credential, customerId, signal) =>
-        this.reader.categories(credential, customerId, signal),
-      store: (session, customerId, categories, readAt) =>
-        this.storeCategories(session, customerId, categories, readAt),
+      startStale: async (session, customerId, correlationId) => {
+        await directory.startStale(session, customerId, correlationId);
+      },
+      refresh: (session, customerId, correlationId, deadlineMilliseconds) =>
+        directory.refresh(
+          session,
+          customerId,
+          correlationId,
+          deadlineMilliseconds,
+        ),
     });
     this.domainRefresh = new EntityDomainRefresh<UserSyncState>(
       userDescriptor,
@@ -1437,13 +1452,54 @@ export class UsersService {
       read.stale,
       correlationId,
     );
+    const rows = await this.heldRows(read.customerId, read.rows);
     return userPageSchema.parse({
-      rows: read.rows,
+      rows,
       matching: read.matching,
       total: read.total,
       observedAt: read.observedAt,
       refreshJobId,
     });
+  }
+
+  private heldReader(): EntityHeld {
+    if (!this.held) {
+      this.held = new EntityHeld({
+        entity: 'user',
+        query: (sql, values) => this.database.connection.query(sql, values),
+        store: () => {
+          if (!this.heldStore) {
+            const opening = createJobFileStore({
+              location:
+                this.configuration?.deployment?.artifacts.location ?? '',
+            }).catch((error: unknown) => {
+              if (this.heldStore === opening) this.heldStore = undefined;
+              throw error;
+            });
+            this.heldStore = opening;
+          }
+          return this.heldStore;
+        },
+      });
+    }
+    return this.held;
+  }
+
+  private async heldRows(
+    customerId: string,
+    rows: readonly UserRow[],
+  ): Promise<UserRow[]> {
+    if (rows.length === 0) return [...rows];
+    const held = new Set(
+      await this.heldReader().heldIds(
+        customerId,
+        rows.map((row) => row.userId),
+      ),
+    );
+    if (held.size === 0) return [...rows];
+    return rows.map((row) =>
+      held.has(row.userId) ? { ...row, stale: true } : row,
+    );
   }
 
   async orgUnits(session: SessionResponse): Promise<UserOrgUnit[]> {
@@ -1540,12 +1596,16 @@ export class UsersService {
     session: SessionResponse,
     userIds: readonly string[],
   ): Promise<UserRow[]> {
-    return this.read(
+    const read = await this.read(
       session,
-      async (client, customerId, _generation, scope) =>
-        this.browse.rowsById(scope, client, customerId, userIds),
-      [],
+      async (client, customerId, _generation, scope) => ({
+        customerId,
+        rows: await this.browse.rowsById(scope, client, customerId, userIds),
+      }),
+      null,
     );
+    if (!read) return [];
+    return this.heldRows(read.customerId, read.rows);
   }
 
   /** Stale users in a result set, and whether a refresh job runs (D11). */
@@ -1660,25 +1720,6 @@ export class UsersService {
           this.actor(session),
         ),
       );
-  }
-
-  private async storeCategories(
-    session: SessionResponse,
-    customerId: string,
-    categories: unknown,
-    readAt: string,
-  ): Promise<UserAttributeCategories> {
-    return userAttributeCategoriesSchema.parse(
-      await this.result(
-        'SELECT cc.replace_user_attribute_categories($1,$2,$3,$4,$5) AS result',
-        [
-          ...this.actor(session),
-          customerId,
-          JSON.stringify(categories),
-          readAt,
-        ],
-      ),
-    );
   }
 
   /** The tab read of the Custom attributes tab, by the cache rules of B section 9. */
@@ -1809,7 +1850,10 @@ export class UsersService {
       category.displayName !== displayName
         ? category.displayName
         : null;
-    const fieldTypes: Record<string, string> = {};
+    const fieldTypes: Record<string, string> = Object.create(null) as Record<
+      string,
+      string
+    >;
     if (category !== null)
       for (const field of category.fields)
         fieldTypes[field.fieldName] = field.fieldType;
@@ -2005,7 +2049,7 @@ export class UsersService {
       data: { categories: [{ [key]: { before: summary.before } }] },
       targetCount: 1,
       action: summary.kind,
-      targetOrgUnitPaths: null,
+      targetOrgUnitPaths: [summary.scopeName],
       correlationId,
     };
     let result: Record<string, unknown>;
@@ -2108,7 +2152,7 @@ export class UsersService {
     return result;
   }
 
-  /** Read schemas.list now and replace the cached set (B section 9). */
+  /** Start or join the user schema sync job and wait for its terminal execution (slice 7c2). */
   async refreshAttributeCategories(
     session: SessionResponse,
   ): Promise<UserAttributeCategories> {

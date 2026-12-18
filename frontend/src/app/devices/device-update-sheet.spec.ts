@@ -12,9 +12,16 @@ import type {
   DeviceUpdateTarget,
   DeviceUpdateTextField,
   JobDetail,
+  JobSchedule,
+  JobScheduleBody,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
+import { scheduleReceiptLine } from '../jobs/job-receipt-messages';
 import { DevicesStore } from './devices.store';
+import { DevicePreviewRefresh } from './device-preview-refresh';
+import { STALE_MARKER_TEXT } from '../entity-kit/stale-marker';
+import { LiveFeeds } from '../jobs/live-feeds';
+import type { JobEventSource } from '../jobs/job-stream';
 import { DeviceUpdateConfirmationStore } from './device-update-confirmation.store';
 import {
   DeviceSingleUpdateDraftStore,
@@ -138,6 +145,15 @@ const orgUnitTree = {
     },
   ],
   observedAt: '2026-10-21T12:00:00.000Z',
+  stale: false,
+  refreshJobId: null,
+};
+
+/** The answer of a read whose cached tree is stale and names the refresh job. */
+const staleOrgUnitTree = {
+  ...orgUnitTree,
+  stale: true,
+  refreshJobId: '44444444-4444-4444-8444-444444444444',
 };
 
 /** The answer of a read without the organization unit scope. */
@@ -313,6 +329,28 @@ const multiJob: JobDetail = {
   changes: multiPreview.changes,
 };
 
+/** A fake EventSource for the preview refresh helper. */
+class FakeRefreshSource {
+  readyState = 0;
+  readonly listeners = new Map<string, ((event: Event) => void)[]>();
+  readonly source = this as unknown as JobEventSource;
+
+  addEventListener(name: string, listener: (event: Event) => void): void {
+    const list = this.listeners.get(name) ?? [];
+    list.push(listener);
+    this.listeners.set(name, list);
+  }
+
+  close(): void {
+    this.readyState = 2;
+  }
+
+  emit(name: string, data: unknown): void {
+    const event = new MessageEvent(name, { data: JSON.stringify(data) });
+    for (const listener of this.listeners.get(name) ?? []) listener(event);
+  }
+}
+
 type RequestHandler = (
   path: string,
   body: unknown,
@@ -411,6 +449,13 @@ async function setup(options: SetupOptions = {}) {
   const navigate = vi
     .spyOn(TestBed.inject(Router), 'navigate')
     .mockResolvedValue(true);
+  const refreshSources: FakeRefreshSource[] = [];
+  TestBed.inject(DevicePreviewRefresh).eventSource = () => {
+    const source = new FakeRefreshSource();
+    refreshSources.push(source);
+    return source.source;
+  };
+  TestBed.inject(LiveFeeds).timeout = 0;
   const fixture = TestBed.createComponent(DeviceUpdateSheet);
   if (options.stage) options.stage(TestBed.inject(DeviceGridDraftStore));
   fixture.componentRef.setInput('source', options.source ?? 'selection');
@@ -430,6 +475,24 @@ async function setup(options: SetupOptions = {}) {
     fixture.detectChanges();
   };
   await settle();
+  /** Send one `job-changed` frame to every fake stream that the sheet opened. */
+  const emitRefreshJob = async (
+    jobId: string,
+    displayId = 'REF-006',
+  ): Promise<void> => {
+    for (const source of refreshSources) {
+      source.emit('job-changed', {
+        type: 'job-changed',
+        jobId,
+        displayId,
+        revision: 2,
+        requestedBy: principal,
+      });
+    }
+    await settle();
+    await settle();
+    await settle();
+  };
   const button = (name: string) =>
     [...element.querySelectorAll('button')].find(
       (candidate) =>
@@ -533,6 +596,8 @@ async function setup(options: SetupOptions = {}) {
     valueInput,
     type,
     settle,
+    emitRefreshJob,
+    refreshSources,
     open,
     close,
     save,
@@ -873,7 +938,12 @@ it('counts each confirmation sentence from its field rows when eligibility diffe
   };
   const mixedTargets: DeviceUpdateTarget[] = twoFieldTargets.map((target) =>
     target.field === 'notes' && target.deviceId === 'synthetic-device-1'
-      ? { ...target, disposition: 'unchanged' as const }
+      ? {
+          ...target,
+          disposition: 'unchanged' as const,
+          // t_e9ff71a9 item 3: the unchanged Notes row keeps the requested value.
+          observedValue: 'Cart 7 loaner pool',
+        }
       : target,
   );
   const { element, type, save, settle } = await setup({
@@ -2301,6 +2371,79 @@ async function pickDestination(ui: Awaited<ReturnType<typeof setup>>) {
   await settle();
 }
 
+it('marks only the stale Destination field and gives it the stale description', async () => {
+  const ui = await setup({
+    request: (path) =>
+      path === '/api/devices/updates/org-units'
+        ? Response.json(staleOrgUnitTree)
+        : otherAnswers(path, preview),
+  });
+  const { block, tree } = ui;
+  await pickDestination(ui);
+  const orgBlock = block('orgUnitPath')!;
+  const fields = [
+    ...orgBlock.querySelectorAll<HTMLElement>(':scope > mat-form-field'),
+  ];
+  expect(fields).toHaveLength(2);
+  expect(fields[0]!.classList.contains('cc-stale-field')).toBe(false);
+  const destination = fields[1]!;
+  expect(destination.classList.contains('cc-stale-field')).toBe(true);
+  expect(orgBlock.querySelectorAll('.cc-stale-field')).toHaveLength(1);
+  expect(tree.stale()).toBe(true);
+
+  const description = orgBlock.querySelector('#orgUnitPath-stale');
+  expect(description?.textContent?.trim()).toBe(STALE_MARKER_TEXT);
+  const textarea = destination.querySelector('textarea')!;
+  const button = destination.querySelector<HTMLButtonElement>(
+    '[aria-label="Choose organization unit"]',
+  )!;
+  expect(textarea.getAttribute('aria-describedby')).toBe('orgUnitPath-stale');
+  expect(button.getAttribute('aria-describedby')).toBe('orgUnitPath-stale');
+  expect(button.getAttribute('aria-label')).toBe('Choose organization unit');
+  expect(
+    orgBlock.querySelectorAll('[aria-describedby~="orgUnitPath-stale"]'),
+  ).toHaveLength(2);
+});
+
+it('marks no Destination field while the tree is current', async () => {
+  const ui = await setup();
+  const { block } = ui;
+  await pickDestination(ui);
+  const orgBlock = block('orgUnitPath')!;
+  const fields = [
+    ...orgBlock.querySelectorAll<HTMLElement>(':scope > mat-form-field'),
+  ];
+  expect(fields).toHaveLength(2);
+  expect(fields[1]!.classList.contains('cc-stale-field')).toBe(false);
+  expect(orgBlock.querySelector('.cc-stale-field')).toBeNull();
+  expect(orgBlock.querySelector('#orgUnitPath-stale')).toBeNull();
+  const textarea = fields[1]!.querySelector('textarea')!;
+  const button = fields[1]!.querySelector<HTMLButtonElement>(
+    '[aria-label="Choose organization unit"]',
+  )!;
+  expect(textarea.getAttribute('aria-describedby')).toBeNull();
+  expect(button.getAttribute('aria-describedby')).toBeNull();
+});
+
+it('keeps the denied note reference on the mode select and adds no stale marker', async () => {
+  const { block, tree } = await setup({
+    request: (path) =>
+      path === '/api/devices/updates/org-units'
+        ? Response.json(deniedOrgUnitTree)
+        : otherAnswers(path, preview),
+  });
+  const orgBlock = block('orgUnitPath')!;
+  expect(tree.stale()).toBe(false);
+  expect(orgBlock.querySelector('#orgUnitPath-note')).not.toBeNull();
+  expect(
+    orgBlock
+      .querySelector('[role="combobox"]')
+      ?.getAttribute('aria-describedby'),
+  ).toBe('orgUnitPath-note');
+  expect(orgBlock.querySelector('.cc-stale-field')).toBeNull();
+  expect(orgBlock.querySelector('#orgUnitPath-stale')).toBeNull();
+});
+
 it('returns focus to the Destination button after every exit from a reopened picker', async () => {
   const ui = await setup();
   const { block, picker, pickerButton, settle, angularErrors } = ui;
@@ -2849,25 +2992,22 @@ it('keeps the draft when the edge refuses the save above its request cap', async
   expect(TestBed.inject(DeviceGridDraftStore).entries()).toHaveLength(1);
 });
 
-it('names the Google failure when the edited devices cannot be read', async () => {
+it('shows the generic preview problem for an unknown 503', async () => {
   const ui = await setup({
     source: 'grid',
     stage: (grid) =>
       grid.stageText(gridRow('d1', 'C0A1-0001'), 'notes', 'Hinge repaired'),
     request: gridAnswers({
-      preview: () =>
-        Response.json(
-          { reason: 'device-read-failed', failure: 'quota' },
-          { status: 503 },
-        ),
+      preview: () => Response.json({ reason: 'unavailable' }, { status: 503 }),
     }),
   });
   const { element } = ui;
   expect(element.querySelector('h1')?.textContent?.trim()).toBe(
-    'The devices could not be read from Google',
+    'The preview is unavailable',
   );
-  expect(element.textContent).toContain('Prepare a new preview to try again');
-  expect(element.textContent).toContain('quota');
+  expect(element.textContent).toContain(
+    'Campus Commander could not read the preview',
+  );
   expect(TestBed.inject(DeviceGridDraftStore).entries()).toHaveLength(1);
 });
 
@@ -3809,4 +3949,873 @@ it('keeps the draft when the sheet reopens for the same device', async () => {
   expect(ui.single.deviceId()).toBe('synthetic-device-1');
   expect(ui.single.modeOf('notes')).toBe('replace');
   expect(ui.single.valueOf('notes')).toBe('Cart 7');
+});
+
+/** The refresh job that a stale preview started (design section 8). */
+const refreshJobId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+const secondRefreshJobId = '99999999-9999-4999-8999-999999999999';
+const refreshJobDisplayId = 'REF-006';
+const secondRefreshJobDisplayId = 'REF-007';
+const refreshedPreviewId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+
+const refreshJob = (
+  status: JobDetail['status'] = 'completed',
+  overrides: Partial<JobDetail> = {},
+): JobDetail => ({
+  ...job,
+  jobId: refreshJobId,
+  displayId: refreshJobDisplayId,
+  action: 'refresh-inventory',
+  status,
+  finishedAt: status === 'running' ? null : '2026-10-19T12:02:00.000Z',
+  confirmedBy: null,
+  previewDisplayId: null,
+  changes: null,
+  targetOrgUnitPaths: null,
+  ...overrides,
+});
+
+const staleSelectionPreview: DeviceUpdatePreview = {
+  ...preview,
+  stale: true,
+  refreshJobId,
+};
+
+const freshSelectionPreview: DeviceUpdatePreview = {
+  ...preview,
+  previewId: refreshedPreviewId,
+  displayId: 'PV-007',
+  fieldChanges: 5,
+  eligible: 5,
+  excluded: 1,
+  stale: false,
+  refreshJobId: null,
+};
+
+const freshTargets: DeviceUpdateTarget[] = targets.map((target) =>
+  target.deviceId === 'synthetic-device-6'
+    ? {
+        ...target,
+        approvedValue: null,
+        disposition: 'excluded' as const,
+        exclusionReason: 'removed' as const,
+      }
+    : target,
+);
+
+interface RefreshAnswers {
+  /** The answer of each preview POST, in order. The last answer repeats. */
+  previews: readonly DeviceUpdatePreview[];
+  bodies: unknown[];
+  jobReads: string[];
+  job: (displayId: string) => JobDetail;
+  targetFor?: (previewId: string) => DeviceUpdateTarget[];
+  replacementFailure?: 'abort' | 'status';
+  confirm?: () => Promise<Response> | Response;
+}
+
+/** The routes of a selection preview whose refresh job the sheet follows. */
+function refreshAnswers(state: RefreshAnswers): RequestHandler {
+  let previews = 0;
+  return (path, body) => {
+    if (path === '/api/devices/updates/org-units')
+      return Response.json(orgUnitTree);
+    if (path === '/api/devices/updates/previews') {
+      state.bodies.push(body);
+      previews++;
+      if (previews > 1 && state.replacementFailure === 'abort')
+        throw new TypeError('offline');
+      if (previews > 1 && state.replacementFailure === 'status')
+        return Response.json({ reason: 'forbidden' }, { status: 403 });
+      const answer =
+        state.previews[Math.min(previews - 1, state.previews.length - 1)];
+      return Response.json(answer, { status: 201 });
+    }
+    if (
+      path.startsWith('/api/devices/updates/previews/') &&
+      path.includes('/targets')
+    ) {
+      const id = path.slice(
+        '/api/devices/updates/previews/'.length,
+        path.indexOf('/targets'),
+      );
+      return Response.json({
+        targets: state.targetFor ? state.targetFor(id) : targets,
+        nextCursor: null,
+      });
+    }
+    if (path.startsWith('/api/jobs/')) {
+      state.jobReads.push(path);
+      const displayId = path.slice('/api/jobs/'.length);
+      return Response.json(state.job(displayId));
+    }
+    if (path.endsWith('/confirm')) {
+      return state.confirm
+        ? state.confirm()
+        : Response.json(receipt, { status: 201 });
+    }
+    if (path.startsWith('/api/devices/updates/previews/')) {
+      const id = path.slice('/api/devices/updates/previews/'.length);
+      const found =
+        state.previews.find((item) => item.previewId === id) ??
+        state.previews[0];
+      return Response.json(found);
+    }
+    return Response.json({}, { status: 404 });
+  };
+}
+
+/** Deliver one refresh event and wait for the resulting reads without rendering. */
+async function deliverRefreshJob(
+  sources: readonly FakeRefreshSource[],
+  jobId: string,
+  displayId: string,
+): Promise<void> {
+  for (const source of sources) {
+    source.emit('job-changed', {
+      type: 'job-changed',
+      jobId,
+      displayId,
+      revision: 2,
+      requestedBy: principal,
+    });
+  }
+  for (let index = 0; index < 4; index++)
+    await new Promise((resolve) => setTimeout(resolve));
+}
+
+it('replaces a stale selection preview once when its refresh job completes', async () => {
+  const state: RefreshAnswers = {
+    previews: [staleSelectionPreview, freshSelectionPreview],
+    bodies: [],
+    jobReads: [],
+    job: () => refreshJob('completed'),
+    targetFor: (id) => (id === refreshedPreviewId ? freshTargets : targets),
+  };
+  const ui = await setup({ request: refreshAnswers(state) });
+  const { element, type, save, emitRefreshJob, refreshSources, settle } = ui;
+  await type('North lab');
+  await save();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 6 device updates',
+  );
+  expect(element.textContent).toContain(
+    'Some observed values are more than 24 hours old. Review them before you continue.',
+  );
+  expect(element.textContent).toContain(
+    '6 devices · 6 field changes · 0 excluded',
+  );
+  expect(state.bodies).toHaveLength(1);
+  expect(refreshSources).toHaveLength(1);
+
+  await emitRefreshJob(refreshJobId, refreshJobDisplayId);
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 5 device updates',
+  );
+  expect(element.textContent).toContain(
+    '6 devices · 5 field changes · 1 excluded',
+  );
+  expect(element.querySelector('.stale')).toBeNull();
+  expect(state.bodies).toHaveLength(2);
+  // The one replacement request repeats the input of the preview that started the job.
+  expect(state.bodies[1]).toEqual(state.bodies[0]);
+  expect(state.jobReads).toEqual([`/api/jobs/${refreshJobDisplayId}`]);
+});
+
+it('stops following the replacement preview refresh job (ruling 1)', async () => {
+  const staleReplacement: DeviceUpdatePreview = {
+    ...freshSelectionPreview,
+    stale: true,
+    refreshJobId: secondRefreshJobId,
+  };
+  const state: RefreshAnswers = {
+    previews: [staleSelectionPreview, staleReplacement],
+    bodies: [],
+    jobReads: [],
+    job: (displayId) =>
+      displayId === secondRefreshJobDisplayId
+        ? refreshJob('completed', {
+            jobId: secondRefreshJobId,
+            displayId: secondRefreshJobDisplayId,
+          })
+        : refreshJob('completed'),
+    targetFor: (id) => (id === refreshedPreviewId ? freshTargets : targets),
+  };
+  const ui = await setup({ request: refreshAnswers(state) });
+  const { element, type, save, emitRefreshJob, refreshSources } = ui;
+  await type('North lab');
+  await save();
+  await emitRefreshJob(refreshJobId, refreshJobDisplayId);
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 5 device updates',
+  );
+  expect(element.textContent).toContain(
+    'Some observed values are more than 24 hours old. Review them before you continue.',
+  );
+  expect(state.bodies).toHaveLength(2);
+  expect(refreshSources).toHaveLength(1);
+
+  await emitRefreshJob(secondRefreshJobId, secondRefreshJobDisplayId);
+  expect(state.jobReads).toEqual([`/api/jobs/${refreshJobDisplayId}`]);
+  expect(state.bodies).toHaveLength(2);
+  expect(refreshSources).toHaveLength(1);
+});
+
+it('keeps the confirm step when the refresh job completes after Continue (ruling 2)', async () => {
+  const state: RefreshAnswers = {
+    previews: [staleSelectionPreview, freshSelectionPreview],
+    bodies: [],
+    jobReads: [],
+    job: () => refreshJob('completed'),
+  };
+  const ui = await setup({ request: refreshAnswers(state) });
+  const { element, type, save, emitRefreshJob, settle } = ui;
+  await type('North lab');
+  await save();
+  clickButton(element, 'Continue to confirmation');
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Confirm 6 device updates',
+  );
+  const readsBefore = state.jobReads.length;
+
+  await emitRefreshJob(refreshJobId, refreshJobDisplayId);
+  expect(state.jobReads.length).toBe(readsBefore + 1);
+  expect(state.bodies).toHaveLength(1);
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Confirm 6 device updates',
+  );
+});
+
+it('keeps the first confirmation identity after the first confirm request (ruling 2)', async () => {
+  let confirmations = 0;
+  const state: RefreshAnswers = {
+    previews: [staleSelectionPreview, freshSelectionPreview],
+    bodies: [],
+    jobReads: [],
+    job: () => refreshJob('completed'),
+    confirm: () => {
+      confirmations++;
+      throw new TypeError('offline');
+    },
+  };
+  const ui = await setup({ request: refreshAnswers(state) });
+  const { element, type, save, acknowledge, button, emitRefreshJob, settle } =
+    ui;
+  await type('North lab');
+  await save();
+  clickButton(element, 'Continue to confirmation');
+  await settle();
+  await acknowledge();
+  button('Create update job')?.click();
+  await settle();
+  expect(confirmations).toBe(1);
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'The confirmation did not finish',
+  );
+  const key = `cc.device-update-confirmation.${principal}.${previewId}`;
+  const stored = JSON.parse(sessionStorage.getItem(key) ?? '{}') as {
+    previewId?: string;
+  };
+  expect(stored.previewId).toBe(previewId);
+
+  await emitRefreshJob(refreshJobId, refreshJobDisplayId);
+  expect(state.bodies).toHaveLength(1);
+  expect(state.jobReads).toHaveLength(0);
+  expect(
+    (JSON.parse(sessionStorage.getItem(key) ?? '{}') as { previewId?: string })
+      .previewId,
+  ).toBe(previewId);
+});
+
+it('keeps a running refresh job and another job unchanged (ruling 5)', async () => {
+  const status: JobDetail['status'] = 'running';
+  const state: RefreshAnswers = {
+    previews: [staleSelectionPreview, freshSelectionPreview],
+    bodies: [],
+    jobReads: [],
+    job: () => refreshJob(status),
+  };
+  const ui = await setup({ request: refreshAnswers(state) });
+  const { element, type, save, emitRefreshJob } = ui;
+  await type('North lab');
+  await save();
+  expect(state.bodies).toHaveLength(1);
+
+  await emitRefreshJob(refreshJobId, refreshJobDisplayId);
+  expect(state.jobReads).toHaveLength(1);
+  expect(state.bodies).toHaveLength(1);
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 6 device updates',
+  );
+  expect(element.textContent).toContain(
+    'Some observed values are more than 24 hours old',
+  );
+
+  await emitRefreshJob(
+    'ffffffff-ffff-4fff-8fff-ffffffffffff',
+    refreshJobDisplayId,
+  );
+  expect(state.jobReads).toHaveLength(1);
+  expect(state.bodies).toHaveLength(1);
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 6 device updates',
+  );
+});
+
+it('sends no replacement while the selection notice shows (ruling 3)', async () => {
+  const state: RefreshAnswers = {
+    previews: [staleSelectionPreview, freshSelectionPreview],
+    bodies: [],
+    jobReads: [],
+    job: () => refreshJob('completed'),
+  };
+  const ui = await setup({ request: refreshAnswers(state) });
+  const { element, type, save, mutate, settle, emitRefreshJob } = ui;
+  await type('North lab');
+  await save();
+  mutate({ ...selection(7), added: 7, selectedCount: 7 });
+  await settle();
+  expect(element.textContent).toContain(SELECTION_CHANGED_NOTE);
+
+  await emitRefreshJob(refreshJobId, refreshJobDisplayId);
+  expect(state.jobReads).toHaveLength(1);
+  expect(state.bodies).toHaveLength(1);
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 6 device updates',
+  );
+  expect(element.textContent).toContain(SELECTION_CHANGED_NOTE);
+});
+
+it('stops the subscription when the sheet closes (ruling 1)', async () => {
+  const state: RefreshAnswers = {
+    previews: [staleSelectionPreview, freshSelectionPreview],
+    bodies: [],
+    jobReads: [],
+    job: () => refreshJob('completed'),
+  };
+  const ui = await setup({ request: refreshAnswers(state) });
+  const { element, type, save, emitRefreshJob, settle } = ui;
+  await type('North lab');
+  await save();
+  element
+    .querySelector<HTMLButtonElement>('button[aria-label="Close"]')
+    ?.click();
+  await settle();
+
+  await emitRefreshJob(refreshJobId, refreshJobDisplayId);
+  expect(state.jobReads).toHaveLength(0);
+  expect(state.bodies).toHaveLength(1);
+});
+
+it('opens no subscription when the preview has no refresh job (ruling 5)', async () => {
+  const ui = await setup();
+  const { element, type, save, refreshSources } = ui;
+  await type('North lab');
+  await save();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 6 device updates',
+  );
+  expect(refreshSources).toHaveLength(0);
+});
+
+it('keeps the stale preview and its note when the replacement fails (ruling 6)', async () => {
+  const state: RefreshAnswers = {
+    previews: [staleSelectionPreview, freshSelectionPreview],
+    bodies: [],
+    jobReads: [],
+    job: () => refreshJob('completed'),
+    replacementFailure: 'status',
+  };
+  const ui = await setup({ request: refreshAnswers(state) });
+  const { element, type, save, emitRefreshJob, settle } = ui;
+  await type('North lab');
+  await save();
+  await emitRefreshJob(refreshJobId, refreshJobDisplayId);
+  await settle();
+  expect(state.bodies).toHaveLength(2);
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 6 device updates',
+  );
+  expect(element.textContent).toContain(
+    'Some observed values are more than 24 hours old. Review them before you continue.',
+  );
+  expect(element.textContent).toContain('Preview\u00a0PV\u2011006');
+  expect(element.textContent).not.toContain('The preview is unavailable');
+});
+
+it('keeps the shown preview after a failed job read and settles on a later event (ruling 6)', async () => {
+  let failRead = true;
+  const state: RefreshAnswers = {
+    previews: [staleSelectionPreview, freshSelectionPreview],
+    bodies: [],
+    jobReads: [],
+    job: () => refreshJob('completed'),
+  };
+  const base = refreshAnswers(state);
+  const ui = await setup({
+    request: (path, body) => {
+      if (failRead && path.startsWith('/api/jobs/')) {
+        state.jobReads.push(path);
+        return Response.json({}, { status: 503 });
+      }
+      return base(path, body);
+    },
+  });
+  const { element, type, save, emitRefreshJob } = ui;
+  await type('North lab');
+  await save();
+
+  await emitRefreshJob(refreshJobId, refreshJobDisplayId);
+  expect(state.jobReads).toHaveLength(1);
+  expect(state.bodies).toHaveLength(1);
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 6 device updates',
+  );
+  expect(element.textContent).toContain(
+    'Some observed values are more than 24 hours old',
+  );
+
+  failRead = false;
+  await emitRefreshJob(refreshJobId, refreshJobDisplayId);
+  expect(state.jobReads).toHaveLength(2);
+  expect(state.bodies).toHaveLength(2);
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 5 device updates',
+  );
+});
+
+it('opens Review for a stale one-change grid save and keeps a fresh replacement in Review (ruling 4)', async () => {
+  const freshEditPreview = editPreview({
+    previewId: refreshedPreviewId,
+    displayId: 'PV-007',
+    stale: false,
+    refreshJobId: null,
+  });
+  const staleEditPreview = editPreview({
+    stale: true,
+    refreshJobId,
+  });
+  const editTargets = [
+    editTarget('d1', 'C0A1-0001', 'notes', 'eligible', 'Hinge repaired', null),
+  ];
+  const freshEditTargets = [
+    editTarget(
+      'd1',
+      'C0A1-0001',
+      'notes',
+      'eligible',
+      'Hinge repaired',
+      'Hinge repaired',
+    ),
+  ];
+  const bodies: unknown[] = [];
+  const jobReads: string[] = [];
+  let previewPosts = 0;
+  let confirms = 0;
+  const ui = await setup({
+    source: 'grid',
+    stage: (grid) =>
+      grid.stageText(gridRow('d1', 'C0A1-0001'), 'notes', 'Hinge repaired'),
+    request: (path, body) => {
+      if (path === '/api/devices/updates/edit-previews') {
+        bodies.push(body);
+        previewPosts++;
+        return Response.json(
+          previewPosts === 1 ? staleEditPreview : freshEditPreview,
+          { status: 201 },
+        );
+      }
+      if (path.includes('/targets')) {
+        if (!path.startsWith('/api/devices/updates/previews/')) {
+          return Response.json({}, { status: 404 });
+        }
+        const id = path.slice(
+          '/api/devices/updates/previews/'.length,
+          path.indexOf('/targets'),
+        );
+        return Response.json({
+          targets: id === refreshedPreviewId ? freshEditTargets : editTargets,
+          nextCursor: null,
+        });
+      }
+      if (path.startsWith('/api/jobs/')) {
+        jobReads.push(path);
+        return Response.json(refreshJob('completed'));
+      }
+      if (path.endsWith('/confirm')) {
+        confirms++;
+        return Response.json(receipt, { status: 201 });
+      }
+      return Response.json({}, { status: 404 });
+    },
+  });
+  const { element, emitRefreshJob, settle } = ui;
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 1 device update',
+  );
+  expect(element.textContent).toContain(
+    'Some observed values are more than 24 hours old',
+  );
+  expect(previewPosts).toBe(1);
+  expect(confirms).toBe(0);
+
+  await emitRefreshJob(refreshJobId, refreshJobDisplayId);
+  await settle();
+  expect(previewPosts).toBe(2);
+  expect(confirms).toBe(0);
+  expect(bodyOf(bodies[1])).toEqual(bodyOf(bodies[0]));
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 1 device update',
+  );
+  expect(element.querySelector('.stale')).toBeNull();
+  expect(jobReads).toEqual([`/api/jobs/${refreshJobDisplayId}`]);
+});
+
+/** The request body of a preview call, independent of object identity. */
+function bodyOf(body: unknown): unknown {
+  return JSON.parse(JSON.stringify(body));
+}
+
+it('stops following the refresh job when the sheet is destroyed (ruling 2)', async () => {
+  const state: RefreshAnswers = {
+    previews: [staleSelectionPreview, freshSelectionPreview],
+    bodies: [],
+    jobReads: [],
+    job: () => refreshJob('completed'),
+  };
+  const ui = await setup({ request: refreshAnswers(state) });
+  const { element, type, save, refreshSources, fixture } = ui;
+  await type('North lab');
+  await save();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 6 device updates',
+  );
+  expect(refreshSources).toHaveLength(1);
+  expect(state.bodies).toHaveLength(1);
+
+  fixture.destroy();
+  await deliverRefreshJob(refreshSources, refreshJobId, refreshJobDisplayId);
+  expect(state.jobReads).toHaveLength(0);
+  expect(state.bodies).toHaveLength(1);
+});
+
+it('drops a held replacement preview when the sheet is destroyed (ruling 2)', async () => {
+  let release: (response: Response) => void = () => undefined;
+  const state: RefreshAnswers = {
+    previews: [staleSelectionPreview, freshSelectionPreview],
+    bodies: [],
+    jobReads: [],
+    job: () => refreshJob('completed'),
+  };
+  let freshTargetReads = 0;
+  const base = refreshAnswers(state);
+  const ui = await setup({
+    request: (path, body) => {
+      if (path === '/api/devices/updates/previews') {
+        state.bodies.push(body);
+        if (state.bodies.length === 1)
+          return Response.json(staleSelectionPreview, { status: 201 });
+        return new Promise<Response>((resolve) => {
+          release = resolve;
+        });
+      }
+      if (
+        path.startsWith('/api/devices/updates/previews/') &&
+        path.includes('/targets') &&
+        path.includes(refreshedPreviewId)
+      )
+        freshTargetReads++;
+      return base(path, body);
+    },
+  });
+  const { element, type, save, refreshSources, fixture } = ui;
+  await type('North lab');
+  await save();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 6 device updates',
+  );
+
+  await deliverRefreshJob(refreshSources, refreshJobId, refreshJobDisplayId);
+  expect(state.jobReads).toEqual([`/api/jobs/${refreshJobDisplayId}`]);
+  expect(state.bodies).toHaveLength(2);
+  const component = fixture.componentInstance as unknown as {
+    preview: () => DeviceUpdatePreview | null;
+  };
+  expect(component.preview()?.previewId).toBe(previewId);
+
+  fixture.destroy();
+  release(Response.json(freshSelectionPreview, { status: 201 }));
+  for (let index = 0; index < 4; index++)
+    await new Promise((resolve) => setTimeout(resolve));
+  expect(component.preview()?.previewId).toBe(previewId);
+  expect(freshTargetReads).toBe(0);
+});
+
+/** The built-in default time zone answer of GET api/customer/time-zone. */
+function updateTimeZoneAnswer() {
+  return {
+    timeZone: {
+      customerId: 'C0123456',
+      timeZone: 'America/New_York',
+      isDefault: true,
+      revision: 0,
+      lastRequestId: null,
+      savedAt: null,
+    },
+  };
+}
+
+/** The schedule answer that a scheduled update confirm returns. */
+function updateScheduleAnswer(
+  body: JobScheduleBody,
+  displayId = 'SCH-006',
+): JobSchedule {
+  const now = new Date();
+  return {
+    scheduleId: '6f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+    frequency: body.frequency,
+    weekdays: body.weekdays ?? null,
+    weekInterval: body.weekInterval ?? null,
+    monthEdge: body.monthEdge ?? null,
+    monthWeekday: body.monthWeekday ?? null,
+    monthWeekdayPosition: body.monthWeekdayPosition ?? null,
+    runTime: body.runTime,
+    timeZone: body.timeZone ?? 'America/New_York',
+    startDate: body.startDate,
+    endDate: body.endDate ?? null,
+    enabled: true,
+    pausedReason: null,
+    lastSkip: null,
+    createdAt: now.toISOString(),
+    changedAt: now.toISOString(),
+    nextRunAt: now.toISOString(),
+    displayId,
+    system: false,
+    status: 'active',
+    job: {
+      displayId: 'UPD-006',
+      action: 'update-device-annotations',
+      entityType: 'device',
+      targetCount: 6,
+    },
+    createdBy: { id: principal, displayName: 'District operator' },
+    changedBy: null,
+    pausedBy: null,
+    pausedAt: null,
+    lastRun: null,
+  };
+}
+
+/** The default schedule body relative to the test clock. */
+function updateDefaultScheduleBody(): JobScheduleBody {
+  const tomorrow = new Date();
+  tomorrow.setHours(12, 0, 0, 0);
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  const pad = (value: number) => String(value).padStart(2, '0');
+  const weekday = ((tomorrow.getDay() + 6) % 7) + 1;
+  return {
+    frequency: 'weekly',
+    runTime: '06:00',
+    timeZone: 'America/New_York',
+    startDate: `${tomorrow.getFullYear()}-${pad(tomorrow.getMonth() + 1)}-${pad(tomorrow.getDate())}`,
+    weekdays: [weekday],
+    weekInterval: 1,
+  };
+}
+
+/** The ordinary update answers with the time zone read of a scheduled form. */
+function updateScheduleAnswers(
+  onConfirm?: (body: unknown) => Promise<Response> | Response,
+): RequestHandler {
+  return (path, body) => {
+    if (path === '/api/customer/time-zone')
+      return Response.json(updateTimeZoneAnswer());
+    if (path === '/api/devices/updates/previews')
+      return Response.json(preview, { status: 201 });
+    if (path === previewReadPath) return Response.json(preview);
+    if (path.includes('/targets'))
+      return Response.json({ targets, nextCursor: null });
+    if (path.endsWith('/confirm')) {
+      if (onConfirm) return onConfirm(body);
+      return Response.json(receipt, { status: 201 });
+    }
+    if (path === '/api/jobs/UPD-006') return Response.json(job);
+    return Response.json({}, { status: 404 });
+  };
+}
+
+function sheetButton(
+  element: HTMLElement,
+  name: string,
+): HTMLButtonElement | undefined {
+  return [...element.querySelectorAll<HTMLButtonElement>('button')].find(
+    (candidate) => candidate.textContent?.replace(/\s+/g, ' ').trim() === name,
+  );
+}
+
+it('shows When to run on Confirm and creates a schedule from Update devices', async () => {
+  let captured: JobScheduleBody | null = null;
+  let answer: JobSchedule | null = null;
+  const { element, request, type, save, acknowledge, settle } = await setup({
+    request: updateScheduleAnswers((body) => {
+      captured = (body as { schedule?: JobScheduleBody }).schedule ?? null;
+      answer = captured ? updateScheduleAnswer(captured) : null;
+      return Response.json(
+        { ...receipt, ...(answer ? { schedule: answer } : {}) },
+        { status: 201 },
+      );
+    }),
+  });
+  await reachConfirm(element, type, save, settle);
+
+  expect(element.querySelector('app-when-to-run')).not.toBeNull();
+  expect(element.textContent).toContain('When to run');
+  expect(sheetButton(element, 'Create update job')?.disabled).toBe(true);
+  const radios = [
+    ...element.querySelectorAll<HTMLInputElement>(
+      'mat-radio-button.option-card input',
+    ),
+  ];
+  expect(radios).toHaveLength(2);
+  expect(radios[0].checked).toBe(true);
+
+  radios[1].click();
+  await settle();
+  expect(element.querySelector('app-schedule-form')).not.toBeNull();
+  expect(sheetButton(element, 'Create update job')).toBeUndefined();
+  expect(sheetButton(element, 'Create schedule')?.disabled).toBe(true);
+
+  // G10: an empty weekday list blocks Create schedule and shows the field error.
+  const days = [
+    ...element.querySelectorAll<HTMLButtonElement>(
+      'app-schedule-form .days .day',
+    ),
+  ];
+  const chosen = days.find(
+    (day) => day.getAttribute('aria-pressed') === 'true',
+  );
+  expect(chosen).toBeDefined();
+  chosen?.click();
+  await settle();
+  expect(element.textContent).toContain('Select at least one weekday.');
+  expect(sheetButton(element, 'Create schedule')?.disabled).toBe(true);
+  chosen?.click();
+  await settle();
+  expect(element.querySelector('.field-error[role="alert"]')).toBeNull();
+
+  // G8: the Update devices acknowledgment still gates Create schedule.
+  expect(sheetButton(element, 'Create schedule')?.disabled).toBe(true);
+  expect(element.textContent).toContain(
+    'Each run checks these 6 devices and your permissions again before it starts.',
+  );
+  const note = element.querySelector('.run-note');
+  const acknowledgment = element.querySelector('mat-checkbox');
+  expect(note).not.toBeNull();
+  expect(acknowledgment).not.toBeNull();
+  expect(
+    acknowledgment!.compareDocumentPosition(note!) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+  await acknowledge();
+  expect(sheetButton(element, 'Create schedule')?.disabled).toBe(false);
+
+  chosen?.click();
+  await settle();
+  expect(element.textContent).toContain('Select at least one weekday.');
+  expect(sheetButton(element, 'Create schedule')?.disabled).toBe(true);
+  chosen?.click();
+  await settle();
+  expect(element.querySelector('.field-error[role="alert"]')).toBeNull();
+  expect(sheetButton(element, 'Create schedule')?.disabled).toBe(false);
+
+  sheetButton(element, 'Create schedule')?.click();
+  await settle();
+
+  const call = request.mock.calls.find(([path]) => path.endsWith('/confirm'));
+  expect(call?.[1]).toEqual({
+    manifestDigest: preview.manifestDigest,
+    acknowledged: true,
+    schedule: updateDefaultScheduleBody(),
+  });
+  expect(captured).toEqual(updateDefaultScheduleBody());
+  expect(answer).not.toBeNull();
+  expect(element.querySelector('h2')?.textContent?.trim()).toBe(
+    'Schedule created',
+  );
+  expect(element.textContent).toContain(scheduleReceiptLine(answer!));
+  expect(element.textContent).not.toContain('Your job is saved');
+  expect(sheetButton(element, 'View schedule')).toBeDefined();
+  expect(sheetButton(element, 'Done')).toBeDefined();
+  const router = TestBed.inject(Router);
+  const navigate = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+  sheetButton(element, 'View schedule')?.click();
+  await settle();
+  expect(navigate).toHaveBeenCalledWith(['/jobs/schedules', answer!.displayId]);
+});
+
+it('retains the schedule body and replays one identical scheduled update confirm', async () => {
+  let confirmations = 0;
+  let answer: JobSchedule | null = null;
+  const { element, request, type, save, acknowledge, settle, close, open } =
+    await setup({
+      request: updateScheduleAnswers((body) => {
+        confirmations++;
+        if (confirmations === 1)
+          return Promise.reject(new TypeError('The connection closed.'));
+        const captured = (body as { schedule: JobScheduleBody }).schedule;
+        answer = updateScheduleAnswer(captured);
+        return Response.json({ ...receipt, schedule: answer }, { status: 201 });
+      }),
+    });
+  await reachConfirm(element, type, save, settle);
+  element
+    .querySelectorAll<HTMLInputElement>('mat-radio-button.option-card input')[1]
+    .click();
+  await settle();
+  await acknowledge();
+  sheetButton(element, 'Create schedule')?.click();
+  await settle();
+  expect(element.textContent).toContain('The confirmation did not finish');
+  expect(JSON.parse(sessionStorage.getItem(retainedKey) ?? '{}')).toEqual({
+    previewId,
+    manifestDigest: preview.manifestDigest,
+    source: 'selection',
+    submittedBy: principal,
+    schedule: updateDefaultScheduleBody(),
+  });
+  const confirmed = () =>
+    request.mock.calls.filter(([path]) => path.endsWith('/confirm'));
+  expect(confirmed()).toHaveLength(1);
+  const previewPosts = request.mock.calls.filter(
+    ([path]) => path === '/api/devices/updates/previews',
+  ).length;
+
+  element
+    .querySelector<HTMLButtonElement>('button[aria-label="Close"]')
+    ?.click();
+  await close();
+  await open();
+  await save();
+
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Update job created',
+  );
+  expect(element.querySelector('h2')?.textContent?.trim()).toBe(
+    'Schedule created',
+  );
+  expect(answer).not.toBeNull();
+  expect(element.textContent).toContain(scheduleReceiptLine(answer!));
+  expect(sessionStorage.getItem(retainedKey)).toBeNull();
+  expect(confirmed()).toHaveLength(2);
+  const [first, second] = confirmed();
+  expect(second?.[0]).toBe(first?.[0]);
+  expect(second?.[1]).toEqual(first?.[1]);
+  expect(second?.[1]).toHaveProperty('schedule');
+  expect(
+    request.mock.calls.filter(
+      ([path]) => path === '/api/devices/updates/previews',
+    ),
+  ).toHaveLength(previewPosts);
 });

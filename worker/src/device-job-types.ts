@@ -73,7 +73,7 @@ export const DEVICE_COMMAND_TYPE = 'deviceCommand';
 /** The largest round the Google batch service takes (design 6.5). */
 const MAXIMUM_ROUND_SIZE = 250;
 /** The read-back wait after the last write of the batch (write jobs design 5.7). */
-const READ_BACK_WAIT_MS = 30_000;
+export const READ_BACK_WAIT_MS = 30_000;
 /** The read-back chunk of one GET round (write jobs design 5.7). */
 const READ_BACK_CHUNK = 250;
 /** The status actions of the status family (engine ruling 2). */
@@ -694,7 +694,7 @@ export function deviceJobTypes(
 }
 
 /** `updateApiData` of `deviceUpdate`: one `patchDevices` call per round (scope item 4). */
-class DeviceUpdateStep extends DeviceStep implements JobExternalStep {
+export class DeviceUpdateStep extends DeviceStep implements JobExternalStep {
   rounds(
     items: readonly JobItem[],
     options: Readonly<Record<string, unknown>>,
@@ -760,7 +760,7 @@ class DeviceUpdateStep extends DeviceStep implements JobExternalStep {
 }
 
 /** `updateApiData` of `deviceStatus`: one `changeDeviceStatus` call per round (scope item 5). */
-class DeviceStatusStep extends DeviceStep implements JobExternalStep {
+export class DeviceStatusStep extends DeviceStep implements JobExternalStep {
   rounds(
     items: readonly JobItem[],
     options: Readonly<Record<string, unknown>>,
@@ -841,7 +841,7 @@ class DeviceStatusStep extends DeviceStep implements JobExternalStep {
  * entries read back, and a batch without one makes no Google call (guard G3). The read-back waits
  * 30 seconds after the last write of the batch (guard G4).
  */
-class DeviceVerifyStep extends DeviceStep implements JobVerifyStep {
+export class DeviceVerifyStep extends DeviceStep implements JobVerifyStep {
   readonly input = 'updateApiData';
   private readonly kind: ReadBackKind;
 
@@ -962,7 +962,7 @@ class DeviceVerifyStep extends DeviceStep implements JobVerifyStep {
  * only (guard G6), sends the committed publication, and answers one success entry per applied
  * device. It writes no overlay row (design 4.6, Q17).
  */
-class DeviceCacheStep extends DeviceStep implements JobCacheStep {
+export class DeviceCacheStep extends DeviceStep implements JobCacheStep {
   readonly input = 'verifyApiData';
 
   async apply(
@@ -1004,7 +1004,7 @@ class DeviceCacheStep extends DeviceStep implements JobCacheStep {
 }
 
 /** The round grouping of one batch. The size depends only on the batch options (guard G2). */
-function groupItems(
+export function groupItems(
   items: readonly JobItem[],
   size: number,
 ): readonly (readonly JobItem[])[] {
@@ -1015,7 +1015,7 @@ function groupItems(
 }
 
 /** The round size of the jobConfig options. A missing or out-of-range value takes the maximum. */
-function roundSize(options: Readonly<Record<string, unknown>>): number {
+export function roundSize(options: Readonly<Record<string, unknown>>): number {
   const requested = options['roundSize'];
   return typeof requested === 'number' &&
     Number.isInteger(requested) &&
@@ -1257,7 +1257,7 @@ function commandPollValue(
 }
 
 /** The entity ID of one item. An item holds exactly one entity. */
-function deviceIdOf(item: JobItem): string {
+export function deviceIdOf(item: JobItem): string {
   const keys = Object.keys(item);
   const [id] = keys;
   if (keys.length !== 1 || id === undefined)
@@ -1266,7 +1266,7 @@ function deviceIdOf(item: JobItem): string {
 }
 
 /** The failure code of one result entry, or null for a success entry. */
-function failureCode(entry: JobItem): string | null {
+export function failureCode(entry: JobItem): string | null {
   const value = entry[deviceIdOf(entry)];
   const code = value?.['error'];
   return typeof code === 'string' ? code : null;
@@ -1551,3 +1551,5 @@ function sleepFor(milliseconds: number, signal: AbortSignal): Promise<boolean> {
     signal.addEventListener('abort', abort, { once: true });
   });
 }
+
+export { sleepFor };

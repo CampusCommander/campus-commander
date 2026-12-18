@@ -167,6 +167,43 @@ test('the read answers the built-in zone with its default flag', async () => {
   assert.deepEqual(activeDb.calls[0][1], [session.identity.id, 1]);
 });
 
+test('the read fills the built-in zone when the stored value is absent (G15)', async () => {
+  activeDb = database([
+    [
+      'cc.read_customer_time_zone',
+      [{ result: { ...state, timeZone: null, isDefault: true } }],
+    ],
+  ]);
+  const answer = await request('GET');
+  assert.equal(answer.status, 200);
+  assert.equal(answer.body.timeZone.timeZone, 'America/New_York');
+  assert.equal(answer.body.timeZone.isDefault, true);
+});
+
+test('the read keeps a saved zone as saved (G15)', async () => {
+  activeDb = database([
+    [
+      'cc.read_customer_time_zone',
+      [
+        {
+          result: {
+            ...state,
+            timeZone: 'America/Chicago',
+            isDefault: false,
+            revision: 1,
+            lastRequestId: REQUEST_ID,
+            savedAt: SAVED_AT,
+          },
+        },
+      ],
+    ],
+  ]);
+  const answer = await request('GET');
+  assert.equal(answer.status, 200);
+  assert.equal(answer.body.timeZone.timeZone, 'America/Chicago');
+  assert.equal(answer.body.timeZone.isDefault, false);
+});
+
 test('the read answers null before a customer is confirmed', async () => {
   activeDb = database([['cc.read_customer_time_zone', [{ result: null }]]]);
   assert.deepEqual(await request('GET'), {

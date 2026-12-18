@@ -25,6 +25,7 @@ import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatIconModule } from '@angular/material/icon';
 import { MatInputModule } from '@angular/material/input';
 import { MatSelect, MatSelectModule } from '@angular/material/select';
+import { MatTooltip, MatTooltipModule } from '@angular/material/tooltip';
 import {
   DEVICE_UPDATE_FIELD_LABELS,
   jobDetailSchema,
@@ -34,18 +35,23 @@ import {
   type DeviceUpdateJobReceipt,
   type DeviceUpdateMode,
   type DeviceUpdatePreview,
+  type DeviceUpdateSelectionChange,
   type DeviceUpdateTarget,
-  type GoogleFailure,
   type JobDetail,
+  type JobScheduleBody,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
 import { formatTimestamp } from '../jobs/job-fields';
 import {
   RECEIPT_HEADING,
   RECEIPT_NEXT_STEP,
+  SCHEDULE_RECEIPT_HEADING,
   receiptCountLine,
   receiptSubtitle,
+  scheduleReceiptLine,
 } from '../jobs/job-receipt-messages';
+import type { ScheduleFormState } from '../jobs/schedule-text';
+import { WhenToRun, type WhenChoice } from '../jobs/when-to-run';
 import { DevicesStore } from './devices.store';
 import { DEVICE_GRID_ID } from './device-descriptor';
 import {
@@ -59,6 +65,13 @@ import {
   DeviceUpdateConfirmationStore,
   type SubmittedConfirmation,
 } from './device-update-confirmation.store';
+import { DevicePreviewRefresh } from './device-preview-refresh';
+import {
+  STALE_MARKER_SHOW_DELAY_MS,
+  STALE_MARKER_TEXT,
+  alignStaleShimmerPhase,
+  bindStaleCellTooltip,
+} from '../entity-kit/stale-marker';
 import {
   FROZEN_TARGETS_SENTENCE,
   acknowledgementLabel,
@@ -181,9 +194,11 @@ class ValueErrorMatcher implements ErrorStateMatcher {
     MatIconModule,
     MatInputModule,
     MatSelectModule,
+    MatTooltipModule,
     DeviceOrgUnitPicker,
     DevicePathText,
     DeviceUpdateProblem,
+    WhenToRun,
   ],
   templateUrl: './device-update-sheet.html',
   styleUrl: './bulk-action-sheet.css',
@@ -210,6 +225,7 @@ export class DeviceUpdateSheet {
   protected readonly gridDraft = inject(DeviceGridDraftStore);
   private readonly flow = inject(DeviceUpdateFlow);
   private readonly confirmations = inject(DeviceUpdateConfirmationStore);
+  private readonly refreshes = inject(DevicePreviewRefresh);
   private readonly auth = inject(AuthStore);
   private readonly router = inject(Router);
   private readonly injector = inject(Injector);
@@ -237,6 +253,12 @@ export class DeviceUpdateSheet {
    * and an accepted cell describes the request that the job owns (B8).
    */
   private readonly frozenEdits = signal<DeviceUpdateEdit[]>([]);
+  private previewInput:
+    | { kind: 'selection'; changes: DeviceUpdateSelectionChange[] }
+    | { kind: 'edits'; edits: DeviceUpdateEdit[] }
+    | null = null;
+  private followedPreviewId: string | null = null;
+  private replacementPreviewId: string | null = null;
   /** The Edit step reads the stored selection at open. */
   protected readonly loadingSelection = signal(true);
   protected readonly selectionExpired = signal(false);
@@ -259,6 +281,13 @@ export class DeviceUpdateSheet {
     ElementRef<HTMLButtonElement>,
     ElementRef<HTMLButtonElement>
   >('destinationPicker', { read: ElementRef });
+  /** The Destination field host and tooltip of the stale marker (STALE-01). */
+  private readonly destinationField = viewChild<
+    ElementRef<HTMLElement>,
+    ElementRef<HTMLElement>
+  >('destinationField', { read: ElementRef });
+  private readonly destinationTooltip =
+    viewChild<MatTooltip>('destinationTooltip');
   /** The control that opened the picker, so focus returns there (UI-09). */
   private pickerOrigin: 'select' | 'destination' = 'select';
   private readonly loadedCount = signal<number | null>(null);
@@ -266,13 +295,20 @@ export class DeviceUpdateSheet {
   private readonly frozenSelection = signal<string | null>(null);
   /** Late answers for an earlier open or preview are dropped. */
   private generation = 0;
+  /** A destroyed component drops every pending replacement and stops its follower. */
+  private destroyed = false;
 
   protected readonly modal = computed(() => this.width() < 600);
   protected readonly SELECTION_CHANGED_NOTE = SELECTION_CHANGED_NOTE;
   protected readonly ORG_UNIT_MOVE_BLOCKED_NOTE = ORG_UNIT_MOVE_BLOCKED_NOTE;
   protected readonly frozen = FROZEN_TARGETS_SENTENCE;
   protected readonly staleNote = staleWarning;
-  protected readonly receiptHeading = RECEIPT_HEADING;
+  protected readonly orgUnitStale = computed(() => this.orgUnitTree.stale());
+  protected readonly staleText = STALE_MARKER_TEXT;
+  protected readonly staleShowDelay = STALE_MARKER_SHOW_DELAY_MS;
+  protected readonly receiptHeading = computed(() =>
+    this.receipt()?.schedule ? SCHEDULE_RECEIPT_HEADING : RECEIPT_HEADING,
+  );
   protected readonly nextStep = RECEIPT_NEXT_STEP;
   protected readonly observed = observedValueText;
   protected readonly approved = approvedValueText;
@@ -636,8 +672,25 @@ export class DeviceUpdateSheet {
     () =>
       this.acknowledged() &&
       !this.creating() &&
-      (this.preview()?.eligible ?? 0) > 0,
+      (this.preview()?.eligible ?? 0) > 0 &&
+      (!this.showSchedule() || this.scheduleBody() !== null),
   );
+  protected readonly when = signal<WhenChoice>('now');
+  protected readonly scheduleState = signal<ScheduleFormState | null>(null);
+  protected readonly scheduleBody = signal<JobScheduleBody | null>(null);
+  protected readonly showSchedule = computed(() => this.when() === 'schedule');
+  protected readonly primaryLabel = computed(() =>
+    this.showSchedule() ? 'Create schedule' : 'Create update job',
+  );
+  protected readonly createBusyLabel = computed(() =>
+    this.showSchedule() ? 'Creating the schedule…' : 'Creating update job…',
+  );
+  protected readonly scheduleRunNote = computed(() => {
+    const count = this.preview()?.eligible ?? 0;
+    return `Each run checks these ${count.toLocaleString('en-US')} ${
+      count === 1 ? 'device' : 'devices'
+    } and your permissions again before it starts.`;
+  });
   /** The current selection, independent of the frozen preview. */
   private readonly selectionSignature = computed(() => {
     const spec = this.store.selection.spec();
@@ -666,6 +719,8 @@ export class DeviceUpdateSheet {
     this.submitted() ? 'Retrying confirmation…' : 'Preparing preview…',
   );
   protected readonly receiptLine = computed(() => {
+    const schedule = this.receipt()?.schedule;
+    if (schedule) return scheduleReceiptLine(schedule);
     const job = this.job();
     // The receipt names the frozen preview's field changes; a replayed receipt has none.
     return job
@@ -751,12 +806,34 @@ export class DeviceUpdateSheet {
 
   constructor() {
     globalThis.addEventListener?.('resize', this.resize);
-    this.destroyRef.onDestroy(() =>
-      globalThis.removeEventListener?.('resize', this.resize),
-    );
+    this.destroyRef.onDestroy(() => {
+      globalThis.removeEventListener?.('resize', this.resize);
+      this.destroyed = true;
+      this.generation++;
+      this.previewInput = null;
+      this.followedPreviewId = null;
+      this.replacementPreviewId = null;
+      this.refreshes.stop();
+    });
     effect(() => {
       if (!this.open()) return;
       untracked(() => this.start());
+    });
+    effect(() => {
+      const field = this.destinationField()?.nativeElement;
+      const tooltip = this.destinationTooltip();
+      if (!field || !tooltip) return;
+      bindStaleCellTooltip({
+        cell: field,
+        tooltip,
+        destroyRef: this.destroyRef,
+      });
+    });
+    effect(() => {
+      const stale = this.orgUnitStale();
+      const field = this.destinationField()?.nativeElement;
+      if (!stale || !field) return;
+      alignStaleShimmerPhase(field);
     });
   }
 
@@ -809,11 +886,18 @@ export class DeviceUpdateSheet {
   }
 
   private resetState(): void {
+    this.refreshes.stop();
+    this.previewInput = null;
+    this.followedPreviewId = null;
+    this.replacementPreviewId = null;
     this.step.set('edit');
     this.status.set('ready');
     this.problem.set(null);
     this.problemDetail.set('');
     this.preview.set(null);
+    this.when.set('now');
+    this.scheduleState.set(null);
+    this.scheduleBody.set(null);
     this.targets.set([]);
     this.retainedDuplicates.set([]);
     this.frozenSelection.set(null);
@@ -846,6 +930,7 @@ export class DeviceUpdateSheet {
       this.close();
       return;
     }
+    this.beginPreview();
     this.step.set('prepare');
     this.status.set('loading');
     this.problem.set(null);
@@ -895,12 +980,7 @@ export class DeviceUpdateSheet {
         return;
       case 'problem':
         this.step.set('prepare');
-        this.showProblem(
-          preparation.answer,
-          preparation.expiresAt,
-          null,
-          preparation.failure ?? null,
-        );
+        this.showProblem(preparation.answer, preparation.expiresAt, null);
         return;
     }
   }
@@ -979,6 +1059,7 @@ export class DeviceUpdateSheet {
     if (!this.open()) return;
     // A closed sheet abandons every answer of this opening.
     this.generation++;
+    this.refreshes.stop();
     this.pickerOpen.set(false);
     this.closed.emit();
   }
@@ -1094,11 +1175,13 @@ export class DeviceUpdateSheet {
       await this.prepareSingle();
       return;
     }
+    this.beginPreview();
     this.saving.set(true);
     this.saveError.set('');
     const generation = ++this.generation;
     const selection = this.selectionSignature();
-    const preparation = await this.confirmations.preparePreview();
+    const changes = this.draft.changes();
+    const preparation = await this.confirmations.preparePreview(changes);
     if (generation !== this.generation) return;
     this.saving.set(false);
     if (preparation.kind === 'receipt') {
@@ -1106,7 +1189,13 @@ export class DeviceUpdateSheet {
       return;
     }
     if (preparation.kind === 'preview') {
-      await this.showPreview(preparation.preview, selection, generation);
+      await this.showPreview(
+        preparation.preview,
+        selection,
+        generation,
+        [],
+        changes,
+      );
       return;
     }
     if (preparation.kind === 'uncertain') {
@@ -1134,6 +1223,7 @@ export class DeviceUpdateSheet {
   private async prepareSingle(): Promise<void> {
     const edits = this.singleDraft.edits();
     if (!edits.length) return;
+    this.beginPreview();
     this.saving.set(true);
     this.saveError.set('');
     const generation = ++this.generation;
@@ -1208,14 +1298,23 @@ export class DeviceUpdateSheet {
     }
     this.saveError.set(problemSummary(answer));
   }
-
+  private beginPreview(): void {
+    this.refreshes.stop();
+    this.followedPreviewId = null;
+    this.replacementPreviewId = null;
+  }
   /** Read the frozen targets and show the Review step. */
   private async showPreview(
     preview: DeviceUpdatePreview,
     selection: string | null,
     generation: number,
     submittedEdits: readonly DeviceUpdateEdit[] = [],
+    changes: readonly DeviceUpdateSelectionChange[] | null = null,
   ): Promise<void> {
+    this.previewInput =
+      changes !== null
+        ? { kind: 'selection', changes: [...changes] }
+        : { kind: 'edits', edits: [...submittedEdits] };
     this.preview.set(preview);
     this.frozenSelection.set(selection);
     this.targets.set([]);
@@ -1250,6 +1349,61 @@ export class DeviceUpdateSheet {
     if (this.source() === 'grid')
       this.gridDraft.applyPreview(targets.value, submittedEdits);
     this.status.set('ready');
+    this.watchPreview(preview);
+  }
+  private watchPreview(preview: DeviceUpdatePreview): void {
+    if (
+      preview.previewId === this.replacementPreviewId ||
+      !preview.refreshJobId
+    ) {
+      this.refreshes.stop();
+      this.followedPreviewId = null;
+      return;
+    }
+    if (this.followedPreviewId === preview.previewId) return;
+    this.followedPreviewId = preview.previewId;
+    this.refreshes.follow(preview.refreshJobId, () => {
+      void this.replacePreview(preview);
+    });
+  }
+  private async replacePreview(shown: DeviceUpdatePreview): Promise<void> {
+    if (!this.canReplace(shown)) return;
+    const generation = this.generation;
+    const input = this.previewInput;
+    if (!input) return;
+    const preparation =
+      input.kind === 'selection'
+        ? await this.confirmations.preparePreview(input.changes)
+        : await this.confirmations.prepareEdits(input.edits);
+    if (generation !== this.generation || !this.canReplace(shown)) return;
+    if (preparation.kind !== 'preview') return;
+    const preview = preparation.preview;
+    const targets = await this.flow.readTargets(preview.previewId);
+    if (generation !== this.generation || !this.canReplace(shown)) return;
+    if (!targets.ok) return;
+    if (preview.selected > 0 && targets.value.length === 0) return;
+    this.replacementPreviewId = preview.previewId;
+    this.preview.set(preview);
+    this.targets.set(targets.value);
+    if (this.source() === 'grid')
+      this.gridDraft.applyPreview(targets.value, this.frozenEdits());
+    this.problem.set(null);
+    this.problemDetail.set('');
+    this.status.set('ready');
+    this.refreshes.stop();
+    this.followedPreviewId = null;
+  }
+
+  /** True while the sheet still shows this preview, before confirmation starts. */
+  private canReplace(shown: DeviceUpdatePreview): boolean {
+    return (
+      !this.destroyed &&
+      this.open() &&
+      this.step() === 'review' &&
+      !this.submitted() &&
+      this.preview()?.previewId === shown.previewId &&
+      !this.selectionChanged()
+    );
   }
 
   /** POST the digest and the acknowledgment. A duplicate answer opens the receipt. */
@@ -1266,6 +1420,8 @@ export class DeviceUpdateSheet {
     // or fields that the job covers, even after the sheet closed (B3).
     const carriesEntries =
       this.source() === 'grid' || this.source() === 'device';
+    const schedule = this.showSchedule() ? this.scheduleBody() : null;
+    if (this.showSchedule() && !schedule) return;
     await this.submit(
       {
         previewId: preview.previewId,
@@ -1273,6 +1429,7 @@ export class DeviceUpdateSheet {
         source: this.source(),
         ...(carriesEntries && entries.length ? { entries } : {}),
         ...(duplicates.length ? { duplicates } : {}),
+        ...(schedule === null ? {} : { schedule }),
       },
       false,
     );
@@ -1298,10 +1455,12 @@ export class DeviceUpdateSheet {
         : submitted;
     this.submitted.set(record);
     this.confirmations.retain(record);
+    this.refreshes.stop();
     this.creating.set(true);
     const result = await this.flow.confirm(
       record.previewId,
       record.manifestDigest,
+      record.schedule,
     );
     if (result.ok) {
       // The previous person's record stays under that person's prefix (B5).
@@ -1451,6 +1610,11 @@ export class DeviceUpdateSheet {
   }
 
   protected viewJob(): void {
+    const schedule = this.receipt()?.schedule;
+    if (schedule) {
+      void this.router.navigate(['/jobs/schedules', schedule.displayId]);
+      return;
+    }
     const displayId = this.jobDisplayId();
     if (!displayId) return;
     void this.router.navigate(['/jobs', displayId]);
@@ -1533,6 +1697,7 @@ export class DeviceUpdateSheet {
     }
     this.preview.set(summary.value);
     this.targets.set(targets.value);
+    if (this.step() === 'review') this.watchPreview(summary.value);
     // An edit-list answer that Google already holds keeps its Review; it has no job. A grid
     // row already left the draft (B2). A single-device field waits for a new value.
     const unchangedOnly =
@@ -1567,6 +1732,7 @@ export class DeviceUpdateSheet {
       this.goEdit();
       return;
     }
+    this.beginPreview();
     if (this.source() === 'device') {
       this.preparing.set(true);
       this.problemDetail.set('');
@@ -1615,7 +1781,8 @@ export class DeviceUpdateSheet {
     this.problemDetail.set('');
     const generation = ++this.generation;
     const selection = this.selectionSignature();
-    const preparation = await this.confirmations.preparePreview();
+    const changes = this.draft.changes();
+    const preparation = await this.confirmations.preparePreview(changes);
     if (generation !== this.generation) return;
     this.preparing.set(false);
     switch (preparation.kind) {
@@ -1623,7 +1790,13 @@ export class DeviceUpdateSheet {
         this.openReceipt(preparation.receipt, preparation.submitted ?? null);
         return;
       case 'preview':
-        await this.showPreview(preparation.preview, selection, generation);
+        await this.showPreview(
+          preparation.preview,
+          selection,
+          generation,
+          [],
+          changes,
+        );
         return;
       case 'uncertain':
         this.frozenSelection.set(selection);
@@ -1656,11 +1829,8 @@ export class DeviceUpdateSheet {
     kind: FlowProblemKind,
     expiresAt: string | null = null,
     displayId: string | null = null,
-    failure: GoogleFailure | null = null,
   ): void {
-    this.problem.set(
-      this.flow.problem(kind, { displayId, expiresAt, failure }),
-    );
+    this.problem.set(this.flow.problem(kind, { displayId, expiresAt }));
     this.status.set('problem');
   }
 

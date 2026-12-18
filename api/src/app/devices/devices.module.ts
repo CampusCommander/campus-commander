@@ -7,16 +7,12 @@ import { ConfigurationModule } from '../configuration/configuration.module';
 import { DatabaseService } from '../database/database.service';
 import { DatabaseModule } from '../database/database.module';
 import { DriveService } from '../drive/drive.service';
-import { JobDetailLoader } from '../jobs/job-detail-loader';
-import { JobDetailReads } from '../jobs/job-detail-reads';
-import { JobPlanner } from '../jobs/job-planner';
 import { JobStartModule } from '../jobs/job-start.module';
 import { JobServiceModule } from '../jobs/job-service.module';
 import { JobStart } from '../jobs/job-start';
 import { ConfigurationService } from '../configuration/configuration.service';
 import { OrchestrationService } from '../orchestration/orchestration.service';
 import { OrchestrationModule } from '../orchestration/orchestration.module';
-import { StorageService } from '../storage/storage.service';
 import { StorageModule } from '../storage/storage.module';
 import { UserPreviewFiles } from '../users/user-preview-files';
 import { DeviceEventsService } from './device-events.service';
@@ -99,7 +95,6 @@ import { DevicesService } from './devices.service';
         database: DatabaseService,
         jobStart: JobStart,
         drive: DriveService,
-        reportReads: JobDetailReads,
         configuration: ConfigurationService,
       ) =>
         new DeviceImportsService(
@@ -110,17 +105,29 @@ import { DevicesService } from './devices.service';
           ),
           jobStart,
           drive,
-          reportReads,
         ),
-      inject: [
-        DatabaseService,
-        JobStart,
-        DriveService,
-        JobDetailReads,
-        ConfigurationService,
-      ],
+      inject: [DatabaseService, JobStart, DriveService, ConfigurationService],
     },
-    DeviceImportExecuteService,
+    // Execute builds its CHG job on the JobStart seam and reads the validation and plan files from
+    // the job folder (slice 9c scope item 6.10). The store opens on the first call, as the other
+    // import routes open theirs.
+    {
+      provide: DeviceImportExecuteService,
+      useFactory: (
+        database: DatabaseService,
+        jobStart: JobStart,
+        configuration: ConfigurationService,
+      ) =>
+        new DeviceImportExecuteService(
+          database,
+          jobStart,
+          importFiles(
+            configuration.deployment?.artifacts.location ?? '',
+            (location) => createJobFileStore({ location }),
+          ),
+        ),
+      inject: [DatabaseService, JobStart, ConfigurationService],
+    },
     // Stateless previews (slice 6c1). The factory only holds the location. The slice 8a store
     // creates folders on the first read or write, so the built API starts with no deployment
     // configuration and a preview store call answers 503.
@@ -141,12 +148,6 @@ import { DevicesService } from './devices.service';
       useExisting: JobStart,
     },
     DeviceWriteAccessService,
-    // The planner stages the manifest and the batch input files on the confirmation transaction.
-    {
-      provide: JobPlanner,
-      useFactory: (storage: StorageService) => new JobPlanner(storage),
-      inject: [StorageService],
-    },
     // One confirmation transaction: the begin check, the confirmation switch, and the finish
     // check (card B9c, slice 6a). The switch runs its own JobStart instance, so the devices module
     // needs no import from the jobs module, as the detail reads above.
@@ -169,46 +170,14 @@ import { DevicesService } from './devices.service';
       provide: DeviceWriteConfirm,
       useFactory: (
         database: DatabaseService,
-        planner: JobPlanner,
-        storage: StorageService,
         jobStart: JobStart,
         previews: DevicePreviewFiles,
-      ) =>
-        new DeviceWriteConfirm(database, planner, storage, jobStart, previews),
-      inject: [
-        DatabaseService,
-        JobPlanner,
-        StorageService,
-        JobStart,
-        DevicePreviewFiles,
-      ],
+      ) => new DeviceWriteConfirm(database, jobStart, previews),
+      inject: [DatabaseService, JobStart, DevicePreviewFiles],
     },
     // The export and import routes run the Drive exchange of this service, and the Drive module
     // declares its controller against it.
     DriveService,
-    // The import report reads the change outcomes of the detail table (card B9b item 4). The
-    // factory builds its own loader, so the module needs no import from the jobs module.
-    {
-      provide: JobDetailReads,
-      useFactory: (
-        database: DatabaseService,
-        storage: StorageService,
-        configuration: ConfigurationService,
-      ) =>
-        new JobDetailReads({
-          database,
-          loader: new JobDetailLoader({
-            database,
-            transaction: (run) => database.transaction((client) => run(client)),
-            storage,
-          }),
-          // The activity read attaches the export purpose from jobConfig (review R6), as the
-          // jobs module factory does for the same reader.
-          location: configuration.deployment?.artifacts.location ?? '',
-          store: (location) => createJobFileStore({ location }),
-        }),
-      inject: [DatabaseService, StorageService, ConfigurationService],
-    },
   ],
   // One subscriber connection serves the devices stream and the jobs stream.
   exports: [DeviceEventsService, DevicesService, DriveService],

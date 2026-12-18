@@ -2,10 +2,11 @@ import { Injectable, inject } from '@angular/core';
 import {
   deviceUpdateFieldSchema,
   deviceUpdateModeSchema,
+  jobScheduleBodySchema,
   type DeviceUpdateEdit,
   type DeviceUpdateJobReceipt,
   type DeviceUpdatePreview,
-  type GoogleFailure,
+  type DeviceUpdateSelectionChange,
 } from '@campus/application-contracts';
 import { z } from 'zod';
 import { AuthStore } from '../auth.store';
@@ -35,6 +36,7 @@ const submittedConfirmationSchema = z.strictObject({
   source: z.enum(['selection', 'grid', 'device']).optional(),
   /** The person who confirmed. A late answer settles only under this principal (B5). */
   submittedBy: z.uuid().optional(),
+  schedule: jobScheduleBodySchema.optional(),
   entries: z
     .array(
       z.strictObject({
@@ -87,8 +89,6 @@ export type ConfirmationReplay =
       kind: 'problem';
       answer: FlowProblemKind;
       expiresAt: string | null;
-      /** The Google failure code of a `503 device-read-failed` answer. */
-      failure?: GoogleFailure | null;
     }
   | { kind: 'uncertain'; submitted: SubmittedConfirmation };
 
@@ -113,8 +113,6 @@ export type PreviewPreparation =
       kind: 'problem';
       answer: FlowProblemKind;
       expiresAt: string | null;
-      /** The Google failure code of a `503 device-read-failed` answer. */
-      failure?: GoogleFailure | null;
     }
   | { kind: 'uncertain'; submitted: SubmittedConfirmation };
 
@@ -205,13 +203,15 @@ export class DeviceUpdateConfirmationStore {
    * has an answer. A retained record may hold the receipt of a job that already
    * exists, so a replacement preview must wait for the replay.
    */
-  async preparePreview(): Promise<PreviewPreparation> {
+  async preparePreview(
+    changes?: readonly DeviceUpdateSelectionChange[],
+  ): Promise<PreviewPreparation> {
     const replay = await this.resolvePending();
     if (replay.kind === 'receipt') return replay;
     if (replay.kind === 'problem') return replay;
     if (replay.kind === 'unresolved') return replay;
     if (replay.kind === 'uncertain') return replay;
-    const prepared = await this.flow.prepareFromDraft();
+    const prepared = await this.flow.prepareFromDraft(changes);
     return this.preparation(prepared);
   }
 
@@ -241,17 +241,20 @@ export class DeviceUpdateConfirmationStore {
           kind: 'problem',
           answer: prepared.answer,
           expiresAt: prepared.expiresAt,
-          failure: prepared.failure ?? null,
         };
   }
 
   private async replay(
     submitted: SubmittedConfirmation,
   ): Promise<ConfirmationReplay> {
-    const result = await this.flow.confirm(
-      submitted.previewId,
-      submitted.manifestDigest,
-    );
+    const result =
+      submitted.schedule === undefined
+        ? await this.flow.confirm(submitted.previewId, submitted.manifestDigest)
+        : await this.flow.confirm(
+            submitted.previewId,
+            submitted.manifestDigest,
+            submitted.schedule,
+          );
     if (result.ok) {
       this.release(submitted.previewId);
       return { kind: 'receipt', receipt: result.value, submitted };

@@ -45,6 +45,7 @@ import {
   type JobExportPurpose,
   type JobImportPlan,
   type JobOperation,
+  type JobSchedule,
   type JobSummary,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
@@ -88,6 +89,7 @@ export type DeviceExportDialogStep =
   | 'configure'
   | 'monitor'
   | 'file'
+  | 'schedule'
   | 'import'
   | 'validation'
   | 'report'
@@ -165,6 +167,7 @@ export class DeviceExportImportStore {
   readonly open = signal(false);
   readonly purpose = signal<JobExportPurpose>('edit');
   readonly step = signal<DeviceExportDialogStep>('configure');
+  readonly scheduleReceipt = signal<JobSchedule | null>(null);
   /** The selected device count of the configure step (states 02 and 07). */
   readonly count = signal(0);
   /** The displayed grid columns of a report, in grid order (state 07). */
@@ -1111,6 +1114,7 @@ export class DeviceExportImportStore {
     this.step.set('configure');
     this.displayId.set(null);
     this.job.set(null);
+    this.scheduleReceipt.set(null);
     this.count.set(0);
     this.columns.set([]);
   }
@@ -1223,6 +1227,14 @@ export class DeviceExportImportStore {
         return false;
       }
       // The accepted job belongs to its entry, even after the dialog moved on.
+      if (receipt.data.schedule) {
+        if (!sameEntry()) return true;
+        this.scheduleReceipt.set(receipt.data.schedule);
+        this.step.set('schedule');
+        this.job.set(null);
+        this.error.set('');
+        return true;
+      }
       this.retain({
         displayId: receipt.data.displayId,
         purpose: request.purpose,
@@ -2433,6 +2445,7 @@ export class DeviceExportImportStore {
     this.columns.set(columns);
     this.submitError.set('');
     this.helpTopic.set(null);
+    this.scheduleReceipt.set(null);
     this.open.set(true);
     const active = this.activeJobs()[purpose];
     if (active) {
@@ -2559,6 +2572,7 @@ export class DeviceExportImportStore {
     this.error.set('');
     this.submitting.set(false);
     this.submitError.set('');
+    this.scheduleReceipt.set(null);
     this.resetDriveAccess();
   }
 

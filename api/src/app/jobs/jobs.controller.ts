@@ -23,7 +23,6 @@ import {
 import { AuthGuard, type AuthenticatedRequest } from '../auth/auth.guard';
 import { AuthService } from '../auth/auth.service';
 import { requireReconcileActions } from '../devices/device-updates-actions';
-import { OrchestrationService } from '../orchestration/orchestration.service';
 import { JobRouteSwitch } from './job-route-switch';
 import { JobsService } from './jobs.service';
 import { attributeRowCursorSchema, operationCursorSchema } from './jobs';
@@ -77,6 +76,24 @@ const requestersQuerySchema = z.strictObject({
   limit: z.coerce.number().int().min(1).max(20).optional(),
 });
 
+/** The executions page cursor is the last execution number of the previous page (Ruling 9). */
+const executionsQuerySchema = z.strictObject({
+  cursor: z
+    .string()
+    .regex(/^[1-9]\d{0,17}$/)
+    .optional(),
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+});
+
+/** The targets page cursor is the index of the next item in the job file (Ruling 10). */
+const targetsQuerySchema = z.strictObject({
+  cursor: z
+    .string()
+    .regex(/^\d{1,9}$/)
+    .optional(),
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+});
+
 /**
  * The value result rows of one value job (card J4). The route answers
  * `<ordinal>:<schemaName>.<fieldName>`, so the cursor schema accepts the cursor that it returned.
@@ -109,7 +126,6 @@ export class JobsController {
   constructor(
     private readonly jobs: JobsService,
     private readonly auth: AuthService,
-    private readonly orchestration: OrchestrationService,
     private readonly routes: JobRouteSwitch,
   ) {}
 
@@ -152,6 +168,44 @@ export class JobsController {
       request.session,
       customerId,
       input.query ?? '',
+      input.limit,
+    );
+  }
+
+  /** The executions of one visible job, newest first (slice 11c Ruling 9). */
+  @Get(':displayId/executions')
+  async executions(
+    @Req() request: AuthenticatedRequest,
+    @Param('displayId') displayId: string,
+    @Query() query: unknown,
+  ) {
+    const input = executionsQuerySchema.parse(query);
+    const id = jobDisplayIdSchema.parse(displayId);
+    const customerId = await this.jobs.readCustomer(request.session);
+    return this.jobs.executions(
+      request.session,
+      customerId,
+      id,
+      input.cursor,
+      input.limit,
+    );
+  }
+
+  /** The target devices of one visible job, in file order (slice 11c Ruling 10). */
+  @Get(':displayId/targets')
+  async targets(
+    @Req() request: AuthenticatedRequest,
+    @Param('displayId') displayId: string,
+    @Query() query: unknown,
+  ) {
+    const input = targetsQuerySchema.parse(query);
+    const id = jobDisplayIdSchema.parse(displayId);
+    const customerId = await this.jobs.readCustomer(request.session);
+    return this.jobs.targets(
+      request.session,
+      customerId,
+      id,
+      input.cursor,
       input.limit,
     );
   }
@@ -245,7 +299,6 @@ export class JobsController {
       id,
       number,
       request.correlationId,
-      this.orchestration,
       (check) =>
         requireReconcileActions(
           this.auth,

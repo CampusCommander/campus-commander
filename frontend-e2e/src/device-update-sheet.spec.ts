@@ -3,7 +3,7 @@ import { expect, test, type Page } from '@playwright/test';
 import { devicePageSchema } from '@campus/application-contracts';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
-import { installLiveStreams } from './live-streams';
+import { installLiveStreams, liveStreams } from './live-streams';
 
 const customerId = 'C0123456';
 const observedAt = '2026-10-19T12:00:00.000Z';
@@ -143,6 +143,10 @@ interface ApiOptions {
   abortPreviewRead?: boolean;
   /** The answer to each confirm request, in order. `lost` drops the answer. */
   confirmAnswers?: readonly ConfirmAnswer[];
+  /** The refresh job that the first stale preview starts. */
+  refreshJobId?: string;
+  /** The display ID of that refresh job. */
+  refreshDisplayId?: string;
 }
 
 type ConfirmAnswer =
@@ -159,6 +163,42 @@ type ConfirmAnswer =
 async function mockApi(page: Page, options: ApiOptions = {}) {
   await installLiveStreams(page);
   const confirmAnswers = [...(options.confirmAnswers ?? [])];
+  const refreshedPreviewId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const refreshedPreview = {
+    ...preview,
+    previewId: refreshedPreviewId,
+    displayId: 'PV-007',
+    fieldChanges: 5,
+    eligible: 5,
+    excluded: 1,
+    stale: false,
+    refreshJobId: null,
+  };
+  const refreshedTargets = targets.map((item, index) =>
+    index === targets.length - 1
+      ? {
+          ...item,
+          approvedValue: null,
+          disposition: 'excluded' as const,
+          exclusionReason: 'removed',
+        }
+      : item,
+  );
+  const refreshJob = options.refreshJobId
+    ? {
+        ...job,
+        jobId: options.refreshJobId,
+        displayId: options.refreshDisplayId ?? 'REF-006',
+        action: 'refresh-inventory',
+        status: 'completed',
+        finishedAt: '2026-10-19T12:02:00.000Z',
+        confirmedBy: null,
+        previewDisplayId: null,
+        changes: null,
+        targetOrgUnitPaths: null,
+      }
+    : null;
+  let previewPosts = 0;
   await page.route('**/api/**', async (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -167,6 +207,19 @@ async function mockApi(page: Page, options: ApiOptions = {}) {
 
     if (method === 'POST' && routePath === '/api/devices/updates/previews') {
       if (options.abortPreview) return route.abort('failed');
+      previewPosts++;
+      if (options.refreshJobId)
+        return route.fulfill({
+          status: 201,
+          json:
+            previewPosts === 1
+              ? {
+                  ...preview,
+                  stale: true,
+                  refreshJobId: options.refreshJobId,
+                }
+              : refreshedPreview,
+        });
       return route.fulfill({ status: 201, json: preview });
     }
     if (
@@ -188,6 +241,11 @@ async function mockApi(page: Page, options: ApiOptions = {}) {
     }
     if (
       method === 'GET' &&
+      routePath === `/api/devices/updates/previews/${refreshedPreviewId}`
+    )
+      return route.fulfill({ json: refreshedPreview });
+    if (
+      method === 'GET' &&
       routePath.startsWith('/api/devices/updates/previews/') &&
       routePath.endsWith('/targets')
     ) {
@@ -198,6 +256,10 @@ async function mockApi(page: Page, options: ApiOptions = {}) {
             reason: 'preview-expired',
             expiresAt: '2026-10-19T12:15:00.000Z',
           },
+        });
+      if (routePath.includes(refreshedPreviewId))
+        return route.fulfill({
+          json: { targets: refreshedTargets, nextCursor: null },
         });
       return route.fulfill({ json: { targets, nextCursor: null } });
     }
@@ -219,6 +281,8 @@ async function mockApi(page: Page, options: ApiOptions = {}) {
       });
     }
     if (routePath === '/api/jobs/UPD-006') return route.fulfill({ json: job });
+    if (refreshJob && routePath === `/api/jobs/${refreshJob.displayId}`)
+      return route.fulfill({ json: refreshJob });
     if (routePath === '/api/application')
       return route.fulfill({
         json: {
@@ -769,6 +833,44 @@ function countPreviewPosts(page: Page): () => number {
   });
   return () => posts;
 }
+
+test('follows the preview refresh job and replaces the stale review', async ({
+  page,
+}) => {
+  const refreshJobId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  const refreshDisplayId = 'REF-006';
+  await page.setViewportSize({ width: 1440, height: 990 });
+  await mockApi(page, { refreshJobId, refreshDisplayId });
+  const previewPosts = countPreviewPosts(page);
+  await openDevices(page);
+  const sheet = await openSheet(page);
+  await fillDraft(page);
+  await savePreview(page);
+  await expect(
+    sheet.getByRole('heading', { level: 1, name: 'Review 6 device updates' }),
+  ).toBeVisible();
+  await expect(
+    sheet.getByText('Some observed values are more than 24 hours old'),
+  ).toBeVisible();
+  await liveStreams(page).waitForOpen('/api/events');
+  await liveStreams(page).send('/api/events', 'job-changed', {
+    type: 'job-changed',
+    jobId: refreshJobId,
+    displayId: refreshDisplayId,
+    revision: 2,
+    requestedBy: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+  });
+  await expect(
+    sheet.getByRole('heading', { level: 1, name: 'Review 5 device updates' }),
+  ).toBeVisible();
+  await expect(
+    sheet.getByText('6 devices · 5 field changes · 1 excluded'),
+  ).toBeVisible();
+  await expect(
+    sheet.getByText('Some observed values are more than 24 hours old'),
+  ).toHaveCount(0);
+  expect(previewPosts()).toBe(2);
+});
 
 test('keeps an unresolved update confirmation across a reload and opens its receipt', async ({
   page,
