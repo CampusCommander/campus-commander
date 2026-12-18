@@ -210,7 +210,7 @@ test('the relayer timer starts after bootstrap and shutdown clears it', async ()
   globalThis.setInterval = (run, ms) => {
     starts.push(ms);
     callback = run;
-    handle = { unref() {} };
+    handle = { unref: () => undefined };
     return handle;
   };
   globalThis.clearInterval = (value) => {
