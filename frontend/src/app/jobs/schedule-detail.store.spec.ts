@@ -12,6 +12,7 @@ import {
   ScheduleDetailStore,
   TARGETS_PAGE_SIZE,
 } from './schedule-detail.store';
+import { scheduleUnconfirmedMessage } from './schedule-fields';
 import type { JobEventSource } from './job-stream';
 
 const maya = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -349,7 +350,7 @@ describe('ScheduleDetailStore', () => {
   it('pauses and resumes with an empty body and updates the schedule', async () => {
     const { store, requestMock } = setup();
     await store.init('SCH-004');
-    expect(await store.toggle(true)).toBe('');
+    expect(await store.toggle(true)).toEqual({ status: 'confirmed' });
     expect(requestMock).toHaveBeenCalledWith(
       '/api/jobs/CMD-118/schedule/pause',
       {},
@@ -358,7 +359,7 @@ describe('ScheduleDetailStore', () => {
     expect(store.busy()).toBe(false);
 
     requestMock.mockClear();
-    expect(await store.toggle(false)).toBe('');
+    expect(await store.toggle(false)).toEqual({ status: 'confirmed' });
     expect(requestMock).toHaveBeenCalledWith(
       '/api/jobs/CMD-118/schedule/resume',
       {},
@@ -374,7 +375,10 @@ describe('ScheduleDetailStore', () => {
     });
     await store.init('SCH-004');
     const message = await store.toggle(true);
-    expect(message).toBe('You can no longer change this schedule.');
+    expect(message).toEqual({
+      status: 'error',
+      message: 'You can no longer change this schedule.',
+    });
     expect(store.schedule()?.status).toBe('active');
     expect(store.busy()).toBe(false);
   });
@@ -398,12 +402,13 @@ describe('ScheduleDetailStore', () => {
       timeZone: 'America/New_York',
       startDate: '2026-11-27',
     };
-    expect(await store.change(body)).toBe(
-      'The schedule did not save. Check the dates and times.',
-    );
+    expect(await store.change(body)).toEqual({
+      status: 'error',
+      message: 'The schedule did not save. Check the dates and times.',
+    });
     expect(store.schedule()?.runTime).toBe('06:00');
     refuse = false;
-    expect(await store.change(body)).toBe('');
+    expect(await store.change(body)).toEqual({ status: 'confirmed' });
     expect(requestMock).toHaveBeenLastCalledWith(
       '/api/jobs/CMD-118/schedule/change',
       body,
@@ -418,7 +423,10 @@ describe('ScheduleDetailStore', () => {
       return defaultHandler()(path, body);
     });
     await store.init('SCH-004');
-    expect(await store.remove()).toBe('This schedule cannot be deleted.');
+    expect(await store.remove()).toEqual({
+      status: 'error',
+      message: 'This schedule cannot be deleted.',
+    });
     expect(requestMock).toHaveBeenCalledWith(
       '/api/jobs/CMD-118/schedule/delete',
       {},
@@ -436,9 +444,10 @@ describe('ScheduleDetailStore', () => {
     });
     await store.init('SCH-004');
     offline = true;
-    expect(await store.toggle(true)).toBe(
-      'Cannot reach Campus Commander. The schedule did not change.',
-    );
+    expect(await store.toggle(true)).toEqual({
+      status: 'error',
+      message: 'Cannot reach Campus Commander. The schedule did not change.',
+    });
     expect(store.schedule()?.displayId).toBe('SCH-004');
   });
 
@@ -568,5 +577,164 @@ describe('ScheduleDetailStore', () => {
     );
     await vi.waitFor(() => expect(store.loaded()).toBe(true));
     expect(store.schedule()?.displayId).toBe('SCH-007');
+  });
+
+  it('drops a held older read after a confirmed pause', async () => {
+    let reads = 0;
+    let release: ((response: Response) => void) | null = null;
+    const { store } = setup(async (path, body) => {
+      if (path === '/api/job-schedules/SCH-004') {
+        reads += 1;
+        if (reads === 2)
+          return new Promise<Response>((resolve) => {
+            release = resolve;
+          });
+        return Response.json({ schedule: schedule() });
+      }
+      return defaultHandler()(path, body);
+    });
+    await store.init('SCH-004');
+    const reread = store.refresh();
+    await vi.waitFor(() => expect(release).not.toBeNull());
+    expect(await store.toggle(true)).toEqual({ status: 'confirmed' });
+    expect(store.schedule()?.status).toBe('paused');
+    release!(Response.json({ schedule: schedule() }));
+    await reread;
+    expect(store.schedule()?.status).toBe('paused');
+  });
+
+  it('drops a held older read after a confirmed timing change', async () => {
+    let reads = 0;
+    let release: ((response: Response) => void) | null = null;
+    const { store } = setup(async (path, body) => {
+      if (path === '/api/job-schedules/SCH-004') {
+        reads += 1;
+        if (reads === 2)
+          return new Promise<Response>((resolve) => {
+            release = resolve;
+          });
+        return Response.json({ schedule: schedule() });
+      }
+      return defaultHandler()(path, body);
+    });
+    await store.init('SCH-004');
+    const reread = store.refresh();
+    await vi.waitFor(() => expect(release).not.toBeNull());
+    const body: JobScheduleBody = {
+      frequency: 'weekly',
+      weekdays: [5],
+      weekInterval: 2,
+      runTime: '07:00',
+      timeZone: 'America/New_York',
+      startDate: '2026-11-27',
+    };
+    expect(await store.change(body)).toEqual({ status: 'confirmed' });
+    expect(store.schedule()?.runTime).toBe('07:00');
+    release!(Response.json({ schedule: schedule() }));
+    await reread;
+    expect(store.schedule()?.runTime).toBe('07:00');
+  });
+
+  it('still publishes an ordinary held live reread', async () => {
+    let reads = 0;
+    let release: ((response: Response) => void) | null = null;
+    const { store } = setup(async (path, body) => {
+      if (path === '/api/job-schedules/SCH-004') {
+        reads += 1;
+        if (reads === 2)
+          return new Promise<Response>((resolve) => {
+            release = resolve;
+          });
+        return Response.json({ schedule: schedule() });
+      }
+      return defaultHandler()(path, body);
+    });
+    await store.init('SCH-004');
+    const reread = store.refresh();
+    await vi.waitFor(() => expect(release).not.toBeNull());
+    release!(Response.json({ schedule: schedule({ runTime: '08:15' }) }));
+    await reread;
+    expect(store.schedule()?.runTime).toBe('08:15');
+  });
+
+  it.each([
+    ['malformed JSON', () => new Response('not json', { status: 200 })],
+    [
+      'schema-invalid JSON',
+      () => Response.json({ schedule: { displayId: 'SCH-004' } }),
+    ],
+    ['a null schedule', () => Response.json({ schedule: null })],
+  ])(
+    'treats a change answer with %s as unconfirmed',
+    async (_label, answer) => {
+      const { store } = setup(async (path, body) => {
+        if (path.endsWith('/schedule/change')) return answer();
+        return defaultHandler()(path, body);
+      });
+      await store.init('SCH-004');
+      const body: JobScheduleBody = {
+        frequency: 'weekly',
+        weekdays: [5],
+        weekInterval: 2,
+        runTime: '07:00',
+        timeZone: 'America/New_York',
+        startDate: '2026-11-27',
+      };
+      expect(await store.change(body)).toEqual({
+        status: 'unconfirmed',
+        message: scheduleUnconfirmedMessage('change'),
+      });
+      expect(store.schedule()?.runTime).toBe('06:00');
+      expect(store.stale()).toBe(true);
+      expect(store.busy()).toBe(false);
+    },
+  );
+
+  it('treats a malformed pause acknowledgment as unconfirmed', async () => {
+    const { store } = setup(async (path, body) => {
+      if (path.endsWith('/schedule/pause'))
+        return new Response('not json', { status: 200 });
+      return defaultHandler()(path, body);
+    });
+    await store.init('SCH-004');
+    expect(await store.toggle(true)).toEqual({
+      status: 'unconfirmed',
+      message: scheduleUnconfirmedMessage('toggle'),
+    });
+    expect(store.schedule()?.status).toBe('active');
+    expect(store.stale()).toBe(true);
+  });
+
+  it('rejects an answer for another schedule without replacing the page', async () => {
+    const { store } = setup(async (path, body) => {
+      if (path.endsWith('/schedule/pause'))
+        return Response.json({ schedule: schedule({ displayId: 'SCH-005' }) });
+      return defaultHandler()(path, body);
+    });
+    await store.init('SCH-004');
+    expect(await store.toggle(true)).toEqual({
+      status: 'unconfirmed',
+      message: scheduleUnconfirmedMessage('toggle'),
+    });
+    expect(store.schedule()?.displayId).toBe('SCH-004');
+    expect(store.schedule()?.status).toBe('active');
+  });
+
+  it('returns ignored for a delete answer after the page left', async () => {
+    const { store } = setup();
+    await store.init('SCH-004');
+    store.leave();
+    expect(await store.remove()).toEqual({ status: 'ignored' });
+  });
+
+  it('advances the observation time on each accepted schedule read', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-17T15:00:00.000Z'));
+    const { store } = setup();
+    await store.init('SCH-004');
+    expect(store.observedAt().toISOString()).toBe('2026-12-17T15:00:00.000Z');
+    vi.setSystemTime(new Date('2026-12-26T12:00:00.000Z'));
+    await store.refresh();
+    expect(store.observedAt().toISOString()).toBe('2026-12-26T12:00:00.000Z');
   });
 });

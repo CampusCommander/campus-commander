@@ -1,5 +1,7 @@
 import { signal } from '@angular/core';
+import { CdkTrapFocus } from '@angular/cdk/a11y';
 import { TestBed } from '@angular/core/testing';
+import { By } from '@angular/platform-browser';
 import type {
   JobSchedule,
   JobScheduleBody,
@@ -91,7 +93,11 @@ function setup(scheduleValue: JobSchedule, sync = false) {
 }
 
 describe('ScheduleEditSheet', () => {
-  afterEach(() => TestBed.resetTestingModule());
+  const originalWidth = globalThis.innerWidth;
+  afterEach(() => {
+    globalThis.innerWidth = originalWidth;
+    TestBed.resetTestingModule();
+  });
 
   it('shows the timing form, focus on the title, and emits save and close', async () => {
     const { fixture, element } = setup(schedule());
@@ -166,5 +172,52 @@ describe('ScheduleEditSheet', () => {
       'Change when Campus Commander reads every device from Google.',
     );
     expect(element().textContent).not.toContain('End date');
+  });
+
+  it('keeps desktop keyboard access outside the sheet and traps focus below 600 px', () => {
+    globalThis.innerWidth = 1440;
+    const wide = setup(schedule());
+    const wideSection = wide
+      .element()
+      .querySelector<HTMLElement>('.bulk-sheet');
+    const wideScrim = wide.element().querySelector<HTMLElement>('.sheet-scrim');
+    expect(wideSection?.getAttribute('aria-modal')).toBeNull();
+    expect(wideSection?.classList.contains('is-modal')).toBe(false);
+    expect(wideScrim?.classList.contains('is-visible')).toBe(false);
+    expect(
+      wide.fixture.debugElement
+        .query(By.directive(CdkTrapFocus))
+        ?.injector.get(CdkTrapFocus).enabled,
+    ).toBe(false);
+    const closed = vi.fn();
+    wide.fixture.componentInstance.closed.subscribe(closed);
+    wideScrim?.click();
+    expect(closed).not.toHaveBeenCalled();
+
+    globalThis.innerWidth = 420;
+    globalThis.dispatchEvent(new Event('resize'));
+    wide.fixture.detectChanges();
+    expect(wideSection?.getAttribute('aria-modal')).toBe('true');
+    expect(wideSection?.classList.contains('is-modal')).toBe(true);
+    expect(wideScrim?.classList.contains('is-visible')).toBe(true);
+    expect(
+      wide.fixture.debugElement
+        .query(By.directive(CdkTrapFocus))
+        ?.injector.get(CdkTrapFocus).enabled,
+    ).toBe(true);
+    wideScrim?.click();
+    expect(closed).toHaveBeenCalledTimes(1);
+    TestBed.resetTestingModule();
+
+    const narrow = setup(schedule());
+    expect(
+      narrow.element().querySelector('.bulk-sheet')?.getAttribute('aria-modal'),
+    ).toBe('true');
+    expect(
+      narrow
+        .element()
+        .querySelector('.sheet-scrim')
+        ?.classList.contains('is-visible'),
+    ).toBe(true);
   });
 });

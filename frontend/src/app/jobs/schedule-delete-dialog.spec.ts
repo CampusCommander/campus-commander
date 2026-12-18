@@ -70,7 +70,7 @@ describe('ScheduleDeleteDialog', () => {
       'Delete schedule SCH-004?',
     );
     expect(dialog?.textContent).toContain(
-      'Future runs stop. The 2 jobs that already ran stay on the Jobs page.',
+      'Future runs stop. The job CMD-118 and its 2 runs stay on the Jobs page.',
     );
     expect(
       dialog?.querySelector('button.destructive')?.textContent?.trim(),

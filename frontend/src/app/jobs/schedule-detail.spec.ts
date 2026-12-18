@@ -134,6 +134,7 @@ function setup(
   const current =
     options.schedule === undefined ? schedule() : options.schedule;
   const scheduleSignal = signal<JobSchedule | null>(current);
+  const observedAt = signal(new Date('2026-12-17T15:00:00.000Z'));
   const runs = signal<readonly JobExecution[]>(
     options.runs ?? [execution(2), execution(1)],
   );
@@ -152,6 +153,7 @@ function setup(
     stale: signal(options.stale ?? false),
     error: signal(options.error ?? ''),
     missing: signal(options.missing ?? false),
+    observedAt,
     runs,
     runsMatching: signal(options.runsMatching ?? 2),
     runsLoading: signal(options.runsLoading ?? false),
@@ -167,9 +169,9 @@ function setup(
     init: vi.fn().mockResolvedValue(undefined),
     leave: vi.fn(),
     refresh: vi.fn().mockResolvedValue(undefined),
-    toggle: vi.fn().mockResolvedValue(''),
-    change: vi.fn().mockResolvedValue(''),
-    remove: vi.fn().mockResolvedValue(''),
+    toggle: vi.fn().mockResolvedValue({ status: 'confirmed' }),
+    change: vi.fn().mockResolvedValue({ status: 'confirmed' }),
+    remove: vi.fn().mockResolvedValue({ status: 'confirmed' }),
     nextTargets: vi.fn(),
     previousTargets: vi.fn(),
     reloadTargets: vi.fn().mockResolvedValue(undefined),
@@ -371,9 +373,10 @@ describe('ScheduleDetailPage', () => {
     expect(store.toggle).toHaveBeenCalledWith(true);
     expect(element().querySelector('app-schedule-delete-dialog')).toBeNull();
 
-    store.toggle.mockResolvedValueOnce(
-      'You can no longer change this schedule.',
-    );
+    store.toggle.mockResolvedValueOnce({
+      status: 'error',
+      message: 'You can no longer change this schedule.',
+    });
     button(element(), 'Pause schedule')?.click();
     await fixture.whenStable();
     settle(fixture);
@@ -413,7 +416,7 @@ describe('ScheduleDetailPage', () => {
       'Every other Friday at 6:00 AM Eastern Time · Reboot 42 devices.',
     );
     expect(dialog?.textContent?.replace(/\s+/g, ' ')).toContain(
-      'Future runs stop. The 2 jobs that already ran stay on the Jobs page.',
+      'Future runs stop. The job CMD-118 and its 2 runs stay on the Jobs page.',
     );
     const confirm = button(dialog!, 'Delete schedule');
     const cancel = button(dialog!, 'Cancel');
@@ -433,7 +436,10 @@ describe('ScheduleDetailPage', () => {
     const reopened = element().querySelector<HTMLElement>(
       '[role="alertdialog"]',
     );
-    store.remove.mockResolvedValueOnce('This schedule cannot be deleted.');
+    store.remove.mockResolvedValueOnce({
+      status: 'error',
+      message: 'This schedule cannot be deleted.',
+    });
     button(reopened!, 'Delete schedule')?.click();
     await fixture.whenStable();
     settle(fixture);
@@ -446,7 +452,7 @@ describe('ScheduleDetailPage', () => {
     expect(element().querySelector('[role="alertdialog"]')).not.toBeNull();
     expect(navigate).not.toHaveBeenCalled();
 
-    store.remove.mockResolvedValueOnce('');
+    store.remove.mockResolvedValueOnce({ status: 'confirmed' });
     const stillOpen = element().querySelector<HTMLElement>(
       '[role="alertdialog"]',
     );
@@ -492,9 +498,10 @@ describe('ScheduleDetailPage', () => {
     settle(fixture);
     expect(button(element(), 'Save schedule')?.disabled).toBe(false);
 
-    store.change.mockResolvedValueOnce(
-      'The schedule did not save. Check the dates and times.',
-    );
+    store.change.mockResolvedValueOnce({
+      status: 'error',
+      message: 'The schedule did not save. Check the dates and times.',
+    });
     button(element(), 'Save schedule')?.click();
     await fixture.whenStable();
     settle(fixture);
@@ -504,7 +511,7 @@ describe('ScheduleDetailPage', () => {
     );
     expect(element().querySelector('.bulk-sheet')).not.toBeNull();
 
-    store.change.mockResolvedValueOnce('');
+    store.change.mockResolvedValueOnce({ status: 'confirmed' });
     button(element(), 'Save schedule')?.click();
     await fixture.whenStable();
     settle(fixture);
@@ -669,6 +676,155 @@ describe('ScheduleDetailPage', () => {
     expect(
       loading.element().querySelector('[role="status"]')?.textContent?.trim(),
     ).toBe('Loading schedule');
+  });
+
+  it('keeps the edit sheet open and the draft on an unconfirmed save, then retries', async () => {
+    const { fixture, store, element } = setup();
+    button(element(), 'Edit schedule')?.click();
+    settle(fixture);
+    const form = fixture.debugElement.query(
+      (candidate) => candidate.componentInstance instanceof ScheduleForm,
+    );
+    const body: JobScheduleBody = {
+      frequency: 'weekly',
+      weekdays: [5],
+      weekInterval: 2,
+      runTime: '07:00',
+      timeZone: 'America/New_York',
+      startDate: '2026-11-27',
+    };
+    form.componentInstance.bodyChange.emit(body);
+    settle(fixture);
+    const message =
+      'We have not received a save confirmation. The save may have finished. Your draft is still here. Refresh the schedule to check it.';
+    store.change.mockResolvedValueOnce({
+      status: 'unconfirmed',
+      message,
+    });
+    button(element(), 'Save schedule')?.click();
+    await fixture.whenStable();
+    settle(fixture);
+    expect(element().querySelector('.bulk-sheet')).not.toBeNull();
+    expect(
+      element().querySelector('.bulk-sheet .edit-error')?.textContent?.trim(),
+    ).toBe(message);
+    expect(button(element(), 'Save schedule')?.disabled).toBe(false);
+
+    store.change.mockResolvedValueOnce({ status: 'confirmed' });
+    button(element(), 'Save schedule')?.click();
+    await fixture.whenStable();
+    settle(fixture);
+    expect(element().querySelector('.bulk-sheet')).toBeNull();
+  });
+
+  it('fences a late save answer from an editor that closed and reopened', async () => {
+    const { fixture, store, element } = setup();
+    button(element(), 'Edit schedule')?.click();
+    settle(fixture);
+    let resolveChange!: (value: { status: 'confirmed' }) => void;
+    store.change.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveChange = resolve;
+      }),
+    );
+    const form = fixture.debugElement.query(
+      (candidate) => candidate.componentInstance instanceof ScheduleForm,
+    );
+    form.componentInstance.bodyChange.emit({
+      frequency: 'weekly',
+      weekdays: [5],
+      weekInterval: 2,
+      runTime: '07:00',
+      timeZone: 'America/New_York',
+      startDate: '2026-11-27',
+    });
+    settle(fixture);
+    button(element(), 'Save schedule')?.click();
+    await fixture.whenStable();
+    button(element(), 'Cancel')?.click();
+    settle(fixture);
+    expect(element().querySelector('.bulk-sheet')).toBeNull();
+    button(element(), 'Edit schedule')?.click();
+    settle(fixture);
+    expect(element().querySelector('.bulk-sheet')).not.toBeNull();
+    resolveChange({ status: 'confirmed' });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    settle(fixture);
+    expect(element().querySelector('.bulk-sheet')).not.toBeNull();
+  });
+
+  it('ignores a delete answer for a destroyed page and does not navigate', async () => {
+    const { fixture, store, element } = setup();
+    const router = TestBed.inject(Router);
+    const navigate = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+    button(element(), 'Delete schedule')?.click();
+    settle(fixture);
+    let resolveRemove!: (value: { status: 'confirmed' }) => void;
+    store.remove.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveRemove = resolve;
+      }),
+    );
+    const dialog = element().querySelector<HTMLElement>('[role="alertdialog"]');
+    button(dialog!, 'Delete schedule')?.click();
+    await fixture.whenStable();
+    fixture.destroy();
+    resolveRemove({ status: 'confirmed' });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it('keeps the delete dialog when the answer is ignored', async () => {
+    const { fixture, store, element } = setup();
+    const router = TestBed.inject(Router);
+    const navigate = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+    button(element(), 'Delete schedule')?.click();
+    settle(fixture);
+    store.remove.mockResolvedValueOnce({ status: 'ignored' });
+    const dialog = element().querySelector<HTMLElement>('[role="alertdialog"]');
+    button(dialog!, 'Delete schedule')?.click();
+    await fixture.whenStable();
+    settle(fixture);
+    expect(navigate).not.toHaveBeenCalled();
+    expect(element().querySelector('[role="alertdialog"]')).not.toBeNull();
+  });
+
+  it('recomputes next runs from a newer observation and opens editors with the current time', () => {
+    const { fixture, store, element } = setup();
+    expect(element().textContent).toContain('Fri, Dec 25, 2026 · 6:00 AM');
+    store.observedAt.set(new Date('2026-12-26T12:00:00.000Z'));
+    store.schedule.set(schedule({ nextRunAt: '2027-01-08T11:00:00.000Z' }));
+    settle(fixture);
+    const lines = [
+      ...element().querySelectorAll('.next-runs li > span:last-child'),
+    ].map((item) => item.textContent?.trim());
+    expect(lines[0]).toBe('Fri, Jan 8, 2027 · 6:00 AM');
+    expect(element().textContent).not.toContain('Fri, Dec 25, 2026');
+
+    store.schedule.set(
+      schedule({
+        timeZone: 'America/Chicago',
+        nextRunAt: '2027-01-08T12:00:00.000Z',
+      }),
+    );
+    settle(fixture);
+    expect(
+      element()
+        .querySelector('.next-runs li > span:last-child')
+        ?.textContent?.trim(),
+    ).toBe('Fri, Jan 8, 2027 · 6:00 AM');
+
+    store.observedAt.set(new Date('2000-01-01T00:00:00.000Z'));
+    settle(fixture);
+    button(element(), 'Edit schedule')?.click();
+    settle(fixture);
+    const form = fixture.debugElement.query(
+      (candidate) => candidate.componentInstance instanceof ScheduleForm,
+    );
+    expect(form.componentInstance.now()).not.toBeNull();
+    expect(form.componentInstance.now().getTime()).toBeGreaterThan(
+      Date.parse('2000-01-01T00:00:00.000Z'),
+    );
   });
 
   it('leaves the store when the page is destroyed', () => {

@@ -278,7 +278,7 @@ describe('schedule text and fields', () => {
       summary:
         'Every other Friday at 6:00 AM Eastern Time · Reboot 42 devices.',
       stays:
-        'Future runs stop. The 2 jobs that already ran stay on the Jobs page.',
+        'Future runs stop. The job CMD-118 and its 2 runs stay on the Jobs page.',
     });
     expect(
       scheduleDeleteLines(
@@ -296,6 +296,19 @@ describe('schedule text and fields', () => {
     expect(
       scheduleDeleteLines(
         schedule({
+          lastRun: null,
+          job: {
+            displayId: 'EXP-044',
+            action: 'export-devices',
+            entityType: 'device',
+            targetCount: 1208,
+          },
+        }),
+      ).stays,
+    ).toBe('Future runs stop. The job EXP-044 has no runs yet.');
+    expect(
+      scheduleDeleteLines(
+        schedule({
           lastRun: {
             number: 1,
             status: 'completed',
@@ -306,7 +319,7 @@ describe('schedule text and fields', () => {
         }),
       ).stays,
     ).toBe(
-      'Future runs stop. The 1 job that already ran stays on the Jobs page.',
+      'Future runs stop. The job CMD-118 and its 1 run stay on the Jobs page.',
     );
   });
 
