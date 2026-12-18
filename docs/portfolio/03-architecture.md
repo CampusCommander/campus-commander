@@ -3,7 +3,7 @@
 > Consolidated reference, subject to the 2026-09-17 owner reset.
 > [Current work](../current-work.md) controls execution. [Workflow gaps](../workflow-gaps.md) identifies disputed scope and missing decisions.
 
-**Status:** current planning baseline, revised 2026-09-05. See [05](05-decisions-and-open-questions.md) for decision status. On 2026-12-11 the [job execution technical design](../research/job-execution-technical-design.md#15-superseded-designs) superseded the job sections of this document where they conflict.
+**Status:** current planning baseline, revised 2026-09-05. See [05](05-decisions-and-open-questions.md) for decision status. On 2026-12-11 the [job execution technical design](../research/job-execution-technical-design.md#15-superseded-designs) superseded the job sections of this document where they conflict. On 2026-12-18 slice 13 of that design rewrote the job sections to its model.
 
 This document integrates the [contractor review](../reviews/2026-09-04-contractor-report.md) and subsequent owner decisions.
 The [technical review](../reviews/2026-09-04-technical-change-instructions.md) preserves rationale and detailed change boundaries.
@@ -18,8 +18,8 @@ Required experiments remain release gates. Proposed numerical settings do not re
 | Grid                   | AG Grid Community and LibreGrid. The owner authors LibreGrid for the MIT distribution model.                             |
 | API                    | NestJS and the existing Express adapter. Requests, authorization, queries, previews, job acceptance, and SSE.            |
 | Workers                | Separate worker processes or services. Google requests, parsing, verification, synchronization, and artifact processing. |
-| Orchestration          | Kestra flows define steps, parallel assignments, scheduling, timeouts, and settlement.                                   |
-| Database               | PostgreSQL holds entities, permissions, previews, job state, operation evidence, audit, and outbox records.              |
+| Orchestration          | Kestra flows define steps, parallel batches, scheduling, timeouts, and settlement.                                       |
+| Database               | PostgreSQL holds entities, permissions, job metadata, execution state, audit, and outbox records.                        |
 | Cache and coordination | Redis holds sessions, browsing selections, caches, and broadcasts.                                                       |
 | Job storage            | Phase 1 supplies the interface, persistent local storage, and one qualified shared backend for distributed workers.      |
 | Monorepo               | Nx, TypeScript contracts, npm, one lockfile, and explicit dependency boundaries                                          |
@@ -60,11 +60,11 @@ flowchart LR
     I --> D
 ```
 
-The job service owns admission, worker observations, Redis hold updates, and terminal cleanup.
-It names a logical responsibility. Its deployment placement remains an implementation choice.
+The job service process keeps the event relay. It holds no orchestration ([design section 6.7](../research/job-execution-technical-design.md#67-the-api-job-service-tick-retires)).
+Kestra orchestrates every execution. Step endpoints in the worker service hold the business logic ([design section 6](../research/job-execution-technical-design.md#6-kestra-flow-pattern)).
 Keep bulk execution and worker endpoints outside the interactive API process.
 Workers remain independent of browser sessions and API request lifetimes.
-Multiple job-service instances require atomic shared transitions and stale-event rejection.
+An endpoint answers a fenced attempt or a finished batch without a new Google call ([section 6.5](../research/job-execution-technical-design.md#65-retries-concurrency-cancel)).
 
 Phase 1 establishes placement, networking, configuration, and startup for all three deployment modes.
 Phase 2 supplies application auth, service connections, the shell, and protected diagnostics.
@@ -182,62 +182,62 @@ District policy determines actions requiring a separate approver. Thresholds rem
 
 Redis stores compact browsing selections, including original filter, inclusions, exclusions, revision, creator, and scope.
 Selections survive page and filter changes under an explicit expiry policy.
-Redis expiration must not erase approved targets. Freeze preview and execution manifests durably.
+A preview writes its files once under `previews/{previewId}/`. PostgreSQL holds no preview row ([design section 8.2](../research/job-execution-technical-design.md#82-engineering-note-2026-12-15)).
 
-1. Resolve the selection against a pinned data generation and current permissions.
-2. Materialize stable target IDs, versions, proposed field values, preconditions, and action version on the server.
-3. Count eligible, unchanged, excluded, unauthorized, invalid, and conflicting operations.
-4. Publish an immutable preview with a digest and paginated target access.
+1. Build the preview from the selection, the person's coverage, and the EntityCache. Store no preview row.
+2. Return the counts, a digest, and a stale flag. Show the cached values of stale targets.
+3. Start a sync job for the stale targets. The client requests the preview again after the job events.
+4. Write target files of 1,000 targets each, then the summary file. Each page reads the target files.
 5. Obtain confirmation and any required independent approval.
-6. Revalidate identity, permissions, digest, action version, and expiry.
-7. Store the accepted job and dispatch outbox in one PostgreSQL transaction.
-8. Return a durable receipt.
+6. On confirm, recheck the expiry, the digest, and the permissions against the summary file.
+7. Create the job row and write jobConfig.json from the eligible targets of the preview files.
+8. Start the workflow and return the job ID.
 
-A proposed preview expiry is 15 minutes after preparation completes. Qualify the setting before release.
+A preview expires 15 minutes after its preparation. An expired preview answers 410 `preview-expired`.
 Scheduled jobs retain approved targets. Newly matching entities do not join them automatically.
 Use verified provider preconditions where supported. Otherwise document the race between live checks and writes.
 Changing targets, values, actor, or action semantics invalidates approval.
 
-## Jobs, steps, assignments, and operations
+## Jobs, executions, steps, and batches
 
-A job contains steps. A step dispatches bounded assignments to independent workers or services.
-Each assignment contains operations with their own durable outcomes. Complete step aggregation after **all assignments settle**.
+A job holds one jobConfig.json and one or more executions. A scheduled job has many executions.
+An execution runs the steps of its workflow. A batch step runs its batches in parallel ([design section 6.2](../research/job-execution-technical-design.md#62-generic-workflow-shape)).
 A settled failure remains a failure. Unresolved remote outcomes remain explicit reconciliation work.
-The final job policy defines completion, completion with errors, cancellation, and required review.
+The `finalize` step writes results.json and records the execution status and counts.
 
-Assignment size, active worker count, and Google batch size are separate settings.
-The owner's example uses 500 operations per assignment. A 5,000-operation job then contains ten assignments.
-Large jobs use as many assignments as needed, with concurrency limited independently.
+Batch size, the parallel batch limit, and the Google batch request size are separate settings.
+With 500 items per batch, a job of 5,000 items holds ten batches per step.
+Large jobs use as many batches as needed. The Kestra `ForEach` limit bounds the parallel batches.
 Do not hardcode 1,000 records or ten workers as architectural constants.
 
 Keep application job identity independent from Kestra execution identity and retention.
-Correlate job, execution, step, assignment, operation, and attempt IDs in durable records.
+Correlate job, execution, step, batch, and attempt IDs in PostgreSQL rows. No row holds an item outcome.
 Acceptance and Kestra dispatch do not share a transaction. Reconcile ambiguous trigger responses before creating another execution.
 
-Candidate job states include preparing, awaiting confirmation, approved, queued, running, paused, completed, completed with errors, failed, and cancelled.
-Operation states distinguish pending, leased, dispatch recorded, accepted, verifying, succeeded, failed, skipped, unknown, and cancelled.
-Finalize transitions and reconciliation ownership in P2.1. Preserve attempt history.
+Execution states are `queued`, `running`, `awaiting-devices`, `completed`, `completed-with-errors`, `failed`, `needs-review`, and `cancelled`.
+Item outcomes live in batchResults files. PostgreSQL holds execution, step, and batch state only ([design section 4](../research/job-execution-technical-design.md#4-postgresql-model)).
+Every job file stays, including one round file per Google round ([design section 5](../research/job-execution-technical-design.md#5-storage-layout-and-file-contracts)).
 
 ### Dispatch and recovery
 
-1. Claim operations with a lease epoch and bounded expiry.
-2. Recheck cancellation, permissions, dependencies, and approved preconditions.
-3. Record attempt identity and request intent before contacting Google.
-4. Commit intent. Execute the external request outside the database transaction.
-5. Classify each operation result, including inner batch responses.
-6. Commit results, write overlays, audit events, and notification outbox together.
-7. Schedule verification or reconciliation when required.
-8. Settle the assignment after its durable outcome commits.
+1. Kestra calls the step endpoint with the job ID, the execution ID, and the batch number.
+2. The endpoint fences the batch attempt. A stale attempt gets a refusal.
+3. The endpoint reads the batch file and checks the cancel request before each Google round.
+4. Execute each Google request outside the database transaction. Write one round file per Google round.
+5. Classify each item result, including inner batch responses.
+6. Write the batchResults file once. Commit the batch state, the job revision, and the publication row together.
+7. Run `verifyApiData` for unknown outcomes and `pollCommands` for issued device commands.
+8. After every batch, `finalize` writes results.json and records the execution status.
 
 Kestra schedules retries. Workers own per-request randomized backoff.
-Retry only eligible unresolved operations. Flow or assignment recovery must skip recorded successes.
+Retry only eligible unresolved operations. Flow or batch recovery must skip recorded successes.
 One logical operation has one total retry policy across orchestration and request attempts.
 HTTP batches do not provide dependency ordering or transactions. Use native bulk endpoints according to their specific limits.
 
 Local idempotency keys prevent duplicate local acceptance. They do not create unsupported Google idempotency guarantees.
 The V0 Kestra probe observed duplicate worker requests for both GET and POST dispatch.
-Use POST with durable assignment identity, manifest digest checking, and attempt fencing.
-Count unique settled assignments from durable records. Do not count HTTP callback deliveries as completed assignments.
+Use POST with durable batch identity and attempt fencing.
+Count unique settled batches from PostgreSQL batch rows. Do not count HTTP callback deliveries as completed batches.
 A worker can fail after Google accepts a request but before PostgreSQL records success.
 Fencing rejects stale local transitions. It cannot cancel a request already sent to Google.
 Reconcile dispatched uncertain operations before another unsafe attempt.
@@ -315,8 +315,8 @@ Shared filesystem storage preserves filesystem operations inside its adapter.
 Object storage explicitly replaces the filesystem-only transport contract while retaining manifests, result files, and audit evidence.
 S3 compatibility does not require Amazon hosting or a new storage cluster in the default installation.
 
-Pass opaque artifact IDs through job and assignment messages.
-PostgreSQL metadata resolves backend, locator, checksum, size, schema version, job, attempt, retention, and publication state.
+Kestra passes the job ID, the execution ID, and the batch number. No message carries item data.
+Each job file sits at a known path under `{jobId}` or `{jobId}/{executionId}` ([design section 5](../research/job-execution-technical-design.md#5-storage-layout-and-file-contracts)).
 Keep paths and object keys inside adapters. Keep credentials and temporary URLs outside durable job payloads.
 Bounded API bodies carry parameters and references. They do not transport entire district datasets.
 
@@ -326,7 +326,7 @@ Bounded API bodies carry parameters and references. They do not transport entire
 | `inspect`                    | Verify existence, completed transfer, and integrity evidence                                  |
 | `publish`                    | Application service commits ready metadata and the authoritative reference after verification |
 | `openRead`                   | Authorize and stream a published artifact                                                     |
-| `remove`                     | Apply retention or abandoned-upload cleanup after checking active work and references         |
+| `remove`                     | No job file is removed. Every job file stays (design section 5.2).                            |
 
 Do not require append, filesystem locks, atomic rename, or directory scans in the common interface.
 Workers needing file paths materialize inputs in bounded disposable workspace.
@@ -334,12 +334,12 @@ Keep authoritative artifacts outside ephemeral container filesystems.
 
 ### Publication protocol
 
-1. Allocate a unique artifact ID and record staging intent.
-2. Write an immutable artifact for one attempt. Do not let workers append to one shared result file.
-3. Complete the write and verify size and checksum.
-4. Commit ready state and the job or assignment reference in one PostgreSQL transaction.
-5. Let consumers discover published artifacts through metadata and manifests.
-6. Reconcile incomplete publication and abandoned writes after crashes.
+1. Write each job file once, at its known path. Never append to a shared result file.
+2. A retried step that finds its output file returns that file and makes no new Google call.
+3. Commit the batch state after its batchResults file is complete.
+4. Readers find each job file by its path.
+5. The `finalize` step reads the batchResults files and writes results.json.
+6. Every job file stays indefinitely ([design section 5.2](../research/job-execution-technical-design.md#52-retention)).
 
 A filesystem adapter uses temporary files and qualified publication operations, including rename where supported.
 An object adapter uploads to a unique immutable key and completes the upload before publication.
@@ -369,27 +369,27 @@ Collection age does not substitute for per-object or membership coverage.
 Nightly reconciliation remains a scheduling objective subject to measured API cost.
 Former hourly group settings and membership guarantees are superseded.
 
-Replace the district-wide Cache Sync lock with collection leases, staging generations, and protected write overlays.
+Sync jobs replace the district-wide Cache Sync lock. Each sync runs on the job pattern ([design section 7](../research/job-execution-technical-design.md#7-job-types)).
 Keep the user-facing name Cache Sync. Full Entity Sync names complete enumeration of the relevant collection.
 
-1. Claim a collection lease and monotonically increasing epoch.
-2. Store listing parameters, generation identity, page checkpoints, and coverage.
-3. Fetch and stage pages with bounded transactions and worker backoff.
-4. Validate completion, authorization coverage, duplicates, and disappearance counts.
-5. Reject publication after failed pages, cancellation, or stale lease ownership.
-6. Publish a complete generation through a short metadata transaction and notification outbox.
-7. Reconcile accepted writes against observations.
-8. Retire generations only after readers, previews, exports, and recovery release their references.
+1. A stale answer, a person, or a schedule starts a sync job.
+2. The `split` step writes the batch files of the IDs or pages to read.
+3. Each batch reads Google with worker backoff and writes its batchResults file.
+4. A sync by ID applies the successes of each batch with `updateEntityCache`.
+5. A full sync computes the whole-dataset result after every batch, for example the removed entities.
+6. A full sync then applies that result with `updateEntityCacheAggregate`.
+7. Each step commits its state and its publication row together. The grid then refetches the changed rows.
+8. The `finalize` step writes results.json and records the execution status.
 
 Build indexes before publication. Do not rewrite a million-row collection in one transaction under a global job lock.
 A completed paginated sweep is not an atomic snapshot of Google's changing account.
 Permission loss does not establish deletion. Quarantine unexpected mass disappearance and diagnose coverage.
 Targeted, incomplete, failed, and cancelled reads never authorize collection-wide removal.
 
-Store accepted write overlays separately from provider observations.
-A stale sweep must not erase a newer accepted write. Retain its overlay until verification or conflict resolution.
-Preserve unrelated provider fields. Show accepted-but-unverified values with their state and age.
-Apply overlays consistently to display, filters, counts, selection, sorting, and export.
+No write overlay exists. A running execution marks the entities that it holds ([design section 9](../research/job-execution-technical-design.md#9-live-status-to-the-client)).
+A grid read sets the stale flag on each held row. The row shows the approved stale cell marker ([design section 13](../research/job-execution-technical-design.md#13-open-items)).
+The last write that reaches Google wins. No guard step runs ([design section 8.1](../research/job-execution-technical-design.md#81-lost-update-guard)).
+Filters, counts, sorting, and export read the EntityCache. No overlay changes their values.
 A matching observation establishes state without proving which external actor produced it.
 
 ### Notifications

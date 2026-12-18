@@ -1,6 +1,6 @@
 # Current work
 
-Updated: 2026-12-11. The active workflow is the [job execution redesign](#active-workflow-job-execution-redesign).
+Updated: 2026-12-18. The active workflow is the [job execution redesign](#active-workflow-job-execution-redesign).
 The [feature map](feature-map.md) holds the status of every feature area and the v0 scope.
 
 ## Authorized now
@@ -335,7 +335,7 @@ The Users provider drops the late answers of an earlier person, and the Devices 
 
 The S1 design addendum and its card plan come next (`docs/workflows/ou-scoped-access.md:72` at `dea8995`).
 
-### OrgUnit-scoped access S1 (built 2026-12-10, waits for the owner review)
+### OrgUnit-scoped access S1 (signed off 2026-12-11)
 
 The [record](workflows/ou-scoped-access.md) and the [S1 design](research/ou-scoped-access-s1-technical-design.md) define the slice.
 
@@ -347,8 +347,8 @@ PRs #382 to #385, #387 to #389, #391, #392, and #394 to #405 hold the S1 build.
 The [timing record](validation/ou-access-timing/README.md) holds the S1 timing.
 The scripted walk steps of the changed flows sit in `frontend-e2e/walks/70-ou-access-review.walk.ts`.
 
-The live checks L1 to L3 are owed. The owner review of Completion item 1 comes next.
-[The S1 build section](workflows/ou-scoped-access.md#s1-build--2026-12-10) lists what waits for the owner review.
+The live checks L1 to L3 are owed. The owner signed off S1 on 2026-12-11. Owner, in the main chat: "Yes, as built with the items below."
+[The S1 sign-off section](workflows/ou-scoped-access.md#s1-sign-off--2026-12-11) lists the items of the sign-off.
 
 ### Google users slice S3 Attribute values (signed off 2026-11-28)
 
@@ -373,7 +373,7 @@ He named no change. Each item stays as the package recommended:
 - Item 9: the same card removes the unused strings. No screen changes.
 
 The sign-off accepts the drafted wording in the package's `owner-review-wording.md` as built: 138 strings and 31 defaults. The changes of items 7 to 9 apply on top.
-Two examples follow. "Select one or more users to set attributes." shows under the toolbar. "The request exceeds the size limit." shows on a refused preview.
+Two examples follow. "Select one or more users to set attributes." showed under the toolbar until PR #299 removed it on 2026-11-30. "The request exceeds the size limit." shows on a refused preview.
 
 On 2026-11-28 the owner approved the drafted strings W1 to W7 of the wording card for items 7 to 9.
 The ask: "(new S3 wording) Approve W1 to W7, or edit any row. Reply `5 approve` or give the row and your text." Owner, in the main chat: "5 approve".
@@ -462,7 +462,7 @@ He named no change. Each finding stays as the package recommended:
 - Finding 2: a keyboard user did not reach a move control in the Columns panel. PR #232 fixed it. A row shows its move controls only while it has keyboard focus or the pointer.
 - Finding 3: the categories sort by display name. The approved screens show Student information first. The order stays as built.
 - Finding 4: the Columns panel keeps the approved width of 258 px. It shows no pin or move control at rest.
-- Finding 5: state 01 draws the band "Select one or more users to set attributes." The band stays absent until Bulk Actions exists (card K27).
+- Finding 5: the band stays absent. PR #299 removed the selection notes on 2026-11-30 (Fleet Status answer N1). State 01 draws the band "Select one or more users to set attributes."
 - Finding 6: the details page disables Next user on a direct link. It shows a "Read from Google" age line for a stale or a removed user. It shows the raw key of an unknown attribute.
 - Finding 7: a text attribute filters with Contains only, as baseline default 4 states. State 13 draws "Homeroom is: 999", and the build shows "Homeroom contains: 999".
 - Finding 8: not a defect. A column that a second Columns panel session adds before a shown column moves the shown column out of view. Diagnosis `t_33268e7d` proved it.
@@ -756,10 +756,10 @@ The workflow file is the only description of those decisions. Do not restate the
 The remaining items are screen compositions and control details. Settle them against Figma when that workflow is built.
 Implementation of platform access is not authorized.
 
-Saved column layouts in all grids are recorded, not active. The owner asked for a backlog item on 2026-12-06.
-The Fleet Status sign-off records the request. A reload or a new session still turns an optional Users column off.
+Saved column layouts left this list on 2026-12-09. The owner asked for a backlog item on 2026-12-06.
+The Fleet Status sign-off records the request. PR #390 built the layouts for the Devices and Users grids ([GRID-01](ui/patterns.md#entity-grid)).
 
-The Devices selection fence is recorded, not active. The Users provider drops the late answers of an earlier person, and the Devices provider keeps them.
+The Devices selection fence left this list on 2026-12-14. PR #428 made the Devices provider drop the late answers of an earlier person.
 
 On 2026-10-05, the owner warned against designing "curtains for a dog house."
 Ask the owner only about decisions that are expensive to change or that block the next buildable step.
@@ -826,7 +826,7 @@ Use the working Git revision when describing current source. Do not describe an 
 ## Active workflow: job execution redesign
 
 Status: on 2026-12-11 the owner approved the [job execution technical design](research/job-execution-technical-design.md). Owner: "That is correct go ahead".
-No slice of the redesign is built.
+Slices 1 to 12 of [design section 14](research/job-execution-technical-design.md#14-delivery-slices) are merged at `3c77b1d`. Completion item 3, the owner sign-off, is open.
 
 Source: the owner's job concept, his decisions A to F, and his eight answers, all of 2026-12-11.
 [Design section 2](research/job-execution-technical-design.md#2-owner-sources) quotes each one.
@@ -836,7 +836,7 @@ The owner placed Jobs before Audit planning. Owner:
 > Before we move on to audit we need to get Jobs squared away.
 
 Design: the [technical design](research/job-execution-technical-design.md) holds the backend.
-No approved frame draws the schedule screens (gap G28) or the pending cell marker of answer 4 ([design section 13](research/job-execution-technical-design.md#13-open-items)).
+On 2026-12-13 the owner approved the [job schedule mockup](ui/designs/2026-12-13-job-schedule-notes.md) (gap G28). His answer: "all recommended". On 2026-12-14 the owner ruled that a pending record shows the approved [stale cell marker](ui/designs/2026-12-12-stale-cell-marker-notes.md) ([design section 13](research/job-execution-technical-design.md#13-open-items)).
 
 Replaces: the [fan-out design addendum](superpowers/specs/2026-11-29-job-fan-out-fan-in-design.md) and the job sections of the [architecture](portfolio/03-architecture.md), where they conflict.
 [Design section 15](research/job-execution-technical-design.md#15-superseded-designs) lists the replaced parts.
@@ -844,13 +844,13 @@ Replaces: the [fan-out design addendum](superpowers/specs/2026-11-29-job-fan-out
 Exclusions:
 
 - Audit planning. It starts after the Jobs work ([next item](#next-audit-planning)).
-- The schedule screens. They wait for owner-approved mockups (gap G28).
+- The schedule start flow of user attribute updates. No approved frame draws it (gap G28).
 - Smart sync, the rule-based dynamic lists. The owner placed it after v0 (gap G29).
 
 Completion:
 
 1. Every job type of [design section 7](research/job-execution-technical-design.md#7-job-types) runs on the pattern of design section 6.
-2. The slices of [design section 14](research/job-execution-technical-design.md#14-delivery-slices) merge. The schedule screens wait for their mockups.
+2. The slices of [design section 14](research/job-execution-technical-design.md#14-delivery-slices) merge.
 3. The owner signs off the redesign.
 
 ### Next: Audit planning

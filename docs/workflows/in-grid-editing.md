@@ -212,7 +212,7 @@ Figma values are examples (`docs/ui/rules.md:91`).
 
 The owner approved the mockup on 2026-10-23. Owner, in the main chat: "Yea go ahead with this visual design."
 The approved mockup is [2026-10-23-in-grid-editing.html](../ui/designs/2026-10-23-in-grid-editing.html), stored with its [notes](../ui/designs/2026-10-23-in-grid-editing-notes.md) and 14 PNG states.
-The owner approved it as drawn, including the two product questions in the notes' Issues section. The "Select one or more devices to update." note keeps its place above the draft panel. A conflict blocks Save changes until the person resolves it.
+The owner approved it as drawn, including the two product questions in the notes' Issues section. The "Select one or more devices to update." note keeps its place above the draft panel. A conflict blocks Save changes until the person resolves it. PR #299 removed the note on 2026-11-30 (Fleet Status answer N1).
 
 | State | PNG                              | What it shows                                                                                                                   | Gap it closes                                                            |
 | ----- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |

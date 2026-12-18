@@ -46,6 +46,8 @@ This addendum replaces these parts of earlier designs:
 
 ## 1. The pipeline
 
+The [job execution design](../../research/job-execution-technical-design.md#6-kestra-flow-pattern) sections 6 and 7 replace this section where they conflict.
+
 ```mermaid
 sequenceDiagram
   participant P as Person
@@ -101,6 +103,8 @@ The user kinds keep the single write slot among themselves until their slice. Th
 
 ### 2.2 `cc.job_batches`
 
+The [job execution design](../../research/job-execution-technical-design.md#4-postgresql-model) section 4 replaces this section where they conflict. `cc.job_execution_batches` holds the batch state.
+
 One row per job batch. Primary key `(job_id, batch)`. `job_id` references `cc.jobs(job_id) ON DELETE CASCADE`.
 
 | Column                                                                        | Rule                                                                                                                 |
@@ -123,6 +127,8 @@ A partial index on `(status) WHERE status IN ('pending','starting','running')` s
 A partial index on `(next_poll_at) WHERE status = 'awaiting-devices'` serves the poll start.
 
 ### 2.3 `cc.jobs` changes
+
+The [job execution design](../../research/job-execution-technical-design.md#4-postgresql-model) section 4 replaces this section where they conflict. `cc.job_executions` holds the status and the counts.
 
 - The counters `succeeded`, `failed`, `unknown`, `skipped`, `cancelled`, and `expired` stay. They are the job summary of J15.
   Each publish sets them to the sums of the batch counters, in the same transaction.
@@ -151,6 +157,8 @@ Each save adds one revision with the actor and the time. The newest revision is 
 
 ### 2.5 Files
 
+The [job execution design](../../research/job-execution-technical-design.md#5-storage-layout-and-file-contracts) section 5 replaces this section where they conflict.
+
 All files use `cc.artifacts` (`001-foundation.sql:1-17`) and the storage service (`api/src/app/storage/storage.service.ts`).
 The common interface has no append and no rename (`docs/portfolio/03-architecture.md:331`). Every version is a new artifact.
 
@@ -174,6 +182,8 @@ The common interface has no append and no rename (`docs/portfolio/03-architectur
 
 ### 2.6 The audit index
 
+The [job execution design](../../research/job-execution-technical-design.md#4-postgresql-model) section 4 replaces this section where they conflict. The folder path replaces the audit index.
+
 J18: entity records live in PostgreSQL. Job and audit details live in files. An audit table indexes the file locations.
 
 No job audit table exists today. `cc.security_events` (`002-application-auth.sql:15-24`) records security and administration events.
@@ -196,6 +206,8 @@ Migration 017 widens its event check to job cancel requests and import execution
 
 ## 3. The planner
 
+The [job execution design](../../research/job-execution-technical-design.md#62-generic-workflow-shape) sections 6.2 and 6.7 replace this section where they conflict. The `split` step replaces the planner.
+
 The planner is a service that the confirm path calls inside its transaction. Card B3 builds it, and card B9 connects the confirm routes and the import execution to it.
 
 1. It reads the eligible preview targets in ordinal order, with their field rows, and splits them into batches of `jobBatchSize`.
@@ -212,6 +224,8 @@ The planner is a service that the confirm path calls inside its transaction. Car
 - Card B3 measures the planning time for 100,000 targets, the cap of wj §1.2. The budget is 5 seconds at p95.
 
 ## 4. The dispatcher
+
+The [job execution design](../../research/job-execution-technical-design.md#62-generic-workflow-shape) section 6.2 replaces this section where they conflict. The Kestra `ForEach` replaces the dispatcher.
 
 ### 4.1 Where it runs
 
@@ -272,6 +286,8 @@ Each direct end clears `attempt_id`, so a late claim or publish of the old attem
 
 ## 5. The Kestra flow
 
+The [job execution design](../../research/job-execution-technical-design.md#62-generic-workflow-shape) sections 6.2 and 6.3 replace this section where they conflict.
+
 Card B4 adds the flow file `deployment/kestra/job-batch.yaml`. The flow has one task. It posts to the worker `/dispatch/job-batch`.
 
 | Input             | Meaning                                                          |
@@ -291,6 +307,8 @@ Card B4 adds the flow file `deployment/kestra/job-batch.yaml`. The flow has one 
   The installer then sets the Kestra worker threads to at least `batchConcurrency` plus 4.
 
 ## 6. The batch runner
+
+The [job execution design](../../research/job-execution-technical-design.md#62-generic-workflow-shape) section 6.2 replaces this section where they conflict. Step endpoints in the worker service replace the batch runner. The attempt fence stays.
 
 ### 6.1 Claim
 
@@ -412,6 +430,8 @@ The change is additive. The shared options keep `maxQuotaRetries` (`batch:74-100
 
 ## 8. Fan-in
 
+The [job execution design](../../research/job-execution-technical-design.md#62-generic-workflow-shape) section 6.2 replaces this section where they conflict. The `finalize` step replaces the fan-in.
+
 Each transaction that ends a batch runs the fan-in: a final publish, a poll publish, a closing write, and the `cancelled` and `skipped` rows of section 4.3.
 
 1. The job counters become the sums of the batch counters.
@@ -424,6 +444,8 @@ Each transaction that ends a batch runs the fan-in: a final publish, a poll publ
 - No Kestra task finishes a job. A failed execution cannot leave the job open, because the rows of section 4.3 end every batch.
 
 ## 9. The EntityCache
+
+The [job execution design](../../research/job-execution-technical-design.md#7-job-types) sections 6.2 and 7 replace this section where they conflict. The `updateEntityCache` steps apply the outcomes.
 
 - Each version publish applies its new outcomes to the EntityCache in the same transaction.
   The device row, the overlay, and the soft delete keep the rules of wj §5.8 and §5.11.
@@ -463,6 +485,8 @@ An update operation has one row per changed field, at the contract-order positio
 
 ### 10.2 Load and refresh
 
+The [job execution design](../../research/job-execution-technical-design.md#9-live-status-to-the-client) section 9 and ruling Q9 replace sections 10.2 to 10.4 where they conflict.
+
 Every job detail read runs the loader first: the detail, the operations page, and the latest activity.
 
 1. The loader takes a transaction advisory lock for the job. Two readers of one job therefore load it once.
@@ -501,6 +525,8 @@ Every job detail read runs the loader first: the detail, the operations page, an
 - A command operation answers 409 `reconcile-unsupported`, as today (command design §4, step 11).
 
 ## 11. Cancel
+
+The [job execution design](../../research/job-execution-technical-design.md#65-retries-concurrency-cancel) section 6.5 replaces this section where they conflict. The cancel rules of this section stay.
 
 The cancel request columns of `cc.jobs` and the route of cancel D2 stay. Only never-sent items take the outcome `cancelled`.
 
