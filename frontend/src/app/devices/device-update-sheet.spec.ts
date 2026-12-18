@@ -12,8 +12,11 @@ import type {
   DeviceUpdateTarget,
   DeviceUpdateTextField,
   JobDetail,
+  JobSchedule,
+  JobScheduleBody,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
+import { scheduleReceiptLine } from '../jobs/job-receipt-messages';
 import { DevicesStore } from './devices.store';
 import { DevicePreviewRefresh } from './device-preview-refresh';
 import { STALE_MARKER_TEXT } from '../entity-kit/stale-marker';
@@ -4548,4 +4551,257 @@ it('drops a held replacement preview when the sheet is destroyed (ruling 2)', as
     await new Promise((resolve) => setTimeout(resolve));
   expect(component.preview()?.previewId).toBe(previewId);
   expect(freshTargetReads).toBe(0);
+});
+
+/** The built-in default time zone answer of GET api/customer/time-zone. */
+function updateTimeZoneAnswer() {
+  return {
+    timeZone: {
+      customerId: 'C0123456',
+      timeZone: 'America/New_York',
+      isDefault: true,
+      revision: 0,
+      lastRequestId: null,
+      savedAt: null,
+    },
+  };
+}
+
+/** The schedule answer that a scheduled update confirm returns. */
+function updateScheduleAnswer(
+  body: JobScheduleBody,
+  displayId = 'SCH-006',
+): JobSchedule {
+  const now = new Date();
+  return {
+    scheduleId: '6f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+    frequency: body.frequency,
+    weekdays: body.weekdays ?? null,
+    weekInterval: body.weekInterval ?? null,
+    monthEdge: body.monthEdge ?? null,
+    monthWeekday: body.monthWeekday ?? null,
+    monthWeekdayPosition: body.monthWeekdayPosition ?? null,
+    runTime: body.runTime,
+    timeZone: body.timeZone ?? 'America/New_York',
+    startDate: body.startDate,
+    endDate: body.endDate ?? null,
+    enabled: true,
+    pausedReason: null,
+    lastSkip: null,
+    createdAt: now.toISOString(),
+    changedAt: now.toISOString(),
+    nextRunAt: now.toISOString(),
+    displayId,
+    system: false,
+    status: 'active',
+    job: {
+      displayId: 'UPD-006',
+      action: 'update-device-annotations',
+      entityType: 'device',
+      targetCount: 6,
+    },
+    createdBy: { id: principal, displayName: 'District operator' },
+    changedBy: null,
+    pausedBy: null,
+    pausedAt: null,
+    lastRun: null,
+  };
+}
+
+/** The default schedule body relative to the test clock. */
+function updateDefaultScheduleBody(): JobScheduleBody {
+  const tomorrow = new Date();
+  tomorrow.setHours(12, 0, 0, 0);
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  const pad = (value: number) => String(value).padStart(2, '0');
+  const weekday = ((tomorrow.getDay() + 6) % 7) + 1;
+  return {
+    frequency: 'weekly',
+    runTime: '06:00',
+    timeZone: 'America/New_York',
+    startDate: `${tomorrow.getFullYear()}-${pad(tomorrow.getMonth() + 1)}-${pad(tomorrow.getDate())}`,
+    weekdays: [weekday],
+    weekInterval: 1,
+  };
+}
+
+/** The ordinary update answers with the time zone read of a scheduled form. */
+function updateScheduleAnswers(
+  onConfirm?: (body: unknown) => Promise<Response> | Response,
+): RequestHandler {
+  return (path, body) => {
+    if (path === '/api/customer/time-zone')
+      return Response.json(updateTimeZoneAnswer());
+    if (path === '/api/devices/updates/previews')
+      return Response.json(preview, { status: 201 });
+    if (path === previewReadPath) return Response.json(preview);
+    if (path.includes('/targets'))
+      return Response.json({ targets, nextCursor: null });
+    if (path.endsWith('/confirm')) {
+      if (onConfirm) return onConfirm(body);
+      return Response.json(receipt, { status: 201 });
+    }
+    if (path === '/api/jobs/UPD-006') return Response.json(job);
+    return Response.json({}, { status: 404 });
+  };
+}
+
+function sheetButton(
+  element: HTMLElement,
+  name: string,
+): HTMLButtonElement | undefined {
+  return [...element.querySelectorAll<HTMLButtonElement>('button')].find(
+    (candidate) => candidate.textContent?.replace(/\s+/g, ' ').trim() === name,
+  );
+}
+
+it('shows When to run on Confirm and creates a schedule from Update devices', async () => {
+  let captured: JobScheduleBody | null = null;
+  let answer: JobSchedule | null = null;
+  const { element, request, type, save, acknowledge, settle } = await setup({
+    request: updateScheduleAnswers((body) => {
+      captured = (body as { schedule?: JobScheduleBody }).schedule ?? null;
+      answer = captured ? updateScheduleAnswer(captured) : null;
+      return Response.json(
+        { ...receipt, ...(answer ? { schedule: answer } : {}) },
+        { status: 201 },
+      );
+    }),
+  });
+  await reachConfirm(element, type, save, settle);
+
+  expect(element.querySelector('app-when-to-run')).not.toBeNull();
+  expect(element.textContent).toContain('When to run');
+  expect(sheetButton(element, 'Create update job')?.disabled).toBe(true);
+  const radios = [
+    ...element.querySelectorAll<HTMLInputElement>(
+      'mat-radio-button.option-card input',
+    ),
+  ];
+  expect(radios).toHaveLength(2);
+  expect(radios[0].checked).toBe(true);
+
+  radios[1].click();
+  await settle();
+  expect(element.querySelector('app-schedule-form')).not.toBeNull();
+  expect(sheetButton(element, 'Create update job')).toBeUndefined();
+  expect(sheetButton(element, 'Create schedule')?.disabled).toBe(true);
+
+  // G10: an empty weekday list blocks Create schedule and shows the field error.
+  const days = [
+    ...element.querySelectorAll<HTMLButtonElement>(
+      'app-schedule-form .days .day',
+    ),
+  ];
+  const chosen = days.find(
+    (day) => day.getAttribute('aria-pressed') === 'true',
+  );
+  expect(chosen).toBeDefined();
+  chosen?.click();
+  await settle();
+  expect(element.textContent).toContain('Select at least one weekday.');
+  expect(sheetButton(element, 'Create schedule')?.disabled).toBe(true);
+  chosen?.click();
+  await settle();
+  expect(element.querySelector('.field-error[role="alert"]')).toBeNull();
+
+  // G8: the Update devices acknowledgment still gates Create schedule.
+  expect(sheetButton(element, 'Create schedule')?.disabled).toBe(true);
+  expect(element.textContent).toContain(
+    'Each run checks these 6 devices and your permissions again before it starts.',
+  );
+  const note = element.querySelector('.run-note');
+  const acknowledgment = element.querySelector('mat-checkbox');
+  expect(note).not.toBeNull();
+  expect(acknowledgment).not.toBeNull();
+  expect(
+    acknowledgment!.compareDocumentPosition(note!) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+  await acknowledge();
+  expect(sheetButton(element, 'Create schedule')?.disabled).toBe(false);
+
+  sheetButton(element, 'Create schedule')?.click();
+  await settle();
+
+  const call = request.mock.calls.find(([path]) => path.endsWith('/confirm'));
+  expect(call?.[1]).toEqual({
+    manifestDigest: preview.manifestDigest,
+    acknowledged: true,
+    schedule: updateDefaultScheduleBody(),
+  });
+  expect(captured).toEqual(updateDefaultScheduleBody());
+  expect(answer).not.toBeNull();
+  expect(element.querySelector('h2')?.textContent?.trim()).toBe(
+    'Schedule created',
+  );
+  expect(element.textContent).toContain(scheduleReceiptLine(answer!));
+  expect(element.textContent).not.toContain('Your job is saved');
+  expect(sheetButton(element, 'View job')).toBeDefined();
+  expect(sheetButton(element, 'Done')).toBeDefined();
+});
+
+it('retains the schedule body and replays one identical scheduled update confirm', async () => {
+  let confirmations = 0;
+  let answer: JobSchedule | null = null;
+  const { element, request, type, save, acknowledge, settle, close, open } =
+    await setup({
+      request: updateScheduleAnswers((body) => {
+        confirmations++;
+        if (confirmations === 1)
+          return Promise.reject(new TypeError('The connection closed.'));
+        const captured = (body as { schedule: JobScheduleBody }).schedule;
+        answer = updateScheduleAnswer(captured);
+        return Response.json({ ...receipt, schedule: answer }, { status: 201 });
+      }),
+    });
+  await reachConfirm(element, type, save, settle);
+  element
+    .querySelectorAll<HTMLInputElement>('mat-radio-button.option-card input')[1]
+    .click();
+  await settle();
+  await acknowledge();
+  sheetButton(element, 'Create schedule')?.click();
+  await settle();
+  expect(element.textContent).toContain('The confirmation did not finish');
+  expect(JSON.parse(sessionStorage.getItem(retainedKey) ?? '{}')).toEqual({
+    previewId,
+    manifestDigest: preview.manifestDigest,
+    source: 'selection',
+    submittedBy: principal,
+    schedule: updateDefaultScheduleBody(),
+  });
+  const confirmed = () =>
+    request.mock.calls.filter(([path]) => path.endsWith('/confirm'));
+  expect(confirmed()).toHaveLength(1);
+  const previewPosts = request.mock.calls.filter(
+    ([path]) => path === '/api/devices/updates/previews',
+  ).length;
+
+  element
+    .querySelector<HTMLButtonElement>('button[aria-label="Close"]')
+    ?.click();
+  await close();
+  await open();
+  await save();
+
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Update job created',
+  );
+  expect(element.querySelector('h2')?.textContent?.trim()).toBe(
+    'Schedule created',
+  );
+  expect(answer).not.toBeNull();
+  expect(element.textContent).toContain(scheduleReceiptLine(answer!));
+  expect(sessionStorage.getItem(retainedKey)).toBeNull();
+  expect(confirmed()).toHaveLength(2);
+  const [first, second] = confirmed();
+  expect(second?.[0]).toBe(first?.[0]);
+  expect(second?.[1]).toEqual(first?.[1]);
+  expect(second?.[1]).toHaveProperty('schedule');
+  expect(
+    request.mock.calls.filter(
+      ([path]) => path === '/api/devices/updates/previews',
+    ),
+  ).toHaveLength(previewPosts);
 });

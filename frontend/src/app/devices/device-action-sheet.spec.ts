@@ -7,8 +7,11 @@ import type {
   DeviceActionTarget,
   DeviceSelectionSpec,
   JobDetail,
+  JobSchedule,
+  JobScheduleBody,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
+import { scheduleReceiptLine } from '../jobs/job-receipt-messages';
 import { ConnectionStore } from '../google-connection/connection.store';
 import { ACTION_CONFIRMATION_PREFIX } from './device-action-confirmation.store';
 import { DeviceActionSheet } from './device-action-sheet';
@@ -2179,4 +2182,328 @@ it('drops a held replacement action preview when the sheet is destroyed (ruling 
     await new Promise((resolve) => setTimeout(resolve));
   expect(component.preview()?.previewId).toBe(commandPreviewId);
   expect(freshTargetReads).toBe(0);
+});
+
+/** The built-in default time zone answer of GET api/customer/time-zone. */
+function timeZoneAnswer() {
+  return {
+    timeZone: {
+      customerId: DISTRICT_CUSTOMER,
+      timeZone: 'America/New_York',
+      isDefault: true,
+      revision: 0,
+      lastRequestId: null,
+      savedAt: null,
+    },
+  };
+}
+
+/** The schedule answer that a scheduled confirm returns. */
+function scheduleAnswer(
+  body: JobScheduleBody,
+  person: string,
+  displayId = 'SCH-004',
+): JobSchedule {
+  const now = new Date();
+  const next = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate() + 2,
+    6,
+    0,
+    0,
+  );
+  return {
+    scheduleId: '5f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+    frequency: body.frequency,
+    weekdays: body.weekdays ?? null,
+    weekInterval: body.weekInterval ?? null,
+    monthEdge: body.monthEdge ?? null,
+    monthWeekday: body.monthWeekday ?? null,
+    monthWeekdayPosition: body.monthWeekdayPosition ?? null,
+    runTime: body.runTime,
+    timeZone: body.timeZone ?? 'America/New_York',
+    startDate: body.startDate,
+    endDate: body.endDate ?? null,
+    enabled: true,
+    pausedReason: null,
+    lastSkip: null,
+    createdAt: now.toISOString(),
+    changedAt: now.toISOString(),
+    nextRunAt: next.toISOString(),
+    displayId,
+    system: false,
+    status: 'active',
+    job: {
+      displayId: 'CMD-001',
+      action: 'reboot-devices',
+      entityType: 'device',
+      targetCount: 6,
+    },
+    createdBy: { id: person, displayName: 'Maya Chen' },
+    changedBy: null,
+    pausedBy: null,
+    pausedAt: null,
+    lastRun: null,
+  };
+}
+
+/** The default schedule body relative to the test clock. */
+function defaultScheduleBody(): JobScheduleBody {
+  const tomorrow = new Date();
+  tomorrow.setHours(12, 0, 0, 0);
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  const pad = (value: number) => String(value).padStart(2, '0');
+  const weekday = ((tomorrow.getDay() + 6) % 7) + 1;
+  return {
+    frequency: 'weekly',
+    runTime: '06:00',
+    timeZone: 'America/New_York',
+    startDate: `${tomorrow.getFullYear()}-${pad(tomorrow.getMonth() + 1)}-${pad(tomorrow.getDate())}`,
+    weekdays: [weekday],
+    weekInterval: 1,
+  };
+}
+
+it('shows When to run only for Reboot among the command flows', async () => {
+  const { element, button, choose, settle } = await setup({
+    actions: [...DEFAULT_ACTIONS, 'devices:wipe'],
+  });
+
+  await choose(1);
+  button('Review Wipe user data')?.click();
+  await settle();
+  button('Continue to confirmation')?.click();
+  await settle();
+  expect(element.querySelector('app-when-to-run')).toBeNull();
+  expect(element.textContent).not.toContain('When to run');
+
+  button('Back to preview')?.click();
+  await settle();
+  button('Back to command')?.click();
+  await settle();
+  await choose(2);
+  button('Review Powerwash')?.click();
+  await settle();
+  button('Continue to confirmation')?.click();
+  await settle();
+  expect(element.querySelector('app-when-to-run')).toBeNull();
+  expect(element.textContent).not.toContain('When to run');
+
+  button('Back to preview')?.click();
+  await settle();
+  button('Back to command')?.click();
+  await settle();
+  await choose(0);
+  button('Review Reboot')?.click();
+  await settle();
+  button('Continue to confirmation')?.click();
+  await settle();
+  expect(element.querySelector('app-when-to-run')).not.toBeNull();
+  expect(element.textContent).toContain('When to run');
+  expect(element.textContent).toContain('Each run starts this job again.');
+});
+
+it('shows no When to run block in Change status', async () => {
+  const { element, button, choose, settle } = await setup({
+    family: 'status',
+  });
+
+  await choose(0);
+  button('Review Disable')?.click();
+  await settle();
+  button('Continue to confirmation')?.click();
+  await settle();
+
+  expect(element.querySelector('app-when-to-run')).toBeNull();
+  expect(element.textContent).not.toContain('When to run');
+});
+
+it('sends Run now with the built label and no schedule key', async () => {
+  const { element, button, acknowledge, settle, request } = await setup();
+
+  button('Review Reboot')?.click();
+  await settle();
+  button('Continue to confirmation')?.click();
+  await settle();
+  expect(element.querySelector('app-when-to-run')).not.toBeNull();
+  expect(button('Send Reboot to 6 devices')?.disabled).toBe(true);
+  await acknowledge();
+  expect(button('Send Reboot to 6 devices')?.disabled).toBe(false);
+  button('Send Reboot to 6 devices')?.click();
+  await settle();
+
+  const call = request.mock.calls.find(
+    ([path]) =>
+      path === `/api/devices/commands/previews/${commandPreviewId}/confirm`,
+  );
+  expect(call).toBeDefined();
+  expect(call?.[1]).toEqual({
+    manifestDigest: commandPreview.manifestDigest,
+    acknowledged: true,
+  });
+  expect(call?.[1]).not.toHaveProperty('schedule');
+});
+
+it('creates a schedule from Reboot and shows the Schedule created receipt', async () => {
+  const ordinary = standardRequest(reenablePreview, reenableTargets);
+  let captured: JobScheduleBody | null = null;
+  let answer: JobSchedule | null = null;
+  const { element, button, radios, acknowledge, settle, request } = await setup(
+    {
+      request: (path, body) => {
+        if (path === '/api/customer/time-zone')
+          return Response.json(timeZoneAnswer());
+        if (
+          path === `/api/devices/commands/previews/${commandPreviewId}/confirm`
+        ) {
+          captured = (body as { schedule?: JobScheduleBody }).schedule ?? null;
+          answer = captured ? scheduleAnswer(captured, principal) : null;
+          return Response.json(
+            { ...receipt, ...(answer ? { schedule: answer } : {}) },
+            { status: 201 },
+          );
+        }
+        return ordinary(path, body);
+      },
+    },
+  );
+
+  button('Review Reboot')?.click();
+  await settle();
+  button('Continue to confirmation')?.click();
+  await settle();
+  expect(radios()).toHaveLength(2);
+  expect(element.textContent).toContain('When to run');
+  expect(radios()[0].checked).toBe(true);
+
+  radios()[1].click();
+  await settle();
+  expect(element.querySelector('app-schedule-form')).not.toBeNull();
+  expect(button('Send Reboot to 6 devices')).toBeUndefined();
+  expect(button('Create schedule')?.disabled).toBe(true);
+
+  // G10: an empty weekday list blocks Create schedule and shows the field error.
+  const days = [
+    ...element.querySelectorAll<HTMLButtonElement>(
+      'app-schedule-form .days .day',
+    ),
+  ];
+  const chosen = days.find(
+    (day) => day.getAttribute('aria-pressed') === 'true',
+  );
+  expect(chosen).toBeDefined();
+  chosen?.click();
+  await settle();
+  expect(element.textContent).toContain('Select at least one weekday.');
+  expect(button('Create schedule')?.disabled).toBe(true);
+  chosen?.click();
+  await settle();
+  expect(element.querySelector('.field-error[role="alert"]')).toBeNull();
+
+  // G8: the Reboot acknowledgment still gates Create schedule.
+  expect(button('Create schedule')?.disabled).toBe(true);
+  expect(element.textContent).toContain(
+    'Each run checks these 6 devices and your permissions again before it starts.',
+  );
+  const note = element.querySelector('.run-note');
+  const acknowledgment = element.querySelector('mat-checkbox');
+  expect(note).not.toBeNull();
+  expect(acknowledgment).not.toBeNull();
+  expect(
+    acknowledgment!.compareDocumentPosition(note!) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+  await acknowledge();
+  expect(button('Create schedule')?.disabled).toBe(false);
+
+  button('Create schedule')?.click();
+  await settle();
+
+  expect(
+    request.mock.calls.some(([path]) => path === '/api/customer/time-zone'),
+  ).toBe(true);
+  expect(captured).toEqual(defaultScheduleBody());
+  expect(captured).not.toHaveProperty('endDate');
+  expect(answer).not.toBeNull();
+  expect(element.querySelector('h2')?.textContent?.trim()).toBe(
+    'Schedule created',
+  );
+  expect(element.textContent).toContain(scheduleReceiptLine(answer!));
+  expect(element.textContent).not.toContain('Your job is saved');
+  expect(button('View job')).toBeDefined();
+  expect(button('Done')).toBeDefined();
+});
+
+it('retains the schedule body and replays one identical scheduled confirm', async () => {
+  const ordinary = standardRequest(reenablePreview, reenableTargets);
+  let confirmations = 0;
+  let answer: JobSchedule | null = null;
+  const { fixture, element, button, radios, acknowledge, settle, request } =
+    await setup({
+      request: (path, body) => {
+        if (path === '/api/customer/time-zone')
+          return Response.json(timeZoneAnswer());
+        if (path.endsWith('/confirm')) {
+          confirmations++;
+          if (confirmations === 1)
+            return Promise.reject(new TypeError('The connection closed.'));
+          const captured = (body as { schedule: JobScheduleBody }).schedule;
+          answer = scheduleAnswer(captured, principal);
+          return Response.json(
+            { ...receipt, schedule: answer },
+            { status: 201 },
+          );
+        }
+        return ordinary(path, body);
+      },
+    });
+
+  button('Review Reboot')?.click();
+  await settle();
+  button('Continue to confirmation')?.click();
+  await settle();
+  radios()[1].click();
+  await settle();
+  await acknowledge();
+  button('Create schedule')?.click();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'The confirmation did not finish',
+  );
+  const key = `${ACTION_CONFIRMATION_PREFIX}${principal}.command.${commandPreviewId}`;
+  const stored = JSON.parse(sessionStorage.getItem(key) ?? '{}') as {
+    schedule?: JobScheduleBody;
+  };
+  expect(stored.schedule).toEqual(defaultScheduleBody());
+  const confirmed = () =>
+    request.mock.calls.filter(([path]) => path.endsWith('/confirm'));
+  expect(confirmed()).toHaveLength(1);
+  const previewPosts = request.mock.calls.filter(
+    ([path]) => path === '/api/devices/commands/previews',
+  ).length;
+
+  fixture.componentRef.setInput('open', false);
+  fixture.detectChanges();
+  fixture.componentRef.setInput('open', true);
+  await settle();
+
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Command job created',
+  );
+  expect(element.querySelector('h2')?.textContent?.trim()).toBe(
+    'Schedule created',
+  );
+  expect(answer).not.toBeNull();
+  expect(element.textContent).toContain(scheduleReceiptLine(answer!));
+  expect(confirmed()).toHaveLength(2);
+  const [first, second] = confirmed();
+  expect(second?.[0]).toBe(first?.[0]);
+  expect(second?.[1]).toEqual(first?.[1]);
+  expect(second?.[1]).toHaveProperty('schedule');
+  expect(
+    request.mock.calls.filter(
+      ([path]) => path === '/api/devices/commands/previews',
+    ),
+  ).toHaveLength(previewPosts);
 });
