@@ -127,6 +127,7 @@ function fakeDatabase(rows) {
   let beginRefusal = false;
   let claimHandler = () => ({ run: true });
   let claimCode = null;
+  let expireResult = 0;
 
   const refuse = () => {
     const error = new Error('refused');
@@ -157,6 +158,8 @@ function fakeDatabase(rows) {
         }
         return claimHandler(values);
       }
+      case 'expire_job_details':
+        return expireResult;
       case 'begin_job_execution':
       case 'create_job_execution': {
         const [customerId, jobId, trigger, kestraExecutionId, steps] = values;
@@ -533,6 +536,9 @@ function fakeDatabase(rows) {
     },
     claimError(code) {
       claimCode = code;
+    },
+    setExpire(count) {
+      expireResult = count;
     },
     stateOf(executionId) {
       return executions.get(executionId);
@@ -6683,6 +6689,37 @@ test('Ruling 2: scheduleClaim calls cc.claim_job_schedule_run and maps the answe
     },
   );
   run.database.claimError(null);
+});
+
+test('Ruling 10: expireJobDetails calls cc.expire_job_details once and answers the count', async () => {
+  const run = await scenario();
+  run.database.setExpire(3);
+  assert.deepEqual(
+    await run.frame.run(
+      { step: 'expireJobDetails' },
+      new AbortController().signal,
+    ),
+    { removed: 3 },
+  );
+  assert.equal(run.database.countOf('expire_job_details'), 1);
+
+  run.database.setExpire(0);
+  assert.deepEqual(
+    await run.frame.run(
+      { step: 'expireJobDetails' },
+      new AbortController().signal,
+    ),
+    { removed: 0 },
+  );
+  assert.equal(run.database.countOf('expire_job_details'), 2);
+
+  run.database.fail('expire_job_details');
+  assert.deepEqual(
+    await refusal(
+      run.frame.run({ step: 'expireJobDetails' }, new AbortController().signal),
+    ),
+    { statusCode: 503, code: 'job-step-unavailable' },
+  );
 });
 
 test('Ruling 7: split of a terminal execution answers an empty plan and writes no file', async () => {

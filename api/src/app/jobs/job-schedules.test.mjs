@@ -290,6 +290,11 @@ before(async () => {
       if (orchestrationFailAt === 'deployJobFlows')
         throw new Error('Kestra failed.');
     },
+    deployDetailExpiryFlow: async () => {
+      orchestrationCalls.push(['deployDetailExpiryFlow']);
+      if (orchestrationFailAt === 'deployDetailExpiryFlow')
+        throw new Error('Kestra failed.');
+    },
     putScheduleFlow: async (id, document) => {
       orchestrationCalls.push(['putScheduleFlow', id, document]);
       if (orchestrationFailAt === 'putScheduleFlow')
@@ -1279,4 +1284,54 @@ test('onApplicationBootstrap logs an ensure fault and does not stop startup (Rul
   }
   assert.equal(messages.length, 1);
   assert.match(messages[0], /^System schedule ensure failed cause=/);
+  assert.deepEqual(orchestrationCalls, [['deployDetailExpiryFlow']]);
+});
+
+test('onApplicationBootstrap uploads the detail expiry flow once (G13)', async () => {
+  resetActivity();
+  activeDb = database([
+    ['cc.ensure_system_schedules', [{ result: { ready: true, created: [] } }]],
+  ]);
+  const configuration = serviceInstance.configuration;
+  const originalDeployment = configuration.deployment;
+  configuration.deployment = {
+    phase: 3,
+    artifacts: { location: '/tmp/artifacts' },
+    services: { kestra: true, applicationDatabase: true },
+  };
+  try {
+    await serviceInstance.onApplicationBootstrap();
+  } finally {
+    configuration.deployment = originalDeployment;
+  }
+  assert.equal(statements('cc.ensure_system_schedules').length, 1);
+  assert.deepEqual(orchestrationCalls, [['deployDetailExpiryFlow']]);
+});
+
+test('a detail expiry deploy fault logs its cause and leaves the system schedule ensure running (G13)', async () => {
+  resetActivity();
+  orchestrationFailAt = 'deployDetailExpiryFlow';
+  activeDb = database([
+    ['cc.ensure_system_schedules', [{ result: { ready: true, created: [] } }]],
+  ]);
+  const configuration = serviceInstance.configuration;
+  const originalDeployment = configuration.deployment;
+  const originalError = console.error;
+  const messages = [];
+  configuration.deployment = {
+    phase: 3,
+    artifacts: { location: '/tmp/artifacts' },
+    services: { kestra: true, applicationDatabase: true },
+  };
+  console.error = (message) => messages.push(String(message));
+  try {
+    await serviceInstance.onApplicationBootstrap();
+  } finally {
+    console.error = originalError;
+    configuration.deployment = originalDeployment;
+  }
+  assert.equal(statements('cc.ensure_system_schedules').length, 1);
+  assert.deepEqual(orchestrationCalls, [['deployDetailExpiryFlow']]);
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /^Detail expiry flow deploy failed cause=Error$/);
 });

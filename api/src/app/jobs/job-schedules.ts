@@ -54,6 +54,7 @@ export type ScheduleOrchestration = Pick<
   | 'deleteScheduleFlow'
   | 'scheduleFlowMatches'
   | 'deployJobFlows'
+  | 'deployDetailExpiryFlow'
 >;
 
 /** One schedule flow that this request uploaded, with its exact source and lock identity. */
@@ -157,6 +158,13 @@ export class JobSchedulesService implements OnApplicationBootstrap {
     } catch (error) {
       console.error(
         `System schedule ensure failed cause=${error instanceof Error ? error.name : 'unknown'}`,
+      );
+    }
+    try {
+      await this.orchestration.deployDetailExpiryFlow();
+    } catch (error) {
+      console.error(
+        `Detail expiry flow deploy failed cause=${error instanceof Error ? error.name : 'unknown'}`,
       );
     }
   }
