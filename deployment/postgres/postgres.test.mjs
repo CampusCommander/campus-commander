@@ -158,6 +158,7 @@ test('the release identifies its SQL migration by content checksum', async () =>
       '054-device-preview-files',
       '055-user-schema-sync-jobs',
       '057-job-schedule-reads',
+      '058-import-apply-jobs',
     ],
   );
   for (const migration of migrations)

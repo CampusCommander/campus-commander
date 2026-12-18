@@ -231,6 +231,8 @@ describe('draft copy', () => {
       failure: 'scope-mismatch',
       orgUnits: null,
       observedAt: '2026-10-21T12:00:00.000Z',
+      stale: false,
+      refreshJobId: null,
     };
     expect(updateDeviceOrgUnitNote(denied, '')).toEqual({
       text: DEVICE_ORG_UNIT_TREE_DENIED_MESSAGE,
@@ -251,6 +253,8 @@ describe('draft copy', () => {
           failure: 'network-failure',
           orgUnits: null,
           observedAt: '2026-10-21T12:00:00.000Z',
+          stale: false,
+          refreshJobId: null,
         },
         '',
       ),
@@ -283,6 +287,8 @@ describe('draft copy', () => {
             },
           ],
           observedAt: '2026-10-21T12:00:00.000Z',
+          stale: false,
+          refreshJobId: null,
         },
         '',
       ),

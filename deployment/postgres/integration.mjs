@@ -57,6 +57,7 @@ import { qualifySyncCleanup } from './sync-cleanup.integration.mjs';
 import { qualifyUserWriteJobs } from './user-write-jobs.integration.mjs';
 import { qualifyJobSchedules } from './job-schedules.integration.mjs';
 import { qualifyImportValidationJobs } from './import-validation-jobs.integration.mjs';
+import { qualifyImportApplyJobs } from './import-apply-jobs.integration.mjs';
 import { qualifyJobScheduleFlows } from './job-schedule-flows.integration.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -1091,6 +1092,18 @@ try {
       migrator: migrators[0],
       issuer,
       connect,
+    })),
+  );
+  // The import apply family of slice 9c: the kind row, the plan lock and write, and the cascade.
+  results.push(
+    ...(await qualifyImportApplyJobs({
+      runtime,
+      migrator: migrators[0],
+      second: migrators[1],
+      issuer,
+      connect,
+      close,
+      password,
     })),
   );
   // Slice 7z2: the old sync objects are gone, and the replaced functions answer from the full

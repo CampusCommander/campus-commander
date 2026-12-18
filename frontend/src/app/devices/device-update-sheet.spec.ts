@@ -16,6 +16,7 @@ import type {
 import { AuthStore } from '../auth.store';
 import { DevicesStore } from './devices.store';
 import { DevicePreviewRefresh } from './device-preview-refresh';
+import { STALE_MARKER_TEXT } from '../entity-kit/stale-marker';
 import { LiveFeeds } from '../jobs/live-feeds';
 import type { JobEventSource } from '../jobs/job-stream';
 import { DeviceUpdateConfirmationStore } from './device-update-confirmation.store';
@@ -141,6 +142,15 @@ const orgUnitTree = {
     },
   ],
   observedAt: '2026-10-21T12:00:00.000Z',
+  stale: false,
+  refreshJobId: null,
+};
+
+/** The answer of a read whose cached tree is stale and names the refresh job. */
+const staleOrgUnitTree = {
+  ...orgUnitTree,
+  stale: true,
+  refreshJobId: '44444444-4444-4444-8444-444444444444',
 };
 
 /** The answer of a read without the organization unit scope. */
@@ -2357,6 +2367,79 @@ async function pickDestination(ui: Awaited<ReturnType<typeof setup>>) {
   pickerButton('Choose')?.click();
   await settle();
 }
+
+it('marks only the stale Destination field and gives it the stale description', async () => {
+  const ui = await setup({
+    request: (path) =>
+      path === '/api/devices/updates/org-units'
+        ? Response.json(staleOrgUnitTree)
+        : otherAnswers(path, preview),
+  });
+  const { block, tree } = ui;
+  await pickDestination(ui);
+  const orgBlock = block('orgUnitPath')!;
+  const fields = [
+    ...orgBlock.querySelectorAll<HTMLElement>(':scope > mat-form-field'),
+  ];
+  expect(fields).toHaveLength(2);
+  expect(fields[0]!.classList.contains('cc-stale-field')).toBe(false);
+  const destination = fields[1]!;
+  expect(destination.classList.contains('cc-stale-field')).toBe(true);
+  expect(orgBlock.querySelectorAll('.cc-stale-field')).toHaveLength(1);
+  expect(tree.stale()).toBe(true);
+
+  const description = orgBlock.querySelector('#orgUnitPath-stale');
+  expect(description?.textContent?.trim()).toBe(STALE_MARKER_TEXT);
+  const textarea = destination.querySelector('textarea')!;
+  const button = destination.querySelector<HTMLButtonElement>(
+    '[aria-label="Choose organization unit"]',
+  )!;
+  expect(textarea.getAttribute('aria-describedby')).toBe('orgUnitPath-stale');
+  expect(button.getAttribute('aria-describedby')).toBe('orgUnitPath-stale');
+  expect(button.getAttribute('aria-label')).toBe('Choose organization unit');
+  expect(
+    orgBlock.querySelectorAll('[aria-describedby~="orgUnitPath-stale"]'),
+  ).toHaveLength(2);
+});
+
+it('marks no Destination field while the tree is current', async () => {
+  const ui = await setup();
+  const { block } = ui;
+  await pickDestination(ui);
+  const orgBlock = block('orgUnitPath')!;
+  const fields = [
+    ...orgBlock.querySelectorAll<HTMLElement>(':scope > mat-form-field'),
+  ];
+  expect(fields).toHaveLength(2);
+  expect(fields[1]!.classList.contains('cc-stale-field')).toBe(false);
+  expect(orgBlock.querySelector('.cc-stale-field')).toBeNull();
+  expect(orgBlock.querySelector('#orgUnitPath-stale')).toBeNull();
+  const textarea = fields[1]!.querySelector('textarea')!;
+  const button = fields[1]!.querySelector<HTMLButtonElement>(
+    '[aria-label="Choose organization unit"]',
+  )!;
+  expect(textarea.getAttribute('aria-describedby')).toBeNull();
+  expect(button.getAttribute('aria-describedby')).toBeNull();
+});
+
+it('keeps the denied note reference on the mode select and adds no stale marker', async () => {
+  const { block, tree } = await setup({
+    request: (path) =>
+      path === '/api/devices/updates/org-units'
+        ? Response.json(deniedOrgUnitTree)
+        : otherAnswers(path, preview),
+  });
+  const orgBlock = block('orgUnitPath')!;
+  expect(tree.stale()).toBe(false);
+  expect(orgBlock.querySelector('#orgUnitPath-note')).not.toBeNull();
+  expect(
+    orgBlock
+      .querySelector('[role="combobox"]')
+      ?.getAttribute('aria-describedby'),
+  ).toBe('orgUnitPath-note');
+  expect(orgBlock.querySelector('.cc-stale-field')).toBeNull();
+  expect(orgBlock.querySelector('#orgUnitPath-stale')).toBeNull();
+});
 
 it('returns focus to the Destination button after every exit from a reopened picker', async () => {
   const ui = await setup();

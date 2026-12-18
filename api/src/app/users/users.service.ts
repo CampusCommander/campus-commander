@@ -283,8 +283,9 @@ export class UsersService {
           null,
         ),
       cached: (session) => this.categories(session),
-      startStale: (session, customerId, correlationId) =>
-        directory.startStale(session, customerId, correlationId),
+      startStale: async (session, customerId, correlationId) => {
+        await directory.startStale(session, customerId, correlationId);
+      },
       refresh: (session, customerId, correlationId, deadlineMilliseconds) =>
         directory.refresh(
           session,

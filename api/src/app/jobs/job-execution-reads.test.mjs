@@ -57,6 +57,7 @@ const EXPORT_READS = Object.freeze({
 test('the read map names the result step of every family', () => {
   assert.deepEqual(Object.keys(JOB_TYPE_READS).sort(), [
     'deviceExport',
+    'deviceImportApply',
     'deviceImportValidate',
     'deviceStatus',
     'deviceSync',
@@ -79,6 +80,8 @@ test('the read map names the result step of every family', () => {
   assert.equal(JOB_TYPE_READS.deviceExport.exportOutputs, true);
   // Slice 9b: the validation type reads its phases from its five steps and its source kind.
   assert.equal(JOB_TYPE_READS.deviceImportValidate.resultStep, 'validateRows');
+  // Slice 9c: the CHG type reads back with verifyApiData, as the device write types do.
+  assert.equal(JOB_TYPE_READS.deviceImportApply.resultStep, 'verifyApiData');
   assert.deepEqual(JOB_TYPE_READS.deviceImportValidate.singleSteps, [
     'readSource',
   ]);

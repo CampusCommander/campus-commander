@@ -53,12 +53,12 @@ export interface OrgUnitTreePort {
     correlationId: string,
     deadlineMilliseconds: number,
   ): Promise<DirectorySyncOutcome>;
-  /** Start one job in the background; a failure logs and never throws (Rulings 4 and 6). */
+  /** Start or join the `orgUnitSync` job and answer its job ID (Ruling 2). */
   startStale(
     session: SessionResponse,
     customerId: string,
     correlationId: string,
-  ): Promise<void>;
+  ): Promise<string | null>;
 }
 
 /** The route options. Production uses the tree deadline of Ruling 5. */
@@ -92,6 +92,8 @@ export class DeviceOrgUnitTreeRoute {
     code: DeviceOrgUnitTree['failure'],
     orgUnits: DeviceOrgUnitTreeEntry[] | null,
     observedAt: string,
+    stale = false,
+    refreshJobId: string | null = null,
   ): DeviceOrgUnitTree {
     return deviceOrgUnitTreeSchema.parse({
       state,
@@ -99,10 +101,16 @@ export class DeviceOrgUnitTreeRoute {
       failure: code,
       orgUnits,
       observedAt,
+      stale,
+      refreshJobId,
     });
   }
 
-  private granted(cached: OrgUnitTreeCache): DeviceOrgUnitTree {
+  private granted(
+    cached: OrgUnitTreeCache,
+    stale = false,
+    refreshJobId: string | null = null,
+  ): DeviceOrgUnitTree {
     const orgUnits = cached.units.map((unit) =>
       deviceOrgUnitTreeEntrySchema.parse({
         orgUnitId: unit.orgUnitId,
@@ -116,6 +124,8 @@ export class DeviceOrgUnitTreeRoute {
       null,
       orgUnits,
       cached.hierarchy!.refreshedAt!,
+      stale,
+      refreshJobId,
     );
   }
 
@@ -145,13 +155,20 @@ export class DeviceOrgUnitTreeRoute {
       : 'empty';
     if (state !== 'empty') {
       if (state === 'stale') {
-        // Ruling 4: the cached answer does not wait for job creation, files, or Kestra.
-        // A start failure or a refused start never fails a stale read.
-        void this.port
-          .startStale(session, context.customerId, correlationId)
-          .catch((error) =>
-            logSwallowedError('DeviceOrgUnitTreeRoute', error, correlationId),
-          );
+        // Ruling 2: the stale read answers the cached tree and names the started or claimed
+        // job. A failed start answers null; the cached answer still stands (7c1 Ruling 4).
+        let refreshJobId: string | null = null;
+        try {
+          refreshJobId =
+            (await this.port.startStale(
+              session,
+              context.customerId,
+              correlationId,
+            )) ?? null;
+        } catch (error) {
+          logSwallowedError('DeviceOrgUnitTreeRoute', error, correlationId);
+        }
+        return this.granted(cached, true, refreshJobId);
       }
       return this.granted(cached);
     }

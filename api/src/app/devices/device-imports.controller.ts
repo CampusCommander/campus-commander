@@ -197,12 +197,15 @@ export class DeviceImportsController {
       current,
       displayId,
     );
+    const statusPermissions = statuses.map(
+      (action) => DEVICE_ACTION_PERMISSIONS[action],
+    );
     await requireDeviceActions(
       this.auth,
       request.session,
       current.customerId,
       request.correlationId,
-      statuses.map((action) => DEVICE_ACTION_PERMISSIONS[action]),
+      statusPermissions,
     );
     return this.executeFlow.execute(
       request.session,
@@ -210,6 +213,7 @@ export class DeviceImportsController {
       displayId,
       input,
       request.correlationId,
+      statusPermissions,
     );
   }
 
