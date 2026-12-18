@@ -11,7 +11,9 @@ import { randomUUID } from 'node:crypto';
  */
 export async function qualifyEntityHeld({ runtime, migrator, connect, close }) {
   const [connection] = (
-    await migrator.query('SELECT customer_id FROM cc.google_connection')
+    await migrator.query(
+      'SELECT customer_id, generation FROM cc.google_connection LIMIT 1',
+    )
   ).rows;
   const customer = connection.customer_id;
   const results = [];
@@ -64,7 +66,7 @@ export async function qualifyEntityHeld({ runtime, migrator, connect, close }) {
     await admin(
       `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
         generation,target_count,batch_size,type,workflow,config_path,correlation_id)
-       VALUES($1,'UPD-'||nextval('cc.job_number_ref')::text,$2,'device-update','devices',
+       VALUES($1,cc.job_display_id('UPD',nextval('cc.job_number_upd')),$2,'device-update','devices',
         'accepted',$3,$4,$5,$6,'deviceUpdate','held_test',$7,$8)`,
       [
         jobId,
@@ -267,7 +269,10 @@ export async function qualifyEntityHeld({ runtime, migrator, connect, close }) {
           ).public_grant,
           false,
         );
-        const other = await connect('cc-kestra', 'cc-kestra');
+        await migrator.query(
+          'GRANT CONNECT ON DATABASE "cc-app" TO "cc-kestra"',
+        );
+        const other = await connect('cc-kestra', 'cc-app');
         try {
           await rejectCode(
             other.query(
@@ -278,6 +283,9 @@ export async function qualifyEntityHeld({ runtime, migrator, connect, close }) {
           );
         } finally {
           await close(other);
+          await migrator.query(
+            'REVOKE ALL ON DATABASE "cc-app" FROM "cc-kestra"',
+          );
         }
       },
     );
