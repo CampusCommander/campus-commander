@@ -307,18 +307,6 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
     ]);
     return { jobId, displayId: row.display_id };
   };
-  /** One queued typeless import job, which the cancel request still accepts. */
-  const importJob = async () => {
-    const jobId = randomUUID();
-    const row = await adminRow(
-      `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,generation,
-        target_count,correlation_id,created_at)
-      VALUES($1,cc.job_display_id('IMP',nextval('cc.job_number_imp')),$2,'device-import','rows','queued',$3,$4,
-        NULL,$5,clock_timestamp()) RETURNING display_id`,
-      [jobId, customer, owner, generation, randomUUID()],
-    );
-    return { jobId, displayId: row.display_id };
-  };
   /**
    * One typed category job created through the job model (slice 8a). The legacy admission and the
    * legacy batch start take no action on it.
@@ -552,47 +540,6 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
         );
         assert.equal(named.length, 3);
         assert.equal(take('entity').length, entityBefore);
-      },
-    );
-
-    await check(
-      'a cancel request ends a queued import job as Cancelled with one audit row',
-      async () => {
-        await quiet();
-        const { displayId } = await importJob();
-        const summary = await jobs.cancel(
-          ownerSession,
-          customer,
-          displayId,
-          randomUUID(),
-        );
-        assert.equal(summary.status, 'cancelled');
-        const row = await adminRow(
-          'SELECT status,finished_at FROM cc.jobs WHERE display_id=$1',
-          [displayId],
-        );
-        assert.equal(row.status, 'cancelled');
-        assert.ok(row.finished_at instanceof Date);
-        const audit = await adminRow(
-          'SELECT count(*)::int AS n FROM cc.security_events WHERE event=$1 AND detail=$2',
-          ['job-cancel-requested', displayId],
-        );
-        assert.equal(audit.n, 1);
-      },
-    );
-
-    await check(
-      'a repeated cancel request writes no second audit row',
-      async () => {
-        await quiet();
-        const { displayId } = await importJob();
-        await jobs.cancel(ownerSession, customer, displayId, randomUUID());
-        await jobs.cancel(ownerSession, customer, displayId, randomUUID());
-        const audit = await adminRow(
-          'SELECT count(*)::int AS n FROM cc.security_events WHERE event=$1 AND detail=$2',
-          ['job-cancel-requested', displayId],
-        );
-        assert.equal(audit.n, 1);
       },
     );
 

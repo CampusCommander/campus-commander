@@ -388,76 +388,6 @@ export async function qualifyDeviceWriteConfirm({
       [customer, keep],
     );
   };
-  /** One import plan with its change rows, opened by the validation finish. */
-  const importPlan = async (lines) => {
-    const created = (
-      await database.connection.query(
-        `SELECT cc.create_device_import_job($1,$2,$3,$4,$5,$6,$7,$8,$9) AS result`,
-        [
-          actor,
-          1,
-          customer,
-          'sync-changes',
-          'csv',
-          'devices.csv',
-          2048,
-          ['disable'],
-          randomUUID(),
-        ],
-      )
-    ).rows[0].result;
-    assert.equal(created.outcome, 'created', JSON.stringify(created));
-    const jobId = created.receipt.jobId;
-    const lease = randomUUID();
-    const claimed = (
-      await database.connection.query(
-        'SELECT cc.claim_device_import_job($1,$2,$3) AS result',
-        [customer, jobId, lease],
-      )
-    ).rows[0].result;
-    assert.equal(claimed.outcome, 'claimed', JSON.stringify(claimed));
-    const stored = (
-      await database.connection.query(
-        'SELECT cc.store_device_import_lines($1,$2,$3,$4,$5) AS result',
-        [customer, jobId, lease, claimed.attempt, JSON.stringify(lines)],
-      )
-    ).rows[0].result;
-    assert.equal(stored.outcome, 'stored', JSON.stringify(stored));
-    const finished = (
-      await database.connection.query(
-        'SELECT cc.finish_device_import_job($1,$2,$3,$4,$5) AS result',
-        [
-          customer,
-          jobId,
-          lease,
-          claimed.attempt,
-          JSON.stringify({
-            rows: lines.length,
-            unchanged: 0,
-            noChangeNeeded: 0,
-            proposed: lines.length,
-            rejected: 0,
-            candidateRows: lines.length,
-            staleDevicesRead: 0,
-            oldestObservedAt: null,
-          }),
-        ],
-      )
-    ).rows[0].result;
-    assert.equal(finished.outcome, 'finished', JSON.stringify(finished));
-    const detail = (
-      await migrator.query(
-        'SELECT plan_id,plan_revision FROM cc.device_import_jobs WHERE job_id=$1',
-        [jobId],
-      )
-    ).rows[0];
-    return {
-      jobId,
-      displayId: created.receipt.displayId,
-      planId: detail.plan_id,
-      revision: Number(detail.plan_revision),
-    };
-  };
   /** The items of one batch input file, as the planner staged them. */
   const inputItems = async (jobId) => {
     const artifactId = (
@@ -1258,31 +1188,26 @@ export async function qualifyDeviceWriteConfirm({
     );
 
     await check(
-      'B9c a mixed old-model import Execute answers job-not-found',
+      'B9c a typeless import Execute answers job-not-found',
       async () => {
-        // Slice 9c Ruling 11: Execute serves new-model IMP jobs only. An old-model
-        // device_import_jobs plan answers 404 and calls neither old plan SQL function.
-        const plan = await importPlan([
-          {
-            kind: 'change',
-            sourceRow: 1,
-            deviceId: 'b9c-a',
-            changeType: 'field',
-            field: 'notes',
-            mode: 'replace',
-            currentValue: 'old',
-            newValue: 'new-b9c-a',
-          },
-        ]);
-        const recorded = [];
-        const recorder = {
-          query(text, values) {
-            recorded.push({ text, values });
-            return runtime.query(text, values);
-          },
-        };
+        // Slice 9c Ruling 11: Execute serves new-model IMP jobs only. A typeless import row
+        // answers 404 and starts no flow.
+        const jobId = randomUUID();
+        await migrator.query(
+          `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
+             generation,target_count,correlation_id,created_at,finished_at)
+           VALUES($1,cc.job_display_id('IMP',nextval('cc.job_number_imp')),$2,'device-import','rows',
+             'completed',$3,$4,1,$5,clock_timestamp(),clock_timestamp())`,
+          [jobId, customer, actor, generation, randomUUID()],
+        );
+        const display = (
+          await migrator.query(
+            'SELECT display_id FROM cc.jobs WHERE job_id=$1',
+            [jobId],
+          )
+        ).rows[0].display_id;
         const execute = new DeviceImportExecute(
-          databaseFor(recorder),
+          databaseFor(runtime),
           jobStart,
           {},
         );
@@ -1293,12 +1218,8 @@ export async function qualifyDeviceWriteConfirm({
             execute.execute(
               session,
               current,
-              plan.displayId,
-              {
-                planId: plan.planId,
-                planRevision: plan.revision,
-                typedPhrase: null,
-              },
+              display,
+              { planId: randomUUID(), planRevision: 1, typedPhrase: null },
               randomUUID(),
             ),
           (error) => {
@@ -1308,14 +1229,6 @@ export async function qualifyDeviceWriteConfirm({
           },
         );
         assert.equal(starts.slice(before).length, 0);
-        assert.equal(
-          recorded.some(
-            (call) =>
-              call.text.includes('cc.lock_device_import_plan') ||
-              call.text.includes('cc.link_device_import_jobs'),
-          ),
-          false,
-        );
       },
     );
   } finally {

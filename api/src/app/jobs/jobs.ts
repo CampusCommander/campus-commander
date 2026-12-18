@@ -817,6 +817,22 @@ function executionImportSourceOf(
   };
 }
 
+/** The apply job named by one `cc.read_import_job` answer, or null when it names none. */
+function importApplyJobOf(
+  source: unknown,
+): { jobId: string; displayId: string } | null {
+  if (source === null || typeof source !== 'object') return null;
+  const apply = (source as { applyJob?: unknown }).applyJob;
+  if (apply === null || typeof apply !== 'object') return null;
+  const record = apply as Record<string, unknown>;
+  if (
+    typeof record['jobId'] !== 'string' ||
+    typeof record['displayId'] !== 'string'
+  )
+    return null;
+  return { jobId: record['jobId'], displayId: record['displayId'] };
+}
+
 /**
  * The plan block of one new-model validation job detail (review R4 and ruling 4). The plan exists
  * only when the execution ended completed or completed-with-errors with a proposed row. Its
@@ -1524,8 +1540,6 @@ export class Jobs {
         xcb.display_name AS execution_cancel_requested_by_name,
         catp.action AS plan_action,
         COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
-        e.purpose AS export_purpose,
-        i.mode AS import_mode, i.plan_state, i.plan_expires_at, i.proposed, i.rejected, i.refusal,
         CASE WHEN sch.schedule_id IS NULL THEN NULL ELSE cc.job_display_id('SCH',sch.display_number) END AS schedule_display_id,
         to_char(j.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at_cursor
         FROM cc.jobs j ${EXECUTION_JOIN_SQL}
@@ -1535,8 +1549,6 @@ export class Jobs {
         LEFT JOIN cc.device_update_jobs u ON u.job_id=j.job_id
         LEFT JOIN cc.user_schema_change_jobs sj ON sj.job_id=j.job_id
         LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
-        LEFT JOIN cc.device_export_jobs e ON e.job_id=j.job_id
-        LEFT JOIN cc.device_import_jobs i ON i.job_id=j.job_id
         LEFT JOIN cc.job_schedules sch ON sch.job_id=j.job_id
         WHERE ${pageQuery.where}
         ORDER BY j.created_at DESC, j.display_id DESC
@@ -1796,14 +1808,6 @@ export class Jobs {
           catp.changes AS plan_changes, catp.previous_display_name AS plan_previous_name,
           catp.change_field_types AS plan_field_types,
           cp.display_name AS confirmed_by_name, pr.display_id AS preview_display_id,
-          e.purpose AS export_purpose,
-          e.format AS export_format, e.spreadsheet_id,
-          e.file_name, e.file_size_bytes, e.file_row_count, e.file_column_count, e.file_expires_at,
-          i.mode AS import_mode, i.source_type, i.source_name, i.source_tab_title,
-          i.source_size_bytes, i.rows_read, i.candidate_rows,
-          i.proposed, i.rejected,
-          i.refusal, i.refusal_text, i.plan_id, i.plan_revision, i.plan_state, i.plan_expires_at,
-          i.plan_changed_by, i.plan_changed_at, pc.display_name AS plan_changed_by_name,
           impj.display_id AS import_display_id
         FROM cc.jobs j ${EXECUTION_JOIN_SQL}
         JOIN cc.application_principals p ON p.id=j.requested_by
@@ -1812,9 +1816,6 @@ export class Jobs {
         LEFT JOIN cc.device_update_jobs u ON u.job_id=j.job_id
         LEFT JOIN cc.user_schema_change_jobs sj ON sj.job_id=j.job_id
         LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
-        LEFT JOIN cc.device_export_jobs e ON e.job_id=j.job_id
-        LEFT JOIN cc.device_import_jobs i ON i.job_id=j.job_id
-        LEFT JOIN cc.application_principals pc ON pc.id=i.plan_changed_by
         LEFT JOIN cc.jobs impj ON impj.job_id=u.import_job_id
         LEFT JOIN LATERAL (
           SELECT jsonb_agg(
@@ -1837,56 +1838,26 @@ export class Jobs {
   }
 
   /**
-   * The changes of an executed plan by outcome (design section 8). A change without a link counts
-   * as not run, and a linked change counts as pending, because card B10a removes the operation
-   * read. The route switch answers the pipeline counts of an import with a linked pipeline job.
-   */
-  private async executionCounts(
-    jobId: unknown,
-  ): Promise<Record<string, unknown> | undefined> {
-    return (
-      await this.rows(
-        `SELECT
-          count(*) FILTER (WHERE c.linked_job_id IS NULL)::int AS not_run,
-          count(*) FILTER (WHERE c.linked_job_id IS NOT NULL)::int AS pending
-        FROM cc.device_import_changes c
-        WHERE c.job_id=$1`,
-        [jobId],
-      )
-    )[0];
-  }
-
-  /**
    * The one import job of an executed import plan (design section 8, IMP-2 addendum section 9).
    * Each row holds the header fields of one summary.
    */
   private async planJobs(
-    jobId: unknown,
+    applyJobId: unknown,
+    customerId: string,
     newModel = false,
   ): Promise<Record<string, unknown>[]> {
-    if (newModel)
-      return this.rows(
-        `SELECT j.*, x.*, p.display_name AS requested_by_name,
-          cb.display_name AS cancel_requested_by_name,
-          xcb.display_name AS execution_cancel_requested_by_name
-        FROM cc.import_plans ip
-        JOIN cc.jobs j ON j.job_id=ip.apply_job_id
-        ${EXECUTION_JOIN_SQL}
-        JOIN cc.application_principals p ON p.id=j.requested_by
-        LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
-        LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
-        WHERE ip.job_id=$1 AND ip.state='executed' AND j.type='deviceImportApply'`,
-        [jobId],
-      );
+    if (!newModel || typeof applyJobId !== 'string') return [];
     return this.rows(
-      `SELECT j.*, u.action, u.device_count, p.display_name AS requested_by_name,
-        cb.display_name AS cancel_requested_by_name
-      FROM cc.device_update_jobs u
-      JOIN cc.jobs j ON j.job_id=u.job_id
+      `SELECT j.*, x.*, p.display_name AS requested_by_name,
+        cb.display_name AS cancel_requested_by_name,
+        xcb.display_name AS execution_cancel_requested_by_name
+      FROM cc.jobs j
+      ${EXECUTION_JOIN_SQL}
       JOIN cc.application_principals p ON p.id=j.requested_by
       LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
-      WHERE u.import_job_id=$1 AND j.kind='device-import-apply'`,
-      [jobId],
+      LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
+      WHERE j.job_id=$1 AND j.customer_id=$2 AND j.type='deviceImportApply'`,
+      [applyJobId, customerId],
     );
   }
 
@@ -1896,20 +1867,11 @@ export class Jobs {
    */
   private async newImportCounts(
     job: Record<string, unknown>,
+    applyJob: { jobId: string; displayId: string } | null,
   ): Promise<Record<string, unknown> | undefined> {
     const jobId = String(job['job_id']);
     const executionId = job['execution_id'];
-    if (executionId == null) return undefined;
-    const apply = (
-      await this.rows(
-        `SELECT j.job_id, j.display_id
-        FROM cc.import_plans p
-        JOIN cc.jobs j ON j.job_id=p.apply_job_id
-        WHERE p.job_id=$1 AND p.state='executed' AND j.type='deviceImportApply'`,
-        [jobId],
-      )
-    )[0];
-    if (apply === undefined) return undefined;
+    if (executionId == null || applyJob === null) return undefined;
     try {
       const counts = await importApplyExecutionCounts(
         {
@@ -1920,10 +1882,7 @@ export class Jobs {
         await this.store(this.location),
         jobId,
         String(executionId),
-        {
-          jobId: String(apply['job_id']),
-          displayId: String(apply['display_id']),
-        },
+        applyJob,
       );
       return {
         succeeded: counts.succeeded,
@@ -1956,22 +1915,16 @@ export class Jobs {
     const executionJob = job['type'] !== null && job['type'] !== undefined;
     // The command and status detail fields read the same stored action as the label (review R1).
     const storedAction = storedActionOf(job);
-    const planState = planStateOf(job, now);
     const newImport = job['type'] === 'deviceImportValidate';
     // Only an executed plan holds jobs and results. An open, cancelled, or expired plan holds none.
     // A new-model plan reads its state from `cc.import_plans`, not the old job detail columns.
-    const executed = newImport
-      ? job['import_plan_state'] === 'executed'
-      : job['kind'] === 'device-import' && planState === 'executed';
+    const executed = newImport && job['import_plan_state'] === 'executed';
+    const applyJob = importApplyJobOf({ applyJob: job['import_apply_job'] });
     const [planJobs, counts] = await Promise.all([
       executed
-        ? this.planJobs(job['job_id'], newImport)
+        ? this.planJobs(applyJob?.jobId, customerId, newImport)
         : Promise.resolve(null),
-      executed
-        ? newImport
-          ? this.newImportCounts(job)
-          : this.executionCounts(job['job_id'])
-        : Promise.resolve(null),
+      executed ? this.newImportCounts(job, applyJob) : Promise.resolve(null),
     ]);
     if (newImport && planJobs !== null)
       await this.attachExecutionSteps(
@@ -2022,63 +1975,13 @@ export class Jobs {
         job['type'] === 'userSchemaChange'
           ? null
           : (job['target_org_unit_paths'] ?? null),
-      // The file of an export job (design sections 1 and 6). A Sheet keeps a null size and expiry,
-      // and its link comes from the stored spreadsheet ID alone. A new-model export reads the
-      // outputs of results.json (ruling 6).
-      exportFile: executionJob
-        ? await this.executionExportFile(job)
-        : job['file_name'] == null
-          ? null
-          : {
-              name: job['file_name'],
-              format: job['export_format'],
-              sizeBytes:
-                job['file_size_bytes'] == null
-                  ? null
-                  : Number(job['file_size_bytes']),
-              rows: counted(job['file_row_count']),
-              columns: counted(job['file_column_count']),
-              expiresAt: measuredAtOrNull(job['file_expires_at']),
-              sheetUrl:
-                job['spreadsheet_id'] == null
-                  ? null
-                  : `https://docs.google.com/spreadsheets/d/${String(job['spreadsheet_id'])}/edit`,
-            },
+      // The file of an export job (design sections 1 and 6). A new-model export reads the outputs of
+      // results.json (ruling 6). A typeless row holds no file.
+      exportFile: executionJob ? await this.executionExportFile(job) : null,
       // The source of a validation job (design sections 1 and 7). A new-model job reads jobConfig
-      // and the outputs (review R4); an old-model job keeps its detail columns.
-      importSource:
-        job['type'] === 'deviceImportValidate'
-          ? executionImportSourceOf(job)
-          : job['source_name'] == null
-            ? null
-            : {
-                name: job['source_name'],
-                sourceType: job['source_type'],
-                sizeBytes: counted(job['source_size_bytes']),
-                rowsRead: counted(job['rows_read']),
-                candidateRows: counted(job['candidate_rows']),
-                tabTitle: (job['source_tab_title'] as string | null) ?? null,
-                refusalText: (job['refusal_text'] as string | null) ?? null,
-              },
-      plan:
-        job['type'] === 'deviceImportValidate'
-          ? executionImportPlanOf(job, now)
-          : job['plan_id'] == null || planState === null
-            ? null
-            : {
-                planId: job['plan_id'],
-                revision: Number(job['plan_revision']),
-                state: planState,
-                expiresAt: measuredAt(job['plan_expires_at']),
-                changedBy:
-                  job['plan_changed_by'] == null
-                    ? null
-                    : {
-                        id: job['plan_changed_by'],
-                        displayName: job['plan_changed_by_name'],
-                      },
-                changedAt: measuredAtOrNull(job['plan_changed_at']),
-              },
+      // and the outputs (review R4). A typeless row holds no source.
+      importSource: executionImportSourceOf(job),
+      plan: executionImportPlanOf(job, now),
       importDisplayId: job['import_display_id'] ?? null,
       planJobs:
         planJobs === null ? null : planJobs.map((row) => jobSummary(row, now)),
@@ -2201,7 +2104,11 @@ export class Jobs {
           outputs.counts.proposed > 0
         ) {
           row['import_plan_state'] = planState;
-          if (row['type'] === 'deviceImportValidate') row['import_plan'] = plan;
+          if (row['type'] === 'deviceImportValidate') {
+            row['import_plan'] = plan;
+            const applyJob = importApplyJobOf(result);
+            if (applyJob !== null) row['import_apply_job'] = applyJob;
+          }
         }
       } catch {
         // A row without a plan state keeps the plan absent in this answer.

@@ -19,7 +19,7 @@ import { qualifyDeviceStatusJobs } from './device-status-jobs.integration.mjs';
 import { qualifyEntityEntries } from './entity-entries.integration.mjs';
 import { qualifyJobsApi } from './jobs-api.integration.mjs';
 import { qualifyJobService } from './job-service.integration.mjs';
-import { qualifyDeviceExportImport } from './device-export-import.integration.mjs';
+import { qualifyFileJobCleanup } from './file-job-cleanup.integration.mjs';
 import { qualifyExportJobs } from './export-jobs.integration.mjs';
 import { qualifyJobBatches } from './job-batches.integration.mjs';
 import { qualifyJobPlanner } from './job-planner.integration.mjs';
@@ -800,16 +800,6 @@ try {
     })),
   );
   results.push(
-    ...(await qualifyDeviceExportImport({
-      runtime,
-      migrator: migrators[0],
-      connect,
-      close,
-      issuer,
-      password,
-    })),
-  );
-  results.push(
     ...(await qualifyExportJobs({
       runtime,
       migrator: migrators[0],
@@ -1116,6 +1106,15 @@ try {
       connect,
       close,
       password,
+    })),
+  );
+  // Slice 9d: the old file-job tables and functions are gone, and the export credential stays.
+  results.push(
+    ...(await qualifyFileJobCleanup({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
     })),
   );
   // The production schedule adapter, its statement deadlines, and the locked delete identity.

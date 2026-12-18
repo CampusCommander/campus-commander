@@ -3400,10 +3400,6 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         ).display_id;
         for (const [name, text] of [
           [
-            'cc.recover_device_file_jobs',
-            'SELECT cc.recover_device_file_jobs($1)',
-          ],
-          [
             'cc.recover_user_attribute_jobs',
             'SELECT cc.recover_user_attribute_jobs($1)',
           ],

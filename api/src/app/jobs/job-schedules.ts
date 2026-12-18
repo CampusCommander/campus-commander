@@ -121,6 +121,8 @@ export class JobSchedulesService implements OnApplicationBootstrap {
   private readonly orchestration: ScheduleOrchestration;
   private readonly storeFactory: (location: string) => Promise<JobFileStore>;
   private readonly reads: JobScheduleReads;
+  /** The in-flight start-time Kestra work that the bootstrap hook starts. */
+  private startWork: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly configuration: ConfigurationService,
@@ -139,10 +141,14 @@ export class JobSchedulesService implements OnApplicationBootstrap {
 
   /**
    * Ruling 11: on each API start, after the migrations, the API ensures the two seeded sync
-   * schedules. The SQL answer names only the entries it created, so a second start writes
-   * nothing. A fault is logged and retried on the next start; it never stops API startup.
+   * schedules and deploys the detail expiry flow. The SQL answer names only the entries it
+   * created, so a second start writes nothing.
+   *
+   * Both calls reach Kestra. The hook starts the work and returns at once, so the API listens
+   * and serves while Kestra is stopped. A fault is logged and retried on the next start; it
+   * never stops API startup.
    */
-  async onApplicationBootstrap(): Promise<void> {
+  onApplicationBootstrap(): void {
     const deployment = this.configuration.deployment;
     if (
       deployment?.phase !== 3 ||
@@ -153,6 +159,16 @@ export class JobSchedulesService implements OnApplicationBootstrap {
         'function'
     )
       return;
+    this.startWork = this.ensureOnStart();
+  }
+
+  /** Resolves when the start-time Kestra work of this instance has settled. */
+  async startupSettled(): Promise<void> {
+    await this.startWork;
+  }
+
+  /** The start-time Kestra work. Each call logs its fault; neither call rejects the hook. */
+  private async ensureOnStart(): Promise<void> {
     try {
       await this.ensureSystemSchedules();
     } catch (error) {

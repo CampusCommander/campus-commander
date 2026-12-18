@@ -342,7 +342,7 @@ test('a missing heading keeps the old detail refusal', async () => {
   await assert.rejects(routes.detail(session, CUSTOMER, DISPLAY, {}), notFound);
 });
 
-test('an executed import takes its counts from the detail table', async () => {
+test('a typeless import keeps the detail counts and asks no pipeline count read', async () => {
   const {
     switch: routes,
     calls,
@@ -355,11 +355,8 @@ test('an executed import takes its counts from the detail table', async () => {
 
   const answer = await routes.detail(session, CUSTOMER, DISPLAY, {});
 
-  assert.deepEqual(answer.executionCounts, counts);
-  assert.deepEqual(
-    calls.map(([name]) => name),
-    ['importCounts'],
-  );
+  assert.deepEqual(answer, executedImport);
+  assert.deepEqual(calls, []);
   assert.deepEqual(
     jobsCalls.map(([name]) => name),
     ['header', 'detail'],

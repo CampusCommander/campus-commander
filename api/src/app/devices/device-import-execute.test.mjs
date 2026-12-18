@@ -713,11 +713,8 @@ test('G1 and G16: Execute builds the CHG jobConfig from the validation files in 
   // No per-row change table appears in the statements (guard G18).
   for (const entry of db.state.statements)
     for (const banned of [
-      'cc.device_import_changes',
       'cc.device_update_previews',
       'cc.open_device_update_preview',
-      'cc.mark_device_import_changes',
-      'cc.link_device_import_jobs',
       'cc.job_batches',
       'cc.artifacts',
     ])
