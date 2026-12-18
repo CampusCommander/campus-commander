@@ -937,7 +937,9 @@ const SYNC_LIST_PATH = '/api/job-schedules?system=true&limit=50';
 
 class FakeSyncStream {
   readyState = 0;
-  addEventListener(): void {}
+  addEventListener(): void {
+    /* No events arrive on this stream. */
+  }
   close(): void {
     this.readyState = 2;
   }
