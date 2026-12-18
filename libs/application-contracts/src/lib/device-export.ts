@@ -18,6 +18,7 @@ import type {
   JobExportFileFormat,
   JobExportPurpose,
 } from './jobs';
+import { jobScheduleBodySchema, jobScheduleSchema } from './job-schedules';
 
 const count = z.number().int().min(0);
 
@@ -171,6 +172,8 @@ export const deviceExportRequestSchema = z
     columns: z
       .array(deviceReportFieldIdSchema)
       .max(DEVICE_REPORT_FIELD_IDS.length),
+    /** The schedule of a scheduled export (slice 11c2). Absent means run now. */
+    schedule: jobScheduleBodySchema.optional(),
   })
   .refine(
     (request) =>
@@ -199,6 +202,8 @@ export const deviceExportReceiptSchema = z.strictObject({
   rows: count,
   /** The selected devices inside the read scope that the export scope leaves out (OU design E12). */
   omittedCount: count.default(0),
+  /** The schedule of the created job, present for a scheduled export only. */
+  schedule: jobScheduleSchema.optional(),
 });
 export type DeviceExportReceipt = z.infer<typeof deviceExportReceiptSchema>;
 

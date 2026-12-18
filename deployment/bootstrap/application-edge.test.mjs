@@ -1278,3 +1278,109 @@ test(
     }
   },
 );
+
+test('the largest scheduled confirm body of each start route stays under the 4,096-byte edge cap and answers no 413', async () => {
+  const listen = (server) =>
+    new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const origin = (server) => `http://127.0.0.1:${server.address().port}`;
+  const frontend = http.createServer((request, response) =>
+    response.end('frontend'),
+  );
+  const upstream = [];
+  const api = http.createServer((request, response) => {
+    upstream.push(request.url);
+    request.resume();
+    response.end('api');
+  });
+  let edge;
+  try {
+    await listen(frontend);
+    await listen(api);
+    edge = http.createServer((request, response) =>
+      proxyApplication(
+        request,
+        response,
+        {
+          frontend: { url: new URL(origin(frontend)) },
+          api: { url: new URL(origin(api)) },
+        },
+        origin(edge),
+        3,
+      ),
+    );
+    await listen(edge);
+    const schedule = {
+      frequency: 'weekly',
+      runTime: '23:59',
+      timeZone: 'America/Argentina/Rio_Gallegos',
+      startDate: '1000-01-01',
+      endDate: '9999-12-31',
+      weekdays: [1, 2, 3, 4, 5, 6, 7],
+      weekInterval: 2147483647,
+    };
+    const update = {
+      manifestDigest: 'f'.repeat(64),
+      acknowledged: true,
+      schedule,
+    };
+    const action = { ...update, typedPhrase: 'W'.repeat(64) };
+    const exportBody = {
+      gridId: 'devices',
+      tabId: '33333333-3333-4333-8333-333333333333',
+      purpose: 'report',
+      format: 'csv',
+      sort: { field: 'annotatedLocation', direction: 'desc' },
+      columns: [
+        'serialNumber',
+        'model',
+        'autoUpdateThrough',
+        'assetTag',
+        'orgUnitPath',
+        'status',
+        'battery',
+        'lastContact',
+        'annotatedLocation',
+        'annotatedUser',
+        'notes',
+      ],
+      schedule,
+    };
+    const cases = [
+      [
+        '/api/devices/updates/previews/11111111-1111-4111-8111-111111111111/confirm',
+        update,
+        302,
+      ],
+      [
+        '/api/devices/commands/previews/11111111-1111-4111-8111-111111111111/confirm',
+        action,
+        383,
+      ],
+      [
+        '/api/devices/status-changes/previews/11111111-1111-4111-8111-111111111111/confirm',
+        action,
+        383,
+      ],
+      ['/api/devices/exports', exportBody, 511],
+    ];
+    for (const [path, body, expectedBytes] of cases) {
+      const encoded = JSON.stringify(body);
+      assert.equal(Buffer.byteLength(encoded), expectedBytes, path);
+      assert.ok(Buffer.byteLength(encoded) < 4096, path);
+      const before = upstream.length;
+      const response = await fetch(`${origin(edge)}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: encoded,
+      });
+      assert.equal(response.status, 200, path);
+      assert.equal(upstream.length, before + 1, path);
+    }
+  } finally {
+    for (const server of [edge, api, frontend])
+      if (server) {
+        server.closeAllConnections();
+        await new Promise((resolve) => server.close(resolve));
+      }
+  }
+});

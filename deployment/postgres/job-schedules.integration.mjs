@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { resolve } from 'node:path';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { nextRunOfSchedule } from '../../libs/application-contracts/src/lib/job-schedule-rule.ts';
 
@@ -2173,6 +2175,1066 @@ export async function qualifyJobSchedules({
             false,
             `${row.proname} refuses another role`,
           );
+        }
+      },
+    );
+
+    await check(
+      'a scheduled device confirmation creates its job and schedule in one transaction and a Kestra fault rolls both back (11c2 G2)',
+      async () => {
+        const [
+          { DeviceWriteConfirm },
+          { DevicePreviewFiles, devicePreviewJobId },
+          { UserPreviewFiles },
+          { JobStart },
+          { JobSchedulesService },
+          { JobScheduleReads },
+        ] = await Promise.all([
+          load('api/src/app/devices/device-write-confirm.ts'),
+          load('api/src/app/devices/device-preview-files.ts'),
+          load('api/src/app/users/user-preview-files.ts'),
+          load('api/src/app/jobs/job-start.ts'),
+          load('api/src/app/jobs/job-schedules.ts'),
+          load('api/src/app/jobs/job-schedule-reads.ts'),
+        ]);
+        const actor = await principal('scheduled-confirm', [
+          'devices:read',
+          'devices:write',
+          'devices:bulk-actions',
+          'devices:commands',
+          'jobs:read',
+        ]);
+        const artifactDirectory = await mkdtemp(
+          join(tmpdir(), 'cc-jobs-sched-confirm-'),
+        );
+        try {
+          const previews = new DevicePreviewFiles(
+            new UserPreviewFiles(artifactDirectory),
+          );
+          const previewId = randomUUID();
+          const digest = 'a'.repeat(64);
+          const generation = Number(
+            (
+              await adminRow(
+                'SELECT generation FROM cc.google_connection WHERE customer_id=$1',
+                [customerId],
+              )
+            ).generation,
+          );
+          const now = new Date();
+          const startDate = new Date(now.getTime() + 2 * 86_400_000)
+            .toISOString()
+            .slice(0, 10);
+          const target = {
+            ordinal: 0,
+            deviceId: 'scheduled-confirm-device',
+            serialNumber: 'SN-SCHEDULED',
+            orgUnitPath: '/Scheduled',
+            observedStatus: 'ACTIVE',
+            observedAt: null,
+            disposition: 'eligible',
+            exclusionReason: null,
+          };
+          await previews.write(previewId, [target], {
+            displayId: 'PV-000001',
+            createdBy: actor,
+            permissionVersion: 1,
+            customerId,
+            generation,
+            action: 'reboot',
+            actionVersion: 1,
+            deprovisionReason: null,
+            changes: null,
+            fieldChanges: 0,
+            selected: 1,
+            eligible: 1,
+            unchanged: 0,
+            excluded: 0,
+            conflicts: 0,
+            oldestObservedAt: null,
+            stale: false,
+            refreshJobId: null,
+            preparedAt: now.toISOString(),
+            expiresAt: new Date(now.getTime() + 3_600_000).toISOString(),
+            manifestDigest: digest,
+          });
+          const order = [];
+          let failScheduleFlow = true;
+          const executionStarts = [];
+          const orchestration = {
+            async deployJobFlows() {
+              order.push('deployJobFlows');
+            },
+            async putScheduleFlow() {
+              order.push('putScheduleFlow');
+              if (failScheduleFlow) {
+                failScheduleFlow = false;
+                throw new Error('Kestra schedule flow upload failed.');
+              }
+            },
+            async deleteScheduleFlow() {
+              order.push('deleteScheduleFlow');
+            },
+            async scheduleFlowMatches() {
+              order.push('scheduleFlowMatches');
+              return true;
+            },
+            async startJobExecution(input) {
+              executionStarts.push(input);
+              return `kestra-${randomUUID()}`;
+            },
+          };
+          const database = {
+            connection: {
+              query: (text, values) => runtime.query(text, values),
+            },
+            async transaction(run) {
+              await runtime.query('BEGIN');
+              try {
+                const result = await run(runtime);
+                await runtime.query('COMMIT');
+                return result;
+              } catch (error) {
+                await runtime.query('ROLLBACK');
+                throw error;
+              }
+            },
+          };
+          const jobStart = new JobStart({
+            database,
+            orchestration,
+            location: artifactDirectory,
+            installerBatchConcurrency: null,
+            workflows: new Map([
+              ['deviceUpdate', 'job_execution'],
+              ['deviceStatus', 'job_execution'],
+              ['deviceCommand', 'job_execution_poll'],
+            ]),
+          });
+          const schedules = new JobSchedulesService(
+            { deployment: { phase: 3 } },
+            database,
+            undefined,
+            orchestration,
+          );
+          const reads = new JobScheduleReads(database);
+          const confirmations = new DeviceWriteConfirm(
+            database,
+            {
+              async planImport() {
+                throw new Error('No plan.');
+              },
+            },
+            {
+              async discardStaged() {
+                return true;
+              },
+            },
+            jobStart,
+            previews,
+            { schedule: { schedules, jobStart }, reads },
+          );
+          const request = {
+            actorId: actor,
+            permissionVersion: 1,
+            customerId,
+            previewId,
+            manifestDigest: digest,
+            typedPhrase: null,
+            schedule: {
+              frequency: 'daily',
+              runTime: '09:00',
+              timeZone: 'America/New_York',
+              startDate,
+            },
+          };
+          const baseJobId = devicePreviewJobId(previewId);
+          const rowsOf = async (table, key = 'job_id', id = baseJobId) =>
+            (
+              await adminRow(
+                `SELECT count(*)::int AS count FROM cc.${table} WHERE ${key}=$1`,
+                [id],
+              )
+            ).count;
+          const configOf = async (id) =>
+            JSON.parse(
+              await readFile(
+                join(artifactDirectory, 'jobs', id, 'jobConfig.json'),
+                'utf8',
+              ),
+            );
+          const failed = await confirmations.confirm(request).then(
+            () => null,
+            (error) => error,
+          );
+          assert.equal(failed?.getStatus?.(), 503);
+          assert.deepEqual(failed?.getResponse?.(), {
+            error: 'orchestration-unavailable',
+          });
+          assert.deepEqual(order, ['deployJobFlows', 'putScheduleFlow']);
+          assert.equal(await rowsOf('jobs'), 0, 'no job row after fault');
+          assert.equal(
+            await rowsOf('job_schedules'),
+            0,
+            'no schedule row after fault',
+          );
+          assert.equal(
+            (
+              await adminRow(
+                'SELECT count(*)::int AS count FROM cc.device_update_previews WHERE preview_id=$1',
+                [previewId],
+              )
+            ).count,
+            0,
+            'no preview link after fault',
+          );
+          assert.equal(
+            await rowsOf('job_executions'),
+            0,
+            'no execution started',
+          );
+          assert.ok(
+            await previews.summary(previewId),
+            'the preview stays visible and unconfirmed',
+          );
+          const orphanConfig = await configOf(baseJobId);
+          assert.equal(orphanConfig.jobId, baseJobId);
+          const answer = await confirmations.confirm(request);
+          assert.equal(answer.existing, false);
+          const committedId = answer.receipt.jobId;
+          assert.notEqual(
+            committedId,
+            baseJobId,
+            'the retry creates a new job ID after the rollback',
+          );
+          assert.equal(
+            await rowsOf('jobs', 'job_id', committedId),
+            1,
+            'one job row under the new ID',
+          );
+          assert.equal(
+            await rowsOf('job_schedules', 'job_id', committedId),
+            1,
+            'one schedule row under the new ID',
+          );
+          assert.equal(
+            await rowsOf('jobs'),
+            0,
+            'no row holds the rolled-back job ID',
+          );
+          assert.equal(
+            await rowsOf('job_executions'),
+            0,
+            'the rolled-back job ID holds no execution',
+          );
+          assert.equal(
+            await rowsOf('job_executions', 'job_id', committedId),
+            0,
+            'a scheduled confirmation starts no execution',
+          );
+          assert.equal(executionStarts.length, 0);
+          const job = await adminRow(
+            `SELECT display_id, kind, type, workflow, status, action, requested_by,
+                    correlation_id,
+                    to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_on,
+                    target_count
+               FROM cc.jobs WHERE job_id=$1`,
+            [committedId],
+          );
+          assert.equal(job.kind, 'device-command');
+          assert.equal(job.type, 'deviceCommand');
+          assert.equal(job.workflow, 'job_execution_poll');
+          assert.equal(job.status, 'accepted');
+          assert.equal(job.action, 'reboot');
+          assert.equal(job.requested_by, actor);
+          const schedule = await adminRow(
+            `SELECT created_by, frequency, run_time::text AS run_time, timezone,
+                    start_date::text AS start_date, enabled, kestra_flow_id
+               FROM cc.job_schedules WHERE job_id=$1`,
+            [committedId],
+          );
+          assert.equal(schedule.created_by, actor);
+          assert.equal(schedule.frequency, 'daily');
+          assert.equal(schedule.run_time, '09:00:00');
+          assert.equal(schedule.timezone, 'America/New_York');
+          assert.equal(schedule.start_date, startDate);
+          assert.equal(schedule.enabled, true);
+          assert.match(schedule.kestra_flow_id, /^schedule-/);
+          assert.match(answer.receipt.schedule?.displayId ?? '', /^SCH-\d+/);
+          assert.equal(answer.receipt.schedule?.job?.displayId, job.display_id);
+          const committedConfig = await configOf(committedId);
+          assert.equal(committedConfig.jobId, committedId);
+          assert.equal(committedConfig.createdBy, actor);
+          assert.equal(committedConfig.customerId, customerId);
+          assert.equal(committedConfig.type, 'deviceCommand');
+          assert.equal(committedConfig.options.action, 'reboot');
+          assert.equal(committedConfig.correlationId, job.correlation_id);
+          assert.equal(committedConfig.createdOn, job.created_on);
+          assert.equal(
+            Number(job.target_count),
+            committedConfig.data.devices.length,
+          );
+          assert.deepEqual(Object.keys(committedConfig.data.devices[0]), [
+            target.deviceId,
+          ]);
+          assert.deepEqual(
+            await configOf(baseJobId),
+            orphanConfig,
+            'the rolled-back jobConfig stays unchanged as an orphan',
+          );
+          const repeat = await confirmations.confirm(request);
+          assert.equal(
+            repeat.existing,
+            true,
+            'a repeat answers the stored confirmation',
+          );
+          assert.equal(repeat.receipt.jobId, committedId);
+          assert.equal(
+            repeat.receipt.schedule?.displayId,
+            answer.receipt.schedule?.displayId,
+          );
+          // Review R9: expire the preview after the fresh-ID recovery, then replay without the
+          // schedule key. The committed candidate must recover before the preview expiry gate and
+          // the stored schedule answer must survive.
+          const summaryFile = join(
+            artifactDirectory,
+            'previews',
+            previewId,
+            'summary.json',
+          );
+          const summary = JSON.parse(await readFile(summaryFile, 'utf8'));
+          summary.expiresAt = new Date(Date.now() - 60_000).toISOString();
+          await writeFile(summaryFile, JSON.stringify(summary));
+          const { schedule: _omitted, ...keylessRepeat } = request;
+          const afterExpiry = await confirmations.confirm(keylessRepeat);
+          assert.equal(
+            afterExpiry.existing,
+            true,
+            'a post-expiry replay recovers the committed fresh-ID job',
+          );
+          assert.equal(afterExpiry.receipt.jobId, committedId);
+          assert.equal(
+            afterExpiry.receipt.schedule?.displayId,
+            answer.receipt.schedule?.displayId,
+          );
+          assert.equal(
+            order.filter((name) => name === 'deployJobFlows').length,
+            2,
+            'the post-expiry replay uploads no flow',
+          );
+          assert.ok(
+            await previews.summary(previewId),
+            'the preview summary file stays readable',
+          );
+          assert.deepEqual(order.slice(-2), [
+            'deployJobFlows',
+            'putScheduleFlow',
+          ]);
+          jobs.push(committedId);
+        } finally {
+          await rm(artifactDirectory, { recursive: true, force: true });
+        }
+      },
+    );
+
+    await check(
+      'a concurrent scheduled export confirmation serializes ownership so one job and one schedule commit (11c2 R6, R8)',
+      async () => {
+        const [
+          { DeviceExports, exportFiles, scheduledExportJobId },
+          { JobStart },
+          { JobSchedulesService },
+          { JobScheduleReads },
+          { createJobFileStore },
+          { FULL_ACCESS },
+        ] = await Promise.all([
+          load('api/src/app/devices/device-exports.ts'),
+          load('api/src/app/jobs/job-start.ts'),
+          load('api/src/app/jobs/job-schedules.ts'),
+          load('api/src/app/jobs/job-schedule-reads.ts'),
+          load('libs/job-files/src/index.ts'),
+          load('api/src/app/entity-kit/entity-scope.ts'),
+        ]);
+        const actor = await principal('scheduled-export', [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:export',
+          'jobs:read',
+        ]);
+        const artifactDirectory = await mkdtemp(
+          join(tmpdir(), 'cc-jobs-sched-export-'),
+        );
+        const prefix = `export-concurrent-${randomUUID().slice(0, 8)}`;
+        const devices = [`${prefix}-a`, `${prefix}-b`];
+        const savedSyncState =
+          (await adminRow(
+            'SELECT generation, observed_at FROM cc.device_sync_state WHERE customer_id=$1',
+            [customerId],
+          )) ?? null;
+        const connectionRow = await adminRow(
+          'SELECT generation FROM cc.google_connection WHERE customer_id=$1',
+          [customerId],
+        );
+        const generation = Number(connectionRow.generation);
+        const databaseOf = (client) => ({
+          connection: {
+            query: (text, values) => client.query(text, values),
+          },
+          async transaction(run) {
+            await client.query('BEGIN');
+            try {
+              const result = await run(client);
+              await client.query('COMMIT');
+              return result;
+            } catch (error) {
+              await client.query('ROLLBACK');
+              throw error;
+            }
+          },
+        });
+        const files = exportFiles(artifactDirectory, async (location) =>
+          createJobFileStore({ location }),
+        );
+        const cache = {
+          async get() {
+            return JSON.stringify({
+              terms: [],
+              groups: [],
+              additions: devices,
+              exceptions: [],
+              changedAt: new Date().toISOString(),
+            });
+          },
+        };
+        const current = { customerId, generation };
+        const session = {
+          identity: {
+            id: actor,
+            displayName: 'Scheduled export person',
+            permissions: [],
+            permissionVersion: 1,
+            grants: [],
+            preferences: {},
+          },
+          expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+          csrfToken: 'a'.repeat(64),
+        };
+        const now = new Date();
+        const startDate = new Date(now.getTime() + 2 * 86_400_000)
+          .toISOString()
+          .slice(0, 10);
+        const scheduledInput = (tabId, purpose = 'edit') => ({
+          gridId: 'devices',
+          tabId,
+          purpose,
+          format: 'csv',
+          sort: { field: 'serialNumber', direction: 'asc' },
+          columns:
+            purpose === 'report' ? ['serialNumber', 'status', 'model'] : [],
+          schedule: {
+            frequency: 'daily',
+            runTime: '09:00',
+            timeZone: 'America/New_York',
+            startDate,
+          },
+        });
+        const serviceOf = (client, orchestration, launches) => {
+          const database = databaseOf(client);
+          const jobStart = new JobStart({
+            database,
+            orchestration,
+            location: artifactDirectory,
+            installerBatchConcurrency: null,
+            workflows: new Map([['deviceExport', 'job_execution']]),
+          });
+          const schedules = new JobSchedulesService(
+            { deployment: { phase: 3 } },
+            database,
+            undefined,
+            orchestration,
+          );
+          const reads = new JobScheduleReads(database);
+          return new DeviceExports(
+            database,
+            cache,
+            files,
+            {
+              async launch() {
+                if (launches) {
+                  launches.push('launch');
+                  return;
+                }
+                throw new Error('A scheduled export starts no execution.');
+              },
+            },
+            {
+              async sheetExportSubject() {
+                throw new Error('The CSV export reads no Sheet.');
+              },
+            },
+            { schedule: { schedules, jobStart }, reads },
+          );
+        };
+        let firstPromise;
+        let secondPromise;
+        let releasePut;
+        try {
+          for (const device of devices) {
+            await admin(
+              `INSERT INTO cc.devices(customer_id,device_id,serial_number,model,org_unit_path,
+                last_contact,auto_update_through,status,battery_status,battery_health,battery_reported_at,
+                last_entity_sync,removed_at)
+                VALUES($1,$2,$3,'Chromebook','/Concurrent',clock_timestamp(),NULL,'ACTIVE',
+                'no-report',NULL,NULL,clock_timestamp(),NULL)`,
+              [customerId, device, `SN-${device}`],
+            );
+          }
+          await admin(
+            `INSERT INTO cc.device_sync_state(customer_id,generation,observed_at)
+             VALUES($1,$2,clock_timestamp())
+             ON CONFLICT(customer_id) DO UPDATE SET generation=EXCLUDED.generation,
+               observed_at=EXCLUDED.observed_at`,
+            [customerId, generation],
+          );
+          const tabId = randomUUID();
+          const input = scheduledInput(tabId);
+          const baseJobId = scheduledExportJobId(actor, customerId, input);
+          let enterPut;
+          const entered = new Promise((resolve) => {
+            enterPut = resolve;
+          });
+          const gate = new Promise((resolve) => {
+            releasePut = resolve;
+          });
+          const callsA = [];
+          const orchestrationA = {
+            async deployJobFlows() {
+              callsA.push('deployJobFlows');
+            },
+            async putScheduleFlow() {
+              callsA.push('putScheduleFlow');
+              enterPut();
+              await gate;
+            },
+            async deleteScheduleFlow() {
+              callsA.push('deleteScheduleFlow');
+            },
+            async scheduleFlowMatches() {
+              return true;
+            },
+            async startJobExecution() {
+              throw new Error('A scheduled export starts no execution.');
+            },
+          };
+          const callsB = [];
+          const orchestrationB = {
+            async deployJobFlows() {
+              callsB.push('deployJobFlows');
+            },
+            async putScheduleFlow() {
+              callsB.push('putScheduleFlow');
+            },
+            async deleteScheduleFlow() {
+              callsB.push('deleteScheduleFlow');
+            },
+            async scheduleFlowMatches() {
+              return true;
+            },
+            async startJobExecution() {
+              throw new Error('A scheduled export starts no execution.');
+            },
+          };
+          const first = serviceOf(runtime, orchestrationA);
+          const secondService = serviceOf(second, orchestrationB);
+          const runtimePid = (
+            await runtime.query('SELECT pg_backend_pid() AS pid')
+          ).rows[0].pid;
+          const secondPid = (
+            await second.query('SELECT pg_backend_pid() AS pid')
+          ).rows[0].pid;
+          let firstError = null;
+          firstPromise = first
+            .request(
+              session,
+              current,
+              FULL_ACCESS,
+              input,
+              '11111111-1111-4111-8111-111111111111',
+            )
+            .catch((error) => {
+              firstError = error;
+              return null;
+            });
+          await Promise.race([entered, firstPromise]);
+          if (firstError) throw firstError;
+          let secondError = null;
+          secondPromise = secondService
+            .request(
+              session,
+              current,
+              FULL_ACCESS,
+              input,
+              '22222222-2222-4222-8222-222222222222',
+            )
+            .catch((error) => {
+              secondError = error;
+              return null;
+            });
+          let blocked = false;
+          for (let index = 0; index < 400; index += 1) {
+            const row = await adminRow(
+              'SELECT $2::int = ANY(pg_blocking_pids($1::int)) AS blocked',
+              [secondPid, runtimePid],
+            );
+            if (row.blocked) {
+              blocked = true;
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 25));
+          }
+          assert.equal(
+            blocked,
+            true,
+            'the second confirmation waits on the confirmation identity lock',
+          );
+          assert.equal(
+            (
+              await adminRow(
+                "SELECT count(*)::int AS count FROM cc.jobs WHERE kind='device-export' AND requested_by=$1",
+                [actor],
+              )
+            ).count,
+            0,
+            'the held first transaction commits no export job before its upload',
+          );
+          assert.deepEqual(callsB, [], 'the waiting request creates no flow');
+          releasePut();
+          const firstAnswer = await firstPromise;
+          const secondAnswer = await secondPromise;
+          assert.equal(secondError, null);
+          assert.equal(firstAnswer.existing, false);
+          assert.equal(secondAnswer.existing, true);
+          assert.equal(firstAnswer.receipt.jobId, baseJobId);
+          assert.equal(secondAnswer.receipt.jobId, firstAnswer.receipt.jobId);
+          assert.equal(
+            secondAnswer.receipt.displayId,
+            firstAnswer.receipt.displayId,
+          );
+          assert.deepEqual(
+            secondAnswer.receipt.schedule,
+            firstAnswer.receipt.schedule,
+          );
+          assert.equal(
+            (
+              await adminRow(
+                "SELECT count(*)::int AS count FROM cc.jobs WHERE kind='device-export' AND requested_by=$1",
+                [actor],
+              )
+            ).count,
+            1,
+            'one committed export job',
+          );
+          assert.equal(
+            (
+              await adminRow(
+                'SELECT count(*)::int AS count FROM cc.job_schedules WHERE job_id=$1',
+                [firstAnswer.receipt.jobId],
+              )
+            ).count,
+            1,
+            'one committed schedule',
+          );
+          assert.deepEqual(callsA, ['deployJobFlows', 'putScheduleFlow']);
+          assert.deepEqual(callsB, []);
+
+          // R8: the same committed confirmation replays without the schedule key and answers the
+          // stored job and schedule without another job, schedule, or flow.
+          const { schedule: _omitted, ...keyless } = input;
+          const keylessReplay = await secondService.request(
+            session,
+            current,
+            FULL_ACCESS,
+            keyless,
+            '33333333-3333-4333-8333-333333333333',
+          );
+          assert.equal(keylessReplay.existing, true);
+          assert.equal(keylessReplay.receipt.jobId, firstAnswer.receipt.jobId);
+          assert.deepEqual(
+            keylessReplay.receipt.schedule,
+            firstAnswer.receipt.schedule,
+          );
+          assert.equal(
+            (
+              await adminRow(
+                "SELECT count(*)::int AS count FROM cc.jobs WHERE kind='device-export' AND requested_by=$1",
+                [actor],
+              )
+            ).count,
+            1,
+            'the keyless replay creates no job',
+          );
+          assert.deepEqual(callsB, []);
+
+          // Review R10: a keyless repeat that arrives while the first scheduled export upload is
+          // held must wait on the confirmation identity lock, then answer the stored job and
+          // schedule without a second job, config, flow, or launch. Both export purposes share
+          // this branch.
+          for (const purpose of ['edit', 'report']) {
+            const scenarioTab = randomUUID();
+            const scenarioInput = scheduledInput(scenarioTab, purpose);
+            const scenarioBase = scheduledExportJobId(
+              actor,
+              customerId,
+              scenarioInput,
+            );
+            const scenarioJobsBefore = (
+              await adminRow(
+                "SELECT count(*)::int AS count FROM cc.jobs WHERE kind='device-export' AND requested_by=$1",
+                [actor],
+              )
+            ).count;
+            let enterScenario;
+            const scenarioEntered = new Promise((resolve) => {
+              enterScenario = resolve;
+            });
+            let releaseScenario;
+            const scenarioGate = new Promise((resolve) => {
+              releaseScenario = resolve;
+            });
+            const scenarioCallsA = [];
+            const orchestrationScenarioA = {
+              async deployJobFlows() {
+                scenarioCallsA.push('deployJobFlows');
+              },
+              async putScheduleFlow() {
+                scenarioCallsA.push('putScheduleFlow');
+                enterScenario();
+                await scenarioGate;
+              },
+              async deleteScheduleFlow() {
+                scenarioCallsA.push('deleteScheduleFlow');
+              },
+              async scheduleFlowMatches() {
+                return true;
+              },
+              async startJobExecution() {
+                throw new Error('A scheduled export starts no execution.');
+              },
+            };
+            const scenarioCallsB = [];
+            const orchestrationScenarioB = {
+              async deployJobFlows() {
+                scenarioCallsB.push('deployJobFlows');
+              },
+              async putScheduleFlow() {
+                scenarioCallsB.push('putScheduleFlow');
+              },
+              async deleteScheduleFlow() {
+                scenarioCallsB.push('deleteScheduleFlow');
+              },
+              async scheduleFlowMatches() {
+                return true;
+              },
+              async startJobExecution() {
+                throw new Error('A scheduled export starts no execution.');
+              },
+            };
+            const launchesA = [];
+            const launchesB = [];
+            const scenarioFirst = serviceOf(
+              runtime,
+              orchestrationScenarioA,
+              launchesA,
+            );
+            const scenarioSecond = serviceOf(
+              second,
+              orchestrationScenarioB,
+              launchesB,
+            );
+            const { schedule: _scenarioOmitted, ...scenarioKeyless } =
+              scenarioInput;
+            let firstScenarioPromise;
+            let secondScenarioPromise;
+            let firstScenarioError = null;
+            let secondScenarioError = null;
+            let secondSettled = false;
+            try {
+              firstScenarioPromise = scenarioFirst
+                .request(
+                  session,
+                  current,
+                  FULL_ACCESS,
+                  scenarioInput,
+                  randomUUID(),
+                )
+                .catch((error) => {
+                  firstScenarioError = error;
+                  return null;
+                });
+              await Promise.race([scenarioEntered, firstScenarioPromise]);
+              if (firstScenarioError) throw firstScenarioError;
+              secondScenarioPromise = scenarioSecond
+                .request(
+                  session,
+                  current,
+                  FULL_ACCESS,
+                  scenarioKeyless,
+                  randomUUID(),
+                )
+                .catch((error) => {
+                  secondScenarioError = error;
+                  return null;
+                })
+                .finally(() => {
+                  secondSettled = true;
+                });
+              let scenarioBlocked = false;
+              for (let index = 0; index < 400; index += 1) {
+                if (secondSettled) break;
+                const row = await adminRow(
+                  'SELECT $2::int = ANY(pg_blocking_pids($1::int)) AS blocked',
+                  [secondPid, runtimePid],
+                );
+                if (row.blocked) {
+                  scenarioBlocked = true;
+                  break;
+                }
+                await new Promise((resolve) => setTimeout(resolve, 25));
+              }
+              assert.equal(
+                scenarioBlocked,
+                true,
+                `${purpose} keyless repeat waits on the confirmation identity lock`,
+              );
+              assert.equal(
+                (
+                  await adminRow(
+                    'SELECT count(*)::int AS count FROM cc.jobs WHERE job_id=$1',
+                    [scenarioBase],
+                  )
+                ).count,
+                0,
+                `${purpose} held first transaction commits no export job before its upload`,
+              );
+              assert.deepEqual(
+                launchesA,
+                [],
+                `${purpose} scheduled first launches no execution`,
+              );
+              assert.deepEqual(
+                launchesB,
+                [],
+                `${purpose} keyless repeat launches no execution`,
+              );
+              assert.deepEqual(
+                scenarioCallsB,
+                [],
+                `${purpose} waiting keyless repeat creates no flow`,
+              );
+              releaseScenario();
+              const [firstScenarioAnswer, secondScenarioAnswer] =
+                await Promise.all([
+                  firstScenarioPromise,
+                  secondScenarioPromise,
+                ]);
+              assert.equal(firstScenarioError, null);
+              assert.equal(secondScenarioError, null);
+              assert.ok(firstScenarioAnswer);
+              assert.ok(secondScenarioAnswer);
+              assert.equal(firstScenarioAnswer.existing, false);
+              assert.equal(secondScenarioAnswer.existing, true);
+              assert.equal(firstScenarioAnswer.receipt.jobId, scenarioBase);
+              assert.equal(
+                secondScenarioAnswer.receipt.jobId,
+                firstScenarioAnswer.receipt.jobId,
+              );
+              assert.equal(
+                secondScenarioAnswer.receipt.displayId,
+                firstScenarioAnswer.receipt.displayId,
+              );
+              assert.deepEqual(
+                secondScenarioAnswer.receipt.schedule,
+                firstScenarioAnswer.receipt.schedule,
+              );
+              assert.equal(
+                (
+                  await adminRow(
+                    'SELECT count(*)::int AS count FROM cc.jobs WHERE job_id=$1',
+                    [scenarioBase],
+                  )
+                ).count,
+                1,
+                `${purpose} creates one export job at the confirmation identity`,
+              );
+              assert.equal(
+                (
+                  await adminRow(
+                    "SELECT count(*)::int AS count FROM cc.jobs WHERE kind='device-export' AND requested_by=$1",
+                    [actor],
+                  )
+                ).count,
+                scenarioJobsBefore + 1,
+                `${purpose} keyless repeat creates no second export job`,
+              );
+              assert.equal(
+                (
+                  await adminRow(
+                    'SELECT count(*)::int AS count FROM cc.job_schedules WHERE job_id=$1',
+                    [scenarioBase],
+                  )
+                ).count,
+                1,
+                `${purpose} creates one schedule`,
+              );
+              assert.deepEqual(launchesA, []);
+              assert.deepEqual(launchesB, []);
+              assert.deepEqual(scenarioCallsA, [
+                'deployJobFlows',
+                'putScheduleFlow',
+              ]);
+              assert.deepEqual(scenarioCallsB, []);
+            } finally {
+              releaseScenario();
+              await Promise.allSettled([
+                firstScenarioPromise,
+                secondScenarioPromise,
+              ]);
+            }
+          }
+
+          // The genuine rolled-back-orphan control: a failing export upload keeps its base
+          // jobConfig orphan, and the retry commits under a fresh attempt ID.
+          const retryInput = scheduledInput(randomUUID());
+          const retryBase = scheduledExportJobId(actor, customerId, retryInput);
+          let failOnce = true;
+          const retryCalls = [];
+          const orchestrationRetry = {
+            async deployJobFlows() {
+              retryCalls.push('deployJobFlows');
+            },
+            async putScheduleFlow() {
+              retryCalls.push('putScheduleFlow');
+              if (failOnce) {
+                failOnce = false;
+                throw new Error('Kestra upload refused.');
+              }
+            },
+            async deleteScheduleFlow() {
+              retryCalls.push('deleteScheduleFlow');
+            },
+            async scheduleFlowMatches() {
+              return true;
+            },
+            async startJobExecution() {
+              throw new Error('A scheduled export starts no execution.');
+            },
+          };
+          const retryService = serviceOf(runtime, orchestrationRetry);
+          const failed = await retryService
+            .request(
+              session,
+              current,
+              FULL_ACCESS,
+              retryInput,
+              '44444444-4444-4444-8444-444444444444',
+            )
+            .then(
+              () => null,
+              (error) => error,
+            );
+          assert.equal(failed?.getStatus?.(), 503);
+          assert.deepEqual(failed?.getResponse?.(), {
+            error: 'orchestration-unavailable',
+          });
+          assert.equal(
+            (
+              await adminRow(
+                'SELECT count(*)::int AS count FROM cc.jobs WHERE job_id=$1',
+                [retryBase],
+              )
+            ).count,
+            0,
+          );
+          const orphan = await readFile(
+            join(artifactDirectory, 'jobs', retryBase, 'jobConfig.json'),
+            'utf8',
+          );
+          const retried = await retryService.request(
+            session,
+            current,
+            FULL_ACCESS,
+            retryInput,
+            '55555555-5555-4555-8555-555555555555',
+          );
+          assert.equal(retried.existing, false);
+          assert.notEqual(retried.receipt.jobId, retryBase);
+          assert.equal(
+            (
+              await adminRow(
+                'SELECT count(*)::int AS count FROM cc.jobs WHERE job_id=$1',
+                [retried.receipt.jobId],
+              )
+            ).count,
+            1,
+          );
+          assert.equal(
+            (
+              await adminRow(
+                'SELECT count(*)::int AS count FROM cc.job_schedules WHERE job_id=$1',
+                [retried.receipt.jobId],
+              )
+            ).count,
+            1,
+          );
+          assert.equal(
+            await readFile(
+              join(artifactDirectory, 'jobs', retryBase, 'jobConfig.json'),
+              'utf8',
+            ),
+            orphan,
+            'the rolled-back jobConfig stays unchanged as an orphan',
+          );
+          const retryKeyless = await retryService.request(
+            session,
+            current,
+            FULL_ACCESS,
+            (({ schedule: _key, ...rest }) => rest)(retryInput),
+            '66666666-6666-4666-8666-666666666666',
+          );
+          assert.equal(retryKeyless.existing, true);
+          assert.equal(retryKeyless.receipt.jobId, retried.receipt.jobId);
+          assert.deepEqual(
+            retryKeyless.receipt.schedule,
+            retried.receipt.schedule,
+          );
+        } finally {
+          releasePut?.();
+          await Promise.allSettled([firstPromise, secondPromise]);
+          await admin('DELETE FROM cc.jobs WHERE requested_by=$1', [
+            actor,
+          ]).catch(() => undefined);
+          for (const device of devices) {
+            await admin(
+              'DELETE FROM cc.devices WHERE customer_id=$1 AND device_id=$2',
+              [customerId, device],
+            ).catch(() => undefined);
+          }
+          if (savedSyncState) {
+            await admin(
+              'UPDATE cc.device_sync_state SET generation=$2, observed_at=$3 WHERE customer_id=$1',
+              [
+                customerId,
+                savedSyncState.generation,
+                savedSyncState.observed_at,
+              ],
+            ).catch(() => undefined);
+          } else {
+            await admin(
+              'DELETE FROM cc.device_sync_state WHERE customer_id=$1',
+              [customerId],
+            ).catch(() => undefined);
+          }
+          await rm(artifactDirectory, { recursive: true, force: true });
         }
       },
     );

@@ -6,6 +6,7 @@ import {
   type DeviceUpdateJobReceipt,
 } from './device-updates';
 import { previewDisplayIdSchema } from './jobs';
+import { jobScheduleBodySchema } from './job-schedules';
 
 const timestamp = z.iso.datetime({ offset: true });
 const count = z.number().int().min(0);
@@ -197,6 +198,8 @@ export const deviceActionConfirmRequestSchema = z.strictObject({
   manifestDigest,
   acknowledged: z.literal(true),
   typedPhrase: z.string().max(64).optional(),
+  /** The schedule of a scheduled confirmation (slice 11c2). Absent means run now. */
+  schedule: jobScheduleBodySchema.optional(),
 });
 export type DeviceActionConfirmRequest = z.infer<
   typeof deviceActionConfirmRequestSchema

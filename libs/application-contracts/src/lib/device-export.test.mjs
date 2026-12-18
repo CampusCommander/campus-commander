@@ -139,6 +139,68 @@ test('the export receipt carries the job, its display ID, and the row count', ()
   );
 });
 
+const scheduleBody = {
+  frequency: 'daily',
+  runTime: '09:00',
+  startDate: '2026-12-01',
+};
+const scheduleAnswer = {
+  scheduleId: '22222222-2222-4222-8222-222222222224',
+  displayId: 'SCH-003',
+  frequency: 'daily',
+  weekdays: null,
+  weekInterval: null,
+  monthEdge: null,
+  monthWeekday: null,
+  monthWeekdayPosition: null,
+  runTime: '09:00',
+  timeZone: 'America/New_York',
+  startDate: '2026-12-01',
+  endDate: null,
+  enabled: true,
+  pausedReason: null,
+  lastSkip: null,
+  createdAt: '2026-12-17T12:00:00.000Z',
+  changedAt: '2026-12-17T12:00:00.000Z',
+  nextRunAt: null,
+  system: false,
+  status: 'active',
+  job: {
+    displayId: 'EXP-001',
+    action: 'export-devices',
+    entityType: 'device',
+    targetCount: 1,
+  },
+  createdBy: {
+    id: '11111111-1111-4111-8111-111111111111',
+    displayName: 'Grace Hopper',
+  },
+  changedBy: null,
+  pausedBy: null,
+  pausedAt: null,
+  lastRun: null,
+};
+
+test('the export request takes an optional schedule and the receipt carries its answer', () => {
+  const withSchedule = { ...request, schedule: scheduleBody };
+  assert.deepEqual(deviceExportRequestSchema.parse(withSchedule), withSchedule);
+  assert.equal(
+    deviceExportRequestSchema.safeParse({ ...request, schedule: null }).success,
+    false,
+  );
+  const receipt = {
+    jobId: '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0',
+    displayId: 'EXP-001',
+    status: 'accepted',
+    rows: 1,
+    omittedCount: 0,
+  };
+  assert.deepEqual(
+    deviceExportReceiptSchema.parse({ ...receipt, schedule: scheduleAnswer }),
+    { ...receipt, schedule: scheduleAnswer },
+  );
+});
+
 test('the omitted count defaults to zero and refuses a value that is not a count', () => {
   const receipt = {
     jobId: '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0',

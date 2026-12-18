@@ -46,7 +46,11 @@ registerHooks({
 });
 
 const require = createRequire(import.meta.url);
-const { ForbiddenException, Module } = require('@nestjs/common');
+const {
+  ForbiddenException,
+  ConflictException,
+  Module,
+} = require('@nestjs/common');
 const { Test } = require('@nestjs/testing');
 
 const customer = 'C0123456';
@@ -1171,3 +1175,1184 @@ test('the production file adapter sizes a stored export under the store root', a
     'The adapter opens the same bytes.',
   );
 });
+
+const scheduleBodyForTest = {
+  frequency: 'daily',
+  runTime: '09:00',
+  timeZone: 'America/New_York',
+  startDate: '2026-12-01',
+};
+
+const scheduleFixtureNow = Date.now();
+
+const scheduleAnswerForTest = (displayId) => ({
+  scheduleId: '77777777-7777-4777-8777-777777777777',
+  displayId: 'SCH-001',
+  frequency: 'daily',
+  weekdays: null,
+  weekInterval: null,
+  monthEdge: null,
+  monthWeekday: null,
+  monthWeekdayPosition: null,
+  runTime: '09:00',
+  timeZone: 'America/New_York',
+  startDate: '2026-12-01',
+  endDate: null,
+  enabled: true,
+  pausedReason: null,
+  lastSkip: null,
+  createdAt: new Date(scheduleFixtureNow - 1000).toISOString(),
+  changedAt: new Date(scheduleFixtureNow - 1000).toISOString(),
+  nextRunAt: new Date(scheduleFixtureNow + HOUR).toISOString(),
+  system: false,
+  status: 'active',
+  job: {
+    displayId,
+    action: 'export-devices',
+    entityType: 'device',
+    targetCount: 2,
+  },
+  createdBy: { id: actor, displayName: 'Test person' },
+  changedBy: null,
+  pausedBy: null,
+  pausedAt: null,
+  lastRun: null,
+});
+
+/** One direct service harness for a scheduled export without the HTTP fixture. */
+async function exportHarness(options = {}) {
+  const { DeviceExports, scheduledExportJobId } = await import(
+    './device-exports.ts'
+  );
+  const order = [];
+  const steps = [];
+  const statements = [];
+  const scheduleCalls = [];
+  const writes = [];
+  const discards = [];
+  const reads = [];
+  const configs = new Map();
+  const createdRows = new Map();
+  const driveCalls = [];
+  let launches = 0;
+  let cacheReads = 0;
+  let failSchedule = options.createScheduleError;
+  // Review R10: an in-process advisory lock queue models the transaction-scoped lock of
+  // PostgreSQL, so the concurrent held-upload regression runs deterministically in this suite.
+  const lockTails = new Map();
+  const acquireLock = async (key) => {
+    const waitFor = lockTails.get(key) ?? Promise.resolve();
+    let releaseOwn;
+    const own = new Promise((resolve) => {
+      releaseOwn = resolve;
+    });
+    lockTails.set(
+      key,
+      waitFor.then(() => own),
+    );
+    await waitFor;
+    return releaseOwn;
+  };
+  const selected = options.selection ?? ['d1', 'd2'];
+  const matches = options.matches ?? selected;
+  const create = options.create ?? {
+    outcome: 'created',
+    receipt: {
+      jobId: '44444444-4444-4444-8444-444444444444',
+      displayId: 'EXP-001',
+      status: 'accepted',
+      rows: selected.length,
+      omittedCount: 0,
+    },
+    devices: selected,
+    batchSize: 1000,
+    createdAt: at(),
+    batchConcurrency: 2,
+  };
+  const stored = options.stored ?? null;
+  const scheduleId = '77777777-7777-4777-8777-777777777777';
+  const uploadedFlow = {
+    id: `schedule-${scheduleId}`,
+    document: { id: `schedule-${scheduleId}` },
+    jobId: create.receipt.jobId,
+    customerId: customer,
+  };
+  const query = async (text, values = [], transaction) => {
+    statements.push({ text, values });
+    if (text.includes('pg_advisory_xact_lock')) {
+      order.push('sql:lock');
+      const release = await acquireLock(values[0]);
+      transaction?.releases.push(release);
+      return { rows: [] };
+    }
+    if (text.includes('job_id = ANY')) {
+      order.push('sql:committed');
+      const ids = values[0];
+      const rows = [];
+      for (const id of ids) {
+        if (createdRows.has(id)) rows.push({ job_id: id });
+      }
+      const matched =
+        stored && (stored.jobId ? ids.includes(stored.jobId) : true)
+          ? (stored.jobId ?? ids[options.storedAttempt ?? 0])
+          : undefined;
+      if (matched && !rows.some((row) => row.job_id === matched))
+        rows.push({ job_id: matched });
+      return { rows };
+    }
+    if (text.includes('FROM cc.jobs')) {
+      order.push('sql:storedExport');
+      const row = createdRows.get(values[0]) ?? stored;
+      return {
+        rows: row ? [{ display_id: row.displayId, rows: row.rows }] : [],
+      };
+    }
+    if (text.includes('cc.create_export_job')) {
+      order.push('sql:createExport');
+      if (options.createError) throw options.createError;
+      const result = options.createFor
+        ? options.createFor(selected.slice(), values[3])
+        : create;
+      if (options.rememberCreated && transaction)
+        transaction.pendingCreated = {
+          jobId: values[3],
+          row: {
+            displayId: result.receipt.displayId,
+            rows: result.receipt.rows,
+          },
+        };
+      return { rows: [{ result }] };
+    }
+    if (text.includes('SET LOCAL idle_in_transaction_session_timeout = 0')) {
+      order.push('sql:setLocal');
+      return { rows: [{ result: null }] };
+    }
+    order.push('sql:selection');
+    return {
+      rows: matches.map((device) => ({ device_id: device })),
+    };
+  };
+  const database = {
+    connection: { query: (text, values = []) => query(text, values) },
+    async transaction(run) {
+      steps.push('begin');
+      order.push('begin');
+      const transaction = { pendingCreated: null, releases: [] };
+      const client = {
+        query: (text, values = []) => query(text, values, transaction),
+      };
+      try {
+        const value = await run(client);
+        if (options.commitError) {
+          const error = options.commitError;
+          options.commitError = null;
+          order.push('commit-failed');
+          throw error;
+        }
+        if (transaction.pendingCreated) {
+          createdRows.set(
+            transaction.pendingCreated.jobId,
+            transaction.pendingCreated.row,
+          );
+          transaction.pendingCreated = null;
+        }
+        steps.push('commit');
+        order.push('commit');
+        return value;
+      } catch (error) {
+        transaction.pendingCreated = null;
+        steps.push('rollback');
+        order.push('rollback');
+        throw error;
+      } finally {
+        for (const release of transaction.releases) release();
+      }
+    },
+  };
+  const cache = {
+    async get() {
+      cacheReads += 1;
+      if (options.cacheFails) throw new Error('cache down');
+      const changedAt =
+        typeof options.changedAt === 'function'
+          ? options.changedAt()
+          : (options.changedAt ?? at());
+      return (
+        options.selectionRaw ??
+        JSON.stringify({
+          terms: [],
+          groups: [],
+          additions: selected,
+          exceptions: [],
+          changedAt,
+        })
+      );
+    },
+  };
+  const deps = options.scheduleDeps ?? {
+    schedules: {
+      async createOnClient(client, request) {
+        scheduleCalls.push({ client, request });
+        order.push('createOnClient');
+        if (options.createScheduleErrorBefore)
+          throw options.createScheduleError;
+        await request.afterInsert?.();
+        await options.afterJobConfig?.();
+        if (failSchedule) {
+          const error = failSchedule;
+          failSchedule = undefined;
+          throw error;
+        }
+        return { scheduleId, uploadedFlow };
+      },
+      async discardUploaded(flow) {
+        if (flow === undefined) return;
+        discards.push(flow);
+        order.push('discardUploaded');
+      },
+      translate(error) {
+        if (typeof error?.getStatus === 'function') throw error;
+        const { ServiceUnavailableException } = require('@nestjs/common');
+        throw new ServiceUnavailableException({
+          error: 'schedule-store-unavailable',
+        });
+      },
+    },
+    jobStart: {
+      async writeConfig(creation, input) {
+        const config = {
+          type: input.type,
+          createdBy: input.session.identity.id,
+          createdOn: creation.createdAt,
+          options: input.options,
+          data: input.data,
+          jobId: creation.jobId,
+          customerId: input.customerId,
+          batchSize: creation.batchSize,
+          correlationId: input.correlationId,
+        };
+        configs.set(creation.jobId, config);
+        writes.push({ creation, input, config });
+        order.push('writeConfig');
+      },
+    },
+  };
+  const read = {
+    async readByJob(sessionArg, customerId, displayId) {
+      reads.push({ session: sessionArg, customerId, displayId });
+      return options.readAnswer
+        ? options.readAnswer(displayId)
+        : scheduleAnswerForTest(displayId);
+    },
+  };
+  const files = {
+    async readJson(path) {
+      const id = path.split('/')[0];
+      if (configs.has(id)) return configs.get(id);
+      if (stored)
+        return { options: { omittedCount: stored.omittedCount ?? 0 } };
+      throw new Error('No file read here.');
+    },
+    async exists(path) {
+      const id = path.split('/')[0];
+      if (options.orphanConfigIds?.includes(id)) return true;
+      return configs.has(id);
+    },
+    async size() {
+      return 0;
+    },
+    async openRead() {
+      throw new Error('No file read here.');
+    },
+  };
+  const launch = {
+    async writeConfig(creation, input) {
+      writes.push({ creation, input });
+      order.push('launch.writeConfig');
+    },
+    async launch() {
+      launches += 1;
+      order.push('launch.launch');
+    },
+  };
+  const drive = {
+    async sheetExportSubject() {
+      driveCalls.push('sheetExportSubject');
+      if (options.driveError) throw options.driveError;
+      return 'person@example.org';
+    },
+  };
+  const service = new DeviceExports(database, cache, files, launch, drive, {
+    schedule: deps,
+    reads: read,
+  });
+  return {
+    service,
+    order,
+    steps,
+    statements,
+    scheduleCalls,
+    writes,
+    discards,
+    reads,
+    configs,
+    files,
+    driveCalls,
+    launches: () => launches,
+    cacheReads: () => cacheReads,
+    scheduledExportJobId,
+  };
+}
+
+test('a scheduled export creates one job with its schedule in one transaction, answers the schedule, and starts no execution', async () => {
+  const harness = await exportHarness();
+  const input = { ...editRequest(), schedule: scheduleBodyForTest };
+  const result = await harness.service.request(
+    session,
+    connected,
+    FULL_ACCESS,
+    input,
+    '88888888-8888-4888-8888-888888888888',
+  );
+  assert.equal(result.existing, false);
+  assert.deepEqual(result.receipt, {
+    jobId: '44444444-4444-4444-8444-444444444444',
+    displayId: 'EXP-001',
+    status: 'accepted',
+    rows: 2,
+    omittedCount: 0,
+    schedule: scheduleAnswerForTest('EXP-001'),
+  });
+  assert.equal(harness.launches(), 0);
+  assert.deepEqual(harness.steps, ['begin', 'commit']);
+  assert.equal(harness.scheduleCalls.length, 1);
+  assert.equal(harness.scheduleCalls[0].request.session.identity.id, actor);
+  assert.equal(harness.scheduleCalls[0].request.customerId, customer);
+  assert.equal(harness.scheduleCalls[0].request.displayId, 'EXP-001');
+  assert.equal(harness.scheduleCalls[0].request.rule.frequency, 'daily');
+  assert.equal(
+    harness.scheduleCalls[0].request.rule.timeZone,
+    'America/New_York',
+  );
+  assert.deepEqual(harness.writes.length, 1);
+  assert.equal(
+    harness.writes[0].creation.jobId,
+    '44444444-4444-4444-8444-444444444444',
+  );
+  assert.equal(harness.writes[0].creation.displayId, 'EXP-001');
+  assert.equal(harness.reads.length, 1);
+  assert.equal(harness.reads[0].displayId, 'EXP-001');
+  assert.equal(harness.discards.length, 0);
+  assert.deepEqual(harness.order, [
+    'sql:committed',
+    'sql:selection',
+    'begin',
+    'sql:lock',
+    'sql:committed',
+    'sql:createExport',
+    'sql:setLocal',
+    'createOnClient',
+    'writeConfig',
+    'commit',
+  ]);
+  const create = harness.statements.find((entry) =>
+    entry.text.includes('cc.create_export_job'),
+  );
+  assert.equal(
+    create.values[0],
+    actor,
+    'The requester is the confirming person.',
+  );
+  assert.equal(create.values[2], customer);
+  assert.equal(
+    harness.statements.some((entry) => entry.text.includes('job_executions')),
+    false,
+  );
+});
+
+test('a repeated scheduled export answers the stored job and schedule, creates no schedule, and starts no execution', async () => {
+  const changedAt = at(-5000);
+  const harness = await exportHarness({
+    changedAt,
+    stored: { displayId: 'EXP-007', rows: 2, omittedCount: 0 },
+  });
+  const input = { ...editRequest(), schedule: scheduleBodyForTest };
+  const expectedJobId = harness.scheduledExportJobId(actor, customer, input);
+  const result = await harness.service.request(
+    session,
+    connected,
+    FULL_ACCESS,
+    input,
+    '88888888-8888-4888-8888-888888888888',
+  );
+  assert.equal(result.existing, true);
+  assert.deepEqual(result.receipt, {
+    jobId: expectedJobId,
+    displayId: 'EXP-007',
+    status: 'accepted',
+    rows: 2,
+    omittedCount: 0,
+    schedule: scheduleAnswerForTest('EXP-007'),
+  });
+  assert.equal(harness.scheduleCalls.length, 0);
+  assert.equal(harness.writes.length, 0);
+  assert.equal(harness.launches(), 0);
+  assert.deepEqual(harness.steps, []);
+  assert.deepEqual(harness.order, ['sql:committed', 'sql:storedExport']);
+  assert.equal(harness.cacheReads(), 0);
+  assert.equal(harness.reads.length, 1);
+  const stored = harness.statements.find((entry) =>
+    entry.text.includes('WHERE job_id=$1::uuid'),
+  );
+  assert.equal(stored.values[0], expectedJobId);
+  assert.equal(
+    harness.scheduledExportJobId(actor, customer, {
+      ...editRequest(),
+      schedule: { ...scheduleBodyForTest, runTime: '10:00' },
+    }),
+    expectedJobId,
+    'The schedule body is outside the repeat identity.',
+  );
+  assert.notEqual(
+    harness.scheduledExportJobId(
+      actor,
+      customer,
+      editRequest({ format: 'sheet' }),
+    ),
+    expectedJobId,
+  );
+});
+
+test('a Kestra fault during a scheduled export rolls back its job and schedule without a launch', async () => {
+  const { ServiceUnavailableException } = require('@nestjs/common');
+  const harness = await exportHarness({
+    createScheduleError: new ServiceUnavailableException({
+      error: 'orchestration-unavailable',
+    }),
+  });
+  const input = { ...editRequest(), schedule: scheduleBodyForTest };
+  await assert.rejects(
+    harness.service.request(
+      session,
+      connected,
+      FULL_ACCESS,
+      input,
+      '88888888-8888-4888-8888-888888888888',
+    ),
+    (error) => {
+      assert.equal(error.getStatus(), 503);
+      assert.deepEqual(error.getResponse(), {
+        error: 'orchestration-unavailable',
+      });
+      return true;
+    },
+  );
+  assert.deepEqual(harness.steps, ['begin', 'rollback']);
+  assert.equal(harness.launches(), 0);
+  assert.equal(harness.discards.length, 0);
+  assert.equal(harness.writes.length, 1);
+  assert.equal(harness.reads.length, 0);
+});
+
+test('a commit fault after a scheduled export upload discards the schedule flow once and answers 503', async () => {
+  const harness = await exportHarness({
+    commitError: new Error('commit failed'),
+  });
+  const input = { ...editRequest(), schedule: scheduleBodyForTest };
+  await assert.rejects(
+    harness.service.request(
+      session,
+      connected,
+      FULL_ACCESS,
+      input,
+      '88888888-8888-4888-8888-888888888888',
+    ),
+    (error) => {
+      assert.equal(error.getStatus(), 503);
+      assert.deepEqual(error.getResponse(), {
+        error: 'schedule-store-unavailable',
+      });
+      return true;
+    },
+  );
+  assert.deepEqual(harness.steps, ['begin', 'rollback']);
+  assert.equal(harness.discards.length, 1);
+  assert.equal(
+    harness.discards[0].id,
+    'schedule-77777777-7777-4777-8777-777777777777',
+  );
+  assert.equal(harness.launches(), 0);
+  assert.equal(harness.reads.length, 0);
+});
+
+test('a null export schedule is refused with 400 before any SQL call', async () => {
+  const harness = await exportHarness();
+  await assert.rejects(
+    harness.service.request(
+      session,
+      connected,
+      FULL_ACCESS,
+      { ...editRequest(), schedule: null },
+      '88888888-8888-4888-8888-888888888888',
+    ),
+    (error) => {
+      assert.equal(error.getStatus(), 400);
+      assert.deepEqual(error.getResponse(), { error: 'invalid-schedule' });
+      return true;
+    },
+  );
+  assert.deepEqual(harness.statements, []);
+  assert.deepEqual(harness.steps, []);
+  assert.equal(harness.scheduleCalls.length, 0);
+  assert.equal(harness.writes.length, 0);
+  assert.equal(harness.reads.length, 0);
+});
+
+test('a run-now export keeps its path, answers no schedule key, and launches once', async () => {
+  const harness = await exportHarness();
+  const result = await harness.service.request(
+    session,
+    connected,
+    FULL_ACCESS,
+    editRequest(),
+    '88888888-8888-4888-8888-888888888888',
+  );
+  assert.equal(result.existing, false);
+  assert.deepEqual(result.receipt, {
+    jobId: '44444444-4444-4444-8444-444444444444',
+    displayId: 'EXP-001',
+    status: 'accepted',
+    rows: 2,
+    omittedCount: 0,
+  });
+  assert.equal(Object.hasOwn(result.receipt, 'schedule'), false);
+  assert.equal(harness.launches(), 1);
+  assert.equal(harness.scheduleCalls.length, 0);
+  assert.equal(harness.discards.length, 0);
+  // Review R10: a fresh run-now export serializes its confirmation identity and rechecks
+  // committed candidates before it creates its row, then commits the row before the launch.
+  assert.deepEqual(harness.steps, ['begin', 'commit']);
+  assert.deepEqual(harness.order, [
+    'sql:committed',
+    'sql:selection',
+    'begin',
+    'sql:lock',
+    'sql:committed',
+    'sql:createExport',
+    'commit',
+    'launch.launch',
+  ]);
+  assert.equal(
+    harness.statements.some((entry) => entry.text.includes('SET LOCAL')),
+    false,
+  );
+  assert.equal(harness.reads.length, 0);
+});
+
+const createdExportResult = (devices, id, overrides = {}) => {
+  const kept = overrides.devices ?? devices;
+  return {
+    outcome: 'created',
+    receipt: {
+      jobId: id,
+      displayId: 'EXP-001',
+      status: 'accepted',
+      rows: kept.length,
+      omittedCount: 0,
+      ...overrides.receipt,
+    },
+    devices: kept,
+    batchSize: 1000,
+    createdAt: at(),
+    batchConcurrency: 2,
+  };
+};
+
+test('a repeated scheduled export after the selection changes answers the stored job and schedule', async () => {
+  const selection = ['d1', 'd2'];
+  let changedAt = at();
+  const input = { ...editRequest(), schedule: scheduleBodyForTest };
+  const harness = await exportHarness({
+    selection,
+    rememberCreated: true,
+    changedAt: () => changedAt,
+    createFor: (devices, id) => createdExportResult(devices, id),
+  });
+  const first = await harness.service.request(
+    session,
+    connected,
+    FULL_ACCESS,
+    input,
+    '88888888-8888-4888-8888-888888888888',
+  );
+  assert.equal(first.existing, false);
+  assert.equal(harness.scheduleCalls.length, 1);
+  selection.splice(0, selection.length, 'd3', 'd4');
+  changedAt = at(1000);
+  const replay = await harness.service.request(
+    session,
+    connected,
+    FULL_ACCESS,
+    input,
+    '99999999-9999-4999-8999-999999999999',
+  );
+  assert.equal(replay.existing, true);
+  assert.equal(replay.receipt.jobId, first.receipt.jobId);
+  assert.equal(replay.receipt.rows, 2);
+  assert.equal(replay.receipt.omittedCount, 0);
+  assert.deepEqual(replay.receipt.schedule, first.receipt.schedule);
+  assert.equal(
+    harness.scheduleCalls.length,
+    1,
+    'A changed selection creates no second schedule.',
+  );
+  assert.equal(
+    harness.statements.filter((entry) =>
+      entry.text.includes('FROM cc.device_sync_state'),
+    ).length,
+    1,
+    'Replay reads no selection.',
+  );
+  assert.equal(harness.cacheReads(), 1);
+  assert.equal(
+    harness.statements.filter((entry) =>
+      entry.text.includes('cc.create_export_job'),
+    ).length,
+    1,
+  );
+  assert.equal(
+    harness.order.filter((name) => name === 'createOnClient').length,
+    1,
+  );
+  assert.equal(harness.writes.length, 1);
+});
+
+test('a repeated scheduled export keeps the original receipt counts when matching inventory shrinks', async () => {
+  const selection = ['d1', 'd2'];
+  const matches = ['d1', 'd2'];
+  const input = { ...editRequest(), schedule: scheduleBodyForTest };
+  const harness = await exportHarness({
+    selection,
+    matches,
+    rememberCreated: true,
+    changedAt: at(),
+    createFor: (devices, id) =>
+      createdExportResult(devices, id, {
+        devices: ['d2'],
+        receipt: { omittedCount: 1 },
+      }),
+  });
+  const first = await harness.service.request(
+    session,
+    connected,
+    FULL_ACCESS,
+    input,
+    '88888888-8888-4888-8888-888888888888',
+  );
+  assert.equal(first.receipt.rows, 1);
+  assert.equal(first.receipt.omittedCount, 1);
+  assert.equal(
+    harness.writes[0].input.options.omittedCount,
+    1,
+    'The jobConfig retains the omitted count of the receipt.',
+  );
+  matches.splice(0, matches.length, 'd2');
+  const replay = await harness.service.request(
+    session,
+    connected,
+    FULL_ACCESS,
+    input,
+    '99999999-9999-4999-8999-999999999999',
+  );
+  assert.equal(replay.existing, true);
+  assert.equal(replay.receipt.jobId, first.receipt.jobId);
+  assert.equal(replay.receipt.rows, 1);
+  assert.equal(
+    replay.receipt.omittedCount,
+    1,
+    'Replay reports the omitted count of the first receipt.',
+  );
+  assert.deepEqual(replay.receipt.schedule, first.receipt.schedule);
+  assert.equal(
+    harness.statements.filter((entry) =>
+      entry.text.includes('FROM cc.device_sync_state'),
+    ).length,
+    1,
+  );
+  assert.equal(harness.cacheReads(), 1);
+});
+
+test('a repeated scheduled export recovers its committed receipt before the selection size refusal', async () => {
+  const selection = ['d1'];
+  const matches = ['d1'];
+  const input = { ...reportRequest(), schedule: scheduleBodyForTest };
+  const harness = await exportHarness({
+    selection,
+    matches,
+    rememberCreated: true,
+    changedAt: at(),
+    createFor: (devices, id) => createdExportResult(devices, id),
+  });
+  const first = await harness.service.request(
+    session,
+    connected,
+    FULL_ACCESS,
+    input,
+    '88888888-8888-4888-8888-888888888888',
+  );
+  assert.equal(first.receipt.rows, 1);
+  matches.length = 0;
+  for (let i = 0; i < 50_001; i += 1) matches.push(`d${i + 1}`);
+  const replay = await harness.service.request(
+    session,
+    connected,
+    FULL_ACCESS,
+    input,
+    '99999999-9999-4999-8999-999999999999',
+  );
+  assert.equal(replay.existing, true);
+  assert.equal(replay.receipt.jobId, first.receipt.jobId);
+  assert.deepEqual(replay.receipt.schedule, first.receipt.schedule);
+  assert.equal(
+    harness.statements.filter((entry) =>
+      entry.text.includes('FROM cc.device_sync_state'),
+    ).length,
+    1,
+    'Replay refuses no committed receipt through the size gate.',
+  );
+  assert.equal(harness.cacheReads(), 1);
+});
+
+test('a repeated scheduled Sheet export recovers its committed receipt before the next exchange', async () => {
+  const selection = ['d1'];
+  const input = {
+    ...editRequest({ format: 'sheet' }),
+    schedule: scheduleBodyForTest,
+  };
+  const options = {
+    selection,
+    rememberCreated: true,
+    changedAt: at(),
+    createFor: (devices, id) => createdExportResult(devices, id),
+  };
+  const harness = await exportHarness(options);
+  const first = await harness.service.request(
+    session,
+    connected,
+    FULL_ACCESS,
+    input,
+    '88888888-8888-4888-8888-888888888888',
+  );
+  assert.equal(first.existing, false);
+  assert.equal(harness.driveCalls.length, 1);
+  options.driveError = new ConflictException({ reason: 'drive-unavailable' });
+  const replay = await harness.service.request(
+    session,
+    connected,
+    FULL_ACCESS,
+    input,
+    '99999999-9999-4999-8999-999999999999',
+  );
+  assert.equal(replay.existing, true);
+  assert.equal(replay.receipt.jobId, first.receipt.jobId);
+  assert.deepEqual(replay.receipt.schedule, first.receipt.schedule);
+  assert.equal(
+    harness.driveCalls.length,
+    1,
+    'Replay skips the Sheet exchange.',
+  );
+  assert.equal(
+    harness.statements.filter((entry) =>
+      entry.text.includes('FROM cc.device_sync_state'),
+    ).length,
+    1,
+  );
+  assert.equal(harness.cacheReads(), 1);
+});
+
+test('a scheduled export retry after a rollback uses a new job ID, writes its matching target and metadata, and keeps the orphan jobConfig', async () => {
+  const selection = ['d1', 'd2'];
+  const changedAt = at();
+  const { ServiceUnavailableException } = require('@nestjs/common');
+  const created = [];
+  const harness = await exportHarness({
+    selection,
+    changedAt,
+    createScheduleError: new ServiceUnavailableException({
+      error: 'orchestration-unavailable',
+    }),
+    createFor: (devices, id) => {
+      const result = createdExportResult(devices, id);
+      created.push(result);
+      return result;
+    },
+  });
+  const input = { ...editRequest(), schedule: scheduleBodyForTest };
+  await assert.rejects(
+    harness.service.request(
+      session,
+      connected,
+      FULL_ACCESS,
+      input,
+      '88888888-8888-4888-8888-888888888888',
+    ),
+    (error) => {
+      assert.equal(error.getStatus(), 503);
+      assert.deepEqual(error.getResponse(), {
+        error: 'orchestration-unavailable',
+      });
+      return true;
+    },
+  );
+  assert.deepEqual(harness.steps, ['begin', 'rollback']);
+  const firstCreate = harness.statements.find((entry) =>
+    entry.text.includes('cc.create_export_job'),
+  );
+  const rolledBackId = firstCreate.values[3];
+  const orphan = harness.configs.get(rolledBackId);
+  assert.ok(orphan);
+  assert.deepEqual(orphan.data.devices, [{ d1: {} }, { d2: {} }]);
+  selection.splice(0, selection.length, 'd3');
+  const second = await harness.service.request(
+    session,
+    connected,
+    FULL_ACCESS,
+    input,
+    '99999999-9999-4999-8999-999999999999',
+  );
+  assert.equal(second.existing, false);
+  assert.deepEqual(harness.steps, ['begin', 'rollback', 'begin', 'commit']);
+  const secondCreate = harness.statements.filter((entry) =>
+    entry.text.includes('cc.create_export_job'),
+  )[1];
+  const committedId = secondCreate.values[3];
+  assert.notEqual(
+    committedId,
+    rolledBackId,
+    'The retry creates a new job ID after the rollback.',
+  );
+  assert.equal(second.receipt.jobId, committedId);
+  assert.equal(
+    await harness.files.exists(`${rolledBackId}/jobConfig.json`),
+    true,
+    'The former file stays as an orphan.',
+  );
+  assert.equal(harness.configs.get(rolledBackId), orphan);
+  const config = harness.configs.get(committedId);
+  assert.ok(config);
+  assert.equal(config.jobId, committedId);
+  assert.equal(config.customerId, customer);
+  assert.equal(config.createdBy, actor);
+  assert.equal(config.type, 'deviceExport');
+  assert.equal(config.options.purpose, 'edit');
+  assert.equal(config.correlationId, secondCreate.values[10]);
+  assert.notEqual(config.correlationId, orphan.correlationId);
+  assert.equal(config.createdOn, created.at(-1).createdAt);
+  assert.equal(config.batchSize, 1000);
+  assert.deepEqual(config.data.devices, [{ d3: {} }]);
+  assert.deepEqual(orphan.data.devices, [{ d1: {} }, { d2: {} }]);
+  assert.equal(harness.scheduleCalls.length, 2);
+});
+
+test('an export replay after a rollback recovery finds the committed later-attempt job before the selection size refusal', async () => {
+  const { ServiceUnavailableException } = require('@nestjs/common');
+  const selection = ['d1'];
+  const matches = ['d1'];
+  const input = { ...reportRequest(), schedule: scheduleBodyForTest };
+  const harness = await exportHarness({
+    selection,
+    matches,
+    rememberCreated: true,
+    changedAt: at(),
+    createScheduleError: new ServiceUnavailableException({
+      error: 'orchestration-unavailable',
+    }),
+    createFor: (devices, id) => createdExportResult(devices, id),
+  });
+  await assert.rejects(
+    harness.service.request(
+      session,
+      connected,
+      FULL_ACCESS,
+      input,
+      '88888888-8888-4888-8888-888888888888',
+    ),
+    (error) => {
+      assert.equal(error.getStatus(), 503);
+      return true;
+    },
+  );
+  const second = await harness.service.request(
+    session,
+    connected,
+    FULL_ACCESS,
+    input,
+    '99999999-9999-4999-8999-999999999999',
+  );
+  assert.equal(second.existing, false);
+  const baseJobId = harness.scheduledExportJobId(actor, customer, input);
+  assert.notEqual(second.receipt.jobId, baseJobId);
+  matches.length = 0;
+  for (let i = 0; i < 50_001; i += 1) matches.push(`d${i + 1}`);
+  const replay = await harness.service.request(
+    session,
+    connected,
+    FULL_ACCESS,
+    input,
+    '77777777-7777-4777-8777-777777777777',
+  );
+  assert.equal(replay.existing, true);
+  assert.equal(replay.receipt.jobId, second.receipt.jobId);
+  assert.equal(replay.receipt.rows, second.receipt.rows);
+  assert.deepEqual(replay.receipt.schedule, second.receipt.schedule);
+  assert.equal(
+    harness.statements.filter((entry) =>
+      entry.text.includes('FROM cc.device_sync_state'),
+    ).length,
+    2,
+    'The replay performs no selection query after the committed recovery.',
+  );
+  assert.equal(harness.cacheReads(), 2);
+  assert.equal(
+    harness.statements.filter((entry) =>
+      entry.text.includes('cc.create_export_job'),
+    ).length,
+    2,
+  );
+  assert.equal(harness.scheduleCalls.length, 2);
+  assert.equal(harness.launches(), 0);
+});
+
+test('an export replay after a rollback recovery finds the committed later-attempt Sheet job before the next exchange', async () => {
+  const {
+    ConflictException,
+    ServiceUnavailableException,
+  } = require('@nestjs/common');
+  const selection = ['d1'];
+  const input = {
+    ...editRequest({ format: 'sheet' }),
+    schedule: scheduleBodyForTest,
+  };
+  const options = {
+    selection,
+    rememberCreated: true,
+    changedAt: at(),
+    createScheduleError: new ServiceUnavailableException({
+      error: 'orchestration-unavailable',
+    }),
+    createFor: (devices, id) => createdExportResult(devices, id),
+  };
+  const harness = await exportHarness(options);
+  await assert.rejects(
+    harness.service.request(
+      session,
+      connected,
+      FULL_ACCESS,
+      input,
+      '88888888-8888-4888-8888-888888888888',
+    ),
+    (error) => {
+      assert.equal(error.getStatus(), 503);
+      return true;
+    },
+  );
+  const second = await harness.service.request(
+    session,
+    connected,
+    FULL_ACCESS,
+    input,
+    '99999999-9999-4999-8999-999999999999',
+  );
+  assert.equal(second.existing, false);
+  assert.equal(harness.driveCalls.length, 2);
+  options.driveError = new ConflictException({ reason: 'drive-unavailable' });
+  const replay = await harness.service.request(
+    session,
+    connected,
+    FULL_ACCESS,
+    input,
+    '77777777-7777-4777-8777-777777777777',
+  );
+  assert.equal(replay.existing, true);
+  assert.equal(replay.receipt.jobId, second.receipt.jobId);
+  assert.deepEqual(replay.receipt.schedule, second.receipt.schedule);
+  assert.equal(
+    harness.driveCalls.length,
+    2,
+    'The replay skips the Sheet exchange and recovers the committed receipt.',
+  );
+  assert.equal(
+    harness.statements.filter((entry) =>
+      entry.text.includes('FROM cc.device_sync_state'),
+    ).length,
+    2,
+  );
+  assert.equal(harness.cacheReads(), 2);
+  assert.equal(harness.scheduleCalls.length, 2);
+  assert.equal(harness.launches(), 0);
+});
+
+for (const purpose of ['edit', 'report']) {
+  test(`a keyless replay of a scheduled ${purpose} export answers the stored job and schedule without a run-now launch`, async () => {
+    const baseInput = purpose === 'edit' ? editRequest() : reportRequest();
+    const input = { ...baseInput, schedule: scheduleBodyForTest };
+    const harness = await exportHarness({
+      selection: ['d1', 'd2'],
+      rememberCreated: true,
+      changedAt: at(),
+      createFor: (devices, id) => createdExportResult(devices, id),
+    });
+    const first = await harness.service.request(
+      session,
+      connected,
+      FULL_ACCESS,
+      input,
+      '88888888-8888-4888-8888-888888888888',
+    );
+    assert.equal(first.existing, false);
+    const { schedule: _omitted, ...keyless } = input;
+    const replay = await harness.service.request(
+      session,
+      connected,
+      FULL_ACCESS,
+      keyless,
+      '99999999-9999-4999-8999-999999999999',
+    );
+    assert.equal(replay.existing, true);
+    assert.equal(replay.receipt.jobId, first.receipt.jobId);
+    assert.equal(replay.receipt.displayId, first.receipt.displayId);
+    assert.deepEqual(replay.receipt.schedule, first.receipt.schedule);
+    assert.equal(harness.launches(), 0);
+    assert.equal(harness.scheduleCalls.length, 1);
+    assert.equal(harness.writes.length, 1);
+    assert.equal(
+      harness.statements.filter((entry) =>
+        entry.text.includes('FROM cc.device_sync_state'),
+      ).length,
+      1,
+      'The keyless replay reads no selection.',
+    );
+    assert.equal(harness.cacheReads(), 1);
+    assert.equal(
+      harness.statements.filter((entry) =>
+        entry.text.includes('cc.create_export_job'),
+      ).length,
+      1,
+    );
+  });
+}
+
+const waitForCondition = async (condition, message, attempts = 500) => {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (condition()) return;
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  assert.ok(condition(), message);
+};
+
+for (const purpose of ['edit', 'report']) {
+  test(`a keyless ${purpose} export repeat during a held scheduled upload waits for the identity lock and answers the stored job and schedule without a launch`, async () => {
+    let releaseSchedule;
+    const scheduleGate = new Promise((resolve) => {
+      releaseSchedule = resolve;
+    });
+    let enterSchedule;
+    const scheduleEntered = new Promise((resolve) => {
+      enterSchedule = resolve;
+    });
+    let held = false;
+    const baseInput = purpose === 'edit' ? editRequest() : reportRequest();
+    const input = { ...baseInput, schedule: scheduleBodyForTest };
+    const harness = await exportHarness({
+      selection: ['d1', 'd2'],
+      rememberCreated: true,
+      changedAt: at(),
+      createFor: (devices, id) => createdExportResult(devices, id),
+      afterJobConfig: async () => {
+        if (held) return;
+        held = true;
+        enterSchedule();
+        await scheduleGate;
+      },
+    });
+    const baseJobId = harness.scheduledExportJobId(actor, customer, input);
+    let first;
+    let second;
+    let firstPromise;
+    let secondPromise;
+    try {
+      firstPromise = harness.service
+        .request(
+          session,
+          connected,
+          FULL_ACCESS,
+          input,
+          '88888888-8888-4888-8888-888888888888',
+        )
+        .then((answer) => {
+          first = answer;
+          return answer;
+        });
+      await scheduleEntered;
+      const { schedule: _omitted, ...keyless } = input;
+      secondPromise = harness.service
+        .request(
+          session,
+          connected,
+          FULL_ACCESS,
+          keyless,
+          '99999999-9999-4999-8999-999999999999',
+        )
+        .then((answer) => {
+          second = answer;
+          return answer;
+        });
+      await waitForCondition(
+        () => harness.order.filter((name) => name === 'sql:lock').length === 2,
+        'The keyless repeat reaches the confirmation identity lock.',
+      );
+      assert.equal(
+        harness.statements.filter((entry) =>
+          entry.text.includes('cc.create_export_job'),
+        ).length,
+        1,
+        'The waiting keyless repeat creates no job while the first transaction is held.',
+      );
+      assert.equal(harness.launches(), 0);
+      assert.equal(harness.writes.length, 1);
+      assert.equal(harness.scheduleCalls.length, 1);
+      assert.equal(harness.discards.length, 0);
+      releaseSchedule();
+      await Promise.all([firstPromise, secondPromise]);
+      assert.ok(first, 'The first scheduled confirmation answered.');
+      assert.ok(second, 'The keyless repeat answered.');
+      assert.equal(first.existing, false);
+      assert.equal(second.existing, true);
+      assert.equal(first.receipt.jobId, baseJobId);
+      assert.equal(second.receipt.jobId, first.receipt.jobId);
+      assert.equal(second.receipt.displayId, first.receipt.displayId);
+      assert.deepEqual(second.receipt.schedule, first.receipt.schedule);
+      assert.equal(harness.launches(), 0, 'The replay launches no execution.');
+      assert.equal(harness.scheduleCalls.length, 1);
+      assert.equal(harness.writes.length, 1);
+      assert.equal(
+        harness.statements.filter((entry) =>
+          entry.text.includes('cc.create_export_job'),
+        ).length,
+        1,
+        'The pair creates one export job.',
+      );
+      assert.equal(
+        harness.statements.filter((entry) =>
+          entry.text.includes('SET LOCAL idle_in_transaction_session_timeout'),
+        ).length,
+        1,
+        'Only the scheduled transaction writes the schedule and jobConfig.',
+      );
+      assert.deepEqual(harness.steps, ['begin', 'begin', 'commit', 'commit']);
+    } finally {
+      releaseSchedule();
+      await Promise.allSettled([firstPromise, secondPromise]);
+    }
+  });
+}

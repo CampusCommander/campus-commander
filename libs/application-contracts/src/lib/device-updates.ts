@@ -9,6 +9,7 @@ import {
 } from './devices';
 import { googleFailureSchema } from './google-connection';
 import { jobDisplayIdSchema, previewDisplayIdSchema } from './jobs';
+import { jobScheduleBodySchema, jobScheduleSchema } from './job-schedules';
 
 const timestamp = z.iso.datetime({ offset: true });
 const count = z.number().int().min(0);
@@ -153,6 +154,8 @@ export type DeviceUpdateTargetsPage = z.infer<
 export const deviceUpdateConfirmRequestSchema = z.strictObject({
   manifestDigest,
   acknowledged: z.literal(true),
+  /** The schedule of a scheduled confirmation (slice 11c2). Absent means run now. */
+  schedule: jobScheduleBodySchema.optional(),
 });
 export type DeviceUpdateConfirmRequest = z.infer<
   typeof deviceUpdateConfirmRequestSchema
@@ -165,6 +168,8 @@ export const deviceUpdateJobReceiptSchema = z.strictObject({
   status: z.literal('accepted'),
   deviceCount: count,
   updateCount: count,
+  /** The schedule of the created job, present for a scheduled confirmation only. */
+  schedule: jobScheduleSchema.optional(),
 });
 export type DeviceUpdateJobReceipt = z.infer<
   typeof deviceUpdateJobReceiptSchema

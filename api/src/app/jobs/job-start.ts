@@ -89,6 +89,9 @@ export interface JobStartInput {
   correlationId: string;
 }
 
+/** The configuration input of one confirmation transaction, without the start class name. */
+export type ScheduledStartInput = JobStartInput;
+
 /** The job row of one `cc.create_job` call, before its jobConfig exists. */
 export interface JobCreation {
   jobId: string;
@@ -398,9 +401,10 @@ export class JobStart {
 
   /**
    * The one jobConfig write of a start, under the cap of the step frame (design 5.3). A fault after
-   * the commit answers 503, as the start path always answers it.
+   * the commit answers 503, as the start path always answers it. Slice 11c2 calls it inside a
+   * scheduled confirmation transaction, so it is public (Ruling 8).
    */
-  private async writeConfig(
+  async writeConfig(
     creation: JobCreation,
     input: JobStartInput,
   ): Promise<void> {
@@ -423,6 +427,14 @@ export class JobStart {
         { cause: error },
       );
     }
+  }
+
+  /**
+   * Whether a jobConfig already exists at the job ID. A rolled-back confirmation keeps its file,
+   * so a retry moves to a new job ID instead of writing onto that orphan (slice 11c2 Ruling 5).
+   */
+  async configExists(jobId: string): Promise<boolean> {
+    return await (await this.store(this.location)).exists(jobConfigPath(jobId));
   }
 
   /**

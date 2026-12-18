@@ -45,6 +45,11 @@ import {
   parseSelection,
   selectionStorageKey,
 } from '../entity-kit/entity-selection';
+import {
+  assertScheduleAdmitted,
+  scheduleFlowType,
+  validateConfirmSchedule,
+} from '../jobs/job-schedule-confirm';
 import { deviceDescriptor } from './device-query';
 import { FULL_ACCESS } from '../entity-kit/entity-scope';
 import { entitySelectionIdsSql } from '../entity-kit/entity-sql';
@@ -463,9 +468,13 @@ export class DeviceActions {
     family: readonly DeviceAction[],
     authorize?: DeviceActionAuthorizer,
   ): Promise<{ receipt: DeviceActionJobReceipt; existing: boolean }> {
+    if (input.schedule !== undefined) validateConfirmSchedule(input.schedule);
     // A preview of another route family answers as a missing preview before any job is read. The
     // typed phrase runs in the begin confirmation function, so a mismatch stages no file.
-    await this.load(session, previewId, family, authorize);
+    const frozen = await this.load(session, previewId, family, authorize);
+    // Ruling 3: the route refuses an unschedulable type and action before the job row.
+    if (input.schedule !== undefined)
+      assertScheduleAdmitted(scheduleFlowType(frozen.action), frozen.action);
     return this.confirmations.confirm({
       actorId: session.identity.id,
       permissionVersion: session.identity.permissionVersion,
@@ -473,6 +482,7 @@ export class DeviceActions {
       previewId,
       manifestDigest: input.manifestDigest,
       typedPhrase: input.typedPhrase?.trim() ?? null,
+      ...(input.schedule === undefined ? {} : { schedule: input.schedule }),
     });
   }
 }
