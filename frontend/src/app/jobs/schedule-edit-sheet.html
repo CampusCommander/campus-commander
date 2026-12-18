@@ -1,0 +1,60 @@
+@if (open()) {
+<section
+  class="bulk-sheet is-open"
+  role="dialog"
+  aria-modal="true"
+  aria-labelledby="schedule-edit-title"
+  cdkTrapFocus
+  [cdkTrapFocusAutoCapture]="false"
+  (keydown.escape)="requestClose()"
+>
+  <header class="sheet-head">
+    <div class="titles">
+      <h1 #sheetTitle id="schedule-edit-title" tabindex="-1">Edit schedule</h1>
+      <p class="subtitle">{{ subtitle() }}</p>
+    </div>
+    <button
+      class="icon-button"
+      type="button"
+      aria-label="Close"
+      [disabled]="saving()"
+      (click)="requestClose()"
+    >
+      <span class="material-symbols-outlined" aria-hidden="true">close</span>
+    </button>
+  </header>
+
+  <div class="sheet-body" tabindex="0">
+    @if (schedule(); as current) {
+    <app-schedule-form
+      [intro]="intro()"
+      [initial]="initial()"
+      [now]="now()"
+      [hideEnd]="syncMode()"
+      (bodyChange)="body.set($event)"
+    />
+    } @if (error()) {
+    <p class="edit-error error" role="alert">{{ error() }}</p>
+    }
+  </div>
+
+  <div class="sheet-foot">
+    <button
+      mat-flat-button
+      type="button"
+      [disabled]="!canSave()"
+      (click)="submit()"
+    >
+      Save schedule
+    </button>
+    <button
+      mat-button
+      type="button"
+      [disabled]="saving()"
+      (click)="requestClose()"
+    >
+      Cancel
+    </button>
+  </div>
+</section>
+}
