@@ -4746,8 +4746,13 @@ it('shows When to run on Confirm and creates a schedule from Update devices', as
   );
   expect(element.textContent).toContain(scheduleReceiptLine(answer!));
   expect(element.textContent).not.toContain('Your job is saved');
-  expect(sheetButton(element, 'View job')).toBeDefined();
+  expect(sheetButton(element, 'View schedule')).toBeDefined();
   expect(sheetButton(element, 'Done')).toBeDefined();
+  const router = TestBed.inject(Router);
+  const navigate = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+  sheetButton(element, 'View schedule')?.click();
+  await settle();
+  expect(navigate).toHaveBeenCalledWith(['/jobs/schedules', answer!.displayId]);
 });
 
 it('retains the schedule body and replays one identical scheduled update confirm', async () => {

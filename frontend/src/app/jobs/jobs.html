@@ -1,217 +1,493 @@
 <div class="jobs">
   <header class="page-header">
     <h1>Jobs</h1>
-    <p class="subtitle">
-      District activity · Updates, commands, imports and exports
-    </p>
+    <p class="subtitle">{{ subtitle() }}</p>
   </header>
 
-  @if (store.offline()) {
-  <section class="banner" aria-labelledby="jobs-offline-title">
-    <h2 id="jobs-offline-title">
-      <strong>Offline</strong> · Showing the last received job state
-    </h2>
-    <p>
-      Reconnect to receive current outcomes. Existing jobs continue on the
-      server.
-    </p>
-  </section>
-  } @else if (store.stale()) {
-  <section class="banner" aria-labelledby="jobs-stale-title">
-    <h2 id="jobs-stale-title">Job state is stale</h2>
-    <p>
-      Showing the last received job state. Current data stays visible during
-      refresh.
-    </p>
+  <nav
+    mat-tab-nav-bar
+    class="tabs"
+    [mat-stretch-tabs]="false"
+    [tabPanel]="jobsView"
+    aria-label="Jobs views"
+  >
     <button
-      mat-stroked-button
+      id="jobs-tab"
+      mat-tab-link
       type="button"
-      [disabled]="store.refreshing()"
-      (click)="refresh()"
+      [active]="tab() === 'jobs'"
+      (click)="selectTab('jobs')"
     >
-      Refresh
+      Jobs
     </button>
-  </section>
-  } @if (store.error()) {
-  <p class="error" role="alert">{{ store.error() }}</p>
-  }
+    <button
+      id="schedules-tab"
+      mat-tab-link
+      type="button"
+      [active]="tab() === 'schedules'"
+      (click)="selectTab('schedules')"
+    >
+      Schedules
+    </button>
+  </nav>
 
-  <div class="filter-row">
-    <div class="filters">
-      @for (filter of filters(); track $index) {
-      <span class="chip">
-        <button
-          type="button"
-          #chip
-          class="chip-body"
-          (click)="editingIndex.set($index)"
-        >
-          {{ filterLabel(filter) }}
-        </button>
-        <button
-          type="button"
-          class="chip-remove"
-          [attr.aria-label]="'Remove filter ' + filterLabel(filter)"
-          (click)="remove($index)"
-        >
-          <span class="material-symbols-outlined" aria-hidden="true"
-            >close</span
-          >
-        </button>
-      </span>
-      } @if (filters().length < 20 || editing()) {
-      <app-job-filter
-        [editing]="editing()"
-        [requesters]="loadRequesters"
-        (applied)="apply($event)"
-        (closed)="editorClosed()"
-      />
-      } @if (filters().length) {
-      <button mat-button type="button" (click)="clear()">Clear filters</button>
-      }
-    </div>
-    <div class="actions">
+  <mat-tab-nav-panel #jobsView class="view">
+    @if (tab() === 'jobs') { @if (store.offline()) {
+    <section class="banner" aria-labelledby="jobs-offline-title">
+      <h2 id="jobs-offline-title">
+        <strong>Offline</strong> · Showing the last received job state
+      </h2>
+      <p>
+        Reconnect to receive current outcomes. Existing jobs continue on the
+        server.
+      </p>
+    </section>
+    } @else if (store.stale()) {
+    <section class="banner" aria-labelledby="jobs-stale-title">
+      <h2 id="jobs-stale-title">Job state is stale</h2>
+      <p>
+        Showing the last received job state. Current data stays visible during
+        refresh.
+      </p>
       <button
         mat-stroked-button
         type="button"
-        [disabled]="store.offline() || store.refreshing()"
+        [disabled]="store.refreshing()"
         (click)="refresh()"
       >
         Refresh
       </button>
-    </div>
-  </div>
+    </section>
+    } @if (store.error()) {
+    <p class="error" role="alert">{{ store.error() }}</p>
+    }
 
-  <div class="grid-region">
-    <div class="table-scroll" [attr.aria-busy]="store.reading()">
-      <table class="jobs-table">
-        <caption class="visually-hidden">
-          Jobs, newest first
-        </caption>
-        <thead>
-          <tr>
-            <th scope="col">Job</th>
-            <th scope="col">Status</th>
-            <th scope="col">Progress</th>
-            <th scope="col">Scope</th>
-            <th scope="col">Requested by</th>
-            <th scope="col" aria-sort="descending">
-              Created<svg
-                class="sort-icon"
-                aria-hidden="true"
-                viewBox="0 0 24 24"
-                width="14"
-                height="14"
-              >
-                <path d="M12 4l-6 6h4v10h4V10h4z" fill="currentColor" />
-              </svg>
-            </th>
-          </tr>
-        </thead>
-        <tbody>
-          @if (store.loading() && !store.page()) {
-          <tr class="message-row">
-            <td colspan="6">
-              <div class="grid-message" role="status">
-                <h2>Loading jobs</h2>
-                <p>Retrieving job status and operation counts.</p>
-              </div>
-            </td>
-          </tr>
-          } @else if (noJobs()) {
-          <tr class="message-row">
-            <td colspan="6">
-              <div class="grid-message" role="status">
-                <h2>No jobs yet</h2>
-                <p>
-                  Submitted updates, commands, imports, and exports will appear
-                  here.
-                </p>
-                @if (canOpenDevices()) {
-                <a mat-stroked-button routerLink="/devices">Open Devices</a>
-                }
-              </div>
-            </td>
-          </tr>
-          } @else if (noMatches()) {
-          <tr class="message-row">
-            <td colspan="6">
-              <div class="grid-message" role="status">
-                <h2>No jobs match these filters</h2>
-                <p>Change or clear the filters to view jobs.</p>
-                <button mat-stroked-button type="button" (click)="clear()">
-                  Clear filters
-                </button>
-              </div>
-            </td>
-          </tr>
-          } @for (job of rows(); track job.jobId) {
-          <tr>
-            <td>
-              <div class="job-cell">
-                <a
-                  class="details"
-                  [routerLink]="['/jobs', job.displayId]"
-                  [attr.aria-label]="'Open details for job ' + job.displayId"
-                >
-                  <span class="material-symbols-outlined" aria-hidden="true"
-                    >visibility</span
-                  >
-                </a>
-                <div class="job-text">
-                  <span class="job-id">{{ job.displayId }}</span>
-                  <span class="line">{{ actionLabel(job.action) }}</span>
-                </div>
-              </div>
-            </td>
-            <td>
-              <span [class]="'status-chip tone-' + statusTone(job.status)"
-                ><span class="dot" aria-hidden="true"></span>{{
-                statusLabel(job.status) }}</span
-              >
-            </td>
-            <td class="progress">
-              <span>{{ progressLines(job)[0] }}</span>
-              <span class="line">{{ progressLines(job)[1] }}</span>
-            </td>
-            <td>{{ scopeLabel(job) }}</td>
-            <td>{{ job.requestedBy.displayName }}</td>
-            <td>
-              <span>{{ formatTimestamp(job.createdAt) }}</span>
-              <span class="line">{{ durationLine(job) }}</span>
-            </td>
-          </tr>
-          }
-        </tbody>
-      </table>
-    </div>
-    <footer class="grid-footer">
-      <span class="footer-count" role="status">{{ footerCount() }}</span>
-      <div class="footer-paging">
-        <span class="footer-rows">{{ footerRows() }}</span>
-        <button
-          type="button"
-          class="page-button"
-          aria-label="Previous page"
-          [disabled]="!store.hasPrevious() || store.reading()"
-          (click)="previous()"
-        >
-          <span class="material-symbols-outlined" aria-hidden="true"
-            >chevron_left</span
+    <div class="filter-row">
+      <div class="filters">
+        @for (filter of filters(); track $index) {
+        <span class="chip">
+          <button
+            type="button"
+            #chip
+            class="chip-body"
+            (click)="editingIndex.set($index)"
           >
+            {{ filterLabel(filter) }}
+          </button>
+          <button
+            type="button"
+            class="chip-remove"
+            [attr.aria-label]="'Remove filter ' + filterLabel(filter)"
+            (click)="remove($index)"
+          >
+            <span class="material-symbols-outlined" aria-hidden="true"
+              >close</span
+            >
+          </button>
+        </span>
+        } @if (filters().length < 20 || editing()) {
+        <app-job-filter
+          [editing]="editing()"
+          [requesters]="loadRequesters"
+          (applied)="apply($event)"
+          (closed)="editorClosed()"
+        />
+        } @if (filters().length) {
+        <button mat-button type="button" (click)="clear()">
+          Clear filters
         </button>
+        }
+      </div>
+      <div class="actions">
         <button
+          mat-stroked-button
           type="button"
-          class="page-button"
-          aria-label="Next page"
-          [disabled]="!store.hasNext() || store.reading()"
-          (click)="next()"
+          [disabled]="store.offline() || store.refreshing()"
+          (click)="refresh()"
         >
-          <span class="material-symbols-outlined" aria-hidden="true"
-            >chevron_right</span
-          >
+          Refresh
         </button>
       </div>
-    </footer>
-  </div>
+    </div>
+
+    <div class="grid-region">
+      <div class="table-scroll" [attr.aria-busy]="store.reading()">
+        <table class="jobs-table">
+          <caption class="visually-hidden">
+            Jobs, newest first
+          </caption>
+          <thead>
+            <tr>
+              <th scope="col">Job</th>
+              <th scope="col">Status</th>
+              <th scope="col">Progress</th>
+              <th scope="col">Scope</th>
+              <th scope="col">Requested by</th>
+              <th scope="col" aria-sort="descending">
+                Created<svg
+                  class="sort-icon"
+                  aria-hidden="true"
+                  viewBox="0 0 24 24"
+                  width="14"
+                  height="14"
+                >
+                  <path d="M12 4l-6 6h4v10h4V10h4z" fill="currentColor" />
+                </svg>
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            @if (store.loading() && !store.page()) {
+            <tr class="message-row">
+              <td colspan="6">
+                <div class="grid-message" role="status">
+                  <h2>Loading jobs</h2>
+                  <p>Retrieving job status and operation counts.</p>
+                </div>
+              </td>
+            </tr>
+            } @else if (noJobs()) {
+            <tr class="message-row">
+              <td colspan="6">
+                <div class="grid-message" role="status">
+                  <h2>No jobs yet</h2>
+                  <p>
+                    Submitted updates, commands, imports, and exports will
+                    appear here.
+                  </p>
+                  @if (canOpenDevices()) {
+                  <a mat-stroked-button routerLink="/devices">Open Devices</a>
+                  }
+                </div>
+              </td>
+            </tr>
+            } @else if (noMatches()) {
+            <tr class="message-row">
+              <td colspan="6">
+                <div class="grid-message" role="status">
+                  <h2>No jobs match these filters</h2>
+                  <p>Change or clear the filters to view jobs.</p>
+                  <button mat-stroked-button type="button" (click)="clear()">
+                    Clear filters
+                  </button>
+                </div>
+              </td>
+            </tr>
+            } @for (job of rows(); track job.jobId) {
+            <tr>
+              <td>
+                <div class="job-cell">
+                  <a
+                    class="details"
+                    [routerLink]="['/jobs', job.displayId]"
+                    [attr.aria-label]="'Open details for job ' + job.displayId"
+                  >
+                    <span class="material-symbols-outlined" aria-hidden="true"
+                      >visibility</span
+                    >
+                  </a>
+                  <div class="job-text">
+                    <span class="job-id">{{ job.displayId }}</span>
+                    <span class="line">{{ actionLabel(job.action) }}</span>
+                  </div>
+                </div>
+              </td>
+              <td>
+                <span [class]="'status-chip tone-' + statusTone(job.status)"
+                  ><span class="dot" aria-hidden="true"></span>{{
+                  statusLabel(job.status) }}</span
+                >
+              </td>
+              <td class="progress">
+                <span>{{ progressLines(job)[0] }}</span>
+                <span class="line">{{ progressLines(job)[1] }}</span>
+              </td>
+              <td>{{ scopeLabel(job) }}</td>
+              <td>
+                {{ job.requestedBy.displayName }} @if (job.schedule) {
+                <span class="line schedule-line">
+                  <span class="material-symbols-outlined" aria-hidden="true"
+                    >event_repeat</span
+                  >
+                  <a [routerLink]="['/jobs/schedules', job.schedule.displayId]"
+                    >Schedule {{ job.schedule.displayId }}</a
+                  >
+                </span>
+                }
+              </td>
+              <td>
+                <span>{{ formatTimestamp(job.createdAt) }}</span>
+                <span class="line">{{ durationLine(job) }}</span>
+              </td>
+            </tr>
+            }
+          </tbody>
+        </table>
+      </div>
+      <footer class="grid-footer">
+        <span class="footer-count" role="status">{{ footerCount() }}</span>
+        <div class="footer-paging">
+          <span class="footer-rows">{{ footerRows() }}</span>
+          <button
+            type="button"
+            class="page-button"
+            aria-label="Previous page"
+            [disabled]="!store.hasPrevious() || store.reading()"
+            (click)="previous()"
+          >
+            <span class="material-symbols-outlined" aria-hidden="true"
+              >chevron_left</span
+            >
+          </button>
+          <button
+            type="button"
+            class="page-button"
+            aria-label="Next page"
+            [disabled]="!store.hasNext() || store.reading()"
+            (click)="next()"
+          >
+            <span class="material-symbols-outlined" aria-hidden="true"
+              >chevron_right</span
+            >
+          </button>
+        </div>
+      </footer>
+    </div>
+    } @else { @if (schedules.offline()) {
+    <section class="banner" aria-labelledby="schedules-offline-title">
+      <h2 id="schedules-offline-title">
+        <strong>Offline</strong> · Showing the last received job state
+      </h2>
+      <p>
+        Reconnect to receive current outcomes. Existing schedules continue on
+        the server.
+      </p>
+    </section>
+    } @else if (schedules.stale()) {
+    <section class="banner" aria-labelledby="schedules-stale-title">
+      <h2 id="schedules-stale-title">Schedule state is stale</h2>
+      <p>
+        Showing the last received schedule state. Current data stays visible
+        during refresh.
+      </p>
+      <button
+        mat-stroked-button
+        type="button"
+        [disabled]="schedules.refreshing()"
+        (click)="scheduleRefresh()"
+      >
+        Refresh
+      </button>
+    </section>
+    } @if (schedules.error()) {
+    <p class="error" role="alert">{{ schedules.error() }}</p>
+    }
+
+    <div class="filter-row">
+      <div class="filters">
+        @for (filter of scheduleFilters(); track $index) {
+        <span class="chip">
+          <button
+            type="button"
+            #scheduleChip
+            class="chip-body"
+            (click)="scheduleEditingIndex.set($index)"
+          >
+            {{ scheduleFilterLabel(filter) }}
+          </button>
+          <button
+            type="button"
+            class="chip-remove"
+            [attr.aria-label]="'Remove filter ' + scheduleFilterLabel(filter)"
+            (click)="scheduleRemove($index)"
+          >
+            <span class="material-symbols-outlined" aria-hidden="true"
+              >close</span
+            >
+          </button>
+        </span>
+        } @if (scheduleFilters().length < 20 || scheduleEditing()) {
+        <app-schedule-filter
+          [editing]="scheduleEditing()"
+          [requesters]="loadScheduleRequesters"
+          (applied)="scheduleApply($event)"
+          (closed)="scheduleEditorClosed()"
+        />
+        } @if (scheduleFilters().length) {
+        <button mat-button type="button" (click)="scheduleClear()">
+          Clear filters
+        </button>
+        }
+      </div>
+      <div class="actions">
+        <button
+          mat-stroked-button
+          type="button"
+          [disabled]="schedules.offline() || schedules.refreshing()"
+          (click)="scheduleRefresh()"
+        >
+          Refresh
+        </button>
+      </div>
+    </div>
+
+    <div class="grid-region">
+      <div class="table-scroll" [attr.aria-busy]="schedules.reading()">
+        <table class="jobs-table schedules-table">
+          <caption class="visually-hidden">
+            Schedules, server order
+          </caption>
+          <thead>
+            <tr>
+              <th scope="col">Schedule</th>
+              <th scope="col">Repeats</th>
+              <th scope="col" aria-sort="ascending">
+                Next run<svg
+                  class="sort-icon"
+                  aria-hidden="true"
+                  viewBox="0 0 24 24"
+                  width="14"
+                  height="14"
+                >
+                  <path d="M12 4l-6 6h4v10h4V10h4z" fill="currentColor" />
+                </svg>
+              </th>
+              <th scope="col">Last run</th>
+              <th scope="col">Status</th>
+              <th scope="col">Created by</th>
+            </tr>
+          </thead>
+          <tbody>
+            @if (schedules.loading() && !schedules.page()) {
+            <tr class="message-row">
+              <td colspan="6">
+                <div class="grid-message" role="status">
+                  <h2>Loading schedules</h2>
+                  <p>Retrieving schedules and their next runs.</p>
+                </div>
+              </td>
+            </tr>
+            } @else if (noSchedules()) {
+            <tr class="message-row">
+              <td colspan="6">
+                <div class="grid-message" role="status">
+                  <h2>No schedules yet</h2>
+                  <p>Choose Repeat on a schedule when you start a job.</p>
+                </div>
+              </td>
+            </tr>
+            } @else if (noScheduleMatches()) {
+            <tr class="message-row">
+              <td colspan="6">
+                <div class="grid-message" role="status">
+                  <h2>No schedules match these filters</h2>
+                  <p>Change or clear the filters to view schedules.</p>
+                  <button
+                    mat-stroked-button
+                    type="button"
+                    (click)="scheduleClear()"
+                  >
+                    Clear filters
+                  </button>
+                </div>
+              </td>
+            </tr>
+            } @for (row of scheduleRows(); track row.schedule.scheduleId) {
+            <tr>
+              <td>
+                <div class="job-cell">
+                  <a
+                    class="details"
+                    [routerLink]="['/jobs/schedules', row.schedule.displayId]"
+                    [attr.aria-label]="
+                      'Open details for schedule ' + row.schedule.displayId
+                    "
+                  >
+                    <span class="material-symbols-outlined" aria-hidden="true"
+                      >visibility</span
+                    >
+                  </a>
+                  <div class="job-text">
+                    <span class="job-id">{{ row.schedule.displayId }}</span>
+                    <span class="line">{{ row.jobLine }}</span>
+                  </div>
+                </div>
+              </td>
+              <td>
+                <span>{{ row.repeats }}</span>
+                <span class="line">{{ row.starts }}</span>
+              </td>
+              <td>
+                @if (row.nextDate) {
+                <span>{{ row.nextDate }}</span>
+                <span class="line">{{ row.nextTime }}</span>
+                } @else {
+                <span>None</span>
+                }
+              </td>
+              <td>
+                @if (row.lastRun; as last) {
+                <span [class]="'status-chip last-chip tone-' + last.tone">
+                  <span class="dot" aria-hidden="true"></span>{{ last.label }}
+                </span>
+                <span class="line last-run-line">
+                  <a [routerLink]="['/jobs', last.jobId]"
+                    >{{ last.linkText }}</a
+                  >
+                </span>
+                } @else {
+                <span>No runs yet</span>
+                }
+              </td>
+              <td>
+                <span [class]="'status-chip tone-' + row.statusTone">
+                  <span class="dot" aria-hidden="true"></span>{{ row.statusLabel
+                  }}
+                </span>
+                @if (row.statusLine) {
+                <span class="line status-line">{{ row.statusLine }}</span>
+                }
+              </td>
+              <td>
+                <span>{{ row.createdBy }}</span>
+                @if (row.createdByLine) {
+                <span class="line">{{ row.createdByLine }}</span>
+                }
+              </td>
+            </tr>
+            }
+          </tbody>
+        </table>
+      </div>
+      <footer class="grid-footer">
+        <span class="footer-count" role="status">{{ scheduleFooter() }}</span>
+        <div class="footer-paging">
+          <span class="footer-rows">{{ scheduleRange() }}</span>
+          <button
+            type="button"
+            class="page-button"
+            aria-label="Previous schedules page"
+            [disabled]="!schedules.hasPrevious() || schedules.reading()"
+            (click)="schedulePrevious()"
+          >
+            <span class="material-symbols-outlined" aria-hidden="true"
+              >chevron_left</span
+            >
+          </button>
+          <button
+            type="button"
+            class="page-button"
+            aria-label="Next schedules page"
+            [disabled]="!schedules.hasNext() || schedules.reading()"
+            (click)="scheduleNext()"
+          >
+            <span class="material-symbols-outlined" aria-hidden="true"
+              >chevron_right</span
+            >
+          </button>
+        </div>
+      </footer>
+    </div>
+    }
+  </mat-tab-nav-panel>
 </div>

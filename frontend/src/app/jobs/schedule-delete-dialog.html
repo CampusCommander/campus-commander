@@ -1,0 +1,38 @@
+@if (open()) { @if (lines(); as lines) {
+<div class="picker-scrim" aria-hidden="true" (click)="cancel()"></div>
+<div class="picker-wrap">
+  <section
+    class="picker"
+    role="alertdialog"
+    aria-modal="true"
+    aria-labelledby="schedule-delete-title"
+    aria-describedby="schedule-delete-summary schedule-delete-stays"
+    cdkTrapFocus
+    [cdkTrapFocusAutoCapture]="true"
+    (keydown)="keydown($event)"
+  >
+    <h2 id="schedule-delete-title">{{ lines.title }}</h2>
+    <div class="picker-content">
+      <p id="schedule-delete-summary">{{ lines.summary }}</p>
+      <p id="schedule-delete-stays">{{ lines.stays }}</p>
+      @if (error()) {
+      <p class="error delete-error" role="alert">{{ error() }}</p>
+      }
+    </div>
+    <div class="picker-actions">
+      <button mat-button type="button" [disabled]="busy()" (click)="cancel()">
+        Cancel
+      </button>
+      <button
+        mat-flat-button
+        type="button"
+        class="destructive"
+        [disabled]="busy()"
+        (click)="confirm()"
+      >
+        Delete schedule
+      </button>
+    </div>
+  </section>
+</div>
+} }

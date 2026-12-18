@@ -35,6 +35,75 @@
 .error {
   color: var(--cc-status-error-text);
 }
+/* The Jobs and Schedules tabs. They reuse the Users tab bar: 48 px tab and underline. */
+.tabs {
+  display: flex;
+  align-items: center;
+  --mat-tab-container-height: 48px;
+  --mat-tab-divider-height: 1px;
+  --mat-tab-divider-color: var(--cc-border);
+}
+.tabs ::ng-deep .mat-mdc-tab-links {
+  justify-content: flex-start;
+}
+.tabs ::ng-deep .mat-mdc-tab-link {
+  min-width: 90px;
+  padding-inline: var(--cc-space-xl);
+}
+.view {
+  display: flex;
+  flex-direction: column;
+  gap: var(--cc-space-md);
+  min-width: 0;
+}
+.schedule-line {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--cc-space-xs);
+  margin-block-start: 2px;
+  white-space: nowrap;
+}
+.schedule-line a {
+  white-space: nowrap;
+}
+.schedule-line .material-symbols-outlined {
+  color: var(--cc-text-secondary);
+  font-size: 16px;
+  line-height: 16px;
+}
+.jobs-table.schedules-table th:nth-child(1) {
+  width: 20%;
+}
+.jobs-table.schedules-table th:nth-child(2) {
+  width: 22%;
+}
+.jobs-table.schedules-table th:nth-child(3) {
+  width: 11%;
+}
+.jobs-table.schedules-table th:nth-child(4) {
+  width: 18%;
+}
+.jobs-table.schedules-table th:nth-child(5) {
+  width: 14%;
+}
+.jobs-table.schedules-table th:nth-child(6) {
+  width: 15%;
+}
+.jobs-table.schedules-table th,
+.jobs-table.schedules-table td {
+  padding-inline: var(--cc-space-md);
+}
+.status-chip.last-chip {
+  min-height: 24px;
+  padding-inline: var(--cc-space-sm);
+  gap: 6px;
+  font-size: 12px;
+  line-height: 16px;
+}
+.last-run-line,
+.status-line {
+  margin-block-start: var(--cc-space-xs);
+}
 .filter-row {
   display: flex;
   flex-wrap: wrap;
@@ -104,13 +173,13 @@
   width: 19%;
 }
 .jobs-table th:nth-child(3) {
-  width: 19%;
+  width: 18%;
 }
 .jobs-table th:nth-child(4) {
-  width: 12%;
+  width: 11%;
 }
 .jobs-table th:nth-child(5) {
-  width: 14%;
+  width: 16%;
 }
 .jobs-table th:nth-child(6) {
   width: 18%;

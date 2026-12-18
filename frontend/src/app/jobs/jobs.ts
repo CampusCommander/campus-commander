@@ -10,9 +10,11 @@ import {
   signal,
   viewChildren,
 } from '@angular/core';
-import { RouterLink } from '@angular/router';
+import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { MatButtonModule } from '@angular/material/button';
 import { MatIconModule } from '@angular/material/icon';
+import { MatTabsModule } from '@angular/material/tabs';
+import type { Subscription } from 'rxjs';
 import type { JobStatus } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
 import { devicesReadable } from '../devices/devices.store';
@@ -29,18 +31,47 @@ import {
   JOB_STATUS_LABELS,
 } from './job-fields';
 import { JOBS_PAGE_SIZE, JobsStore } from './jobs.store';
+import { ScheduleFilterEditor } from './schedule-filter';
+import {
+  scheduleFilterLabel,
+  scheduleFooterCount,
+  scheduleFullView,
+  scheduleGridRow,
+  scheduleRangeText,
+  type ScheduleFilter,
+} from './schedule-fields';
+import { SCHEDULES_PAGE_SIZE, SchedulesStore } from './schedules.store';
+
+type JobsTab = 'jobs' | 'schedules';
 
 @Component({
   selector: 'app-jobs',
-  imports: [RouterLink, MatButtonModule, MatIconModule, JobFilterEditor],
+  imports: [
+    RouterLink,
+    MatButtonModule,
+    MatIconModule,
+    MatTabsModule,
+    JobFilterEditor,
+    ScheduleFilterEditor,
+  ],
   templateUrl: './jobs.html',
   styleUrl: './jobs.css',
 })
 export class JobsPage implements OnInit, OnDestroy {
   protected readonly store = inject(JobsStore);
+  protected readonly schedules = inject(SchedulesStore);
   private readonly auth = inject(AuthStore);
   private readonly injector = inject(Injector);
+  private readonly router = inject(Router);
+  private readonly route = inject(ActivatedRoute);
   private readonly chips = viewChildren<ElementRef<HTMLButtonElement>>('chip');
+  private readonly scheduleChips =
+    viewChildren<ElementRef<HTMLButtonElement>>('scheduleChip');
+  private readonly clock = new Date();
+  private querySubscription: Subscription | null = null;
+  private schedulesOpen = false;
+
+  protected readonly tab = signal<JobsTab>('jobs');
   protected readonly filters = this.store.filters;
   protected readonly editingIndex = signal<number | null>(null);
   protected readonly editing = computed(() => {
@@ -50,6 +81,11 @@ export class JobsPage implements OnInit, OnDestroy {
   protected readonly rows = computed(() => this.store.page()?.jobs ?? []);
   protected readonly canOpenDevices = computed(() =>
     devicesReadable(this.auth),
+  );
+  protected readonly subtitle = computed(() =>
+    scheduleFullView(this.auth)
+      ? 'District activity · Updates, commands, imports and exports'
+      : 'Your activity · Jobs and schedules that you started',
   );
   protected readonly noJobs = computed(
     () =>
@@ -102,12 +138,83 @@ export class JobsPage implements OnInit, OnDestroy {
   protected readonly loadRequesters = (query: string) =>
     this.store.requesters(query);
 
+  protected readonly scheduleFilters = this.schedules.filters;
+  protected readonly scheduleEditingIndex = signal<number | null>(null);
+  protected readonly scheduleEditing = computed(() => {
+    const index = this.scheduleEditingIndex();
+    return index === null ? null : (this.scheduleFilters()[index] ?? null);
+  });
+  protected readonly scheduleRows = computed(() =>
+    (this.schedules.page()?.schedules ?? []).map((schedule) =>
+      scheduleGridRow(schedule, this.clock),
+    ),
+  );
+  protected readonly noSchedules = computed(
+    () =>
+      this.schedules.loaded() &&
+      (this.schedules.page()?.matching ?? 0) === 0 &&
+      this.scheduleFilters().length === 0,
+  );
+  protected readonly noScheduleMatches = computed(
+    () =>
+      this.schedules.loaded() &&
+      (this.schedules.page()?.matching ?? 0) === 0 &&
+      this.scheduleFilters().length > 0,
+  );
+  protected readonly scheduleFooter = computed(() => {
+    if (this.schedules.loading() && !this.schedules.page())
+      return 'Loading schedules';
+    return scheduleFooterCount(this.schedules.page()?.matching ?? 0);
+  });
+  protected readonly scheduleRange = computed(() => {
+    const page = this.schedules.page();
+    if (!page) return '—';
+    return scheduleRangeText(
+      this.schedules.shownIndex(),
+      page.schedules.length,
+      page.matching,
+      SCHEDULES_PAGE_SIZE,
+    );
+  });
+  protected readonly scheduleFilterLabel = scheduleFilterLabel;
+  protected readonly loadScheduleRequesters = (query: string) =>
+    this.schedules.requesters(query);
+
   ngOnInit(): void {
+    this.querySubscription = this.route.queryParamMap.subscribe((params) => {
+      this.openTab(params.get('view') === 'schedules' ? 'schedules' : 'jobs');
+    });
     void this.store.init();
   }
 
   ngOnDestroy(): void {
+    this.querySubscription?.unsubscribe();
     this.store.leave();
+    this.schedules.leave();
+  }
+
+  private openTab(next: JobsTab): void {
+    if (this.tab() === next && (next === 'jobs' || this.schedulesOpen)) return;
+    this.tab.set(next);
+    this.scheduleEditingIndex.set(null);
+    if (next === 'schedules') {
+      this.schedulesOpen = true;
+      void this.schedules.init();
+    } else if (this.schedulesOpen) {
+      this.schedulesOpen = false;
+      this.schedules.leave();
+    }
+  }
+
+  protected selectTab(next: JobsTab): void {
+    if (this.tab() === next) return;
+    this.openTab(next);
+    void this.router.navigate([], {
+      relativeTo: this.route,
+      queryParams:
+        next === 'schedules' ? { view: 'schedules' } : { view: null },
+      queryParamsHandling: 'merge',
+    });
   }
 
   protected refresh(): void {
@@ -156,6 +263,53 @@ export class JobsPage implements OnInit, OnDestroy {
     this.editingIndex.set(null);
     if (index === null) return;
     afterNextRender(() => this.chips()[index]?.nativeElement.focus(), {
+      injector: this.injector,
+    });
+  }
+
+  protected scheduleRefresh(): void {
+    void this.schedules.refresh();
+  }
+
+  protected schedulePrevious(): void {
+    this.schedules.previous();
+  }
+
+  protected scheduleNext(): void {
+    this.schedules.next();
+  }
+
+  protected scheduleApply(filter: ScheduleFilter): void {
+    const index = this.scheduleEditingIndex();
+    const current = this.scheduleFilters();
+    const at =
+      index !== null && index < current.length
+        ? index
+        : current.findIndex((item) => item.field === filter.field);
+    this.schedules.setFilters(
+      at === -1
+        ? [...current, filter]
+        : current.map((item, position) => (position === at ? filter : item)),
+    );
+  }
+
+  protected scheduleRemove(index: number): void {
+    this.scheduleEditingIndex.set(null);
+    this.schedules.setFilters(
+      this.scheduleFilters().filter((_, position) => position !== index),
+    );
+  }
+
+  protected scheduleClear(): void {
+    this.scheduleEditingIndex.set(null);
+    this.schedules.clearFilters();
+  }
+
+  protected scheduleEditorClosed(): void {
+    const index = this.scheduleEditingIndex();
+    this.scheduleEditingIndex.set(null);
+    if (index === null) return;
+    afterNextRender(() => this.scheduleChips()[index]?.nativeElement.focus(), {
       injector: this.injector,
     });
   }

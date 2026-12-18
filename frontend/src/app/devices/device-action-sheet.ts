@@ -1087,6 +1087,11 @@ export class DeviceActionSheet {
   }
 
   protected viewJob(): void {
+    const schedule = this.receipt()?.schedule;
+    if (schedule) {
+      void this.router.navigate(['/jobs/schedules', schedule.displayId]);
+      return;
+    }
     const displayId = this.jobDisplayId();
     if (!displayId) return;
     void this.router.navigate(['/jobs', displayId]);

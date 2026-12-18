@@ -592,7 +592,9 @@
   </div>
   } @else if (step() === 'done' && status() === 'ready' && !problem()) {
   <div class="sheet-foot">
-    <button mat-flat-button type="button" (click)="viewJob()">View job</button>
+    <button mat-flat-button type="button" (click)="viewJob()">
+      {{ receipt()?.schedule ? 'View schedule' : 'View job' }}
+    </button>
     @if (deviceSource()) {
     <button mat-button type="button" (click)="backToDevice()">
       Back to device

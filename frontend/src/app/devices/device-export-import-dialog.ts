@@ -1002,11 +1002,11 @@ export class DeviceExportImportDialog {
   }
 
   protected viewScheduleJob(): void {
-    const displayId = this.store.scheduleReceipt()?.job.displayId;
+    const displayId = this.store.scheduleReceipt()?.displayId;
     if (!displayId) return;
     this.store.done();
     this.closed.emit();
-    void this.router.navigate(['/jobs', displayId]);
+    void this.router.navigate(['/jobs/schedules', displayId]);
   }
 
   protected submit(): void {

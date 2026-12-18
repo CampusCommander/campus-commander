@@ -389,7 +389,9 @@
   </div>
   } @else if (step() === 'done' && status() === 'ready' && !problem()) {
   <div class="sheet-foot">
-    <button mat-flat-button type="button" (click)="viewJob()">View job</button>
+    <button mat-flat-button type="button" (click)="viewJob()">
+      {{ receipt()?.schedule ? 'View schedule' : 'View job' }}
+    </button>
     <button mat-button type="button" (click)="close()">Done</button>
   </div>
   }
