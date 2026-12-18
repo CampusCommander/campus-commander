@@ -246,14 +246,6 @@ export async function qualifyDeviceWriteConfirm({
       ),
     );
   const cleanup = async () => {
-    await migrator.query(
-      'DELETE FROM cc.device_update_jobs WHERE job_id IN (SELECT job_id FROM cc.jobs WHERE requested_by=$1)',
-      [actor],
-    );
-    await migrator.query(
-      'DELETE FROM cc.device_update_previews WHERE created_by=$1',
-      [actor],
-    );
     await migrator.query('DELETE FROM cc.jobs WHERE requested_by=$1', [actor]);
     await migrator.query('DELETE FROM cc.security_events WHERE actor_id=$1', [
       actor,
@@ -327,18 +319,7 @@ export async function qualifyDeviceWriteConfirm({
         assert.equal(Number(rows[0].target_count), 3);
         assert.equal(rows[0].batch_count, null);
         // Slice 6a writes no old-model row, so nothing but the job and its file hold the plan.
-        for (const table of ['cc.device_update_jobs']) {
-          assert.equal(
-            (
-              await migrator.query(
-                `SELECT count(*)::integer AS count FROM ${table} WHERE job_id=$1`,
-                [rows[0].job_id],
-              )
-            ).rows[0].count,
-            0,
-            `${table} holds no row of the new model.`,
-          );
-        }
+        assert.equal(rows.length, 1);
         // The confirmation writes no staging file. The job file store holds the one jobConfig.
         const config = await jobConfigOf(rows[0].job_id);
         assert.equal(config.type, 'deviceUpdate');

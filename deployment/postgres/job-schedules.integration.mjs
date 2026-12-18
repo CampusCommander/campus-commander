@@ -2369,16 +2369,6 @@ export async function qualifyJobSchedules({
             'no schedule row after fault',
           );
           assert.equal(
-            (
-              await adminRow(
-                'SELECT count(*)::int AS count FROM cc.device_update_previews WHERE preview_id=$1',
-                [previewId],
-              )
-            ).count,
-            0,
-            'no preview link after fault',
-          );
-          assert.equal(
             await rowsOf('job_executions'),
             0,
             'no execution started',

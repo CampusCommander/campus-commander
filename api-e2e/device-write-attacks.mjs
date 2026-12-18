@@ -657,13 +657,6 @@ export function createDb({
     }
     return files;
   };
-  const overlay = async (deviceId) =>
-    row(
-      `SELECT value,observed_at,source,job_id,operation_number,expires_at
-       FROM cc.device_write_overlays WHERE customer_id=$1 AND device_id=$2
-         AND field='annotatedLocation'`,
-      [customer, deviceId],
-    );
   const device = async (deviceId) =>
     row(
       `SELECT device_id,serial_number,annotated_location,annotated_location_observed_at,
@@ -703,7 +696,6 @@ export function createDb({
     operations,
     batches,
     resultFiles,
-    overlay,
     device,
     publications,
     syncState,
@@ -2804,24 +2796,15 @@ async function runCatalog(context) {
           succeeded: job.succeeded,
         });
         const row = await db.device(deviceId);
-        const overlay = await db.overlay(deviceId);
         const rows = await byIds(admin, [deviceId]);
         rec.observe('device', {
           value: row.annotated_location,
           stamp: row.annotated_location_observed_at,
         });
-        rec.observe('overlay', overlay);
         rec.check(
           'The device row holds the written value',
           row.annotated_location === value,
           row.annotated_location,
-        );
-        // The device job model writes no overlay row: the cache step applies verified values
-        // directly to `cc.devices` (`deployment/postgres/migrations/044-device-job-steps.sql:105-111`).
-        rec.check(
-          'No overlay row is written by the device job model',
-          overlay === undefined,
-          overlay,
         );
         rec.check(
           'The observation stamp falls inside the write job window',
@@ -3155,7 +3138,6 @@ async function runCatalog(context) {
           { timeout: 60_000, interval: 250 },
         );
         const row = await db.device(deviceId);
-        const overlay = await db.overlay(deviceId);
         const stampBefore = new Date(
           device.annotated_location_observed_at ?? 0,
         ).getTime();
@@ -3179,14 +3161,12 @@ async function runCatalog(context) {
           value: row.annotated_location,
           stamp: row.annotated_location_observed_at,
         });
-        rec.observe('overlay', overlay);
         rec.observe('reconcileWindow', {
           revisionBeforeReconcile,
           revisionAfter: Number((await db.job(seeded.jobId)).revision),
           pendingRows: (await db.publications(seeded.jobId)).length,
           eventsAfterReconcile: events.length - eventMark,
         });
-        rec.check('D holds no overlay row', overlay === undefined, overlay);
         rec.check(
           'The reconciled operation of R stays unknown',
           (await db.operations(seeded.jobId))[0]?.status === 'unknown',

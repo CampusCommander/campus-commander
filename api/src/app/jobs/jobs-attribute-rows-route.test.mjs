@@ -291,7 +291,7 @@ const readDatabase = (
     ['ORDER BY j.created_at DESC', rows],
     ['AS all_rows', totals ?? [{ all_rows: 0, failed_rows: 0 }]],
     ['row_number() OVER (ORDER BY o.ordinal)', values],
-    ['LEFT JOIN cc.device_update_jobs u', rows],
+    ['j.display_id=$4', rows],
   ]);
 
 const arrange = (rows, options) => {
@@ -906,7 +906,7 @@ test('a typed same-name replacement keeps the info type of each change like the 
   activeDb = database([
     ['cc.job_reader', [{ customer_id: CUSTOMER }]],
     ['FROM cc.job_execution_steps s', []],
-    ['LEFT JOIN cc.device_update_jobs u', [typedRow]],
+    ['j.display_id=$4', [typedRow]],
   ]);
   currentSession = session();
   jobStoreCalls = 0;

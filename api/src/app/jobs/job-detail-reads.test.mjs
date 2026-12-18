@@ -183,7 +183,6 @@ test('a running pipeline job without a claim waits, and every waiting job shares
     status: 'running',
     started_at: null,
     target_count: 12,
-    device_count: 9,
   });
   const claimed = jobRow({
     display_id: 'UPD-008',
@@ -235,7 +234,7 @@ test('a running pipeline job without a claim waits, and every waiting job shares
   );
   assert.equal(activity.running.count, 1);
   // The unclaimed pipeline job sits in Waiting with the old job, in the statement order. Its
-  // heading counts devices and its progress counts items (IMP-2 addendum section 7).
+  // progress keeps the item count, and a typeless import row reads no dropped detail count.
   assert.deepEqual(
     activity.waiting.jobs.map((job) => job.displayId),
     ['REF-001', 'CHG-001'],
@@ -244,14 +243,20 @@ test('a running pipeline job without a claim waits, and every waiting job shares
   const importJob = activity.waiting.jobs.find(
     (job) => job.displayId === 'CHG-001',
   );
-  assert.equal(importJob.scope.deviceCount, 9);
+  assert.equal(importJob.scope.deviceCount, null);
   assert.equal(importJob.progress.total, 12);
-  // Each activity list projects the distinct device count of the detail row.
-  const lists = statements(db).filter((text) =>
-    text.includes('LEFT JOIN cc.device_update_jobs u ON u.job_id=j.job_id'),
+  // Each activity list joins the principals and the category plan, and no per-kind detail row.
+  const lists = statements(db).filter(
+    (text) =>
+      text.includes('cc.user_schema_change_jobs sj') &&
+      !text.includes('count(*)'),
   );
   assert.equal(lists.length, 3);
-  for (const text of lists) assert.match(text, /u\.device_count/);
+  for (const text of lists)
+    assert.match(
+      text,
+      /LEFT JOIN cc\.application_principals xcb ON xcb\.id=x\.execution_cancel_requested_by\s+LEFT JOIN cc\.user_schema_change_jobs sj ON sj\.job_id=j\.job_id/,
+    );
   const [runningCount] = db.calls.filter(([text]) =>
     text.includes("j.status IN ('running','awaiting-devices')"),
   );

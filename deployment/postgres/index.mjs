@@ -162,6 +162,7 @@ export async function loadMigrations() {
       '059-entity-held',
       '060-file-job-cleanup',
       '061-batch-pipeline-cleanup',
+      '062-device-preview-cleanup',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -313,22 +314,9 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.record_job_change(uuid,boolean,jsonb,jsonb,integer),
         cc.read_job_publications(text,integer),
         cc.complete_job_publications(text,jsonb),
-        cc.purge_jobs(text,integer),
         cc.job_reader(uuid,integer),
         cc.read_google_drive_access(uuid,integer),
         cc.record_job_activity_seen(uuid,integer) TO ${role}`);
-    }
-    if (migrations.some(({ id }) => id === '017-device-write-jobs')) {
-      await client.query(`GRANT SELECT ON cc.device_update_previews,
-        cc.device_update_preview_targets, cc.device_update_changes, cc.device_update_target_fields,
-        cc.device_update_jobs, cc.device_write_overlays TO ${role};
-        GRANT EXECUTE ON FUNCTION
-        cc.create_device_update_preview(uuid,integer,text,integer,text,jsonb,text,jsonb,integer,text),
-        cc.open_device_update_preview(uuid,integer,text,integer,text,jsonb,integer,text),
-        cc.add_device_update_preview_targets(uuid,integer,text,uuid,jsonb),
-        cc.seal_device_update_preview(uuid,integer,text,uuid,text),
-        cc.read_device_update_preview_manifest_page(uuid,integer,text,uuid,integer),
-        cc.read_device_update_preview_manifest(uuid,integer,text,uuid) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '017-device-file-jobs')) {
       await client.query(`GRANT EXECUTE ON FUNCTION
@@ -580,8 +568,7 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
       // tables, and every call is SECURITY DEFINER with the fixed search path.
       await client.query(`GRANT EXECUTE ON FUNCTION
         cc.read_job_step_connection(text,uuid),
-        cc.apply_device_job_values(text,uuid,integer,jsonb),
-        cc.link_device_write_job(uuid,uuid) TO ${role}`);
+        cc.apply_device_job_values(text,uuid,integer,jsonb) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '046-export-jobs')) {
       // Design 6.2 step 0, slice 9a scope items 5 and 7. The runtime role admits one export job,

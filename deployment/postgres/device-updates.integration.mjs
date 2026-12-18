@@ -335,14 +335,6 @@ export async function qualifyDeviceUpdates({
     return id;
   };
   const removePrincipal = async (id) => {
-    await migrator.query(
-      'DELETE FROM cc.device_update_jobs WHERE job_id IN (SELECT job_id FROM cc.jobs WHERE requested_by=$1)',
-      [id],
-    );
-    await migrator.query(
-      'DELETE FROM cc.device_update_previews WHERE created_by=$1',
-      [id],
-    );
     await migrator.query('DELETE FROM cc.jobs WHERE requested_by=$1', [id]);
     await migrator.query(
       'DELETE FROM cc.application_grants WHERE principal_id=$1',
@@ -358,14 +350,6 @@ export async function qualifyDeviceUpdates({
   });
   const recordingStorage = () => ({ stored: [], storage: {} });
   const cleanup = async () => {
-    await migrator.query(
-      'DELETE FROM cc.device_update_jobs WHERE job_id IN (SELECT job_id FROM cc.jobs WHERE requested_by=$1)',
-      [actor],
-    );
-    await migrator.query(
-      'DELETE FROM cc.device_update_previews WHERE created_by=$1',
-      [actor],
-    );
     await migrator.query('DELETE FROM cc.jobs WHERE requested_by=$1', [actor]);
     await migrator.query(
       'DELETE FROM cc.application_grants WHERE principal_id=$1',
@@ -443,22 +427,6 @@ export async function qualifyDeviceUpdates({
           ],
           'The target file keeps every selected device in ordinal order.',
         );
-        for (const table of [
-          'cc.device_update_previews',
-          'cc.device_update_changes',
-          'cc.device_update_preview_targets',
-          'cc.device_update_target_fields',
-        ])
-          assert.equal(
-            (
-              await migrator.query(
-                `SELECT count(*)::integer AS count FROM ${table} WHERE preview_id=$1`,
-                [preview.previewId],
-              )
-            ).rows[0].count,
-            0,
-            `${table} holds no preview row.`,
-          );
       },
     );
 
@@ -506,16 +474,6 @@ export async function qualifyDeviceUpdates({
           confirmed.receipt.jobId,
           devicePreviewJobId(other.previewId),
           'The derived job ID fences the preview to one job.',
-        );
-        assert.equal(
-          (
-            await migrator.query(
-              'SELECT count(*)::integer AS count FROM cc.device_update_previews WHERE preview_id=$1',
-              [other.previewId],
-            )
-          ).rows[0].count,
-          0,
-          'The confirmation writes no preview row.',
         );
         // The stateless preview keeps its frozen target file for the confirmation read.
         assert.equal((await targetFile(other.previewId)).length, 1);
@@ -976,12 +934,7 @@ export async function qualifyDeviceUpdates({
     await check(
       'B3 the runtime role cannot insert or update a preview or job table',
       async () => {
-        const tables = [
-          'cc.device_update_previews',
-          'cc.device_update_preview_targets',
-          'cc.jobs',
-          'cc.device_update_jobs',
-        ];
+        const tables = ['cc.jobs'];
         for (const table of tables)
           for (const privilege of ['INSERT', 'UPDATE'])
             assert.equal(
@@ -1062,14 +1015,8 @@ export async function qualifyDeviceUpdates({
     await check('B3 the runtime role write statements are denied', async () => {
       const writer = await connect('cc-app', 'cc-app');
       const statements = [
-        'INSERT INTO cc.device_update_previews SELECT * FROM cc.device_update_previews LIMIT 0',
-        'UPDATE cc.device_update_previews SET job_id=job_id WHERE false',
-        'INSERT INTO cc.device_update_preview_targets SELECT * FROM cc.device_update_preview_targets LIMIT 0',
-        'UPDATE cc.device_update_preview_targets SET serial_number=serial_number WHERE false',
         'INSERT INTO cc.jobs SELECT * FROM cc.jobs LIMIT 0',
         'UPDATE cc.jobs SET revision=revision WHERE false',
-        'INSERT INTO cc.device_update_jobs SELECT * FROM cc.device_update_jobs LIMIT 0',
-        'UPDATE cc.device_update_jobs SET action=action WHERE false',
       ];
       try {
         for (const text of statements) {
@@ -2037,16 +1984,6 @@ export async function qualifyDeviceUpdates({
         );
         assert.ok(
           rows.every((target) => typeof target.observedAt === 'string'),
-        );
-        assert.equal(
-          (
-            await migrator.query(
-              'SELECT count(*)::integer AS count FROM cc.device_update_changes WHERE preview_id=$1',
-              [preview.previewId],
-            )
-          ).rows[0].count,
-          0,
-          'An edit list writes no PostgreSQL preview row.',
         );
       },
     );

@@ -241,7 +241,7 @@ export async function qualifyDeviceWriteJobs({
       return jobId;
     };
 
-    // A new-model device job: its header, the preview and detail row, and its execution.
+    // A new-model device job: its header and the action that the job names.
     const makeJob = async ({
       kind = 'device-update',
       type = 'deviceUpdate',
@@ -253,11 +253,6 @@ export async function qualifyDeviceWriteJobs({
       targetCount = devices.length,
     } = {}) => {
       const jobId = randomUUID();
-      const previewId = randomUUID();
-      const { permission_version: version } = await adminRow(
-        'SELECT permission_version FROM cc.application_principals WHERE id=$1',
-        [confirmer],
-      );
       const prefix = kind === 'inventory-refresh' ? 'REF' : 'UPD';
       const sequence =
         kind === 'inventory-refresh'
@@ -291,35 +286,7 @@ export async function qualifyDeviceWriteJobs({
           action,
         ],
       );
-      await admin(
-        `INSERT INTO cc.device_update_previews(preview_id,display_id,customer_id,created_by,
-          permission_version,generation,action,action_version,selected,eligible,unchanged,excluded,
-          field_changes,manifest_digest,expires_at)
-        VALUES($1,cc.job_display_id('PV',nextval('cc.preview_number_pv')),$2,$3,$4,$5,$6,2,$7,$7,0,0,
-          $7,'manifest-digest',clock_timestamp()+interval '1 hour')`,
-        [
-          previewId,
-          customer,
-          confirmer,
-          version,
-          generation,
-          action,
-          devices.length,
-        ],
-      );
-      for (const [index, deviceId] of devices.entries())
-        await admin(
-          `INSERT INTO cc.device_update_preview_targets(preview_id,ordinal,device_id,serial_number,
-            org_unit_path,disposition) VALUES($1,$2,$3,$4,'/School A','eligible')`,
-          [previewId, index, deviceId, `SN-${deviceId}`],
-        );
-      await admin(
-        `INSERT INTO cc.device_update_jobs(job_id,preview_id,action,confirmed_by,
-          confirmer_permission_version,delegated_subject)
-        VALUES($1,$2,$3,$4,$5,'fixture@example.org')`,
-        [jobId, previewId, action, confirmer, version],
-      );
-      return { jobId, previewId, displayId };
+      return { jobId, displayId };
     };
     const makeExecution = async (jobId, count = 1) => {
       const created = await result(
@@ -390,14 +357,6 @@ export async function qualifyDeviceWriteJobs({
           WHERE customer_id=$1 AND device_id=$2`,
         [customer, deviceId],
       );
-    const overlayOf = async (deviceId, field) =>
-      (
-        await admin(
-          'SELECT * FROM cc.device_write_overlays WHERE customer_id=$1 AND device_id=$2 AND field=$3',
-          [customer, deviceId, field],
-        )
-      )[0];
-    const overlay = (deviceId) => overlayOf(deviceId, 'annotatedLocation');
     const publications = (jobId) =>
       result(
         'SELECT count(*)::int AS result FROM cc.job_publications WHERE job_id=$1',
@@ -444,7 +403,7 @@ export async function qualifyDeviceWriteJobs({
 
     // Retention. A write job stays, and so does a refresh job (design section 5.2).
     await check(
-      'write jobs and refresh jobs stay after seven days, and previews and overlays leave when they lapse',
+      'write jobs and refresh jobs stay after seven days',
       async () => {
         const write = await makeJob({ devices: ['a1'], status: 'completed' });
         await migrator.query(
@@ -502,42 +461,8 @@ export async function qualifyDeviceWriteJobs({
           true,
           'The refresh job finished more than seven days ago.',
         );
-        const previewId = randomUUID();
-        await admin(
-          `INSERT INTO cc.device_update_previews(preview_id, display_id, customer_id, created_by, permission_version, generation, action, action_version, selected, eligible, unchanged, excluded, manifest_digest, expires_at)
-          VALUES($1, cc.job_display_id('PV',nextval('cc.preview_number_pv')), $2, $3, 1, $4, 'annotated-location', 2, 1, 1, 0, 0, 'manifest-digest', clock_timestamp()-interval '25 hours')`,
-          [previewId, customer, confirmer, generation],
-        );
-        await admin(
-          `INSERT INTO cc.device_update_preview_targets(preview_id,ordinal,device_id,serial_number,org_unit_path,
-            disposition) VALUES($1,0,'a1','SN-a1','/School A','eligible')`,
-          [previewId],
-        );
-        await upsert([device('a1', { annotatedLocation: 'old' })], new Date());
-        await admin(
-          `INSERT INTO cc.device_write_overlays(customer_id,device_id,field,value,observed_at,source,job_id,expires_at)
-          VALUES($1,'a1','annotatedLocation','Room 12',clock_timestamp()-interval '40 hours','write-response',$2,
-            clock_timestamp()-interval '1 hour')`,
-          [customer, write.jobId],
-        );
-        await admin(
-          `INSERT INTO cc.device_write_overlays(customer_id,device_id,field,value,observed_at,source,job_id,expires_at)
-          VALUES($1,'a1','notes','Keep me',clock_timestamp(),'write-response',$2,
-            clock_timestamp()+interval '1 hour')`,
-          [customer, write.jobId],
-        );
-        await result('SELECT cc.purge_jobs($1,$2) AS result', [customer, 100]);
         assert.equal(await countJobs('cc.jobs', write.jobId), 1);
         assert.equal(await countJobs('cc.jobs', refresh), 1);
-        assert.equal(
-          await result(
-            'SELECT count(*)::int AS result FROM cc.device_update_previews WHERE preview_id=$1',
-            [previewId],
-          ),
-          0,
-        );
-        assert.equal(await overlay('a1'), undefined);
-        assert.equal((await overlayOf('a1', 'notes')).value, 'Keep me');
       },
     );
 
@@ -578,7 +503,7 @@ export async function qualifyDeviceWriteJobs({
 
     // A full sync far above the ID list cap finishes with its count and its target paths.
 
-    // The overlay rules of section 5.8.
+    // The Replace and Clear rules of section 5.8 on the device row.
     await check(
       'a Replace then a Clear leaves the row null and stamps the clear',
       async () => {
@@ -633,385 +558,6 @@ export async function qualifyDeviceWriteJobs({
             clearedAt.getTime(),
           );
         }
-      },
-    );
-
-    await check(
-      'a list with the old value keeps the accepted write and a converging list deletes the overlay',
-      async () => {
-        const listed = new Date(Date.now() - 60 * 60 * 1000);
-        await upsert([device('y1', { annotatedLocation: 'old' })], listed);
-        const job = await makeJob({ devices: ['y1'] });
-        const writtenAt = new Date();
-        await admin(
-          `UPDATE cc.devices SET annotated_location='Room 12',annotated_location_observed_at=$2
-            WHERE customer_id=$1 AND device_id='y1'`,
-          [customer, writtenAt],
-        );
-        await admin(
-          `INSERT INTO cc.device_write_overlays(customer_id,device_id,field,value,observed_at,source,job_id,expires_at)
-            VALUES($1,'y1','annotatedLocation','Room 12',$2::timestamptz,'write-response',$3,$2::timestamptz+interval '36 hours')`,
-          [customer, writtenAt, job.jobId],
-        );
-        const readAt = new Date();
-        await upsert(
-          [device('y1', { annotatedLocation: 'Room 12' })],
-          readAt,
-          'read',
-        );
-        const afterRead = await overlay('y1');
-        assert.equal(afterRead.value, 'Room 12');
-        assert.equal(afterRead.source, 'refresh-read');
-        assert.equal(afterRead.observed_at.getTime(), readAt.getTime());
-        const laggedAt = new Date(Date.now() + 1000);
-        await upsert([device('y1', { annotatedLocation: 'old' })], laggedAt);
-        assert.equal((await deviceRow('y1')).annotated_location, 'Room 12');
-        assert.equal((await overlay('y1')).value, 'Room 12');
-        await upsert(
-          [device('y1', { annotatedLocation: 'Room 12' })],
-          new Date(Date.now() + 2000),
-        );
-        assert.equal((await deviceRow('y1')).annotated_location, 'Room 12');
-        assert.equal(await overlay('y1'), undefined);
-        assert.equal(
-          (await deviceRow('y1')).annotated_location_observed_at.getTime(),
-          readAt.getTime(),
-        );
-      },
-    );
-
-    // The fixture seeds the accepted Asset tag, its stamp, and its overlay with SQL. This case
-    // measures the list rule of cc.upsert_devices against that accepted write.
-    await check(
-      'an accepted Asset tag write keeps its tag, stamp, and overlay through a lagged list',
-      async () => {
-        const listed = new Date(Date.now() - 60 * 60 * 1000);
-        await upsert(
-          [
-            device('at1', { assetTag: 'HS-OLD-1' }),
-            device('at2', { assetTag: 'HS-OLD-2' }),
-          ],
-          listed,
-        );
-        const job = await makeJob({ devices: ['at1', 'at2'] });
-        const writtenAt = new Date();
-        for (const id of ['at1', 'at2']) {
-          await admin(
-            `UPDATE cc.devices SET asset_tag='PV-CART-07',asset_tag_observed_at=$2
-              WHERE customer_id=$1 AND device_id=$3`,
-            [customer, writtenAt, id],
-          );
-          await admin(
-            `INSERT INTO cc.device_write_overlays(customer_id,device_id,field,value,observed_at,source,job_id,expires_at)
-              VALUES($1,$3,'annotatedAssetId','PV-CART-07',$2::timestamptz,'write-response',$4,$2::timestamptz+interval '36 hours')`,
-            [customer, writtenAt, id, job.jobId],
-          );
-        }
-        for (const id of ['at1', 'at2']) {
-          const row = await assetRow(id);
-          assert.equal(row.asset_tag, 'PV-CART-07');
-          assert.equal(
-            row.asset_tag_observed_at.getTime(),
-            writtenAt.getTime(),
-            'The write stamps the Asset tag with its observation time.',
-          );
-          const written = await overlayOf(id, 'annotatedAssetId');
-          assert.equal(written.value, 'PV-CART-07');
-          assert.equal(written.source, 'write-response');
-          assert.equal(written.observed_at.getTime(), writtenAt.getTime());
-          assert.equal(
-            written.expires_at.getTime() - writtenAt.getTime(),
-            36 * 60 * 60 * 1000,
-          );
-        }
-        // A lagged list, stamped after the write, keeps the accepted tag and its overlay.
-        await upsert(
-          [
-            device('at1', { assetTag: 'HS-OLD-1' }),
-            device('at2', { assetTag: 'HS-OLD-2' }),
-          ],
-          new Date(writtenAt.getTime() + 1000),
-        );
-        for (const id of ['at1', 'at2']) {
-          const row = await assetRow(id);
-          assert.equal(row.asset_tag, 'PV-CART-07');
-          assert.equal(
-            row.asset_tag_observed_at.getTime(),
-            writtenAt.getTime(),
-          );
-          assert.equal(
-            (await overlayOf(id, 'annotatedAssetId')).value,
-            'PV-CART-07',
-          );
-        }
-        // A list of the accepted tag converges the overlay and keeps the value.
-        await upsert(
-          [
-            device('at1', { assetTag: 'PV-CART-07' }),
-            device('at2', { assetTag: 'PV-CART-07' }),
-          ],
-          new Date(writtenAt.getTime() + 2000),
-        );
-        for (const id of ['at1', 'at2']) {
-          assert.equal((await assetRow(id)).asset_tag, 'PV-CART-07');
-          assert.equal(await overlayOf(id, 'annotatedAssetId'), undefined);
-        }
-      },
-    );
-
-    // Section 5 of the addendum: the status field follows the same overlay and observation rules.
-    await check(
-      'a status list converges its overlay and leaves a different annotated-location overlay',
-      async () => {
-        const listed = new Date(Date.now() - 60 * 60 * 1000);
-        await upsert(
-          [device('st1', { annotatedLocation: 'Room 12', status: 'DISABLED' })],
-          listed,
-        );
-        const job = await makeJob({ devices: ['st1'] });
-        const writtenAt = new Date(Date.now() - 30 * 60 * 1000);
-        await admin(
-          `INSERT INTO cc.device_write_overlays(customer_id,device_id,field,value,observed_at,source,job_id,expires_at)
-          VALUES($1,'st1','annotatedLocation','Room 12',$2::timestamptz,'write-response',$3,$2::timestamptz+interval '36 hours'),
-            ($1,'st1','status','DISABLED',$2::timestamptz,'write-response',$3,$2::timestamptz+interval '36 hours')`,
-          [customer, writtenAt, job.jobId],
-        );
-        const laggedAt = new Date();
-        await upsert(
-          [device('st1', { annotatedLocation: 'old', status: 'DISABLED' })],
-          laggedAt,
-        );
-        assert.equal(
-          await overlayOf('st1', 'status'),
-          undefined,
-          'The matching status list converges the status overlay.',
-        );
-        assert.ok(
-          await overlayOf('st1', 'annotatedLocation'),
-          'The different annotated-location list keeps that overlay.',
-        );
-        assert.equal((await deviceRow('st1')).status, 'DISABLED');
-        await upsert(
-          [device('st1', { annotatedLocation: 'old', status: 'ACTIVE' })],
-          new Date(laggedAt.getTime() + 1000),
-        );
-        assert.equal(
-          (await deviceRow('st1')).status,
-          'ACTIVE',
-          'The next ACTIVE list reads ACTIVE again.',
-        );
-        assert.equal((await deviceRow('st1')).annotated_location, 'Room 12');
-      },
-    );
-
-    await check(
-      'a refresh read moves the live status overlay and its stamp',
-      async () => {
-        const listed = new Date(Date.now() - 60 * 60 * 1000);
-        await upsert([device('st2', { status: 'ACTIVE' })], listed);
-        const job = await makeJob({ devices: ['st2'] });
-        const writtenAt = new Date(Date.now() - 45 * 60 * 1000);
-        await admin(
-          `INSERT INTO cc.device_write_overlays(customer_id,device_id,field,value,observed_at,source,job_id,expires_at)
-          VALUES($1,'st2','status','DISABLED',$2::timestamptz,'write-response',$3,$2::timestamptz+interval '36 hours')`,
-          [customer, writtenAt, job.jobId],
-        );
-        const readAt = new Date();
-        await upsert([device('st2', { status: 'DISABLED' })], readAt, 'read');
-        const first = await overlayOf('st2', 'status');
-        assert.equal(first.value, 'DISABLED');
-        assert.equal(first.source, 'refresh-read');
-        assert.equal(first.observed_at.getTime(), readAt.getTime());
-        assert.equal((await deviceRow('st2')).status, 'DISABLED');
-        assert.equal(
-          (await deviceRow('st2')).status_observed_at.getTime(),
-          readAt.getTime(),
-        );
-        const nextRead = new Date(readAt.getTime() + 1000);
-        await upsert([device('st2', { status: 'ACTIVE' })], nextRead, 'read');
-        const second = await overlayOf('st2', 'status');
-        assert.equal(second.value, 'ACTIVE');
-        assert.equal(second.source, 'refresh-read');
-        assert.equal(second.observed_at.getTime(), nextRead.getTime());
-        assert.equal((await deviceRow('st2')).status, 'ACTIVE');
-      },
-    );
-
-    // Section 8, List lag row: each of the three fields keeps its value through a lagged list, an
-    // equal list deletes the overlay, and a path converges without case. This case measures the list
-    // rule of cc.upsert_devices alone, so the fixtures set the row and insert the overlay directly.
-    // The publish side of the same rule runs in the device write job flow.
-    await check(
-      'a lagged list keeps the annotated-user, notes, and organization-unit overlays',
-      async () => {
-        const old = {
-          annotatedUser: 'old@example.org',
-          notes: 'Old note',
-          orgUnitPath: '/School A',
-        };
-        const written = {
-          annotatedUser: 'new@example.org',
-          notes: 'New note',
-          orgUnitPath: '/School B',
-        };
-        await upsert(
-          [device('lu1', written)],
-          new Date(Date.now() - 60 * 60 * 1000),
-        );
-        const job = await makeJob({ devices: ['lu1'] });
-        const writtenAt = new Date();
-        for (const [field, value] of Object.entries(written))
-          await admin(
-            `INSERT INTO cc.device_write_overlays(customer_id,device_id,field,value,observed_at,source,job_id,expires_at)
-              VALUES($1,'lu1',$2,$3,$4::timestamptz,'write-response',$5,$4::timestamptz+interval '36 hours')`,
-            [customer, field, value, writtenAt, job.jobId],
-          );
-        await upsert([device('lu1', old)], new Date());
-        const row = await lagRow('lu1');
-        assert.equal(
-          row.annotated_user,
-          'new@example.org',
-          'The lagged list keeps the annotated-user value.',
-        );
-        assert.equal(
-          row.notes,
-          'New note',
-          'The lagged list keeps the notes value.',
-        );
-        assert.equal(
-          row.org_unit_path,
-          '/School B',
-          'The lagged list keeps the destination organization unit.',
-        );
-        assert.equal(
-          row.annotated_user_observed_at,
-          null,
-          'A list never sets the annotated-user stamp.',
-        );
-        assert.equal(
-          row.notes_observed_at,
-          null,
-          'A list never sets the notes stamp.',
-        );
-        assert.equal(
-          row.org_unit_path_observed_at,
-          null,
-          'A list never sets the organization-unit stamp.',
-        );
-        assert.ok(await overlayOf('lu1', 'annotatedUser'));
-        assert.ok(await overlayOf('lu1', 'notes'));
-        assert.ok(await overlayOf('lu1', 'orgUnitPath'));
-      },
-    );
-
-    await check(
-      'an equal list deletes each annotation overlay and keeps its value',
-      async () => {
-        const written = {
-          annotatedUser: 'new@example.org',
-          notes: 'New note',
-          orgUnitPath: '/School B',
-        };
-        await upsert(
-          [device('lu2', written)],
-          new Date(Date.now() - 60 * 60 * 1000),
-        );
-        const job = await makeJob({ devices: ['lu2'] });
-        const writtenAt = new Date();
-        for (const [field, value] of Object.entries(written))
-          await admin(
-            `INSERT INTO cc.device_write_overlays(customer_id,device_id,field,value,observed_at,source,job_id,expires_at)
-              VALUES($1,'lu2',$2,$3,$4::timestamptz,'write-response',$5,$4::timestamptz+interval '36 hours')`,
-            [customer, field, value, writtenAt, job.jobId],
-          );
-        await upsert([device('lu2', written)], new Date());
-        const row = await lagRow('lu2');
-        assert.equal(row.annotated_user, 'new@example.org');
-        assert.equal(row.notes, 'New note');
-        assert.equal(row.org_unit_path, '/School B');
-        assert.equal(await overlayOf('lu2', 'annotatedUser'), undefined);
-        assert.equal(await overlayOf('lu2', 'notes'), undefined);
-        assert.equal(await overlayOf('lu2', 'orgUnitPath'), undefined);
-        assert.equal(
-          row.annotated_user_observed_at,
-          null,
-          'The converging list sets no stamp.',
-        );
-        assert.equal(row.notes_observed_at, null);
-        assert.equal(row.org_unit_path_observed_at, null);
-        await upsert(
-          [
-            device('lu2', {
-              annotatedUser: 'later@example.org',
-              notes: 'Later note',
-              orgUnitPath: '/School C',
-            }),
-          ],
-          new Date(Date.now() + 1000),
-        );
-        const later = await lagRow('lu2');
-        assert.equal(
-          later.annotated_user,
-          'later@example.org',
-          'Without an overlay the next list sets the annotated user.',
-        );
-        assert.equal(later.notes, 'Later note');
-        assert.equal(later.org_unit_path, '/School C');
-      },
-    );
-
-    await check(
-      'a list of the destination path in other case converges the organization-unit overlay',
-      async () => {
-        await upsert(
-          [device('lu3', { orgUnitPath: '/School A' })],
-          new Date(Date.now() - 60 * 60 * 1000),
-        );
-        const job = await makeJob({ devices: ['lu3'] });
-        const writtenAt = new Date();
-        await admin(
-          `INSERT INTO cc.device_write_overlays(customer_id,device_id,field,value,observed_at,source,job_id,expires_at)
-            VALUES($1,'lu3','orgUnitPath','/School A',$2::timestamptz,'write-response',$3,$2::timestamptz+interval '36 hours')`,
-          [customer, writtenAt, job.jobId],
-        );
-        await upsert([device('lu3', { orgUnitPath: '/school a' })], new Date());
-        const row = await lagRow('lu3');
-        assert.equal(
-          row.org_unit_path,
-          '/School A',
-          'The converging list keeps Google casing of the written path.',
-        );
-        assert.equal(
-          await overlayOf('lu3', 'orgUnitPath'),
-          undefined,
-          'A path converges without case.',
-        );
-      },
-    );
-
-    await check(
-      'the overlay field check accepts the annotation fields and refuses an unknown one',
-      async () => {
-        const job = await makeJob({ devices: ['lu5'] });
-        for (const field of [
-          'annotatedUser',
-          'annotatedAssetId',
-          'notes',
-          'orgUnitPath',
-        ])
-          await admin(
-            `INSERT INTO cc.device_write_overlays(customer_id,device_id,field,value,observed_at,source,job_id,expires_at)
-              VALUES($1,'lu5',$2,'value',clock_timestamp(),'write-response',$3,clock_timestamp()+interval '36 hours')`,
-            [customer, field, job.jobId],
-          );
-        await rejects(
-          admin(
-            `INSERT INTO cc.device_write_overlays(customer_id,device_id,field,value,observed_at,source,job_id,expires_at)
-              VALUES($1,'lu5','serialNumber','value',clock_timestamp(),'write-response',$2,clock_timestamp()+interval '36 hours')`,
-            [customer, job.jobId],
-          ),
-          '23514',
-        );
       },
     );
 
@@ -1139,17 +685,11 @@ export async function qualifyDeviceWriteJobs({
       'a refresh read stamped before the write leaves the accepted value',
       async () => {
         await upsert([device('z1')], new Date(Date.now() - 60 * 60 * 1000));
-        const job = await makeJob({ devices: ['z1'] });
         const writtenAt = new Date();
         await admin(
           `UPDATE cc.devices SET annotated_location='Room 12',annotated_location_observed_at=$2
             WHERE customer_id=$1 AND device_id='z1'`,
           [customer, writtenAt],
-        );
-        await admin(
-          `INSERT INTO cc.device_write_overlays(customer_id,device_id,field,value,observed_at,source,job_id,expires_at)
-            VALUES($1,'z1','annotatedLocation','Room 12',$2::timestamptz,'write-response',$3,$2::timestamptz+interval '36 hours')`,
-          [customer, writtenAt, job.jobId],
         );
         const stamp = (
           await deviceRow('z1')
@@ -1162,7 +702,6 @@ export async function qualifyDeviceWriteJobs({
         const row = await deviceRow('z1');
         assert.equal(row.annotated_location, 'Room 12');
         assert.equal(row.annotated_location_observed_at.getTime(), stamp);
-        assert.equal((await overlay('z1')).source, 'write-response');
       },
     );
 
@@ -1352,15 +891,14 @@ export async function qualifyDeviceWriteJobs({
       },
     );
 
-    // Section 5.8: a lock-contended observation waits for the settlement and then sees its overlay.
+    // Section 5.8: a lock-contended observation waits for the settlement and then writes its value.
     await check(
-      'a list blocked behind a settlement keeps the accepted value and its overlay',
+      'a list blocked behind a settlement writes its observed value',
       async () => {
         await upsert(
           [device('n1', { annotatedLocation: 'Old' })],
           new Date(Date.now() - 60 * 60 * 1000),
         );
-        const job = await makeJob({ devices: ['n1'] });
         const settledAt = new Date();
         const writer = await connect('cc-migrator', 'cc-app');
         const lister = await connect('cc-app', 'cc-app');
@@ -1374,17 +912,12 @@ export async function qualifyDeviceWriteJobs({
               WHERE customer_id=$1 AND device_id='n1'`,
             [customer, settledAt],
           );
-          await writer.query(
-            `INSERT INTO cc.device_write_overlays(customer_id,device_id,field,value,observed_at,source,job_id,expires_at)
-              VALUES($1,'n1','annotatedLocation','Room 12',$2::timestamptz,'write-response',$3,$2::timestamptz+interval '36 hours')`,
-            [customer, settledAt, job.jobId],
-          );
           pending = lister.query(
             'SELECT cc.upsert_devices($1,$2,$3,$4) AS result',
             [
               customer,
               JSON.stringify([device('n1', { annotatedLocation: 'Old' })]),
-              new Date(),
+              new Date(settledAt.getTime() + 1000),
               'list',
             ],
           );
@@ -1396,8 +929,12 @@ export async function qualifyDeviceWriteJobs({
           );
           await writer.query('COMMIT');
           await pending;
-          assert.equal((await deviceRow('n1')).annotated_location, 'Room 12');
-          assert.equal((await overlay('n1')).value, 'Room 12');
+          const row = await deviceRow('n1');
+          assert.equal(row.annotated_location, 'Old');
+          assert.equal(
+            row.annotated_location_observed_at.getTime(),
+            settledAt.getTime(),
+          );
         } finally {
           await writer.query('ROLLBACK').catch(() => undefined);
           if (pending) await pending.catch(() => undefined);
@@ -1407,13 +944,12 @@ export async function qualifyDeviceWriteJobs({
     );
 
     await check(
-      'a read blocked behind a settlement applies its newer stamp to the row and the overlay',
+      'a read blocked behind a settlement applies its newer stamp to the row',
       async () => {
         await upsert(
           [device('n2', { annotatedLocation: 'Old' })],
           new Date(Date.now() - 60 * 60 * 1000),
         );
-        const job = await makeJob({ devices: ['n2'] });
         const settledAt = new Date();
         const readAt = new Date(settledAt.getTime() + 5000);
         const writer = await connect('cc-migrator', 'cc-app');
@@ -1427,11 +963,6 @@ export async function qualifyDeviceWriteJobs({
             `UPDATE cc.devices SET annotated_location='Room 12',annotated_location_observed_at=$2
               WHERE customer_id=$1 AND device_id='n2'`,
             [customer, settledAt],
-          );
-          await writer.query(
-            `INSERT INTO cc.device_write_overlays(customer_id,device_id,field,value,observed_at,source,job_id,expires_at)
-              VALUES($1,'n2','annotatedLocation','Room 12',$2::timestamptz,'write-response',$3,$2::timestamptz+interval '36 hours')`,
-            [customer, settledAt, job.jobId],
           );
           pending = readSession.query(
             'SELECT cc.upsert_devices($1,$2,$3,$4) AS result',
@@ -1456,10 +987,6 @@ export async function qualifyDeviceWriteJobs({
             row.annotated_location_observed_at.getTime(),
             readAt.getTime(),
           );
-          const written = await overlay('n2');
-          assert.equal(written.value, 'Room 9');
-          assert.equal(written.source, 'refresh-read');
-          assert.equal(written.observed_at.getTime(), readAt.getTime());
         } finally {
           await writer.query('ROLLBACK').catch(() => undefined);
           if (pending) await pending.catch(() => undefined);
@@ -1652,19 +1179,6 @@ export async function qualifyDeviceWriteJobs({
       },
     );
 
-    // Shared locks and probes for the retained checks.
-
-    const heldDevice = (deviceId) => [
-      'SELECT 1 FROM cc.devices WHERE customer_id=$1 AND device_id=$2 FOR UPDATE',
-      [customer, deviceId],
-    ];
-
-    const purgeSql = 'SELECT cc.purge_jobs($1,$2) AS result';
-
-    await ruleCheck('S2 the purge rejects a null customer', async () => {
-      await rejects(result(purgeSql, [null, 100]), '22023');
-    });
-
     const heldConnectionRow = () => [
       'SELECT 1 FROM cc.google_connection WHERE customer_id=$1 FOR UPDATE',
       [customer],
@@ -1673,10 +1187,7 @@ export async function qualifyDeviceWriteJobs({
     await ruleCheck(
       'S2 the claim revalidation helper is not executable by PUBLIC or the application role',
       async () => {
-        for (const signature of [
-          'cc.write_capable(uuid,text,text)',
-          'cc.device_update_stop_reason(text,uuid,integer,integer,text)',
-        ]) {
+        for (const signature of ['cc.write_capable(uuid,text,text)']) {
           const privileges = await adminRow(
             `SELECT count(p.oid)=1 AS present,
               bool_and(p.proacl IS NOT NULL AND NOT EXISTS(SELECT 1 FROM aclexplode(p.proacl) a
@@ -1828,97 +1339,6 @@ export async function qualifyDeviceWriteJobs({
       },
     );
 
-    // Retained rules that the removed family measured through the old write fixture. The purge lock
-    // order and the scope-column domain stay, so they run on a pipeline job instead.
-    await ruleCheck(
-      'S1 the purge locks the device row of an expired overlay before it deletes the overlay',
-      async () => {
-        await upsert([device('r2o-a')], new Date());
-        const job = await makeJob({ devices: ['r2o-a'] });
-        await admin(
-          `INSERT INTO cc.device_write_overlays(customer_id,device_id,field,value,observed_at,source,job_id,expires_at)
-            VALUES($1,'r2o-a','annotatedLocation','Room 12',clock_timestamp()-interval '40 hours','write-response',$2,
-              clock_timestamp()-interval '1 hour')`,
-          [customer, job.jobId],
-        );
-        const holder = await connect('cc-migrator', 'cc-app');
-        const purge = await connect('cc-app', 'cc-app');
-        try {
-          await holder.query('BEGIN');
-          await holder.query(...heldDevice('r2o-a'));
-          await purge.query("SET lock_timeout='300ms'");
-          const answer = await purge.query(purgeSql, [customer, 100]).then(
-            () => ({ accepted: true }),
-            (error) => ({ code: error.code }),
-          );
-          assert.equal(
-            answer.code,
-            '55P03',
-            'The purge must lock the device row before it deletes its overlay.',
-          );
-        } finally {
-          await holder.query('ROLLBACK').catch(() => undefined);
-          await Promise.allSettled([holder.end(), purge.end()]);
-        }
-        assert.ok(
-          await overlay('r2o-a'),
-          'The overlay stays while its device row is held.',
-        );
-        await result(purgeSql, [customer, 100]);
-        assert.equal(await overlay('r2o-a'), undefined);
-      },
-    );
-
-    await ruleCheck(
-      'B2c item 32 the scope columns hold their domain and the partial index exists',
-      async () => {
-        const job = await makeJob({ devices: ['b2c32-a'] });
-        assert.deepEqual(
-          await adminRow(
-            'SELECT scope_observations,scope_failure FROM cc.device_update_jobs WHERE job_id=$1',
-            [job.jobId],
-          ),
-          { scope_observations: 0, scope_failure: null },
-        );
-        await rejects(
-          migrator.query(
-            'UPDATE cc.device_update_jobs SET scope_observations=-1 WHERE job_id=$1',
-            [job.jobId],
-          ),
-          '23514',
-        );
-        await rejects(
-          migrator.query(
-            "UPDATE cc.device_update_jobs SET scope_observations=0,scope_failure='scope-mismatch' WHERE job_id=$1",
-            [job.jobId],
-          ),
-          '23514',
-        );
-        await rejects(
-          migrator.query(
-            'UPDATE cc.device_update_jobs SET scope_observations=1,scope_failure=NULL WHERE job_id=$1',
-            [job.jobId],
-          ),
-          '23514',
-        );
-        await rejects(
-          migrator.query(
-            "UPDATE cc.device_update_jobs SET scope_observations=0,scope_failure='permission-changed' WHERE job_id=$1",
-            [job.jobId],
-          ),
-          '23514',
-        );
-        const index = await adminRow(
-          `SELECT indexdef FROM pg_indexes WHERE schemaname='cc' AND tablename='device_update_jobs'
-            AND indexname='device_update_jobs_scope_observations'`,
-        );
-        assert.ok(index, 'The partial index exists.');
-        assert.match(index.indexdef, /WHERE \(scope_observations > 0\)/);
-      },
-    );
-
-    // Design section 7.2: every report with a scope code counts an observation, and the latest
-    // code wins while the first job failure stays.
     await ruleCheck(
       'a list never moves the stamp and a lost row takes the read value with its stamp',
       async () => {
@@ -1965,7 +1385,6 @@ export async function qualifyDeviceWriteJobs({
           afterReadBack.annotated_location_observed_at.getTime(),
           readAt.getTime(),
         );
-        assert.equal(await overlay('u1'), undefined);
       },
     );
 
@@ -1981,16 +1400,7 @@ export async function qualifyDeviceWriteJobs({
     );
     for (const id of principals)
       try {
-        // The preview names the job, and the detail row names the preview. Clear both links first.
-        await migrator.query(
-          'UPDATE cc.device_update_previews SET job_id=NULL WHERE created_by=$1',
-          [id],
-        );
         await migrator.query('DELETE FROM cc.jobs WHERE requested_by=$1', [id]);
-        await migrator.query(
-          'DELETE FROM cc.device_update_previews WHERE created_by=$1',
-          [id],
-        );
         await migrator.query(
           'DELETE FROM cc.application_grants WHERE principal_id=$1',
           [id],
@@ -2002,12 +1412,6 @@ export async function qualifyDeviceWriteJobs({
       } catch {
         /* A fixture row that another table still names stays. */
       }
-    await migrator
-      .query(
-        'DELETE FROM cc.device_write_overlays WHERE customer_id=$1 AND device_id IN (SELECT device_id FROM cc.devices WHERE customer_id=$1)',
-        [customer],
-      )
-      .catch(() => undefined);
     for (const id of artifacts)
       await migrator
         .query('DELETE FROM cc.artifacts WHERE id=$1', [id])

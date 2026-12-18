@@ -787,17 +787,13 @@ test('G13: a target without an eligible field is no item of the job', async () =
     devices: [{ d1: { notes: { before: null, requested: 'New note' } } }],
   });
   assert.equal(
-    database.calls.some((call) =>
-      call.text.includes('device_update_preview_targets'),
+    database.calls.every((call) =>
+      /cc\.(begin_device_preview_confirm|finish_device_preview_confirm|job_settings)\b|pg_advisory_xact_lock|FROM cc\.jobs/.test(
+        call.text,
+      ),
     ),
-    false,
+    true,
     'The eligible rows come from the preview target files.',
-  );
-  assert.equal(
-    database.calls.some((call) =>
-      call.text.includes('device_update_target_fields'),
-    ),
-    false,
   );
 });
 
@@ -892,16 +888,12 @@ test('a status action creates the deviceStatus job with the frozen action', asyn
     ],
   });
   assert.equal(
-    database.calls.some((call) =>
-      call.text.includes('cc.device_update_changes'),
+    database.calls.every((call) =>
+      /cc\.(begin_device_preview_confirm|finish_device_preview_confirm|job_settings)\b|pg_advisory_xact_lock|FROM cc\.jobs/.test(
+        call.text,
+      ),
     ),
-    false,
-  );
-  assert.equal(
-    database.calls.some((call) =>
-      call.text.includes('cc.device_update_target_fields'),
-    ),
-    false,
+    true,
   );
   const summaryValues = JSON.parse(
     database.calls.find((call) =>
@@ -1022,16 +1014,12 @@ test('a command action creates the deviceCommand job with the frozen action', as
   assert.deepEqual(input.options, { action: 'powerwash', roundSize: 100 });
   assert.deepEqual(input.data, { devices: [{ d1: {} }, { d2: {} }] });
   assert.equal(
-    database.calls.some((call) =>
-      call.text.includes('cc.device_update_changes'),
+    database.calls.every((call) =>
+      /cc\.(begin_device_preview_confirm|finish_device_preview_confirm|job_settings)\b|pg_advisory_xact_lock|FROM cc\.jobs/.test(
+        call.text,
+      ),
     ),
-    false,
-  );
-  assert.equal(
-    database.calls.some((call) =>
-      call.text.includes('cc.device_update_target_fields'),
-    ),
-    false,
+    true,
   );
 });
 

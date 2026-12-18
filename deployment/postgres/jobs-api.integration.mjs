@@ -133,17 +133,9 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
     csrfToken: 'a'.repeat(64),
   });
   const reset = async () => {
-    await migrator.query(
-      'DELETE FROM cc.device_write_overlays WHERE customer_id=$1',
-      [customer],
-    );
     await migrator.query('DELETE FROM cc.jobs WHERE customer_id=$1', [
       customer,
     ]);
-    await migrator.query(
-      'DELETE FROM cc.device_update_previews WHERE customer_id=$1',
-      [customer],
-    );
     await migrator.query(
       'DELETE FROM cc.job_activity_seen WHERE principal_id=ANY($1::uuid[])',
       [principals.length ? principals : [randomUUID()]],
@@ -231,7 +223,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         displaySequences[kind],
       )
     ).id;
-  /** One write job with its preview, detail row, and operations. */
+  /** One write job with its stored action. */
   const writeJob = async ({
     requestedBy,
     action = 'annotated-location',
@@ -240,7 +232,6 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
     unknown = 0,
     status = 'completed',
     createdAt = null,
-    reason = 'DEPROVISION_REASON_SAME_MODEL_REPLACEMENT',
   }) => {
     const commandActions = ['reboot', 'wipe-users', 'powerwash'];
     const kind =
@@ -249,20 +240,6 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         : commandActions.includes(action)
           ? 'device-command'
           : 'device-status';
-    const field = action === 'annotated-location' ? 'annotatedLocation' : null;
-    const mode = action === 'annotated-location' ? 'replace' : null;
-    const value =
-      action === 'annotated-location'
-        ? 'Room 12'
-        : action === 'disable'
-          ? 'DISABLED'
-          : action === 'reenable'
-            ? 'ACTIVE'
-            : action === 'deprovision'
-              ? 'DEPROVISIONED'
-              : null;
-    // Only a Deprovision preview carries a reason (D12).
-    const deprovisionReason = action === 'deprovision' ? reason : null;
     const job = await header({
       kind,
       requestedBy,
@@ -272,38 +249,8 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
       unknown,
       succeeded: operations - failed - unknown,
       createdAt,
+      action,
     });
-    const previewId = randomUUID();
-    const fieldRows = field === null ? [] : [{ field, mode, value }];
-    await admin(
-      `INSERT INTO cc.device_update_previews(preview_id,display_id,customer_id,created_by,permission_version,
-        generation,action,action_version,deprovision_reason,selected,eligible,unchanged,excluded,field_changes,
-        manifest_digest,expires_at)
-      VALUES($1,cc.job_display_id('PV',nextval('cc.preview_number_pv')),$2,$3,1,$4,$5,
-        CASE WHEN $5='annotated-location' THEN 2 ELSE 1 END,$8,$6,$6,0,0,$7,'digest',
-        clock_timestamp()+interval '1 hour')`,
-      [
-        previewId,
-        customer,
-        requestedBy,
-        generation,
-        action,
-        operations,
-        operations * fieldRows.length,
-        deprovisionReason,
-      ],
-    );
-    for (const row of fieldRows)
-      await admin(
-        'INSERT INTO cc.device_update_changes(preview_id,field,mode,value) VALUES($1,$2,$3,$4)',
-        [previewId, row.field, row.mode, row.value],
-      );
-    await admin(
-      `INSERT INTO cc.device_update_jobs(job_id,preview_id,action,confirmed_by,confirmer_permission_version,
-        delegated_subject)
-      VALUES($1,$2,$3,$4,1,'admin@example.org')`,
-      [job.job_id, previewId, action, requestedBy],
-    );
     return job;
   };
 
@@ -1043,13 +990,33 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
       async () => {
         await reset();
         const reason = 'DEPROVISION_REASON_SAME_MODEL_REPLACEMENT';
-        const job = await writeJob({
-          requestedBy: auditor,
+        const job = await header({
+          kind: 'device-status',
+          type: 'deviceStatus',
           action: 'deprovision',
-          reason,
+          requestedBy: auditor,
+          targetCount: 1,
+          status: 'completed',
         });
         assert.match(job.display_id, /^STS-/);
-        const detail = await jobs.detail(
+        const store = {
+          readJson: async (path) => {
+            if (path === `${job.job_id}/jobConfig.json`)
+              return {
+                options: { action: 'deprovision', deprovisionReason: reason },
+              };
+            throw new Error(`unexpected path ${path}`);
+          },
+        };
+        const detailJobs = new Jobs(
+          {
+            connection: {
+              query: (text, values) => runtime.query(text, values),
+            },
+          },
+          { store: async () => store },
+        );
+        const detail = await detailJobs.detail(
           auditorSession,
           customer,
           job.display_id,
@@ -1117,12 +1084,6 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           `INSERT INTO cc.import_plans(job_id,revision,state,changed_by,changed_at,apply_job_id)
           VALUES($1,2,'executed',$2,clock_timestamp(),$3)`,
           [plan.job_id, owner, importJob.job_id],
-        );
-        await admin(
-          `INSERT INTO cc.device_update_jobs(job_id,preview_id,action,confirmed_by,
-            confirmer_permission_version,delegated_subject,device_count)
-          VALUES($1,NULL,'import-changes',$2,1,'admin@example.org',12)`,
-          [importJob.job_id, owner],
         );
         const update = await writeJob({
           requestedBy: owner,

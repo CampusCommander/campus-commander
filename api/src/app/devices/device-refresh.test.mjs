@@ -21,7 +21,6 @@ const JOB_ID = '33333333-3333-4333-8333-333333333333';
 function fakes({
   added = (members) => members,
   startFails = false,
-  purgeFails = false,
   addFails = false,
   scopeFails = false,
 } = {}) {
@@ -49,8 +48,6 @@ function fakes({
   const store = async (sql, values) => {
     const name = /cc\.(\w+)/.exec(sql)[1];
     calls.push({ name, values });
-    if (name === 'purge_jobs' && purgeFails) throw new Error('store down');
-    if (name === 'purge_jobs') return 0;
     if (name === 'sync_job_targets' && scopeFails)
       throw new Error('store down');
     if (name === 'sync_job_targets')
@@ -77,12 +74,12 @@ test('stale IDs start one deviceSync job with the claimed IDs', async () => {
   assert.equal(jobId, JOB_ID);
   assert.deepEqual(
     calls.map((call) => call.name),
-    ['purge_jobs', 'addMembers', 'sync_job_targets', 'start'],
+    ['addMembers', 'sync_job_targets', 'start'],
   );
-  assert.equal(calls[1].key, 'cc:entity-inflight:device:C0123456');
-  assert.equal(calls[1].seconds, 120);
-  assert.equal(calls[2].values[3], 'device');
-  const input = calls[3].input;
+  assert.equal(calls[0].key, 'cc:entity-inflight:device:C0123456');
+  assert.equal(calls[0].seconds, 120);
+  assert.equal(calls[1].values[3], 'device');
+  const input = calls[2].input;
   assert.equal(input.type, 'deviceSync');
   assert.equal(input.targetCount, 250);
   assert.deepEqual(input.targetOrgUnitPaths, ['/Schools/A']);
@@ -94,7 +91,7 @@ test('overlapping stale queries dispatch each device once', async () => {
     added: (members) => members.filter((id) => id === 'd9'),
   });
   await refresh.dispatch(session, customer, ['d1', 'd9'], correlation);
-  assert.deepEqual(JSON.parse(calls[2].values[4]), ['d9']);
+  assert.deepEqual(JSON.parse(calls[1].values[4]), ['d9']);
 });
 
 test('nothing new means no job', async () => {
@@ -105,7 +102,7 @@ test('nothing new means no job', async () => {
   );
   assert.deepEqual(
     calls.map((call) => call.name),
-    ['purge_jobs', 'addMembers'],
+    ['addMembers'],
   );
 });
 
@@ -118,25 +115,6 @@ test('a failed flow start frees the IDs', async () => {
   assert.equal(calls.at(-1).name, 'removeMembers');
 });
 
-test('dispatch purges old jobs for the customer before it claims IDs', async () => {
-  const { calls, refresh } = fakes();
-  await refresh.dispatch(session, customer, ['d1'], correlation);
-  assert.equal(calls[0].name, 'purge_jobs');
-  assert.deepEqual(calls[0].values, [customer, 100]);
-});
-
-test('a purge failure does not stop the job', async () => {
-  const { calls, refresh } = fakes({ purgeFails: true });
-  assert.equal(
-    await refresh.dispatch(session, customer, ['d1'], correlation),
-    JOB_ID,
-  );
-  assert.deepEqual(
-    calls.map((call) => call.name),
-    ['purge_jobs', 'addMembers', 'sync_job_targets', 'start'],
-  );
-});
-
 test('an explicit request answers null when every ID is in flight', async () => {
   const { calls, refresh } = fakes({ added: () => [] });
   assert.equal(
@@ -145,7 +123,7 @@ test('an explicit request answers null when every ID is in flight', async () => 
   );
   assert.deepEqual(
     calls.map((call) => call.name),
-    ['purge_jobs', 'addMembers'],
+    ['addMembers'],
     'Every ID is claimed, so no job is created.',
   );
 });
@@ -158,9 +136,9 @@ test('an explicit request creates a job with the newly claimed IDs only', async 
     await refresh.request(session, customer, ['d1', 'd9'], correlation),
     JOB_ID,
   );
-  assert.deepEqual(JSON.parse(calls[2].values[4]), ['d9']);
-  assert.deepEqual(calls[3].input.data, { devices: [{ d9: {} }] });
-  assert.equal(calls[3].input.targetCount, 1);
+  assert.deepEqual(JSON.parse(calls[1].values[4]), ['d9']);
+  assert.deepEqual(calls[2].input.data, { devices: [{ d9: {} }] });
+  assert.equal(calls[2].input.targetCount, 1);
 });
 
 test('a flow start failure answers 503 and frees the claims', async () => {
@@ -189,7 +167,7 @@ test('a Redis failure answers 503 device-store-unavailable', async () => {
   });
   assert.deepEqual(
     calls.map((call) => call.name),
-    ['purge_jobs', 'addMembers'],
+    ['addMembers'],
   );
 });
 

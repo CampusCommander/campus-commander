@@ -319,14 +319,11 @@ function planStateOf(
 
 /**
  * The stored action of one job row (eng-lead ruling on open point 4). A new-model row holds the
- * write-once `cc.jobs.action` that `cc.create_job` writes, and it holds no detail row. An old row
- * keeps the detail source of its kind: `cc.device_update_jobs.action` for a write job, and the
- * category plan action. Every read statement projects the detail action as `detail_action`, so the
- * two sources never share one column name (review R1).
+ * write-once `cc.jobs.action` that `cc.create_job` writes, and it holds no detail row. Every row
+ * reads that column.
  */
 function storedActionOf(row: Record<string, unknown>): unknown {
-  const typed = row['type'] !== null && row['type'] !== undefined;
-  return typed ? row['action'] : (row['detail_action'] ?? row['action']);
+  return row['action'];
 }
 
 /**
@@ -1450,11 +1447,10 @@ export class Jobs {
           .map((action) => storedActions[action])
           .filter((action): action is string => action !== undefined);
         if (stored.length > 0)
-          // A typed row reads the stored action of `cc.jobs.action`; an old row keeps the detail
-          // row (review R1).
+          // Both models read the stored action of `cc.jobs.action`.
           where.push(
             `(j.kind NOT IN ('device-command','device-status') OR ` +
-              `(CASE WHEN j.type IS NOT NULL THEN j.action ELSE u.action END)=ANY(${add(stored)}::text[]))`,
+              `j.action=ANY(${add(stored)}::text[]))`,
           );
         // The three category actions share one kind. The stored action narrows each single action
         // of a typed row, and the plan row narrows an old row (review R1).
@@ -1508,7 +1504,6 @@ export class Jobs {
       await this.rows(
         `SELECT count(*)::int AS matching, clock_timestamp() AS observed_at
           FROM cc.jobs j ${countedJoin}
-          LEFT JOIN cc.device_update_jobs u ON u.job_id=j.job_id
           LEFT JOIN cc.user_schema_change_jobs sj ON sj.job_id=j.job_id
           LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
           WHERE ${countedQuery.where}`,
@@ -1517,7 +1512,7 @@ export class Jobs {
     )[0];
     const pageQuery = build(true);
     const rows = await this.rows(
-      `SELECT j.*, x.*, u.action AS detail_action, u.device_count, p.display_name AS requested_by_name,
+      `SELECT j.*, x.*, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name,
         xcb.display_name AS execution_cancel_requested_by_name,
         catp.action AS plan_action,
@@ -1528,7 +1523,6 @@ export class Jobs {
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
         LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
-        LEFT JOIN cc.device_update_jobs u ON u.job_id=j.job_id
         LEFT JOIN cc.user_schema_change_jobs sj ON sj.job_id=j.job_id
         LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
         LEFT JOIN cc.job_schedules sch ON sch.job_id=j.job_id
@@ -1783,32 +1777,20 @@ export class Jobs {
         `SELECT j.*, x.*, p.display_name AS requested_by_name,
           cb.display_name AS cancel_requested_by_name,
           xcb.display_name AS execution_cancel_requested_by_name,
-          u.confirmed_by, u.action AS detail_action, u.device_count, c.changes, pr.deprovision_reason,
           catp.action AS plan_action,
           COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
           catp.body AS plan_body,
           catp.changes AS plan_changes, catp.previous_display_name AS plan_previous_name,
-          catp.change_field_types AS plan_field_types,
-          cp.display_name AS confirmed_by_name, pr.display_id AS preview_display_id,
-          impj.display_id AS import_display_id
+          catp.change_field_types AS plan_field_types
         FROM cc.jobs j ${EXECUTION_JOIN_SQL}
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
         LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
-        LEFT JOIN cc.device_update_jobs u ON u.job_id=j.job_id
         LEFT JOIN cc.user_schema_change_jobs sj ON sj.job_id=j.job_id
         LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
-        LEFT JOIN cc.jobs impj ON impj.job_id=u.import_job_id
-        LEFT JOIN LATERAL (
-          SELECT jsonb_agg(
-            jsonb_strip_nulls(jsonb_build_object('field',ch.field,'mode',ch.mode,'value',ch.value))
-            ORDER BY array_position($5::text[],ch.field)) AS changes
-          FROM cc.device_update_changes ch WHERE ch.preview_id=u.preview_id) c ON true
-        LEFT JOIN cc.application_principals cp ON cp.id=u.confirmed_by
-        LEFT JOIN cc.device_update_previews pr ON pr.preview_id=u.preview_id
         WHERE j.customer_id=$3 AND j.display_id=$4
           AND cc.job_visible($1,$2,$3,j.requested_by)`,
-        [...this.actor(session), customerId, displayId, operationFieldOrder],
+        [...this.actor(session), customerId, displayId],
       )
     )[0];
     if (row !== undefined) {

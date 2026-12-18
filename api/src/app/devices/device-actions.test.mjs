@@ -979,12 +979,10 @@ test('Ruling 6: a stale status-excluded Re-enable target refreshes once after th
   );
   assert.equal(
     calls.some((call) =>
-      /create_device_update_preview|device_update_previews|device_update_preview_targets|device_update_changes|device_update_target_fields/.test(
-        call.text,
-      ),
+      /(?:INSERT\s+INTO|UPDATE\s+cc\.|DELETE\s+FROM)/i.test(call.text),
     ),
     false,
-    'No preview row or preview table is read or written.',
+    'No preview row is written to the database.',
   );
 });
 

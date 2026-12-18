@@ -213,7 +213,7 @@ const readDatabase = (rows, { matching = rows.length, steps = [] } = {}) =>
       [{ matching, observed_at: new Date('2026-11-18T12:10:00.000Z') }],
     ],
     ['ORDER BY j.created_at DESC', visibleRows(rows)],
-    ['LEFT JOIN cc.device_update_jobs u', visibleRows(rows)],
+    ['j.display_id=$4', visibleRows(rows)],
     // The step states of the latest executions of the page (slice 10a).
     ['FROM cc.job_execution_steps s', steps],
   ]);
@@ -467,7 +467,7 @@ test('the detail names the entity type of a user refresh', async () => {
   assert.equal(answer.status, 200);
   assert.equal(answer.body.entityType, 'user');
   assert.equal(answer.body.scope.deviceCount, 4);
-  const [header] = statements(db, 'LEFT JOIN cc.device_update_jobs u')[0];
+  const [header] = statements(db, 'j.display_id=$4')[0];
   assert.ok(header.includes('j.*'));
 });
 

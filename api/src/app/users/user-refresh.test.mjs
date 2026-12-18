@@ -20,7 +20,6 @@ function fakeStore(options = {}) {
   const calls = [];
   const store = async (sql, values) => {
     calls.push({ sql, values });
-    if (sql.includes('purge_jobs')) return 0;
     if (sql.includes('sync_job_targets')) {
       if (options.scopeFails) throw new Error('constraint');
       return { ids: JSON.parse(values[4]), paths: ['/Students'] };
