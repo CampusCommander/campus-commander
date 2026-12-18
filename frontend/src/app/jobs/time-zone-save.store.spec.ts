@@ -49,6 +49,7 @@ function setup(
     options.state === undefined ? zoneState() : options.state,
   );
   const refresh = vi.fn(async () => undefined);
+  const applyReceipt = vi.fn();
   const auth = {
     session,
     interrupted,
@@ -58,11 +59,18 @@ function setup(
     providers: [
       TimeZoneSaveStore,
       { provide: AuthStore, useValue: auth },
-      { provide: TimeZoneStore, useValue: { state, refresh } },
+      { provide: TimeZoneStore, useValue: { state, refresh, applyReceipt } },
     ],
   });
   const store = TestBed.inject(TimeZoneSaveStore);
-  return { store, request: auth.request, session, interrupted, refresh };
+  return {
+    store,
+    request: auth.request,
+    session,
+    interrupted,
+    refresh,
+    applyReceipt,
+  };
 }
 
 const receiptOf = (input: {
@@ -102,7 +110,7 @@ describe('TimeZoneSaveStore', () => {
           finish = resolve;
         }),
     );
-    const { store, refresh } = setup(held);
+    const { store, refresh, applyReceipt } = setup(held);
 
     const pending = store.save('America/Chicago');
     expect(store.pending()).not.toBeNull();
@@ -122,13 +130,18 @@ describe('TimeZoneSaveStore', () => {
     ).toEqual(input);
     expect(held).toHaveBeenCalledWith('/api/customer/time-zone', input);
 
-    finish(Response.json(receiptOf(input), { status: 201 }));
+    const receipt = receiptOf(input);
+    finish(Response.json(receipt, { status: 201 }));
     await expect(pending).resolves.toBe('saved');
     expect(store.pending()).toBeNull();
     expect(
       sessionStorage.getItem(`cc.customer-time-zone.pending.${principal}`),
     ).toBeNull();
     expect(store.error()).toBe('');
+    expect(applyReceipt).toHaveBeenCalledWith(receipt);
+    expect(applyReceipt.mock.invocationCallOrder[0]).toBeLessThan(
+      refresh.mock.invocationCallOrder[0],
+    );
     expect(refresh).toHaveBeenCalledTimes(1);
   });
 
@@ -284,7 +297,7 @@ describe('TimeZoneSaveStore', () => {
   });
 
   it('rejects a receipt that does not match the request', async () => {
-    const { store, refresh } = setup(async (_path, input) =>
+    const { store, refresh, applyReceipt } = setup(async (_path, input) =>
       Response.json(
         { ...receiptOf(input), timeZone: 'America/Denver' },
         { status: 201 },
@@ -297,6 +310,7 @@ describe('TimeZoneSaveStore', () => {
     expect(store.error()).toBe(
       'We have not received a save confirmation. Select Retry save to send the same request again.',
     );
+    expect(applyReceipt).not.toHaveBeenCalled();
     expect(refresh).not.toHaveBeenCalled();
   });
 

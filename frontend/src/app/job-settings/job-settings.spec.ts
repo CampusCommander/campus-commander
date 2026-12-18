@@ -1219,4 +1219,58 @@ describe('Job settings Sync schedules tab', () => {
     expect(page.element.textContent).toContain('Schedule state is stale');
     expect(page.button('Refresh')).not.toBeNull();
   });
+
+  it('shows no sync count until the list answers and keeps it after a failed refresh (R2)', async () => {
+    const state: { failList?: 'network' | 'server' | null } = {
+      failList: 'server',
+    };
+    const page = await mount({
+      grants: jobsReadGrants,
+      request: syncRequest(state),
+    });
+    await openSyncTab(page);
+    const footer = () =>
+      page.element
+        .querySelector('.sync-grid .footer-count')
+        ?.textContent?.trim();
+    expect(footer()).toBe('Sync schedules unavailable');
+    expect(page.element.querySelector('.sync-grid')?.textContent).not.toContain(
+      '0 sync schedules',
+    );
+
+    const store = page.fixture.debugElement.injector.get(SchedulesStore);
+    state.failList = null;
+    await store.refresh();
+    await page.flush();
+    expect(page.element.querySelectorAll('.sync-table tbody tr')).toHaveLength(
+      2,
+    );
+    expect(footer()).toBe('2 sync schedules');
+
+    state.failList = 'network';
+    await store.refresh();
+    await page.flush();
+    expect(page.element.querySelectorAll('.sync-table tbody tr')).toHaveLength(
+      2,
+    );
+    expect(footer()).toBe('2 sync schedules');
+    expect(page.element.textContent).toContain('Offline');
+  });
+
+  it('shows the unavailable sync count after an initial network failure (R2)', async () => {
+    const page = await mount({
+      grants: jobsReadGrants,
+      request: syncRequest({ failList: 'network' }),
+    });
+    await openSyncTab(page);
+    expect(
+      page.element
+        .querySelector('.sync-grid .footer-count')
+        ?.textContent?.trim(),
+    ).toBe('Sync schedules unavailable');
+    expect(page.element.querySelector('.sync-grid')?.textContent).not.toContain(
+      '0 sync schedules',
+    );
+    expect(page.element.textContent).toContain('Offline');
+  });
 });

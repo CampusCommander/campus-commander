@@ -143,8 +143,11 @@ export class JobSettingsPage implements OnDestroy, OnInit {
     ),
   );
   protected readonly syncFooter = computed(() => {
-    if (this.sync.loading() && !this.sync.page()) return 'Loading schedules';
-    return syncSchedulesFooter(this.sync.page()?.matching ?? 0);
+    const page = this.sync.page();
+    if (page) return syncSchedulesFooter(page.matching);
+    if (this.sync.loading()) return 'Loading schedules';
+    // An unavailable list has no observed count; never report it as zero (R2).
+    return 'Sync schedules unavailable';
   });
   protected readonly editOpen = signal(false);
   protected readonly editing = signal<JobSchedule | null>(null);

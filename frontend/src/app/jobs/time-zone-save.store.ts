@@ -16,7 +16,8 @@ export type TimeZoneSaveOutcome = 'saved' | 'ignored';
  * The Default time zone save of Customer settings. The pending record follows
  * `customer-settings.ts:77-95` and `:209-227`: one request ID, expected revision, and requested
  * zone per principal in sessionStorage. A lost answer keeps the record, and Retry save resends it
- * unchanged. A confirmed receipt clears the record and makes TimeZoneStore reread the setting.
+ * unchanged. A confirmed receipt clears the record, applies the confirmed setting to
+ * TimeZoneStore, and makes TimeZoneStore reread the setting.
  */
 @Injectable()
 export class TimeZoneSaveStore {
@@ -182,6 +183,7 @@ export class TimeZoneSaveStore {
     this.persistPending(null);
     this.conflictRevision.set(null);
     this.storageError.set('');
+    this.timeZones.applyReceipt(parsed.data);
     await this.timeZones.refresh();
   }
 }

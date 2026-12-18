@@ -173,6 +173,22 @@ const personOf = (persona: Persona) =>
             customerId,
           }),
           {
+            action: 'devices:read' as const,
+            scope: { kind: 'district' as const, customerId },
+          },
+          {
+            action: 'users:read' as const,
+            scope: { kind: 'district' as const, customerId },
+          },
+          {
+            action: 'jobs:read' as const,
+            scope: { kind: 'district' as const, customerId },
+          },
+          {
+            action: 'job-settings:read' as const,
+            scope: { kind: 'district' as const, customerId },
+          },
+          {
             action: 'platform-users:read' as const,
             scope: { kind: 'platform' as const },
           },
@@ -638,6 +654,28 @@ test.describe('default time zone in Customer settings', () => {
   }) => {
     await signIn(page, { persona: 'district-admin' });
     await openSettings(page);
+    // R3: the read-only comparison fixture shows the navigation depicted in PNG 10.
+    const labels = await page
+      .locator('nav[aria-label="Application navigation"] a[aria-label]')
+      .evaluateAll((links) =>
+        links.map((link) => link.getAttribute('aria-label') ?? ''),
+      );
+    expect(labels.filter((label) => label !== 'OrgUnit collections')).toEqual([
+      'Devices',
+      'Users',
+      'Fleet Status',
+      'Jobs',
+      'Google connection',
+      'Customer settings',
+      'Job settings',
+      'Your account',
+      'Diagnostics',
+      'Schools',
+      'Platform access',
+      'Platform invitations',
+      'Roles',
+      'Access assignments',
+    ]);
 
     const card = zoneCard(page);
     await expect(
@@ -897,6 +935,118 @@ test.describe('default time zone in Customer settings', () => {
       /\s\/api\/(job-schedules|jobs\/[^/]+\/schedule|schedules)/.test(line),
     );
     expect(scheduleRequests).toEqual([]);
+
+    await page.getByRole('link', { name: 'Devices', exact: true }).click();
+    await expect(
+      page.getByRole('heading', { name: 'Devices', exact: true }),
+    ).toBeVisible();
+    await page
+      .getByRole('button', { name: 'Bulk Actions', exact: true })
+      .click();
+    await page.getByRole('menuitem', { name: 'Update device' }).click();
+    const sheet = page.locator('app-device-update-sheet .bulk-sheet');
+    await expect(sheet).toHaveClass(/is-open/);
+    const field = sheet.locator('.field-block[data-field="annotatedLocation"]');
+    await field.getByRole('combobox').click();
+    await page
+      .getByRole('option', { name: 'Update · Replace the existing value' })
+      .click();
+    await field.getByLabel('New value').fill('North lab');
+    await sheet.getByRole('button', { name: 'Save and preview' }).click();
+    await expect(
+      sheet.getByRole('heading', { name: 'Review 6 device updates' }),
+    ).toBeVisible();
+    await sheet
+      .getByRole('button', { name: 'Continue to confirmation' })
+      .click();
+    await expect(
+      sheet.getByRole('heading', { name: 'Confirm 6 device updates' }),
+    ).toBeVisible();
+    const when = sheet.locator('app-when-to-run');
+    await when
+      .locator('mat-radio-button.option-card')
+      .filter({ hasText: 'Repeat on a schedule' })
+      .locator('input')
+      .check();
+    const form = when.locator('app-schedule-form');
+    await expect(form).toBeVisible();
+    await expect(form.getByRole('combobox', { name: 'Time zone' })).toHaveValue(
+      'Central Time',
+    );
+    await expect(
+      form.getByText('Chicago · organization default'),
+    ).toBeVisible();
+  });
+
+  test('keeps the confirmed default when an older refresh answer arrives last (R1)', async ({
+    page,
+  }) => {
+    const control = await signIn(page);
+    let releaseOlder: (() => void) | null = null;
+    let holdOlder = false;
+    await page.route('**/api/customer/time-zone', async (route) => {
+      if (route.request().method() !== 'GET' || !holdOlder) {
+        return route.fallback();
+      }
+      holdOlder = false;
+      const older = control.zone;
+      await new Promise<void>((resolve) => {
+        releaseOlder = resolve;
+      });
+      return route.fulfill({ status: 200, json: { timeZone: older } });
+    });
+    await openSettings(page);
+    await chooseZone(page, 'Central', 'America/Chicago');
+    let finishSave!: (answer: Answer) => void;
+    control.save = () =>
+      new Promise<Answer>((resolve) => {
+        finishSave = resolve;
+      });
+    await page.getByRole('button', { name: 'Save time zone' }).click();
+    await expect.poll(() => control.writes.length).toBe(1);
+
+    holdOlder = true;
+    await page.getByRole('button', { name: 'Refresh saved settings' }).click();
+    await expect.poll(() => releaseOlder !== null).toBe(true);
+
+    finishSave(commit(control, control.writes[0]));
+    await expect(page.locator('#settings-status')).toHaveText(
+      'Default time zone saved.',
+      { timeout: 3000 },
+    );
+    await expect(zoneCard(page)).toContainText(
+      'Saved time zone: Central Time — Chicago (America/Chicago, UTC−06:00).',
+    );
+    releaseOlder!();
+    await page.waitForTimeout(150);
+    await expect(zoneCard(page)).toContainText(
+      'Saved time zone: Central Time — Chicago (America/Chicago, UTC−06:00).',
+    );
+    await expect(zoneInput(page)).toHaveValue('Central Time');
+  });
+
+  test('keeps the confirmed default for new schedule forms when the reread fails (R1)', async ({
+    page,
+  }) => {
+    const control = await signIn(page);
+    await openSettings(page);
+    await chooseZone(page, 'Central', 'America/Chicago');
+    control.zoneRead = () => ({
+      status: 503,
+      json: { error: 'time-zone-store-unavailable' },
+    });
+    await page.getByRole('button', { name: 'Save time zone' }).click();
+
+    await expect(page.locator('#settings-status')).toHaveText(
+      'Default time zone saved.',
+    );
+    await expect(zoneCard(page)).toContainText(
+      'Saved time zone: Central Time — Chicago (America/Chicago, UTC−06:00).',
+    );
+    await expect(zoneCard(page)).toContainText(
+      'The saved default time zone could not be refreshed. Check your connection and access, then refresh.',
+    );
+    expect(control.zoneReads).toBe(2);
 
     await page.getByRole('link', { name: 'Devices', exact: true }).click();
     await expect(
@@ -1211,5 +1361,36 @@ test.describe('sync schedules tab in Job settings', () => {
       'Schedule state is unavailable.',
     );
     await expect(page.locator('.sync-table tbody tr')).toHaveCount(0);
+    await expect(page.locator('.sync-grid .footer-count')).toHaveText(
+      'Sync schedules unavailable',
+    );
+    await expect(page.locator('.sync-grid')).not.toContainText(
+      '0 sync schedules',
+    );
+
+    control.listAnswer = null;
+    await page.reload();
+    await expect(page.locator('.sync-table tbody tr')).toHaveCount(2);
+    await expect(page.locator('.sync-grid .footer-count')).toHaveText(
+      '2 sync schedules',
+    );
+    control.listAnswer = () => ({
+      status: 503,
+      json: { error: 'unavailable' },
+    });
+    const streams = await installLiveStreams(page);
+    await streams.waitForOpen('/api/events');
+    await streams.send('/api/events', 'job-changed', {
+      type: 'job-changed',
+      jobId: '44444444-4444-4444-8444-444444444441',
+      displayId: 'REF-231',
+      revision: 9999999999999,
+      requestedBy: reservedPerson.id,
+    });
+    await expect(page.getByText('Schedule state is stale')).toBeVisible();
+    await expect(page.locator('.sync-table tbody tr')).toHaveCount(2);
+    await expect(page.locator('.sync-grid .footer-count')).toHaveText(
+      '2 sync schedules',
+    );
   });
 });

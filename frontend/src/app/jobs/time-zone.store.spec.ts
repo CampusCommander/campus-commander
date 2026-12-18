@@ -165,6 +165,68 @@ describe('TimeZoneStore', () => {
     expect(store.failed()).toBe(false);
   });
 
+  it('keeps the confirmed default when an older in-flight read answers after the receipt', async () => {
+    const answers: ((response: Response) => void)[] = [];
+    const { store, request } = setup(
+      () =>
+        new Promise<Response>((resolve) => {
+          answers.push(resolve);
+        }),
+    );
+    const receipt = {
+      requestId: '11111111-1111-4111-8111-111111111111',
+      customerId: 'C0123456',
+      revision: 2,
+      timeZone: 'America/Chicago',
+      savedAt: '2026-12-13T15:00:00.000Z',
+    };
+
+    const older = store.refresh();
+    expect(request).toHaveBeenCalledTimes(1);
+    store.applyReceipt(receipt);
+    expect(store.defaultZone()).toBe('America/Chicago');
+    expect(store.isDefault()).toBe(false);
+    expect(store.state()?.revision).toBe(2);
+    expect(store.state()?.lastRequestId).toBe(receipt.requestId);
+
+    const reread = store.refresh();
+    expect(request).toHaveBeenCalledTimes(2);
+    answers[1](Response.json(zone('America/Chicago', false, 2)));
+    await reread;
+    answers[0](Response.json(zone('America/New_York', true, 1)));
+    await older;
+
+    expect(store.defaultZone()).toBe('America/Chicago');
+    expect(store.state()?.revision).toBe(2);
+    expect(store.loading()).toBe(false);
+  });
+
+  it('keeps the confirmed default when the post-save reread fails', async () => {
+    const { store, request } = setup(
+      vi
+        .fn()
+        .mockResolvedValueOnce(Response.json(zone('America/New_York', true, 0)))
+        .mockResolvedValueOnce(new Response(null, { status: 503 })),
+    );
+
+    await store.ensureLoaded();
+    expect(store.defaultZone()).toBe('America/New_York');
+    store.applyReceipt({
+      requestId: '11111111-1111-4111-8111-111111111111',
+      customerId: 'C0123456',
+      revision: 2,
+      timeZone: 'America/Chicago',
+      savedAt: '2026-12-13T15:00:00.000Z',
+    });
+    await store.refresh();
+
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(store.failed()).toBe(true);
+    expect(store.defaultZone()).toBe('America/Chicago');
+    expect(store.isDefault()).toBe(false);
+    expect(store.state()?.revision).toBe(2);
+  });
+
   it('retries a failed read on refresh while ensureLoaded keeps its first answer', async () => {
     const { store, request } = setup(
       vi
