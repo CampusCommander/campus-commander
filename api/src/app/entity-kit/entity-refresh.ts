@@ -4,8 +4,8 @@
  * `userSync`, and the owner-approved job execution pattern).
  *
  * The class takes the descriptor first, as every kit class does (section 4). The descriptor
- * supplies the entity type, the two 503 reasons, and the logger context, so this module names no
- * entity value. The IDs arrive already scoped from their source, so the methods take no scope (N6).
+ * supplies the entity type and the two 503 reasons, so this module names no entity value. The
+ * IDs arrive already scoped from their source, so the methods take no scope (N6).
  */
 import { HttpException, ServiceUnavailableException } from '@nestjs/common';
 import {
@@ -15,7 +15,6 @@ import {
 } from '@campus/application-contracts';
 import { z } from 'zod';
 import type { CacheService } from '../cache/cache.service';
-import { logSwallowedError } from '../error-log';
 import type { JobStart } from '../jobs/job-start';
 
 /** The entity parts that a refresh request reads. */
@@ -23,8 +22,6 @@ export interface EntityRefreshDescriptor {
   readonly type: 'device' | 'user';
   /** The 503 reason of a store failure. */
   readonly storeUnavailable: string;
-  /** The logger context of a swallowed purge failure. */
-  readonly refreshLog: string;
 }
 
 /** The job type and the data key of each entity type (design 7.2). */
@@ -81,14 +78,6 @@ export class EntityRefresh {
       throw new ServiceUnavailableException({
         reason: this.descriptor.storeUnavailable,
       });
-    // Reaping old files and overlays is housekeeping. A store fault here must not block the
-    // refresh.
-    await this.store('SELECT cc.purge_jobs($1,$2) AS result', [
-      customerId,
-      100,
-    ]).catch((failure: unknown) =>
-      logSwallowedError(this.descriptor.refreshLog, failure, correlationId),
-    );
     const key = inflightKey(this.descriptor.type, customerId);
     let fresh: string[];
     try {

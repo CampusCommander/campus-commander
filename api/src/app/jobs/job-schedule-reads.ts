@@ -41,9 +41,7 @@ const scheduleFields = `s.schedule_id, s.frequency, s.weekdays, s.week_interval,
   cb.id AS changed_by_id, cb.display_name AS changed_by_name,
   pb.id AS paused_by_id, pb.display_name AS paused_by_name,
   j.display_id AS job_display_id, j.kind AS job_kind, j.type AS job_type,
-  j.action AS job_action, u.action AS job_detail_action,
-  j.entity_type AS job_entity_type, j.target_count AS job_target_count,
-  u.device_count AS job_device_count,
+  j.action AS job_action, j.entity_type AS job_entity_type, j.target_count AS job_target_count,
   to_char(k.due_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS last_skip_due_at,
   k.reason AS last_skip_reason,
   e.number AS last_run_number, e.status AS last_run_status,
@@ -54,7 +52,6 @@ const scheduleFields = `s.schedule_id, s.frequency, s.weekdays, s.week_interval,
 const scheduleJoins = `LEFT JOIN cc.application_principals c ON c.id=s.created_by
   LEFT JOIN cc.application_principals cb ON cb.id=s.changed_by
   LEFT JOIN cc.application_principals pb ON pb.id=s.paused_by
-  LEFT JOIN cc.device_update_jobs u ON u.job_id=j.job_id
   LEFT JOIN LATERAL (
     SELECT k.due_at, k.reason FROM cc.job_schedule_skips k
     WHERE k.schedule_id=s.schedule_id
@@ -235,14 +232,12 @@ export class JobScheduleReads {
           kind: row['job_kind'],
           type: row['job_type'],
           action: row['job_action'],
-          detail_action: row['job_detail_action'],
         }),
         entityType: row['job_entity_type'],
         targetCount: deviceCountOf({
           kind: row['job_kind'],
           type: row['job_type'],
           target_count: row['job_target_count'],
-          device_count: row['job_device_count'],
         }),
       },
       createdBy: personOf(row['created_by_id'], row['created_by_name']),

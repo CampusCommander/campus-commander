@@ -89,7 +89,7 @@ export class JobDetailReads {
       )
     )[0];
     const running = await this.rows(
-      `SELECT j.*, x.*, u.action AS detail_action, u.device_count, p.display_name AS requested_by_name,
+      `SELECT j.*, x.*, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name,
         xcb.display_name AS execution_cancel_requested_by_name,
         catp.action AS plan_action,
@@ -98,7 +98,6 @@ export class JobDetailReads {
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
         LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
-        LEFT JOIN cc.device_update_jobs u ON u.job_id=j.job_id
         LEFT JOIN cc.user_schema_change_jobs sj ON sj.job_id=j.job_id
         LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
         WHERE ${visible} AND ${runningRule}
@@ -113,7 +112,7 @@ export class JobDetailReads {
       )
     )[0];
     const waiting = await this.rows(
-      `SELECT j.*, x.*, u.action AS detail_action, u.device_count, p.display_name AS requested_by_name,
+      `SELECT j.*, x.*, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name,
         xcb.display_name AS execution_cancel_requested_by_name,
         catp.action AS plan_action,
@@ -122,7 +121,6 @@ export class JobDetailReads {
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
         LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
-        LEFT JOIN cc.device_update_jobs u ON u.job_id=j.job_id
         LEFT JOIN cc.user_schema_change_jobs sj ON sj.job_id=j.job_id
         LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
         WHERE ${visible} AND ${waitingRule}
@@ -141,7 +139,7 @@ export class JobDetailReads {
       )
     )[0];
     const recent = await this.rows(
-      `SELECT j.*, x.*, u.action AS detail_action, u.device_count, p.display_name AS requested_by_name,
+      `SELECT j.*, x.*, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name,
         xcb.display_name AS execution_cancel_requested_by_name,
         catp.action AS plan_action,
@@ -150,7 +148,6 @@ export class JobDetailReads {
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
         LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
-        LEFT JOIN cc.device_update_jobs u ON u.job_id=j.job_id
         LEFT JOIN cc.user_schema_change_jobs sj ON sj.job_id=j.job_id
         LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
         WHERE ${visible} AND ${finished} IS NOT NULL
