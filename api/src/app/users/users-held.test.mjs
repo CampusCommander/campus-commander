@@ -226,7 +226,7 @@ async function setup() {
     async start(input) {
       this.calls.push(input);
       return {
-        jobId: 'job-refresh',
+        jobId: '11111111-1111-4111-8111-111111111111',
         displayId: 'REF-001',
         kestraExecutionId: 'flow-refresh',
       };
