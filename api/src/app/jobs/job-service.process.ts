@@ -14,7 +14,7 @@ export class JobServiceProcess
   implements OnApplicationBootstrap, OnApplicationShutdown
 {
   readonly jobs: JobService;
-  private relayer?: ReturnType<typeof setInterval>;
+  private relayer?: ReturnType<typeof setTimeout>;
 
   constructor(jobs: JobService) {
     this.jobs = jobs;

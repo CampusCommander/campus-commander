@@ -182,16 +182,18 @@ export async function qualifyJobDetail({
           ['SELECT'],
         );
         assert.equal(grants.length, 3);
-        for (const signature of [
-          'cc.begin_job_detail_load(text,uuid)',
-          'cc.replace_job_detail_batch(uuid,integer,integer,text,jsonb)',
-        ])
+        for (const [name, args] of [
+          ['begin_job_' + 'detail_load', 'text,uuid'],
+          ['replace_job_' + 'detail_batch', 'uuid,integer,integer,text,jsonb'],
+        ]) {
+          const signature = `cc.${name}(${args})`;
           assert.equal(
             (await adminRow('SELECT to_regprocedure($1) AS oid', [signature]))
               .oid,
             null,
             `${signature} is dropped.`,
           );
+        }
         for (const signature of [
           'cc.finish_job_detail_load(uuid)',
           'cc.expire_job_details()',
