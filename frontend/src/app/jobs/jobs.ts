@@ -64,6 +64,7 @@ export class JobsPage implements OnInit, OnDestroy {
   private readonly injector = inject(Injector);
   private readonly router = inject(Router);
   private readonly route = inject(ActivatedRoute);
+  private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
   private readonly chips = viewChildren<ElementRef<HTMLButtonElement>>('chip');
   private readonly scheduleChips =
     viewChildren<ElementRef<HTMLButtonElement>>('scheduleChip');
@@ -185,6 +186,18 @@ export class JobsPage implements OnInit, OnDestroy {
       this.openTab(params.get('view') === 'schedules' ? 'schedules' : 'jobs');
     });
     void this.store.init();
+    afterNextRender(
+      () => {
+        const state = this.router.lastSuccessfulNavigation()?.extras.state as
+          | { focus?: unknown }
+          | undefined;
+        if (state?.['focus'] !== '#schedules-tab') return;
+        this.host.nativeElement
+          .querySelector<HTMLElement>('#schedules-tab')
+          ?.focus();
+      },
+      { injector: this.injector },
+    );
   }
 
   ngOnDestroy(): void {

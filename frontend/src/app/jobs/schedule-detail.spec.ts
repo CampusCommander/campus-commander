@@ -533,6 +533,7 @@ describe('ScheduleDetailPage', () => {
     settle(fixture);
     expect(navigate).toHaveBeenCalledWith(['/jobs'], {
       queryParams: { view: 'schedules' },
+      state: { focus: '#schedules-tab' },
     });
     expect(element().querySelector('[role="alertdialog"]')).toBeNull();
   });
