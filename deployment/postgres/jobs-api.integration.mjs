@@ -2657,6 +2657,295 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         await admin('DELETE FROM cc.jobs WHERE job_id=$1', [job.jobId]);
       },
     );
+
+    await check(
+      'an audit:read principal at platform scope sees the job of another person and cc.audit_reader returns the connection',
+      async () => {
+        const owner = await principal(`audit-owner-${randomUUID()}`, [
+          ['jobs:read', district()],
+        ]);
+        const auditor = await principal(`audit-reader-${randomUUID()}`, [
+          ['audit:read', { kind: 'platform' }],
+        ]);
+        const job = await header({ requestedBy: owner, status: 'queued' });
+        try {
+          const catalog = await admin(
+            "SELECT scope_kinds FROM cc.application_actions WHERE action='audit:read'",
+          );
+          assert.deepEqual(catalog[0]?.scope_kinds, ['platform']);
+          const visible = await statement(
+            'SELECT cc.job_visible($1,$2,$3,$4) AS visible',
+            [auditor, 1, customer, owner],
+          );
+          assert.equal(visible[0].visible, true);
+          const connection = await statement(
+            'SELECT (cc.audit_reader($1,$2)).customer_id AS customer',
+            [auditor, 1],
+          );
+          assert.equal(connection[0].customer, customer);
+          // The Audit gate is SECURITY DEFINER with EXECUTE for the runtime role alone.
+          const gate = await adminRow(
+            `SELECT p.prosecdef,
+                has_function_privilege('cc-app', p.oid, 'EXECUTE') AS runtime,
+                has_function_privilege('public', p.oid, 'EXECUTE') AS open,
+                has_function_privilege('cc-kestra', p.oid, 'EXECUTE') AS kestra
+               FROM pg_proc p
+               WHERE p.oid=to_regprocedure('cc.audit_reader(uuid,integer)')`,
+          );
+          assert.deepEqual(gate, {
+            prosecdef: true,
+            runtime: true,
+            open: false,
+            kestra: false,
+          });
+        } finally {
+          await admin('DELETE FROM cc.jobs WHERE job_id=$1', [job.jobId]);
+        }
+      },
+    );
+
+    await check(
+      'a disabled or stale audit reader sees no job and cc.audit_reader refuses with 42501',
+      async () => {
+        const owner = await principal(`audit-owner-${randomUUID()}`, []);
+        const auditor = await principal(`audit-stale-${randomUUID()}`, [
+          ['audit:read', { kind: 'platform' }],
+        ]);
+        const job = await header({ requestedBy: owner, status: 'queued' });
+        try {
+          // A stale permission version sees nothing.
+          await admin(
+            'UPDATE cc.application_principals SET permission_version=2 WHERE id=$1',
+            [auditor],
+          );
+          assert.equal(
+            (
+              await statement('SELECT cc.job_visible($1,$2,$3,$4) AS visible', [
+                auditor,
+                1,
+                customer,
+                owner,
+              ])
+            )[0].visible,
+            false,
+          );
+          await rejects(
+            statement('SELECT cc.audit_reader($1,$2) AS connection', [
+              auditor,
+              1,
+            ]),
+            '42501',
+          );
+          // The same principal at its current version sees the job.
+          assert.equal(
+            (
+              await statement('SELECT cc.job_visible($1,$2,$3,$4) AS visible', [
+                auditor,
+                2,
+                customer,
+                owner,
+              ])
+            )[0].visible,
+            true,
+          );
+          // A disabled principal sees nothing at its current version either.
+          await admin(
+            'UPDATE cc.application_principals SET enabled=false WHERE id=$1',
+            [auditor],
+          );
+          assert.equal(
+            (
+              await statement('SELECT cc.job_visible($1,$2,$3,$4) AS visible', [
+                auditor,
+                2,
+                customer,
+                owner,
+              ])
+            )[0].visible,
+            false,
+          );
+          await assert.rejects(
+            statement('SELECT cc.audit_reader($1,$2) AS connection', [
+              auditor,
+              2,
+            ]),
+            (error) =>
+              error.code === '42501' &&
+              error.message === 'Audit read authority is required.',
+          );
+        } finally {
+          await admin('DELETE FROM cc.jobs WHERE job_id=$1', [job.jobId]);
+        }
+      },
+    );
+
+    await check(
+      'a principal without audit:read keeps the visibility and cc.audit_reader answers as today',
+      async () => {
+        const owner = await principal(`audit-owner-${randomUUID()}`, []);
+        const other = await principal(`audit-none-${randomUUID()}`, [
+          ['devices:read', district()],
+          ['users:read', district()],
+        ]);
+        const job = await header({ requestedBy: owner, status: 'queued' });
+        try {
+          assert.equal(
+            (
+              await statement('SELECT cc.job_visible($1,$2,$3,$4) AS visible', [
+                other,
+                1,
+                customer,
+                owner,
+              ])
+            )[0].visible,
+            false,
+          );
+          await assert.rejects(
+            statement('SELECT cc.audit_reader($1,$2) AS connection', [
+              other,
+              1,
+            ]),
+            (error) =>
+              error.code === '42501' &&
+              error.message === 'Audit read authority is required.',
+          );
+          // The requester still sees its own job without audit:read.
+          assert.equal(
+            (
+              await statement('SELECT cc.job_visible($1,$2,$3,$4) AS visible', [
+                owner,
+                1,
+                customer,
+                owner,
+              ])
+            )[0].visible,
+            true,
+          );
+        } finally {
+          await admin('DELETE FROM cc.jobs WHERE job_id=$1', [job.jobId]);
+        }
+      },
+    );
+
+    await check(
+      'the grant trigger refuses a district or school grant of audit:read',
+      async () => {
+        const target = await principal(`audit-grant-${randomUUID()}`, []);
+        for (const scope of [
+          { kind: 'district', customerId: customer },
+          { kind: 'school', customerId: customer, schoolId: randomUUID() },
+        ])
+          await assert.rejects(
+            admin(
+              'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
+              [target, 'audit:read', JSON.stringify(scope)],
+            ),
+            (error) =>
+              /The action does not support this resource scope\./.test(
+                error.message,
+              ),
+          );
+        await admin(
+          'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
+          [target, 'audit:read', JSON.stringify({ kind: 'platform' })],
+        );
+        const stored = await admin(
+          "SELECT scope->>'kind' AS kind FROM cc.application_grants WHERE principal_id=$1 AND action='audit:read'",
+          [target],
+        );
+        assert.deepEqual(stored, [{ kind: 'platform' }]);
+      },
+    );
+
+    await check(
+      'audit:read is no asset action and an Asset Super Admin assignment does not see the job',
+      async () => {
+        const superAdmin = await principal(`audit-super-${randomUUID()}`, []);
+        const owner = await principal(`audit-owner-${randomUUID()}`, [
+          ['jobs:read', district()],
+        ]);
+        const job = await header({ requestedBy: owner, status: 'queued' });
+        try {
+          await admin(
+            `INSERT INTO cc.access_assignments(assignment_id,principal_id,role_id,collection_id)
+             VALUES($1,$2,'00000000-0000-4000-8000-000000000002',NULL)`,
+            [randomUUID(), superAdmin],
+          );
+          await assert.rejects(
+            statement('SELECT cc.asset_coverage($1,$2,$3) AS coverage', [
+              superAdmin,
+              1,
+              'audit:read',
+            ]),
+            (error) =>
+              error.code === '22023' &&
+              error.message === 'The action is not an asset action.',
+          );
+          // The assignment covers every asset action, so the refusal is the audit row alone.
+          assert.equal(
+            (
+              await statement(
+                'SELECT cc.asset_coverage($1,$2,$3) AS coverage',
+                [superAdmin, 1, 'jobs:read'],
+              )
+            )[0].coverage,
+            'all',
+          );
+          assert.equal(
+            (
+              await statement('SELECT cc.job_visible($1,$2,$3,$4) AS visible', [
+                superAdmin,
+                1,
+                customer,
+                owner,
+              ])
+            )[0].visible,
+            false,
+          );
+        } finally {
+          await admin('DELETE FROM cc.jobs WHERE job_id=$1', [job.jobId]);
+          await admin(
+            'DELETE FROM cc.access_assignments WHERE principal_id=$1',
+            [superAdmin],
+          );
+        }
+      },
+    );
+
+    await check(
+      'cc.full_platform_administrator requires audit:read at platform scope',
+      async () => {
+        const complete = await principal(`audit-full-${randomUUID()}`, []);
+        await admin(
+          `INSERT INTO cc.application_grants(principal_id,action,scope)
+           SELECT $1,action,'{"kind":"platform"}'::jsonb FROM cc.application_actions`,
+          [complete],
+        );
+        const missing = await principal(`audit-missing-${randomUUID()}`, []);
+        await admin(
+          `INSERT INTO cc.application_grants(principal_id,action,scope)
+           SELECT $1,action,'{"kind":"platform"}'::jsonb FROM cc.application_actions
+           WHERE action<>'audit:read'`,
+          [missing],
+        );
+        assert.equal(
+          (
+            await admin('SELECT cc.full_platform_administrator($1) AS full', [
+              complete,
+            ])
+          )[0].full,
+          true,
+        );
+        assert.equal(
+          (
+            await admin('SELECT cc.full_platform_administrator($1) AS full', [
+              missing,
+            ])
+          )[0].full,
+          false,
+        );
+      },
+    );
   } finally {
     await stopStreams().catch(() => undefined);
     await migrator

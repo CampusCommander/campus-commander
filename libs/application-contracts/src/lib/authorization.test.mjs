@@ -445,3 +445,62 @@ test('job settings actions take platform and district scopes, and only the platf
   assert.equal(isAuthorized(reader, 'jobs:read', district), false);
   assert.equal(isAuthorized(reader, 'job-settings:manage', district), false);
 });
+
+test('audit:read takes the platform scope only and only the platform administrator preset holds it', () => {
+  assert.ok(
+    actionSchema.options.includes('audit:read'),
+    'audit:read is a declared action',
+  );
+  assert.equal(
+    actionSchema.options.indexOf('audit:read'),
+    actionSchema.options.indexOf('security-events:read') + 1,
+    'audit:read sits directly after security-events:read.',
+  );
+  assert.deepEqual(actionScopeKinds['audit:read'], ['platform']);
+  assert.equal(
+    grantSchema.safeParse({ action: 'audit:read', scope: platform }).success,
+    true,
+  );
+  for (const scope of [district, school])
+    assert.equal(
+      grantSchema.safeParse({ action: 'audit:read', scope }).success,
+      false,
+      `audit:read refuses the ${scope.kind} scope`,
+    );
+  // A district resource check of the platform-only action answers false.
+  assert.equal(
+    isAuthorized(
+      [{ action: 'audit:read', scope: platform }],
+      'audit:read',
+      district,
+    ),
+    false,
+  );
+  // The platform administrator preset holds it through actionSchema.options.
+  assert.equal(
+    isAuthorized(
+      grantsForPreset('platform-administrator', platform),
+      'audit:read',
+      platform,
+    ),
+    true,
+  );
+  for (const [preset, scope] of [
+    ['district-administrator', district],
+    ['school-administrator', school],
+    ['viewer', district],
+    ['viewer', school],
+  ]) {
+    const grants = grantsForPreset(preset, scope);
+    assert.equal(
+      grants.some((grant) => grant.action === 'audit:read'),
+      false,
+      `The ${preset} preset lists no audit:read.`,
+    );
+    assert.equal(
+      isAuthorized(grants, 'audit:read', platform),
+      false,
+      `The ${preset} preset holds no audit:read.`,
+    );
+  }
+});

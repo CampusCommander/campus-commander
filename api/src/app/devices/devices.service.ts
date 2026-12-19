@@ -681,7 +681,10 @@ export class DevicesService {
     );
   }
 
-  /** True when the caller holds jobs:read or jobs:manage for this customer (engineering default 16). */
+  /**
+   * True when the caller holds jobs:read or jobs:manage for this customer, or holds audit:read at
+   * platform scope (engineering default 16; docs/workflows/audit.md, Permissions and failures).
+   */
   jobVisibility(session: SessionResponse, customerId: string): boolean {
     return jobReadable(session, customerId);
   }

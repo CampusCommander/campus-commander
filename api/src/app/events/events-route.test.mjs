@@ -215,6 +215,39 @@ const jobReader =
       ? rows
       : jobDenied();
 
+/** PostgreSQL raises 42501 from cc.audit_reader for a caller without audit:read at platform scope. */
+const auditDenied = () => {
+  throw Object.assign(new Error('Audit read authority is required.'), {
+    code: '42501',
+  });
+};
+
+/**
+ * The cc.audit_reader answer of the arranged caller. The Audit gate admits audit:read at platform
+ * scope alone and refuses every other caller.
+ */
+const auditReader =
+  (rows = [{ customer_id: CUSTOMER }]) =>
+  () =>
+    currentSession.identity.grants.some(
+      (grant) =>
+        grant.action === 'audit:read' && grant.scope.kind === 'platform',
+    )
+      ? rows
+      : auditDenied();
+
+/** A session that holds audit:read at platform scope and no entity read. */
+const auditSession = () => {
+  const base = session([]);
+  return {
+    ...base,
+    identity: {
+      ...base.identity,
+      grants: [{ action: 'audit:read', scope: { kind: 'platform' } }],
+    },
+  };
+};
+
 /**
  * The one subscriber connection of the API instance. It answers the channel of each listener, as
  * `EventFanout.listen` does, and parses one published message with that channel's schema.
@@ -635,6 +668,41 @@ test('a jobs:manage-only caller receives the job feed alone', async () => {
     data: otherJob,
   });
   assert.equal(stream.ended, false, 'The job-only stream stays open.');
+});
+
+test('an audit:read caller opens the job feed and receives every job-changed event', async () => {
+  const db = database([
+    ['cc.job_reader', jobReader()],
+    ['cc.audit_reader', auditReader()],
+    ['cc.read_device_sync', deviceDenied],
+    ['cc.read_user_sync', userDenied],
+  ]);
+  arrange(db, []);
+  currentSession = auditSession();
+
+  const stream = await open('/api/events');
+
+  assert.equal(stream.status, 200);
+  // No entity feed opens: the audit grant carries no devices:read or users:read coverage.
+  assert.deepEqual(
+    fanout.feeds.map((feed) => feed.channel),
+    [jobEventsChannel(CUSTOMER)],
+  );
+  assert.deepEqual(authorizeCalls, []);
+
+  // Every job-changed event reaches the audit caller, whatever its requester.
+  const otherJob = { ...jobChanged, requestedBy: REQUESTER };
+  fanout.publish(jobEventsChannel(CUSTOMER), otherJob);
+  assert.deepEqual(await stream.next(), {
+    type: 'job-changed',
+    data: otherJob,
+  });
+  assert.equal(stream.ended, false, 'The job-only stream stays open.');
+  assert.equal(
+    db.calls.some(([text]) => text.includes('cc.job_visible')),
+    false,
+    'The job feed forwards the event without a visibility read.',
+  );
 });
 
 test('a customer without a sync receives the job feed alone', async () => {
@@ -1080,6 +1148,7 @@ test('a caller without a read action is refused and subscribes nothing', async (
   const db = database([
     ['cc.job_reader', jobReader()],
     ['cc.read_user_sync', userDenied],
+    ['cc.audit_reader', auditDenied],
   ]);
   arrange(db, []);
 

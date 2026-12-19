@@ -152,7 +152,7 @@ it('renders one checkbox for each editor action and none for an asset action', a
     ).toHaveLength(1);
   for (const action of ASSET_ACTIONS)
     expect(labels).not.toContain(assetActionLabels[action]);
-  expect(grantEditorActions).toHaveLength(13);
+  expect(grantEditorActions).toHaveLength(14);
 });
 
 function actionLabel(action: string) {
@@ -168,6 +168,7 @@ function actionLabel(action: string) {
     'schools:read': 'View schools',
     'schools:manage': 'Manage schools',
     'security-events:read': 'View security events',
+    'audit:read': 'View audit records',
     'job-settings:read': 'View job settings',
     'job-settings:manage': 'Manage job settings',
   };

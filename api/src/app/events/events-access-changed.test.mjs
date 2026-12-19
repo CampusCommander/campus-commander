@@ -108,6 +108,15 @@ const usersReader = (permissionVersion, scopeRevision) => {
   return reader;
 };
 
+/** An Audit reader: audit:read at platform scope, and no Jobs, Devices, or Users read. */
+const auditReader = (permissionVersion, scopeRevision) => {
+  const reader = session(permissionVersion, scopeRevision, false, null);
+  reader.identity.grants = [
+    { action: 'audit:read', scope: { kind: 'platform' } },
+  ];
+  return reader;
+};
+
 /** The answers of the production services, named by the next test. */
 const state = {
   /** The session of the opening request, which the guard sets. */
@@ -188,6 +197,17 @@ const jobs = {
         (entry) => entry.action === 'devices:read',
       );
     if (!covered) throw new ForbiddenException({ reason: 'forbidden' });
+    return CUSTOMER;
+  },
+  async auditCustomer(seen) {
+    // cc.audit_reader admits audit:read at platform scope and refuses every other caller.
+    if (
+      !seen.identity.grants.some(
+        (grant) =>
+          grant.action === 'audit:read' && grant.scope.kind === 'platform',
+      )
+    )
+      throw new ForbiddenException({ reason: 'forbidden' });
     return CUSTOMER;
   },
   async visible() {
@@ -530,4 +550,30 @@ test('S7: a Users reader stays open across two pings and closes when users.sync 
     'The stream ends after the refusal.',
   );
   assert.deepEqual(stream.frames, [], 'No frame follows the refusal.');
+});
+
+test('S8: an Audit reader stays open across two pings', async (context) => {
+  context.mock.timers.enable({ apis: ['setInterval'] });
+  reset({
+    device: false,
+    users: false,
+    usersRefused: true,
+    opening: auditReader(5, 1),
+    next: auditReader(5, 1),
+  });
+  const stream = await open();
+  assert.equal(stream.status, 200);
+
+  // The Jobs and Users gates refuse this caller, so the Audit gate names the customer.
+  assert.ok(calls.customer >= 1, 'The opening read asks the Jobs gate first.');
+
+  context.mock.timers.tick(PING_MS);
+  assert.deepEqual(await stream.next(), { type: 'ping', data: {} });
+  context.mock.timers.tick(PING_MS);
+  assert.deepEqual(await stream.next(), { type: 'ping', data: {} });
+  assert.equal(
+    stream.ended,
+    false,
+    'The stream stays open while audit:read holds.',
+  );
 });

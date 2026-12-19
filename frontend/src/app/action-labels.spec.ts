@@ -22,10 +22,11 @@ describe('action labels', () => {
   it('keeps the base text of the non-asset rows', () => {
     expect(actionLabels['customer:read']).toBe('View customer settings');
     expect(actionLabels['security-events:read']).toBe('View security events');
+    expect(actionLabels['audit:read']).toBe('View audit records');
   });
 
-  it('holds the 13 editor actions in schema order', () => {
-    expect(grantEditorActions).toHaveLength(13);
+  it('holds the 14 editor actions in schema order', () => {
+    expect(grantEditorActions).toHaveLength(14);
     expect(grantEditorActions).toEqual(
       actionSchema.options.filter(
         (action) => !(ASSET_ACTIONS as readonly string[]).includes(action),

@@ -148,7 +148,10 @@ export interface EntityStreamAuth {
 export interface EntityStreamPingReads {
   /** The sync of the customer, after the read action of the session. */
   current(session: SessionResponse): Promise<{ customerId: string } | null>;
-  /** True when the session holds jobs:read or jobs:manage at platform or district scope. */
+  /**
+   * True when the session holds jobs:read or jobs:manage at platform or district scope, or holds
+   * audit:read at platform scope (docs/workflows/audit.md, Permissions and failures).
+   */
   jobVisibility(session: SessionResponse, customerId: string): boolean;
   /** The coverage that the open feed authorized, so the ping refuses a change of coverage. */
   coverage: AssetCoverage;
