@@ -29,11 +29,13 @@ import {
   Jobs,
   operationCursor,
   operationCursorSchema,
+  progressOf,
   SHOWN_STATUS_SQL,
   seesEveryJob,
   shownStatus,
 } from './jobs.ts';
 import { JOB_TYPE_READS } from './job-execution-reads.ts';
+import { JobDetailReads } from './job-detail-reads.ts';
 
 const REQUESTER = '22222222-2222-4222-8222-222222222222';
 const ACTOR = '44444444-4444-4444-8444-444444444444';
@@ -2854,6 +2856,123 @@ test('the executions page is newest first, keyset paged, and maps the 10a progre
   assert.equal(terminal.executions[0].progress.failed, 1);
   assert.equal(terminal.executions[0].failure, 'connection-changed');
   assert.equal(terminal.executions[0].finishedAt, '2026-10-05T12:01:00.000Z');
+});
+
+test('FX-3: a running command job counts the pollCommands batch row in the list, the activity panel, and the executions list', async () => {
+  // The job page detail counts the 20 items of the newest pollCommands round file: 2 succeeded,
+  // 18 pending (`job-execution-items.ts`, `job-execution-item-reads.ts`). While the batch stays
+  // open, the list summary, the Activity panel, and the executions list answer the same counts.
+  const jobPageProgress = progressOf(20, {
+    succeeded: 2,
+    failed: 0,
+    unknown: 0,
+    skipped: 0,
+    expired: 0,
+    cancelled: 0,
+  });
+  const steps = [
+    {
+      execution_id: EXECUTION_ID,
+      step_name: 'issueCommands',
+      position: 0,
+      status: 'succeeded',
+      batch_count: 1,
+      started_at: new Date('2026-10-06T12:00:05.000Z'),
+      item_total: 20,
+      items_finished: 20,
+      success_sum: 20,
+      failure_sum: 0,
+    },
+    {
+      execution_id: EXECUTION_ID,
+      step_name: 'pollCommands',
+      position: 1,
+      status: 'running',
+      batch_count: 1,
+      started_at: new Date('2026-10-06T12:00:06.000Z'),
+      item_total: 20,
+      items_finished: 0,
+      success_sum: 2,
+      failure_sum: 0,
+    },
+  ];
+  const row = executionJobRow({
+    display_id: 'CMD-001',
+    kind: 'device-command',
+    action: 'reboot',
+    type: 'deviceCommand',
+    target_count: 20,
+    execution_status: 'running',
+    execution_current_step: 'pollCommands',
+    execution_steps: steps,
+  });
+  const listDb = database([
+    [
+      'AS matching',
+      [{ matching: 1, observed_at: new Date('2026-10-06T12:10:00.000Z') }],
+    ],
+    ['ORDER BY j.created_at DESC', [row]],
+    ['FROM cc.job_execution_steps s', steps],
+  ]);
+  const list = await new Jobs(listDb, {
+    store: async () => {
+      throw new Error('the list read a job file');
+    },
+  }).list(session(), 'C0123456', {}, undefined, 50);
+  assert.deepEqual(list.jobs[0].progress, jobPageProgress);
+
+  const activityDb = database([
+    [
+      'SELECT clock_timestamp() AS now',
+      [{ now: new Date('2026-10-06T12:10:00.000Z') }],
+    ],
+    ['SELECT seen_at FROM cc.job_activity_seen', []],
+    [
+      "j.status IN ('running','awaiting-devices')",
+      (values, text) =>
+        text.includes('count(*)::int AS count') ? [{ count: 1 }] : [row],
+    ],
+    [
+      "j.status IN ('accepted','queued','held')",
+      (values, text) =>
+        text.includes('count(*)::int AS count') ? [{ count: 0 }] : [],
+    ],
+    [
+      'min(COALESCE(x.execution_finished_at, j.finished_at))',
+      [{ count: 0, next_expiry_at: null }],
+    ],
+    [
+      'ORDER BY COALESCE(x.execution_finished_at, j.finished_at) DESC',
+      [],
+    ],
+    ['SELECT EXISTS(SELECT 1 FROM cc.jobs j', [{ attention: false }]],
+    ['FROM cc.job_execution_steps s', steps],
+  ]);
+  const activity = await new JobDetailReads({ database: activityDb }).activity(
+    session(),
+    'C0123456',
+  );
+  assert.deepEqual(activity.running.jobs[0].progress, jobPageProgress);
+
+  const executionsDb = executionsDatabase(
+    [
+      executionRow({
+        type: 'deviceCommand',
+        kind: 'device-command',
+        status: 'running',
+        success_count: 0,
+        failure_count: 0,
+        finished_at: null,
+        current_step: 'pollCommands',
+        target_count: 20,
+      }),
+    ],
+    { steps, jobType: 'deviceCommand' },
+  );
+  const executions = await new Jobs(executionsDb, {
+    reads: JOB_TYPE_READS,
+  }).executions(session(), 'C0123456', 'CMD-001', undefined, 50);
+  assert.deepEqual(executions.executions[0].progress, jobPageProgress);
 });
 
 test('an invisible or missing job answers 404 job-not-found and a job without type an empty page', async () => {
