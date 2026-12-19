@@ -2,6 +2,7 @@ import {
   ClientClosedError,
   ConnectionTimeoutError,
   DisconnectsClientError,
+  ErrorReply,
   MultiErrorReply,
   SocketClosedUnexpectedlyError,
   SocketTimeoutError,
@@ -237,8 +238,11 @@ export class WorkerRedis implements EntityCache {
         }
         return await work(this.client);
       } catch (error) {
-        if (isConnectionFailure(error) && this.client.isOpen)
-          this.client.destroy();
+        if (isConnectionFailure(error)) {
+          if (this.client.isOpen) this.client.destroy();
+        } else if (!(error instanceof MultiErrorReply)) {
+          await this.drainCommandQueue();
+        }
         throw new EntityCacheError(error, [
           ...this.secretValues,
           ...sensitive(),
@@ -253,6 +257,26 @@ export class WorkerRedis implements EntityCache {
     return result.finally(() => {
       this.pending -= 1;
     });
+  }
+
+  /**
+   * node-redis settles a MULTI fail-fast on the first error reply while the remaining commands of
+   * that transaction still wait for replies in the capped command queue. A PING reply arrives after
+   * every earlier reply, so awaiting one holds the single operation slot until the transaction
+   * drains. An error reply to the PING also arrives in order and proves the drain. Any other
+   * barrier rejection clears the connection so the next operation reconnects cleanly.
+   */
+  private async drainCommandQueue(): Promise<void> {
+    if (!this.client.isReady) {
+      if (this.client.isOpen) this.client.destroy();
+      return;
+    }
+    try {
+      await this.client.ping();
+    } catch (error) {
+      if (error instanceof ErrorReply) return;
+      if (this.client.isOpen) this.client.destroy();
+    }
   }
 
   async setRecords(entries: { key: string; value: string; seconds: number }[]) {
