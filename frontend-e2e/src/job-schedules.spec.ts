@@ -1025,6 +1025,44 @@ test.describe('Jobs Schedules', () => {
     );
   });
 
+  test('Enter on Pause schedule keeps focus on the toggle and a second Enter resumes', async ({
+    page,
+  }) => {
+    await mockApi(page);
+    await page.goto('/jobs/schedules/SCH-004');
+    await expect(
+      page.getByRole('heading', { name: 'Schedule SCH-004' }),
+    ).toBeVisible();
+    const toggle = page.locator('#schedule-toggle');
+    await toggle.focus();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('.identity .status-chip')).toHaveText('Paused');
+    await expect(toggle).toContainText('Resume schedule');
+    await expect(toggle).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('.identity .status-chip')).toHaveText('Active');
+    await expect(toggle).toContainText('Pause schedule');
+    await expect(toggle).toBeFocused();
+  });
+
+  test('a confirmed delete focuses the Schedules tab on the Jobs page', async ({
+    page,
+  }) => {
+    await mockApi(page);
+    await page.goto('/jobs/schedules/SCH-004');
+    await expect(
+      page.getByRole('heading', { name: 'Schedule SCH-004' }),
+    ).toBeVisible();
+    await page.locator('#schedule-delete').click();
+    const dialog = page.locator(
+      'app-schedule-delete-dialog [role="alertdialog"]',
+    );
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole('button', { name: 'Delete schedule' }).click();
+    await expect(page).toHaveURL(/\/jobs\?view=schedules$/);
+    await expect(page.locator('#schedules-tab')).toBeFocused();
+  });
+
   test('a non-manager sees the manage note and no controls; a system schedule has no Delete', async ({
     page,
   }) => {

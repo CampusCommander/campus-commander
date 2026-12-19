@@ -87,6 +87,7 @@ export interface JobTypeRead {
 export const JOB_TYPE_READS: Readonly<Record<string, JobTypeRead>> =
   Object.freeze({
     deviceUpdate: Object.freeze({ resultStep: 'verifyApiData' }),
+    deviceCommand: Object.freeze({ resultStep: 'pollCommands' }),
     deviceStatus: Object.freeze({ resultStep: 'verifyApiData' }),
     deviceSync: Object.freeze({ resultStep: 'updateEntityCache' }),
     userSync: Object.freeze({ resultStep: 'updateEntityCache' }),

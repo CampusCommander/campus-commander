@@ -109,7 +109,21 @@ async function mount(options: MountOptions = {}) {
           }),
           metadata: () => ({ phase: options.phase ?? 3 }),
           interrupted: () => false,
-          can: () => options.canWrite !== false,
+          can: (action: string, scope?: { kind?: string }) => {
+            if (action === 'connection:read')
+              return (options.grants ?? identity.grants).some((grant) => {
+                if (!grant || typeof grant !== 'object') return false;
+                const entry = grant as {
+                  action?: string;
+                  scope?: { kind?: string };
+                };
+                return (
+                  entry.action === 'connection:read' &&
+                  (!scope || entry.scope?.kind === scope.kind)
+                );
+              });
+            return options.canWrite !== false;
+          },
         },
       },
       {
@@ -961,7 +975,7 @@ const jobsManageGrants: Grant[] = [
 function syncRequest(
   state: {
     device?: JobSchedule;
-    failList?: 'network' | 'server' | null;
+    failList?: 'network' | 'server' | 'connection-required' | null;
     change?: (body: unknown) => JobSchedule | null;
   } = {},
 ): RequestHandler {
@@ -969,6 +983,11 @@ function syncRequest(
   return async (path, body) => {
     if (path === SYNC_LIST_PATH) {
       if (state.failList === 'network') throw new TypeError('Failed to fetch');
+      if (state.failList === 'connection-required')
+        return Response.json(
+          { reason: 'connection-required' },
+          { status: 503 },
+        );
       if (state.failList === 'server')
         return new Response(null, { status: 500 });
       return Response.json(syncList([device, syncUserSchedule], 2));
@@ -1272,5 +1291,42 @@ describe('Job settings Sync schedules tab', () => {
       '0 sync schedules',
     );
     expect(page.element.textContent).toContain('Offline');
+  });
+
+  it('shows the connect-first sentence and link on a 503 connection-required list (OWNER-1)', async () => {
+    const readWithConnection: unknown[] = [
+      ...jobsReadGrants,
+      { action: 'connection:read', scope: { kind: 'platform' } },
+    ];
+    const page = await mount({
+      grants: readWithConnection,
+      request: syncRequest({ failList: 'connection-required' }),
+    });
+    await openSyncTab(page);
+    expect(page.element.textContent).toContain(
+      'Connect your Google Workspace account before saving these settings.',
+    );
+    const link = page.element.querySelector<HTMLAnchorElement>(
+      'a[href="/google-connection"]',
+    );
+    expect(link?.textContent?.trim()).toBe('Connect Google customer');
+    expect(page.element.textContent).not.toContain(
+      'Schedule state is unavailable.',
+    );
+    expect(page.element.querySelector('.sync-table')).toBeNull();
+    expect(page.element.querySelector('.sync-grid')).toBeNull();
+    TestBed.resetTestingModule();
+
+    const reader = await mount({
+      grants: jobsReadGrants,
+      request: syncRequest({ failList: 'connection-required' }),
+    });
+    await openSyncTab(reader);
+    expect(reader.element.textContent).toContain(
+      'Connect your Google Workspace account before saving these settings.',
+    );
+    expect(
+      reader.element.querySelector('a[href="/google-connection"]'),
+    ).toBeNull();
   });
 });

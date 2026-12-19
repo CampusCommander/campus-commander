@@ -377,6 +377,48 @@ function fakeDatabase(rows) {
           return { outcome: 'busy' };
         return { outcome: 'stale' };
       }
+      case 'record_job_execution_poll_round': {
+        const [
+          customerId,
+          executionId,
+          stepName,
+          batch,
+          attempt,
+          successCount,
+          failureCount,
+        ] = values;
+        const execution = executionOf(customerId, executionId);
+        const entry = batchOf(execution, stepName, batch);
+        if (!entry) throw refuse();
+        if (terminalBatch.has(entry.status))
+          return {
+            outcome: 'done',
+            successCount: entry.successCount,
+            failureCount: entry.failureCount,
+          };
+        if (entry.status !== 'running' || entry.attempt !== attempt)
+          return { outcome: 'stale' };
+        if (successCount + failureCount > entry.itemCount) throw refuse();
+        if (
+          entry.successCount === successCount &&
+          entry.failureCount === failureCount
+        )
+          return {
+            outcome: 'running',
+            successCount,
+            failureCount,
+            publication: null,
+          };
+        entry.successCount = successCount;
+        entry.failureCount = failureCount;
+        writes += 1;
+        return {
+          outcome: 'running',
+          successCount,
+          failureCount,
+          publication: { revision: writes },
+        };
+      }
       case 'finish_job_execution_batch': {
         const [
           customerId,
@@ -5052,6 +5094,97 @@ test('a poll round records a round file and a repeated call reads it', async () 
     waitSeconds: 15,
   });
   assert.equal(run.calls.poll.length, calls);
+});
+
+test('a poll round records its counts on the open batch row, a repeated round sends the same counts, and a stale attempt writes nothing', async () => {
+  const items = Array.from({ length: 20 }, (_, index) => ({
+    [`d${index + 1}`]: {},
+  }));
+  const settleTwoOfTwenty = (state) => {
+    const waiting = state.issued ?? [];
+    if (waiting.length !== 20) return state;
+    return {
+      success: waiting.slice(0, 2).map((entry) => ({
+        [Object.keys(entry)[0]]: { commandState: 'executed' },
+      })),
+      failure: [],
+      issued: waiting.slice(2),
+    };
+  };
+  const run = await pollScenario({
+    items,
+    batchSize: 20,
+    script: { pollCommands: settleTwoOfTwenty },
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'issueCommands', 0, 0);
+  const recorded = () =>
+    run.database.calls.filter(
+      (call) => call.name === 'record_job_execution_poll_round',
+    );
+  await pollRun(run, executionId, 0, 0);
+  assert.deepEqual(
+    recorded().map((call) => call.values),
+    [[run.customerId, executionId, 'pollCommands', 0, 0, 2, 0]],
+  );
+  assert.ok(recorded()[0].inTransaction);
+  assert.equal(
+    run.database.batchOf(executionId, 'pollCommands', 0).successCount,
+    2,
+  );
+  // The next round settles no new command and sends the same two counts.
+  await pollRun(run, executionId, 1, 0);
+  assert.deepEqual(
+    recorded().map((call) => call.values),
+    [
+      [run.customerId, executionId, 'pollCommands', 0, 0, 2, 0],
+      [run.customerId, executionId, 'pollCommands', 0, 10, 2, 0],
+    ],
+  );
+  assert.equal(
+    run.database.batchOf(executionId, 'pollCommands', 0).successCount,
+    2,
+  );
+  assert.equal(
+    run.database.batchOf(executionId, 'pollCommands', 0).failureCount,
+    0,
+  );
+  // A stale attempt sends no counts and writes no round file.
+  const stale = await pollScenario({
+    items,
+    batchSize: 20,
+    script: { pollCommands: settleTwoOfTwenty },
+  });
+  const staleRun = await beginRun(stale);
+  await splitRun(stale, staleRun.executionId);
+  await batchCall(stale, staleRun.executionId, 'issueCommands', 0, 0);
+  await pollRun(stale, staleRun.executionId, 2, 0);
+  const calls = stale.database.countOf('record_job_execution_poll_round');
+  assert.equal(calls, 1);
+  const answer = await pollRun(stale, staleRun.executionId, 0, 0);
+  assert.equal(answer.done, false);
+  assert.equal(
+    stale.database.countOf('record_job_execution_poll_round'),
+    calls,
+  );
+  assert.equal(
+    await stale.store.exists(
+      batchResultsRoundPath(
+        stale.jobId,
+        staleRun.executionId,
+        'pollCommands',
+        0,
+        1,
+      ),
+    ),
+    false,
+  );
+  assert.equal(
+    stale.database.batchOf(staleRun.executionId, 'pollCommands', 0)
+      .successCount,
+    2,
+  );
 });
 
 test('a failed poll round write leaves no file, and the retry writes it', async () => {

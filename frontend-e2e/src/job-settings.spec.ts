@@ -105,6 +105,11 @@ interface Control {
   receipt: (requestId: string) => Answer;
   /** Holds the save answer while a test inspects the frozen draft. */
   hold?: Promise<void>;
+  /** Sends an empty 200 body for the settings read, as Nest does for a nil answer. */
+  emptyRead: boolean;
+  /** The schedule list answer of the Sync schedules tab. */
+  scheduleList: 'ready' | 'connection-required';
+  scheduleReads: number;
   writes: SaveBody[];
   receiptReads: string[];
   reads: number;
@@ -141,6 +146,10 @@ interface Options {
   grants?: Grant[];
   state?: JobSettingsState | null;
   readStatus?: number;
+  /** Sends an empty 200 body for the settings read, as Nest does for a nil answer. */
+  emptyRead?: boolean;
+  /** The schedule list answer of the Sync schedules tab. */
+  scheduleList?: 'ready' | 'connection-required';
   theme?: 'light' | 'dark';
   person?: string;
   /** The body of the fleet status answer, so the shell draws a filled navigation. */
@@ -154,6 +163,9 @@ async function signIn(page: Page, options: Options = {}): Promise<Control> {
     state: options.state === undefined ? fresh() : options.state,
     readStatus: options.readStatus ?? 200,
     grants: options.grants ?? grants,
+    emptyRead: options.emptyRead ?? false,
+    scheduleList: options.scheduleList ?? 'ready',
+    scheduleReads: 0,
     save: (body) => {
       const receipt = receiptOf(body);
       control.state = advanced(body);
@@ -216,7 +228,24 @@ async function signIn(page: Page, options: Options = {}): Promise<Control> {
           status: control.readStatus,
           json: { reason: 'job-settings-store-unavailable' },
         });
+      if (control.emptyRead) return route.fulfill({ status: 200, body: '' });
       return route.fulfill({ json: control.state });
+    }
+    if (path === '/api/job-schedules' && request.method() === 'GET') {
+      control.scheduleReads += 1;
+      if (control.scheduleList === 'connection-required')
+        return route.fulfill({
+          status: 503,
+          json: { reason: 'connection-required' },
+        });
+      return route.fulfill({
+        json: {
+          schedules: [],
+          matching: 0,
+          nextCursor: null,
+          observedAt: savedAt,
+        },
+      });
     }
     if (path === '/api/job-settings' && request.method() === 'POST') {
       const body = jobSettingsWriteSchema.parse(request.postDataJSON());
@@ -816,6 +845,35 @@ test('shows the read failure without a default value, and the connect text', asy
   await expect(
     page.getByRole('link', { name: 'Connect Google customer' }),
   ).toBeVisible();
+});
+
+test('shows the connect-first state on an empty settings read and a connection-required schedule list', async ({
+  page,
+}) => {
+  await signIn(page, { emptyRead: true, scheduleList: 'connection-required' });
+  await page.goto('/job-settings');
+  const sentence =
+    'Connect your Google Workspace account before saving these settings.';
+  await expect(page.getByText(sentence)).toBeVisible();
+  await expect(
+    page.getByRole('link', { name: 'Connect Google customer' }),
+  ).toHaveAttribute('href', '/google-connection');
+  await expect(
+    page.getByText(
+      'Saved job settings are unavailable. Check your connection and access, then refresh.',
+    ),
+  ).toHaveCount(0);
+
+  await page.locator('#sync-schedules-tab').click();
+  await expect(page).toHaveURL(/\/job-settings\?view=sync$/);
+  const panel = page.locator('.sync-panel');
+  await expect(panel.getByText(sentence)).toBeVisible();
+  await expect(
+    panel.getByRole('link', { name: 'Connect Google customer' }),
+  ).toHaveAttribute('href', '/google-connection');
+  await expect(page.getByText('Schedule state is unavailable.')).toHaveCount(0);
+  await expect(page.locator('.sync-table')).toHaveCount(0);
+  await expect(page.locator('.sync-grid')).toHaveCount(0);
 });
 
 test('keeps focus on Refresh and completes a keyboard-only save', async ({

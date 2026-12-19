@@ -279,8 +279,8 @@
         Refresh
       </button>
     </section>
-    } @if (schedules.error()) {
-    <p class="error" role="alert">{{ schedules.error() }}</p>
+    } @if (scheduleError()) {
+    <p class="error" role="alert">{{ scheduleError() }}</p>
     }
 
     <div class="filter-row">

@@ -240,6 +240,33 @@ describe('SchedulesStore', () => {
     expect(store.offline()).toBe(false);
   });
 
+  it('sets connection-required with no error on a 503 connection-required answer (OWNER-1)', async () => {
+    let calls = 0;
+    const { store } = setup(async () => {
+      calls++;
+      if (calls === 1)
+        return Response.json(
+          { reason: 'connection-required' },
+          { status: 503 },
+        );
+      return list([schedule()]);
+    });
+    const connectionRequired = (
+      store as unknown as { connectionRequired?: () => boolean }
+    ).connectionRequired;
+    await store.init();
+    expect(store.error()).toBe('');
+    expect(connectionRequired?.()).toBe(true);
+    expect(store.loaded()).toBe(false);
+    expect(store.loading()).toBe(false);
+    expect(store.offline()).toBe(false);
+    expect(store.stale()).toBe(false);
+    await store.refresh();
+    expect(connectionRequired?.()).toBe(false);
+    expect(store.loaded()).toBe(true);
+    expect(store.error()).toBe('');
+  });
+
   it('sets offline on a network failure and stale on a later server failure', async () => {
     let calls = 0;
     const { store } = setup(async () => {

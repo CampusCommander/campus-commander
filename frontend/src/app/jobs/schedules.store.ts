@@ -26,6 +26,9 @@ import {
 /** Rows per page. The API caps a page at 100. */
 export const SCHEDULES_PAGE_SIZE = 50;
 
+/** The Schedules tab message when the list cannot load. */
+export const SCHEDULES_UNAVAILABLE = 'Schedule state is unavailable.';
+
 /**
  * The Schedules tab state. It copies the read, paging, failure, and identity rules of
  * `JobsStore` (section 3.4) and reads `GET /api/job-schedules` through `JobReader`.
@@ -48,6 +51,8 @@ export class SchedulesStore {
   readonly offline = signal(false);
   readonly stale = signal(false);
   readonly error = signal('');
+  /** The list answered 503 `connection-required`: the customer has no Google connection. */
+  readonly connectionRequired = signal(false);
   readonly pageIndex = signal(0);
   /** The page whose rows are shown. It trails pageIndex until the next page arrives. */
   readonly shownIndex = signal(0);
@@ -120,6 +125,7 @@ export class SchedulesStore {
     this.loaded.set(false);
     this.loading.set(true);
     this.error.set('');
+    this.connectionRequired.set(false);
     this.stale.set(false);
     this.navigating.set(false);
     this.pageIndex.set(0);
@@ -182,6 +188,7 @@ export class SchedulesStore {
     this.offline.set(false);
     this.stale.set(false);
     this.error.set('');
+    this.connectionRequired.set(false);
     this.navigating.set(false);
     this.pageIndex.set(0);
     this.shownIndex.set(0);
@@ -227,6 +234,23 @@ export class SchedulesStore {
       const response = await this.auth.request(path);
       if (epoch !== this.epoch || revision !== this.queryRevision) return [];
       if (!response.ok) {
+        if (response.status === 503) {
+          const refusal: unknown = await response.json().catch(() => null);
+          if (epoch !== this.epoch || revision !== this.queryRevision)
+            return [];
+          if (
+            refusal !== null &&
+            typeof refusal === 'object' &&
+            (refusal as { reason?: unknown }).reason === 'connection-required'
+          ) {
+            this.connectionRequired.set(true);
+            this.loading.set(false);
+            this.offline.set(false);
+            this.stale.set(!!this.page());
+            this.error.set('');
+            return null;
+          }
+        }
         this.failed(false);
         return null;
       }
@@ -245,6 +269,7 @@ export class SchedulesStore {
       this.offline.set(false);
       this.stale.set(false);
       this.error.set('');
+      this.connectionRequired.set(false);
       this.shownIndex.set(index);
       return list.schedules.map((schedule) => ({
         jobId: schedule.scheduleId,
@@ -263,8 +288,9 @@ export class SchedulesStore {
   private failed(offline: boolean): void {
     this.loading.set(false);
     this.offline.set(offline);
+    this.connectionRequired.set(false);
     if (!this.page()) {
-      this.error.set('Schedule state is unavailable.');
+      this.error.set(SCHEDULES_UNAVAILABLE);
       this.stale.set(false);
     } else {
       this.error.set('');

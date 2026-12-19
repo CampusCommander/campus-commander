@@ -40,7 +40,11 @@ import {
   scheduleRangeText,
   type ScheduleFilter,
 } from './schedule-fields';
-import { SCHEDULES_PAGE_SIZE, SchedulesStore } from './schedules.store';
+import {
+  SCHEDULES_PAGE_SIZE,
+  SCHEDULES_UNAVAILABLE,
+  SchedulesStore,
+} from './schedules.store';
 
 type JobsTab = 'jobs' | 'schedules';
 
@@ -64,6 +68,7 @@ export class JobsPage implements OnInit, OnDestroy {
   private readonly injector = inject(Injector);
   private readonly router = inject(Router);
   private readonly route = inject(ActivatedRoute);
+  private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
   private readonly chips = viewChildren<ElementRef<HTMLButtonElement>>('chip');
   private readonly scheduleChips =
     viewChildren<ElementRef<HTMLButtonElement>>('scheduleChip');
@@ -166,6 +171,17 @@ export class JobsPage implements OnInit, OnDestroy {
       return 'Loading schedules';
     return scheduleFooterCount(this.schedules.page()?.matching ?? 0);
   });
+  /**
+   * The Jobs page keeps `Schedule state is unavailable.` before the Google connection
+   * (OWNER-1). The Sync schedules tab of Job settings shows the connect-first state.
+   */
+  protected readonly scheduleError = computed(
+    () =>
+      this.schedules.error() ||
+      (this.schedules.connectionRequired() && !this.schedules.page()
+        ? SCHEDULES_UNAVAILABLE
+        : ''),
+  );
   protected readonly scheduleRange = computed(() => {
     const page = this.schedules.page();
     if (!page) return '—';
@@ -185,6 +201,18 @@ export class JobsPage implements OnInit, OnDestroy {
       this.openTab(params.get('view') === 'schedules' ? 'schedules' : 'jobs');
     });
     void this.store.init();
+    afterNextRender(
+      () => {
+        const state = this.router.lastSuccessfulNavigation()?.extras.state as
+          | { focus?: unknown }
+          | undefined;
+        if (state?.['focus'] !== '#schedules-tab') return;
+        this.host.nativeElement
+          .querySelector<HTMLElement>('#schedules-tab')
+          ?.focus();
+      },
+      { injector: this.injector },
+    );
   }
 
   ngOnDestroy(): void {
