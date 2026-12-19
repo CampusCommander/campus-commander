@@ -30,8 +30,8 @@ export interface JobStreamRecheck {
 
 /**
  * One ping of the jobs stream (section 3.3). The session and both read actions must still hold for the
- * customer that opened the stream. A removed `jobs:read` or `jobs:manage` closes the stream of a
- * holder of every job.
+ * customer that opened the stream. A removed `jobs:read`, `jobs:manage`, or `audit:read` closes the
+ * stream of a holder of every job.
  *
  * The opening `permissionVersion` and `scopeRevision` decide first (S1 design 3.4 item 5): a changed
  * counter answers `accessChanged` before `jobs.customer` runs and before every visibility test.

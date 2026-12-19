@@ -1374,26 +1374,59 @@ export class Jobs {
   /**
    * The customer of one Jobs read. The Jobs gate admits jobs:read, jobs:manage, and devices:read.
    * A caller that reads users alone opens the read of its own jobs (owner ruling 2026-12-13), so
-   * the Users gate names the customer. Every read applies `cc.job_visible`, which keeps the job of
-   * another requester out. A write route keeps `customer`, so no read admission widens a write.
+   * the Users gate names the customer. The Audit gate then admits a caller with audit:read at
+   * platform scope (docs/workflows/audit.md, Permissions and failures). Every read applies
+   * `cc.job_visible`, which keeps the job of another requester out. A write route keeps
+   * `customer`, so no read admission widens a write.
    */
   async readCustomer(session: SessionResponse): Promise<string> {
     try {
       return await this.customer(session);
     } catch (error) {
-      // The Users gate answers the refusal of a caller without users:read unchanged.
       if (!(error instanceof ForbiddenException)) throw error;
-      const rows = await this.rows(
-        "SELECT r.customer_id FROM cc.entity_job_reader($1,$2,'user') r",
-        this.actor(session),
-      );
-      const customerId = rows[0]?.['customer_id'];
-      if (typeof customerId !== 'string')
-        throw new ServiceUnavailableException({
-          reason: 'connection-required',
-        });
-      return customerId;
+      const users = await this.userReadCustomer(session).catch((refusal) => {
+        if (refusal instanceof ForbiddenException) return null;
+        throw refusal;
+      });
+      if (users !== null) return users;
+      // The Users and Audit gate refusals keep the Jobs refusal, so the route answers 403.
+      return await this.auditCustomer(session).catch((refusal) => {
+        if (refusal instanceof ForbiddenException) throw error;
+        throw refusal;
+      });
     }
+  }
+
+  /** The Users gate answer of a Jobs read: the connection of a caller with users:read. */
+  private async userReadCustomer(session: SessionResponse): Promise<string> {
+    const rows = await this.rows(
+      "SELECT r.customer_id FROM cc.entity_job_reader($1,$2,'user') r",
+      this.actor(session),
+    );
+    const customerId = rows[0]?.['customer_id'];
+    if (typeof customerId !== 'string')
+      throw new ServiceUnavailableException({
+        reason: 'connection-required',
+      });
+    return customerId;
+  }
+
+  /**
+   * The customer of one Audit read. `cc.audit_reader` admits audit:read at platform scope for an
+   * enabled principal at the session's permission version, and refuses every other caller with
+   * 42501. A connection without a customer answers connection-required.
+   */
+  async auditCustomer(session: SessionResponse): Promise<string> {
+    const rows = await this.rows(
+      'SELECT r.customer_id FROM cc.audit_reader($1,$2) r',
+      this.actor(session),
+    );
+    const customerId = rows[0]?.['customer_id'];
+    if (typeof customerId !== 'string')
+      throw new ServiceUnavailableException({
+        reason: 'connection-required',
+      });
+    return customerId;
   }
 
   /** True when `cc.job_visible` passes for one requested-by principal (the Jobs stream). */
@@ -2392,7 +2425,8 @@ export class Jobs {
 
 /**
  * True when the caller holds jobs:read or jobs:manage at platform scope, or at district scope of
- * this customer. jobs:manage holds the job visibility of jobs:read (engineering default 16).
+ * this customer, or holds audit:read at platform scope (docs/workflows/audit.md, Permissions and
+ * failures). jobs:manage holds the job visibility of jobs:read (engineering default 16).
  */
 export const jobReadable = (
   session: SessionResponse,
@@ -2401,7 +2435,10 @@ export const jobReadable = (
   const scope = { kind: 'district' as const, customerId };
   return (
     isAuthorized(session.identity.grants, 'jobs:read', scope) ||
-    isAuthorized(session.identity.grants, 'jobs:manage', scope)
+    isAuthorized(session.identity.grants, 'jobs:manage', scope) ||
+    isAuthorized(session.identity.grants, 'audit:read', {
+      kind: 'platform',
+    })
   );
 };
 

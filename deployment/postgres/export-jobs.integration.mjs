@@ -623,6 +623,50 @@ export async function qualifyExportJobs({
   );
 
   await check(
+    'an audit-only principal keeps the cancel refusal of a job of another person',
+    async () => {
+      const owner = {
+        id: await principal('EXP audit owner', [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:export',
+        ]),
+      };
+      owner.version = await version(owner.id);
+      await device('exp-audit');
+      const created = await create({ actor: owner, input: ['exp-audit'] });
+      const auditor = await principal('EXP auditor', ['audit:read']);
+      const auditorVersion = await version(auditor);
+      // The Audit grant sees the job, so the refusal comes from the cancel write check.
+      assert.equal(
+        (
+          await statement('SELECT cc.job_visible($1,$2,$3,$4) AS visible', [
+            auditor,
+            auditorVersion,
+            customer,
+            owner.id,
+          ])
+        )[0].visible,
+        true,
+      );
+      const refusal = await rejects(
+        statement(
+          'SELECT cc.request_job_execution_cancel($1,$2,$3,$4,$5) AS result',
+          [
+            auditor,
+            auditorVersion,
+            customer,
+            created.receipt.displayId,
+            randomUUID(),
+          ],
+        ),
+        'cancel-not-permitted',
+      );
+      assert.equal(refusal.code, 'P0001');
+    },
+  );
+
+  await check(
     'cc.create_job keeps the family mappings beside the export type',
     async () => {
       const actor = {

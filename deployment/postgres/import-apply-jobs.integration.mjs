@@ -309,6 +309,58 @@ export async function qualifyImportApplyJobs({
   );
 
   await check(
+    'an audit:read holder sees the job and both plan writers answer not-found',
+    async () => {
+      const imp = await importJob();
+      const applyJob = await createJob(
+        actor,
+        'deviceImportApply',
+        'apply-device-import',
+        1,
+      );
+      const auditor = await principal('audit@example.org', ['audit:read']);
+      assert.equal(
+        (
+          await adminRow('SELECT cc.job_visible($1,$2,$3,$4) AS visible', [
+            auditor.id,
+            auditor.version,
+            customer,
+            actor.id,
+          ])
+        ).visible,
+        true,
+        'The audit grant sees the job of another person.',
+      );
+      assert.equal(
+        (await lock(auditor, imp.jobId, imp.executionId, 1, [])).outcome,
+        'not-found',
+      );
+      assert.equal(
+        (
+          await execute(
+            auditor,
+            imp.jobId,
+            imp.executionId,
+            1,
+            [],
+            applyJob.jobId,
+          )
+        ).outcome,
+        'not-found',
+      );
+      assert.equal(
+        (
+          await adminRow(
+            'SELECT count(*)::integer AS n FROM cc.import_plans WHERE job_id=$1',
+            [imp.jobId],
+          )
+        ).n,
+        0,
+      );
+    },
+  );
+
+  await check(
     'G20 an old-model import job answers not-found and no import read',
     async () => {
       const oldJobId = randomUUID();

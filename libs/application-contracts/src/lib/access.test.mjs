@@ -69,6 +69,7 @@ const NON_ASSET_ACTIONS = [
   'schools:read',
   'schools:manage',
   'security-events:read',
+  'audit:read',
   'job-settings:read',
   'job-settings:manage',
 ];
