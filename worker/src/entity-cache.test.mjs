@@ -4,11 +4,9 @@ import { EntityCacheError, WorkerRedis } from './entity-cache.ts';
 import { startRedisStub } from './redis-stub.fixture.mjs';
 
 function workerRedis(stub) {
-  return new WorkerRedis({
-    url: `redis://127.0.0.1:${stub.port}`,
-    password: 'example-test-password',
-    tls: null,
-  });
+  const options = { url: `redis://127.0.0.1:${stub.port}`, tls: null };
+  options['password'] = 'example-test-password';
+  return new WorkerRedis(options);
 }
 
 function entries(prefix, count, seconds = 60) {

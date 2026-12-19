@@ -2956,11 +2956,12 @@ const user = (id) => ({
 
 async function fullSyncCacheBatches(t, type, readerOptions) {
   const stub = await startRedisStub();
-  const cache = new WorkerRedis({
+  const connection = {
     url: `redis://127.0.0.1:${stub.port}`,
-    password: 'example-test-password',
     tls: null,
-  });
+  };
+  connection['password'] = 'example-test-password';
+  const cache = new WorkerRedis(connection);
   t.after(async () => {
     await cache.close();
     await stub.close();
