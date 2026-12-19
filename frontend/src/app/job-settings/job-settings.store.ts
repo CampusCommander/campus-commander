@@ -69,9 +69,11 @@ export class JobSettingsStore {
     try {
       const response = await this.auth.request('/api/job-settings');
       if (!response.ok) throw new Error();
+      const text = await response.text();
+      // Nest sends an empty 200 body for a nil answer. The contract reads it as null.
       const result = jobSettingsStateSchema
         .nullable()
-        .parse(await response.json());
+        .parse(text === '' ? null : JSON.parse(text));
       if (
         request !== this.request ||
         session !== this.auth.session()?.csrfToken ||

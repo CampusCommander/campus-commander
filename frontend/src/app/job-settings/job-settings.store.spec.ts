@@ -125,6 +125,28 @@ it('reads a null answer as an installation without a Google connection', async (
   expect(store.error()).toBe('');
 });
 
+it('reads an empty 200 body as the null state and keeps non-JSON text as an error', async () => {
+  const request = vi
+    .fn()
+    .mockResolvedValueOnce(new Response(null, { status: 200 }))
+    .mockResolvedValueOnce(new Response('not json', { status: 200 }));
+  TestBed.configureTestingModule({
+    providers: [{ provide: AuthStore, useValue: authFor({ request }) }],
+  });
+  const store = TestBed.inject(JobSettingsStore);
+  await store.refresh();
+  expect(store.state()).toBeNull();
+  expect(store.loaded()).toBe(true);
+  expect(store.stale()).toBe(false);
+  expect(store.error()).toBe('');
+  await store.refresh();
+  expect(store.state()).toBeNull();
+  expect(store.stale()).toBe(true);
+  expect(store.error()).toBe(
+    'Saved job settings are unavailable. Check your connection and access, then refresh.',
+  );
+});
+
 it('drops the previous settings when the session changes', async () => {
   const session = signal({ identity, csrfToken: 'original' });
   const request = vi.fn(async () => Response.json(state));

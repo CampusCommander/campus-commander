@@ -212,6 +212,8 @@ export class ScheduleDetailPage implements OnChanges, OnDestroy {
       if (this.destroyed || page !== this.pageGeneration) return;
       if (result.status === 'error' || result.status === 'unconfirmed')
         this.actionError.set(result.message);
+      // UI-09: a disabled toggle loses focus to the body; return it without stealing it.
+      this.focusAfter('#schedule-toggle', '#schedule-edit', '#schedule-toggle');
     })();
   }
 
@@ -288,6 +290,7 @@ export class ScheduleDetailPage implements OnChanges, OnDestroy {
         this.deleteOpen.set(false);
         void this.router.navigate(['/jobs'], {
           queryParams: { view: 'schedules' },
+          state: { focus: '#schedules-tab' },
         });
         return;
       }
@@ -312,12 +315,26 @@ export class ScheduleDetailPage implements OnChanges, OnDestroy {
     this.store.nextTargets();
   }
 
-  private focusAfter(selector: string, fallback: string): void {
+  /**
+   * UI-09: after a render, restore focus. With `source`, move focus only while the document
+   * body or that source control holds focus, so a passive answer never steals focus.
+   */
+  private focusAfter(
+    selector: string,
+    fallback: string,
+    source?: string,
+  ): void {
     const page = this.pageGeneration;
     afterNextRender(
       () => {
         if (this.destroyed || page !== this.pageGeneration) return;
         const host = this.host.nativeElement;
+        if (
+          source &&
+          document.activeElement !== document.body &&
+          document.activeElement !== host.querySelector(source)
+        )
+          return;
         const target =
           host.querySelector<HTMLElement>(selector) ??
           host.querySelector<HTMLElement>(fallback);
