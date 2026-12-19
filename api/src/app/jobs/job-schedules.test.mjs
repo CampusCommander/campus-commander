@@ -844,7 +844,7 @@ test('create, change, and resume upload the mapped workflow and create deploys i
     );
     const typeCalls = statements('SELECT type FROM cc.jobs');
     assert.equal(typeCalls.length, 1, `create ${jobType}`);
-    assert.deepEqual(typeCalls[0][1], [JOB_ID], `create ${jobType}`);
+    assert.deepEqual(typeCalls[0][1], [CUSTOMER, DISPLAY], `create ${jobType}`);
 
     for (const action of ['change', 'resume']) {
       resetActivity();
@@ -873,7 +873,7 @@ test('create, change, and resume upload the mapped workflow and create deploys i
       );
       assert.deepEqual(
         statements('SELECT type FROM cc.jobs')[0]?.[1],
-        [JOB_ID],
+        [CUSTOMER, DISPLAY],
         `${action} ${jobType} reads the job type in its transaction`,
       );
     }

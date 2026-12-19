@@ -526,8 +526,8 @@ test('writeConfirmSchedule runs the schedule insert, jobConfig write, both job f
   );
   assert.deepEqual(order, [
     'query:SET LOCAL idle_in_transaction_session_timeout = 0',
-    'query:cc.create_job_schedule',
     'query:SELECT type FROM cc.jobs',
+    'query:cc.create_job_schedule',
     'writeConfig',
     'orchestration:deployJobFlows',
     'orchestration:putScheduleFlow',
@@ -605,8 +605,8 @@ test('a scheduled update confirmation creates one job and one schedule, writes j
     'query:SELECT cc.create_job(',
     'query:cc.finish_device_preview_confirm',
     'query:SET LOCAL idle_in_transaction_session_timeout = 0',
-    'query:cc.create_job_schedule',
     'query:SELECT type FROM cc.jobs',
+    'query:cc.create_job_schedule',
     'writeConfig',
     'orchestration:deployJobFlows',
     'orchestration:putScheduleFlow',
