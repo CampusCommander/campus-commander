@@ -353,6 +353,7 @@ Every row stays (`docs/workflows/audit.md:136-137`).
 Rule: one surface per backend card, either a migration with its contracts, the routes, or the worker.
 Every migration card collides on `deployment/postgres/index.mjs`, `deployment/postgres/postgres.test.mjs`, and `deployment/postgres/user-inventory.integration.mjs`.
 Migration cards run in number order.
+Lanes: `M` migrations, `W` worker, `R` routes, and `U` client.
 Each card that changes database or server code runs `deployment:postgres-integration` once before its hand-off.
 
 | #   | Title                               | Profile    | Scope                                                                                                   | Migration | Acceptance (observable)                                                                                                                             | After          | Lane               |
