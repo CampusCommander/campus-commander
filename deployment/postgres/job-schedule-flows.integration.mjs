@@ -68,7 +68,8 @@ export async function qualifyJobScheduleFlows({
     [actor, issuer, `schedflow-${randomUUID()}`, 'Schedule flow requester'],
   );
   await migrator.query(
-    `INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,'devices:read',$2)`,
+    `INSERT INTO cc.application_grants(principal_id,action,scope)
+     SELECT $1,action,$2 FROM unnest(ARRAY['devices:read','devices:bulk-actions','devices:write']) AS action`,
     [actor, JSON.stringify({ kind: 'district', customerId: customer })],
   );
   const credential = randomUUID();
@@ -106,7 +107,7 @@ export async function qualifyJobScheduleFlows({
       `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,entity_type,status,
         requested_by,generation,correlation_id,target_count,type,workflow,config_path,action)
        VALUES($1,$2,$3,'device-update','all-devices','device','accepted',$4,1,$5,NULL,
-        'deviceUpdate','device_update',$6,NULL)`,
+        'deviceUpdate','device_update',$6,'annotated-location')`,
       [
         jobId,
         displayId,
