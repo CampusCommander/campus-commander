@@ -145,9 +145,9 @@ export async function qualifyUserInventory({
         assert.equal(ids.at(-5), '059-entity-held');
         assert.equal(ids.at(-4), '060-file-job-cleanup');
         assert.equal(ids.at(-3), '061-batch-pipeline-cleanup');
-        assert.equal(ids.at(-2), '062-device-preview-cleanup');
-        assert.equal(ids.at(-1), '063-user-write-cleanup');
-        assert.equal(ids.length, 67);
+        assert.equal(ids.at(-2), '063-user-write-cleanup');
+        assert.equal(ids.at(-1), '064-poll-round-counts');
+        assert.equal(ids.length, 68);
       },
     );
 

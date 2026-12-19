@@ -164,6 +164,7 @@ export async function loadMigrations() {
       '061-batch-pipeline-cleanup',
       '062-device-preview-cleanup',
       '063-user-write-cleanup',
+      '064-poll-round-counts',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -609,6 +610,14 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.record_job_schedule_pause(),
         cc.job_schedule_changed(),
         cc.set_job_schedule_enabled(uuid,integer,text,text,boolean,uuid) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '064-poll-round-counts')) {
+      // Jobs fix FX-3. Each command poll round records its counts on the open batch row, so the
+      // jobs grid, the activity panel, and the executions list read the batch sums while the batch
+      // stays open. The function is SECURITY DEFINER with the fixed search path, and the runtime
+      // role holds no direct grant on the batch table.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.record_job_execution_poll_round(text,uuid,text,integer,integer,integer,integer) TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);

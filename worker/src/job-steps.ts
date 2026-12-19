@@ -2004,6 +2004,9 @@ export class JobStepFrame implements JobStepRunner {
    * attempt that took the batch between the round claim and this publication answers `stale`, so a
    * stale owner writes neither the round file nor the final file. The write happens in the
    * transaction that holds the batch row, as `finishBatch` does.
+   *
+   * Jobs fix FX-3: the same transaction records the round counts on the open batch row, so the
+   * jobs grid reads them without a file read. A repeated round writes the same counts.
    */
   private async publishPollRound(
     request: JobStepBatchRequest,
@@ -2023,21 +2026,38 @@ export class JobStepFrame implements JobStepRunner {
       await tx.query('SET LOCAL idle_in_transaction_session_timeout = 0');
       const fence = await this.claim(request, tx);
       if (recordedAnswer(fence) || fence['outcome'] === 'stale') return 'stale';
-      if (await this.options.store.exists(path))
-        return { arrays: await this.readArrays(path) };
-      try {
-        await this.options.store.writeJson(
-          path,
-          arrays,
-          maximumResultsFileBytes,
-        );
-      } catch (error) {
-        if (!(error instanceof JobFileExistsError)) throw error;
-        // A concurrent writer of this round holds other content: refuse it, as the external step
-        // refuses an existing round file with other bytes (design 6.5).
-        throw new JobStepError(409, 'job-file-conflict');
+      let canonical = arrays;
+      if (await this.options.store.exists(path)) {
+        canonical = await this.readArrays(path);
+      } else {
+        try {
+          await this.options.store.writeJson(
+            path,
+            arrays,
+            maximumResultsFileBytes,
+          );
+        } catch (error) {
+          if (!(error instanceof JobFileExistsError)) throw error;
+          // A concurrent writer of this round holds other content: refuse it, as the external step
+          // refuses an existing round file with other bytes (design 6.5).
+          throw new JobStepError(409, 'job-file-conflict');
+        }
       }
-      return { arrays };
+      const recorded = await this.state(
+        'cc.record_job_execution_poll_round',
+        [
+          request.customerId,
+          request.executionId,
+          step,
+          batch,
+          request.attempt,
+          canonical.success.length,
+          canonical.failure.length,
+        ],
+        tx,
+      );
+      if (recorded['outcome'] !== 'running') return 'stale';
+      return { arrays: canonical };
     });
   }
 
