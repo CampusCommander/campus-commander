@@ -602,10 +602,12 @@ test('a load between the poll claim and the round file reloads after the round l
   const db = keyedDatabase(claim);
   const first = await loader(store, db).load(CUSTOMER, command);
   assert.equal(first.batches, 1);
-  assert.deepEqual(db.replaced[0].rows.map((row) => row.outcome), [
-    'succeeded',
-    'issued',
-  ]);
+  assert.deepEqual(
+    db.replaced[0].rows.map((row) => row.outcome),
+    ['succeeded', 'issued'],
+  );
+  // The evidence is the previous round, so the load row holds a provisional state.
+  assert.notEqual(db.storedState, claim.state);
 
   // Round 3 lands after the claim. The begin key keeps the same attempt and status.
   const roundThree = {
@@ -622,6 +624,7 @@ test('a load between the poll claim and the round file reloads after the round l
           commandId: '222',
           commandState: 'acknowledged',
           observedAt: '2026-12-01T12:01:00Z',
+          commandExecutedAt: '2026-12-01T12:01:00Z',
         },
       },
     ],
@@ -636,17 +639,230 @@ test('a load between the poll claim and the round file reloads after the round l
   const second = await loader(store, db).load(CUSTOMER, command);
   assert.equal(second.batches, 1);
   assert.equal(db.replaced.length, 2);
+  assert.equal(db.storedState, claim.state);
   const roundRows = db.replaced[1].rows;
-  assert.deepEqual(roundRows.map((row) => row.outcome), [
-    'succeeded',
-    'succeeded',
-  ]);
+  assert.deepEqual(
+    roundRows.map((row) => row.outcome),
+    ['succeeded', 'succeeded'],
+  );
   // The job page succeeded count equals the round's success count, which the grid reads.
   assert.equal(
     roundRows.filter((row) => row.outcome === 'succeeded').length,
     roundThree.success.length,
   );
   assert.equal(roundRows[1].commandExecutedAt, '2026-12-01T12:01:00Z');
+});
+
+test('the newest round file stores the exact key and a later read reads no file', async (t) => {
+  const { store } = await root(t);
+  const config = updateConfig({
+    type: 'deviceCommand',
+    data: { devices: [{ 'device-1': {} }, { 'device-2': {} }] },
+    batchSize: 2,
+  });
+  await store.writeJson(jobConfigPath(JOB), config, 64 * 1024 * 1024);
+  const command = { job_id: JOB, type: 'deviceCommand', action: 'reboot' };
+  const batch = changed({
+    execution_status: 'awaiting-devices',
+    item_count: 2,
+    first_item: 1,
+    state: 'awaiting-devices|issueCommands=1:succeeded,pollCommands=21:running',
+  });
+  const roundPath = batchResultsRoundPath(JOB, EXECUTION, 'pollCommands', 0, 3);
+  await store.writeJson(
+    roundPath,
+    {
+      success: [
+        {
+          'device-1': {
+            commandId: '111',
+            commandState: 'acknowledged',
+            observedAt: '2026-12-01T12:01:00Z',
+          },
+        },
+      ],
+      failure: [],
+      issued: [{ 'device-2': { commandId: '222', commandState: 'sent' } }],
+    },
+    64 * 1024 * 1024,
+  );
+  const spy = counting(store);
+  const db = keyedDatabase(batch);
+  const first = await loader(spy, db).load(CUSTOMER, command);
+  assert.equal(first.batches, 1);
+  assert.equal(db.replaced[0].state, batch.state);
+  assert.deepEqual(
+    db.replaced[0].rows.map((row) => row.outcome),
+    ['succeeded', 'issued'],
+  );
+  assert.deepEqual(spy.reads, [
+    jobConfigPath(JOB),
+    batchResultsPath(JOB, EXECUTION, 'pollCommands', 0),
+    roundPath,
+  ]);
+  const seen = spy.reads.length;
+  const second = await loader(spy, db).load(CUSTOMER, command);
+  assert.equal(second.batches, 0);
+  assert.equal(spy.reads.length, seen);
+  assert.equal(db.replaced.length, 1);
+
+  // The final poll file is also exact evidence.
+  await store.writeJson(
+    batchResultsPath(JOB, EXECUTION, 'pollCommands', 0),
+    {
+      success: [
+        {
+          'device-1': {
+            commandId: '111',
+            commandState: 'acknowledged',
+            observedAt: '2026-12-01T12:02:00Z',
+          },
+        },
+      ],
+      failure: [
+        {
+          'device-2': {
+            error: 'cancelled',
+            observedAt: '2026-12-01T12:02:00Z',
+          },
+        },
+      ],
+    },
+    64 * 1024 * 1024,
+  );
+  const finalDb = keyedDatabase(batch);
+  const finalLoad = await loader(store, finalDb).load(CUSTOMER, command);
+  assert.equal(finalLoad.batches, 1);
+  assert.equal(finalDb.storedState, batch.state);
+  assert.deepEqual(
+    finalDb.replaced[0].rows.map((row) => row.outcome),
+    ['succeeded', 'cancelled'],
+  );
+});
+
+test('a terminal execution loads results.json once under the key final', async (t) => {
+  const { store } = await root(t);
+  await store.writeJson(jobConfigPath(JOB), updateConfig(), 64 * 1024 * 1024);
+  await store.writeJson(
+    resultsPath(JOB, EXECUTION),
+    {
+      jobId: JOB,
+      executionId: EXECUTION,
+      success: [
+        { 'device-1': { annotatedLocation: '/B' } },
+        { 'device-2': { notes: 'new' } },
+        { 'device-3': { annotatedLocation: '/C' } },
+        { 'device-4': { notes: null } },
+        { 'device-5': { annotatedLocation: '/D' } },
+      ],
+      failure: [],
+    },
+    64 * 1024 * 1024,
+  );
+  const spy = counting(store);
+  const db = keyedDatabase(changed());
+  const first = await loader(spy, db).load(CUSTOMER, updateJob);
+  assert.equal(first.batches, 1);
+  assert.equal(db.replaced[0].state, 'final');
+  assert.deepEqual(spy.reads, [
+    jobConfigPath(JOB),
+    resultsPath(JOB, EXECUTION),
+  ]);
+  const seen = spy.reads.length;
+  const second = await loader(spy, db).load(CUSTOMER, updateJob);
+  assert.equal(second.batches, 0);
+  assert.equal(spy.reads.length, seen);
+  assert.equal(db.replaced.length, 1);
+});
+
+test('an update batch and a status batch keep their current load behavior', async (t) => {
+  const updateRoot = await root(t);
+  await updateRoot.store.writeJson(
+    jobConfigPath(JOB),
+    updateConfig(),
+    64 * 1024 * 1024,
+  );
+  await updateRoot.store.writeJson(
+    batchResultsPath(JOB, EXECUTION, 'updateApiData', 0),
+    { success: [{ 'device-1': { annotatedLocation: '/B' } }], failure: [] },
+    64 * 1024 * 1024,
+  );
+  const updateKey = 'running|updateApiData=3:running,verifyApiData=-:-';
+  const updateBatch = changed({
+    execution_status: 'running',
+    state: updateKey,
+    item_count: 5,
+  });
+  const updateSpy = counting(updateRoot.store);
+  const updateDb = keyedDatabase(updateBatch);
+  const updateFirst = await loader(updateSpy, updateDb).load(
+    CUSTOMER,
+    updateJob,
+  );
+  assert.equal(updateFirst.batches, 1);
+  assert.deepEqual(
+    updateDb.replaced[0].rows.map((row) => row.outcome),
+    ['succeeded', 'pending', 'pending', 'pending', 'pending'],
+  );
+  // Update batches end with a status change that changes the key, so the exact key stays stored.
+  assert.equal(updateDb.replaced[0].state, updateKey);
+  const updateSeen = updateSpy.reads.length;
+  const updateSecond = await loader(updateSpy, updateDb).load(
+    CUSTOMER,
+    updateJob,
+  );
+  assert.equal(updateSecond.batches, 0);
+  assert.equal(updateSpy.reads.length, updateSeen);
+  assert.equal(updateDb.replaced.length, 1);
+
+  const statusRoot = await root(t);
+  await statusRoot.store.writeJson(
+    jobConfigPath(JOB),
+    updateConfig({
+      type: 'deviceStatus',
+      data: {
+        devices: [
+          { 'device-1': { status: { before: 'ACTIVE' } } },
+          { 'device-2': { status: { before: 'DISABLED' } } },
+        ],
+      },
+      batchSize: 2,
+    }),
+    64 * 1024 * 1024,
+  );
+  await statusRoot.store.writeJson(
+    batchResultsPath(JOB, EXECUTION, 'updateApiData', 0),
+    { success: [{ 'device-1': { status: 'DISABLED' } }], failure: [] },
+    64 * 1024 * 1024,
+  );
+  const statusKey = 'running|updateApiData=2:running,verifyApiData=-:-';
+  const statusBatch = changed({
+    execution_status: 'running',
+    state: statusKey,
+    item_count: 2,
+  });
+  const statusJob = { job_id: JOB, type: 'deviceStatus', action: 'disable' };
+  const statusSpy = counting(statusRoot.store);
+  const statusDb = keyedDatabase(statusBatch);
+  const statusFirst = await loader(statusSpy, statusDb).load(
+    CUSTOMER,
+    statusJob,
+  );
+  assert.equal(statusFirst.batches, 1);
+  assert.deepEqual(
+    statusDb.replaced[0].rows.map((row) => row.outcome),
+    ['succeeded', 'pending'],
+  );
+  assert.equal(statusDb.replaced[0].rows[0].observedValue, 'DISABLED');
+  assert.equal(statusDb.replaced[0].state, statusKey);
+  const statusSeen = statusSpy.reads.length;
+  const statusSecond = await loader(statusSpy, statusDb).load(
+    CUSTOMER,
+    statusJob,
+  );
+  assert.equal(statusSecond.batches, 0);
+  assert.equal(statusSpy.reads.length, statusSeen);
+  assert.equal(statusDb.replaced.length, 1);
 });
 
 test('a status item reads its baseline, its requested status, and its observed status', async (t) => {

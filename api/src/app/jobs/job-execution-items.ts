@@ -152,6 +152,23 @@ type ResultIndex = ReadonlyMap<string, ResultEntry>;
 
 const EMPTY_INDEX: ResultIndex = new Map();
 
+/** One running batch's evidence, and whether the load row may store the exact key. */
+interface BatchEvidence {
+  readonly index: ResultIndex;
+  /** True when the newest round file or the final file of the batch supplied the evidence. */
+  readonly exact: boolean;
+}
+
+/**
+ * The provisional state of a running command load (FX-7). The load row holds it when the evidence
+ * is not the newest round file or the final file, so the next begin answers the batch as changed
+ * and the next read loads the batch again. The prefix keeps it distinct from every key that
+ * `cc.begin_execution_detail_load` computes, which starts with an execution status or `final`.
+ */
+function provisionalStateOf(state: string): string {
+  return `provisional|${state}`;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -463,7 +480,7 @@ export class JobExecutionItemLoader {
           : null;
         let rows = 0;
         for (const batch of changed) {
-          const batchRows = await this.batchRows(
+          const loaded = await this.batchRows(
             store,
             job,
             read,
@@ -471,7 +488,10 @@ export class JobExecutionItemLoader {
             batch,
             results,
           );
-          rows += await this.replace(client, jobId, batch, batchRows);
+          const state = loaded.exact
+            ? batch.state
+            : provisionalStateOf(batch.state);
+          rows += await this.replace(client, jobId, batch, state, loaded.rows);
         }
         await this.finish(client, jobId);
         return { jobId, executionId, batches: changed.length, rows };
@@ -526,18 +546,13 @@ export class JobExecutionItemLoader {
     client: JobExecutionItemQueryClient,
     jobId: string,
     batch: ChangedExecutionBatch,
+    state: string,
     rows: readonly ExecutionItemRow[],
   ): Promise<number> {
     const answer = (
       await client.query(
         'SELECT cc.replace_execution_detail_batch($1,$2,$3,$4,$5::jsonb) AS result',
-        [
-          jobId,
-          batch.executionId,
-          batch.batch,
-          batch.state,
-          JSON.stringify(rows),
-        ],
+        [jobId, batch.executionId, batch.batch, state, JSON.stringify(rows)],
       )
     ).rows[0]?.['result'];
     return Number(answer ?? 0);
@@ -575,26 +590,41 @@ export class JobExecutionItemLoader {
     return indexOf(document);
   }
 
-  /** The entries of one running batch, in the evidence order of ruling 2. */
+  /**
+   * The entries of one running batch, in the evidence order of ruling 2, and whether the evidence
+   * is the newest round file or the final file of the batch. A running command batch stores the
+   * exact key only in those two cases. An earlier round, the issue file, or no file leaves the
+   * load provisional (FX-7) so that the next begin reloads the batch once the round lands.
+   */
   private async evidenceOf(
     store: JobFileStore,
     jobId: string,
     executionId: string,
     read: JobExecutionItemRead,
     batch: ChangedExecutionBatch,
-  ): Promise<ResultIndex> {
+  ): Promise<BatchEvidence> {
+    const hasNewestRound = read.evidence.some(
+      (source) => 'newestRound' in source,
+    );
+    const finalStep = read.steps[read.steps.length - 1];
     for (const source of read.evidence) {
       if ('file' in source) {
         const document = await this.tryRead(
           store,
           batchResultsPath(jobId, executionId, source.file, batch.batch),
         );
-        if (document !== undefined) return indexOf(document);
+        if (document !== undefined) {
+          return {
+            index: indexOf(document),
+            exact: !hasNewestRound || source.file === finalStep,
+          };
+        }
         continue;
       }
       const attempt = attemptOf(batch.state, source.newestRound);
       if (attempt === null) continue;
-      for (let round = Math.floor(attempt / 10) + 1; round >= 1; round -= 1) {
+      const newest = Math.floor(attempt / 10) + 1;
+      for (let round = newest; round >= 1; round -= 1) {
         const document = await this.tryRead(
           store,
           batchResultsRoundPath(
@@ -605,10 +635,12 @@ export class JobExecutionItemLoader {
             round,
           ),
         );
-        if (document !== undefined) return indexOf(document);
+        if (document !== undefined) {
+          return { index: indexOf(document), exact: round === newest };
+        }
       }
     }
-    return EMPTY_INDEX;
+    return { index: EMPTY_INDEX, exact: !hasNewestRound };
   }
 
   /** One optional file read. A missing file answers undefined; another fault throws. */
@@ -624,7 +656,7 @@ export class JobExecutionItemLoader {
     }
   }
 
-  /** Every row of one changed batch (rulings 3, 5, and 6). */
+  /** Every row of one changed batch (rulings 3, 5, and 6) and whether its key is exact. */
   private async batchRows(
     store: JobFileStore,
     job: Record<string, unknown>,
@@ -632,16 +664,18 @@ export class JobExecutionItemLoader {
     config: JobConfigItems,
     batch: ChangedExecutionBatch,
     results: ResultIndex | null,
-  ): Promise<ExecutionItemRow[]> {
-    const index =
-      results ??
-      (await this.evidenceOf(
-        store,
-        String(job['job_id']),
-        batch.executionId,
-        read,
-        batch,
-      ));
+  ): Promise<{ rows: ExecutionItemRow[]; exact: boolean }> {
+    const evidence =
+      results === null
+        ? await this.evidenceOf(
+            store,
+            String(job['job_id']),
+            batch.executionId,
+            read,
+            batch,
+          )
+        : { index: results, exact: true };
+    const index = evidence.index;
     const rows: ExecutionItemRow[] = [];
     for (
       let operation = batch.firstItem;
@@ -709,6 +743,6 @@ export class JobExecutionItemLoader {
         observedValue: null,
       });
     }
-    return rows;
+    return { rows, exact: evidence.exact };
   }
 }
