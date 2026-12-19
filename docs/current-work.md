@@ -923,3 +923,21 @@ His statement on the Audit permission, 2026-12-10:
 
 <!-- prettier-ignore -->
 > we explained what audit means. Someone with audit access can see job results and security events. think of it as a platform wide read-access
+
+His design proposal of 2026-12-19, in the planning session:
+
+<!-- prettier-ignore -->
+> Check my idea.  In reality when it comes to entity changes the job table is the durable record.  We need to have a quick lookup to know what device was changed by what job. That index is just a DeviceId to JobId lookup table.  Plus we need to record platform actions.
+> So three tables: The Job Table, The DeviceToJob Index, and platform actions table.  We use these three to build the audit table.
+> The jobs table should have a record of who, job type, when, and results(x success, x failure, etc) The index gives us a way to show on the single entity view what jobs changed it. Those link to the single job view.  We also have a button to create a report show the change details for that entity.  If we ever need to see specifics like what values were changed those come from the files from the job saved to disk.
+>
+> So on the audit list we show a list of Jobs and platform actions. Filters allow for ( jobs or actions), jobs by entity type, jobs by entity ID, by date range,  by job owner, by action type.
+
+His answer to the eng-lead check, 2026-12-19:
+
+<!-- prettier-ignore -->
+> Go, and the suggestions are correct.  plus adding the entity type to the lookup is ok.  On the note of the disapearing "WHO" I initially spected out that all delete need to be a soft delete. No hard deletes from the tables. This allows us to always have the data of what action happened and when.
+>
+> We will add an archive action for jobs(their files) and entity index to do in the future. So we retain the last 2 years of data hot then if they go past that we lets them know they will have to wait while an async process rebulld the audit history form the archive. Possibly even soft deletes are removed from the main table and moved to an archive table.
+
+The workflow record is [Audit records and entity history](workflows/audit.md). Status: owner-confirmed on 2026-12-19.
