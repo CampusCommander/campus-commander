@@ -190,6 +190,7 @@ function scheduleDatabase({
   result,
   error,
   zone = { timeZone: 'America/New_York' },
+  jobType = 'deviceUpdate',
 } = {}) {
   const complete = (value) =>
     value !== null &&
@@ -230,6 +231,10 @@ function scheduleDatabase({
   return database([
     ['cc.job_schedule_customer', [{ result: CUSTOMER }]],
     ['cc.job_schedule_time_zone', () => [{ result: zone?.timeZone ?? null }]],
+    [
+      'SELECT type FROM cc.jobs',
+      () => (jobType === null ? [] : [{ type: jobType }]),
+    ],
     ['cc.lock_job_schedule_flow', [{ result: true }]],
     [
       'AS schedule_display_id',
@@ -266,6 +271,7 @@ let app;
 let origin;
 let activeDb;
 let orchestrationCalls;
+let deployedWorkflows;
 let writtenFiles;
 let orchestrationFailAt = null;
 let orchestrationReject = false;
@@ -276,6 +282,7 @@ let serviceInstance;
 
 const resetActivity = () => {
   orchestrationCalls.length = 0;
+  deployedWorkflows.length = 0;
   writtenFiles.length = 0;
   orchestrationFailAt = null;
   orchestrationReject = false;
@@ -304,8 +311,9 @@ before(async () => {
   );
 
   const orchestration = {
-    deployJobFlows: async (limit) => {
+    deployJobFlows: async (limit, workflow) => {
       orchestrationCalls.push(['deployJobFlows', limit]);
+      deployedWorkflows.push(workflow);
       if (orchestrationHold !== null) await orchestrationHold;
       if (orchestrationReject || orchestrationFailAt === 'deployJobFlows')
         throw new Error('Kestra failed.');
@@ -344,6 +352,7 @@ before(async () => {
     },
   });
   orchestrationCalls = [];
+  deployedWorkflows = [];
   writtenFiles = [];
   const databaseFacade = {
     get connection() {
@@ -801,6 +810,196 @@ test('create runs the SQL insert, both job flows with the effective setting, and
       scheduleId: schedule.scheduleId,
     },
   );
+});
+
+test('create, change, and resume upload the mapped workflow and create deploys its flow', async () => {
+  const JOB_ID = '55555555-5555-4555-8555-555555555555';
+  for (const [jobType, workflow] of [
+    ['deviceCommand', 'job_execution_poll'],
+    ['deviceUpdate', 'job_execution'],
+  ]) {
+    resetActivity();
+    activeDb = scheduleDatabase({
+      result: {
+        jobId: JOB_ID,
+        correlationId: CORRELATION,
+        schedule: scheduleRow(),
+        settings: { batchConcurrency: 6 },
+      },
+      jobType,
+    });
+    const created = await request(
+      'POST',
+      `/api/jobs/${DISPLAY}/schedule`,
+      body(),
+    );
+    assert.equal(created.status, 200, `create ${jobType}`);
+    assert.deepEqual(deployedWorkflows, [workflow], `create ${jobType}`);
+    const put = orchestrationCalls.find(([name]) => name === 'putScheduleFlow');
+    assert.ok(put, `create ${jobType} uploads the schedule flow`);
+    assert.equal(
+      JSON.parse(put[2]).tasks[1].then[0].flowId,
+      workflow,
+      `create ${jobType}`,
+    );
+    const typeCalls = statements('SELECT type FROM cc.jobs');
+    assert.equal(typeCalls.length, 1, `create ${jobType}`);
+    assert.deepEqual(typeCalls[0][1], [JOB_ID], `create ${jobType}`);
+
+    for (const action of ['change', 'resume']) {
+      resetActivity();
+      activeDb = scheduleDatabase({
+        result: {
+          jobId: JOB_ID,
+          correlationId: CORRELATION,
+          schedule: scheduleRow(),
+        },
+        jobType,
+      });
+      const answer = await request(
+        'POST',
+        `/api/jobs/${DISPLAY}/schedule/${action}`,
+        action === 'change' ? body() : {},
+      );
+      assert.equal(answer.status, 200, `${action} ${jobType}`);
+      const uploaded = orchestrationCalls.find(
+        ([name]) => name === 'putScheduleFlow',
+      );
+      assert.ok(uploaded, `${action} ${jobType} uploads the schedule flow`);
+      assert.equal(
+        JSON.parse(uploaded[2]).tasks[1].then[0].flowId,
+        workflow,
+        `${action} ${jobType}`,
+      );
+      assert.deepEqual(
+        statements('SELECT type FROM cc.jobs')[0]?.[1],
+        [JOB_ID],
+        `${action} ${jobType} reads the job type in its transaction`,
+      );
+    }
+  }
+});
+
+test('ensureSystemSchedules uploads and deploys the mapped workflow of each seeded type', async () => {
+  resetActivity();
+  const first = seededEntry({
+    schedule: scheduleRow({
+      scheduleId: '99999999-9999-4999-8999-999999999999',
+    }),
+  });
+  const second = seededEntry({
+    type: 'deviceCommand',
+    jobId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    displayId: 'CMD-001',
+    correlationId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    batchConcurrency: 4,
+    schedule: scheduleRow({
+      scheduleId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+      runTime: '03:00',
+    }),
+  });
+  activeDb = database([
+    [
+      'cc.ensure_system_schedules',
+      [{ result: { ready: true, created: [first, second] } }],
+    ],
+  ]);
+  const configuration = serviceInstance.configuration;
+  const originalDeployment = configuration.deployment;
+  const originalConcurrency = configuration.jobBatchConcurrency;
+  configuration.deployment = {
+    phase: 3,
+    artifacts: { location: '/tmp/artifacts' },
+  };
+  configuration.jobBatchConcurrency = 6;
+  try {
+    await serviceInstance.ensureSystemSchedules();
+  } finally {
+    configuration.deployment = originalDeployment;
+    configuration.jobBatchConcurrency = originalConcurrency;
+  }
+  assert.deepEqual(deployedWorkflows, ['job_execution', 'job_execution_poll']);
+  const puts = orchestrationCalls.filter(
+    ([name]) => name === 'putScheduleFlow',
+  );
+  assert.equal(puts.length, 2);
+  assert.equal(JSON.parse(puts[0][2]).tasks[1].then[0].flowId, 'job_execution');
+  assert.equal(
+    JSON.parse(puts[1][2]).tasks[1].then[0].flowId,
+    'job_execution_poll',
+  );
+});
+
+test('a job type without a registered workflow refuses with 409 before any upload', async () => {
+  const JOB_ID = '55555555-5555-4555-8555-555555555555';
+  for (const [action, jobType] of [
+    ['create', 'deviceUnknown'],
+    ['create', null],
+    ['change', 'deviceUnknown'],
+    ['resume', 'deviceUnknown'],
+  ]) {
+    resetActivity();
+    activeDb = scheduleDatabase({
+      result: {
+        jobId: JOB_ID,
+        correlationId: CORRELATION,
+        schedule: scheduleRow(),
+      },
+      jobType,
+    });
+    const answer = await request(
+      'POST',
+      action === 'create'
+        ? `/api/jobs/${DISPLAY}/schedule`
+        : `/api/jobs/${DISPLAY}/schedule/${action}`,
+      action === 'change' ? body() : action === 'create' ? body() : {},
+    );
+    assert.equal(answer.status, 409, `${action} ${String(jobType)}`);
+    assert.deepEqual(
+      answer.body,
+      { error: 'job-type-unavailable' },
+      `${action} ${String(jobType)}`,
+    );
+    assert.deepEqual(orchestrationCalls, [], `${action} ${String(jobType)}`);
+    assert.equal(
+      statements('SELECT type FROM cc.jobs').length,
+      1,
+      `${action} ${String(jobType)}`,
+    );
+    assert.deepEqual(activeDb.events, ['begin', 'rollback']);
+  }
+});
+
+test('ensureSystemSchedules refuses a seeded type without a workflow before any upload', async () => {
+  resetActivity();
+  const entry = seededEntry({ type: 'deviceUnknown' });
+  activeDb = database([
+    [
+      'cc.ensure_system_schedules',
+      [{ result: { ready: true, created: [entry] } }],
+    ],
+  ]);
+  const configuration = serviceInstance.configuration;
+  const originalDeployment = configuration.deployment;
+  const originalConcurrency = configuration.jobBatchConcurrency;
+  configuration.deployment = {
+    phase: 3,
+    artifacts: { location: '/tmp/artifacts' },
+  };
+  configuration.jobBatchConcurrency = 6;
+  try {
+    await assert.rejects(serviceInstance.ensureSystemSchedules(), (error) => {
+      assert.equal(error.getStatus(), 409);
+      assert.deepEqual(error.getResponse(), { error: 'job-type-unavailable' });
+      return true;
+    });
+  } finally {
+    configuration.deployment = originalDeployment;
+    configuration.jobBatchConcurrency = originalConcurrency;
+  }
+  assert.deepEqual(orchestrationCalls, []);
+  assert.equal(writtenFiles.length, 0);
+  assert.deepEqual(activeDb.events, ['begin', 'rollback']);
 });
 
 test('a Kestra fault during create, change, pause, or resume answers 503 and rolls the transaction back (G3)', async () => {

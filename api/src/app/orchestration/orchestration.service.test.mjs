@@ -567,7 +567,7 @@ test('deployJobFlows uploads the batch and job flows with the given setting', as
   try {
     const orchestration = await starter(stub);
     process.chdir(layout);
-    await orchestration.deployJobFlows(6);
+    await orchestration.deployJobFlows(6, 'job_execution');
     const flows = stub.requests.filter(
       (request) =>
         request.method === 'POST' && request.url === '/api/v1/main/flows',
@@ -578,11 +578,50 @@ test('deployJobFlows uploads the batch and job flows with the given setting', as
     assert.match(flows[0].body, /^concurrency:\n {2}limit: 6$/m);
     assert.match(flows[1].body, /^ {4}concurrencyLimit: 6$/m);
     const before = stub.requests.length;
-    await assert.rejects(() => orchestration.deployJobFlows(0));
-    await assert.rejects(() => orchestration.deployJobFlows(65));
+    await assert.rejects(() =>
+      orchestration.deployJobFlows(0, 'job_execution'),
+    );
+    await assert.rejects(() =>
+      orchestration.deployJobFlows(65, 'job_execution'),
+    );
     assert.equal(stub.requests.length, before);
   } finally {
     process.chdir(repo);
+    await stub.close();
+  }
+});
+
+test('deployJobFlows of a poll workflow uploads the batch and poll flows', async () => {
+  const layout = await packagedLayout();
+  const stub = await kestraStub();
+  try {
+    const orchestration = await starter(stub);
+    process.chdir(layout);
+    await orchestration.deployJobFlows(6, 'job_execution_poll');
+    const flows = stub.requests.filter(
+      (request) =>
+        request.method === 'POST' && request.url === '/api/v1/main/flows',
+    );
+    assert.equal(flows.length, 2);
+    assert.match(flows[0].body, /^id: job_execution_batch$/m);
+    assert.match(flows[1].body, /^id: job_execution_poll$/m);
+    assert.match(flows[0].body, /^concurrency:\n {2}limit: 6$/m);
+    assert.match(flows[1].body, /^ {4}concurrencyLimit: 6$/m);
+  } finally {
+    process.chdir(repo);
+    await stub.close();
+  }
+});
+
+test('deployJobFlows refuses an unknown workflow before it deploys', async () => {
+  const stub = await kestraStub();
+  try {
+    const orchestration = await starter(stub);
+    for (const workflow of ['job_execution_batch', 'job_execution_other', '']) {
+      await assert.rejects(() => orchestration.deployJobFlows(6, workflow));
+    }
+    assert.deepEqual(stub.requests, []);
+  } finally {
     await stub.close();
   }
 });
