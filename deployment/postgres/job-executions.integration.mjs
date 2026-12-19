@@ -3436,6 +3436,10 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             'cc.recover_job_execution_batch(text,uuid,text,integer,integer)',
             true,
           ],
+          [
+            'cc.record_job_execution_poll_round(text,uuid,text,integer,integer,integer,integer)',
+            true,
+          ],
           ['cc.enforce_job_action_update()', false],
         ];
         const outsider = await adminRow(
