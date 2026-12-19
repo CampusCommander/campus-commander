@@ -2782,13 +2782,10 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
     await check(
       'a principal without audit:read keeps the visibility and cc.audit_reader answers as today',
       async () => {
-        const owner = await principal(`audit-owner-${randomUUID()}`, [
-          ['jobs:read', district()],
-        ]);
+        const owner = await principal(`audit-owner-${randomUUID()}`, []);
         const other = await principal(`audit-none-${randomUUID()}`, [
-          ['jobs:read', district()],
-          ['jobs:manage', district()],
           ['devices:read', district()],
+          ['users:read', district()],
         ]);
         const job = await header({ requestedBy: owner, status: 'queued' });
         try {
@@ -2933,19 +2930,17 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         );
         assert.equal(
           (
-            await statement(
-              'SELECT cc.full_platform_administrator($1) AS full',
-              [complete],
-            )
+            await admin('SELECT cc.full_platform_administrator($1) AS full', [
+              complete,
+            ])
           )[0].full,
           true,
         );
         assert.equal(
           (
-            await statement(
-              'SELECT cc.full_platform_administrator($1) AS full',
-              [missing],
-            )
+            await admin('SELECT cc.full_platform_administrator($1) AS full', [
+              missing,
+            ])
           )[0].full,
           false,
         );
