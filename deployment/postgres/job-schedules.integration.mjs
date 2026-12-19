@@ -150,10 +150,15 @@ export async function qualifyJobSchedules({
     if (inserted.length) seededKinds.push(type);
   }
   // The requester holds the start authority of every fixture type, and of the export and value
-  // types that 046-export-jobs.sql and 051-user-value-jobs.sql register. The manager holds the
-  // manage grant only, so guard G1 can refuse it for want of the start authority.
+  // types that 046-export-jobs.sql and 051-user-value-jobs.sql register. FX-6 also requires the
+  // confirm-route grants of a device write job (`devices:bulk-actions` and the action grant) and
+  // the export coverage actions, so the shared fixtures hold them. The manager holds the manage
+  // grant only, so guard G1 can refuse it for want of the start authority.
   await grant(requester, [
     'devices:read',
+    'devices:bulk-actions',
+    'devices:write',
+    'devices:commands',
     'devices:export',
     'users:read',
     'users:write',
@@ -192,10 +197,18 @@ export async function qualifyJobSchedules({
   );
   const makeJob = async ({
     type = 'deviceUpdate',
-    action = null,
+    action,
     requestedBy = requester,
     typed = true,
   } = {}) => {
+    // FX-6: every scheduled or started device update carries action `annotated-location`, which
+    // the confirm route requires. Other types keep their explicit action or null.
+    const actionForInsert =
+      action === undefined
+        ? type === 'deviceUpdate' && typed
+          ? 'annotated-location'
+          : null
+        : action;
     const jobId = randomUUID();
     display += 1;
     await admin(
@@ -211,7 +224,7 @@ export async function qualifyJobSchedules({
         typed ? type : null,
         typed ? 'device_update' : null,
         typed ? `${jobId}/jobConfig.json` : null,
-        action,
+        actionForInsert,
       ],
     );
     jobs.push(jobId);
@@ -1430,7 +1443,14 @@ export async function qualifyJobSchedules({
     await check(
       'revalidation refuses a revoked grant and a disabled principal, creates the failed row, and pauses the schedule (Rulings 6, 7, 8, G7, G8)',
       async () => {
-        const revoked = await principal('revoked-schedule', ['devices:read']);
+        // FX-6: the revoked, disabled, and refused fixtures pass create_job_schedule and begin
+        // until the named revocation below, so each starts with the confirm-route grants of its
+        // device update job (`annotated-location` needs devices:read, bulk-actions, and write).
+        const revoked = await principal('revoked-schedule', [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:write',
+        ]);
         const job = await makeJob({ requestedBy: revoked });
         const created = await create(revoked, job);
         const scheduleId = created.schedule.scheduleId;
@@ -1500,7 +1520,11 @@ export async function qualifyJobSchedules({
         assert.equal(replay.executionId, refused.executionId);
         assert.equal(await executionCount(job.jobId), 1);
 
-        const disabled = await principal('disabled-schedule', ['devices:read']);
+        const disabled = await principal('disabled-schedule', [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:write',
+        ]);
         const disabledJob = await makeJob({ requestedBy: disabled });
         const disabledSchedule = await create(disabled, disabledJob);
         await admin(
@@ -1531,7 +1555,11 @@ export async function qualifyJobSchedules({
           { run: false, reason: 'paused' },
         );
 
-        const starter = await principal('refused-start', ['devices:read']);
+        const starter = await principal('refused-start', [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:write',
+        ]);
         const startJob = await makeJob({ requestedBy: starter });
         await admin(
           "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='devices:read'",
@@ -1553,6 +1581,256 @@ export async function qualifyJobSchedules({
           'start',
         );
         assert.equal(await scheduleCount(startJob.jobId), 0);
+      },
+    );
+
+    for (const [action, type, permission] of [
+      ['annotated-location', 'deviceUpdate', 'devices:write'],
+      ['reboot', 'deviceCommand', 'devices:commands'],
+      ['wipe-users', 'deviceCommand', 'devices:wipe'],
+      ['powerwash', 'deviceCommand', 'devices:wipe'],
+      ['disable', 'deviceStatus', 'devices:status'],
+      ['reenable', 'deviceStatus', 'devices:status'],
+      ['deprovision', 'deviceStatus', 'devices:deprovision'],
+    ]) {
+      await check(
+        `run revalidation requires devices:bulk-actions and ${permission} for ${action} (${type})`,
+        async () => {
+          const admittedSubject = await principal(`write-${action}-ok`, [
+            'devices:read',
+            'devices:bulk-actions',
+            permission,
+          ]);
+          const admittedJob = await makeJob({
+            type,
+            action,
+            requestedBy: admittedSubject,
+          });
+          const admitted = await begin(
+            admittedJob,
+            'start',
+            `kestra-write-ok-${action}-${randomUUID()}`,
+          );
+          assert.equal(
+            admitted.failure,
+            undefined,
+            `${action}: admitted with devices:bulk-actions and ${permission}`,
+          );
+
+          const noActionSubject = await principal(`write-${action}-no-action`, [
+            'devices:read',
+            'devices:bulk-actions',
+          ]);
+          const noActionJob = await makeJob({
+            type,
+            action,
+            requestedBy: noActionSubject,
+          });
+          const noAction = await begin(
+            noActionJob,
+            'start',
+            `kestra-write-no-action-${action}-${randomUUID()}`,
+          );
+          assert.equal(
+            noAction.failure,
+            'permission-changed',
+            `${action}: refused without ${permission}`,
+          );
+
+          const noBulkSubject = await principal(`write-${action}-no-bulk`, [
+            'devices:read',
+            permission,
+          ]);
+          const noBulkJob = await makeJob({
+            type,
+            action,
+            requestedBy: noBulkSubject,
+          });
+          const noBulk = await begin(
+            noBulkJob,
+            'start',
+            `kestra-write-no-bulk-${action}-${randomUUID()}`,
+          );
+          assert.equal(
+            noBulk.failure,
+            'permission-changed',
+            `${action}: refused without devices:bulk-actions`,
+          );
+        },
+      );
+    }
+
+    await check(
+      'a scheduled reboot run refuses and pauses its schedule when its creator loses devices:commands',
+      async () => {
+        const creator = await principal('scheduled-reboot-creator', [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:commands',
+        ]);
+        const job = await makeJob({
+          type: 'deviceCommand',
+          action: 'reboot',
+          requestedBy: creator,
+        });
+        const created = await create(creator, job);
+        await admin(
+          "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='devices:commands'",
+          [creator],
+        );
+        const refused = await begin(
+          job,
+          'schedule',
+          `kestra-scheduled-reboot-${randomUUID()}`,
+        );
+        assert.equal(refused.failure, 'permission-changed');
+        assert.deepEqual(
+          await adminRow(
+            'SELECT enabled,paused_reason FROM cc.job_schedules WHERE schedule_id=$1',
+            [created.schedule.scheduleId],
+          ),
+          { enabled: false, paused_reason: 'permission-changed' },
+        );
+      },
+    );
+
+    await check(
+      'a scheduled device update run refuses and pauses its schedule when its creator loses devices:write',
+      async () => {
+        const creator = await principal('scheduled-update-creator', [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:write',
+        ]);
+        const job = await makeJob({
+          type: 'deviceUpdate',
+          action: 'annotated-location',
+          requestedBy: creator,
+        });
+        const created = await create(creator, job);
+        await admin(
+          "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='devices:write'",
+          [creator],
+        );
+        const refused = await begin(
+          job,
+          'schedule',
+          `kestra-scheduled-update-${randomUUID()}`,
+        );
+        assert.equal(refused.failure, 'permission-changed');
+        assert.deepEqual(
+          await adminRow(
+            'SELECT enabled,paused_reason FROM cc.job_schedules WHERE schedule_id=$1',
+            [created.schedule.scheduleId],
+          ),
+          { enabled: false, paused_reason: 'permission-changed' },
+        );
+      },
+    );
+
+    await check(
+      'a scheduled export run refuses and pauses its schedule without devices:bulk-actions coverage',
+      async () => {
+        const creator = await principal('scheduled-export-creator', [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:export',
+        ]);
+        const job = await makeJob({
+          type: 'deviceExport',
+          requestedBy: creator,
+        });
+        const created = await create(creator, job);
+        await admin(
+          "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='devices:bulk-actions'",
+          [creator],
+        );
+        const refused = await begin(
+          job,
+          'schedule',
+          `kestra-scheduled-export-${randomUUID()}`,
+        );
+        assert.equal(refused.failure, 'permission-changed');
+        assert.deepEqual(
+          await adminRow(
+            'SELECT enabled,paused_reason FROM cc.job_schedules WHERE schedule_id=$1',
+            [created.schedule.scheduleId],
+          ),
+          { enabled: false, paused_reason: 'permission-changed' },
+        );
+      },
+    );
+
+    await check(
+      'create_job_schedule refuses forbidden for a reboot job whose creator lacks devices:commands',
+      async () => {
+        const creator = await principal('reboot-schedule-no-commands', [
+          'devices:read',
+          'devices:bulk-actions',
+        ]);
+        const job = await makeJob({
+          type: 'deviceCommand',
+          action: 'reboot',
+          requestedBy: creator,
+        });
+        await rejectDetail(create(creator, job), 'forbidden');
+        assert.equal(await scheduleCount(job.jobId), 0);
+      },
+    );
+
+    await check(
+      'a system full sync schedule and one unchanged coverage row keep their admission',
+      async () => {
+        const seeded = await call(
+          'SELECT cc.ensure_system_schedules(NULL) AS result',
+        );
+        assert.equal(seeded.ready, true);
+        const deviceEntry = seeded.created.find(
+          (entry) => entry.type === 'deviceFullSync',
+        );
+        assert.ok(deviceEntry);
+        for (const entry of seeded.created) jobs.push(entry.jobId);
+        const systemRun = await begin(
+          { jobId: deviceEntry.jobId },
+          'schedule',
+          `kestra-system-fence-${randomUUID()}`,
+        );
+        assert.equal(systemRun.failure, undefined);
+
+        const job = await makeJob({ type: 'deviceFullSync' });
+        await create(requester, job);
+        const admitted = await begin(
+          job,
+          'schedule',
+          `kestra-coverage-fence-${randomUUID()}`,
+        );
+        assert.equal(admitted.failure, undefined);
+
+        const row = await adminRow(
+          `SELECT requires_write_capable,coverage_all_actions FROM cc.job_type_kinds
+           WHERE type='deviceFullSync'`,
+        );
+        assert.deepEqual(row, {
+          requires_write_capable: false,
+          coverage_all_actions: null,
+        });
+        assert.deepEqual(
+          (
+            await admin(
+              `SELECT type FROM cc.job_type_kinds WHERE requires_write_capable
+               ORDER BY type`,
+            )
+          ).map((entry) => entry.type),
+          ['deviceCommand', 'deviceStatus', 'deviceUpdate'],
+        );
+        assert.deepEqual(
+          (
+            await adminRow(
+              "SELECT coverage_all_actions FROM cc.job_type_kinds WHERE type='deviceExport'",
+            )
+          ).coverage_all_actions,
+          ['devices:read', 'devices:bulk-actions', 'devices:export'],
+        );
       },
     );
 
@@ -1625,8 +1903,12 @@ export async function qualifyJobSchedules({
           ]).catch(() => undefined);
         }
 
+        // FX-6: the versioned fixture and the schedule creator start with the confirm-route
+        // grants of the device update job (`annotated-location` needs read, bulk-actions, write).
         const versioned = await principal('versioned-schedule', [
           'devices:read',
+          'devices:bulk-actions',
+          'devices:write',
         ]);
         const versionJob = await makeJob({ requestedBy: versioned });
         await create(versioned, versionJob);
@@ -1645,6 +1927,8 @@ export async function qualifyJobSchedules({
         const owner = await principal('job-owner', ['devices:read']);
         const creator = await principal('schedule-creator', [
           'devices:read',
+          'devices:bulk-actions',
+          'devices:write',
           'jobs:manage',
         ]);
         const creatorJob = await makeJob({ requestedBy: owner });

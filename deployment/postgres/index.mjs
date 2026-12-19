@@ -165,6 +165,7 @@ export async function loadMigrations() {
       '062-device-preview-cleanup',
       '063-user-write-cleanup',
       '064-poll-round-counts',
+      '065-run-action-permissions',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),

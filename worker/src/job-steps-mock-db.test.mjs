@@ -189,10 +189,15 @@ before(async () => {
      VALUES($1,'job-steps-fixture',$2,'Job steps fixture')`,
     [principal, principal],
   );
-  // Ruling 6: begin revalidates the run subject. The fixture job requester holds devices:read.
+  // FX-6: begin rechecks the confirm-route grants of a device write job. The echo update
+  // fixture uses action `annotated-location` and the reboot command fixture uses `reboot`, so
+  // the shared requester holds devices:read, devices:bulk-actions, devices:write, and
+  // devices:commands at platform scope.
   await migrator.query(
     `INSERT INTO cc.application_grants(principal_id,action,scope)
-     VALUES($1,'devices:read','{"kind":"platform"}'::jsonb)`,
+     SELECT $1,action,'{"kind":"platform"}'::jsonb
+     FROM unnest(ARRAY['devices:read','devices:bulk-actions','devices:write',
+       'devices:commands']) AS action`,
     [principal],
   );
   await migrator.query(
@@ -382,8 +387,9 @@ async function createJob(over = {}) {
   display += 1;
   await migrator.query(
     `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
-      generation,correlation_id,target_count,batch_size,type,workflow,config_path)
-     VALUES($1,$2,$3,'device-update',$4,'accepted',$5,1,$6,$7,$8,'deviceUpdate','test-echo',$9)`,
+      generation,correlation_id,target_count,batch_size,type,workflow,config_path,action)
+     VALUES($1,$2,$3,'device-update',$4,'accepted',$5,1,$6,$7,$8,'deviceUpdate','test-echo',$9,
+       'annotated-location')`,
     [
       jobId,
       `UPD-${display}`,
@@ -2476,9 +2482,9 @@ async function createCommandJob(over = {}) {
   display += 1;
   await migrator.query(
     `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
-      generation,correlation_id,target_count,batch_size,type,workflow,config_path)
+      generation,correlation_id,target_count,batch_size,type,workflow,config_path,action)
      VALUES($1,$2,$3,'device-command','devices','accepted',$4,1,$5,$6,$7,'deviceCommand',
-       'job_execution_poll',$8)`,
+       'job_execution_poll',$8,'reboot')`,
     [
       jobId,
       `CMD-${display}`,
