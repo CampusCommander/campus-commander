@@ -1,4 +1,5 @@
 import { GoogleConnectionController } from './google-connection.controller';
+import { GoogleConnectionListener } from './google-connection.listener';
 import { GoogleConnectionService } from './google-connection.service';
 import { SchoolReferencesController } from './school-references.controller';
 import { SchoolsController } from './schools.controller';
@@ -36,6 +37,7 @@ import { PlatformAccessService } from './platform-access.service';
     SchoolsService,
     CustomerSettingsService,
     CustomerTimeZoneService,
+    GoogleConnectionListener,
     GoogleConnectionService,
     AuthService,
     AuthGuard,
@@ -47,6 +49,7 @@ import { PlatformAccessService } from './platform-access.service';
     AuthService,
     AuthGuard,
     EnrollmentService,
+    GoogleConnectionListener,
     GoogleConnectionService,
     CustomerTimeZoneService,
   ],

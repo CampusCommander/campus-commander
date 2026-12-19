@@ -56,6 +56,7 @@ const EXPORT_READS = Object.freeze({
 
 test('the read map names the result step of every family', () => {
   assert.deepEqual(Object.keys(JOB_TYPE_READS).sort(), [
+    'deviceCommand',
     'deviceExport',
     'deviceImportApply',
     'deviceImportValidate',
@@ -64,6 +65,8 @@ test('the read map names the result step of every family', () => {
     'deviceUpdate',
     'userSync',
   ]);
+  // FX-3: the command type counts the pollCommands batch sums while the poll loop runs.
+  assert.equal(JOB_TYPE_READS.deviceCommand.resultStep, 'pollCommands');
   // Card 6a ruling 4: the device write types read back with verifyApiData.
   assert.equal(JOB_TYPE_READS.deviceUpdate.resultStep, 'verifyApiData');
   assert.equal(JOB_TYPE_READS.deviceStatus.resultStep, 'verifyApiData');
@@ -154,11 +157,11 @@ test('a type without a read entry, or no execution, counts nothing while it runs
   assert.deepEqual(
     executionProgressCounts(
       {
-        type: 'deviceCommand',
+        type: 'deviceFullSync',
         terminal: false,
         successCount: 0,
         failureCount: 0,
-        steps: [step({ step_name: 'pollCommands', success_sum: 3 })],
+        steps: [step({ step_name: 'updateEntityCache', success_sum: 3 })],
       },
       JOB_TYPE_READS,
     ),

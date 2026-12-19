@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { createJobFileStore } from '@campus/job-files';
 import { AuthModule } from '../auth/auth.module';
+import { GoogleConnectionListener } from '../auth/google-connection.listener';
 import { CacheModule } from '../cache/cache.module';
 import { CacheService } from '../cache/cache.service';
 import { ConfigurationModule } from '../configuration/configuration.module';
@@ -82,6 +83,7 @@ import { translate } from './jobs';
         configuration: ConfigurationService,
         database: DatabaseService,
         reads: JobScheduleReads,
+        connectionListener: GoogleConnectionListener,
       ) =>
         new JobSchedulesService(
           configuration,
@@ -90,8 +92,14 @@ import { translate } from './jobs';
           undefined,
           undefined,
           reads,
+          connectionListener,
         ),
-      inject: [ConfigurationService, DatabaseService, JobScheduleReads],
+      inject: [
+        ConfigurationService,
+        DatabaseService,
+        JobScheduleReads,
+        GoogleConnectionListener,
+      ],
     },
     // The activity panel of the list page. It reads both models and the one export purpose store.
     {

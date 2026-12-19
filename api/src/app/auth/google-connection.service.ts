@@ -46,6 +46,7 @@ import {
 } from '@campus/google-connection';
 import { ConfigurationService } from '../configuration/configuration.service';
 import { DatabaseService } from '../database/database.service';
+import { GoogleConnectionListener } from './google-connection.listener';
 
 const DRIVE_SETTINGS_FIELDS = ['pickerApiKey', 'projectNumber'] as const;
 
@@ -95,6 +96,7 @@ export class GoogleConnectionService
   constructor(
     private readonly configuration: ConfigurationService,
     private readonly database: DatabaseService,
+    private readonly connectionListener: GoogleConnectionListener = new GoogleConnectionListener(),
   ) {}
 
   onModuleInit() {
@@ -734,10 +736,12 @@ export class GoogleConnectionService
         customerId,
         generation: 1,
       });
-      return await this.query(
+      const answer = await this.query(
         'SELECT cc.confirm_google_customer($1,$2,$3,$4,$5,$6,$7) AS result',
         [...actor, customerId, JSON.stringify(envelope), correlation],
       );
+      this.connectionListener.confirmed();
+      return answer;
     } catch (error) {
       if (error instanceof CredentialError)
         throw new ServiceUnavailableException({

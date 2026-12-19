@@ -29,6 +29,7 @@ import {
   type JobFileStore,
 } from '@campus/job-files';
 import { ConfigurationService } from '../configuration/configuration.service';
+import type { GoogleConnectionListener } from '../auth/google-connection.listener';
 import { OrchestrationService } from '../orchestration/orchestration.service';
 import {
   scheduleFlowDocument,
@@ -131,12 +132,34 @@ export class JobSchedulesService implements OnApplicationBootstrap {
     orchestration?: ScheduleOrchestration,
     storeFactory?: (location: string) => Promise<JobFileStore>,
     reads?: JobScheduleReads,
+    connectionListener?: GoogleConnectionListener,
   ) {
     this.orchestration =
       orchestration ?? new OrchestrationService(configuration);
     this.storeFactory =
       storeFactory ?? ((location) => createJobFileStore({ location }));
     this.reads = reads ?? new JobScheduleReads(database, now);
+    connectionListener?.register(() => this.connectionConfirmed());
+  }
+
+  /** The guards of the start hook and of the connection-confirmed seed. */
+  private ensureAllowed(): boolean {
+    const deployment = this.configuration.deployment;
+    return (
+      deployment?.phase === 3 &&
+      Boolean(deployment.services?.kestra) &&
+      Boolean(deployment.services?.applicationDatabase) &&
+      Boolean(deployment.artifacts?.location) &&
+      typeof (this.database as { transaction?: unknown }).transaction ===
+        'function'
+    );
+  }
+
+  /** Log one ensure fault in the start-hook form; the caller never rethrows it. */
+  private logEnsureFault(error: unknown): void {
+    console.error(
+      `System schedule ensure failed cause=${error instanceof Error ? error.name : 'unknown'}`,
+    );
   }
 
   /**
@@ -149,16 +172,7 @@ export class JobSchedulesService implements OnApplicationBootstrap {
    * never stops API startup.
    */
   onApplicationBootstrap(): void {
-    const deployment = this.configuration.deployment;
-    if (
-      deployment?.phase !== 3 ||
-      !deployment.services?.kestra ||
-      !deployment.services?.applicationDatabase ||
-      !deployment.artifacts?.location ||
-      typeof (this.database as { transaction?: unknown }).transaction !==
-        'function'
-    )
-      return;
+    if (!this.ensureAllowed()) return;
     this.startWork = this.ensureOnStart();
   }
 
@@ -167,14 +181,14 @@ export class JobSchedulesService implements OnApplicationBootstrap {
     await this.startWork;
   }
 
-  /** The start-time Kestra work. Each call logs its fault; neither call rejects the hook. */
+  /**
+   * The start-time Kestra work. Each call logs its fault; neither call rejects the hook.
+   */
   private async ensureOnStart(): Promise<void> {
     try {
       await this.ensureSystemSchedules();
     } catch (error) {
-      console.error(
-        `System schedule ensure failed cause=${error instanceof Error ? error.name : 'unknown'}`,
-      );
+      this.logEnsureFault(error);
     }
     try {
       await this.orchestration.deployDetailExpiryFlow();
@@ -182,6 +196,22 @@ export class JobSchedulesService implements OnApplicationBootstrap {
       console.error(
         `Detail expiry flow deploy failed cause=${error instanceof Error ? error.name : 'unknown'}`,
       );
+    }
+  }
+
+  /**
+   * FX-1: after `cc.confirm_google_customer` commits, start the idempotent system schedule
+   * ensure. The confirm answer does not wait for the seed. A fault logs its cause and never
+   * changes the confirm answer.
+   */
+  private connectionConfirmed(): void {
+    try {
+      if (!this.ensureAllowed()) return;
+      void this.ensureSystemSchedules().catch((error) =>
+        this.logEnsureFault(error),
+      );
+    } catch (error) {
+      this.logEnsureFault(error);
     }
   }
 
