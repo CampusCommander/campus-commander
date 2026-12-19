@@ -328,6 +328,44 @@ function rolledBackDatabase(pool) {
   };
 }
 
+/**
+ * A frame database whose first `cc.record_job_execution_poll_round` statement fails inside its
+ * transaction (jobs fix FX-3, review round 1 R1). The round file written before the statement stays
+ * on disk while the transaction rolls back, as a refused count statement leaves them.
+ */
+function refuseFirstRecordDatabase(pool) {
+  let refused = false;
+  return {
+    query: (text, values) => pool.query(text, values),
+    async transaction(work) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const answer = await work({
+          query: async (text, values) => {
+            if (
+              !refused &&
+              typeof text === 'string' &&
+              text.includes('cc.record_job_execution_poll_round')
+            ) {
+              refused = true;
+              throw new Error('The poll round count statement was refused.');
+            }
+            return await client.query(text, values);
+          },
+        });
+        await client.query('COMMIT');
+        return answer;
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    },
+  };
+}
+
 /** The identity of one fixture job, with its own echo registry and spy. */
 async function createJob(over = {}) {
   const jobId = randomUUID();
@@ -2220,6 +2258,65 @@ test('R3: a completed waiting poll replays at the same round and attempt', async
     ),
     true,
   );
+});
+
+/**
+ * FX-3 review round 1, R1. `publishPollRound` writes its round file before its count statement. A
+ * refused count statement leaves the file on disk and the batch row without its counts. The
+ * identical retry repairs the row from the canonical file inside the claim fence, with no second
+ * provider poll.
+ */
+test('FX-3 R1: a round replay repairs counts after its count statement is refused', async () => {
+  const items = Array.from({ length: 20 }, (_, index) => `dev-${index + 1}`);
+  const settleTwo = (state) => {
+    const waiting = state.issued ?? [];
+    if (waiting.length !== 20) return settleCommands(state);
+    return {
+      success: waiting.slice(0, 2).map((entry) => ({
+        [Object.keys(entry)[0]]: { commandState: 'executed' },
+      })),
+      failure: [],
+      issued: waiting.slice(2),
+    };
+  };
+  const job = await createCommandJob({
+    items,
+    batchSize: 20,
+    failRound: null,
+    poll: settleTwo,
+    database: refuseFirstRecordDatabase(runtime),
+  });
+  const began = await beginJob(job);
+  await splitJob(job, began.executionId);
+  const issued = await batchOf(job, began.executionId, 'issueCommands', 0, 0);
+  assert.equal(issued.status, 200, JSON.stringify(issued.body));
+  // The round file is written, then its count statement is refused: the call answers 503.
+  const first = await pollOf(job, began.executionId, 0, 0);
+  assert.equal(first.status, 503, JSON.stringify(first.body));
+  const roundFile = await store.readJson(
+    batchResultsRoundPath(job.jobId, began.executionId, 'pollCommands', 0, 1),
+    1_000_000,
+  );
+  assert.equal(roundFile.success.length, 2);
+  assert.equal(roundFile.issued.length, 18);
+  const lost = await pollRow(began.executionId);
+  assert.equal(lost.status, 'running');
+  assert.equal(lost.attempt, 0);
+  assert.equal(lost.success_count, 0);
+  assert.equal(lost.failure_count, 0);
+  const calls = job.spy.pollCalls.length;
+  // The identical retry reads the round file, repairs the row, and runs no second provider poll.
+  const replay = await pollOf(job, began.executionId, 0, 0);
+  assert.equal(replay.status, 200, JSON.stringify(replay.body));
+  assert.equal(replay.body.done, false);
+  assert.equal(job.spy.pollCalls.length, calls);
+  const repaired = await pollRow(began.executionId);
+  assert.equal(repaired.status, 'running');
+  assert.equal(repaired.attempt, 0);
+  assert.equal(repaired.success_count, roundFile.success.length);
+  assert.equal(repaired.failure_count, roundFile.failure.length);
+  assert.equal(repaired.success_count, 2);
+  assert.equal(repaired.failure_count, 0);
 });
 
 test('R3: a later-batch failure leaves the same-round retry able to finish', async () => {
