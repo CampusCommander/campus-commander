@@ -1,6 +1,6 @@
 # Batch update devices through export and import
 
-Status: proposed, and the owner signed off the CSV slice on 2026-10-30. On 2026-10-26 the owner answered decisions D1 to D4 and added the import modes (D5). He also supplied notes on his earlier implementation. On 2026-12-03 he chose one job for each import execution (IMP-2).
+Status: proposed, and the owner signed off the CSV slice on 2026-10-30 and the Google Drive slice on 2026-12-19. On 2026-10-26 the owner answered decisions D1 to D4 and added the import modes (D5). He also supplied notes on his earlier implementation. On 2026-12-03 he chose one job for each import execution (IMP-2).
 Later that day he answered the open defaults, directed a universal job cancel (D6), and set its rules.
 
 On 2026-10-28 the owner signed off the universal job cancel (D6). Owner: "Agreed I sign off on that."
@@ -13,7 +13,7 @@ The approved [mockup](../ui/designs/2026-10-28-device-export-import.html) and it
 
 On 2026-10-30 the owner signed off the CSV slice. The sign-off package README asked: "Reply `sign off` to accept the CSV slice as built." Owner, in the main chat: "sign off". On 2026-12-04 he signed off the single import job (IMP-2). Owner, in the main chat: "SO-1 A, SO-2 A, SO-3 A".
 
-The Google Drive slice stays proposed. Its mockup is approved, and its build is not.
+PRs #189 to #200 and #203 to #207 built the Google Drive slice. On 2026-12-19 the owner signed off the Drive slice as built. Owner, in the main chat: "1) A 2) A".
 On 2026-10-30 the owner approved version 1 of the Google Drive slice mockup. Owner, in the main chat: "approve, all recommended".
 The approved [Drive slice mockup](../ui/designs/2026-10-30-device-drive-slice.html) and its [notes](../ui/designs/2026-10-30-device-drive-slice-notes.md) set the Drive slice screens.
 
@@ -459,7 +459,7 @@ Excluded from this workflow:
 Open decisions:
 
 - The CSV slice builds from the approved mockup and its notes. The owner can change any engineering default.
-- The approved Google Drive slice mockup closes design gaps 2 and 7. A design addendum comes before the Drive build cards.
+- The approved Google Drive slice mockup closes design gaps 2 and 7. The owner signed off the Drive slice on 2026-12-19.
 - G16 keeps one open question: where explicit creation applies. A user CSV import stays a later workflow.
 - Live device writes need explicit owner authorization and an enrolled test device.
 - A live Google Sheet export creates a Google file. It needs explicit owner authorization.
@@ -494,7 +494,7 @@ Rehearsal XQ1 (card `t_dabeb6f5`) passed steps 1 to 9 at `1d6bc38`. The dry run 
 8. Create a report of selected devices to a CSV file. The file holds the visible grid columns in grid order.
 9. The import dialog shows the validation progress, the report, and the result of each change. The Failed tab lists the failed changes. No step needs the job page.
 
-Demonstrate the Drive slice with the owner on his domain.
+Demonstrate the Drive slice with the owner on his domain. Answer A to sign-off question 2 of 2026-12-19 moved this step to a later owner session.
 The Picker opens with the DWD token, and the import reads the chosen tab.
 A live Google Sheet export waits for his authorization.
 Run lint, tests, and builds for the affected Nx projects. Keep live write behavior marked "not verified".
