@@ -277,6 +277,10 @@ function previewRoutes(overrides = {}) {
   return [
     ['pg_advisory_xact_lock', [{ result: null }]],
     [
+      'SELECT type FROM cc.jobs',
+      () => [{ type: overrides.jobType ?? 'deviceUpdate' }],
+    ],
+    [
       'FROM cc.jobs',
       () => (overrides.committedJobs ?? []).map((id) => ({ job_id: id })),
     ],
@@ -314,8 +318,8 @@ function orchestrationOf(order, options = {}) {
   };
   return {
     calls,
-    async deployJobFlows(limit) {
-      record('deployJobFlows', limit);
+    async deployJobFlows(limit, workflow) {
+      record('deployJobFlows', limit, workflow);
       if (options.failAt === 'deployJobFlows')
         throw new Error('Kestra refused the upload.');
       return [];
@@ -523,6 +527,7 @@ test('writeConfirmSchedule runs the schedule insert, jobConfig write, both job f
   assert.deepEqual(order, [
     'query:SET LOCAL idle_in_transaction_session_timeout = 0',
     'query:cc.create_job_schedule',
+    'query:SELECT type FROM cc.jobs',
     'writeConfig',
     'orchestration:deployJobFlows',
     'orchestration:putScheduleFlow',
@@ -545,7 +550,7 @@ test('writeConfirmSchedule runs the schedule insert, jobConfig write, both job f
   const deploy = orchestration.calls.find(
     (call) => call.name === 'deployJobFlows',
   );
-  assert.deepEqual(deploy.args, [4]);
+  assert.deepEqual(deploy.args, [4, 'job_execution']);
   const put = orchestration.calls.find(
     (call) => call.name === 'putScheduleFlow',
   );
@@ -601,6 +606,7 @@ test('a scheduled update confirmation creates one job and one schedule, writes j
     'query:cc.finish_device_preview_confirm',
     'query:SET LOCAL idle_in_transaction_session_timeout = 0',
     'query:cc.create_job_schedule',
+    'query:SELECT type FROM cc.jobs',
     'writeConfig',
     'orchestration:deployJobFlows',
     'orchestration:putScheduleFlow',
@@ -916,7 +922,10 @@ test('after a Kestra fault the same scheduled confirmation identity creates a ne
 
 test('a scheduled Reboot confirmation retry after a Kestra fault uses a new job ID and writes its matching jobConfig', async () => {
   const order = [];
-  const database = databaseOf(previewRoutes(), order);
+  const database = databaseOf(
+    previewRoutes({ jobType: 'deviceCommand' }),
+    order,
+  );
   const orchestrationOptions = { failAt: 'putScheduleFlow' };
   const orchestration = orchestrationOf(order, orchestrationOptions);
   const store = spyStore(order);
@@ -981,6 +990,17 @@ test('a scheduled Reboot confirmation retry after a Kestra fault uses a new job 
   assert.equal(config.options.action, 'reboot');
   assert.deepEqual(config.data.devices, [{ d1: {} }]);
   assert.equal(await store.exists(`${jobId}/jobConfig.json`), true);
+  const deploy = orchestration.calls.find(
+    (call) => call.name === 'deployJobFlows',
+  );
+  assert.deepEqual(deploy.args, [4, 'job_execution_poll']);
+  const put = orchestration.calls
+    .filter((call) => call.name === 'putScheduleFlow')
+    .at(-1);
+  assert.equal(
+    JSON.parse(put.args[1]).tasks[1].then[0].flowId,
+    'job_execution_poll',
+  );
 });
 
 test('a schedule SQL refusal in a scheduled confirmation maps to its 409 refusal and rolls back', async () => {

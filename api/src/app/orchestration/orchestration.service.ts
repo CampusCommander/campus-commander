@@ -11,6 +11,7 @@ import {
   ServiceTimeoutError,
 } from '../configuration/service-http';
 import { protectSecretValue } from '../error-log';
+import type { ScheduleJobWorkflow } from '../jobs/job-schedule-flow';
 import { OrchestrationStartError } from './orchestration-start-error';
 
 export { OrchestrationStartError };
@@ -162,15 +163,31 @@ export class OrchestrationService {
     await this.deployFlow('job-detail-expiry.yaml', 'job_detail_expiry');
   }
 
-  /** Upload both generic job flows with the effective "Parallel batches" setting. */
-  async deployJobFlows(batchConcurrency: number) {
+  /**
+   * Upload the batch flow and the registered job flow with the effective "Parallel batches"
+   * setting. The workflow is `job_execution` or `job_execution_poll`; any other value refuses
+   * before any upload.
+   */
+  async deployJobFlows(
+    batchConcurrency: number,
+    workflow: ScheduleJobWorkflow,
+  ) {
     const limit = z.number().int().min(1).max(64).parse(batchConcurrency);
+    const jobFlow = z
+      .enum(['job_execution', 'job_execution_poll'])
+      .parse(workflow);
     await this.deployFlow(
       'job-execution-batch.yaml',
       'job_execution_batch',
       limit,
     );
-    await this.deployFlow('job-execution.yaml', 'job_execution', limit);
+    if (jobFlow === 'job_execution_poll')
+      await this.deployFlow(
+        'job-execution-poll.yaml',
+        'job_execution_poll',
+        limit,
+      );
+    else await this.deployFlow('job-execution.yaml', 'job_execution', limit);
   }
 
   /**
