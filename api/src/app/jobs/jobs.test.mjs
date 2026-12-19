@@ -17,13 +17,17 @@ import {
   resultsPath,
   stepIndexPath,
 } from '@campus/job-files';
-import { deviceImportRefusalText } from '@campus/application-contracts';
+import {
+  deviceImportRefusalText,
+  isAuthorized,
+} from '@campus/application-contracts';
 import {
   decodeCursor,
   encodeCursor,
   executionJobSummary,
   executionLatestActivity,
   jobOperation,
+  jobReadable,
   jobSummary,
   latestActivity,
   Jobs,
@@ -1877,6 +1881,64 @@ test('seesEveryJob accepts jobs:read or jobs:manage at the customer scope', () =
     false,
   );
   assert.equal(seesEveryJob(session(), 'C0123456'), false);
+});
+
+test('jobReadable names the platform scope for audit:read', () => {
+  const platform = { kind: 'platform' };
+  const audit = session([{ action: 'audit:read', scope: platform }]);
+  assert.equal(jobReadable(audit, 'C0123456'), true);
+  assert.equal(seesEveryJob(audit, 'C0123456'), true);
+  assert.equal(jobReadable(session(), 'C0123456'), false);
+  // A district resource check refuses a platform-only action.
+  assert.equal(
+    isAuthorized(audit.identity.grants, 'audit:read', {
+      kind: 'district',
+      customerId: 'C0123456',
+    }),
+    false,
+  );
+});
+
+test('readCustomer admits an audit reader and customer refuses it', async () => {
+  const forbidden = (message) => () => {
+    throw Object.assign(new Error(message), { code: '42501' });
+  };
+  const audit = session([
+    { action: 'audit:read', scope: { kind: 'platform' } },
+  ]);
+  const db = database([
+    ['cc.job_reader', forbidden('Job read authority is required.')],
+    ['cc.entity_job_reader', forbidden('User read authority is required.')],
+    ['cc.audit_reader', [{ customer_id: 'C0123456' }]],
+  ]);
+  assert.equal(await new Jobs(db).readCustomer(audit), 'C0123456');
+  assert.ok(
+    db.calls.some(([text]) => text.includes('cc.audit_reader')),
+    'The Audit gate names the customer after the Jobs and Users gates refuse.',
+  );
+  // No write route admits audit:read: customer keeps the Jobs gate alone.
+  const writeDb = database([
+    ['cc.job_reader', forbidden('Job read authority is required.')],
+  ]);
+  await assert.rejects(
+    new Jobs(writeDb).customer(audit),
+    (error) => error instanceof ForbiddenException,
+  );
+  assert.equal(
+    writeDb.calls.some(([text]) => text.includes('cc.audit_reader')),
+    false,
+    'The write admission never asks the Audit gate.',
+  );
+  // A caller with none of the read actions keeps today's 403.
+  const noneDb = database([
+    ['cc.job_reader', forbidden('Job read authority is required.')],
+    ['cc.entity_job_reader', forbidden('User read authority is required.')],
+    ['cc.audit_reader', forbidden('Audit read authority is required.')],
+  ]);
+  await assert.rejects(
+    new Jobs(noneDb).readCustomer(session()),
+    (error) => error instanceof ForbiddenException,
+  );
 });
 
 // ---------------------------------------------------------------------------------------------

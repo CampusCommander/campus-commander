@@ -943,6 +943,62 @@ export async function qualifyImportValidationJobs({
   });
 
   await check(
+    'an audit:read holder sees the job and cannot cancel it',
+    async () => {
+      const created = await create(actor);
+      const executionId = await execution(
+        created.jobId,
+        ['validateRows'],
+        1,
+        0,
+      );
+      const auditor = { id: await principal('IMP audit reader') };
+      // Only audit:read at platform scope remains on this principal.
+      await admin(
+        "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action<>'audit:read'",
+        [auditor.id],
+      );
+      await admin(
+        `INSERT INTO cc.application_grants(principal_id,action,scope)
+       VALUES($1,'audit:read','{"kind":"platform"}'::jsonb)`,
+        [auditor.id],
+      );
+      auditor.version = (
+        await adminRow(
+          'SELECT permission_version FROM cc.application_principals WHERE id=$1',
+          [auditor.id],
+        )
+      ).permission_version;
+      assert.equal(
+        (
+          await adminRow('SELECT cc.job_visible($1,$2,$3,$4) AS visible', [
+            auditor.id,
+            auditor.version,
+            customer,
+            actor.id,
+          ])
+        ).visible,
+        true,
+        'The audit grant sees the job of another person.',
+      );
+      const answer = await call(
+        'SELECT cc.cancel_import_plan($1,$2,$3,$4,$5,$6) AS result',
+        [auditor.id, auditor.version, customer, created.jobId, executionId, 1],
+      );
+      assert.equal(answer.outcome, 'not-found');
+      assert.equal(
+        (
+          await adminRow(
+            'SELECT count(*)::integer AS n FROM cc.import_plans WHERE job_id=$1',
+            [created.jobId],
+          )
+        ).n,
+        0,
+      );
+    },
+  );
+
+  await check(
     'a grant removal during the wait answers forbidden and writes nothing',
     async () => {
       const waiter = { id: await principal('IMP disabled waiter') };

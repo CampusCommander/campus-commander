@@ -3638,6 +3638,47 @@ export async function qualifyJobSchedules({
         assert.equal(outsiderById.getResponse?.().error, 'schedule-not-found');
       },
     );
+
+    await check(
+      'an audit:read holder sees another person job and the four schedule writers refuse it',
+      async () => {
+        const auditor = await principal('auditor');
+        await admin(
+          `INSERT INTO cc.application_grants(principal_id,action,scope)
+           VALUES($1,'audit:read','{"kind":"platform"}'::jsonb)`,
+          [auditor],
+        );
+        const job = await makeJob();
+        await create(requester, job);
+        assert.equal(
+          (
+            await adminRow('SELECT cc.job_visible($1,$2,$3,$4) AS visible', [
+              auditor,
+              1,
+              customerId,
+              requester,
+            ])
+          ).visible,
+          true,
+          'The audit grant sees the job of another person.',
+        );
+        await rejectDetail(change(auditor, job), 'forbidden');
+        await rejectDetail(setEnabled(auditor, job, false), 'forbidden');
+        await rejectDetail(remove(auditor, job), 'forbidden');
+        const unscheduled = await makeJob();
+        await rejectDetail(create(auditor, unscheduled), 'forbidden');
+        assert.equal(
+          await scheduleCount(job.jobId),
+          1,
+          'The schedule row stays.',
+        );
+        assert.equal(
+          await scheduleCount(unscheduled.jobId),
+          0,
+          'No schedule row is created.',
+        );
+      },
+    );
   } finally {
     await clean();
     if (seededKinds.length)
