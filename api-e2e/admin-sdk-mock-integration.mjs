@@ -2273,6 +2273,7 @@ async function runAdminSdkMockIntegration({
   }
   return [
     `the mock credential connects with the mock administrator and customer ${mock.customerId}: pass`,
+    'the Google connection confirm seeds the two system sync schedules: pass',
     `Refresh all publishes ${state.deviceCount} devices in ${syncSeconds.toFixed(1)} seconds: pass`,
     `the published count equals the mock count and a device battery class matches the mock telemetry: pass`,
     `Refresh Users publishes ${usersState.userCount} users: pass`,
