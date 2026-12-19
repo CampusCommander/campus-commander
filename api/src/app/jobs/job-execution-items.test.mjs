@@ -62,6 +62,47 @@ function database(beginRows) {
   };
 }
 
+/**
+ * A database double whose begin compares the stored load-row state with the batch key, as
+ * `cc.begin_execution_detail_load` does (047-job-execution-detail.sql:75), and answers the batch
+ * only while they differ.
+ */
+function keyedDatabase(batch) {
+  const calls = [];
+  const replaced = [];
+  let stored;
+  return {
+    calls,
+    replaced,
+    get storedState() {
+      return stored;
+    },
+    connection: {
+      async query(text, values = []) {
+        calls.push([text, values]);
+        if (text.includes('cc.begin_execution_detail_load')) {
+          return { rows: stored === batch.state ? [] : [batch] };
+        }
+        if (text.includes('cc.replace_execution_detail_batch')) {
+          const rows = JSON.parse(values[4]);
+          stored = values[3];
+          replaced.push({
+            executionId: values[1],
+            batch: values[2],
+            state: values[3],
+            rows,
+          });
+          return { rows: [{ result: rows.length }] };
+        }
+        if (text.includes('cc.finish_job_detail_load')) {
+          return { rows: [{ result: UPDATED }] };
+        }
+        throw new Error(`Unexpected statement: ${text}`);
+      },
+    },
+  };
+}
+
 /** One changed batch, as `cc.begin_execution_detail_load` answers it. */
 const changed = (overrides = {}) => ({
   execution_id: EXECUTION,
@@ -522,6 +563,90 @@ test('a command batch reads the final poll file, then the newest round, then the
     ['succeeded', 'cancelled'],
   );
   assert.equal(db.replaced[0].rows[0].observedAt, '2026-12-01T12:02:00Z');
+});
+
+test('a load between the poll claim and the round file reloads after the round lands', async (t) => {
+  const { store } = await root(t);
+  const config = updateConfig({
+    type: 'deviceCommand',
+    data: { devices: [{ 'device-1': {} }, { 'device-2': {} }] },
+    batchSize: 2,
+  });
+  await store.writeJson(jobConfigPath(JOB), config, 64 * 1024 * 1024);
+  const command = { job_id: JOB, type: 'deviceCommand', action: 'reboot' };
+  // Round 3 claims the batch with attempt 21 (floor(21/10)+1 = 3). Round 2 is the newest round
+  // on disk until the worker publishes round 3 later in the same poll call.
+  const claim = changed({
+    execution_status: 'awaiting-devices',
+    item_count: 2,
+    first_item: 1,
+    state: 'awaiting-devices|issueCommands=1:succeeded,pollCommands=21:running',
+  });
+  await store.writeJson(
+    batchResultsRoundPath(JOB, EXECUTION, 'pollCommands', 0, 2),
+    {
+      success: [
+        {
+          'device-1': {
+            commandId: '111',
+            commandState: 'acknowledged',
+            observedAt: '2026-12-01T12:00:00Z',
+          },
+        },
+      ],
+      failure: [],
+      issued: [{ 'device-2': { commandId: '222', commandState: 'sent' } }],
+    },
+    64 * 1024 * 1024,
+  );
+  const db = keyedDatabase(claim);
+  const first = await loader(store, db).load(CUSTOMER, command);
+  assert.equal(first.batches, 1);
+  assert.deepEqual(db.replaced[0].rows.map((row) => row.outcome), [
+    'succeeded',
+    'issued',
+  ]);
+
+  // Round 3 lands after the claim. The begin key keeps the same attempt and status.
+  const roundThree = {
+    success: [
+      {
+        'device-1': {
+          commandId: '111',
+          commandState: 'acknowledged',
+          observedAt: '2026-12-01T12:01:00Z',
+        },
+      },
+      {
+        'device-2': {
+          commandId: '222',
+          commandState: 'acknowledged',
+          observedAt: '2026-12-01T12:01:00Z',
+        },
+      },
+    ],
+    failure: [],
+    issued: [],
+  };
+  await store.writeJson(
+    batchResultsRoundPath(JOB, EXECUTION, 'pollCommands', 0, 3),
+    roundThree,
+    64 * 1024 * 1024,
+  );
+  const second = await loader(store, db).load(CUSTOMER, command);
+  assert.equal(second.batches, 1);
+  assert.equal(db.replaced.length, 2);
+  const roundRows = db.replaced[1].rows;
+  assert.deepEqual(roundRows.map((row) => row.outcome), [
+    'succeeded',
+    'succeeded',
+  ]);
+  // The job page succeeded count equals the round's success count, which the grid reads.
+  assert.equal(
+    roundRows.filter((row) => row.outcome === 'succeeded').length,
+    roundThree.success.length,
+  );
+  assert.equal(roundRows[1].commandExecutedAt, '2026-12-01T12:01:00Z');
 });
 
 test('a status item reads its baseline, its requested status, and its observed status', async (t) => {
