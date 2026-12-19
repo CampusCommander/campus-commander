@@ -348,6 +348,81 @@ async function runAdminSdkMockIntegration({
     false,
   );
 
+  // FX-1: the connection confirm seeds the two system sync schedules without an
+  // API restart. The confirm answer does not wait for the seed, so poll the
+  // schedule list for up to 60 seconds before the next step.
+  const scheduleDeadline = Date.now() + 60_000;
+  let systemSchedules = [];
+  for (;;) {
+    const response = await call('/api/job-schedules?system=true');
+    assert.equal(response.status, 200, response.text);
+    systemSchedules = JSON.parse(response.text).schedules;
+    if (systemSchedules.length === 2) break;
+    assert.ok(
+      Date.now() < scheduleDeadline,
+      `The system sync schedules did not appear within 60 seconds: ${JSON.stringify(systemSchedules)}`,
+    );
+    await delay(1000);
+  }
+  const systemByEntity = new Map(
+    systemSchedules.map((schedule) => [schedule.job.entityType, schedule]),
+  );
+  assert.deepEqual(
+    [...systemByEntity.keys()].sort(),
+    ['device', 'user'],
+    JSON.stringify(systemSchedules),
+  );
+  for (const [entityType, runTime] of [
+    ['device', '02:00'],
+    ['user', '03:00'],
+  ]) {
+    const schedule = systemByEntity.get(entityType);
+    assert.equal(schedule.system, true, JSON.stringify(schedule));
+    assert.equal(schedule.enabled, true, JSON.stringify(schedule));
+    assert.equal(schedule.frequency, 'daily', JSON.stringify(schedule));
+    assert.equal(schedule.runTime, runTime, JSON.stringify(schedule));
+    assert.equal(
+      schedule.timeZone,
+      'America/New_York',
+      JSON.stringify(schedule),
+    );
+    assert.equal(schedule.status, 'active', JSON.stringify(schedule));
+    assert.match(schedule.displayId, /^SCH-\d{3,}$/);
+    assert.match(schedule.job.displayId, /^REF-\d{3,}$/);
+  }
+  const seededSchedules = (
+    await migrator.query(
+      `SELECT j.type,j.display_id,s.frequency,to_char(s.run_time,'HH24:MI') AS run_time,
+              s.timezone,s.system,s.enabled
+       FROM cc.job_schedules s JOIN cc.jobs j ON j.job_id=s.job_id
+       WHERE j.customer_id=$1 ORDER BY s.run_time`,
+      [mock.customerId],
+    )
+  ).rows;
+  assert.deepEqual(
+    seededSchedules.map(({ display_id: _displayId, ...row }) => row),
+    [
+      {
+        type: 'deviceFullSync',
+        frequency: 'daily',
+        run_time: '02:00',
+        timezone: 'America/New_York',
+        system: true,
+        enabled: true,
+      },
+      {
+        type: 'userFullSync',
+        frequency: 'daily',
+        run_time: '03:00',
+        timezone: 'America/New_York',
+        system: true,
+        enabled: true,
+      },
+    ],
+  );
+  assert.match(seededSchedules[0].display_id, /^REF-\d{3,}$/);
+  assert.match(seededSchedules[1].display_id, /^REF-\d{3,}$/);
+
   // IB1: Google allows 1 KB for an Asset tag. One mock device carries 1,024
   // characters before Refresh all, so the published page must hold it whole.
   const longAssetTag = 'A'.repeat(1024);
@@ -2198,6 +2273,7 @@ async function runAdminSdkMockIntegration({
   }
   return [
     `the mock credential connects with the mock administrator and customer ${mock.customerId}: pass`,
+    'the Google connection confirm seeds the two system sync schedules: pass',
     `Refresh all publishes ${state.deviceCount} devices in ${syncSeconds.toFixed(1)} seconds: pass`,
     `the published count equals the mock count and a device battery class matches the mock telemetry: pass`,
     `Refresh Users publishes ${usersState.userCount} users: pass`,
