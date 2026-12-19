@@ -400,6 +400,78 @@ describe('ScheduleDetailPage', () => {
     expect(element().querySelector('[role="alertdialog"]')).toBeNull();
   });
 
+  it('returns focus to the toggle after Pause or Resume settles and keeps moved focus (UI-09)', async () => {
+    const { fixture, store, element } = setup();
+    const toggle = () =>
+      element().querySelector<HTMLButtonElement>('#schedule-toggle')!;
+
+    let resolvePause!: (value: { status: 'confirmed' }) => void;
+    store.toggle.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolvePause = resolve;
+      }),
+    );
+    toggle().focus();
+    toggle().click();
+    // A focused button that turns disabled loses focus to the document body.
+    toggle().blur();
+    store.busy.set(true);
+    settle(fixture);
+    expect(document.activeElement).toBe(document.body);
+    store.schedule.set(
+      schedule({ status: 'paused', enabled: false, nextRunAt: null }),
+    );
+    resolvePause({ status: 'confirmed' });
+    store.busy.set(false);
+    await fixture.whenStable();
+    settle(fixture);
+    expect(toggle().textContent).toContain('Resume schedule');
+    expect(document.activeElement).toBe(toggle());
+
+    let resolveResume!: (value: { status: 'confirmed' }) => void;
+    store.toggle.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveResume = resolve;
+      }),
+    );
+    toggle().focus();
+    toggle().click();
+    toggle().blur();
+    store.busy.set(true);
+    settle(fixture);
+    expect(document.activeElement).toBe(document.body);
+    store.schedule.set(schedule());
+    resolveResume({ status: 'confirmed' });
+    store.busy.set(false);
+    await fixture.whenStable();
+    settle(fixture);
+    expect(toggle().textContent).toContain('Pause schedule');
+    expect(document.activeElement).toBe(toggle());
+
+    let resolveAgain!: (value: { status: 'confirmed' }) => void;
+    store.toggle.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveAgain = resolve;
+      }),
+    );
+    const nextPage = element().querySelector<HTMLButtonElement>(
+      'button[aria-label="Next devices page"]',
+    )!;
+    nextPage.focus();
+    toggle().click();
+    store.busy.set(true);
+    settle(fixture);
+    expect(document.activeElement).toBe(nextPage);
+    store.schedule.set(
+      schedule({ status: 'paused', enabled: false, nextRunAt: null }),
+    );
+    resolveAgain({ status: 'confirmed' });
+    store.busy.set(false);
+    await fixture.whenStable();
+    settle(fixture);
+    expect(document.activeElement).toBe(nextPage);
+  });
+
   it('opens the delete dialog, cancels back to Delete schedule, and confirms to the Schedules tab', async () => {
     const { fixture, store, element } = setup();
     const router = TestBed.inject(Router);

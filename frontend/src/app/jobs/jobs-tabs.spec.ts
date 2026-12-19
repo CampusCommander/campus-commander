@@ -120,9 +120,11 @@ async function setup(
     schedulesOffline?: boolean;
     schedulesStale?: boolean;
     schedulesError?: string;
+    schedulesConnectionRequired?: boolean;
     schedulesHasNext?: boolean;
     schedulesHasPrevious?: boolean;
     initialQuery?: Record<string, string>;
+    navigationState?: Record<string, unknown>;
     viewerId?: string;
     grants?: { action: string; scope?: { kind: string } }[];
   } = {},
@@ -175,6 +177,7 @@ async function setup(
     offline: signal(options.schedulesOffline ?? false),
     stale: signal(options.schedulesStale ?? false),
     error: signal(options.schedulesError ?? ''),
+    connectionRequired: signal(options.schedulesConnectionRequired ?? false),
     pageIndex: signal(0),
     shownIndex: signal(0),
     hasPrevious: computed(() => options.schedulesHasPrevious ?? false),
@@ -215,8 +218,14 @@ async function setup(
   });
   const router = TestBed.inject(Router);
   const query = options.initialQuery ?? {};
-  if (Object.keys(query).length) {
-    await router.navigateByUrl(`/?${new URLSearchParams(query).toString()}`);
+  const navigationState = options.navigationState;
+  if (Object.keys(query).length || navigationState) {
+    await router.navigateByUrl(
+      Object.keys(query).length
+        ? `/?${new URLSearchParams(query).toString()}`
+        : '/',
+      navigationState ? { state: navigationState } : undefined,
+    );
   }
   const navigate = vi.spyOn(router, 'navigate');
   const fixture = TestBed.createComponent(JobsPage);
@@ -543,6 +552,34 @@ describe('JobsPage tabs', () => {
     });
     expect(
       error.element().querySelector('[role="alert"]')?.textContent?.trim(),
+    ).toBe('Schedule state is unavailable.');
+  });
+
+  it('focuses the Schedules tab once after a delete navigation asks for it by state', async () => {
+    const { fixture, element, router } = await setup({
+      initialQuery: { view: 'schedules' },
+      navigationState: { focus: '#schedules-tab' },
+    });
+    settle(fixture);
+    const schedulesTab =
+      element().querySelector<HTMLButtonElement>('#schedules-tab');
+    expect(document.activeElement).toBe(schedulesTab);
+    expect(router.url).toBe('/?view=schedules');
+    const jobsTab = element().querySelector<HTMLButtonElement>('#jobs-tab');
+    jobsTab?.focus();
+    settle(fixture);
+    expect(document.activeElement).toBe(jobsTab);
+  });
+
+  it('keeps the unavailable message on the Schedules tab before the connection (OWNER-1)', async () => {
+    const { element } = await setup({
+      initialQuery: { view: 'schedules' },
+      schedules: null,
+      scheduleLoaded: false,
+      schedulesConnectionRequired: true,
+    });
+    expect(
+      element().querySelector('[role="alert"]')?.textContent?.trim() ?? '',
     ).toBe('Schedule state is unavailable.');
   });
 });
