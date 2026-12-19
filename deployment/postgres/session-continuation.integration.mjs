@@ -332,8 +332,8 @@ export async function qualifySessionContinuation({
     const executionId = randomUUID();
     await sql(
       `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,status,
-         folder_path,started_at,finished_at,failure,failure_count)
-       VALUES($1,$2,1,'start',$3,'failed',$4,clock_timestamp(),clock_timestamp(),'network-failure',1)`,
+         folder_path,started_at,finished_at,failure,failure_count,run_subject)
+       VALUES($1,$2,1,'start',$3,'failed',$4,clock_timestamp(),clock_timestamp(),'network-failure',1,(SELECT requested_by FROM cc.jobs WHERE job_id=$2))`,
       [executionId, jobId, `kestra-${executionId}`, `${jobId}/${executionId}`],
     );
     return jobId;

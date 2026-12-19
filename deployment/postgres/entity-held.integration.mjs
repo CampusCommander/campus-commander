@@ -103,12 +103,12 @@ export async function qualifyEntityHeld({ runtime, migrator, connect, close }) {
     await admin(
       `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
         status,folder_path,started_at,finished_at,success_count,failure_count,
-        cancel_requested_at,cancel_requested_by)
+        cancel_requested_at,cancel_requested_by,run_subject)
        VALUES($1,$2,$3,'start',$4,$5,$6,
         CASE WHEN $7 THEN clock_timestamp() END,
         CASE WHEN $8 THEN clock_timestamp() END,$9,$10,
         CASE WHEN $11 THEN clock_timestamp() END,
-        CASE WHEN $11 THEN $12::uuid END)`,
+        CASE WHEN $11 THEN $12::uuid END,(SELECT requested_by FROM cc.jobs WHERE job_id=$2))`,
       [
         executionId,
         jobId,

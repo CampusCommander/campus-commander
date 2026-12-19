@@ -117,14 +117,14 @@ export async function qualifyUserInventory({
     ]);
 
     await check(
-      'a fresh database runs every migration through 066',
+      'a fresh database runs every migration through 067',
       async () => {
         const ids = (
           await migrator.query(
             'SELECT id FROM cc.schema_migrations ORDER BY id',
           )
         ).rows.map((row) => row.id);
-        assert.deepEqual(ids.slice(-26), [
+        assert.deepEqual(ids.slice(-27), [
           '043-sync-by-id-jobs',
           '044-device-job-steps',
           '045-device-command-jobs',
@@ -151,8 +151,9 @@ export async function qualifyUserInventory({
           '064-poll-round-counts',
           '065-run-action-permissions',
           '066-audit-permission',
+          '067-run-subject',
         ]);
-        assert.equal(ids.length, 70);
+        assert.equal(ids.length, 71);
       },
     );
 

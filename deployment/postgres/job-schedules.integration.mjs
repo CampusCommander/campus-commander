@@ -806,8 +806,8 @@ export async function qualifyJobSchedules({
         const busy = await makeJob();
         const busyExecution = randomUUID();
         await admin(
-          `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,folder_path)
-           VALUES($1,$2,1,'start',$3,$4)`,
+          `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,folder_path,run_subject)
+           VALUES($1,$2,1,'start',$3,$4,(SELECT requested_by FROM cc.jobs WHERE job_id=$2))`,
           [
             busyExecution,
             busy.jobId,
@@ -1298,8 +1298,8 @@ export async function qualifyJobSchedules({
         const executionId = randomUUID();
         await admin(
           `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
-            folder_path)
-           VALUES($1,$2,1,'start',$3,$4)`,
+            folder_path,run_subject)
+           VALUES($1,$2,1,'start',$3,$4,(SELECT requested_by FROM cc.jobs WHERE job_id=$2))`,
           [
             executionId,
             job.jobId,

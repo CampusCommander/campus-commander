@@ -374,8 +374,8 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           return admin(
             `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
               status,folder_path,finished_at,started_at,success_count,failure_count,failure,
-              cancel_requested_at,cancel_requested_by)
-             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+              cancel_requested_at,cancel_requested_by,run_subject)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,(SELECT requested_by FROM cc.jobs WHERE job_id=$2))`,
             [
               executionId,
               over.job_id ?? jobId,

@@ -430,12 +430,12 @@ export async function qualifyFullSyncJobs({
     const executionId = randomUUID();
     await admin(
       `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,status,
-         folder_path,started_at,finished_at,failure,failure_count)
+         folder_path,started_at,finished_at,failure,failure_count,run_subject)
        VALUES($1,$2,$3,'start',$4,$5,$6,
          CASE WHEN $5 IN ('queued') THEN NULL ELSE clock_timestamp() END,
          CASE WHEN $5 IN ('completed','completed-with-errors','failed','needs-review','cancelled')
            THEN clock_timestamp() END,$7,
-         CASE WHEN $5 IN ('completed-with-errors','failed','needs-review') THEN 1 ELSE 0 END)`,
+         CASE WHEN $5 IN ('completed-with-errors','failed','needs-review') THEN 1 ELSE 0 END,(SELECT requested_by FROM cc.jobs WHERE job_id=$2))`,
       [
         executionId,
         jobId,

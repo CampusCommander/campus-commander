@@ -878,9 +878,9 @@ export async function qualifyImportValidationJobs({
     const agedExecution = randomUUID();
     await admin(
       `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
-        folder_path,status,success_count,failure_count,started_at,finished_at)
+        folder_path,status,success_count,failure_count,started_at,finished_at,run_subject)
        VALUES($1,$2,2,'start',$3,$4,'completed',1,0,
-         clock_timestamp()-interval '3 hours',clock_timestamp()-interval '2 hours')`,
+         clock_timestamp()-interval '3 hours',clock_timestamp()-interval '2 hours',(SELECT requested_by FROM cc.jobs WHERE job_id=$2))`,
       [
         agedExecution,
         created.jobId,

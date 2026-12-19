@@ -167,6 +167,7 @@ export async function loadMigrations() {
       '064-poll-round-counts',
       '065-run-action-permissions',
       '066-audit-permission',
+      '067-run-subject',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
