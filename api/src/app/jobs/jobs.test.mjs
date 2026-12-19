@@ -2941,10 +2941,7 @@ test('FX-3: a running command job counts the pollCommands batch row in the list,
       'min(COALESCE(x.execution_finished_at, j.finished_at))',
       [{ count: 0, next_expiry_at: null }],
     ],
-    [
-      'ORDER BY COALESCE(x.execution_finished_at, j.finished_at) DESC',
-      [],
-    ],
+    ['ORDER BY COALESCE(x.execution_finished_at, j.finished_at) DESC', []],
     ['SELECT EXISTS(SELECT 1 FROM cc.jobs j', [{ attention: false }]],
     ['FROM cc.job_execution_steps s', steps],
   ]);

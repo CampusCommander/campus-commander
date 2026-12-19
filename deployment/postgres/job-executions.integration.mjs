@@ -242,6 +242,19 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
       step,
       status,
     ]);
+  const recordPollRound = (
+    executionId,
+    step,
+    batch,
+    attempt,
+    success,
+    failure,
+    customer = customerId,
+  ) =>
+    call(
+      'SELECT cc.record_job_execution_poll_round($1,$2,$3,$4,$5,$6,$7) AS result',
+      [customer, executionId, step, batch, attempt, success, failure],
+    );
   const setAwaiting = (executionId, awaiting, customer = customerId) =>
     call('SELECT cc.set_job_execution_awaiting($1,$2,$3) AS result', [
       customer,
@@ -1739,6 +1752,115 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
     );
 
     await check(
+      'record poll round writes counts on a running batch of the same attempt, answers done or stale, and publishes only a count change',
+      async () => {
+        const jobId = await makeJob();
+        const { executionId } = await createExecution(jobId, {
+          steps: ['pollCommands'],
+        });
+        await startStep(executionId, 'pollCommands', [20, 2]);
+        await claimBatch(executionId, 'pollCommands', 0, 7);
+        const running = await batchText(executionId, 'pollCommands', 0);
+        const before = await stateOf(jobId);
+        // Another attempt and a pending batch answer stale and write nothing.
+        assert.deepEqual(
+          await recordPollRound(executionId, 'pollCommands', 0, 6, 2, 0),
+          { outcome: 'stale' },
+        );
+        assert.deepEqual(
+          await recordPollRound(executionId, 'pollCommands', 1, 7, 0, 0),
+          { outcome: 'stale' },
+        );
+        // Counts above item_count or below zero raise 22023.
+        await rejectCode(
+          recordPollRound(executionId, 'pollCommands', 0, 7, 19, 2),
+          '22023',
+        );
+        await rejectCode(
+          recordPollRound(executionId, 'pollCommands', 0, 7, -1, 0),
+          '22023',
+        );
+        assert.equal(await batchText(executionId, 'pollCommands', 0), running);
+        await assertNoWrite(jobId, null, before);
+        // The running batch of the same attempt takes both counts and keeps its status.
+        const recorded = await recordPollRound(
+          executionId,
+          'pollCommands',
+          0,
+          7,
+          2,
+          0,
+        );
+        assert.equal(recorded.outcome, 'running');
+        assert.equal(recorded.successCount, 2);
+        assert.equal(recorded.failureCount, 0);
+        assert.notEqual(recorded.publication, null);
+        await assertChange(jobId, before, false);
+        const row = JSON.parse(await batchText(executionId, 'pollCommands', 0));
+        assert.equal(row.status, 'running');
+        assert.equal(row.attempt, 7);
+        assert.equal(row.success_count, 2);
+        assert.equal(row.failure_count, 0);
+        assert.equal(row.finished_at, null);
+        // The same counts again write nothing and publish nothing.
+        const counted = await batchText(executionId, 'pollCommands', 0);
+        const state = await stateOf(jobId);
+        const repeated = await recordPollRound(
+          executionId,
+          'pollCommands',
+          0,
+          7,
+          2,
+          0,
+        );
+        assert.equal(repeated.outcome, 'running');
+        assert.equal(repeated.publication, null);
+        assert.equal(await batchText(executionId, 'pollCommands', 0), counted);
+        await assertNoWrite(jobId, null, state);
+        // A later round changes the counts and publishes a job change.
+        const changed = await recordPollRound(
+          executionId,
+          'pollCommands',
+          0,
+          7,
+          2,
+          1,
+        );
+        assert.equal(changed.outcome, 'running');
+        assert.equal(changed.failureCount, 1);
+        await assertChange(jobId, state, false);
+        // A terminal batch answers done with its counts and writes nothing.
+        await finishBatch(
+          executionId,
+          'pollCommands',
+          0,
+          7,
+          'succeeded',
+          20,
+          0,
+        );
+        const terminalState = await stateOf(jobId);
+        const terminalRow = await batchText(executionId, 'pollCommands', 0);
+        const done = await recordPollRound(
+          executionId,
+          'pollCommands',
+          0,
+          7,
+          3,
+          1,
+        );
+        assert.equal(done.outcome, 'done');
+        assert.equal(done.successCount, 20);
+        assert.equal(done.failureCount, 0);
+        assert.equal(
+          await batchText(executionId, 'pollCommands', 0),
+          terminalRow,
+        );
+        await assertNoWrite(jobId, null, terminalState);
+      },
+    );
+
+    await check(
       'finish step holds its transitions and refuses a succeeded step with an open batch',
       async () => {
         const jobId = await makeJob();
@@ -2190,6 +2312,10 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           '22023',
         );
         await rejectCode(
+          recordPollRound(executionId, 'split', 0, 1, 0, 0, otherCustomer),
+          '22023',
+        );
+        await rejectCode(
           setAwaiting(executionId, true, otherCustomer),
           '22023',
         );
@@ -2272,6 +2398,7 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           'cc.start_job_execution_step(text,uuid,text,integer[])',
           'cc.claim_job_execution_batch(text,uuid,text,integer,integer)',
           'cc.finish_job_execution_batch(text,uuid,text,integer,integer,text,integer,integer)',
+          'cc.record_job_execution_poll_round(text,uuid,text,integer,integer,integer,integer)',
           'cc.finish_job_execution_step(text,uuid,text,text)',
           'cc.set_job_execution_awaiting(text,uuid,boolean)',
           'cc.finalize_job_execution(text,uuid,text,integer,integer,text)',
