@@ -24,6 +24,8 @@ import {
   CredentialError,
 } from '@campus/google-connection';
 import { JobStepFrame } from './job-steps.ts';
+import { WorkerRedis } from './entity-cache.ts';
+import { startRedisStub } from './redis-stub.fixture.mjs';
 import { createSyncJobTypes } from './sync-job-types.ts';
 
 const customerId = 'C0123456';
@@ -1406,6 +1408,14 @@ function frameDatabase(options = {}) {
           credentialId: 'credential-1',
           envelope: { sealed: true },
         };
+      case 'job_settings':
+        return {
+          batchConcurrency: 2,
+          jobBatchSize: 100,
+          googleBatchLimit: 50,
+          quotaTimeLimitSeconds: 60,
+          quotaMaxWaitSeconds: 5,
+        };
       case 'read_device_records':
       case 'read_user_records':
         return readRecords(values[1]);
@@ -1490,7 +1500,7 @@ async function frameScenario(over = {}) {
     failOnce: over.failOnce,
     alwaysFail: over.alwaysFail,
   });
-  const cache = fakeCache(over.cacheOptions ?? {});
+  const cache = over.cache ?? fakeCache(over.cacheOptions ?? {});
   const reader = over.reader ?? fakeReader(over.readerOptions ?? {});
   const definitions = createSyncJobTypes({
     database,
@@ -2931,4 +2941,136 @@ test('R13: a user removal slice whose boundary settles on retry finishes', async
   state.built = fixture.built;
   await assertRemovalSettles(t, fixture, ids);
   assert.equal(moved, 9);
+});
+
+/* --------------------------------------------------------------------------------------------- */
+/* Parallel full-sync cache batches on one WorkerRedis                                           */
+/* --------------------------------------------------------------------------------------------- */
+
+const user = (id) => ({
+  userId: id,
+  primaryEmail: `${id}@example.org`,
+  orgUnitPath: '/Students',
+  fullName: 'User One',
+});
+
+async function fullSyncCacheBatches(t, type, readerOptions) {
+  const stub = await startRedisStub();
+  const connection = {
+    url: `redis://127.0.0.1:${stub.port}`,
+    tls: null,
+  };
+  connection['password'] = 'example-test-password';
+  const cache = new WorkerRedis(connection);
+  t.after(async () => {
+    await cache.close();
+    await stub.close();
+  });
+  const scenario = await frameScenario({
+    type,
+    readerOptions,
+    cache,
+  });
+  const begun = await scenario.frame.run(
+    {
+      step: 'begin',
+      customerId,
+      jobId: scenario.jobId,
+      correlationId,
+      kestraExecutionId: `kestra-${randomUUID()}`,
+    },
+    frameSignal(),
+  );
+  const executionId = begun.executionId;
+  const list = await scenario.frame.run(
+    {
+      step: 'listFromApi',
+      customerId,
+      jobId: scenario.jobId,
+      correlationId,
+      executionId,
+    },
+    frameSignal(),
+  );
+  assert.equal(list.outcome, 'succeeded');
+  const split = await scenario.frame.run(
+    {
+      step: 'split',
+      customerId,
+      jobId: scenario.jobId,
+      correlationId,
+      executionId,
+    },
+    frameSignal(),
+  );
+  assert.deepEqual(split.batches, [0, 1]);
+  return { scenario, executionId, stub };
+}
+
+test('two parallel device full-sync batches on one shared WorkerRedis both succeed', async (t) => {
+  const firstPage = Array.from({ length: 300 }, (_, index) =>
+    device(`d1-${index}`),
+  );
+  const secondPage = Array.from({ length: 300 }, (_, index) =>
+    device(`d2-${index}`),
+  );
+  const { scenario, executionId, stub } = await fullSyncCacheBatches(
+    t,
+    'deviceFullSync',
+    {
+      devicePages: [
+        { devices: firstPage, next: 'p2' },
+        { devices: secondPage, next: undefined },
+      ],
+    },
+  );
+  const [first, second] = await Promise.all([
+    stepCall(scenario, executionId, 'updateEntityCache', 0, 0),
+    stepCall(scenario, executionId, 'updateEntityCache', 1, 0),
+  ]);
+  assert.deepEqual(first, {
+    outcome: 'succeeded',
+    successCount: 300,
+    failureCount: 0,
+  });
+  assert.deepEqual(second, {
+    outcome: 'succeeded',
+    successCount: 300,
+    failureCount: 0,
+  });
+  assert.equal(stub.stats.setCount, 600);
+});
+
+test('two parallel user full-sync batches of 500 users on one shared WorkerRedis both succeed', async (t) => {
+  const firstPage = Array.from({ length: 500 }, (_, index) =>
+    user(`u1-${index}`),
+  );
+  const secondPage = Array.from({ length: 500 }, (_, index) =>
+    user(`u2-${index}`),
+  );
+  const { scenario, executionId, stub } = await fullSyncCacheBatches(
+    t,
+    'userFullSync',
+    {
+      userPages: [
+        { users: firstPage, next: 'p2' },
+        { users: secondPage, next: undefined },
+      ],
+    },
+  );
+  const [first, second] = await Promise.all([
+    stepCall(scenario, executionId, 'updateEntityCache', 0, 0),
+    stepCall(scenario, executionId, 'updateEntityCache', 1, 0),
+  ]);
+  assert.deepEqual(first, {
+    outcome: 'succeeded',
+    successCount: 500,
+    failureCount: 0,
+  });
+  assert.deepEqual(second, {
+    outcome: 'succeeded',
+    successCount: 500,
+    failureCount: 0,
+  });
+  assert.equal(stub.stats.setCount, 1000);
 });

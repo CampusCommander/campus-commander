@@ -44,6 +44,7 @@ import {
   finishedFailure,
   JobListFailure,
 } from './job-types';
+import { EntityCacheError } from './entity-cache';
 
 /**
  * The step endpoint frame of the job execution design (sections 5 to 7, 9, 14 slice 4). Kestra
@@ -3821,9 +3822,14 @@ export class JobStepFrame implements JobStepRunner {
     else if (systemCode(error) === '22023')
       refusal = new JobStepError(409, 'job-state-refused');
     else refusal = new JobStepError(503, 'job-step-unavailable');
+    const cause =
+      error instanceof EntityCacheError
+        ? error.redisCause
+        : (systemCode(error) ??
+          (error instanceof Error ? error.name : 'unknown'));
     this.log(
       request,
-      `refused status=${refusal.statusCode} error=${refusal.code} cause=${systemCode(error) ?? (error instanceof Error ? error.name : 'unknown')}`,
+      `refused status=${refusal.statusCode} error=${refusal.code} cause=${cause}`,
     );
     return refusal;
   }
