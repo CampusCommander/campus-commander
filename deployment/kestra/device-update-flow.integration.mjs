@@ -1496,6 +1496,7 @@ function scheduleFixture(overrides = {}) {
     jobId,
     correlationId: randomUUID(),
     operationId: randomUUID(),
+    workflow: overrides.workflow ?? 'job_execution',
     schedule: {
       scheduleId,
       frequency: overrides.frequency ?? 'daily',
@@ -2047,4 +2048,47 @@ test('the Kestra lane passes trigger schedule from a scheduled run to begin', as
   );
   assert.ok(begin, 'The Subflow started job_execution.');
   assert.equal(begin.body.trigger, 'schedule');
+});
+
+test('the Kestra lane passes trigger schedule to begin through job_execution_poll', async () => {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  const flow = scheduleFixture({
+    workflow: 'job_execution_poll',
+    frequency: 'daily',
+    runTime: '23:30',
+    timeZone: 'America/New_York',
+    startDate: '2026-01-01',
+  });
+  await fixture.scenario(flow.jobId, {
+    delay: 0,
+    claim: { run: true },
+    batches: 1,
+    steps: ['issueCommands'],
+    pollStep: 'pollCommands',
+    pollRounds: 0,
+    waitSeconds: 1,
+    itemsPerBatch: 1,
+  });
+  const recordsBefore = (await fixture.records()).length;
+  await fixture.uploadSchedule(flow.document);
+  const rows = await fixture.backfill(
+    flow.flowId,
+    '2026-11-09T00:00:00-05:00',
+    '2026-11-11T00:00:00-05:00',
+  );
+  assert.equal(rows.length, 1);
+  await fixture.waitForState(rows[0].id, 'SUCCESS');
+  const records = (await fixture.records()).slice(recordsBefore);
+  const calls = records.filter(
+    (record) =>
+      record.path === '/dispatch/job-step' && record.body?.jobId === flow.jobId,
+  );
+  const begin = calls.find((record) => record.body?.step === 'begin');
+  assert.ok(begin, 'The Subflow started job_execution_poll.');
+  assert.equal(begin.body.trigger, 'schedule');
+  assert.equal(
+    calls.some((record) => record.body?.step === 'pollCommands'),
+    true,
+    'The schedule flow ran the poll workflow, not job_execution.',
+  );
 });

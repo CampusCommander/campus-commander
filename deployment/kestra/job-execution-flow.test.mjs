@@ -441,8 +441,9 @@ test('job_execution_poll declares the poll shape of a command job', async () => 
   assert.equal(definition.namespace, 'campus.application');
   assert.deepEqual(
     definition.inputs.map((input) => [input.id, input.type]),
-    jobInputs,
+    executionInputs,
   );
+  assert.equal(definition.inputs[3].defaults, 'start');
   // The order of card 6b ruling 1: begin, the issue batches, one poll loop, finalize.
   assert.deepEqual(
     definition.tasks.map((task) => task.id),
@@ -457,9 +458,10 @@ test('job_execution_poll issues through the batch pool and the split answer', as
   const [begin, split, issue] = definition.tasks;
   assertRequestForm(begin);
   assertRequestForm(split);
-  assert.deepEqual(bodyKeys(begin), bodies.begin);
+  assert.deepEqual(bodyKeys(begin), bodies.executionBegin);
   assert.deepEqual(bodyKeys(split), bodies.split);
   assert.match(begin.body, /"kestraExecutionId":\s*execution\.id/);
+  assert.match(begin.body, /"trigger":\s*inputs\.trigger/);
   assert.match(split.body, /"executionId":\s*fromJson\(outputs\.begin\.body\)/);
   assert.equal(issue.type, 'io.kestra.plugin.core.flow.ForEach');
   assert.equal(issue.values, '{{ fromJson(outputs.split.body).batches }}');

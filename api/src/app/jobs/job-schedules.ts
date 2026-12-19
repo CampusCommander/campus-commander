@@ -35,8 +35,10 @@ import {
   scheduleFlowDocument,
   scheduleFlowId,
   type ScheduleFlowSchedule,
+  type ScheduleJobWorkflow,
 } from './job-schedule-flow';
 import { JobScheduleReads } from './job-schedule-reads';
+import { JOB_WORKFLOWS } from './job-workflows';
 
 /**
  * The schedule routes of design section 14 slice 11a (Rulings 4 to 8), with the flow transactions
@@ -311,15 +313,55 @@ export class JobSchedulesService implements OnApplicationBootstrap {
     return jobScheduleRowSchema.parse(row);
   }
 
+  /** The registered workflow of one job type; an unregistered type refuses before any upload. */
+  private workflowOf(type: string): ScheduleJobWorkflow {
+    const workflow = JOB_WORKFLOWS.get(type);
+    if (workflow !== 'job_execution' && workflow !== 'job_execution_poll')
+      throw new ConflictException({ error: 'job-type-unavailable' });
+    return workflow;
+  }
+
+  /** Pair the job type with its registered workflow, or refuse before any upload. */
+  private resolvedType(type: string | null): {
+    type: string;
+    workflow: ScheduleJobWorkflow;
+  } {
+    if (type === null)
+      throw new ConflictException({ error: 'job-type-unavailable' });
+    return { type, workflow: this.workflowOf(type) };
+  }
+
+  /**
+   * Read the job type of one schedule write target in the current transaction, before the SQL
+   * writer locks the job row. A missing row answers null; the SQL writer then decides the
+   * refusal. The type never changes after job creation.
+   */
+  private async scheduledType(
+    client: ScheduleDatabaseClient,
+    customerId: string,
+    displayId: string,
+  ): Promise<string | null> {
+    const rows = (
+      await client.query(
+        'SELECT type FROM cc.jobs WHERE customer_id = $1 AND display_id = $2',
+        [customerId, displayId],
+      )
+    ).rows;
+    const type = rows[0]?.['type'];
+    return typeof type === 'string' ? type : null;
+  }
+
   /** Build the exact flow source of one upload and its cleanup lock identity. */
   private uploadedFlow(
     customerId: string,
     jobId: unknown,
     correlationId: unknown,
     schedule: JobScheduleRow,
+    type: string,
   ): ScheduleUploadedFlow {
     const parsedJobId = z.uuid().parse(jobId);
     const parsedCorrelationId = z.uuid().parse(correlationId);
+    const workflow = this.workflowOf(type);
     const id = scheduleFlowId(schedule.scheduleId);
     const document = scheduleFlowDocument({
       schedule: schedule as unknown as ScheduleFlowSchedule,
@@ -327,6 +369,7 @@ export class JobSchedulesService implements OnApplicationBootstrap {
       jobId: parsedJobId,
       correlationId: parsedCorrelationId,
       operationId: randomUUID(),
+      workflow,
     });
     return { id, document, jobId: parsedJobId, customerId };
   }
@@ -453,6 +496,11 @@ export class JobSchedulesService implements OnApplicationBootstrap {
     client: ScheduleDatabaseClient,
     request: CreateOnClientRequest,
   ): Promise<{ scheduleId: string; uploadedFlow: ScheduleUploadedFlow }> {
+    const type = await this.scheduledType(
+      client,
+      request.customerId,
+      request.displayId,
+    );
     const result = await this.result(
       client,
       'SELECT cc.create_job_schedule($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AS result',
@@ -468,15 +516,17 @@ export class JobSchedulesService implements OnApplicationBootstrap {
     const batchConcurrency = Number(
       (result['settings'] as Record<string, unknown>)['batchConcurrency'],
     );
+    const resolved = this.resolvedType(type);
     await request.afterInsert?.();
     await this.kestra(() =>
-      this.orchestration.deployJobFlows(batchConcurrency),
+      this.orchestration.deployJobFlows(batchConcurrency, resolved.workflow),
     );
     const uploaded = this.uploadedFlow(
       request.customerId,
       result['jobId'],
       result['correlationId'],
       schedule,
+      resolved.type,
     );
     await this.kestra(() =>
       this.orchestration.putScheduleFlow(uploaded.id, uploaded.document),
@@ -525,6 +575,7 @@ export class JobSchedulesService implements OnApplicationBootstrap {
     let scheduleId = '';
     try {
       scheduleId = await this.writeTransaction(async (client) => {
+        const type = await this.scheduledType(client, customerId, displayId);
         const result = await this.result(
           client,
           'SELECT cc.change_job_schedule($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AS result',
@@ -539,6 +590,7 @@ export class JobSchedulesService implements OnApplicationBootstrap {
         const schedule = this.record(
           result['schedule'] as Record<string, unknown>,
         );
+        const resolved = this.resolvedType(type);
         const flowId = scheduleFlowId(schedule.scheduleId);
         // Ruling 4 change order: the SQL update, the DELETE of the old flow, the POST of the new
         // flow, then the commit.
@@ -548,6 +600,7 @@ export class JobSchedulesService implements OnApplicationBootstrap {
           result['jobId'],
           result['correlationId'],
           schedule,
+          resolved.type,
         );
         await this.kestra(() =>
           this.orchestration.putScheduleFlow(uploaded.id, uploaded.document),
@@ -573,6 +626,9 @@ export class JobSchedulesService implements OnApplicationBootstrap {
     let scheduleId = '';
     try {
       scheduleId = await this.writeTransaction(async (client) => {
+        const type = enabled
+          ? await this.scheduledType(client, customerId, displayId)
+          : null;
         const result = await this.result(
           client,
           'SELECT cc.set_job_schedule_enabled($1,$2,$3,$4,$5,$6) AS result',
@@ -587,17 +643,19 @@ export class JobSchedulesService implements OnApplicationBootstrap {
         const schedule = this.record(
           result['schedule'] as Record<string, unknown>,
         );
+        const resolved = enabled ? this.resolvedType(type) : null;
         const flowId = scheduleFlowId(schedule.scheduleId);
         // Ruling 4 pause and resume: pause deletes the flow and leaves `enabled` false at commit;
         // resume deletes any old flow (a self-paused schedule still holds one) and posts the new
         // flow before the commit sets `enabled` true.
         await this.kestra(() => this.orchestration.deleteScheduleFlow(flowId));
-        if (enabled) {
+        if (resolved !== null) {
           const uploaded = this.uploadedFlow(
             customerId,
             result['jobId'],
             result['correlationId'],
             schedule,
+            resolved.type,
           );
           await this.kestra(() =>
             this.orchestration.putScheduleFlow(uploaded.id, uploaded.document),
@@ -660,7 +718,11 @@ export class JobSchedulesService implements OnApplicationBootstrap {
         );
         if (result['ready'] !== true) return;
         const entries = z.array(seededEntrySchema).parse(result['created']);
-        for (const entry of entries) {
+        const planned = entries.map((entry) => ({
+          entry,
+          workflow: this.workflowOf(entry.type),
+        }));
+        for (const { entry, workflow } of planned) {
           const store = await this.storeFactory(location);
           await store.writeJson(
             jobConfigPath(entry.jobId),
@@ -678,7 +740,7 @@ export class JobSchedulesService implements OnApplicationBootstrap {
             JOB_BATCH_INPUT_MAX_BYTES,
           );
           await this.kestra(() =>
-            this.orchestration.deployJobFlows(entry.batchConcurrency),
+            this.orchestration.deployJobFlows(entry.batchConcurrency, workflow),
           );
           const schedule = entry.schedule;
           const uploaded = this.uploadedFlow(
@@ -686,6 +748,7 @@ export class JobSchedulesService implements OnApplicationBootstrap {
             entry.jobId,
             entry.correlationId,
             schedule,
+            entry.type,
           );
           await this.kestra(() =>
             this.orchestration.putScheduleFlow(uploaded.id, uploaded.document),

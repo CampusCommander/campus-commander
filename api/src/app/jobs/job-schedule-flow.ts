@@ -2,9 +2,9 @@
  * The per-schedule Kestra flow of slice 11b (Ruling 1).
  *
  * One flow per schedule holds one `Schedule` trigger in the schedule zone and two tasks: a
- * `scheduleClaim` request to the worker gate, and one `If` that starts `job_execution` only when
- * the claim answers `run` true. The flow holds no job type, no step name, and no concurrency
- * block: Kestra owns the clock and the worker owns every decision (decision B).
+ * `scheduleClaim` request to the worker gate, and one `If` that starts the registered workflow of
+ * the job type only when the claim answers `run` true. The flow holds no job type, no step name,
+ * and no concurrency block: Kestra owns the clock and the worker owns every decision (decision B).
  *
  * The builder returns a JSON document. JSON is YAML, so the API sends it as application/x-yaml.
  * It validates every value and serializes the document with JSON.stringify; it never concatenates
@@ -38,12 +38,17 @@ export interface ScheduleFlowSchedule {
   readonly endDate: string | null;
 }
 
+/** The two registered job workflow IDs that a scheduled run can start. */
+export type ScheduleJobWorkflow = 'job_execution' | 'job_execution_poll';
+
 export interface ScheduleFlowInput {
   readonly schedule: ScheduleFlowSchedule;
   readonly customerId: string;
   readonly jobId: string;
   readonly correlationId: string;
   readonly operationId: string;
+  /** The registered workflow of the job type: `job_execution` or `job_execution_poll`. */
+  readonly workflow: ScheduleJobWorkflow;
 }
 
 const millisecondsPerDay = 86_400_000;
@@ -205,10 +210,17 @@ function conditionsOf(schedule: ScheduleFlowSchedule): string[] {
   return conditions;
 }
 
+function requiredWorkflow(workflow: unknown): ScheduleJobWorkflow {
+  if (workflow !== 'job_execution' && workflow !== 'job_execution_poll')
+    throw new Error('The schedule job workflow is invalid.');
+  return workflow;
+}
+
 export function buildScheduleFlow(
   input: ScheduleFlowInput,
 ): Record<string, unknown> {
   const { schedule } = input;
+  const workflow = requiredWorkflow(input.workflow);
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(input.customerId))
     throw new Error('The schedule customer ID is invalid.');
   if (
@@ -274,7 +286,7 @@ export function buildScheduleFlow(
             id: 'startJob',
             type: 'io.kestra.plugin.core.flow.Subflow',
             namespace: 'campus.application',
-            flowId: 'job_execution',
+            flowId: workflow,
             wait: true,
             inputs: {
               customerId: input.customerId,

@@ -35,7 +35,6 @@ import {
   type ScheduleConfirmDeps,
 } from '../jobs/job-schedule-confirm';
 import type { ScheduleUploadedFlow } from '../jobs/job-schedules';
-import { defineJobWorkflows } from '../jobs/job-workflows';
 import { deviceWriteFunctionError } from './device-updates';
 import {
   DevicePreviewFiles,
@@ -59,17 +58,6 @@ export const DEVICE_START_PORT = Symbol('device-start-port');
  * create their new-model job and start their workflow as well. No action uses the retired batch
  * pipeline.
  */
-
-/**
- * The workflow of each new-model device type (design 6.4, slice 6a scope item 9). The registry is
- * the extension point of one family module (eng-lead ruling 2026-12-12 04:40).
- */
-defineJobWorkflows([
-  ['deviceUpdate', 'job_execution'],
-  ['deviceStatus', 'job_execution'],
-  // Card 6b: a command type ends in the poll loop, so it runs the poll flow.
-  ['deviceCommand', 'job_execution_poll'],
-]);
 
 export interface ConfirmQueryResult {
   rows: Record<string, unknown>[];

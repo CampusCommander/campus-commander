@@ -23,6 +23,7 @@ registerHooks({
 
 const { buildScheduleFlow, scheduleFlowDocument, scheduleFlowId } =
   await import('./job-schedule-flow.ts');
+const { JOB_WORKFLOWS } = await import('./job-workflows.ts');
 
 const CUSTOMER = 'C0123456';
 const JOB = '55555555-5555-4555-8555-555555555555';
@@ -45,15 +46,17 @@ const schedule = (overrides = {}) => ({
   ...overrides,
 });
 
-const input = (overrides = {}) => ({
+const input = (overrides = {}, workflow = 'job_execution') => ({
   schedule: schedule(overrides),
   customerId: CUSTOMER,
   jobId: JOB,
   correlationId: CORRELATION,
   operationId: OPERATION,
+  workflow,
 });
 
-const flowOf = (overrides) => buildScheduleFlow(input(overrides));
+const flowOf = (overrides, workflow) =>
+  buildScheduleFlow(input(overrides, workflow));
 
 test('the schedule flow passes the table rule and the Kestra flow ID rule', () => {
   assert.equal(scheduleFlowId(SCHEDULE), `schedule-${SCHEDULE}`);
@@ -181,6 +184,7 @@ test('an end date adds one zone-named expression condition and every kind names 
         jobId: JOB,
         correlationId: CORRELATION,
         operationId: OPERATION,
+        workflow: 'job_execution',
       });
       const [trigger] = flow['triggers'];
       assert.ok(trigger.conditions.length >= 2);
@@ -243,6 +247,52 @@ test('the claim task posts scheduleClaim and the If starts job_execution with tr
   assert.equal(flow['concurrency'], undefined);
 });
 
+test('a Reboot job starts job_execution_poll and a deviceUpdate job starts job_execution', () => {
+  const update = flowOf({}, 'job_execution');
+  const reboot = flowOf({}, 'job_execution_poll');
+  const updateStart = update['tasks'][1].then[0];
+  const rebootStart = reboot['tasks'][1].then[0];
+  assert.equal(updateStart.flowId, 'job_execution');
+  assert.equal(rebootStart.flowId, 'job_execution_poll');
+  assert.equal(rebootStart.type, 'io.kestra.plugin.core.flow.Subflow');
+  assert.equal(rebootStart.namespace, 'campus.application');
+  assert.equal(rebootStart.wait, true);
+  assert.deepEqual(rebootStart.inputs, {
+    customerId: CUSTOMER,
+    jobId: JOB,
+    correlationId: CORRELATION,
+    trigger: 'schedule',
+  });
+  // Every other key of the document stays: only the started workflow differs.
+  const expected = flowOf({}, 'job_execution');
+  expected.tasks[1].then[0].flowId = 'job_execution_poll';
+  assert.deepEqual(reboot, expected);
+});
+
+test('every schedulable type of migration 046 maps to a registered workflow and its flow', () => {
+  // deployment/postgres/migrations/046-job-schedules.sql:271-273.
+  const schedulable = [
+    'deviceUpdate',
+    'deviceCommand',
+    'deviceExport',
+    'userAttributeUpdate',
+    'deviceFullSync',
+    'userFullSync',
+  ];
+  for (const type of schedulable) {
+    const workflow = JOB_WORKFLOWS.get(type);
+    assert.equal(
+      workflow === 'job_execution' || workflow === 'job_execution_poll',
+      true,
+      `${type} has a registered workflow`,
+    );
+    const flow = buildScheduleFlow({ ...input(), workflow });
+    assert.equal(flow['tasks'][1].then[0].flowId, workflow, type);
+  }
+  assert.equal(JOB_WORKFLOWS.get('deviceCommand'), 'job_execution_poll');
+  assert.equal(JOB_WORKFLOWS.get('deviceUpdate'), 'job_execution');
+});
+
 test('the flow document is parseable JSON, so it travels as application/x-yaml', () => {
   const document = scheduleFlowDocument(input());
   assert.deepEqual(JSON.parse(document), flowOf());
@@ -287,4 +337,11 @@ test('the builder refuses values that could alter the flow document', () => {
       monthWeekdayPosition: '9',
     }),
   );
+  for (const workflow of [
+    'job_execution_batch',
+    'job_execution_other',
+    '',
+    undefined,
+  ])
+    assert.throws(() => buildScheduleFlow({ ...input(), workflow }));
 });

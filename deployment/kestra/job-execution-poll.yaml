@@ -15,6 +15,9 @@ inputs:
     type: STRING
   - id: correlationId
     type: STRING
+  - id: trigger
+    type: STRING
+    defaults: start
 tasks:
   - id: begin
     type: io.kestra.plugin.core.http.Request
@@ -29,7 +32,8 @@ tasks:
         "customerId": inputs.customerId,
         "jobId": inputs.jobId,
         "correlationId": inputs.correlationId,
-        "kestraExecutionId": execution.id
+        "kestraExecutionId": execution.id,
+        "trigger": inputs.trigger
       } | json }}
     timeout: PT1H
     options:
