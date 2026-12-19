@@ -28,10 +28,11 @@ function redisCauseOf(error: unknown, sensitive: readonly string[]): string {
       : typeof current === 'string'
         ? current
         : '';
-  let message = (raw.split(/[\r\n]/, 1)[0] ?? '').replace(
-    /[\u0000-\u001f\u007f]/g,
-    ' ',
-  );
+  let message = raw.split(/\r?\n/, 1)[0] ?? '';
+  message = Array.from(message, (char) => {
+    const code = char.charCodeAt(0);
+    return code <= 0x1f || code === 0x7f ? ' ' : char;
+  }).join('');
   const redactions = [
     ...new Set(sensitive.filter((value) => value.length > 0)),
   ].sort((left, right) => right.length - left.length);
