@@ -75,6 +75,10 @@ export async function startRedisStub(options = {}) {
   const stats = { connections: 0, commands: 0, setCount: 0, transactions: 0 };
   const sockets = new Set();
   const send = (socket, raw, delay = 0) => {
+    if (socket.heldReplies) {
+      socket.heldReplies.push(raw);
+      return;
+    }
     if (delay <= 0) {
       if (!socket.destroyed) socket.write(raw);
       return;
@@ -100,7 +104,7 @@ export async function startRedisStub(options = {}) {
         return false;
       }
       if (command === 'MULTI') {
-        transaction = { argsList: [], replies: [] };
+        transaction = { argsList: [], replies: [], aborted: false };
         send(socket, '+OK\r\n');
         return true;
       }
@@ -112,6 +116,13 @@ export async function startRedisStub(options = {}) {
         const completed = transaction;
         transaction = null;
         stats.transactions += 1;
+        if (completed.aborted) {
+          send(
+            socket,
+            '-EXECABORT Transaction discarded because of previous errors.\r\n',
+          );
+          return true;
+        }
         const delay = Math.max(
           0,
           ...completed.argsList.map(
@@ -126,8 +137,27 @@ export async function startRedisStub(options = {}) {
         return true;
       }
       if (transaction) {
+        const queueError = options.queueErrorFor?.(args);
+        if (queueError !== undefined) {
+          transaction.aborted = true;
+          send(socket, `-${queueError}\r\n`);
+          const holdMs = options.holdRepliesAfterQueueErrorMs ?? 0;
+          if (holdMs > 0 && !socket.heldReplies) {
+            const held = [];
+            socket.heldReplies = held;
+            const timer = setTimeout(() => {
+              if (socket.heldReplies !== held) return;
+              socket.heldReplies = null;
+              if (!socket.destroyed && held.length) socket.write(held.join(''));
+            }, holdMs);
+            timer.unref();
+            socket.once('close', () => clearTimeout(timer));
+          }
+          return true;
+        }
         const error = options.errorFor?.(args);
-        if (command === 'SET' && error === undefined) stats.setCount += 1;
+        if (command === 'SET' && error === undefined && !transaction.aborted)
+          stats.setCount += 1;
         transaction.argsList.push(args);
         transaction.replies.push(
           error === undefined ? normalReply(command, args) : `-${error}\r\n`,

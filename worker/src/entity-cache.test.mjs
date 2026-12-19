@@ -91,6 +91,42 @@ test('a forced fault rejects that caller only and a concurrent caller resolves',
   );
 });
 
+test('a queue-time transaction fault drains before the next caller writes', async (t) => {
+  const faultKey = 'cc:entity:user:C0123456:queue-fault-0';
+  const stub = await startRedisStub({
+    queueErrorFor: (args) =>
+      args[0] === 'SET' && args[1] === faultKey
+        ? 'NOPERM this user has no permissions to access one of the keys used as arguments'
+        : undefined,
+    holdRepliesAfterQueueErrorMs: 100,
+  });
+  const cache = workerRedis(stub);
+  t.after(async () => {
+    await cache.close();
+    await stub.close();
+  });
+  await cache.increment('cc:warmup');
+  const [faultResult, healthyResult] = await Promise.allSettled([
+    cache.setRecords(entries('queue-fault', 500)),
+    cache.setRecords(entries('healthy', 500)),
+  ]);
+  assert.equal(faultResult.status, 'rejected');
+  assert.ok(faultResult.reason instanceof EntityCacheError);
+  assert.equal(faultResult.reason.code, 'cache-unavailable');
+  assert.match(faultResult.reason.message, /NOPERM/);
+  assert.equal(
+    healthyResult.status,
+    'fulfilled',
+    'a queue-time command error left commands in the shared client queue',
+  );
+  assert.equal(
+    stub.stats.connections,
+    1,
+    'a command-level fault keeps the shared connection',
+  );
+  assert.equal(stub.stats.setCount, 500);
+});
+
 test('a lost connection reports cache-unavailable and the next call reconnects', async (t) => {
   const dropKey = 'cc:entity:user:C0123456:drop-1';
   let dropped = false;
