@@ -2,7 +2,7 @@
 
 Status: on 2026-12-11 the owner approved this specification. Owner: "That is correct go ahead".
 He approved it with the reading of answer 4 in [section 2.5](#25-approval-2026-12-11).
-Slices 1 to 12 of [section 14](#14-delivery-slices) are merged at `3c77b1d`.
+Slices 1 to 13 of [section 14](#14-delivery-slices) are merged. On 2026-12-19 the owner signed off the redesign as built. Owner, in the main chat: "1) A 2) A".
 
 Code citations hold at `origin/main` `04028dc`.
 `mig/` means `deployment/postgres/migrations/`. `kestra/` means `deployment/kestra/`.
@@ -849,7 +849,7 @@ Authorization does not change.
 
 ## 11. Audit hook
 
-The later entity-to-job index reads jobConfig `data` for before values and results.json for applied values, both keyed by entity ID. Audit design comes later. [Current work](../current-work.md#next-audit-planning) holds the later planning.
+The later entity-to-job index reads jobConfig `data` for before values and results.json for applied values, both keyed by entity ID. Audit design comes later. [Current work](../current-work.md#active-workflow-audit-planning) holds the later planning.
 
 ## 12. Decisions on the specification questions
 

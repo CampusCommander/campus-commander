@@ -1,6 +1,6 @@
 # Technical design addendum: device export and import, Google Drive slice
 
-Status: proposed. Card `t_a3eea4be`. Record: `docs/workflows/batch-update-export-import.md`. The Drive slice stays proposed there (`record:13`).
+Status: built, and signed off on 2026-12-19 with the job execution redesign. Card `t_a3eea4be`. Record: `docs/workflows/batch-update-export-import.md`. The live Drive demonstration stays open there (`record:16`).
 Technical design: `docs/research/batch-update-export-import-technical-design.md`. Its sections 6.5, 9.3, 15, 16, 18, and 20 set the behavior. This addendum maps that behavior to code.
 Mockup: `docs/ui/designs/2026-10-30-device-drive-slice.html`, its notes, and its state PNGs, stored by commit `733ce9f` (PR #186). Extends the [CSV slice addendum](2026-10-28-device-export-import-design.md), which PRs #158 to #185 built.
 Owner direction, 2026-10-19: "We are building a doghouse. We dont need to choose the curtains."

@@ -2,7 +2,7 @@
 
 Technical design · Campus Commander · 2026-12-06
 
-Status: design addendum for the owner's answers of 2026-12-06. The build cards start after the Fleet Status sign-off gate G-FS (section 13). The build merged on 2026-12-06 in PRs #367 to #374, and [EK-Q1](../validation/entity-kit-timing/README.md) timed it.
+Status: design addendum for the owner's answers of 2026-12-06. The build cards start after the Fleet Status sign-off gate G-FS (section 13). The build merged on 2026-12-06 in PRs #367 to #374, and [EK-Q1](../validation/entity-kit-timing/README.md) timed it. On 2026-12-19 the owner signed off the kit as built with the job execution redesign.
 
 Planning baseline: [shared-entity-kit-planning-baseline.md](shared-entity-kit-planning-baseline.md). This document cites it as "baseline section N".
 Repository base: `origin/main` at `2bfb9615e81bf785b8d441402dabe6d481d698d8` (PR #362). Every `path:line` citation names that commit.

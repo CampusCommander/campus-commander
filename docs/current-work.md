@@ -1,6 +1,6 @@
 # Current work
 
-Updated: 2026-12-18. The active workflow is the [job execution redesign](#active-workflow-job-execution-redesign).
+Updated: 2026-12-19. The active workflow is [Audit planning](#active-workflow-audit-planning).
 The [feature map](feature-map.md) holds the status of every feature area and the v0 scope.
 
 ## Authorized now
@@ -292,12 +292,12 @@ On 2026-12-05 the owner directed a counts-only Fleet Status page and approved [m
 Version 3 replaces the Suspended users section with the Users status and Devices status cards. It bounds both trees and adds the Admin role filter on Users. The card order stays the drawn default, and districts will rearrange the cards later (V2-3 A).
 On 2026-12-06 the owner signed off version 3 as built. The build merged in PRs #356 to #363. Owner, in the main chat: "All A, Create a backlog ticket to add remembering column settings in all grids." The [record](workflows/fleet-status.md#version-3-sign-off--2026-12-06) quotes the three answers.
 
-The shared entity kit built after this sign-off ([Shared entity kit](#shared-entity-kit-built-2026-12-06)). Its [technical design](research/shared-entity-kit-technical-design.md) holds the plan.
+The shared entity kit built after this sign-off ([Shared entity kit](#shared-entity-kit-signed-off-2026-12-19)). Its [technical design](research/shared-entity-kit-technical-design.md) holds the plan.
 
 Live check L4 passed on 2026-12-05 (PR #354). It read 2 users on the owner's domain, both active, and each compared total was equal.
 The read-only user scope `admin.directory.user.readonly` answered HTTP 200 on his domain that day. The [credential record](portfolio/phase-3-google-credentials.md#enabled-capabilities) lists it.
 
-### Shared entity kit (built 2026-12-06)
+### Shared entity kit (signed off 2026-12-19)
 
 The [technical design](research/shared-entity-kit-technical-design.md) holds the plan and the card plan.
 The owner placed the kit after the first fan-out slice on 2026-11-29. Owner, in the main chat: "2) After".
@@ -308,7 +308,7 @@ The same day he chose option 1 of baseline questions Q1 to Q5. Owner, in the mai
 The design merged in PR #364, and the build merged in PRs #367 to #374.
 PR #366 gave the users routes the device body cap at the edge.
 Card EK-Q1 timed the kit and walked the browse steps in PR #375.
-`main` was `7728d09` after the last build PR.
+`main` was `7728d09` after the last build PR. The owner signed off the kit on 2026-12-19 ([sign-off](#jobs-drive-slice-and-entity-kit-sign-off--2026-12-19)).
 
 Card EK-Q1 records the result in its [README](validation/entity-kit-timing/README.md): "All 14 timed operations pass the owner gate of 1,000 ms. The slowest p95 is 25.91 ms at grid page miss for devices. The browse walk finds no kit regression. Fifteen steps pass, and C12 matches every fixed count and sum. C14 and C15 fail the same in-sync request check before and after the kit."
 
@@ -515,8 +515,8 @@ PR #184 fixed that review build worker, and PR #185 fixed the status chip of a p
 The dry run (card `t_6cc7c0df`) then passed every walkthrough step at `c734ada`, on the review build as it ships.
 Finding 7 held in both runs. On 2026-12-03 the owner chose one job for each import execution (IMP-2). PRs #337, #338, and #339 built it, and Execute now creates one job named Import changes.
 
-The Google Drive slice has an approved mockup. Its design addendum (card `t_a3eea4be`) comes next.
-A live Google Sheet export creates a Google file. It needs the owner's authorization, as live device writes do.
+PRs #189 to #200 and #203 to #207 built the Google Drive slice from its [design addendum](superpowers/specs/2026-10-30-device-drive-slice-design.md). The owner signed off the Drive slice on 2026-12-19 ([sign-off](#jobs-drive-slice-and-entity-kit-sign-off--2026-12-19)).
+The live Drive demonstration stays open for a later owner session. A live Google Sheet export creates a Google file.
 
 ### Cancel pending work on any job (signed off 2026-10-28)
 
@@ -823,10 +823,10 @@ No phase acceptance or feature approval follows from this audit.
 Historical builds, PRs, reports, and Jira statuses remain point-in-time records.
 Use the working Git revision when describing current source. Do not describe an older published candidate as current UI.
 
-## Active workflow: job execution redesign
+## Job execution redesign (signed off 2026-12-19)
 
 Status: on 2026-12-11 the owner approved the [job execution technical design](research/job-execution-technical-design.md). Owner: "That is correct go ahead".
-Slices 1 to 12 of [design section 14](research/job-execution-technical-design.md#14-delivery-slices) are merged at `3c77b1d`. Completion item 3, the owner sign-off, is open.
+Slices 1 to 13 of [design section 14](research/job-execution-technical-design.md#14-delivery-slices) are merged. The owner signed off the redesign on 2026-12-19 ([sign-off](#jobs-drive-slice-and-entity-kit-sign-off--2026-12-19)).
 
 Source: the owner's job concept, his decisions A to F, and his eight answers, all of 2026-12-11.
 [Design section 2](research/job-execution-technical-design.md#2-owner-sources) quotes each one.
@@ -843,7 +843,7 @@ Replaces: the [fan-out design addendum](superpowers/specs/2026-11-29-job-fan-out
 
 Exclusions:
 
-- Audit planning. It starts after the Jobs work ([next item](#next-audit-planning)).
+- Audit planning. It starts after the Jobs work ([active workflow](#active-workflow-audit-planning)).
 - The schedule start flow of user attribute updates. No approved frame draws it (gap G28).
 - Smart sync, the rule-based dynamic lists. The owner placed it after v0 (gap G29).
 
@@ -853,9 +853,67 @@ Completion:
 2. The slices of [design section 14](research/job-execution-technical-design.md#14-delivery-slices) merge.
 3. The owner signs off the redesign.
 
-### Next: Audit planning
+### Jobs, Drive slice, and entity kit sign-off — 2026-12-19
 
-Audit planning comes after the Jobs work. The owner asked for a planning session before any Audit build.
+On 2026-12-19 the owner signed off three areas as built. They are the job execution redesign, the Google Drive export and import slice, and the shared entity kit.
+The sign-off package asked two questions. Owner, in the main chat: "1) A 2) A".
+The owner chose answer A to both questions:
+
+- Question 1: accept the three areas as built. This covers defaults D-1 to D-5, behaviors B-1 to B-8, and the 109 screen strings of the package. The follow-ups stay in the backlog.
+- Question 2: sign off the Drive slice now, and run the live Drive demonstration in a later owner session. A live failure becomes a fix card.
+
+`main` was `c9c3e69` at the sign-off. PR #475 merged the Jobs branch into `main`. Fixes FX-1 to FX-7 followed in PRs #476 to #482.
+
+The sign-off accepts these defaults:
+
+- D-1: before Google connects, both Job settings tabs show the `Connect Google customer` link. Above it they show `Connect your Google Workspace account before saving these settings.`
+- D-2: three older focus items stay known items: F4a, F4b, and F6. Follow-ups FU-1 and FU-2 fix them.
+- D-3: device writes by a person who is not a platform administrator wait for OrgUnit-scoped access S2.
+- D-4: Campus Commander creates the two sync schedules when Google connects. Full device sync runs every day at 2:00 AM Eastern Time. Full user sync runs every day at 3:00 AM Eastern Time.
+- D-5: before Google connects, the Schedules tab of the Jobs page shows `Schedule state is unavailable.`
+
+Behaviors B-1 to B-8 stay as built.
+The sign-off accepts the 109 screen strings of the package as built.
+Two examples follow:
+
+- The Repeat card of When to run: `Each run starts this job again.`
+- The Jobs grid after a Sheet export: `Google Sheet ready`
+
+These known items stay recorded:
+
+- F4a: Recheck leaves focus nowhere (D-2).
+- F4b: Continue to confirmation leaves focus nowhere (D-2).
+- F6: the 320 px grid checkbox takes no pointer click (D-2).
+- An invitation cannot grant a device action. Device writes of a person who is not a platform administrator wait for OrgUnit-scoped access S2 (D-3).
+
+Three qa runs support the sign-off. Each ran on admin-sdk-mock 0.6.0, tier `medium`, with no live Google call:
+
+- Rehearsal `t_403e2b5c` ran 17 steps at `75215dd`. Fixes FX-1 to FX-4 (PRs #476 to #479) followed it.
+- Re-check 1 (`t_6ee60a34`) ran at `5f8bfe8`. Fixes FX-5 to FX-7 (PRs #480 to #482) followed it.
+- Re-check 2 (`t_55e51f61`) ran at `c9c3e69`. It found no failure.
+
+This is the surface that stays unverified:
+
+- The Drive Picker import and every live Google Sheet path. The live Drive demonstration covers them.
+- WebKit and a real screen reader session.
+- Cancel states 05 and 06, the skip of an overlapping run, and a clock change. The mock does not produce them.
+- The stale marker on the organization unit field. Its browser test passed in CI.
+
+The live Drive demonstration stays open for a later owner session. It runs the Picker import and a live Google Sheet export on the owner's domain.
+A live failure becomes a fix card.
+
+These follow-ups stay in the backlog:
+
+- FU-1: Recheck returns focus to Bulk Actions. A step change in the device sheets focuses the new step heading (F4a, F4b).
+- FU-2: the Devices grid body keeps a usable height at 320 px. The scroll bar then leaves the first row visible (F6).
+- FU-3, security backlog: a scheduled export of a person with OrgUnit-scoped access checks no device scope at each run start. The approved schedule notes say that each run skips the devices outside the scope.
+- FU-4: the job page of a refused scheduled run names a Google refusal (B-1). No Google call happened.
+- FU-5: Kestra ends the flows of a refused run as FAILED. The run record and the paused schedule stay correct.
+
+## Active workflow: Audit planning
+
+Audit planning (G23) is the first v0 area after the job execution redesign. The [feature map](feature-map.md#v0-order) holds the order of the later v0 areas.
+The owner asked for a planning session before any Audit build.
 His Audit statement of 2026-12-10:
 
 <!-- prettier-ignore -->
