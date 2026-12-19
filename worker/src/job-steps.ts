@@ -1866,6 +1866,21 @@ export class JobStepFrame implements JobStepRunner {
           // read-only, but the round file is the one progress file of the round (ruling Q8), so the
           // replay runs no second handler.
           canonical = await this.readArrays(roundPath);
+          // Jobs fix FX-3: the round file lands before its count statement, so a refused count or a
+          // rolled-back transaction leaves the batch row without the round counts. The replay
+          // repairs the counts from the canonical file inside the claim fence (review round 1, R1).
+          const repaired = await this.repairPollRoundCounts(
+            batchRequest,
+            step,
+            batch,
+            canonical,
+          );
+          if (repaired === 'done') continue;
+          if (repaired === 'stale') {
+            done = false;
+            unknownWait = true;
+            continue;
+          }
         } else {
           const state = await this.pollState(
             request,
@@ -2043,21 +2058,68 @@ export class JobStepFrame implements JobStepRunner {
           throw new JobStepError(409, 'job-file-conflict');
         }
       }
-      const recorded = await this.state(
-        'cc.record_job_execution_poll_round',
-        [
-          request.customerId,
-          request.executionId,
+      if (
+        (await this.recordPollRoundCounts(
+          request,
           step,
           batch,
-          request.attempt,
-          canonical.success.length,
-          canonical.failure.length,
-        ],
-        tx,
-      );
-      if (recorded['outcome'] !== 'running') return 'stale';
+          canonical,
+          tx,
+        )) !== 'recorded'
+      )
+        return 'stale';
       return { arrays: canonical };
+    });
+  }
+
+  /**
+   * Record the counts of one poll round on the open batch row inside the transaction that holds
+   * the claim fence (jobs fix FX-3). A terminal batch answers `done` and another attempt answers
+   * `stale`.
+   */
+  private async recordPollRoundCounts(
+    request: JobStepBatchRequest,
+    step: JobStepName,
+    batch: number,
+    arrays: JobStepArrays,
+    tx: JobStepTransaction,
+  ): Promise<'recorded' | 'done' | 'stale'> {
+    const recorded = await this.state(
+      'cc.record_job_execution_poll_round',
+      [
+        request.customerId,
+        request.executionId,
+        step,
+        batch,
+        request.attempt,
+        arrays.success.length,
+        arrays.failure.length,
+      ],
+      tx,
+    );
+    if (recorded['outcome'] === 'running') return 'recorded';
+    if (recorded['outcome'] === 'done') return 'done';
+    return 'stale';
+  }
+
+  /**
+   * Record the counts of a round file that already exists on the open batch row, inside the claim
+   * fence (review round 1, R1). `publishPollRound` writes the round file before its count
+   * statement, so a refused statement or a rolled-back transaction leaves a file without its row
+   * counts. The replay reads the canonical file and repairs the row with no second handler.
+   */
+  private async repairPollRoundCounts(
+    request: JobStepBatchRequest,
+    step: JobStepName,
+    batch: number,
+    arrays: JobStepArrays,
+  ): Promise<'recorded' | 'done' | 'stale'> {
+    return await this.options.database.transaction(async (tx) => {
+      await tx.query('SET LOCAL idle_in_transaction_session_timeout = 0');
+      const fence = await this.claim(request, tx);
+      if (recordedAnswer(fence)) return 'done';
+      if (fence['outcome'] === 'stale') return 'stale';
+      return await this.recordPollRoundCounts(request, step, batch, arrays, tx);
     });
   }
 
