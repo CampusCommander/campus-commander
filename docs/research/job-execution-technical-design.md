@@ -294,7 +294,7 @@ Scheduled full syncs are allowed (eng-lead ruling, 2026-12-13).
 Engineering note, 2026-12-15. The API builds one Kestra flow for each schedule and sends it as `application/x-yaml`.
 The flow holds one `Schedule` trigger in the schedule zone and `Expression` conditions that name the zone.
 The flow sets `recoverMissedSchedules: NONE`.
-The flow runs `claim` with `scheduleClaim`, then runs `Subflow` `job_execution` with `trigger: schedule` only when the claim answers `run` true.
+The flow runs `claim` with `scheduleClaim`, then runs `Subflow` with the registered workflow of the job type (`job_execution` or `job_execution_poll`) and `trigger: schedule` only when the claim answers `run` true.
 The flow holds no `concurrency` block and no job type or step name.
 
 `cc.claim_job_schedule_run` locks the job row and records one `overlap` row in `cc.job_schedule_skips` while the job holds a non-terminal execution.
