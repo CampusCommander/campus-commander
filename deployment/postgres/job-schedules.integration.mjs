@@ -150,10 +150,15 @@ export async function qualifyJobSchedules({
     if (inserted.length) seededKinds.push(type);
   }
   // The requester holds the start authority of every fixture type, and of the export and value
-  // types that 046-export-jobs.sql and 051-user-value-jobs.sql register. The manager holds the
-  // manage grant only, so guard G1 can refuse it for want of the start authority.
+  // types that 046-export-jobs.sql and 051-user-value-jobs.sql register. FX-6 also requires the
+  // confirm-route grants of a device write job (`devices:bulk-actions` and the action grant) and
+  // the export coverage actions, so the shared fixtures hold them. The manager holds the manage
+  // grant only, so guard G1 can refuse it for want of the start authority.
   await grant(requester, [
     'devices:read',
+    'devices:bulk-actions',
+    'devices:write',
+    'devices:commands',
     'devices:export',
     'users:read',
     'users:write',
@@ -192,10 +197,18 @@ export async function qualifyJobSchedules({
   );
   const makeJob = async ({
     type = 'deviceUpdate',
-    action = null,
+    action,
     requestedBy = requester,
     typed = true,
   } = {}) => {
+    // FX-6: every scheduled or started device update carries action `annotated-location`, which
+    // the confirm route requires. Other types keep their explicit action or null.
+    const actionForInsert =
+      action === undefined
+        ? type === 'deviceUpdate' && typed
+          ? 'annotated-location'
+          : null
+        : action;
     const jobId = randomUUID();
     display += 1;
     await admin(
@@ -211,7 +224,7 @@ export async function qualifyJobSchedules({
         typed ? type : null,
         typed ? 'device_update' : null,
         typed ? `${jobId}/jobConfig.json` : null,
-        action,
+        actionForInsert,
       ],
     );
     jobs.push(jobId);
@@ -1430,7 +1443,14 @@ export async function qualifyJobSchedules({
     await check(
       'revalidation refuses a revoked grant and a disabled principal, creates the failed row, and pauses the schedule (Rulings 6, 7, 8, G7, G8)',
       async () => {
-        const revoked = await principal('revoked-schedule', ['devices:read']);
+        // FX-6: the revoked, disabled, and refused fixtures pass create_job_schedule and begin
+        // until the named revocation below, so each starts with the confirm-route grants of its
+        // device update job (`annotated-location` needs devices:read, bulk-actions, and write).
+        const revoked = await principal('revoked-schedule', [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:write',
+        ]);
         const job = await makeJob({ requestedBy: revoked });
         const created = await create(revoked, job);
         const scheduleId = created.schedule.scheduleId;
@@ -1500,7 +1520,11 @@ export async function qualifyJobSchedules({
         assert.equal(replay.executionId, refused.executionId);
         assert.equal(await executionCount(job.jobId), 1);
 
-        const disabled = await principal('disabled-schedule', ['devices:read']);
+        const disabled = await principal('disabled-schedule', [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:write',
+        ]);
         const disabledJob = await makeJob({ requestedBy: disabled });
         const disabledSchedule = await create(disabled, disabledJob);
         await admin(
@@ -1531,7 +1555,11 @@ export async function qualifyJobSchedules({
           { run: false, reason: 'paused' },
         );
 
-        const starter = await principal('refused-start', ['devices:read']);
+        const starter = await principal('refused-start', [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:write',
+        ]);
         const startJob = await makeJob({ requestedBy: starter });
         await admin(
           "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='devices:read'",
@@ -1875,8 +1903,12 @@ export async function qualifyJobSchedules({
           ]).catch(() => undefined);
         }
 
+        // FX-6: the versioned fixture and the schedule creator start with the confirm-route
+        // grants of the device update job (`annotated-location` needs read, bulk-actions, write).
         const versioned = await principal('versioned-schedule', [
           'devices:read',
+          'devices:bulk-actions',
+          'devices:write',
         ]);
         const versionJob = await makeJob({ requestedBy: versioned });
         await create(versioned, versionJob);
@@ -1895,6 +1927,8 @@ export async function qualifyJobSchedules({
         const owner = await principal('job-owner', ['devices:read']);
         const creator = await principal('schedule-creator', [
           'devices:read',
+          'devices:bulk-actions',
+          'devices:write',
           'jobs:manage',
         ]);
         const creatorJob = await makeJob({ requestedBy: owner });
