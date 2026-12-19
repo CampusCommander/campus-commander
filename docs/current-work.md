@@ -940,4 +940,4 @@ His answer to the eng-lead check, 2026-12-19:
 >
 > We will add an archive action for jobs(their files) and entity index to do in the future. So we retain the last 2 years of data hot then if they go past that we lets them know they will have to wait while an async process rebulld the audit history form the archive. Possibly even soft deletes are removed from the main table and moved to an archive table.
 
-The workflow record is [Audit records and entity history](workflows/audit.md). Status: proposed.
+The workflow record is [Audit records and entity history](workflows/audit.md). Status: owner-confirmed on 2026-12-19.

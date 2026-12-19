@@ -1,6 +1,6 @@
 # Audit records and entity history
 
-Status: proposed. No design or implementation starts before the owner confirms this record.
+Status: owner-confirmed on 2026-12-19. The owner chose the answer "Confirm the record as written (defaults included)".
 Source: owner direction of 2026-12-10, 2026-12-11, and 2026-12-19, quoted below.
 Design: missing. See [Design](#design).
 Replaces: none.
