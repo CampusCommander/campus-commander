@@ -67,7 +67,8 @@ export class EventsController {
       scopeRevision: request.session.identity.scopeRevision,
     };
     // The stream opens for a caller that reads Jobs, Devices, or Users (owner ruling 2026-12-13),
-    // and the refusal of that read is this route's.
+    // and for a caller with audit:read at platform scope (docs/workflows/audit.md). The refusal of
+    // that read is this route's.
     const customerId = await this.streamCustomer(request.session);
     const everyJob = seesEveryJob(request.session, customerId);
     const device = await this.deviceFeed(
@@ -75,7 +76,8 @@ export class EventsController {
       customerId,
       request.correlationId,
     );
-    // A holder of jobs:read or jobs:manage at platform or district scope receives every failure.
+    // A holder of jobs:read or jobs:manage at platform or district scope, or of audit:read at
+    // platform scope, receives every failure.
     const deviceEveryJob = device
       ? this.devices.jobVisibility(request.session, customerId)
       : false;
@@ -159,8 +161,8 @@ export class EventsController {
       recheck: async () => {
         const checked = await recheckEventStream({
           auth: this.auth,
-          // The ping asks the same read as the route, so a Users reader keeps its stream open
-          // while users:read holds and loses it after a revoke.
+          // The ping asks the same read as the route, so a Users reader or an Audit reader keeps
+          // its stream open while its read holds and loses it after a revoke.
           jobs: { customer: (seen) => this.streamCustomer(seen) },
           cookie: request.headers.cookie,
           correlationId: request.correlationId,
@@ -219,8 +221,10 @@ export class EventsController {
 
   /**
    * The customer of this stream: the Jobs read gate first, then the Users read gate for a caller
-   * that reads users alone (owner ruling 2026-12-13). A caller with neither read receives the
-   * Jobs refusal. A users read without a connection is refused as connection-required.
+   * that reads users alone (owner ruling 2026-12-13), then the Audit read gate for a caller with
+   * audit:read at platform scope (docs/workflows/audit.md, Permissions and failures). A caller
+   * with none of the read actions receives the Jobs refusal. A read gate without a connection is
+   * refused as connection-required.
    */
   private async streamCustomer(session: SessionResponse): Promise<string> {
     try {
@@ -231,9 +235,12 @@ export class EventsController {
       try {
         sync = await this.users.sync(session);
       } catch (refusal) {
-        // The Users gate refusal keeps the Jobs refusal, so the route answers 403 as today.
-        if (refusal instanceof ForbiddenException) throw error;
-        throw refusal;
+        if (!(refusal instanceof ForbiddenException)) throw refusal;
+        // The Audit gate admits audit:read at platform scope; its refusal keeps the Jobs refusal.
+        return await this.jobs.auditCustomer(session).catch((audit) => {
+          if (audit instanceof ForbiddenException) throw error;
+          throw audit;
+        });
       }
       if (!sync)
         throw new ServiceUnavailableException({

@@ -1148,6 +1148,7 @@ test('a caller without a read action is refused and subscribes nothing', async (
   const db = database([
     ['cc.job_reader', jobReader()],
     ['cc.read_user_sync', userDenied],
+    ['cc.audit_reader', auditDenied],
   ]);
   arrange(db, []);
 

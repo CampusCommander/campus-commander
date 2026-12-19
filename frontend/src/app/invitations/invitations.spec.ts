@@ -74,7 +74,7 @@ const boxFor = (element: HTMLElement, label: string) => {
 
 afterEach(() => TestBed.resetTestingModule());
 
-it('renders the 13 editor actions and no asset checkbox', async () => {
+it('renders the 14 editor actions and no asset checkbox', async () => {
   const { element } = await openForm();
   const labels = [...element.querySelectorAll('mat-checkbox')].map((item) =>
     item.textContent?.trim(),

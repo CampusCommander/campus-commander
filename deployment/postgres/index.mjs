@@ -166,6 +166,7 @@ export async function loadMigrations() {
       '063-user-write-cleanup',
       '064-poll-round-counts',
       '065-run-action-permissions',
+      '066-audit-permission',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -619,6 +620,13 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
       // role holds no direct grant on the batch table.
       await client.query(`GRANT EXECUTE ON FUNCTION
         cc.record_job_execution_poll_round(text,uuid,text,integer,integer,integer,integer) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '066-audit-permission')) {
+      // Audit slice card 1. The Audit gate is SECURITY DEFINER with the fixed search path, so the
+      // runtime role holds EXECUTE and no table grant. PUBLIC holds nothing.
+      await client.query(
+        `GRANT EXECUTE ON FUNCTION cc.audit_reader(uuid,integer) TO ${role}`,
+      );
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);
