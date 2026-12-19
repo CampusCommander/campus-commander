@@ -58,6 +58,7 @@ import {
   uploadPath,
 } from '@campus/job-files';
 import { JobStepError, JobStepFrame } from './job-steps.ts';
+import { EntityCacheError } from './entity-cache.ts';
 import { importJobType } from './device-import-steps.ts';
 import { JOB_TYPES, JobListFailure } from './job-types.ts';
 import { deviceJobTypes } from './device-job-types.ts';
@@ -7513,4 +7514,42 @@ test('a type with an empty steps list plans no batch and runs its head and tail 
       },
     },
   ]);
+});
+
+test('an EntityCacheError refusal names its safe Redis cause in the log', async () => {
+  const run = await scenario({ batchSize: 2 });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'updateApiData', 0, 0);
+  const faultKey = 'cc:entity:user:C0123456:fault-1';
+  const faultValue = 'value-marker-7373';
+  run.definition.handlers.updateEntityCache.apply = async () => {
+    throw new EntityCacheError(
+      new Error(`ERR synthetic-fault key=${faultKey} value=${faultValue}`),
+      [faultKey, faultValue],
+    );
+  };
+  const lines = [];
+  const original = console.log;
+  console.log = (...args) => lines.push(args.join(' '));
+  try {
+    assert.deepEqual(
+      await refusal(batchCall(run, executionId, 'updateEntityCache', 0, 0)),
+      { statusCode: 503, code: 'job-step-unavailable' },
+    );
+  } finally {
+    console.log = original;
+  }
+  const line = lines.find(
+    (entry) =>
+      entry.includes('job-step step=updateEntityCache') &&
+      entry.includes('refused status=503 error=job-step-unavailable'),
+  );
+  assert.ok(line, 'the refusal wrote no log line');
+  assert.match(
+    line,
+    /cause=Error: ERR synthetic-fault key=\[redacted\] value=\[redacted\]/,
+  );
+  assert.ok(!line.includes(faultKey));
+  assert.ok(!line.includes(faultValue));
 });
