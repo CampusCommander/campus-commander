@@ -1,5 +1,14 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+// The production Nest classes read decorator metadata. The API build emits it; this target
+// transpiles the sources with esbuild, which does not, so the harness supplies the tokens itself.
+import 'reflect-metadata';
+import {
+  auditRecordPageSchema,
+  auditRecordPersonSchema,
+} from '@campus/application-contracts';
 
 /**
  * Audit card 10: the Audit records read function (audit design section 7 and section 11 card 10).
@@ -7,7 +16,12 @@ import { randomUUID } from 'node:crypto';
  * The checks cover the audit:read gate, every filter, the row fields, both owners, the scheduled
  * run after its schedule is deleted, the entity outcomes, the cursor, the sort tie break, the
  * page size, and the invalid filter, cursor, and limit refusals.
+ *
+ * Audit card 11 adds the HTTP route checks of `GET /api/audit/records` and the people read of the
+ * Job owner filter through the production Nest controller, guard, and exception filter.
  */
+const workspace = resolve(import.meta.dirname, '../..');
+const load = (path) => import(pathToFileURL(resolve(workspace, path)).href);
 export async function qualifyAuditRecordsRead({ runtime, migrator }) {
   const results = [];
   const failures = [];
@@ -1342,6 +1356,380 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
       assert.equal(cursor, null);
     },
   );
+
+  let auditApp = null;
+  let auditSession = null;
+  /**
+   * The production Audit records controller, `AuthGuard`, and exception filter in one real Nest
+   * application. The esbuild target does not emit decorator metadata, so the harness supplies the
+   * constructor tokens. Authentication is a synthetic session per request.
+   */
+  const startAuditRoutes = async () => {
+    if (auditApp) return auditApp;
+    const common = (await import('@nestjs/common')).default;
+    const core = (await import('@nestjs/core')).default;
+    const [
+      { AuditRecordsController },
+      { AuditRecordsService },
+      { AuthGuard },
+      { AuthService },
+      { ApplicationExceptionFilter, securityHeaders },
+    ] = await Promise.all([
+      load('api/src/app/audit/audit-records.controller.ts'),
+      load('api/src/app/audit/audit-records.ts'),
+      load('api/src/app/auth/auth.guard.ts'),
+      load('api/src/app/auth/auth.service.ts'),
+      load('api/src/app/security.ts'),
+    ]);
+    class ConfigurationServiceToken {}
+    Reflect.defineMetadata(
+      'design:paramtypes',
+      [AuditRecordsService],
+      AuditRecordsController,
+    );
+    Reflect.defineMetadata(
+      'design:paramtypes',
+      [AuthService, core.Reflector, ConfigurationServiceToken],
+      AuthGuard,
+    );
+    class AuditRoutesModule {}
+    common.Module({
+      controllers: [AuditRecordsController],
+      providers: [
+        {
+          provide: AuditRecordsService,
+          useValue: new AuditRecordsService({
+            connection: {
+              query: (text, values) => runtime.query(text, values),
+            },
+          }),
+        },
+        {
+          provide: AuthService,
+          useValue: {
+            authenticate: async () => auditSession,
+            recordDeniedRequest: async () => undefined,
+          },
+        },
+        {
+          provide: ConfigurationServiceToken,
+          useValue: { auth: { publicOrigin: 'http://127.0.0.1' } },
+        },
+        { provide: core.Reflector, useValue: new core.Reflector() },
+      ],
+    })(AuditRoutesModule);
+    const app = await core.NestFactory.create(AuditRoutesModule, {
+      logger: false,
+    });
+    app.use(securityHeaders);
+    app.useGlobalFilters(new ApplicationExceptionFilter());
+    await app.listen(0, '127.0.0.1');
+    const { port } = app.getHttpServer().address();
+    const base = `http://127.0.0.1:${port}`;
+    auditApp = {
+      request: async (path, actorId) => {
+        auditSession = {
+          identity: { id: actorId, permissionVersion: 1 },
+        };
+        const response = await fetch(`${base}${path}`);
+        const body = await response.json();
+        return { status: response.status, body };
+      },
+      close: () => app.close(),
+    };
+    return auditApp;
+  };
+
+  try {
+    await check(
+      'the audit records route answers 403 without audit:read and for a jobs:read holder alone',
+      async () => {
+        const { request } = await startAuditRoutes();
+        const query = new URLSearchParams(mainWindow).toString();
+        for (const caller of [plainCaller, jobsReader]) {
+          const answer = await request(`/api/audit/records?${query}`, caller);
+          assert.equal(answer.status, 403, `caller ${caller}`);
+          assert.deepEqual(answer.body, { reason: 'forbidden' });
+        }
+      },
+    );
+
+    await check(
+      'the audit records route answers 200 with job rows and action rows parsed by the card 10 contract',
+      async () => {
+        const { request } = await startAuditRoutes();
+        const query = new URLSearchParams({
+          ...mainWindow,
+          owner: mainOwner,
+          limit: '100',
+        }).toString();
+        const answer = await request(`/api/audit/records?${query}`, auditor);
+        assert.equal(answer.status, 200);
+        const page = auditRecordPageSchema.parse(answer.body);
+        assert.equal(page.matching, 10);
+        assert.equal(page.rows.length, 10);
+        assert.equal(page.nextCursor, null);
+        assert.equal(page.rows.filter((row) => row.kind === 'job').length, 5);
+        assert.equal(
+          page.rows.filter((row) => row.kind === 'action').length,
+          5,
+        );
+        const update = page.rows.find((row) => row.id === updateExecution);
+        assert.ok(update && update.kind === 'job');
+        assert.equal(update.jobId, updateJob.job_id);
+        assert.equal(update.displayId, updateJob.display_id);
+        assert.equal(update.action, 'update-device-annotations');
+        assert.equal(update.entityType, 'device');
+        assert.equal(update.trigger, 'start');
+        assert.equal(update.status, 'completed-with-errors');
+        assert.equal(update.succeeded, 2);
+        assert.equal(update.failed, 1);
+        assert.deepEqual(update.scope, { kind: 'devices', deviceCount: 3 });
+        assert.equal(update.schedule, null);
+        assert.deepEqual(update.owner, {
+          principalId: mainOwner,
+          displayName: 'Audit record main-owner',
+        });
+        assert.equal('jobKind' in update, false);
+        assert.equal('jobAction' in update, false);
+        assert.equal('entityOutcome' in update, false);
+        const exported = page.rows.find((row) => row.id === exportExecution);
+        assert.ok(exported && exported.kind === 'job');
+        assert.equal(exported.action, 'export-devices');
+        assert.deepEqual(exported.scope, { kind: 'rows', deviceCount: 25 });
+        const category = page.rows.find((row) => row.id === categoryExecution);
+        assert.ok(category && category.kind === 'job');
+        assert.equal(category.action, 'create-category');
+        const role = page.rows.find((row) => row.id === roleEvent.id);
+        assert.ok(role && role.kind === 'action');
+        assert.equal(role.event, 'role-changed');
+        assert.equal(role.targetId, roleId);
+        assert.equal(role.targetLabel, roleName);
+        assert.equal(role.detail, null);
+        assert.equal(role.correlationId, roleEvent.correlation);
+        assert.deepEqual(role.actor, {
+          principalId: mainOwner,
+          displayName: 'Audit record main-owner',
+        });
+        const denied = page.rows.find((row) => row.id === deniedEvent.id);
+        assert.ok(denied && denied.kind === 'action');
+        assert.equal(denied.event, 'login-denied');
+        assert.equal(denied.detail, 'invalid-credentials');
+      },
+    );
+
+    await check(
+      'three pages through nextCursor return each row once',
+      async () => {
+        const { request } = await startAuditRoutes();
+        const seen = [];
+        const counts = [];
+        let cursor = null;
+        for (let index = 0; index < 3; index += 1) {
+          const params = new URLSearchParams({
+            ...mainWindow,
+            owner: mainOwner,
+            limit: '4',
+          });
+          if (cursor) params.set('cursor', cursor);
+          const answer = await request(`/api/audit/records?${params}`, auditor);
+          assert.equal(answer.status, 200);
+          const page = auditRecordPageSchema.parse(answer.body);
+          assert.equal(page.matching, 10);
+          counts.push(page.rows.length);
+          seen.push(...page.rows.map((row) => row.id));
+          cursor = page.nextCursor;
+          if (index < 2) {
+            assert.ok(cursor, `page ${index + 1} holds a next cursor`);
+            assert.match(cursor, /^[A-Za-z0-9_-]+$/);
+            assert.ok(cursor.length >= 1 && cursor.length <= 1024);
+          } else {
+            assert.equal(cursor, null);
+          }
+        }
+        assert.deepEqual(counts, [4, 4, 2]);
+        assert.equal(seen.length, 10);
+        assert.equal(new Set(seen).size, 10);
+        assert.deepEqual(
+          new Set(seen),
+          new Set([
+            updateExecution,
+            userExecution,
+            categoryExecution,
+            exportExecution,
+            syncExecution,
+            roleEvent.id,
+            collectionEvent.id,
+            assignmentEvent.id,
+            grantEvent.id,
+            deniedEvent.id,
+          ]),
+        );
+      },
+    );
+
+    await check(
+      'the entityId filter and the owner filter narrow the route rows, and owner matches both row kinds',
+      async () => {
+        const { request } = await startAuditRoutes();
+        const deviceParams = new URLSearchParams({
+          ...mainWindow,
+          source: 'jobs',
+          entityType: 'device',
+          entityId: deviceA,
+          owner: mainOwner,
+        });
+        const device = await request(
+          `/api/audit/records?${deviceParams}`,
+          auditor,
+        );
+        assert.equal(device.status, 200);
+        const devicePage = auditRecordPageSchema.parse(device.body);
+        assert.equal(devicePage.matching, 1);
+        assert.equal(devicePage.rows.length, 1);
+        assert.equal(devicePage.rows[0].id, updateExecution);
+        assert.equal(devicePage.rows[0].entityOutcome, 'succeeded');
+        const sharedParams = new URLSearchParams({
+          ...mainWindow,
+          source: 'jobs',
+          entityId: deviceA,
+          owner: mainOwner,
+        });
+        const shared = await request(
+          `/api/audit/records?${sharedParams}`,
+          auditor,
+        );
+        assert.equal(shared.status, 200);
+        const sharedPage = auditRecordPageSchema.parse(shared.body);
+        assert.equal(sharedPage.matching, 2);
+        assert.deepEqual(
+          new Set(sharedPage.rows.map((row) => row.id)),
+          new Set([updateExecution, userExecution]),
+        );
+        const ownerParams = new URLSearchParams({
+          ...mainWindow,
+          owner: mainOther,
+        });
+        const other = await request(
+          `/api/audit/records?${ownerParams}`,
+          auditor,
+        );
+        assert.equal(other.status, 200);
+        const otherPage = auditRecordPageSchema.parse(other.body);
+        assert.equal(otherPage.matching, 2);
+        assert.deepEqual(
+          new Set(otherPage.rows.map((row) => row.kind)),
+          new Set(['job', 'action']),
+        );
+        assert.deepEqual(
+          new Set(otherPage.rows.map((row) => row.id)),
+          new Set([otherExecution, signinEvent.id]),
+        );
+      },
+    );
+
+    await check(
+      'the audit records route answers 400 for a bad query, a bad cursor, and a SQL filter refusal',
+      async () => {
+        const { request } = await startAuditRoutes();
+        const badQuery = await request('/api/audit/records?bogus=1', auditor);
+        assert.equal(badQuery.status, 400);
+        assert.equal(badQuery.body.code, 'invalid-request');
+        const badLimit = await request('/api/audit/records?limit=101', auditor);
+        assert.equal(badLimit.status, 400);
+        assert.equal(badLimit.body.code, 'invalid-request');
+        const badCursor = await request(
+          '/api/audit/records?cursor=not-a-cursor',
+          auditor,
+        );
+        assert.equal(badCursor.status, 400);
+        assert.deepEqual(badCursor.body, { reason: 'invalid-cursor' });
+        const badFilter = await request(
+          '/api/audit/records?from=0000-01-01T00:00:00Z',
+          auditor,
+        );
+        assert.equal(badFilter.status, 400);
+        assert.deepEqual(badFilter.body, { reason: 'invalid-audit-filter' });
+      },
+    );
+
+    await check(
+      'the audit people route answers 403 without audit:read and lists job owners and action actors with audit:read',
+      async () => {
+        const { request } = await startAuditRoutes();
+        for (const caller of [plainCaller, jobsReader]) {
+          const refused = await request('/api/audit/people', caller);
+          assert.equal(refused.status, 403, `caller ${caller}`);
+          assert.deepEqual(refused.body, { reason: 'forbidden' });
+        }
+        const listed = await request('/api/audit/people', auditor);
+        assert.equal(listed.status, 200);
+        assert.deepEqual(Object.keys(listed.body), ['people']);
+        const people = listed.body.people;
+        assert.ok(Array.isArray(people), 'the answer holds a people array');
+        for (const person of people) {
+          assert.equal(auditRecordPersonSchema.safeParse(person).success, true);
+          assert.deepEqual(Object.keys(person).sort(), [
+            'displayName',
+            'principalId',
+          ]);
+        }
+        const byId = new Map(
+          people.map((person) => [person.principalId, person]),
+        );
+        const names = new Set(people.map((person) => person.displayName));
+        for (const name of [
+          'Audit record main-owner',
+          'Audit record main-other',
+          'Audit record schedule-creator',
+          'Audit record page-owner',
+          'Audit record shift-owner',
+          'Audit record tie-owner',
+        ])
+          assert.ok(names.has(name), `the people list names ${name}`);
+        assert.deepEqual(byId.get(mainOwner), {
+          principalId: mainOwner,
+          displayName: 'Audit record main-owner',
+        });
+        for (const id of [plainCaller, jobsReader, auditor, fixtureOwner])
+          assert.equal(byId.has(id), false, `the people list omits ${id}`);
+        for (const name of [
+          'Audit record schedule-requester',
+          'Audit record plain-caller',
+          'Audit record jobs-reader',
+          'Audit record auditor',
+          'Audit record fixture-owner',
+        ])
+          assert.equal(names.has(name), false, `the people list omits ${name}`);
+        const filtered = await request(
+          `/api/audit/people?query=${encodeURIComponent('Audit record main-own')}`,
+          auditor,
+        );
+        assert.equal(filtered.status, 200);
+        assert.ok(
+          filtered.body.people.some(
+            (person) => person.principalId === mainOwner,
+          ),
+          'the query filter finds the owner by name',
+        );
+        assert.equal(
+          filtered.body.people.some(
+            (person) => person.principalId === mainOther,
+          ),
+          false,
+          'the query filter excludes another person',
+        );
+        for (const person of filtered.body.people)
+          assert.ok(person.displayName.startsWith('Audit record main-own'));
+        const limited = await request('/api/audit/people?limit=1', auditor);
+        assert.equal(limited.status, 200);
+        assert.equal(limited.body.people.length, 1);
+      },
+    );
+  } finally {
+    if (auditApp) await auditApp.close();
+    auditApp = null;
+  }
 
   if (failures.length > 0)
     throw new Error(
