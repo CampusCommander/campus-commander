@@ -268,6 +268,21 @@ describe('AuditRecordsPage columns and rows', () => {
     });
     expect(cells()[0]?.[4]).toBe('System');
   });
+
+  it('hides the Entity outcome column while an Entity ID filter matches no record', () => {
+    const empty = setup({
+      page: page([], 0),
+      filters: [{ field: 'entityId', value: '5CDTF8NTNS' }],
+    });
+    expect(empty.headers()).toEqual([
+      'Record',
+      'What',
+      'Entity or target',
+      'Result',
+      'Who',
+      'When',
+    ]);
+  });
 });
 
 describe('AuditRecordsPage states', () => {

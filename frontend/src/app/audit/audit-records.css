@@ -1,32 +1,33 @@
 /* The Audit records table reuses the Jobs grid frame, cells, chips, filter row, and footer.
    R7: keep the 900 px minimum table width and the Jobs cell metrics. Only the column widths
-   differ, with one extra column while an Entity ID filter applies. */
+   differ, as drawn in the approved mockup, with one extra column while an Entity ID filter
+   applies. */
 .audit-table th:nth-child(1) {
-  width: 16%;
+  width: 18%;
 }
 .audit-table th:nth-child(2) {
-  width: 21%;
+  width: 18%;
 }
 .audit-table th:nth-child(3) {
-  width: 22%;
+  width: 19%;
 }
 .audit-table th:nth-child(4) {
-  width: 13%;
+  width: 12%;
 }
 .audit-table th:nth-child(5) {
   width: 16%;
 }
 .audit-table th:nth-child(6) {
-  width: 12%;
+  width: 17%;
 }
 .audit-table.with-outcome th:nth-child(1) {
   width: 15%;
 }
 .audit-table.with-outcome th:nth-child(2) {
-  width: 17%;
+  width: 18%;
 }
 .audit-table.with-outcome th:nth-child(3) {
-  width: 18%;
+  width: 12%;
 }
 .audit-table.with-outcome th:nth-child(4) {
   width: 12%;
@@ -35,10 +36,10 @@
   width: 13%;
 }
 .audit-table.with-outcome th:nth-child(6) {
-  width: 12%;
+  width: 15%;
 }
 .audit-table.with-outcome th:nth-child(7) {
-  width: 13%;
+  width: 15%;
 }
 /* Keeps "Platform action" aligned with the job IDs (the empty eye-link column). */
 .no-details {

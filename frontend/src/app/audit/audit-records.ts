@@ -62,9 +62,9 @@ export class AuditRecordsPage implements OnInit, OnDestroy {
   protected readonly rows = computed<AuditRecordRow[]>(
     () => this.store.page()?.rows ?? [],
   );
-  /** Present only while an Entity ID filter applies (pick 11). */
-  protected readonly showOutcome = computed(() =>
-    auditShowOutcome(this.filters()),
+  /** Present only while an Entity ID filter applies to at least one row (pick 11, state 03). */
+  protected readonly showOutcome = computed(
+    () => auditShowOutcome(this.filters()) && this.rows().length > 0,
   );
   protected readonly noRecords = computed(
     () =>
