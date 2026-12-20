@@ -193,6 +193,19 @@ export async function qualifyEntityJobIndex({
     );
     return answer.rows[0].inserted;
   };
+  /** Sends raw JSON text so numeric representations such as 1.0 survive into jsonb. */
+  const recordRaw = async (
+    customerArg,
+    executionId,
+    rawRows,
+    client = runtime,
+  ) => {
+    const answer = await client.query(
+      'SELECT cc.record_entity_jobs($1,$2,$3::jsonb) AS inserted',
+      [customerArg, executionId, rawRows],
+    );
+    return answer.rows[0].inserted;
+  };
   const countRows = async (executionId) =>
     Number(
       (
@@ -418,6 +431,56 @@ export async function qualifyEntityJobIndex({
       );
       assert.equal(await countRows(deviceExecution), 0);
       assert.equal(await countRows(categoryExecution), 0);
+    },
+  );
+
+  await check(
+    'raw JSON integral batch representations insert and replay, while fractions, negatives, out-of-range values, and wrong JSON types refuse with 22023',
+    async () => {
+      const jobId = await makeJob('deviceUpdate');
+      const executionId = await makeExecution(jobId);
+      const rawPage =
+        '[{"itemKey":"raw-zero","entityId":"raw-entity-0","outcome":"succeeded","batch":0.0},' +
+        '{"itemKey":"raw-one","entityId":"raw-entity-1","outcome":"succeeded","batch":1.0},' +
+        '{"itemKey":"raw-max","entityId":"raw-entity-2","outcome":"failed","batch":2147483647.0},' +
+        '{"itemKey":"raw-exponent","entityId":"raw-entity-3","outcome":"succeeded","batch":10e-1},' +
+        '{"itemKey":"raw-null","entityId":"raw-entity-4","outcome":"succeeded","batch":null}]';
+      assert.equal(await recordRaw(customer, executionId, rawPage), 5);
+      assert.equal(await recordRaw(customer, executionId, rawPage), 0);
+      const stored = await rowsFor(executionId);
+      assert.deepEqual(
+        stored.map(({ item_key, batch, outcome }) => ({
+          item_key,
+          batch,
+          outcome,
+        })),
+        [
+          { item_key: 'raw-exponent', batch: 1, outcome: 'succeeded' },
+          { item_key: 'raw-max', batch: 2147483647, outcome: 'failed' },
+          { item_key: 'raw-null', batch: null, outcome: 'succeeded' },
+          { item_key: 'raw-one', batch: 1, outcome: 'succeeded' },
+          { item_key: 'raw-zero', batch: 0, outcome: 'succeeded' },
+        ],
+      );
+      for (const rawRows of [
+        '[{"itemKey":"k","entityId":"e","outcome":"succeeded","batch":1.5}]',
+        '[{"itemKey":"k","entityId":"e","outcome":"succeeded","batch":0.25}]',
+        '[{"itemKey":"k","entityId":"e","outcome":"succeeded","batch":-1}]',
+        '[{"itemKey":"k","entityId":"e","outcome":"succeeded","batch":-1.0}]',
+        '[{"itemKey":"k","entityId":"e","outcome":"succeeded","batch":2147483648}]',
+        '[{"itemKey":"k","entityId":"e","outcome":"succeeded","batch":2147483647.5}]',
+        '[{"itemKey":"k","entityId":"e","outcome":"succeeded","batch":1e10}]',
+        '[{"itemKey":"k","entityId":"e","outcome":"succeeded","batch":"1"}]',
+        '[{"itemKey":"k","entityId":"e","outcome":"succeeded","batch":true}]',
+        '[{"itemKey":"k","entityId":"e","outcome":"succeeded","batch":{}}]',
+      ])
+        await rejectCode(
+          recordRaw(customer, executionId, rawRows),
+          '22023',
+          /invalid/,
+        );
+      assert.equal(await countRows(executionId), 5);
+      assert.deepEqual(await rowsFor(executionId), stored);
     },
   );
 
