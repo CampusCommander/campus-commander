@@ -2,7 +2,11 @@ import { TestBed } from '@angular/core/testing';
 import type { AuditRecordPerson } from '@campus/application-contracts';
 import { expect, it } from 'vitest';
 import { AuditFilterEditor, type AuditPeopleLoader } from './audit-filter';
-import type { AuditFilter } from './audit-fields';
+import {
+  auditFilterLabel,
+  type AuditFilter,
+} from './audit-fields';
+import { auditRecordsPath } from './audit-reader';
 
 const people: AuditRecordPerson[] = [
   {
@@ -125,14 +129,55 @@ it('offers Device and User in the Entity type filter', () => {
   expect(applied).toEqual([{ field: 'entityType', value: 'user' }]);
 });
 
-it('applies an Entity ID and trims it', () => {
+it('applies an Entity ID exactly as typed', () => {
   const { applied, button, chooseField, start, type } = setup();
   start();
   chooseField('Entity ID');
   expect(button('Apply').disabled).toBe(true);
   type('input[type="text"]', '  5CDHZNHYAH  ');
   button('Apply').click();
-  expect(applied).toEqual([{ field: 'entityId', value: '5CDHZNHYAH' }]);
+  expect(applied).toEqual([{ field: 'entityId', value: '  5CDHZNHYAH  ' }]);
+});
+
+it('validates an Entity ID without rewriting it', () => {
+  const { applied, button, chooseField, start, type } = setup();
+  start();
+  chooseField('Entity ID');
+  type('input[type="text"]', '   ');
+  expect(button('Apply').disabled).toBe(true);
+  type('input[type="text"]', 'x'.repeat(201));
+  expect(button('Apply').disabled).toBe(true);
+  type('input[type="text"]', ' 5CDHZNHYAH ');
+  expect(button('Apply').disabled).toBe(false);
+  button('Apply').click();
+  expect(applied).toEqual([{ field: 'entityId', value: ' 5CDHZNHYAH ' }]);
+});
+
+it('sends the typed Entity ID and its entityType in the request', () => {
+  const { applied, button, chooseField, start, type } = setup();
+  start();
+  chooseField('Entity ID');
+  type('input[type="text"]', '  5CDHZNHYAH  ');
+  button('Apply').click();
+  expect(applied).toEqual([{ field: 'entityId', value: '  5CDHZNHYAH  ' }]);
+  expect(auditFilterLabel(applied[0])).toBe('Entity ID:   5CDHZNHYAH  ');
+
+  const defaulted = new URL(
+    auditRecordsPath(applied, null),
+    'http://example.test',
+  );
+  expect(defaulted.searchParams.get('entityId')).toBe('  5CDHZNHYAH  ');
+  expect(defaulted.searchParams.get('entityType')).toBe('device');
+
+  const explicit = new URL(
+    auditRecordsPath(
+      [{ field: 'entityType', value: 'user' }, ...applied],
+      null,
+    ),
+    'http://example.test',
+  );
+  expect(explicit.searchParams.get('entityId')).toBe('  5CDHZNHYAH  ');
+  expect(explicit.searchParams.get('entityType')).toBe('user');
 });
 
 it('applies a date-time range and rejects a reversed range', () => {

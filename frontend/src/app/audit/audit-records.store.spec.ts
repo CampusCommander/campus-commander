@@ -372,3 +372,169 @@ it('keeps the state while the same person resumes', async () => {
   expect(store.loaded()).toBe(true);
   expect(requestMock).toHaveBeenCalledTimes(reads);
 });
+
+const pendingSetup = () => {
+  const pending: ((response: Response) => void)[] = [];
+  const { store } = setup(
+    () => new Promise<Response>((resolve) => pending.push(resolve)),
+  );
+  return { store, pending };
+};
+
+it('keeps the Refresh answer when an older init answer arrives last', async () => {
+  const { store, pending } = pendingSetup();
+  const init = store.init();
+  await flush();
+  expect(pending).toHaveLength(1);
+  const refresh = store.refresh();
+  await flush();
+  expect(pending).toHaveLength(2);
+
+  pending[1](pageOf([jobRow({ displayId: 'REF-099' })]));
+  await refresh;
+  expect(store.page()?.rows[0]).toMatchObject({ displayId: 'REF-099' });
+  expect(store.loaded()).toBe(true);
+  expect(store.loading()).toBe(false);
+  expect(store.reading()).toBe(false);
+  expect(store.refreshing()).toBe(false);
+
+  pending[0](pageOf([jobRow({ displayId: 'UPD-001' })]));
+  await init;
+  expect(store.page()?.rows[0]).toMatchObject({ displayId: 'REF-099' });
+  expect(store.loaded()).toBe(true);
+  expect(store.stale()).toBe(false);
+  expect(store.error()).toBe('');
+});
+
+it('ignores an older init failure after the Refresh answer lands', async () => {
+  const { store, pending } = pendingSetup();
+  const init = store.init();
+  await flush();
+  const refresh = store.refresh();
+  await flush();
+
+  pending[1](pageOf([jobRow({ displayId: 'REF-099' })]));
+  await refresh;
+  pending[0](new Response(null, { status: 500 }));
+  await init;
+  expect(store.page()?.rows[0]).toMatchObject({ displayId: 'REF-099' });
+  expect(store.loaded()).toBe(true);
+  expect(store.stale()).toBe(false);
+  expect(store.error()).toBe('');
+  expect(store.reading()).toBe(false);
+  expect(store.refreshing()).toBe(false);
+});
+
+it('keeps the Refresh failure when the older init answer arrives later', async () => {
+  const { store, pending } = pendingSetup();
+  const init = store.init();
+  await flush();
+  const refresh = store.refresh();
+  await flush();
+
+  pending[1](new Response(null, { status: 500 }));
+  await refresh;
+  expect(store.page()).toBeNull();
+  expect(store.loaded()).toBe(false);
+  expect(store.error()).toBe('Audit records are unavailable.');
+
+  pending[0](pageOf([jobRow()]));
+  await init;
+  expect(store.page()).toBeNull();
+  expect(store.loaded()).toBe(false);
+  expect(store.error()).toBe('Audit records are unavailable.');
+});
+
+it('keeps the newer read busy when the older success settles first', async () => {
+  const { store, pending } = pendingSetup();
+  const init = store.init();
+  await flush();
+  const refresh = store.refresh();
+  await flush();
+
+  pending[0](pageOf([jobRow({ displayId: 'UPD-001' })]));
+  await init;
+  expect(store.page()).toBeNull();
+  expect(store.loading()).toBe(true);
+  expect(store.reading()).toBe(true);
+  expect(store.refreshing()).toBe(true);
+
+  pending[1](pageOf([jobRow({ displayId: 'REF-099' })]));
+  await refresh;
+  expect(store.page()?.rows[0]).toMatchObject({ displayId: 'REF-099' });
+  expect(store.loading()).toBe(false);
+  expect(store.reading()).toBe(false);
+  expect(store.refreshing()).toBe(false);
+});
+
+it('keeps loading when an older failure settles while the newer read runs', async () => {
+  const { store, pending } = pendingSetup();
+  const init = store.init();
+  await flush();
+  const refresh = store.refresh();
+  await flush();
+
+  pending[0](new Response(null, { status: 500 }));
+  await init;
+  expect(store.loading()).toBe(true);
+  expect(store.reading()).toBe(true);
+  expect(store.error()).toBe('');
+  expect(store.stale()).toBe(false);
+
+  pending[1](pageOf([jobRow({ displayId: 'REF-099' })]));
+  await refresh;
+  expect(store.page()?.rows[0]).toMatchObject({ displayId: 'REF-099' });
+  expect(store.loading()).toBe(false);
+  expect(store.reading()).toBe(false);
+});
+
+it('keeps the reentry answer when a read from before leave arrives last', async () => {
+  const { store, pending } = pendingSetup();
+  const first = store.init();
+  await flush();
+  expect(pending).toHaveLength(1);
+  expect(store.reading()).toBe(true);
+  store.leave();
+  expect(store.reading()).toBe(false);
+
+  const second = store.init();
+  await flush();
+  expect(pending).toHaveLength(2);
+  pending[1](pageOf([jobRow({ displayId: 'REF-099' })]));
+  await second;
+  expect(store.page()?.rows[0]).toMatchObject({ displayId: 'REF-099' });
+
+  pending[0](pageOf([jobRow({ displayId: 'UPD-001' })]));
+  await first;
+  expect(store.page()?.rows[0]).toMatchObject({ displayId: 'REF-099' });
+  expect(store.reading()).toBe(false);
+});
+
+it('ignores a failure from before leave after reentry reads', async () => {
+  const { store, pending } = pendingSetup();
+  const first = store.init();
+  await flush();
+  store.leave();
+  const second = store.init();
+  await flush();
+  pending[1](pageOf([jobRow({ displayId: 'REF-099' })]));
+  await second;
+
+  pending[0](new Response(null, { status: 500 }));
+  await first;
+  expect(store.page()?.rows[0]).toMatchObject({ displayId: 'REF-099' });
+  expect(store.stale()).toBe(false);
+  expect(store.error()).toBe('');
+});
+
+it('drops an in-flight read after leave even before reentry', async () => {
+  const { store, pending } = pendingSetup();
+  const first = store.init();
+  await flush();
+  store.leave();
+  pending[0](pageOf([jobRow()]));
+  await first;
+  expect(store.page()).toBeNull();
+  expect(store.loaded()).toBe(false);
+  expect(store.reading()).toBe(false);
+});
