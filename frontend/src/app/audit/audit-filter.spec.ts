@@ -1,6 +1,6 @@
 import { TestBed } from '@angular/core/testing';
 import type { AuditRecordPerson } from '@campus/application-contracts';
-import { describe, expect, it } from 'vitest';
+import { expect, it } from 'vitest';
 import { AuditFilterEditor, type AuditPeopleLoader } from './audit-filter';
 import type { AuditFilter } from './audit-fields';
 
@@ -142,10 +142,10 @@ it('applies a date-time range and rejects a reversed range', () => {
   const [from, to] = element.querySelectorAll<HTMLInputElement>(
     'input[type="datetime-local"]',
   );
-  from.value = '2026-12-19T00:00';
+  from.value = '2026-12-15T00:00';
   from.dispatchEvent(new Event('input'));
   render();
-  to.value = '2026-12-15T23:59';
+  to.value = '2026-12-14T23:59';
   to.dispatchEvent(new Event('input'));
   render();
   expect(button('Apply').disabled).toBe(true);

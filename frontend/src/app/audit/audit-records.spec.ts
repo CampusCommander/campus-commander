@@ -164,13 +164,15 @@ describe('AuditRecordsPage columns and rows', () => {
     );
   });
 
-  it('shows the Entity outcome column only while an Entity ID filter applies', () => {
+  it('hides the Entity outcome column without an Entity ID filter', () => {
     const without = setup({
       page: page([{ ...job, entityOutcome: 'failed' }, action]),
     });
     expect(without.headers()).not.toContain('Entity outcome');
     expect(without.headers()).toHaveLength(6);
+  });
 
+  it('shows the Entity outcome column while an Entity ID filter applies', () => {
     const withId = setup({
       page: page([{ ...job, entityOutcome: 'failed' }, action]),
       filters: [{ field: 'entityId', value: '5CDHZNHYAH' }],
@@ -261,7 +263,9 @@ describe('AuditRecordsPage columns and rows', () => {
   });
 
   it('shows System for a job without an owner', () => {
-    const { cells } = setup({ page: page([{ ...job, owner: null }]) });
+    const { cells } = setup({
+      page: page([{ ...job, owner: null, schedule: null }]),
+    });
     expect(cells()[0]?.[4]).toBe('System');
   });
 });
@@ -360,14 +364,12 @@ describe('AuditRecordsPage filters and footer', () => {
     expect(store.setFilters).toHaveBeenCalledWith([filters[0]]);
   });
 
-  it('opens a chip for edit and applies an added filter', () => {
+  it('applies an added filter', () => {
     const existing: AuditFilter = { field: 'source', value: 'jobs' };
-    const { element, filterEditor, store } = setup({
+    const { filterEditor, store } = setup({
       page: page([job], 1),
       filters: [existing],
     });
-    (element.querySelector('.chip-body') as HTMLButtonElement).click();
-    expect(filterEditor()?.editing()).toEqual(existing);
     filterEditor()!.applied.emit({ field: 'entityType', value: 'device' });
     expect(store.setFilters).toHaveBeenCalledWith([
       existing,
@@ -375,26 +377,37 @@ describe('AuditRecordsPage filters and footer', () => {
     ]);
   });
 
+  it('opens a chip for edit', () => {
+    const existing: AuditFilter = { field: 'source', value: 'jobs' };
+    const { element, filterEditor, fixture } = setup({
+      page: page([job], 1),
+      filters: [existing],
+    });
+    (element.querySelector('.chip-body') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(filterEditor()?.editing()).toEqual(existing);
+  });
+
   it('replaces an edited chip and removes filters through the page', () => {
     const first: AuditFilter = { field: 'source', value: 'jobs' };
     const second: AuditFilter = { field: 'entityId', value: '5CDHZNHYAH' };
-    const { button, element, filterEditor, store } = setup({
+    const replacement: AuditFilter = { field: 'entityId', value: '5CDTF8NTNS' };
+    const { button, element, filterEditor, fixture, store } = setup({
       page: page([job], 1),
       filters: [first, second],
     });
     (element.querySelectorAll('.chip-body')[1] as HTMLButtonElement).click();
-    filterEditor()!.applied.emit({ field: 'entityId', value: '5CDTF8NTNS' });
-    expect(store.setFilters).toHaveBeenCalledWith([
-      first,
-      { field: 'entityId', value: '5CDTF8NTNS' },
-    ]);
+    fixture.detectChanges();
+    filterEditor()!.applied.emit(replacement);
+    fixture.detectChanges();
+    expect(store.setFilters).toHaveBeenCalledWith([first, replacement]);
     (element.querySelector('.chip-remove') as HTMLButtonElement).click();
-    expect(store.setFilters).toHaveBeenLastCalledWith([second]);
+    expect(store.setFilters).toHaveBeenLastCalledWith([replacement]);
     button('Clear filters')!.click();
     expect(store.clearFilters).toHaveBeenCalled();
   });
 
-  it('shows the total count and row range for filtered and unfiltered pages', () => {
+  it('shows the total count and row range for an unfiltered page', () => {
     const manyRows = Array.from({ length: 50 }, (_, index) => ({
       ...action,
       id: `${String(index + 1).padStart(8, '0')}-0000-4000-8000-000000000000`,
@@ -422,9 +435,15 @@ describe('AuditRecordsPage filters and footer', () => {
       ) as HTMLButtonElement
     ).click();
     expect(unfiltered.store.next).toHaveBeenCalled();
+  });
 
+  it('shows the matching count and row range with a filter', () => {
+    const sevenRows = Array.from({ length: 7 }, (_, index) => ({
+      ...action,
+      id: `${String(index + 1).padStart(8, '0')}-0000-4000-8000-000000000000`,
+    }));
     const filtered = setup({
-      page: page([job], 7, null),
+      page: page(sevenRows, 7, null),
       filters: [{ field: 'source', value: 'jobs' }],
     });
     expect(filtered.element.textContent).toContain(

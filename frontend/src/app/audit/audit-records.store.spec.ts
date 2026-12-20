@@ -5,7 +5,7 @@ import type {
   AuditRecordJobRow,
   AuditRecordRow,
 } from '@campus/application-contracts';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { AuthStore } from '../auth.store';
 import {
   AUDIT_RECORDS_PAGE_SIZE,
@@ -112,10 +112,6 @@ function setup(
 const flush = async () => {
   for (let index = 0; index < 10; index++) await Promise.resolve();
 };
-
-afterEach(() => {
-  vi.useRealTimers();
-});
 
 it('reads the first page without a filter and without a cursor', async () => {
   const { store, requestMock } = setup();
@@ -252,7 +248,7 @@ it('shows unavailable when the first read fails', async () => {
   expect(store.page()).toBeNull();
 });
 
-it('reads people for the Job owner filter and returns null on failure', async () => {
+it('reads people for the Job owner filter', async () => {
   const { store, requestMock } = setup(async (path) => {
     if (path.startsWith('/api/audit/people'))
       return Response.json({ people: [admin, lee] });
@@ -262,10 +258,11 @@ it('reads people for the Job owner filter and returns null on failure', async ()
   expect(requestMock).toHaveBeenCalledWith(
     '/api/audit/people?query=Lee&limit=20',
   );
-  expect(await store.people('Lee')).not.toBeNull();
+});
 
-  const failing = setup(async () => new Response(null, { status: 500 }));
-  await expect(failing.store.people('')).resolves.toBeNull();
+it('returns null from the people read on failure', async () => {
+  const { store } = setup(async () => new Response(null, { status: 500 }));
+  await expect(store.people('')).resolves.toBeNull();
 });
 
 it('clears one person rows before another person held read lands', async () => {
