@@ -660,7 +660,7 @@ export async function qualifyReadScopeSwitch({
     await sql(
       `INSERT INTO cc.user_attribute_categories(customer_id,schema_id,schema_name,display_name,fields,read_at)
         VALUES($1,$2,'StudentInfo','Student Info',$3,clock_timestamp())
-        ON CONFLICT(customer_id,schema_name) DO UPDATE SET
+        ON CONFLICT(customer_id,schema_name) WHERE removed_at IS NULL DO UPDATE SET
           schema_id=EXCLUDED.schema_id,display_name=EXCLUDED.display_name,
           fields=EXCLUDED.fields,read_at=EXCLUDED.read_at`,
       [
@@ -672,7 +672,7 @@ export async function qualifyReadScopeSwitch({
     await sql(
       `INSERT INTO cc.user_attribute_categories(customer_id,schema_id,schema_name,display_name,fields,read_at)
         VALUES($1,$2,'GuardianInfo','Guardian Info',$3,clock_timestamp())
-        ON CONFLICT(customer_id,schema_name) DO UPDATE SET
+        ON CONFLICT(customer_id,schema_name) WHERE removed_at IS NULL DO UPDATE SET
           schema_id=EXCLUDED.schema_id,display_name=EXCLUDED.display_name,
           fields=EXCLUDED.fields,read_at=EXCLUDED.read_at`,
       [
