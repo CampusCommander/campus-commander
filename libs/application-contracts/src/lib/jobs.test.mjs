@@ -116,6 +116,7 @@ test('display IDs and statuses carry the job vocabulary', () => {
     'UAT-1000',
     'CHG-001',
     'CHG-1000',
+    'RPT-001',
   ])
     assert.equal(jobDisplayIdSchema.safeParse(id).success, true);
   for (const id of [
@@ -133,6 +134,7 @@ test('display IDs and statuses carry the job vocabulary', () => {
     'UAT-01',
     'UAT',
     'uat-001',
+    'RPX-001',
   ])
     assert.equal(jobDisplayIdSchema.safeParse(id).success, false);
   assert.deepEqual(jobStatusSchema.options, [
@@ -163,6 +165,7 @@ test('display IDs and statuses carry the job vocabulary', () => {
     'delete-category',
     'set-attributes',
     'apply-device-import',
+    'report-changes',
   ]);
   assert.deepEqual(JOB_ACTION_LABELS, {
     'update-device-annotations': 'Update device annotations',
@@ -180,6 +183,7 @@ test('display IDs and statuses carry the job vocabulary', () => {
     'delete-category': 'Delete category',
     'set-attributes': 'Set attributes',
     'apply-device-import': 'Import changes',
+    'report-changes': 'Change report',
   });
 });
 
