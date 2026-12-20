@@ -587,6 +587,85 @@ export async function qualifyUserWriteJobs({
     );
 
     await check(
+      'C8 W2: a category name swap inside one listing succeeds, and a new category takes the name of a stamped category',
+      async () => {
+        await seedCategory('schema=r8a-swap-1', 'r8aSwapOne', '"s1"', ['One']);
+        await seedCategory('schema=r8a-swap-2', 'r8aSwapTwo', '"s2"', ['Two']);
+        const category = (schemaId, schemaName, etag) => ({
+          schemaId,
+          schemaName,
+          displayName: schemaName,
+          etag,
+          fields: [{ fieldName: 'One' }],
+        });
+        await admin(
+          'SELECT cc.store_user_attribute_categories($1,$2::jsonb,$3::timestamptz)',
+          [
+            customer,
+            JSON.stringify([
+              category('schema=r8a-swap-1', 'r8aSwapTwo', '"s3"'),
+              category('schema=r8a-swap-2', 'r8aSwapOne', '"s4"'),
+            ]),
+            new Date().toISOString(),
+          ],
+        );
+        const swapped = await admin(
+          `SELECT schema_id,schema_name FROM cc.user_attribute_categories
+            WHERE customer_id=$1 AND schema_id=ANY($2::text[]) AND removed_at IS NULL
+            ORDER BY schema_id`,
+          [customer, ['schema=r8a-swap-1', 'schema=r8a-swap-2']],
+        );
+        assert.deepEqual(
+          swapped.map((row) => [row.schema_id, row.schema_name]),
+          [
+            ['schema=r8a-swap-1', 'r8aSwapTwo'],
+            ['schema=r8a-swap-2', 'r8aSwapOne'],
+          ],
+          'the name swap inside one listing succeeds',
+        );
+        // Omit the holder of r8aSwapOne, then let a new category take that name.
+        await admin(
+          'SELECT cc.store_user_attribute_categories($1,$2::jsonb,$3::timestamptz)',
+          [
+            customer,
+            JSON.stringify([
+              category('schema=r8a-swap-1', 'r8aSwapTwo', '"s5"'),
+            ]),
+            new Date().toISOString(),
+          ],
+        );
+        const stamped = await adminRow(
+          `SELECT schema_name,removed_at IS NOT NULL AS stamped
+            FROM cc.user_attribute_categories
+            WHERE customer_id=$1 AND schema_id='schema=r8a-swap-2'`,
+          [customer],
+        );
+        assert.equal(stamped?.schema_name, 'r8aSwapOne');
+        assert.equal(stamped?.stamped, true);
+        schemaIds.push('schema=r8a-swap-3');
+        await admin(
+          'SELECT cc.store_user_attribute_categories($1,$2::jsonb,$3::timestamptz)',
+          [
+            customer,
+            JSON.stringify([
+              category('schema=r8a-swap-1', 'r8aSwapTwo', '"s6"'),
+              category('schema=r8a-swap-3', 'r8aSwapOne', '"s7"'),
+            ]),
+            new Date().toISOString(),
+          ],
+        );
+        const reused = await adminRow(
+          `SELECT schema_name,removed_at IS NULL AS live
+            FROM cc.user_attribute_categories
+            WHERE customer_id=$1 AND schema_id='schema=r8a-swap-3'`,
+          [customer],
+        );
+        assert.equal(reused?.schema_name, 'r8aSwapOne');
+        assert.equal(reused?.live, true, 'a new category takes the stamped name');
+      },
+    );
+
+    await check(
       'W5: the cache apply refuses another customer, another type, and a terminal execution before any write',
       async () => {
         await seedCategory('schema=r8a-fence', 'r8aFence', '"f1"', ['One']);

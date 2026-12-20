@@ -683,6 +683,197 @@ export async function qualifySyncCleanup({
     },
   );
 
+  await check(
+    'C8 OU1: an omitted unit keeps its row with removed_at, and a repeated listing keeps the hierarchy revision',
+    async () => {
+      await withScratch(async ({ sql }) => {
+        const { customer, principal } = await seedCustomer(sql, 'Omit');
+        const publish = async (units) =>
+          (
+            await sql.query(
+              'SELECT cc.publish_org_units($1,1,$2::jsonb,$3) AS result',
+              [customer, JSON.stringify(units), principal],
+            )
+          ).rows[0].result;
+        const root = {
+          orgUnitId: 'root',
+          name: 'Root',
+          orgUnitPath: '/Root',
+          parentOrgUnitId: null,
+        };
+        const child = {
+          orgUnitId: 'child',
+          name: 'Child',
+          orgUnitPath: '/Root/Child',
+          parentOrgUnitId: 'root',
+        };
+        const gone = {
+          orgUnitId: 'gone',
+          name: 'Gone',
+          orgUnitPath: '/Root/Gone',
+          parentOrgUnitId: 'root',
+        };
+        const first = await publish([root, child, gone]);
+        assert.equal(first.revision, 1);
+        assert.equal(first.unitCount, 3);
+        const second = await publish([root, child]);
+        assert.equal(second.revision, 2, 'an omitted unit steps the revision once');
+        assert.equal(second.unitCount, 2);
+        const rows = (
+          await sql.query(
+            'SELECT org_unit_id,org_unit_path,removed_at IS NOT NULL AS stamped FROM cc.org_units WHERE customer_id=$1 ORDER BY org_unit_id',
+            [customer],
+          )
+        ).rows;
+        assert.deepEqual(
+          rows,
+          [
+            { org_unit_id: 'child', org_unit_path: '/Root/Child', stamped: false },
+            { org_unit_id: 'gone', org_unit_path: '/Root/Gone', stamped: true },
+            { org_unit_id: 'root', org_unit_path: '/Root', stamped: false },
+          ],
+          'the omitted unit keeps its row with removed_at',
+        );
+        const third = await publish([root, child]);
+        assert.equal(
+          third.revision,
+          2,
+          'a second publish of the same listing keeps the hierarchy revision',
+        );
+        assert.equal(third.unitCount, 2);
+        const kept = (
+          await sql.query(
+            "SELECT removed_at IS NOT NULL AS stamped FROM cc.org_units WHERE customer_id=$1 AND org_unit_id='gone'",
+            [customer],
+          )
+        ).rows[0];
+        assert.equal(kept.stamped, true);
+      });
+    },
+  );
+
+  await check(
+    'C8 OU2: a returning unit loses its stamp, a path swap succeeds, and a new unit takes the path of a stamped unit',
+    async () => {
+      await withScratch(async ({ sql }) => {
+        const { customer, principal } = await seedCustomer(sql, 'Revive');
+        const publish = async (units) =>
+          (
+            await sql.query(
+              'SELECT cc.publish_org_units($1,1,$2::jsonb,$3) AS result',
+              [customer, JSON.stringify(units), principal],
+            )
+          ).rows[0].result;
+        const root = {
+          orgUnitId: 'root',
+          name: 'Root',
+          orgUnitPath: '/Root',
+          parentOrgUnitId: null,
+        };
+        const left = {
+          orgUnitId: 'left',
+          name: 'Left',
+          orgUnitPath: '/Root/Left',
+          parentOrgUnitId: 'root',
+        };
+        const right = {
+          orgUnitId: 'right',
+          name: 'Right',
+          orgUnitPath: '/Root/Right',
+          parentOrgUnitId: 'root',
+        };
+        assert.equal((await publish([root, left, right])).revision, 1);
+        assert.equal((await publish([root, right])).revision, 2);
+        const back = await publish([root, left, right]);
+        assert.equal(back.revision, 3, 'a returning unit steps the revision once');
+        assert.equal(back.unitCount, 3);
+        const revived = (
+          await sql.query(
+            "SELECT removed_at IS NULL AS live FROM cc.org_units WHERE customer_id=$1 AND org_unit_id='left'",
+            [customer],
+          )
+        ).rows[0];
+        assert.equal(revived.live, true, 'a returning unit loses its stamp');
+        const again = await publish([root, left, right]);
+        assert.equal(
+          again.revision,
+          3,
+          'the repeated listing after the return keeps the revision',
+        );
+        const swap = await publish([
+          root,
+          { ...left, orgUnitPath: '/Root/Right' },
+          { ...right, orgUnitPath: '/Root/Left' },
+        ]);
+        assert.equal(swap.revision, 4);
+        const swapped = (
+          await sql.query(
+            'SELECT org_unit_id,org_unit_path FROM cc.org_units WHERE customer_id=$1 AND org_unit_id=ANY($2::text[]) ORDER BY org_unit_id',
+            [customer, ['left', 'right']],
+          )
+        ).rows;
+        assert.deepEqual(swapped, [
+          { org_unit_id: 'left', org_unit_path: '/Root/Right' },
+          { org_unit_id: 'right', org_unit_path: '/Root/Left' },
+        ]);
+        const temporary = {
+          orgUnitId: 'temporary',
+          name: 'Temporary',
+          orgUnitPath: '/Root/Stale',
+          parentOrgUnitId: 'root',
+        };
+        const withTemporary = [
+          root,
+          { ...left, orgUnitPath: '/Root/Right' },
+          { ...right, orgUnitPath: '/Root/Left' },
+          temporary,
+        ];
+        assert.equal((await publish(withTemporary)).revision, 5);
+        assert.equal(
+          (await publish(withTemporary.slice(0, 3))).revision,
+          6,
+          'omitting the temporary unit steps the revision once',
+        );
+        const replacement = {
+          orgUnitId: 'replacement',
+          name: 'Replacement',
+          orgUnitPath: '/Root/Stale',
+          parentOrgUnitId: 'root',
+        };
+        const reused = await publish([
+          root,
+          { ...left, orgUnitPath: '/Root/Right' },
+          { ...right, orgUnitPath: '/Root/Left' },
+          replacement,
+        ]);
+        assert.equal(reused.revision, 7);
+        assert.equal(reused.unitCount, 4);
+        const rows = (
+          await sql.query(
+            'SELECT org_unit_id,org_unit_path,removed_at IS NOT NULL AS stamped FROM cc.org_units WHERE customer_id=$1 AND org_unit_id=ANY($2::text[]) ORDER BY org_unit_id',
+            [customer, ['replacement', 'temporary']],
+          )
+        ).rows;
+        assert.deepEqual(
+          rows,
+          [
+            {
+              org_unit_id: 'replacement',
+              org_unit_path: '/Root/Stale',
+              stamped: false,
+            },
+            {
+              org_unit_id: 'temporary',
+              org_unit_path: '/Root/Stale',
+              stamped: true,
+            },
+          ],
+          'the new unit takes the path of the stamped unit',
+        );
+      });
+    },
+  );
+
   if (failures.length) throw new Error(`sync cleanup: ${failures.join(' | ')}`);
   return results;
 }
