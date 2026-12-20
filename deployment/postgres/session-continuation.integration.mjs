@@ -8,6 +8,7 @@ import { transformSync } from 'esbuild';
 import pg from 'pg';
 import 'reflect-metadata';
 import { migrate } from './index.mjs';
+import { clearAccessRows } from './access-cleanup.mjs';
 
 // The suite drives the real session continuation, the real version reader, and the real user sync
 // request over the restricted runtime role. The API sources use Nest decorators, so this suite
@@ -650,25 +651,11 @@ export async function qualifySessionContinuation({
       await sql('DELETE FROM cc.user_sync_state WHERE customer_id=$1', [
         customer,
       ]).catch(() => undefined);
-      if (assignments.length)
-        await sql(
-          'DELETE FROM cc.access_assignments WHERE assignment_id=ANY($1::uuid[])',
-          [assignments],
-        ).catch(() => undefined);
-      if (collections.length)
-        await sql(
-          'DELETE FROM cc.org_unit_collections WHERE collection_id=ANY($1::uuid[])',
-          [collections],
-        ).catch(() => undefined);
-      if (roles.length) {
-        await sql(
-          'DELETE FROM cc.access_role_actions WHERE role_id=ANY($1::uuid[])',
-          [roles],
-        ).catch(() => undefined);
-        await sql('DELETE FROM cc.access_roles WHERE role_id=ANY($1::uuid[])', [
-          roles,
-        ]).catch(() => undefined);
-      }
+      await clearAccessRows(
+        sql,
+        { principals, roles, collections, assignments },
+        { ignoreErrors: true },
+      );
       if (principals.length) {
         await sql(
           'DELETE FROM cc.application_access_changes WHERE principal_id=ANY($1::uuid[])',
@@ -680,10 +667,6 @@ export async function qualifySessionContinuation({
         ).catch(() => undefined);
         await sql(
           'DELETE FROM cc.application_grants WHERE principal_id=ANY($1::uuid[])',
-          [principals],
-        ).catch(() => undefined);
-        await sql(
-          'DELETE FROM cc.access_scope_paths WHERE principal_id=ANY($1::uuid[])',
           [principals],
         ).catch(() => undefined);
         // Audit card 3: security events stay, and so do the principals they name (eng-lead

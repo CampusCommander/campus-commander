@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { securityEventSchema } from '@campus/application-contracts';
 import { nextRunOfSchedule } from '../../libs/application-contracts/src/lib/job-schedule-rule.ts';
+import { clearAccessRows } from './access-cleanup.mjs';
 
 /** The workspace root, for the production read service and the rule module. */
 const workspace = resolve(import.meta.dirname, '../..');
@@ -1899,17 +1900,16 @@ export async function qualifyJobSchedules({
             'permission-changed',
           );
         } finally {
-          await admin(
-            'DELETE FROM cc.access_assignments WHERE assignment_id=$1',
-            [assignmentId],
-          ).catch(() => undefined);
-          await admin(
-            'DELETE FROM cc.org_unit_collections WHERE collection_id=$1',
-            [collectionId],
-          ).catch(() => undefined);
-          await admin('DELETE FROM cc.access_roles WHERE role_id=$1', [
-            roleId,
-          ]).catch(() => undefined);
+          await clearAccessRows(
+            admin,
+            {
+              principals: [scoped],
+              roles: [roleId],
+              collections: [collectionId],
+              assignments: [assignmentId],
+            },
+            { ignoreErrors: true },
+          );
         }
 
         // FX-6: the versioned fixture and the schedule creator start with the confirm-route

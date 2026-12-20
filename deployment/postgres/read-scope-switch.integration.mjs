@@ -20,6 +20,7 @@ import {
 } from '@campus/application-contracts';
 import 'reflect-metadata';
 import { migrate } from './index.mjs';
+import { clearAccessRows } from './access-cleanup.mjs';
 
 // The suite drives the real services and the real query builders. The API sources use Nest
 // decorators, so this suite loads them the way entity-read-scope.integration.mjs does.
@@ -1862,25 +1863,11 @@ export async function qualifyReadScopeSwitch({
       await sql('DELETE FROM cc.jobs WHERE job_id=$1', [job]).catch(
         () => undefined,
       );
-    if (assignments.length)
-      await sql(
-        'DELETE FROM cc.access_assignments WHERE assignment_id=ANY($1::uuid[])',
-        [assignments],
-      ).catch(() => undefined);
-    if (collections.length)
-      await sql(
-        'DELETE FROM cc.org_unit_collections WHERE collection_id=ANY($1::uuid[])',
-        [collections],
-      ).catch(() => undefined);
-    if (roles.length) {
-      await sql(
-        'DELETE FROM cc.access_role_actions WHERE role_id=ANY($1::uuid[])',
-        [roles],
-      ).catch(() => undefined);
-      await sql('DELETE FROM cc.access_roles WHERE role_id=ANY($1::uuid[])', [
-        roles,
-      ]).catch(() => undefined);
-    }
+    await clearAccessRows(
+      sql,
+      { principals, roles, collections, assignments },
+      { ignoreErrors: true },
+    );
     if (principals.length) {
       await sql(
         'DELETE FROM cc.application_access_changes WHERE principal_id=ANY($1::uuid[])',

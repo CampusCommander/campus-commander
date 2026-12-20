@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { clearAccessRows } from './access-cleanup.mjs';
 
 /**
  * Job execution slice 7a: the sync-by-ID functions of migration 043, the two type rows of
@@ -100,14 +101,7 @@ export async function qualifyJobSyncById({
     await admin('DELETE FROM cc.users WHERE user_id=ANY($1::text[])', [
       users.splice(0),
     ]);
-    await admin(
-      'DELETE FROM cc.access_scope_paths WHERE principal_id=ANY($1::uuid[])',
-      [principals],
-    );
-    await admin(
-      'DELETE FROM cc.access_assignments WHERE principal_id=ANY($1::uuid[])',
-      [principals],
-    );
+    await clearAccessRows(admin, { principals, roles, collections });
     await admin(
       'DELETE FROM cc.application_grants WHERE principal_id=ANY($1::uuid[])',
       [principals],
@@ -116,13 +110,6 @@ export async function qualifyJobSyncById({
       'DELETE FROM cc.application_principals WHERE id=ANY($1::uuid[])',
       [principals.splice(0)],
     );
-    await admin(
-      'DELETE FROM cc.org_unit_collections WHERE collection_id=ANY($1::uuid[])',
-      [collections.splice(0)],
-    );
-    await admin('DELETE FROM cc.access_roles WHERE role_id=ANY($1::uuid[])', [
-      roles.splice(0),
-    ]);
     await admin('UPDATE cc.google_connection SET active=$1 WHERE singleton', [
       wasActive,
     ]);

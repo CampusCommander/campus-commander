@@ -8,6 +8,7 @@ import { transformSync } from 'esbuild';
 import pg from 'pg';
 import 'reflect-metadata';
 import { migrate } from './index.mjs';
+import { clearAccessRows } from './access-cleanup.mjs';
 
 // The suite drives the real export service, the real gated read, and the real SQL functions. The API
 // sources use Nest decorators, so this suite loads them the way read-scope-switch.integration.mjs
@@ -1359,25 +1360,11 @@ export async function qualifyExportScope({
       await sql('DELETE FROM cc.jobs WHERE job_id=$1', [job]).catch(
         () => undefined,
       );
-    if (assignments.length)
-      await sql(
-        'DELETE FROM cc.access_assignments WHERE assignment_id=ANY($1::uuid[])',
-        [assignments],
-      ).catch(() => undefined);
-    if (collections.length)
-      await sql(
-        'DELETE FROM cc.org_unit_collections WHERE collection_id=ANY($1::uuid[])',
-        [collections],
-      ).catch(() => undefined);
-    if (roles.length) {
-      await sql(
-        'DELETE FROM cc.access_role_actions WHERE role_id=ANY($1::uuid[])',
-        [roles],
-      ).catch(() => undefined);
-      await sql('DELETE FROM cc.access_roles WHERE role_id=ANY($1::uuid[])', [
-        roles,
-      ]).catch(() => undefined);
-    }
+    await clearAccessRows(
+      sql,
+      { principals, roles, collections, assignments },
+      { ignoreErrors: true },
+    );
     if (principals.length) {
       await sql(
         'DELETE FROM cc.application_access_changes WHERE principal_id=ANY($1::uuid[])',
@@ -1389,10 +1376,6 @@ export async function qualifyExportScope({
       ).catch(() => undefined);
       await sql(
         'DELETE FROM cc.application_grants WHERE principal_id=ANY($1::uuid[])',
-        [principals],
-      ).catch(() => undefined);
-      await sql(
-        'DELETE FROM cc.access_scope_paths WHERE principal_id=ANY($1::uuid[])',
         [principals],
       ).catch(() => undefined);
       // Audit card 3: security events stay, and so do the principals they name (eng-lead

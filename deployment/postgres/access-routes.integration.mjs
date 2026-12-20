@@ -6,6 +6,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { transformSync } from 'esbuild';
 import 'reflect-metadata';
+import { clearAccessRows } from './access-cleanup.mjs';
 
 /**
  * S1-B5: the access routes of S1 design 3.8 and 3.10 read and write through PostgreSQL as the
@@ -1074,6 +1075,262 @@ export async function qualifyAccessRoutes({
         'S1B5a Subtree',
       ]);
     });
+
+    // C6: Audit card 6, the soft delete of access roles, collections, and assignments.
+    await check(
+      'C6 SDS1: role reads skip a removed role, a save, a second delete, or an assignment of it answers 404, and a new role with the same name saves',
+      async () => {
+        // Preconditions: administrator C6 SDS1 is a platform administrator; tree TREE is
+        // published; role name C6 SDS1 Role is free.
+        await publish(TREE, admin);
+        const adminSession = await sessionOf(admin);
+        const name = 'C6 SDS1 Role';
+        const created = await service.createRole(
+          adminSession,
+          { name, permissions: ['devices:read'] },
+          correlation(),
+        );
+        const roleId = created.role.roleId;
+        roles.push(roleId);
+        const deleted = await service.deleteRole(
+          adminSession,
+          roleId,
+          { expectedRevision: 1 },
+          correlation(),
+        );
+        assert.ok(deleted.receiptId);
+        const stamp = (
+          await sql(
+            'SELECT deleted_at,deleted_by FROM cc.access_roles WHERE role_id=$1',
+            [roleId],
+          )
+        ).rows[0];
+        assert.ok(
+          stamp?.deleted_at,
+          'the removed role row is kept and stamped',
+        );
+        assert.equal(stamp.deleted_by, admin);
+        const listed = await service.roles();
+        assert.equal(
+          listed.items.some((item) => item.roleId === roleId),
+          false,
+        );
+        await expectHttp(service.role(roleId), 404);
+        await expectHttp(
+          service.saveRole(
+            adminSession,
+            roleId,
+            {
+              expectedRevision: 1,
+              name: 'C6 SDS1 Role Two',
+              permissions: ['devices:read'],
+            },
+            correlation(),
+          ),
+          404,
+        );
+        await expectHttp(
+          service.deleteRole(
+            adminSession,
+            roleId,
+            { expectedRevision: 1 },
+            correlation(),
+          ),
+          404,
+        );
+        const collectionId = await collectionOf('C6 SDS1 Collection', [
+          entry(A.orgUnitId),
+        ]);
+        await expectHttp(
+          service.createAssignment(
+            adminSession,
+            { principalId: reader, roleId, collectionId },
+            correlation(),
+          ),
+          404,
+        );
+        const replacement = await service.createRole(
+          adminSession,
+          { name, permissions: ['devices:read'] },
+          correlation(),
+        );
+        roles.push(replacement.role.roleId);
+        assert.notEqual(replacement.role.roleId, roleId);
+        assert.equal(replacement.role.revision, 1);
+        const after = await service.roles();
+        assert.equal(
+          after.items.find((item) => item.roleId === replacement.role.roleId)
+            .assignmentCount,
+          0,
+        );
+      },
+    );
+    await check(
+      'C6 SDS2: collection reads skip a removed collection, an assignment of it answers 404, and a new collection with the same name saves',
+      async () => {
+        // Preconditions: administrator C6 SDS2 is a platform administrator; tree TREE is
+        // published; role C6 SDS2 and collection name C6 SDS2 Collection are free.
+        await publish(TREE, admin);
+        const adminSession = await sessionOf(admin);
+        const roleId = await roleOf('C6 SDS2 Role', ['devices:read']);
+        const name = 'C6 SDS2 Collection';
+        const collectionId = await collectionOf(name, [
+          entry(A.orgUnitId, true),
+        ]);
+        const assignmentId = await assignmentOf(reader, roleId, collectionId);
+        const deletedAssignment = await service.deleteAssignment(
+          adminSession,
+          assignmentId,
+          correlation(),
+        );
+        assert.ok(deletedAssignment.receiptId);
+        const deleted = await service.deleteCollection(
+          adminSession,
+          collectionId,
+          { expectedRevision: 1 },
+          correlation(),
+        );
+        assert.ok(deleted.receiptId);
+        const stamp = (
+          await sql(
+            'SELECT deleted_at,deleted_by FROM cc.org_unit_collections WHERE collection_id=$1',
+            [collectionId],
+          )
+        ).rows[0];
+        assert.ok(
+          stamp?.deleted_at,
+          'the removed collection row is kept and stamped',
+        );
+        assert.equal(stamp.deleted_by, admin);
+        const listed = await service.collections();
+        assert.equal(
+          listed.items.some((item) => item.collectionId === collectionId),
+          false,
+        );
+        await expectHttp(service.collection(collectionId), 404);
+        await expectHttp(
+          service.createAssignment(
+            adminSession,
+            { principalId: reader, roleId, collectionId },
+            correlation(),
+          ),
+          404,
+        );
+        const replacement = await service.createCollection(
+          adminSession,
+          { name, entries: [entry(A.orgUnitId, true)] },
+          correlation(),
+        );
+        collections.push(replacement.collection.collectionId);
+        assert.notEqual(replacement.collection.collectionId, collectionId);
+        assert.equal(replacement.collection.revision, 1);
+        const after = await service.collections();
+        assert.equal(
+          after.items.find(
+            (item) => item.collectionId === replacement.collection.collectionId,
+          ).assignmentCount,
+          0,
+        );
+      },
+    );
+    await check(
+      'C6 SDS3: assignment reads skip a removed assignment, the role and collection counts exclude it, and the removed row is kept',
+      async () => {
+        // Preconditions: administrator C6 SDS3 is a platform administrator; tree TREE is
+        // published; role C6 SDS3 and collection C6 SDS3 exist; holder C6 SDS3 exists.
+        await publish(TREE, admin);
+        const adminSession = await sessionOf(admin);
+        const roleId = await roleOf('C6 SDS3 Role', ['devices:read']);
+        const collectionId = await collectionOf('C6 SDS3 Collection', [
+          entry(A.orgUnitId, true),
+        ]);
+        const holder = await principal('c6-sds3-holder');
+        const assignmentId = await assignmentOf(holder, roleId, collectionId);
+        const beforePage = await service.assignments({
+          principalId: holder,
+          limit: 100,
+          offset: 0,
+        });
+        assert.equal(
+          beforePage.items.some((row) => row.assignmentId === assignmentId),
+          true,
+        );
+        const holderBefore = await versionOf(holder);
+        const beforeMe = await service.me(await sessionOf(holder));
+        assert.deepEqual(beforeMe.assignments, [
+          {
+            roleName: 'C6 SDS3 Role',
+            collectionName: 'C6 SDS3 Collection',
+          },
+        ]);
+        assert.equal(
+          (await service.roles()).items.find((item) => item.roleId === roleId)
+            .assignmentCount,
+          1,
+        );
+        assert.equal(
+          (await service.collections()).items.find(
+            (item) => item.collectionId === collectionId,
+          ).assignmentCount,
+          1,
+        );
+        const deleted = await service.deleteAssignment(
+          adminSession,
+          assignmentId,
+          correlation(),
+        );
+        assert.ok(deleted.receiptId);
+        const stamp = (
+          await sql(
+            'SELECT deleted_at,deleted_by FROM cc.access_assignments WHERE assignment_id=$1',
+            [assignmentId],
+          )
+        ).rows[0];
+        assert.ok(
+          stamp?.deleted_at,
+          'the removed assignment row is kept and stamped',
+        );
+        assert.equal(stamp.deleted_by, admin);
+        const holderAfter = await versionOf(holder);
+        assert.equal(
+          holderAfter.permission_version,
+          holderBefore.permission_version + 1,
+        );
+        const afterPage = await service.assignments({
+          principalId: holder,
+          limit: 100,
+          offset: 0,
+        });
+        assert.equal(
+          afterPage.items.some((row) => row.assignmentId === assignmentId),
+          false,
+        );
+        assert.equal(afterPage.total, 0);
+        const afterMe = await service.me(await sessionOf(holder));
+        assert.deepEqual(afterMe.assignments, []);
+        assert.deepEqual(afterMe.assetCoverage, []);
+        assert.equal(
+          (await service.roles()).items.find((item) => item.roleId === roleId)
+            .assignmentCount,
+          0,
+        );
+        assert.equal(
+          (await service.collections()).items.find(
+            (item) => item.collectionId === collectionId,
+          ).assignmentCount,
+          0,
+        );
+        assert.equal(
+          (
+            await sql(
+              'SELECT count(*)::int AS count FROM cc.access_scope_paths WHERE assignment_id=$1',
+              [assignmentId],
+            )
+          ).rows[0].count,
+          0,
+        );
+      },
+    );
   } finally {
     if (outsiderCreated) {
       const adminSession = await connect('postgres', 'cc-app');
@@ -1092,25 +1349,7 @@ export async function qualifyAccessRoutes({
     await sql('DELETE FROM cc.devices WHERE device_id=ANY($1::text[])', [
       devices,
     ]);
-    await sql(
-      'DELETE FROM cc.access_assignments WHERE principal_id=ANY($1::uuid[]) OR assignment_id=ANY($2::uuid[])',
-      [principals, assignments],
-    );
-    await sql(
-      'DELETE FROM cc.org_unit_collection_entries WHERE collection_id=ANY($1::uuid[])',
-      [collections],
-    );
-    await sql(
-      'DELETE FROM cc.org_unit_collections WHERE collection_id=ANY($1::uuid[])',
-      [collections],
-    );
-    await sql(
-      'DELETE FROM cc.access_role_actions WHERE role_id=ANY($1::uuid[])',
-      [roles],
-    );
-    await sql('DELETE FROM cc.access_roles WHERE role_id=ANY($1::uuid[])', [
-      roles,
-    ]);
+    await clearAccessRows(sql, { principals, roles, collections, assignments });
     await sql(
       'DELETE FROM cc.application_grants WHERE principal_id=ANY($1::uuid[])',
       [principals],

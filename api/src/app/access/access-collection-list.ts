@@ -12,9 +12,9 @@ export const ACCESS_COLLECTIONS_SQL = `SELECT COALESCE(jsonb_agg(jsonb_build_obj
       WHERE e.collection_id=c.collection_id AND NOT EXISTS(SELECT 1 FROM cc.org_units u
         WHERE u.customer_id=c.customer_id AND u.org_unit_id=e.org_unit_id)),
     'assignmentCount',(SELECT count(*)::int FROM cc.access_assignments a
-      WHERE a.collection_id=c.collection_id),
+      WHERE a.collection_id=c.collection_id AND a.deleted_at IS NULL),
     'revision',c.revision) ORDER BY lower(c.name),c.collection_id),'[]'::jsonb) AS items
-  FROM cc.org_unit_collections c`;
+  FROM cc.org_unit_collections c WHERE c.deleted_at IS NULL`;
 
 /**
  * The entry paths and the device count of every collection, in one statement (S1-B5a Scope
@@ -38,7 +38,7 @@ export const ACCESS_COLLECTION_DETAILS_SQL = `WITH RECURSIVE
   present AS (
     SELECT e.collection_id,c.customer_id,e.org_unit_id,u.org_unit_path,e.include_descendants
     FROM cc.org_unit_collection_entries e
-    JOIN cc.org_unit_collections c ON c.collection_id=e.collection_id
+    JOIN cc.org_unit_collections c ON c.collection_id=e.collection_id AND c.deleted_at IS NULL
     JOIN cc.org_units u ON u.customer_id=c.customer_id AND u.org_unit_id=e.org_unit_id
   ),
   ancestry AS (
@@ -105,7 +105,7 @@ export const ACCESS_COLLECTION_DETAILS_SQL = `WITH RECURSIVE
           e.org_unit_id COLLATE "C")
         FILTER (WHERE COALESCE(u.org_unit_path,e.last_known_path) IS NOT NULL) AS paths
     FROM cc.org_unit_collection_entries e
-    JOIN cc.org_unit_collections c ON c.collection_id=e.collection_id
+    JOIN cc.org_unit_collections c ON c.collection_id=e.collection_id AND c.deleted_at IS NULL
     LEFT JOIN cc.org_units u ON u.customer_id=c.customer_id AND
       u.org_unit_id=e.org_unit_id
     GROUP BY e.collection_id
@@ -114,7 +114,8 @@ export const ACCESS_COLLECTION_DETAILS_SQL = `WITH RECURSIVE
     COALESCE(d.device_count,0) AS device_count
   FROM cc.org_unit_collections c
   LEFT JOIN collection_paths p ON p.collection_id=c.collection_id
-  LEFT JOIN collection_devices d ON d.collection_id=c.collection_id`;
+  LEFT JOIN collection_devices d ON d.collection_id=c.collection_id
+  WHERE c.deleted_at IS NULL`;
 
 /** The S1-B5 list answer before the two keys of this card merge in. */
 export const collectionListBaseRowSchema = z.object({

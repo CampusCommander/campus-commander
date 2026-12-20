@@ -4,6 +4,7 @@ import {
   ACCESS_LIMITS,
   accessRejectionSchema,
 } from '@campus/application-contracts';
+import { clearAccessRows } from './access-cleanup.mjs';
 
 /**
  * S1-B4: the access saves of OU design 7.5, their receipts, their events, and their refusals. Each
@@ -1305,14 +1306,36 @@ export async function qualifyAccessSaves({
         );
         assert.equal(deletedCollection.affectedPrincipals, 0);
         assert.equal(
-          await count('access_roles', 'WHERE role_id=$1', [targetRole]),
+          await count(
+            'access_roles',
+            'WHERE role_id=$1 AND deleted_at IS NULL',
+            [targetRole],
+          ),
           0,
         );
         assert.equal(
-          await count('org_unit_collections', 'WHERE collection_id=$1', [
-            targetCollection,
-          ]),
+          await count(
+            'access_roles',
+            'WHERE role_id=$1 AND deleted_at IS NOT NULL AND deleted_by=$2',
+            [targetRole, actor],
+          ),
+          1,
+        );
+        assert.equal(
+          await count(
+            'org_unit_collections',
+            'WHERE collection_id=$1 AND deleted_at IS NULL',
+            [targetCollection],
+          ),
           0,
+        );
+        assert.equal(
+          await count(
+            'org_unit_collections',
+            'WHERE collection_id=$1 AND deleted_at IS NOT NULL AND deleted_by=$2',
+            [targetCollection, actor],
+          ),
+          1,
         );
       },
     );
@@ -1477,6 +1500,496 @@ export async function qualifyAccessSaves({
       },
     );
 
+    // C6: Audit card 6, the soft delete of access roles, collections, and assignments.
+    await check(
+      'C6 S1: a role removal keeps the row with deleted_at and deleted_by, and its role-changed event names the actor',
+      async () => {
+        // Preconditions: actor C6 S1 is a platform administrator; role C6 S1 exists at revision 1.
+        const actor = await platformAdmin('c6-s1-actor');
+        const correlationId = randomUUID();
+        const created = await createRole(
+          actor,
+          'C6 S1 Role',
+          ['devices:read'],
+          randomUUID(),
+        );
+        const roleId = created.role.roleId;
+        roles.push(roleId);
+        const deleted = await deleteRole(actor, roleId, 1, correlationId);
+        assert.ok(deleted.receiptId);
+        const row = (
+          await sql(
+            'SELECT name,deleted_at,deleted_by FROM cc.access_roles WHERE role_id=$1',
+            [roleId],
+          )
+        ).rows[0];
+        assert.ok(row, 'the removed role row is kept');
+        assert.equal(row.name, 'C6 S1 Role');
+        assert.notEqual(row.deleted_at, null);
+        assert.equal(row.deleted_by, actor);
+        assert.deepEqual(
+          (
+            await sql(
+              'SELECT actor_id,event,target_id FROM cc.security_events WHERE correlation_id=$1',
+              [correlationId],
+            )
+          ).rows,
+          [{ actor_id: actor, event: 'role-changed', target_id: roleId }],
+        );
+      },
+    );
+    await check(
+      'C6 S2: a save, a second delete, or a new assignment of a stamped role answers SQL NULL, and a new role with the same name saves',
+      async () => {
+        // Preconditions: actor C6 S2 is a platform administrator; role C6 S2, collection C6 S2,
+        // and person C6 S2 exist.
+        const actor = await platformAdmin('c6-s2-actor');
+        const created = await createRole(
+          actor,
+          'C6 S2 Role',
+          ['devices:read'],
+          randomUUID(),
+        );
+        const roleId = created.role.roleId;
+        roles.push(roleId);
+        const collectionId = await collectionOf('C6 S2 Collection', [
+          [SMITH, false],
+        ]);
+        const person = await principal('c6-s2-person');
+        assert.ok(await deleteRole(actor, roleId, 1, randomUUID()));
+        const row = (
+          await sql(
+            'SELECT deleted_at,deleted_by FROM cc.access_roles WHERE role_id=$1',
+            [roleId],
+          )
+        ).rows[0];
+        assert.ok(row?.deleted_at, 'the removed role row is kept and stamped');
+        assert.equal(row.deleted_by, actor);
+        assert.equal(
+          await saveRole(
+            actor,
+            roleId,
+            1,
+            'C6 S2 Renamed',
+            ['devices:read'],
+            randomUUID(),
+          ),
+          null,
+        );
+        assert.equal(await deleteRole(actor, roleId, 1, randomUUID()), null);
+        assert.equal(
+          await createAssignment(
+            actor,
+            person,
+            roleId,
+            collectionId,
+            randomUUID(),
+          ),
+          null,
+        );
+        const replacement = await createRole(
+          actor,
+          'C6 S2 Role',
+          ['devices:read'],
+          randomUUID(),
+        );
+        roles.push(replacement.role.roleId);
+        assert.notEqual(replacement.role.roleId, roleId);
+        assert.equal(replacement.role.revision, 1);
+        assert.equal(
+          await count(
+            'access_roles',
+            'WHERE lower(name)=lower($1) AND deleted_at IS NULL',
+            ['C6 S2 Role'],
+          ),
+          1,
+        );
+      },
+    );
+    await check(
+      'C6 S3: a collection removal keeps the row and its entries, and a new collection with the same name saves',
+      async () => {
+        // Preconditions: actor C6 S3 is a platform administrator; collection C6 S3 exists.
+        const actor = await platformAdmin('c6-s3-actor');
+        const created = await createCollection(
+          actor,
+          'C6 S3 Collection',
+          [entry(SMITH)],
+          randomUUID(),
+        );
+        const collectionId = created.collection.collectionId;
+        collections.push(collectionId);
+        const correlationId = randomUUID();
+        const deleted = await deleteCollection(
+          actor,
+          collectionId,
+          1,
+          correlationId,
+        );
+        assert.ok(deleted.receiptId);
+        const row = (
+          await sql(
+            'SELECT deleted_at,deleted_by FROM cc.org_unit_collections WHERE collection_id=$1',
+            [collectionId],
+          )
+        ).rows[0];
+        assert.ok(
+          row?.deleted_at,
+          'the removed collection row is kept and stamped',
+        );
+        assert.equal(row.deleted_by, actor);
+        assert.equal(
+          await count('org_unit_collection_entries', 'WHERE collection_id=$1', [
+            collectionId,
+          ]),
+          1,
+        );
+        const replacement = await createCollection(
+          actor,
+          'C6 S3 Collection',
+          [entry(SMITH)],
+          randomUUID(),
+        );
+        collections.push(replacement.collection.collectionId);
+        assert.notEqual(replacement.collection.collectionId, collectionId);
+        assert.equal(replacement.collection.revision, 1);
+      },
+    );
+    await check(
+      'C6 S4: a new assignment of a stamped collection answers SQL NULL, and cc.publish_org_units writes no path into its entries',
+      async () => {
+        // Preconditions: actor C6 S4 is a platform administrator; role C6 S4, live collection
+        // C6 S4 Live, stamped collection C6 S4 Stamped, and person C6 S4 exist; hierarchy
+        // revision 1, 512 units at /Schools/Smith.
+        const actor = await platformAdmin('c6-s4-actor');
+        const roleId = await roleOf('C6 S4 Role', ['devices:read']);
+        const liveCollection = await collectionOf('C6 S4 Live', [
+          [SMITH, false],
+        ]);
+        const stampedCollection = await collectionOf('C6 S4 Stamped', [
+          [SMITH, false],
+        ]);
+        const person = await principal('c6-s4-person');
+        assert.ok(
+          await deleteCollection(actor, stampedCollection, 1, randomUUID()),
+        );
+        const row = (
+          await sql(
+            'SELECT deleted_at,deleted_by FROM cc.org_unit_collections WHERE collection_id=$1',
+            [stampedCollection],
+          )
+        ).rows[0];
+        assert.ok(
+          row?.deleted_at,
+          'the removed collection row is kept and stamped',
+        );
+        assert.equal(row.deleted_by, actor);
+        assert.equal(
+          await createAssignment(
+            actor,
+            person,
+            roleId,
+            stampedCollection,
+            randomUUID(),
+          ),
+          null,
+        );
+        const renamed = tree().map((unit) =>
+          unit.orgUnitPath === '/Schools/Smith' ||
+          unit.orgUnitPath.startsWith('/Schools/Smith/')
+            ? {
+                ...unit,
+                orgUnitPath: unit.orgUnitPath.replace(
+                  '/Schools/Smith',
+                  '/Schools/Smith Moved',
+                ),
+              }
+            : unit,
+        );
+        await publish(renamed, actor);
+        assert.deepEqual(
+          (
+            await sql(
+              'SELECT last_known_path FROM cc.org_unit_collection_entries WHERE collection_id=$1 AND org_unit_id=$2',
+              [stampedCollection, SMITH],
+            )
+          ).rows,
+          [{ last_known_path: '/Schools/Smith' }],
+        );
+        assert.deepEqual(
+          (
+            await sql(
+              'SELECT last_known_path FROM cc.org_unit_collection_entries WHERE collection_id=$1 AND org_unit_id=$2',
+              [liveCollection, SMITH],
+            )
+          ).rows,
+          [{ last_known_path: '/Schools/Smith Moved' }],
+        );
+        await publish(tree(), actor);
+      },
+    );
+    await check(
+      'C6 S5: an assignment removal keeps the row, drops coverage and scope paths, and the same principal, role, and collection assign again',
+      async () => {
+        // Preconditions: actor C6 S5 is a platform administrator; role C6 S5, collection C6 S5
+        // at the root with descendants, and person C6 S5 exist; hierarchy revision 1, 512 units.
+        const actor = await platformAdmin('c6-s5-actor');
+        const roleId = await roleOf('C6 S5 Role', ['devices:read']);
+        const collectionId = await collectionOf('C6 S5 Collection', [
+          ['03ph8a2z1root', true],
+        ]);
+        const person = await principal('c6-s5-person');
+        const created = await createAssignment(
+          actor,
+          person,
+          roleId,
+          collectionId,
+          randomUUID(),
+        );
+        const assignmentId = created.assignment.assignmentId;
+        assignments.push(assignmentId);
+        const beforeVersion = (await versionOf(person)).permission_version;
+        const coverageBefore = (
+          await sql('SELECT cc.asset_coverage($1,$2,$3) AS result', [
+            person,
+            beforeVersion,
+            'devices:read',
+          ])
+        ).rows[0].result;
+        assert.equal(coverageBefore, 'scoped');
+        assert.equal(
+          (
+            await sql('SELECT cc.asset_covers_domain($1,$2,$3) AS result', [
+              person,
+              beforeVersion,
+              'devices:read',
+            ])
+          ).rows[0].result,
+          true,
+        );
+        assert.ok((await scopePaths(person, 'devices:read')).length > 0);
+        const deleted = await deleteAssignment(
+          actor,
+          assignmentId,
+          randomUUID(),
+        );
+        assert.equal(deleted.affectedPrincipals, 1);
+        const row = (
+          await sql(
+            'SELECT deleted_at,deleted_by FROM cc.access_assignments WHERE assignment_id=$1',
+            [assignmentId],
+          )
+        ).rows[0];
+        assert.ok(
+          row?.deleted_at,
+          'the removed assignment row is kept and stamped',
+        );
+        assert.equal(row.deleted_by, actor);
+        const afterVersion = (await versionOf(person)).permission_version;
+        assert.equal(afterVersion, beforeVersion + 1);
+        assert.equal(
+          (
+            await sql('SELECT cc.asset_coverage($1,$2,$3) AS result', [
+              person,
+              afterVersion,
+              'devices:read',
+            ])
+          ).rows[0].result,
+          null,
+        );
+        assert.equal(
+          (
+            await sql('SELECT cc.asset_covers_domain($1,$2,$3) AS result', [
+              person,
+              afterVersion,
+              'devices:read',
+            ])
+          ).rows[0].result,
+          false,
+        );
+        assert.deepEqual(await scopePaths(person, 'devices:read'), []);
+        assert.equal(
+          await count('access_scope_paths', 'WHERE assignment_id=$1', [
+            assignmentId,
+          ]),
+          0,
+        );
+        const again = await createAssignment(
+          actor,
+          person,
+          roleId,
+          collectionId,
+          randomUUID(),
+        );
+        assignments.push(again.assignment.assignmentId);
+        assert.notEqual(again.assignment.assignmentId, assignmentId);
+        assert.equal(
+          await count(
+            'access_assignments',
+            'WHERE principal_id=$1 AND role_id=$2 AND collection_id=$3',
+            [person, roleId, collectionId],
+          ),
+          2,
+        );
+        assert.equal(
+          await count(
+            'access_assignments',
+            'WHERE principal_id=$1 AND role_id=$2 AND collection_id=$3 AND deleted_at IS NULL',
+            [person, roleId, collectionId],
+          ),
+          1,
+        );
+      },
+    );
+    await check(
+      'C6 S6: the in-use guards count only live assignments and both deletes stamp their rows after the live assignments go',
+      async () => {
+        // Preconditions: actor C6 S6 is a platform administrator; role C6 S6, collection C6 S6,
+        // and persons C6 S6 First and C6 S6 Second exist.
+        const actor = await platformAdmin('c6-s6-actor');
+        const roleId = await roleOf('C6 S6 Role', ['devices:read']);
+        const collectionId = await collectionOf('C6 S6 Collection', [
+          [SMITH, false],
+        ]);
+        const firstPerson = await principal('c6-s6-first');
+        const secondPerson = await principal('c6-s6-second');
+        const first = await createAssignment(
+          actor,
+          firstPerson,
+          roleId,
+          collectionId,
+          randomUUID(),
+        );
+        const second = await createAssignment(
+          actor,
+          secondPerson,
+          roleId,
+          collectionId,
+          randomUUID(),
+        );
+        const firstId = first.assignment.assignmentId;
+        const secondId = second.assignment.assignmentId;
+        assignments.push(firstId, secondId);
+        await deleteAssignment(actor, firstId, randomUUID());
+        const stamped = (
+          await sql(
+            'SELECT deleted_at,deleted_by FROM cc.access_assignments WHERE assignment_id=$1',
+            [firstId],
+          )
+        ).rows[0];
+        assert.ok(
+          stamped?.deleted_at,
+          'the removed assignment row is kept and stamped',
+        );
+        assert.equal(stamped.deleted_by, actor);
+        await rejects(deleteRole(actor, roleId, 1, randomUUID()), {
+          code: 'P0001',
+          detail: 'in-use',
+          hint: '1',
+        });
+        await rejects(deleteCollection(actor, collectionId, 1, randomUUID()), {
+          code: 'P0001',
+          detail: 'in-use',
+          hint: '1',
+        });
+        await deleteAssignment(actor, secondId, randomUUID());
+        assert.equal(
+          (await deleteRole(actor, roleId, 1, randomUUID())).affectedPrincipals,
+          0,
+        );
+        assert.equal(
+          (await deleteCollection(actor, collectionId, 1, randomUUID()))
+            .affectedPrincipals,
+          0,
+        );
+        assert.equal(
+          await count(
+            'access_roles',
+            'WHERE role_id=$1 AND deleted_at IS NOT NULL AND deleted_by=$2',
+            [roleId, actor],
+          ),
+          1,
+        );
+        assert.equal(
+          await count(
+            'org_unit_collections',
+            'WHERE collection_id=$1 AND deleted_at IS NOT NULL AND deleted_by=$2',
+            [collectionId, actor],
+          ),
+          1,
+        );
+      },
+    );
+    await check(
+      'C6 S7: a hard delete of a role with a role action, a collection with an entry, or an assignment with a scope path fails for the migration role',
+      async () => {
+        // Preconditions: actor C6 S7 is a platform administrator; role C6 S7 with devices:read,
+        // collection C6 S7 with Smith, person C6 S7, and assignment C6 S7 exist.
+        const actor = await platformAdmin('c6-s7-actor');
+        const roleId = await roleOf('C6 S7 Role', ['devices:read']);
+        await rejects(
+          sql('DELETE FROM cc.access_roles WHERE role_id=$1', [roleId]),
+          { code: '23503' },
+        );
+        assert.equal(
+          await count('access_roles', 'WHERE role_id=$1', [roleId]),
+          1,
+        );
+        assert.equal(
+          await count('access_role_actions', 'WHERE role_id=$1', [roleId]),
+          1,
+        );
+        const collectionId = await collectionOf('C6 S7 Collection', [
+          [SMITH, false],
+        ]);
+        await rejects(
+          sql('DELETE FROM cc.org_unit_collections WHERE collection_id=$1', [
+            collectionId,
+          ]),
+          { code: '23503' },
+        );
+        assert.equal(
+          await count('org_unit_collections', 'WHERE collection_id=$1', [
+            collectionId,
+          ]),
+          1,
+        );
+        assert.equal(
+          await count('org_unit_collection_entries', 'WHERE collection_id=$1', [
+            collectionId,
+          ]),
+          1,
+        );
+        const person = await principal('c6-s7-person');
+        const created = await createAssignment(
+          actor,
+          person,
+          roleId,
+          collectionId,
+          randomUUID(),
+        );
+        const assignmentId = created.assignment.assignmentId;
+        assignments.push(assignmentId);
+        assert.ok(
+          (await count('access_scope_paths', 'WHERE assignment_id=$1', [
+            assignmentId,
+          ])) > 0,
+        );
+        await rejects(
+          sql('DELETE FROM cc.access_assignments WHERE assignment_id=$1', [
+            assignmentId,
+          ]),
+          { code: '23503' },
+        );
+        assert.equal(
+          await count('access_assignments', 'WHERE assignment_id=$1', [
+            assignmentId,
+          ]),
+          1,
+        );
+      },
+    );
+
     // R1: the receipt of each successful call (scope item 7).
     await check(
       'R1: each successful call of the eight saves writes exactly one receipt with the fields of scope item 7',
@@ -1600,7 +2113,9 @@ export async function qualifyAccessSaves({
         );
         const roleTarget = ACCESS_LIMITS.roles - 1;
         const collectionTarget = ACCESS_LIMITS.collections - 1;
-        const fixtureRoles = roleTarget - (await count('access_roles'));
+        const fixtureRoles =
+          roleTarget -
+          (await count('access_roles', 'WHERE deleted_at IS NULL'));
         assert.ok(fixtureRoles > 0);
         const insertedRoles = await sql(
           `INSERT INTO cc.access_roles(role_id,name)
@@ -1611,9 +2126,11 @@ export async function qualifyAccessSaves({
         roles.push(...insertedRoles.rows.map((row) => row.role_id));
         const fixtureCollections =
           collectionTarget -
-          (await count('org_unit_collections', 'WHERE customer_id=$1', [
-            customer,
-          ]));
+          (await count(
+            'org_unit_collections',
+            'WHERE customer_id=$1 AND deleted_at IS NULL',
+            [customer],
+          ));
         assert.ok(fixtureCollections > 0);
         const insertedCollections = await sql(
           `INSERT INTO cc.org_unit_collections(collection_id,customer_id,name)
@@ -1624,11 +2141,16 @@ export async function qualifyAccessSaves({
         collections.push(
           ...insertedCollections.rows.map((row) => row.collection_id),
         );
-        assert.equal(await count('access_roles'), roleTarget);
         assert.equal(
-          await count('org_unit_collections', 'WHERE customer_id=$1', [
-            customer,
-          ]),
+          await count('access_roles', 'WHERE deleted_at IS NULL'),
+          roleTarget,
+        );
+        assert.equal(
+          await count(
+            'org_unit_collections',
+            'WHERE customer_id=$1 AND deleted_at IS NULL',
+            [customer],
+          ),
           collectionTarget,
         );
         const assignmentRole = insertedRoles.rows[0].role_id;
@@ -1814,29 +2336,7 @@ export async function qualifyAccessSaves({
       'DELETE FROM cc.access_definition_changes WHERE actor_id=ANY($1::uuid[])',
       [principals],
     );
-    await sql(
-      'DELETE FROM cc.access_scope_paths WHERE principal_id=ANY($1::uuid[])',
-      [principals],
-    );
-    await sql(
-      'DELETE FROM cc.access_assignments WHERE principal_id=ANY($1::uuid[]) OR assignment_id=ANY($2::uuid[])',
-      [principals, assignments],
-    );
-    await sql(
-      'DELETE FROM cc.org_unit_collection_entries WHERE collection_id=ANY($1::uuid[])',
-      [collections],
-    );
-    await sql(
-      'DELETE FROM cc.org_unit_collections WHERE collection_id=ANY($1::uuid[])',
-      [collections],
-    );
-    await sql(
-      'DELETE FROM cc.access_role_actions WHERE role_id=ANY($1::uuid[])',
-      [roles],
-    );
-    await sql('DELETE FROM cc.access_roles WHERE role_id=ANY($1::uuid[])', [
-      roles,
-    ]);
+    await clearAccessRows(sql, { principals, roles, collections, assignments });
     await sql(
       'DELETE FROM cc.application_grants WHERE principal_id=ANY($1::uuid[])',
       [principals],
