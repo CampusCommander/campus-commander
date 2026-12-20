@@ -6,6 +6,7 @@ import {
   wholeDomainActions,
 } from '@campus/application-contracts';
 import { clearAccessRows } from './access-cleanup.mjs';
+import { clearJobs } from './job-cleanup.mjs';
 
 /**
  * S1-B1 (design section 4 row): the hierarchy, the access definitions, the effective scope, the
@@ -1942,8 +1943,7 @@ export async function qualifyAccessScope({
       await sql('DELETE FROM cc.application_access_changes WHERE id=$1', [
         change,
       ]);
-    for (const job of added.jobs)
-      await sql('DELETE FROM cc.jobs WHERE job_id=$1', [job]);
+    for (const job of added.jobs) await clearJobs(sql, 'job_id=$1', [job]);
     for (const credential of added.credentials)
       await sql('DELETE FROM cc.google_credentials WHERE id=$1', [credential]);
     await sql('DELETE FROM cc.org_units WHERE customer_id=$1', [customer]);

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { clearJobs } from './job-cleanup.mjs';
 
 /**
  * The held execution read of design section 2.5 and the 2026-12-17 ruling (slice 10c).
@@ -148,9 +149,9 @@ export async function qualifyEntityHeld({ runtime, migrator, connect, close }) {
   async function clean() {
     const batch = jobs.splice(0);
     if (batch.length > 0)
-      await admin('DELETE FROM cc.jobs WHERE job_id=ANY($1::uuid[])', [
-        batch,
-      ]).catch(() => undefined);
+      await clearJobs(admin, 'job_id=ANY($1::uuid[])', [batch]).catch(
+        () => undefined,
+      );
   }
 
   await admin(

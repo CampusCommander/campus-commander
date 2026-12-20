@@ -1456,6 +1456,7 @@ export class Jobs {
       const values: unknown[] = [...actor, customerId];
       const where = [
         'j.customer_id=$3',
+        'j.deleted_at IS NULL',
         'cc.job_visible($1,$2,$3,j.requested_by)',
       ];
       const add = (value: unknown) => {
@@ -1515,7 +1516,7 @@ export class Jobs {
       // and the activity panel. The predicate sits in this shared condition, so the count and the
       // page apply the same rule.
       where.push(
-        'NOT EXISTS(SELECT 1 FROM cc.job_schedules s0 WHERE s0.job_id=j.job_id AND NOT EXISTS(SELECT 1 FROM cc.job_executions e0 WHERE e0.job_id=j.job_id))',
+        'NOT EXISTS(SELECT 1 FROM cc.job_schedules s0 WHERE s0.job_id=j.job_id AND s0.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM cc.job_executions e0 WHERE e0.job_id=j.job_id))',
       );
       if (paged && after)
         where.push(
@@ -1549,7 +1550,7 @@ export class Jobs {
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
         LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
-        LEFT JOIN cc.job_schedules sch ON sch.job_id=j.job_id
+        LEFT JOIN cc.job_schedules sch ON sch.job_id=j.job_id AND sch.deleted_at IS NULL
         WHERE ${pageQuery.where}
         ORDER BY j.created_at DESC, j.display_id DESC
         LIMIT $${pageQuery.values.length + 1}`,
@@ -1591,7 +1592,7 @@ export class Jobs {
         `SELECT j.job_id, j.type,
           to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS observed_at
           FROM cc.jobs j
-          WHERE j.customer_id=$3 AND j.display_id=$4
+          WHERE j.customer_id=$3 AND j.display_id=$4 AND j.deleted_at IS NULL
             AND cc.job_visible($1,$2,$3,j.requested_by)`,
         [...actor, customerId, displayId],
       )
@@ -1714,7 +1715,7 @@ export class Jobs {
       await this.rows(
         `SELECT j.job_id, j.type
           FROM cc.jobs j
-          WHERE j.customer_id=$3 AND j.display_id=$4
+          WHERE j.customer_id=$3 AND j.display_id=$4 AND j.deleted_at IS NULL
             AND cc.job_visible($1,$2,$3,j.requested_by)`,
         [...actor, customerId, displayId],
       )
@@ -1745,7 +1746,7 @@ export class Jobs {
         `SELECT d.device_id, d.serial_number, d.org_unit_path
           FROM cc.devices d
           JOIN cc.jobs j ON j.job_id=$4
-          WHERE d.customer_id=$3 AND j.customer_id=$3
+          WHERE d.customer_id=$3 AND j.customer_id=$3 AND j.deleted_at IS NULL
             AND cc.job_visible($1,$2,$3,j.requested_by)
             AND d.device_id=ANY($5::text[])`,
         [...actor, customerId, jobId, pageIds],
@@ -1805,7 +1806,7 @@ export class Jobs {
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
         LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
-        WHERE j.customer_id=$3 AND j.display_id=$4
+        WHERE j.customer_id=$3 AND j.display_id=$4 AND j.deleted_at IS NULL
           AND cc.job_visible($1,$2,$3,j.requested_by)`,
         [...this.actor(session), customerId, displayId],
       )
@@ -1837,7 +1838,8 @@ export class Jobs {
       JOIN cc.application_principals p ON p.id=j.requested_by
       LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
       LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
-      WHERE j.job_id=$1 AND j.customer_id=$2 AND j.type='deviceImportApply'`,
+      WHERE j.job_id=$1 AND j.customer_id=$2 AND j.type='deviceImportApply'
+        AND j.deleted_at IS NULL`,
       [applyJobId, customerId],
     );
   }
@@ -2409,7 +2411,7 @@ export class Jobs {
     const rows = await this.rows(
       `SELECT p.id, p.display_name FROM cc.application_principals p
         WHERE p.id IN (SELECT j.requested_by FROM cc.jobs j
-          WHERE j.customer_id=$3 AND cc.job_visible($1,$2,$3,j.requested_by)
+          WHERE j.customer_id=$3 AND j.deleted_at IS NULL AND cc.job_visible($1,$2,$3,j.requested_by)
             AND ($4::text='' OR p.display_name ILIKE $4||'%'))
         ORDER BY p.display_name, p.id LIMIT $5`,
       [...this.actor(session), customerId, query, pageSize],

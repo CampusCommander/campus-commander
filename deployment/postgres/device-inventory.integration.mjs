@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { deviceObservation } from '../../libs/google-connection/src/lib/devices.ts';
+import { clearJobs } from './job-cleanup.mjs';
 
 export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
   const connection = (
@@ -211,7 +212,7 @@ export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
         const running = await read();
         assert.equal(running.status, 'running', JSON.stringify(running));
         assert.equal(running.failure, null, JSON.stringify(running));
-        await migrator.query('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]);
+        await clearJobs(migrator, 'job_id=$1', [jobId]);
       },
     );
 

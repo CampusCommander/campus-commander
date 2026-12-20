@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { clearJobs } from './job-cleanup.mjs';
 
 /**
  * K5: the user inventory tables, the schema cache, and the typed read gate of the refresh path.
@@ -155,8 +156,9 @@ export async function qualifyUserInventory({
           '068-platform-actions',
           '069-entity-job-index',
           '070-soft-delete-access',
+          '071-soft-delete-jobs',
         ]);
-        assert.equal(ids.length, 74);
+        assert.equal(ids.length, 75);
       },
     );
 
@@ -897,9 +899,7 @@ export async function qualifyUserInventory({
     );
   } finally {
     try {
-      await migrator.query('DELETE FROM cc.jobs WHERE job_id=ANY($1::uuid[])', [
-        jobs,
-      ]);
+      await clearJobs(migrator, 'job_id=ANY($1::uuid[])', [jobs]);
       await migrator.query(
         'DELETE FROM cc.application_grants WHERE principal_id=ANY($1::uuid[])',
         [principals],

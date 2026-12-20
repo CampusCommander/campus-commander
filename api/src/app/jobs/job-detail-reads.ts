@@ -61,7 +61,8 @@ export class JobDetailReads {
     const actor = this.actor(session);
     // Ruling 11: a scheduled job without an execution stays out of the panel.
     const visible = `j.customer_id=$3 AND cc.job_visible($1,$2,$3,j.requested_by)
-      AND NOT EXISTS(SELECT 1 FROM cc.job_schedules s0 WHERE s0.job_id=j.job_id AND NOT EXISTS(SELECT 1 FROM cc.job_executions e0 WHERE e0.job_id=j.job_id))`;
+      AND j.deleted_at IS NULL
+      AND NOT EXISTS(SELECT 1 FROM cc.job_schedules s0 WHERE s0.job_id=j.job_id AND s0.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM cc.job_executions e0 WHERE e0.job_id=j.job_id))`;
     // The running rule of both models: an old job reads its stored status, and a new-model job
     // reads the status of its latest execution.
     const runningRule = `((j.status IN ('running','awaiting-devices'))

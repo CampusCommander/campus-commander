@@ -15,6 +15,7 @@ import {
   jobEventsChannel,
 } from '@campus/application-contracts';
 import { redisImage } from '../redis/runtime.mjs';
+import { clearJobs } from './job-cleanup.mjs';
 
 // The B4 checks of design section 8.3: the jobs reads of section 2.5, the two eng-lead functions,
 // and the one live stream through the production controller and a real Redis.
@@ -133,9 +134,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
     csrfToken: 'a'.repeat(64),
   });
   const reset = async () => {
-    await migrator.query('DELETE FROM cc.jobs WHERE customer_id=$1', [
-      customer,
-    ]);
+    await clearJobs(migrator, 'customer_id=$1', [customer]);
     await migrator.query(
       'DELETE FROM cc.job_activity_seen WHERE principal_id=ANY($1::uuid[])',
       [principals.length ? principals : [randomUUID()]],
@@ -2442,7 +2441,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           assert.equal(stream.sink.ended, false, 'The stream stays open.');
         } finally {
           stream.sink.disconnect();
-          await admin('DELETE FROM cc.jobs WHERE job_id=$1', [job.job_id]);
+          await clearJobs(admin, 'job_id=$1', [job.job_id]);
         }
       },
     );
@@ -2522,7 +2521,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
             'UPDATE cc.application_principals SET permission_version=$2 WHERE id=$1',
             [b, version],
           );
-          await admin('DELETE FROM cc.jobs WHERE job_id=$1', [job.job_id]);
+          await clearJobs(admin, 'job_id=$1', [job.job_id]);
         }
       },
     );
@@ -2578,7 +2577,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           assert.ok(percentile(visibleMs, 0.95) < 1_000, line);
           assert.ok(percentile(hiddenMs, 0.95) < 1_000, line);
         } finally {
-          await admin('DELETE FROM cc.jobs WHERE job_id=ANY($1::uuid[])', [
+          await clearJobs(admin, 'job_id=ANY($1::uuid[])', [
             [visible.job_id, hidden.job_id],
           ]);
         }
@@ -2654,7 +2653,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           )[0].visible,
           false,
         );
-        await admin('DELETE FROM cc.jobs WHERE job_id=$1', [job.jobId]);
+        await clearJobs(admin, 'job_id=$1', [job.jobId]);
       },
     );
 
@@ -2699,7 +2698,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
             kestra: false,
           });
         } finally {
-          await admin('DELETE FROM cc.jobs WHERE job_id=$1', [job.jobId]);
+          await clearJobs(admin, 'job_id=$1', [job.jobId]);
         }
       },
     );
@@ -2774,7 +2773,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
               error.message === 'Audit read authority is required.',
           );
         } finally {
-          await admin('DELETE FROM cc.jobs WHERE job_id=$1', [job.jobId]);
+          await clearJobs(admin, 'job_id=$1', [job.jobId]);
         }
       },
     );
@@ -2822,7 +2821,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
             true,
           );
         } finally {
-          await admin('DELETE FROM cc.jobs WHERE job_id=$1', [job.jobId]);
+          await clearJobs(admin, 'job_id=$1', [job.jobId]);
         }
       },
     );
@@ -2903,7 +2902,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
             false,
           );
         } finally {
-          await admin('DELETE FROM cc.jobs WHERE job_id=$1', [job.jobId]);
+          await clearJobs(admin, 'job_id=$1', [job.jobId]);
           await admin(
             'DELETE FROM cc.access_assignments WHERE principal_id=$1',
             [superAdmin],

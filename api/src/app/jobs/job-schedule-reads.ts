@@ -264,7 +264,7 @@ export class JobScheduleReads {
         JOIN cc.jobs j ON j.job_id=s.job_id
         ${scheduleJoins}
         WHERE j.customer_id=$3 AND cc.job_visible($1,$2,$3,j.requested_by)
-          AND s.display_number=$4`,
+          AND s.display_number=$4 AND s.deleted_at IS NULL`,
       [
         session.identity.id,
         session.identity.permissionVersion,
@@ -290,7 +290,7 @@ export class JobScheduleReads {
         JOIN cc.jobs j ON j.job_id=s.job_id
         ${scheduleJoins}
         WHERE j.customer_id=$3 AND cc.job_visible($1,$2,$3,j.requested_by)
-          AND s.schedule_id=$4`,
+          AND s.schedule_id=$4 AND s.deleted_at IS NULL`,
       [
         session.identity.id,
         session.identity.permissionVersion,
@@ -313,9 +313,9 @@ export class JobScheduleReads {
     const rows = await this.rows(
       `SELECT ${scheduleFields}
         FROM cc.jobs j
-        LEFT JOIN cc.job_schedules s ON s.job_id=j.job_id
+        LEFT JOIN cc.job_schedules s ON s.job_id=j.job_id AND s.deleted_at IS NULL
         ${scheduleJoins}
-        WHERE j.customer_id=$3 AND j.display_id=$4
+        WHERE j.customer_id=$3 AND j.display_id=$4 AND j.deleted_at IS NULL
           AND cc.job_visible($1,$2,$3,j.requested_by)`,
       [
         session.identity.id,
@@ -359,7 +359,7 @@ export class JobScheduleReads {
         FROM cc.job_schedules s
         JOIN cc.jobs j ON j.job_id=s.job_id
         ${scheduleJoins}
-        WHERE ${where.join(' AND ')}`,
+        WHERE ${where.join(' AND ')} AND s.deleted_at IS NULL`,
       values,
     );
     const observed = this.now();

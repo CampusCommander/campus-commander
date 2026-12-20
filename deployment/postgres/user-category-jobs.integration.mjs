@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { clearJobs } from './job-cleanup.mjs';
 
 /**
  * K16: the retained checks of the user category job suite. The job failure vocabulary holds the
@@ -354,9 +355,9 @@ export async function qualifyUserCategoryJobs({ runtime, migrator, issuer }) {
     );
   } finally {
     if (jobIds.length)
-      await migrator
-        .query('DELETE FROM cc.jobs WHERE job_id=ANY($1::uuid[])', [jobIds])
-        .catch(() => undefined);
+      await clearJobs(migrator, 'job_id=ANY($1::uuid[])', [jobIds]).catch(
+        () => undefined,
+      );
     if (userIds.length)
       await migrator
         .query(

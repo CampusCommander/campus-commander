@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { securityEventSchema } from '@campus/application-contracts';
 import { nextRunOfSchedule } from '../../libs/application-contracts/src/lib/job-schedule-rule.ts';
 import { clearAccessRows } from './access-cleanup.mjs';
+import { clearJobs } from './job-cleanup.mjs';
 
 /** The workspace root, for the production read service and the rule module. */
 const workspace = resolve(import.meta.dirname, '../..');
@@ -346,7 +347,7 @@ export async function qualifyJobSchedules({
   const scheduleCount = async (jobId) =>
     (
       await adminRow(
-        'SELECT count(*)::int AS count FROM cc.job_schedules WHERE job_id=$1',
+        'SELECT count(*)::int AS count FROM cc.job_schedules WHERE job_id=$1 AND deleted_at IS NULL',
         [jobId],
       )
     ).count;
@@ -396,9 +397,7 @@ export async function qualifyJobSchedules({
       [customerId],
     ).catch(() => undefined);
     for (const jobId of jobs.splice(0))
-      await admin('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]).catch(
-        () => undefined,
-      );
+      await clearJobs(admin, 'job_id=$1', [jobId]).catch(() => undefined);
   }
 
   try {
@@ -897,7 +896,7 @@ export async function qualifyJobSchedules({
         assert.equal(withSkip.lastSkip.reason, 'overlap');
         assert.equal(withSkip.lastSkip.dueAt, '2026-12-13T14:30:00+00:00');
 
-        // Delete removes the row and its skips; the executions stay.
+        // Delete stamps the row; the skips stay and the executions stay.
         const executionId = randomUUID();
         await admin(
           `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,status,folder_path,started_at,finished_at,success_count,failure_count)
@@ -908,6 +907,32 @@ export async function qualifyJobSchedules({
         assert.equal(removed.schedule, null);
         assert.equal(removed.deletedScheduleId, changed.schedule.scheduleId);
         assert.equal(await scheduleCount(job.jobId), 0);
+        const stamped = await adminRow(
+          'SELECT deleted_at,deleted_by FROM cc.job_schedules WHERE schedule_id=$1',
+          [changed.schedule.scheduleId],
+        );
+        assert.ok(stamped?.deleted_at instanceof Date);
+        assert.equal(stamped?.deleted_by, requester);
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT count(*)::int AS count FROM cc.job_schedules WHERE job_id=$1',
+              [job.jobId],
+            )
+          ).count,
+          1,
+          'the deleted schedule keeps its row',
+        );
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT count(*)::int AS count FROM cc.job_schedule_skips WHERE schedule_id=$1',
+              [changed.schedule.scheduleId],
+            )
+          ).count,
+          1,
+          'the skips stay with the stamped schedule',
+        );
         assert.equal(
           (
             await adminRow(
@@ -984,7 +1009,14 @@ export async function qualifyJobSchedules({
         });
         await call(
           'SELECT cc.finalize_job_execution($1,$2,$3,$4,$5,$6) AS result',
-          [customerId, started.executionId, 'completed', 1, 0, null],
+          [
+            customerId,
+            started.executionId,
+            'failed',
+            0,
+            0,
+            'permission-changed',
+          ],
         );
         const next = await create(creator, job);
         assert.notEqual(next.schedule.scheduleId, scheduleId);
@@ -998,17 +1030,32 @@ export async function qualifyJobSchedules({
         const oldRun = await executionSubject(started.executionId);
         assert.equal(oldRun.trigger, 'schedule');
         assert.equal(oldRun.run_subject, creator);
-        const seeded = await call(
-          'SELECT cc.ensure_system_schedules(NULL) AS result',
+      },
+    );
+
+    await check(
+      'C7 S4b: a system schedule delete is refused and its row stays live',
+      async () => {
+        const systemCreator = await principal('c7-schedule-system-creator', [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:write',
+          'jobs:manage',
+        ]);
+        const job = await makeJob({ requestedBy: requester });
+        const created = await create(systemCreator, job);
+        await admin(
+          'UPDATE cc.job_schedules SET system=true WHERE schedule_id=$1',
+          [created.schedule.scheduleId],
         );
-        for (const entry of seeded.created) jobs.push(entry.jobId);
-        const deviceEntry = seeded.created.find(
-          (entry) => entry.type === 'deviceFullSync',
+        await rejectDetail(remove(systemCreator, job), 'schedule-protected');
+        const row = await adminRow(
+          'SELECT system,deleted_at,deleted_by FROM cc.job_schedules WHERE schedule_id=$1',
+          [created.schedule.scheduleId],
         );
-        await rejectDetail(
-          remove(platformAdmin, { displayId: deviceEntry.displayId }),
-          'schedule-protected',
-        );
+        assert.equal(row.system, true);
+        assert.equal(row.deleted_at, null);
+        assert.equal(row.deleted_by, null);
       },
     );
 
@@ -2486,7 +2533,7 @@ export async function qualifyJobSchedules({
         assert.equal(
           (
             await adminRow(
-              'SELECT count(*)::int AS count FROM cc.job_schedules WHERE job_id=$1',
+              'SELECT count(*)::int AS count FROM cc.job_schedules WHERE job_id=$1 AND deleted_at IS NULL',
               [job.jobId],
             )
           ).count,
@@ -3591,9 +3638,9 @@ export async function qualifyJobSchedules({
         } finally {
           releasePut?.();
           await Promise.allSettled([firstPromise, secondPromise]);
-          await admin('DELETE FROM cc.jobs WHERE requested_by=$1', [
-            actor,
-          ]).catch(() => undefined);
+          await clearJobs(admin, 'requested_by=$1', [actor]).catch(
+            () => undefined,
+          );
           for (const device of devices) {
             await admin(
               'DELETE FROM cc.devices WHERE customer_id=$1 AND device_id=$2',

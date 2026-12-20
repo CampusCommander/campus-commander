@@ -9,6 +9,7 @@ import pg from 'pg';
 import 'reflect-metadata';
 import { migrate } from './index.mjs';
 import { clearAccessRows } from './access-cleanup.mjs';
+import { clearJobs } from './job-cleanup.mjs';
 
 // The suite drives the real session continuation, the real version reader, and the real user sync
 // request over the restricted runtime role. The API sources use Nest decorators, so this suite
@@ -645,9 +646,9 @@ export async function qualifySessionContinuation({
     // dropped below, so a failed delete cannot leak a row into the qualification database.
     try {
       if (jobs.length)
-        await sql('DELETE FROM cc.jobs WHERE job_id=ANY($1::uuid[])', [
-          jobs,
-        ]).catch(() => undefined);
+        await clearJobs(sql, 'job_id=ANY($1::uuid[])', [jobs]).catch(
+          () => undefined,
+        );
       await sql('DELETE FROM cc.user_sync_state WHERE customer_id=$1', [
         customer,
       ]).catch(() => undefined);

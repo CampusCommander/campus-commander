@@ -9,6 +9,7 @@ import pg from 'pg';
 import 'reflect-metadata';
 import { migrate } from './index.mjs';
 import { clearAccessRows } from './access-cleanup.mjs';
+import { clearJobs } from './job-cleanup.mjs';
 
 // The suite drives the real export service, the real gated read, and the real SQL functions. The API
 // sources use Nest decorators, so this suite loads them the way read-scope-switch.integration.mjs
@@ -1357,9 +1358,7 @@ export async function qualifyExportScope({
   } finally {
     // The targets and the detail rows follow their job through ON DELETE CASCADE.
     for (const job of jobs)
-      await sql('DELETE FROM cc.jobs WHERE job_id=$1', [job]).catch(
-        () => undefined,
-      );
+      await clearJobs(sql, 'job_id=$1', [job]).catch(() => undefined);
     await clearAccessRows(
       sql,
       { principals, roles, collections, assignments },

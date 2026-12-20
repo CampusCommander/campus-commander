@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { transformSync } from 'esbuild';
 import 'reflect-metadata';
+import { clearJobs } from './job-cleanup.mjs';
 
 // The controller and its Nest services carry decorators, and Node's type-stripping loader refuses
 // decorator syntax. Transform only the TypeScript modules that use decorators. Every other module
@@ -335,7 +336,7 @@ export async function qualifyDeviceUpdates({
     return id;
   };
   const removePrincipal = async (id) => {
-    await migrator.query('DELETE FROM cc.jobs WHERE requested_by=$1', [id]);
+    await clearJobs(migrator, 'requested_by=$1', [id]);
     await migrator.query(
       'DELETE FROM cc.application_grants WHERE principal_id=$1',
       [id],
@@ -355,7 +356,7 @@ export async function qualifyDeviceUpdates({
   });
   const recordingStorage = () => ({ stored: [], storage: {} });
   const cleanup = async () => {
-    await migrator.query('DELETE FROM cc.jobs WHERE requested_by=$1', [actor]);
+    await clearJobs(migrator, 'requested_by=$1', [actor]);
     await migrator.query(
       'DELETE FROM cc.application_grants WHERE principal_id=$1',
       [actor],

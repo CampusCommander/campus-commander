@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { clearJobs } from './job-cleanup.mjs';
 
 /**
  * Slice 8a PostgreSQL checks: the `userSchemaChange` type row, the admission filter, the cache
@@ -199,9 +200,7 @@ export async function qualifyUserWriteJobs({
         'DELETE FROM cc.job_publications WHERE job_id=ANY($1::uuid[])',
         [ownJobs],
       );
-      await admin('DELETE FROM cc.jobs WHERE job_id=ANY($1::uuid[])', [
-        ownJobs,
-      ]);
+      await clearJobs(admin, 'job_id=ANY($1::uuid[])', [ownJobs]);
     }
     jobIds.length = 0;
     if (schemaIds.length > 0)

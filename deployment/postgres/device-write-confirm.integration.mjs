@@ -4,6 +4,7 @@ import { chmod, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { clearJobs } from './job-cleanup.mjs';
 
 // The B9c checks of design section 3 and section 4.1: the production confirmation classes write a
 // new-model job in one transaction and start its generic execution workflow. Every check runs
@@ -246,7 +247,7 @@ export async function qualifyDeviceWriteConfirm({
       ),
     );
   const cleanup = async () => {
-    await migrator.query('DELETE FROM cc.jobs WHERE requested_by=$1', [actor]);
+    await clearJobs(migrator, 'requested_by=$1', [actor]);
     await migrator.query(
       'DELETE FROM cc.job_settings_revisions WHERE actor_id=$1',
       [actor],

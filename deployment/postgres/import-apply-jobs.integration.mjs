@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { clearJobs } from './job-cleanup.mjs';
 
 /**
  * The import apply family of design section 14 slice 9c (sections 4.6, 5.3, 5.5, 5.6, 6.2, 7.2 row
@@ -748,7 +749,7 @@ export async function qualifyImportApplyJobs({
   );
 
   await check(
-    'G20 deleting the CHG row cascades the plan back to open at revision 1',
+    'G20 abandoning the CHG row stamps the plan row and it reads open at revision 1',
     async () => {
       const imp = await importJob();
       const applyJob = await createJob(
@@ -766,12 +767,20 @@ export async function qualifyImportApplyJobs({
         applyJob.jobId,
       );
       assert.equal(written.outcome, 'executed');
-      await admin('DELETE FROM cc.jobs WHERE job_id=$1', [applyJob.jobId]);
+      const abandoned = await call(
+        'SELECT cc.abandon_job($1::uuid,$2::integer,$3::text,$4::uuid) AS result',
+        [actor.id, actor.version, customer, applyJob.jobId],
+      );
+      assert.deepEqual(abandoned, { outcome: 'abandoned' });
       const row = await adminRow(
-        'SELECT 1 AS present FROM cc.import_plans WHERE job_id=$1',
+        'SELECT revision,state,apply_job_id,deleted_at,deleted_by FROM cc.import_plans WHERE job_id=$1',
         [imp.jobId],
       );
-      assert.equal(row, undefined);
+      assert.equal(row?.revision, 2);
+      assert.equal(row?.state, 'executed');
+      assert.equal(row?.apply_job_id, applyJob.jobId);
+      assert.ok(row?.deleted_at instanceof Date);
+      assert.equal(row?.deleted_by, actor.id);
       const reopened = await lock(actor, imp.jobId, imp.executionId, 1, []);
       assert.equal(reopened.outcome, 'locked');
       assert.equal(reopened.plan.revision, 1);
@@ -1277,7 +1286,7 @@ export async function qualifyImportApplyJobs({
     },
   );
 
-  await admin('DELETE FROM cc.jobs WHERE job_id=ANY($1::uuid[])', [jobs]).catch(
+  await clearJobs(admin, 'job_id=ANY($1::uuid[])', [jobs]).catch(
     () => undefined,
   );
   await admin(

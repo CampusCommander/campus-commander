@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { clearJobs } from './job-cleanup.mjs';
 
 // The retained device write checks of card B9a: the write slot covers only the user kinds, and a
 // running device job takes no write slot. The old planner confirmation halves of card B9a are gone
@@ -39,9 +40,7 @@ export async function qualifyDeviceWriteSwitch({ runtime, migrator }) {
       results.push(`${name}: FAIL ${error.message}`);
     }
     for (const jobId of jobs.splice(marks.jobs))
-      await migrator
-        .query('DELETE FROM cc.jobs WHERE job_id=$1', [jobId])
-        .catch(() => undefined);
+      await clearJobs(migrator, 'job_id=$1', [jobId]).catch(() => undefined);
     for (const id of principals.splice(marks.principals)) {
       await migrator
         .query(

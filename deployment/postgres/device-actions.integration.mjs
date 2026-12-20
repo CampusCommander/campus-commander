@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { transformSync } from 'esbuild';
 import 'reflect-metadata';
+import { clearJobs } from './job-cleanup.mjs';
 
 // The controllers and their Nest services carry decorators. Transform only those modules, as the
 // step 4 integration check does. Every other module keeps the default loader.
@@ -303,7 +304,7 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
     return id;
   };
   const removePrincipal = async (id) => {
-    await migrator.query('DELETE FROM cc.jobs WHERE requested_by=$1', [id]);
+    await clearJobs(migrator, 'requested_by=$1', [id]);
     await migrator.query(
       'DELETE FROM cc.application_grants WHERE principal_id=$1',
       [id],

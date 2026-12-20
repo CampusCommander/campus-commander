@@ -688,17 +688,19 @@ test('the list route carries schedule.displayId and applies the no-execution rul
   const [count] = statements(db, 'AS matching')[0];
   assert.ok(
     count.includes(
-      'NOT EXISTS(SELECT 1 FROM cc.job_schedules s0 WHERE s0.job_id=j.job_id AND NOT EXISTS(SELECT 1 FROM cc.job_executions e0 WHERE e0.job_id=j.job_id))',
+      'NOT EXISTS(SELECT 1 FROM cc.job_schedules s0 WHERE s0.job_id=j.job_id AND s0.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM cc.job_executions e0 WHERE e0.job_id=j.job_id))',
     ),
   );
   const [paged] = statements(db, 'ORDER BY j.created_at DESC')[0];
   assert.ok(
-    paged.includes('LEFT JOIN cc.job_schedules sch ON sch.job_id=j.job_id'),
+    paged.includes(
+      'LEFT JOIN cc.job_schedules sch ON sch.job_id=j.job_id AND sch.deleted_at IS NULL',
+    ),
   );
   assert.ok(paged.includes('AS schedule_display_id'));
   assert.ok(
     paged.includes(
-      'NOT EXISTS(SELECT 1 FROM cc.job_schedules s0 WHERE s0.job_id=j.job_id AND NOT EXISTS(SELECT 1 FROM cc.job_executions e0 WHERE e0.job_id=j.job_id))',
+      'NOT EXISTS(SELECT 1 FROM cc.job_schedules s0 WHERE s0.job_id=j.job_id AND s0.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM cc.job_executions e0 WHERE e0.job_id=j.job_id))',
     ),
   );
 });

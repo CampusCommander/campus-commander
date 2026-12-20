@@ -12,6 +12,7 @@ import {
 import { JobStepFrame } from '../../worker/src/job-steps.ts';
 import { createDirectorySyncJobTypes } from '../../worker/src/directory-sync-job-types.ts';
 import { clearAccessRows } from './access-cleanup.mjs';
+import { clearJobs } from './job-cleanup.mjs';
 
 /**
  * Job execution slice 7c1: the `orgUnitSync` job type of migration 048, the multi-action admission
@@ -212,17 +213,7 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
 
   async function clean() {
     for (const jobId of createdJobs.splice(0)) {
-      const executions = `SELECT execution_id FROM cc.job_executions WHERE job_id=$1`;
-      await admin(
-        `DELETE FROM cc.job_execution_batches WHERE execution_id IN (${executions})`,
-        [jobId],
-      );
-      await admin(
-        `DELETE FROM cc.job_execution_steps WHERE execution_id IN (${executions})`,
-        [jobId],
-      );
-      await admin('DELETE FROM cc.job_executions WHERE job_id=$1', [jobId]);
-      await admin('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]);
+      await clearJobs(admin, 'job_id=$1', [jobId]);
     }
     await restoreTree();
     await restoreCategorySnapshot(savedCategorySnapshot);

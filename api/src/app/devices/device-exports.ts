@@ -393,6 +393,7 @@ export class DeviceExports {
           `SELECT display_id, COALESCE(target_count, 0) AS rows
            FROM cc.jobs
            WHERE job_id=$1::uuid AND customer_id=$2 AND requested_by=$3
+             AND deleted_at IS NULL
              AND kind='device-export' AND type='deviceExport'`,
           [jobId, customerId, session.identity.id],
         )

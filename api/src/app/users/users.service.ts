@@ -653,7 +653,7 @@ export class UsersService {
     summary: ValuePreviewSummary,
   ): Promise<boolean> {
     const existing = await this.result(
-      'SELECT 1 AS result FROM cc.jobs WHERE job_id=$1 AND customer_id=$2 AND type=$3',
+      'SELECT 1 AS result FROM cc.jobs WHERE job_id=$1 AND customer_id=$2 AND type=$3 AND deleted_at IS NULL',
       [
         userCategoryJobId(summary.previewId),
         summary.customerId,
@@ -697,7 +697,7 @@ export class UsersService {
   ): Promise<{ jobId: string; displayId: string } | null> {
     const value = await this.result(
       `SELECT jsonb_build_object('jobId',j.job_id,'displayId',j.display_id) AS result
-        FROM cc.jobs j WHERE j.job_id=$1 AND j.customer_id=$2 AND j.type=$3`,
+        FROM cc.jobs j WHERE j.job_id=$1 AND j.customer_id=$2 AND j.type=$3 AND j.deleted_at IS NULL`,
       [jobId, customerId, 'userAttributeUpdate'],
     );
     const parsed = z
@@ -1951,7 +1951,7 @@ export class UsersService {
     if (expired === true) {
       const jobId = userCategoryJobId(summary.planId);
       const existing = await this.result(
-        'SELECT 1 AS result FROM cc.jobs WHERE job_id=$1 AND customer_id=$2 AND type=$3',
+        'SELECT 1 AS result FROM cc.jobs WHERE job_id=$1 AND customer_id=$2 AND type=$3 AND deleted_at IS NULL',
         [jobId, summary.customerId, 'userSchemaChange'],
       );
       if (existing === undefined)
@@ -1986,7 +1986,7 @@ export class UsersService {
   ): Promise<{ jobId: string; displayId: string } | null> {
     const value = await this.result(
       `SELECT jsonb_build_object('jobId',j.job_id,'displayId',j.display_id) AS result
-        FROM cc.jobs j WHERE j.job_id=$1 AND j.customer_id=$2 AND j.type=$3`,
+        FROM cc.jobs j WHERE j.job_id=$1 AND j.customer_id=$2 AND j.type=$3 AND j.deleted_at IS NULL`,
       [jobId, customerId, 'userSchemaChange'],
     );
     const parsed = z

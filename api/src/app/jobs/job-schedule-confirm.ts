@@ -109,6 +109,7 @@ export async function committedPreviewConfirmationJobId(
     await client.query(
       `SELECT job_id FROM cc.jobs
        WHERE job_id = ANY($1::uuid[]) AND customer_id=$2 AND requested_by=$3
+         AND deleted_at IS NULL
          AND kind IN ('device-update','device-command','device-status')`,
       [candidates, customerId, actorId],
     )
@@ -127,6 +128,7 @@ export async function committedExportConfirmationJobId(
     await client.query(
       `SELECT job_id FROM cc.jobs
        WHERE job_id = ANY($1::uuid[]) AND customer_id=$2 AND requested_by=$3
+         AND deleted_at IS NULL
          AND kind='device-export' AND type='deviceExport'`,
       [candidates, customerId, actorId],
     )

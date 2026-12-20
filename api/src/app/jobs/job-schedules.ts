@@ -343,7 +343,7 @@ export class JobSchedulesService implements OnApplicationBootstrap {
   ): Promise<string | null> {
     const rows = (
       await client.query(
-        'SELECT type FROM cc.jobs WHERE customer_id = $1 AND display_id = $2',
+        'SELECT type FROM cc.jobs WHERE customer_id = $1 AND display_id = $2 AND deleted_at IS NULL',
         [customerId, displayId],
       )
     ).rows;

@@ -14,6 +14,7 @@ import { FULL_ACCESS } from '../../api/src/app/entity-kit/entity-scope.ts';
 import { entityFeed } from '../../api/src/app/entity-kit/entity-stream.ts';
 import { JobStepFrame } from '../../worker/src/job-steps.ts';
 import { createSyncJobTypes } from '../../worker/src/sync-job-types.ts';
+import { clearJobs } from './job-cleanup.mjs';
 
 /**
  * Job execution slice 7a: the completion reason of the two sync types through the real producer.
@@ -75,21 +76,9 @@ export async function qualifyJobSyncStream({ runtime, migrator, issuer }) {
   const root = await mkdtemp(join(tmpdir(), 'cc-sync-stream-'));
 
   async function clean() {
-    const jobs = createdJobs.splice(0);
-    for (const jobId of jobs) {
-      const executions = `SELECT execution_id FROM cc.job_executions WHERE job_id=$1`;
-      await admin(
-        `DELETE FROM cc.job_execution_batches WHERE execution_id IN (${executions})`,
-        [jobId],
-      );
-      await admin(
-        `DELETE FROM cc.job_execution_steps WHERE execution_id IN (${executions})`,
-        [jobId],
-      );
-      await admin('DELETE FROM cc.job_executions WHERE job_id=$1', [jobId]);
+    for (const jobId of createdJobs.splice(0)) {
+      await clearJobs(admin, 'job_id=$1', [jobId]);
     }
-    for (const jobId of jobs)
-      await admin('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]);
     await admin('DELETE FROM cc.devices WHERE device_id=ANY($1::text[])', [
       deviceIds.splice(0),
     ]);

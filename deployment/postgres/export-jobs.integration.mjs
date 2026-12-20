@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { clearJobs } from './job-cleanup.mjs';
 
 /**
  * The export job family of design section 14 slice 9a (sections 4.1, 5.1, 5.6, 5.7, 7.2, and 10).
@@ -426,7 +427,16 @@ export async function qualifyExportJobs({
       assert.deepEqual(await abandon(actor, created.jobId), {
         outcome: 'abandoned',
       });
-      assert.equal(await header(created.jobId), undefined);
+      const abandonedRow = (
+        await admin(
+          'SELECT deleted_at,deleted_by,status FROM cc.jobs WHERE job_id=$1',
+          [created.jobId],
+        )
+      )[0];
+      assert.ok(abandonedRow?.deleted_at instanceof Date);
+      assert.equal(abandonedRow?.deleted_by, actor.id);
+      assert.equal(abandonedRow?.status, 'accepted');
+      assert.equal((await header(created.jobId)).status, 'accepted');
       assert.equal(
         (
           await admin(
@@ -435,7 +445,7 @@ export async function qualifyExportJobs({
           )
         )[0].n,
         0,
-        'the publication leaves with the row',
+        'the publication drains from the stamped row',
       );
       assert.deepEqual(await abandon(actor, created.jobId), {
         outcome: 'missing',
@@ -830,7 +840,7 @@ export async function qualifyExportJobs({
 
   // The fixture cleanup. The fresh database of the lane is disposable, and the rows of this module
   // leave with their customer rows at the end of the run.
-  await admin('DELETE FROM cc.jobs WHERE job_id=ANY($1::uuid[])', [jobs]).catch(
+  await clearJobs(admin, 'job_id=ANY($1::uuid[])', [jobs]).catch(
     () => undefined,
   );
   // Audit card 3: security events stay, and so do the principals they name (eng-lead ruling

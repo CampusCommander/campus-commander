@@ -21,6 +21,7 @@ import {
 import 'reflect-metadata';
 import { migrate } from './index.mjs';
 import { clearAccessRows } from './access-cleanup.mjs';
+import { clearJobs } from './job-cleanup.mjs';
 
 // The suite drives the real services and the real query builders. The API sources use Nest
 // decorators, so this suite loads them the way entity-read-scope.integration.mjs does.
@@ -888,7 +889,7 @@ export async function qualifyReadScopeSwitch({
               ],
             );
             assert.ok(started, 'The full sync start answers a job.');
-            await sql('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]);
+            await clearJobs(sql, 'job_id=$1', [jobId]);
           }
         }
       },
@@ -1860,9 +1861,7 @@ export async function qualifyReadScopeSwitch({
     );
   } finally {
     for (const job of jobs)
-      await sql('DELETE FROM cc.jobs WHERE job_id=$1', [job]).catch(
-        () => undefined,
-      );
+      await clearJobs(sql, 'job_id=$1', [job]).catch(() => undefined);
     await clearAccessRows(
       sql,
       { principals, roles, collections, assignments },

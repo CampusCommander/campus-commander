@@ -15,6 +15,7 @@ import {
   jobOperationIdSchema,
   jobOperationSchema,
 } from '@campus/application-contracts';
+import { clearJobs } from './job-cleanup.mjs';
 
 /**
  * The item load of a new-model job (job execution design sections 9, 10, and 14 slice 10b, rule
@@ -417,9 +418,7 @@ export async function qualifyJobExecutionDetail({
 
   async function clean() {
     for (const jobId of jobs.splice(0))
-      await admin('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]).catch(
-        () => undefined,
-      );
+      await clearJobs(admin, 'job_id=$1', [jobId]).catch(() => undefined);
     for (const root of roots.splice(0))
       await rm(root, { recursive: true, force: true }).catch(() => undefined);
   }

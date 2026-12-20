@@ -171,6 +171,7 @@ export async function loadMigrations() {
       '068-platform-actions',
       '069-entity-job-index',
       '070-soft-delete-access',
+      '071-soft-delete-jobs',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),

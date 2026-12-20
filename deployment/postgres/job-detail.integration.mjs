@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { clearJobs } from './job-cleanup.mjs';
 
 // The retained detail cache checks after the batch pipeline left. The old pipeline loaders and
 // their reads are gone with the pipeline; the detail cache tables, the expiry pass, the delete
@@ -57,9 +58,7 @@ export async function qualifyJobDetail({
   );
   const clean = async () => {
     for (const jobId of jobs.splice(0))
-      await admin('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]).catch(
-        () => undefined,
-      );
+      await clearJobs(admin, 'job_id=$1', [jobId]).catch(() => undefined);
   };
   const makeJob = async () => {
     const jobId = randomUUID();
@@ -272,7 +271,7 @@ export async function qualifyJobDetail({
         const jobId = await makeJob();
         await seedDetail(jobId, { lastRead: '1 minute' });
         assert.ok((await rowCount('job_detail_items', jobId)) > 0);
-        await admin('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]);
+        await clearJobs(admin, 'job_id=$1', [jobId]);
         jobs.splice(jobs.indexOf(jobId), 1);
         for (const table of [
           'job_detail_items',
