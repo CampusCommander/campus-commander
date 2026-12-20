@@ -4,6 +4,7 @@ import {
   ACCESS_LIMITS,
   accessRejectionSchema,
 } from '@campus/application-contracts';
+import { clearAccessRows } from './access-cleanup.mjs';
 
 /**
  * S1-B4: the access saves of OU design 7.5, their receipts, their events, and their refusals. Each
@@ -2335,29 +2336,7 @@ export async function qualifyAccessSaves({
       'DELETE FROM cc.access_definition_changes WHERE actor_id=ANY($1::uuid[])',
       [principals],
     );
-    await sql(
-      'DELETE FROM cc.access_scope_paths WHERE principal_id=ANY($1::uuid[])',
-      [principals],
-    );
-    await sql(
-      'DELETE FROM cc.access_assignments WHERE principal_id=ANY($1::uuid[]) OR assignment_id=ANY($2::uuid[])',
-      [principals, assignments],
-    );
-    await sql(
-      'DELETE FROM cc.org_unit_collection_entries WHERE collection_id=ANY($1::uuid[])',
-      [collections],
-    );
-    await sql(
-      'DELETE FROM cc.org_unit_collections WHERE collection_id=ANY($1::uuid[])',
-      [collections],
-    );
-    await sql(
-      'DELETE FROM cc.access_role_actions WHERE role_id=ANY($1::uuid[])',
-      [roles],
-    );
-    await sql('DELETE FROM cc.access_roles WHERE role_id=ANY($1::uuid[])', [
-      roles,
-    ]);
+    await clearAccessRows(sql, { principals, roles, collections, assignments });
     await sql(
       'DELETE FROM cc.application_grants WHERE principal_id=ANY($1::uuid[])',
       [principals],

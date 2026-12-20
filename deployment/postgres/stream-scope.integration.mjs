@@ -25,6 +25,7 @@ import 'reflect-metadata';
 import { createClient } from 'redis';
 import { entityEventsChannel } from '@campus/application-contracts';
 import { redisImage } from '../redis/runtime.mjs';
+import { clearAccessRows } from './access-cleanup.mjs';
 
 // The production Nest classes read decorator metadata, so this suite loads the API sources the way
 // read-scope-switch.integration.mjs does.
@@ -687,35 +688,7 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
 
   /** Remove the rows that one fixture run or seed added, in the order of their references. */
   const removeRows = async (state) => {
-    if (state.assignments.length || state.principals.length)
-      await sql(
-        'DELETE FROM cc.access_scope_paths WHERE assignment_id=ANY($1::uuid[]) OR principal_id=ANY($2::uuid[])',
-        [state.assignments, state.principals],
-      ).catch(() => undefined);
-    if (state.assignments.length)
-      await sql(
-        'DELETE FROM cc.access_assignments WHERE assignment_id=ANY($1::uuid[])',
-        [state.assignments],
-      ).catch(() => undefined);
-    if (state.collections.length)
-      await sql(
-        'DELETE FROM cc.org_unit_collection_entries WHERE collection_id=ANY($1::uuid[])',
-        [state.collections],
-      ).catch(() => undefined);
-    if (state.collections.length)
-      await sql(
-        'DELETE FROM cc.org_unit_collections WHERE collection_id=ANY($1::uuid[])',
-        [state.collections],
-      ).catch(() => undefined);
-    if (state.roles.length) {
-      await sql(
-        'DELETE FROM cc.access_role_actions WHERE role_id=ANY($1::uuid[])',
-        [state.roles],
-      ).catch(() => undefined);
-      await sql('DELETE FROM cc.access_roles WHERE role_id=ANY($1::uuid[])', [
-        state.roles,
-      ]).catch(() => undefined);
-    }
+    await clearAccessRows(sql, state, { ignoreErrors: true });
     if (state.principals.length) {
       await sql(
         'DELETE FROM cc.application_access_changes WHERE principal_id=ANY($1::uuid[])',

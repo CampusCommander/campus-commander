@@ -5,6 +5,7 @@ import {
   assetActionIncludes,
   wholeDomainActions,
 } from '@campus/application-contracts';
+import { clearAccessRows } from './access-cleanup.mjs';
 
 /**
  * S1-B1 (design section 4 row): the hierarchy, the access definitions, the effective scope, the
@@ -534,12 +535,7 @@ export async function qualifyAccessScope({
           ).rows[0].count,
           1,
         );
-        await sql('DELETE FROM cc.access_scope_paths WHERE assignment_id=$1', [
-          firstAssignment,
-        ]);
-        await sql('DELETE FROM cc.access_assignments WHERE assignment_id=$1', [
-          firstAssignment,
-        ]);
+        await clearAccessRows(sql, { assignments: [firstAssignment] });
         await recompute([actor]);
         const kept = await scopePaths(actor, 'devices:read');
         assert.deepEqual(
@@ -1937,29 +1933,7 @@ export async function qualifyAccessScope({
     );
   } finally {
     // The checks delete the rows they add and restore the rows they change.
-    await sql(
-      'DELETE FROM cc.access_scope_paths WHERE principal_id=ANY($1::uuid[])',
-      [principals],
-    );
-    await sql(
-      'DELETE FROM cc.access_assignments WHERE principal_id=ANY($1::uuid[])',
-      [principals],
-    );
-    await sql(
-      'DELETE FROM cc.org_unit_collection_entries WHERE collection_id=ANY($1::uuid[])',
-      [collections],
-    );
-    await sql(
-      'DELETE FROM cc.org_unit_collections WHERE collection_id=ANY($1::uuid[])',
-      [collections],
-    );
-    await sql(
-      'DELETE FROM cc.access_role_actions WHERE role_id=ANY($1::uuid[])',
-      [roles],
-    );
-    await sql('DELETE FROM cc.access_roles WHERE role_id=ANY($1::uuid[])', [
-      roles,
-    ]);
+    await clearAccessRows(sql, { principals, roles, collections });
     await sql(
       'DELETE FROM cc.application_grants WHERE principal_id=ANY($1::uuid[])',
       [principals],

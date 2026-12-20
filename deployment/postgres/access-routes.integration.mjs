@@ -6,6 +6,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { transformSync } from 'esbuild';
 import 'reflect-metadata';
+import { clearAccessRows } from './access-cleanup.mjs';
 
 /**
  * S1-B5: the access routes of S1 design 3.8 and 3.10 read and write through PostgreSQL as the
@@ -1348,29 +1349,7 @@ export async function qualifyAccessRoutes({
     await sql('DELETE FROM cc.devices WHERE device_id=ANY($1::text[])', [
       devices,
     ]);
-    await sql(
-      'DELETE FROM cc.access_scope_paths WHERE principal_id=ANY($1::uuid[]) OR assignment_id=ANY($2::uuid[])',
-      [principals, assignments],
-    );
-    await sql(
-      'DELETE FROM cc.access_assignments WHERE principal_id=ANY($1::uuid[]) OR assignment_id=ANY($2::uuid[])',
-      [principals, assignments],
-    );
-    await sql(
-      'DELETE FROM cc.org_unit_collection_entries WHERE collection_id=ANY($1::uuid[])',
-      [collections],
-    );
-    await sql(
-      'DELETE FROM cc.org_unit_collections WHERE collection_id=ANY($1::uuid[])',
-      [collections],
-    );
-    await sql(
-      'DELETE FROM cc.access_role_actions WHERE role_id=ANY($1::uuid[])',
-      [roles],
-    );
-    await sql('DELETE FROM cc.access_roles WHERE role_id=ANY($1::uuid[])', [
-      roles,
-    ]);
+    await clearAccessRows(sql, { principals, roles, collections, assignments });
     await sql(
       'DELETE FROM cc.application_grants WHERE principal_id=ANY($1::uuid[])',
       [principals],

@@ -11,6 +11,7 @@ import {
 } from '@campus/job-files';
 import { JobStepFrame } from '../../worker/src/job-steps.ts';
 import { createDirectorySyncJobTypes } from '../../worker/src/directory-sync-job-types.ts';
+import { clearAccessRows } from './access-cleanup.mjs';
 
 /**
  * Job execution slice 7c1: the `orgUnitSync` job type of migration 048, the multi-action admission
@@ -232,33 +233,7 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
 
   async function finish() {
     await clean();
-    await admin(
-      'DELETE FROM cc.access_scope_paths WHERE principal_id=ANY($1::uuid[])',
-      [principals],
-    );
-    await admin(
-      'DELETE FROM cc.access_assignments WHERE principal_id=ANY($1::uuid[])',
-      [principals],
-    );
-    if (roles.length)
-      await admin(
-        'DELETE FROM cc.access_role_actions WHERE role_id=ANY($1::uuid[])',
-        [roles],
-      );
-    if (collections.length)
-      await admin(
-        'DELETE FROM cc.org_unit_collection_entries WHERE collection_id=ANY($1::uuid[])',
-        [collections],
-      );
-    if (collections.length)
-      await admin(
-        'DELETE FROM cc.org_unit_collections WHERE collection_id=ANY($1::uuid[])',
-        [collections.splice(0)],
-      );
-    if (roles.length)
-      await admin('DELETE FROM cc.access_roles WHERE role_id=ANY($1::uuid[])', [
-        roles.splice(0),
-      ]);
+    await clearAccessRows(admin, { principals, roles, collections });
     await admin(
       'DELETE FROM cc.application_grants WHERE principal_id=ANY($1::uuid[])',
       [principals],

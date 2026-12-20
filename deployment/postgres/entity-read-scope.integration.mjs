@@ -8,6 +8,7 @@ import { transformSync } from 'esbuild';
 import pg from 'pg';
 import { deviceQuerySchema } from '@campus/application-contracts';
 import 'reflect-metadata';
+import { clearAccessRows } from './access-cleanup.mjs';
 
 // The suite drives the real query builders and the real DatabaseService. The API sources use
 // Nest decorators, so this suite loads them the way device-actions.integration.mjs does.
@@ -462,47 +463,11 @@ export async function qualifyEntityReadScope({
           customer,
         ])
         .catch(() => undefined);
-    if (assignments.length)
-      await migrator
-        .query(
-          'DELETE FROM cc.access_scope_paths WHERE assignment_id=ANY($1::uuid[])',
-          [assignments],
-        )
-        .catch(() => undefined);
-    if (assignments.length)
-      await migrator
-        .query(
-          'DELETE FROM cc.access_assignments WHERE assignment_id=ANY($1::uuid[])',
-          [assignments],
-        )
-        .catch(() => undefined);
-    if (collections.length)
-      await migrator
-        .query(
-          'DELETE FROM cc.org_unit_collection_entries WHERE collection_id=ANY($1::uuid[])',
-          [collections],
-        )
-        .catch(() => undefined);
-    if (collections.length)
-      await migrator
-        .query(
-          'DELETE FROM cc.org_unit_collections WHERE collection_id=ANY($1::uuid[])',
-          [collections],
-        )
-        .catch(() => undefined);
-    if (roles.length)
-      await migrator
-        .query(
-          'DELETE FROM cc.access_role_actions WHERE role_id=ANY($1::uuid[])',
-          [roles],
-        )
-        .catch(() => undefined);
-    if (roles.length)
-      await migrator
-        .query('DELETE FROM cc.access_roles WHERE role_id=ANY($1::uuid[])', [
-          roles,
-        ])
-        .catch(() => undefined);
+    await clearAccessRows(
+      migrator,
+      { principals, roles, collections, assignments },
+      { ignoreErrors: true },
+    );
     if (principals.length) {
       await migrator
         .query(

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { deviceJobTypes } from '../../worker/src/device-job-types.ts';
+import { clearAccessRows } from './access-cleanup.mjs';
 
 /**
  * Job execution slice 6a: migration 044 and the three functions of the device write family
@@ -1235,29 +1236,7 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
   );
 
   // The seeded fixture leaves with the run when this suite created it.
-  await admin(
-    'DELETE FROM cc.access_scope_paths WHERE principal_id=ANY($1::uuid[])',
-    [principals],
-  );
-  await admin(
-    'DELETE FROM cc.access_assignments WHERE principal_id=ANY($1::uuid[])',
-    [principals],
-  );
-  await admin(
-    'DELETE FROM cc.org_unit_collection_entries WHERE collection_id=ANY($1::uuid[])',
-    [collections],
-  );
-  await admin(
-    'DELETE FROM cc.org_unit_collections WHERE collection_id=ANY($1::uuid[])',
-    [collections],
-  );
-  await admin(
-    'DELETE FROM cc.access_role_actions WHERE role_id=ANY($1::uuid[])',
-    [roles],
-  );
-  await admin('DELETE FROM cc.access_roles WHERE role_id=ANY($1::uuid[])', [
-    roles,
-  ]);
+  await clearAccessRows(admin, { principals, roles, collections });
   for (const id of principals)
     await admin('DELETE FROM cc.application_grants WHERE principal_id=$1', [
       id,
