@@ -8,7 +8,7 @@ import { DatabaseService } from '../database/database.service';
 import { JobStart } from '../jobs/job-start';
 import { JobStartModule } from '../jobs/job-start.module';
 import { AuditReportsController } from './audit-reports.controller';
-import { AuditReportsService, reportFiles } from './audit-reports';
+import { AuditReportsService } from './audit-reports';
 import { AuditRecordsController } from './audit-records.controller';
 import { AuditRecordsService } from './audit-records';
 

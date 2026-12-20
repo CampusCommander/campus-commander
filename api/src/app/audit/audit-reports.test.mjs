@@ -78,7 +78,9 @@ const launchOf = (answer = { jobId: JOB_ID, displayId: DISPLAY_ID, kestraExecuti
 
 const filesOf = ({ exists = true, size = 17, readError = null } = {}) => {
   const calls = [];
-  const stream = (async function* () {})();
+  const stream = (async function* () {
+    yield Buffer.from('report');
+  })();
   return {
     calls,
     stream,
