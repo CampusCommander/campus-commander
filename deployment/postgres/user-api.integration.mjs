@@ -412,7 +412,7 @@ export async function qualifyUserApi({
         const stored = async () =>
           (
             await adminRow(
-              'SELECT array_agg(schema_name ORDER BY schema_name) AS names FROM cc.user_attribute_categories WHERE customer_id=$1',
+              'SELECT array_agg(schema_name ORDER BY schema_name) AS names FROM cc.user_attribute_categories WHERE customer_id=$1 AND removed_at IS NULL',
               [customer],
             )
           ).names;
@@ -495,6 +495,170 @@ export async function qualifyUserApi({
         'connection-changed',
       );
     });
+
+    // C8: Audit card 8, the soft delete of user attribute categories.
+    await check(
+      'C8 CA1: a category that a listing omits keeps its row with removed_at, and the category read skips it',
+      async () => {
+        const alpha = {
+          schemaId: 'c8-alpha',
+          schemaName: 'C8Alpha',
+          displayName: 'C8 Alpha',
+          etag: '"a1"',
+          fields: [field('AlphaField', 'STRING')],
+        };
+        const beta = {
+          schemaId: 'c8-beta',
+          schemaName: 'C8Beta',
+          displayName: 'C8 Beta',
+          etag: '"b1"',
+          fields: [field('BetaField', 'STRING')],
+        };
+        const first = await result(
+          'SELECT cc.replace_user_attribute_categories($1,$2,$3,$4,$5) AS result',
+          [reader, 1, customer, JSON.stringify([alpha, beta]), '2026-03-01T00:00:00Z'],
+        );
+        assert.deepEqual(
+          first.categories.map((category) => category.schemaId).sort(),
+          ['c8-alpha', 'c8-beta'],
+        );
+        const after = await result(
+          'SELECT cc.replace_user_attribute_categories($1,$2,$3,$4,$5) AS result',
+          [reader, 1, customer, JSON.stringify([alpha]), '2026-03-01T01:00:00Z'],
+        );
+        assert.deepEqual(
+          after.categories.map((category) => category.schemaId),
+          ['c8-alpha'],
+          'the category read skips the omitted category',
+        );
+        assert.equal(after.limits.categories, 1);
+        const rows = await adminRow(
+          `SELECT (SELECT removed_at IS NOT NULL FROM cc.user_attribute_categories
+              WHERE customer_id=$1 AND schema_id='c8-beta') AS beta_stamped,
+            (SELECT removed_at IS NULL FROM cc.user_attribute_categories
+              WHERE customer_id=$1 AND schema_id='c8-alpha') AS alpha_live,
+            (SELECT count(*)::int FROM cc.user_attribute_categories
+              WHERE customer_id=$1) AS total`,
+          [customer],
+        );
+        assert.equal(
+          rows.beta_stamped,
+          true,
+          'the omitted category keeps its row with removed_at',
+        );
+        assert.equal(rows.alpha_live, true);
+        assert.equal(rows.total, 2);
+        const projection = await adminRow(
+          'SELECT cc.user_attribute_categories_projection($1) AS result',
+          [customer],
+        );
+        assert.deepEqual(
+          projection.result.categories.map((category) => category.schemaId),
+          ['c8-alpha'],
+          'the one-argument projection skips the stamped category',
+        );
+        const scoped = await adminRow(
+          "SELECT cc.user_attribute_categories_projection($1,$2,'scoped') AS result",
+          [customer, reader],
+        );
+        assert.deepEqual(
+          scoped.result.categories.map((category) => category.schemaId),
+          ['c8-alpha'],
+          'the scoped projection skips the stamped category',
+        );
+      },
+    );
+
+    await check(
+      'C8 CA2: a category name swap inside one listing succeeds, and a new category takes the name of a stamped category',
+      async () => {
+        const one = {
+          schemaId: 'c8-one',
+          schemaName: 'C8One',
+          displayName: 'C8 One',
+          etag: '"o1"',
+          fields: [field('OneField', 'STRING')],
+        };
+        const two = {
+          schemaId: 'c8-two',
+          schemaName: 'C8Two',
+          displayName: 'C8 Two',
+          etag: '"t1"',
+          fields: [field('TwoField', 'STRING')],
+        };
+        await result(
+          'SELECT cc.replace_user_attribute_categories($1,$2,$3,$4,$5) AS result',
+          [reader, 1, customer, JSON.stringify([one, two]), '2026-03-02T00:00:00Z'],
+        );
+        // The names swap inside one listing: c8-one takes C8Two and c8-two takes C8One.
+        const swapped = [
+          { ...one, schemaName: 'C8Two', displayName: 'C8 Two moved' },
+          { ...two, schemaName: 'C8One', displayName: 'C8 One moved' },
+        ];
+        const answer = await result(
+          'SELECT cc.replace_user_attribute_categories($1,$2,$3,$4,$5) AS result',
+          [reader, 1, customer, JSON.stringify(swapped), '2026-03-02T01:00:00Z'],
+        );
+        assert.deepEqual(
+          answer.categories
+            .map(({ schemaId, schemaName }) => [schemaId, schemaName])
+            .sort(),
+          [
+            ['c8-one', 'C8Two'],
+            ['c8-two', 'C8One'],
+          ],
+        );
+        // Omit c8-two: it is stamped and leaves the live name index.
+        const keptOne = { ...one, schemaName: 'C8Two', displayName: 'C8 Two moved' };
+        await result(
+          'SELECT cc.replace_user_attribute_categories($1,$2,$3,$4,$5) AS result',
+          [reader, 1, customer, JSON.stringify([keptOne]), '2026-03-02T02:00:00Z'],
+        );
+        const stamped = await adminRow(
+          `SELECT schema_name,removed_at IS NOT NULL AS stamped
+            FROM cc.user_attribute_categories
+            WHERE customer_id=$1 AND schema_id='c8-two'`,
+          [customer],
+        );
+        assert.equal(stamped.schema_name, 'C8One');
+        assert.equal(stamped.stamped, true, 'the omitted category keeps its row with removed_at');
+        // A new category takes the name of the stamped category.
+        const three = {
+          schemaId: 'c8-three',
+          schemaName: 'C8One',
+          displayName: 'C8 One replacement',
+          etag: '"r1"',
+          fields: [field('ThreeField', 'STRING')],
+        };
+        const reused = await result(
+          'SELECT cc.replace_user_attribute_categories($1,$2,$3,$4,$5) AS result',
+          [
+            reader,
+            1,
+            customer,
+            JSON.stringify([keptOne, three]),
+            '2026-03-02T03:00:00Z',
+          ],
+        );
+        assert.deepEqual(
+          reused.categories
+            .map(({ schemaId, schemaName }) => [schemaId, schemaName])
+            .sort(),
+          [
+            ['c8-one', 'C8Two'],
+            ['c8-three', 'C8One'],
+          ],
+        );
+        const replacement = await adminRow(
+          `SELECT schema_name,removed_at IS NULL AS live
+            FROM cc.user_attribute_categories
+            WHERE customer_id=$1 AND schema_id='c8-three'`,
+          [customer],
+        );
+        assert.equal(replacement.schema_name, 'C8One');
+        assert.equal(replacement.live, true);
+      },
+    );
 
     await check(
       'K8 the category read refuses a device-only grant',

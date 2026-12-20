@@ -157,8 +157,9 @@ export async function qualifyUserInventory({
           '069-entity-job-index',
           '070-soft-delete-access',
           '071-soft-delete-jobs',
+          '072-soft-delete-entities',
         ]);
-        assert.equal(ids.length, 75);
+        assert.equal(ids.length, 76);
       },
     );
 

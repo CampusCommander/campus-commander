@@ -98,7 +98,8 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
   await admin('UPDATE cc.google_connection SET active=true WHERE singleton');
 
   const savedUnits = await admin(
-    `SELECT org_unit_id,org_unit_path,parent_org_unit_id,name,observed_at::text AS observed_at
+    `SELECT org_unit_id,org_unit_path,parent_org_unit_id,name,observed_at::text AS observed_at,
+        removed_at::text AS removed_at
       FROM cc.org_units WHERE customer_id=$1`,
     [customer],
   );
@@ -127,7 +128,7 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
       )) ?? null,
     categories: await admin(
       `SELECT schema_id,schema_name,display_name,etag,fields::text AS fields,
-          read_at::text AS read_at
+          read_at::text AS read_at,removed_at::text AS removed_at
         FROM cc.user_attribute_categories WHERE customer_id=$1 ORDER BY schema_id`,
       [customer],
     ),
@@ -142,7 +143,7 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
     for (const row of savedUnits)
       await admin(
         `INSERT INTO cc.org_units(customer_id,org_unit_id,org_unit_path,
-          parent_org_unit_id,name,observed_at) VALUES($1,$2,$3,$4,$5,$6::timestamptz)`,
+          parent_org_unit_id,name,observed_at,removed_at) VALUES($1,$2,$3,$4,$5,$6::timestamptz,$7::timestamptz)`,
         [
           customer,
           row.org_unit_id,
@@ -150,6 +151,7 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
           row.parent_org_unit_id,
           row.name,
           row.observed_at,
+          row.removed_at,
         ],
       );
     if (savedHierarchy)
@@ -197,8 +199,8 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
     for (const row of snapshot.categories)
       await admin(
         `INSERT INTO cc.user_attribute_categories(customer_id,schema_id,schema_name,
-          display_name,etag,fields,read_at)
-          VALUES($1,$2,$3,$4,$5,$6::jsonb,$7::timestamptz)`,
+          display_name,etag,fields,read_at,removed_at)
+          VALUES($1,$2,$3,$4,$5,$6::jsonb,$7::timestamptz,$8::timestamptz)`,
         [
           customer,
           row.schema_id,
@@ -207,6 +209,7 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
           row.etag,
           row.fields,
           row.read_at,
+          row.removed_at,
         ],
       );
   }
@@ -436,7 +439,7 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
   const cacheRows = () =>
     admin(
       `SELECT schema_id,schema_name,display_name,etag,fields,read_at
-        FROM cc.user_attribute_categories WHERE customer_id=$1 ORDER BY schema_id`,
+        FROM cc.user_attribute_categories WHERE customer_id=$1 AND removed_at IS NULL ORDER BY schema_id`,
       [customer],
     );
   const cacheState = () =>
@@ -530,6 +533,38 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
               channel,
               message: JSON.parse(message),
             }),
+        },
+      }).map((definition) => [definition.type, definition]),
+    );
+    return new JobStepFrame({ database, store, types });
+  };
+
+  /** Build the real orgUnitSync frame with a fixed listing and a fake database. */
+  const orgUnitFrame = async ({ store, job, actor, listed, database }) => {
+    await store.writeJson(
+      `${job.jobId}/jobConfig.json`,
+      {
+        type: 'orgUnitSync',
+        createdBy: actor,
+        createdOn: new Date().toISOString(),
+        options: {},
+        data: { orgUnits: [] },
+        jobId: job.jobId,
+        customerId: customer,
+        batchSize: job.answer.batchSize,
+        correlationId: job.correlationId,
+      },
+      1_000_000,
+    );
+    const types = new Map(
+      createDirectorySyncJobTypes({
+        database,
+        cipher: { open: () => ({}) },
+        reader: { readOrgUnitTree: async () => listed },
+        categories: { categories: async () => [] },
+        cache: {
+          increment: async () => undefined,
+          publish: async () => undefined,
         },
       }).map((definition) => [definition.type, definition]),
     );
@@ -1942,6 +1977,207 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
         [customer],
       );
       assert.deepEqual(leftovers, [], 'the control fixture rows are gone');
+    },
+  );
+
+  await check(
+    'C8 U1: each worker baseline skips stamped rows and matches its SQL fingerprint',
+    async () => {
+      const manager = await principal('c8-frame-manager');
+      await grant(manager, 'platform-users:manage');
+      const reader = await principal('c8-frame-reader');
+      await grant(reader, 'users:read');
+      // A live publish followed by a publish without the added unit stamps its row.
+      await admin(
+        'SELECT cc.publish_org_units($1,$2,$3::jsonb,$4)',
+        [
+          customer,
+          connection.generation,
+          JSON.stringify([root, child, added]),
+          manager,
+        ],
+      );
+      await admin(
+        'SELECT cc.publish_org_units($1,$2,$3::jsonb,$4)',
+        [customer, connection.generation, JSON.stringify(tree), manager],
+      );
+      const stampedUnit = await adminRow(
+        'SELECT removed_at IS NOT NULL AS stamped FROM cc.org_units WHERE customer_id=$1 AND org_unit_id=$2',
+        [customer, added.orgUnitId],
+      );
+      assert.equal(
+        stampedUnit?.stamped,
+        true,
+        'the omitted unit keeps its row with removed_at',
+      );
+      const kept = category(
+        'u-c8-kept',
+        'SchemaC8Kept',
+        'etag-kept',
+        'KeptField',
+      );
+      const removed = category(
+        'u-c8-removed',
+        'SchemaC8Removed',
+        'etag-removed',
+        'RemovedField',
+      );
+      await storeSet([kept, removed], await dbTime("- interval '10 minutes'"));
+      await storeSet([kept], await dbTime("- interval '9 minutes'"));
+      const stampedCategory = await adminRow(
+        'SELECT removed_at IS NOT NULL AS stamped FROM cc.user_attribute_categories WHERE customer_id=$1 AND schema_id=$2',
+        [customer, 'u-c8-removed'],
+      );
+      assert.equal(
+        stampedCategory?.stamped,
+        true,
+        'the omitted category keeps its row with removed_at',
+      );
+      const unitFingerprint = (
+        await adminRow('SELECT cc.org_unit_tree_fingerprint($1) AS fingerprint', [
+          customer,
+        ])
+      ).fingerprint;
+      const categoryFingerprint = (
+        await adminRow(
+          'SELECT cc.user_attribute_category_fingerprint($1) AS fingerprint',
+          [customer],
+        )
+      ).fingerprint;
+      const rootDir = await mkdtemp(join(tmpdir(), 'cc-c8-frame-'));
+      try {
+        // The SQL apply answers applied true, not baselineChanged, for each live baseline.
+        const unitApplyJob = await start(manager);
+        const unitApplyAnswer = await apply(
+          unitApplyJob.jobId,
+          tree,
+          await dbTime(),
+          customer,
+          unitFingerprint,
+        );
+        assert.equal(
+          unitApplyAnswer.applied,
+          true,
+          'the unit apply with the live baseline answers applied',
+        );
+        assert.notEqual(
+          unitApplyAnswer.baselineChanged,
+          true,
+          'the unit apply with the live baseline does not answer baselineChanged',
+        );
+        const categoryApplyJob = await start(reader, 'userSchemaSync');
+        const categoryApplyAnswer = await applySchema(
+          categoryApplyJob.jobId,
+          [kept],
+          await dbTime(),
+          customer,
+          categoryFingerprint,
+        );
+        assert.equal(
+          categoryApplyAnswer.applied,
+          true,
+          'the category apply with the live baseline answers applied',
+        );
+        assert.notEqual(
+          categoryApplyAnswer.baselineChanged,
+          true,
+          'the category apply with the live baseline does not answer baselineChanged',
+        );
+        const store = await createJobFileStore({ location: rootDir });
+        const unitJob = await start(manager);
+        const unitFrame = await orgUnitFrame({
+          store,
+          job: unitJob,
+          actor: manager,
+          listed: tree,
+          database: frameDatabase(),
+        });
+        const unitSignal = AbortSignal.timeout(30_000);
+        const unitHead = await runUserSchemaHead({
+          frame: unitFrame,
+          job: unitJob,
+          signal: unitSignal,
+        });
+        const unitOutcome = await unitFrame.run(
+          { ...unitHead.request, step: 'updateEntityCacheAggregate' },
+          unitSignal,
+        );
+        assert.equal(unitOutcome.outcome, 'succeeded');
+        const unitEvidence = await store.readJson(
+          batchResultsRoundPath(
+            unitJob.jobId,
+            unitHead.executionId,
+            'updateEntityCacheAggregate',
+            0,
+            2,
+          ),
+          1_000_000,
+        );
+        assert.deepEqual(
+          unitEvidence.success,
+          [],
+          'the unit diff reports no stamped removal',
+        );
+        assert.equal(unitEvidence.baselineFingerprint, unitFingerprint);
+        const unitApply = await adminRow(
+          'SELECT baseline_fingerprint FROM cc.org_unit_sync_applies WHERE job_id=$1',
+          [unitJob.jobId],
+        );
+        assert.equal(
+          unitApply?.baseline_fingerprint,
+          unitFingerprint,
+          'the apply accepted the live SQL fingerprint',
+        );
+
+        const categoryJob = await start(reader, 'userSchemaSync');
+        const publications = { increment: [], publish: [] };
+        const categoryFrame = await userSchemaFrame({
+          store,
+          job: categoryJob,
+          actor: reader,
+          listed: [kept],
+          publications,
+          database: frameDatabase(),
+        });
+        const categorySignal = AbortSignal.timeout(30_000);
+        const categoryHead = await runUserSchemaHead({
+          frame: categoryFrame,
+          job: categoryJob,
+          signal: categorySignal,
+        });
+        const categoryOutcome = await categoryFrame.run(
+          { ...categoryHead.request, step: 'updateEntityCacheAggregate' },
+          categorySignal,
+        );
+        assert.equal(categoryOutcome.outcome, 'succeeded');
+        const categoryEvidence = await store.readJson(
+          batchResultsRoundPath(
+            categoryJob.jobId,
+            categoryHead.executionId,
+            'updateEntityCacheAggregate',
+            0,
+            2,
+          ),
+          1_000_000,
+        );
+        assert.deepEqual(
+          categoryEvidence.success,
+          [],
+          'the category diff reports no stamped removal',
+        );
+        assert.equal(categoryEvidence.baselineFingerprint, categoryFingerprint);
+        const categoryApply = await adminRow(
+          'SELECT baseline_fingerprint FROM cc.user_schema_sync_applies WHERE job_id=$1',
+          [categoryJob.jobId],
+        );
+        assert.equal(
+          categoryApply?.baseline_fingerprint,
+          categoryFingerprint,
+          'the apply accepted the live SQL fingerprint',
+        );
+      } finally {
+        await rm(rootDir, { recursive: true, force: true });
+      }
     },
   );
 
