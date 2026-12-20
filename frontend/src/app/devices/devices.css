@@ -146,6 +146,7 @@
   border: 0;
   background: transparent;
   color: var(--cc-text-primary);
+  font: inherit;
   cursor: pointer;
 }
 .chip-body {
