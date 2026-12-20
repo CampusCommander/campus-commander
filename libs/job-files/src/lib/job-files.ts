@@ -30,14 +30,15 @@ const BATCH_RESULTS_ROUND_FILE =
 const JOB_CONFIG_FILE = 'jobConfig.json';
 const RESULTS_FILE = 'results.json';
 const EXPORT_FILE = 'export.csv';
+const REPORT_FILE = 'report.json';
 const STEP_INDEX_FILE = 'index.json';
 /** The uploaded import source of a job, under the 1 GiB cap (owner answer 1, card 9b ruling 1). */
 const UPLOAD_FILE = 'upload.csv';
 
 /**
  * The step names of design section 7.1, including `selectStale` for the stale selection of an
- * import validation (design 7.2 row `deviceImportValidate`, dated note). One fixed list refuses
- * every other folder name.
+ * import validation (design 7.2 row `deviceImportValidate`, dated note) and `readEntityChanges`
+ * for the change report (audit design section 8). One fixed list refuses every other folder name.
  */
 export const JOB_STEP_NAMES = [
   'split',
@@ -52,6 +53,7 @@ export const JOB_STEP_NAMES = [
   'validateRows',
   'buildExport',
   'aggregateDataset',
+  'readEntityChanges',
   'updateEntityCache',
   'updateEntityCacheAggregate',
   'writeSheet',
@@ -95,6 +97,7 @@ export type JobFileParts =
     }
   | { kind: 'results'; jobId: string; executionId: string }
   | { kind: 'export'; jobId: string; executionId: string }
+  | { kind: 'report'; jobId: string; executionId: string }
   | { kind: 'upload'; jobId: string };
 
 /** The measured bytes of one written file. */
@@ -228,6 +231,11 @@ export function exportPath(jobId: string, executionId: string): string {
   return `${identity(jobId)}/${identity(executionId)}/${EXPORT_FILE}`;
 }
 
+/** `{jobId}/{executionId}/report.json` (change report types only) */
+export function reportPath(jobId: string, executionId: string): string {
+  return `${identity(jobId)}/${identity(executionId)}/${REPORT_FILE}`;
+}
+
 /**
  * `{jobId}/upload.csv`, the uploaded import source of one job (card 9b ruling 1). The route writes
  * it once, before the job starts, and `readSource` reads it.
@@ -272,6 +280,8 @@ export function parseJobFilePath(relative: string): JobFileParts {
       return { kind: 'results', jobId, executionId };
     if (segments[2] === EXPORT_FILE)
       return { kind: 'export', jobId, executionId };
+    if (segments[2] === REPORT_FILE)
+      return { kind: 'report', jobId, executionId };
     throw new JobFilePathError();
   }
   if (segments.length === 4) {

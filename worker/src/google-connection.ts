@@ -26,6 +26,7 @@ import {
 } from './job-steps';
 import { JOB_TYPES, defineJobTypes } from './job-types';
 import { deviceJobTypes } from './device-job-types';
+import { changeReportJobTypes } from './change-report-job-types';
 import { createEntityReader } from './entity-reader';
 import {
   WorkerRedis,
@@ -264,6 +265,9 @@ export class GoogleWorker {
             this.exportDrive(cipher, access, runSignal),
         }),
       );
+      // The change report types of audit design section 8 (card 13). Neither type sets an index
+      // member and neither calls Google: each reads the job files of the write jobs only.
+      defineJobTypes(...changeReportJobTypes());
       // The import validation type of the new model (slice 9b scope item 3). The org unit tree read
       // of the unit check stays the reader call of design section 6, and the Drive read mints the
       // person token from the step credential. The refresh reads per-device states (ruling R6).
