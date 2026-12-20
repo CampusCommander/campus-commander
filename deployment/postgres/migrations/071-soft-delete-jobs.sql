@@ -716,7 +716,7 @@ BEGIN
     RAISE EXCEPTION 'The job schedule claim is invalid.' USING ERRCODE='22023';
   END IF;
   -- The job row locks first, and the customer fence runs before every other read.
-  SELECT * INTO job FROM cc.jobs j WHERE j.job_id=p_job AND j.customer_id=p_customer FOR UPDATE;
+  SELECT * INTO job FROM cc.jobs j WHERE j.job_id=p_job AND j.customer_id=p_customer AND j.deleted_at IS NULL FOR UPDATE;
   IF job.job_id IS NULL THEN
     RETURN jsonb_build_object('run',false,'reason','gone');
   END IF;
@@ -1432,7 +1432,7 @@ BEGIN
   -- Rule G: the global access lock comes first, as every access change takes it, so the checks
   -- below hold to the commit.
   PERFORM pg_advisory_xact_lock(7240173008);
-  SELECT * INTO job FROM cc.jobs j WHERE j.job_id=p_job AND j.customer_id=p_customer FOR UPDATE;
+  SELECT * INTO job FROM cc.jobs j WHERE j.job_id=p_job AND j.customer_id=p_customer AND j.deleted_at IS NULL FOR UPDATE;
   IF job.job_id IS NULL OR job.kind<>'device-import' OR
       job.type IS DISTINCT FROM 'deviceImportValidate' THEN
     RETURN jsonb_build_object('outcome','not-found');
@@ -1533,7 +1533,7 @@ BEGIN
     RAISE EXCEPTION 'The plan write request is invalid.' USING ERRCODE='22023';
   END IF;
   PERFORM pg_advisory_xact_lock(7240173008);
-  SELECT * INTO job FROM cc.jobs j WHERE j.job_id=p_job AND j.customer_id=p_customer FOR UPDATE;
+  SELECT * INTO job FROM cc.jobs j WHERE j.job_id=p_job AND j.customer_id=p_customer AND j.deleted_at IS NULL FOR UPDATE;
   IF job.job_id IS NULL OR job.kind<>'device-import' OR
       job.type IS DISTINCT FROM 'deviceImportValidate' THEN
     RETURN jsonb_build_object('outcome','not-found');
@@ -1558,7 +1558,7 @@ BEGIN
   -- checks and the clock read (review round 1, R6). A writer that holds that row can let the plan
   -- expire while this call waits, so the expiry check below runs after the wait.
   SELECT * INTO apply FROM cc.jobs a WHERE a.job_id=p_apply_job AND a.customer_id=p_customer
-    FOR KEY SHARE;
+    AND a.deleted_at IS NULL FOR KEY SHARE;
   IF apply.job_id IS NULL OR apply.kind<>'device-import-apply' OR
       apply.type IS DISTINCT FROM 'deviceImportApply' OR apply.requested_by<>p_actor THEN
     RAISE EXCEPTION 'The apply job is invalid.' USING ERRCODE='22023';
@@ -1641,7 +1641,7 @@ BEGIN
     RAISE EXCEPTION 'The import read is invalid.' USING ERRCODE='22023';
   END IF;
   SELECT * INTO job FROM cc.jobs j WHERE j.customer_id=p_customer AND j.display_id=p_display_id
-    AND j.kind='device-import' AND j.type='deviceImportValidate';
+    AND j.kind='device-import' AND j.type='deviceImportValidate' AND j.deleted_at IS NULL;
   IF job.job_id IS NULL OR NOT cc.job_visible(p_actor,p_version,p_customer,job.requested_by) THEN
     RETURN NULL;
   END IF;
@@ -1690,7 +1690,7 @@ BEGIN
   -- The early read keeps the built reasons. The header lock follows, and every authority check runs
   -- again after the last lock, before the first write (design section 3 lock order: header, then the
   -- plan row, then the requester and connection rows).
-  SELECT * INTO job FROM cc.jobs j WHERE j.job_id=p_job AND j.customer_id=p_customer;
+  SELECT * INTO job FROM cc.jobs j WHERE j.job_id=p_job AND j.customer_id=p_customer AND j.deleted_at IS NULL;
   IF job.job_id IS NULL OR job.kind<>'device-import' OR job.type<>'deviceImportValidate' OR
       job.requested_by<>p_actor OR
       NOT cc.job_visible(p_actor,p_version,p_customer,job.requested_by) THEN
@@ -1705,7 +1705,7 @@ BEGIN
       GROUP BY g.principal_id HAVING count(DISTINCT g.action)=3) THEN
     RETURN jsonb_build_object('outcome','forbidden');
   END IF;
-  SELECT * INTO job FROM cc.jobs j WHERE j.job_id=p_job AND j.customer_id=p_customer FOR UPDATE;
+  SELECT * INTO job FROM cc.jobs j WHERE j.job_id=p_job AND j.customer_id=p_customer AND j.deleted_at IS NULL FOR UPDATE;
   IF job.job_id IS NULL OR job.kind<>'device-import' OR job.type<>'deviceImportValidate' THEN
     RETURN jsonb_build_object('outcome','not-found');
   END IF;

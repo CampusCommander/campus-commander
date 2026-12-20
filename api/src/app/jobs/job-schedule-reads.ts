@@ -264,7 +264,7 @@ export class JobScheduleReads {
         JOIN cc.jobs j ON j.job_id=s.job_id
         ${scheduleJoins}
         WHERE j.customer_id=$3 AND cc.job_visible($1,$2,$3,j.requested_by)
-          AND s.display_number=$4 AND s.deleted_at IS NULL`,
+          AND j.deleted_at IS NULL AND s.display_number=$4 AND s.deleted_at IS NULL`,
       [
         session.identity.id,
         session.identity.permissionVersion,
@@ -290,7 +290,7 @@ export class JobScheduleReads {
         JOIN cc.jobs j ON j.job_id=s.job_id
         ${scheduleJoins}
         WHERE j.customer_id=$3 AND cc.job_visible($1,$2,$3,j.requested_by)
-          AND s.schedule_id=$4 AND s.deleted_at IS NULL`,
+          AND j.deleted_at IS NULL AND s.schedule_id=$4 AND s.deleted_at IS NULL`,
       [
         session.identity.id,
         session.identity.permissionVersion,
@@ -344,6 +344,7 @@ export class JobScheduleReads {
     ];
     const where = [
       'j.customer_id=$3',
+      'j.deleted_at IS NULL',
       'cc.job_visible($1,$2,$3,j.requested_by)',
     ];
     if (query.system !== undefined) {
