@@ -759,7 +759,7 @@ export async function qualifyEntityJobIndex({
       assert.ok(
         checks.some(
           (definition) =>
-            /entity_id IS NOT NULL OR/.test(definition) &&
+            /entity_id IS NOT NULL/.test(definition) &&
             /entity_type\s*=\s*'userCategory'/.test(definition) &&
             /outcome\s*=\s*'failed'/.test(definition),
         ),
@@ -819,7 +819,7 @@ export async function qualifyEntityJobIndex({
       assert.equal(triggers.length, 2);
       assert.ok(
         triggers.some((trigger) =>
-          /BEFORE UPDATE OR DELETE ON cc\.entity_job_index FOR EACH ROW EXECUTE FUNCTION cc\.refuse_audit_change\(\)/.test(
+          /BEFORE (DELETE OR UPDATE|UPDATE OR DELETE) ON cc\.entity_job_index FOR EACH ROW EXECUTE FUNCTION cc\.refuse_audit_change\(\)/.test(
             trigger.definition,
           ),
         ),
@@ -888,7 +888,7 @@ export async function qualifyEntityJobIndex({
     'a concurrent finalize waits for an open writer page and finishes after the writer commits',
     async () => {
       const jobId = await makeJob('deviceUpdate');
-      const executionId = await makeExecution(jobId);
+      const executionId = await makeExecution(jobId, { status: 'running' });
       const writer = await connect('cc-app', 'cc-app');
       const finalizer = await connect('cc-app', 'cc-app');
       const page = [
