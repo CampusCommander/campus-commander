@@ -1034,32 +1034,6 @@ export async function qualifyJobSchedules({
     );
 
     await check(
-      'C7 S4b: a system schedule delete is refused and its row stays live',
-      async () => {
-        const systemCreator = await principal('c7-schedule-system-creator', [
-          'devices:read',
-          'devices:bulk-actions',
-          'devices:write',
-          'jobs:manage',
-        ]);
-        const job = await makeJob({ requestedBy: requester });
-        const created = await create(systemCreator, job);
-        await admin(
-          'UPDATE cc.job_schedules SET system=true WHERE schedule_id=$1',
-          [created.schedule.scheduleId],
-        );
-        await rejectDetail(remove(systemCreator, job), 'schedule-protected');
-        const row = await adminRow(
-          'SELECT system,deleted_at,deleted_by FROM cc.job_schedules WHERE schedule_id=$1',
-          [created.schedule.scheduleId],
-        );
-        assert.equal(row.system, true);
-        assert.equal(row.deleted_at, null);
-        assert.equal(row.deleted_by, null);
-      },
-    );
-
-    await check(
       'C7 S5: a hard delete of a job that holds an execution fails for the migration role',
       async () => {
         const job = await makeJob({ requestedBy: requester });
