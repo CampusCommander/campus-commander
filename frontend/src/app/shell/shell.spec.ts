@@ -149,6 +149,10 @@ describe('Shell header title', () => {
     expect(headerTitle(await renderAt('/jobs'))).toBe('Jobs');
   });
 
+  it('shows Audit records on the audit records page', async () => {
+    expect(headerTitle(await renderAt('/audit-records'))).toBe('Audit records');
+  });
+
   it('shows Users on the users list', async () => {
     expect(headerTitle(await renderAt('/users'))).toBe('Users');
   });
@@ -251,6 +255,44 @@ describe('Shell navigation', () => {
     const fixture = await renderAt('/account');
     expect(nav(fixture, 'Jobs')).not.toBeNull();
     expect(nav(fixture, 'Devices')).toBeNull();
+  });
+
+  it('shows Jobs to an audit:read platform holder without devices:read', async () => {
+    configure({
+      grants: [{ action: 'audit:read', scope: { kind: 'platform' } }],
+    });
+    const fixture = await renderAt('/account');
+    expect(nav(fixture, 'Jobs')).not.toBeNull();
+    expect(nav(fixture, 'Devices')).toBeNull();
+  });
+
+  it('shows Audit records last to an audit:read platform holder', async () => {
+    configure({
+      grants: [{ action: 'audit:read', scope: { kind: 'platform' } }],
+    });
+    const fixture = await renderAt('/account');
+    const link = nav(fixture, 'Audit records');
+    expect(link?.getAttribute('href')).toBe('/audit-records');
+    expect(
+      link?.querySelector('.material-symbols-outlined')?.textContent?.trim(),
+    ).toBe('policy');
+    const labels = [
+      ...(fixture.nativeElement as HTMLElement).querySelectorAll(
+        'nav a[aria-label]',
+      ),
+    ].map((candidate) => candidate.getAttribute('aria-label'));
+    expect(labels[labels.length - 1]).toBe('Audit records');
+  });
+
+  it('hides Audit records without audit:read', async () => {
+    configure({
+      grants: [
+        { action: 'jobs:read' },
+        { action: 'platform-users:read', scope: { kind: 'platform' } },
+      ],
+    });
+    const fixture = await renderAt('/account');
+    expect(nav(fixture, 'Audit records')).toBeNull();
   });
 
   it('hides Jobs without jobs:read or devices:read', async () => {
