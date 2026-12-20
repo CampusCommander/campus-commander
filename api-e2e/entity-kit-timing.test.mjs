@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import https from 'node:https';
+import os from 'node:os';
 import test from 'node:test';
 import {
   cleanRecord,
@@ -436,6 +437,36 @@ test('T1 the export pass refuses another status, another row count, and a left-o
     /The export left out 1 devices/,
     'A left-out device ends the run.',
   );
+});
+
+test('T1 a host whose CPU model names a clock rate passes the record guard', async () => {
+  const { mkdtemp } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  process.env.CC_ENTITY_KIT_TIMING_OUTPUT = await mkdtemp(
+    join(tmpdir(), 'export-timing-cpu-model-'),
+  );
+  // Intel Xeon hosts of the GitHub ubuntu-24.04 runner pool answer a model
+  // with the clock rate after an `@`, which the record guard refused.
+  const realCpus = os.cpus;
+  os.cpus = () => [{ model: 'Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz' }];
+  try {
+    const fake = exportPassFake({ rows: 5 });
+    const record = await measureExportTiming({
+      request: fake.request,
+      ca: 'ca',
+      publicOrigin: fake.publicOrigin,
+      identity: 'tech-lee',
+      expectedRows: 5,
+    });
+    assert.equal(
+      record.cpuModel,
+      'Intel(R) Xeon(R) Platinum 8370C CPU at 2.80GHz',
+    );
+    assert.equal(record.cpuCount, 1);
+  } finally {
+    os.cpus = realCpus;
+  }
 });
 
 /**
