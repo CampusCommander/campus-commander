@@ -169,6 +169,7 @@ export async function loadMigrations() {
       '066-audit-permission',
       '067-run-subject',
       '068-platform-actions',
+      '069-entity-job-index',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -638,6 +639,14 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
       // holds nothing.
       await client.query(
         `GRANT EXECUTE ON FUNCTION cc.record_security_event(uuid,uuid,text,uuid,text) TO ${role}`,
+      );
+    }
+    if (migrations.some(({ id }) => id === '069-entity-job-index')) {
+      // Audit slice card 4. The entity job index writer is SECURITY DEFINER with the fixed
+      // search path, so the runtime role holds EXECUTE on it and no table grant on the index.
+      // PUBLIC holds nothing.
+      await client.query(
+        `GRANT EXECUTE ON FUNCTION cc.record_entity_jobs(text,uuid,jsonb) TO ${role}`,
       );
     }
   } finally {

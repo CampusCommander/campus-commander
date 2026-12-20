@@ -169,6 +169,7 @@ test('the release identifies its SQL migration by content checksum', async () =>
       '066-audit-permission',
       '067-run-subject',
       '068-platform-actions',
+      '069-entity-job-index',
     ],
   );
   for (const migration of migrations)

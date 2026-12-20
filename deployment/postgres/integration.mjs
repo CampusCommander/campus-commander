@@ -55,6 +55,7 @@ import { qualifyJobSchedules } from './job-schedules.integration.mjs';
 import { qualifyImportValidationJobs } from './import-validation-jobs.integration.mjs';
 import { qualifyImportApplyJobs } from './import-apply-jobs.integration.mjs';
 import { qualifyEntityHeld } from './entity-held.integration.mjs';
+import { qualifyEntityJobIndex } from './entity-job-index.integration.mjs';
 import { qualifyJobScheduleFlows } from './job-schedule-flows.integration.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -1085,6 +1086,15 @@ try {
   // fence, and the function grants.
   results.push(
     ...(await qualifyEntityHeld({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+    })),
+  );
+  // Audit card 4: the entity-to-job index table, its append-only guard, and its definer writer.
+  results.push(
+    ...(await qualifyEntityJobIndex({
       runtime,
       migrator: migrators[0],
       connect,
