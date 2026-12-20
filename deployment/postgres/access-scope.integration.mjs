@@ -798,15 +798,19 @@ export async function qualifyAccessScope({
           smithTree().filter((unit) => unit.orgUnitId !== '03gen1c'),
           actor,
         );
+        const rows = (
+          await sql(
+            'SELECT removed_at IS NOT NULL AS stamped,org_unit_path FROM cc.org_units WHERE customer_id=$1 AND org_unit_id=$2',
+            [customer, '03gen1c'],
+          )
+        ).rows;
         assert.equal(
-          (
-            await sql(
-              'SELECT count(*)::int AS count FROM cc.org_units WHERE customer_id=$1 AND org_unit_id=$2',
-              [customer, '03gen1c'],
-            )
-          ).rows[0].count,
-          0,
+          rows.length,
+          1,
+          'the omitted unit keeps its row with removed_at',
         );
+        assert.equal(rows[0].stamped, true);
+        assert.equal(rows[0].org_unit_path, '/Schools/Smith/Students/1A/1B/1C');
         const entry = (
           await sql(
             'SELECT last_known_path FROM cc.org_unit_collection_entries WHERE collection_id=$1 AND org_unit_id=$2',

@@ -1284,7 +1284,7 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
       assert.equal(
         (
           await adminRow(
-            'SELECT bool_and(read_at=$2::timestamptz) AS equal FROM cc.user_attribute_categories WHERE customer_id=$1',
+            'SELECT bool_and(read_at=$2::timestamptz) AS equal FROM cc.user_attribute_categories WHERE customer_id=$1 AND removed_at IS NULL',
             [customer, t1],
           )
         ).equal,
@@ -1394,7 +1394,7 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
       assert.equal(
         (
           await adminRow(
-            'SELECT bool_and(read_at=$2::timestamptz) AS equal FROM cc.user_attribute_categories WHERE customer_id=$1',
+            'SELECT bool_and(read_at=$2::timestamptz) AS equal FROM cc.user_attribute_categories WHERE customer_id=$1 AND removed_at IS NULL',
             [customer, newer],
           )
         ).equal,

@@ -538,7 +538,7 @@ export async function qualifyUserApi({
             (SELECT removed_at IS NULL FROM cc.user_attribute_categories
               WHERE customer_id=$1 AND schema_id='c8-alpha') AS alpha_live,
             (SELECT count(*)::int FROM cc.user_attribute_categories
-              WHERE customer_id=$1) AS total`,
+              WHERE customer_id=$1 AND schema_id IN ('c8-alpha','c8-beta')) AS total`,
           [customer],
         );
         assert.equal(
