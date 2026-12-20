@@ -135,7 +135,8 @@ BEGIN
   INSERT INTO cc.entity_job_index(customer_id,entity_type,item_key,entity_id,job_id,execution_id,
     batch,outcome,actor_id)
   SELECT p_customer,entity_type,e->>'itemKey',e->>'entityId',execution.job_id,p_execution,
-    CASE WHEN jsonb_typeof(e->'batch')='number' THEN (e->>'batch')::integer END,
+    CASE WHEN jsonb_typeof(e->'batch')='number'
+      THEN trunc((e->>'batch')::numeric)::integer END,
     e->>'outcome',execution.run_subject
   FROM jsonb_array_elements(p_rows) e
   ON CONFLICT (execution_id,item_key) DO NOTHING;
