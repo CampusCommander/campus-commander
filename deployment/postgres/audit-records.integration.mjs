@@ -49,7 +49,6 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
     from: clockAt(offset, '00:00:00.000000'),
     to: clockAt(offset, '23:59:59.999999'),
   });
-  let fixtureOwner;
   const makePrincipal = async (label) => {
     const id = randomUUID();
     await admin(
@@ -58,7 +57,7 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
     );
     return id;
   };
-  fixtureOwner = await makePrincipal('fixture-owner');
+  const fixtureOwner = await makePrincipal('fixture-owner');
   // The suite shares its connection, and a focused run creates one example.
   let connection = await adminRow(
     'SELECT customer_id,generation FROM cc.google_connection LIMIT 1',
