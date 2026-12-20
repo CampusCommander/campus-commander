@@ -400,12 +400,23 @@ export async function qualifyUserWriteJobs({
         const rows = await admin(
           `SELECT (SELECT count(*)::integer FROM cc.user_attribute_categories
               WHERE customer_id=$1 AND schema_id='schema=r8a-del') AS categories,
+            (SELECT removed_at IS NOT NULL FROM cc.user_attribute_categories
+              WHERE customer_id=$1 AND schema_id='schema=r8a-del') AS removed,
             (SELECT custom_schemas FROM cc.users WHERE customer_id=$1 AND user_id=$2) AS schemas,
             (SELECT read_at=$3::timestamptz FROM cc.user_attribute_category_state
               WHERE customer_id=$1) AS stamped`,
           [customer, purged, observedAt],
         );
-        assert.equal(rows[0].categories, 0);
+        assert.equal(
+          rows[0].categories,
+          1,
+          'the deleted category keeps its row',
+        );
+        assert.equal(
+          rows[0].removed,
+          true,
+          'a succeeded category delete stamps removed_at',
+        );
         assert.deepEqual(rows[0].schemas, { Other: { Value: 'b' } });
         assert.equal(rows[0].stamped, true);
 
@@ -432,12 +443,23 @@ export async function qualifyUserWriteJobs({
         );
         assert.deepEqual(listing, { applied: 1, schemaChanged: true });
         const afterListing = await admin(
-          'SELECT schema_id FROM cc.user_attribute_categories WHERE customer_id=$1 ORDER BY schema_id',
+          `SELECT schema_id FROM cc.user_attribute_categories
+            WHERE customer_id=$1 AND removed_at IS NULL ORDER BY schema_id`,
           [customer],
         );
         const listedIds = afterListing.map((row) => row.schema_id);
         assert.equal(listedIds.includes('schema=r8a-list-2'), true);
         assert.equal(listedIds.includes('schema=r8a-list'), false);
+        const omittedRow = await adminRow(
+          `SELECT removed_at IS NOT NULL AS stamped FROM cc.user_attribute_categories
+            WHERE customer_id=$1 AND schema_id='schema=r8a-list'`,
+          [customer],
+        );
+        assert.equal(
+          omittedRow?.stamped,
+          true,
+          'the omitted listing category keeps its row with removed_at',
+        );
         schemaIds.push('schema=r8a-list-2');
         const failedJob = await createCategoryJob('create-category');
         const failedExecution = await createExecution(failedJob);
@@ -452,12 +474,198 @@ export async function qualifyUserWriteJobs({
         );
         assert.deepEqual(failed, { applied: 1, schemaChanged: false });
         const unchanged = await admin(
-          'SELECT schema_id FROM cc.user_attribute_categories WHERE customer_id=$1 ORDER BY schema_id',
+          `SELECT schema_id FROM cc.user_attribute_categories
+            WHERE customer_id=$1 AND removed_at IS NULL ORDER BY schema_id`,
           [customer],
         );
         assert.deepEqual(
           unchanged.map((row) => row.schema_id),
           listedIds,
+        );
+      },
+    );
+
+    await check(
+      'C8 W1: a later listing clears the stamp of a stamped category, and the one-category upsert clears it too',
+      async () => {
+        await seedCategory('schema=r8a-c8', 'r8aC8', '"c1"', ['One']);
+        const deleteJob = await createCategoryJob('delete-category');
+        const deleteExecution = await createExecution(deleteJob);
+        const deleted = await apply(
+          deleteExecution,
+          entry({
+            key: 'schema=r8a-c8',
+            schemaName: 'r8aC8',
+            observedAt: new Date().toISOString(),
+          }),
+        );
+        assert.deepEqual(deleted, { applied: 1, schemaChanged: true });
+        const stamped = await adminRow(
+          `SELECT removed_at IS NOT NULL AS stamped FROM cc.user_attribute_categories
+            WHERE customer_id=$1 AND schema_id='schema=r8a-c8'`,
+          [customer],
+        );
+        assert.equal(
+          stamped?.stamped,
+          true,
+          'a succeeded category delete stamps removed_at',
+        );
+        const projection = await adminRow(
+          'SELECT cc.user_attribute_categories_projection($1) AS result',
+          [customer],
+        );
+        assert.equal(
+          projection.result.categories.some(
+            (category) => category.schemaId === 'schema=r8a-c8',
+          ),
+          false,
+          'the category read skips the stamped row',
+        );
+        // A later listing that names the category clears the stamp.
+        await admin(
+          'SELECT cc.store_user_attribute_categories($1,$2::jsonb,$3::timestamptz)',
+          [
+            customer,
+            JSON.stringify([
+              {
+                schemaId: 'schema=r8a-c8',
+                schemaName: 'r8aC8',
+                displayName: 'R8a C8 listed',
+                etag: '"c2"',
+                fields: [{ fieldName: 'One' }],
+              },
+            ]),
+            new Date().toISOString(),
+          ],
+        );
+        const listed = await adminRow(
+          `SELECT removed_at IS NULL AS live,etag FROM cc.user_attribute_categories
+            WHERE customer_id=$1 AND schema_id='schema=r8a-c8'`,
+          [customer],
+        );
+        assert.equal(listed?.live, true, 'a later listing clears the stamp');
+        assert.equal(listed?.etag, '"c2"');
+        // A second delete stamps the row again; the one-category upsert clears the stamp.
+        const secondJob = await createCategoryJob('delete-category');
+        const secondExecution = await createExecution(secondJob);
+        const second = await apply(
+          secondExecution,
+          entry({
+            key: 'schema=r8a-c8',
+            schemaName: 'r8aC8',
+            observedAt: new Date().toISOString(),
+          }),
+        );
+        assert.deepEqual(second, { applied: 1, schemaChanged: true });
+        const restamped = await adminRow(
+          `SELECT removed_at IS NOT NULL AS stamped FROM cc.user_attribute_categories
+            WHERE customer_id=$1 AND schema_id='schema=r8a-c8'`,
+          [customer],
+        );
+        assert.equal(restamped?.stamped, true);
+        await admin('SELECT cc.store_user_attribute_category($1,$2::jsonb)', [
+          customer,
+          JSON.stringify({
+            schemaId: 'schema=r8a-c8',
+            schemaName: 'r8aC8',
+            displayName: 'R8a C8 one',
+            etag: '"c3"',
+            fields: [{ fieldName: 'One' }],
+          }),
+        ]);
+        const upserted = await adminRow(
+          `SELECT removed_at IS NULL AS live,etag FROM cc.user_attribute_categories
+            WHERE customer_id=$1 AND schema_id='schema=r8a-c8'`,
+          [customer],
+        );
+        assert.equal(
+          upserted?.live,
+          true,
+          'the one-category upsert clears the stamp',
+        );
+        assert.equal(upserted?.etag, '"c3"');
+      },
+    );
+
+    await check(
+      'C8 W2: a category name swap inside one listing succeeds, and a new category takes the name of a stamped category',
+      async () => {
+        await seedCategory('schema=r8a-swap-1', 'r8aSwapOne', '"s1"', ['One']);
+        await seedCategory('schema=r8a-swap-2', 'r8aSwapTwo', '"s2"', ['Two']);
+        const category = (schemaId, schemaName, etag) => ({
+          schemaId,
+          schemaName,
+          displayName: schemaName,
+          etag,
+          fields: [{ fieldName: 'One' }],
+        });
+        await admin(
+          'SELECT cc.store_user_attribute_categories($1,$2::jsonb,$3::timestamptz)',
+          [
+            customer,
+            JSON.stringify([
+              category('schema=r8a-swap-1', 'r8aSwapTwo', '"s3"'),
+              category('schema=r8a-swap-2', 'r8aSwapOne', '"s4"'),
+            ]),
+            new Date().toISOString(),
+          ],
+        );
+        const swapped = await admin(
+          `SELECT schema_id,schema_name FROM cc.user_attribute_categories
+            WHERE customer_id=$1 AND schema_id=ANY($2::text[]) AND removed_at IS NULL
+            ORDER BY schema_id`,
+          [customer, ['schema=r8a-swap-1', 'schema=r8a-swap-2']],
+        );
+        assert.deepEqual(
+          swapped.map((row) => [row.schema_id, row.schema_name]),
+          [
+            ['schema=r8a-swap-1', 'r8aSwapTwo'],
+            ['schema=r8a-swap-2', 'r8aSwapOne'],
+          ],
+          'the name swap inside one listing succeeds',
+        );
+        // Omit the holder of r8aSwapOne, then let a new category take that name.
+        await admin(
+          'SELECT cc.store_user_attribute_categories($1,$2::jsonb,$3::timestamptz)',
+          [
+            customer,
+            JSON.stringify([
+              category('schema=r8a-swap-1', 'r8aSwapTwo', '"s5"'),
+            ]),
+            new Date().toISOString(),
+          ],
+        );
+        const stamped = await adminRow(
+          `SELECT schema_name,removed_at IS NOT NULL AS stamped
+            FROM cc.user_attribute_categories
+            WHERE customer_id=$1 AND schema_id='schema=r8a-swap-2'`,
+          [customer],
+        );
+        assert.equal(stamped?.schema_name, 'r8aSwapOne');
+        assert.equal(stamped?.stamped, true);
+        schemaIds.push('schema=r8a-swap-3');
+        await admin(
+          'SELECT cc.store_user_attribute_categories($1,$2::jsonb,$3::timestamptz)',
+          [
+            customer,
+            JSON.stringify([
+              category('schema=r8a-swap-1', 'r8aSwapTwo', '"s6"'),
+              category('schema=r8a-swap-3', 'r8aSwapOne', '"s7"'),
+            ]),
+            new Date().toISOString(),
+          ],
+        );
+        const reused = await adminRow(
+          `SELECT schema_name,removed_at IS NULL AS live
+            FROM cc.user_attribute_categories
+            WHERE customer_id=$1 AND schema_id='schema=r8a-swap-3'`,
+          [customer],
+        );
+        assert.equal(reused?.schema_name, 'r8aSwapOne');
+        assert.equal(
+          reused?.live,
+          true,
+          'a new category takes the stamped name',
         );
       },
     );

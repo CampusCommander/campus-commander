@@ -222,10 +222,14 @@ function fakeDatabase({
     }
     if (text.includes('clock_timestamp()::text AS "now"'))
       return { rows: [{ now: clock }] };
-    if (text.includes('FROM cc.org_units u WHERE u.customer_id=$1'))
+    if (text.includes('FROM cc.org_units u WHERE u.customer_id=$1')) {
+      const live = text.includes('u.removed_at IS NULL')
+        ? cached.filter((row) => row.removed_at == null)
+        : cached;
       return {
-        rows: [{ result: cached, fingerprint: testFingerprint(cached) }],
+        rows: [{ result: live, fingerprint: testFingerprint(live) }],
       };
+    }
     if (text.includes('cc.apply_org_unit_sync(')) {
       if (applyError) throw applyError;
       return { rows: [{ result: applyAnswer }] };
@@ -234,15 +238,19 @@ function fakeDatabase({
       text.includes(
         'FROM cc.user_attribute_categories c WHERE c.customer_id=$1',
       )
-    )
+    ) {
+      const live = text.includes('c.removed_at IS NULL')
+        ? cachedCategories.filter((row) => row.removed_at == null)
+        : cachedCategories;
       return {
         rows: [
           {
-            result: cachedCategories,
-            fingerprint: testCategoryFingerprint(cachedCategories),
+            result: live,
+            fingerprint: testCategoryFingerprint(live),
           },
         ],
       };
+    }
     if (text.includes('cc.apply_user_schema_sync(')) {
       if (applyUserSchemaError) throw applyUserSchemaError;
       const answer =
@@ -2048,4 +2056,86 @@ test('a failed userSchemaSync listing skips the tail steps and keeps one failure
   assert.deepEqual(results.failure, [
     { [CUSTOMER_ID]: { error: 'permission-denied' } },
   ]);
+});
+
+test('C8: the orgUnitSync baseline skips a stamped unit so its diff and fingerprint match the live tree', async () => {
+  const store = await freshStore();
+  const jobId = randomUUID();
+  const executionId = randomUUID();
+  const stamped = {
+    orgUnitId: 'id:03',
+    orgUnitPath: '/Gone',
+    name: 'Gone',
+    parentOrgUnitId: 'id:01',
+    removed_at: STAMP,
+  };
+  const database = fakeDatabase({
+    jobId,
+    cached: [...TREE, stamped],
+    applyAnswer: { applied: true, pathChanged: false },
+  });
+  const { types } = fakeDirectory({ definitionOptions: { database, jobId } });
+  await writeListing(store, jobId, executionId, TREE, STAMP);
+  const context = directContext(store, { jobId, executionId });
+  const handlers = definitionFor(types).handlers;
+  const aggregate = await handlers.aggregateDataset.run(context);
+  const baseline = database.calls.find((call) =>
+    call.text.includes('FROM cc.org_units u WHERE u.customer_id=$1'),
+  );
+  assert.match(baseline.text, /u\.removed_at IS NULL/);
+  assert.deepEqual(aggregate, { success: [], failure: [] });
+  const applied = await handlers.updateEntityCacheAggregate.apply([], context);
+  assert.deepEqual(applied, {
+    success: [],
+    failure: [],
+    meta: { pathChanged: false },
+  });
+  const call = database.calls.find((entry) =>
+    entry.text.includes('cc.apply_org_unit_sync('),
+  );
+  assert.equal(call.values[4], testFingerprint(TREE));
+});
+
+test('C8: the userSchemaSync baseline skips a stamped category so its diff and fingerprint match the live set', async () => {
+  const store = await freshStore();
+  const jobId = randomUUID();
+  const executionId = randomUUID();
+  const stamped = {
+    schemaId: 'schema-3',
+    schemaName: 'GoneInfo',
+    displayName: 'Gone info',
+    etag: 'etag-gone',
+    fields: CATEGORY_SET[0].fields,
+    removed_at: CATEGORY_STAMP,
+  };
+  const database = fakeDatabase({
+    jobId,
+    syncType: 'userSchemaSync',
+    cachedCategories: [...CATEGORY_SET, stamped],
+    applyUserSchemaAnswer: { applied: true },
+  });
+  const { types } = fakeDirectory({ definitionOptions: { database, jobId } });
+  await writeCategoryListing(
+    store,
+    jobId,
+    executionId,
+    CATEGORY_SET,
+    CATEGORY_STAMP,
+  );
+  const context = userSchemaContext(store, { jobId, executionId });
+  const handlers = userSchemaDefinitionFor(types).handlers;
+  const aggregate = await handlers.aggregateDataset.run(context);
+  const baseline = database.calls.find((call) =>
+    call.text.includes(
+      'FROM cc.user_attribute_categories c WHERE c.customer_id=$1',
+    ),
+  );
+  assert.match(baseline.text, /c\.removed_at IS NULL/);
+  assert.deepEqual(aggregate, { success: [], failure: [] });
+  const applied = await handlers.updateEntityCacheAggregate.apply([], context);
+  assert.deepEqual(applied, { success: [], failure: [] });
+  const call = database.calls.find((entry) =>
+    entry.text.includes('cc.apply_user_schema_sync('),
+  );
+  assert.equal(call.values[4], testCategoryFingerprint(CATEGORY_SET));
 });

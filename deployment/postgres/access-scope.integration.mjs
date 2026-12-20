@@ -5,6 +5,14 @@ import {
   assetActionIncludes,
   wholeDomainActions,
 } from '@campus/application-contracts';
+import {
+  ACCESS_COLLECTION_DETAILS_SQL,
+  ACCESS_COLLECTIONS_SQL,
+} from '../../api/src/app/access/access-collection-list.ts';
+import {
+  ACCESS_UNITS_SQL,
+  parseAccessUnits,
+} from '../../api/src/app/access/access-units.ts';
 import { clearAccessRows } from './access-cleanup.mjs';
 import { clearJobs } from './job-cleanup.mjs';
 
@@ -790,15 +798,19 @@ export async function qualifyAccessScope({
           smithTree().filter((unit) => unit.orgUnitId !== '03gen1c'),
           actor,
         );
+        const rows = (
+          await sql(
+            'SELECT removed_at IS NOT NULL AS stamped,org_unit_path FROM cc.org_units WHERE customer_id=$1 AND org_unit_id=$2',
+            [customer, '03gen1c'],
+          )
+        ).rows;
         assert.equal(
-          (
-            await sql(
-              'SELECT count(*)::int AS count FROM cc.org_units WHERE customer_id=$1 AND org_unit_id=$2',
-              [customer, '03gen1c'],
-            )
-          ).rows[0].count,
-          0,
+          rows.length,
+          1,
+          'the omitted unit keeps its row with removed_at',
         );
+        assert.equal(rows[0].stamped, true);
+        assert.equal(rows[0].org_unit_path, '/Schools/Smith/Students/1A/1B/1C');
         const entry = (
           await sql(
             'SELECT last_known_path FROM cc.org_unit_collection_entries WHERE collection_id=$1 AND org_unit_id=$2',
@@ -1928,6 +1940,263 @@ export async function qualifyAccessScope({
             )
           ).rows,
           [{ last_known_path: '/Schools/Smith Moved' }],
+        );
+        await publish(smithTree(), admin);
+      },
+    );
+
+    // C8: Audit card 8, the soft delete of OrgUnits.
+    await check(
+      'C8 SD1: the unit list and the collection list skip a stamped unit, and its collection entry keeps its last known path',
+      async () => {
+        const admin = await platformAdmin('c8-sd1-admin');
+        await publish(smithTree(), admin);
+        const collection = await collectionOf('C8 SD1 Smith', [
+          ['03ph8a2z1smith', false],
+        ]);
+        // A stale saved path makes the read of a stamped entry distinguishable from its row path.
+        await sql(
+          `UPDATE cc.org_unit_collection_entries SET last_known_path='/Schools/Smith Saved'
+            WHERE collection_id=$1 AND org_unit_id='03ph8a2z1smith'`,
+          [collection],
+        );
+        const unitsBefore = parseAccessUnits(
+          (await runtime.query(ACCESS_UNITS_SQL, [customer])).rows[0]?.units,
+        );
+        assert.equal(
+          unitsBefore.some((unit) => unit.orgUnitId === '03ph8a2z1smith'),
+          true,
+          'the live unit is on the unit list',
+        );
+        const omitted = new Set([
+          '03ph8a2z1smith',
+          '03ph8a2z1students',
+          '03ph8a2z1staff',
+          '03gen1a',
+          '03gen1b',
+          '03gen1c',
+        ]);
+        const listing = smithTree().filter(
+          (unit) => !omitted.has(unit.orgUnitId),
+        );
+        await publish(listing, admin);
+        const rows = (
+          await sql(
+            `SELECT org_unit_id,org_unit_path,removed_at IS NOT NULL AS stamped
+              FROM cc.org_units WHERE customer_id=$1 AND org_unit_id=ANY($2::text[])
+              ORDER BY org_unit_id`,
+            [customer, [...omitted]],
+          )
+        ).rows;
+        assert.equal(
+          rows.length,
+          omitted.size,
+          'the omitted units keep their rows',
+        );
+        for (const row of rows) assert.equal(row.stamped, true);
+        assert.equal(
+          rows.find((row) => row.org_unit_id === '03ph8a2z1smith')
+            .org_unit_path,
+          '/Schools/Smith',
+          'the stamped unit keeps its path',
+        );
+        const unitsAfter = parseAccessUnits(
+          (await runtime.query(ACCESS_UNITS_SQL, [customer])).rows[0]?.units,
+        );
+        assert.equal(
+          unitsAfter.some((unit) => unit.orgUnitId === '03ph8a2z1smith'),
+          false,
+          'the unit list skips the stamped unit',
+        );
+        assert.equal(
+          unitsAfter.length,
+          listing.length,
+          'the unit list holds the live units only',
+        );
+        const items = (await runtime.query(ACCESS_COLLECTIONS_SQL)).rows[0]
+          ?.items;
+        const item = items.find((entry) => entry.collectionId === collection);
+        assert.equal(item?.entryCount, 1);
+        assert.equal(
+          item?.missingCount,
+          1,
+          'the collection list counts the stamped unit as missing',
+        );
+        const details = (await runtime.query(ACCESS_COLLECTION_DETAILS_SQL))
+          .rows;
+        const detail = details.find((row) => row.collection_id === collection);
+        assert.deepEqual(detail?.paths, ['/Schools/Smith Saved']);
+        assert.equal(detail?.device_count, 0);
+        assert.equal(
+          (
+            await sql(
+              'SELECT last_known_path FROM cc.org_unit_collection_entries WHERE collection_id=$1',
+              [collection],
+            )
+          ).rows[0].last_known_path,
+          '/Schools/Smith Saved',
+          'a publish leaves the stamped entry path unchanged',
+        );
+        // A save that keeps the stamped entry also keeps its last known path.
+        const saved = await answer(
+          runtime,
+          'SELECT cc.save_org_unit_collection($1,$2,$3,$4,$5,$6,$7) AS result',
+          [
+            admin,
+            1,
+            collection,
+            1,
+            'C8 SD1 Smith',
+            JSON.stringify([
+              { orgUnitId: '03ph8a2z1smith', includeDescendants: false },
+            ]),
+            randomUUID(),
+          ],
+        );
+        assert.equal(saved.collection.revision, 2);
+        assert.equal(
+          (
+            await sql(
+              'SELECT last_known_path FROM cc.org_unit_collection_entries WHERE collection_id=$1',
+              [collection],
+            )
+          ).rows[0].last_known_path,
+          '/Schools/Smith Saved',
+          'a save leaves the stamped entry path unchanged',
+        );
+        await publish(smithTree(), admin);
+      },
+    );
+
+    await check(
+      'C8 SD2: a stamped unit and its subtree give no scope path',
+      async () => {
+        const admin = await platformAdmin('c8-sd2-admin');
+        await publish(smithTree(), admin);
+        const roleId = await roleOf('C8 SD2 Role', ['devices:read']);
+        const collection = await collectionOf('C8 SD2 Root', [
+          ['03ph8a2z1root', true],
+        ]);
+        const holder = await principal('c8-sd2-holder');
+        await assignmentOf(holder, roleId, collection);
+        await recompute([holder]);
+        assert.equal(await coverage(holder, 'devices:read'), 'scoped');
+        const before = await scopePaths(holder, 'devices:read');
+        assert.equal(
+          before.some((row) => row.org_unit_path === '/Schools/Smith'),
+          true,
+        );
+        assert.equal(
+          before.some(
+            (row) => row.org_unit_path === '/Schools/Smith/Students/1A/1B/1C',
+          ),
+          true,
+        );
+        const omitted = new Set([
+          '03ph8a2z1smith',
+          '03ph8a2z1students',
+          '03ph8a2z1staff',
+          '03gen1a',
+          '03gen1b',
+          '03gen1c',
+        ]);
+        const listing = smithTree().filter(
+          (unit) => !omitted.has(unit.orgUnitId),
+        );
+        const beforeHierarchy = await hierarchy();
+        await publish(listing, admin);
+        const afterHierarchy = await hierarchy();
+        assert.equal(
+          afterHierarchy.revision,
+          beforeHierarchy.revision + 1,
+          'the omitted subtree steps the hierarchy revision once',
+        );
+        const after = await scopePaths(holder, 'devices:read');
+        assert.equal(
+          after.some(
+            (row) =>
+              row.org_unit_path === '/Schools/Smith' ||
+              row.org_unit_path.startsWith('/Schools/Smith/'),
+          ),
+          false,
+          'the stamped unit and its subtree give no scope path',
+        );
+        assert.equal(
+          after.some((row) => row.org_unit_path === '/Schools/Jones'),
+          true,
+          'a live sibling keeps its scope path',
+        );
+        const stamped = (
+          await sql(
+            `SELECT removed_at IS NOT NULL AS stamped FROM cc.org_units
+              WHERE customer_id=$1 AND org_unit_id='03ph8a2z1smith'`,
+            [customer],
+          )
+        ).rows[0];
+        assert.equal(stamped?.stamped, true);
+        await publish(smithTree(), admin);
+      },
+    );
+
+    await check(
+      'C8 SD3: cc.asset_covers_domain ignores a stamped root',
+      async () => {
+        const admin = await platformAdmin('c8-sd3-admin');
+        await publish(smithTree(), admin);
+        const roleId = await roleOf('C8 SD3 Role', ['devices:read']);
+        const holder = await principal('c8-sd3-holder');
+        const oldRootCollection = await collectionOf('C8 SD3 Old Root', [
+          ['03ph8a2z1root', true],
+        ]);
+        await assignmentOf(holder, roleId, oldRootCollection);
+        await recompute([holder]);
+        assert.equal(await coverage(holder, 'devices:read'), 'scoped');
+        assert.equal(
+          await coversDomain(holder, 'devices:read'),
+          true,
+          'the live root is covered',
+        );
+        const newRoot = {
+          orgUnitId: '03genc8root',
+          name: 'New root',
+          orgUnitPath: '/',
+          parentOrgUnitId: null,
+        };
+        await publish([newRoot], admin);
+        const oldRoot = (
+          await sql(
+            `SELECT removed_at IS NOT NULL AS stamped FROM cc.org_units
+              WHERE customer_id=$1 AND org_unit_id='03ph8a2z1root'`,
+            [customer],
+          )
+        ).rows[0];
+        assert.equal(
+          oldRoot?.stamped,
+          true,
+          'the replaced root keeps its row with removed_at',
+        );
+        const liveRoot = (
+          await sql(
+            `SELECT removed_at IS NULL AS live FROM cc.org_units
+              WHERE customer_id=$1 AND org_unit_id='03genc8root'`,
+            [customer],
+          )
+        ).rows[0];
+        assert.equal(liveRoot?.live, true);
+        assert.equal(
+          await coversDomain(holder, 'devices:read'),
+          false,
+          'cc.asset_covers_domain ignores the stamped root',
+        );
+        const newRootCollection = await collectionOf('C8 SD3 New Root', [
+          ['03genc8root', true],
+        ]);
+        await assignmentOf(holder, roleId, newRootCollection);
+        await recompute([holder]);
+        assert.equal(
+          await coversDomain(holder, 'devices:read'),
+          true,
+          'the live root counts as the domain root',
         );
         await publish(smithTree(), admin);
       },

@@ -11,7 +11,7 @@ export type AccessOrgUnit = z.infer<typeof accessOrgUnitSchema>;
 export const ACCESS_UNITS_SQL = `SELECT COALESCE(jsonb_agg(jsonb_build_object(
     'orgUnitId',u.org_unit_id,'orgUnitPath',u.org_unit_path,'name',u.name,
     'parentOrgUnitId',u.parent_org_unit_id) ORDER BY u.org_unit_path),'[]'::jsonb) AS units
-  FROM cc.org_units u WHERE u.customer_id=$1`;
+  FROM cc.org_units u WHERE u.customer_id=$1 AND u.removed_at IS NULL`;
 
 const unitListSchema = z.array(accessOrgUnitSchema).max(10000);
 

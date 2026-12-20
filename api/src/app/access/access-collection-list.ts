@@ -10,7 +10,7 @@ export const ACCESS_COLLECTIONS_SQL = `SELECT COALESCE(jsonb_agg(jsonb_build_obj
       WHERE e.collection_id=c.collection_id),
     'missingCount',(SELECT count(*)::int FROM cc.org_unit_collection_entries e
       WHERE e.collection_id=c.collection_id AND NOT EXISTS(SELECT 1 FROM cc.org_units u
-        WHERE u.customer_id=c.customer_id AND u.org_unit_id=e.org_unit_id)),
+        WHERE u.customer_id=c.customer_id AND u.org_unit_id=e.org_unit_id AND u.removed_at IS NULL)),
     'assignmentCount',(SELECT count(*)::int FROM cc.access_assignments a
       WHERE a.collection_id=c.collection_id AND a.deleted_at IS NULL),
     'revision',c.revision) ORDER BY lower(c.name),c.collection_id),'[]'::jsonb) AS items
@@ -40,16 +40,18 @@ export const ACCESS_COLLECTION_DETAILS_SQL = `WITH RECURSIVE
     FROM cc.org_unit_collection_entries e
     JOIN cc.org_unit_collections c ON c.collection_id=e.collection_id AND c.deleted_at IS NULL
     JOIN cc.org_units u ON u.customer_id=c.customer_id AND u.org_unit_id=e.org_unit_id
+      AND u.removed_at IS NULL
   ),
   ancestry AS (
     SELECT d.customer_id,d.org_unit_id AS unit_id,u.parent_org_unit_id AS ancestor_id
     FROM (SELECT DISTINCT customer_id,org_unit_id FROM present) d
     JOIN cc.org_units u ON u.customer_id=d.customer_id AND u.org_unit_id=d.org_unit_id
-    WHERE u.parent_org_unit_id IS NOT NULL
+    WHERE u.parent_org_unit_id IS NOT NULL AND u.removed_at IS NULL
     UNION
     SELECT a.customer_id,a.unit_id,u.parent_org_unit_id
     FROM ancestry a
     JOIN cc.org_units u ON u.customer_id=a.customer_id AND u.org_unit_id=a.ancestor_id
+      AND u.removed_at IS NULL
     WHERE u.parent_org_unit_id IS NOT NULL
   ),
   inside AS (
@@ -72,13 +74,13 @@ export const ACCESS_COLLECTION_DETAILS_SQL = `WITH RECURSIVE
     SELECT s.customer_id,s.top_id,child.org_unit_id
     FROM subtree s
     JOIN cc.org_units child ON child.customer_id=s.customer_id AND
-      child.parent_org_unit_id=s.unit_id
+      child.parent_org_unit_id=s.unit_id AND child.removed_at IS NULL
   ),
   unit_devices AS (
     SELECT u.customer_id,u.org_unit_id,count(*)::int AS devices
     FROM cc.org_units u
     JOIN cc.devices d ON d.customer_id=u.customer_id AND d.org_unit_path=u.org_unit_path
-    WHERE d.removed_at IS NULL
+    WHERE u.removed_at IS NULL AND d.removed_at IS NULL
     GROUP BY u.customer_id,u.org_unit_id
   ),
   subtree_devices AS (
@@ -107,7 +109,7 @@ export const ACCESS_COLLECTION_DETAILS_SQL = `WITH RECURSIVE
     FROM cc.org_unit_collection_entries e
     JOIN cc.org_unit_collections c ON c.collection_id=e.collection_id AND c.deleted_at IS NULL
     LEFT JOIN cc.org_units u ON u.customer_id=c.customer_id AND
-      u.org_unit_id=e.org_unit_id
+      u.org_unit_id=e.org_unit_id AND u.removed_at IS NULL
     GROUP BY e.collection_id
   )
   SELECT c.collection_id,COALESCE(p.paths,'{}'::text[]) AS paths,

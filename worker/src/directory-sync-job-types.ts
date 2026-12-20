@@ -321,7 +321,7 @@ async function cachedBaseline(
           'orgUnitId',u.org_unit_id,'orgUnitPath',u.org_unit_path,'name',u.name,
           'parentOrgUnitId',u.parent_org_unit_id) ORDER BY u.org_unit_id),'[]'::jsonb) AS result,
         cc.org_unit_tree_fingerprint($1) AS fingerprint
-        FROM cc.org_units u WHERE u.customer_id=$1`,
+        FROM cc.org_units u WHERE u.customer_id=$1 AND u.removed_at IS NULL`,
       [customerId],
     )
   ).rows[0];
@@ -746,7 +746,7 @@ async function cachedCategories(
           'schemaId',c.schema_id,'schemaName',c.schema_name,'displayName',c.display_name,
           'etag',c.etag,'fields',c.fields) ORDER BY c.schema_id),'[]'::jsonb) AS result,
           cc.user_attribute_category_fingerprint($1) AS fingerprint
-        FROM cc.user_attribute_categories c WHERE c.customer_id=$1`,
+        FROM cc.user_attribute_categories c WHERE c.customer_id=$1 AND c.removed_at IS NULL`,
       [customerId],
     )
   ).rows[0];
