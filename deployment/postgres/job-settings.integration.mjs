@@ -65,6 +65,7 @@ export async function qualifyJobSettings({
       id = actor,
       version = 1,
       client = runtime,
+      correlation = randomUUID(),
     ) =>
       (
         await client.query(
@@ -76,7 +77,7 @@ export async function qualifyJobSettings({
             expectedRevision,
             requestId,
             JSON.stringify(settings),
-            randomUUID(),
+            correlation,
           ],
         )
       ).rows[0].result;
@@ -150,6 +151,7 @@ export async function qualifyJobSettings({
       'cc.read_job_settings(uuid,integer,integer)',
       'cc.save_job_settings(uuid,integer,text,integer,uuid,jsonb,uuid)',
       'cc.read_job_settings_receipt(uuid,integer,uuid)',
+      'cc.record_security_event(uuid,uuid,text,uuid,text)',
     ];
     for (const signature of signatures)
       assert.equal(
@@ -209,6 +211,16 @@ export async function qualifyJobSettings({
       await assert.rejects(
         outsiderRole.query('SELECT cc.job_settings_receipt($1) AS result', [
           randomUUID(),
+        ]),
+        denied,
+      );
+      await assert.rejects(
+        outsiderRole.query('SELECT cc.record_security_event($1,$2,$3,$4,$5)', [
+          randomUUID(),
+          actor,
+          'login-started',
+          randomUUID(),
+          null,
         ]),
         denied,
       );
@@ -559,6 +571,87 @@ export async function qualifyJobSettings({
       await locker.query('ROLLBACK').catch(() => undefined);
     }
 
+    // Each successful save writes one job-settings-changed event with its revision, actor,
+    // request target, and district scope. A replay, a conflict, and a denied save write none.
+    const eventRequest = randomUUID();
+    const eventCorrelation = randomUUID();
+    const eventSaved = await save(
+      { ...lowest, batchConcurrency: 6 },
+      5,
+      eventRequest,
+      actor,
+      2,
+      runtime,
+      eventCorrelation,
+    );
+    saved.push(eventRequest);
+    assert.equal(eventSaved.revision, 6);
+    assert.deepEqual(
+      (
+        await migrator.query(
+          'SELECT event,actor_id,target_id,resource_scope,detail FROM cc.security_events WHERE correlation_id=$1',
+          [eventCorrelation],
+        )
+      ).rows,
+      [
+        {
+          event: 'job-settings-changed',
+          actor_id: actor,
+          target_id: eventRequest,
+          resource_scope: { kind: 'district', customerId },
+          detail: 'revision:6',
+        },
+      ],
+    );
+    const replayCorrelation = randomUUID();
+    assert.deepEqual(
+      await save(
+        { ...lowest, batchConcurrency: 6 },
+        5,
+        eventRequest,
+        actor,
+        2,
+        runtime,
+        replayCorrelation,
+      ),
+      eventSaved,
+    );
+    const conflictCorrelation = randomUUID();
+    await assert.rejects(
+      save(
+        { ...lowest, batchConcurrency: 6 },
+        5,
+        randomUUID(),
+        actor,
+        2,
+        runtime,
+        conflictCorrelation,
+      ),
+      conflict,
+    );
+    const deniedCorrelation = randomUUID();
+    await assert.rejects(
+      save(
+        { ...lowest, batchConcurrency: 6 },
+        6,
+        randomUUID(),
+        reader,
+        1,
+        runtime,
+        deniedCorrelation,
+      ),
+      denied,
+    );
+    assert.equal(
+      (
+        await migrator.query(
+          'SELECT count(*)::int AS count FROM cc.security_events WHERE correlation_id=ANY($1::uuid[])',
+          [[replayCorrelation, conflictCorrelation, deniedCorrelation]],
+        )
+      ).rows[0].count,
+      0,
+    );
+
     return [
       'job settings hold their two actions, their five bounds, and the installer value of a null batchConcurrency: pass',
       'job settings saves keep the request replay, the expected revision, and the two conflict details: pass',
@@ -567,6 +660,7 @@ export async function qualifyJobSettings({
       'another database role executes no job settings entrypoint, and the runtime role holds all three: pass',
       'job settings reads name the actor and the time of the newest revision: pass',
       'a permission change, a disabled person, or a revoked manage grant during the global access lock refuses the save and adds no revision: pass',
+      'job settings saves write one job-settings-changed event with the revision, actor, request target, and district scope, and a replay or refused save writes none: pass',
     ];
   } finally {
     for (const id of saved)

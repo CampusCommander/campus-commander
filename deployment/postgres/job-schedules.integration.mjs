@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { securityEventSchema } from '@campus/application-contracts';
 import { nextRunOfSchedule } from '../../libs/application-contracts/src/lib/job-schedule-rule.ts';
 
 /** The workspace root, for the production read service and the rule module. */
@@ -272,7 +273,7 @@ export async function qualifyJobSchedules({
       ],
     );
   };
-  const change = (actor, job, over = {}) => {
+  const change = (actor, job, over = {}, correlation = randomUUID()) => {
     const values = rule(over);
     return call(
       'SELECT cc.change_job_schedule($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AS result',
@@ -281,7 +282,7 @@ export async function qualifyJobSchedules({
         over.version ?? 1,
         customerId,
         job.displayId,
-        randomUUID(),
+        correlation,
         values.frequency,
         values.weekdays,
         values.weekInterval,
@@ -295,22 +296,22 @@ export async function qualifyJobSchedules({
       ],
     );
   };
-  const setEnabled = (actor, job, enabled) =>
+  const setEnabled = (actor, job, enabled, correlation = randomUUID()) =>
     call('SELECT cc.set_job_schedule_enabled($1,$2,$3,$4,$5,$6) AS result', [
       actor,
       1,
       customerId,
       job.displayId,
       enabled,
-      randomUUID(),
+      correlation,
     ]);
-  const remove = (actor, job) =>
+  const remove = (actor, job, correlation = randomUUID()) =>
     call('SELECT cc.delete_job_schedule($1,$2,$3,$4,$5) AS result', [
       actor,
       1,
       customerId,
       job.displayId,
-      randomUUID(),
+      correlation,
     ]);
   const read = (actor, job) =>
     call('SELECT cc.read_job_schedule($1,$2,$3,$4) AS result', [
@@ -1003,6 +1004,7 @@ export async function qualifyJobSchedules({
           'cc.ensure_system_schedules(integer)',
           'cc.lock_job_schedule_flow(text,uuid)',
           'cc.begin_job_execution(text,uuid,text,text,text[])',
+          'cc.record_security_event(uuid,uuid,text,uuid,text)',
         ];
         for (const signature of granted) {
           assert.equal(
@@ -1039,6 +1041,7 @@ export async function qualifyJobSchedules({
           'cc.job_schedules',
           'cc.job_schedule_skips',
           'cc.customer_time_zone_revisions',
+          'cc.security_events',
         ]) {
           assert.equal(
             (
@@ -1050,7 +1053,7 @@ export async function qualifyJobSchedules({
             table !== 'cc.customer_time_zone_revisions',
             `${table} SELECT`,
           );
-          for (const privilege of ['INSERT', 'UPDATE', 'DELETE'])
+          for (const privilege of ['INSERT', 'UPDATE', 'DELETE', 'TRUNCATE'])
             assert.equal(
               (
                 await adminRow(
@@ -3812,6 +3815,353 @@ export async function qualifyJobSchedules({
         assert.equal(row.trigger, 'schedule');
         assert.equal(row.run_subject, creator);
         assert.ok(row.begun_at instanceof Date, 'begun_at is recorded');
+      },
+    );
+
+    await check(
+      'each schedule writer records one job-schedule-changed event with its detail, actor, target, and district scope',
+      async () => {
+        const job = await makeJob({ requestedBy: requester });
+        const created = randomUUID();
+        await create(requester, job, {}, customerId, created);
+        const changed = randomUUID();
+        await change(requester, job, {}, changed);
+        const paused = randomUUID();
+        await setEnabled(requester, job, false, paused);
+        const resumed = randomUUID();
+        await setEnabled(requester, job, true, resumed);
+        const deleted = randomUUID();
+        await remove(requester, job, deleted);
+        for (const [detail, correlation] of [
+          ['created', created],
+          ['changed', changed],
+          ['paused', paused],
+          ['resumed', resumed],
+          ['deleted', deleted],
+        ]) {
+          const rows = await admin(
+            'SELECT event,actor_id,target_id,resource_scope,detail FROM cc.security_events WHERE correlation_id=$1',
+            [correlation],
+          );
+          assert.deepEqual(
+            rows,
+            [
+              {
+                event: 'job-schedule-changed',
+                actor_id: requester,
+                target_id: job.jobId,
+                resource_scope: { kind: 'district', customerId },
+                detail,
+              },
+            ],
+            detail,
+          );
+        }
+      },
+    );
+
+    await check(
+      'a refused schedule run pauses the schedule and records one event with a null actor and the refused execution correlation',
+      async () => {
+        const subject = await principal('audit-refused-pause', [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:write',
+          'jobs:manage',
+        ]);
+        const job = await makeJob({ requestedBy: requester });
+        await create(subject, job);
+        await admin(
+          "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='devices:read'",
+          [subject],
+        );
+        const refused = await begin(
+          job,
+          'schedule',
+          `kestra-refused-audit-${randomUUID()}`,
+        );
+        assert.equal(refused.failure, 'permission-changed');
+        assert.deepEqual(
+          await adminRow(
+            'SELECT enabled,paused_reason FROM cc.job_schedules WHERE job_id=$1',
+            [job.jobId],
+          ),
+          { enabled: false, paused_reason: 'permission-changed' },
+        );
+        assert.deepEqual(
+          await admin(
+            'SELECT event,actor_id,target_id,resource_scope,detail FROM cc.security_events WHERE correlation_id=$1',
+            [refused.executionId],
+          ),
+          [
+            {
+              event: 'job-schedule-changed',
+              actor_id: null,
+              target_id: job.jobId,
+              resource_scope: { kind: 'district', customerId },
+              detail: 'paused:permission-changed',
+            },
+          ],
+        );
+      },
+    );
+
+    await check(
+      'a refused or invalid schedule write and a repeated cancel write no event',
+      async () => {
+        const job = await makeJob({ requestedBy: requester });
+        await create(requester, job);
+        const count = async () =>
+          (
+            await adminRow(
+              "SELECT count(*)::int AS count FROM cc.security_events WHERE event='job-schedule-changed' AND target_id=$1",
+              [job.jobId],
+            )
+          ).count;
+        assert.equal(await count(), 1);
+        const forbidden = randomUUID();
+        await rejectDetail(change(reader, job, {}, forbidden), 'forbidden');
+        const invalid = randomUUID();
+        await rejectCode(
+          change(
+            requester,
+            job,
+            { frequency: 'monthly-day', monthEdge: null },
+            invalid,
+          ),
+          '23514',
+        );
+        const duplicate = randomUUID();
+        await rejectDetail(
+          create(requester, job, {}, customerId, duplicate),
+          'schedule-exists',
+        );
+        const refusedPause = randomUUID();
+        await rejectDetail(
+          setEnabled(reader, job, false, refusedPause),
+          'forbidden',
+        );
+        const refusedDelete = randomUUID();
+        await rejectDetail(remove(reader, job, refusedDelete), 'forbidden');
+        for (const correlation of [
+          forbidden,
+          invalid,
+          duplicate,
+          refusedPause,
+          refusedDelete,
+        ])
+          assert.equal(
+            (
+              await adminRow(
+                'SELECT count(*)::int AS count FROM cc.security_events WHERE correlation_id=$1',
+                [correlation],
+              )
+            ).count,
+            0,
+            correlation,
+          );
+        assert.equal(await count(), 1);
+
+        const cancelJob = await makeJob();
+        const executionId = randomUUID();
+        await admin(
+          `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,folder_path,run_subject)
+           VALUES($1,$2,1,'start',$3,$4,(SELECT requested_by FROM cc.jobs WHERE job_id=$2))`,
+          [
+            executionId,
+            cancelJob.jobId,
+            `kestra-${randomUUID()}`,
+            `${cancelJob.jobId}/${executionId}`,
+          ],
+        );
+        const cancelCorrelation = randomUUID();
+        const cancelled = await call(
+          'SELECT cc.request_job_execution_cancel($1,$2,$3,$4,$5) AS result',
+          [requester, 1, customerId, cancelJob.displayId, cancelCorrelation],
+        );
+        assert.deepEqual(cancelled, { outcome: 'requested', executionId });
+        assert.deepEqual(
+          await admin(
+            'SELECT event,actor_id,target_id,resource_scope,detail FROM cc.security_events WHERE correlation_id=$1',
+            [cancelCorrelation],
+          ),
+          [
+            {
+              event: 'job-cancel-requested',
+              actor_id: requester,
+              target_id: cancelJob.jobId,
+              resource_scope: { kind: 'district', customerId },
+              detail: 'execution:1',
+            },
+          ],
+        );
+        const repeatedCorrelation = randomUUID();
+        const repeated = await call(
+          'SELECT cc.request_job_execution_cancel($1,$2,$3,$4,$5) AS result',
+          [requester, 1, customerId, cancelJob.displayId, repeatedCorrelation],
+        );
+        assert.equal(repeated.outcome, 'repeated');
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT count(*)::int AS count FROM cc.security_events WHERE correlation_id=$1',
+              [repeatedCorrelation],
+            )
+          ).count,
+          0,
+        );
+        assert.equal(
+          (
+            await adminRow(
+              "SELECT count(*)::int AS count FROM cc.security_events WHERE event='job-cancel-requested' AND target_id=$1",
+              [cancelJob.jobId],
+            )
+          ).count,
+          1,
+        );
+      },
+    );
+
+    await check(
+      'the runtime role cannot insert an event directly and cc.record_security_event writes one row under the unchanged checks',
+      async () => {
+        const denied = (error) =>
+          error.code === '42501' && /permission denied/.test(error.message);
+        const id = randomUUID();
+        const correlation = randomUUID();
+        await assert.rejects(
+          runtime.query(
+            "INSERT INTO cc.security_events(id,actor_id,event,correlation_id,detail) VALUES($1,$2,'login-started',$3,NULL)",
+            [id, requester, correlation],
+          ),
+          denied,
+        );
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT count(*)::int AS count FROM cc.security_events WHERE id=$1',
+              [id],
+            )
+          ).count,
+          0,
+        );
+        await runtime.query('SELECT cc.record_security_event($1,$2,$3,$4,$5)', [
+          id,
+          requester,
+          'job-schedule-changed',
+          correlation,
+          'recorded',
+        ]);
+        assert.deepEqual(
+          await adminRow(
+            'SELECT id,actor_id,event,correlation_id,detail,target_id,resource_scope FROM cc.security_events WHERE id=$1',
+            [id],
+          ),
+          {
+            id,
+            actor_id: requester,
+            event: 'job-schedule-changed',
+            correlation_id: correlation,
+            detail: 'recorded',
+            target_id: null,
+            resource_scope: null,
+          },
+        );
+        const nullId = randomUUID();
+        await runtime.query(
+          'SELECT cc.record_security_event($1,NULL,$2,$3,NULL)',
+          [nullId, 'logout', randomUUID()],
+        );
+        assert.deepEqual(
+          await adminRow(
+            'SELECT actor_id,event,detail FROM cc.security_events WHERE id=$1',
+            [nullId],
+          ),
+          { actor_id: null, event: 'logout', detail: null },
+        );
+        await rejectCode(
+          runtime.query('SELECT cc.record_security_event($1,$2,$3,$4,$5)', [
+            randomUUID(),
+            requester,
+            'not-an-event',
+            randomUUID(),
+            'detail',
+          ]),
+          '23514',
+        );
+        await rejectCode(
+          runtime.query('SELECT cc.record_security_event($1,$2,$3,$4,$5)', [
+            randomUUID(),
+            requester,
+            'job-schedule-changed',
+            randomUUID(),
+            'x'.repeat(101),
+          ]),
+          '23514',
+        );
+      },
+    );
+
+    await check(
+      'UPDATE, DELETE, and TRUNCATE of cc.security_events raise for the migration role and are refused for the runtime role',
+      async () => {
+        const id = randomUUID();
+        await admin(
+          "INSERT INTO cc.security_events(id,event,correlation_id) VALUES($1,'login-started',$2)",
+          [id, randomUUID()],
+        );
+        await rejectCode(
+          admin("UPDATE cc.security_events SET detail='changed' WHERE id=$1", [
+            id,
+          ]),
+          '22023',
+        );
+        await rejectCode(
+          admin('DELETE FROM cc.security_events WHERE id=$1', [id]),
+          '22023',
+        );
+        await rejectCode(admin('TRUNCATE cc.security_events'), '22023');
+        assert.deepEqual(
+          await adminRow(
+            'SELECT id,detail FROM cc.security_events WHERE id=$1',
+            [id],
+          ),
+          { id, detail: null },
+        );
+        const denied = (error) =>
+          error.code === '42501' && /permission denied/.test(error.message);
+        await assert.rejects(
+          runtime.query(
+            "UPDATE cc.security_events SET detail='changed' WHERE id=$1",
+            [id],
+          ),
+          denied,
+        );
+        await assert.rejects(
+          runtime.query('DELETE FROM cc.security_events WHERE id=$1', [id]),
+          denied,
+        );
+        await assert.rejects(
+          runtime.query('TRUNCATE cc.security_events'),
+          denied,
+        );
+      },
+    );
+
+    await check(
+      'securityEventSchema holds every event name of the SQL check',
+      async () => {
+        const definition = (
+          await adminRow(
+            `SELECT pg_get_constraintdef(c.oid) AS definition FROM pg_constraint c
+              WHERE c.conrelid='cc.security_events'::regclass AND
+                c.conname='security_events_event_check'`,
+          )
+        ).definition;
+        const sqlNames = [...definition.matchAll(/'([a-z0-9-]+)'/g)]
+          .map((match) => match[1])
+          .sort();
+        assert.deepEqual([...securityEventSchema.options].sort(), sqlNames);
       },
     );
   } finally {
