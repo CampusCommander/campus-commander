@@ -3003,7 +3003,7 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         );
         const rows = await admin(
           `SELECT count(*)::int AS n FROM cc.jobs
-            WHERE type IS NOT NULL AND type NOT IN ('deviceUpdate','deviceStatus','deviceCommand','deviceExport','deviceImportApply','userSchemaChange','userAttributeUpdate','deviceImportValidate','userSchemaSync')`,
+            WHERE type IS NOT NULL AND type NOT IN ('deviceUpdate','deviceStatus','deviceCommand','deviceExport','deviceImportApply','userSchemaChange','userAttributeUpdate','deviceImportValidate','userSchemaSync','deviceChangeReport','userChangeReport')`,
         );
         assert.equal(rows[0].n, 0, 'no other type reaches a job row');
         // The rows are those that the API registers: the device write and command types of slice
@@ -3014,6 +3014,16 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           'SELECT type,kind,entity_type,display_prefix,start_permissions,cancel_permission,coverage_action FROM cc.job_type_kinds ORDER BY type',
         );
         assert.deepEqual(kinds, [
+          {
+            // Audit card 12 registers the device change report type (migration 075).
+            type: 'deviceChangeReport',
+            kind: 'change-report',
+            entity_type: 'device',
+            display_prefix: 'RPT',
+            start_permissions: ['audit:read'],
+            cancel_permission: 'jobs:manage',
+            coverage_action: null,
+          },
           {
             // Slice 6b registers the command type (migration 045).
             type: 'deviceCommand',
@@ -3117,6 +3127,16 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             entity_type: 'user',
             display_prefix: 'UAT',
             start_permissions: ['users:write'],
+            cancel_permission: 'jobs:manage',
+            coverage_action: null,
+          },
+          {
+            // Audit card 12 registers the user change report type (migration 075).
+            type: 'userChangeReport',
+            kind: 'change-report',
+            entity_type: 'user',
+            display_prefix: 'RPT',
+            start_permissions: ['audit:read'],
             cancel_permission: 'jobs:manage',
             coverage_action: null,
           },

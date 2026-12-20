@@ -57,6 +57,7 @@ import { qualifyImportApplyJobs } from './import-apply-jobs.integration.mjs';
 import { qualifyEntityHeld } from './entity-held.integration.mjs';
 import { qualifyEntityJobIndex } from './entity-job-index.integration.mjs';
 import { qualifyAuditRecordsRead } from './audit-records.integration.mjs';
+import { qualifyChangeReportJobs } from './change-report-jobs.integration.mjs';
 import { qualifyJobScheduleFlows } from './job-schedule-flows.integration.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -1109,6 +1110,13 @@ try {
       migrator: migrators[0],
       connect,
       close,
+    })),
+  );
+  // Audit card 12: the change report job types, the RPT prefix, and their two gated reads.
+  results.push(
+    ...(await qualifyChangeReportJobs({
+      runtime,
+      migrator: migrators[0],
     })),
   );
   const broken = [

@@ -78,7 +78,8 @@ export type JobStatus = z.infer<typeof jobStatusSchema>;
  * disable, re-enable, or deprovision. An export job holds `export-devices`, and a validation job
  * holds `validate-device-import`. A category job holds one of the three category actions (document B
  * section 7.1), and a value job holds `set-attributes` (document B section 7.2). The one import job
- * of Execute holds `apply-device-import` (IMP-2 addendum G1). */
+ * of Execute holds `apply-device-import` (IMP-2 addendum G1), and a change report job holds
+ * `report-changes` (audit design section 8). */
 export const jobActionSchema = z.enum([
   'update-device-annotations',
   'refresh-inventory',
@@ -95,6 +96,7 @@ export const jobActionSchema = z.enum([
   'delete-category',
   'set-attributes',
   'apply-device-import',
+  'report-changes',
 ]);
 export type JobAction = z.infer<typeof jobActionSchema>;
 export const JOB_ACTION_LABELS: Readonly<Record<JobAction, string>> = {
@@ -116,6 +118,8 @@ export const JOB_ACTION_LABELS: Readonly<Record<JobAction, string>> = {
   'set-attributes': 'Set attributes',
   // The approved job name of the one import job (IMP-2 addendum G1).
   'apply-device-import': 'Import changes',
+  // The drafted action name of the change report job (audit design section 8, ruling 2026-12-20).
+  'report-changes': 'Change report',
 };
 
 /** A running full sync knows no total. Its pending count stays unknown. */
