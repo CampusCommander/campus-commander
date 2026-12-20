@@ -6,6 +6,7 @@ import {
   jobDetailSchema,
   jobOperationSchema,
 } from '@campus/application-contracts';
+import { clearJobs } from './job-cleanup.mjs';
 
 // The route switch over the production controller and a real PostgreSQL. Each check inserts its
 // own typeless job and calls the production `JobsController`. A typeless job holds no execution
@@ -111,9 +112,7 @@ export async function qualifyJobRouteSwitch({ runtime, migrator }) {
 
   const clean = async () => {
     for (const jobId of jobs.splice(0).reverse())
-      await admin('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]).catch(
-        () => undefined,
-      );
+      await clearJobs(admin, 'job_id=$1', [jobId]).catch(() => undefined);
   };
 
   /** One typeless job. `batchCount` sets the old pipeline marker column. */

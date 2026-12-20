@@ -15,6 +15,7 @@ import {
   jobEventsChannel,
 } from '@campus/application-contracts';
 import { redisImage } from '../redis/runtime.mjs';
+import { clearJobs } from './job-cleanup.mjs';
 
 // The B4 checks of design section 8.3: the jobs reads of section 2.5, the two eng-lead functions,
 // and the one live stream through the production controller and a real Redis.
@@ -133,9 +134,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
     csrfToken: 'a'.repeat(64),
   });
   const reset = async () => {
-    await migrator.query('DELETE FROM cc.jobs WHERE customer_id=$1', [
-      customer,
-    ]);
+    await clearJobs(migrator, 'customer_id=$1', [customer]);
     await migrator.query(
       'DELETE FROM cc.job_activity_seen WHERE principal_id=ANY($1::uuid[])',
       [principals.length ? principals : [randomUUID()]],
@@ -2442,7 +2441,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           assert.equal(stream.sink.ended, false, 'The stream stays open.');
         } finally {
           stream.sink.disconnect();
-          await admin('DELETE FROM cc.jobs WHERE job_id=$1', [job.job_id]);
+          await clearJobs(admin, 'job_id=$1', [job.job_id]);
         }
       },
     );
@@ -2522,7 +2521,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
             'UPDATE cc.application_principals SET permission_version=$2 WHERE id=$1',
             [b, version],
           );
-          await admin('DELETE FROM cc.jobs WHERE job_id=$1', [job.job_id]);
+          await clearJobs(admin, 'job_id=$1', [job.job_id]);
         }
       },
     );
@@ -2578,7 +2577,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           assert.ok(percentile(visibleMs, 0.95) < 1_000, line);
           assert.ok(percentile(hiddenMs, 0.95) < 1_000, line);
         } finally {
-          await admin('DELETE FROM cc.jobs WHERE job_id=ANY($1::uuid[])', [
+          await clearJobs(admin, 'job_id=ANY($1::uuid[])', [
             [visible.job_id, hidden.job_id],
           ]);
         }
@@ -2654,7 +2653,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           )[0].visible,
           false,
         );
-        await admin('DELETE FROM cc.jobs WHERE job_id=$1', [job.jobId]);
+        await clearJobs(admin, 'job_id=$1', [job.jobId]);
       },
     );
 
@@ -2699,7 +2698,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
             kestra: false,
           });
         } finally {
-          await admin('DELETE FROM cc.jobs WHERE job_id=$1', [job.jobId]);
+          await clearJobs(admin, 'job_id=$1', [job.jobId]);
         }
       },
     );
@@ -2774,7 +2773,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
               error.message === 'Audit read authority is required.',
           );
         } finally {
-          await admin('DELETE FROM cc.jobs WHERE job_id=$1', [job.jobId]);
+          await clearJobs(admin, 'job_id=$1', [job.jobId]);
         }
       },
     );
@@ -2822,7 +2821,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
             true,
           );
         } finally {
-          await admin('DELETE FROM cc.jobs WHERE job_id=$1', [job.jobId]);
+          await clearJobs(admin, 'job_id=$1', [job.jobId]);
         }
       },
     );
@@ -2903,7 +2902,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
             false,
           );
         } finally {
-          await admin('DELETE FROM cc.jobs WHERE job_id=$1', [job.jobId]);
+          await clearJobs(admin, 'job_id=$1', [job.jobId]);
           await admin(
             'DELETE FROM cc.access_assignments WHERE principal_id=$1',
             [superAdmin],
@@ -2944,6 +2943,159 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           )[0].full,
           false,
         );
+      },
+    );
+    await check(
+      'C7 S2: an abandoned job keeps its stamped row and the list, read, cancel, and begin treat it as missing',
+      async () => {
+        await reset();
+        const reader = await principal(`c7-reader-${randomUUID()}`, [
+          ['jobs:read', district()],
+        ]);
+        const readerSession = session(reader, [
+          { action: 'jobs:read', scope: district() },
+        ]);
+        const job = await header({
+          requestedBy: owner,
+          status: 'accepted',
+          type: 'deviceUpdate',
+          action: 'annotated-location',
+          targetCount: 1,
+        });
+        const listedBefore = await jobs.list(
+          readerSession,
+          customer,
+          {},
+          undefined,
+          10,
+        );
+        assert.equal(
+          listedBefore.jobs.some((entry) => entry.displayId === job.display_id),
+          true,
+        );
+        const abandoned = (
+          await statement(
+            'SELECT cc.abandon_job($1::uuid,$2::integer,$3::text,$4::uuid) AS result',
+            [owner, 1, customer, job.job_id],
+          )
+        )[0].result;
+        assert.deepEqual(abandoned, { outcome: 'abandoned' });
+        const row = await adminRow(
+          'SELECT deleted_at,deleted_by,status FROM cc.jobs WHERE job_id=$1',
+          [job.job_id],
+        );
+        assert.ok(
+          row?.deleted_at instanceof Date,
+          'the abandoned row keeps deleted_at',
+        );
+        assert.equal(row?.deleted_by, owner);
+        assert.equal(row?.status, 'accepted');
+        const page = await jobs.list(
+          readerSession,
+          customer,
+          {},
+          undefined,
+          10,
+        );
+        assert.equal(
+          page.jobs.some((entry) => entry.displayId === job.display_id),
+          false,
+        );
+        await assert.rejects(
+          jobs.detail(readerSession, customer, job.display_id),
+          (error) =>
+            error.status === 404 &&
+            error.getResponse?.().reason === 'job-not-found',
+        );
+        await assert.rejects(
+          query(
+            'SELECT cc.request_job_execution_cancel($1,$2,$3,$4,$5) AS result',
+            [owner, 1, customer, job.display_id, randomUUID()],
+          ),
+          (error) => error.code === 'P0001' && error.detail === 'job-not-found',
+        );
+        await assert.rejects(
+          query('SELECT cc.begin_job_execution($1,$2,$3,$4,$5) AS result', [
+            customer,
+            job.job_id,
+            'start',
+            `kestra-c7-${randomUUID()}`,
+            ['updateApiData'],
+          ]),
+          (error) =>
+            error.code === '22023' &&
+            /The job does not exist/.test(error.message),
+        );
+        await reset();
+      },
+    );
+
+    await check(
+      'C7 S3: a deleted schedule keeps its stamped row and its job returns to the job list',
+      async () => {
+        await reset();
+        const reader = await principal(`c7-list-${randomUUID()}`, [
+          ['jobs:read', district()],
+        ]);
+        const readerSession = session(reader, [
+          { action: 'jobs:read', scope: district() },
+        ]);
+        const job = await header({
+          requestedBy: owner,
+          status: 'accepted',
+          type: 'deviceUpdate',
+          action: 'annotated-location',
+          targetCount: 1,
+        });
+        const scheduleId = randomUUID();
+        await admin(
+          `INSERT INTO cc.job_schedules(schedule_id,job_id,frequency,run_time,timezone,
+            start_date,kestra_flow_id,created_by)
+           VALUES($1,$2,'daily','09:00','UTC','2026-12-01','c7-list-schedule',$3)`,
+          [scheduleId, job.job_id, owner],
+        );
+        const before = await jobs.list(
+          readerSession,
+          customer,
+          {},
+          undefined,
+          10,
+        );
+        assert.equal(
+          before.jobs.some((entry) => entry.displayId === job.display_id),
+          false,
+          'a scheduled job without an execution stays off the list',
+        );
+        const removed = (
+          await statement(
+            'SELECT cc.delete_job_schedule($1,$2,$3,$4,$5) AS result',
+            [owner, 1, customer, job.display_id, randomUUID()],
+          )
+        )[0].result;
+        assert.equal(removed.deletedScheduleId, scheduleId);
+        assert.equal(removed.schedule, null);
+        const stamped = await adminRow(
+          'SELECT deleted_at,deleted_by FROM cc.job_schedules WHERE schedule_id=$1',
+          [scheduleId],
+        );
+        assert.ok(
+          stamped?.deleted_at instanceof Date,
+          'the deleted schedule keeps deleted_at',
+        );
+        assert.equal(stamped?.deleted_by, owner);
+        const after = await jobs.list(
+          readerSession,
+          customer,
+          {},
+          undefined,
+          10,
+        );
+        assert.equal(
+          after.jobs.some((entry) => entry.displayId === job.display_id),
+          true,
+          'the job of a deleted schedule returns to the job list',
+        );
+        await reset();
       },
     );
   } finally {

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { clearJobs } from './job-cleanup.mjs';
 
 /**
  * K22: the value job contract. The `users:write` and `users:bulk-actions` rows reach a fresh
@@ -179,9 +180,7 @@ export async function qualifyUserAttributeValues({
             'devices','running',$3,$4,1,$5) RETURNING job_id`,
           [randomUUID(), customer, writer, generation, randomUUID()],
         );
-        await adminRow('DELETE FROM cc.jobs WHERE job_id=$1', [
-          pipeline.job_id,
-        ]);
+        await clearJobs(migrator, 'job_id=$1', [pipeline.job_id]);
         await migrator.query(
           "UPDATE cc.jobs SET status='completed',finished_at=clock_timestamp() WHERE job_id=$1",
           [first],
@@ -189,8 +188,7 @@ export async function qualifyUserAttributeValues({
       },
     );
   } finally {
-    for (const id of jobs)
-      await migrator.query('DELETE FROM cc.jobs WHERE job_id=$1', [id]);
+    for (const id of jobs) await clearJobs(migrator, 'job_id=$1', [id]);
     for (const id of principals) {
       await migrator.query(
         'DELETE FROM cc.application_grants WHERE principal_id=$1',

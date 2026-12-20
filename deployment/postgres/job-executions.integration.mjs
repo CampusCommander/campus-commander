@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createJobFileStore, jobConfigPath } from '@campus/job-files';
 import { jobDetailSchema } from '@campus/application-contracts';
+import { clearJobs } from './job-cleanup.mjs';
 
 /** The workspace root, for the production API modules that the read checks load. */
 const workspace = resolve(import.meta.dirname, '../..');
@@ -349,9 +350,7 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
 
   async function clean() {
     for (const jobId of jobs.splice(0))
-      await admin('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]).catch(
-        () => undefined,
-      );
+      await clearJobs(admin, 'job_id=$1', [jobId]).catch(() => undefined);
     for (const deviceId of devices.splice(0))
       await admin(
         'DELETE FROM cc.devices WHERE customer_id=$1 AND device_id=$2',

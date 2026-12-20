@@ -9,6 +9,7 @@ import {
   userAttributeCategoryJobReceiptSchema,
   userAttributeCategoryPlanSchema,
 } from '../../libs/application-contracts/src/lib/users.ts';
+import { clearJobs } from './job-cleanup.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -581,9 +582,7 @@ export async function qualifyUserCategoryPlanHttp({
         'DELETE FROM cc.job_publications WHERE job_id=ANY($1::uuid[])',
         [jobIds],
       );
-      await migrator.query('DELETE FROM cc.jobs WHERE job_id=ANY($1::uuid[])', [
-        jobIds,
-      ]);
+      await clearJobs(migrator, 'job_id=ANY($1::uuid[])', [jobIds]);
     }
     await migrator.query(
       'DELETE FROM cc.application_grants WHERE principal_id=$1',

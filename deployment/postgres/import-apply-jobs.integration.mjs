@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { clearJobs } from './job-cleanup.mjs';
 
 /**
  * The import apply family of design section 14 slice 9c (sections 4.6, 5.3, 5.5, 5.6, 6.2, 7.2 row
@@ -748,7 +749,7 @@ export async function qualifyImportApplyJobs({
   );
 
   await check(
-    'G20 deleting the CHG row cascades the plan back to open at revision 1',
+    'G20 abandoning the CHG row stamps the plan row and it reads open at revision 1',
     async () => {
       const imp = await importJob();
       const applyJob = await createJob(
@@ -766,12 +767,20 @@ export async function qualifyImportApplyJobs({
         applyJob.jobId,
       );
       assert.equal(written.outcome, 'executed');
-      await admin('DELETE FROM cc.jobs WHERE job_id=$1', [applyJob.jobId]);
+      const abandoned = await call(
+        'SELECT cc.abandon_job($1::uuid,$2::integer,$3::text,$4::uuid) AS result',
+        [actor.id, actor.version, customer, applyJob.jobId],
+      );
+      assert.deepEqual(abandoned, { outcome: 'abandoned' });
       const row = await adminRow(
-        'SELECT 1 AS present FROM cc.import_plans WHERE job_id=$1',
+        'SELECT revision,state,apply_job_id,deleted_at,deleted_by FROM cc.import_plans WHERE job_id=$1',
         [imp.jobId],
       );
-      assert.equal(row, undefined);
+      assert.equal(row?.revision, 2);
+      assert.equal(row?.state, 'executed');
+      assert.equal(row?.apply_job_id, applyJob.jobId);
+      assert.ok(row?.deleted_at instanceof Date);
+      assert.equal(row?.deleted_by, actor.id);
       const reopened = await lock(actor, imp.jobId, imp.executionId, 1, []);
       assert.equal(reopened.outcome, 'locked');
       assert.equal(reopened.plan.revision, 1);
@@ -781,6 +790,247 @@ export async function qualifyImportApplyJobs({
       );
       assert.equal(read.plan.state, 'open');
       assert.equal(read.applyJob, null);
+    },
+  );
+
+  await check(
+    'C7 S6: abandoning a CHG job stamps its plan and the next execute revives the row',
+    async () => {
+      const abandon = async (jobId) =>
+        call(
+          'SELECT cc.abandon_job($1::uuid,$2::integer,$3::text,$4::uuid) AS result',
+          [actor.id, actor.version, customer, jobId],
+        );
+      const imp = await importJob();
+      const planRow = () =>
+        adminRow(
+          'SELECT revision,state,changed_by,apply_job_id,deleted_at,deleted_by FROM cc.import_plans WHERE job_id=$1',
+          [imp.jobId],
+        );
+      const applyJob = await createJob(
+        actor,
+        'deviceImportApply',
+        'apply-device-import',
+        1,
+      );
+      const written = await execute(
+        actor,
+        imp.jobId,
+        imp.executionId,
+        1,
+        [],
+        applyJob.jobId,
+      );
+      assert.equal(written.outcome, 'executed');
+      assert.deepEqual(await abandon(applyJob.jobId), {
+        outcome: 'abandoned',
+      });
+      const stamped = await planRow();
+      assert.equal(stamped?.revision, 2);
+      assert.equal(stamped?.state, 'executed');
+      assert.equal(stamped?.apply_job_id, applyJob.jobId);
+      assert.ok(
+        stamped?.deleted_at instanceof Date,
+        'the plan row keeps deleted_at',
+      );
+      assert.equal(stamped?.deleted_by, actor.id);
+      const reopened = await lock(actor, imp.jobId, imp.executionId, 1, []);
+      assert.equal(reopened.outcome, 'locked');
+      assert.equal(reopened.plan.revision, 1);
+      assert.equal(reopened.plan.state, 'open');
+      const read = await call(
+        'SELECT cc.read_import_job($1::uuid,$2::integer,$3::text,$4::text) AS result',
+        [actor.id, actor.version, customer, imp.displayId],
+      );
+      assert.equal(read.plan.state, 'open');
+      assert.equal(read.applyJob, null);
+      const nextApply = await createJob(
+        actor,
+        'deviceImportApply',
+        'apply-device-import',
+        1,
+      );
+      const next = await execute(
+        actor,
+        imp.jobId,
+        imp.executionId,
+        1,
+        [],
+        nextApply.jobId,
+      );
+      assert.equal(next.outcome, 'executed');
+      const revived = await planRow();
+      assert.equal(revived?.revision, 2);
+      assert.equal(revived?.state, 'executed');
+      assert.equal(revived?.apply_job_id, nextApply.jobId);
+      assert.equal(revived?.deleted_at, null);
+      assert.equal(revived?.deleted_by, null);
+      assert.deepEqual(await abandon(nextApply.jobId), {
+        outcome: 'abandoned',
+      });
+      const stampedAgain = await planRow();
+      assert.ok(
+        stampedAgain?.deleted_at instanceof Date,
+        'the revived row stamps again',
+      );
+      assert.equal(stampedAgain?.deleted_by, actor.id);
+      const cancelled = await call(
+        'SELECT cc.cancel_import_plan($1::uuid,$2::integer,$3::text,$4::uuid,$5::uuid,$6::integer) AS result',
+        [actor.id, actor.version, customer, imp.jobId, imp.executionId, 1],
+      );
+      assert.equal(cancelled.outcome, 'cancelled');
+      const cancelledRow = await planRow();
+      assert.equal(cancelledRow?.revision, 2);
+      assert.equal(cancelledRow?.state, 'cancelled');
+      assert.equal(cancelledRow?.apply_job_id, null);
+      assert.equal(cancelledRow?.deleted_at, null);
+      assert.equal(cancelledRow?.deleted_by, null);
+    },
+  );
+
+  const abandonJob = (jobId) =>
+    call(
+      'SELECT cc.abandon_job($1::uuid,$2::integer,$3::text,$4::uuid) AS result',
+      [actor.id, actor.version, customer, jobId],
+    );
+  const readImport = (job) =>
+    call(
+      'SELECT cc.read_import_job($1::uuid,$2::integer,$3::text,$4::text) AS result',
+      [actor.id, actor.version, customer, job.displayId],
+    );
+  const cancelPlan = (jobId, planId, revision = 1) =>
+    call(
+      'SELECT cc.cancel_import_plan($1::uuid,$2::integer,$3::text,$4::uuid,$5::uuid,$6::integer) AS result',
+      [actor.id, actor.version, customer, jobId, planId, revision],
+    );
+
+  await check(
+    'C7 S7: an abandoned validation job reads as missing while a live validation job reads its header',
+    async () => {
+      const live = await createJob(
+        actor,
+        'deviceImportValidate',
+        'validate-device-import',
+      );
+      const liveRead = await readImport(live);
+      assert.equal(liveRead?.displayId, live.displayId);
+      assert.equal(liveRead?.visible, true);
+      const abandoned = await createJob(
+        actor,
+        'deviceImportValidate',
+        'validate-device-import',
+      );
+      assert.equal(
+        (await readImport(abandoned))?.displayId,
+        abandoned.displayId,
+        'the header reads before the abandon',
+      );
+      assert.deepEqual(await abandonJob(abandoned.jobId), {
+        outcome: 'abandoned',
+      });
+      assert.equal(await readImport(abandoned), null);
+    },
+  );
+
+  await check(
+    'C7 S8: the plan entry points answer not-found for an abandoned validation job',
+    async () => {
+      const live = await createJob(
+        actor,
+        'deviceImportValidate',
+        'validate-device-import',
+      );
+      const liveApply = await createJob(
+        actor,
+        'deviceImportApply',
+        'apply-device-import',
+        1,
+      );
+      const livePlanId = randomUUID();
+      assert.equal(
+        (await lock(actor, live.jobId, livePlanId, 1, [])).outcome,
+        'conflict',
+      );
+      assert.equal(
+        (await cancelPlan(live.jobId, livePlanId)).outcome,
+        'conflict',
+      );
+      assert.equal(
+        (await execute(actor, live.jobId, livePlanId, 1, [], liveApply.jobId))
+          .outcome,
+        'conflict',
+      );
+      const abandoned = await createJob(
+        actor,
+        'deviceImportValidate',
+        'validate-device-import',
+      );
+      assert.deepEqual(await abandonJob(abandoned.jobId), {
+        outcome: 'abandoned',
+      });
+      const planId = randomUUID();
+      assert.equal(
+        (await lock(actor, abandoned.jobId, planId, 1, [])).outcome,
+        'not-found',
+      );
+      assert.equal(
+        (await cancelPlan(abandoned.jobId, planId)).outcome,
+        'not-found',
+      );
+      assert.equal(
+        (await execute(actor, abandoned.jobId, planId, 1, [], liveApply.jobId))
+          .outcome,
+        'not-found',
+      );
+    },
+  );
+
+  await check(
+    'C7 S9: execute_import_plan refuses an abandoned apply job and accepts a live one',
+    async () => {
+      const imp = await importJob();
+      const abandonedApply = await createJob(
+        actor,
+        'deviceImportApply',
+        'apply-device-import',
+        1,
+      );
+      assert.deepEqual(await abandonJob(abandonedApply.jobId), {
+        outcome: 'abandoned',
+      });
+      await assert.rejects(
+        execute(actor, imp.jobId, imp.executionId, 1, [], abandonedApply.jobId),
+        (error) =>
+          error.code === '22023' &&
+          error.message === 'The apply job is invalid.',
+      );
+      assert.equal(
+        (
+          await adminRow(
+            'SELECT count(*)::int AS count FROM cc.import_plans WHERE job_id=$1',
+            [imp.jobId],
+          )
+        ).count,
+        0,
+        'the refused apply writes no plan row',
+      );
+      const liveApply = await createJob(
+        actor,
+        'deviceImportApply',
+        'apply-device-import',
+        1,
+      );
+      const executed = await execute(
+        actor,
+        imp.jobId,
+        imp.executionId,
+        1,
+        [],
+        liveApply.jobId,
+      );
+      assert.equal(executed.outcome, 'executed');
+      assert.equal(executed.plan.state, 'executed');
+      assert.equal(executed.plan.revision, 2);
     },
   );
 
@@ -1182,7 +1432,7 @@ export async function qualifyImportApplyJobs({
     },
   );
 
-  await admin('DELETE FROM cc.jobs WHERE job_id=ANY($1::uuid[])', [jobs]).catch(
+  await clearJobs(admin, 'job_id=ANY($1::uuid[])', [jobs]).catch(
     () => undefined,
   );
   await admin(

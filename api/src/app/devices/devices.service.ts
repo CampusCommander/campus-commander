@@ -707,7 +707,7 @@ export class DevicesService {
       const row = (
         await this.database.connection.query(
           `SELECT cc.job_execution_failure(j.customer_id,j.job_id) AS failure
-            FROM cc.jobs j WHERE j.customer_id=$3 AND j.job_id=$4
+            FROM cc.jobs j WHERE j.customer_id=$3 AND j.job_id=$4 AND j.deleted_at IS NULL
             AND cc.job_visible($1,$2,$3,j.requested_by)`,
           [...this.actor(session), customerId, jobId],
         )

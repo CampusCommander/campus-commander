@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { clearJobs } from './job-cleanup.mjs';
 
 // The device write job checks of section 8.3. Every check reports its own name and result.
 export async function qualifyDeviceWriteJobs({
@@ -1400,7 +1401,7 @@ export async function qualifyDeviceWriteJobs({
     );
     for (const id of principals)
       try {
-        await migrator.query('DELETE FROM cc.jobs WHERE requested_by=$1', [id]);
+        await clearJobs(migrator, 'requested_by=$1', [id]);
         await migrator.query(
           'DELETE FROM cc.application_grants WHERE principal_id=$1',
           [id],

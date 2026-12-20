@@ -11,6 +11,7 @@ import { createJobFileStore, resultsPath, uploadPath } from '@campus/job-files';
 import { JobStepFrame } from '../../worker/src/job-steps.ts';
 import { importJobType } from '../../worker/src/device-import-steps.ts';
 import { readExecutionImportOutputs } from '../../api/src/app/jobs/job-execution-reads.ts';
+import { clearJobs } from './job-cleanup.mjs';
 
 /**
  * The import validation family of design section 14 slice 9b (sections 4.1, 5.1, 5.6, 7.1, 7.2, 8,
@@ -1093,7 +1094,7 @@ export async function qualifyImportValidationJobs({
     );
 
   // The fixture cleanup, as the other suites of the lane do.
-  await admin('DELETE FROM cc.jobs WHERE job_id=ANY($1::uuid[])', [jobs]).catch(
+  await clearJobs(admin, 'job_id=ANY($1::uuid[])', [jobs]).catch(
     () => undefined,
   );
   await admin(

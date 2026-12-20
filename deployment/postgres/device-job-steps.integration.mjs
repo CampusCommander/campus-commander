@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { deviceJobTypes } from '../../worker/src/device-job-types.ts';
 import { clearAccessRows } from './access-cleanup.mjs';
+import { clearJobs } from './job-cleanup.mjs';
 
 /**
  * Job execution slice 6a: migration 044 and the three functions of the device write family
@@ -278,9 +279,7 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
     // inactive row, so every check runs against an active connection.
     await admin('UPDATE cc.google_connection SET active=true');
     for (const job of jobs.splice(0)) {
-      await admin('DELETE FROM cc.job_executions WHERE job_id=$1', [job]);
-      await admin('DELETE FROM cc.job_publications WHERE job_id=$1', [job]);
-      await admin('DELETE FROM cc.jobs WHERE job_id=$1', [job]);
+      await clearJobs(admin, 'job_id=$1', [job]);
     }
     for (const device of devices.splice(0)) {
       await admin(

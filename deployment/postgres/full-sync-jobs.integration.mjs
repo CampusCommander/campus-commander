@@ -15,6 +15,7 @@ import {
   deviceSyncStateSchema,
   userSyncStateSchema,
 } from '@campus/application-contracts';
+import { clearJobs } from './job-cleanup.mjs';
 
 /**
  * Job execution slice 7b: the full sync functions of migration 045 and the two `cc.job_type_kinds`
@@ -95,11 +96,10 @@ export async function qualifyFullSyncJobs({
   const wasActive = connection.active;
   await admin('UPDATE cc.google_connection SET active=true WHERE singleton');
 
-  /** Delete the jobs of one check. A job execution row comes with its job. */
+  /** Delete the jobs of one check through the shared job teardown. */
   async function clean() {
     for (const jobId of createdJobs.splice(0)) {
-      await admin('DELETE FROM cc.job_executions WHERE job_id=$1', [jobId]);
-      await admin('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]);
+      await clearJobs(admin, 'job_id=$1', [jobId]);
     }
     for (const directory of stores.splice(0))
       await rm(directory, { recursive: true, force: true });
@@ -899,8 +899,9 @@ export async function qualifyFullSyncJobs({
   await check(
     'F8b: a customer without a full sync job answers the device cache row',
     async () => {
-      await admin(
-        "DELETE FROM cc.jobs WHERE customer_id=$1 AND type IN ('deviceFullSync','userFullSync')",
+      await clearJobs(
+        admin,
+        "customer_id=$1 AND type IN ('deviceFullSync','userFullSync')",
         [customer],
       );
       await admin('DELETE FROM cc.device_sync_state WHERE customer_id=$1', [
@@ -980,8 +981,9 @@ export async function qualifyFullSyncJobs({
   await check(
     'F8c: a customer without a full sync job answers the user cache row',
     async () => {
-      await admin(
-        "DELETE FROM cc.jobs WHERE customer_id=$1 AND type IN ('deviceFullSync','userFullSync')",
+      await clearJobs(
+        admin,
+        "customer_id=$1 AND type IN ('deviceFullSync','userFullSync')",
         [customer],
       );
       await admin('DELETE FROM cc.user_sync_state WHERE customer_id=$1', [

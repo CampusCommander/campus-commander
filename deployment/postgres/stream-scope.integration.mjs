@@ -26,6 +26,7 @@ import { createClient } from 'redis';
 import { entityEventsChannel } from '@campus/application-contracts';
 import { redisImage } from '../redis/runtime.mjs';
 import { clearAccessRows } from './access-cleanup.mjs';
+import { clearJobs } from './job-cleanup.mjs';
 
 // The production Nest classes read decorator metadata, so this suite loads the API sources the way
 // read-scope-switch.integration.mjs does.
@@ -1347,9 +1348,7 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
           } finally {
             scoped.sink.disconnect();
             every.sink.disconnect();
-            await sql('DELETE FROM cc.jobs WHERE job_id=ANY($1::uuid[])', [
-              jobs,
-            ]);
+            await clearJobs(sql, 'job_id=ANY($1::uuid[])', [jobs]);
           }
         },
       );

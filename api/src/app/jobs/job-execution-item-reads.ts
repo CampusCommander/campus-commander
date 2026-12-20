@@ -558,7 +558,7 @@ export class JobExecutionItemReads {
         `SELECT j.job_id,j.display_id,j.type,j.action,j.target_count,j.batch_size,
           j.customer_id,j.requested_by,j.changed_at
           FROM cc.jobs j
-          WHERE j.customer_id=$3 AND j.display_id=$4
+          WHERE j.customer_id=$3 AND j.display_id=$4 AND j.deleted_at IS NULL
             AND cc.job_visible($1,$2,$3,j.requested_by)`,
         [...this.actor(session), customerId, displayId],
       )

@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { securityEventSchema } from '@campus/application-contracts';
 import { nextRunOfSchedule } from '../../libs/application-contracts/src/lib/job-schedule-rule.ts';
 import { clearAccessRows } from './access-cleanup.mjs';
+import { clearJobs } from './job-cleanup.mjs';
 
 /** The workspace root, for the production read service and the rule module. */
 const workspace = resolve(import.meta.dirname, '../..');
@@ -346,7 +347,7 @@ export async function qualifyJobSchedules({
   const scheduleCount = async (jobId) =>
     (
       await adminRow(
-        'SELECT count(*)::int AS count FROM cc.job_schedules WHERE job_id=$1',
+        'SELECT count(*)::int AS count FROM cc.job_schedules WHERE job_id=$1 AND deleted_at IS NULL',
         [jobId],
       )
     ).count;
@@ -396,9 +397,7 @@ export async function qualifyJobSchedules({
       [customerId],
     ).catch(() => undefined);
     for (const jobId of jobs.splice(0))
-      await admin('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]).catch(
-        () => undefined,
-      );
+      await clearJobs(admin, 'job_id=$1', [jobId]).catch(() => undefined);
   }
 
   try {
@@ -897,7 +896,7 @@ export async function qualifyJobSchedules({
         assert.equal(withSkip.lastSkip.reason, 'overlap');
         assert.equal(withSkip.lastSkip.dueAt, '2026-12-13T14:30:00+00:00');
 
-        // Delete removes the row and its skips; the executions stay.
+        // Delete stamps the row; the skips stay and the executions stay.
         const executionId = randomUUID();
         await admin(
           `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,status,folder_path,started_at,finished_at,success_count,failure_count)
@@ -908,6 +907,32 @@ export async function qualifyJobSchedules({
         assert.equal(removed.schedule, null);
         assert.equal(removed.deletedScheduleId, changed.schedule.scheduleId);
         assert.equal(await scheduleCount(job.jobId), 0);
+        const stamped = await adminRow(
+          'SELECT deleted_at,deleted_by FROM cc.job_schedules WHERE schedule_id=$1',
+          [changed.schedule.scheduleId],
+        );
+        assert.ok(stamped?.deleted_at instanceof Date);
+        assert.equal(stamped?.deleted_by, requester);
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT count(*)::int AS count FROM cc.job_schedules WHERE job_id=$1',
+              [job.jobId],
+            )
+          ).count,
+          1,
+          'the deleted schedule keeps its row',
+        );
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT count(*)::int AS count FROM cc.job_schedule_skips WHERE schedule_id=$1',
+              [changed.schedule.scheduleId],
+            )
+          ).count,
+          1,
+          'the skips stay with the stamped schedule',
+        );
         assert.equal(
           (
             await adminRow(
@@ -926,6 +951,221 @@ export async function qualifyJobSchedules({
           1,
         );
         await rejectDetail(remove(requester, job), 'schedule-not-found');
+      },
+    );
+
+    await check(
+      'C7 S4: a deleted schedule keeps its stamped row and event, and a new schedule saves while earlier runs keep their subject',
+      async () => {
+        const creator = await principal('c7-schedule-creator', [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:write',
+          'jobs:manage',
+        ]);
+        const job = await makeJob({ requestedBy: requester });
+        const created = await create(creator, job);
+        const scheduleId = created.schedule.scheduleId;
+        const started = await begin(
+          job,
+          'schedule',
+          `kestra-c7-schedule-${randomUUID()}`,
+        );
+        assert.equal(started.failure, undefined);
+        assert.equal(
+          (await executionSubject(started.executionId)).run_subject,
+          creator,
+        );
+        const deletedCorrelation = randomUUID();
+        const removed = await remove(creator, job, deletedCorrelation);
+        assert.equal(removed.schedule, null);
+        assert.equal(removed.deletedScheduleId, scheduleId);
+        const stamped = await adminRow(
+          'SELECT deleted_at,deleted_by,enabled FROM cc.job_schedules WHERE schedule_id=$1',
+          [scheduleId],
+        );
+        assert.ok(
+          stamped?.deleted_at instanceof Date,
+          'the deleted schedule keeps deleted_at',
+        );
+        assert.equal(stamped?.deleted_by, creator);
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT detail FROM cc.security_events WHERE correlation_id=$1',
+              [deletedCorrelation],
+            )
+          ).detail,
+          'deleted',
+        );
+        assert.equal(
+          await read(reader, job),
+          null,
+          'a schedule read answers no schedule',
+        );
+        assert.deepEqual(await claim(job, scheduleId), {
+          run: false,
+          reason: 'gone',
+        });
+        await call(
+          'SELECT cc.finalize_job_execution($1,$2,$3,$4,$5,$6) AS result',
+          [
+            customerId,
+            started.executionId,
+            'failed',
+            0,
+            0,
+            'permission-changed',
+          ],
+        );
+        const next = await create(creator, job);
+        assert.notEqual(next.schedule.scheduleId, scheduleId);
+        assert.equal(next.schedule.enabled, true);
+        const rows = await admin(
+          'SELECT schedule_id,deleted_at,deleted_by FROM cc.job_schedules WHERE job_id=$1',
+          [job.jobId],
+        );
+        assert.equal(rows.length, 2);
+        assert.equal(rows.filter((row) => row.deleted_at === null).length, 1);
+        const oldRun = await executionSubject(started.executionId);
+        assert.equal(oldRun.trigger, 'schedule');
+        assert.equal(oldRun.run_subject, creator);
+      },
+    );
+
+    await check(
+      'C7 S5: a hard delete of a job that holds an execution fails for the migration role',
+      async () => {
+        const job = await makeJob({ requestedBy: requester });
+        const started = await begin(
+          job,
+          'start',
+          `kestra-c7-delete-${randomUUID()}`,
+        );
+        assert.equal(started.failure, undefined);
+        await assert.rejects(
+          admin('DELETE FROM cc.jobs WHERE job_id=$1', [job.jobId]),
+          (error) => error.code === '23503',
+        );
+        assert.equal(
+          (
+            await adminRow('SELECT job_id FROM cc.jobs WHERE job_id=$1', [
+              job.jobId,
+            ])
+          ).job_id,
+          job.jobId,
+        );
+      },
+    );
+
+    await check(
+      'C7 S7: a claim of a live schedule on an abandoned job answers gone',
+      async () => {
+        const job = await makeJob({ requestedBy: requester });
+        const created = await create(requester, job);
+        const scheduleId = created.schedule.scheduleId;
+        assert.deepEqual(await claim(job, scheduleId), { run: true });
+        assert.deepEqual(
+          await call(
+            'SELECT cc.abandon_job($1::uuid,$2::integer,$3::text,$4::uuid) AS result',
+            [requester, 1, customerId, job.jobId],
+          ),
+          { outcome: 'abandoned' },
+        );
+        const jobRow = await adminRow(
+          'SELECT deleted_at,deleted_by FROM cc.jobs WHERE job_id=$1',
+          [job.jobId],
+        );
+        assert.ok(
+          jobRow?.deleted_at instanceof Date,
+          'the abandoned job keeps deleted_at',
+        );
+        assert.equal(jobRow?.deleted_by, requester);
+        const scheduleRow = await adminRow(
+          'SELECT deleted_at FROM cc.job_schedules WHERE schedule_id=$1',
+          [scheduleId],
+        );
+        assert.equal(
+          scheduleRow?.deleted_at,
+          null,
+          'the schedule row keeps no stamp',
+        );
+        await rejectDetail(read(requester, job), 'job-not-found');
+        assert.deepEqual(await claim(job, scheduleId), {
+          run: false,
+          reason: 'gone',
+        });
+      },
+    );
+
+    await check(
+      'C7 S8: the schedule reads exclude the schedule of an abandoned job',
+      async () => {
+        const { JobScheduleReads } = await load(
+          'api/src/app/jobs/job-schedule-reads.ts',
+        );
+        const database = {
+          connection: { query: (text, values) => runtime.query(text, values) },
+        };
+        const at = new Date('2026-12-13T12:00:00.000Z');
+        const scheduleReads = new JobScheduleReads(database, () => at);
+        const session = { identity: { id: requester, permissionVersion: 1 } };
+        const job = await makeJob({ requestedBy: requester });
+        const created = await create(requester, job);
+        const scheduleId = created.schedule.scheduleId;
+        const liveById = await scheduleReads.readById(
+          session,
+          customerId,
+          scheduleId,
+        );
+        assert.equal(liveById.scheduleId, scheduleId);
+        const liveByScheduleId = await scheduleReads.readByScheduleId(
+          session,
+          customerId,
+          liveById.displayId,
+        );
+        assert.equal(liveByScheduleId.scheduleId, scheduleId);
+        const liveList = await scheduleReads.list(session, customerId, {});
+        assert.ok(
+          liveList.schedules.some((entry) => entry.scheduleId === scheduleId),
+          'the live job schedule stays listed',
+        );
+        assert.deepEqual(
+          await call(
+            'SELECT cc.abandon_job($1::uuid,$2::integer,$3::text,$4::uuid) AS result',
+            [requester, 1, customerId, job.jobId],
+          ),
+          { outcome: 'abandoned' },
+        );
+        const afterList = await scheduleReads.list(session, customerId, {});
+        assert.equal(
+          afterList.schedules.some((entry) => entry.scheduleId === scheduleId),
+          false,
+          'the schedule of the abandoned job leaves the list',
+        );
+        const notFound = (error) =>
+          error.getStatus?.() === 404 &&
+          error.getResponse?.().error === 'schedule-not-found';
+        await assert.rejects(
+          scheduleReads.readById(session, customerId, scheduleId),
+          notFound,
+          'readById answers schedule-not-found',
+        );
+        await assert.rejects(
+          scheduleReads.readByScheduleId(
+            session,
+            customerId,
+            liveById.displayId,
+          ),
+          notFound,
+          'readByScheduleId answers schedule-not-found',
+        );
+        await assert.rejects(
+          scheduleReads.readByJob(session, customerId, job.displayId),
+          (error) =>
+            error.getStatus?.() === 404 &&
+            error.getResponse?.().error === 'job-not-found',
+        );
       },
     );
 
@@ -2378,7 +2618,7 @@ export async function qualifyJobSchedules({
         assert.equal(
           (
             await adminRow(
-              'SELECT count(*)::int AS count FROM cc.job_schedules WHERE job_id=$1',
+              'SELECT count(*)::int AS count FROM cc.job_schedules WHERE job_id=$1 AND deleted_at IS NULL',
               [job.jobId],
             )
           ).count,
@@ -3483,9 +3723,9 @@ export async function qualifyJobSchedules({
         } finally {
           releasePut?.();
           await Promise.allSettled([firstPromise, secondPromise]);
-          await admin('DELETE FROM cc.jobs WHERE requested_by=$1', [
-            actor,
-          ]).catch(() => undefined);
+          await clearJobs(admin, 'requested_by=$1', [actor]).catch(
+            () => undefined,
+          );
           for (const device of devices) {
             await admin(
               'DELETE FROM cc.devices WHERE customer_id=$1 AND device_id=$2',

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { clearAccessRows } from './access-cleanup.mjs';
+import { clearJobs } from './job-cleanup.mjs';
 
 /**
  * Job execution slice 7a: the sync-by-ID functions of migration 043, the two type rows of
@@ -75,21 +76,9 @@ export async function qualifyJobSyncById({
 
   /** Delete the jobs of one check. The principals, devices, and users serve every check. */
   async function clean() {
-    const jobs = createdJobs.splice(0);
-    for (const jobId of jobs) {
-      const executions = `SELECT execution_id FROM cc.job_executions WHERE job_id=$1`;
-      await admin(
-        `DELETE FROM cc.job_execution_batches WHERE execution_id IN (${executions})`,
-        [jobId],
-      );
-      await admin(
-        `DELETE FROM cc.job_execution_steps WHERE execution_id IN (${executions})`,
-        [jobId],
-      );
-      await admin('DELETE FROM cc.job_executions WHERE job_id=$1', [jobId]);
+    for (const jobId of createdJobs.splice(0)) {
+      await clearJobs(admin, 'job_id=$1', [jobId]);
     }
-    for (const jobId of jobs)
-      await admin('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]);
   }
 
   /** Delete every row this suite made, in reference order. */

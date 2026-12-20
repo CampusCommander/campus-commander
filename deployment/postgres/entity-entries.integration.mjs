@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { createClient } from 'redis';
 import * as contracts from '@campus/application-contracts';
 import { redisImage } from '../redis/runtime.mjs';
+import { clearJobs } from './job-cleanup.mjs';
 
 // The namespace import keeps this suite loadable before the entry schema lands.
 const { entityEntrySchema, entityKey, isStale } = contracts;
@@ -233,7 +234,7 @@ export async function qualifyEntityEntries({ runtime, migrator, issuer }) {
           context,
         );
       } finally {
-        await migrator.query('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]);
+        await clearJobs(migrator, 'job_id=$1', [jobId]);
       }
     };
     const fullSync = async (
@@ -798,10 +799,9 @@ export async function qualifyEntityEntries({ runtime, migrator, issuer }) {
         'UPDATE cc.device_sync_state SET telemetry_failure_requested_by=NULL WHERE customer_id=$1',
         [customer],
       );
-      await migrator.query(
-        'DELETE FROM cc.jobs WHERE requested_by=ANY($1::uuid[])',
-        [[actor, other]],
-      );
+      await clearJobs(migrator, 'requested_by=ANY($1::uuid[])', [
+        [actor, other],
+      ]);
       await migrator.query(
         'DELETE FROM cc.application_grants WHERE principal_id=ANY($1::uuid[])',
         [[actor, other]],

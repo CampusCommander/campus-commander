@@ -215,7 +215,7 @@ export interface DeviceImportRejectedFile {
  */
 const jobHeaderSql = `SELECT j.job_id,j.display_id,j.type,j.action,j.status,
   cc.job_visible($3,$4,$1,j.requested_by) AS visible
-  FROM cc.jobs j WHERE j.customer_id=$1 AND j.display_id=$2 AND j.kind='device-import'`;
+  FROM cc.jobs j WHERE j.customer_id=$1 AND j.display_id=$2 AND j.deleted_at IS NULL AND j.kind='device-import'`;
 
 /** The report, plan, and execution facts of one new-model validation job (migration 047). */
 const readImportJobSql = 'SELECT cc.read_import_job($1,$2,$3,$4) AS result';

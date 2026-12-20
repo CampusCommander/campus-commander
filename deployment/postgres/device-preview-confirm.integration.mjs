@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { clearJobs } from './job-cleanup.mjs';
 
 /**
  * Slice 6c1: the stateless device preview functions of migration 054.
@@ -750,13 +751,9 @@ export async function qualifyDevicePreviewConfirm({
       .query('UPDATE cc.google_connection SET active=$1', [wasActive])
       .catch(() => undefined);
     if (createdJobs.length)
-      await migrator
-        .query('DELETE FROM cc.jobs WHERE job_id=ANY($1::uuid[])', [
-          createdJobs,
-        ])
-        .catch((error) =>
-          process.stderr.write(`cleanup jobs: ${error.message}\n`),
-        );
+      await clearJobs(migrator, 'job_id=ANY($1::uuid[])', [createdJobs]).catch(
+        (error) => process.stderr.write(`cleanup jobs: ${error.message}\n`),
+      );
     for (const id of principals.splice(0))
       await migrator
         .query('DELETE FROM cc.application_grants WHERE principal_id=$1', [id])
