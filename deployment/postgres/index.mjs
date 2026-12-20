@@ -173,6 +173,7 @@ export async function loadMigrations() {
       '070-soft-delete-access',
       '071-soft-delete-jobs',
       '072-soft-delete-entities',
+      '073-soft-delete-credentials',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -231,7 +232,8 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
       }
     }
     await client.query(
-      `GRANT SELECT, INSERT, UPDATE, DELETE ON cc.artifacts, cc.bootstrap_access TO ${role}`,
+      `GRANT SELECT, INSERT, UPDATE, DELETE ON cc.artifacts TO ${role};
+      GRANT SELECT, INSERT, UPDATE ON cc.bootstrap_access TO ${role}`,
     );
     if (migrations.some(({ id }) => id === '002-application-auth')) {
       // Audit slice card 3 (068): the security events table grants SELECT only to the runtime

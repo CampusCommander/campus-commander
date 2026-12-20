@@ -1166,6 +1166,22 @@ try {
     originalExpiry,
   );
   assert.equal(await verifyBootstrap(runtime, credential), true);
+  await assert.rejects(
+    runtime.query('DELETE FROM cc.bootstrap_access WHERE id=1'),
+    (error) =>
+      error.code === '42501' && /permission denied/.test(error.message),
+  );
+  await runtime.query(
+    `INSERT INTO cc.artifacts(id,backend,locator,schema_version,attempt_id) VALUES ('runtime-delete','local','synthetic/runtime-delete',1,'attempt-runtime-delete')`,
+  );
+  assert.equal(
+    (await runtime.query("DELETE FROM cc.artifacts WHERE id='runtime-delete'"))
+      .rowCount,
+    1,
+  );
+  results.push(
+    'runtime role cannot delete a bootstrap access row and keeps artifact delete: pass',
+  );
   assert.equal(
     await verifyBootstrap(runtime, generateBootstrapCredential()),
     false,

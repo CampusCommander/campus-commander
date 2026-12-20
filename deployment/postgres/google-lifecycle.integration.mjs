@@ -222,15 +222,55 @@ export async function qualifyGoogleLifecycle({
       }),
       credential,
     );
-    assert.equal(
-      (
-        await migrator.query(
-          'SELECT count(*)::int AS count FROM cc.google_credentials WHERE id=$1',
-          [initial.credential_id],
-        )
-      ).rows[0].count,
-      0,
+    const retiredOnReplace = (
+      await migrator.query(
+        'SELECT deleted_at IS NOT NULL AS stamped, deleted_by, envelope FROM cc.google_credentials WHERE id=$1',
+        [initial.credential_id],
+      )
+    ).rows[0];
+    assert.deepEqual(retiredOnReplace, {
+      stamped: true,
+      deleted_by: actor,
+      envelope: null,
+    });
+    const currentOnReplace = (
+      await migrator.query(
+        'SELECT deleted_at IS NOT NULL AS stamped, deleted_by, envelope IS NOT NULL AS encrypted FROM cc.google_credentials WHERE id=$1',
+        [current.credentialId],
+      )
+    ).rows[0];
+    assert.deepEqual(currentOnReplace, {
+      stamped: false,
+      deleted_by: null,
+      encrypted: true,
+    });
+    const connectionOnReplace = (
+      await migrator.query(
+        'SELECT credential_id, generation FROM cc.google_connection WHERE singleton',
+      )
+    ).rows[0];
+    assert.deepEqual(connectionOnReplace, {
+      credential_id: current.credentialId,
+      generation: current.generation,
+    });
+    const credentialReaders = (
+      await migrator.query(
+        `SELECT p.proname AS name, p.prosrc AS body FROM pg_proc p
+           JOIN pg_namespace n ON n.oid=p.pronamespace
+          WHERE n.nspname='cc' AND p.prosrc ~ '(FROM|JOIN)\\s+cc\\.google_credentials'`,
+      )
+    ).rows;
+    assert.ok(
+      credentialReaders.some(
+        (row) => row.name === 'read_google_credential_management',
+      ),
     );
+    for (const row of credentialReaders)
+      assert.match(
+        row.body,
+        /credential_id/,
+        `${row.name} selects the current credential of the connection`,
+      );
     assert.equal(
       (
         await migrator.query(
@@ -297,12 +337,35 @@ export async function qualifyGoogleLifecycle({
     await migrator.query(
       'ALTER TABLE cc.security_events DROP CONSTRAINT rotation_audit_failure',
     );
+    const rotatedFrom = current.credentialId;
     await rotate(current);
     release.resolve();
     await stale;
     current = await management();
     assert.equal(current.keyId, 'rotation-key-2');
     assert.equal(current.generation, oldGeneration + 1);
+    const retiredOnRotation = (
+      await migrator.query(
+        'SELECT deleted_at IS NOT NULL AS stamped, deleted_by, envelope FROM cc.google_credentials WHERE id=$1',
+        [rotatedFrom],
+      )
+    ).rows[0];
+    assert.deepEqual(retiredOnRotation, {
+      stamped: true,
+      deleted_by: actor,
+      envelope: null,
+    });
+    const currentOnRotation = (
+      await migrator.query(
+        'SELECT deleted_at IS NOT NULL AS stamped, deleted_by, envelope IS NOT NULL AS encrypted FROM cc.google_credentials WHERE id=$1',
+        [current.credentialId],
+      )
+    ).rows[0];
+    assert.deepEqual(currentOnRotation, {
+      stamped: false,
+      deleted_by: null,
+      encrypted: true,
+    });
     const context = {
       recordId: current.credentialId,
       customerId: customer,
@@ -353,6 +416,14 @@ export async function qualifyGoogleLifecycle({
       correlationId: correlation,
     });
     assert.equal(renewals, 1);
+    const holder = (
+      await runtime.query(
+        'SELECT cc.acquire_google_access($1,$2,$3) AS result',
+        [customer, current.generation, randomUUID()],
+      )
+    ).rows[0].result;
+    assert.equal(holder.credentialId, current.credentialId);
+    assert.equal(holder.envelope.keyId, 'rotation-key-2');
     const beforeDisconnect = await management();
     const disconnect = () =>
       runtime.query(
@@ -377,6 +448,28 @@ export async function qualifyGoogleLifecycle({
     assert.equal(disconnected.active, false);
     assert.equal(disconnected.envelope, null);
     assert.equal(disconnected.customerId, customer);
+    const retiredOnDisconnect = (
+      await migrator.query(
+        'SELECT deleted_at IS NOT NULL AS stamped, deleted_by, envelope FROM cc.google_credentials WHERE id=$1',
+        [beforeDisconnect.credentialId],
+      )
+    ).rows[0];
+    assert.deepEqual(retiredOnDisconnect, {
+      stamped: true,
+      deleted_by: actor,
+      envelope: null,
+    });
+    const currentOnDisconnect = (
+      await migrator.query(
+        'SELECT deleted_at IS NOT NULL AS stamped, deleted_by, envelope FROM cc.google_credentials WHERE id=$1',
+        [disconnected.credentialId],
+      )
+    ).rows[0];
+    assert.deepEqual(currentOnDisconnect, {
+      stamped: false,
+      deleted_by: null,
+      envelope: null,
+    });
     await assert.rejects(
       runtime.query('SELECT cc.acquire_google_access($1,$2,$3)', [
         customer,
@@ -433,8 +526,58 @@ export async function qualifyGoogleLifecycle({
         correlation,
       ],
     );
-    assert.equal((await management()).active, true);
-    assert.equal((await management()).customerId, customer);
+    const reconnected = await management();
+    assert.equal(reconnected.active, true);
+    assert.equal(reconnected.customerId, customer);
+    const connectionAfterReconnect = (
+      await migrator.query(
+        'SELECT credential_id, generation FROM cc.google_connection WHERE singleton',
+      )
+    ).rows[0];
+    assert.deepEqual(connectionAfterReconnect, {
+      credential_id: reconnected.credentialId,
+      generation: reconnected.generation,
+    });
+    const reconnectedRow = (
+      await migrator.query(
+        'SELECT deleted_at IS NOT NULL AS stamped, deleted_by, envelope IS NOT NULL AS encrypted FROM cc.google_credentials WHERE id=$1',
+        [reconnected.credentialId],
+      )
+    ).rows[0];
+    assert.deepEqual(reconnectedRow, {
+      stamped: false,
+      deleted_by: null,
+      encrypted: true,
+    });
+    await assert.rejects(
+      migrator.query(
+        'UPDATE cc.google_credentials SET deleted_at=clock_timestamp(),deleted_by=$2 WHERE id=$1',
+        [reconnected.credentialId, actor],
+      ),
+      (error) =>
+        error.code === '23514' &&
+        error.constraint === 'google_credentials_deleted_envelope',
+    );
+    await assert.rejects(
+      migrator.query(
+        'UPDATE cc.google_credentials SET envelope=NULL,deleted_at=clock_timestamp() WHERE id=$1',
+        [reconnected.credentialId],
+      ),
+      (error) =>
+        error.code === '23514' &&
+        error.constraint === 'google_credentials_deleted_pair',
+    );
+    const afterRefusal = (
+      await migrator.query(
+        'SELECT deleted_at IS NOT NULL AS stamped, deleted_by, envelope IS NOT NULL AS encrypted FROM cc.google_credentials WHERE id=$1',
+        [reconnected.credentialId],
+      )
+    ).rows[0];
+    assert.deepEqual(afterRefusal, {
+      stamped: false,
+      deleted_by: null,
+      encrypted: true,
+    });
     const events = (
       await migrator.query(
         "SELECT event FROM cc.security_events WHERE correlation_id=$1 AND event IN ('connection-replaced','credential-key-rotated','connection-revoked')",
@@ -456,11 +599,14 @@ export async function qualifyGoogleLifecycle({
     return [
       'replacement failures and wrong customers preserve the working encrypted credential: pass',
       'replicas activate one reviewed replacement with current authority and atomic audit: pass',
-      'replacement erases retired credentials and staged ciphertext: pass',
+      'replacement keeps the replaced credential with the actor stamp and no envelope: pass',
       'rotation rolls back on audit failure and rejects a renewal from the retired generation: pass',
+      'rotation keeps the replaced credential with the actor stamp and no envelope: pass',
       'independent restarted consumers use the committed encryption key and shared token: pass',
-      'local disconnect erases credential material, preserves ownership, and rejects reads: pass',
+      'local disconnect keeps the replaced credential stamped and the new current credential unstamped with no envelope: pass',
       'same-customer reconnection preserves the installation and retains security events: pass',
+      'a direct stamp with an envelope and a stamp without an actor raise 23514 for the migration role: pass',
+      'the connection and every credential reader select the current credential: pass',
     ];
   } finally {
     await other.end();

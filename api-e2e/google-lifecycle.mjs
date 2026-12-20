@@ -398,11 +398,18 @@ export async function qualifyGoogleLifecycleApi({
       false,
     );
     const secrets = (
-      await migrator.query('SELECT envelope FROM cc.google_credentials')
+      await migrator.query(
+        'SELECT envelope,deleted_at FROM cc.google_credentials ORDER BY generation',
+      )
     ).rows;
-    assert.equal(secrets.length, 1);
+    assert.ok(secrets.length > 1);
+    assert.equal(secrets.filter((row) => row.envelope !== null).length, 1);
     assert.ok(
-      secrets.every((row) => !JSON.stringify(row).includes(privateKey)),
+      secrets.every(
+        (row) =>
+          (row.deleted_at === null) !== (row.envelope === null) &&
+          !JSON.stringify(row).includes(privateKey),
+      ),
     );
     await writeFile(
       join(evidenceDirectory, 'google-lifecycle-api.json'),
