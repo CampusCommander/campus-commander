@@ -211,7 +211,10 @@ export async function qualifyEntityJobIndex({
     );
 
   /** Teardown of audit card 3 ruling P4: keep the index rows and the rows they name. */
-  async function finish() {}
+  async function finish() {
+    // The test database is recreated each run, so no delete runs here.
+    await Promise.resolve();
+  }
 
   await check(
     'a page of rows inserts them and the same page again answers 0 and adds no row',
