@@ -10,6 +10,7 @@ export {
   exportPath,
   jobConfigPath,
   parseJobFilePath,
+  reportPath,
   resultsPath,
   stepIndexPath,
   uploadPath,

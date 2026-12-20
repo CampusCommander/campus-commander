@@ -48,7 +48,7 @@ async function withRoot(run) {
   }
 }
 
-test('the step names are the names of design section 7.1 and the import select step', () => {
+test('the step names are the names of design section 7.1 and the audit read step', () => {
   assert.deepEqual([...JOB_STEP_NAMES].sort(), [
     'aggregateDataset',
     'buildExport',
@@ -57,6 +57,7 @@ test('the step names are the names of design section 7.1 and the import select s
     'issueCommands',
     'listFromApi',
     'pollCommands',
+    'readEntityChanges',
     'readSource',
     'selectStale',
     'split',
@@ -148,6 +149,31 @@ test('the builders and the stored config_path parse to their parts', () => {
   );
 });
 
+test('report.json parses as the report kind of one execution', () => {
+  const jobId = randomUUID();
+  const executionId = randomUUID();
+  assert.deepEqual(parseJobFilePath(`${jobId}/${executionId}/report.json`), {
+    kind: 'report',
+    jobId,
+    executionId,
+  });
+});
+
+test('reportPath builds the report file path', async () => {
+  const jobId = randomUUID();
+  const executionId = randomUUID();
+  const module = await import('./job-files.ts');
+  assert.equal(typeof module.reportPath, 'function');
+  assert.equal(
+    module.reportPath(jobId, executionId),
+    `${jobId}/${executionId}/report.json`,
+  );
+  assert.throws(
+    () => module.reportPath('not-a-uuid', executionId),
+    JobFilePathError,
+  );
+});
+
 test('parseJobFilePath refuses every other form', () => {
   const jobId = randomUUID();
   const executionId = randomUUID();
@@ -168,6 +194,12 @@ test('parseJobFilePath refuses every other form', () => {
     `${jobId}/jobConfig.json\0`,
     `${jobId}/notes.json`,
     `${jobId}/${executionId}/summary.json`,
+    `${jobId}/report.json`,
+    `${jobId}/${executionId}/report.txt`,
+    `${jobId}/${executionId}/Report.json`,
+    `${jobId}/${executionId}/REPORT.JSON`,
+    `${jobId}/${executionId}/report.json/extra`,
+    `${jobId}/${executionId}/split/report.json`,
     `${jobId}/${executionId}/index.json`,
     `${jobId}/${executionId}/split/index.json/extra`,
     `${jobId}/${executionId}/split/INDEX.JSON`,

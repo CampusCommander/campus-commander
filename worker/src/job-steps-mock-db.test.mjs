@@ -2773,3 +2773,279 @@ test(
     assert.equal(after.count, 2);
   },
 );
+
+test(
+  'a change report run ends completed, writes report.json, and writes no index row',
+  { timeout: 180_000 },
+  async () => {
+    const { changeReportJobTypes } = await import(
+      './change-report-job-types.ts'
+    );
+    const requester = randomUUID();
+    await migrator.query(
+      `INSERT INTO cc.application_principals(id,issuer,subject,display_name)
+       VALUES($1,'report-fixture',$2,'Report fixture')`,
+      [requester, requester],
+    );
+    await migrator.query(
+      `INSERT INTO cc.application_grants(principal_id,action,scope)
+       VALUES($1,'audit:read','{"kind":"platform"}'::jsonb)`,
+      [requester],
+    );
+    const now = Date.now();
+    const older = new Date(now - 60_000).toISOString();
+    const newer = new Date(now - 1_000).toISOString();
+
+    const sourceJob1 = randomUUID();
+    const sourceExec1 = randomUUID();
+    await store.writeJson(
+      `${sourceJob1}/jobConfig.json`,
+      {
+        type: 'deviceUpdate',
+        jobId: sourceJob1,
+        customerId,
+        batchSize: 100,
+        correlationId: randomUUID(),
+        options: {},
+        data: {
+          devices: [
+            {
+              'device-001': {
+                annotatedLocation: { before: 'Room 11', requested: 'Room 12' },
+                notes: { before: null, requested: 'note' },
+              },
+            },
+          ],
+        },
+      },
+      1_000_000,
+    );
+    await store.writeJson(
+      resultsPath(sourceJob1, sourceExec1),
+      {
+        jobId: sourceJob1,
+        executionId: sourceExec1,
+        status: 'completed',
+        startedAt: older,
+        finishedAt: older,
+        success: [
+          {
+            'device-001': {
+              annotatedLocation: 'Room 12',
+              notes: 'note',
+              observedAt: older,
+            },
+          },
+        ],
+        failure: [],
+      },
+      1_000_000,
+    );
+
+    const sourceJob2 = randomUUID();
+    const sourceExec2 = randomUUID();
+    await store.writeJson(
+      `${sourceJob2}/jobConfig.json`,
+      {
+        type: 'deviceUpdate',
+        jobId: sourceJob2,
+        customerId,
+        batchSize: 100,
+        correlationId: randomUUID(),
+        options: {},
+        data: {
+          devices: [
+            {
+              'device-002': {
+                annotatedLocation: { before: 'Room 21', requested: 'Room 22' },
+              },
+            },
+          ],
+        },
+      },
+      1_000_000,
+    );
+    await store.writeJson(
+      batchResultsPath(sourceJob2, sourceExec2, 'verifyApiData', 0),
+      {
+        success: [],
+        failure: [
+          {
+            'device-002': {
+              error: 'permission-denied',
+              googleStatus: 403,
+              googleReason: 'forbidden',
+              observedAt: newer,
+            },
+          },
+        ],
+      },
+      1_000_000,
+    );
+
+    const items = [
+      {
+        0: {
+          jobId: sourceJob2,
+          executionId: sourceExec2,
+          displayId: 'UPD-900006',
+          type: 'deviceUpdate',
+          itemKey: 'device-002',
+          batch: 0,
+          outcome: 'failed',
+          recordedAt: newer,
+          begunAt: newer,
+          actorId: requester,
+        },
+      },
+      {
+        1: {
+          jobId: sourceJob1,
+          executionId: sourceExec1,
+          displayId: 'UPD-900005',
+          type: 'deviceUpdate',
+          itemKey: 'device-001',
+          batch: null,
+          outcome: 'succeeded',
+          recordedAt: older,
+          begunAt: older,
+          actorId: requester,
+        },
+      },
+    ];
+    const jobId = randomUUID();
+    const correlationId = randomUUID();
+    display += 1;
+    const displayId = `RPT-${display}`;
+    const batchSize = 1;
+    await migrator.query(
+      `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,entity_type,status,
+         requested_by,generation,correlation_id,target_count,batch_size,type,workflow,config_path)
+       VALUES($1,$2,$3,'change-report','devices','device','accepted',$4,1,$5,$6,$7,
+         'deviceChangeReport','change-report',$8)`,
+      [
+        jobId,
+        displayId,
+        customerId,
+        requester,
+        correlationId,
+        items.length,
+        batchSize,
+        `${jobId}/jobConfig.json`,
+      ],
+    );
+    await store.writeJson(
+      `${jobId}/jobConfig.json`,
+      {
+        type: 'deviceChangeReport',
+        jobId,
+        customerId,
+        batchSize,
+        correlationId,
+        options: {},
+        data: { devices: items },
+      },
+      1_000_000,
+    );
+    const frame = new JobStepFrame({
+      database: frameDatabase(runtime),
+      store,
+      types: new Map(
+        changeReportJobTypes().map((definition) => [
+          definition.type,
+          definition,
+        ]),
+      ),
+    });
+    runStep = (input, signal) => frame.run(input, signal);
+    const job = {
+      jobId,
+      customerId,
+      correlationId,
+      identity: { jobId, customerId, correlationId },
+    };
+    const begin = await beginJob(job);
+    const executionId = begin.executionId;
+    const split = await splitJob(job, executionId);
+    assert.equal(split.status, 200, JSON.stringify(split.body));
+    assert.deepEqual(split.body, {
+      batches: [0, 1],
+      steps: ['readEntityChanges'],
+      tail: [],
+      after: ['aggregateDataset'],
+    });
+    for (const batch of split.body.batches) {
+      const answer = await batchOf(
+        job,
+        executionId,
+        'readEntityChanges',
+        batch,
+      );
+      assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    }
+    const aggregated = await batchOf(job, executionId, 'aggregateDataset', 0);
+    assert.equal(aggregated.status, 200, JSON.stringify(aggregated.body));
+    const final = await finalizeJob(job, executionId);
+    assert.equal(final.status, 200, JSON.stringify(final.body));
+    assert.deepEqual(final.body, {
+      status: 'completed',
+      successCount: 2,
+      failureCount: 0,
+    });
+
+    const report = JSON.parse(
+      await readFile(
+        join(folder, 'jobs', jobId, executionId, 'report.json'),
+        'utf8',
+      ),
+    );
+    assert.equal(report.rows.length, 2);
+    const [newest, oldest] = report.rows;
+    assert.equal(newest.displayId, 'UPD-900006');
+    assert.equal(newest.type, 'deviceUpdate');
+    assert.equal(newest.actorId, requester);
+    assert.equal(newest.time, newer);
+    assert.equal(newest.outcome, 'failed');
+    assert.equal(newest.before.label, 'Baseline at job creation');
+    assert.deepEqual(newest.before.values, {
+      annotatedLocation: { state: 'value', value: 'Room 21' },
+    });
+    assert.deepEqual(newest.after, {
+      annotatedLocation: { state: 'unavailable' },
+    });
+    assert.equal(oldest.displayId, 'UPD-900005');
+    assert.equal(oldest.outcome, 'succeeded');
+    assert.equal(oldest.time, older);
+    assert.deepEqual(oldest.before.values, {
+      annotatedLocation: { state: 'value', value: 'Room 11' },
+      notes: { state: 'value', value: null },
+    });
+    assert.deepEqual(oldest.after, {
+      annotatedLocation: { state: 'value', value: 'Room 12' },
+      notes: { state: 'value', value: 'note' },
+    });
+
+    const execution = await executionRow(executionId);
+    assert.equal(execution.status, 'completed');
+    assert.equal(execution.success_count, 2);
+    assert.equal(execution.failure_count, 0);
+    const steps = await stepRows(executionId);
+    assert.deepEqual(
+      steps.map((step) => [
+        step.step_name,
+        step.status,
+        step.batch_count,
+        step.batches_done,
+      ]),
+      [
+        ['readEntityChanges', 'succeeded', 2, 2],
+        ['aggregateDataset', 'succeeded', 1, 1],
+      ],
+    );
+    const indexed = await one(
+      'SELECT count(*)::int AS "count" FROM cc.entity_job_index WHERE execution_id=$1',
+      [executionId],
+    );
+    assert.equal(indexed.count, 0);
+  },
+);
