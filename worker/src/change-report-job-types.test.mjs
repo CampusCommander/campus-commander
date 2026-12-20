@@ -730,3 +730,51 @@ test('aggregateDataset joins the batch rows newest first and a retry writes no s
   assert.equal(await readFile(join(location, 'jobs', path), 'utf8'), raw);
   assert.deepEqual((await readdir(folder)).sort(), filesBefore);
 });
+
+test('aggregateDataset orders rows inside one millisecond by their full timestamp precision', async () => {
+  const jobId = randomUUID();
+  const executionId = randomUUID();
+  const second = at(0).slice(0, 19);
+  const rows = [
+    { ordinal: 0, row: reportRowOf('UPD-811', `${second}.000100Z`) },
+    { ordinal: 1, row: reportRowOf('UPD-812', `${second}.000900Z`) },
+    { ordinal: 2, row: reportRowOf('UPD-813', `${second}.000500Z`) },
+  ];
+  await writeBatch(jobId, executionId, 'readEntityChanges', 0, {
+    success: [{ 0: rows[0].row }, { 1: rows[1].row }],
+    failure: [],
+  });
+  await writeBatch(jobId, executionId, 'readEntityChanges', 1, {
+    success: [{ 2: rows[2].row }],
+    failure: [],
+  });
+  const context = {
+    ...readerContext(),
+    jobId,
+    executionId,
+    step: 'aggregateDataset',
+    displayId: 'RPT-003',
+  };
+  const files = {
+    store,
+    own: async () => null,
+    result: async (step, batch) => {
+      if (step !== 'readEntityChanges') return null;
+      const path = batchResultsPath(jobId, executionId, step, batch);
+      return (await store.exists(path))
+        ? await store.readJson(path, 10_000_000)
+        : null;
+    },
+    batches: (step) => (step === 'readEntityChanges' ? 2 : 0),
+  };
+  const result = await aggregate.run(context, files);
+  assert.deepEqual(result.failure, []);
+  const report = auditReportFileSchema.parse(
+    await store.readJson(reportPath(jobId, executionId), 10_000_000),
+  );
+  assert.deepEqual(
+    report.rows.map((entry) => entry.displayId),
+    ['UPD-812', 'UPD-813', 'UPD-811'],
+  );
+  assert.deepEqual(report.rows, [rows[1].row, rows[2].row, rows[0].row]);
+});
