@@ -1244,8 +1244,16 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
     [principals],
   );
   await admin(
+    'DELETE FROM cc.org_unit_collection_entries WHERE collection_id=ANY($1::uuid[])',
+    [collections],
+  );
+  await admin(
     'DELETE FROM cc.org_unit_collections WHERE collection_id=ANY($1::uuid[])',
     [collections],
+  );
+  await admin(
+    'DELETE FROM cc.access_role_actions WHERE role_id=ANY($1::uuid[])',
+    [roles],
   );
   await admin('DELETE FROM cc.access_roles WHERE role_id=ANY($1::uuid[])', [
     roles,

@@ -1900,6 +1900,17 @@ export async function qualifyJobSchedules({
           );
         } finally {
           await admin(
+            'DELETE FROM cc.access_scope_paths WHERE principal_id=$1',
+            [scoped],
+          ).catch(() => undefined);
+          await admin(
+            'DELETE FROM cc.org_unit_collection_entries WHERE collection_id=$1',
+            [collectionId],
+          ).catch(() => undefined);
+          await admin('DELETE FROM cc.access_role_actions WHERE role_id=$1', [
+            roleId,
+          ]).catch(() => undefined);
+          await admin(
             'DELETE FROM cc.access_assignments WHERE assignment_id=$1',
             [assignmentId],
           ).catch(() => undefined);

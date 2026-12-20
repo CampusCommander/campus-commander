@@ -1305,14 +1305,36 @@ export async function qualifyAccessSaves({
         );
         assert.equal(deletedCollection.affectedPrincipals, 0);
         assert.equal(
-          await count('access_roles', 'WHERE role_id=$1', [targetRole]),
+          await count(
+            'access_roles',
+            'WHERE role_id=$1 AND deleted_at IS NULL',
+            [targetRole],
+          ),
           0,
         );
         assert.equal(
-          await count('org_unit_collections', 'WHERE collection_id=$1', [
-            targetCollection,
-          ]),
+          await count(
+            'access_roles',
+            'WHERE role_id=$1 AND deleted_at IS NOT NULL AND deleted_by=$2',
+            [targetRole, actor],
+          ),
+          1,
+        );
+        assert.equal(
+          await count(
+            'org_unit_collections',
+            'WHERE collection_id=$1 AND deleted_at IS NULL',
+            [targetCollection],
+          ),
           0,
+        );
+        assert.equal(
+          await count(
+            'org_unit_collections',
+            'WHERE collection_id=$1 AND deleted_at IS NOT NULL AND deleted_by=$2',
+            [targetCollection, actor],
+          ),
+          1,
         );
       },
     );
@@ -1610,7 +1632,10 @@ export async function qualifyAccessSaves({
             [collectionId],
           )
         ).rows[0];
-        assert.ok(row?.deleted_at, 'the removed collection row is kept and stamped');
+        assert.ok(
+          row?.deleted_at,
+          'the removed collection row is kept and stamped',
+        );
         assert.equal(row.deleted_by, actor);
         assert.equal(
           await count('org_unit_collection_entries', 'WHERE collection_id=$1', [
@@ -1653,7 +1678,10 @@ export async function qualifyAccessSaves({
             [stampedCollection],
           )
         ).rows[0];
-        assert.ok(row?.deleted_at, 'the removed collection row is kept and stamped');
+        assert.ok(
+          row?.deleted_at,
+          'the removed collection row is kept and stamped',
+        );
         assert.equal(row.deleted_by, actor);
         assert.equal(
           await createAssignment(
@@ -1751,7 +1779,10 @@ export async function qualifyAccessSaves({
             [assignmentId],
           )
         ).rows[0];
-        assert.ok(row?.deleted_at, 'the removed assignment row is kept and stamped');
+        assert.ok(
+          row?.deleted_at,
+          'the removed assignment row is kept and stamped',
+        );
         assert.equal(row.deleted_by, actor);
         const afterVersion = (await versionOf(person)).permission_version;
         assert.equal(afterVersion, beforeVersion + 1);
@@ -1845,7 +1876,10 @@ export async function qualifyAccessSaves({
             [firstId],
           )
         ).rows[0];
-        assert.ok(stamped?.deleted_at, 'the removed assignment row is kept and stamped');
+        assert.ok(
+          stamped?.deleted_at,
+          'the removed assignment row is kept and stamped',
+        );
         assert.equal(stamped.deleted_by, actor);
         await rejects(deleteRole(actor, roleId, 1, randomUUID()), {
           code: 'P0001',
@@ -1863,9 +1897,8 @@ export async function qualifyAccessSaves({
           0,
         );
         assert.equal(
-          (
-            await deleteCollection(actor, collectionId, 1, randomUUID())
-          ).affectedPrincipals,
+          (await deleteCollection(actor, collectionId, 1, randomUUID()))
+            .affectedPrincipals,
           0,
         );
         assert.equal(
@@ -2079,7 +2112,9 @@ export async function qualifyAccessSaves({
         );
         const roleTarget = ACCESS_LIMITS.roles - 1;
         const collectionTarget = ACCESS_LIMITS.collections - 1;
-        const fixtureRoles = roleTarget - (await count('access_roles'));
+        const fixtureRoles =
+          roleTarget -
+          (await count('access_roles', 'WHERE deleted_at IS NULL'));
         assert.ok(fixtureRoles > 0);
         const insertedRoles = await sql(
           `INSERT INTO cc.access_roles(role_id,name)
@@ -2090,9 +2125,11 @@ export async function qualifyAccessSaves({
         roles.push(...insertedRoles.rows.map((row) => row.role_id));
         const fixtureCollections =
           collectionTarget -
-          (await count('org_unit_collections', 'WHERE customer_id=$1', [
-            customer,
-          ]));
+          (await count(
+            'org_unit_collections',
+            'WHERE customer_id=$1 AND deleted_at IS NULL',
+            [customer],
+          ));
         assert.ok(fixtureCollections > 0);
         const insertedCollections = await sql(
           `INSERT INTO cc.org_unit_collections(collection_id,customer_id,name)
@@ -2103,11 +2140,16 @@ export async function qualifyAccessSaves({
         collections.push(
           ...insertedCollections.rows.map((row) => row.collection_id),
         );
-        assert.equal(await count('access_roles'), roleTarget);
         assert.equal(
-          await count('org_unit_collections', 'WHERE customer_id=$1', [
-            customer,
-          ]),
+          await count('access_roles', 'WHERE deleted_at IS NULL'),
+          roleTarget,
+        );
+        assert.equal(
+          await count(
+            'org_unit_collections',
+            'WHERE customer_id=$1 AND deleted_at IS NULL',
+            [customer],
+          ),
           collectionTarget,
         );
         const assignmentRole = insertedRoles.rows[0].role_id;

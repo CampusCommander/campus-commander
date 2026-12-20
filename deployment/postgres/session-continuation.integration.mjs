@@ -652,8 +652,18 @@ export async function qualifySessionContinuation({
       ]).catch(() => undefined);
       if (assignments.length)
         await sql(
+          'DELETE FROM cc.access_scope_paths WHERE assignment_id=ANY($1::uuid[])',
+          [assignments],
+        ).catch(() => undefined);
+      if (assignments.length)
+        await sql(
           'DELETE FROM cc.access_assignments WHERE assignment_id=ANY($1::uuid[])',
           [assignments],
+        ).catch(() => undefined);
+      if (collections.length)
+        await sql(
+          'DELETE FROM cc.org_unit_collection_entries WHERE collection_id=ANY($1::uuid[])',
+          [collections],
         ).catch(() => undefined);
       if (collections.length)
         await sql(

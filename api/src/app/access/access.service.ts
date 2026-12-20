@@ -84,9 +84,9 @@ const ME_SQL = `SELECT
   (SELECT COALESCE(jsonb_agg(jsonb_build_object('roleName',r.name,'collectionName',c.name)
       ORDER BY lower(r.name),lower(c.name) NULLS LAST,a.assignment_id),'[]'::jsonb)
     FROM cc.access_assignments a
-    JOIN cc.access_roles r ON r.role_id=a.role_id
-    LEFT JOIN cc.org_unit_collections c ON c.collection_id=a.collection_id
-    WHERE a.principal_id=$1) AS assignments`;
+    JOIN cc.access_roles r ON r.role_id=a.role_id AND r.deleted_at IS NULL
+    LEFT JOIN cc.org_unit_collections c ON c.collection_id=a.collection_id AND c.deleted_at IS NULL
+    WHERE a.principal_id=$1 AND a.deleted_at IS NULL) AS assignments`;
 
 /** GET /api/access/roles: built-in roles first, then by name, then by ID (choice 2). */
 const ROLES_SQL = `SELECT COALESCE(jsonb_agg(jsonb_build_object(
@@ -99,16 +99,16 @@ const ROLES_SQL = `SELECT COALESCE(jsonb_agg(jsonb_build_object(
         SELECT 1 FROM cc.application_actions a WHERE NOT EXISTS(
           SELECT 1 FROM cc.application_grants g WHERE g.principal_id=p.id AND
             g.action=a.action AND g.scope='{"kind":"platform"}'::jsonb)))
-      ELSE (SELECT count(*)::int FROM cc.access_assignments a WHERE a.role_id=r.role_id) END,
+      ELSE (SELECT count(*)::int FROM cc.access_assignments a WHERE a.role_id=r.role_id AND a.deleted_at IS NULL) END,
     'revision',r.revision) ORDER BY (r.builtin IS NULL),lower(r.name),r.role_id),'[]'::jsonb) AS items
-  FROM cc.access_roles r`;
+  FROM cc.access_roles r WHERE r.deleted_at IS NULL`;
 
 /** GET /api/access/roles/:roleId: the record with its selected actions in catalog order. */
 const ROLE_SQL = `SELECT jsonb_build_object('roleId',r.role_id,'name',r.name,'builtin',r.builtin,
     'revision',r.revision,
     'permissions',COALESCE((SELECT jsonb_agg(ra.action ORDER BY array_position($2::text[],ra.action))
       FROM cc.access_role_actions ra WHERE ra.role_id=r.role_id),'[]'::jsonb)) AS role
-  FROM cc.access_roles r WHERE r.role_id=$1`;
+  FROM cc.access_roles r WHERE r.role_id=$1 AND r.deleted_at IS NULL`;
 
 /**
  * GET /api/access/collections/:collectionId: each entry with its current path, its last known
@@ -136,7 +136,7 @@ const COLLECTION_SQL = `SELECT jsonb_build_object('collectionId',c.collection_id
         SELECT count(*)::int AS covered FROM tree) counted
         ON u.org_unit_id IS NOT NULL AND e.include_descendants
       WHERE e.collection_id=c.collection_id),'[]'::jsonb)) AS collection
-  FROM cc.org_unit_collections c WHERE c.collection_id=$1`;
+  FROM cc.org_unit_collections c WHERE c.collection_id=$1 AND c.deleted_at IS NULL`;
 
 /**
  * GET /api/access/assignments: one row per assignment and one read-only row per enabled
@@ -147,13 +147,14 @@ const ASSIGNMENTS_SQL = `SELECT a.assignment_id,p.id AS principal_id,p.display_n
     c.collection_id,c.name AS collection_name,'assignment'::text AS source
   FROM cc.access_assignments a
   JOIN cc.application_principals p ON p.id=a.principal_id
-  JOIN cc.access_roles r ON r.role_id=a.role_id
-  LEFT JOIN cc.org_unit_collections c ON c.collection_id=a.collection_id
+  JOIN cc.access_roles r ON r.role_id=a.role_id AND r.deleted_at IS NULL
+  LEFT JOIN cc.org_unit_collections c ON c.collection_id=a.collection_id AND c.deleted_at IS NULL
+  WHERE a.deleted_at IS NULL
   UNION ALL
   SELECT NULL,p.id,p.display_name,p.enabled,
     r.role_id,r.name,r.builtin,NULL,NULL,'platform-users'::text
   FROM cc.application_principals p
-  JOIN cc.access_roles r ON r.builtin='platform-admin'
+  JOIN cc.access_roles r ON r.builtin='platform-admin' AND r.deleted_at IS NULL
   WHERE p.enabled AND NOT EXISTS(
     SELECT 1 FROM cc.application_actions a WHERE NOT EXISTS(
       SELECT 1 FROM cc.application_grants g WHERE g.principal_id=p.id AND

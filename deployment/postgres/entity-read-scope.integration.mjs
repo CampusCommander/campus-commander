@@ -479,6 +479,13 @@ export async function qualifyEntityReadScope({
     if (collections.length)
       await migrator
         .query(
+          'DELETE FROM cc.org_unit_collection_entries WHERE collection_id=ANY($1::uuid[])',
+          [collections],
+        )
+        .catch(() => undefined);
+    if (collections.length)
+      await migrator
+        .query(
           'DELETE FROM cc.org_unit_collections WHERE collection_id=ANY($1::uuid[])',
           [collections],
         )

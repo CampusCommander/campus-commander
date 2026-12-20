@@ -525,6 +525,18 @@ export async function qualifyAccessScope({
           [firstAssignment, secondAssignment].sort(),
         );
         assert.equal(await coverage(actor, 'devices:read'), 'scoped');
+        assert.equal(
+          (
+            await sql(
+              'SELECT count(*)::int AS count FROM cc.access_scope_paths WHERE assignment_id=$1',
+              [firstAssignment],
+            )
+          ).rows[0].count,
+          1,
+        );
+        await sql('DELETE FROM cc.access_scope_paths WHERE assignment_id=$1', [
+          firstAssignment,
+        ]);
         await sql('DELETE FROM cc.access_assignments WHERE assignment_id=$1', [
           firstAssignment,
         ]);
@@ -1744,11 +1756,7 @@ export async function qualifyAccessScope({
         const soloAssignment = await assignmentOf(solo, roleId, rootCollection);
         const paired = await principal('c6-sd1-paired');
         const pairedRoot = await assignmentOf(paired, roleId, rootCollection);
-        const pairedSmith = await assignmentOf(
-          paired,
-          roleId,
-          smithCollection,
-        );
+        const pairedSmith = await assignmentOf(paired, roleId, smithCollection);
         await recompute([solo, paired]);
         assert.equal(await coverage(solo, 'devices:read'), 'scoped');
         assert.equal(await coversDomain(solo, 'devices:read'), true);
@@ -1768,7 +1776,10 @@ export async function qualifyAccessScope({
             [soloAssignment],
           )
         ).rows[0];
-        assert.ok(soloRow?.deleted_at, 'the removed assignment row is kept and stamped');
+        assert.ok(
+          soloRow?.deleted_at,
+          'the removed assignment row is kept and stamped',
+        );
         assert.equal(soloRow.deleted_by, admin);
         const soloAfter = await versionOf(solo);
         assert.equal(
@@ -1777,11 +1788,7 @@ export async function qualifyAccessScope({
         );
         assert.equal(soloAfter.scope_revision, soloBefore.scope_revision + 1);
         assert.equal(
-          await coverage(
-            solo,
-            'devices:read',
-            soloAfter.permission_version,
-          ),
+          await coverage(solo, 'devices:read', soloAfter.permission_version),
           null,
         );
         assert.equal(
@@ -1814,7 +1821,10 @@ export async function qualifyAccessScope({
             [pairedRoot],
           )
         ).rows[0];
-        assert.ok(pairedRow?.deleted_at, 'the removed assignment row is kept and stamped');
+        assert.ok(
+          pairedRow?.deleted_at,
+          'the removed assignment row is kept and stamped',
+        );
         assert.equal(pairedRow.deleted_by, admin);
         const pairedAfter = await versionOf(paired);
         assert.equal(
@@ -1881,7 +1891,10 @@ export async function qualifyAccessScope({
             [stamped],
           )
         ).rows[0];
-        assert.ok(row?.deleted_at, 'the removed collection row is kept and stamped');
+        assert.ok(
+          row?.deleted_at,
+          'the removed collection row is kept and stamped',
+        );
         assert.equal(row.deleted_by, admin);
         assert.deepEqual(
           (
@@ -1890,7 +1903,12 @@ export async function qualifyAccessScope({
               [stamped],
             )
           ).rows,
-          [{ org_unit_id: '03ph8a2z1smith', last_known_path: '/Schools/Smith' }],
+          [
+            {
+              org_unit_id: '03ph8a2z1smith',
+              last_known_path: '/Schools/Smith',
+            },
+          ],
         );
         await publish(
           renamedTree('/Schools/Smith', '/Schools/Smith Moved'),

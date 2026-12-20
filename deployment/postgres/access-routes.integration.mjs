@@ -1104,7 +1104,10 @@ export async function qualifyAccessRoutes({
             [roleId],
           )
         ).rows[0];
-        assert.ok(stamp?.deleted_at, 'the removed role row is kept and stamped');
+        assert.ok(
+          stamp?.deleted_at,
+          'the removed role row is kept and stamped',
+        );
         assert.equal(stamp.deleted_by, admin);
         const listed = await service.roles();
         assert.equal(
@@ -1173,11 +1176,7 @@ export async function qualifyAccessRoutes({
         const collectionId = await collectionOf(name, [
           entry(A.orgUnitId, true),
         ]);
-        const assignmentId = await assignmentOf(
-          reader,
-          roleId,
-          collectionId,
-        );
+        const assignmentId = await assignmentOf(reader, roleId, collectionId);
         const deletedAssignment = await service.deleteAssignment(
           adminSession,
           assignmentId,
@@ -1197,7 +1196,10 @@ export async function qualifyAccessRoutes({
             [collectionId],
           )
         ).rows[0];
-        assert.ok(stamp?.deleted_at, 'the removed collection row is kept and stamped');
+        assert.ok(
+          stamp?.deleted_at,
+          'the removed collection row is kept and stamped',
+        );
         assert.equal(stamp.deleted_by, admin);
         const listed = await service.collections();
         assert.equal(
@@ -1219,16 +1221,12 @@ export async function qualifyAccessRoutes({
           correlation(),
         );
         collections.push(replacement.collection.collectionId);
-        assert.notEqual(
-          replacement.collection.collectionId,
-          collectionId,
-        );
+        assert.notEqual(replacement.collection.collectionId, collectionId);
         assert.equal(replacement.collection.revision, 1);
         const after = await service.collections();
         assert.equal(
           after.items.find(
-            (item) =>
-              item.collectionId === replacement.collection.collectionId,
+            (item) => item.collectionId === replacement.collection.collectionId,
           ).assignmentCount,
           0,
         );
@@ -1246,11 +1244,7 @@ export async function qualifyAccessRoutes({
           entry(A.orgUnitId, true),
         ]);
         const holder = await principal('c6-sds3-holder');
-        const assignmentId = await assignmentOf(
-          holder,
-          roleId,
-          collectionId,
-        );
+        const assignmentId = await assignmentOf(holder, roleId, collectionId);
         const beforePage = await service.assignments({
           principalId: holder,
           limit: 100,
@@ -1291,7 +1285,10 @@ export async function qualifyAccessRoutes({
             [assignmentId],
           )
         ).rows[0];
-        assert.ok(stamp?.deleted_at, 'the removed assignment row is kept and stamped');
+        assert.ok(
+          stamp?.deleted_at,
+          'the removed assignment row is kept and stamped',
+        );
         assert.equal(stamp.deleted_by, admin);
         const holderAfter = await versionOf(holder);
         assert.equal(
@@ -1351,6 +1348,10 @@ export async function qualifyAccessRoutes({
     await sql('DELETE FROM cc.devices WHERE device_id=ANY($1::text[])', [
       devices,
     ]);
+    await sql(
+      'DELETE FROM cc.access_scope_paths WHERE principal_id=ANY($1::uuid[]) OR assignment_id=ANY($2::uuid[])',
+      [principals, assignments],
+    );
     await sql(
       'DELETE FROM cc.access_assignments WHERE principal_id=ANY($1::uuid[]) OR assignment_id=ANY($2::uuid[])',
       [principals, assignments],
