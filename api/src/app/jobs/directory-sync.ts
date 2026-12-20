@@ -207,7 +207,7 @@ const ORG_UNIT_TREE_SQL = `SELECT
   (SELECT COALESCE(jsonb_agg(jsonb_build_object(
       'orgUnitId',u.org_unit_id,'orgUnitPath',u.org_unit_path,'name',u.name,
       'parentOrgUnitId',u.parent_org_unit_id) ORDER BY u.org_unit_path),'[]'::jsonb)
-    FROM cc.org_units u WHERE u.customer_id=$1) AS units
+    FROM cc.org_units u WHERE u.customer_id=$1 AND u.removed_at IS NULL) AS units
   FROM cc.org_unit_hierarchy h WHERE h.customer_id=$1`;
 
 const ORG_UNIT_FAILURE_SQL = `SELECT

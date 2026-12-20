@@ -2284,7 +2284,7 @@ export class Jobs {
           WITH ORDINALITY AS p(ordinal,user_id,schema_name,field_name,i)
         LEFT JOIN cc.users u ON u.customer_id=$1 AND u.user_id=p.user_id
         LEFT JOIN cc.user_attribute_categories c
-          ON c.customer_id=$1 AND c.schema_name=p.schema_name
+          ON c.customer_id=$1 AND c.schema_name=p.schema_name AND c.removed_at IS NULL
         WHERE $6::integer IS NULL OR
           (p.ordinal,p.schema_name,p.field_name)>($6::integer,$7::text,$8::text)
         ORDER BY p.ordinal, p.schema_name, p.field_name

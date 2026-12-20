@@ -126,13 +126,14 @@ const COLLECTION_SQL = `SELECT jsonb_build_object('collectionId',c.collection_id
           WHEN NOT e.include_descendants THEN 1 ELSE counted.covered END) ORDER BY e.org_unit_id)
       FROM cc.org_unit_collection_entries e
       LEFT JOIN cc.org_units u ON u.customer_id=c.customer_id AND u.org_unit_id=e.org_unit_id
+        AND u.removed_at IS NULL
       LEFT JOIN LATERAL (
         WITH RECURSIVE tree AS (
           SELECT u.org_unit_id
           UNION
           SELECT child.org_unit_id FROM tree t
           JOIN cc.org_units child ON child.customer_id=c.customer_id AND
-            child.parent_org_unit_id=t.org_unit_id)
+            child.parent_org_unit_id=t.org_unit_id AND child.removed_at IS NULL)
         SELECT count(*)::int AS covered FROM tree) counted
         ON u.org_unit_id IS NOT NULL AND e.include_descendants
       WHERE e.collection_id=c.collection_id),'[]'::jsonb)) AS collection

@@ -115,7 +115,7 @@ const ACTOR_SQL = `SELECT p.id,p.permission_version FROM cc.application_principa
 const EXISTING_SQL =
   'SELECT 1 FROM cc.application_principals WHERE issuer=$1 AND subject=$2';
 const UNITS_SQL = `SELECT org_unit_path,org_unit_id FROM cc.org_units
-  WHERE customer_id=$1 AND org_unit_path=ANY($2)`;
+  WHERE customer_id=$1 AND org_unit_path=ANY($2) AND removed_at IS NULL`;
 const PRINCIPAL_SQL = `INSERT INTO cc.application_principals(id,issuer,subject,display_name)
   VALUES($1,$2,$3,$4)`;
 const EVENT_SQL = `INSERT INTO cc.security_events(id,actor_id,event,correlation_id,target_id,resource_scope)
