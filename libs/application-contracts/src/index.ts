@@ -36,4 +36,5 @@ export * from './lib/google-drive';
 export * from './lib/users';
 export * from './lib/job-settings';
 export * from './lib/job-schedules';
+export * from './lib/audit-records';
 export * from './lib/job-schedule-rule';
