@@ -51,7 +51,7 @@
 .status-chip.small {
   min-height: 24px;
   padding-inline: var(--cc-space-sm);
-  gap: 6px;
+  gap: var(--cc-space-sm);
   font-size: 12px;
   line-height: 16px;
 }
