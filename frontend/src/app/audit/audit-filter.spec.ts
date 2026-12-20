@@ -2,10 +2,7 @@ import { TestBed } from '@angular/core/testing';
 import type { AuditRecordPerson } from '@campus/application-contracts';
 import { expect, it } from 'vitest';
 import { AuditFilterEditor, type AuditPeopleLoader } from './audit-filter';
-import {
-  auditFilterLabel,
-  type AuditFilter,
-} from './audit-fields';
+import { auditFilterLabel, type AuditFilter } from './audit-fields';
 import { auditRecordsPath } from './audit-reader';
 
 const people: AuditRecordPerson[] = [

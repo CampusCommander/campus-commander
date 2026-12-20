@@ -133,8 +133,8 @@ export class AuditFilterEditor {
         return value ? { field: 'entityType', value } : null;
       }
       case 'entityId': {
-        const value = this.entityId().trim();
-        return value && value.length <= 200
+        const value = this.entityId();
+        return value.trim().length > 0 && value.length <= 200
           ? { field: 'entityId', value }
           : null;
       }

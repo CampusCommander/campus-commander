@@ -53,8 +53,13 @@ export class AuditRecordsStore {
   readonly hasPrevious = computed(() => this.shownIndex() > 0);
   readonly hasNext = computed(() => !!this.page()?.nextCursor);
 
-  /** Increments on a query change. A late answer for the old query is dropped. */
-  private queryRevision = 0;
+  /**
+   * Increments on every read, page leave, and session reset. A late answer from an older read
+   * is dropped. Init and Refresh share this counter, so the later read owns the page.
+   */
+  private readTicket = 0;
+  /** Increments on Refresh start, page leave, and session reset. Stale Refresh cleanup is dropped. */
+  private refreshTicket = 0;
   /** Increments on sign-in by another person. Late answers for the old person are dropped. */
   private epoch = 0;
   private identity: string | null = null;
@@ -90,16 +95,22 @@ export class AuditRecordsStore {
   /** The page left: stop reads. The query and page stay. */
   leave(): void {
     this.active = false;
+    this.readTicket++;
+    this.refreshTicket++;
+    this.reading.set(false);
+    this.navigating.set(false);
+    this.refreshing.set(false);
   }
 
   /** Refresh rereads audit records. */
   async refresh(): Promise<void> {
     if (this.refreshing()) return;
     this.refreshing.set(true);
+    const ticket = ++this.refreshTicket;
     try {
       await this.read();
     } finally {
-      this.refreshing.set(false);
+      if (ticket === this.refreshTicket) this.refreshing.set(false);
     }
   }
 
@@ -107,7 +118,6 @@ export class AuditRecordsStore {
   setFilters(filters: AuditFilter[]): void {
     if (sameAuditFilters(filters, this.filters())) return;
     this.filters.set(filters);
-    this.queryRevision++;
     this.page.set(null);
     this.loaded.set(false);
     this.loading.set(true);
@@ -156,13 +166,13 @@ export class AuditRecordsStore {
   private go(index: number): void {
     this.pageIndex.set(index);
     this.navigating.set(true);
-    this.queryRevision++;
     void this.read();
   }
 
   private reset(): void {
     this.epoch++;
-    this.queryRevision++;
+    this.readTicket++;
+    this.refreshTicket++;
     this.filters.set([]);
     this.page.set(null);
     this.loading.set(true);
@@ -180,16 +190,16 @@ export class AuditRecordsStore {
     if (this.active) void this.read();
   }
 
-  /** One read of the current query. */
+  /** One read of the current query. A newer read, page leave, or reset fences this one. */
   private async read(): Promise<void> {
-    const revision = this.queryRevision;
+    const ticket = ++this.readTicket;
     const epoch = this.epoch;
     const index = this.pageIndex();
     const cursor = this.cursors()[index] ?? null;
     this.reading.set(true);
     try {
       const page = await readAuditRecords(this.auth, this.filters(), cursor);
-      if (epoch !== this.epoch || revision !== this.queryRevision) return;
+      if (!this.ownsRead(ticket, epoch)) return;
       this.page.set(page);
       this.loaded.set(true);
       this.loading.set(false);
@@ -198,14 +208,18 @@ export class AuditRecordsStore {
       this.error.set('');
       this.shownIndex.set(index);
     } catch (error) {
-      if (epoch !== this.epoch || revision !== this.queryRevision) return;
+      if (!this.ownsRead(ticket, epoch)) return;
       this.failed(error);
     } finally {
-      if (epoch === this.epoch && revision === this.queryRevision) {
+      if (this.ownsRead(ticket, epoch)) {
         this.reading.set(false);
         this.navigating.set(false);
       }
     }
+  }
+
+  private ownsRead(ticket: number, epoch: number): boolean {
+    return ticket === this.readTicket && epoch === this.epoch;
   }
 
   private failed(error: unknown): void {
