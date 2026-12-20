@@ -39,6 +39,16 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
       return true;
     });
   const tag = randomUUID().slice(0, 8);
+  // Fixture times sit relative to the test clock, on separate future days so each group stays
+  // isolated from other suite rows.
+  const testClock = Date.now();
+  const dayString = (offset) =>
+    new Date(testClock + offset * 86400000).toISOString().slice(0, 10);
+  const clockAt = (offset, time) => `${dayString(offset)}T${time}Z`;
+  const windowOf = (offset) => ({
+    from: clockAt(offset, '00:00:00.000000'),
+    to: clockAt(offset, '23:59:59.999999'),
+  });
   let fixtureOwner;
   const makePrincipal = async (label) => {
     const id = randomUUID();
@@ -257,7 +267,7 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
   };
   const idOf = (row) => row.id;
 
-  // Shared fixtures of the main group (2031-06-01).
+  // Shared fixtures of the main group (day 30 from the test clock).
   const mainOwner = await makePrincipal('main-owner');
   const mainOther = await makePrincipal('main-other');
   const plainCaller = await makePrincipal('plain-caller');
@@ -268,16 +278,13 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
     customerId: customer,
   });
 
-  const mainWindow = {
-    from: '2031-06-01T00:00:00.000000Z',
-    to: '2031-06-01T23:59:59.000000Z',
-  };
-  const atUpdate = '2031-06-01T12:00:00.123456Z';
-  const atUser = '2031-06-01T12:00:05.000000Z';
-  const atCategory = '2031-06-01T12:00:10.000000Z';
-  const atExport = '2031-06-01T12:00:15.000000Z';
-  const atSync = '2031-06-01T12:00:20.000000Z';
-  const atOtherJob = '2031-06-01T12:00:25.000000Z';
+  const mainWindow = windowOf(30);
+  const atUpdate = clockAt(30, '12:00:00.123456');
+  const atUser = clockAt(30, '12:00:05.000000');
+  const atCategory = clockAt(30, '12:00:10.000000');
+  const atExport = clockAt(30, '12:00:15.000000');
+  const atSync = clockAt(30, '12:00:20.000000');
+  const atOtherJob = clockAt(30, '12:00:25.000000');
   const deviceA = `audit-dev-A-${tag}`;
   const deviceB = `audit-dev-B-${tag}`;
   const deviceC = `audit-dev-C-${tag}`;
@@ -404,13 +411,13 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
     [assignmentId, mainOther, roleId, collectionId],
   );
 
-  const atRole = '2031-06-01T12:00:30.000000Z';
-  const atCollection = '2031-06-01T12:00:31.000000Z';
-  const atAssignment = '2031-06-01T12:00:32.000000Z';
-  const atGrant = '2031-06-01T12:00:33.000000Z';
-  const atSignin = '2031-06-01T12:00:34.000000Z';
-  const atNullActor = '2031-06-01T12:00:35.000000Z';
-  const atDenied = '2031-06-01T12:00:36.000000Z';
+  const atRole = clockAt(30, '12:00:30.000000');
+  const atCollection = clockAt(30, '12:00:31.000000');
+  const atAssignment = clockAt(30, '12:00:32.000000');
+  const atGrant = clockAt(30, '12:00:33.000000');
+  const atSignin = clockAt(30, '12:00:34.000000');
+  const atNullActor = clockAt(30, '12:00:35.000000');
+  const atDenied = clockAt(30, '12:00:36.000000');
   const roleEvent = await addEvent({
     at: atRole,
     actor: mainOwner,
@@ -529,8 +536,8 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
       const actions = await read(auditor, {
         filters: {
           source: 'actions',
-          from: '2031-06-01T12:00:30.000000Z',
-          to: '2031-06-01T12:00:36.000000Z',
+          from: atRole,
+          to: atDenied,
           owner: [mainOwner],
         },
       });
@@ -895,7 +902,7 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
       const window = await read(auditor, {
         filters: {
           source: 'jobs',
-          from: '2031-06-01T12:00:00.000000Z',
+          from: clockAt(30, '12:00:00.000000'),
           to: atCategory,
           owner: [mainOwner],
         },
@@ -903,6 +910,44 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
       assert.deepEqual(
         window.rows.map((row) => row.id),
         [categoryExecution, userExecution, updateExecution],
+      );
+    },
+  );
+
+  await check(
+    'the read accepts an uppercase owner ID and an offset timestamp form',
+    async () => {
+      const upper = await read(auditor, {
+        filters: {
+          source: 'jobs',
+          ...mainWindow,
+          owner: [mainOwner.toUpperCase()],
+        },
+      });
+      assert.equal(upper.matching, 5);
+      assert.deepEqual(
+        new Set(upper.rows.map((row) => row.id)),
+        new Set([
+          updateExecution,
+          userExecution,
+          categoryExecution,
+          exportExecution,
+          syncExecution,
+        ]),
+      );
+      const fromOffset = clockAt(30, '12:00:00.0000000').replace('Z', '+00:00');
+      const toOffset = atUpdate.replace('Z', '+00:00');
+      const withOffset = await read(auditor, {
+        filters: {
+          source: 'jobs',
+          from: fromOffset,
+          to: toOffset,
+          owner: [mainOwner],
+        },
+      });
+      assert.deepEqual(
+        withOffset.rows.map((row) => row.id),
+        [updateExecution],
       );
     },
   );
@@ -923,7 +968,7 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
         { entityId: 5 },
         { from: 'yesterday' },
         { from: 1 },
-        { to: '2031-13-01T00:00:00Z' },
+        { to: clockAt(30, '25:00:00.000000') },
         { owner: 'not-an-array' },
         { owner: [] },
         {
@@ -978,12 +1023,9 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
         kind: 'district',
         customerId: customer,
       });
-      const dayWindow = {
-        from: '2031-08-01T00:00:00.000000Z',
-        to: '2031-08-01T23:59:59.000000Z',
-      };
-      const atRun = '2031-08-01T10:00:00.000000Z';
-      const atSystem = '2031-08-01T10:05:00.000000Z';
+      const dayWindow = windowOf(32);
+      const atRun = clockAt(32, '10:00:00.000000');
+      const atSystem = clockAt(32, '10:05:00.000000');
       const schedJob = await makeJob({
         type: 'deviceCommand',
         requestedBy: scheduleRequester,
@@ -994,9 +1036,9 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
       const scheduleRow = await adminRow(
         `INSERT INTO cc.job_schedules(schedule_id,job_id,frequency,run_time,timezone,start_date,
            enabled,kestra_flow_id,created_by)
-         VALUES($1,$2,'daily','09:00','UTC','2031-08-01',true,'audit-read-schedule',$3)
+         VALUES($1,$2,'daily','09:00','UTC',$4,true,'audit-read-schedule',$3)
          RETURNING display_number`,
-        [scheduleId, schedJob.job_id, scheduleCreator],
+        [scheduleId, schedJob.job_id, scheduleCreator, dayString(32)],
       );
       const scheduleNumber = Number(scheduleRow.display_number);
       const scheduleDisplay = `SCH-${
@@ -1020,8 +1062,8 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
       await admin(
         `INSERT INTO cc.job_schedules(schedule_id,job_id,frequency,run_time,timezone,start_date,
            enabled,kestra_flow_id,created_by,system)
-         VALUES($1,$2,'daily','09:00','UTC','2031-08-01',true,'audit-read-system',$3,true)`,
-        [systemScheduleId, systemJob.job_id, scheduleCreator],
+         VALUES($1,$2,'daily','09:00','UTC',$4,true,'audit-read-system',$3,true)`,
+        [systemScheduleId, systemJob.job_id, scheduleCreator, dayString(32)],
       );
       const systemExecution = await makeExecution(systemJob.job_id, {
         at: atSystem,
@@ -1108,33 +1150,39 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
     async () => {
       const pageOwner = await makePrincipal('page-owner');
       const dayWindow = {
-        from: '2031-07-01T00:00:00.000000Z',
-        to: '2031-07-01T00:05:00.000000Z',
+        from: clockAt(31, '00:00:00.000000'),
+        to: clockAt(31, '00:05:00.000000'),
       };
       await admin(
         `INSERT INTO cc.security_events(id,occurred_at,actor_id,event,correlation_id)
          SELECT gen_random_uuid(),$2::timestamptz + (g||' seconds')::interval,$1,
            'login-succeeded',gen_random_uuid()
          FROM generate_series(0,59) g`,
-        [pageOwner, '2031-07-01T00:00:00.000000Z'],
+        [pageOwner, clockAt(31, '00:00:00.000000')],
       );
       const base = { source: 'actions', owner: [pageOwner], ...dayWindow };
+      const before = Date.now();
       const defaulted = await read(auditor, { filters: base });
+      const after = Date.now();
+      const observedAt = Date.parse(defaulted.observedAt);
+      assert.ok(
+        observedAt >= before - 1000 && observedAt <= after + 1000,
+        'observedAt sits at the test clock',
+      );
       assert.equal(defaulted.matching, 60);
       assert.equal(defaulted.rows.length, 50);
       assert.ok(defaulted.nextCursor, 'a next page exists');
       assert.equal(defaulted.nextCursor.kind, 'action');
-      assert.equal(defaulted.nextCursor.at, '2031-07-01T00:00:10.000000Z');
+      assert.equal(defaulted.nextCursor.at, clockAt(31, '00:00:10.000000'));
       assert.equal(
         defaulted.nextCursor.id,
         defaulted.rows[defaulted.rows.length - 1].id,
       );
-      assert.ok(!Number.isNaN(Date.parse(defaulted.observedAt)));
       const maxed = await read(auditor, { filters: base, limit: 100 });
       assert.equal(maxed.rows.length, 60);
       assert.equal(maxed.nextCursor, null);
-      assert.equal(maxed.rows[0].at, '2031-07-01T00:00:59.000000Z');
-      assert.equal(maxed.rows[59].at, '2031-07-01T00:00:00.000000Z');
+      assert.equal(maxed.rows[0].at, clockAt(31, '00:00:59.000000'));
+      assert.equal(maxed.rows[59].at, clockAt(31, '00:00:00.000000'));
       const seen = [];
       let cursor = null;
       const pages = [];
@@ -1173,10 +1221,7 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
     'a row inserted above the cursor shifts no later page',
     async () => {
       const shiftOwner = await makePrincipal('shift-owner');
-      const dayWindow = {
-        from: '2031-09-01T00:00:00.000000Z',
-        to: '2031-09-01T23:59:59.000000Z',
-      };
+      const dayWindow = windowOf(33);
       const executions = [];
       for (let index = 0; index < 5; index += 1) {
         const job = await makeJob({
@@ -1186,7 +1231,7 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
           targetCount: 1,
         });
         const executionId = await makeExecution(job.job_id, {
-          at: `2031-09-01T09:00:0${index}.000000Z`,
+          at: clockAt(33, `09:00:0${index}.000000`),
           success: 1,
           runSubject: shiftOwner,
         });
@@ -1196,7 +1241,7 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
       const first = await read(auditor, { filters: base, limit: 2 });
       assert.deepEqual(first.rows.map(idOf), [executions[4], executions[3]]);
       const cursor = first.nextCursor;
-      assert.equal(cursor.at, '2031-09-01T09:00:03.000000Z');
+      assert.equal(cursor.at, clockAt(33, '09:00:03.000000'));
       const insertedJob = await makeJob({
         type: 'deviceUpdate',
         requestedBy: shiftOwner,
@@ -1204,7 +1249,7 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
         targetCount: 1,
       });
       const inserted = await makeExecution(insertedJob.job_id, {
-        at: '2031-09-01T09:00:10.000000Z',
+        at: clockAt(33, '09:00:10.000000'),
         success: 1,
         runSubject: shiftOwner,
       });
@@ -1238,7 +1283,7 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
     'rows with an equal at order by kind, then id, and the cursor walks every one',
     async () => {
       const tieOwner = await makePrincipal('tie-owner');
-      const tieAt = '2031-10-01T10:00:00.000000Z';
+      const tieAt = clockAt(34, '10:00:00.000000');
       const jobIds = [];
       for (let index = 0; index < 2; index += 1) {
         const job = await makeJob({

@@ -8,12 +8,12 @@ import {
   auditRecordRowSchema,
 } from './audit-records.ts';
 
-const jobId = '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0';
-const executionId = '1a2b3c4d-5e6f-7081-92a3-b4c5d6e7f809';
-const principalId = '2b3c4d5e-6f70-8192-a3b4-c5d6e7f80910';
-const otherId = '3c4d5e6f-7081-92a3-b4c5-d6e7f8091011';
-const correlationId = '4d5e6f70-8192-a3b4-c5d6-e7f809101112';
-const targetId = '5e6f7081-92a3-b4c5-d6e7-f80910111213';
+const jobId = '0f1e2d3c-4b5a-4978-8796-a5b4c3d2e1f0';
+const executionId = '1a2b3c4d-5e6f-4081-92a3-b4c5d6e7f809';
+const principalId = '2b3c4d5e-6f70-4192-a3b4-c5d6e7f80910';
+const otherId = '3c4d5e6f-7081-42a3-b4c5-d6e7f8091011';
+const correlationId = '4d5e6f70-8192-43b4-a5d6-e7f809101112';
+const targetId = '5e6f7081-92a3-44c5-b6e7-f80910111213';
 const at = '2026-12-19T10:42:00.123456Z';
 
 const jobRow = {
