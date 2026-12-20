@@ -132,6 +132,7 @@
   border: 0;
   background: transparent;
   color: var(--cc-text-primary);
+  font: inherit;
   cursor: pointer;
 }
 .chip-body {
@@ -215,6 +216,9 @@
   margin-inline-start: var(--cc-space-xs);
   vertical-align: middle;
 }
+th[aria-sort='descending'] .sort-icon {
+  transform: rotate(180deg);
+}
 .job-cell {
   display: flex;
   align-items: center;
@@ -229,6 +233,7 @@
   height: 40px;
   border-radius: var(--cc-radius-chip);
   color: var(--cc-text-link);
+  text-decoration: none;
 }
 .details:hover {
   background: var(--cc-surface-hover);
@@ -246,6 +251,12 @@
   color: var(--cc-text-secondary);
   font-size: 12px;
   line-height: 16px;
+}
+.line.schedule-line {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--cc-space-xs);
+  vertical-align: top;
 }
 .status-chip {
   display: inline-flex;
@@ -352,6 +363,7 @@
   border-radius: var(--cc-radius-control);
   background: var(--cc-surface-card);
   color: var(--cc-text-primary);
+  font: inherit;
   cursor: pointer;
 }
 .page-button:hover:not(:disabled) {

@@ -871,6 +871,7 @@ export function importApplyJobType(
 ): JobTypeDefinition {
   return {
     type: DEVICE_IMPORT_APPLY_TYPE,
+    entityIndex: {},
     dataKey: 'devices',
     steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
     resultStep: 'verifyApiData',

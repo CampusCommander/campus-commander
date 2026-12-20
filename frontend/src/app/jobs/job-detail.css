@@ -371,6 +371,7 @@
   border-radius: var(--cc-radius-control);
   background: var(--cc-surface-card);
   color: var(--cc-text-primary);
+  font: inherit;
   cursor: pointer;
 }
 .page-button:hover:not(:disabled) {

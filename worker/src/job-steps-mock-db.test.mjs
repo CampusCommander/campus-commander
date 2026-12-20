@@ -2681,9 +2681,95 @@ test(
       assert.equal(count.count, 2);
     } finally {
       await migrator.query(
-        `DELETE FROM cc.application_grants WHERE principal_id=$1`,
+        `DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='users:read'`,
         [principal],
       );
     }
+  },
+);
+
+test(
+  'audit index: a device write job with one failure writes one row per item with its outcome',
+  { timeout: 180_000 },
+  async () => {
+    const job = await createJob({
+      items: [echoItem(1), echoItem(2, { fail: 'quota' })],
+      batchSize: 2,
+      roundSize: 2,
+      definition: (base) => ({ ...base, entityIndex: {} }),
+    });
+    const { executionId } = await beginJob(job);
+    const split = await splitJob(job, executionId);
+    assert.equal(split.status, 200, JSON.stringify(split.body));
+    await runBatches(job, executionId, split.body.batches);
+    const final = await finalizeJob(job, executionId);
+    assert.equal(final.status, 200, JSON.stringify(final.body));
+    assert.deepEqual(final.body, {
+      status: 'completed-with-errors',
+      successCount: 1,
+      failureCount: 1,
+    });
+    const rows = (
+      await migrator.query(
+        `SELECT item_key AS "itemKey",entity_id AS "entityId",outcome,batch,
+           entity_type AS "entityType",job_id::text AS "jobId",actor_id::text AS "actorId"
+         FROM cc.entity_job_index WHERE execution_id=$1
+         ORDER BY item_key COLLATE "C"`,
+        [executionId],
+      )
+    ).rows;
+    assert.deepEqual(rows, [
+      {
+        itemKey: job.ids[0],
+        entityId: job.ids[0],
+        outcome: 'succeeded',
+        batch: 0,
+        entityType: 'device',
+        jobId: job.jobId,
+        actorId: principal,
+      },
+      {
+        itemKey: job.ids[1],
+        entityId: job.ids[1],
+        outcome: 'failed',
+        batch: 0,
+        entityType: 'device',
+        jobId: job.jobId,
+        actorId: principal,
+      },
+    ]);
+  },
+);
+
+test(
+  'audit index: a retried finalize adds no row',
+  { timeout: 180_000 },
+  async () => {
+    const job = await createJob({
+      items: [echoItem(1), echoItem(2)],
+      batchSize: 2,
+      roundSize: 2,
+      definition: (base) => ({ ...base, entityIndex: {} }),
+    });
+    const { executionId } = await beginJob(job);
+    const split = await splitJob(job, executionId);
+    assert.equal(split.status, 200, JSON.stringify(split.body));
+    await runBatches(job, executionId, split.body.batches);
+    const first = await finalizeJob(job, executionId);
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    assert.equal(first.body.status, 'completed');
+    const before = await one(
+      'SELECT count(*)::int AS "count" FROM cc.entity_job_index WHERE execution_id=$1',
+      [executionId],
+    );
+    assert.equal(before.count, 2);
+    const second = await finalizeJob(job, executionId);
+    assert.equal(second.status, 200, JSON.stringify(second.body));
+    assert.deepEqual(second.body, first.body);
+    const after = await one(
+      'SELECT count(*)::int AS "count" FROM cc.entity_job_index WHERE execution_id=$1',
+      [executionId],
+    );
+    assert.equal(after.count, 2);
   },
 );
