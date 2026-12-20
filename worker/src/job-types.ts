@@ -418,6 +418,29 @@ export type JobStepHandler =
   | JobSingleStep
   | JobBatchSingleStep;
 
+/** What the entity identity derivation of an indexed type reads (audit design 2.2). */
+export interface JobEntityIndexContext {
+  /** The one key of the canonical results.json entry. */
+  readonly itemKey: string;
+  /** The entry's outcome: `succeeded` for a success entry and `failed` for a failure entry. */
+  readonly outcome: 'succeeded' | 'failed';
+  /** The jobConfig options of the type. */
+  readonly options: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * The entity-to-job index rule of a write type (audit design 2.2 and 2.3). A type sets the
+ * `entityIndex` field to write index rows before its final summary. The default entity identity
+ * is the entry key; `userSchemaChange` derives another identity for its create entries.
+ */
+export interface JobEntityIndex {
+  /**
+   * The entity identity of one canonical results.json entry. The default is `itemKey`. A type
+   * returns null only for an unresolved category create.
+   */
+  entityId?(entry: JobItem, context: JobEntityIndexContext): string | null;
+}
+
 /**
  * One job type of the frame. `steps` holds the batched steps, not `begin`, `split`, or `finalize`.
  * `before` and `after` hold the single steps of the type (slice 9a scope item 1 and ruling 2).
@@ -425,6 +448,11 @@ export type JobStepHandler =
 export interface JobTypeDefinition {
   /** A `cc.jobs.type` value. */
   readonly type: string;
+  /**
+   * The entity-to-job index rule of a write type (audit design 2.2). A type without this field
+   * writes no index row. The frame reads this field, never the job type table.
+   */
+  readonly entityIndex?: JobEntityIndex;
   /**
    * The array key of the jobConfig `data` object. A type that reads its items from its own files
    * (`listFromApi`) holds none: its jobConfig data stays empty (eng-lead ruling 4).
