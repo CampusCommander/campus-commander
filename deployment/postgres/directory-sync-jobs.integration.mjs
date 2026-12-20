@@ -227,11 +227,7 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
     await restoreCategorySnapshot(savedCategorySnapshot);
     await restoreSyncState('device_sync_state', savedDeviceSync);
     await restoreSyncState('user_sync_state', savedUserSync);
-    if (principals.length > 0)
-      await admin(
-        'DELETE FROM cc.security_events WHERE actor_id=ANY($1::uuid[])',
-        [principals],
-      );
+    // Audit card 3: security events are append-only and stay (eng-lead ruling P4).
   }
 
   async function finish() {
@@ -248,8 +244,12 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
       'DELETE FROM cc.application_grants WHERE principal_id=ANY($1::uuid[])',
       [principals],
     );
+    // Audit card 3: a principal named by a security event stays (eng-lead ruling P4).
     await admin(
-      'DELETE FROM cc.application_principals WHERE id=ANY($1::uuid[])',
+      `DELETE FROM cc.application_principals p
+        WHERE p.id=ANY($1::uuid[]) AND NOT EXISTS (
+          SELECT 1 FROM cc.security_events e
+            WHERE e.actor_id=p.id OR e.target_id=p.id)`,
       [principals.splice(0)],
     );
     await admin(
@@ -748,8 +748,8 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
         [customer],
       );
       const eventsBefore = await admin(
-        'SELECT count(*)::int AS n FROM cc.security_events WHERE event=$1',
-        ['org-units-refreshed'],
+        'SELECT count(*)::int AS n FROM cc.security_events WHERE event=$1 AND actor_id=$2',
+        ['org-units-refreshed', actor],
       );
       const older = await start(actor);
       const answer = await apply(older.jobId, [root], await readAt(1000));
@@ -770,8 +770,8 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
         [childId, rootId],
       );
       const eventsAfter = await admin(
-        'SELECT count(*)::int AS n FROM cc.security_events WHERE event=$1',
-        ['org-units-refreshed'],
+        'SELECT count(*)::int AS n FROM cc.security_events WHERE event=$1 AND actor_id=$2',
+        ['org-units-refreshed', actor],
       );
       assert.equal(eventsAfter[0].n, eventsBefore[0].n);
       const olderEvents = await admin(

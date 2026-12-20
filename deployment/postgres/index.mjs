@@ -168,6 +168,7 @@ export async function loadMigrations() {
       '065-run-action-permissions',
       '066-audit-permission',
       '067-run-subject',
+      '068-platform-actions',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -229,9 +230,11 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
       `GRANT SELECT, INSERT, UPDATE, DELETE ON cc.artifacts, cc.bootstrap_access TO ${role}`,
     );
     if (migrations.some(({ id }) => id === '002-application-auth')) {
+      // Audit slice card 3 (068): the security events table grants SELECT only to the runtime
+      // role. The writer function cc.record_security_event carries the INSERT path.
       await client.query(`GRANT SELECT ON cc.application_principals TO ${role};
         GRANT UPDATE (preferences) ON cc.application_principals TO ${role};
-        GRANT SELECT, INSERT ON cc.security_events TO ${role}`);
+        GRANT SELECT ON cc.security_events TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '003-application-grants')) {
       await client.query(
@@ -627,6 +630,14 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
       // runtime role holds EXECUTE and no table grant. PUBLIC holds nothing.
       await client.query(
         `GRANT EXECUTE ON FUNCTION cc.audit_reader(uuid,integer) TO ${role}`,
+      );
+    }
+    if (migrations.some(({ id }) => id === '068-platform-actions')) {
+      // Audit slice card 3. The security event writer is SECURITY DEFINER with the fixed search
+      // path, so the runtime role holds EXECUTE on it and SELECT only on the event table. PUBLIC
+      // holds nothing.
+      await client.query(
+        `GRANT EXECUTE ON FUNCTION cc.record_security_event(uuid,uuid,text,uuid,text) TO ${role}`,
       );
     }
   } finally {

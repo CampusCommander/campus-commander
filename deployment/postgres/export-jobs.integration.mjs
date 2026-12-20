@@ -706,8 +706,13 @@ export async function qualifyExportJobs({
   await admin('DELETE FROM cc.jobs WHERE job_id=ANY($1::uuid[])', [jobs]).catch(
     () => undefined,
   );
+  // Audit card 3: security events stay, and so do the principals they name (eng-lead ruling
+  // P4).
   await admin(
-    'DELETE FROM cc.application_principals WHERE id=ANY($1::uuid[])',
+    `DELETE FROM cc.application_principals p
+      WHERE p.id=ANY($1::uuid[]) AND NOT EXISTS (
+        SELECT 1 FROM cc.security_events e
+          WHERE e.actor_id=p.id OR e.target_id=p.id)`,
     [principals],
   ).catch(() => undefined);
   await admin(

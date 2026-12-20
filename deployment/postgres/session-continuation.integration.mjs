@@ -679,10 +679,6 @@ export async function qualifySessionContinuation({
           [principals],
         ).catch(() => undefined);
         await sql(
-          'DELETE FROM cc.security_events WHERE actor_id=ANY($1::uuid[]) OR correlation_id=ANY($2::uuid[])',
-          [principals, correlations],
-        ).catch(() => undefined);
-        await sql(
           'DELETE FROM cc.application_grants WHERE principal_id=ANY($1::uuid[])',
           [principals],
         ).catch(() => undefined);
@@ -690,8 +686,13 @@ export async function qualifySessionContinuation({
           'DELETE FROM cc.access_scope_paths WHERE principal_id=ANY($1::uuid[])',
           [principals],
         ).catch(() => undefined);
+        // Audit card 3: security events stay, and so do the principals they name (eng-lead
+        // ruling P4).
         await sql(
-          'DELETE FROM cc.application_principals WHERE id=ANY($1::uuid[])',
+          `DELETE FROM cc.application_principals p
+            WHERE p.id=ANY($1::uuid[]) AND NOT EXISTS (
+              SELECT 1 FROM cc.security_events e
+                WHERE e.actor_id=p.id OR e.target_id=p.id)`,
           [principals],
         ).catch(() => undefined);
       }

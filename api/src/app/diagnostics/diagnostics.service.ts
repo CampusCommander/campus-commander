@@ -115,10 +115,13 @@ export class DiagnosticsService {
     const marker = randomUUID();
     try {
       await client.query('BEGIN');
-      await client.query(
-        "INSERT INTO cc.security_events(id,actor_id,event,correlation_id,detail) VALUES($1,$2,'diagnostic-started',$3,'transaction-fixture')",
-        [marker, actorId, correlationId],
-      );
+      await client.query('SELECT cc.record_security_event($1,$2,$3,$4,$5)', [
+        marker,
+        actorId,
+        'diagnostic-started',
+        correlationId,
+        'transaction-fixture',
+      ]);
       const result = await client.query(
         'SELECT id FROM cc.security_events WHERE id=$1',
         [marker],

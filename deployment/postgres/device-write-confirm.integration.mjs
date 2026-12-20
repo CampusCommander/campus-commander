@@ -247,9 +247,6 @@ export async function qualifyDeviceWriteConfirm({
     );
   const cleanup = async () => {
     await migrator.query('DELETE FROM cc.jobs WHERE requested_by=$1', [actor]);
-    await migrator.query('DELETE FROM cc.security_events WHERE actor_id=$1', [
-      actor,
-    ]);
     await migrator.query(
       'DELETE FROM cc.job_settings_revisions WHERE actor_id=$1',
       [actor],
@@ -258,9 +255,15 @@ export async function qualifyDeviceWriteConfirm({
       'DELETE FROM cc.application_grants WHERE principal_id=$1',
       [actor],
     );
-    await migrator.query('DELETE FROM cc.application_principals WHERE id=$1', [
-      actor,
-    ]);
+    // Audit card 3: the security events stay, and so does a principal they name (eng-lead
+    // ruling P4).
+    await migrator.query(
+      `DELETE FROM cc.application_principals p
+        WHERE p.id=$1 AND NOT EXISTS (
+          SELECT 1 FROM cc.security_events e
+            WHERE e.actor_id=p.id OR e.target_id=p.id)`,
+      [actor],
+    );
     await migrator.query(
       "DELETE FROM cc.devices WHERE customer_id=$1 AND device_id LIKE 'b9c-%'",
       [customer],
