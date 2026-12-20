@@ -1724,6 +1724,199 @@ export async function qualifyAccessScope({
         }
       },
     );
+    // C6: Audit card 6, the soft delete of access assignments and collection entries.
+    await check(
+      'C6 SD1: a stamped assignment grants no coverage, recompute skips it, and no scope path remains for it',
+      async () => {
+        // Preconditions: administrator C6 SD1 is a platform administrator; role C6 SD1 holds
+        // devices:read; collections C6 SD1 Root (root with descendants) and C6 SD1 Smith (Smith)
+        // exist; persons C6 SD1 Solo and C6 SD1 Paired hold assignments; hierarchy is at revision 1.
+        const admin = await platformAdmin('c6-sd1-admin');
+        await publish(smithTree(), admin);
+        const roleId = await roleOf('C6 SD1 Role', ['devices:read']);
+        const rootCollection = await collectionOf('C6 SD1 Root', [
+          ['03ph8a2z1root', true],
+        ]);
+        const smithCollection = await collectionOf('C6 SD1 Smith', [
+          ['03ph8a2z1smith', false],
+        ]);
+        const solo = await principal('c6-sd1-solo');
+        const soloAssignment = await assignmentOf(solo, roleId, rootCollection);
+        const paired = await principal('c6-sd1-paired');
+        const pairedRoot = await assignmentOf(paired, roleId, rootCollection);
+        const pairedSmith = await assignmentOf(
+          paired,
+          roleId,
+          smithCollection,
+        );
+        await recompute([solo, paired]);
+        assert.equal(await coverage(solo, 'devices:read'), 'scoped');
+        assert.equal(await coversDomain(solo, 'devices:read'), true);
+        assert.equal(await coverage(paired, 'devices:read'), 'scoped');
+        assert.equal(await coversDomain(paired, 'devices:read'), true);
+        const soloBefore = await versionOf(solo);
+        const pairedBefore = await versionOf(paired);
+        const deletedSolo = await answer(
+          runtime,
+          'SELECT cc.delete_access_assignment($1,$2,$3,$4) AS result',
+          [admin, 1, soloAssignment, randomUUID()],
+        );
+        assert.ok(deletedSolo.receiptId);
+        const soloRow = (
+          await sql(
+            'SELECT deleted_at,deleted_by FROM cc.access_assignments WHERE assignment_id=$1',
+            [soloAssignment],
+          )
+        ).rows[0];
+        assert.ok(soloRow?.deleted_at, 'the removed assignment row is kept and stamped');
+        assert.equal(soloRow.deleted_by, admin);
+        const soloAfter = await versionOf(solo);
+        assert.equal(
+          soloAfter.permission_version,
+          soloBefore.permission_version + 1,
+        );
+        assert.equal(soloAfter.scope_revision, soloBefore.scope_revision + 1);
+        assert.equal(
+          await coverage(
+            solo,
+            'devices:read',
+            soloAfter.permission_version,
+          ),
+          null,
+        );
+        assert.equal(
+          await coversDomain(
+            solo,
+            'devices:read',
+            soloAfter.permission_version,
+          ),
+          false,
+        );
+        assert.deepEqual(await scopePaths(solo, 'devices:read'), []);
+        assert.equal(
+          (
+            await sql(
+              'SELECT count(*)::int AS count FROM cc.access_scope_paths WHERE assignment_id=$1',
+              [soloAssignment],
+            )
+          ).rows[0].count,
+          0,
+        );
+        const deletedPaired = await answer(
+          runtime,
+          'SELECT cc.delete_access_assignment($1,$2,$3,$4) AS result',
+          [admin, 1, pairedRoot, randomUUID()],
+        );
+        assert.ok(deletedPaired.receiptId);
+        const pairedRow = (
+          await sql(
+            'SELECT deleted_at,deleted_by FROM cc.access_assignments WHERE assignment_id=$1',
+            [pairedRoot],
+          )
+        ).rows[0];
+        assert.ok(pairedRow?.deleted_at, 'the removed assignment row is kept and stamped');
+        assert.equal(pairedRow.deleted_by, admin);
+        const pairedAfter = await versionOf(paired);
+        assert.equal(
+          pairedAfter.permission_version,
+          pairedBefore.permission_version + 1,
+        );
+        assert.equal(
+          await coverage(
+            paired,
+            'devices:read',
+            pairedAfter.permission_version,
+          ),
+          'scoped',
+        );
+        assert.equal(
+          await coversDomain(
+            paired,
+            'devices:read',
+            pairedAfter.permission_version,
+          ),
+          false,
+        );
+        assert.deepEqual(
+          (await scopePaths(paired, 'devices:read')).map((row) => [
+            row.org_unit_path,
+            row.assignment_id,
+          ]),
+          [['/Schools/Smith', pairedSmith]],
+        );
+        assert.equal(
+          (
+            await sql(
+              'SELECT count(*)::int AS count FROM cc.access_scope_paths WHERE assignment_id=$1',
+              [pairedRoot],
+            )
+          ).rows[0].count,
+          0,
+        );
+      },
+    );
+    await check(
+      'C6 SD2: cc.publish_org_units writes no path into a stamped collection entry and updates a live collection entry',
+      async () => {
+        // Preconditions: administrator C6 SD2 is a platform administrator; live collection
+        // C6 SD2 Live and stamped collection C6 SD2 Stamped hold Smith; hierarchy is at
+        // revision 1.
+        const admin = await platformAdmin('c6-sd2-admin');
+        await publish(smithTree(), admin);
+        const live = await collectionOf('C6 SD2 Live', [
+          ['03ph8a2z1smith', false],
+        ]);
+        const stamped = await collectionOf('C6 SD2 Stamped', [
+          ['03ph8a2z1smith', false],
+        ]);
+        const deleted = await answer(
+          runtime,
+          'SELECT cc.delete_org_unit_collection($1,$2,$3,$4,$5) AS result',
+          [admin, 1, stamped, 1, randomUUID()],
+        );
+        assert.ok(deleted.receiptId);
+        const row = (
+          await sql(
+            'SELECT deleted_at,deleted_by FROM cc.org_unit_collections WHERE collection_id=$1',
+            [stamped],
+          )
+        ).rows[0];
+        assert.ok(row?.deleted_at, 'the removed collection row is kept and stamped');
+        assert.equal(row.deleted_by, admin);
+        assert.deepEqual(
+          (
+            await sql(
+              'SELECT org_unit_id,last_known_path FROM cc.org_unit_collection_entries WHERE collection_id=$1',
+              [stamped],
+            )
+          ).rows,
+          [{ org_unit_id: '03ph8a2z1smith', last_known_path: '/Schools/Smith' }],
+        );
+        await publish(
+          renamedTree('/Schools/Smith', '/Schools/Smith Moved'),
+          admin,
+        );
+        assert.deepEqual(
+          (
+            await sql(
+              'SELECT last_known_path FROM cc.org_unit_collection_entries WHERE collection_id=$1',
+              [stamped],
+            )
+          ).rows,
+          [{ last_known_path: '/Schools/Smith' }],
+        );
+        assert.deepEqual(
+          (
+            await sql(
+              'SELECT last_known_path FROM cc.org_unit_collection_entries WHERE collection_id=$1',
+              [live],
+            )
+          ).rows,
+          [{ last_known_path: '/Schools/Smith Moved' }],
+        );
+        await publish(smithTree(), admin);
+      },
+    );
   } finally {
     // The checks delete the rows they add and restore the rows they change.
     await sql(
