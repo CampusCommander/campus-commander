@@ -174,6 +174,7 @@ export async function loadMigrations() {
       '071-soft-delete-jobs',
       '072-soft-delete-entities',
       '073-soft-delete-credentials',
+      '074-audit-records-read',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -652,6 +653,14 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
       // PUBLIC holds nothing.
       await client.query(
         `GRANT EXECUTE ON FUNCTION cc.record_entity_jobs(text,uuid,jsonb) TO ${role}`,
+      );
+    }
+    if (migrations.some(({ id }) => id === '074-audit-records-read')) {
+      // Audit slice card 10. The Audit records read is SECURITY DEFINER with the fixed search
+      // path, so the runtime role holds EXECUTE on it and no grant on the read tables. PUBLIC
+      // holds nothing.
+      await client.query(
+        `GRANT EXECUTE ON FUNCTION cc.read_audit_records(uuid,integer,jsonb,jsonb,integer) TO ${role}`,
       );
     }
   } finally {

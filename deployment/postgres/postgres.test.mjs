@@ -174,6 +174,7 @@ test('the release identifies its SQL migration by content checksum', async () =>
       '071-soft-delete-jobs',
       '072-soft-delete-entities',
       '073-soft-delete-credentials',
+      '074-audit-records-read',
     ],
   );
   for (const migration of migrations)
