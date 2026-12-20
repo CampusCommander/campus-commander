@@ -295,6 +295,7 @@ async function signIn(
     fail?: 'none' | 'http' | 'forbidden';
   } = {},
 ) {
+  await page.clock.setFixedTime(new Date('2026-12-19T15:45:00.000Z'));
   await installLiveStreams(page);
   const grants = options.grants ?? [auditReader];
   const state = {
