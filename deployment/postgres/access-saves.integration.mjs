@@ -1808,14 +1808,11 @@ export async function qualifyAccessSaves({
       },
     );
   } finally {
-    // The checks delete the rows they add and restore the rows they change.
+    // The checks delete the rows they add and restore the rows they change. Security events are
+    // append-only and stay (eng-lead ruling P4).
     await sql(
       'DELETE FROM cc.access_definition_changes WHERE actor_id=ANY($1::uuid[])',
       [principals],
-    );
-    await sql(
-      'DELETE FROM cc.security_events WHERE actor_id=ANY($1::uuid[]) OR correlation_id=ANY($2::uuid[])',
-      [principals, correlations],
     );
     await sql(
       'DELETE FROM cc.access_scope_paths WHERE principal_id=ANY($1::uuid[])',
@@ -1886,21 +1883,14 @@ export async function qualifyAccessSaves({
     await sql(`UPDATE cc.google_connection SET active=$1 WHERE singleton`, [
       saved.connection.active,
     ]);
-    // A successful run leaves no receipt and no event of this suite behind.
+    // A successful run leaves no receipt of this suite behind. Security events are kept.
     const remainingChanges = await count(
       'access_definition_changes',
       'WHERE actor_id=ANY($1::uuid[])',
       [principals],
     );
-    const remainingEvents = await count(
-      'security_events',
-      'WHERE actor_id=ANY($1::uuid[]) OR correlation_id=ANY($2::uuid[])',
-      [principals, correlations],
-    );
     if (remainingChanges)
       failures.push(`cleanup: ${remainingChanges} access receipts remain`);
-    if (remainingEvents)
-      failures.push(`cleanup: ${remainingEvents} security events remain`);
   }
 
   if (failures.length) throw new Error(`access saves: ${failures.join(' | ')}`);

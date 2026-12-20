@@ -52,6 +52,16 @@ export const securityEventSchema = z.enum([
   'credential-key-rotated',
   'school-scope-changed',
   'recovery-required',
+  'job-cancel-requested',
+  'device-import-executed',
+  'drive-settings-changed',
+  'role-changed',
+  'collection-changed',
+  'assignment-changed',
+  'org-units-refreshed',
+  'customer-time-zone-changed',
+  'job-schedule-changed',
+  'job-settings-changed',
 ]);
 export type SecurityEvent = z.infer<typeof securityEventSchema>;
 export const preferencesSchema = z.strictObject({

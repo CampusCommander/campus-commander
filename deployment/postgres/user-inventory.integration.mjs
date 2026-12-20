@@ -117,14 +117,14 @@ export async function qualifyUserInventory({
     ]);
 
     await check(
-      'a fresh database runs every migration through 067',
+      'a fresh database runs every migration through 068',
       async () => {
         const ids = (
           await migrator.query(
             'SELECT id FROM cc.schema_migrations ORDER BY id',
           )
         ).rows.map((row) => row.id);
-        assert.deepEqual(ids.slice(-27), [
+        assert.deepEqual(ids.slice(-28), [
           '043-sync-by-id-jobs',
           '044-device-job-steps',
           '045-device-command-jobs',
@@ -152,8 +152,9 @@ export async function qualifyUserInventory({
           '065-run-action-permissions',
           '066-audit-permission',
           '067-run-subject',
+          '068-platform-actions',
         ]);
-        assert.equal(ids.length, 71);
+        assert.equal(ids.length, 72);
       },
     );
 
@@ -898,15 +899,16 @@ export async function qualifyUserInventory({
         jobs,
       ]);
       await migrator.query(
-        'DELETE FROM cc.security_events WHERE actor_id=ANY($1::uuid[])',
-        [principals],
-      );
-      await migrator.query(
         'DELETE FROM cc.application_grants WHERE principal_id=ANY($1::uuid[])',
         [principals],
       );
+      // Audit card 3: security events stay, and so do the principals they name (eng-lead
+      // ruling P4).
       await migrator.query(
-        'DELETE FROM cc.application_principals WHERE id=ANY($1::uuid[])',
+        `DELETE FROM cc.application_principals p
+          WHERE p.id=ANY($1::uuid[]) AND NOT EXISTS (
+            SELECT 1 FROM cc.security_events e
+              WHERE e.actor_id=p.id OR e.target_id=p.id)`,
         [principals],
       );
       await migrator.query('DELETE FROM cc.users WHERE customer_id=$1', [

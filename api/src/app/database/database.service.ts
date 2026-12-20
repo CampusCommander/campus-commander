@@ -123,10 +123,15 @@ export class DatabaseService implements OnApplicationShutdown {
   ) {
     // An audit row records one real attempt, so it sets no mark (design section 3.9).
     const target = (this.rawTargets.get(client) ?? client) as Pool | PoolClient;
-    await target.query(
-      'INSERT INTO cc.security_events (id,actor_id,event,correlation_id,detail) VALUES ($1,$2,$3,$4,$5)',
-      [randomUUID(), actorId ?? null, event, correlationId, detail ?? null],
-    );
+    // The definer writer records the row (design section 5). The runtime role holds SELECT only
+    // on cc.security_events and EXECUTE on this function.
+    await target.query('SELECT cc.record_security_event($1,$2,$3,$4,$5)', [
+      randomUUID(),
+      actorId ?? null,
+      event,
+      correlationId,
+      detail ?? null,
+    ]);
   }
 
   async onApplicationShutdown() {

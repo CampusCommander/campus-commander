@@ -1757,11 +1757,6 @@ export async function qualifyAccessScope({
       await sql('DELETE FROM cc.application_access_changes WHERE id=$1', [
         change,
       ]);
-    // Every event of this suite names a fixture principal or a tracked correlation (R6).
-    await sql(
-      'DELETE FROM cc.security_events WHERE actor_id=ANY($1::uuid[]) OR correlation_id=ANY($2::uuid[])',
-      [principals, added.events],
-    );
     for (const job of added.jobs)
       await sql('DELETE FROM cc.jobs WHERE job_id=$1', [job]);
     for (const credential of added.credentials)
@@ -1773,15 +1768,6 @@ export async function qualifyAccessScope({
     await restoreRow('device_sync_state', saved.device);
     await restoreRow('user_sync_state', saved.user);
     await restoreRow('google_connection', saved.connection, 'singleton', true);
-    // A successful run leaves no event of this suite behind (R6).
-    const remainingEvents = (
-      await sql(
-        'SELECT count(*)::int AS count FROM cc.security_events WHERE actor_id=ANY($1::uuid[]) OR correlation_id=ANY($2::uuid[])',
-        [principals, added.events],
-      )
-    ).rows[0].count;
-    if (remainingEvents)
-      failures.push(`cleanup: ${remainingEvents} security event rows remain`);
   }
 
   if (failures.length) throw new Error(`access scope: ${failures.join(' | ')}`);

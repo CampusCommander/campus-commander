@@ -365,15 +365,19 @@ export async function qualifyUserCategoryJobs({ runtime, migrator, issuer }) {
         )
         .catch(() => undefined);
     for (const id of principals) {
-      // The cancel writes its audit row, and that row names the principal (007).
-      await migrator
-        .query('DELETE FROM cc.security_events WHERE actor_id=$1', [id])
-        .catch(() => undefined);
+      // The cancel writes its audit row, and the append-only event keeps the principal (audit
+      // card 3, eng-lead ruling P4).
       await migrator
         .query('DELETE FROM cc.application_grants WHERE principal_id=$1', [id])
         .catch(() => undefined);
       await migrator
-        .query('DELETE FROM cc.application_principals WHERE id=$1', [id])
+        .query(
+          `DELETE FROM cc.application_principals p
+            WHERE p.id=$1 AND NOT EXISTS (
+              SELECT 1 FROM cc.security_events e
+                WHERE e.actor_id=p.id OR e.target_id=p.id)`,
+          [id],
+        )
         .catch(() => undefined);
     }
   }

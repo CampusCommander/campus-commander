@@ -45,12 +45,6 @@ export async function qualifyDeviceWriteSwitch({ runtime, migrator }) {
     for (const id of principals.splice(marks.principals)) {
       await migrator
         .query(
-          'DELETE FROM cc.security_events WHERE actor_id=$1 OR target_id=$1',
-          [id],
-        )
-        .catch(() => undefined);
-      await migrator
-        .query(
           'DELETE FROM cc.application_access_changes WHERE actor_id=$1 OR principal_id=$1',
           [id],
         )
@@ -58,8 +52,16 @@ export async function qualifyDeviceWriteSwitch({ runtime, migrator }) {
       await migrator
         .query('DELETE FROM cc.application_grants WHERE principal_id=$1', [id])
         .catch(() => undefined);
+      // Audit card 3: security events stay, and so does a principal they name (eng-lead ruling
+      // P4).
       await migrator
-        .query('DELETE FROM cc.application_principals WHERE id=$1', [id])
+        .query(
+          `DELETE FROM cc.application_principals p
+            WHERE p.id=$1 AND NOT EXISTS (
+              SELECT 1 FROM cc.security_events e
+                WHERE e.actor_id=p.id OR e.target_id=p.id)`,
+          [id],
+        )
         .catch(() => undefined);
     }
     process.stderr.write(`check ${results.at(-1)}\n`);

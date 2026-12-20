@@ -745,10 +745,6 @@ export async function qualifyAccessTiming({
         [principals],
       );
       await sql(
-        'DELETE FROM cc.security_events WHERE actor_id=ANY($1::uuid[]) OR correlation_id=ANY($2::uuid[])',
-        [principals, correlations],
-      );
-      await sql(
         'DELETE FROM cc.application_access_changes WHERE actor_id=ANY($1::uuid[])',
         [principals],
       );
@@ -760,8 +756,12 @@ export async function qualifyAccessTiming({
       await sql('DELETE FROM cc.user_sync_state WHERE customer_id=$1', [
         customer,
       ]);
+      // Audit card 3: security events stay, and so do the principals the events name.
       await sql(
-        'DELETE FROM cc.application_principals WHERE id=ANY($1::uuid[])',
+        `DELETE FROM cc.application_principals p
+          WHERE p.id=ANY($1::uuid[]) AND NOT EXISTS (
+            SELECT 1 FROM cc.security_events e
+              WHERE e.actor_id=p.id OR e.target_id=p.id)`,
         [principals],
       );
       if (saved.deviceCache) {
@@ -862,14 +862,17 @@ export async function qualifyAccessTiming({
       await sql('UPDATE cc.google_connection SET active=$1 WHERE singleton', [
         connection.active,
       ]);
-      // A successful run leaves no row of this suite behind.
+      // A successful run leaves no change, grant, role, collection, assignment, or unnamed principal
+      // behind. Security events and the principals they name stay (eng-lead ruling P4).
       const remaining = {
         units: await count('org_units', 'WHERE org_unit_id LIKE $1', [
           'timing-%',
         ]),
         principals: await count(
-          'application_principals',
-          'WHERE id=ANY($1::uuid[])',
+          'application_principals p',
+          `WHERE p.id=ANY($1::uuid[]) AND NOT EXISTS (
+            SELECT 1 FROM cc.security_events e
+              WHERE e.actor_id=p.id OR e.target_id=p.id)`,
           [principals],
         ),
         roles: await count('access_roles', 'WHERE role_id=ANY($1::uuid[])', [
@@ -889,11 +892,6 @@ export async function qualifyAccessTiming({
           'access_definition_changes',
           'WHERE actor_id=ANY($1::uuid[])',
           [principals],
-        ),
-        events: await count(
-          'security_events',
-          'WHERE actor_id=ANY($1::uuid[]) OR correlation_id=ANY($2::uuid[])',
-          [principals, correlations],
         ),
         accessChanges: await count(
           'application_access_changes',

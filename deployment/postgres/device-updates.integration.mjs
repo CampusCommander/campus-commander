@@ -340,9 +340,14 @@ export async function qualifyDeviceUpdates({
       'DELETE FROM cc.application_grants WHERE principal_id=$1',
       [id],
     );
-    await migrator.query('DELETE FROM cc.application_principals WHERE id=$1', [
-      id,
-    ]);
+    // Audit card 3: a principal named by a security event stays (eng-lead ruling P4).
+    await migrator.query(
+      `DELETE FROM cc.application_principals p
+        WHERE p.id=$1 AND NOT EXISTS (
+          SELECT 1 FROM cc.security_events e
+            WHERE e.actor_id=p.id OR e.target_id=p.id)`,
+      [id],
+    );
   };
   const sessionFor = (id, version, grants = session.identity.grants) => ({
     ...session,
@@ -355,9 +360,13 @@ export async function qualifyDeviceUpdates({
       'DELETE FROM cc.application_grants WHERE principal_id=$1',
       [actor],
     );
-    await migrator.query('DELETE FROM cc.application_principals WHERE id=$1', [
-      actor,
-    ]);
+    await migrator.query(
+      `DELETE FROM cc.application_principals p
+        WHERE p.id=$1 AND NOT EXISTS (
+          SELECT 1 FROM cc.security_events e
+            WHERE e.actor_id=p.id OR e.target_id=p.id)`,
+      [actor],
+    );
     await migrator.query(
       "DELETE FROM cc.devices WHERE customer_id=$1 AND device_id LIKE 'b3-%'",
       [customer],
@@ -1095,10 +1104,6 @@ export async function qualifyDeviceUpdates({
             { actor_id: limited, detail: 'devices:bulk-actions' },
           ]);
         } finally {
-          await migrator.query(
-            'DELETE FROM cc.security_events WHERE correlation_id=$1',
-            [correlationId],
-          );
           await removePrincipal(limited);
         }
       },
@@ -1194,10 +1199,6 @@ export async function qualifyDeviceUpdates({
             'The refused request creates no preview folder.',
           );
         } finally {
-          await migrator.query(
-            'DELETE FROM cc.security_events WHERE correlation_id=$1',
-            [correlationId],
-          );
           selections.delete(limitedSelectionKey);
           await removePrincipal(limited);
         }

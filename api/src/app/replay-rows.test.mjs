@@ -126,7 +126,7 @@ function pool() {
         rows: answers.update ? [{ id: ACTOR }] : [],
         rowCount: answers.update,
       };
-    if (text.startsWith('INSERT INTO cc.security_events'))
+    if (text.startsWith('SELECT cc.record_security_event'))
       return { rows: [], rowCount: 1 };
     if (text.startsWith('SELECT permission_version')) {
       versionReads += 1;
@@ -375,11 +375,11 @@ test('R3: a preferences save of no row answers 409 after its rollback', async ()
     'BEGIN',
     'UPDATE',
     'ROLLBACK',
-    'INSERT',
+    'SELECT',
   ]);
   assert.equal(
     clean.statements.filter((entry) =>
-      entry.text.startsWith('INSERT INTO cc.security_events'),
+      entry.text.startsWith('SELECT cc.record_security_event'),
     ).length,
     1,
   );
@@ -400,7 +400,7 @@ test('R3: a preferences save of one row commits once and answers 200', async () 
   );
   assert.equal(
     answer.statements.filter((entry) =>
-      entry.text.startsWith('INSERT INTO cc.security_events'),
+      entry.text.startsWith('SELECT cc.record_security_event'),
     ).length,
     1,
   );
@@ -846,7 +846,7 @@ test('R2: the health check keeps 403 when its re-check refuses', async () => {
       match: 'FROM cc.application_principals p WHERE p.id=$1 AND p.enabled',
       row: principalRow(),
     },
-    { match: 'INSERT INTO cc.security_events' },
+    { match: 'cc.record_security_event' },
   ]);
   // The real controller authorizes before the service, then repeats the check in its `finally`.
   // The repeated check reads the stored person, who holds no grant, and refuses.
@@ -879,7 +879,7 @@ test('R2: the capability check keeps 403 when its re-check refuses', async () =>
       match: 'FROM cc.application_principals p WHERE p.id=$1 AND p.enabled',
       row: principalRow(),
     },
-    { match: 'INSERT INTO cc.security_events' },
+    { match: 'cc.record_security_event' },
   ]);
   active.connection = await googleService(database);
   active.auth = await authService(database);
@@ -905,7 +905,7 @@ test('R2: the reference refresh keeps 403 when its re-check refuses', async () =
       match: 'FROM cc.application_principals p WHERE p.id=$1 AND p.enabled',
       row: principalRow(),
     },
-    { match: 'INSERT INTO cc.security_events' },
+    { match: 'cc.record_security_event' },
   ]);
   active.connection = await googleService(database);
   active.auth = await authService(database);

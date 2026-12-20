@@ -176,11 +176,6 @@ export async function qualifyDirectGrants({
       [ownedPrincipals],
     );
     await attempt(
-      'security events',
-      'DELETE FROM cc.security_events WHERE actor_id=ANY($1::uuid[]) OR target_id=ANY($1::uuid[])',
-      [ownedPrincipals],
-    );
-    await attempt(
       'invitations',
       'DELETE FROM cc.application_invitations WHERE created_by=ANY($1::uuid[]) OR id=ANY($2::uuid[])',
       [ownedPrincipals, ownedInvitations],
@@ -202,9 +197,14 @@ export async function qualifyDirectGrants({
         'DELETE FROM cc.google_credentials WHERE id=ANY($1::uuid[])',
         [ownedCredentials],
       );
+    // Audit card 3: security events stay, and so do the principals they name (eng-lead ruling
+    // P4).
     await attempt(
       'principals',
-      'DELETE FROM cc.application_principals WHERE id=ANY($1::uuid[])',
+      `DELETE FROM cc.application_principals p
+        WHERE p.id=ANY($1::uuid[]) AND NOT EXISTS (
+          SELECT 1 FROM cc.security_events e
+            WHERE e.actor_id=p.id OR e.target_id=p.id)`,
       [ownedPrincipals],
     );
     return errors;
@@ -221,12 +221,18 @@ export async function qualifyDirectGrants({
     };
     await expectZero(
       'principals',
-      'SELECT count(*)::int AS count FROM cc.application_principals WHERE id=ANY($1::uuid[])',
+      `SELECT count(*)::int AS count FROM cc.application_principals p
+        WHERE p.id=ANY($1::uuid[]) AND NOT EXISTS (
+          SELECT 1 FROM cc.security_events e
+            WHERE e.actor_id=p.id OR e.target_id=p.id)`,
       [principals],
     );
     await expectZero(
       'principal subjects',
-      'SELECT count(*)::int AS count FROM cc.application_principals WHERE subject=ANY($1::text[])',
+      `SELECT count(*)::int AS count FROM cc.application_principals p
+        WHERE p.subject=ANY($1::text[]) AND NOT EXISTS (
+          SELECT 1 FROM cc.security_events e
+            WHERE e.actor_id=p.id OR e.target_id=p.id)`,
       [subjects],
     );
     await expectZero(
@@ -242,11 +248,6 @@ export async function qualifyDirectGrants({
     await expectZero(
       'access changes',
       'SELECT count(*)::int AS count FROM cc.application_access_changes WHERE actor_id=ANY($1::uuid[]) OR principal_id=ANY($1::uuid[])',
-      [principals],
-    );
-    await expectZero(
-      'security events',
-      'SELECT count(*)::int AS count FROM cc.security_events WHERE actor_id=ANY($1::uuid[]) OR target_id=ANY($1::uuid[])',
       [principals],
     );
     if (connections.length)
