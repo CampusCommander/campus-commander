@@ -253,6 +253,8 @@ const actionKinds: Readonly<Record<JobAction, string>> = {
   'set-attributes': 'user-attribute-update',
   // The one import job of Execute (IMP-2 addendum E1).
   'apply-device-import': 'device-import-apply',
+  // The change report jobs (audit design section 8, ruling 2026-12-20).
+  'report-changes': 'change-report',
 };
 
 /**
@@ -339,6 +341,7 @@ export function actionOf(row: Record<string, unknown>): JobAction {
   // The one import job stores `import-changes` in its detail row (IMP-2 addendum E1).
   if (kind === 'device-import-apply') return 'apply-device-import';
   if (kind === 'user-attribute-update') return 'set-attributes';
+  if (kind === 'change-report') return 'report-changes';
   if (kind === 'user-schema-change') {
     // Every category job row stores its action in `cc.jobs.action`; the old plan join is gone.
     const categoryAction = row['action'];
