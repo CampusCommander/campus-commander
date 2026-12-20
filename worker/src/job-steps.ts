@@ -123,6 +123,11 @@ const maximumResultsFileBytes = JOB_RESULTS_MAX_BYTES;
 /** The page limit of a listing. The Google readers stop at the same number (`maximumPages`). */
 const maximumListingPages = 10_000;
 /**
+ * The maximum rows of one `cc.record_entity_jobs` call (audit design 2.3 Writer). The SQL writer
+ * refuses a page above 1,000 rows with 22023.
+ */
+const maximumIndexRows = 1_000;
+/**
  * The cap of one round journal entry (review round 1, R1). An entry holds the request IDs of one
  * send or one answered item, so it stays far under this bound.
  */
@@ -573,6 +578,13 @@ export class JobStepFrame implements JobStepRunner {
       if (!(error instanceof JobFileExistsError)) throw error;
       file = await this.readResults(path);
     }
+    await this.indexEntities(
+      request.customerId,
+      executionId,
+      definition,
+      config,
+      file,
+    );
     await this.state('cc.finalize_job_execution', [
       request.customerId,
       executionId,
@@ -2228,6 +2240,7 @@ export class JobStepFrame implements JobStepRunner {
       const summary = await this.summarize(
         request,
         definition,
+        config,
         file,
         file.failureCode ?? null,
       );
@@ -2280,6 +2293,10 @@ export class JobStepFrame implements JobStepRunner {
     let status: string;
     let completedBatches = 0;
     let failedBatches = 0;
+    // The result batch of every entry that this call copies unchanged from a result batch file on
+    // the ordinary path. A merged entry, an extra entry, the errors branch, a lost write, and a
+    // replay keep a null batch (audit design 2.3 Locator).
+    let locators: Map<JobItem, number> | undefined;
     // The final files of the head and tail steps join results.json in workflow order (eng-lead
     // ruling 7). A batch-mode type holds neither list, so its bytes stay the same.
     const extras = await this.stepExtras(
@@ -2344,6 +2361,10 @@ export class JobStepFrame implements JobStepRunner {
         )
           throw new JobStepError(409, 'step-input-missing');
       arrays = { success: [], failure: [] };
+      locators =
+        definition.entityIndex === undefined
+          ? undefined
+          : new Map<JobItem, number>();
       const resultBatches: JobStepArrays[] = [];
       for (let batch = 0; batch < resultCount; batch += 1) {
         const file = await this.readArrays(
@@ -2355,6 +2376,10 @@ export class JobStepFrame implements JobStepRunner {
           ),
         );
         resultBatches.push(file);
+        if (locators !== undefined) {
+          for (const entry of file.success) locators.set(entry, batch);
+          for (const entry of file.failure) locators.set(entry, batch);
+        }
         arrays.success.push(...file.success);
         arrays.failure.push(...file.failure);
         completedBatches += 1;
@@ -2444,6 +2469,8 @@ export class JobStepFrame implements JobStepRunner {
       // Another finalize wrote the file first. Its bytes stay and its status applies.
       if (!(error instanceof JobFileExistsError)) throw error;
       file = await this.readResults(path);
+      // The winner wrote results.json, not this call, so no row holds a result batch locator.
+      locators = undefined;
     }
     // A lost-write call reads the winner's file and records the reason that file derives, so the
     // execution row and the `job-finished` event hold one reason (review round 2, R7; review R4
@@ -2451,8 +2478,10 @@ export class JobStepFrame implements JobStepRunner {
     const summary = await this.summarize(
       request,
       definition,
+      config,
       file,
       file.failureCode ?? afterCode,
+      locators,
     );
     // The finish event of the type runs once, after the summary that completes the execution
     // (eng-lead ruling 6). A replay of finalize writes no second event, and a hook failure
@@ -3770,6 +3799,56 @@ export class JobStepFrame implements JobStepRunner {
   }
 
   /**
+   * Writes the entity-to-job index rows of the canonical results.json before the final summary
+   * (audit design 2.3 Boundary, Canonical rows, and Locator rows). A type without `entityIndex`
+   * writes nothing. Each entry of the canonical file becomes one row: a success entry is
+   * `succeeded` and a failure entry is `failed`. The rows travel in pages of at most 1,000, and
+   * zero entries make no call. `locators` holds the result batch of each entry that this call
+   * copied unchanged from a result batch file on the ordinary path; every other row holds null.
+   */
+  private async indexEntities(
+    customerId: string,
+    executionId: string,
+    definition: JobTypeDefinition,
+    config: JobConfig,
+    file: ResultsFile,
+    locators?: ReadonlyMap<JobItem, number>,
+  ): Promise<void> {
+    const index = definition.entityIndex;
+    if (index === undefined) return;
+    const rows: {
+      readonly itemKey: string;
+      readonly entityId: string | null;
+      readonly outcome: 'succeeded' | 'failed';
+      readonly batch: number | null;
+    }[] = [];
+    for (const outcome of ['succeeded', 'failed'] as const) {
+      const entries = outcome === 'succeeded' ? file.success : file.failure;
+      for (const entry of entries) {
+        const itemKey = entityId(entry);
+        const identity = index.entityId
+          ? index.entityId(entry, { itemKey, outcome, options: config.options })
+          : itemKey;
+        rows.push({
+          itemKey,
+          entityId: identity,
+          outcome,
+          batch: locators?.get(entry) ?? null,
+        });
+      }
+    }
+    for (let start = 0; start < rows.length; start += maximumIndexRows)
+      await this.query(
+        'SELECT cc.record_entity_jobs($1,$2,$3::jsonb) AS result',
+        [
+          customerId,
+          executionId,
+          JSON.stringify(rows.slice(start, start + maximumIndexRows)),
+        ],
+      );
+  }
+
+  /**
    * Calls the final summary with the file values. The execution row records the same failure code
    * that the `job-finished` event carries, so the visible job read answers that reason (review
    * round 2, R7). The file is write-once, so a replay derives the same code and the SQL repeat
@@ -3778,8 +3857,10 @@ export class JobStepFrame implements JobStepRunner {
   private async summarize(
     request: JobStepFinalizeRequest,
     definition: JobTypeDefinition,
+    config: JobConfig,
     file: ResultsFile,
-    recordedCode?: string | null,
+    recordedCode: string | null | undefined,
+    locators?: ReadonlyMap<JobItem, number>,
   ): Promise<{ finalized: boolean }> {
     // A failure of an `after` step carries its own code, because the reason set of the frame is
     // narrower than `cc.job_failure_known` (slice 9a scope item 1, guard G5). A type that names a
@@ -3801,6 +3882,14 @@ export class JobStepFrame implements JobStepRunner {
             : finishedFailure(file.status, file.failure);
     // The SQL function names the written status only when this call wrote the summary; the repeat
     // answer carries no status (040:667-672). The finish hook runs on the first success only.
+    await this.indexEntities(
+      request.customerId,
+      request.executionId,
+      definition,
+      config,
+      file,
+      locators,
+    );
     const answer = await this.state('cc.finalize_job_execution', [
       request.customerId,
       request.executionId,

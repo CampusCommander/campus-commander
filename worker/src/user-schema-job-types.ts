@@ -25,6 +25,7 @@ import type { EntityCache } from './entity-cache';
 import {
   finishedFailure,
   type JobCacheStep,
+  type JobEntityIndexContext,
   type JobExternalStep,
   type JobItem,
   type JobItemValue,
@@ -710,6 +711,7 @@ export function userSchemaJobTypes(
   return [
     {
       type: USER_SCHEMA_CHANGE_TYPE,
+      entityIndex: { entityId: categoryIndexEntityId },
       dataKey: 'categories',
       steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
       resultStep: 'verifyApiData',
@@ -745,6 +747,27 @@ export function userSchemaJobTypes(
       },
     },
   ];
+}
+
+/**
+ * The entity identity of one canonical category result entry (audit design 2.2). An edit or a
+ * delete keys its item on the schema ID, so the item key is the identity. A create keys its item
+ * on the schema name; only a successful create proves the new schema, so its identity is the
+ * `schemaId` of the answered `schema`. A failed or unknown create keeps a null identity.
+ */
+function categoryIndexEntityId(
+  entry: JobItem,
+  context: JobEntityIndexContext,
+): string | null {
+  if (context.options['action'] !== 'create-category') return context.itemKey;
+  if (context.outcome !== 'succeeded') return null;
+  const value = entry[context.itemKey];
+  if (value === undefined) return null;
+  const schema = value['schema'];
+  if (schema === null || typeof schema !== 'object' || Array.isArray(schema))
+    return null;
+  const schemaId = (schema as Record<string, unknown>)['schemaId'];
+  return typeof schemaId === 'string' && schemaId.length > 0 ? schemaId : null;
 }
 
 /** The one item key that the options name. */
