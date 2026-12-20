@@ -888,6 +888,152 @@ export async function qualifyImportApplyJobs({
     },
   );
 
+  const abandonJob = (jobId) =>
+    call(
+      'SELECT cc.abandon_job($1::uuid,$2::integer,$3::text,$4::uuid) AS result',
+      [actor.id, actor.version, customer, jobId],
+    );
+  const readImport = (job) =>
+    call(
+      'SELECT cc.read_import_job($1::uuid,$2::integer,$3::text,$4::text) AS result',
+      [actor.id, actor.version, customer, job.displayId],
+    );
+  const cancelPlan = (jobId, planId, revision = 1) =>
+    call(
+      'SELECT cc.cancel_import_plan($1::uuid,$2::integer,$3::text,$4::uuid,$5::uuid,$6::integer) AS result',
+      [actor.id, actor.version, customer, jobId, planId, revision],
+    );
+
+  await check(
+    'C7 S7: an abandoned validation job reads as missing while a live validation job reads its header',
+    async () => {
+      const live = await createJob(
+        actor,
+        'deviceImportValidate',
+        'validate-device-import',
+      );
+      const liveRead = await readImport(live);
+      assert.equal(liveRead?.displayId, live.displayId);
+      assert.equal(liveRead?.visible, true);
+      const abandoned = await createJob(
+        actor,
+        'deviceImportValidate',
+        'validate-device-import',
+      );
+      assert.equal(
+        (await readImport(abandoned))?.displayId,
+        abandoned.displayId,
+        'the header reads before the abandon',
+      );
+      assert.deepEqual(await abandonJob(abandoned.jobId), {
+        outcome: 'abandoned',
+      });
+      assert.equal(await readImport(abandoned), null);
+    },
+  );
+
+  await check(
+    'C7 S8: the plan entry points answer not-found for an abandoned validation job',
+    async () => {
+      const live = await createJob(
+        actor,
+        'deviceImportValidate',
+        'validate-device-import',
+      );
+      const liveApply = await createJob(
+        actor,
+        'deviceImportApply',
+        'apply-device-import',
+        1,
+      );
+      const livePlanId = randomUUID();
+      assert.equal(
+        (await lock(actor, live.jobId, livePlanId, 1, [])).outcome,
+        'conflict',
+      );
+      assert.equal(
+        (await cancelPlan(live.jobId, livePlanId)).outcome,
+        'conflict',
+      );
+      assert.equal(
+        (await execute(actor, live.jobId, livePlanId, 1, [], liveApply.jobId))
+          .outcome,
+        'conflict',
+      );
+      const abandoned = await createJob(
+        actor,
+        'deviceImportValidate',
+        'validate-device-import',
+      );
+      assert.deepEqual(await abandonJob(abandoned.jobId), {
+        outcome: 'abandoned',
+      });
+      const planId = randomUUID();
+      assert.equal(
+        (await lock(actor, abandoned.jobId, planId, 1, [])).outcome,
+        'not-found',
+      );
+      assert.equal(
+        (await cancelPlan(abandoned.jobId, planId)).outcome,
+        'not-found',
+      );
+      assert.equal(
+        (await execute(actor, abandoned.jobId, planId, 1, [], liveApply.jobId))
+          .outcome,
+        'not-found',
+      );
+    },
+  );
+
+  await check(
+    'C7 S9: execute_import_plan refuses an abandoned apply job and accepts a live one',
+    async () => {
+      const imp = await importJob();
+      const abandonedApply = await createJob(
+        actor,
+        'deviceImportApply',
+        'apply-device-import',
+        1,
+      );
+      assert.deepEqual(await abandonJob(abandonedApply.jobId), {
+        outcome: 'abandoned',
+      });
+      await assert.rejects(
+        execute(actor, imp.jobId, imp.executionId, 1, [], abandonedApply.jobId),
+        (error) =>
+          error.code === '22023' &&
+          error.message === 'The apply job is invalid.',
+      );
+      assert.equal(
+        (
+          await adminRow(
+            'SELECT count(*)::int AS count FROM cc.import_plans WHERE job_id=$1',
+            [imp.jobId],
+          )
+        ).count,
+        0,
+        'the refused apply writes no plan row',
+      );
+      const liveApply = await createJob(
+        actor,
+        'deviceImportApply',
+        'apply-device-import',
+        1,
+      );
+      const executed = await execute(
+        actor,
+        imp.jobId,
+        imp.executionId,
+        1,
+        [],
+        liveApply.jobId,
+      );
+      assert.equal(executed.outcome, 'executed');
+      assert.equal(executed.plan.state, 'executed');
+      assert.equal(executed.plan.revision, 2);
+    },
+  );
+
   await check(
     'G7 grants: runtime reads and writes through the functions only',
     async () => {

@@ -1059,6 +1059,117 @@ export async function qualifyJobSchedules({
     );
 
     await check(
+      'C7 S7: a claim of a live schedule on an abandoned job answers gone',
+      async () => {
+        const job = await makeJob({ requestedBy: requester });
+        const created = await create(requester, job);
+        const scheduleId = created.schedule.scheduleId;
+        assert.deepEqual(await claim(job, scheduleId), { run: true });
+        assert.deepEqual(
+          await call(
+            'SELECT cc.abandon_job($1::uuid,$2::integer,$3::text,$4::uuid) AS result',
+            [requester, 1, customerId, job.jobId],
+          ),
+          { outcome: 'abandoned' },
+        );
+        const jobRow = await adminRow(
+          'SELECT deleted_at,deleted_by FROM cc.jobs WHERE job_id=$1',
+          [job.jobId],
+        );
+        assert.ok(
+          jobRow?.deleted_at instanceof Date,
+          'the abandoned job keeps deleted_at',
+        );
+        assert.equal(jobRow?.deleted_by, requester);
+        const scheduleRow = await adminRow(
+          'SELECT deleted_at FROM cc.job_schedules WHERE schedule_id=$1',
+          [scheduleId],
+        );
+        assert.equal(
+          scheduleRow?.deleted_at,
+          null,
+          'the schedule row keeps no stamp',
+        );
+        await rejectDetail(read(requester, job), 'job-not-found');
+        assert.deepEqual(await claim(job, scheduleId), {
+          run: false,
+          reason: 'gone',
+        });
+      },
+    );
+
+    await check(
+      'C7 S8: the schedule reads exclude the schedule of an abandoned job',
+      async () => {
+        const { JobScheduleReads } = await load(
+          'api/src/app/jobs/job-schedule-reads.ts',
+        );
+        const database = {
+          connection: { query: (text, values) => runtime.query(text, values) },
+        };
+        const at = new Date('2026-12-13T12:00:00.000Z');
+        const scheduleReads = new JobScheduleReads(database, () => at);
+        const session = { identity: { id: requester, permissionVersion: 1 } };
+        const job = await makeJob({ requestedBy: requester });
+        const created = await create(requester, job);
+        const scheduleId = created.schedule.scheduleId;
+        const liveById = await scheduleReads.readById(
+          session,
+          customerId,
+          scheduleId,
+        );
+        assert.equal(liveById.scheduleId, scheduleId);
+        const liveByScheduleId = await scheduleReads.readByScheduleId(
+          session,
+          customerId,
+          liveById.displayId,
+        );
+        assert.equal(liveByScheduleId.scheduleId, scheduleId);
+        const liveList = await scheduleReads.list(session, customerId, {});
+        assert.ok(
+          liveList.schedules.some((entry) => entry.scheduleId === scheduleId),
+          'the live job schedule stays listed',
+        );
+        assert.deepEqual(
+          await call(
+            'SELECT cc.abandon_job($1::uuid,$2::integer,$3::text,$4::uuid) AS result',
+            [requester, 1, customerId, job.jobId],
+          ),
+          { outcome: 'abandoned' },
+        );
+        const afterList = await scheduleReads.list(session, customerId, {});
+        assert.equal(
+          afterList.schedules.some((entry) => entry.scheduleId === scheduleId),
+          false,
+          'the schedule of the abandoned job leaves the list',
+        );
+        const notFound = (error) =>
+          error.getStatus?.() === 404 &&
+          error.getResponse?.().error === 'schedule-not-found';
+        await assert.rejects(
+          scheduleReads.readById(session, customerId, scheduleId),
+          notFound,
+          'readById answers schedule-not-found',
+        );
+        await assert.rejects(
+          scheduleReads.readByScheduleId(
+            session,
+            customerId,
+            liveById.displayId,
+          ),
+          notFound,
+          'readByScheduleId answers schedule-not-found',
+        );
+        await assert.rejects(
+          scheduleReads.readByJob(session, customerId, job.displayId),
+          (error) =>
+            error.getStatus?.() === 404 &&
+            error.getResponse?.().error === 'job-not-found',
+        );
+      },
+    );
+
+    await check(
       'an invalid rule refuses the write and leaves the row unchanged (G5, Ruling 1)',
       async () => {
         const job = await makeJob();
