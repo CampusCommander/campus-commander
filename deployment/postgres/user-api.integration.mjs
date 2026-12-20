@@ -516,7 +516,13 @@ export async function qualifyUserApi({
         };
         const first = await result(
           'SELECT cc.replace_user_attribute_categories($1,$2,$3,$4,$5) AS result',
-          [reader, 1, customer, JSON.stringify([alpha, beta]), '2026-03-01T00:00:00Z'],
+          [
+            reader,
+            1,
+            customer,
+            JSON.stringify([alpha, beta]),
+            '2026-03-01T00:00:00Z',
+          ],
         );
         assert.deepEqual(
           first.categories.map((category) => category.schemaId).sort(),
@@ -524,7 +530,13 @@ export async function qualifyUserApi({
         );
         const after = await result(
           'SELECT cc.replace_user_attribute_categories($1,$2,$3,$4,$5) AS result',
-          [reader, 1, customer, JSON.stringify([alpha]), '2026-03-01T01:00:00Z'],
+          [
+            reader,
+            1,
+            customer,
+            JSON.stringify([alpha]),
+            '2026-03-01T01:00:00Z',
+          ],
         );
         assert.deepEqual(
           after.categories.map((category) => category.schemaId),
@@ -588,7 +600,13 @@ export async function qualifyUserApi({
         };
         await result(
           'SELECT cc.replace_user_attribute_categories($1,$2,$3,$4,$5) AS result',
-          [reader, 1, customer, JSON.stringify([one, two]), '2026-03-02T00:00:00Z'],
+          [
+            reader,
+            1,
+            customer,
+            JSON.stringify([one, two]),
+            '2026-03-02T00:00:00Z',
+          ],
         );
         // The names swap inside one listing: c8-one takes C8Two and c8-two takes C8One.
         const swapped = [
@@ -597,7 +615,13 @@ export async function qualifyUserApi({
         ];
         const answer = await result(
           'SELECT cc.replace_user_attribute_categories($1,$2,$3,$4,$5) AS result',
-          [reader, 1, customer, JSON.stringify(swapped), '2026-03-02T01:00:00Z'],
+          [
+            reader,
+            1,
+            customer,
+            JSON.stringify(swapped),
+            '2026-03-02T01:00:00Z',
+          ],
         );
         assert.deepEqual(
           answer.categories
@@ -609,10 +633,20 @@ export async function qualifyUserApi({
           ],
         );
         // Omit c8-two: it is stamped and leaves the live name index.
-        const keptOne = { ...one, schemaName: 'C8Two', displayName: 'C8 Two moved' };
+        const keptOne = {
+          ...one,
+          schemaName: 'C8Two',
+          displayName: 'C8 Two moved',
+        };
         await result(
           'SELECT cc.replace_user_attribute_categories($1,$2,$3,$4,$5) AS result',
-          [reader, 1, customer, JSON.stringify([keptOne]), '2026-03-02T02:00:00Z'],
+          [
+            reader,
+            1,
+            customer,
+            JSON.stringify([keptOne]),
+            '2026-03-02T02:00:00Z',
+          ],
         );
         const stamped = await adminRow(
           `SELECT schema_name,removed_at IS NOT NULL AS stamped
@@ -621,7 +655,11 @@ export async function qualifyUserApi({
           [customer],
         );
         assert.equal(stamped.schema_name, 'C8One');
-        assert.equal(stamped.stamped, true, 'the omitted category keeps its row with removed_at');
+        assert.equal(
+          stamped.stamped,
+          true,
+          'the omitted category keeps its row with removed_at',
+        );
         // A new category takes the name of the stamped category.
         const three = {
           schemaId: 'c8-three',

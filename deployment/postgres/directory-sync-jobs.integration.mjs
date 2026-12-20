@@ -1988,19 +1988,18 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
       const reader = await principal('c8-frame-reader');
       await grant(reader, 'users:read');
       // A live publish followed by a publish without the added unit stamps its row.
-      await admin(
-        'SELECT cc.publish_org_units($1,$2,$3::jsonb,$4)',
-        [
-          customer,
-          connection.generation,
-          JSON.stringify([root, child, added]),
-          manager,
-        ],
-      );
-      await admin(
-        'SELECT cc.publish_org_units($1,$2,$3::jsonb,$4)',
-        [customer, connection.generation, JSON.stringify(tree), manager],
-      );
+      await admin('SELECT cc.publish_org_units($1,$2,$3::jsonb,$4)', [
+        customer,
+        connection.generation,
+        JSON.stringify([root, child, added]),
+        manager,
+      ]);
+      await admin('SELECT cc.publish_org_units($1,$2,$3::jsonb,$4)', [
+        customer,
+        connection.generation,
+        JSON.stringify(tree),
+        manager,
+      ]);
       const stampedUnit = await adminRow(
         'SELECT removed_at IS NOT NULL AS stamped FROM cc.org_units WHERE customer_id=$1 AND org_unit_id=$2',
         [customer, added.orgUnitId],
@@ -2034,9 +2033,10 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
         'the omitted category keeps its row with removed_at',
       );
       const unitFingerprint = (
-        await adminRow('SELECT cc.org_unit_tree_fingerprint($1) AS fingerprint', [
-          customer,
-        ])
+        await adminRow(
+          'SELECT cc.org_unit_tree_fingerprint($1) AS fingerprint',
+          [customer],
+        )
       ).fingerprint;
       const categoryFingerprint = (
         await adminRow(

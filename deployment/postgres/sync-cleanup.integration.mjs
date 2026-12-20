@@ -717,7 +717,11 @@ export async function qualifySyncCleanup({
         assert.equal(first.revision, 1);
         assert.equal(first.unitCount, 3);
         const second = await publish([root, child]);
-        assert.equal(second.revision, 2, 'an omitted unit steps the revision once');
+        assert.equal(
+          second.revision,
+          2,
+          'an omitted unit steps the revision once',
+        );
         assert.equal(second.unitCount, 2);
         const rows = (
           await sql.query(
@@ -728,7 +732,11 @@ export async function qualifySyncCleanup({
         assert.deepEqual(
           rows,
           [
-            { org_unit_id: 'child', org_unit_path: '/Root/Child', stamped: false },
+            {
+              org_unit_id: 'child',
+              org_unit_path: '/Root/Child',
+              stamped: false,
+            },
             { org_unit_id: 'gone', org_unit_path: '/Root/Gone', stamped: true },
             { org_unit_id: 'root', org_unit_path: '/Root', stamped: false },
           ],
@@ -785,7 +793,11 @@ export async function qualifySyncCleanup({
         assert.equal((await publish([root, left, right])).revision, 1);
         assert.equal((await publish([root, right])).revision, 2);
         const back = await publish([root, left, right]);
-        assert.equal(back.revision, 3, 'a returning unit steps the revision once');
+        assert.equal(
+          back.revision,
+          3,
+          'a returning unit steps the revision once',
+        );
         assert.equal(back.unitCount, 3);
         const revived = (
           await sql.query(

@@ -407,7 +407,11 @@ export async function qualifyUserWriteJobs({
               WHERE customer_id=$1) AS stamped`,
           [customer, purged, observedAt],
         );
-        assert.equal(rows[0].categories, 1, 'the deleted category keeps its row');
+        assert.equal(
+          rows[0].categories,
+          1,
+          'the deleted category keeps its row',
+        );
         assert.equal(
           rows[0].removed,
           true,
@@ -559,19 +563,16 @@ export async function qualifyUserWriteJobs({
           [customer],
         );
         assert.equal(restamped?.stamped, true);
-        await admin(
-          'SELECT cc.store_user_attribute_category($1,$2::jsonb)',
-          [
-            customer,
-            JSON.stringify({
-              schemaId: 'schema=r8a-c8',
-              schemaName: 'r8aC8',
-              displayName: 'R8a C8 one',
-              etag: '"c3"',
-              fields: [{ fieldName: 'One' }],
-            }),
-          ],
-        );
+        await admin('SELECT cc.store_user_attribute_category($1,$2::jsonb)', [
+          customer,
+          JSON.stringify({
+            schemaId: 'schema=r8a-c8',
+            schemaName: 'r8aC8',
+            displayName: 'R8a C8 one',
+            etag: '"c3"',
+            fields: [{ fieldName: 'One' }],
+          }),
+        ]);
         const upserted = await adminRow(
           `SELECT removed_at IS NULL AS live,etag FROM cc.user_attribute_categories
             WHERE customer_id=$1 AND schema_id='schema=r8a-c8'`,
@@ -661,7 +662,11 @@ export async function qualifyUserWriteJobs({
           [customer],
         );
         assert.equal(reused?.schema_name, 'r8aSwapOne');
-        assert.equal(reused?.live, true, 'a new category takes the stamped name');
+        assert.equal(
+          reused?.live,
+          true,
+          'a new category takes the stamped name',
+        );
       },
     );
 

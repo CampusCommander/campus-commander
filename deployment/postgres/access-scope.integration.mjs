@@ -1988,10 +1988,15 @@ export async function qualifyAccessScope({
             [customer, [...omitted]],
           )
         ).rows;
-        assert.equal(rows.length, omitted.size, 'the omitted units keep their rows');
+        assert.equal(
+          rows.length,
+          omitted.size,
+          'the omitted units keep their rows',
+        );
         for (const row of rows) assert.equal(row.stamped, true);
         assert.equal(
-          rows.find((row) => row.org_unit_id === '03ph8a2z1smith').org_unit_path,
+          rows.find((row) => row.org_unit_id === '03ph8a2z1smith')
+            .org_unit_path,
           '/Schools/Smith',
           'the stamped unit keeps its path',
         );
@@ -2019,9 +2024,7 @@ export async function qualifyAccessScope({
         );
         const details = (await runtime.query(ACCESS_COLLECTION_DETAILS_SQL))
           .rows;
-        const detail = details.find(
-          (row) => row.collection_id === collection,
-        );
+        const detail = details.find((row) => row.collection_id === collection);
         assert.deepEqual(detail?.paths, ['/Schools/Smith Saved']);
         assert.equal(detail?.device_count, 0);
         assert.equal(
