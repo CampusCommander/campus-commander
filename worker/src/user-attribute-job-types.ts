@@ -815,6 +815,7 @@ export function userAttributeJobTypes(
   return [
     {
       type: USER_ATTRIBUTE_UPDATE_TYPE,
+      entityIndex: {},
       dataKey: 'users',
       steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
       resultStep: 'verifyApiData',

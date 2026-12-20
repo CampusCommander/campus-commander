@@ -654,6 +654,7 @@ export function deviceJobTypes(
   return [
     {
       type: DEVICE_UPDATE_TYPE,
+      entityIndex: {},
       dataKey: 'devices',
       steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
       resultStep: 'verifyApiData',
@@ -666,6 +667,7 @@ export function deviceJobTypes(
     },
     {
       type: DEVICE_STATUS_TYPE,
+      entityIndex: {},
       dataKey: 'devices',
       steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
       resultStep: 'verifyApiData',
@@ -681,6 +683,7 @@ export function deviceJobTypes(
       // in the job flow carries every `issued` item to its end. No cache step follows, because a
       // command answer changes no cached device field (open point 1).
       type: DEVICE_COMMAND_TYPE,
+      entityIndex: {},
       dataKey: 'devices',
       steps: ['issueCommands', 'pollCommands'],
       pollStep: 'pollCommands',

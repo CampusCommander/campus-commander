@@ -60,6 +60,9 @@ import {
 import { JobStepError, JobStepFrame } from './job-steps.ts';
 import { EntityCacheError } from './entity-cache.ts';
 import { importJobType } from './device-import-steps.ts';
+import { importApplyJobType } from './device-import-apply-steps.ts';
+import { userAttributeJobTypes } from './user-attribute-job-types.ts';
+import { userSchemaJobTypes } from './user-schema-job-types.ts';
 import { JOB_TYPES, JobListFailure } from './job-types.ts';
 import { deviceJobTypes } from './device-job-types.ts';
 import { BatchServiceError } from '@campus/google-connection';
@@ -504,6 +507,14 @@ function fakeDatabase(rows) {
         const [customerId, executionId, , entities] = values;
         executionOf(customerId, executionId);
         return { applied: JSON.parse(entities).length, publication: null };
+      }
+      case 'record_entity_jobs': {
+        // The audit writer takes at most 1,000 rows per call and answers the inserted count.
+        const [customerId, executionId, rowsJson] = values;
+        executionOf(customerId, executionId);
+        const rows = JSON.parse(rowsJson);
+        if (!Array.isArray(rows) || rows.length > 1000) throw refuse();
+        return rows.length;
       }
       case 'finalize_job_execution': {
         const [
@@ -7685,4 +7696,548 @@ test('an EntityCacheError refusal names its safe Redis cause in the log', async 
   );
   assert.ok(!line.includes(faultKey));
   assert.ok(!line.includes(faultValue));
+});
+
+/** The parsed rows of each `cc.record_entity_jobs` call of one fake database. */
+function indexPages(database) {
+  return database.calls
+    .filter((call) => call.name === 'record_entity_jobs')
+    .map((call) => JSON.parse(call.values[2]));
+}
+
+/** The parsed rows of every `cc.record_entity_jobs` call of one fake database. */
+function indexRows(database) {
+  return indexPages(database).flat();
+}
+
+/** A frame scenario for one named type around the echo steps. */
+async function typedScenario(type, over = {}) {
+  const types = new Map();
+  const run = await scenario({
+    ...over,
+    type,
+    types,
+    writeConfig: false,
+  });
+  types.set(type, { ...run.definition, type });
+  const batchSize = over.batchSize ?? 2;
+  const roundSize = over.roundSize ?? 2;
+  await run.store.writeJson(
+    jobConfigPath(run.jobId),
+    {
+      type,
+      createdBy: 'echo-fixture',
+      createdOn: new Date().toISOString(),
+      options: { roundSize },
+      data: { [ECHO_DATA_KEY]: run.items },
+      jobId: run.jobId,
+      customerId: run.customerId,
+      batchSize,
+      correlationId: run.correlationId,
+    },
+    1_000_000,
+  );
+  return run;
+}
+
+/** The production category job type with unused stub dependencies. */
+function categoryDefinition() {
+  return userSchemaJobTypes({
+    database: { query: async () => ({ rows: [] }) },
+    credential: {
+      open() {
+        throw new Error('unused credential');
+      },
+    },
+    writer: {},
+    reader: {},
+    cache: {},
+  })[0];
+}
+
+/** One category create job with the canonical verify batch file planted. */
+async function categoryCreateScenario(resultEntry) {
+  const schemaName = 'examplecategory';
+  const schemaId = 'schema-123';
+  const items = [{ [schemaName]: { before: null } }];
+  const batchSize = 1;
+  const run = await scenario({
+    items,
+    batchSize,
+    writeConfig: false,
+    type: 'userSchemaChange',
+    types: new Map(),
+  });
+  run.types.set('userSchemaChange', categoryDefinition());
+  await run.store.writeJson(
+    jobConfigPath(run.jobId),
+    {
+      type: 'userSchemaChange',
+      createdBy: 'fixture',
+      createdOn: new Date().toISOString(),
+      options: {
+        action: 'create-category',
+        schemaName,
+        schemaId: null,
+        baseEtag: null,
+        body: null,
+        changes: [],
+      },
+      data: { categories: items },
+      jobId: run.jobId,
+      customerId: run.customerId,
+      batchSize,
+      correlationId: run.correlationId,
+    },
+    1_000_000,
+  );
+  const begun = await beginRun(run);
+  const executionId = begun.executionId;
+  await splitRun(run, executionId);
+  // The batches are complete for the frame rules; the canonical verify file holds the entry.
+  for (const step of run.database.stateOf(executionId).steps) {
+    step.status = 'succeeded';
+    step.batchesDone = step.batchCount;
+  }
+  await run.store.writeJson(
+    batchResultsPath(run.jobId, executionId, 'updateApiData', 0),
+    { success: [], failure: [] },
+    1_000_000,
+  );
+  await run.store.writeJson(
+    batchResultsPath(run.jobId, executionId, 'verifyApiData', 0),
+    resultEntry,
+    1_000_000,
+  );
+  return { run, executionId, schemaName, schemaId };
+}
+
+test('entity index: the six write types mark the index and CAT derives its identity', () => {
+  const dependencies = {
+    database: { query: async () => ({ rows: [] }) },
+    credential: {
+      open() {
+        throw new Error('unused credential');
+      },
+    },
+    reader: {},
+    writer: {},
+    publication: {},
+    cache: {},
+  };
+  const indexed = [
+    ...deviceJobTypes(dependencies),
+    importApplyJobType(dependencies),
+    ...userAttributeJobTypes(dependencies),
+    ...userSchemaJobTypes(dependencies),
+  ];
+  assert.deepEqual(indexed.map((definition) => definition.type).sort(), [
+    'deviceCommand',
+    'deviceImportApply',
+    'deviceStatus',
+    'deviceUpdate',
+    'userAttributeUpdate',
+    'userSchemaChange',
+  ]);
+  for (const definition of indexed)
+    assert.ok(definition.entityIndex, definition.type);
+  assert.equal(importJobType(dependencies).entityIndex, undefined);
+
+  const cat = indexed.find(
+    (definition) => definition.type === 'userSchemaChange',
+  );
+  assert.equal(typeof cat.entityIndex.entityId, 'function');
+  const schemaName = 'newcategory';
+  const schemaId = 'schema-123';
+  const derive = (entry, itemKey, outcome, action) =>
+    cat.entityIndex.entityId(entry, {
+      itemKey,
+      outcome,
+      options: { action, schemaName, schemaId },
+    });
+  const schema = { schemaId, schemaName };
+  assert.equal(
+    derive(
+      { [schemaName]: { outcome: 'succeeded', schema } },
+      schemaName,
+      'succeeded',
+      'create-category',
+    ),
+    schemaId,
+  );
+  assert.equal(
+    derive(
+      { [schemaName]: { error: 'unknown', outcome: 'unknown', schema } },
+      schemaName,
+      'failed',
+      'create-category',
+    ),
+    null,
+  );
+  assert.equal(
+    derive(
+      { [schemaName]: { error: 'name-in-use', outcome: 'failed' } },
+      schemaName,
+      'failed',
+      'create-category',
+    ),
+    null,
+  );
+  assert.equal(
+    derive(
+      { [schemaId]: { outcome: 'succeeded', schema } },
+      schemaId,
+      'succeeded',
+      'edit-category',
+    ),
+    schemaId,
+  );
+  assert.equal(
+    derive(
+      { [schemaId]: { error: 'quota', outcome: 'failed' } },
+      schemaId,
+      'failed',
+      'edit-category',
+    ),
+    schemaId,
+  );
+  assert.equal(
+    derive(
+      { [schemaId]: { outcome: 'succeeded', schema: null } },
+      schemaId,
+      'succeeded',
+      'delete-category',
+    ),
+    schemaId,
+  );
+  assert.equal(
+    derive(
+      { [schemaId]: { error: 'not-found', outcome: 'failed' } },
+      schemaId,
+      'failed',
+      'delete-category',
+    ),
+    schemaId,
+  );
+});
+
+test('audit index: a refused begin writes one failed row per item before the finalize call', async () => {
+  const run = await scenario({ add: { entityIndex: {} } });
+  run.database.refuseBeginPermission();
+  const answer = await beginRun(run, 'kestra-index-refused');
+  const names = run.database.calls.map((call) => call.name);
+  const indexAt = names.indexOf('record_entity_jobs');
+  const finalizeAt = names.indexOf('finalize_job_execution');
+  assert.ok(indexAt >= 0, 'a refused begin writes no index page');
+  assert.ok(indexAt < finalizeAt, 'the index page precedes the summary');
+  assert.equal(
+    finalizeAt,
+    indexAt + 1,
+    'the index page sits right before the summary',
+  );
+  const pages = indexPages(run.database);
+  assert.equal(pages.length, 1);
+  assert.deepEqual(
+    pages[0],
+    run.ids.map((id) => ({
+      itemKey: id,
+      entityId: id,
+      outcome: 'failed',
+      batch: null,
+    })),
+  );
+  assert.equal(run.database.stateOf(answer.executionId).status, 'failed');
+});
+
+test('audit index: the ordinary path keeps the result batch and null for a merged and an extra entry', async () => {
+  const run = await scenario({
+    items: [echoItem(1), echoItem(2), echoItem(3)],
+    batchSize: 2,
+    add: {
+      tail: ['updateEntityCacheAggregate'],
+      appliedStep: 'updateEntityCacheAggregate',
+      entityIndex: {},
+    },
+    singles: {
+      singles: {
+        updateEntityCacheAggregate: {
+          answer: () => ({ success: [], failure: [] }),
+        },
+      },
+    },
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  for (const batch of [0, 1]) {
+    await batchCall(run, executionId, 'updateApiData', batch, 0);
+    await batchCall(run, executionId, 'updateEntityCache', batch, 0);
+  }
+  await run.store.writeJson(
+    batchResultsPath(run.jobId, executionId, 'updateEntityCacheAggregate', 0),
+    {
+      success: [
+        { [run.ids[0]]: { applied: true } },
+        { 'extra-0001': { applied: true } },
+      ],
+      failure: [],
+    },
+    1_000_000,
+  );
+  const step = run.database
+    .stateOf(executionId)
+    .steps.find((entry) => entry.name === 'updateEntityCacheAggregate');
+  step.status = 'succeeded';
+  assert.deepEqual(await finalizeRun(run, executionId), {
+    status: 'completed',
+    successCount: 4,
+    failureCount: 0,
+  });
+  const names = run.database.calls.map((call) => call.name);
+  const finalizeAt = names.indexOf('finalize_job_execution');
+  assert.equal(names[finalizeAt - 1], 'record_entity_jobs');
+  const pages = indexPages(run.database);
+  assert.equal(pages.length, 1);
+  const rows = new Map(pages[0].map((row) => [row.itemKey, row]));
+  assert.deepEqual(rows.get(run.ids[0]), {
+    itemKey: run.ids[0],
+    entityId: run.ids[0],
+    outcome: 'succeeded',
+    batch: null,
+  });
+  assert.deepEqual(rows.get(run.ids[1]), {
+    itemKey: run.ids[1],
+    entityId: run.ids[1],
+    outcome: 'succeeded',
+    batch: 0,
+  });
+  assert.deepEqual(rows.get(run.ids[2]), {
+    itemKey: run.ids[2],
+    entityId: run.ids[2],
+    outcome: 'succeeded',
+    batch: 1,
+  });
+  assert.deepEqual(rows.get('extra-0001'), {
+    itemKey: 'extra-0001',
+    entityId: 'extra-0001',
+    outcome: 'succeeded',
+    batch: null,
+  });
+});
+
+test('audit index: the errors branch writes null batch values', async () => {
+  const run = await scenario({
+    items: [echoItem(1), echoItem(2)],
+    batchSize: 1,
+    add: { entityIndex: {} },
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  for (const batch of [0, 1])
+    await batchCall(run, executionId, 'updateApiData', batch, 0);
+  const answer = await finalizeRun(run, executionId, true);
+  assert.equal(answer.status, 'failed');
+  assert.deepEqual(
+    indexRows(run.database).map((row) => [row.itemKey, row.outcome, row.batch]),
+    [
+      [run.ids[0], 'succeeded', null],
+      [run.ids[1], 'succeeded', null],
+    ],
+  );
+});
+
+test('audit index: a lost write indexes the winner entries, not its candidate arrays', async () => {
+  const run = await scenario({
+    items: [echoItem(1), echoItem(2, { fail: 'quota' })],
+    batchSize: 2,
+    roundSize: 2,
+    add: { entityIndex: {} },
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'updateApiData', 0, 0);
+  await batchCall(run, executionId, 'updateEntityCache', 0, 0);
+  const path = resultsPath(run.jobId, executionId);
+  const winner = {
+    jobId: run.jobId,
+    executionId,
+    status: 'failed',
+    startedAt: null,
+    finishedAt: new Date().toISOString(),
+    success: [],
+    failure: [{ [run.ids[0]]: { error: 'quota' } }],
+    failureCode: 'quota',
+  };
+  let raced = false;
+  const racing = Object.create(run.store);
+  racing.writeJson = async (target, value, max) => {
+    if (target === path && !raced) {
+      raced = true;
+      await run.store.writeJson(target, winner, max);
+    }
+    return await run.store.writeJson(target, value, max);
+  };
+  const frame = new JobStepFrame({
+    database: run.database,
+    store: racing,
+    types: run.types,
+  });
+  const answer = await frame.run(
+    { step: 'finalize', ...run.base, executionId },
+    signal(),
+  );
+  assert.equal(raced, true);
+  assert.deepEqual(answer, {
+    status: 'failed',
+    successCount: 0,
+    failureCount: 1,
+  });
+  assert.deepEqual(indexRows(run.database), [
+    {
+      itemKey: run.ids[0],
+      entityId: run.ids[0],
+      outcome: 'failed',
+      batch: null,
+    },
+  ]);
+});
+
+test('audit index: a replay of a final execution writes the same entries with null batches', async () => {
+  const run = await scenario({
+    items: [echoItem(1), echoItem(2), echoItem(3)],
+    batchSize: 2,
+    add: { entityIndex: {} },
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  for (const batch of [0, 1]) {
+    await batchCall(run, executionId, 'updateApiData', batch, 0);
+    await batchCall(run, executionId, 'updateEntityCache', batch, 0);
+  }
+  await finalizeRun(run, executionId);
+  const first = indexPages(run.database);
+  assert.equal(first.length, 1);
+  assert.deepEqual(
+    first[0].map((row) => row.batch),
+    [0, 0, 1],
+  );
+  await finalizeRun(run, executionId);
+  const pages = indexPages(run.database);
+  assert.equal(pages.length, 2, 'the replay calls the writer');
+  assert.deepEqual(
+    pages[1],
+    first[0].map((row) => ({ ...row, batch: null })),
+  );
+});
+
+test('audit index: 2,500 entries make three pages', async () => {
+  const items = Array.from({ length: 2500 }, (_, index) => echoItem(index + 1));
+  const run = await scenario({
+    items,
+    batchSize: 2500,
+    add: { entityIndex: {} },
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'updateApiData', 0, 0);
+  await batchCall(run, executionId, 'updateEntityCache', 0, 0);
+  assert.equal((await finalizeRun(run, executionId)).status, 'completed');
+  const pages = indexPages(run.database);
+  assert.deepEqual(
+    pages.map((page) => page.length),
+    [1000, 1000, 500],
+  );
+  assert.equal(pages.flat().length, 2500);
+});
+
+test('audit index: a sync, export, or import validation type makes no writer call', async () => {
+  const indexed = await scenario({
+    items: [echoItem(1)],
+    batchSize: 1,
+    add: { entityIndex: {} },
+  });
+  const control = await beginRun(indexed);
+  await splitRun(indexed, control.executionId);
+  await batchCall(indexed, control.executionId, 'updateApiData', 0, 0);
+  await batchCall(indexed, control.executionId, 'updateEntityCache', 0, 0);
+  assert.equal(
+    (await finalizeRun(indexed, control.executionId)).status,
+    'completed',
+  );
+  assert.equal(
+    indexed.database.countOf('record_entity_jobs'),
+    1,
+    'the indexed control calls the writer',
+  );
+  for (const type of ['deviceSync', 'deviceExport', 'deviceImportValidate']) {
+    const run = await typedScenario(type, { batchSize: 2 });
+    const { executionId } = await beginRun(run);
+    await splitRun(run, executionId);
+    for (const batch of [0, 1]) {
+      await batchCall(run, executionId, 'updateApiData', batch, 0);
+      await batchCall(run, executionId, 'updateEntityCache', batch, 0);
+    }
+    assert.equal(
+      (await finalizeRun(run, executionId)).status,
+      'completed',
+      type,
+    );
+    assert.equal(run.database.countOf('record_entity_jobs'), 0, type);
+  }
+});
+
+test('audit index: a category create success holds its schemaId', async () => {
+  const schemaName = 'examplecategory';
+  const schemaId = 'schema-123';
+  const { run, executionId } = await categoryCreateScenario({
+    success: [
+      {
+        [schemaName]: {
+          outcome: 'succeeded',
+          schema: {
+            schemaId,
+            schemaName,
+            displayName: 'Example category',
+            etag: 'etag-1',
+            fields: [],
+          },
+          observedAt: new Date().toISOString(),
+        },
+      },
+    ],
+    failure: [],
+  });
+  assert.equal((await finalizeRun(run, executionId)).status, 'completed');
+  assert.deepEqual(indexRows(run.database), [
+    {
+      itemKey: schemaName,
+      entityId: schemaId,
+      outcome: 'succeeded',
+      batch: 0,
+    },
+  ]);
+});
+
+test('audit index: a failed category create holds a null entityId and its schemaName key', async () => {
+  const schemaName = 'examplecategory';
+  const { run, executionId } = await categoryCreateScenario({
+    success: [],
+    failure: [
+      {
+        [schemaName]: {
+          error: 'name-in-use',
+          outcome: 'failed',
+          observedAt: new Date().toISOString(),
+        },
+      },
+    ],
+  });
+  assert.equal((await finalizeRun(run, executionId)).status, 'failed');
+  assert.deepEqual(indexRows(run.database), [
+    {
+      itemKey: schemaName,
+      entityId: null,
+      outcome: 'failed',
+      batch: 0,
+    },
+  ]);
 });
