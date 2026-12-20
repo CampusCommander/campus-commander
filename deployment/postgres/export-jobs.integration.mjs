@@ -701,6 +701,133 @@ export async function qualifyExportJobs({
     },
   );
 
+  await check(
+    'C7 S1: abandon stamps the job row, drains its publications, and read_job_publications answers none',
+    async () => {
+      const actor = {
+        id: await principal('EXP c7 abandon', [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:export',
+        ]),
+      };
+      actor.version = await version(actor.id);
+      await device('exp-c7');
+      const created = await create({ actor, input: ['exp-c7'] });
+      assert.equal(created.outcome, 'created', JSON.stringify(created));
+      const publication = (
+        await admin(
+          'SELECT publication_id::text AS id FROM cc.job_publications WHERE job_id=$1 LIMIT 1',
+          [created.jobId],
+        )
+      )[0];
+      assert.ok(publication?.id, 'the create writes one publication row');
+      await admin(
+        "UPDATE cc.job_publications SET created_at=clock_timestamp()-interval '10 seconds' WHERE job_id=$1",
+        [created.jobId],
+      );
+      const listed = (
+        await statement('SELECT cc.read_job_publications($1,$2) AS result', [
+          customer,
+          500,
+        ])
+      )[0].result;
+      assert.equal(
+        listed.some((entry) => entry.jobId === created.jobId),
+        true,
+        'read_job_publications lists the aged publication before abandon',
+      );
+      const abandoned = (
+        await statement(
+          'SELECT cc.abandon_job($1::uuid,$2::integer,$3::text,$4::uuid) AS result',
+          [actor.id, actor.version, customer, created.jobId],
+        )
+      )[0].result;
+      assert.deepEqual(abandoned, { outcome: 'abandoned' });
+      const row = (
+        await admin(
+          'SELECT deleted_at,deleted_by,status FROM cc.jobs WHERE job_id=$1',
+          [created.jobId],
+        )
+      )[0];
+      assert.ok(
+        row?.deleted_at instanceof Date,
+        'the abandoned row keeps deleted_at',
+      );
+      assert.equal(row?.deleted_by, actor.id);
+      assert.equal(row?.status, 'accepted');
+      assert.equal(
+        (
+          await admin(
+            'SELECT count(*)::integer AS count FROM cc.job_publications WHERE job_id=$1',
+            [created.jobId],
+          )
+        )[0].count,
+        0,
+        'no publication row of the abandoned job remains',
+      );
+      const after = (
+        await statement('SELECT cc.read_job_publications($1,$2) AS result', [
+          customer,
+          500,
+        ])
+      )[0].result;
+      assert.equal(
+        after.some((entry) => entry.jobId === created.jobId),
+        false,
+        'read_job_publications returns none for the abandoned job',
+      );
+      const repeated = (
+        await statement(
+          'SELECT cc.abandon_job($1::uuid,$2::integer,$3::text,$4::uuid) AS result',
+          [actor.id, actor.version, customer, created.jobId],
+        )
+      )[0].result;
+      assert.deepEqual(repeated, { outcome: 'missing' });
+    },
+  );
+
+  await check(
+    'C7 S2: a hard delete of a job that holds an execution fails for the migration role',
+    async () => {
+      const actor = {
+        id: await principal('EXP c7 delete', [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:export',
+        ]),
+      };
+      actor.version = await version(actor.id);
+      await device('exp-c7');
+      const created = await create({ actor, input: ['exp-c7'] });
+      assert.equal(created.outcome, 'created', JSON.stringify(created));
+      const executionId = randomUUID();
+      await admin(
+        `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
+          status,folder_path,run_subject)
+         VALUES($1,$2,1,'start',$3,'queued',$4,(SELECT requested_by FROM cc.jobs WHERE job_id=$2))`,
+        [
+          executionId,
+          created.jobId,
+          `exp-c7-${randomUUID()}`,
+          `${created.jobId}/${executionId}`,
+        ],
+      );
+      await assert.rejects(
+        admin('DELETE FROM cc.jobs WHERE job_id=$1', [created.jobId]),
+        (error) => error.code === '23503',
+      );
+      assert.equal(
+        (
+          await admin('SELECT job_id FROM cc.jobs WHERE job_id=$1', [
+            created.jobId,
+          ])
+        )[0].job_id,
+        created.jobId,
+      );
+    },
+  );
+
   // The fixture cleanup. The fresh database of the lane is disposable, and the rows of this module
   // leave with their customer rows at the end of the run.
   await admin('DELETE FROM cc.jobs WHERE job_id=ANY($1::uuid[])', [jobs]).catch(

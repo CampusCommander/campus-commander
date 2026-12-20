@@ -930,6 +930,114 @@ export async function qualifyJobSchedules({
     );
 
     await check(
+      'C7 S4: a deleted schedule keeps its stamped row and event, and a new schedule saves while earlier runs keep their subject',
+      async () => {
+        const creator = await principal('c7-schedule-creator', [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:write',
+          'jobs:manage',
+        ]);
+        const job = await makeJob({ requestedBy: requester });
+        const created = await create(creator, job);
+        const scheduleId = created.schedule.scheduleId;
+        const started = await begin(
+          job,
+          'schedule',
+          `kestra-c7-schedule-${randomUUID()}`,
+        );
+        assert.equal(started.failure, undefined);
+        assert.equal(
+          (await executionSubject(started.executionId)).run_subject,
+          creator,
+        );
+        const deletedCorrelation = randomUUID();
+        const removed = await remove(creator, job, deletedCorrelation);
+        assert.equal(removed.schedule, null);
+        assert.equal(removed.deletedScheduleId, scheduleId);
+        const stamped = await adminRow(
+          'SELECT deleted_at,deleted_by,enabled FROM cc.job_schedules WHERE schedule_id=$1',
+          [scheduleId],
+        );
+        assert.ok(
+          stamped?.deleted_at instanceof Date,
+          'the deleted schedule keeps deleted_at',
+        );
+        assert.equal(stamped?.deleted_by, creator);
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT detail FROM cc.security_events WHERE correlation_id=$1',
+              [deletedCorrelation],
+            )
+          ).detail,
+          'deleted',
+        );
+        assert.equal(
+          await read(reader, job),
+          null,
+          'a schedule read answers no schedule',
+        );
+        assert.deepEqual(await claim(job, scheduleId), {
+          run: false,
+          reason: 'gone',
+        });
+        await call(
+          'SELECT cc.finalize_job_execution($1,$2,$3,$4,$5,$6) AS result',
+          [customerId, started.executionId, 'completed', 1, 0, null],
+        );
+        const next = await create(creator, job);
+        assert.notEqual(next.schedule.scheduleId, scheduleId);
+        assert.equal(next.schedule.enabled, true);
+        const rows = await admin(
+          'SELECT schedule_id,deleted_at,deleted_by FROM cc.job_schedules WHERE job_id=$1',
+          [job.jobId],
+        );
+        assert.equal(rows.length, 2);
+        assert.equal(rows.filter((row) => row.deleted_at === null).length, 1);
+        const oldRun = await executionSubject(started.executionId);
+        assert.equal(oldRun.trigger, 'schedule');
+        assert.equal(oldRun.run_subject, creator);
+        const seeded = await call(
+          'SELECT cc.ensure_system_schedules(NULL) AS result',
+        );
+        for (const entry of seeded.created) jobs.push(entry.jobId);
+        const deviceEntry = seeded.created.find(
+          (entry) => entry.type === 'deviceFullSync',
+        );
+        await rejectDetail(
+          remove(platformAdmin, { displayId: deviceEntry.displayId }),
+          'schedule-protected',
+        );
+      },
+    );
+
+    await check(
+      'C7 S5: a hard delete of a job that holds an execution fails for the migration role',
+      async () => {
+        const job = await makeJob({ requestedBy: requester });
+        const started = await begin(
+          job,
+          'start',
+          `kestra-c7-delete-${randomUUID()}`,
+        );
+        assert.equal(started.failure, undefined);
+        await assert.rejects(
+          admin('DELETE FROM cc.jobs WHERE job_id=$1', [job.jobId]),
+          (error) => error.code === '23503',
+        );
+        assert.equal(
+          (
+            await adminRow('SELECT job_id FROM cc.jobs WHERE job_id=$1', [
+              job.jobId,
+            ])
+          ).job_id,
+          job.jobId,
+        );
+      },
+    );
+
+    await check(
       'an invalid rule refuses the write and leaves the row unchanged (G5, Ruling 1)',
       async () => {
         const job = await makeJob();

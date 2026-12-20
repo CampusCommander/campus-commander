@@ -785,6 +785,101 @@ export async function qualifyImportApplyJobs({
   );
 
   await check(
+    'C7 S6: abandoning a CHG job stamps its plan and the next execute revives the row',
+    async () => {
+      const abandon = async (jobId) =>
+        call(
+          'SELECT cc.abandon_job($1::uuid,$2::integer,$3::text,$4::uuid) AS result',
+          [actor.id, actor.version, customer, jobId],
+        );
+      const imp = await importJob();
+      const planRow = () =>
+        adminRow(
+          'SELECT revision,state,changed_by,apply_job_id,deleted_at,deleted_by FROM cc.import_plans WHERE job_id=$1',
+          [imp.jobId],
+        );
+      const applyJob = await createJob(
+        actor,
+        'deviceImportApply',
+        'apply-device-import',
+        1,
+      );
+      const written = await execute(
+        actor,
+        imp.jobId,
+        imp.executionId,
+        1,
+        [],
+        applyJob.jobId,
+      );
+      assert.equal(written.outcome, 'executed');
+      assert.deepEqual(await abandon(applyJob.jobId), {
+        outcome: 'abandoned',
+      });
+      const stamped = await planRow();
+      assert.equal(stamped?.revision, 2);
+      assert.equal(stamped?.state, 'executed');
+      assert.equal(stamped?.apply_job_id, applyJob.jobId);
+      assert.ok(
+        stamped?.deleted_at instanceof Date,
+        'the plan row keeps deleted_at',
+      );
+      assert.equal(stamped?.deleted_by, actor.id);
+      const reopened = await lock(actor, imp.jobId, imp.executionId, 1, []);
+      assert.equal(reopened.outcome, 'locked');
+      assert.equal(reopened.plan.revision, 1);
+      assert.equal(reopened.plan.state, 'open');
+      const read = await call(
+        'SELECT cc.read_import_job($1::uuid,$2::integer,$3::text,$4::text) AS result',
+        [actor.id, actor.version, customer, imp.displayId],
+      );
+      assert.equal(read.plan.state, 'open');
+      assert.equal(read.applyJob, null);
+      const nextApply = await createJob(
+        actor,
+        'deviceImportApply',
+        'apply-device-import',
+        1,
+      );
+      const next = await execute(
+        actor,
+        imp.jobId,
+        imp.executionId,
+        1,
+        [],
+        nextApply.jobId,
+      );
+      assert.equal(next.outcome, 'executed');
+      const revived = await planRow();
+      assert.equal(revived?.revision, 2);
+      assert.equal(revived?.state, 'executed');
+      assert.equal(revived?.apply_job_id, nextApply.jobId);
+      assert.equal(revived?.deleted_at, null);
+      assert.equal(revived?.deleted_by, null);
+      assert.deepEqual(await abandon(nextApply.jobId), {
+        outcome: 'abandoned',
+      });
+      const stampedAgain = await planRow();
+      assert.ok(
+        stampedAgain?.deleted_at instanceof Date,
+        'the revived row stamps again',
+      );
+      assert.equal(stampedAgain?.deleted_by, actor.id);
+      const cancelled = await call(
+        'SELECT cc.cancel_import_plan($1::uuid,$2::integer,$3::text,$4::uuid,$5::uuid,$6::integer) AS result',
+        [actor.id, actor.version, customer, imp.jobId, imp.executionId, 1],
+      );
+      assert.equal(cancelled.outcome, 'cancelled');
+      const cancelledRow = await planRow();
+      assert.equal(cancelledRow?.revision, 2);
+      assert.equal(cancelledRow?.state, 'cancelled');
+      assert.equal(cancelledRow?.apply_job_id, null);
+      assert.equal(cancelledRow?.deleted_at, null);
+      assert.equal(cancelledRow?.deleted_by, null);
+    },
+  );
+
+  await check(
     'G7 grants: runtime reads and writes through the functions only',
     async () => {
       const grants = await admin(
