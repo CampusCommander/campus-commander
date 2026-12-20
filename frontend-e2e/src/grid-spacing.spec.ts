@@ -518,7 +518,7 @@ test('keeps the Jobs grid schedule, sort, details, and filter spacing (R1-R4)', 
   ).toBeLessThanOrEqual(1);
   const rowBox = await row.boundingBox();
   expect(rowBox).not.toBeNull();
-  expect(rowBox!.height).toBeCloseTo(65, 0);
+  expect(Math.round(rowBox!.height)).toBe(65);
 
   // R2: a descending header shows a down arrow; an ascending header keeps the up arrow.
   const createdHeader = page.getByRole('columnheader', { name: /Created/ });
@@ -577,7 +577,7 @@ test('keeps the Jobs grid schedule, sort, details, and filter spacing (R1-R4)', 
   // R4: the chip, remove, Add a filter, and page buttons use the Roboto 14 / 20 body style.
   await page.getByRole('button', { name: 'Add a filter' }).click();
   await page.getByRole('option', { name: 'Status', exact: true }).click();
-  await page.getByRole('checkbox', { name: 'Completed' }).check();
+  await page.getByRole('checkbox', { name: 'Completed', exact: true }).check();
   await page.getByRole('button', { name: 'Apply' }).click();
   await expect(
     page.getByRole('button', { name: 'Status: Completed', exact: true }),
