@@ -5,6 +5,7 @@ import os from 'node:os';
 import test from 'node:test';
 import {
   cleanRecord,
+  cpuModelName,
   eventShape,
   EXPORT_SAMPLES,
   EXPORT_WARMUPS,
@@ -30,6 +31,17 @@ test('the p95 is sample 190 of 200, with the median, the minimum, and the maximu
     minMs: 1,
     maxMs: 200,
   });
+});
+
+test('the CPU model name spells the clock separator without an @', () => {
+  assert.equal(
+    cpuModelName('Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz'),
+    'Intel(R) Xeon(R) Platinum 8370C CPU at 2.80GHz',
+  );
+  assert.equal(
+    cpuModelName('AMD Ryzen 9 9950X3D 16-Core Processor'),
+    'AMD Ryzen 9 9950X3D 16-Core Processor',
+  );
 });
 
 test('the summary rounds each time to two decimals', () => {

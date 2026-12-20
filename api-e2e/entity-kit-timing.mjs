@@ -101,6 +101,18 @@ export function frameIds(event) {
 }
 
 /**
+ * The CPU model of the timing host with the clock-rate separator spelled out.
+ * Intel Xeon hosts of the GitHub ubuntu-24.04 runner pool answer a model such
+ * as `Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz`, and the record guard
+ * refuses `@` as an email marker.
+ */
+export function cpuModelName(model) {
+  return String(model)
+    .replace(/\s*@\s*/g, ' at ')
+    .trim();
+}
+
+/**
  * The record holds no customer ID, domain, email address, URL, cookie, token, or
  * path (card acceptance item 5). The guard names no value it refuses.
  */
@@ -592,7 +604,7 @@ export async function measureGridPageTiming({
       }).trim(),
       date: new Date().toISOString(),
       nodeVersion: process.version,
-      cpuModel: os.cpus()[0].model,
+      cpuModel: cpuModelName(os.cpus()[0].model),
       cpuCount: os.cpus().length,
       identity,
       entities: { devices: matching.device, users: matching.user },
@@ -728,7 +740,7 @@ export async function measureExportTiming({
       }).trim(),
       date: new Date().toISOString(),
       nodeVersion: process.version,
-      cpuModel: os.cpus()[0].model,
+      cpuModel: cpuModelName(os.cpus()[0].model),
       cpuCount: os.cpus().length,
       identity,
       rows: expectedRows,
@@ -1034,7 +1046,7 @@ export async function measureFeedTiming({
         }).trim(),
         date: new Date().toISOString(),
         nodeVersion: process.version,
-        cpuModel: os.cpus()[0].model,
+        cpuModel: cpuModelName(os.cpus()[0].model),
         cpuCount: os.cpus().length,
         identity,
         scopedIdentity,
@@ -1406,7 +1418,7 @@ export async function measureEntityKitTiming({
       }).trim(),
       date: new Date().toISOString(),
       nodeVersion: process.version,
-      cpuModel: os.cpus()[0].model,
+      cpuModel: cpuModelName(os.cpus()[0].model),
       cpuCount: os.cpus().length,
       mockVersion: mock.version,
       tier: mock.tier,
@@ -1743,7 +1755,7 @@ export async function measureScopedReadTiming({
       }).trim(),
       date: new Date().toISOString(),
       nodeVersion: process.version,
-      cpuModel: os.cpus()[0].model,
+      cpuModel: cpuModelName(os.cpus()[0].model),
       cpuCount: os.cpus().length,
       identity,
       entities,
@@ -1987,7 +1999,7 @@ export async function measureScopedStreamTiming({
       }).trim(),
       date: new Date().toISOString(),
       nodeVersion: process.version,
-      cpuModel: os.cpus()[0].model,
+      cpuModel: cpuModelName(os.cpus()[0].model),
       cpuCount: os.cpus().length,
       identity,
       sessions,
@@ -2291,7 +2303,7 @@ export async function measureAccessReadTiming({
       }).trim(),
       date: new Date().toISOString(),
       nodeVersion: process.version,
-      cpuModel: os.cpus()[0].model,
+      cpuModel: cpuModelName(os.cpus()[0].model),
       cpuCount: os.cpus().length,
       scopedIdentity,
       limits: {
