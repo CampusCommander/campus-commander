@@ -192,9 +192,9 @@ export async function qualifyJobExecutionDetail({
     ].includes(status);
     await admin(
       `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
-        status,folder_path,started_at,finished_at,success_count,failure_count)
+        status,folder_path,started_at,finished_at,success_count,failure_count,run_subject)
        VALUES($1,$2,$3,'start',$4,$5,$6,clock_timestamp(),
-         CASE WHEN $7 THEN clock_timestamp() END,$8,$9)`,
+         CASE WHEN $7 THEN clock_timestamp() END,$8,$9,(SELECT requested_by FROM cc.jobs WHERE job_id=$2))`,
       [
         executionId,
         jobId,

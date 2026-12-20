@@ -1060,8 +1060,8 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         assert.match(plan.display_id, /^IMP-/);
         await admin(
           `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
-            status,folder_path,started_at,finished_at,success_count,failure_count)
-          VALUES($1,$2,1,'start',$3,'completed',$4,clock_timestamp(),clock_timestamp(),0,0)`,
+            status,folder_path,started_at,finished_at,success_count,failure_count,run_subject)
+          VALUES($1,$2,1,'start',$3,'completed',$4,clock_timestamp(),clock_timestamp(),0,0,(SELECT requested_by FROM cc.jobs WHERE job_id=$2))`,
           [
             executionId,
             plan.job_id,
@@ -1475,8 +1475,8 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         );
         await admin(
           `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
-            status,folder_path,started_at,finished_at,success_count,failure_count)
-           VALUES($1,$2,1,'start',$3,'completed',$4,clock_timestamp(),clock_timestamp(),1,1)`,
+            status,folder_path,started_at,finished_at,success_count,failure_count,run_subject)
+           VALUES($1,$2,1,'start',$3,'completed',$4,clock_timestamp(),clock_timestamp(),1,1,(SELECT requested_by FROM cc.jobs WHERE job_id=$2))`,
           [
             executionId,
             jobId,
@@ -2221,9 +2221,9 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           const failedExecution = randomUUID();
           await admin(
             `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
-               status,folder_path,started_at,finished_at,failure,failure_count)
+               status,folder_path,started_at,finished_at,failure,failure_count,run_subject)
              VALUES($1,$2,1,'start',$3,'failed',$4,clock_timestamp(),clock_timestamp(),
-               'network-failure',1)`,
+               'network-failure',1,(SELECT requested_by FROM cc.jobs WHERE job_id=$2))`,
             [
               failedExecution,
               failedSync.job_id,

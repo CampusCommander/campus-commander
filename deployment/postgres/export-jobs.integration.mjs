@@ -445,8 +445,8 @@ export async function qualifyExportJobs({
       const executionId = randomUUID();
       await admin(
         `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
-          status,folder_path)
-          VALUES($1,$2,1,'start','exp-abandon-run','queued',$3)`,
+          status,folder_path,run_subject)
+          VALUES($1,$2,1,'start','exp-abandon-run','queued',$3,(SELECT requested_by FROM cc.jobs WHERE job_id=$2))`,
         [executionId, started.jobId, `${started.jobId}/${executionId}`],
       );
       assert.deepEqual(await abandon(actor, started.jobId), {
@@ -476,8 +476,8 @@ export async function qualifyExportJobs({
         const executionId = randomUUID();
         await admin(
           `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
-            status,folder_path)
-            VALUES($1,$2,$3,'start',$4,'queued',$5)`,
+            status,folder_path,run_subject)
+            VALUES($1,$2,$3,'start',$4,'queued',$5,(SELECT requested_by FROM cc.jobs WHERE job_id=$2))`,
           [
             executionId,
             created.jobId,

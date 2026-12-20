@@ -182,8 +182,8 @@ export async function qualifyDeviceWriteJobs({
       const executionId = randomUUID();
       await migrator.query(
         `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
-           status,folder_path,started_at,finished_at)
-         VALUES($1,$2,1,'start',$3,'completed',$4,clock_timestamp(),clock_timestamp())`,
+           status,folder_path,started_at,finished_at,run_subject)
+         VALUES($1,$2,1,'start',$3,'completed',$4,clock_timestamp(),clock_timestamp(),(SELECT requested_by FROM cc.jobs WHERE job_id=$2))`,
         [
           executionId,
           jobId,
@@ -227,8 +227,8 @@ export async function qualifyDeviceWriteJobs({
         const executionId = randomUUID();
         await migrator.query(
           `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
-             status,folder_path,started_at,finished_at,failure,failure_count)
-           VALUES($1,$2,1,'start',$3,'failed',$4,clock_timestamp(),clock_timestamp(),$5,1)`,
+             status,folder_path,started_at,finished_at,failure,failure_count,run_subject)
+           VALUES($1,$2,1,'start',$3,'failed',$4,clock_timestamp(),clock_timestamp(),$5,1,(SELECT requested_by FROM cc.jobs WHERE job_id=$2))`,
           [
             executionId,
             jobId,

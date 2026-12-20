@@ -381,6 +381,12 @@ export async function qualifyJobSchedules({
         [jobId],
       )
     ).count;
+  const executionSubject = (executionId) =>
+    adminRow(
+      `SELECT trigger,failure,run_subject,begun_at FROM cc.job_executions
+        WHERE execution_id=$1`,
+      [executionId],
+    );
 
   async function clean() {
     await admin(
@@ -800,8 +806,8 @@ export async function qualifyJobSchedules({
         const busy = await makeJob();
         const busyExecution = randomUUID();
         await admin(
-          `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,folder_path)
-           VALUES($1,$2,1,'start',$3,$4)`,
+          `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,folder_path,run_subject)
+           VALUES($1,$2,1,'start',$3,$4,(SELECT requested_by FROM cc.jobs WHERE job_id=$2))`,
           [
             busyExecution,
             busy.jobId,
@@ -1292,8 +1298,8 @@ export async function qualifyJobSchedules({
         const executionId = randomUUID();
         await admin(
           `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
-            folder_path)
-           VALUES($1,$2,1,'start',$3,$4)`,
+            folder_path,run_subject)
+           VALUES($1,$2,1,'start',$3,$4,(SELECT requested_by FROM cc.jobs WHERE job_id=$2))`,
           [
             executionId,
             job.jobId,
@@ -3677,6 +3683,135 @@ export async function qualifyJobSchedules({
           0,
           'No schedule row is created.',
         );
+      },
+    );
+
+    await check(
+      'a start run records the job requester as its run subject and holds a begin time',
+      async () => {
+        const job = await makeJob({ requestedBy: requester });
+        const started = await begin(
+          job,
+          'start',
+          `kestra-start-subject-${randomUUID()}`,
+        );
+        assert.equal(started.failure, undefined);
+        const row = await executionSubject(started.executionId);
+        assert.equal(row.trigger, 'start');
+        assert.equal(row.run_subject, requester);
+        assert.ok(row.begun_at instanceof Date, 'begun_at is recorded');
+      },
+    );
+
+    await check(
+      'a schedule run records the schedule creator as its run subject and holds a begin time',
+      async () => {
+        const creator = await principal('subject-schedule-creator', [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:write',
+          'jobs:manage',
+        ]);
+        const job = await makeJob({ requestedBy: requester });
+        assert.notEqual(creator, requester);
+        await create(creator, job);
+        const started = await begin(
+          job,
+          'schedule',
+          `kestra-schedule-subject-${randomUUID()}`,
+        );
+        assert.equal(started.failure, undefined);
+        const row = await executionSubject(started.executionId);
+        assert.equal(row.trigger, 'schedule');
+        assert.equal(row.run_subject, creator);
+        assert.ok(row.begun_at instanceof Date, 'begun_at is recorded');
+      },
+    );
+
+    await check(
+      'a system schedule run records a null run subject and holds a begin time',
+      async () => {
+        const seeded = await call(
+          'SELECT cc.ensure_system_schedules(NULL) AS result',
+        );
+        assert.equal(seeded.ready, true);
+        const deviceEntry = seeded.created.find(
+          (entry) => entry.type === 'deviceFullSync',
+        );
+        assert.ok(deviceEntry, 'the system device schedule is seeded');
+        for (const entry of seeded.created) jobs.push(entry.jobId);
+        const started = await begin(
+          { jobId: deviceEntry.jobId },
+          'schedule',
+          `kestra-system-subject-${randomUUID()}`,
+        );
+        assert.equal(started.failure, undefined);
+        const row = await executionSubject(started.executionId);
+        assert.equal(row.trigger, 'schedule');
+        assert.equal(row.run_subject, null);
+        assert.ok(row.begun_at instanceof Date, 'begun_at is recorded');
+      },
+    );
+
+    await check(
+      'a refused schedule run records the schedule creator as its run subject',
+      async () => {
+        const creator = await principal('subject-refused-creator', [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:write',
+          'jobs:manage',
+        ]);
+        const job = await makeJob({ requestedBy: requester });
+        assert.notEqual(creator, requester);
+        await create(creator, job);
+        await admin(
+          "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='devices:read'",
+          [creator],
+        );
+        const refused = await begin(
+          job,
+          'schedule',
+          `kestra-refused-subject-${randomUUID()}`,
+        );
+        assert.equal(refused.failure, 'permission-changed');
+        const row = await executionSubject(refused.executionId);
+        assert.equal(row.trigger, 'schedule');
+        assert.equal(row.failure, 'permission-changed');
+        assert.equal(row.run_subject, creator);
+        assert.ok(row.begun_at instanceof Date, 'begun_at is recorded');
+      },
+    );
+
+    await check(
+      'a schedule delete keeps the run subject on its earlier execution',
+      async () => {
+        const creator = await principal('subject-delete-creator', [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:write',
+          'jobs:manage',
+        ]);
+        const job = await makeJob({ requestedBy: requester });
+        assert.notEqual(creator, requester);
+        await create(creator, job);
+        const started = await begin(
+          job,
+          'schedule',
+          `kestra-delete-subject-${randomUUID()}`,
+        );
+        assert.equal(started.failure, undefined);
+        assert.equal(
+          (await executionSubject(started.executionId)).run_subject,
+          creator,
+        );
+        const removed = await remove(creator, job);
+        assert.equal(removed.schedule, null);
+        assert.equal(await scheduleCount(job.jobId), 0);
+        const row = await executionSubject(started.executionId);
+        assert.equal(row.trigger, 'schedule');
+        assert.equal(row.run_subject, creator);
+        assert.ok(row.begun_at instanceof Date, 'begun_at is recorded');
       },
     );
   } finally {

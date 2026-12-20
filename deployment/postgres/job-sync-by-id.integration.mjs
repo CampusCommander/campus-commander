@@ -771,9 +771,9 @@ export async function qualifyJobSyncById({
       const executionId = randomUUID();
       await admin(
         `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,status,
-          folder_path,success_count,failure_count,failure,started_at,finished_at)
+          folder_path,success_count,failure_count,failure,started_at,finished_at,run_subject)
          VALUES($1,$2,1,'start',$3,'failed',$4,0,1,'permission-denied',
-           clock_timestamp(),clock_timestamp())`,
+           clock_timestamp(),clock_timestamp(),(SELECT requested_by FROM cc.jobs WHERE job_id=$2))`,
         [
           executionId,
           job.jobId,

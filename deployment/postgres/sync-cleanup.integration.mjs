@@ -295,9 +295,9 @@ export async function qualifySyncCleanup({
     const execution = randomUUID();
     await sql.query(
       `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
-         status,folder_path,started_at,finished_at,failure,failure_count)
+         status,folder_path,started_at,finished_at,failure,failure_count,run_subject)
        VALUES($1,$2,1,'start',$3,'failed',$4,clock_timestamp(),clock_timestamp(),
-         'network-failure',1)`,
+         'network-failure',1,(SELECT requested_by FROM cc.jobs WHERE job_id=$2))`,
       [execution, job, `kestra-${execution}`, `${job}/${execution}`],
     );
     return job;

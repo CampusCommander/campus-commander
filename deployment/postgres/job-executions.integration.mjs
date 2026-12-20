@@ -374,8 +374,8 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           return admin(
             `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
               status,folder_path,finished_at,started_at,success_count,failure_count,failure,
-              cancel_requested_at,cancel_requested_by)
-             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+              cancel_requested_at,cancel_requested_by,run_subject)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,(SELECT requested_by FROM cc.jobs WHERE job_id=$2))`,
             [
               executionId,
               over.job_id ?? jobId,
@@ -458,6 +458,70 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         await rejectCode(insert({ kestra_execution_id: kestra }), '23505');
         // The execution number is unique within its job.
         await rejectCode(insert({ number: 1 }), '23505');
+      },
+    );
+
+    await check(
+      'the execution table records the run subject and begin time with the start check and both audit indexes',
+      async () => {
+        const jobId = await makeJob();
+        const missingId = randomUUID();
+        await rejectCode(
+          admin(
+            `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
+              folder_path)
+             VALUES($1,$2,1,'start',$3,$4)`,
+            [missingId, jobId, randomUUID(), `${jobId}/${missingId}`],
+          ),
+          '23514',
+        );
+        const started = await createExecution(jobId, { steps: ['split'] });
+        const row = await adminRow(
+          `SELECT e.run_subject,j.requested_by,e.begun_at
+             FROM cc.job_executions e JOIN cc.jobs j ON j.job_id=e.job_id
+            WHERE e.execution_id=$1`,
+          [started.executionId],
+        );
+        assert.equal(row.requested_by, requester);
+        assert.equal(row.run_subject, requester);
+        assert.ok(
+          row.begun_at instanceof Date,
+          'begun_at holds the begin time',
+        );
+        const unknownSubjectId = randomUUID();
+        await rejectCode(
+          admin(
+            `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
+              folder_path,run_subject)
+             VALUES($1,$2,2,'start',$3,$4,$5)`,
+            [
+              unknownSubjectId,
+              jobId,
+              randomUUID(),
+              `${jobId}/${unknownSubjectId}`,
+              randomUUID(),
+            ],
+          ),
+          '23503',
+        );
+        const indexes = await admin(
+          `SELECT indexdef FROM pg_indexes
+            WHERE schemaname='cc' AND tablename='job_executions'`,
+        );
+        assert.ok(
+          indexes.some((entry) =>
+            entry.indexdef.includes('(begun_at DESC, execution_id DESC)'),
+          ),
+          'the begin time index exists',
+        );
+        assert.ok(
+          indexes.some((entry) =>
+            entry.indexdef.includes(
+              '(run_subject, begun_at DESC, execution_id DESC)',
+            ),
+          ),
+          'the run subject index exists',
+        );
       },
     );
 
