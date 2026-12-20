@@ -68,7 +68,10 @@ test('the read map names the result step of every family', () => {
     'userSync',
   ]);
   // Audit card 14: both change report types read their counts from readEntityChanges.
-  assert.equal(JOB_TYPE_READS.deviceChangeReport.resultStep, 'readEntityChanges');
+  assert.equal(
+    JOB_TYPE_READS.deviceChangeReport.resultStep,
+    'readEntityChanges',
+  );
   assert.equal(JOB_TYPE_READS.userChangeReport.resultStep, 'readEntityChanges');
   // FX-3: the command type counts the pollCommands batch sums while the poll loop runs.
   assert.equal(JOB_TYPE_READS.deviceCommand.resultStep, 'pollCommands');

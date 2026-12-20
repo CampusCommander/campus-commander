@@ -212,8 +212,10 @@ test('the report receipt holds the job id and the RPT display id', () => {
   const receipt = { jobId: randomUUID(), displayId: 'RPT-001' };
   assert.deepEqual(auditReportReceiptSchema.parse(receipt), receipt);
   assert.equal(
-    auditReportReceiptSchema.safeParse({ jobId: randomUUID(), displayId: 'RPT-1234' })
-      .success,
+    auditReportReceiptSchema.safeParse({
+      jobId: randomUUID(),
+      displayId: 'RPT-1234',
+    }).success,
     true,
   );
   for (const refused of [

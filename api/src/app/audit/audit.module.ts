@@ -13,12 +13,7 @@ import { AuditRecordsController } from './audit-records.controller';
 import { AuditRecordsService } from './audit-records';
 
 @Module({
-  imports: [
-    AuthModule,
-    ConfigurationModule,
-    DatabaseModule,
-    JobStartModule,
-  ],
+  imports: [AuthModule, ConfigurationModule, DatabaseModule, JobStartModule],
   controllers: [AuditRecordsController, AuditReportsController],
   providers: [
     {

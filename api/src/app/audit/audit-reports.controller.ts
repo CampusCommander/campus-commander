@@ -47,11 +47,7 @@ export class AuditReportsController {
     @Res() response: Response,
   ): Promise<void> {
     const number = reportExecutionNumber(execution);
-    const file = await this.reports.file(
-      request.session,
-      displayId,
-      number,
-    );
+    const file = await this.reports.file(request.session, displayId, number);
     response.writeHead(200, {
       'content-type': 'application/json; charset=utf-8',
       'content-disposition': `attachment; filename="${file.name}"`,

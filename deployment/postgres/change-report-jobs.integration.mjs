@@ -1004,7 +1004,11 @@ export async function qualifyChangeReportJobs({ runtime, migrator }) {
           target_count: 2,
           workflow: 'job_execution',
         });
-        const page = await routes.request('GET', '/api/jobs?limit=100', auditor);
+        const page = await routes.request(
+          'GET',
+          '/api/jobs?limit=100',
+          auditor,
+        );
         assert.equal(page.status, 200, JSON.stringify(page.body));
         const listed = contracts.jobListSchema.parse(page.body);
         const row = listed.jobs.find((job) => job.jobId === receipt.jobId);
@@ -1039,7 +1043,12 @@ export async function qualifyChangeReportJobs({ runtime, migrator }) {
             batch: null,
             actorId: fixtureOwner,
           },
-          { at: times[2], outcome: 'succeeded', batch: 0, actorId: fixtureOwner },
+          {
+            at: times[2],
+            outcome: 'succeeded',
+            batch: 0,
+            actorId: fixtureOwner,
+          },
         ];
         const executionIds = [];
         for (const [index, row] of rows.entries()) {

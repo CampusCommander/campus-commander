@@ -68,7 +68,13 @@ const historyRow = (overrides = {}) => ({
   ...overrides,
 });
 
-const launchOf = (answer = { jobId: JOB_ID, displayId: DISPLAY_ID, kestraExecutionId: 'kestra-1' }) => ({
+const launchOf = (
+  answer = {
+    jobId: JOB_ID,
+    displayId: DISPLAY_ID,
+    kestraExecutionId: 'kestra-1',
+  },
+) => ({
   inputs: [],
   async start(input) {
     this.inputs.push(input);
@@ -108,7 +114,12 @@ const neverLaunch = {
   },
 };
 
-const startService = ({ rows, customer = 'C0auditreport', launch, files } = {}) => {
+const startService = ({
+  rows,
+  customer = 'C0auditreport',
+  launch,
+  files,
+} = {}) => {
   const database = databaseOf([
     { rows: [{ result: rows }] },
     { rows: [{ customer_id: customer }] },
@@ -314,9 +325,12 @@ test('a missing connection after a non-empty history answers 409 connection-requ
 
 test('the report reads map 42501 to 403 forbidden and 22023 to 400 invalid-report', async () => {
   for (const code of ['42501']) {
-    const denial = Object.assign(new Error('Audit read authority is required.'), {
-      code,
-    });
+    const denial = Object.assign(
+      new Error('Audit read authority is required.'),
+      {
+        code,
+      },
+    );
     const database = databaseOf([denial]);
     const service = new AuditReportsService({
       database,
@@ -356,9 +370,12 @@ test('the report reads map 42501 to 403 forbidden and 22023 to 400 invalid-repor
     );
     assert.equal(fileDatabase.calls.length, 1);
   }
-  const invalid = Object.assign(new Error('The entity history request is invalid.'), {
-    code: '22023',
-  });
+  const invalid = Object.assign(
+    new Error('The entity history request is invalid.'),
+    {
+      code: '22023',
+    },
+  );
   assert.throws(
     () => translateReportError(invalid),
     (error) => {
@@ -378,9 +395,12 @@ test('the report reads map 42501 to 403 forbidden and 22023 to 400 invalid-repor
     (error) => error === existing,
   );
   // A 42501 from the report execution read itself answers the same 403.
-  const executionDenial = Object.assign(new Error('Audit read authority is required.'), {
-    code: '42501',
-  });
+  const executionDenial = Object.assign(
+    new Error('Audit read authority is required.'),
+    {
+      code: '42501',
+    },
+  );
   const database = databaseOf([
     { rows: [{ customer_id: 'C0auditreport' }] },
     executionDenial,
@@ -409,22 +429,34 @@ test('a start refusal maps as translateCreate does', async () => {
       { reason: 'forbidden' },
     ],
     [
-      Object.assign(new Error('refused'), { code: '22023', detail: 'permission-changed' }),
+      Object.assign(new Error('refused'), {
+        code: '22023',
+        detail: 'permission-changed',
+      }),
       ForbiddenException,
       { reason: 'permission-changed' },
     ],
     [
-      Object.assign(new Error('refused'), { code: '22023', detail: 'job-type-unavailable' }),
+      Object.assign(new Error('refused'), {
+        code: '22023',
+        detail: 'job-type-unavailable',
+      }),
       ConflictException,
       { reason: 'job-type-unavailable' },
     ],
     [
-      Object.assign(new Error('refused'), { code: 'P0001', detail: 'connection-changed' }),
+      Object.assign(new Error('refused'), {
+        code: 'P0001',
+        detail: 'connection-changed',
+      }),
       ConflictException,
       { reason: 'connection-changed' },
     ],
     [
-      Object.assign(new Error('refused'), { code: 'P0001', detail: 'device-sync-running' }),
+      Object.assign(new Error('refused'), {
+        code: 'P0001',
+        detail: 'device-sync-running',
+      }),
       ConflictException,
       { reason: 'device-sync-running' },
     ],
@@ -585,16 +617,14 @@ test('the file route answers 404 for a malformed display id, a missing job, anot
   const cases = [
     [
       'export job',
-      [{ rows: [{ customer_id: 'C0auditreport' }] }, { rows: [{ result: null }] }],
+      [
+        { rows: [{ customer_id: 'C0auditreport' }] },
+        { rows: [{ result: null }] },
+      ],
       { reason: 'job-not-found' },
       2,
     ],
-    [
-      'no connection',
-      [{ rows: [] }],
-      { reason: 'job-not-found' },
-      1,
-    ],
+    ['no connection', [{ rows: [] }], { reason: 'job-not-found' }, 1],
     [
       'no execution',
       [
