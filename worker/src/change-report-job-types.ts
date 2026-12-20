@@ -457,6 +457,42 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
+ * One ISO 8601 timestamp split into the exact whole-second epoch instant and the fractional
+ * second digits. `Date.parse` drops every fractional digit past milliseconds, while a report
+ * row carries the PostgreSQL `begunAt` microseconds.
+ */
+interface TimestampPosition {
+  readonly second: number;
+  readonly fraction: string;
+}
+
+const TIMESTAMP_PARTS =
+  /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$/;
+
+function timestampPosition(time: string): TimestampPosition {
+  const match = TIMESTAMP_PARTS.exec(time);
+  if (match === null)
+    throw new Error(`A change report row holds an invalid time: ${time}`);
+  const second = Date.parse(`${match[1]}${match[3]}`);
+  if (Number.isNaN(second))
+    throw new Error(`A change report row holds an invalid time: ${time}`);
+  return { second, fraction: (match[2] ?? '').replace(/0+$/, '') };
+}
+
+/** Order two positions oldest first without dropping fractional second precision. */
+function compareTimestamps(
+  left: TimestampPosition,
+  right: TimestampPosition,
+): number {
+  if (left.second !== right.second) return left.second < right.second ? -1 : 1;
+  const width = Math.max(left.fraction.length, right.fraction.length);
+  const leftFraction = left.fraction.padEnd(width, '0');
+  const rightFraction = right.fraction.padEnd(width, '0');
+  if (leftFraction === rightFraction) return 0;
+  return leftFraction < rightFraction ? -1 : 1;
+}
+
+/**
  * `aggregateDataset`: joins the batch results of `readEntityChanges` into
  * `{jobId}/{executionId}/report.json`, newest row first. The file is write-once; a retry after
  * `JobFileExistsError` keeps the first file and answers success.
@@ -482,8 +518,16 @@ class AggregateReportStep implements JobBatchSingleStep {
         rows.push(parsed.data);
       }
     }
-    rows.sort((left, right) => Date.parse(right.time) - Date.parse(left.time));
-    const report: AuditReportFile = { rows };
+    const ordered = rows.map((row) => ({
+      row,
+      position: timestampPosition(row.time),
+    }));
+    ordered.sort((left, right) =>
+      compareTimestamps(right.position, left.position),
+    );
+    const report: AuditReportFile = {
+      rows: ordered.map((entry) => entry.row),
+    };
     const text = `${JSON.stringify(report)}\n`;
     try {
       await files.store.writeJson(
