@@ -1299,6 +1299,13 @@ function frameDatabase(rows, hooks = {}) {
         hooks.applied?.push(parsed);
         return { applied: parsed.length, publication: null };
       }
+      case 'record_entity_jobs': {
+        const [customerId, id, rows] = values;
+        executionOf(customerId, id);
+        const parsed = JSON.parse(rows);
+        if (!Array.isArray(parsed) || parsed.length > 1000) throw refuse();
+        return parsed.length;
+      }
       default:
         throw new Error(`unexpected function ${name}`);
     }

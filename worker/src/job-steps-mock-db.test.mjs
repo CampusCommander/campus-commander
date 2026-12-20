@@ -2681,7 +2681,7 @@ test(
       assert.equal(count.count, 2);
     } finally {
       await migrator.query(
-        `DELETE FROM cc.application_grants WHERE principal_id=$1`,
+        `DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='users:read'`,
         [principal],
       );
     }
