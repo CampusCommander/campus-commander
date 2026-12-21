@@ -315,6 +315,7 @@ class UserAttributeUpdateStep
       toSend.push({ item, user: workUserOf(item, index) });
     }
     if (toSend.length === 0) return arraysOf(group, values);
+    const byId = new Map(toSend.map(({ item, user }) => [item.userId, user]));
     // The gate reads the cancel request at the last point before the envelope (t_d9c51c96).
     if (context.cancelRequested === true) {
       const stamp = this.now();
@@ -335,34 +336,71 @@ class UserAttributeUpdateStep
       customSchemas: user.customSchemas,
     }));
 
+    // Settle and journal one part answer as soon as its answer arrives (review round 1, R2). A
+    // later gate refusal or read fault then keeps the answers that already settled.
+    const settle = async (userId: string, part: PartAnswer): Promise<void> => {
+      const user = byId.get(userId);
+      if (user === undefined || values.has(userId)) return;
+      const value = resultValue(
+        classifyPart(user, part, options.fields),
+        this.now(),
+      );
+      values.set(userId, value);
+      if (journal !== undefined) await journal.answered(userId, value);
+    };
+
     let result: BatchResult<UserObservation>;
-    let sent = false;
+    const sent = new Set<string>();
+    const recorded = new Set<string>();
     try {
       const writeSignal = this.deadline(
         context.signal,
         this.dependencies.writeTimeoutMilliseconds ?? DEFAULT_WRITE_TIMEOUT_MS,
       );
-      const beforeSend = async (): Promise<boolean> => {
-        // The gate runs after the token mint and before the envelope (card t_d9c51c96).
+      const beforeSend = async (
+        requestIds?: readonly string[],
+      ): Promise<boolean> => {
+        // The gate runs after the token mint and before the envelope (card t_d9c51c96). The
+        // journal preparation runs inside the gate transaction, before the operation-start
+        // record and under the same batch claim locks (review round 1, R1).
+        const ids =
+          requestIds === undefined
+            ? toSend.map(({ item }) => item.userId)
+            : [...requestIds];
         let cancelled: boolean;
         try {
-          cancelled = await sendCancelled(context);
+          cancelled = await sendCancelled(context, async () => {
+            if (journal === undefined) return;
+            const fresh = ids.filter((id) => !recorded.has(id));
+            if (fresh.length === 0) return;
+            await journal.sent(fresh);
+            for (const id of fresh) recorded.add(id);
+          });
         } catch (error) {
           throw new JobSendGateFault(error);
         }
         if (cancelled) return false;
-        if (!sent) {
-          // The journal write precedes the transport, so a crashed call leaves the sent IDs on
-          // disk and the retry sends no second write (review round 1, R1).
-          try {
-            if (journal !== undefined)
-              await journal.sent(toSend.map(({ item }) => item.userId));
-          } catch (error) {
-            throw new JobSendGateFault(error);
-          }
-          sent = true;
-        }
+        for (const id of ids) sent.add(id);
         return true;
+      };
+      const onResponse = async (event: {
+        readonly id: string;
+        readonly outcome:
+          | { readonly kind: 'success'; readonly page: UserObservation }
+          | { readonly kind: 'retry' }
+          | { readonly kind: 'failed'; readonly failure: BatchFailure };
+      }): Promise<void> => {
+        try {
+          if (event.outcome.kind === 'success')
+            await settle(event.id, { observation: event.outcome.page });
+          else if (
+            event.outcome.kind === 'failed' &&
+            event.outcome.failure.kind !== 'aborted'
+          )
+            await settle(event.id, { failed: event.outcome.failure });
+        } catch (error) {
+          throw new JobSendGateFault(error);
+        }
       };
       result = await this.dependencies.writer.writeValues(
         credential,
@@ -370,6 +408,7 @@ class UserAttributeUpdateStep
         writeSignal,
         undefined,
         beforeSend,
+        onResponse,
       );
     } catch (error) {
       if (error instanceof JobSendGateFault) throw error.original;
@@ -378,16 +417,18 @@ class UserAttributeUpdateStep
       const stamp = this.now();
       if (error instanceof ValueSendRefused) {
         // The gate refused the envelope before it left: every unsent item becomes cancelled. A
-        // refusal after an earlier send keeps that send's real outcome uncertain (t_d9c51c96).
+        // refusal after an earlier send keeps the answers that settled and marks only the
+        // unresolved sent items uncertain (review round 1, R2).
         for (const { item, user } of toSend) {
-          const value = sent
+          if (values.has(item.userId)) continue;
+          const value = sent.has(item.userId)
             ? resultValue(
                 unknownOf(user, 'request-failed', null, null, null),
                 stamp,
               )
             : cancelledValue(stamp);
           values.set(item.userId, value);
-          if (sent && journal !== undefined)
+          if (sent.has(item.userId) && journal !== undefined)
             await journal.answered(item.userId, value);
         }
         return arraysOf(group, values);
@@ -397,6 +438,7 @@ class UserAttributeUpdateStep
           ? jobFailure(String((error as { code: unknown }).code))
           : 'request-failed';
       for (const { item, user } of toSend) {
+        if (values.has(item.userId)) continue;
         const value = stopErrors.has(code)
           ? resultValue(
               {
@@ -430,6 +472,7 @@ class UserAttributeUpdateStep
       if (failed !== undefined) parts.set(item.userId, { failed });
     }
     for (const { item, user } of toSend) {
+      if (values.has(item.userId)) continue;
       const value = resultValue(
         classifyPart(user, parts.get(item.userId), options.fields),
         stamp,

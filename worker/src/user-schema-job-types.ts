@@ -327,29 +327,29 @@ class CategoryUpdateStep extends CategoryStep implements JobExternalStep {
     // The journal write precedes the request, so a crash never sends a second POST. Both the gate
     // and the journal run inside the writer, after the token mint (card t_d9c51c96).
     let result: BatchResult<UserAttributeCategoryObservation | null>;
-    let sent = false;
+    let left = false;
+    let recorded = false;
     try {
       const writeSignal = this.deadline(
         context.signal,
         this.dependencies.writeTimeoutMilliseconds ?? DEFAULT_WRITE_TIMEOUT_MS,
       );
       const beforeSend = async (): Promise<boolean> => {
-        // The gate runs after the token mint and before the part (card t_d9c51c96).
+        // The gate runs after the token mint and before the part (card t_d9c51c96). The journal
+        // preparation runs inside the gate transaction, before the operation-start record and
+        // under the same batch claim locks (review round 1, R1).
         let cancelled: boolean;
         try {
-          cancelled = await sendCancelled(context);
+          cancelled = await sendCancelled(context, async () => {
+            if (journal === undefined || recorded) return;
+            await journal.sent([key]);
+            recorded = true;
+          });
         } catch (error) {
           throw new JobSendGateFault(error);
         }
         if (cancelled) return false;
-        if (!sent) {
-          try {
-            if (journal !== undefined) await journal.sent([key]);
-          } catch (error) {
-            throw new JobSendGateFault(error);
-          }
-          sent = true;
-        }
+        left = true;
         return true;
       };
       if (options.action === 'create-category')
@@ -385,11 +385,11 @@ class CategoryUpdateStep extends CategoryStep implements JobExternalStep {
         // The gate refused the write before it left: an unsent item becomes cancelled. A refusal
         // after an earlier send keeps that send's outcome uncertain (card t_d9c51c96).
         const stamp = this.now();
-        const value = sent
+        const value = left
           ? unknownValue('request-failed', stamp, null, null)
           : failureValue('cancelled', 'failed', stamp);
         values.set(key, value);
-        if (sent && journal !== undefined) await journal.answered(key, value);
+        if (left && journal !== undefined) await journal.answered(key, value);
         return arraysOf(group, values);
       }
       const stamp = this.now();

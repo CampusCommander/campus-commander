@@ -1278,6 +1278,32 @@ function frameDatabase(options) {
           publication: { revision: writes },
         };
       }
+      case 'begin_job_execution_send': {
+        const execution = executionOf(values[0], values[1]);
+        const step = stepOf(execution, values[2]);
+        if (!step || step.status !== 'running') throw refuse();
+        const entry = batchOf(execution, values[2], values[3]);
+        if (!entry) throw refuse();
+        const cancelRequested = execution.cancelRequested;
+        if (['succeeded', 'failed', 'cancelled'].includes(entry.status))
+          return {
+            outcome: 'done',
+            successCount: entry.successCount,
+            failureCount: entry.failureCount,
+            cancelRequested,
+          };
+        if (entry.status !== 'running' || entry.attempt !== values[4])
+          return { outcome: 'stale', cancelRequested };
+        if (cancelRequested)
+          return { outcome: 'cancelled', cancelRequested: true };
+        entry.sendStartedAt ??= stamp.toISOString();
+        entry.sendCount = (entry.sendCount ?? 0) + 1;
+        return {
+          outcome: 'started',
+          cancelRequested: false,
+          sendCount: entry.sendCount,
+        };
+      }
       case 'release_job_execution_batch': {
         const execution = executionOf(values[0], values[1]);
         const entry = batchOf(execution, values[2], values[3]);
@@ -1677,6 +1703,62 @@ test('cancel before send: a category write cancelled before its request sends no
   assert.deepEqual(calls, ['category', 'updateCategory']);
   const file = await frameResultFile(scenario, executionId, 'updateApiData');
   assert.equal(file.success.length, 0);
+  assert.deepEqual(file.failure, [
+    {
+      [schemaId]: {
+        error: 'cancelled',
+        outcome: 'failed',
+        observedAt: stamp.toISOString(),
+      },
+    },
+  ]);
+});
+
+test('R1: a category write cancelled during journal preparation sends no request', async () => {
+  let sent = 0;
+  const writer = {
+    async category() {
+      return category();
+    },
+    async updateCategory(credential, customer, id, etag, value, signal, gate) {
+      // The handler's gate includes the journal write inside the send transaction.
+      if (gate && (await gate()) === false) throw new CategorySendRefused();
+      sent += 1;
+      return successBatch(category());
+    },
+    async insertCategory() {
+      throw new Error('unexpected insert');
+    },
+    async deleteCategory() {
+      throw new Error('unexpected delete');
+    },
+  };
+  const scenario = await frameScenario({ writer });
+  const executionId = await startFrameRun(scenario);
+  const write = scenario.store.writeJson.bind(scenario.store);
+  let cancelledAtJournal = false;
+  scenario.store.writeJson = async (path, value, maximum) => {
+    if (
+      !cancelledAtJournal &&
+      value !== null &&
+      typeof value === 'object' &&
+      Array.isArray(value.sent)
+    ) {
+      // The cancel request arrives while the worker writes the sent journal record, after the
+      // gate's first cancel read and before its operation-start record (review round 1, R1).
+      cancelledAtJournal = true;
+      scenario.database.cancel(executionId);
+    }
+    return await write(path, value, maximum);
+  };
+  assert.deepEqual(await frameStep(scenario, executionId, 'updateApiData'), {
+    outcome: 'cancelled',
+    successCount: 0,
+    failureCount: 1,
+  });
+  assert.equal(cancelledAtJournal, true, 'the journal write ran');
+  assert.equal(sent, 0, 'no category request reached the Google writer');
+  const file = await frameResultFile(scenario, executionId, 'updateApiData');
   assert.deepEqual(file.failure, [
     {
       [schemaId]: {

@@ -16,6 +16,10 @@ import {
   GoogleUserWriter,
   ValueSendRefused,
 } from '@campus/google-connection';
+import {
+  fakeGoogle,
+  testClock,
+} from '../../libs/google-connection/src/lib/batch-fake.mjs';
 import { JobStepFrame } from './job-steps.ts';
 import {
   READ_BACK_DELAY_SECONDS,
@@ -358,6 +362,32 @@ function frameDatabase(options) {
           outcome: 'running',
           cancelRequested,
           publication: { revision: writes },
+        };
+      }
+      case 'begin_job_execution_send': {
+        const execution = executionOf(values[0], values[1]);
+        const step = stepOf(execution, values[2]);
+        if (!step || step.status !== 'running') throw refuse();
+        const entry = batchOf(execution, values[2], values[3]);
+        if (!entry) throw refuse();
+        const cancelRequested = execution.cancelRequested;
+        if (['succeeded', 'failed', 'cancelled'].includes(entry.status))
+          return {
+            outcome: 'done',
+            successCount: entry.successCount,
+            failureCount: entry.failureCount,
+            cancelRequested,
+          };
+        if (entry.status !== 'running' || entry.attempt !== values[4])
+          return { outcome: 'stale', cancelRequested };
+        if (cancelRequested)
+          return { outcome: 'cancelled', cancelRequested: true };
+        entry.sendStartedAt ??= stamp.toISOString();
+        entry.sendCount = (entry.sendCount ?? 0) + 1;
+        return {
+          outcome: 'started',
+          cancelRequested: false,
+          sendCount: entry.sendCount,
         };
       }
       case 'release_job_execution_batch': {
@@ -710,6 +740,35 @@ const frameResultFile = (scenario, executionId, step, batch = 0) =>
     1_000_000,
   );
 
+/** The production user writer over the fake Google transport and a virtual clock. */
+function productionUserWriter(google, clock) {
+  class FakeTransportBatch extends GoogleBatchService {
+    constructor() {
+      super({ sleep: clock.sleep, now: clock.now, random: clock.random });
+    }
+    async execute(call) {
+      return await super.execute({ ...call, getClient: google.getClient });
+    }
+  }
+  return new GoogleUserWriter({ batch: new FakeTransportBatch() });
+}
+
+/** One Google user resource for the value write answer of user `userId`. */
+const userResourceOf = (userId) => ({
+  id: userId,
+  primaryEmail: `${userId}@example.org`,
+  orgUnitPath: '/',
+  customSchemas: { StudentInfo: { Homeroom: 'B12' } },
+});
+
+const googleFailure = (status, reason) => ({
+  error: {
+    code: status,
+    message: reason,
+    errors: [{ domain: 'global', reason, message: reason }],
+  },
+});
+
 /* TESTS */
 
 test('real frame: a value write completes through updateApiData, verifyApiData, and updateEntityCache', async () => {
@@ -837,6 +896,214 @@ test('cancel before send: a value write cancelled before its envelope sends noth
     },
   ]);
   assert.equal(file.success.length, 0);
+});
+
+test('R1: a value write cancelled during journal preparation sends no envelope', async () => {
+  const google = fakeGoogle((part) => ({
+    status: 200,
+    body: userResourceOf(part.key),
+  }));
+  const clock = testClock();
+  const writer = productionUserWriter(google, clock);
+  const scenario = await frameScenario({ writer });
+  const executionId = await startFrameRun(scenario);
+  const write = scenario.store.writeJson.bind(scenario.store);
+  let cancelledAtJournal = false;
+  scenario.store.writeJson = async (path, value, maximum) => {
+    if (
+      !cancelledAtJournal &&
+      value !== null &&
+      typeof value === 'object' &&
+      Array.isArray(value.sent)
+    ) {
+      // The cancel request arrives while the worker writes its sent journal record, after the
+      // gate's first cancel read and before its operation-start record (review round 1, R1).
+      cancelledAtJournal = true;
+      scenario.database.cancel(executionId);
+    }
+    return await write(path, value, maximum);
+  };
+  assert.deepEqual(await frameStep(scenario, executionId, 'updateApiData'), {
+    outcome: 'cancelled',
+    successCount: 0,
+    failureCount: 2,
+  });
+  assert.equal(cancelledAtJournal, true, 'the journal write ran');
+  assert.equal(google.sent.length, 0, 'no value envelope left the worker');
+  const file = await frameResultFile(scenario, executionId, 'updateApiData');
+  assert.deepEqual(file.failure, [
+    {
+      u1: {
+        error: 'cancelled',
+        outcome: 'failed',
+        observedAt: stamp.toISOString(),
+      },
+    },
+    {
+      u2: {
+        error: 'cancelled',
+        outcome: 'failed',
+        observedAt: stamp.toISOString(),
+      },
+    },
+  ]);
+});
+
+test('R2: a cancel before a retried sibling envelope keeps settled answers', async () => {
+  const holder = {};
+  const google = fakeGoogle((part) => {
+    if (part.key === 'u1') return { status: 200, body: userResourceOf('u1') };
+    if (part.key === 'u2')
+      return { status: 404, body: googleFailure(404, 'notFound') };
+    if (part.key === 'u3') {
+      // The first envelope answered u1 and u2 and left u3 retryable. The cancel request lands
+      // before the retry envelope leaves the worker.
+      holder.scenario.database.cancel(holder.executionId);
+      return {
+        status: 429,
+        headers: { 'retry-after': '1' },
+        body: googleFailure(429, 'rateLimitExceeded'),
+      };
+    }
+    throw new Error(`unexpected user ${part.key}`);
+  });
+  const clock = testClock();
+  const writer = productionUserWriter(google, clock);
+  const scenario = await frameScenario({
+    writer,
+    items: [item('u1'), item('u2'), item('u3')],
+    options: optionsOf({ rowCount: 3 }),
+  });
+  holder.scenario = scenario;
+  const executionId = await startFrameRun(scenario);
+  holder.executionId = executionId;
+  assert.deepEqual(await frameStep(scenario, executionId, 'updateApiData'), {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 2,
+  });
+  assert.equal(google.sent.length, 1, 'the retry envelope did not leave');
+  const file = await frameResultFile(scenario, executionId, 'updateApiData');
+  assert.equal(file.success.length, 1);
+  assert.equal(file.success[0].u1.outcome, 'succeeded');
+  const failures = new Map(
+    file.failure.map((entry) => [
+      Object.keys(entry)[0],
+      entry[Object.keys(entry)[0]],
+    ]),
+  );
+  assert.equal(failures.get('u2').error, 'not-found');
+  assert.equal(failures.get('u3').error, 'unknown');
+  const journal = [];
+  for (let round = 2; round <= 4; round += 1) {
+    if (
+      await scenario.store.exists(
+        batchResultsRoundPath(
+          scenario.jobId,
+          executionId,
+          'updateApiData',
+          0,
+          round,
+        ),
+      )
+    ) {
+      journal.push(
+        await scenario.store.readJson(
+          batchResultsRoundPath(
+            scenario.jobId,
+            executionId,
+            'updateApiData',
+            0,
+            round,
+          ),
+          1_000_000,
+        ),
+      );
+    }
+  }
+  assert.deepEqual(journal[0], { round: 0, sent: ['u1', 'u2', 'u3'] });
+  const answers = new Map(
+    journal
+      .filter((record) => record.answer !== undefined)
+      .map((record) => [record.answer.deviceId, record.answer.value]),
+  );
+  assert.equal(answers.get('u1').outcome, 'succeeded');
+  assert.equal(answers.get('u2').error, 'not-found');
+  assert.equal(answers.get('u3'), undefined);
+});
+
+test('R2: a later gate read fault keeps journaled answers across the retry', async () => {
+  const google = fakeGoogle((part) => {
+    if (part.key === 'u1') return { status: 200, body: userResourceOf('u1') };
+    if (part.key === 'u2')
+      return { status: 404, body: googleFailure(404, 'notFound') };
+    return {
+      status: 429,
+      headers: { 'retry-after': '1' },
+      body: googleFailure(429, 'rateLimitExceeded'),
+    };
+  });
+  const clock = testClock();
+  const writer = productionUserWriter(google, clock);
+  const scenario = await frameScenario({
+    writer,
+    items: [item('u1'), item('u2'), item('u3')],
+    options: optionsOf({ rowCount: 3 }),
+  });
+  const executionId = await startFrameRun(scenario);
+  const originalQuery = scenario.database.query.bind(scenario.database);
+  let admissions = 0;
+  scenario.database.query = async (text, values) => {
+    if (text.includes('cc.begin_job_execution_send')) {
+      admissions += 1;
+      if (admissions === 2) throw new Error('database-unavailable');
+    }
+    return await originalQuery(text, values);
+  };
+  await assert.rejects(
+    frameStep(scenario, executionId, 'updateApiData'),
+    /job-step-unavailable/,
+  );
+  assert.equal(admissions, 2, 'the later gate read failed');
+  assert.equal(google.sent.length, 1);
+  // The answers that settled before the gate read fault are on disk.
+  const answers = new Map();
+  for (let round = 3; round <= 4; round += 1) {
+    const path = batchResultsRoundPath(
+      scenario.jobId,
+      executionId,
+      'updateApiData',
+      0,
+      round,
+    );
+    assert.equal(await scenario.store.exists(path), true);
+    const record = await scenario.store.readJson(path, 1_000_000);
+    answers.set(record.answer.deviceId, [
+      record.answer.value.outcome,
+      record.answer.value.error ?? null,
+    ]);
+  }
+  assert.deepEqual([...answers.keys()].sort(), ['u1', 'u2']);
+  assert.deepEqual(answers.get('u1'), ['succeeded', null]);
+  assert.deepEqual(answers.get('u2'), ['failed', 'not-found']);
+  // The retry reads the journal and sends no envelope.
+  assert.deepEqual(await frameStep(scenario, executionId, 'updateApiData'), {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 2,
+  });
+  assert.equal(google.sent.length, 1, 'the retry sent nothing');
+  const file = await frameResultFile(scenario, executionId, 'updateApiData');
+  assert.equal(file.success.length, 1);
+  assert.equal(file.success[0].u1.outcome, 'succeeded');
+  const failures = new Map(
+    file.failure.map((entry) => [
+      Object.keys(entry)[0],
+      entry[Object.keys(entry)[0]],
+    ]),
+  );
+  assert.equal(failures.get('u2').error, 'not-found');
+  assert.equal(failures.get('u3').error, 'unknown');
 });
 
 test('real frame: rounds follow options.roundSize and each round reads the connection first', async () => {
