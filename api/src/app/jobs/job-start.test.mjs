@@ -184,6 +184,8 @@ test('the production registry holds the sync, export, value, directory sync, and
       ['deviceUpdate', 'job_execution'],
       ['deviceStatus', 'job_execution'],
       ['deviceCommand', 'job_execution_poll'],
+      ['deviceChangeReport', 'job_execution'],
+      ['userChangeReport', 'job_execution'],
       ['deviceFullSync', 'job_execution'],
       ['userFullSync', 'job_execution'],
     ],
@@ -226,9 +228,10 @@ test('the registry is a list that one family module extends', async () => {
   assert.equal(registry.JOB_WORKFLOWS.size, before);
 });
 
-test('G17: the entity refresh and the Access follow-up call JobStart.start', async () => {
+test('G17: the entity refresh, the Access follow-up, and the report start call JobStart.start', async () => {
   // Slice 7a makes the sync-by-ID path live, and slice 7b adds the Access follow-up that starts
-  // one job of each full sync type. Every other holder names the class for injection only. The
+  // one job of each full sync type. Audit card 14 starts the two report types through the launch
+  // of the audit report service. Every other holder names the class for injection only. The
   // device write confirmation runs `create` inside its own transaction and `launch` after the
   // commit (slice 6a), so it does not call the start composition.
   const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -263,7 +266,8 @@ test('G17: the entity refresh and the Access follow-up call JobStart.start', asy
       relative.endsWith('jobs/directory-sync.ts') ||
       relative.endsWith('devices/devices.service.ts') ||
       relative.endsWith('devices/device-imports.ts') ||
-      relative.endsWith('users/users.service.ts');
+      relative.endsWith('users/users.service.ts') ||
+      relative.endsWith('audit/audit-reports.ts');
     assert.equal(
       /new JobStart|JobStart\.start|\.start\(/.test(source) &&
         !isModule &&
@@ -276,6 +280,8 @@ test('G17: the entity refresh and the Access follow-up call JobStart.start', asy
   }
   assert.deepEqual(callers.sort(), [
     'app/access/access.module.ts',
+    'app/audit/audit-reports.ts',
+    'app/audit/audit.module.ts',
     'app/devices/device-exports.service.ts',
     'app/devices/device-exports.ts',
     'app/devices/device-import-execute.service.ts',

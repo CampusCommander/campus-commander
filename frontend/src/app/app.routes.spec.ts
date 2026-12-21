@@ -197,3 +197,30 @@ it('sends a person without platform-users:read from each access page to the acco
     expect(result instanceof UrlTree ? result.toString() : '').toBe('/account');
   }
 });
+
+it('declares the Audit records page after Access assignments with its title', () => {
+  const paths = shellPaths();
+  expect(paths).toContain('audit-records');
+  expect(paths.indexOf('audit-records')).toBeGreaterThan(
+    paths.indexOf('access/assignments'),
+  );
+  const route = shellRoute('audit-records');
+  expect(route?.title).toBe('Audit records · Campus Commander');
+  expect(route?.canActivate).toHaveLength(1);
+});
+
+it('allows Audit records with audit:read at platform scope', () => {
+  expect(guardResult(['audit:read'], 'audit-records')).toBe(true);
+});
+
+it('sends a person without audit:read from Audit records to the account page', () => {
+  for (const grants of [
+    ['jobs:read'],
+    ['security-events:read'],
+    ['audit:write'],
+  ]) {
+    const result = guardResult(grants, 'audit-records');
+    expect(result).toBeInstanceOf(UrlTree);
+    expect(result instanceof UrlTree ? result.toString() : '').toBe('/account');
+  }
+});
