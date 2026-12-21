@@ -321,6 +321,24 @@ test('application routes require Phase 3 and exact methods and paths', async () 
       ['GET', '/access/roles', 'frontend'],
       ['GET', '/access/collections', 'frontend'],
       ['GET', '/access/assignments', 'frontend'],
+      // Audit cards 11, 12, 14, and 15: the Audit page, its reads, the report start, the report
+      // file, and the RPT jobs reach the edge at phase 3.
+      ['GET', '/audit-records', 'frontend'],
+      ['GET', '/api/audit/records', 'api'],
+      [
+        'GET',
+        '/api/audit/records?source=jobs&entityType=device&entityId=synthetic-device-1&limit=50',
+        'api',
+      ],
+      ['GET', '/api/audit/people?query=&limit=20', 'api'],
+      ['POST', '/api/audit/reports', 'api'],
+      ['GET', '/api/audit/reports/RPT-001/file', 'api'],
+      ['GET', '/api/audit/reports/RPT-001/file?execution=2', 'api'],
+      ['GET', '/api/jobs/RPT-001', 'api'],
+      ['GET', '/api/jobs/RPT-001/executions', 'api'],
+      ['GET', '/api/jobs/RPT-001/operations', 'api'],
+      ['POST', '/api/jobs/RPT-001/cancel', 'api'],
+      ['GET', '/jobs/RPT-001', 'frontend'],
     ];
     for (const [method, path, expected] of routes) {
       const response = await fetch(`${origin(edge)}${path}`, { method });
@@ -334,6 +352,10 @@ test('application routes require Phase 3 and exact methods and paths', async () 
       '/api/job-schedules/SCH-001',
       '/api/jobs/UPD-001/executions',
       '/api/jobs/UPD-001/targets',
+      '/audit-records',
+      '/api/audit/records',
+      '/api/audit/people',
+      '/api/audit/reports/RPT-001/file',
     ]) {
       const response = await fetch(`${origin(edge)}${path}`, {
         method: 'HEAD',
@@ -535,6 +557,34 @@ test('application routes require Phase 3 and exact methods and paths', async () 
       ['GET', '/api/access', 404],
       ['GET', '/api/access/private', 404],
       ['POST', '/api/access/org-units/refresh/extra', 404],
+      // The Audit page, the two reads, and the report file are reads, and the report start is
+      // one POST.
+      ['POST', '/audit-records', 405],
+      ['POST', '/api/audit/records', 405],
+      ['POST', '/api/audit/people', 405],
+      ['GET', '/api/audit/reports', 405],
+      ['HEAD', '/api/audit/reports', 405],
+      ['PUT', '/api/audit/reports', 405],
+      ['DELETE', '/api/audit/records', 405],
+      ['POST', '/api/audit/reports/RPT-001/file', 405],
+      ['GET', '/api/jobs/RPT-001/cancel', 405],
+      // The audit rules admit exact paths, the report file names an RPT display ID alone, and
+      // an RPT job keeps the job ID form of three or more digits.
+      ['GET', '/audit-records/extra', 404],
+      ['GET', '/audit-records/RPT-001', 404],
+      ['GET', '/audit', 404],
+      ['GET', '/api/audit', 404],
+      ['GET', '/api/audit/other', 404],
+      ['GET', '/api/audit/records/extra', 404],
+      ['GET', '/api/audit/people/extra', 404],
+      ['GET', '/api/audit/reports/RPT-001', 404],
+      ['GET', '/api/audit/reports/RPT-001/file/extra', 404],
+      ['POST', '/api/audit/reports/extra', 404],
+      ['GET', '/api/audit/reports/EXP-001/file', 404],
+      ['GET', '/api/audit/reports/RPT-01/file', 404],
+      ['GET', '/api/audit/reports/rpt-001/file', 404],
+      ['GET', '/api/jobs/RPT-01', 404],
+      ['GET', '/jobs/RPT-001/receipt', 404],
     ]) {
       assert.equal(
         (await fetch(`${origin(edge)}${path}`, { method })).status,
@@ -557,6 +607,21 @@ test('application routes require Phase 3 and exact methods and paths', async () 
       ).status,
       413,
     );
+    // The report start keeps the default 4,096-byte cap.
+    for (const [size, status] of [
+      [4096, 200],
+      [4097, 413],
+    ])
+      assert.equal(
+        (
+          await fetch(`${origin(edge)}/api/audit/reports`, {
+            method: 'POST',
+            body: 'x'.repeat(size),
+          })
+        ).status,
+        status,
+        `audit reports ${size} bytes`,
+      );
     // Device selection and query bodies carry ID batches, group routes, and set filters.
     for (const [size, status] of [
       [65536, 200],
@@ -1064,7 +1129,7 @@ test(
   },
 );
 
-test('the two file routes pass the attachment header and every other route drops it', async () => {
+test('the three file routes pass the attachment header and every other route drops it', async () => {
   const listen = (server) =>
     new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const origin = (server) => `http://127.0.0.1:${server.address().port}`;
@@ -1100,6 +1165,7 @@ test('the two file routes pass the attachment header and every other route drops
     for (const path of [
       '/api/devices/exports/EXP-001/file',
       '/api/devices/imports/IMP-001/rejected',
+      '/api/audit/reports/RPT-001/file',
     ]) {
       const response = await fetch(`${origin(edge)}${path}`);
       assert.equal(response.status, 200, path);
@@ -1117,6 +1183,10 @@ test('the two file routes pass the attachment header and every other route drops
       ['POST', '/api/devices/imports/IMP-001/cancel'],
       ['GET', '/api/devices/synthetic-device-1'],
       ['GET', '/devices'],
+      ['GET', '/api/audit/records'],
+      ['GET', '/api/audit/people'],
+      ['POST', '/api/audit/reports'],
+      ['GET', '/api/jobs/RPT-001'],
     ]) {
       const response = await fetch(`${origin(edge)}${path}`, { method });
       assert.equal(response.status, 200, `${method} ${path}`);
