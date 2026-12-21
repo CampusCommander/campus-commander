@@ -172,6 +172,16 @@
       <mat-icon fontSet="material-symbols-outlined">assignment_ind</mat-icon
       ><span class="nav-label">Access assignments</span>
     </a>
+    } @if (auditReadable()) {
+    <a
+      routerLink="/audit-records"
+      routerLinkActive="active"
+      ariaCurrentWhenActive="page"
+      aria-label="Audit records"
+    >
+      <mat-icon fontSet="material-symbols-outlined">policy</mat-icon
+      ><span class="nav-label">Audit records</span>
+    </a>
     }
   </nav>
   <header>
@@ -188,6 +198,7 @@
       router.url.startsWith('/access/roles') ? 'Roles' :
       router.url.startsWith('/access/collections') ? 'OrgUnit collections' :
       router.url.startsWith('/access/assignments') ? 'Access assignments' :
+      router.url.startsWith('/audit-records') ? 'Audit records' :
       router.url.startsWith('/diagnostics') ? 'Diagnostics' : 'Your account'
       }}</span
     >

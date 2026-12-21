@@ -1,5 +1,18 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+// The production Nest classes read decorator metadata. The API build emits it; this target
+// transpiles the sources with esbuild, which does not, so the harness supplies the tokens itself.
+import 'reflect-metadata';
+import * as contracts from '@campus/application-contracts';
+import {
+  createJobFileStore,
+  jobConfigPath,
+  reportPath,
+} from '@campus/job-files';
 
 /**
  * Audit card 12: the change report job types, the shared RPT prefix, and the two gated reads
@@ -8,7 +21,14 @@ import { randomUUID } from 'node:crypto';
  * The checks cover the two type rows, the shared RPT sequence, the audit:read start permission at
  * create and at begin, the index refusal of a report execution, the entity history read, the
  * report execution read, and the function ACLs.
+ *
+ * Audit card 14 adds the HTTP route checks of `POST /api/audit/reports` and
+ * `GET /api/audit/reports/:displayId/file` through the production Nest controller, guard, job
+ * start, and exception filter.
  */
+const workspace = resolve(import.meta.dirname, '../..');
+const load = (path) => import(pathToFileURL(resolve(workspace, path)).href);
+
 export async function qualifyChangeReportJobs({ runtime, migrator }) {
   const results = [];
   const failures = [];
@@ -726,6 +746,536 @@ export async function qualifyChangeReportJobs({ runtime, migrator }) {
       }
     },
   );
+
+  // Audit card 14: the report start and download routes through the production Nest controller,
+  // AuthGuard, JobStart, and exception filter. The job file store sits in a temporary directory
+  // outside the worktree and is removed when the checks end.
+  let reportApp = null;
+  let reportSession = null;
+
+  /**
+   * The production report and jobs controllers in one real Nest application. The esbuild target
+   * does not emit decorator metadata, so the harness supplies the constructor tokens.
+   * Authentication is a synthetic session per request.
+   */
+  const startReportRoutes = async () => {
+    if (reportApp) return reportApp;
+    const common = (await import('@nestjs/common')).default;
+    const core = (await import('@nestjs/core')).default;
+    const [
+      { AuditReportsController },
+      { AuditReportsService },
+      { JobsController },
+      { JobsService },
+      { JobRouteSwitch },
+      { JobStart },
+      { AuthGuard },
+      { AuthService },
+      { ApplicationExceptionFilter, securityHeaders },
+    ] = await Promise.all([
+      load('api/src/app/audit/audit-reports.controller.ts'),
+      load('api/src/app/audit/audit-reports.ts'),
+      load('api/src/app/jobs/jobs.controller.ts'),
+      load('api/src/app/jobs/jobs.service.ts'),
+      load('api/src/app/jobs/job-route-switch.ts'),
+      load('api/src/app/jobs/job-start.ts'),
+      load('api/src/app/auth/auth.guard.ts'),
+      load('api/src/app/auth/auth.service.ts'),
+      load('api/src/app/security.ts'),
+    ]);
+    const temp = await mkdtemp(join(tmpdir(), 'cc-c14-routes-'));
+    try {
+      const database = {
+        connection: { query: (text, values) => runtime.query(text, values) },
+      };
+      const store = (location) => createJobFileStore({ location });
+      const launch = new JobStart({
+        database,
+        orchestration: {
+          startJobExecution: async () => `kestra-${randomUUID()}`,
+        },
+        location: temp,
+        installerBatchConcurrency: null,
+      });
+      const reports = new AuditReportsService({
+        database,
+        launch,
+        location: temp,
+        store,
+      });
+      const jobs = new JobsService(database, { location: temp, store });
+      const routes = new JobRouteSwitch({
+        jobs,
+        reads: {
+          activity: async () => {
+            throw new Error('The activity route is not used by this check.');
+          },
+        },
+      });
+      class ConfigurationServiceToken {}
+      Reflect.defineMetadata(
+        'design:paramtypes',
+        [AuditReportsService],
+        AuditReportsController,
+      );
+      Reflect.defineMetadata(
+        'design:paramtypes',
+        [JobsService, AuthService, JobRouteSwitch],
+        JobsController,
+      );
+      Reflect.defineMetadata(
+        'design:paramtypes',
+        [AuthService, core.Reflector, ConfigurationServiceToken],
+        AuthGuard,
+      );
+      class ReportRoutesModule {}
+      common.Module({
+        controllers: [AuditReportsController, JobsController],
+        providers: [
+          { provide: AuditReportsService, useValue: reports },
+          { provide: JobsService, useValue: jobs },
+          { provide: JobRouteSwitch, useValue: routes },
+          {
+            provide: AuthService,
+            useValue: {
+              authenticate: async () => reportSession,
+              recordDeniedRequest: async () => undefined,
+            },
+          },
+          {
+            provide: ConfigurationServiceToken,
+            useValue: { auth: { publicOrigin: 'http://127.0.0.1' } },
+          },
+          { provide: core.Reflector, useValue: new core.Reflector() },
+        ],
+      })(ReportRoutesModule);
+      const app = await core.NestFactory.create(ReportRoutesModule, {
+        logger: false,
+      });
+      app.use(securityHeaders);
+      app.useGlobalFilters(
+        new ApplicationExceptionFilter({
+          error: () => undefined,
+          warn: () => undefined,
+        }),
+      );
+      await app.listen(0, '127.0.0.1');
+      const { port } = app.getHttpServer().address();
+      const base = `http://127.0.0.1:${port}`;
+      const sessionFor = (actorId) => ({
+        identity: {
+          id: actorId,
+          displayName: 'Change report route tester',
+          permissions: ['identity:read'],
+          permissionVersion: 1,
+          grants: [],
+          assetCoverage: [],
+          preferences: { theme: 'system', navigationCollapsed: false },
+        },
+        expiresAt: new Date(Date.now() + 3600000).toISOString(),
+        csrfToken: 'a'.repeat(64),
+      });
+      reportApp = {
+        location: temp,
+        request: async (method, path, actorId, body) => {
+          reportSession = sessionFor(actorId);
+          const headers = {};
+          let payload;
+          if (method === 'POST') {
+            headers.origin = 'http://127.0.0.1';
+            headers['x-csrf-token'] = reportSession.csrfToken;
+            headers['content-type'] = 'application/json';
+            payload = JSON.stringify(body);
+          }
+          const response = await fetch(`${base}${path}`, {
+            method,
+            headers,
+            body: payload,
+          });
+          const bytes = Buffer.from(await response.arrayBuffer());
+          let json = null;
+          try {
+            json = JSON.parse(bytes.toString('utf8'));
+          } catch {
+            json = null;
+          }
+          return {
+            status: response.status,
+            body: json,
+            bytes,
+            headers: response.headers,
+          };
+        },
+        close: async () => {
+          await app.close();
+          await rm(temp, { recursive: true, force: true });
+        },
+      };
+      return reportApp;
+    } catch (error) {
+      await rm(temp, { recursive: true, force: true }).catch(() => undefined);
+      throw error;
+    }
+  };
+
+  const countReportJobs = async () =>
+    Number(
+      (
+        await adminRow(
+          "SELECT count(*)::int AS total FROM cc.jobs WHERE customer_id=$1 AND kind='change-report'",
+          [customer],
+        )
+      ).total,
+    );
+
+  try {
+    await check(
+      'the report start route answers 403 without audit:read and creates no job',
+      async () => {
+        const routes = await startReportRoutes();
+        const before = await countReportJobs();
+        const answer = await routes.request(
+          'POST',
+          '/api/audit/reports',
+          plainCaller,
+          { entityType: 'device', entityId: `cr-refused-${tag}` },
+        );
+        assert.equal(answer.status, 403, JSON.stringify(answer.body));
+        assert.deepEqual(answer.body, { reason: 'forbidden' });
+        assert.equal(await countReportJobs(), before);
+      },
+    );
+
+    await check(
+      'the report start route creates an RPT job that GET /api/jobs lists with the report action',
+      async () => {
+        const routes = await startReportRoutes();
+        const deviceId = `cr-route-device-${tag}`;
+        const times = [0, 1].map((step) =>
+          clockAt(43, `11:0${step}:00.000000`),
+        );
+        const sourceJobs = await Promise.all([
+          makeJob({
+            type: 'deviceUpdate',
+            requestedBy: fixtureOwner,
+            action: 'annotated-location',
+          }),
+          makeJob({
+            type: 'deviceUpdate',
+            requestedBy: fixtureOwner,
+            action: 'annotated-location',
+          }),
+        ]);
+        for (const [index, at] of times.entries()) {
+          const source = sourceJobs[index];
+          const executionId = await makeExecution(source.job_id, {
+            at,
+            number: 1,
+            status: 'completed',
+            runSubject: fixtureOwner,
+          });
+          await addIndexRow(executionId, source.job_id, {
+            entityId: deviceId,
+            itemKey: deviceId,
+            outcome: 'succeeded',
+            recordedAt: at,
+            actorId: fixtureOwner,
+          });
+        }
+        const answer = await routes.request(
+          'POST',
+          '/api/audit/reports',
+          auditor,
+          { entityType: 'device', entityId: deviceId },
+        );
+        assert.equal(answer.status, 201, JSON.stringify(answer.body));
+        const receipt = contracts.auditReportReceiptSchema.parse(answer.body);
+        assert.match(receipt.displayId, /^RPT-\d{3,}$/);
+        const stored = await adminRow(
+          `SELECT display_id,kind,type,action,target_count,workflow
+             FROM cc.jobs WHERE job_id=$1`,
+          [receipt.jobId],
+        );
+        assert.deepEqual(stored, {
+          display_id: receipt.displayId,
+          kind: 'change-report',
+          type: 'deviceChangeReport',
+          action: null,
+          target_count: 2,
+          workflow: 'job_execution',
+        });
+        const page = await routes.request(
+          'GET',
+          '/api/jobs?limit=100',
+          auditor,
+        );
+        assert.equal(page.status, 200, JSON.stringify(page.body));
+        const listed = contracts.jobListSchema.parse(page.body);
+        const row = listed.jobs.find((job) => job.jobId === receipt.jobId);
+        assert.ok(row, 'the report job is on the Jobs page');
+        assert.equal(row.displayId, receipt.displayId);
+        assert.equal(row.action, 'report-changes');
+        assert.notEqual(row.action, 'update-device-annotations');
+        assert.equal(row.entityType, 'device');
+      },
+    );
+
+    await check(
+      'the report jobConfig holds one item per index row of the device in row order',
+      async () => {
+        const routes = await startReportRoutes();
+        const deviceId = `cr-config-device-${tag}`;
+        const source = await makeJob({
+          type: 'deviceUpdate',
+          requestedBy: fixtureOwner,
+          action: 'annotated-location',
+        });
+        const times = [
+          clockAt(44, '12:00:00.000000'),
+          clockAt(44, '12:01:00.000000'),
+          clockAt(44, '12:02:00.000000'),
+        ];
+        const rows = [
+          { at: times[0], outcome: 'failed', batch: 2, actorId: null },
+          {
+            at: times[1],
+            outcome: 'succeeded',
+            batch: null,
+            actorId: fixtureOwner,
+          },
+          {
+            at: times[2],
+            outcome: 'succeeded',
+            batch: 0,
+            actorId: fixtureOwner,
+          },
+        ];
+        const executionIds = [];
+        for (const [index, row] of rows.entries()) {
+          const executionId = await makeExecution(source.job_id, {
+            at: row.at,
+            number: index + 1,
+            status: 'completed',
+            runSubject: fixtureOwner,
+          });
+          executionIds.push(executionId);
+          await addIndexRow(executionId, source.job_id, {
+            entityId: deviceId,
+            itemKey: deviceId,
+            outcome: row.outcome,
+            batch: row.batch,
+            recordedAt: row.at,
+            actorId: row.actorId,
+          });
+        }
+        const answer = await routes.request(
+          'POST',
+          '/api/audit/reports',
+          auditor,
+          { entityType: 'device', entityId: deviceId },
+        );
+        assert.equal(answer.status, 201, JSON.stringify(answer.body));
+        const receipt = contracts.auditReportReceiptSchema.parse(answer.body);
+        const stored = await adminRow(
+          'SELECT target_count FROM cc.jobs WHERE job_id=$1',
+          [receipt.jobId],
+        );
+        assert.equal(stored.target_count, 3);
+        const store = await createJobFileStore({ location: routes.location });
+        const config = await store.readJson(
+          jobConfigPath(receipt.jobId),
+          64 * 1024 * 1024,
+        );
+        assert.equal(config.type, 'deviceChangeReport');
+        // Newest recorded time first, as cc.read_entity_history orders the rows.
+        const ordered = [
+          { index: 2, row: rows[2] },
+          { index: 1, row: rows[1] },
+          { index: 0, row: rows[0] },
+        ];
+        const expected = ordered.map(({ index, row }, ordinal) => ({
+          [String(ordinal)]: {
+            jobId: source.job_id,
+            executionId: executionIds[index],
+            displayId: source.display_id,
+            type: 'deviceUpdate',
+            itemKey: deviceId,
+            batch: row.batch,
+            outcome: row.outcome,
+            recordedAt: row.at,
+            begunAt: row.at,
+            actorId: row.actorId,
+          },
+        }));
+        assert.deepEqual(
+          config.data[contracts.AUDIT_REPORT_DATA_KEYS.deviceChangeReport],
+          expected,
+        );
+        const items =
+          config.data[contracts.AUDIT_REPORT_DATA_KEYS.deviceChangeReport];
+        assert.equal(items.length, rows.length);
+        for (const item of items) {
+          assert.equal(
+            contracts.auditReportItemSchema.safeParse(Object.values(item)[0])
+              .success,
+            true,
+          );
+        }
+        assert.equal(
+          contracts.auditReportJobItemsSchema.safeParse(items).success,
+          true,
+        );
+      },
+    );
+
+    await check(
+      'the report start route creates no job for an entity with no history',
+      async () => {
+        const routes = await startReportRoutes();
+        const before = await countReportJobs();
+        const answer = await routes.request(
+          'POST',
+          '/api/audit/reports',
+          auditor,
+          { entityType: 'user', entityId: `cr-no-history-${tag}` },
+        );
+        assert.equal(answer.status, 409, JSON.stringify(answer.body));
+        assert.deepEqual(answer.body, { reason: 'no-history' });
+        assert.equal(await countReportJobs(), before);
+      },
+    );
+
+    await check(
+      'the report file route answers 403 without audit:read, 404 for an export job, and 200 with the report bytes',
+      async () => {
+        const routes = await startReportRoutes();
+        const deviceId = `cr-file-device-${tag}`;
+        const source = await makeJob({
+          type: 'deviceUpdate',
+          requestedBy: fixtureOwner,
+          action: 'annotated-location',
+        });
+        const historyAt = clockAt(45, '13:00:00.000000');
+        const historyExecution = await makeExecution(source.job_id, {
+          at: historyAt,
+          runSubject: fixtureOwner,
+        });
+        await addIndexRow(historyExecution, source.job_id, {
+          entityId: deviceId,
+          itemKey: deviceId,
+          recordedAt: historyAt,
+        });
+        const created = await routes.request(
+          'POST',
+          '/api/audit/reports',
+          auditor,
+          { entityType: 'device', entityId: deviceId },
+        );
+        assert.equal(created.status, 201, JSON.stringify(created.body));
+        const receipt = contracts.auditReportReceiptSchema.parse(created.body);
+        const executionId = await makeExecution(receipt.jobId, {
+          at: clockAt(45, '13:05:00.000000'),
+          number: 1,
+          status: 'completed',
+          success: 1,
+          failure: 0,
+          runSubject: auditor,
+        });
+        const bytes = Buffer.from(
+          '{"rows":[{"displayId":"UPD-001"}]}\n',
+          'utf8',
+        );
+        const store = await createJobFileStore({ location: routes.location });
+        await store.write(
+          reportPath(receipt.jobId, executionId),
+          bytes,
+          1024 * 1024,
+        );
+
+        const denied = await routes.request(
+          'GET',
+          `/api/audit/reports/${receipt.displayId}/file`,
+          plainCaller,
+        );
+        assert.equal(denied.status, 403, JSON.stringify(denied.body));
+        assert.deepEqual(denied.body, { reason: 'forbidden' });
+
+        const file = await routes.request(
+          'GET',
+          `/api/audit/reports/${receipt.displayId}/file`,
+          auditor,
+        );
+        assert.equal(file.status, 200, file.bytes.toString('utf8'));
+        assert.equal(
+          file.headers.get('content-type'),
+          'application/json; charset=utf-8',
+        );
+        assert.equal(
+          file.headers.get('content-disposition'),
+          `attachment; filename="change-report-${receipt.displayId}.json"`,
+        );
+        assert.equal(file.headers.get('content-length'), String(bytes.length));
+        assert.deepEqual(file.bytes, bytes);
+
+        // An earlier execution serves its own file through the optional execution query.
+        await makeExecution(receipt.jobId, {
+          at: clockAt(45, '13:15:00.000000'),
+          number: 2,
+          status: 'failed',
+          success: 0,
+          failure: 1,
+          runSubject: auditor,
+        });
+        const earlier = await routes.request(
+          'GET',
+          `/api/audit/reports/${receipt.displayId}/file?execution=1`,
+          auditor,
+        );
+        assert.equal(earlier.status, 200, earlier.bytes.toString('utf8'));
+        assert.deepEqual(earlier.bytes, bytes);
+
+        // The latest execution holds no report file yet.
+        const missingFile = await routes.request(
+          'GET',
+          `/api/audit/reports/${receipt.displayId}/file`,
+          auditor,
+        );
+        assert.equal(missingFile.status, 404, JSON.stringify(missingFile.body));
+        assert.deepEqual(missingFile.body, { reason: 'report-not-found' });
+
+        const badQuery = await routes.request(
+          'GET',
+          `/api/audit/reports/${receipt.displayId}/file?execution=zero`,
+          auditor,
+        );
+        assert.equal(badQuery.status, 400, JSON.stringify(badQuery.body));
+        assert.deepEqual(badQuery.body, { reason: 'invalid-report' });
+
+        const exportJob = await makeJob({
+          type: 'deviceExport',
+          requestedBy: fixtureOwner,
+          action: 'export-devices',
+        });
+        const foreign = await routes.request(
+          'GET',
+          `/api/audit/reports/${exportJob.display_id}/file`,
+          auditor,
+        );
+        assert.equal(foreign.status, 404, JSON.stringify(foreign.body));
+        assert.deepEqual(foreign.body, { reason: 'job-not-found' });
+
+        const missingJob = await routes.request(
+          'GET',
+          '/api/audit/reports/RPT-999/file',
+          auditor,
+        );
+        assert.equal(missingJob.status, 404, JSON.stringify(missingJob.body));
+        assert.deepEqual(missingJob.body, { reason: 'job-not-found' });
+      },
+    );
+  } finally {
+    if (reportApp) await reportApp.close().catch(() => undefined);
+  }
 
   if (failures.length > 0)
     throw new Error(`Change report job checks failed: ${failures.join(' | ')}`);

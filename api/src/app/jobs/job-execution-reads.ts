@@ -121,6 +121,9 @@ export const JOB_TYPE_READS: Readonly<Record<string, JobTypeRead>> =
     // Slice 9c: the import apply type runs the steps of `deviceUpdate`, so its read entry is the
     // same single result step.
     deviceImportApply: Object.freeze({ resultStep: 'verifyApiData' }),
+    // Audit card 14: both change report types read their counts from the readEntityChanges step.
+    deviceChangeReport: Object.freeze({ resultStep: 'readEntityChanges' }),
+    userChangeReport: Object.freeze({ resultStep: 'readEntityChanges' }),
   });
 
 /** The five execution statuses that end an execution (design 4.2). */

@@ -190,7 +190,7 @@ const startInput = z.object({
  * `connection-changed` (review round 1, R9), and a type that the production registry does not map
  * answers 409 `job-type-unavailable`. Every other fault is an infrastructure fault.
  */
-function translateCreate(error: unknown): never {
+export function translateCreate(error: unknown): never {
   if (error instanceof HttpException) throw error;
   const parsed = z
     .object({ code: z.string(), detail: z.string().optional() })

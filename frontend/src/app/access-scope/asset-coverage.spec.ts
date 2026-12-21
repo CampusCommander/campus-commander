@@ -28,6 +28,7 @@ function auth(options: {
       },
       csrfToken: 'a'.repeat(64),
     }),
+    can: () => false,
   } as unknown as InstanceType<typeof AuthStore>;
 }
 
