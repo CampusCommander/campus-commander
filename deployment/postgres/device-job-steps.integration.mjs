@@ -974,7 +974,7 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
             id,
             outcome: {
               kind: 'success',
-              page: [observation(id, notes)],
+              page: observation(id, notes),
               pageIndex: 0,
               hasNextPage: false,
             },
