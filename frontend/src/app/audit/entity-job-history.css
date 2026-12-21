@@ -35,6 +35,11 @@
   max-height: 480px;
   overflow: auto;
 }
+/* The small outcome chip of the mockup and the job page. */
+.status-chip.small {
+  min-height: 24px;
+  font-size: 12px;
+}
 /* The four columns of the mockup, with the Jobs grid minimum width and cell metrics (R8). */
 .history-table th:nth-child(1) {
   width: 28%;

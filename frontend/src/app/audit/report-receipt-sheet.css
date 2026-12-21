@@ -3,3 +3,8 @@
 .bulk-sheet.no-stepper .sheet-head {
   border-block-end: 1px solid var(--cc-border);
 }
+
+/* The receipt focus target is a heading. Keep the focus move for screen readers without a ring. */
+.sheet-head h1:focus {
+  outline: none;
+}
