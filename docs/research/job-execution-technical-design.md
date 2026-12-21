@@ -849,7 +849,7 @@ Authorization does not change.
 
 ## 11. Audit hook
 
-The later entity-to-job index reads jobConfig `data` for before values and results.json for applied values, both keyed by entity ID. Audit design comes later. [Current work](../current-work.md#active-workflow-audit-planning) holds the later planning.
+The later entity-to-job index reads jobConfig `data` for before values and results.json for applied values, both keyed by entity ID. The [Audit design](audit-technical-design.md) holds the build, and the owner signed it off on 2026-12-21 ([sign-off](../workflows/audit.md#owner-sign-off--2026-12-21)).
 
 ## 12. Decisions on the specification questions
 
