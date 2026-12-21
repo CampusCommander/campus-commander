@@ -1058,6 +1058,9 @@ export class DevicesStore {
       this.scheduleRecount();
     } else if (event.type === 'job-finished') {
       if (event.failure) this.jobFailure.set(event.failure);
+      // A finished job released its held rows. Read the held rows back so a refresh whose
+      // entity-batch landed while the job still held them clears the stale marker (K26).
+      if (!event.failure) void this.refreshRows('all');
       this.scheduleRecount();
     } else {
       // An older event reports a sync that the current status already passed. It changes nothing.

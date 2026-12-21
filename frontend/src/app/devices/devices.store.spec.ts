@@ -1140,6 +1140,29 @@ it('recounts on a job-finished event with a null failure and keeps the banner ca
   expect(store.jobFailure()).toBe('quota');
 });
 
+it('refetches held rows on a successful job-finished event', async () => {
+  const request = routes({
+    '/api/devices/sync': () => Response.json({ sync: state('ready') }),
+    '/api/devices/by-ids': () =>
+      Response.json({ rows: [rowFor('d1', false), rowFor('d2', false)] }),
+    '/api/devices/freshness': () =>
+      Response.json({ freshness: { stale: 0, refreshing: false } }),
+  });
+  const store = setup(request);
+  store.recountDelay = 0;
+  const opened = streams(store);
+  const { nodes, api } = grid([rowFor('d1', true), rowFor('d2', true)]);
+  store.gridRows.attach(api);
+  await store.init();
+  opened[0].send('job-finished', { type: 'job-finished', failure: null });
+  await vi.waitFor(() =>
+    expect(nodes[0].updateData).toHaveBeenCalledWith(rowFor('d1', false)),
+  );
+  expect(request).toHaveBeenCalledWith('/api/devices/by-ids', {
+    deviceIds: ['d1', 'd2'],
+  });
+});
+
 it('reconciles after a native reconnect: the status read, every held row, and a recount', async () => {
   const request = routes({
     '/api/devices/sync': () => Response.json({ sync: state('ready') }),
