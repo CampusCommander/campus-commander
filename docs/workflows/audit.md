@@ -2,7 +2,7 @@
 
 Status: owner-confirmed on 2026-12-19. The owner chose the answer "Confirm the record as written (defaults included)".
 Source: owner direction of 2026-12-10, 2026-12-11, and 2026-12-19, quoted below.
-Design: missing. See [Design](#design).
+Design: [Audit mockup and notes](../ui/designs/2026-12-19-audit-notes.md), approved by the owner on 2026-12-19.
 Replaces: none.
 
 ## User and outcome
@@ -138,15 +138,14 @@ Additional defaults:
 
 ## Design
 
+The owner approved the Audit mockup on 2026-12-19 (`docs/ui/designs/2026-12-19-audit-notes.md`).
+The approved PNGs are stored beside the notes as `docs/ui/designs/2026-12-19-audit-01-audit-list.png` to `docs/ui/designs/2026-12-19-audit-08-report-job-started.png`.
+The Audit records screen is a flat navigation item named "Audit records", last in the navigation list.
+The app has no Settings group, so UI-11 places the item flat.
+
 UI-11 places the Audit list under Settings (`docs/ui/rules.md:154-168`).
 Gap G23 holds the open questions (`docs/workflow-gaps.md:81`).
 No Figma frame exists for Audit.
-
-These two compositions are missing.
-Each needs an approved mockup before its build:
-
-1. The Audit list.
-2. The entity history section with the report button, on the single entity view.
 
 The job page exists as the link target.
 The owner sign-off of 2026-12-19 covers it ([sign-off entry](../current-work.md#jobs-drive-slice-and-entity-kit-sign-off--2026-12-19)).

@@ -1,0 +1,57 @@
+/* The Audit records table reuses the Jobs grid frame, cells, chips, filter row, and footer.
+   R7: keep the 900 px minimum table width and the Jobs cell metrics. Only the column widths
+   differ, as drawn in the approved mockup, with one extra column while an Entity ID filter
+   applies. */
+.audit-table th:nth-child(1) {
+  width: 18%;
+}
+.audit-table th:nth-child(2) {
+  width: 18%;
+}
+.audit-table th:nth-child(3) {
+  width: 19%;
+}
+.audit-table th:nth-child(4) {
+  width: 12%;
+}
+.audit-table th:nth-child(5) {
+  width: 16%;
+}
+.audit-table th:nth-child(6) {
+  width: 17%;
+}
+.audit-table.with-outcome th:nth-child(1) {
+  width: 15%;
+}
+.audit-table.with-outcome th:nth-child(2) {
+  width: 18%;
+}
+.audit-table.with-outcome th:nth-child(3) {
+  width: 12%;
+}
+.audit-table.with-outcome th:nth-child(4) {
+  width: 12%;
+}
+.audit-table.with-outcome th:nth-child(5) {
+  width: 13%;
+}
+.audit-table.with-outcome th:nth-child(6) {
+  width: 15%;
+}
+.audit-table.with-outcome th:nth-child(7) {
+  width: 15%;
+}
+/* Keeps "Platform action" aligned with the job IDs (the empty eye-link column). */
+.no-details {
+  flex: none;
+  width: 40px;
+  height: 40px;
+}
+/* Outcome chip of the Entity outcome column, as in the job detail chips. */
+.status-chip.small {
+  min-height: 24px;
+  padding-inline: var(--cc-space-sm);
+  gap: var(--cc-space-sm);
+  font-size: 12px;
+  line-height: 16px;
+}

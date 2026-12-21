@@ -25,6 +25,7 @@ import { GoogleHealthStore } from '../google-connection/health.store';
 import { DiagnosticsStore } from '../diagnostics/diagnostics.store';
 import { schoolsReadable } from '../schools/schools.store';
 import { JobActivity } from '../jobs/job-activity';
+import { auditReadable } from '../audit/audit-fields';
 import { jobsActivityReadable, jobsReadable } from '../jobs/jobs.store';
 import { jobSettingsReadable } from '../job-settings/job-settings.store';
 
@@ -46,6 +47,7 @@ export class Shell implements OnInit, OnDestroy {
   protected readonly auth = inject(AuthStore);
   protected readonly schoolsReadable = () => schoolsReadable(this.auth);
   protected readonly jobsReadable = () => jobsReadable(this.auth);
+  protected readonly auditReadable = () => auditReadable(this.auth);
   // The activity menu keeps the Jobs gate: its seen marker writes through cc.job_reader.
   protected readonly jobsActivityReadable = () =>
     jobsActivityReadable(this.auth);
