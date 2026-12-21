@@ -7,7 +7,9 @@ import {
   auditReportFileSchema,
   auditReportItemSchema,
   auditReportJobItemsSchema,
+  auditReportReceiptSchema,
   auditReportRowSchema,
+  auditReportStartRequestSchema,
   auditReportValueSchema,
 } from './audit-reports.ts';
 
@@ -178,4 +180,54 @@ test('the report file holds one row per item', () => {
   );
   assert.equal(auditReportFileSchema.safeParse(rows).success, false);
   assert.equal(auditReportFileSchema.safeParse({ rows: {} }).success, false);
+});
+
+test('the report start request names one device or one user with a bounded entity id', () => {
+  for (const request of [
+    { entityType: 'device', entityId: 'device-001' },
+    { entityType: 'user', entityId: 'u'.repeat(200) },
+  ])
+    assert.deepEqual(auditReportStartRequestSchema.parse(request), request);
+  for (const refused of [
+    {},
+    { entityType: 'device' },
+    { entityId: 'device-001' },
+    { entityType: 'userCategory', entityId: 'device-001' },
+    { entityType: 'device', entityId: '' },
+    { entityType: 'device', entityId: 'd'.repeat(201) },
+    { entityType: 'device', entityId: null },
+    { entityType: 'device', entityId: 7 },
+    { entityType: 'device', entityId: ['d1', 'd2'] },
+    { entityType: 'device', entityId: 'd1', extra: true },
+    { entityType: 'device', entityId: 'd1', entity: 'x' },
+  ])
+    assert.equal(
+      auditReportStartRequestSchema.safeParse(refused).success,
+      false,
+      JSON.stringify(refused),
+    );
+});
+
+test('the report receipt holds the job id and the RPT display id', () => {
+  const receipt = { jobId: randomUUID(), displayId: 'RPT-001' };
+  assert.deepEqual(auditReportReceiptSchema.parse(receipt), receipt);
+  assert.equal(
+    auditReportReceiptSchema.safeParse({
+      jobId: randomUUID(),
+      displayId: 'RPT-1234',
+    }).success,
+    true,
+  );
+  for (const refused of [
+    { jobId: receipt.jobId },
+    { displayId: receipt.displayId },
+    { ...receipt, displayId: 'RPX-001' },
+    { ...receipt, jobId: 'not-a-uuid' },
+    { ...receipt, extra: true },
+  ])
+    assert.equal(
+      auditReportReceiptSchema.safeParse(refused).success,
+      false,
+      JSON.stringify(refused),
+    );
 });

@@ -119,3 +119,25 @@ export const auditReportFileSchema = z.strictObject({
   rows: z.array(auditReportRowSchema).max(AUDIT_REPORT_HISTORY_LIMIT),
 });
 export type AuditReportFile = z.infer<typeof auditReportFileSchema>;
+
+/** The display ID form of a change report job (prefix RPT, migration 075). */
+export const auditReportDisplayIdPattern = /^RPT-\d{3,}$/;
+export const auditReportDisplayIdSchema = z
+  .string()
+  .regex(auditReportDisplayIdPattern);
+
+/** The body of `POST /api/audit/reports`: one device or one user to report. */
+export const auditReportStartRequestSchema = z.strictObject({
+  entityType: z.enum(['device', 'user']),
+  entityId: z.string().min(1).max(200),
+});
+export type AuditReportStartRequest = z.infer<
+  typeof auditReportStartRequestSchema
+>;
+
+/** The receipt of `POST /api/audit/reports`: the started change report job. */
+export const auditReportReceiptSchema = z.strictObject({
+  jobId: z.uuid(),
+  displayId: auditReportDisplayIdSchema,
+});
+export type AuditReportReceipt = z.infer<typeof auditReportReceiptSchema>;

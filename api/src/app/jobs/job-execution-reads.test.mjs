@@ -56,6 +56,7 @@ const EXPORT_READS = Object.freeze({
 
 test('the read map names the result step of every family', () => {
   assert.deepEqual(Object.keys(JOB_TYPE_READS).sort(), [
+    'deviceChangeReport',
     'deviceCommand',
     'deviceExport',
     'deviceImportApply',
@@ -63,8 +64,15 @@ test('the read map names the result step of every family', () => {
     'deviceStatus',
     'deviceSync',
     'deviceUpdate',
+    'userChangeReport',
     'userSync',
   ]);
+  // Audit card 14: both change report types read their counts from readEntityChanges.
+  assert.equal(
+    JOB_TYPE_READS.deviceChangeReport.resultStep,
+    'readEntityChanges',
+  );
+  assert.equal(JOB_TYPE_READS.userChangeReport.resultStep, 'readEntityChanges');
   // FX-3: the command type counts the pollCommands batch sums while the poll loop runs.
   assert.equal(JOB_TYPE_READS.deviceCommand.resultStep, 'pollCommands');
   // Card 6a ruling 4: the device write types read back with verifyApiData.
