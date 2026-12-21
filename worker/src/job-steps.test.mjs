@@ -5360,6 +5360,39 @@ function acceptedEntry(commandId) {
   };
 }
 
+test('cancel before send: a command job cancelled before its first request sends nothing', async () => {
+  const sent = [];
+  let run;
+  let executionId;
+  const reader = {
+    async issueDeviceCommands(credential, customer, commands, signal, options) {
+      // The person cancels after the round claim and the token mint, before the request leaves.
+      run.database.cancel(executionId);
+      await options.onSend(commands.map((command) => command.deviceId));
+      sent.push(commands.map((command) => command.deviceId));
+      return { succeeded: new Map(), failed: new Map() };
+    },
+  };
+  run = await commandFrameScenario(reader);
+  ({ executionId } = await beginRun(run));
+  await splitRun(run, executionId);
+  assert.deepEqual(await batchCall(run, executionId, 'issueCommands', 0, 0), {
+    outcome: 'cancelled',
+    successCount: 0,
+    failureCount: 2,
+  });
+  assert.deepEqual(sent, [], 'no command reached the Google client');
+  const file = await run.store.readJson(
+    batchResultsPath(run.jobId, executionId, 'issueCommands', 0),
+    1_000_000,
+  );
+  assert.deepEqual(file.failure, [
+    { 'dev-1': { error: 'cancelled' } },
+    { 'dev-2': { error: 'cancelled' } },
+  ]);
+  assert.equal(file.issued, undefined);
+});
+
 test('R1: a reader failure after an accepted command sends no second command', async () => {
   const calls = [];
   let fail = true;
