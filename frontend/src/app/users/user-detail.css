@@ -32,9 +32,10 @@
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   grid-template-areas:
     'account attrs'
-    'org attrs'
-    'rest attrs';
-  grid-template-rows: auto auto 1fr;
+    'org attrs';
+  /* The flexible Organization row takes the Attributes card's extra height, so the
+     Organization card stays 16 px below the Account card when Attributes is taller. */
+  grid-template-rows: auto 1fr;
   gap: var(--cc-space-lg);
   align-items: start;
 }

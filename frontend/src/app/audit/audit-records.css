@@ -50,8 +50,6 @@
 /* Outcome chip of the Entity outcome column, as in the job detail chips. */
 .status-chip.small {
   min-height: 24px;
-  padding-inline: var(--cc-space-sm);
   gap: var(--cc-space-sm);
   font-size: 12px;
-  line-height: 16px;
 }
