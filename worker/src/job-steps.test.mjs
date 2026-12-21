@@ -4378,6 +4378,296 @@ test('R3: a device status gate read fault keeps fifty answers and finishes after
   });
 });
 
+test('R1: a cancelled higher-attempt device update keeps the earlier send unknown and verifies it', async () => {
+  // Review R1 of t_8fe52097. Attempt 0 sent dev-3 and failed admission before its quota retry.
+  // The cancelled retry runs at attempt 1. The earlier send stays uncertainty evidence: dev-3
+  // stays unknown instead of cancelled, and verification reads back only dev-3.
+  const google = fakeGoogle((part, round) => {
+    if (part.method === 'GET')
+      return { status: 404, body: googleFailure(404, 'notFound') };
+    if (part.key === 'dev-1')
+      return {
+        status: 200,
+        body: {
+          deviceId: 'dev-1',
+          orgUnitPath: '/School A',
+          notes: 'New note',
+        },
+      };
+    if (part.key === 'dev-2')
+      return { status: 404, body: googleFailure(404, 'notFound') };
+    if (round === 0)
+      return {
+        status: 429,
+        headers: { 'retry-after': '1' },
+        body: googleFailure(429, 'rateLimitExceeded'),
+      };
+    return {
+      status: 200,
+      body: { deviceId: 'dev-3', orgUnitPath: '/School A', notes: 'New note' },
+    };
+  });
+  const run = await deviceScenario({
+    type: 'deviceUpdate',
+    readerDirect: productionDeviceReader(google, testClock()),
+    items: [
+      { 'dev-1': { notes: { before: null, requested: 'New note' } } },
+      { 'dev-2': { notes: { before: null, requested: 'New note' } } },
+      { 'dev-3': { notes: { before: null, requested: 'New note' } } },
+    ],
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  const originalQuery = run.database.query.bind(run.database);
+  let admissions = 0;
+  run.database.query = async (text, values) => {
+    if (text.includes('cc.begin_job_execution_send')) {
+      admissions += 1;
+      if (admissions === 2) throw new Error('database-unavailable');
+    }
+    return await originalQuery(text, values);
+  };
+  assert.deepEqual(
+    await refusal(batchCall(run, executionId, 'updateApiData', 0, 0)),
+    { statusCode: 503, code: 'job-step-unavailable' },
+  );
+  assert.equal(admissions, 2, 'the second envelope failed before admission');
+  assert.equal(
+    envelopesOf(google, 'PATCH'),
+    1,
+    'one envelope left before the fault',
+  );
+  run.database.cancel(executionId);
+  run.database.query = originalQuery;
+  assert.deepEqual(await batchCall(run, executionId, 'updateApiData', 0, 1), {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 2,
+  });
+  assert.equal(
+    envelopesOf(google, 'PATCH'),
+    1,
+    'the cancelled higher attempt sent no second envelope',
+  );
+  const written = await run.store.readJson(
+    batchResultsPath(run.jobId, executionId, 'updateApiData', 0),
+    1_000_000,
+  );
+  assert.deepEqual(written.success, [
+    {
+      'dev-1': {
+        notes: 'New note',
+        observedAt: '2026-12-12T10:00:00.000Z',
+      },
+    },
+  ]);
+  assert.deepEqual(failureCodesOf(written), {
+    'dev-2': 'not-found',
+    'dev-3': 'unknown',
+  });
+  assert.deepEqual(await batchCall(run, executionId, 'verifyApiData', 0, 0), {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 2,
+  });
+  assert.deepEqual(
+    google.sent
+      .flat()
+      .filter((part) => part.method === 'GET')
+      .map((part) => part.key),
+    ['dev-3'],
+    'verification read back only the unresolved item',
+  );
+  assert.deepEqual(
+    await batchCall(run, executionId, 'updateEntityCache', 0, 0),
+    {
+      outcome: 'succeeded',
+      successCount: 1,
+      failureCount: 2,
+    },
+  );
+  assert.deepEqual(await finalizeRun(run, executionId), {
+    status: 'completed-with-errors',
+    successCount: 1,
+    failureCount: 2,
+  });
+});
+
+test('R1: a cancelled higher-attempt device status keeps the earlier send unknown and verifies it', async () => {
+  const ids = Array.from(
+    { length: 51 },
+    (_, index) => `dev-${String(index + 1).padStart(2, '0')}`,
+  );
+  const google = fakeGoogle((part) => {
+    if (part.method === 'GET')
+      return {
+        status: 200,
+        body: {
+          deviceId: part.key,
+          orgUnitPath: '/School A',
+          status: 'DISABLED',
+        },
+      };
+    const deviceIds = part.body.deviceIds;
+    if (deviceIds.length === 50)
+      return {
+        status: 200,
+        body: {
+          changeChromeOsDeviceStatusResults: deviceIds.map((deviceId, index) =>
+            index === 49
+              ? { deviceId, error: { code: 5, message: 'NotFound' } }
+              : { deviceId, response: {} },
+          ),
+        },
+      };
+    return {
+      status: 429,
+      headers: { 'retry-after': '1' },
+      body: googleFailure(429, 'rateLimitExceeded'),
+    };
+  });
+  const run = await deviceScenario({
+    type: 'deviceStatus',
+    readerDirect: productionDeviceReader(google, testClock()),
+    items: ids.map((id) => ({ [id]: { status: { before: 'ACTIVE' } } })),
+    batchSize: 51,
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  const originalQuery = run.database.query.bind(run.database);
+  let admissions = 0;
+  run.database.query = async (text, values) => {
+    if (text.includes('cc.begin_job_execution_send')) {
+      admissions += 1;
+      if (admissions === 2) throw new Error('database-unavailable');
+    }
+    return await originalQuery(text, values);
+  };
+  assert.deepEqual(
+    await refusal(batchCall(run, executionId, 'updateApiData', 0, 0)),
+    { statusCode: 503, code: 'job-step-unavailable' },
+  );
+  assert.equal(admissions, 2, 'the retry envelope failed before admission');
+  assert.equal(
+    envelopesOf(google, 'POST'),
+    1,
+    'one envelope left before the fault',
+  );
+  run.database.cancel(executionId);
+  run.database.query = originalQuery;
+  assert.deepEqual(await batchCall(run, executionId, 'updateApiData', 0, 1), {
+    outcome: 'succeeded',
+    successCount: 49,
+    failureCount: 2,
+  });
+  assert.equal(
+    envelopesOf(google, 'POST'),
+    1,
+    'the cancelled higher attempt sent no second envelope',
+  );
+  const written = await run.store.readJson(
+    batchResultsPath(run.jobId, executionId, 'updateApiData', 0),
+    1_000_000,
+  );
+  assert.equal(written.success.length, 49);
+  assert.deepEqual(failureCodesOf(written), {
+    'dev-50': 'not-found',
+    'dev-51': 'unknown',
+  });
+  assert.deepEqual(await batchCall(run, executionId, 'verifyApiData', 0, 0), {
+    outcome: 'succeeded',
+    successCount: 50,
+    failureCount: 1,
+  });
+  assert.deepEqual(
+    google.sent
+      .flat()
+      .filter((part) => part.method === 'GET')
+      .map((part) => part.key),
+    ['dev-51'],
+    'verification read back only the unresolved item',
+  );
+  assert.deepEqual(
+    await batchCall(run, executionId, 'updateEntityCache', 0, 0),
+    {
+      outcome: 'succeeded',
+      successCount: 50,
+      failureCount: 1,
+    },
+  );
+  assert.deepEqual(await finalizeRun(run, executionId), {
+    status: 'completed-with-errors',
+    successCount: 50,
+    failureCount: 1,
+  });
+});
+
+test('R1: a cancelled higher-attempt round keeps a sent item unknown and cancels the unsent item', async () => {
+  for (const type of ['deviceUpdate', 'deviceStatus']) {
+    const run = await deviceScenario({ type });
+    let calls = 0;
+    if (type === 'deviceUpdate') {
+      const send = run.reader.patchDevices.bind(run.reader);
+      run.reader.patchDevices = async (
+        credential,
+        customer,
+        writes,
+        signal,
+        options,
+      ) => {
+        calls += 1;
+        if (calls > 1)
+          return await send(credential, customer, writes, signal, options);
+        await options?.onSend?.([writes[0].deviceId]);
+        throw new Error('the worker stopped after the first send');
+      };
+    } else {
+      const send = run.reader.changeDeviceStatus.bind(run.reader);
+      run.reader.changeDeviceStatus = async (
+        credential,
+        customer,
+        changes,
+        signal,
+        options,
+      ) => {
+        calls += 1;
+        if (calls > 1)
+          return await send(credential, customer, changes, signal, options);
+        await options?.onSend?.([
+          {
+            id: 'status:0',
+            action: changes[0].action,
+            deviceIds: [changes[0].deviceId],
+          },
+        ]);
+        throw new Error('the worker stopped after the first send');
+      };
+    }
+    const { executionId } = await beginRun(run);
+    await splitRun(run, executionId);
+    assert.deepEqual(
+      await refusal(batchCall(run, executionId, 'updateApiData', 0, 0)),
+      { statusCode: 503, code: 'job-step-unavailable' },
+    );
+    assert.equal(calls, 1, 'one send reached the reader');
+    run.database.cancel(executionId);
+    assert.deepEqual(await batchCall(run, executionId, 'updateApiData', 0, 1), {
+      outcome: 'cancelled',
+      successCount: 0,
+      failureCount: 2,
+    });
+    assert.equal(calls, 1, 'the cancelled higher attempt sent no request');
+    const written = await run.store.readJson(
+      batchResultsPath(run.jobId, executionId, 'updateApiData', 0),
+      1_000_000,
+    );
+    assert.deepEqual(failureCodesOf(written), {
+      'dev-1': 'unknown',
+      'dev-2': 'cancelled',
+    });
+  }
+});
+
 test('R3 control: a production device update reader finishes its retry and keeps answers on cancel', async () => {
   const items = [
     { 'dev-1': { notes: { before: null, requested: 'New note' } } },
@@ -4799,6 +5089,217 @@ test('S8: a held device attempt answers after takeover and keeps its late journa
     journal.filter((one) => one.answer !== undefined).length,
     4,
     'the takeover answers and the two late answers of the held attempt',
+  );
+});
+
+test('R2: a superseded attempt answers stale and leaves the round its takeover published canonical', async () => {
+  // Review R2 of t_8fe52097, the owner-completion order that the S8 test does not cover. Attempt 0
+  // is held after dispatch and released first with exhausted transient refusals. It keeps its late
+  // journal answers, but attempt 1 already sent the round, so attempt 0 publishes no canonical
+  // round and answers stale. Attempt 1 publishes its two successes, and its replay, verification,
+  // cache, and finalization keep them.
+  for (const type of ['deviceUpdate', 'deviceStatus']) {
+    const run = await deviceScenario({ type });
+    const gates = Array.from({ length: 2 }, () => {
+      let reached;
+      let release;
+      return {
+        reached: new Promise((resolve) => (reached = resolve)),
+        hold: new Promise((resolve) => (release = resolve)),
+        reach: () => reached(),
+        release: () => release(),
+      };
+    });
+    const method =
+      type === 'deviceUpdate' ? 'patchDevices' : 'changeDeviceStatus';
+    const send = run.reader[method].bind(run.reader);
+    let calls = 0;
+    run.reader[method] = async (
+      credential,
+      customer,
+      writes,
+      signal,
+      options,
+    ) => {
+      const which = calls;
+      calls += 1;
+      if (which > 1) throw new Error('the device round sent a third time');
+      const failure = {
+        kind: 'transient',
+        status: 503,
+        reason: null,
+        attempts: { quota: 0, transient: 1 },
+        body: null,
+      };
+      if (type === 'deviceUpdate') {
+        await options?.onSend?.(writes.map((write) => write.deviceId));
+        gates[which].reach();
+        await gates[which].hold;
+        if (which === 1)
+          return await send(credential, customer, writes, signal, options);
+        for (const write of writes) {
+          await options?.onResponse?.({
+            id: write.deviceId,
+            request: { id: write.deviceId },
+            attempts: failure.attempts,
+            status: 503,
+            outcome: { kind: 'failed', failure },
+          });
+        }
+        return {
+          succeeded: new Map(),
+          failed: new Map(writes.map((write) => [write.deviceId, failure])),
+        };
+      }
+      const parts = writes.map((change, index) => ({
+        id: `status:${index}`,
+        action: change.action,
+        deviceIds: [change.deviceId],
+      }));
+      await options?.onSend?.(parts);
+      gates[which].reach();
+      await gates[which].hold;
+      if (which === 1)
+        return await send(credential, customer, writes, signal, options);
+      for (const part of parts) {
+        await options?.onResponse?.({
+          id: part.id,
+          request: { id: part.id },
+          attempts: failure.attempts,
+          status: 503,
+          outcome: { kind: 'failed', failure },
+        });
+      }
+      return {
+        answers: parts.map((part) => ({
+          deviceId: part.deviceIds[0],
+          result: null,
+          failure,
+        })),
+        parts,
+      };
+    };
+    const { executionId } = await beginRun(run);
+    await splitRun(run, executionId);
+    const older = batchCall(run, executionId, 'updateApiData', 0, 0).then(
+      (value) => ({ value }),
+      (error) => ({ error }),
+    );
+    await gates[0].reached;
+    const current = batchCall(run, executionId, 'updateApiData', 0, 1).then(
+      (value) => ({ value }),
+      (error) => ({ error }),
+    );
+    await gates[1].reached;
+    gates[0].release();
+    assert.deepEqual(await older, {
+      value: { outcome: 'stale', successCount: 0, failureCount: 0 },
+    });
+    gates[1].release();
+    assert.deepEqual(await current, {
+      value: { outcome: 'succeeded', successCount: 2, failureCount: 0 },
+    });
+    const round = await run.store.readJson(
+      batchResultsRoundPath(run.jobId, executionId, 'updateApiData', 0, 1),
+      1_000_000,
+    );
+    assert.deepEqual(
+      round.success.map((entry) => Object.keys(entry)[0]),
+      ['dev-1', 'dev-2'],
+      'the canonical round holds the takeover successes',
+    );
+    assert.deepEqual(round.failure, []);
+    for (const entry of round.success) {
+      const value = Object.values(entry)[0];
+      assert.equal(value.observedAt, '2026-12-12T10:00:00.000Z');
+      if (type === 'deviceUpdate')
+        assert.equal(
+          value.notes,
+          Object.keys(entry)[0] === 'dev-1' ? 'New note' : 'Second note',
+        );
+      else assert.equal(value.status, 'DISABLED');
+    }
+    const journal = [];
+    for (let slot = 2; ; slot += 1) {
+      const path = batchResultsRoundPath(
+        run.jobId,
+        executionId,
+        'updateApiData',
+        0,
+        slot,
+      );
+      if (!(await run.store.exists(path))) break;
+      journal.push(await run.store.readJson(path, 1_000_000));
+    }
+    assert.equal(journal.filter((one) => one.sent !== undefined).length, 2);
+    assert.deepEqual(
+      journal
+        .filter((one) => one.answer !== undefined)
+        .map((one) => one.attempt ?? 0)
+        .sort(),
+      [0, 0, 1, 1],
+      'the superseded attempt kept its two late answers',
+    );
+    assert.deepEqual(await batchCall(run, executionId, 'updateApiData', 0, 1), {
+      outcome: 'done',
+      successCount: 2,
+      failureCount: 0,
+    });
+    assert.deepEqual(await batchCall(run, executionId, 'verifyApiData', 0, 0), {
+      outcome: 'succeeded',
+      successCount: 2,
+      failureCount: 0,
+    });
+    assert.deepEqual(
+      await batchCall(run, executionId, 'updateEntityCache', 0, 0),
+      {
+        outcome: 'succeeded',
+        successCount: 2,
+        failureCount: 0,
+      },
+    );
+    const finalized = await finalizeRun(run, executionId);
+    assert.equal(finalized.status, 'completed');
+    assert.equal(finalized.successCount, 2);
+    assert.equal(finalized.failureCount, 0);
+  }
+});
+
+test('R2: a cancelled superseded round leaves publication to the higher journal writer', async () => {
+  const run = await deviceScenario({ type: 'deviceUpdate' });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  // A higher attempt already journaled its send for round 1. The cancelled attempt 0 holds the
+  // database claim, so it reaches the cancelled publication branch and must stop there.
+  await run.store.writeJson(
+    batchResultsRoundPath(run.jobId, executionId, 'updateApiData', 0, 2),
+    { round: 0, sent: ['dev-1', 'dev-2'], attempt: 1 },
+    1_000_000,
+  );
+  run.database.cancel(executionId);
+  assert.deepEqual(await batchCall(run, executionId, 'updateApiData', 0, 0), {
+    outcome: 'stale',
+    successCount: 0,
+    failureCount: 0,
+  });
+  assert.equal(
+    await run.store.exists(
+      batchResultsPath(run.jobId, executionId, 'updateApiData', 0),
+    ),
+    false,
+    'the superseded cancelled attempt publishes no canonical file',
+  );
+  assert.equal(
+    await run.store.exists(
+      batchResultsRoundPath(run.jobId, executionId, 'updateApiData', 0, 1),
+    ),
+    false,
+    'the superseded cancelled attempt publishes no round',
+  );
+  assert.deepEqual(
+    run.reader.sent,
+    [],
+    'the cancelled attempt sent no request',
   );
 });
 

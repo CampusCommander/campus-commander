@@ -983,7 +983,10 @@ export class JobStepFrame implements JobStepRunner {
   private journalSession(
     request: JobStepBatchRequest,
     roundCount: number,
-  ): { forRound(round: number): JobStepJournal } {
+  ): {
+    forRound(round: number): JobStepJournal;
+    newerWriter(round: number): Promise<boolean>;
+  } {
     const records: JournalRecord[] = [];
     let loaded = false;
     let next = roundCount + 1;
@@ -1063,6 +1066,26 @@ export class JobStepFrame implements JobStepRunner {
       }
       return { sent, sentByAttempt, answers };
     };
+    // True when a higher batch attempt has written a send or answer for this round. The local
+    // records of a superseded attempt can miss the slot that blocked its late answer, so this
+    // reads every slot from the file store (t_8fe52097 review R2).
+    const newerWriter = async (round: number): Promise<boolean> => {
+      for (let index = roundCount + 1; ; index += 1) {
+        const path = batchResultsRoundPath(
+          request.jobId,
+          request.executionId,
+          request.step,
+          request.batch,
+          index,
+        );
+        if (!(await this.options.store.exists(path))) return false;
+        const record = journalRecord(
+          await this.options.store.readJson(path, maximumJournalBytes),
+        );
+        if (record.round === round && (record.attempt ?? 0) > request.attempt)
+          return true;
+      }
+    };
     return {
       forRound: (round: number): JobStepJournal => ({
         read: () => read(round),
@@ -1076,6 +1099,7 @@ export class JobStepFrame implements JobStepRunner {
           await write({ round, answer: { deviceId, value } });
         },
       }),
+      newerWriter,
     };
   }
 
@@ -1149,6 +1173,22 @@ export class JobStepFrame implements JobStepRunner {
           return false;
         });
       };
+      // A canonical round belongs to the newest attempt that sent it. A superseded attempt
+      // retains its late journal answers but does not publish a round that a higher attempt has
+      // already sent (t_8fe52097 review R2). An existing round file keeps its 409 conflict answer.
+      const publishRound = async (
+        round: number,
+        path: string,
+        arrays: JobStepArrays,
+      ): Promise<boolean> => {
+        if (
+          !(await this.options.store.exists(path)) &&
+          (await journal.newerWriter(round))
+        )
+          return false;
+        await this.writeRound(path, arrays);
+        return true;
+      };
       // The claim's cancel answer covers only unsent items: recorded rounds keep their outcomes (R2).
       let cancelledNow = claim['cancelRequested'] === true;
       for (const [index, group] of rounds.entries()) {
@@ -1189,7 +1229,8 @@ export class JobStepFrame implements JobStepRunner {
               cancelRequested: true,
             });
             this.assertCoverage(settled, rounds[later]);
-            await this.writeRound(
+            const published = await publishRound(
+              later,
               batchResultsRoundPath(
                 request.jobId,
                 request.executionId,
@@ -1199,6 +1240,7 @@ export class JobStepFrame implements JobStepRunner {
               ),
               settled,
             );
+            if (!published) return zeroAnswer();
             recordArrays(outcomes, settled);
           }
           break;
@@ -1209,7 +1251,7 @@ export class JobStepFrame implements JobStepRunner {
           sendGate,
         });
         this.assertCoverage(sent, group);
-        await this.writeRound(roundPath, sent);
+        if (!(await publishRound(index, roundPath, sent))) return zeroAnswer();
         recordArrays(outcomes, sent);
       }
       const arrays = assemble(items, outcomes, cancelled);

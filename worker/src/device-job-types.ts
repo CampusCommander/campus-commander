@@ -768,7 +768,10 @@ export class DeviceUpdateStep extends DeviceStep implements JobExternalStep {
     const journal = context.journal;
     const snapshot = await roundSnapshot(journal);
     const settled = new Map<string, JobItemValue>();
-    const sentIds = new Set<string>();
+    // Every attempt's send is uncertainty evidence: a recorded send without an answer stays
+    // unknown after a cancel, while only this attempt's records suppress a second send
+    // (t_8fe52097 review R1).
+    const sentIds = new Set<string>(snapshot.sent);
     const toSend: JobItem[] = [];
     for (const item of group) {
       const deviceId = deviceIdOf(item);
@@ -777,10 +780,7 @@ export class DeviceUpdateStep extends DeviceStep implements JobExternalStep {
         settled.set(deviceId, answer);
         continue;
       }
-      if (snapshot.sentByAttempt.has(deviceId)) {
-        sentIds.add(deviceId);
-        continue;
-      }
+      if (snapshot.sentByAttempt.has(deviceId)) continue;
       toSend.push(item);
     }
     if (toSend.length === 0)
@@ -949,7 +949,10 @@ export class DeviceStatusStep extends DeviceStep implements JobExternalStep {
     const journal = context.journal;
     const snapshot = await roundSnapshot(journal);
     const settled = new Map<string, JobItemValue>();
-    const sentIds = new Set<string>();
+    // Every attempt's send is uncertainty evidence: a recorded send without an answer stays
+    // unknown after a cancel, while only this attempt's records suppress a second send
+    // (t_8fe52097 review R1).
+    const sentIds = new Set<string>(snapshot.sent);
     const toSend: JobItem[] = [];
     for (const item of group) {
       const deviceId = deviceIdOf(item);
@@ -958,10 +961,7 @@ export class DeviceStatusStep extends DeviceStep implements JobExternalStep {
         settled.set(deviceId, answer);
         continue;
       }
-      if (snapshot.sentByAttempt.has(deviceId)) {
-        sentIds.add(deviceId);
-        continue;
-      }
+      if (snapshot.sentByAttempt.has(deviceId)) continue;
       toSend.push(item);
     }
     if (toSend.length === 0)
