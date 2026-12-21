@@ -23,15 +23,24 @@ const lee = {
 const uuid = (value: number) =>
   `00000000-0000-4000-8000-${String(value).padStart(12, '0')}`;
 
+/** Unique per display ID: the three-letter prefix and the sequence number both contribute. */
+const displayNumber = (displayId: string) => {
+  const prefix = [...displayId.slice(0, 3)].reduce(
+    (value, letter) => value * 26 + letter.charCodeAt(0) - 64,
+    0,
+  );
+  return prefix * 1000 + Number(displayId.slice(-3));
+};
+
 const jobRow = (
   displayId: string,
   action: AuditRecordJobRow['action'],
   fields: Partial<AuditRecordJobRow> = {},
 ): AuditRecordJobRow => ({
   kind: 'job',
-  id: uuid(1000 + Number(displayId.slice(-3))),
+  id: uuid(displayNumber(displayId)),
   at: '2026-12-19T15:42:00.000Z',
-  jobId: uuid(2000 + Number(displayId.slice(-3))),
+  jobId: uuid(20_000_000 + displayNumber(displayId)),
   displayId,
   type: action,
   number: 1,
@@ -243,6 +252,12 @@ describe('EntityJobHistory', () => {
     expect(rows[0][2]).toBe('Failed');
     expect(rows[0][3]).toBe(formatTimestamp(upd001.at));
     expect(rows[1][1]).toContain('Lee Tran');
+    expect(
+      element
+        .querySelector('tbody tr:nth-child(2) .owner-line')
+        ?.textContent?.trim(),
+    ).toBe('Lee Tran');
+    expect(element.querySelector('.owner-line .schedule-line')).toBeNull();
     expect(rows[1][2]).toBe('Succeeded');
     expect(rows[1][3]).toBe(formatTimestamp(cmd002.at));
 

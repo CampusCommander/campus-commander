@@ -34,6 +34,15 @@ const lee = {
 const uuid = (value: number) =>
   `00000000-0000-4000-8000-${String(value).padStart(12, '0')}`;
 
+/** Unique per display ID: the three-letter prefix and the sequence number both contribute. */
+const displayNumber = (displayId: string) => {
+  const prefix = [...displayId.slice(0, 3)].reduce(
+    (value, letter) => value * 26 + letter.charCodeAt(0) - 64,
+    0,
+  );
+  return prefix * 1000 + Number(displayId.slice(-3));
+};
+
 type RowOwner = typeof admin | typeof lee | null;
 
 interface RowFields {
@@ -53,12 +62,12 @@ interface RowFields {
 }
 
 const jobRow = (displayId: string, action: string, fields: RowFields) => {
-  const number = Number(displayId.slice(-3));
+  const key = displayNumber(displayId);
   return {
     kind: 'job',
-    id: uuid(1000 + number),
+    id: uuid(key),
     at: fields.at,
-    jobId: uuid(2000 + number),
+    jobId: uuid(20_000_000 + key),
     displayId,
     type: action,
     number: 1,
@@ -337,11 +346,21 @@ const allGrants: GrantOption[] = [
   { action: 'jobs:read', scope: { kind: 'district', customerId } },
 ];
 
+/** One held Audit records answer; the fixture selects the answer when the request arrives. */
+interface RecordsHold {
+  match: (url: URL, identity: 'admin' | 'lee') => boolean;
+  entered: () => void;
+  hold: Promise<void>;
+  status: number;
+}
+
 interface MockState {
   identity: 'admin' | 'lee';
   grants: GrantOption[];
   delay: number;
   recordsRequests: string[];
+  recordsHold: RecordsHold | null;
+  deviceANextCursor: string | null;
   reportPosts: { path: string; body: unknown }[];
   reportStatus: number;
   deviceARows: unknown[];
@@ -360,6 +379,8 @@ async function signIn(
     grants: options.grants ?? allGrants,
     delay: options.delay ?? 0,
     recordsRequests: [],
+    recordsHold: null,
+    deviceANextCursor: null,
     reportPosts: [],
     reportStatus: 201,
     deviceARows: history06,
@@ -438,25 +459,49 @@ async function signIn(
       });
     if (pathname === '/api/audit/records') {
       state.recordsRequests.push(url.toString());
-      if (state.delay > 0)
-        await new Promise((resolve) => setTimeout(resolve, state.delay));
-      const answer = (rows: unknown[], matching = rows.length) => ({
+      const identity = state.identity;
+      const hold = state.recordsHold?.match(url, identity)
+        ? state.recordsHold
+        : null;
+      const answer = (
+        rows: unknown[],
+        matching = rows.length,
+        nextCursor: string | null = null,
+      ) => ({
         rows,
         matching,
-        nextCursor: null,
+        nextCursor,
         observedAt,
       });
-      if (state.identity === 'lee')
-        return route.fulfill({ json: answer(leeHistory) });
-      const entityType = url.searchParams.get('entityType');
-      const entityId = url.searchParams.get('entityId');
-      if (entityType === 'device' && entityId === deviceA)
-        return route.fulfill({ json: answer(state.deviceARows) });
-      if (entityType === 'device' && entityId === deviceB)
-        return route.fulfill({ json: answer(state.deviceBRows) });
-      if (entityType === 'user' && entityId === userA)
-        return route.fulfill({ json: answer(state.userRows) });
-      return route.fulfill({ json: answer([]) });
+      // The fixture answer binds to the identity that issued the request before any wait.
+      let status = 200;
+      let payload: unknown = answer([]);
+      if (hold && hold.status !== 200) {
+        status = hold.status;
+        payload = { reason: hold.status === 403 ? 'forbidden' : 'failed' };
+      } else if (identity === 'lee') {
+        payload = answer(leeHistory);
+      } else {
+        const entityType = url.searchParams.get('entityType');
+        const entityId = url.searchParams.get('entityId');
+        if (entityType === 'device' && entityId === deviceA)
+          payload = answer(
+            state.deviceARows,
+            state.deviceARows.length,
+            state.deviceANextCursor,
+          );
+        else if (entityType === 'device' && entityId === deviceB)
+          payload = answer(state.deviceBRows);
+        else if (entityType === 'user' && entityId === userA)
+          payload = answer(state.userRows);
+      }
+      if (hold) {
+        hold.entered();
+        await hold.hold;
+      } else if (state.delay > 0)
+        await new Promise((resolve) => setTimeout(resolve, state.delay));
+      if (status !== 200) return route.fulfill({ status, json: payload });
+      return route.fulfill({ json: payload });
     }
     if (pathname === '/api/audit/reports' && method === 'POST') {
       const body = request.postDataJSON();
@@ -574,6 +619,21 @@ async function box(page: Page, selector: string) {
   return rect;
 }
 
+/** R1: rendered owner line and schedule line boxes of one history row. */
+async function schedulePlacement(page: Page, rowIndex: number) {
+  const row = history(page).locator('tbody tr').nth(rowIndex);
+  const owner = await row.locator('td:nth-child(2) .owner-line').boundingBox();
+  const line = row.locator('td:nth-child(2) .schedule-line');
+  const schedule = await line.boundingBox();
+  const style = await line.evaluate((element) => {
+    const computed = getComputedStyle(element);
+    return { display: computed.display, gap: computed.gap };
+  });
+  if (!owner || !schedule)
+    throw new Error('no owner line or schedule line in the row');
+  return { owner, schedule, style };
+}
+
 async function setTheme(page: Page, theme: 'light' | 'dark') {
   await page.getByRole('button', { name: 'Choose theme' }).click();
   await page
@@ -645,6 +705,18 @@ test('state 06: shows the device Job history with five jobs, its requests, and t
   await expect(rows.nth(1).locator('.schedule-line a')).toHaveAttribute(
     'href',
     '/jobs/schedules/SCH-003',
+  );
+  // R1: the schedule is a secondary line beneath the owner, still inline-flex with a 4 px gap.
+  const placement06 = await schedulePlacement(page, 1);
+  expect(placement06.style).toEqual({ display: 'inline-flex', gap: '4px' });
+  expect(placement06.schedule.y).toBeGreaterThanOrEqual(
+    placement06.owner.y + placement06.owner.height - 0.5,
+  );
+  expect(
+    placement06.schedule.y - (placement06.owner.y + placement06.owner.height),
+  ).toBeLessThanOrEqual(6);
+  expect(Math.abs(placement06.schedule.x - placement06.owner.x)).toBeLessThan(
+    0.6,
   );
   await expect(rows.nth(0).locator('.job-text .line')).toHaveText(
     'Update device annotations',
@@ -1217,6 +1289,19 @@ test('shows the user page Job history with five jobs and its empty state', async
   await expect(section.locator('tbody tr')).toHaveCount(5);
   await expect(section.locator('.footer-count')).toHaveText('5 jobs');
   await expect(section.locator('.footer-rows')).toHaveText('Rows 1–5 of 5');
+  // R1: the user page draws the same secondary schedule line beneath its owner.
+  const placementUser = await schedulePlacement(page, 1);
+  expect(placementUser.style).toEqual({ display: 'inline-flex', gap: '4px' });
+  expect(placementUser.schedule.y).toBeGreaterThanOrEqual(
+    placementUser.owner.y + placementUser.owner.height - 0.5,
+  );
+  expect(
+    placementUser.schedule.y -
+      (placementUser.owner.y + placementUser.owner.height),
+  ).toBeLessThanOrEqual(6);
+  expect(
+    Math.abs(placementUser.schedule.x - placementUser.owner.x),
+  ).toBeLessThan(0.6);
   await expect(
     section.getByRole('button', { name: 'Create report' }),
   ).toBeEnabled();
@@ -1349,6 +1434,87 @@ test('G6: clears the previous person rows after sign-out and another sign-in', a
   await expect(page.getByText('UPD-001')).toHaveCount(0);
   await expect(history(page).locator('tbody tr')).toHaveCount(1);
 });
+
+for (const oldStatus of [200, 403, 500]) {
+  test(`G6: a late history answer (${oldStatus}) of the earlier person cannot replace the new person`, async ({
+    page,
+  }) => {
+    const state = await signIn(page);
+    state.deviceANextCursor = 'held-A';
+    await openDevice(page);
+    await expect(page.getByText('UPD-001')).toBeVisible();
+    await expect(history(page).locator('tbody tr')).toHaveCount(5);
+    // A marker on the live element proves the identity change keeps this component.
+    await history(page).evaluate((element) =>
+      element.setAttribute('data-c16-retained', 'yes'),
+    );
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let entered = false;
+    state.recordsHold = {
+      match: (url, identity) =>
+        url.searchParams.get('cursor') === 'held-A' && identity === 'admin',
+      entered: () => {
+        entered = true;
+      },
+      hold: gate,
+      status: oldStatus,
+    };
+    try {
+      await history(page).getByRole('button', { name: 'Next page' }).click();
+      await expect.poll(() => entered).toBe(true);
+
+      // Another person takes the session while A's paging read is still pending.
+      state.identity = 'lee';
+      await page.evaluate(async () => {
+        const ng = (
+          window as unknown as {
+            ng: { getComponent: (element: Element) => any };
+          }
+        ).ng;
+        const component = ng.getComponent(
+          document.querySelector('app-entity-job-history')!,
+        );
+        if (!component?.auth?.restore)
+          throw new Error('missing AuthStore restore');
+        await component.auth.restore();
+      });
+      await expect(history(page).locator('.job-id')).toHaveText(['REF-099']);
+      await expect(history(page).locator('.footer-count')).toHaveText('1 job');
+      await expect(history(page).locator('.footer-rows')).toHaveText(
+        'Rows 1–1 of 1',
+      );
+      await expect(history(page)).toHaveAttribute('data-c16-retained', 'yes');
+
+      const oldAnswer = page.waitForResponse(
+        (response) =>
+          new URL(response.url()).searchParams.get('cursor') === 'held-A',
+      );
+      release();
+      expect((await oldAnswer).status()).toBe(oldStatus);
+      await page.waitForTimeout(100);
+
+      // B's rows, footer, and state stay intact; no A row or obsolete error appears.
+      await expect(history(page).locator('.job-id')).toHaveText(['REF-099']);
+      await expect(history(page).locator('.footer-count')).toHaveText('1 job');
+      await expect(history(page).locator('.footer-rows')).toHaveText(
+        'Rows 1–1 of 1',
+      );
+      await expect(history(page).getByText('UPD-001')).toHaveCount(0);
+      await expect(history(page).getByRole('alert')).toHaveCount(0);
+      await expect(
+        history(page).getByRole('heading', {
+          name: 'Loading jobs',
+          exact: true,
+        }),
+      ).toHaveCount(0);
+      expect(state.recordsRequests).toHaveLength(3);
+    } finally {
+      release();
+    }
+  });
+}
 
 test('shows the dark theme of states 06 and 08 with the same composition', async ({
   page,
