@@ -2448,3 +2448,71 @@ it('keeps the state 10 user cell without an attribute line for a one-attribute j
     'Actions',
   ]);
 });
+
+const reportJob = (overrides: Partial<JobDetail> = {}): JobDetail =>
+  job({
+    displayId: 'RPT-001',
+    action: 'report-changes',
+    status: 'completed',
+    entityType: 'device',
+    scope: { kind: 'devices', deviceCount: 5 },
+    progress: {
+      total: 5,
+      succeeded: 5,
+      failed: 0,
+      unknown: 0,
+      skipped: 0,
+      expired: 0,
+      cancelled: 0,
+      pending: 0,
+    },
+    changes: null,
+    confirmedBy: null,
+    previewDisplayId: null,
+    commandType: null,
+    statusAction: null,
+    deprovisionReason: null,
+    targetOrgUnitPaths: null,
+    exportFile: null,
+    exportSummary: null,
+    importSummary: null,
+    importSource: null,
+    plan: null,
+    importDisplayId: null,
+    planJobs: null,
+    executionCounts: null,
+    ...overrides,
+  });
+
+it('offers the report download on the job page of a finished report job', () => {
+  const { element } = setup({ job: reportJob() });
+  expect(
+    element.querySelector('#job-file-title')?.textContent?.trim(),
+  ).toBe('File');
+  expect(element.textContent).toContain('change-report-RPT-001.json');
+  const download = [...element.querySelectorAll('a')].find(
+    (candidate) => candidate.textContent?.trim() === 'Download report',
+  );
+  expect(download?.getAttribute('href')).toBe(
+    '/api/audit/reports/RPT-001/file',
+  );
+  expect(download?.hasAttribute('download')).toBe(true);
+  expect(button(element, 'Download report')).toBeUndefined();
+});
+
+it('disables the report download until the report job finishes', () => {
+  const { element } = setup({ job: reportJob({ status: 'running' }) });
+  const download = button(element, 'Download report');
+  expect(download?.disabled).toBe(true);
+  expect(
+    [...element.querySelectorAll('a')].some(
+      (candidate) => candidate.textContent?.trim() === 'Download report',
+    ),
+  ).toBe(false);
+});
+
+it('shows no report download on another job', () => {
+  const { element } = setup();
+  expect(element.querySelector('#job-file-title')).toBeNull();
+  expect(element.textContent).not.toContain('Download report');
+});
