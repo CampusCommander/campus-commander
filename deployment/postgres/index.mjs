@@ -176,6 +176,7 @@ export async function loadMigrations() {
       '073-soft-delete-credentials',
       '074-audit-records-read',
       '075-report-job-types',
+      '076-job-send-admission',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -672,6 +673,15 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         `GRANT EXECUTE ON FUNCTION
           cc.read_entity_history(uuid,integer,text,text),
           cc.read_report_execution(uuid,integer,text,text,integer) TO ${role}`,
+      );
+    }
+    if (migrations.some(({ id }) => id === '076-job-send-admission')) {
+      // Review round 1 of card t_d9c51c96. The worker admits each Google send under the shared
+      // batch row locks; the runtime role holds EXECUTE on the function and nothing on its
+      // table write path. PUBLIC holds nothing (the migration revokes it).
+      await client.query(
+        `GRANT EXECUTE ON FUNCTION
+          cc.begin_job_execution_send(text,uuid,text,integer,integer) TO ${role}`,
       );
     }
   } finally {

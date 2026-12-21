@@ -61,9 +61,13 @@ export interface JobStepArrays {
 
 /**
  * The send gate of one batch call (card t_d9c51c96). It runs at the last point before a Google
- * request leaves the worker, inside the batch claim lock that also marks the batch started.
+ * request leaves the worker. The frame holds the batch claim lock for the whole call: it reads
+ * the cancel request, runs the optional journal preparation under that lock, records the
+ * operation start under the same lock, and commits before the dispatch. A cancel request that
+ * commits after that commit follows the operation start and keeps its real outcome (scope item
+ * 3); a cancel request recorded before the read stops the request.
  */
-export type JobSendGate = () => Promise<boolean>;
+export type JobSendGate = (prepare?: () => Promise<void>) => Promise<boolean>;
 
 /**
  * The send gate refused a request because a cancel request is recorded. No part of the request
@@ -91,13 +95,21 @@ export class JobSendGateFault extends Error {
 
 /**
  * Read the cancel state at the last point before a request leaves the worker (card t_d9c51c96).
- * A recorded cancel answers true. A context without a gate keeps the claim answer as its only
+ * `prepare` runs before the operation-start record and under the same transaction or lock, so a
+ * cancel request recorded before that boundary stops the request and no request leaves. A
+ * recorded cancel answers true. A context without a gate keeps the claim answer as its only
  * cancel read, so a handler called directly in a test sends as before.
  */
-export async function sendCancelled(context: JobStepContext): Promise<boolean> {
+export async function sendCancelled(
+  context: JobStepContext,
+  prepare?: () => Promise<void>,
+): Promise<boolean> {
   if (context.cancelRequested === true) return true;
-  if (context.sendGate === undefined) return false;
-  return await context.sendGate();
+  if (context.sendGate === undefined) {
+    if (prepare !== undefined) await prepare();
+    return false;
+  }
+  return await context.sendGate(prepare);
 }
 
 /**
@@ -155,8 +167,8 @@ export interface JobStepContext {
   readonly cancelRequested?: boolean;
   /**
    * The send gate of this batch call. It reads the cancel request at the last point before a
-   * Google request leaves the worker, under the batch claim lock that also marks the batch
-   * started (card t_d9c51c96). True answers that a cancel is recorded, so the request sends
+   * Google request leaves the worker, under the batch claim lock that also records the operation
+   * start (card t_d9c51c96). True answers that a cancel is recorded, so the request sends
    * nothing. A gate read that fails throws, and the step sends nothing.
    */
   readonly sendGate?: JobSendGate;

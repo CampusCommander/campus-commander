@@ -34,7 +34,12 @@ const load = (path) => import(pathToFileURL(resolve(workspace, path)).href);
  * G14 no table or new job column holds an entity ID, an entity value, JSON, or an array
  * G15 the schedule shapes, bounds, minute precision, zone, and one schedule per job
  */
-export async function qualifyJobExecutions({ runtime, migrator }) {
+export async function qualifyJobExecutions({
+  runtime,
+  migrator,
+  connect,
+  close,
+}) {
   const results = [];
   const failures = [];
   const jobs = [];
@@ -2460,6 +2465,7 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           'cc.create_job_execution(text,uuid,text,text,text[])',
           'cc.start_job_execution_step(text,uuid,text,integer[])',
           'cc.claim_job_execution_batch(text,uuid,text,integer,integer)',
+          'cc.begin_job_execution_send(text,uuid,text,integer,integer)',
           'cc.finish_job_execution_batch(text,uuid,text,integer,integer,text,integer,integer)',
           'cc.record_job_execution_poll_round(text,uuid,text,integer,integer,integer,integer)',
           'cc.finish_job_execution_step(text,uuid,text,text)',
@@ -5148,6 +5154,285 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         });
         assert.equal(secondPage.matching, firstPage.matching);
         assert.ok(secondPage.schedules.length > 0);
+      },
+    );
+
+    await check(
+      '076 R1: a committed cancel request stops the send admission and writes no start record',
+      async () => {
+        const jobId = await makeJob();
+        const execution = await createExecution(jobId, {
+          steps: ['updateApiData'],
+        });
+        const executionId = execution.executionId;
+        await startStep(executionId, 'updateApiData', [2]);
+        const displayId = (
+          await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [
+            jobId,
+          ])
+        ).display_id;
+        const version = (
+          await adminRow(
+            'SELECT permission_version FROM cc.application_principals WHERE id=$1',
+            [requester],
+          )
+        ).permission_version;
+        const cancelled = await call(
+          'SELECT cc.request_job_execution_cancel($1,$2,$3,$4,$5) AS result',
+          [requester, version, customerId, displayId, randomUUID()],
+        );
+        assert.equal(cancelled.outcome, 'requested');
+        const claimed = await claimBatch(executionId, 'updateApiData', 0, 0);
+        assert.equal(claimed.outcome, 'running');
+        assert.equal(claimed.cancelRequested, true);
+        const refused = await call(
+          'SELECT cc.begin_job_execution_send($1,$2,$3,$4,$5) AS result',
+          [customerId, executionId, 'updateApiData', 0, 0],
+        );
+        assert.deepEqual(refused, {
+          outcome: 'cancelled',
+          cancelRequested: true,
+        });
+        const repeated = await call(
+          'SELECT cc.begin_job_execution_send($1,$2,$3,$4,$5) AS result',
+          [customerId, executionId, 'updateApiData', 0, 0],
+        );
+        assert.deepEqual(repeated, {
+          outcome: 'cancelled',
+          cancelRequested: true,
+        });
+        const row = await adminRow(
+          `SELECT send_count, send_started_at FROM cc.job_execution_batches
+           WHERE execution_id=$1 AND step_name=$2 AND batch=$3`,
+          [executionId, 'updateApiData', 0],
+        );
+        assert.equal(row.send_count, 0);
+        assert.equal(row.send_started_at, null);
+        const otherRole = await adminRow(
+          `SELECT has_function_privilege('cc-kestra',$1,'EXECUTE') AS granted`,
+          ['cc.begin_job_execution_send(text,uuid,text,integer,integer)'],
+        );
+        assert.equal(
+          otherRole.granted,
+          false,
+          'another role is refused the send admission',
+        );
+      },
+    );
+
+    await check(
+      '076 R1: a send admission records one operation start for each admitted send',
+      async () => {
+        const jobId = await makeJob();
+        const execution = await createExecution(jobId, {
+          steps: ['updateApiData'],
+        });
+        const executionId = execution.executionId;
+        await startStep(executionId, 'updateApiData', [2]);
+        const claimed = await claimBatch(executionId, 'updateApiData', 0, 0);
+        assert.equal(claimed.outcome, 'running');
+        const first = await call(
+          'SELECT cc.begin_job_execution_send($1,$2,$3,$4,$5) AS result',
+          [customerId, executionId, 'updateApiData', 0, 0],
+        );
+        assert.deepEqual(first, {
+          outcome: 'started',
+          cancelRequested: false,
+          sendCount: 1,
+        });
+        const second = await call(
+          'SELECT cc.begin_job_execution_send($1,$2,$3,$4,$5) AS result',
+          [customerId, executionId, 'updateApiData', 0, 0],
+        );
+        assert.deepEqual(second, {
+          outcome: 'started',
+          cancelRequested: false,
+          sendCount: 2,
+        });
+        const started = await adminRow(
+          `SELECT send_count, send_started_at FROM cc.job_execution_batches
+           WHERE execution_id=$1 AND step_name=$2 AND batch=$3`,
+          [executionId, 'updateApiData', 0],
+        );
+        assert.equal(started.send_count, 2);
+        assert.ok(started.send_started_at);
+        const displayId = (
+          await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [
+            jobId,
+          ])
+        ).display_id;
+        const version = (
+          await adminRow(
+            'SELECT permission_version FROM cc.application_principals WHERE id=$1',
+            [requester],
+          )
+        ).permission_version;
+        const cancelled = await call(
+          'SELECT cc.request_job_execution_cancel($1,$2,$3,$4,$5) AS result',
+          [requester, version, customerId, displayId, randomUUID()],
+        );
+        assert.equal(cancelled.outcome, 'requested');
+        const refused = await call(
+          'SELECT cc.begin_job_execution_send($1,$2,$3,$4,$5) AS result',
+          [customerId, executionId, 'updateApiData', 0, 0],
+        );
+        assert.deepEqual(refused, {
+          outcome: 'cancelled',
+          cancelRequested: true,
+        });
+        const after = await adminRow(
+          `SELECT send_count, send_started_at FROM cc.job_execution_batches
+           WHERE execution_id=$1 AND step_name=$2 AND batch=$3`,
+          [executionId, 'updateApiData', 0],
+        );
+        assert.equal(after.send_count, 2);
+        assert.equal(
+          after.send_started_at.getTime(),
+          started.send_started_at.getTime(),
+        );
+      },
+    );
+
+    await check(
+      '076 R1: a cancel request during journal preparation waits on the send transaction lock',
+      async () => {
+        const jobId = await makeJob();
+        const execution = await createExecution(jobId, {
+          steps: ['updateApiData'],
+        });
+        const executionId = execution.executionId;
+        await startStep(executionId, 'updateApiData', [2]);
+        const displayId = (
+          await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [
+            jobId,
+          ])
+        ).display_id;
+        const version = (
+          await adminRow(
+            'SELECT permission_version FROM cc.application_principals WHERE id=$1',
+            [requester],
+          )
+        ).permission_version;
+        let holder = null;
+        let canceller = null;
+        let pending = null;
+        let committed = false;
+        const closeClient = async (client) => {
+          if (!client) return;
+          await client.query('ROLLBACK').catch(() => undefined);
+          if (close) await close(client).catch(() => undefined);
+          else await client.end().catch(() => undefined);
+        };
+        try {
+          holder = await connect('cc-app', 'cc-app');
+          canceller = await connect('cc-app', 'cc-app');
+          // Read both process IDs before either transaction waits (postgres suite probe rule).
+          const holderPid = Number(
+            (await holder.query('SELECT pg_backend_pid() AS pid')).rows[0].pid,
+          );
+          const cancelPid = Number(
+            (await canceller.query('SELECT pg_backend_pid() AS pid')).rows[0]
+              .pid,
+          );
+          await holder.query('BEGIN');
+          const claim = await holder
+            .query(
+              'SELECT cc.claim_job_execution_batch($1,$2,$3,$4,$5) AS result',
+              [customerId, executionId, 'updateApiData', 0, 0],
+            )
+            .then((answer) => answer.rows[0].result);
+          assert.equal(claim.outcome, 'running');
+          const events = ['claim'];
+          // The worker awaits its journal preparation here while the claim transaction and its
+          // row locks stay open. The cancel request arrives during that await.
+          pending = canceller.query(
+            'SELECT cc.request_job_execution_cancel($1,$2,$3,$4,$5) AS result',
+            [requester, version, customerId, displayId, randomUUID()],
+          );
+          let blocked = false;
+          for (let round = 0; round < 200; round += 1) {
+            const held = (
+              await adminRow(
+                'SELECT pg_blocking_pids($1::int) && $2::int[] AS held',
+                [cancelPid, [holderPid]],
+              )
+            ).held;
+            if (held === true) {
+              blocked = true;
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 25));
+          }
+          assert.equal(
+            blocked,
+            true,
+            'the cancel request waited on the send transaction lock',
+          );
+          events.push('cancel-waited');
+          // The send admission runs in the same transaction, after preparation and before
+          // dispatch. The waiting cancel request has not recorded its cancel.
+          const admission = await holder
+            .query(
+              'SELECT cc.begin_job_execution_send($1,$2,$3,$4,$5) AS result',
+              [customerId, executionId, 'updateApiData', 0, 0],
+            )
+            .then((answer) => answer.rows[0].result);
+          assert.deepEqual(admission, {
+            outcome: 'started',
+            cancelRequested: false,
+            sendCount: 1,
+          });
+          events.push('admitted');
+          await holder.query('COMMIT');
+          committed = true;
+          events.push('commit');
+          const cancelled = await pending;
+          pending = null;
+          events.push('cancel-committed');
+          assert.equal(cancelled.rows[0].result.outcome, 'requested');
+          assert.deepEqual(events, [
+            'claim',
+            'cancel-waited',
+            'admitted',
+            'commit',
+            'cancel-committed',
+          ]);
+          const row = await adminRow(
+            `SELECT b.send_count, b.send_started_at, e.cancel_requested_at
+             FROM cc.job_execution_batches b
+             JOIN cc.job_executions e ON e.execution_id=b.execution_id
+             WHERE b.execution_id=$1 AND b.step_name=$2 AND b.batch=$3`,
+            [executionId, 'updateApiData', 0],
+          );
+          assert.equal(row.send_count, 1);
+          assert.ok(row.send_started_at);
+          assert.ok(row.cancel_requested_at);
+          assert.ok(
+            row.send_started_at.getTime() <= row.cancel_requested_at.getTime(),
+          );
+          // The admitted operation keeps its start record; a later send refuses.
+          const refused = await call(
+            'SELECT cc.begin_job_execution_send($1,$2,$3,$4,$5) AS result',
+            [customerId, executionId, 'updateApiData', 0, 0],
+          );
+          assert.deepEqual(refused, {
+            outcome: 'cancelled',
+            cancelRequested: true,
+          });
+          const after = await adminRow(
+            `SELECT send_count FROM cc.job_execution_batches
+             WHERE execution_id=$1 AND step_name=$2 AND batch=$3`,
+            [executionId, 'updateApiData', 0],
+          );
+          assert.equal(after.send_count, 1);
+        } finally {
+          // Release the holder lock before awaiting a cancel request that waits on it.
+          if (holder && !committed)
+            await holder.query('ROLLBACK').catch(() => undefined);
+          if (pending) await pending.catch(() => undefined);
+          await closeClient(holder);
+          await closeClient(canceller);
+        }
       },
     );
 

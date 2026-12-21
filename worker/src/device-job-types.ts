@@ -401,12 +401,14 @@ class DeviceIssueStep extends DeviceStep implements JobExternalStep {
         context.signal,
         {
           ...this.callOptions(connection),
-          // The journal write precedes the transport, so a crashed or failed call leaves the sent
-          // IDs on disk and the retry sends no second command (review round 1, R1). The gate reads
-          // the cancel state at the last point before the request leaves (card t_d9c51c96).
+          // The gate reads the cancel state at the last point before the request leaves (card
+          // t_d9c51c96). The journal write runs inside the gate transaction, before the
+          // operation-start record and under the same batch claim locks (review round 1, R1).
           onSend: async (requestIds: readonly string[]) => {
-            if (await sendCancelled(context)) throw new JobSendCancelled();
-            if (journal !== undefined) await journal.sent(requestIds);
+            const cancelled = await sendCancelled(context, async () => {
+              if (journal !== undefined) await journal.sent(requestIds);
+            });
+            if (cancelled) throw new JobSendCancelled();
             for (const id of requestIds) left.add(id);
           },
           onResponse: async (event) => {

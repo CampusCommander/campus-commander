@@ -1173,6 +1173,34 @@ function frameDatabase(rows, hooks = {}) {
           publication: { revision: writes },
         };
       }
+      case 'begin_job_execution_send': {
+        const [customerId, executionId, stepName, batch, attempt] = values;
+        const execution = executionOf(customerId, executionId);
+        if (terminalExecution.has(execution.status)) throw refuse();
+        const step = stepOf(execution, stepName);
+        if (!step || step.status !== 'running') throw refuse();
+        const entry = batchOf(execution, stepName, batch);
+        if (!entry) throw refuse();
+        const cancelRequested = execution.cancelRequested;
+        if (terminalBatch.has(entry.status))
+          return {
+            outcome: 'done',
+            successCount: entry.successCount,
+            failureCount: entry.failureCount,
+            cancelRequested,
+          };
+        if (entry.status !== 'running' || entry.attempt !== attempt)
+          return { outcome: 'stale', cancelRequested };
+        if (cancelRequested)
+          return { outcome: 'cancelled', cancelRequested: true };
+        entry.sendStartedAt ??= new Date().toISOString();
+        entry.sendCount = (entry.sendCount ?? 0) + 1;
+        return {
+          outcome: 'started',
+          cancelRequested: false,
+          sendCount: entry.sendCount,
+        };
+      }
       case 'recover_job_execution_batch': {
         const [customerId, id, , batch, attempt] = values;
         const execution = executionOf(customerId, id);

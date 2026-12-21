@@ -1084,16 +1084,35 @@ export class JobStepFrame implements JobStepRunner {
       // each answer as it arrives, so a retry of a non-idempotent step settles what already left.
       const journal = this.journalSession(request, rounds.length);
       // The send gate reads the cancel state at the last point before each Google request leaves
-      // the worker (card t_d9c51c96). The claim holds the batch lock that marks the batch started,
-      // so a cancel recorded before the send stops the request, and a cancel that commits after
-      // the claim arrives after the operation started.
-      const sendGate = async (): Promise<boolean> => {
-        const gate = await this.claim(request);
-        if (recordedAnswer(gate) !== undefined)
-          throw new JobStepError(409, 'step-busy');
-        if (gate['outcome'] !== 'running')
-          throw new JobStepError(409, 'step-busy');
-        return gate['cancelRequested'] === true;
+      // the worker (card t_d9c51c96). One transaction holds the batch claim locks from the first
+      // cancel read through the journal preparation and the operation-start record. A concurrent
+      // cancel request waits on those locks, so a cancel committed before the first read stops
+      // the request (scope item 2), and a cancel that commits after the boundary follows the
+      // operation start and keeps its real outcome (scope item 3).
+      const sendGate = async (
+        prepare?: () => Promise<void>,
+      ): Promise<boolean> => {
+        return await this.options.database.transaction(async (tx) => {
+          await tx.query('SET LOCAL idle_in_transaction_session_timeout = 0');
+          const gate = await this.claim(request, tx);
+          if (gate['outcome'] !== 'running')
+            throw new JobStepError(409, 'step-busy');
+          if (gate['cancelRequested'] === true) return true;
+          // The journal preparation runs while the claim locks stay held; the admission below
+          // reads the cancel state again before it records the operation start in the same
+          // transaction.
+          if (prepare !== undefined) await prepare();
+          const admission = await this.beginSend(request, tx);
+          if (
+            admission['outcome'] === 'done' ||
+            admission['outcome'] === 'stale'
+          )
+            throw new JobStepError(409, 'step-busy');
+          if (admission['outcome'] === 'cancelled') return true;
+          if (admission['outcome'] !== 'started')
+            throw new JobStepError(409, 'step-busy');
+          return false;
+        });
       };
       // The claim's cancel answer covers only unsent items: recorded rounds keep their outcomes (R2).
       let cancelledNow = claim['cancelRequested'] === true;
@@ -3611,6 +3630,24 @@ export class JobStepFrame implements JobStepRunner {
     const { customerId, executionId, step, batch, attempt } = request;
     return await this.state(
       'cc.claim_job_execution_batch',
+      [customerId, executionId, step, batch, attempt],
+      tx,
+    );
+  }
+
+  /**
+   * Record one send admission of this batch under the same row locks that read the cancel
+   * request (card t_d9c51c96 review round 1, R1). The SQL function locks the job, execution,
+   * step, and batch rows, reads the cancel request, and writes the operation-start record; a
+   * committed cancel request answers `cancelled` with no write.
+   */
+  private async beginSend(
+    request: JobStepBatchRequest,
+    tx: JobStepTransaction = this.options.database,
+  ): Promise<Record<string, unknown>> {
+    const { customerId, executionId, step, batch, attempt } = request;
+    return await this.state(
+      'cc.begin_job_execution_send',
       [customerId, executionId, step, batch, attempt],
       tx,
     );

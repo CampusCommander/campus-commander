@@ -65,7 +65,15 @@ import { userAttributeJobTypes } from './user-attribute-job-types.ts';
 import { userSchemaJobTypes } from './user-schema-job-types.ts';
 import { JOB_TYPES, JobListFailure } from './job-types.ts';
 import { deviceJobTypes } from './device-job-types.ts';
-import { BatchServiceError } from '@campus/google-connection';
+import {
+  BatchServiceError,
+  GoogleBatchService,
+  GoogleDeviceReader,
+} from '@campus/google-connection';
+import {
+  fakeGoogle,
+  testClock,
+} from '../../libs/google-connection/src/lib/batch-fake.mjs';
 import {
   ECHO_DATA_KEY,
   ECHO_TYPE,
@@ -340,6 +348,34 @@ function fakeDatabase(rows) {
           outcome: 'running',
           cancelRequested,
           publication: { revision: writes },
+        };
+      }
+      case 'begin_job_execution_send': {
+        const [customerId, executionId, stepName, batch, attempt] = values;
+        const execution = executionOf(customerId, executionId);
+        if (terminalExecution.has(execution.status)) throw refuse();
+        const step = stepOf(execution, stepName);
+        if (!step || step.status !== 'running') throw refuse();
+        const entry = batchOf(execution, stepName, batch);
+        if (!entry) throw refuse();
+        const cancelRequested = execution.cancelRequested;
+        if (terminalBatch.has(entry.status))
+          return {
+            outcome: 'done',
+            successCount: entry.successCount,
+            failureCount: entry.failureCount,
+            cancelRequested,
+          };
+        if (entry.status !== 'running' || entry.attempt !== attempt)
+          return { outcome: 'stale', cancelRequested };
+        if (cancelRequested)
+          return { outcome: 'cancelled', cancelRequested: true };
+        entry.sendStartedAt ??= new Date().toISOString();
+        entry.sendCount = (entry.sendCount ?? 0) + 1;
+        return {
+          outcome: 'started',
+          cancelRequested: false,
+          sendCount: entry.sendCount,
         };
       }
       case 'release_job_execution_batch': {
@@ -4034,6 +4070,44 @@ test('cancel before send: an earlier device answer stays while the next send is 
   }
 });
 
+test('send admission: device update and status requests record under the send transaction', async () => {
+  for (const type of ['deviceUpdate', 'deviceStatus']) {
+    const run = await deviceScenario({ type });
+    const { executionId } = await beginRun(run);
+    await splitRun(run, executionId);
+    assert.equal(
+      (await batchCall(run, executionId, 'updateApiData', 0, 0)).outcome,
+      'succeeded',
+    );
+    const admissions = run.database.calls.filter(
+      (call) => call.name === 'begin_job_execution_send',
+    );
+    const admissionIndex = run.database.calls.findIndex(
+      (call) => call.name === 'begin_job_execution_send',
+    );
+    assert.notEqual(admissionIndex, -1, `${type} admits its send once`);
+    assert.equal(admissions.length, 1, `${type} admits its send once`);
+    assert.equal(
+      run.database.calls[admissionIndex].inTransaction,
+      true,
+      `${type} admits in its transaction`,
+    );
+    assert.equal(run.database.calls[admissionIndex].values[1], executionId);
+    assert.equal(run.database.calls[admissionIndex].values[4], 0);
+    const claims = run.database.calls
+      .slice(0, admissionIndex)
+      .filter(
+        (call) =>
+          call.name === 'claim_job_execution_batch' && call.inTransaction,
+      );
+    assert.equal(claims.length, 1, `${type} holds the claim lock at the send`);
+    assert.equal(
+      run.database.batchOf(executionId, 'updateApiData', 0).sendCount,
+      1,
+    );
+  }
+});
+
 test('R7: finalization keeps the recorded write outcomes when verification wrote no file', async () => {
   // Review round 3 R7. The write settled one success and one unknown, then the read-back wait
   // refused. The errors branch must keep the confirmed success and the unknown outcome; the old
@@ -5589,6 +5663,80 @@ test('cancel before send: a scheduled command run cancelled before its first req
     failureCount: 2,
   });
   assert.deepEqual(sent, [], 'no scheduled command reached the Google client');
+});
+
+test('R1: a cancel recorded during journal preparation still sends no command', async () => {
+  const google = fakeGoogle((part) => ({
+    status: 200,
+    body: { commandId: part.key === 'dev-1' ? '101' : '102' },
+  }));
+  const clock = testClock();
+  class ProductionBatch extends GoogleBatchService {
+    constructor() {
+      super({ sleep: clock.sleep, now: clock.now, random: clock.random });
+    }
+    async execute(call) {
+      return await super.execute({ ...call, getClient: google.getClient });
+    }
+  }
+  const reader = new GoogleDeviceReader({ batch: new ProductionBatch() });
+  const run = await commandFrameScenario(reader);
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  const write = run.store.writeJson.bind(run.store);
+  let cancelledAtJournal = false;
+  let claimInTransaction = null;
+  run.store.writeJson = async (path, value, maximum) => {
+    if (
+      !cancelledAtJournal &&
+      value !== null &&
+      typeof value === 'object' &&
+      Array.isArray(value.sent)
+    ) {
+      // The cancel request arrives while the worker writes the sent journal record, after the
+      // first cancel read and before the operation-start record (review round 1, R1).
+      cancelledAtJournal = true;
+      const claim = run.database.calls
+        .filter((call) => call.name === 'claim_job_execution_batch')
+        .at(-1);
+      claimInTransaction = claim?.inTransaction ?? null;
+      run.database.cancel(executionId);
+    }
+    return await write(path, value, maximum);
+  };
+  assert.deepEqual(await batchCall(run, executionId, 'issueCommands', 0, 0), {
+    outcome: 'cancelled',
+    successCount: 0,
+    failureCount: 2,
+  });
+  assert.equal(cancelledAtJournal, true, 'the journal write ran');
+  assert.equal(
+    claimInTransaction,
+    true,
+    'the cancel read keeps the claim transaction during journal preparation',
+  );
+  assert.equal(
+    google.sent.length,
+    0,
+    'no Google batch request left the worker',
+  );
+  const admissions = run.database.calls.filter(
+    (call) => call.name === 'begin_job_execution_send',
+  );
+  assert.equal(admissions.length, 1);
+  assert.equal(admissions[0].inTransaction, true);
+  assert.equal(
+    run.database.batchOf(executionId, 'issueCommands', 0).sendCount,
+    undefined,
+  );
+  const file = await run.store.readJson(
+    batchResultsPath(run.jobId, executionId, 'issueCommands', 0),
+    1_000_000,
+  );
+  assert.deepEqual(file.failure, [
+    { 'dev-1': { error: 'cancelled' } },
+    { 'dev-2': { error: 'cancelled' } },
+  ]);
 });
 
 test('R1: a reader failure after an accepted command sends no second command', async () => {
