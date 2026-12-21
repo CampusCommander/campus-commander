@@ -283,7 +283,8 @@ try {
         page: 20,
         ...measured,
         pass:
-          measured.p95Ms <= PAGE_TARGET_MS && measured.p95Ms <= pageOne.p95Ms * 2,
+          measured.p95Ms <= PAGE_TARGET_MS &&
+          measured.p95Ms <= pageOne.p95Ms * 2,
         ratioToPage1: Number((measured.p95Ms / pageOne.p95Ms).toFixed(2)),
       };
     }
