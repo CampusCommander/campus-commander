@@ -3841,8 +3841,16 @@ export class JobStepFrame implements JobStepRunner {
       const recorded = recordedAnswer(fence);
       if (recorded) return recorded;
       if (fence['outcome'] === 'stale') return zeroAnswer();
-      if (roundFile !== undefined)
+      if (roundFile !== undefined) {
         await this.writeRound(roundFile.path, roundFile.arrays);
+        // The round write awaits file I/O after the fence above, and the batch can finish while
+        // that write is pending (S8). Re-read the fence so the late owner answers the recorded
+        // done result without a second finish write.
+        const refence = await this.claim(request, tx);
+        const replayed = recordedAnswer(refence);
+        if (replayed) return replayed;
+        if (refence['outcome'] === 'stale') return zeroAnswer();
+      }
       // The canonical file supplies the persisted counts whenever it exists (R3).
       let canonical = arrays;
       if (await this.options.store.exists(path)) {

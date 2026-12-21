@@ -5449,6 +5449,55 @@ test('R2: a takeover before the single-round publication refuses the stale canon
   }
 });
 
+test('S8 fence: a late owner after its round persists answers done without a second finish', async () => {
+  const run = await scenario({
+    items: [echoItem(1), echoItem(2)],
+    batchSize: 2,
+    roundSize: 2,
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  const roundPath = batchResultsRoundPath(
+    run.jobId,
+    executionId,
+    'updateApiData',
+    0,
+    1,
+  );
+  let roundPersisted;
+  const persisted = new Promise((resolve) => (roundPersisted = resolve));
+  let releaseOriginal;
+  const gate = new Promise((resolve) => (releaseOriginal = resolve));
+  let intercepted = false;
+  const writeJson = run.store.writeJson.bind(run.store);
+  run.store.writeJson = async (path, value, maximum) => {
+    await writeJson(path, value, maximum);
+    if (!intercepted && path === roundPath) {
+      intercepted = true;
+      roundPersisted();
+      await gate;
+    }
+  };
+  const original = batchCall(run, executionId, 'updateApiData', 0, 0);
+  await persisted;
+  assert.equal(await run.store.exists(roundPath), true);
+  const takeover = await batchCall(run, executionId, 'updateApiData', 0, 1);
+  releaseOriginal();
+  assert.deepEqual(takeover, {
+    outcome: 'succeeded',
+    successCount: 2,
+    failureCount: 0,
+  });
+  assert.deepEqual(await original, {
+    outcome: 'done',
+    successCount: 2,
+    failureCount: 0,
+  });
+  assert.equal(run.database.countOf('finish_job_execution_batch'), 1);
+  assert.equal(run.spy.roundCalls, 1);
+  assert.deepEqual(run.spy.sent, ['echo-0001', 'echo-0002']);
+});
+
 test('R2: a takeover after a multi-round send refuses the superseded round publication', async () => {
   const run = await scenario({
     items: [echoItem(1), echoItem(2)],
