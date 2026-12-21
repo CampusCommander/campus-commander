@@ -1792,6 +1792,21 @@ test('R3/R4: a superseded external attempt answers numeric stale and publishes n
   });
   const { executionId } = await beginRun(run);
   await splitRun(run, executionId);
+  // The round file now publishes inside the batch claim fence, so a takeover after the last
+  // round send cannot dispatch during that write. Run the injected attempt-1 claim after the
+  // round-2 file exists; the finish fence still sees the higher attempt and answers stale.
+  const afterRound = run.spy.afterRound;
+  run.spy.afterRound = undefined;
+  const writeRound = run.store.writeJson.bind(run.store);
+  run.store.writeJson = async (path, value, limit) => {
+    const written = await writeRound(path, value, limit);
+    if (
+      path ===
+      batchResultsRoundPath(run.jobId, executionId, 'updateApiData', 0, 2)
+    )
+      await afterRound(2, []);
+    return written;
+  };
   assert.deepEqual(await batchCall(run, executionId, 'updateApiData', 0, 0), {
     outcome: 'stale',
     successCount: 0,
@@ -5300,6 +5315,225 @@ test('R2: a cancelled superseded round leaves publication to the higher journal 
     run.reader.sent,
     [],
     'the cancelled attempt sent no request',
+  );
+});
+
+test('R2: a takeover before the single-round publication refuses the stale canonical round', async () => {
+  for (const type of ['deviceUpdate', 'deviceStatus']) {
+    const run = await deviceScenario({ type });
+    const gates = Array.from({ length: 2 }, () => {
+      let reached;
+      let release;
+      return {
+        reached: new Promise((resolve) => (reached = resolve)),
+        hold: new Promise((resolve) => (release = resolve)),
+        reach: () => reached(),
+        release: () => release(),
+      };
+    });
+    const method =
+      type === 'deviceUpdate' ? 'patchDevices' : 'changeDeviceStatus';
+    const send = run.reader[method].bind(run.reader);
+    let calls = 0;
+    run.reader[method] = async (
+      credential,
+      customer,
+      writes,
+      signal,
+      options,
+    ) => {
+      const which = calls;
+      calls += 1;
+      if (which > 1) throw new Error('the device round sent a third time');
+      if (which === 1) {
+        // Attempt 1 has claimed the batch and loaded its journal snapshot, but its send journal
+        // has not left yet. The older attempt must not publish its obsolete round while this
+        // takeover owns the batch.
+        gates[1].reach();
+        await gates[1].hold;
+        return await send(credential, customer, writes, signal, options);
+      }
+      const failure = {
+        kind: 'transient',
+        status: 503,
+        reason: null,
+        attempts: { quota: 0, transient: 1 },
+        body: null,
+      };
+      if (type === 'deviceUpdate') {
+        await options?.onSend?.(writes.map((write) => write.deviceId));
+        gates[0].reach();
+        await gates[0].hold;
+        for (const write of writes) {
+          await options?.onResponse?.({
+            id: write.deviceId,
+            request: { id: write.deviceId },
+            attempts: failure.attempts,
+            status: 503,
+            outcome: { kind: 'failed', failure },
+          });
+        }
+        return {
+          succeeded: new Map(),
+          failed: new Map(writes.map((write) => [write.deviceId, failure])),
+        };
+      }
+      const parts = writes.map((change, index) => ({
+        id: `status:${index}`,
+        action: change.action,
+        deviceIds: [change.deviceId],
+      }));
+      await options?.onSend?.(parts);
+      gates[0].reach();
+      await gates[0].hold;
+      for (const part of parts) {
+        await options?.onResponse?.({
+          id: part.id,
+          request: { id: part.id },
+          attempts: failure.attempts,
+          status: 503,
+          outcome: { kind: 'failed', failure },
+        });
+      }
+      return {
+        answers: parts.map((part) => ({
+          deviceId: part.deviceIds[0],
+          result: null,
+          failure,
+        })),
+        parts,
+      };
+    };
+    const { executionId } = await beginRun(run);
+    await splitRun(run, executionId);
+    const older = batchCall(run, executionId, 'updateApiData', 0, 0).then(
+      (value) => ({ value }),
+      (error) => ({ error }),
+    );
+    await gates[0].reached;
+    const current = batchCall(run, executionId, 'updateApiData', 0, 1).then(
+      (value) => ({ value }),
+      (error) => ({ error }),
+    );
+    await gates[1].reached;
+    gates[0].release();
+    assert.deepEqual(await older, {
+      value: { outcome: 'stale', successCount: 0, failureCount: 0 },
+    });
+    assert.equal(
+      await run.store.exists(
+        batchResultsRoundPath(run.jobId, executionId, 'updateApiData', 0, 1),
+      ),
+      false,
+      'the superseded attempt published no canonical round',
+    );
+    gates[1].release();
+    assert.deepEqual(await current, {
+      value: { outcome: 'succeeded', successCount: 2, failureCount: 0 },
+    });
+    const round = await run.store.readJson(
+      batchResultsRoundPath(run.jobId, executionId, 'updateApiData', 0, 1),
+      1_000_000,
+    );
+    assert.deepEqual(
+      round.success.map((entry) => Object.keys(entry)[0]),
+      ['dev-1', 'dev-2'],
+      'the canonical round holds the takeover successes',
+    );
+    assert.deepEqual(round.failure, []);
+    assert.deepEqual(await batchCall(run, executionId, 'updateApiData', 0, 1), {
+      outcome: 'done',
+      successCount: 2,
+      failureCount: 0,
+    });
+  }
+});
+
+test('R2: a takeover after a multi-round send refuses the superseded round publication', async () => {
+  const run = await scenario({
+    items: [echoItem(1), echoItem(2)],
+    batchSize: 2,
+    roundSize: 1,
+    afterRound(round) {
+      // The higher attempt claims after the first round sent and before its canonical file.
+      if (round !== 1) return;
+      return Promise.resolve(
+        run.database.query(
+          'SELECT cc.claim_job_execution_batch($1,$2,$3,$4,$5) AS result',
+          [run.customerId, executionId, 'updateApiData', 0, 1],
+        ),
+      ).then(() => undefined);
+    },
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  assert.deepEqual(await batchCall(run, executionId, 'updateApiData', 0, 0), {
+    outcome: 'stale',
+    successCount: 0,
+    failureCount: 0,
+  });
+  assert.equal(
+    await run.store.exists(
+      batchResultsRoundPath(run.jobId, executionId, 'updateApiData', 0, 1),
+    ),
+    false,
+    'the superseded attempt published no checked round file',
+  );
+  assert.equal(
+    await run.store.exists(
+      batchResultsPath(run.jobId, executionId, 'updateApiData', 0),
+    ),
+    false,
+    'the superseded attempt published no canonical file',
+  );
+  assert.deepEqual(run.spy.sent, [run.ids[0]]);
+});
+
+test('R2: a takeover during the cancelled round publication refuses the superseded round', async () => {
+  const run = await scenario({
+    items: [echoItem(1)],
+    batchSize: 1,
+    roundSize: 1,
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  // The earlier attempt sent the item and left its journal record; the cancel request arrived
+  // before its round file. The cancelled branch recovers the record and tries to publish.
+  await run.store.writeJson(
+    batchResultsRoundPath(run.jobId, executionId, 'updateApiData', 0, 2),
+    { round: 0, sent: run.ids },
+    1_000_000,
+  );
+  run.database.cancel(executionId);
+  run.definition.handlers.updateApiData.sendRound = async () => {
+    // The higher attempt claims while the cancelled attempt settles the recorded send.
+    await run.database.query(
+      'SELECT cc.claim_job_execution_batch($1,$2,$3,$4,$5) AS result',
+      [run.customerId, executionId, 'updateApiData', 0, 1],
+    );
+    return {
+      success: run.ids.map((id) => ({ [id]: { value: 'value-1' } })),
+      failure: [],
+    };
+  };
+  assert.deepEqual(await batchCall(run, executionId, 'updateApiData', 0, 0), {
+    outcome: 'stale',
+    successCount: 0,
+    failureCount: 0,
+  });
+  assert.equal(
+    await run.store.exists(
+      batchResultsRoundPath(run.jobId, executionId, 'updateApiData', 0, 1),
+    ),
+    false,
+    'the superseded cancelled attempt published no round',
+  );
+  assert.equal(
+    await run.store.exists(
+      batchResultsPath(run.jobId, executionId, 'updateApiData', 0),
+    ),
+    false,
+    'the superseded cancelled attempt published no final file',
   );
 });
 

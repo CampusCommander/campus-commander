@@ -1173,24 +1173,30 @@ export class JobStepFrame implements JobStepRunner {
           return false;
         });
       };
-      // A canonical round belongs to the newest attempt that sent it. A superseded attempt
-      // retains its late journal answers but does not publish a round that a higher attempt has
-      // already sent (t_8fe52097 review R2). An existing round file keeps its 409 conflict answer.
+      // A canonical round belongs to the newest attempt that sent it. Publication runs inside
+      // the batch claim fence, so a higher attempt cannot claim and send between the ownership
+      // check and the file write. A superseded attempt retains its late journal answers but
+      // publishes no round (t_8fe52097 review R2). An existing round file keeps its 409 answer.
       const publishRound = async (
         round: number,
         path: string,
         arrays: JobStepArrays,
       ): Promise<boolean> => {
-        if (
-          !(await this.options.store.exists(path)) &&
-          (await journal.newerWriter(round))
-        )
-          return false;
-        await this.writeRound(path, arrays);
-        return true;
+        if (await this.options.store.exists(path))
+          throw new JobStepError(409, 'job-file-conflict');
+        return await this.options.database.transaction(async (tx) => {
+          await tx.query('SET LOCAL idle_in_transaction_session_timeout = 0');
+          const fence = await this.claim(request, tx);
+          if (recordedAnswer(fence) || fence['outcome'] === 'stale')
+            return false;
+          if (await journal.newerWriter(round)) return false;
+          await this.writeRound(path, arrays);
+          return true;
+        });
       };
       // The claim's cancel answer covers only unsent items: recorded rounds keep their outcomes (R2).
       let cancelledNow = claim['cancelRequested'] === true;
+      let singleRound: { path: string; arrays: JobStepArrays } | undefined;
       for (const [index, group] of rounds.entries()) {
         const roundPath = batchResultsRoundPath(
           request.jobId,
@@ -1251,11 +1257,17 @@ export class JobStepFrame implements JobStepRunner {
           sendGate,
         });
         this.assertCoverage(sent, group);
-        if (!(await publishRound(index, roundPath, sent))) return zeroAnswer();
+        // A single round has no intermediate resume point: it publishes with the final batch
+        // file inside the same claim transaction. Several rounds keep a checkpoint per round.
+        if (rounds.length === 1) {
+          singleRound = { path: roundPath, arrays: sent };
+        } else if (!(await publishRound(index, roundPath, sent))) {
+          return zeroAnswer();
+        }
         recordArrays(outcomes, sent);
       }
       const arrays = assemble(items, outcomes, cancelled);
-      return await this.finishBatch(request, arrays, outcomeOf);
+      return await this.finishBatch(request, arrays, outcomeOf, singleRound);
     } catch (error) {
       // The Kestra runtime repeats this task with the same attempt, so a failed owner gives the
       // claim back before it answers (review round 1, R1). A live duplicate never reaches here.
@@ -3807,6 +3819,7 @@ export class JobStepFrame implements JobStepRunner {
     request: JobStepBatchRequest,
     arrays: JobStepArrays,
     statusFor: (arrays: JobStepArrays) => 'succeeded' | 'cancelled',
+    roundFile?: { path: string; arrays: JobStepArrays },
   ): Promise<JobStepBatchAnswer> {
     const path = batchResultsPath(
       request.jobId,
@@ -3814,6 +3827,12 @@ export class JobStepFrame implements JobStepRunner {
       request.step,
       request.batch,
     );
+    // A single round that another attempt already published keeps the conflict answer (S8).
+    if (
+      roundFile !== undefined &&
+      (await this.options.store.exists(roundFile.path))
+    )
+      throw new JobStepError(409, 'job-file-conflict');
     // The design 4.3 claim fence stays held through publication (R3): a higher attempt waits, so
     // the transaction must outlive the pool idle deadline; a closed session still ends the claim.
     return await this.options.database.transaction(async (tx) => {
@@ -3822,6 +3841,8 @@ export class JobStepFrame implements JobStepRunner {
       const recorded = recordedAnswer(fence);
       if (recorded) return recorded;
       if (fence['outcome'] === 'stale') return zeroAnswer();
+      if (roundFile !== undefined)
+        await this.writeRound(roundFile.path, roundFile.arrays);
       // The canonical file supplies the persisted counts whenever it exists (R3).
       let canonical = arrays;
       if (await this.options.store.exists(path)) {
