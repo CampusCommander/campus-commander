@@ -63,10 +63,16 @@ async function setup(options: {
   offline?: boolean;
   /** The three Update device permissions (docs/ui/rules.md:73). */
   allowed?: boolean;
+  /** The `audit:read` answer of the mocked AuthStore (card 16). */
+  audit?: boolean;
   /** False leaves the customer scope unread, as a slow sync answer does. */
   sync?: boolean;
 }) {
-  const can = vi.fn(() => options.allowed ?? false);
+  const can = vi.fn((action: string) =>
+    action === 'audit:read'
+      ? (options.audit ?? false)
+      : (options.allowed ?? false),
+  );
   const store = {
     device: options.nextPending
       ? vi
@@ -104,6 +110,16 @@ async function setup(options: {
     ),
     loadSync: vi.fn(async () => true),
   };
+  const request = vi.fn(async (path: string) =>
+    path.startsWith('/api/audit/records')
+      ? Response.json({
+          rows: [],
+          matching: 0,
+          nextCursor: null,
+          observedAt: '2026-10-05T14:00:00.000Z',
+        })
+      : Response.json({}, { status: 404 }),
+  );
   TestBed.configureTestingModule({
     providers: [
       provideRouter([]),
@@ -123,7 +139,7 @@ async function setup(options: {
             version: 'test',
             build: 'client-review',
           }),
-          request: vi.fn(async () => Response.json({}, { status: 404 })),
+          request,
         },
       },
     ],
@@ -142,7 +158,7 @@ async function setup(options: {
     [...element.querySelectorAll('button')].find(
       (candidate) => candidate.textContent?.trim() === name,
     );
-  return { store, element, navigate, button, fixture };
+  return { store, element, navigate, button, fixture, request };
 }
 
 it('shows the Google battery class, capacity, and recent reports', async () => {
@@ -526,4 +542,38 @@ it('closes the open sheet when the route moves to another device', async () => {
     'synthetic-device-2',
   );
   expect(TestBed.inject(DeviceSingleUpdateDraftStore).changed()).toBe(false);
+});
+
+it('G1: hides the Job history section without audit:read and sends no Audit request', async () => {
+  const { element, request } = await setup({ read: deviceRead() });
+  expect(element.querySelector('app-entity-job-history')).toBeNull();
+  expect(element.textContent).not.toContain('Job history');
+  expect(
+    request.mock.calls.some(([path]) =>
+      String(path).startsWith('/api/audit/records'),
+    ),
+  ).toBe(false);
+});
+
+it('shows the Job history section for an audit:read holder and reads the route device ID, never the serial number', async () => {
+  const { element, fixture, request } = await setup({
+    read: deviceRead(),
+    audit: true,
+  });
+  const history = element.querySelector('app-entity-job-history');
+  expect(history).not.toBeNull();
+  await vi.waitFor(() => {
+    fixture.detectChanges();
+    expect(element.textContent).toContain('Job history');
+    expect(element.textContent).toContain('No jobs yet');
+  });
+  const path = request.mock.calls
+    .map(([candidate]) => String(candidate))
+    .find((candidate) => candidate.startsWith('/api/audit/records'));
+  expect(path).toBeDefined();
+  const url = new URL(path!, 'http://example.test');
+  expect(url.searchParams.get('source')).toBe('jobs');
+  expect(url.searchParams.get('entityType')).toBe('device');
+  expect(url.searchParams.get('entityId')).toBe('synthetic-device-1');
+  expect(path).not.toContain('C0A1-0001');
 });

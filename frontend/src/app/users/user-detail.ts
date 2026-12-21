@@ -17,6 +17,8 @@ import { Router, RouterLink } from '@angular/router';
 import { MatButtonModule } from '@angular/material/button';
 import type { UserDetail } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
+import { EntityJobHistory } from '../audit/entity-job-history';
+import { auditReadable } from '../audit/audit-fields';
 import { UsersStore } from './users.store';
 import {
   STATUS_LABELS,
@@ -88,7 +90,13 @@ export function readAge(iso: string, now = Date.now()): string {
  */
 @Component({
   selector: 'app-user-detail',
-  imports: [DatePipe, RouterLink, MatButtonModule, UserAttributeEditor],
+  imports: [
+    DatePipe,
+    RouterLink,
+    MatButtonModule,
+    UserAttributeEditor,
+    EntityJobHistory,
+  ],
   templateUrl: './user-detail.html',
   styleUrl: './user-detail.css',
 })
@@ -183,6 +191,8 @@ export class UserDetailPage {
       })
     );
   });
+  /** The Job history section needs `audit:read` at platform scope (card 16, Build ruling 1). */
+  protected readonly auditReadable = computed(() => auditReadable(this.auth));
   /** The saved line of composition 13, with the job ID as a secondary link. */
   protected readonly savedLine = computed(() => {
     const result = this.saved();

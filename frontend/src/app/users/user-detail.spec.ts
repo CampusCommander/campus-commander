@@ -258,6 +258,8 @@ async function setup(options: {
   neighbor?: () => Promise<UserRow | null>;
   /** The `users:write` answer of the mocked AuthStore. */
   canWrite?: boolean;
+  /** The `audit:read` answer of the mocked AuthStore (card 16). */
+  audit?: boolean;
   /** The mocked preview flow of the card form. */
   flow?: Record<string, unknown>;
 }) {
@@ -308,6 +310,16 @@ async function setup(options: {
     loadSync: vi.fn().mockResolvedValue(true),
     loadCategories: vi.fn().mockResolvedValue(undefined),
   };
+  const request = vi.fn(async (path: string) =>
+    path.startsWith('/api/audit/records')
+      ? Response.json({
+          rows: [],
+          matching: 0,
+          nextCursor: null,
+          observedAt: '2026-11-01T13:12:00.000Z',
+        })
+      : Response.json({}, { status: 404 }),
+  );
   TestBed.configureTestingModule({
     providers: [
       provideRouter([]),
@@ -324,8 +336,12 @@ async function setup(options: {
             csrfToken: 'a'.repeat(64),
           }),
           metadata: signal({ phase: 3 }),
-          can: vi.fn().mockReturnValue(options.canWrite ?? false),
-          request: vi.fn(async () => Response.json({}, { status: 404 })),
+          can: vi.fn((action: string) =>
+            action === 'audit:read'
+              ? (options.audit ?? false)
+              : (options.canWrite ?? false),
+          ),
+          request,
         },
       },
     ],
@@ -333,7 +349,7 @@ async function setup(options: {
   const router = TestBed.inject(Router);
   const navigate = vi.spyOn(router, 'navigate').mockResolvedValue(true);
   const mounted = await mountPage(detail?.userId ?? 'missing-user');
-  return { store, navigate, ...mounted };
+  return { store, navigate, request, ...mounted };
 }
 
 describe('the user details page', () => {
@@ -1325,4 +1341,36 @@ describe('the read age', () => {
     expect(readAge('2026-11-01T11:12:00.000Z', now)).toBe('2 h ago');
     expect(readAge('2026-10-30T13:12:00.000Z', now)).toBe('2 d ago');
   });
+});
+
+it('G1: hides the Job history section on the user page without audit:read and sends no Audit request', async () => {
+  const { element, request } = await setup({});
+  expect(element.querySelector('app-entity-job-history')).toBeNull();
+  expect(element.textContent).not.toContain('Job history');
+  expect(
+    request.mock.calls.some(([path]) =>
+      String(path).startsWith('/api/audit/records'),
+    ),
+  ).toBe(false);
+});
+
+it('shows the Job history section on the user page for an audit:read holder and reads the user entity type', async () => {
+  const { element, fixture, request } = await setup({ audit: true });
+  expect(element.querySelector('app-entity-job-history')).not.toBeNull();
+  await vi.waitFor(() => {
+    fixture.detectChanges();
+    expect(element.textContent).toContain('Job history');
+    expect(element.textContent).toContain('No jobs yet');
+    expect(element.textContent).toContain(
+      'This list shows Campus Commander jobs only. Other changes to this user are not listed.',
+    );
+  });
+  const path = request.mock.calls
+    .map(([candidate]) => String(candidate))
+    .find((candidate) => candidate.startsWith('/api/audit/records'));
+  expect(path).toBeDefined();
+  const url = new URL(path!, 'http://example.test');
+  expect(url.searchParams.get('source')).toBe('jobs');
+  expect(url.searchParams.get('entityType')).toBe('user');
+  expect(url.searchParams.get('entityId')).toBe('110000000000000000001');
 });

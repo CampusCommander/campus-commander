@@ -232,12 +232,28 @@ export class JobDetailPage implements OnChanges, OnDestroy {
   protected readonly isImport = computed(
     () => this.store.job()?.action === 'validate-device-import',
   );
-  /** The file card of a finished export. Notes answer 24 keeps it on the job page. */
+  /** The File card of a finished export, or the report download of a report job (Eng-lead ruling 1). */
   protected readonly SHEET_SAVED_LINE = SHEET_SAVED_LINE;
   protected readonly SHEET_OPEN_LABEL = SHEET_OPEN_LABEL;
   protected readonly exportFile = computed(() => {
     const job = this.store.job();
     if (!job) return null;
+    if (job.action === 'report-changes') {
+      const ready =
+        job.status === 'completed' || job.status === 'completed-with-errors';
+      return {
+        name: `change-report-${job.displayId}.json`,
+        glyph: 'description',
+        sheet: false,
+        sheetUrl: null,
+        facts: '',
+        expired: false,
+        pending: !ready,
+        line: ready ? '' : 'The report file is not ready yet.',
+        href: `/api/audit/reports/${job.displayId}/file`,
+        downloadLabel: 'Download report',
+      };
+    }
     const file = job.exportFile;
     if (!file) return null;
     // A Sheet never expires, so it holds no expiry (Drive slice design section 1).
@@ -245,10 +261,12 @@ export class JobDetailPage implements OnChanges, OnDestroy {
     const expired = expiresAt !== null && Date.parse(expiresAt) <= this.now();
     return {
       name: file.name,
+      glyph: file.format === 'sheet' ? 'table_chart' : 'csv',
       sheet: file.format === 'sheet',
       sheetUrl: file.sheetUrl,
       facts: exportFileFactList(file).join(' · '),
       expired,
+      pending: false,
       line:
         expiresAt === null
           ? file.format === 'sheet'
@@ -258,6 +276,7 @@ export class JobDetailPage implements OnChanges, OnDestroy {
             ? exportExpiredText(expiresAt)
             : `Available until ${formatTimestamp(expiresAt)}`,
       href: exportFileHref(job.displayId),
+      downloadLabel: 'Download CSV',
     };
   });
   protected readonly activity = computed(() => {

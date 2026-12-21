@@ -20,6 +20,8 @@ import type {
   DeviceDetail,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
+import { EntityJobHistory } from '../audit/entity-job-history';
+import { auditReadable } from '../audit/audit-fields';
 import { DevicesStore } from './devices.store';
 import { DeviceUpdateSheet } from './device-update-sheet';
 import { detailUpdateNote } from './device-update-messages';
@@ -27,7 +29,13 @@ import { batteryText, relativeTime } from './device-fields';
 
 @Component({
   selector: 'app-device-detail',
-  imports: [DatePipe, RouterLink, MatButtonModule, DeviceUpdateSheet],
+  imports: [
+    DatePipe,
+    RouterLink,
+    MatButtonModule,
+    DeviceUpdateSheet,
+    EntityJobHistory,
+  ],
   templateUrl: './device-detail.html',
   styleUrl: './device-detail.css',
 })
@@ -49,6 +57,8 @@ export class DeviceDetailPage {
   protected readonly busy = signal(false);
   /** The three actions of Update device (`docs/ui/rules.md:73`). */
   protected readonly canRead = computed(() => this.authorized('devices:read'));
+  /** The Job history section needs `audit:read` at platform scope (card 16, Build ruling 1). */
+  protected readonly auditReadable = computed(() => auditReadable(this.auth));
   protected readonly canWrite = computed(() =>
     this.authorized('devices:write'),
   );
