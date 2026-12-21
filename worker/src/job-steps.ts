@@ -1083,6 +1083,18 @@ export class JobStepFrame implements JobStepRunner {
       // The round journal (review round 1, R1). It records each send before a request leaves and
       // each answer as it arrives, so a retry of a non-idempotent step settles what already left.
       const journal = this.journalSession(request, rounds.length);
+      // The send gate reads the cancel state at the last point before each Google request leaves
+      // the worker (card t_d9c51c96). The claim holds the batch lock that marks the batch started,
+      // so a cancel recorded before the send stops the request, and a cancel that commits after
+      // the claim arrives after the operation started.
+      const sendGate = async (): Promise<boolean> => {
+        const gate = await this.claim(request);
+        if (recordedAnswer(gate) !== undefined)
+          throw new JobStepError(409, 'step-busy');
+        if (gate['outcome'] !== 'running')
+          throw new JobStepError(409, 'step-busy');
+        return gate['cancelRequested'] === true;
+      };
       // The claim's cancel answer covers only unsent items: recorded rounds keep their outcomes (R2).
       let cancelledNow = claim['cancelRequested'] === true;
       for (const [index, group] of rounds.entries()) {
@@ -1140,6 +1152,7 @@ export class JobStepFrame implements JobStepRunner {
         const sent = await handler.sendRound(group, {
           ...context,
           journal: journal.forRound(index),
+          sendGate,
         });
         this.assertCoverage(sent, group);
         await this.writeRound(roundPath, sent);

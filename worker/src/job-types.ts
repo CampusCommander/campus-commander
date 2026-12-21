@@ -60,6 +60,47 @@ export interface JobStepArrays {
 }
 
 /**
+ * The send gate of one batch call (card t_d9c51c96). It runs at the last point before a Google
+ * request leaves the worker, inside the batch claim lock that also marks the batch started.
+ */
+export type JobSendGate = () => Promise<boolean>;
+
+/**
+ * The send gate refused a request because a cancel request is recorded. No part of the request
+ * left the worker, so the step settles only its unsent items cancelled.
+ */
+export class JobSendCancelled extends Error {
+  constructor() {
+    super('job-send-cancelled');
+    this.name = 'JobSendCancelled';
+  }
+}
+
+/**
+ * A gate or journal fault before a request left the worker. The step rethrows it so the frame
+ * releases the batch and Kestra repeats the step; the items keep no settled outcome.
+ */
+export class JobSendGateFault extends Error {
+  readonly original: unknown;
+  constructor(original: unknown) {
+    super('job-send-gate-fault');
+    this.name = 'JobSendGateFault';
+    this.original = original;
+  }
+}
+
+/**
+ * Read the cancel state at the last point before a request leaves the worker (card t_d9c51c96).
+ * A recorded cancel answers true. A context without a gate keeps the claim answer as its only
+ * cancel read, so a handler called directly in a test sends as before.
+ */
+export async function sendCancelled(context: JobStepContext): Promise<boolean> {
+  if (context.cancelRequested === true) return true;
+  if (context.sendGate === undefined) return false;
+  return await context.sendGate();
+}
+
+/**
  * The durable journal of one external round (review round 1, R1). The frame writes each entry
  * once, before a request leaves or as its answer arrives, so a retry of a non-idempotent step can
  * settle what already left instead of sending it again.
@@ -112,6 +153,13 @@ export interface JobStepContext {
    * for every other type.
    */
   readonly cancelRequested?: boolean;
+  /**
+   * The send gate of this batch call. It reads the cancel request at the last point before a
+   * Google request leaves the worker, under the batch claim lock that also marks the batch
+   * started (card t_d9c51c96). True answers that a cancel is recorded, so the request sends
+   * nothing. A gate read that fails throws, and the step sends nothing.
+   */
+  readonly sendGate?: JobSendGate;
   /** The jobConfig `options` of the type. A batch file never copies them (design 5.4). */
   readonly options: Readonly<Record<string, unknown>>;
   /**

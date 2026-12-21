@@ -34,6 +34,7 @@ import {
   type JobTypeDefinition,
   type JobVerifyStep,
 } from './job-types';
+import { JobSendGateFault, sendCancelled } from './job-types';
 
 /**
  * The category write job type of the job execution design (sections 2.3, 4.6, 5.5, 6.2, 7.1 to
@@ -251,6 +252,12 @@ class CategoryUpdateStep extends CategoryStep implements JobExternalStep {
       toSend.push(item);
     }
     if (toSend.length === 0) return arraysOf(group, values);
+    // The gate reads the cancel request under the batch claim lock at the last point before the
+    // guard read and the write (card t_d9c51c96). A recorded cancel sends nothing.
+    if (await sendCancelled(context)) {
+      values.set(key, failureValue('cancelled', 'failed', this.now()));
+      return arraysOf(group, values);
+    }
 
     // Each Google call reads the connection first. A changed connection sends nothing.
     const first = await this.readyCredential(context);
@@ -318,16 +325,34 @@ class CategoryUpdateStep extends CategoryStep implements JobExternalStep {
       credential = second.credential;
     }
 
-    // The writer gate answers true: the frame cancel probe and exit fence replace the old gate
-    // (A2). The journal write precedes the request, so a crash never sends a second POST.
-    if (journal !== undefined) await journal.sent([key]);
+    // The journal write precedes the request, so a crash never sends a second POST. Both the gate
+    // and the journal run inside the writer, after the token mint (card t_d9c51c96).
     let result: BatchResult<UserAttributeCategoryObservation | null>;
+    let sent = false;
     try {
       const writeSignal = this.deadline(
         context.signal,
         this.dependencies.writeTimeoutMilliseconds ?? DEFAULT_WRITE_TIMEOUT_MS,
       );
-      const beforeSend = async (): Promise<boolean> => true;
+      const beforeSend = async (): Promise<boolean> => {
+        // The gate runs after the token mint and before the part (card t_d9c51c96).
+        let cancelled: boolean;
+        try {
+          cancelled = await sendCancelled(context);
+        } catch (error) {
+          throw new JobSendGateFault(error);
+        }
+        if (cancelled) return false;
+        if (!sent) {
+          try {
+            if (journal !== undefined) await journal.sent([key]);
+          } catch (error) {
+            throw new JobSendGateFault(error);
+          }
+          sent = true;
+        }
+        return true;
+      };
       if (options.action === 'create-category')
         result = await this.dependencies.writer.insertCategory(
           credential,
@@ -356,7 +381,18 @@ class CategoryUpdateStep extends CategoryStep implements JobExternalStep {
           beforeSend,
         );
     } catch (error) {
-      if (error instanceof CategorySendRefused) throw error;
+      if (error instanceof JobSendGateFault) throw error.original;
+      if (error instanceof CategorySendRefused) {
+        // The gate refused the write before it left: an unsent item becomes cancelled. A refusal
+        // after an earlier send keeps that send's outcome uncertain (card t_d9c51c96).
+        const stamp = this.now();
+        const value = sent
+          ? unknownValue('request-failed', stamp, null, null)
+          : failureValue('cancelled', 'failed', stamp);
+        values.set(key, value);
+        if (sent && journal !== undefined) await journal.answered(key, value);
+        return arraysOf(group, values);
+      }
       const stamp = this.now();
       const code =
         error instanceof GoogleConnectionError

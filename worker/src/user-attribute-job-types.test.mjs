@@ -14,6 +14,7 @@ import {
 import {
   GoogleBatchService,
   GoogleUserWriter,
+  ValueSendRefused,
 } from '@campus/google-connection';
 import { JobStepFrame } from './job-steps.ts';
 import {
@@ -127,7 +128,7 @@ function writerOf(answers = {}) {
     calls,
     async writeValues(credential, writes, signal, _options, gate) {
       calls.push({ credential, writes, signal });
-      if (gate) await gate();
+      if (gate && (await gate()) === false) throw new ValueSendRefused();
       const answer = answers.writeValues;
       if (typeof answer === 'function') return answer(writes, index++);
       if (answer !== undefined) return answer;
@@ -558,6 +559,11 @@ function frameDatabase(options) {
     execution(executionId) {
       return executions.get(executionId);
     },
+    cancel(executionId) {
+      const execution = executions.get(executionId);
+      if (!execution) throw new Error(`unknown execution ${executionId}`);
+      execution.cancelRequested = true;
+    },
   };
   return database;
 }
@@ -787,6 +793,49 @@ test('real frame: a value write completes through updateApiData, verifyApiData, 
   assert.equal(results.status, 'completed');
   assert.equal(results.success.length, 2);
   assert.deepEqual(results.failure, []);
+});
+
+test('cancel before send: a value write cancelled before its envelope sends nothing', async () => {
+  let scenario;
+  let executionId;
+  const sent = [];
+  const writer = {
+    calls: [],
+    async writeValues(credential, writes, signal, _options, gate) {
+      this.calls.push({ writes });
+      // The person cancels after the round claim and the token mint, before the envelope.
+      scenario.database.cancel(executionId);
+      if (gate && (await gate()) === false) throw new ValueSendRefused();
+      sent.push(writes.map((write) => write.userId));
+      return { succeeded: new Map(), failed: new Map() };
+    },
+  };
+  scenario = await frameScenario({ writer });
+  executionId = await startFrameRun(scenario);
+  assert.deepEqual(await frameStep(scenario, executionId, 'updateApiData'), {
+    outcome: 'cancelled',
+    successCount: 0,
+    failureCount: 2,
+  });
+  assert.deepEqual(sent, [], 'no value envelope reached the Google writer');
+  const file = await frameResultFile(scenario, executionId, 'updateApiData');
+  assert.deepEqual(file.failure, [
+    {
+      u1: {
+        error: 'cancelled',
+        outcome: 'failed',
+        observedAt: stamp.toISOString(),
+      },
+    },
+    {
+      u2: {
+        error: 'cancelled',
+        outcome: 'failed',
+        observedAt: stamp.toISOString(),
+      },
+    },
+  ]);
+  assert.equal(file.success.length, 0);
 });
 
 test('real frame: rounds follow options.roundSize and each round reads the connection first', async () => {

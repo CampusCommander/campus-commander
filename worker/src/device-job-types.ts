@@ -11,6 +11,7 @@ import {
   type DeviceCommandPoll,
   type DeviceState,
   type DeviceStatusBatch,
+  type DeviceStatusPart,
   type DeviceStatusResult,
   type IssuedDeviceCommand,
 } from '@campus/google-connection';
@@ -48,6 +49,7 @@ import type {
   JobTypeDefinition,
   JobVerifyStep,
 } from './job-types';
+import { JobSendCancelled, sendCancelled } from './job-types';
 
 /**
  * The device write job types of the job execution design (sections 2.3, 5.4, 5.5, 6.2, 7.1, 7.2,
@@ -141,6 +143,8 @@ export interface DeviceJobReader {
       batchSize?: number;
       quotaTimeLimitMs?: number;
       maxDelayMs?: number;
+      /** Each multipart send, at the last point before the request leaves the worker. */
+      onSend?(requestIds: readonly string[]): void | Promise<void>;
       /** Each Google answer, so a completion keeps the time of its own response (review R3). */
       onResponse?: (
         event: BatchResponseEvent<DeviceObservation>,
@@ -160,6 +164,8 @@ export interface DeviceJobReader {
       batchSize?: number;
       quotaTimeLimitMs?: number;
       maxDelayMs?: number;
+      /** Each multipart send, at the last point before the request leaves the worker. */
+      onSend?(parts: readonly DeviceStatusPart[]): void | Promise<void>;
       /** Each Google answer, so a completion keeps the time of its own response (review R3). */
       onResponse?: (
         event: BatchResponseEvent<DeviceStatusResult[]>,
@@ -352,7 +358,8 @@ class DeviceIssueStep extends DeviceStep implements JobExternalStep {
     if (toSend.length === 0) return commandArrays(group, values);
     // A cancel stops every issue that did not leave the worker (design 6.2, card ruling 8). The
     // recorded items keep their answers and an uncertain sent item stays ambiguous (review R2).
-    if (context.cancelRequested === true) {
+    // The gate reads the cancel request under the batch claim lock (card t_d9c51c96).
+    if (await sendCancelled(context)) {
       for (const item of toSend)
         values.set(deviceIdOf(item), { error: 'cancelled' });
       return commandArrays(group, values);
@@ -379,52 +386,73 @@ class DeviceIssueStep extends DeviceStep implements JobExternalStep {
       return commandArrays(group, values);
     }
     const observedAt = new Map<string, Date>();
-    const result = await this.dependencies.reader.issueDeviceCommands(
-      credential,
-      context.customerId,
-      toSend.map((item) => ({
-        deviceId: deviceIdOf(item),
-        // The command type of the job action. No command carries a payload (D6).
-        commandType,
-      })),
-      context.signal,
-      {
-        ...this.callOptions(connection),
-        // The journal write precedes the transport, so a crashed or failed call leaves the sent
-        // IDs on disk and the retry sends no second command (review round 1, R1).
-        onSend: async (requestIds: readonly string[]) => {
-          if (journal !== undefined) await journal.sent(requestIds);
+    // The device IDs whose command request left the worker in this call.
+    const left = new Set<string>();
+    let result: BatchResult<IssuedDeviceCommand>;
+    try {
+      result = await this.dependencies.reader.issueDeviceCommands(
+        credential,
+        context.customerId,
+        toSend.map((item) => ({
+          deviceId: deviceIdOf(item),
+          // The command type of the job action. No command carries a payload (D6).
+          commandType,
+        })),
+        context.signal,
+        {
+          ...this.callOptions(connection),
+          // The journal write precedes the transport, so a crashed or failed call leaves the sent
+          // IDs on disk and the retry sends no second command (review round 1, R1). The gate reads
+          // the cancel state at the last point before the request leaves (card t_d9c51c96).
+          onSend: async (requestIds: readonly string[]) => {
+            if (await sendCancelled(context)) throw new JobSendCancelled();
+            if (journal !== undefined) await journal.sent(requestIds);
+            for (const id of requestIds) left.add(id);
+          },
+          onResponse: async (event) => {
+            // An aborted part is a stopped call, never a Google answer.
+            if (
+              event.outcome.kind === 'failed' &&
+              event.outcome.failure.kind === 'aborted'
+            )
+              return;
+            const stamp = this.now();
+            observedAt.set(event.id, stamp);
+            const value =
+              event.outcome.kind === 'success'
+                ? commandEntry(
+                    event.id,
+                    event.outcome.page.commandId,
+                    null,
+                    stamp,
+                    window,
+                  )
+                : commandEntry(
+                    event.id,
+                    null,
+                    event.outcome.failure,
+                    stamp,
+                    window,
+                  );
+            values.set(event.id, value);
+            if (journal !== undefined) await journal.answered(event.id, value);
+          },
         },
-        onResponse: async (event) => {
-          // An aborted part is a stopped call, never a Google answer.
-          if (
-            event.outcome.kind === 'failed' &&
-            event.outcome.failure.kind === 'aborted'
-          )
-            return;
-          const stamp = this.now();
-          observedAt.set(event.id, stamp);
-          const value =
-            event.outcome.kind === 'success'
-              ? commandEntry(
-                  event.id,
-                  event.outcome.page.commandId,
-                  null,
-                  stamp,
-                  window,
-                )
-              : commandEntry(
-                  event.id,
-                  null,
-                  event.outcome.failure,
-                  stamp,
-                  window,
-                );
-          values.set(event.id, value);
-          if (journal !== undefined) await journal.answered(event.id, value);
-        },
-      },
-    );
+      );
+    } catch (error) {
+      if (!(error instanceof JobSendCancelled)) throw error;
+      // The gate stopped a send. Answers that already arrived stay, a command that left without an
+      // answer stays ambiguous, and every unsent command becomes cancelled (card t_d9c51c96).
+      for (const item of toSend) {
+        const deviceId = deviceIdOf(item);
+        if (values.has(deviceId)) continue;
+        values.set(
+          deviceId,
+          left.has(deviceId) ? { error: 'ambiguous' } : { error: 'cancelled' },
+        );
+      }
+      return commandArrays(group, values);
+    }
     const completedAt = this.now();
     for (const item of toSend) {
       const deviceId = deviceIdOf(item);
@@ -709,6 +737,9 @@ export class DeviceUpdateStep extends DeviceStep implements JobExternalStep {
     group: readonly JobItem[],
     context: JobStepContext,
   ): Promise<JobStepArrays> {
+    // The gate reads the cancel request under the batch claim lock at the last point before each
+    // request leaves the worker (card t_d9c51c96). A recorded cancel sends nothing.
+    if (await sendCancelled(context)) return cancelledRound(group);
     const connection = await this.connection(context);
     if (connection.outcome !== 'ready')
       return connectionChanged(group, connection.outcome);
@@ -724,24 +755,80 @@ export class DeviceUpdateStep extends DeviceStep implements JobExternalStep {
     // completed parts while a sibling retries, so one stamp after the call would advance the older
     // answer to the completion of the last retry.
     const observedAt = new Map<string, Date>();
-    const result = await this.dependencies.reader.patchDevices(
-      credential,
-      context.customerId,
-      operations.map((operation) => ({
-        deviceId: operation.deviceId,
-        fields: Object.fromEntries(
-          operation.fields.map((field) => [field.field, field.requestedValue]),
-        ),
-      })),
-      context.signal,
-      {
-        ...this.callOptions(connection),
-        onResponse: (event) => {
-          if (event.outcome.kind === 'success')
-            observedAt.set(event.id, this.now());
+    const sentIds = new Set<string>();
+    const succeeded = new Map<string, DeviceObservation[]>();
+    const failed = new Map<string, BatchFailure>();
+    let result: BatchResult<DeviceObservation>;
+    try {
+      result = await this.dependencies.reader.patchDevices(
+        credential,
+        context.customerId,
+        operations.map((operation) => ({
+          deviceId: operation.deviceId,
+          fields: Object.fromEntries(
+            operation.fields.map((field) => [
+              field.field,
+              field.requestedValue,
+            ]),
+          ),
+        })),
+        context.signal,
+        {
+          ...this.callOptions(connection),
+          // The gate runs at the last point before the multipart request leaves the worker.
+          onSend: async (requestIds: readonly string[]) => {
+            if (await sendCancelled(context)) throw new JobSendCancelled();
+            for (const id of requestIds) sentIds.add(id);
+          },
+          onResponse: (event) => {
+            if (event.outcome.kind === 'success') {
+              observedAt.set(event.id, this.now());
+              const pages = succeeded.get(event.id) ?? [];
+              pages.push(event.outcome.page);
+              succeeded.set(event.id, pages);
+            } else if (event.outcome.kind === 'failed') {
+              failed.set(event.id, event.outcome.failure);
+            }
+          },
         },
-      },
-    );
+      );
+    } catch (error) {
+      if (!(error instanceof JobSendCancelled)) throw error;
+      // The gate stopped a request. Answers that arrived keep their outcome, a request that left
+      // without an answer stays unknown, and every unsent item becomes cancelled (t_d9c51c96).
+      const stamp = this.now();
+      const arrays: JobStepArrays = { success: [], failure: [] };
+      for (const operation of operations) {
+        const deviceId = operation.deviceId;
+        const pages = succeeded.get(deviceId);
+        const failure = failed.get(deviceId);
+        if (pages !== undefined || failure !== undefined) {
+          const { outcome } = classifyWrite(
+            trackedWrite(operation, pages, failure),
+            null,
+            false,
+            true,
+          );
+          pushOutcome(
+            arrays,
+            deviceId,
+            outcome,
+            observedAt.get(deviceId) ?? stamp,
+          );
+        } else if (sentIds.has(deviceId)) {
+          const { outcome } = classifyWrite(
+            sentTracked(operation),
+            null,
+            false,
+            true,
+          );
+          pushOutcome(arrays, deviceId, outcome, stamp);
+        } else {
+          arrays.failure.push({ [deviceId]: { error: 'cancelled' } });
+        }
+      }
+      return arrays;
+    }
     const completedAt = this.now();
     const arrays: JobStepArrays = { success: [], failure: [] };
     for (const operation of operations) {
@@ -779,6 +866,9 @@ export class DeviceStatusStep extends DeviceStep implements JobExternalStep {
     if (!statusActions.has(action))
       throw new Error('The device status action is invalid.');
     const reason = context.options['deprovisionReason'];
+    // The gate reads the cancel request under the batch claim lock at the last point before each
+    // request leaves the worker (card t_d9c51c96). A recorded cancel sends nothing.
+    if (await sendCancelled(context)) return cancelledRound(group);
     const connection = await this.connection(context);
     if (connection.outcome !== 'ready')
       return connectionChanged(group, connection.outcome);
@@ -792,28 +882,79 @@ export class DeviceStatusStep extends DeviceStep implements JobExternalStep {
     // Review R3: each status part keeps the time of its own successful response, for the same reason
     // as the update round.
     const observedAt = new Map<string, Date>();
-    const batch = await this.dependencies.reader.changeDeviceStatus(
-      credential,
-      context.customerId,
-      operations.map((operation) => ({
-        deviceId: operation.deviceId,
-        action: action as 'disable' | 'reenable' | 'deprovision',
-        // The frozen reason of the job travels in every Deprovision change (design 7.2).
-        ...(action === 'deprovision' && typeof reason === 'string'
-          ? { deprovisionReason: reason }
-          : {}),
-      })),
-      context.signal,
-      {
-        ...this.callOptions(connection),
-        onResponse: (event) => {
-          if (event.outcome.kind !== 'success') return;
-          const answeredAt = this.now();
-          for (const answer of event.outcome.page)
-            observedAt.set(answer.deviceId, answeredAt);
+    const sentIds = new Set<string>();
+    const partDevices = new Map<string, readonly string[]>();
+    const answered = new Map<string, DeviceStatusResult>();
+    const failed = new Map<string, BatchFailure>();
+    let batch: DeviceStatusBatch;
+    try {
+      batch = await this.dependencies.reader.changeDeviceStatus(
+        credential,
+        context.customerId,
+        operations.map((operation) => ({
+          deviceId: operation.deviceId,
+          action: action as 'disable' | 'reenable' | 'deprovision',
+          // The frozen reason of the job travels in every Deprovision change (design 7.2).
+          ...(action === 'deprovision' && typeof reason === 'string'
+            ? { deprovisionReason: reason }
+            : {}),
+        })),
+        context.signal,
+        {
+          ...this.callOptions(connection),
+          // The gate runs at the last point before the multipart request leaves the worker.
+          onSend: async (parts: readonly DeviceStatusPart[]) => {
+            if (await sendCancelled(context)) throw new JobSendCancelled();
+            for (const part of parts) {
+              partDevices.set(part.id, part.deviceIds);
+              for (const deviceId of part.deviceIds) sentIds.add(deviceId);
+            }
+          },
+          onResponse: (event) => {
+            if (event.outcome.kind === 'success') {
+              const answeredAt = this.now();
+              for (const answer of event.outcome.page) {
+                answered.set(answer.deviceId, answer);
+                observedAt.set(answer.deviceId, answeredAt);
+              }
+            } else if (event.outcome.kind === 'failed') {
+              for (const deviceId of partDevices.get(event.id) ?? [])
+                failed.set(deviceId, event.outcome.failure);
+            }
+          },
         },
-      },
-    );
+      );
+    } catch (error) {
+      if (!(error instanceof JobSendCancelled)) throw error;
+      // The gate stopped a request. Answers that arrived keep their outcome, a request that left
+      // without an answer stays unknown, and every unsent item becomes cancelled (t_d9c51c96).
+      const stamp = this.now();
+      const arrays: JobStepArrays = { success: [], failure: [] };
+      for (const operation of operations) {
+        const deviceId = operation.deviceId;
+        const answer = answered.get(deviceId) ?? null;
+        const failure = failed.get(deviceId) ?? null;
+        if (answer !== null || failure !== null) {
+          const { outcome } = classifyStatus(
+            trackedStatus(operation, answer, failure),
+            null,
+          );
+          pushOutcome(
+            arrays,
+            deviceId,
+            outcome,
+            observedAt.get(deviceId) ?? stamp,
+            action,
+          );
+        } else if (sentIds.has(deviceId)) {
+          const { outcome } = classifyStatus(sentTracked(operation), null);
+          pushOutcome(arrays, deviceId, outcome, stamp, action);
+        } else {
+          arrays.failure.push({ [deviceId]: { error: 'cancelled' } });
+        }
+      }
+      return arrays;
+    }
     const answers = new Map(
       batch.answers.map((answer) => [answer.deviceId, answer]),
     );
@@ -1370,6 +1511,32 @@ function trackedStatus(
     attempts: failure?.attempts ?? { quota: 0, transient: 0 },
     final: failure,
     settled: true,
+  };
+}
+
+/** The tracked write of an item whose request left the worker with no answer yet. */
+function sentTracked(operation: ClaimedOperation): TrackedWrite {
+  return {
+    operation,
+    sent: true,
+    succeeded: false,
+    observed: null,
+    commandId: null,
+    statusResult: null,
+    status: null,
+    attempts: { quota: 0, transient: 0 },
+    final: null,
+    settled: true,
+  };
+}
+
+/** The answer of a round that a cancel stopped before any request left the worker. */
+function cancelledRound(group: readonly JobItem[]): JobStepArrays {
+  return {
+    success: [],
+    failure: group.map((item) => ({
+      [deviceIdOf(item)]: { error: 'cancelled' },
+    })),
   };
 }
 

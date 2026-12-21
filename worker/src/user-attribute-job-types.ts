@@ -17,6 +17,7 @@ import type {
   GoogleUserWriter,
   UserValueWrite,
 } from '@campus/google-connection';
+import { ValueSendRefused } from '@campus/google-connection';
 import { batchResultsRoundPath } from '@campus/job-files';
 import { partFailureCode } from './device-update';
 import { warnSwallowedError } from './error-log';
@@ -32,6 +33,7 @@ import {
   type JobTypeDefinition,
   type JobVerifyStep,
 } from './job-types';
+import { JobSendGateFault, sendCancelled } from './job-types';
 
 /**
  * The value write job type of the job execution design (sections 2.3, 4.6, 5.5, 6.2, 7.1 to 7.3,
@@ -313,6 +315,14 @@ class UserAttributeUpdateStep
       toSend.push({ item, user: workUserOf(item, index) });
     }
     if (toSend.length === 0) return arraysOf(group, values);
+    // The gate reads the cancel request under the batch claim lock at the last point before the
+    // request leaves the worker (card t_d9c51c96). A recorded cancel sends nothing.
+    if (await sendCancelled(context)) {
+      const stamp = this.now();
+      for (const { item } of toSend)
+        values.set(item.userId, cancelledValue(stamp));
+      return arraysOf(group, values);
+    }
 
     // Each Google call reads the connection first. A changed connection sends nothing.
     const first = await this.readyCredential(context);
@@ -325,16 +335,36 @@ class UserAttributeUpdateStep
       userId: item.userId,
       customSchemas: user.customSchemas,
     }));
-    if (journal !== undefined)
-      await journal.sent(toSend.map(({ item }) => item.userId));
 
     let result: BatchResult<UserObservation>;
+    let sent = false;
     try {
       const writeSignal = this.deadline(
         context.signal,
         this.dependencies.writeTimeoutMilliseconds ?? DEFAULT_WRITE_TIMEOUT_MS,
       );
-      const beforeSend = async (): Promise<boolean> => true;
+      const beforeSend = async (): Promise<boolean> => {
+        // The gate runs after the token mint and before the envelope (card t_d9c51c96).
+        let cancelled: boolean;
+        try {
+          cancelled = await sendCancelled(context);
+        } catch (error) {
+          throw new JobSendGateFault(error);
+        }
+        if (cancelled) return false;
+        if (!sent) {
+          // The journal write precedes the transport, so a crashed call leaves the sent IDs on
+          // disk and the retry sends no second write (review round 1, R1).
+          try {
+            if (journal !== undefined)
+              await journal.sent(toSend.map(({ item }) => item.userId));
+          } catch (error) {
+            throw new JobSendGateFault(error);
+          }
+          sent = true;
+        }
+        return true;
+      };
       result = await this.dependencies.writer.writeValues(
         credential,
         writes,
@@ -343,9 +373,26 @@ class UserAttributeUpdateStep
         beforeSend,
       );
     } catch (error) {
+      if (error instanceof JobSendGateFault) throw error.original;
       if (context.signal.aborted)
         throw new Error('The job step value write was aborted.');
       const stamp = this.now();
+      if (error instanceof ValueSendRefused) {
+        // The gate refused the envelope before it left: every unsent item becomes cancelled. A
+        // refusal after an earlier send keeps that send's real outcome uncertain (t_d9c51c96).
+        for (const { item, user } of toSend) {
+          const value = sent
+            ? resultValue(
+                unknownOf(user, 'request-failed', null, null, null),
+                stamp,
+              )
+            : cancelledValue(stamp);
+          values.set(item.userId, value);
+          if (sent && journal !== undefined)
+            await journal.answered(item.userId, value);
+        }
+        return arraysOf(group, values);
+      }
       const code =
         error instanceof Error && 'code' in error
           ? jobFailure(String((error as { code: unknown }).code))
@@ -1096,6 +1143,15 @@ function connectionChanged(outcome: string, stamp: Date): JobItemValue {
     error: 'connection-changed',
     outcome: 'failed',
     connection: outcome,
+    observedAt: stamp.toISOString(),
+  };
+}
+
+/** The entry of an item that a cancel stopped before its request left the worker. */
+function cancelledValue(stamp: Date): JobItemValue {
+  return {
+    error: 'cancelled',
+    outcome: 'failed',
     observedAt: stamp.toISOString(),
   };
 }

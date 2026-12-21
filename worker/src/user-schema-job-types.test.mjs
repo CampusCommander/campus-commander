@@ -5,7 +5,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { jobFailureSchema } from '@campus/application-contracts';
-import { CATEGORY_PART_ID } from '@campus/google-connection';
+import {
+  CATEGORY_PART_ID,
+  CategorySendRefused,
+} from '@campus/google-connection';
 import {
   batchResultsPath,
   createJobFileStore,
@@ -173,6 +176,7 @@ function writerOf(answers = {}) {
       return result('category', { credential, customer, id, signal }, index++);
     },
     async insertCategory(credential, customer, value, signal, gate) {
+      if (gate && (await gate()) === false) throw new CategorySendRefused();
       return result(
         'insertCategory',
         { credential, customer, value, signal, gate },
@@ -180,6 +184,7 @@ function writerOf(answers = {}) {
       );
     },
     async updateCategory(credential, customer, id, etag, value, signal, gate) {
+      if (gate && (await gate()) === false) throw new CategorySendRefused();
       return result(
         'updateCategory',
         { credential, customer, id, etag, value, signal, gate },
@@ -187,6 +192,7 @@ function writerOf(answers = {}) {
       );
     },
     async deleteCategory(credential, customer, id, etag, signal, gate) {
+      if (gate && (await gate()) === false) throw new CategorySendRefused();
       return result(
         'deleteCategory',
         { credential, customer, id, etag, signal, gate },
@@ -1469,6 +1475,11 @@ function frameDatabase(options) {
     execution(executionId) {
       return executions.get(executionId);
     },
+    cancel(executionId) {
+      const execution = executions.get(executionId);
+      if (!execution) throw new Error(`unknown execution ${executionId}`);
+      execution.cancelRequested = true;
+    },
   };
   return database;
 }
@@ -1626,6 +1637,54 @@ test('real frame: an edit completes through every step of the category type', as
   assert.equal(results.success.length, 1);
   assert.equal(results.success[0][schemaId].schema.etag, 'etag-1');
   assert.deepEqual(results.failure, []);
+});
+
+test('cancel before send: a category write cancelled before its request sends nothing', async () => {
+  let scenario;
+  let executionId;
+  let sent = 0;
+  const calls = [];
+  const writer = {
+    calls,
+    async category(credential, customer, id, signal) {
+      calls.push('category');
+      return category();
+    },
+    async updateCategory(credential, customer, id, etag, value, signal, gate) {
+      calls.push('updateCategory');
+      // The person cancels after the guard read and the token mint, before the request.
+      scenario.database.cancel(executionId);
+      if (gate && (await gate()) === false) throw new CategorySendRefused();
+      sent += 1;
+      return successBatch(category());
+    },
+    async insertCategory() {
+      throw new Error('unexpected insert');
+    },
+    async deleteCategory() {
+      throw new Error('unexpected delete');
+    },
+  };
+  scenario = await frameScenario({ writer });
+  executionId = await startFrameRun(scenario);
+  assert.deepEqual(await frameStep(scenario, executionId, 'updateApiData'), {
+    outcome: 'cancelled',
+    successCount: 0,
+    failureCount: 1,
+  });
+  assert.equal(sent, 0, 'no category request reached the Google writer');
+  assert.deepEqual(calls, ['category', 'updateCategory']);
+  const file = await frameResultFile(scenario, executionId, 'updateApiData');
+  assert.equal(file.success.length, 0);
+  assert.deepEqual(file.failure, [
+    {
+      [schemaId]: {
+        error: 'cancelled',
+        outcome: 'failed',
+        observedAt: stamp.toISOString(),
+      },
+    },
+  ]);
 });
 
 test('R1: an edit writes nothing when the connection changes during its guard read', async () => {
