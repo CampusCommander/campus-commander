@@ -4,7 +4,9 @@ import { JOB_STATUS_LABELS } from './job-fields';
 import { scheduleSummary } from './schedule-text';
 
 /** "Job UPD-006 · Accepted". */
-export function receiptSubtitle(job: JobDetail): string {
+export function receiptSubtitle(
+  job: Pick<JobDetail, 'displayId' | 'status'>,
+): string {
   return `Job ${job.displayId} · ${JOB_STATUS_LABELS[job.status]}`;
 }
 

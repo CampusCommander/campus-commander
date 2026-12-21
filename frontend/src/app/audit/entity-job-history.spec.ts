@@ -503,6 +503,8 @@ describe('EntityJobHistory', () => {
     fixture.detectChanges();
     await fixture.whenStable();
     fixture.detectChanges();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    fixture.detectChanges();
     expect(element.querySelector('.bulk-sheet')).toBeNull();
     await vi.waitFor(() =>
       expect(document.activeElement?.textContent?.trim()).toBe('Create report'),
@@ -512,10 +514,12 @@ describe('EntityJobHistory', () => {
   it('G7: shows one error line and opens no sheet on a refused or failed start, then enables the button', async () => {
     let status = 403;
     const { fixture, element, button, startCalls } = setup({
-      answer: async (_path, body) =>
-        body === undefined
-          ? Response.json(page([upd001, cmd002], 5))
-          : Response.json({ reason: 'failed' }, { status }),
+      answer: async (_path, body) => {
+        if (body === undefined) return Response.json(page([upd001, cmd002], 5));
+        return status === 201
+          ? Response.json(receipt, { status: 201 })
+          : Response.json({ reason: 'failed' }, { status });
+      },
     });
     await shows(fixture, 'UPD-001');
 

@@ -1,0 +1,5 @@
+/* R15: the one-step report receipt shows no stepper. A 1 px border/default divider under the
+   sheet head replaces the stepper divider of the shared bulk action sheet. */
+.bulk-sheet.no-stepper .sheet-head {
+  border-block-end: 1px solid var(--cc-border);
+}

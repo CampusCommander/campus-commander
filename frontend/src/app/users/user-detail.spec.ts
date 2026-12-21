@@ -311,7 +311,7 @@ async function setup(options: {
     loadCategories: vi.fn().mockResolvedValue(undefined),
   };
   const request = vi.fn(async (path: string) =>
-    path === '/api/audit/records'
+    path.startsWith('/api/audit/records')
       ? Response.json({
           rows: [],
           matching: 0,

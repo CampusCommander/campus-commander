@@ -236,5 +236,12 @@
       } }
     </section>
   </div>
+  @if (auditReadable()) {
+  <app-entity-job-history
+    entityType="user"
+    [entityId]="userId()"
+    [title]="title(current)"
+  />
+  }
   } } }
 </div>

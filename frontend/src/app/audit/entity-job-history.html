@@ -1,0 +1,157 @@
+<section class="history" aria-labelledby="job-history-title">
+  <div class="operations-head">
+    <h2 id="job-history-title">Job history</h2>
+    <div class="operations-actions">
+      <button
+        #createReportButton
+        mat-stroked-button
+        type="button"
+        [disabled]="createDisabled()"
+        [attr.aria-busy]="starting()"
+        (click)="createReport()"
+      >
+        Create report
+      </button>
+    </div>
+  </div>
+
+  @if (startError()) {
+  <p class="error" role="alert">{{ startError() }}</p>
+  } @if (error()) {
+  <p class="error" role="alert">{{ error() }}</p>
+  }
+
+  <div class="grid-region">
+    <div class="table-scroll" [attr.aria-busy]="loading() || reading()">
+      <table class="jobs-table history-table">
+        <caption class="visually-hidden">
+          Jobs that targeted {{ title() }}, newest first
+        </caption>
+        <thead>
+          <tr>
+            <th scope="col">Job</th>
+            <th scope="col">Requested by</th>
+            <th scope="col">Outcome</th>
+            <th scope="col" aria-sort="descending">
+              When<svg
+                class="sort-icon"
+                aria-hidden="true"
+                viewBox="0 0 24 24"
+                width="14"
+                height="14"
+              >
+                <path d="M12 4l-6 6h4v10h4V10h4z" fill="currentColor" />
+              </svg>
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          @if (loading() && !page()) {
+          <tr class="message-row">
+            <td colspan="4">
+              <div class="grid-message" role="status">
+                <h2>Loading jobs</h2>
+                <p>Retrieving audit jobs.</p>
+              </div>
+            </td>
+          </tr>
+          } @else if (refused()) {
+          <tr class="message-row">
+            <td colspan="4">
+              <div class="grid-message" role="alert">
+                <h2>Access to audit jobs was refused</h2>
+                <p>Your account does not have permission to view audit jobs.</p>
+              </div>
+            </td>
+          </tr>
+          } @else if (empty()) {
+          <tr class="message-row">
+            <td colspan="4">
+              <div class="grid-message" role="status">
+                <h2>No jobs yet</h2>
+                <p>{{ emptyLine() }}</p>
+              </div>
+            </td>
+          </tr>
+          } @for (row of rows(); track row.id) {
+          <tr>
+            <td>
+              <div class="job-cell">
+                <a
+                  class="details"
+                  [routerLink]="['/jobs', row.displayId]"
+                  [attr.aria-label]="'Open details for job ' + row.displayId"
+                >
+                  <span class="material-symbols-outlined" aria-hidden="true"
+                    >visibility</span
+                  >
+                </a>
+                <div class="job-text">
+                  <span class="job-id">{{ row.displayId }}</span>
+                  <span class="line">{{ actionLabel(row.action) }}</span>
+                </div>
+              </div>
+            </td>
+            <td>
+              {{ whoName(row.owner) }} @if (row.schedule) {
+              <span class="line schedule-line">
+                <span class="material-symbols-outlined" aria-hidden="true"
+                  >event_repeat</span
+                >
+                <a [routerLink]="['/jobs/schedules', row.schedule.displayId]"
+                  >Schedule {{ row.schedule.displayId }}</a
+                >
+              </span>
+              }
+            </td>
+            <td>
+              @if (row.entityOutcome; as outcome) {
+              <span [class]="'status-chip small tone-' + outcomeTone(outcome)">
+                <span class="dot" aria-hidden="true"></span>{{ outcomeLabel(outcome) }}
+              </span>
+              }
+            </td>
+            <td>{{ formatTimestamp(row.at) }}</td>
+          </tr>
+          }
+        </tbody>
+      </table>
+    </div>
+    @if (!empty()) {
+    <footer class="grid-footer">
+      <span class="footer-count" role="status">{{ footerCount() }}</span>
+      <div class="footer-paging">
+        <span class="footer-rows">{{ footerRows() }}</span>
+        <button
+          type="button"
+          class="page-button"
+          aria-label="Previous page"
+          [disabled]="!hasPrevious() || reading()"
+          (click)="previous()"
+        >
+          <span class="material-symbols-outlined" aria-hidden="true"
+            >chevron_left</span
+          >
+        </button>
+        <button
+          type="button"
+          class="page-button"
+          aria-label="Next page"
+          [disabled]="!hasNext() || reading()"
+          (click)="next()"
+        >
+          <span class="material-symbols-outlined" aria-hidden="true"
+            >chevron_right</span
+          >
+        </button>
+      </div>
+    </footer>
+    }
+  </div>
+
+  <app-report-receipt-sheet
+    [open]="sheetOpen()"
+    [report]="receiptView()"
+    (closed)="receiptClosed()"
+  />
+</section>

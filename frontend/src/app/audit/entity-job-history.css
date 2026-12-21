@@ -1,0 +1,54 @@
+/* The Job history section of the device and user pages (audit card 16).
+   It reuses the Jobs grid frame, cells, chips, and footer from jobs.css (R8) and overrides the
+   fixed Jobs grid height with the R9 cap in this file. */
+.history {
+  display: flex;
+  flex-direction: column;
+  gap: var(--cc-space-md);
+  min-width: 0;
+  margin-block-start: var(--cc-space-lg);
+}
+/* R10: the job page operations-head row. */
+.operations-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--cc-space-sm);
+}
+.operations-head h2 {
+  margin: 0;
+}
+.operations-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--cc-space-sm);
+}
+/* R9: the grid region follows content up to the 480 px scroll cap and keeps the footer visible. */
+.grid-region {
+  height: auto;
+  overflow: hidden;
+}
+.table-scroll {
+  flex: 0 0 auto;
+  min-height: 0;
+  max-height: 480px;
+  overflow: auto;
+}
+/* The four columns of the mockup, with the Jobs grid minimum width and cell metrics (R8). */
+.history-table th:nth-child(1) {
+  width: 28%;
+}
+.history-table th:nth-child(2) {
+  width: 27%;
+}
+.history-table th:nth-child(3) {
+  width: 20%;
+}
+.history-table th:nth-child(4) {
+  width: 25%;
+}
+/* The drafted section error lines (Build ruling 9) sit in the 12 px section gap. */
+.history > .error {
+  margin: 0;
+}

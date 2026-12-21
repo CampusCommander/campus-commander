@@ -109,7 +109,7 @@ async function setup(options: {
     loadSync: vi.fn(async () => true),
   };
   const request = vi.fn(async (path: string) =>
-    path === '/api/audit/records'
+    path.startsWith('/api/audit/records')
       ? Response.json({
           rows: [],
           matching: 0,

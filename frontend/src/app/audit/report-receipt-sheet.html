@@ -1,0 +1,48 @@
+@if (open() && report(); as view) {
+<div
+  class="sheet-scrim"
+  [class.is-visible]="modal()"
+  aria-hidden="true"
+  (click)="dismiss()"
+></div>
+<section
+  class="bulk-sheet is-open no-stepper"
+  [class.is-modal]="modal()"
+  role="dialog"
+  [attr.aria-modal]="modal() ? 'true' : null"
+  aria-labelledby="report-receipt-title"
+  [cdkTrapFocus]="modal()"
+  [cdkTrapFocusAutoCapture]="false"
+  (keydown.escape)="requestClose()"
+>
+  <header class="sheet-head">
+    <div class="titles">
+      <h1 #sheetTitle id="report-receipt-title" tabindex="-1">
+        Report job created
+      </h1>
+      <p class="subtitle">{{ subtitle() }}</p>
+    </div>
+    <button
+      class="icon-button"
+      type="button"
+      aria-label="Close"
+      (click)="requestClose()"
+    >
+      <span class="material-symbols-outlined" aria-hidden="true">close</span>
+    </button>
+  </header>
+
+  <div class="sheet-body" tabindex="0">
+    <section aria-labelledby="report-receipt-heading">
+      <h2 id="report-receipt-heading">{{ RECEIPT_HEADING }}</h2>
+      <p class="mt-md">{{ countLine() }}</p>
+      <p class="mt-md">{{ RECEIPT_NEXT_STEP }}</p>
+    </section>
+  </div>
+
+  <div class="sheet-foot">
+    <button mat-flat-button type="button" (click)="viewJob()">View job</button>
+    <button mat-button type="button" (click)="requestClose()">Done</button>
+  </div>
+</section>
+}

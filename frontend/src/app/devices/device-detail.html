@@ -133,6 +133,13 @@
       } }
     </section>
   </div>
+  @if (auditReadable()) {
+  <app-entity-job-history
+    entityType="device"
+    [entityId]="deviceId()"
+    [title]="current.serialNumber || current.deviceId"
+  />
+  }
   } } } @if (device(); as current) {
   <app-device-update-sheet
     [open]="sheetOpen()"

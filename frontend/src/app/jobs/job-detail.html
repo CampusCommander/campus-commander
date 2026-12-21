@@ -95,9 +95,7 @@
     <h2 id="job-file-title" class="file-title">File</h2>
     <div class="file-card">
       <span class="file-glyph" aria-hidden="true">
-        <span class="material-symbols-outlined"
-          >{{ file.sheet ? 'table_chart' : 'csv' }}</span
-        >
+        <span class="material-symbols-outlined">{{ file.glyph }}</span>
       </span>
       <div class="file-main">
         <div class="file-head">
@@ -111,7 +109,7 @@
           >
           } @else {
           <p class="file-name">{{ file.name }}</p>
-          }
+          } @if (!file.pending) {
           <span
             class="status-chip small"
             [class.tone-success]="!file.expired"
@@ -120,16 +118,24 @@
             <span class="dot" aria-hidden="true"></span>
             {{ file.expired ? 'Expired' : 'Ready' }}
           </span>
+          }
         </div>
+        @if (file.facts) {
         <p class="meta-items">{{ file.facts }}</p>
+        } @if (file.line) {
         <p class="until">
-          <span class="material-symbols-outlined" aria-hidden="true"
-            >{{ file.sheet ? 'folder' : 'schedule' }}</span
-          >
+          <span class="material-symbols-outlined" aria-hidden="true">{{
+            file.sheet ? 'folder' : 'schedule'
+          }}</span>
           {{ file.line }}
         </p>
+        }
       </div>
-      @if (file.sheet) { @if (file.sheetUrl) {
+      @if (file.pending) {
+      <button mat-stroked-button type="button" disabled>
+        {{ file.downloadLabel }}
+      </button>
+      } @else if (file.sheet) { @if (file.sheetUrl) {
       <a
         mat-stroked-button
         [href]="file.sheetUrl"
@@ -138,9 +144,13 @@
         >{{ SHEET_OPEN_LABEL }}</a
       >
       } } @else if (!file.expired) {
-      <a mat-stroked-button [href]="file.href" download>Download CSV</a>
+      <a mat-stroked-button [href]="file.href" download>{{
+        file.downloadLabel
+      }}</a>
       } @else {
-      <button mat-stroked-button type="button" disabled>Download CSV</button>
+      <button mat-stroked-button type="button" disabled>
+        {{ file.downloadLabel }}
+      </button>
       }
     </div>
   </section>
