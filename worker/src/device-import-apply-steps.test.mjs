@@ -1561,6 +1561,130 @@ test('R1: a frame-cancelled round keeps its entry, verifies completed siblings, 
   assert.equal(results.status, 'cancelled');
 });
 
+test('R3: a gate read fault keeps the field answer and recovers the status part after a cancelled retry', async () => {
+  // Review round 3 R3. Import apply inherits the device handler journal. The field call answered
+  // before the status send admission failed. After the cancellation the retry must keep the
+  // field part, keep the unresolved status send unknown, and read the status back in verify.
+  const items = [
+    {
+      d1: {
+        notes: { before: 'old', requested: 'new' },
+        status: { before: 'ACTIVE', action: 'disable', reason: null },
+      },
+    },
+  ];
+  const reader = readerOf({
+    patchDevices: async (writes, options) => {
+      await options?.onSend?.(writes.map((write) => write.deviceId));
+      const page = observation({ deviceId: 'd1', notes: 'new' });
+      await options?.onResponse?.({
+        id: 'd1',
+        request: { id: 'd1' },
+        attempts: { quota: 0, transient: 0 },
+        status: 200,
+        outcome: { kind: 'success', page },
+      });
+      return { succeeded: new Map([['d1', [page]]]), failed: new Map() };
+    },
+    changeDeviceStatus: async (changes, options) => {
+      const part = {
+        id: 'status-1',
+        action: changes[0].action,
+        deviceIds: changes.map((change) => change.deviceId),
+      };
+      await options?.onSend?.([part]);
+      return { answers: [], parts: [part] };
+    },
+    deviceStates: (ids) =>
+      ids.map((id) => ({
+        deviceId: id,
+        status: 'found',
+        device: observation({ deviceId: id, status: 'DISABLED' }),
+      })),
+  });
+  const run = await frameRun({
+    items,
+    batchSize: 1,
+    roundSize: 1,
+    reader,
+    hooks: { applied: [] },
+  });
+  const originalQuery = run.db.database.query.bind(run.db.database);
+  let admissions = 0;
+  run.db.database.query = async (text, values) => {
+    if (text.includes('cc.begin_job_execution_send')) {
+      admissions += 1;
+      if (admissions === 2) throw new Error('database-unavailable');
+    }
+    return await originalQuery(text, values);
+  };
+  await assert.rejects(run.batch('updateApiData'), (error) => {
+    assert.equal(error.statusCode, 503);
+    assert.equal(error.code, 'job-step-unavailable');
+    return true;
+  });
+  assert.equal(admissions, 2, 'the status part failed before admission');
+  run.db.executions.get(run.execution).cancelRequested = true;
+  run.db.database.query = originalQuery;
+  assert.deepEqual(await run.batch('updateApiData'), {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 1,
+  });
+  assert.equal(
+    reader.calls.filter((call) => call.name === 'patchDevices').length,
+    1,
+    'the cancelled retry sent no second field call',
+  );
+  const written = await run.store.readJson(
+    batchResultsPath(run.job, run.execution, 'updateApiData', 0),
+    10_000_000,
+  );
+  assert.equal(written.success.length, 0);
+  assert.equal(written.failure.length, 1);
+  const failed = written.failure[0].d1;
+  assert.equal(failed.error, 'unknown');
+  assert.deepEqual(failed.parts, { fields: 'succeeded', status: 'unknown' });
+  assert.deepEqual(failed.applied, { notes: 'new' });
+
+  assert.deepEqual(await run.batch('verifyApiData'), {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 0,
+  });
+  assert.deepEqual(
+    reader.calls
+      .filter((call) => call.name === 'deviceStates')
+      .map((call) => call.ids),
+    [['d1']],
+    'verification read back only the unresolved status part',
+  );
+  const verified = await run.store.readJson(
+    batchResultsPath(run.job, run.execution, 'verifyApiData', 0),
+    10_000_000,
+  );
+  assert.equal(verified.success[0].d1.notes, 'new');
+  assert.equal(verified.success[0].d1.status, 'DISABLED');
+
+  assert.deepEqual(await run.batch('updateEntityCache'), {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 0,
+  });
+  assert.equal(run.hooks.applied.length, 1);
+  const applied = Object.assign(
+    {},
+    ...run.hooks.applied[0].map((item) => item.d1),
+  );
+  assert.equal(applied.notes, 'new');
+  assert.equal(applied.status, 'DISABLED');
+  assert.deepEqual(await run.finalize(), {
+    status: 'completed',
+    successCount: 1,
+    failureCount: 0,
+  });
+});
+
 test('R1: the reconstruction loop keeps a frame-cancelled entry while resolving an unknown sibling', async () => {
   const items = [
     { d1: { notes: { before: 'old', requested: 'new' } } },

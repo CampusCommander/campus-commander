@@ -3883,7 +3883,7 @@ async function deviceScenario(over = {}) {
           roundSize: 250,
         }
       : { action, deprovisionReason: null, roundSize: 250 };
-  const reader = deviceReaderOf(over.reader);
+  const reader = over.readerDirect ?? deviceReaderOf(over.reader);
   const dependencies = {
     database: null,
     credential: {
@@ -3924,6 +3924,48 @@ async function deviceScenario(over = {}) {
 
 const resultsOf = (run, executionId) =>
   run.store.readJson(resultsPath(run.jobId, executionId), 1_000_000);
+
+/** One Google failure body in the standard error shape. */
+function googleFailure(status, reason) {
+  return {
+    error: {
+      code: status,
+      message: reason,
+      errors: [{ domain: 'global', reason, message: reason }],
+    },
+  };
+}
+
+/** The production device reader over the fake Google transport and the virtual clock. */
+function productionDeviceReader(google, clock) {
+  class ProductionBatch extends GoogleBatchService {
+    constructor() {
+      super({ sleep: clock.sleep, now: clock.now, random: clock.random });
+    }
+
+    execute(call) {
+      return super.execute({ ...call, getClient: google.getClient });
+    }
+  }
+  return new GoogleDeviceReader({ batch: new ProductionBatch() });
+}
+
+/** The number of multipart envelopes of one HTTP method that the fake Google received. */
+function envelopesOf(google, method) {
+  return google.sent.filter((parts) =>
+    parts.some((part) => part.method === method),
+  ).length;
+}
+
+/** The failure code of every failure entry, keyed by device ID. */
+function failureCodesOf(file) {
+  return Object.fromEntries(
+    file.failure.map((entry) => {
+      const id = Object.keys(entry)[0];
+      return [id, entry[id].error];
+    }),
+  );
+}
 
 test('cancel before send: a device update or status job cancelled before its request sends nothing', async () => {
   for (const type of ['deviceUpdate', 'deviceStatus']) {
@@ -4106,6 +4148,431 @@ test('send admission: device update and status requests record under the send tr
       1,
     );
   }
+});
+
+test('R3: a device update gate read fault keeps confirmed answers and finishes after a cancelled retry', async () => {
+  // Review round 3 R3. The first envelope answered one success and one definite refusal; the
+  // quota retry of the third item failed its send admission. The cancelled retry must keep the
+  // recorded answers, settle the unresolved send unknown, and finish through verification,
+  // cache, and finalization.
+  const google = fakeGoogle((part, round) => {
+    if (part.method === 'GET')
+      return { status: 404, body: googleFailure(404, 'notFound') };
+    if (part.key === 'dev-1')
+      return {
+        status: 200,
+        body: {
+          deviceId: 'dev-1',
+          orgUnitPath: '/School A',
+          notes: 'New note',
+        },
+      };
+    if (part.key === 'dev-2')
+      return { status: 404, body: googleFailure(404, 'notFound') };
+    if (round === 0)
+      return {
+        status: 429,
+        headers: { 'retry-after': '1' },
+        body: googleFailure(429, 'rateLimitExceeded'),
+      };
+    return {
+      status: 200,
+      body: { deviceId: 'dev-3', orgUnitPath: '/School A', notes: 'New note' },
+    };
+  });
+  const run = await deviceScenario({
+    type: 'deviceUpdate',
+    readerDirect: productionDeviceReader(google, testClock()),
+    items: [
+      { 'dev-1': { notes: { before: null, requested: 'New note' } } },
+      { 'dev-2': { notes: { before: null, requested: 'New note' } } },
+      { 'dev-3': { notes: { before: null, requested: 'New note' } } },
+    ],
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  const originalQuery = run.database.query.bind(run.database);
+  let admissions = 0;
+  run.database.query = async (text, values) => {
+    if (text.includes('cc.begin_job_execution_send')) {
+      admissions += 1;
+      if (admissions === 2) throw new Error('database-unavailable');
+    }
+    return await originalQuery(text, values);
+  };
+  assert.deepEqual(
+    await refusal(batchCall(run, executionId, 'updateApiData', 0, 0)),
+    { statusCode: 503, code: 'job-step-unavailable' },
+  );
+  assert.equal(admissions, 2, 'the second envelope failed before admission');
+  assert.equal(
+    envelopesOf(google, 'PATCH'),
+    1,
+    'one envelope left before the fault',
+  );
+  run.database.cancel(executionId);
+  run.database.query = originalQuery;
+  assert.deepEqual(await batchCall(run, executionId, 'updateApiData', 0, 0), {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 2,
+  });
+  assert.equal(
+    envelopesOf(google, 'PATCH'),
+    1,
+    'the cancelled retry sent no second envelope',
+  );
+  const written = await run.store.readJson(
+    batchResultsPath(run.jobId, executionId, 'updateApiData', 0),
+    1_000_000,
+  );
+  assert.deepEqual(written.success, [
+    {
+      'dev-1': {
+        notes: 'New note',
+        observedAt: '2026-12-12T10:00:00.000Z',
+      },
+    },
+  ]);
+  assert.deepEqual(failureCodesOf(written), {
+    'dev-2': 'not-found',
+    'dev-3': 'unknown',
+  });
+  assert.deepEqual(await batchCall(run, executionId, 'verifyApiData', 0, 0), {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 2,
+  });
+  assert.deepEqual(
+    google.sent
+      .flat()
+      .filter((part) => part.method === 'GET')
+      .map((part) => part.key),
+    ['dev-3'],
+    'verification read back only the unresolved item',
+  );
+  assert.deepEqual(
+    await batchCall(run, executionId, 'updateEntityCache', 0, 0),
+    {
+      outcome: 'succeeded',
+      successCount: 1,
+      failureCount: 0,
+    },
+  );
+  assert.deepEqual(await finalizeRun(run, executionId), {
+    status: 'completed-with-errors',
+    successCount: 1,
+    failureCount: 2,
+  });
+});
+
+test('R3: a device status gate read fault keeps fifty answers and finishes after a cancelled retry', async () => {
+  // Review round 3 R3. The first envelope holds two status parts: one answers 49 successes and
+  // one definite refusal, the other answers quota. The retry failed its send admission. The
+  // cancelled retry must keep the 50 recorded answers and read back the one unresolved send.
+  const ids = Array.from(
+    { length: 51 },
+    (_, index) => `dev-${String(index + 1).padStart(2, '0')}`,
+  );
+  const google = fakeGoogle((part) => {
+    if (part.method === 'GET')
+      return {
+        status: 200,
+        body: {
+          deviceId: part.key,
+          orgUnitPath: '/School A',
+          status: 'DISABLED',
+        },
+      };
+    const deviceIds = part.body.deviceIds;
+    if (deviceIds.length === 50)
+      return {
+        status: 200,
+        body: {
+          changeChromeOsDeviceStatusResults: deviceIds.map((deviceId, index) =>
+            index === 49
+              ? { deviceId, error: { code: 5, message: 'NotFound' } }
+              : { deviceId, response: {} },
+          ),
+        },
+      };
+    return {
+      status: 429,
+      headers: { 'retry-after': '1' },
+      body: googleFailure(429, 'rateLimitExceeded'),
+    };
+  });
+  const run = await deviceScenario({
+    type: 'deviceStatus',
+    readerDirect: productionDeviceReader(google, testClock()),
+    items: ids.map((id) => ({ [id]: { status: { before: 'ACTIVE' } } })),
+    batchSize: 51,
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  const originalQuery = run.database.query.bind(run.database);
+  let admissions = 0;
+  run.database.query = async (text, values) => {
+    if (text.includes('cc.begin_job_execution_send')) {
+      admissions += 1;
+      if (admissions === 2) throw new Error('database-unavailable');
+    }
+    return await originalQuery(text, values);
+  };
+  assert.deepEqual(
+    await refusal(batchCall(run, executionId, 'updateApiData', 0, 0)),
+    { statusCode: 503, code: 'job-step-unavailable' },
+  );
+  assert.equal(admissions, 2, 'the retry envelope failed before admission');
+  assert.equal(
+    envelopesOf(google, 'POST'),
+    1,
+    'one envelope left before the fault',
+  );
+  run.database.cancel(executionId);
+  run.database.query = originalQuery;
+  assert.deepEqual(await batchCall(run, executionId, 'updateApiData', 0, 0), {
+    outcome: 'succeeded',
+    successCount: 49,
+    failureCount: 2,
+  });
+  assert.equal(
+    envelopesOf(google, 'POST'),
+    1,
+    'the cancelled retry sent no second envelope',
+  );
+  const written = await run.store.readJson(
+    batchResultsPath(run.jobId, executionId, 'updateApiData', 0),
+    1_000_000,
+  );
+  assert.equal(written.success.length, 49);
+  assert.deepEqual(failureCodesOf(written), {
+    'dev-50': 'not-found',
+    'dev-51': 'unknown',
+  });
+  assert.deepEqual(await batchCall(run, executionId, 'verifyApiData', 0, 0), {
+    outcome: 'succeeded',
+    successCount: 50,
+    failureCount: 1,
+  });
+  assert.deepEqual(
+    google.sent
+      .flat()
+      .filter((part) => part.method === 'GET')
+      .map((part) => part.key),
+    ['dev-51'],
+    'verification read back only the unresolved item',
+  );
+  assert.deepEqual(
+    await batchCall(run, executionId, 'updateEntityCache', 0, 0),
+    {
+      outcome: 'succeeded',
+      successCount: 50,
+      failureCount: 1,
+    },
+  );
+  assert.deepEqual(await finalizeRun(run, executionId), {
+    status: 'completed-with-errors',
+    successCount: 50,
+    failureCount: 1,
+  });
+});
+
+test('R3 control: a production device update reader finishes its retry and keeps answers on cancel', async () => {
+  const items = [
+    { 'dev-1': { notes: { before: null, requested: 'New note' } } },
+    { 'dev-2': { notes: { before: null, requested: 'New note' } } },
+    { 'dev-3': { notes: { before: null, requested: 'New note' } } },
+  ];
+  const answers = (part, round) => {
+    if (part.key === 'dev-1')
+      return {
+        status: 200,
+        body: {
+          deviceId: 'dev-1',
+          orgUnitPath: '/School A',
+          notes: 'New note',
+        },
+      };
+    if (part.key === 'dev-2')
+      return { status: 404, body: googleFailure(404, 'notFound') };
+    if (round === 0)
+      return {
+        status: 429,
+        headers: { 'retry-after': '1' },
+        body: googleFailure(429, 'rateLimitExceeded'),
+      };
+    return {
+      status: 200,
+      body: { deviceId: 'dev-3', orgUnitPath: '/School A', notes: 'New note' },
+    };
+  };
+  const controlGoogle = fakeGoogle(answers);
+  const control = await deviceScenario({
+    type: 'deviceUpdate',
+    readerDirect: productionDeviceReader(controlGoogle, testClock()),
+    items,
+  });
+  const first = await beginRun(control);
+  await splitRun(control, first.executionId);
+  assert.deepEqual(
+    await batchCall(control, first.executionId, 'updateApiData', 0, 0),
+    { outcome: 'succeeded', successCount: 2, failureCount: 1 },
+  );
+  assert.equal(
+    envelopesOf(controlGoogle, 'PATCH'),
+    2,
+    'the quota answer retried once',
+  );
+  const controlFile = await control.store.readJson(
+    batchResultsPath(control.jobId, first.executionId, 'updateApiData', 0),
+    1_000_000,
+  );
+  assert.deepEqual(failureCodesOf(controlFile), { 'dev-2': 'not-found' });
+  assert.deepEqual(
+    controlFile.success.map((entry) => Object.keys(entry)[0]).sort(),
+    ['dev-1', 'dev-3'],
+  );
+
+  const holder = {};
+  const cancelGoogle = fakeGoogle((part, round) => {
+    if (part.key === 'dev-3' && round === 0)
+      holder.run.database.cancel(holder.executionId);
+    return answers(part, round);
+  });
+  const cancelled = await deviceScenario({
+    type: 'deviceUpdate',
+    readerDirect: productionDeviceReader(cancelGoogle, testClock()),
+    items,
+  });
+  holder.run = cancelled;
+  const second = await beginRun(cancelled);
+  holder.executionId = second.executionId;
+  await splitRun(cancelled, second.executionId);
+  assert.deepEqual(
+    await batchCall(cancelled, second.executionId, 'updateApiData', 0, 0),
+    { outcome: 'succeeded', successCount: 1, failureCount: 2 },
+  );
+  assert.equal(
+    envelopesOf(cancelGoogle, 'PATCH'),
+    1,
+    'the cancel before the sibling retry sent no second envelope',
+  );
+  const cancelledFile = await cancelled.store.readJson(
+    batchResultsPath(cancelled.jobId, second.executionId, 'updateApiData', 0),
+    1_000_000,
+  );
+  assert.deepEqual(failureCodesOf(cancelledFile), {
+    'dev-2': 'not-found',
+    'dev-3': 'unknown',
+  });
+});
+
+test('R3 control: a production device status reader finishes its retry and keeps answers on cancel', async () => {
+  const ids = Array.from(
+    { length: 51 },
+    (_, index) => `dev-${String(index + 1).padStart(2, '0')}`,
+  );
+  const items = ids.map((id) => ({ [id]: { status: { before: 'ACTIVE' } } }));
+  const answers = (part, round) => {
+    if (part.method === 'GET')
+      return {
+        status: 200,
+        body: {
+          deviceId: part.key,
+          orgUnitPath: '/School A',
+          status: 'DISABLED',
+        },
+      };
+    const deviceIds = part.body.deviceIds;
+    if (deviceIds.length === 50)
+      return {
+        status: 200,
+        body: {
+          changeChromeOsDeviceStatusResults: deviceIds.map((deviceId, index) =>
+            index === 49
+              ? { deviceId, error: { code: 5, message: 'NotFound' } }
+              : { deviceId, response: {} },
+          ),
+        },
+      };
+    if (round === 0)
+      return {
+        status: 429,
+        headers: { 'retry-after': '1' },
+        body: googleFailure(429, 'rateLimitExceeded'),
+      };
+    return {
+      status: 200,
+      body: {
+        changeChromeOsDeviceStatusResults: deviceIds.map((deviceId) => ({
+          deviceId,
+          response: {},
+        })),
+      },
+    };
+  };
+  const controlGoogle = fakeGoogle(answers);
+  const control = await deviceScenario({
+    type: 'deviceStatus',
+    readerDirect: productionDeviceReader(controlGoogle, testClock()),
+    items,
+    batchSize: 51,
+  });
+  const first = await beginRun(control);
+  await splitRun(control, first.executionId);
+  assert.deepEqual(
+    await batchCall(control, first.executionId, 'updateApiData', 0, 0),
+    { outcome: 'succeeded', successCount: 50, failureCount: 1 },
+  );
+  assert.equal(
+    envelopesOf(controlGoogle, 'POST'),
+    2,
+    'the quota answer retried once',
+  );
+  const controlFile = await control.store.readJson(
+    batchResultsPath(control.jobId, first.executionId, 'updateApiData', 0),
+    1_000_000,
+  );
+  assert.deepEqual(failureCodesOf(controlFile), { 'dev-50': 'not-found' });
+
+  const holder = {};
+  const cancelGoogle = fakeGoogle((part, round) => {
+    if (
+      part.method === 'POST' &&
+      part.body.deviceIds.length === 1 &&
+      round === 0
+    )
+      holder.run.database.cancel(holder.executionId);
+    return answers(part, round);
+  });
+  const cancelled = await deviceScenario({
+    type: 'deviceStatus',
+    readerDirect: productionDeviceReader(cancelGoogle, testClock()),
+    items,
+    batchSize: 51,
+  });
+  holder.run = cancelled;
+  const second = await beginRun(cancelled);
+  holder.executionId = second.executionId;
+  await splitRun(cancelled, second.executionId);
+  assert.deepEqual(
+    await batchCall(cancelled, second.executionId, 'updateApiData', 0, 0),
+    { outcome: 'succeeded', successCount: 49, failureCount: 2 },
+  );
+  assert.equal(
+    envelopesOf(cancelGoogle, 'POST'),
+    1,
+    'the cancel before the sibling retry sent no second envelope',
+  );
+  const cancelledFile = await cancelled.store.readJson(
+    batchResultsPath(cancelled.jobId, second.executionId, 'updateApiData', 0),
+    1_000_000,
+  );
+  assert.deepEqual(failureCodesOf(cancelledFile), {
+    'dev-50': 'not-found',
+    'dev-51': 'unknown',
+  });
 });
 
 test('R7: finalization keeps the recorded write outcomes when verification wrote no file', async () => {
