@@ -7,7 +7,7 @@ This folder seeds two years at the HIGH volume of `docs/research/audit-technical
 - `seed.sql` seeds one customer with 7,000 devices, 30,000 users, 20 job owners, 1 auditor, 7,840 jobs and executions, 1,040,000 `cc.entity_job_index` rows, and 150,000 `cc.security_events` rows. It uses plain INSERT only and leaves every append-only trigger enabled.
 - `seed.mjs` runs `seed.sql` as the migration role and asserts the counts.
 - `measure.mjs` times `cc.read_audit_records` as the application role on page 1 and page 20, or page 10 for history reads.
-- `measure-api.mjs` signs in to an `api-e2e` review stack with Chromium and times five cases through `GET /api/audit/records`.
+- `measure-api.mjs` signs in to an `api-e2e` review stack with Chromium and times five cases through `GET /api/audit/records`. Before the cases, it runs an immediate-body and a 650 ms delayed-body control through the same timer and fails if the timer stops before the JSON body decodes.
 
 ## Run
 

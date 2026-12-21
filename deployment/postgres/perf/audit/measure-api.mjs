@@ -2,11 +2,16 @@
 // browser timing each request. The route adds validation, the cursor codec, and JSON
 // mapping, so the API p95 should stay near the SQL p95 plus a small fixed cost.
 //
+// Before the API cases, the script runs an immediate-body control and a delayed-body
+// control through the same readPage timer. The run fails if the timer stops before the
+// response body decodes.
+//
 // Connection: AUDIT_PERF_API_URL (for example https://127.0.0.1:29320), the URL of a
 // running api-e2e client-review stack that this script's seed.sql has seeded. Optional:
 // --out <path> writes the JSON result. The review administrator signs in through the
 // simulated provider page.
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { writeFile } from 'node:fs/promises';
 import { chromium } from 'playwright';
 
@@ -22,6 +27,8 @@ const LIMIT = 50;
 const WARMUPS = 3;
 const SAMPLES = 20;
 const PAGE_TARGET_MS = 500;
+const DELAYED_BODY_MS = 650;
+const BODY_CONTROL_TOLERANCE_MS = 25;
 const ENTITY_ID_CASE = 'DEV-000002';
 
 const now = new Date();
@@ -71,38 +78,10 @@ const cases = [
   },
 ];
 
-const browser = await chromium.launch();
-const context = await browser.newContext({ ignoreHTTPSErrors: true });
-const page = await context.newPage();
-await page.goto(`${baseUrl}/api/auth/login`, { waitUntil: 'domcontentloaded' });
-const identityButton = page.getByRole('button', {
-  name: /Sign in as review administrator/i,
-});
-if ((await identityButton.count()) > 0) {
-  await identityButton.click();
-  await page.waitForLoadState('domcontentloaded');
-  await page.waitForTimeout(1000);
-}
-// Confirm the session works before timing anything.
-let probe;
-for (let attempt = 0; attempt < 30; attempt++) {
-  probe = await page.evaluate(async () => {
-    const response = await fetch('/api/audit/records?limit=1', {
-      headers: { accept: 'application/json' },
-    });
-    return {
-      status: response.status,
-      body: (await response.text()).slice(0, 300),
-    };
-  });
-  if (probe.status === 200) break;
-  await page.waitForTimeout(500);
-}
-if (probe.status !== 200) {
-  throw new Error(
-    `Signed-in audit probe returned ${probe.status}: ${probe.body}`,
-  );
-}
+let browser;
+let page;
+let timerControlServer;
+let controlBodyDelayMs = 0;
 
 function queryString(filters, cursor) {
   const parameters = new URLSearchParams();
@@ -121,10 +100,10 @@ async function readPage(filters, cursor) {
       const response = await fetch(`/api/audit/records?${query}`, {
         headers: { accept: 'application/json' },
       });
-      const elapsed = performance.now() - started;
       if (!response.ok)
         throw new Error(`HTTP ${response.status}: ${await response.text()}`);
       const body = await response.json();
+      const elapsed = performance.now() - started;
       return {
         elapsed,
         rows: body.rows.length,
@@ -177,56 +156,177 @@ async function measurePage(filters, cursor) {
   };
 }
 
-const results = [];
-for (const entry of cases) {
-  const first = await readPage(entry.filters, null);
-  const pageOne = await measurePage(entry.filters, null);
-  const pages = {
-    1: {
-      page: 1,
-      ...pageOne,
-      pass: pageOne.p95Ms <= PAGE_TARGET_MS,
-    },
-  };
-  const reached = await cursorForPage(entry.filters, 20, first);
-  if (reached.cursor === null) {
-    pages['20'] = {
-      page: 20,
-      unavailable: true,
-      matching: pageOne.matching,
-      pagesAvailable: reached.pages,
-      pass: null,
-    };
-  } else {
-    const measured = await measurePage(entry.filters, reached.cursor);
-    pages['20'] = {
-      page: 20,
-      ...measured,
-      pass:
-        measured.p95Ms <= PAGE_TARGET_MS && measured.p95Ms <= pageOne.p95Ms * 2,
-      ratioToPage1: Number((measured.p95Ms / pageOne.p95Ms).toFixed(2)),
-    };
-  }
-  results.push({ ...entry, pages });
-  process.stderr.write(
-    `measured ${entry.id}: page1 p95=${pages['1'].p95Ms}ms${
-      pages['20'].unavailable
-        ? ` page20=n/a(${pages['20'].matching} matching)`
-        : ` page20 p95=${pages['20'].p95Ms}ms`
-    }\n`,
-  );
-}
+try {
+  browser = await chromium.launch();
+  const context = await browser.newContext({ ignoreHTTPSErrors: true });
+  page = await context.newPage();
 
-await browser.close();
-const report = {
-  measuredAt: now.toISOString(),
-  baseUrl,
-  limit: LIMIT,
-  warmups: WARMUPS,
-  samples: SAMPLES,
-  pageTargetMs: PAGE_TARGET_MS,
-  cases: results,
-};
-const text = `${JSON.stringify(report, null, 2)}\n`;
-if (outPath) await writeFile(outPath, text);
-process.stdout.write(text);
+  // The control server flushes successful JSON headers, then delays the body for the
+  // delayed request, so a timer that stops at the headers reports about 0 ms.
+  const controlPayload = JSON.stringify({
+    rows: [{ id: 'timer-control' }],
+    matching: 1,
+    nextCursor: null,
+  });
+  timerControlServer = createServer((request, response) => {
+    if (request.url?.startsWith('/api/audit/records?')) {
+      if (controlBodyDelayMs > 0) {
+        response.writeHead(200, {
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(controlPayload),
+        });
+        response.flushHeaders();
+        setTimeout(() => response.end(controlPayload), controlBodyDelayMs);
+        return;
+      }
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(controlPayload);
+      return;
+    }
+    if (request.url === '/') {
+      response.writeHead(200, { 'content-type': 'text/html' });
+      response.end('<!doctype html><title>Audit timer control</title>');
+      return;
+    }
+    response.writeHead(404, { 'content-type': 'application/json' });
+    response.end('{}');
+  });
+  await new Promise((resolve) =>
+    timerControlServer.listen(0, '127.0.0.1', resolve),
+  );
+  const controlBaseUrl = `http://127.0.0.1:${timerControlServer.address().port}`;
+  await page.goto(`${controlBaseUrl}/`, { waitUntil: 'domcontentloaded' });
+
+  controlBodyDelayMs = 0;
+  const immediateStarted = performance.now();
+  const immediateControl = await readPage({}, null);
+  const immediateCallerMs = performance.now() - immediateStarted;
+
+  controlBodyDelayMs = DELAYED_BODY_MS;
+  const delayedStarted = performance.now();
+  const delayedControl = await readPage({}, null);
+  const delayedCallerMs = performance.now() - delayedStarted;
+  controlBodyDelayMs = 0;
+
+  const timerControlsPass =
+    immediateControl.rows === 1 &&
+    immediateControl.matching === 1 &&
+    immediateControl.nextCursor === null &&
+    delayedControl.rows === 1 &&
+    delayedControl.matching === 1 &&
+    delayedControl.nextCursor === null &&
+    immediateControl.elapsed <= PAGE_TARGET_MS &&
+    delayedControl.elapsed >= DELAYED_BODY_MS - BODY_CONTROL_TOLERANCE_MS;
+  assert.ok(
+    timerControlsPass,
+    `Timer control failed: immediate ${immediateControl.elapsed.toFixed(2)} ms, delayed ${delayedControl.elapsed.toFixed(2)} ms after a ${DELAYED_BODY_MS} ms body delay`,
+  );
+  process.stderr.write(
+    `timer control: immediate=${immediateControl.elapsed.toFixed(2)}ms delayed=${delayedControl.elapsed.toFixed(2)}ms (${DELAYED_BODY_MS}ms body delay)\n`,
+  );
+
+  await page.goto(`${baseUrl}/api/auth/login`, {
+    waitUntil: 'domcontentloaded',
+  });
+  const identityButton = page.getByRole('button', {
+    name: /Sign in as review administrator/i,
+  });
+  if ((await identityButton.count()) > 0) {
+    await identityButton.click();
+    await page.waitForLoadState('domcontentloaded');
+    await page.waitForTimeout(1000);
+  }
+  // Confirm the session works before timing anything.
+  let probe;
+  for (let attempt = 0; attempt < 30; attempt++) {
+    probe = await page.evaluate(async () => {
+      const response = await fetch('/api/audit/records?limit=1', {
+        headers: { accept: 'application/json' },
+      });
+      return {
+        status: response.status,
+        body: (await response.text()).slice(0, 300),
+      };
+    });
+    if (probe.status === 200) break;
+    await page.waitForTimeout(500);
+  }
+  if (probe.status !== 200) {
+    throw new Error(
+      `Signed-in audit probe returned ${probe.status}: ${probe.body}`,
+    );
+  }
+
+  const results = [];
+  for (const entry of cases) {
+    const first = await readPage(entry.filters, null);
+    const pageOne = await measurePage(entry.filters, null);
+    const pages = {
+      1: {
+        page: 1,
+        ...pageOne,
+        pass: pageOne.p95Ms <= PAGE_TARGET_MS,
+      },
+    };
+    const reached = await cursorForPage(entry.filters, 20, first);
+    if (reached.cursor === null) {
+      pages['20'] = {
+        page: 20,
+        unavailable: true,
+        matching: pageOne.matching,
+        pagesAvailable: reached.pages,
+        pass: null,
+      };
+    } else {
+      const measured = await measurePage(entry.filters, reached.cursor);
+      pages['20'] = {
+        page: 20,
+        ...measured,
+        pass:
+          measured.p95Ms <= PAGE_TARGET_MS && measured.p95Ms <= pageOne.p95Ms * 2,
+        ratioToPage1: Number((measured.p95Ms / pageOne.p95Ms).toFixed(2)),
+      };
+    }
+    results.push({ ...entry, pages });
+    process.stderr.write(
+      `measured ${entry.id}: page1 p95=${pages['1'].p95Ms}ms${
+        pages['20'].unavailable
+          ? ` page20=n/a(${pages['20'].matching} matching)`
+          : ` page20 p95=${pages['20'].p95Ms}ms`
+      }\n`,
+    );
+  }
+
+  const report = {
+    measuredAt: now.toISOString(),
+    baseUrl,
+    limit: LIMIT,
+    warmups: WARMUPS,
+    samples: SAMPLES,
+    pageTargetMs: PAGE_TARGET_MS,
+    timerControls: {
+      delayedBodyMs: DELAYED_BODY_MS,
+      immediate: {
+        collectorElapsedMs: Number(immediateControl.elapsed.toFixed(2)),
+        callerCompletedMs: Number(immediateCallerMs.toFixed(2)),
+        rows: immediateControl.rows,
+      },
+      delayed: {
+        collectorElapsedMs: Number(delayedControl.elapsed.toFixed(2)),
+        callerCompletedMs: Number(delayedCallerMs.toFixed(2)),
+        rows: delayedControl.rows,
+      },
+      pass: timerControlsPass,
+    },
+    cases: results,
+  };
+  const text = `${JSON.stringify(report, null, 2)}\n`;
+  if (outPath) await writeFile(outPath, text);
+  process.stdout.write(text);
+} finally {
+  if (browser) await browser.close();
+  if (timerControlServer?.listening) {
+    timerControlServer.closeAllConnections();
+    await new Promise((resolve) => timerControlServer.close(resolve));
+  }
+}
