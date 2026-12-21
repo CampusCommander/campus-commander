@@ -4256,7 +4256,7 @@ test('R3: a device update gate read fault keeps confirmed answers and finishes a
     {
       outcome: 'succeeded',
       successCount: 1,
-      failureCount: 0,
+      failureCount: 2,
     },
   );
   assert.deepEqual(await finalizeRun(run, executionId), {

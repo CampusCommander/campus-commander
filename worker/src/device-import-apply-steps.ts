@@ -23,6 +23,8 @@ import type {
   JobItemValue,
   JobStepArrays,
   JobStepContext,
+  JobStepJournal,
+  JobStepJournalSnapshot,
   JobTypeDefinition,
   JobVerifyStep,
 } from './job-types';
@@ -450,6 +452,34 @@ function frameParts(item: JobItem, code: string): MergedParts {
   return parts;
 }
 
+/**
+ * The journal view of one part kind of the import apply round. Field and status calls share one
+ * round journal, so each kind namespaces its device IDs and reads only its own entries
+ * (review round 3, R3).
+ */
+function scopedJournal(
+  journal: JobStepJournal | undefined,
+  scope: 'fields' | 'status',
+): JobStepJournal | undefined {
+  if (journal === undefined) return undefined;
+  const prefix = `${scope}\u0000`;
+  return {
+    async read(): Promise<JobStepJournalSnapshot> {
+      const snapshot = await journal.read();
+      const sent = new Set<string>();
+      for (const id of snapshot.sent)
+        if (id.startsWith(prefix)) sent.add(id.slice(prefix.length));
+      const answers = new Map<string, JobItemValue>();
+      for (const [id, value] of snapshot.answers)
+        if (id.startsWith(prefix)) answers.set(id.slice(prefix.length), value);
+      return { sent, answers };
+    },
+    sent: (ids) => journal.sent(ids.map((id) => `${prefix}${id}`)),
+    answered: (deviceId, value) =>
+      journal.answered(`${prefix}${deviceId}`, value),
+  };
+}
+
 /** `updateApiData` of the import apply type: field parts first, then status parts (Ruling 5). */
 class ImportApplyUpdateStep implements JobExternalStep {
   private readonly update: DeviceUpdateStep;
@@ -513,17 +543,20 @@ class ImportApplyUpdateStep implements JobExternalStep {
     if (fieldItems.length > 0) {
       const answer = await this.update.sendRound(fieldItems, {
         ...context,
+        journal: scopedJournal(context.journal, 'fields'),
         options: { ...context.options, action: UPDATE_ACTION },
       });
       collectAnswers(answer, fieldAnswers);
     }
     // One status call per action and reason, in the fixed action order (guard G3).
     const statusAnswers = new Map<string, JobItem>();
+    const statusJournal = scopedJournal(context.journal, 'status');
     for (const action of STATUS_ORDER) {
       for (const call of statusCalls.values()) {
         if (call.action !== action) continue;
         const answer = await this.status.sendRound(call.items, {
           ...context,
+          journal: statusJournal,
           options: {
             ...context.options,
             action: call.action,

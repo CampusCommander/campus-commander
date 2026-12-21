@@ -1674,7 +1674,7 @@ test('R3: a gate read fault keeps the field answer and recovers the status part 
   assert.equal(run.hooks.applied.length, 1);
   const applied = Object.assign(
     {},
-    ...run.hooks.applied[0].map((item) => item.d1),
+    ...run.hooks.applied[0].map((item) => item.values),
   );
   assert.equal(applied.notes, 'new');
   assert.equal(applied.status, 'DISABLED');
