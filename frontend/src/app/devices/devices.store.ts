@@ -232,6 +232,10 @@ export class DevicesStore {
   readonly pendingFailure = signal(false);
   /** Invalidates a pending read that answers after the person returns to the query. */
   private pendingSequence = 0;
+  /** The next held-row refresh. A later read fences the answers of earlier reads. */
+  private rowSequence = 0;
+  /** The last held-row refresh whose answer applied. */
+  private rowsPublished = 0;
   /** Stale devices in the counted result set, and whether a refresh job runs (D11). */
   readonly freshness = signal<DeviceFreshness | null>(null);
   /** The cause of the last refresh job that failed. A new refresh job clears it. */
@@ -1117,14 +1121,24 @@ export class DevicesStore {
     return result;
   }
 
-  /** Refetch the held rows among `ids`, or every held row (D7, D12). */
+  /**
+   * Refetch the held rows among `ids`, or every held row (D7, D12). Overlapping reads
+   * publish in start order, so the answer of an earlier read never replaces the answer
+   * of a later read that already applied (K26).
+   */
   private async refreshRows(ids: readonly string[] | 'all'): Promise<void> {
     const epoch = this.epoch;
+    const sequence = ++this.rowSequence;
     await refreshHeldRows(deviceDescriptor, {
       request: (path, body) => this.call(path, body),
       rows: this.gridRows,
       ids,
       current: () => epoch === this.epoch,
+      claim: () => {
+        if (sequence < this.rowsPublished) return false;
+        this.rowsPublished = sequence;
+        return true;
+      },
     });
   }
 

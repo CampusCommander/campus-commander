@@ -211,4 +211,23 @@ describe('the held-row read of an entity store', () => {
 
     expect(held.grid.nodes[0].data?.label).toBe('held');
   });
+
+  it('drops an answer that the caller refuses to claim', async () => {
+    const request = vi.fn(async () => answer([row('a', 'answered')]));
+    const refresh = new EntityRowRefresh(testEntityDescriptor);
+    const grid = gridOf(row('a', 'held'));
+    refresh.attach(grid.api);
+    const claim = vi.fn(() => false);
+
+    await refreshHeldRows(testEntityDescriptor, {
+      request,
+      rows: refresh,
+      ids: 'all',
+      current: () => true,
+      claim,
+    });
+
+    expect(claim).toHaveBeenCalledTimes(1);
+    expect(grid.nodes[0].data?.label).toBe('held');
+  });
 });

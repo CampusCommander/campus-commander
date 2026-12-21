@@ -3461,6 +3461,55 @@ it('answers true and stores the OU list after a successful read', async () => {
   expect(store.orgUnits().map((unit) => unit.path)).toEqual(['/', '/Students']);
 });
 
+for (const order of ['older-first', 'newer-first'] as const) {
+  it(`keeps a job-finished refresh over an earlier row answer that lands ${order}`, async () => {
+    let releaseOlder!: (answer: Response) => void;
+    let releaseNewer!: (answer: Response) => void;
+    const older = new Promise<Response>((resolve) => (releaseOlder = resolve));
+    const newer = new Promise<Response>((resolve) => (releaseNewer = resolve));
+    let reads = 0;
+    const request = routes({
+      '/api/devices/sync': () => Response.json({ sync: state('ready') }),
+      '/api/devices/by-ids': () => (++reads === 1 ? older : newer),
+      '/api/devices/freshness': () =>
+        Response.json({ freshness: { stale: 0, refreshing: false } }),
+    });
+    const store = setup(request);
+    store.recountDelay = 0;
+    const opened = streams(store);
+    const { nodes, api } = grid([rowFor('d1', true)]);
+    for (const node of nodes)
+      node.updateData.mockImplementation((row: DeviceRow) => {
+        node.data = row;
+      });
+    store.gridRows.attach(api);
+    await store.init();
+    opened[0].send('entity-batch', batchEvent(['d1']));
+    await vi.waitFor(() => expect(reads).toBe(1));
+    opened[0].send('job-finished', { type: 'job-finished', failure: null });
+    await vi.waitFor(() => expect(reads).toBe(2));
+    if (order === 'older-first') {
+      releaseOlder(Response.json({ rows: [rowFor('d1', true)] }));
+      await vi.waitFor(() =>
+        expect(nodes[0].updateData).toHaveBeenCalledTimes(1),
+      );
+      releaseNewer(Response.json({ rows: [rowFor('d1', false)] }));
+      await vi.waitFor(() =>
+        expect(nodes[0].updateData).toHaveBeenCalledTimes(2),
+      );
+    } else {
+      releaseNewer(Response.json({ rows: [rowFor('d1', false)] }));
+      await vi.waitFor(() => expect(nodes[0].data.stale).toBe(false));
+      releaseOlder(Response.json({ rows: [rowFor('d1', true)] }));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(nodes[0].data.stale).toBe(false);
+    expect(nodes[0].updateData).toHaveBeenCalledTimes(
+      order === 'older-first' ? 2 : 1,
+    );
+  });
+}
+
 it('clears its status retry and recount timers when the root injector is destroyed', async () => {
   vi.useFakeTimers();
   try {

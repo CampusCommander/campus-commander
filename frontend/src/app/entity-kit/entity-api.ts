@@ -51,6 +51,11 @@ export interface EntityHeldRowsInput<TRow> {
   readonly ids: readonly string[] | 'all';
   /** True while the answer still belongs to the caller. */
   readonly current: () => boolean;
+  /**
+   * Claims the answer right before it applies to the held rows. False drops an answer that
+   * a later read of the same rows already replaced. Absent when every answer applies.
+   */
+  readonly claim?: () => boolean;
 }
 
 /**
@@ -76,6 +81,7 @@ export async function refreshHeldRows<TRow>(
     if (!input.current() || !response?.ok) return;
     const rows = descriptor.rowsSchema.parse((await response.json()).rows);
     if (!input.current()) return;
+    if (input.claim && !input.claim()) return;
     input.rows.apply(rows, attachment);
   }
 }
