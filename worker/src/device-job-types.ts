@@ -358,8 +358,8 @@ class DeviceIssueStep extends DeviceStep implements JobExternalStep {
     if (toSend.length === 0) return commandArrays(group, values);
     // A cancel stops every issue that did not leave the worker (design 6.2, card ruling 8). The
     // recorded items keep their answers and an uncertain sent item stays ambiguous (review R2).
-    // The gate reads the cancel request under the batch claim lock (card t_d9c51c96).
-    if (await sendCancelled(context)) {
+    // The gate reads the cancel request at the last point before the request (card t_d9c51c96).
+    if (context.cancelRequested === true) {
       for (const item of toSend)
         values.set(deviceIdOf(item), { error: 'cancelled' });
       return commandArrays(group, values);
@@ -739,7 +739,7 @@ export class DeviceUpdateStep extends DeviceStep implements JobExternalStep {
   ): Promise<JobStepArrays> {
     // The gate reads the cancel request under the batch claim lock at the last point before each
     // request leaves the worker (card t_d9c51c96). A recorded cancel sends nothing.
-    if (await sendCancelled(context)) return cancelledRound(group);
+    if (context.cancelRequested === true) return cancelledRound(group);
     const connection = await this.connection(context);
     if (connection.outcome !== 'ready')
       return connectionChanged(group, connection.outcome);
@@ -868,7 +868,7 @@ export class DeviceStatusStep extends DeviceStep implements JobExternalStep {
     const reason = context.options['deprovisionReason'];
     // The gate reads the cancel request under the batch claim lock at the last point before each
     // request leaves the worker (card t_d9c51c96). A recorded cancel sends nothing.
-    if (await sendCancelled(context)) return cancelledRound(group);
+    if (context.cancelRequested === true) return cancelledRound(group);
     const connection = await this.connection(context);
     if (connection.outcome !== 'ready')
       return connectionChanged(group, connection.outcome);

@@ -315,9 +315,8 @@ class UserAttributeUpdateStep
       toSend.push({ item, user: workUserOf(item, index) });
     }
     if (toSend.length === 0) return arraysOf(group, values);
-    // The gate reads the cancel request under the batch claim lock at the last point before the
-    // request leaves the worker (card t_d9c51c96). A recorded cancel sends nothing.
-    if (await sendCancelled(context)) {
+    // The gate reads the cancel request at the last point before the envelope (t_d9c51c96).
+    if (context.cancelRequested === true) {
       const stamp = this.now();
       for (const { item } of toSend)
         values.set(item.userId, cancelledValue(stamp));
