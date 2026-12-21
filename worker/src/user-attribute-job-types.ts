@@ -17,6 +17,7 @@ import type {
   GoogleUserWriter,
   UserValueWrite,
 } from '@campus/google-connection';
+import { ValueSendRefused } from '@campus/google-connection';
 import { batchResultsRoundPath } from '@campus/job-files';
 import { partFailureCode } from './device-update';
 import { warnSwallowedError } from './error-log';
@@ -32,6 +33,7 @@ import {
   type JobTypeDefinition,
   type JobVerifyStep,
 } from './job-types';
+import { JobSendGateFault, sendCancelled } from './job-types';
 
 /**
  * The value write job type of the job execution design (sections 2.3, 4.6, 5.5, 6.2, 7.1 to 7.3,
@@ -284,7 +286,11 @@ class UserAttributeUpdateStep
     const journal = context.journal;
     const snapshot =
       journal === undefined
-        ? { sent: new Set<string>(), answers: new Map<string, JobItemValue>() }
+        ? {
+            sent: new Set<string>(),
+            sentByAttempt: new Set<string>(),
+            answers: new Map<string, JobItemValue>(),
+          }
         : await journal.read();
     const toSend: { item: ValueJobItem; user: WorkUser }[] = [];
     for (const [index, item] of requests.entries()) {
@@ -313,6 +319,14 @@ class UserAttributeUpdateStep
       toSend.push({ item, user: workUserOf(item, index) });
     }
     if (toSend.length === 0) return arraysOf(group, values);
+    const byId = new Map(toSend.map(({ item, user }) => [item.userId, user]));
+    // The gate reads the cancel request at the last point before the envelope (t_d9c51c96).
+    if (context.cancelRequested === true) {
+      const stamp = this.now();
+      for (const { item } of toSend)
+        values.set(item.userId, cancelledValue(stamp));
+      return arraysOf(group, values);
+    }
 
     // Each Google call reads the connection first. A changed connection sends nothing.
     const first = await this.readyCredential(context);
@@ -325,32 +339,110 @@ class UserAttributeUpdateStep
       userId: item.userId,
       customSchemas: user.customSchemas,
     }));
-    if (journal !== undefined)
-      await journal.sent(toSend.map(({ item }) => item.userId));
+
+    // Settle and journal one part answer as soon as its answer arrives (review round 1, R2). A
+    // later gate refusal or read fault then keeps the answers that already settled.
+    const settle = async (userId: string, part: PartAnswer): Promise<void> => {
+      const user = byId.get(userId);
+      if (user === undefined || values.has(userId)) return;
+      const value = resultValue(
+        classifyPart(user, part, options.fields),
+        this.now(),
+      );
+      values.set(userId, value);
+      if (journal !== undefined) await journal.answered(userId, value);
+    };
 
     let result: BatchResult<UserObservation>;
+    const sent = new Set<string>();
+    const recorded = new Set<string>();
     try {
       const writeSignal = this.deadline(
         context.signal,
         this.dependencies.writeTimeoutMilliseconds ?? DEFAULT_WRITE_TIMEOUT_MS,
       );
-      const beforeSend = async (): Promise<boolean> => true;
+      const beforeSend = async (
+        requestIds?: readonly string[],
+      ): Promise<boolean> => {
+        // The gate runs after the token mint and before the envelope (card t_d9c51c96). The
+        // journal preparation runs inside the gate transaction, before the operation-start
+        // record and under the same batch claim locks (review round 1, R1).
+        const ids =
+          requestIds === undefined
+            ? toSend.map(({ item }) => item.userId)
+            : [...requestIds];
+        let cancelled: boolean;
+        try {
+          cancelled = await sendCancelled(context, async () => {
+            if (journal === undefined) return;
+            const fresh = ids.filter((id) => !recorded.has(id));
+            if (fresh.length === 0) return;
+            await journal.sent(fresh);
+            for (const id of fresh) recorded.add(id);
+          });
+        } catch (error) {
+          throw new JobSendGateFault(error);
+        }
+        if (cancelled) return false;
+        for (const id of ids) sent.add(id);
+        return true;
+      };
+      const onResponse = async (event: {
+        readonly id: string;
+        readonly outcome:
+          | { readonly kind: 'success'; readonly page: UserObservation }
+          | { readonly kind: 'retry' }
+          | { readonly kind: 'failed'; readonly failure: BatchFailure };
+      }): Promise<void> => {
+        try {
+          if (event.outcome.kind === 'success')
+            await settle(event.id, { observation: event.outcome.page });
+          else if (
+            event.outcome.kind === 'failed' &&
+            event.outcome.failure.kind !== 'aborted'
+          )
+            await settle(event.id, { failed: event.outcome.failure });
+        } catch (error) {
+          throw new JobSendGateFault(error);
+        }
+      };
       result = await this.dependencies.writer.writeValues(
         credential,
         writes,
         writeSignal,
         undefined,
         beforeSend,
+        onResponse,
       );
     } catch (error) {
+      if (error instanceof JobSendGateFault) throw error.original;
       if (context.signal.aborted)
         throw new Error('The job step value write was aborted.');
       const stamp = this.now();
+      if (error instanceof ValueSendRefused) {
+        // The gate refused the envelope before it left: every unsent item becomes cancelled. A
+        // refusal after an earlier send keeps the answers that settled and marks only the
+        // unresolved sent items uncertain (review round 1, R2).
+        for (const { item, user } of toSend) {
+          if (values.has(item.userId)) continue;
+          const value = sent.has(item.userId)
+            ? resultValue(
+                unknownOf(user, 'request-failed', null, null, null),
+                stamp,
+              )
+            : cancelledValue(stamp);
+          values.set(item.userId, value);
+          if (sent.has(item.userId) && journal !== undefined)
+            await journal.answered(item.userId, value);
+        }
+        return arraysOf(group, values);
+      }
       const code =
         error instanceof Error && 'code' in error
           ? jobFailure(String((error as { code: unknown }).code))
           : 'request-failed';
       for (const { item, user } of toSend) {
+        if (values.has(item.userId)) continue;
         const value = stopErrors.has(code)
           ? resultValue(
               {
@@ -384,6 +476,7 @@ class UserAttributeUpdateStep
       if (failed !== undefined) parts.set(item.userId, { failed });
     }
     for (const { item, user } of toSend) {
+      if (values.has(item.userId)) continue;
       const value = resultValue(
         classifyPart(user, parts.get(item.userId), options.fields),
         stamp,
@@ -1096,6 +1189,15 @@ function connectionChanged(outcome: string, stamp: Date): JobItemValue {
     error: 'connection-changed',
     outcome: 'failed',
     connection: outcome,
+    observedAt: stamp.toISOString(),
+  };
+}
+
+/** The entry of an item that a cancel stopped before its request left the worker. */
+function cancelledValue(stamp: Date): JobItemValue {
+  return {
+    error: 'cancelled',
+    outcome: 'failed',
     observedAt: stamp.toISOString(),
   };
 }

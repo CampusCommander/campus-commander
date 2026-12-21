@@ -60,6 +60,59 @@ export interface JobStepArrays {
 }
 
 /**
+ * The send gate of one batch call (card t_d9c51c96). It runs at the last point before a Google
+ * request leaves the worker. The frame holds the batch claim lock for the whole call: it reads
+ * the cancel request, runs the optional journal preparation under that lock, records the
+ * operation start under the same lock, and commits before the dispatch. A cancel request that
+ * commits after that commit follows the operation start and keeps its real outcome (scope item
+ * 3); a cancel request recorded before the read stops the request.
+ */
+export type JobSendGate = (prepare?: () => Promise<void>) => Promise<boolean>;
+
+/**
+ * The send gate refused a request because a cancel request is recorded. No part of the request
+ * left the worker, so the step settles only its unsent items cancelled.
+ */
+export class JobSendCancelled extends Error {
+  constructor() {
+    super('job-send-cancelled');
+    this.name = 'JobSendCancelled';
+  }
+}
+
+/**
+ * A gate or journal fault before a request left the worker. The step rethrows it so the frame
+ * releases the batch and Kestra repeats the step; the items keep no settled outcome.
+ */
+export class JobSendGateFault extends Error {
+  readonly original: unknown;
+  constructor(original: unknown) {
+    super('job-send-gate-fault');
+    this.name = 'JobSendGateFault';
+    this.original = original;
+  }
+}
+
+/**
+ * Read the cancel state at the last point before a request leaves the worker (card t_d9c51c96).
+ * `prepare` runs before the operation-start record and under the same transaction or lock, so a
+ * cancel request recorded before that boundary stops the request and no request leaves. A
+ * recorded cancel answers true. A context without a gate keeps the claim answer as its only
+ * cancel read, so a handler called directly in a test sends as before.
+ */
+export async function sendCancelled(
+  context: JobStepContext,
+  prepare?: () => Promise<void>,
+): Promise<boolean> {
+  if (context.cancelRequested === true) return true;
+  if (context.sendGate === undefined) {
+    if (prepare !== undefined) await prepare();
+    return false;
+  }
+  return await context.sendGate(prepare);
+}
+
+/**
  * The durable journal of one external round (review round 1, R1). The frame writes each entry
  * once, before a request leaves or as its answer arrives, so a retry of a non-idempotent step can
  * settle what already left instead of sending it again.
@@ -75,7 +128,15 @@ export interface JobStepJournal {
 
 /** The recorded sends and answers of one round. An ID in `sent` without an answer is uncertain. */
 export interface JobStepJournalSnapshot {
+  /** Every ID recorded as sent for this round, by any attempt of the batch. */
   readonly sent: ReadonlySet<string>;
+  /**
+   * The IDs recorded as sent by the attempt that reads the snapshot. An idempotent write sends
+   * an item that only an earlier attempt recorded, so a takeover after a worker loss writes it
+   * again (t_8fe52097). A non-idempotent command keeps `sent` across attempts.
+   */
+  readonly sentByAttempt: ReadonlySet<string>;
+  /** The answers recorded for this round, from any attempt of the batch. */
   readonly answers: ReadonlyMap<string, JobItemValue>;
 }
 
@@ -112,6 +173,13 @@ export interface JobStepContext {
    * for every other type.
    */
   readonly cancelRequested?: boolean;
+  /**
+   * The send gate of this batch call. It reads the cancel request at the last point before a
+   * Google request leaves the worker, under the batch claim lock that also records the operation
+   * start (card t_d9c51c96). True answers that a cancel is recorded, so the request sends
+   * nothing. A gate read that fails throws, and the step sends nothing.
+   */
+  readonly sendGate?: JobSendGate;
   /** The jobConfig `options` of the type. A batch file never copies them (design 5.4). */
   readonly options: Readonly<Record<string, unknown>>;
   /**

@@ -333,55 +333,73 @@ export async function qualifyJobSyncById({
       const lockActor = await principal('connection wait');
       await grant(lockActor, 'devices:read');
       const refusedJob = randomUUID();
+      // A failing wait releases the lock below; clean() then removes any job the released call
+      // created, so a failed check leaves no row behind.
+      createdJobs.push(refusedJob);
+      const migratorPid = Number(
+        (await migrator.query('SELECT pg_backend_pid() AS pid')).rows[0].pid,
+      );
       const secondPid = (await second.query('SELECT pg_backend_pid() AS pid'))
         .rows[0].pid;
-      await second.query('BEGIN');
-      await second.query(
-        'SELECT 1 FROM cc.google_connection WHERE singleton FOR UPDATE',
-      );
-      const pending = migrator.query(
-        'SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS result',
-        [
-          lockActor,
-          1,
-          customer,
-          refusedJob,
-          'deviceSync',
-          'job_execution',
-          1,
-          null,
-          randomUUID(),
-          null,
-          null,
-        ],
-      );
-      // The call passes the principal lock and the admission check, then waits on the connection
-      // row. The revocation below commits after admission, so only the repeated read gate of the
-      // post-lock check can refuse the start (guard G2, review round 1 R2).
-      let waits = false;
-      for (let attempt = 0; attempt < 100 && !waits; attempt += 1) {
-        const row = (
-          await second.query(
-            `SELECT count(*)::int AS n FROM pg_stat_activity a
-              WHERE a.datname=current_database() AND a.state='active'
-                AND a.query LIKE '%cc.create_job%'
-                AND $1::int = ANY(pg_blocking_pids(a.pid))`,
-            [secondPid],
-          )
-        ).rows[0];
-        waits = row.n >= 1;
-        if (!waits) await new Promise((resolve) => setTimeout(resolve, 20));
+      let pending = null;
+      let transaction = false;
+      try {
+        await second.query('BEGIN');
+        transaction = true;
+        await second.query(
+          'SELECT 1 FROM cc.google_connection WHERE singleton FOR UPDATE',
+        );
+        pending = migrator.query(
+          'SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS result',
+          [
+            lockActor,
+            1,
+            customer,
+            refusedJob,
+            'deviceSync',
+            'job_execution',
+            1,
+            null,
+            randomUUID(),
+            null,
+            null,
+          ],
+        );
+        // The call passes the principal lock and the admission check, then waits on the connection
+        // row. The revocation below commits after admission, so only the repeated read gate of the
+        // post-lock check can refuse the start (guard G2, review round 1 R2). The wait reads the
+        // blocker of the one migrator backend through pg_blocking_pids, so a loaded CI host does
+        // not race a pg_stat_activity scan.
+        let waits = false;
+        const deadline = Date.now() + 10_000;
+        while (!waits && Date.now() < deadline) {
+          const row = (
+            await second.query(
+              'SELECT $2::int = ANY(pg_blocking_pids($1::int)) AS held',
+              [migratorPid, secondPid],
+            )
+          ).rows[0];
+          waits = row.held === true;
+          if (!waits) await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        assert.equal(waits, true, 'create_job waits on the connection row');
+        await second.query(
+          'DELETE FROM cc.application_grants WHERE principal_id=$1 AND action=$2',
+          [lockActor, 'devices:read'],
+        );
+        await second.query('COMMIT');
+        transaction = false;
+        await assert.rejects(pending, (error) => {
+          assert.equal(error.code, '42501');
+          return true;
+        });
+        pending = null;
+      } finally {
+        // A failed assertion must release the connection row and settle the blocked call;
+        // otherwise the migrator client stays busy and every later check waits forever.
+        if (transaction) await second.query('ROLLBACK').catch(() => undefined);
+        if (pending !== null) await pending.catch(() => undefined);
       }
-      assert.equal(waits, true, 'create_job waits on the connection row');
-      await second.query(
-        'DELETE FROM cc.application_grants WHERE principal_id=$1 AND action=$2',
-        [lockActor, 'devices:read'],
-      );
-      await second.query('COMMIT');
-      await assert.rejects(pending, (error) => {
-        assert.equal(error.code, '42501');
-        return true;
-      });
       const refusedRow = (
         await second.query('SELECT 1 FROM cc.jobs WHERE job_id=$1', [
           refusedJob,

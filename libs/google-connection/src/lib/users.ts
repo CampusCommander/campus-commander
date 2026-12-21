@@ -23,6 +23,7 @@ import {
   GoogleBatchService,
   type BatchFailure,
   type BatchRequest,
+  type BatchResponseEvent,
   type BatchResult,
 } from './batch';
 import { GoogleConnectionError, failure, scopedClient } from './provider';
@@ -1055,8 +1056,13 @@ function clearsValue(customSchemas: UserCustomSchemas): boolean {
   );
 }
 
-/** The send gate of one value envelope. It runs after the token mint and before the request. */
-export type ValueSendGate = () => Promise<boolean>;
+/**
+ * The send gate of one value envelope. It runs after the token mint and before the request, with
+ * the request IDs of the envelope. It runs for every multipart send, including retries.
+ */
+export type ValueSendGate = (
+  requestIds?: readonly string[],
+) => Promise<boolean>;
 
 /**
  * The send gate refused the envelope, so no part left the worker. The caller answers with its own
@@ -1130,6 +1136,9 @@ export class GoogleUserWriter {
     signal: AbortSignal,
     onRound?: () => Promise<void>,
     beforeSend?: ValueSendGate,
+    onResponse?: (
+      event: BatchResponseEvent<UserObservation>,
+    ) => void | Promise<void>,
   ): Promise<BatchResult<UserObservation>> {
     if (writes.length === 0)
       return {
@@ -1179,11 +1188,13 @@ export class GoogleUserWriter {
         },
         signal,
         ...(onRound ? { onBatch: onRound } : {}),
+        ...(onResponse === undefined ? {} : { onResponse }),
         ...(beforeSend === undefined
           ? {}
           : {
-              onSend: async () => {
-                if (!(await beforeSend())) throw new ValueSendRefused();
+              onSend: async (requestIds) => {
+                if (!(await beforeSend(requestIds)))
+                  throw new ValueSendRefused();
               },
             }),
       });

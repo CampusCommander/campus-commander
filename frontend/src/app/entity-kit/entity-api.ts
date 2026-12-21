@@ -51,12 +51,24 @@ export interface EntityHeldRowsInput<TRow> {
   readonly ids: readonly string[] | 'all';
   /** True while the answer still belongs to the caller. */
   readonly current: () => boolean;
+  /**
+   * The sequence of the next `/by-ids` request, taken when the request starts. Sequences
+   * rise with every request of the caller. Absent when the answer order needs no fence.
+   */
+  readonly sequence?: () => number;
+  /**
+   * Claims the rows of one `/by-ids` answer right before they apply to the held rows.
+   * `sequence` is the value that the request took when it started. Returns the rows that
+   * may apply. Absent when every row applies.
+   */
+  readonly claim?: (rows: readonly TRow[], sequence: number) => readonly TRow[];
 }
 
 /**
  * Read the held rows that `ids` names, or every held row, back from the API (D7, D12, K26).
  * The request carries at most `byIdsLimit` IDs under the descriptor's body field. The answer
- * applies to the grid that asked, so a replacement grid ignores it.
+ * applies to the grid that asked, so a replacement grid ignores it. Each page request takes
+ * its sequence when it starts, so a caller can fence the answers of earlier requests.
  */
 export async function refreshHeldRows<TRow>(
   descriptor: EntityDescriptor<TRow>,
@@ -70,12 +82,16 @@ export async function refreshHeldRows<TRow>(
   // An answer belongs to the grid that asked. A replacement grid ignores it.
   const attachment = input.rows.current();
   for (let start = 0; start < held.length; start += descriptor.byIdsLimit) {
+    if (!input.current()) return;
+    const sequence = input.sequence?.() ?? 0;
     const response = await input.request('/by-ids', {
       [descriptor.byIdsField]: held.slice(start, start + descriptor.byIdsLimit),
     });
     if (!input.current() || !response?.ok) return;
     const rows = descriptor.rowsSchema.parse((await response.json()).rows);
     if (!input.current()) return;
-    input.rows.apply(rows, attachment);
+    const claimed = input.claim ? input.claim(rows, sequence) : rows;
+    if (!claimed.length) continue;
+    input.rows.apply(claimed, attachment);
   }
 }

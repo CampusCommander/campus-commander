@@ -952,6 +952,8 @@ try {
     ...(await qualifyJobExecutions({
       runtime,
       migrator: migrators[0],
+      connect,
+      close,
     })),
   );
   // The device write family of design sections 6.2, 6.5, 7.1, and 7.2: the start row of the status

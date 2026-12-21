@@ -983,7 +983,10 @@ export class JobStepFrame implements JobStepRunner {
   private journalSession(
     request: JobStepBatchRequest,
     roundCount: number,
-  ): { forRound(round: number): JobStepJournal } {
+  ): {
+    forRound(round: number): JobStepJournal;
+    newerWriter(round: number): Promise<boolean>;
+  } {
     const records: JournalRecord[] = [];
     let loaded = false;
     let next = roundCount + 1;
@@ -1007,26 +1010,81 @@ export class JobStepFrame implements JobStepRunner {
         next += 1;
       }
     };
-    const write = async (record: JournalRecord): Promise<void> => {
+    const write = async (
+      record: Omit<JournalRecord, 'attempt'>,
+    ): Promise<void> => {
       await load();
-      // A journal write that cannot land stops the next request (onSend) or the answer that is
-      // already parsed (onResponse). Neither path sends a second command.
-      await this.options.store.writeJson(slot(), record, maximumJournalBytes);
-      records.push(record);
-      next += 1;
+      const entry: JournalRecord =
+        request.attempt === 0
+          ? record
+          : { ...record, attempt: request.attempt };
+      // A superseded attempt can still record an answer while the takeover writes its own
+      // entries. Slots are append-only, so an occupied slot belongs to another writer and this
+      // record takes the next free slot (t_8fe52097). Any other write fault stops the next
+      // request (onSend) or the answer that is already parsed (onResponse); neither path sends
+      // a second command.
+      for (let tries = 0; tries < 10_000; tries += 1) {
+        try {
+          await this.options.store.writeJson(
+            slot(),
+            entry,
+            maximumJournalBytes,
+          );
+          records.push(entry);
+          next += 1;
+          return;
+        } catch (error) {
+          if (!(error instanceof JobFileExistsError)) throw error;
+          next += 1;
+        }
+      }
+      throw new Error('The job round journal has no free slot.');
     };
     const read = async (round: number): Promise<JobStepJournalSnapshot> => {
       await load();
       const sent = new Set<string>();
+      const sentByAttempt = new Set<string>();
       const answers = new Map<string, JobItemValue>();
+      const answerAttempt = new Map<string, number>();
       for (const record of records) {
         if (record.round !== round) continue;
         if (record.sent !== undefined)
-          for (const id of record.sent) sent.add(id);
-        if (record.answer !== undefined)
-          answers.set(record.answer.deviceId, record.answer.value);
+          for (const id of record.sent) {
+            sent.add(id);
+            if ((record.attempt ?? 0) === request.attempt)
+              sentByAttempt.add(id);
+          }
+        if (record.answer !== undefined) {
+          const deviceId = record.answer.deviceId;
+          const attempt = record.attempt ?? 0;
+          // A late answer of a superseded attempt never replaces the answer of a newer one.
+          if ((answerAttempt.get(deviceId) ?? -1) <= attempt) {
+            answers.set(deviceId, record.answer.value);
+            answerAttempt.set(deviceId, attempt);
+          }
+        }
       }
-      return { sent, answers };
+      return { sent, sentByAttempt, answers };
+    };
+    // True when a higher batch attempt has written a send or answer for this round. The local
+    // records of a superseded attempt can miss the slot that blocked its late answer, so this
+    // reads every slot from the file store (t_8fe52097 review R2).
+    const newerWriter = async (round: number): Promise<boolean> => {
+      for (let index = roundCount + 1; ; index += 1) {
+        const path = batchResultsRoundPath(
+          request.jobId,
+          request.executionId,
+          request.step,
+          request.batch,
+          index,
+        );
+        if (!(await this.options.store.exists(path))) return false;
+        const record = journalRecord(
+          await this.options.store.readJson(path, maximumJournalBytes),
+        );
+        if (record.round === round && (record.attempt ?? 0) > request.attempt)
+          return true;
+      }
     };
     return {
       forRound: (round: number): JobStepJournal => ({
@@ -1041,6 +1099,7 @@ export class JobStepFrame implements JobStepRunner {
           await write({ round, answer: { deviceId, value } });
         },
       }),
+      newerWriter,
     };
   }
 
@@ -1083,8 +1142,61 @@ export class JobStepFrame implements JobStepRunner {
       // The round journal (review round 1, R1). It records each send before a request leaves and
       // each answer as it arrives, so a retry of a non-idempotent step settles what already left.
       const journal = this.journalSession(request, rounds.length);
+      // The send gate reads the cancel state at the last point before each Google request leaves
+      // the worker (card t_d9c51c96). One transaction holds the batch claim locks from the first
+      // cancel read through the journal preparation and the operation-start record. A concurrent
+      // cancel request waits on those locks, so a cancel committed before the first read stops
+      // the request (scope item 2), and a cancel that commits after the boundary follows the
+      // operation start and keeps its real outcome (scope item 3).
+      const sendGate = async (
+        prepare?: () => Promise<void>,
+      ): Promise<boolean> => {
+        return await this.options.database.transaction(async (tx) => {
+          await tx.query('SET LOCAL idle_in_transaction_session_timeout = 0');
+          const gate = await this.claim(request, tx);
+          if (gate['outcome'] !== 'running')
+            throw new JobStepError(409, 'step-busy');
+          if (gate['cancelRequested'] === true) return true;
+          // The journal preparation runs while the claim locks stay held; the admission below
+          // reads the cancel state again before it records the operation start in the same
+          // transaction.
+          if (prepare !== undefined) await prepare();
+          const admission = await this.beginSend(request, tx);
+          if (
+            admission['outcome'] === 'done' ||
+            admission['outcome'] === 'stale'
+          )
+            throw new JobStepError(409, 'step-busy');
+          if (admission['outcome'] === 'cancelled') return true;
+          if (admission['outcome'] !== 'started')
+            throw new JobStepError(409, 'step-busy');
+          return false;
+        });
+      };
+      // A canonical round belongs to the newest attempt that sent it. Publication runs inside
+      // the batch claim fence, so a higher attempt cannot claim and send between the ownership
+      // check and the file write. A superseded attempt retains its late journal answers but
+      // publishes no round (t_8fe52097 review R2). An existing round file keeps its 409 answer.
+      const publishRound = async (
+        round: number,
+        path: string,
+        arrays: JobStepArrays,
+      ): Promise<boolean> => {
+        if (await this.options.store.exists(path))
+          throw new JobStepError(409, 'job-file-conflict');
+        return await this.options.database.transaction(async (tx) => {
+          await tx.query('SET LOCAL idle_in_transaction_session_timeout = 0');
+          const fence = await this.claim(request, tx);
+          if (recordedAnswer(fence) || fence['outcome'] === 'stale')
+            return false;
+          if (await journal.newerWriter(round)) return false;
+          await this.writeRound(path, arrays);
+          return true;
+        });
+      };
       // The claim's cancel answer covers only unsent items: recorded rounds keep their outcomes (R2).
       let cancelledNow = claim['cancelRequested'] === true;
+      let singleRound: { path: string; arrays: JobStepArrays } | undefined;
       for (const [index, group] of rounds.entries()) {
         const roundPath = batchResultsRoundPath(
           request.jobId,
@@ -1123,7 +1235,8 @@ export class JobStepFrame implements JobStepRunner {
               cancelRequested: true,
             });
             this.assertCoverage(settled, rounds[later]);
-            await this.writeRound(
+            const published = await publishRound(
+              later,
               batchResultsRoundPath(
                 request.jobId,
                 request.executionId,
@@ -1133,6 +1246,7 @@ export class JobStepFrame implements JobStepRunner {
               ),
               settled,
             );
+            if (!published) return zeroAnswer();
             recordArrays(outcomes, settled);
           }
           break;
@@ -1140,13 +1254,20 @@ export class JobStepFrame implements JobStepRunner {
         const sent = await handler.sendRound(group, {
           ...context,
           journal: journal.forRound(index),
+          sendGate,
         });
         this.assertCoverage(sent, group);
-        await this.writeRound(roundPath, sent);
+        // A single round has no intermediate resume point: it publishes with the final batch
+        // file inside the same claim transaction. Several rounds keep a checkpoint per round.
+        if (rounds.length === 1) {
+          singleRound = { path: roundPath, arrays: sent };
+        } else if (!(await publishRound(index, roundPath, sent))) {
+          return zeroAnswer();
+        }
         recordArrays(outcomes, sent);
       }
       const arrays = assemble(items, outcomes, cancelled);
-      return await this.finishBatch(request, arrays, outcomeOf);
+      return await this.finishBatch(request, arrays, outcomeOf, singleRound);
     } catch (error) {
       // The Kestra runtime repeats this task with the same attempt, so a failed owner gives the
       // claim back before it answers (review round 1, R1). A live duplicate never reaches here.
@@ -3604,6 +3725,24 @@ export class JobStepFrame implements JobStepRunner {
   }
 
   /**
+   * Record one send admission of this batch under the same row locks that read the cancel
+   * request (card t_d9c51c96 review round 1, R1). The SQL function locks the job, execution,
+   * step, and batch rows, reads the cancel request, and writes the operation-start record; a
+   * committed cancel request answers `cancelled` with no write.
+   */
+  private async beginSend(
+    request: JobStepBatchRequest,
+    tx: JobStepTransaction = this.options.database,
+  ): Promise<Record<string, unknown>> {
+    const { customerId, executionId, step, batch, attempt } = request;
+    return await this.state(
+      'cc.begin_job_execution_send',
+      [customerId, executionId, step, batch, attempt],
+      tx,
+    );
+  }
+
+  /**
    * Mark the attempt that failed after its claim, so the repeated Kestra attempt can take the batch
    * back (review round 1, R1; the pinned runtime repeats the same attempt). The release is best
    * effort: the original failure is the answer, and a release fault leaves the claim for the
@@ -3680,6 +3819,7 @@ export class JobStepFrame implements JobStepRunner {
     request: JobStepBatchRequest,
     arrays: JobStepArrays,
     statusFor: (arrays: JobStepArrays) => 'succeeded' | 'cancelled',
+    roundFile?: { path: string; arrays: JobStepArrays },
   ): Promise<JobStepBatchAnswer> {
     const path = batchResultsPath(
       request.jobId,
@@ -3687,6 +3827,12 @@ export class JobStepFrame implements JobStepRunner {
       request.step,
       request.batch,
     );
+    // A single round that another attempt already published keeps the conflict answer (S8).
+    if (
+      roundFile !== undefined &&
+      (await this.options.store.exists(roundFile.path))
+    )
+      throw new JobStepError(409, 'job-file-conflict');
     // The design 4.3 claim fence stays held through publication (R3): a higher attempt waits, so
     // the transaction must outlive the pool idle deadline; a closed session still ends the claim.
     return await this.options.database.transaction(async (tx) => {
@@ -3695,6 +3841,16 @@ export class JobStepFrame implements JobStepRunner {
       const recorded = recordedAnswer(fence);
       if (recorded) return recorded;
       if (fence['outcome'] === 'stale') return zeroAnswer();
+      if (roundFile !== undefined) {
+        await this.writeRound(roundFile.path, roundFile.arrays);
+        // The round write awaits file I/O after the fence above, and the batch can finish while
+        // that write is pending (S8). Re-read the fence so the late owner answers the recorded
+        // done result without a second finish write.
+        const refence = await this.claim(request, tx);
+        const replayed = recordedAnswer(refence);
+        if (replayed) return replayed;
+        if (refence['outcome'] === 'stale') return zeroAnswer();
+      }
       // The canonical file supplies the persisted counts whenever it exists (R3).
       let canonical = arrays;
       if (await this.options.store.exists(path)) {
@@ -4108,6 +4264,8 @@ function settleIssueEvidence(
 /** One written round journal entry: a send of request IDs, or one answered item. */
 interface JournalRecord {
   readonly round: number;
+  /** The batch attempt that wrote the entry; an entry of the first attempt omits it. */
+  readonly attempt?: number;
   readonly sent?: readonly string[];
   readonly answer?: {
     readonly deviceId: string;
@@ -4120,12 +4278,17 @@ function journalRecord(value: unknown): JournalRecord {
   if (!isRecord(value))
     throw new Error('The job round journal entry is invalid.');
   const round = value['round'];
+  const attempt = value['attempt'];
   const sent = value['sent'];
   const answer = value['answer'];
   if (
     typeof round !== 'number' ||
     !Number.isSafeInteger(round) ||
     round < 0 ||
+    (attempt !== undefined &&
+      (typeof attempt !== 'number' ||
+        !Number.isSafeInteger(attempt) ||
+        attempt < 0)) ||
     (sent === undefined && answer === undefined)
   )
     throw new Error('The job round journal entry is invalid.');
@@ -4143,6 +4306,7 @@ function journalRecord(value: unknown): JournalRecord {
     throw new Error('The job round journal entry is invalid.');
   return {
     round,
+    ...(attempt === undefined ? {} : { attempt: attempt as number }),
     ...(sent === undefined ? {} : { sent: sent as readonly string[] }),
     ...(answer === undefined
       ? {}

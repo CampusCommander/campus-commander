@@ -232,6 +232,10 @@ export class DevicesStore {
   readonly pendingFailure = signal(false);
   /** Invalidates a pending read that answers after the person returns to the query. */
   private pendingSequence = 0;
+  /** The next held-row request. A later request fences earlier answers for the same device. */
+  private rowSequence = 0;
+  /** The sequence of the last held-row answer that applied, by device ID (K26). */
+  private readonly rowPublishedAt = new Map<string, number>();
   /** Stale devices in the counted result set, and whether a refresh job runs (D11). */
   readonly freshness = signal<DeviceFreshness | null>(null);
   /** The cause of the last refresh job that failed. A new refresh job clears it. */
@@ -360,6 +364,7 @@ export class DevicesStore {
   /** Browsing state belongs to one person. Another sign-in starts clean. */
   private reset(): void {
     this.epoch++;
+    this.rowPublishedAt.clear();
     this.recoveryEpoch = null;
     this.refreshSequence++;
     this.refreshStatus.set('');
@@ -1058,6 +1063,9 @@ export class DevicesStore {
       this.scheduleRecount();
     } else if (event.type === 'job-finished') {
       if (event.failure) this.jobFailure.set(event.failure);
+      // A finished job released its held rows. Read the held rows back so a refresh whose
+      // entity-batch landed while the job still held them clears the stale marker (K26).
+      if (!event.failure) void this.refreshRows('all');
       this.scheduleRecount();
     } else {
       // An older event reports a sync that the current status already passed. It changes nothing.
@@ -1114,7 +1122,11 @@ export class DevicesStore {
     return result;
   }
 
-  /** Refetch the held rows among `ids`, or every held row (D7, D12). */
+  /**
+   * Refetch the held rows among `ids`, or every held row (D7, D12). Each device takes the
+   * answer of the latest request that carried it, so an earlier answer never replaces a
+   * later one that already applied, and answers for other devices still land (K26).
+   */
   private async refreshRows(ids: readonly string[] | 'all'): Promise<void> {
     const epoch = this.epoch;
     await refreshHeldRows(deviceDescriptor, {
@@ -1122,6 +1134,17 @@ export class DevicesStore {
       rows: this.gridRows,
       ids,
       current: () => epoch === this.epoch,
+      sequence: () => ++this.rowSequence,
+      claim: (rows, sequence) => {
+        const claimed: DeviceRow[] = [];
+        for (const row of rows) {
+          const id = String(row[deviceDescriptor.rowId]);
+          if (sequence < (this.rowPublishedAt.get(id) ?? 0)) continue;
+          this.rowPublishedAt.set(id, sequence);
+          claimed.push(row);
+        }
+        return claimed;
+      },
     });
   }
 

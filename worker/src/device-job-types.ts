@@ -11,6 +11,7 @@ import {
   type DeviceCommandPoll,
   type DeviceState,
   type DeviceStatusBatch,
+  type DeviceStatusPart,
   type DeviceStatusResult,
   type IssuedDeviceCommand,
 } from '@campus/google-connection';
@@ -45,9 +46,12 @@ import type {
   JobPollStep,
   JobStepArrays,
   JobStepContext,
+  JobStepJournal,
+  JobStepJournalSnapshot,
   JobTypeDefinition,
   JobVerifyStep,
 } from './job-types';
+import { JobSendCancelled, sendCancelled } from './job-types';
 
 /**
  * The device write job types of the job execution design (sections 2.3, 5.4, 5.5, 6.2, 7.1, 7.2,
@@ -141,6 +145,8 @@ export interface DeviceJobReader {
       batchSize?: number;
       quotaTimeLimitMs?: number;
       maxDelayMs?: number;
+      /** Each multipart send, at the last point before the request leaves the worker. */
+      onSend?(requestIds: readonly string[]): void | Promise<void>;
       /** Each Google answer, so a completion keeps the time of its own response (review R3). */
       onResponse?: (
         event: BatchResponseEvent<DeviceObservation>,
@@ -160,6 +166,8 @@ export interface DeviceJobReader {
       batchSize?: number;
       quotaTimeLimitMs?: number;
       maxDelayMs?: number;
+      /** Each multipart send, at the last point before the request leaves the worker. */
+      onSend?(parts: readonly DeviceStatusPart[]): void | Promise<void>;
       /** Each Google answer, so a completion keeps the time of its own response (review R3). */
       onResponse?: (
         event: BatchResponseEvent<DeviceStatusResult[]>,
@@ -330,7 +338,11 @@ class DeviceIssueStep extends DeviceStep implements JobExternalStep {
     const journal = context.journal;
     const snapshot =
       journal === undefined
-        ? { sent: new Set<string>(), answers: new Map<string, JobItemValue>() }
+        ? {
+            sent: new Set<string>(),
+            sentByAttempt: new Set<string>(),
+            answers: new Map<string, JobItemValue>(),
+          }
         : await journal.read();
     const values = new Map<string, JobItemValue>();
     const toSend: JobItem[] = [];
@@ -352,6 +364,7 @@ class DeviceIssueStep extends DeviceStep implements JobExternalStep {
     if (toSend.length === 0) return commandArrays(group, values);
     // A cancel stops every issue that did not leave the worker (design 6.2, card ruling 8). The
     // recorded items keep their answers and an uncertain sent item stays ambiguous (review R2).
+    // The gate reads the cancel request at the last point before the request (card t_d9c51c96).
     if (context.cancelRequested === true) {
       for (const item of toSend)
         values.set(deviceIdOf(item), { error: 'cancelled' });
@@ -379,52 +392,75 @@ class DeviceIssueStep extends DeviceStep implements JobExternalStep {
       return commandArrays(group, values);
     }
     const observedAt = new Map<string, Date>();
-    const result = await this.dependencies.reader.issueDeviceCommands(
-      credential,
-      context.customerId,
-      toSend.map((item) => ({
-        deviceId: deviceIdOf(item),
-        // The command type of the job action. No command carries a payload (D6).
-        commandType,
-      })),
-      context.signal,
-      {
-        ...this.callOptions(connection),
-        // The journal write precedes the transport, so a crashed or failed call leaves the sent
-        // IDs on disk and the retry sends no second command (review round 1, R1).
-        onSend: async (requestIds: readonly string[]) => {
-          if (journal !== undefined) await journal.sent(requestIds);
+    // The device IDs whose command request left the worker in this call.
+    const left = new Set<string>();
+    let result: BatchResult<IssuedDeviceCommand>;
+    try {
+      result = await this.dependencies.reader.issueDeviceCommands(
+        credential,
+        context.customerId,
+        toSend.map((item) => ({
+          deviceId: deviceIdOf(item),
+          // The command type of the job action. No command carries a payload (D6).
+          commandType,
+        })),
+        context.signal,
+        {
+          ...this.callOptions(connection),
+          // The gate reads the cancel state at the last point before the request leaves (card
+          // t_d9c51c96). The journal write runs inside the gate transaction, before the
+          // operation-start record and under the same batch claim locks (review round 1, R1).
+          onSend: async (requestIds: readonly string[]) => {
+            const cancelled = await sendCancelled(context, async () => {
+              if (journal !== undefined) await journal.sent(requestIds);
+            });
+            if (cancelled) throw new JobSendCancelled();
+            for (const id of requestIds) left.add(id);
+          },
+          onResponse: async (event) => {
+            // An aborted part is a stopped call, never a Google answer.
+            if (
+              event.outcome.kind === 'failed' &&
+              event.outcome.failure.kind === 'aborted'
+            )
+              return;
+            const stamp = this.now();
+            observedAt.set(event.id, stamp);
+            const value =
+              event.outcome.kind === 'success'
+                ? commandEntry(
+                    event.id,
+                    event.outcome.page.commandId,
+                    null,
+                    stamp,
+                    window,
+                  )
+                : commandEntry(
+                    event.id,
+                    null,
+                    event.outcome.failure,
+                    stamp,
+                    window,
+                  );
+            values.set(event.id, value);
+            if (journal !== undefined) await journal.answered(event.id, value);
+          },
         },
-        onResponse: async (event) => {
-          // An aborted part is a stopped call, never a Google answer.
-          if (
-            event.outcome.kind === 'failed' &&
-            event.outcome.failure.kind === 'aborted'
-          )
-            return;
-          const stamp = this.now();
-          observedAt.set(event.id, stamp);
-          const value =
-            event.outcome.kind === 'success'
-              ? commandEntry(
-                  event.id,
-                  event.outcome.page.commandId,
-                  null,
-                  stamp,
-                  window,
-                )
-              : commandEntry(
-                  event.id,
-                  null,
-                  event.outcome.failure,
-                  stamp,
-                  window,
-                );
-          values.set(event.id, value);
-          if (journal !== undefined) await journal.answered(event.id, value);
-        },
-      },
-    );
+      );
+    } catch (error) {
+      if (!(error instanceof JobSendCancelled)) throw error;
+      // The gate stopped a send. Answers that already arrived stay, a command that left without an
+      // answer stays ambiguous, and every unsent command becomes cancelled (card t_d9c51c96).
+      for (const item of toSend) {
+        const deviceId = deviceIdOf(item);
+        if (values.has(deviceId)) continue;
+        values.set(
+          deviceId,
+          left.has(deviceId) ? { error: 'ambiguous' } : { error: 'cancelled' },
+        );
+      }
+      return commandArrays(group, values);
+    }
     const completedAt = this.now();
     for (const item of toSend) {
       const deviceId = deviceIdOf(item);
@@ -696,6 +732,19 @@ export function deviceJobTypes(
   ];
 }
 
+/** The recorded sends and answers of one round, for a retry of the same batch (review R3). */
+async function roundSnapshot(
+  journal: JobStepJournal | undefined,
+): Promise<JobStepJournalSnapshot> {
+  return journal === undefined
+    ? {
+        sent: new Set<string>(),
+        sentByAttempt: new Set<string>(),
+        answers: new Map<string, JobItemValue>(),
+      }
+    : await journal.read();
+}
+
 /** `updateApiData` of `deviceUpdate`: one `patchDevices` call per round (scope item 4). */
 export class DeviceUpdateStep extends DeviceStep implements JobExternalStep {
   rounds(
@@ -709,56 +758,167 @@ export class DeviceUpdateStep extends DeviceStep implements JobExternalStep {
     group: readonly JobItem[],
     context: JobStepContext,
   ): Promise<JobStepArrays> {
+    const operations = group.map((item, index) => updateOperation(item, index));
+    const operationById = new Map(
+      operations.map((operation) => [operation.deviceId, operation]),
+    );
+    // Review round 3 R3: an answer recorded for any attempt keeps its outcome, and a request that
+    // this attempt sent without an answer stays without a second send. A takeover attempt after
+    // a worker loss writes the items that only an earlier attempt sent (t_8fe52097).
+    const journal = context.journal;
+    const snapshot = await roundSnapshot(journal);
+    const settled = new Map<string, JobItemValue>();
+    // Every attempt's send is uncertainty evidence: a recorded send without an answer stays
+    // unknown after a cancel, while only this attempt's records suppress a second send
+    // (t_8fe52097 review R1).
+    const sentIds = new Set<string>(snapshot.sent);
+    const toSend: JobItem[] = [];
+    for (const item of group) {
+      const deviceId = deviceIdOf(item);
+      const answer = snapshot.answers.get(deviceId);
+      if (answer !== undefined) {
+        settled.set(deviceId, answer);
+        continue;
+      }
+      if (snapshot.sentByAttempt.has(deviceId)) continue;
+      toSend.push(item);
+    }
+    if (toSend.length === 0)
+      return updateArrays(group, operationById, settled, sentIds, this.now());
+    // The gate reads the cancel request under the batch claim lock at the last point before each
+    // request leaves the worker (card t_d9c51c96). A recorded cancel sends nothing.
+    if (context.cancelRequested === true)
+      return updateArrays(group, operationById, settled, sentIds, this.now());
     const connection = await this.connection(context);
     if (connection.outcome !== 'ready')
-      return connectionChanged(group, connection.outcome);
+      return updateArrays(
+        group,
+        operationById,
+        settled,
+        sentIds,
+        this.now(),
+        () => ({ error: 'connection-changed', connection: connection.outcome }),
+      );
     // The credential opens before the call, so a replaced envelope fails the round, not the batch.
     let credential: DelegatedCredential;
     try {
       credential = this.open(connection, context.customerId);
     } catch {
-      return connectionChanged(group, 'connection-changed');
+      return updateArrays(
+        group,
+        operationById,
+        settled,
+        sentIds,
+        this.now(),
+        () => ({
+          error: 'connection-changed',
+          connection: 'connection-changed',
+        }),
+      );
     }
-    const operations = group.map((item, index) => updateOperation(item, index));
     // Review R3: a completion keeps the time of its own successful response. The reader holds
     // completed parts while a sibling retries, so one stamp after the call would advance the older
     // answer to the completion of the last retry.
     const observedAt = new Map<string, Date>();
-    const result = await this.dependencies.reader.patchDevices(
-      credential,
-      context.customerId,
-      operations.map((operation) => ({
-        deviceId: operation.deviceId,
-        fields: Object.fromEntries(
-          operation.fields.map((field) => [field.field, field.requestedValue]),
-        ),
-      })),
-      context.signal,
-      {
-        ...this.callOptions(connection),
-        onResponse: (event) => {
-          if (event.outcome.kind === 'success')
-            observedAt.set(event.id, this.now());
+    const succeeded = new Map<string, DeviceObservation[]>();
+    const recorded = new Set<string>();
+    const answer = async (
+      deviceId: string,
+      value: JobItemValue,
+    ): Promise<void> => {
+      settled.set(deviceId, value);
+      if (journal !== undefined) await journal.answered(deviceId, value);
+    };
+    let result: BatchResult<DeviceObservation>;
+    try {
+      result = await this.dependencies.reader.patchDevices(
+        credential,
+        context.customerId,
+        toSend.map((item) => {
+          const operation = operationById.get(deviceIdOf(item));
+          if (operation === undefined)
+            throw new Error('The update round lost one operation.');
+          return {
+            deviceId: operation.deviceId,
+            fields: Object.fromEntries(
+              operation.fields.map((field) => [
+                field.field,
+                field.requestedValue,
+              ]),
+            ),
+          };
+        }),
+        context.signal,
+        {
+          ...this.callOptions(connection),
+          // The gate runs at the last point before the multipart request leaves the worker. The
+          // journal write runs inside the gate transaction, before the operation-start record
+          // and under the same batch claim locks (review round 1, R1).
+          onSend: async (requestIds: readonly string[]) => {
+            const cancelled = await sendCancelled(context, async () => {
+              if (journal === undefined) return;
+              const fresh = requestIds.filter((id) => !recorded.has(id));
+              if (fresh.length === 0) return;
+              await journal.sent(fresh);
+              for (const id of fresh) recorded.add(id);
+            });
+            if (cancelled) throw new JobSendCancelled();
+            for (const id of requestIds) sentIds.add(id);
+          },
+          // The answered value is recorded before the call returns, so a later admission-read
+          // fault or a cancel keeps it for the retry (review round 3, R3).
+          onResponse: async (event) => {
+            const operation = operationById.get(event.id);
+            if (operation === undefined) return;
+            if (event.outcome.kind === 'success') {
+              const stamp = this.now();
+              observedAt.set(event.id, stamp);
+              const pages = succeeded.get(event.id) ?? [];
+              pages.push(event.outcome.page);
+              succeeded.set(event.id, pages);
+              const { outcome } = classifyWrite(
+                trackedWrite(operation, pages, undefined),
+                null,
+                false,
+                true,
+              );
+              await answer(event.id, outcomeValue(outcome, stamp));
+            } else if (event.outcome.kind === 'failed') {
+              const { outcome } = classifyWrite(
+                trackedWrite(operation, undefined, event.outcome.failure),
+                null,
+                false,
+                true,
+              );
+              await answer(event.id, outcomeValue(outcome, this.now()));
+            }
+          },
         },
-      },
-    );
+      );
+    } catch (error) {
+      if (!(error instanceof JobSendCancelled)) throw error;
+      // The gate stopped a request. Answers that arrived keep their outcome, a request that left
+      // without an answer stays unknown, and every unsent item becomes cancelled (t_d9c51c96).
+      return updateArrays(group, operationById, settled, sentIds, this.now());
+    }
     const completedAt = this.now();
-    const arrays: JobStepArrays = { success: [], failure: [] };
     for (const operation of operations) {
+      if (settled.has(operation.deviceId)) continue;
       const write = trackedWrite(
         operation,
         result.succeeded.get(operation.deviceId),
         result.failed.get(operation.deviceId),
       );
       const { outcome } = classifyWrite(write, null, false, true);
-      pushOutcome(
-        arrays,
+      await answer(
         operation.deviceId,
-        outcome,
-        observedAt.get(operation.deviceId) ?? completedAt,
+        outcomeValue(
+          outcome,
+          observedAt.get(operation.deviceId) ?? completedAt,
+        ),
       );
     }
-    return arrays;
+    return updateArrays(group, operationById, settled, sentIds, completedAt);
   }
 }
 
@@ -779,63 +939,207 @@ export class DeviceStatusStep extends DeviceStep implements JobExternalStep {
     if (!statusActions.has(action))
       throw new Error('The device status action is invalid.');
     const reason = context.options['deprovisionReason'];
+    const operations = group.map((item, index) => statusOperation(item, index));
+    const operationById = new Map(
+      operations.map((operation) => [operation.deviceId, operation]),
+    );
+    // Review round 3 R3: an answer recorded for any attempt keeps its outcome, and a request that
+    // this attempt sent without an answer stays without a second send. A takeover attempt after
+    // a worker loss writes the items that only an earlier attempt sent (t_8fe52097).
+    const journal = context.journal;
+    const snapshot = await roundSnapshot(journal);
+    const settled = new Map<string, JobItemValue>();
+    // Every attempt's send is uncertainty evidence: a recorded send without an answer stays
+    // unknown after a cancel, while only this attempt's records suppress a second send
+    // (t_8fe52097 review R1).
+    const sentIds = new Set<string>(snapshot.sent);
+    const toSend: JobItem[] = [];
+    for (const item of group) {
+      const deviceId = deviceIdOf(item);
+      const answer = snapshot.answers.get(deviceId);
+      if (answer !== undefined) {
+        settled.set(deviceId, answer);
+        continue;
+      }
+      if (snapshot.sentByAttempt.has(deviceId)) continue;
+      toSend.push(item);
+    }
+    if (toSend.length === 0)
+      return statusArrays(
+        group,
+        operationById,
+        settled,
+        sentIds,
+        this.now(),
+        action,
+      );
+    // The gate reads the cancel request under the batch claim lock at the last point before each
+    // request leaves the worker (card t_d9c51c96). A recorded cancel sends nothing.
+    if (context.cancelRequested === true)
+      return statusArrays(
+        group,
+        operationById,
+        settled,
+        sentIds,
+        this.now(),
+        action,
+      );
     const connection = await this.connection(context);
     if (connection.outcome !== 'ready')
-      return connectionChanged(group, connection.outcome);
+      return statusArrays(
+        group,
+        operationById,
+        settled,
+        sentIds,
+        this.now(),
+        action,
+        () => ({ error: 'connection-changed', connection: connection.outcome }),
+      );
     let credential: DelegatedCredential;
     try {
       credential = this.open(connection, context.customerId);
     } catch {
-      return connectionChanged(group, 'connection-changed');
+      return statusArrays(
+        group,
+        operationById,
+        settled,
+        sentIds,
+        this.now(),
+        action,
+        () => ({
+          error: 'connection-changed',
+          connection: 'connection-changed',
+        }),
+      );
     }
-    const operations = group.map((item, index) => statusOperation(item, index));
     // Review R3: each status part keeps the time of its own successful response, for the same reason
     // as the update round.
     const observedAt = new Map<string, Date>();
-    const batch = await this.dependencies.reader.changeDeviceStatus(
-      credential,
-      context.customerId,
-      operations.map((operation) => ({
-        deviceId: operation.deviceId,
-        action: action as 'disable' | 'reenable' | 'deprovision',
-        // The frozen reason of the job travels in every Deprovision change (design 7.2).
-        ...(action === 'deprovision' && typeof reason === 'string'
-          ? { deprovisionReason: reason }
-          : {}),
-      })),
-      context.signal,
-      {
-        ...this.callOptions(connection),
-        onResponse: (event) => {
-          if (event.outcome.kind !== 'success') return;
-          const answeredAt = this.now();
-          for (const answer of event.outcome.page)
-            observedAt.set(answer.deviceId, answeredAt);
+    const partDevices = new Map<string, readonly string[]>();
+    const recorded = new Set<string>();
+    const answer = async (
+      deviceId: string,
+      value: JobItemValue,
+    ): Promise<void> => {
+      settled.set(deviceId, value);
+      if (journal !== undefined) await journal.answered(deviceId, value);
+    };
+    let batch: DeviceStatusBatch;
+    try {
+      batch = await this.dependencies.reader.changeDeviceStatus(
+        credential,
+        context.customerId,
+        toSend.map((item) => {
+          const operation = operationById.get(deviceIdOf(item));
+          if (operation === undefined)
+            throw new Error('The status round lost one operation.');
+          return {
+            deviceId: operation.deviceId,
+            action: action as 'disable' | 'reenable' | 'deprovision',
+            // The frozen reason of the job travels in every Deprovision change (design 7.2).
+            ...(action === 'deprovision' && typeof reason === 'string'
+              ? { deprovisionReason: reason }
+              : {}),
+          };
+        }),
+        context.signal,
+        {
+          ...this.callOptions(connection),
+          // The gate runs at the last point before the multipart request leaves the worker. The
+          // journal write runs inside the gate transaction, before the operation-start record
+          // and under the same batch claim locks (review round 1, R1).
+          onSend: async (parts: readonly DeviceStatusPart[]) => {
+            const ids: string[] = [];
+            for (const part of parts) {
+              partDevices.set(part.id, part.deviceIds);
+              ids.push(...part.deviceIds);
+            }
+            const cancelled = await sendCancelled(context, async () => {
+              if (journal === undefined) return;
+              const fresh = ids.filter((id) => !recorded.has(id));
+              if (fresh.length === 0) return;
+              await journal.sent(fresh);
+              for (const id of fresh) recorded.add(id);
+            });
+            if (cancelled) throw new JobSendCancelled();
+            for (const id of ids) sentIds.add(id);
+          },
+          // The answered value is recorded before the call returns, so a later admission-read
+          // fault or a cancel keeps it for the retry (review round 3, R3).
+          onResponse: async (event) => {
+            if (event.outcome.kind === 'success') {
+              const answeredAt = this.now();
+              for (const result of event.outcome.page) {
+                observedAt.set(result.deviceId, answeredAt);
+                const operation = operationById.get(result.deviceId);
+                if (operation === undefined) continue;
+                const { outcome } = classifyStatus(
+                  trackedStatus(operation, result, null),
+                  null,
+                );
+                await answer(
+                  result.deviceId,
+                  outcomeValue(outcome, answeredAt, action),
+                );
+              }
+            } else if (event.outcome.kind === 'failed') {
+              const stamp = this.now();
+              for (const deviceId of partDevices.get(event.id) ?? []) {
+                const operation = operationById.get(deviceId);
+                if (operation === undefined) continue;
+                const { outcome } = classifyStatus(
+                  trackedStatus(operation, null, event.outcome.failure),
+                  null,
+                );
+                await answer(deviceId, outcomeValue(outcome, stamp, action));
+              }
+            }
+          },
         },
-      },
-    );
+      );
+    } catch (error) {
+      if (!(error instanceof JobSendCancelled)) throw error;
+      // The gate stopped a request. Answers that arrived keep their outcome, a request that left
+      // without an answer stays unknown, and every unsent item becomes cancelled (t_d9c51c96).
+      return statusArrays(
+        group,
+        operationById,
+        settled,
+        sentIds,
+        this.now(),
+        action,
+      );
+    }
     const answers = new Map(
       batch.answers.map((answer) => [answer.deviceId, answer]),
     );
     const completedAt = this.now();
-    const arrays: JobStepArrays = { success: [], failure: [] };
     for (const operation of operations) {
-      const answer = answers.get(operation.deviceId);
+      if (settled.has(operation.deviceId)) continue;
+      const result = answers.get(operation.deviceId);
       const write = trackedStatus(
         operation,
-        answer?.result ?? null,
-        answer?.failure ?? null,
+        result?.result ?? null,
+        result?.failure ?? null,
       );
       const { outcome } = classifyStatus(write, null);
-      pushOutcome(
-        arrays,
+      await answer(
         operation.deviceId,
-        outcome,
-        observedAt.get(operation.deviceId) ?? completedAt,
-        action,
+        outcomeValue(
+          outcome,
+          observedAt.get(operation.deviceId) ?? completedAt,
+          action,
+        ),
       );
     }
-    return arrays;
+    return statusArrays(
+      group,
+      operationById,
+      settled,
+      sentIds,
+      completedAt,
+      action,
+    );
   }
 }
 
@@ -1373,6 +1677,121 @@ function trackedStatus(
   };
 }
 
+/** The tracked write of an item whose request left the worker with no answer yet. */
+function sentTracked(operation: ClaimedOperation): TrackedWrite {
+  return {
+    operation,
+    sent: true,
+    succeeded: false,
+    observed: null,
+    commandId: null,
+    statusResult: null,
+    status: null,
+    attempts: { quota: 0, transient: 0 },
+    final: null,
+    settled: true,
+  };
+}
+
+/**
+ * The answer of one update round: a settled value keeps its success or failure slot, a sent item
+ * without an answer settles unknown, and an unsent item becomes cancelled or keeps the connection
+ * failure that stopped the round (review round 3, R3; card t_d9c51c96).
+ */
+function updateArrays(
+  group: readonly JobItem[],
+  operations: ReadonlyMap<string, ClaimedOperation>,
+  settled: ReadonlyMap<string, JobItemValue>,
+  sentIds: ReadonlySet<string>,
+  stamp: Date,
+  unsent?: () => JobItemValue,
+): JobStepArrays {
+  const arrays: JobStepArrays = { success: [], failure: [] };
+  for (const item of group) {
+    const deviceId = deviceIdOf(item);
+    const value = settled.get(deviceId);
+    if (value !== undefined) {
+      if (typeof value['error'] === 'string')
+        arrays.failure.push({ [deviceId]: value });
+      else arrays.success.push({ [deviceId]: value });
+      continue;
+    }
+    const operation = operations.get(deviceId);
+    if (operation === undefined)
+      throw new Error('The update round lost one operation.');
+    if (sentIds.has(deviceId)) {
+      const { outcome } = classifyWrite(
+        sentTracked(operation),
+        null,
+        false,
+        true,
+      );
+      pushOutcome(arrays, deviceId, outcome, stamp);
+      continue;
+    }
+    arrays.failure.push({
+      [deviceId]: unsent === undefined ? { error: 'cancelled' } : unsent(),
+    });
+  }
+  return arrays;
+}
+
+/**
+ * The answer of one status round: a settled value keeps its success or failure slot, a sent item
+ * without an answer settles unknown, and an unsent item becomes cancelled or keeps the connection
+ * failure that stopped the round (review round 3, R3; card t_d9c51c96).
+ */
+function statusArrays(
+  group: readonly JobItem[],
+  operations: ReadonlyMap<string, ClaimedOperation>,
+  settled: ReadonlyMap<string, JobItemValue>,
+  sentIds: ReadonlySet<string>,
+  stamp: Date,
+  action: string,
+  unsent?: () => JobItemValue,
+): JobStepArrays {
+  const arrays: JobStepArrays = { success: [], failure: [] };
+  for (const item of group) {
+    const deviceId = deviceIdOf(item);
+    const value = settled.get(deviceId);
+    if (value !== undefined) {
+      if (typeof value['error'] === 'string')
+        arrays.failure.push({ [deviceId]: value });
+      else arrays.success.push({ [deviceId]: value });
+      continue;
+    }
+    const operation = operations.get(deviceId);
+    if (operation === undefined)
+      throw new Error('The status round lost one operation.');
+    if (sentIds.has(deviceId)) {
+      const { outcome } = classifyStatus(sentTracked(operation), null);
+      pushOutcome(arrays, deviceId, outcome, stamp, action);
+      continue;
+    }
+    arrays.failure.push({
+      [deviceId]: unsent === undefined ? { error: 'cancelled' } : unsent(),
+    });
+  }
+  return arrays;
+}
+
+/** The value of one classified outcome: a success entry or a failure entry. */
+function outcomeValue(
+  outcome: WriteOutcome,
+  stamp: Date,
+  action?: string,
+): JobItemValue {
+  if (outcome.outcome === 'succeeded' || outcome.outcome === 'issued')
+    return successValues(outcome, stamp, action);
+  // A pending item made no request and an ambiguous answer might have landed: both are unknown
+  // to the results file, so `verifyApiData` reads them back (design 5.6, guards G3 and G4).
+  const code =
+    outcome.outcome === 'pending' || outcome.outcome === 'unknown'
+      ? 'unknown'
+      : (outcome.outcomeReason ?? 'unknown');
+  return failureValue(code, outcome);
+}
+
 /** Write one classified outcome as a success or failure entry. */
 function pushOutcome(
   arrays: JobStepArrays,
@@ -1381,19 +1800,10 @@ function pushOutcome(
   stamp: Date,
   action?: string,
 ): void {
-  if (outcome.outcome === 'succeeded' || outcome.outcome === 'issued') {
-    arrays.success.push({
-      [deviceId]: successValues(outcome, stamp, action),
-    });
-    return;
-  }
-  // A pending item made no request and an ambiguous answer might have landed: both are unknown
-  // to the results file, so `verifyApiData` reads them back (design 5.6, guards G3 and G4).
-  const code =
-    outcome.outcome === 'pending' || outcome.outcome === 'unknown'
-      ? 'unknown'
-      : (outcome.outcomeReason ?? 'unknown');
-  arrays.failure.push({ [deviceId]: failureValue(code, outcome) });
+  const value = outcomeValue(outcome, stamp, action);
+  if (outcome.outcome === 'succeeded' || outcome.outcome === 'issued')
+    arrays.success.push({ [deviceId]: value });
+  else arrays.failure.push({ [deviceId]: value });
 }
 
 /** The applied values of one success entry, with the observation time (design 5.5). */
