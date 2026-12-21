@@ -796,22 +796,23 @@ test('real frame: a value write completes through updateApiData, verifyApiData, 
 });
 
 test('cancel before send: a value write cancelled before its envelope sends nothing', async () => {
-  let scenario;
-  let executionId;
   const sent = [];
+  const state = {};
   const writer = {
     calls: [],
     async writeValues(credential, writes, signal, _options, gate) {
       this.calls.push({ writes });
       // The person cancels after the round claim and the token mint, before the envelope.
-      scenario.database.cancel(executionId);
+      state.scenario.database.cancel(state.executionId);
       if (gate && (await gate()) === false) throw new ValueSendRefused();
       sent.push(writes.map((write) => write.userId));
       return { succeeded: new Map(), failed: new Map() };
     },
   };
-  scenario = await frameScenario({ writer });
-  executionId = await startFrameRun(scenario);
+  const scenario = await frameScenario({ writer });
+  const executionId = await startFrameRun(scenario);
+  state.scenario = scenario;
+  state.executionId = executionId;
   assert.deepEqual(await frameStep(scenario, executionId, 'updateApiData'), {
     outcome: 'cancelled',
     successCount: 0,

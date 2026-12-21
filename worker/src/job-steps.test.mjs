@@ -3891,14 +3891,14 @@ const resultsOf = (run, executionId) =>
 
 test('cancel before send: a device update or status job cancelled before its request sends nothing', async () => {
   for (const type of ['deviceUpdate', 'deviceStatus']) {
-    let run;
-    let executionId;
-    run = await deviceScenario({
+    const holder = {};
+    const run = await deviceScenario({
       type,
-      reader: { beforeSend: () => run.database.cancel(executionId) },
+      reader: { beforeSend: () => run.database.cancel(holder.executionId) },
     });
     const begun = await beginRun(run);
-    executionId = begun.executionId;
+    const executionId = begun.executionId;
+    holder.executionId = executionId;
     await splitRun(run, executionId);
     assert.deepEqual(await batchCall(run, executionId, 'updateApiData', 0, 0), {
       outcome: 'cancelled',
@@ -3926,7 +3926,7 @@ test('cancel before send: an earlier device answer stays while the next send is 
   for (const type of ['deviceUpdate', 'deviceStatus']) {
     const run = await deviceScenario({ type });
     const sent = [];
-    let current;
+    const holder = {};
     if (type === 'deviceUpdate') {
       run.reader.patchDevices = async (
         credential,
@@ -3950,7 +3950,7 @@ test('cancel before send: an earlier device answer stays while the next send is 
           outcome: { kind: 'success', page: observed },
         });
         sent.push(first.map((write) => write.deviceId));
-        run.database.cancel(current);
+        run.database.cancel(holder.executionId);
         await options?.onSend?.(rest.map((write) => write.deviceId));
         sent.push(rest.map((write) => write.deviceId));
         return { succeeded: new Map(), failed: new Map() };
@@ -3985,7 +3985,7 @@ test('cancel before send: an earlier device answer stays while the next send is 
           outcome: { kind: 'success', page: [result] },
         });
         sent.push(first.map((change) => change.deviceId));
-        run.database.cancel(current);
+        run.database.cancel(holder.executionId);
         const secondPart = {
           id: 'status:1',
           action: rest[0].action,
@@ -3997,16 +3997,17 @@ test('cancel before send: an earlier device answer stays while the next send is 
       };
     }
     const begun = await beginRun(run);
-    current = begun.executionId;
-    await splitRun(run, current);
+    const executionId = begun.executionId;
+    holder.executionId = executionId;
+    await splitRun(run, executionId);
     assert.deepEqual(
-      await batchCall(run, current, 'updateApiData', 0, 0),
+      await batchCall(run, executionId, 'updateApiData', 0, 0),
       { outcome: 'cancelled', successCount: 1, failureCount: 1 },
       `${type} keeps the answered item`,
     );
     assert.deepEqual(sent, [['dev-1']], 'only the first request left');
     const file = await run.store.readJson(
-      batchResultsPath(run.jobId, current, 'updateApiData', 0),
+      batchResultsPath(run.jobId, executionId, 'updateApiData', 0),
       1_000_000,
     );
     assert.deepEqual(
@@ -5523,19 +5524,19 @@ function acceptedEntry(commandId) {
 
 test('cancel before send: a command job cancelled before its first request sends nothing', async () => {
   const sent = [];
-  let run;
-  let executionId;
+  const holder = {};
   const reader = {
     async issueDeviceCommands(credential, customer, commands, signal, options) {
       // The person cancels after the round claim and the token mint, before the request leaves.
-      run.database.cancel(executionId);
+      run.database.cancel(holder.executionId);
       await options.onSend(commands.map((command) => command.deviceId));
       sent.push(commands.map((command) => command.deviceId));
       return { succeeded: new Map(), failed: new Map() };
     },
   };
-  run = await commandFrameScenario(reader);
-  ({ executionId } = await beginRun(run));
+  const run = await commandFrameScenario(reader);
+  const executionId = (await beginRun(run)).executionId;
+  holder.executionId = executionId;
   await splitRun(run, executionId);
   assert.deepEqual(await batchCall(run, executionId, 'issueCommands', 0, 0), {
     outcome: 'cancelled',
@@ -5556,17 +5557,16 @@ test('cancel before send: a command job cancelled before its first request sends
 
 test('cancel before send: a scheduled command run cancelled before its first request sends nothing', async () => {
   const sent = [];
-  let run;
-  let executionId;
+  const holder = {};
   const reader = {
     async issueDeviceCommands(credential, customer, commands, signal, options) {
-      run.database.cancel(executionId);
+      run.database.cancel(holder.executionId);
       await options.onSend(commands.map((command) => command.deviceId));
       sent.push(commands.map((command) => command.deviceId));
       return { succeeded: new Map(), failed: new Map() };
     },
   };
-  run = await commandFrameScenario(reader);
+  const run = await commandFrameScenario(reader);
   const begun = await run.frame.run(
     {
       step: 'begin',
@@ -5580,7 +5580,8 @@ test('cancel before send: a scheduled command run cancelled before its first req
     (entry) => entry.name === 'begin_job_execution',
   );
   assert.equal(beginCall.values[2], 'schedule');
-  executionId = begun.executionId;
+  const executionId = begun.executionId;
+  holder.executionId = executionId;
   await splitRun(run, executionId);
   assert.deepEqual(await batchCall(run, executionId, 'issueCommands', 0, 0), {
     outcome: 'cancelled',

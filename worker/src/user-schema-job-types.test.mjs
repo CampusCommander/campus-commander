@@ -1640,20 +1640,19 @@ test('real frame: an edit completes through every step of the category type', as
 });
 
 test('cancel before send: a category write cancelled before its request sends nothing', async () => {
-  let scenario;
-  let executionId;
+  const state = {};
   let sent = 0;
   const calls = [];
   const writer = {
     calls,
-    async category(credential, customer, id, signal) {
+    async category() {
       calls.push('category');
       return category();
     },
     async updateCategory(credential, customer, id, etag, value, signal, gate) {
       calls.push('updateCategory');
       // The person cancels after the guard read and the token mint, before the request.
-      scenario.database.cancel(executionId);
+      state.scenario.database.cancel(state.executionId);
       if (gate && (await gate()) === false) throw new CategorySendRefused();
       sent += 1;
       return successBatch(category());
@@ -1665,8 +1664,10 @@ test('cancel before send: a category write cancelled before its request sends no
       throw new Error('unexpected delete');
     },
   };
-  scenario = await frameScenario({ writer });
-  executionId = await startFrameRun(scenario);
+  const scenario = await frameScenario({ writer });
+  const executionId = await startFrameRun(scenario);
+  state.scenario = scenario;
+  state.executionId = executionId;
   assert.deepEqual(await frameStep(scenario, executionId, 'updateApiData'), {
     outcome: 'cancelled',
     successCount: 0,
