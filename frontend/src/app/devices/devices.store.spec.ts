@@ -7,6 +7,7 @@ import { CustomerStore } from '../customer-settings/customer.store';
 import { ConnectionStore } from '../google-connection/connection.store';
 import type { DevicePredicate, DeviceRow } from '@campus/application-contracts';
 import { deviceSyncStateSchema } from '@campus/application-contracts';
+import { deviceDescriptor } from './device-descriptor';
 import { DevicesStore } from './devices.store';
 import type { DeviceEventSource } from './devices.store';
 import { LiveFeeds } from '../jobs/live-feeds';
@@ -3507,6 +3508,168 @@ for (const order of ['older-first', 'newer-first'] as const) {
     expect(nodes[0].updateData).toHaveBeenCalledTimes(
       order === 'older-first' ? 2 : 1,
     );
+  });
+}
+
+for (const order of ['older-first', 'newer-first'] as const) {
+  it(`applies independent device answers when they land ${order}`, async () => {
+    let releaseOlder!: (answer: Response) => void;
+    let releaseNewer!: (answer: Response) => void;
+    const older = new Promise<Response>((resolve) => (releaseOlder = resolve));
+    const newer = new Promise<Response>((resolve) => (releaseNewer = resolve));
+    const reads: string[][] = [];
+    const request = routes({
+      '/api/devices/sync': () => Response.json({ sync: state('ready') }),
+      '/api/devices/by-ids': (body) => {
+        const ids = (body as { deviceIds: string[] }).deviceIds;
+        reads.push(ids);
+        return ids.includes('d1') ? older : newer;
+      },
+      '/api/devices/freshness': () =>
+        Response.json({ freshness: { stale: 0, refreshing: false } }),
+    });
+    const store = setup(request);
+    store.recountDelay = 0;
+    const opened = streams(store);
+    const { nodes, api } = grid([rowFor('d1', true), rowFor('d2', true)]);
+    for (const node of nodes)
+      node.updateData.mockImplementation((row: DeviceRow) => {
+        node.data = row;
+      });
+    store.gridRows.attach(api);
+    await store.init();
+    opened[0].send('entity-batch', batchEvent(['d1']));
+    await vi.waitFor(() => expect(reads).toEqual([['d1']]));
+    opened[0].send('entity-batch', batchEvent(['d2']));
+    await vi.waitFor(() => expect(reads).toEqual([['d1'], ['d2']]));
+    const olderAnswer = () =>
+      Response.json({ rows: [rowFor('d1', false, { notes: 'new d1' })] });
+    const newerAnswer = () =>
+      Response.json({ rows: [rowFor('d2', false, { notes: 'new d2' })] });
+    if (order === 'older-first') {
+      releaseOlder(olderAnswer());
+      await vi.waitFor(() => expect(nodes[0].data.notes).toBe('new d1'));
+      releaseNewer(newerAnswer());
+    } else {
+      releaseNewer(newerAnswer());
+      await vi.waitFor(() => expect(nodes[1].data.notes).toBe('new d2'));
+      releaseOlder(olderAnswer());
+    }
+    await vi.waitFor(() => expect(nodes[0].data.notes).toBe('new d1'));
+    await vi.waitFor(() => expect(nodes[1].data.notes).toBe('new d2'));
+    expect(nodes.map((node) => node.data.stale)).toEqual([false, false]);
+  });
+}
+
+for (const order of ['older-first', 'newer-first'] as const) {
+  it(`keeps every device fresh when an entity-batch for one device lands ${order} during a job-finished refresh`, async () => {
+    let releaseCompletion!: (answer: Response) => void;
+    let releaseBatch!: (answer: Response) => void;
+    const completion = new Promise<Response>(
+      (resolve) => (releaseCompletion = resolve),
+    );
+    const batch = new Promise<Response>((resolve) => (releaseBatch = resolve));
+    const reads: string[][] = [];
+    const request = routes({
+      '/api/devices/sync': () => Response.json({ sync: state('ready') }),
+      '/api/devices/by-ids': (body) => {
+        const ids = (body as { deviceIds: string[] }).deviceIds;
+        reads.push(ids);
+        return ids.length === 2 ? completion : batch;
+      },
+      '/api/devices/freshness': () =>
+        Response.json({ freshness: { stale: 0, refreshing: false } }),
+    });
+    const store = setup(request);
+    store.recountDelay = 0;
+    const opened = streams(store);
+    const { nodes, api } = grid([rowFor('d1', true), rowFor('d2', true)]);
+    for (const node of nodes)
+      node.updateData.mockImplementation((row: DeviceRow) => {
+        node.data = row;
+      });
+    store.gridRows.attach(api);
+    await store.init();
+    opened[0].send('job-finished', { type: 'job-finished', failure: null });
+    await vi.waitFor(() => expect(reads).toEqual([['d1', 'd2']]));
+    opened[0].send('entity-batch', batchEvent(['d2']));
+    await vi.waitFor(() => expect(reads).toEqual([['d1', 'd2'], ['d2']]));
+    const completionAnswer = () =>
+      Response.json({ rows: [rowFor('d1', false), rowFor('d2', false)] });
+    const batchAnswer = () =>
+      Response.json({ rows: [rowFor('d2', false, { notes: 'new d2' })] });
+    if (order === 'older-first') {
+      releaseCompletion(completionAnswer());
+      await vi.waitFor(() => expect(nodes[0].data.stale).toBe(false));
+      await vi.waitFor(() => expect(nodes[1].data.stale).toBe(false));
+      releaseBatch(batchAnswer());
+    } else {
+      releaseBatch(batchAnswer());
+      await vi.waitFor(() => expect(nodes[1].data.notes).toBe('new d2'));
+      releaseCompletion(completionAnswer());
+    }
+    await vi.waitFor(() => expect(nodes[0].data.stale).toBe(false));
+    await vi.waitFor(() => expect(nodes[1].data.notes).toBe('new d2'));
+    expect(nodes[1].data.stale).toBe(false);
+  });
+}
+
+for (const order of ['older-first', 'newer-first'] as const) {
+  it(`keeps a held second completion page when a newer device event lands ${order}`, async () => {
+    let releaseLast!: (answer: Response) => void;
+    let releaseEvent!: (answer: Response) => void;
+    const last = new Promise<Response>((resolve) => (releaseLast = resolve));
+    const event = new Promise<Response>((resolve) => (releaseEvent = resolve));
+    const count = deviceDescriptor.byIdsLimit + 1;
+    const lastId = 'd' + (count - 1);
+    const rows = Array.from({ length: count }, (_, index) =>
+      rowFor('d' + index, true),
+    );
+    const reads: string[][] = [];
+    const request = routes({
+      '/api/devices/sync': () => Response.json({ sync: state('ready') }),
+      '/api/devices/by-ids': (body) => {
+        const ids = (body as { deviceIds: string[] }).deviceIds;
+        reads.push(ids);
+        if (ids[0] === lastId) return last;
+        if (ids.length === 1) return event;
+        return Response.json({ rows: ids.map((id) => rowFor(id, false)) });
+      },
+      '/api/devices/freshness': () =>
+        Response.json({ freshness: { stale: 0, refreshing: false } }),
+    });
+    const store = setup(request);
+    store.recountDelay = 0;
+    const opened = streams(store);
+    const { nodes, api } = grid(rows);
+    for (const node of nodes)
+      node.updateData.mockImplementation((row: DeviceRow) => {
+        node.data = row;
+      });
+    store.gridRows.attach(api);
+    await store.init();
+    opened[0].send('job-finished', { type: 'job-finished', failure: null });
+    await vi.waitFor(() => expect(reads).toHaveLength(2));
+    expect(reads[0]).toHaveLength(deviceDescriptor.byIdsLimit);
+    expect(nodes[0].data.stale).toBe(false);
+    expect(nodes[count - 1].data.stale).toBe(true);
+    opened[0].send('entity-batch', batchEvent(['d0']));
+    await vi.waitFor(() => expect(reads).toHaveLength(3));
+    expect(reads[2]).toEqual(['d0']);
+    const eventAnswer = () =>
+      Response.json({ rows: [rowFor('d0', false, { notes: 'new d0' })] });
+    if (order === 'older-first') {
+      releaseLast(Response.json({ rows: [rowFor(lastId, false)] }));
+      await vi.waitFor(() => expect(nodes[count - 1].data.stale).toBe(false));
+      releaseEvent(eventAnswer());
+    } else {
+      releaseEvent(eventAnswer());
+      await vi.waitFor(() => expect(nodes[0].data.notes).toBe('new d0'));
+      releaseLast(Response.json({ rows: [rowFor(lastId, false)] }));
+    }
+    await vi.waitFor(() => expect(nodes[count - 1].data.stale).toBe(false));
+    await vi.waitFor(() => expect(nodes[0].data.notes).toBe('new d0'));
+    expect(nodes[0].data.stale).toBe(false);
   });
 }
 

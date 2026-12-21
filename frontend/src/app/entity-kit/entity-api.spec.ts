@@ -212,12 +212,12 @@ describe('the held-row read of an entity store', () => {
     expect(held.grid.nodes[0].data?.label).toBe('held');
   });
 
-  it('drops an answer that the caller refuses to claim', async () => {
+  it('drops the rows that the caller refuses to claim', async () => {
     const request = vi.fn(async () => answer([row('a', 'answered')]));
     const refresh = new EntityRowRefresh(testEntityDescriptor);
     const grid = gridOf(row('a', 'held'));
     refresh.attach(grid.api);
-    const claim = vi.fn(() => false);
+    const claim = vi.fn(() => [] as TestEntityRow[]);
 
     await refreshHeldRows(testEntityDescriptor, {
       request,
@@ -228,6 +228,79 @@ describe('the held-row read of an entity store', () => {
     });
 
     expect(claim).toHaveBeenCalledTimes(1);
+    expect(claim).toHaveBeenCalledWith([row('a', 'answered')], 0);
     expect(grid.nodes[0].data?.label).toBe('held');
+  });
+
+  it('takes a rising sequence for each page request and keeps only the rows that the claim accepts', async () => {
+    const rows = Array.from({ length: 51 }, (_, index) =>
+      row(`r${index}`, 'held'),
+    );
+    const refresh = new EntityRowRefresh(testEntityDescriptor);
+    const grid = gridOf(...rows);
+    refresh.attach(grid.api);
+    const events: string[] = [];
+    let next = 0;
+    const request = vi.fn(async (_path: string, body?: unknown) => {
+      events.push('request');
+      const ids = (body as { itemIds: string[] }).itemIds;
+      return answer(ids.map((id) => row(id, `read ${id}`)));
+    });
+
+    await refreshHeldRows(testEntityDescriptor, {
+      request,
+      rows: refresh,
+      ids: 'all',
+      current: () => true,
+      sequence: () => {
+        const value = ++next;
+        events.push(`sequence ${value}`);
+        return value;
+      },
+      claim: (page, sequence) => {
+        events.push(`claim ${sequence}`);
+        return page.filter((value) => value.itemId !== 'r0');
+      },
+    });
+
+    expect(events).toEqual([
+      'sequence 1',
+      'request',
+      'claim 1',
+      'sequence 2',
+      'request',
+      'claim 2',
+    ]);
+    expect(grid.nodes[0].data?.label).toBe('held');
+    expect(grid.nodes[1].data?.label).toBe('read r1');
+    expect(grid.nodes[50].data?.label).toBe('read r50');
+  });
+
+  it('reads the remaining pages after a claim drops a whole page', async () => {
+    const rows = Array.from({ length: 51 }, (_, index) =>
+      row(`r${index}`, 'held'),
+    );
+    const refresh = new EntityRowRefresh(testEntityDescriptor);
+    const grid = gridOf(...rows);
+    refresh.attach(grid.api);
+    const request = vi.fn(async (_path: string, body?: unknown) =>
+      answer(
+        (body as { itemIds: string[] }).itemIds.map((id) =>
+          row(id, `read ${id}`),
+        ),
+      ),
+    );
+
+    await refreshHeldRows(testEntityDescriptor, {
+      request,
+      rows: refresh,
+      ids: 'all',
+      current: () => true,
+      claim: (page) => page.filter((value) => value.itemId === 'r50'),
+    });
+
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(grid.nodes[0].data?.label).toBe('held');
+    expect(grid.nodes[50].data?.label).toBe('read r50');
   });
 });

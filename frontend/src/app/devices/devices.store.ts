@@ -232,10 +232,10 @@ export class DevicesStore {
   readonly pendingFailure = signal(false);
   /** Invalidates a pending read that answers after the person returns to the query. */
   private pendingSequence = 0;
-  /** The next held-row refresh. A later read fences the answers of earlier reads. */
+  /** The next held-row request. A later request fences earlier answers for the same device. */
   private rowSequence = 0;
-  /** The last held-row refresh whose answer applied. */
-  private rowsPublished = 0;
+  /** The sequence of the last held-row answer that applied, by device ID (K26). */
+  private readonly rowPublishedAt = new Map<string, number>();
   /** Stale devices in the counted result set, and whether a refresh job runs (D11). */
   readonly freshness = signal<DeviceFreshness | null>(null);
   /** The cause of the last refresh job that failed. A new refresh job clears it. */
@@ -364,6 +364,7 @@ export class DevicesStore {
   /** Browsing state belongs to one person. Another sign-in starts clean. */
   private reset(): void {
     this.epoch++;
+    this.rowPublishedAt.clear();
     this.recoveryEpoch = null;
     this.refreshSequence++;
     this.refreshStatus.set('');
@@ -1122,22 +1123,27 @@ export class DevicesStore {
   }
 
   /**
-   * Refetch the held rows among `ids`, or every held row (D7, D12). Overlapping reads
-   * publish in start order, so the answer of an earlier read never replaces the answer
-   * of a later read that already applied (K26).
+   * Refetch the held rows among `ids`, or every held row (D7, D12). Each device takes the
+   * answer of the latest request that carried it, so an earlier answer never replaces a
+   * later one that already applied, and answers for other devices still land (K26).
    */
   private async refreshRows(ids: readonly string[] | 'all'): Promise<void> {
     const epoch = this.epoch;
-    const sequence = ++this.rowSequence;
     await refreshHeldRows(deviceDescriptor, {
       request: (path, body) => this.call(path, body),
       rows: this.gridRows,
       ids,
       current: () => epoch === this.epoch,
-      claim: () => {
-        if (sequence < this.rowsPublished) return false;
-        this.rowsPublished = sequence;
-        return true;
+      sequence: () => ++this.rowSequence,
+      claim: (rows, sequence) => {
+        const claimed: DeviceRow[] = [];
+        for (const row of rows) {
+          const id = String(row[deviceDescriptor.rowId]);
+          if (sequence < (this.rowPublishedAt.get(id) ?? 0)) continue;
+          this.rowPublishedAt.set(id, sequence);
+          claimed.push(row);
+        }
+        return claimed;
       },
     });
   }
