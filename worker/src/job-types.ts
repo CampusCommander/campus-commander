@@ -128,7 +128,15 @@ export interface JobStepJournal {
 
 /** The recorded sends and answers of one round. An ID in `sent` without an answer is uncertain. */
 export interface JobStepJournalSnapshot {
+  /** Every ID recorded as sent for this round, by any attempt of the batch. */
   readonly sent: ReadonlySet<string>;
+  /**
+   * The IDs recorded as sent by the attempt that reads the snapshot. An idempotent write sends
+   * an item that only an earlier attempt recorded, so a takeover after a worker loss writes it
+   * again (t_8fe52097). A non-idempotent command keeps `sent` across attempts.
+   */
+  readonly sentByAttempt: ReadonlySet<string>;
+  /** The answers recorded for this round, from any attempt of the batch. */
   readonly answers: ReadonlyMap<string, JobItemValue>;
 }
 

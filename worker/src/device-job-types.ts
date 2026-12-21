@@ -338,7 +338,11 @@ class DeviceIssueStep extends DeviceStep implements JobExternalStep {
     const journal = context.journal;
     const snapshot =
       journal === undefined
-        ? { sent: new Set<string>(), answers: new Map<string, JobItemValue>() }
+        ? {
+            sent: new Set<string>(),
+            sentByAttempt: new Set<string>(),
+            answers: new Map<string, JobItemValue>(),
+          }
         : await journal.read();
     const values = new Map<string, JobItemValue>();
     const toSend: JobItem[] = [];
@@ -733,7 +737,11 @@ async function roundSnapshot(
   journal: JobStepJournal | undefined,
 ): Promise<JobStepJournalSnapshot> {
   return journal === undefined
-    ? { sent: new Set<string>(), answers: new Map<string, JobItemValue>() }
+    ? {
+        sent: new Set<string>(),
+        sentByAttempt: new Set<string>(),
+        answers: new Map<string, JobItemValue>(),
+      }
     : await journal.read();
 }
 
@@ -754,9 +762,9 @@ export class DeviceUpdateStep extends DeviceStep implements JobExternalStep {
     const operationById = new Map(
       operations.map((operation) => [operation.deviceId, operation]),
     );
-    // Review round 3 R3: an answer recorded for an earlier attempt keeps its outcome, and a
-    // request that left without an answer stays unknown instead of going out twice. A later send
-    // admission failure must not lose these answers when a retry settles the round.
+    // Review round 3 R3: an answer recorded for any attempt keeps its outcome, and a request that
+    // this attempt sent without an answer stays without a second send. A takeover attempt after
+    // a worker loss writes the items that only an earlier attempt sent (t_8fe52097).
     const journal = context.journal;
     const snapshot = await roundSnapshot(journal);
     const settled = new Map<string, JobItemValue>();
@@ -769,7 +777,7 @@ export class DeviceUpdateStep extends DeviceStep implements JobExternalStep {
         settled.set(deviceId, answer);
         continue;
       }
-      if (snapshot.sent.has(deviceId)) {
+      if (snapshot.sentByAttempt.has(deviceId)) {
         sentIds.add(deviceId);
         continue;
       }
@@ -935,9 +943,9 @@ export class DeviceStatusStep extends DeviceStep implements JobExternalStep {
     const operationById = new Map(
       operations.map((operation) => [operation.deviceId, operation]),
     );
-    // Review round 3 R3: an answer recorded for an earlier attempt keeps its outcome, and a
-    // request that left without an answer stays unknown instead of going out twice. A later send
-    // admission failure must not lose these answers when a retry settles the round.
+    // Review round 3 R3: an answer recorded for any attempt keeps its outcome, and a request that
+    // this attempt sent without an answer stays without a second send. A takeover attempt after
+    // a worker loss writes the items that only an earlier attempt sent (t_8fe52097).
     const journal = context.journal;
     const snapshot = await roundSnapshot(journal);
     const settled = new Map<string, JobItemValue>();
@@ -950,7 +958,7 @@ export class DeviceStatusStep extends DeviceStep implements JobExternalStep {
         settled.set(deviceId, answer);
         continue;
       }
-      if (snapshot.sent.has(deviceId)) {
+      if (snapshot.sentByAttempt.has(deviceId)) {
         sentIds.add(deviceId);
         continue;
       }

@@ -469,10 +469,13 @@ function scopedJournal(
       const sent = new Set<string>();
       for (const id of snapshot.sent)
         if (id.startsWith(prefix)) sent.add(id.slice(prefix.length));
+      const sentByAttempt = new Set<string>();
+      for (const id of snapshot.sentByAttempt)
+        if (id.startsWith(prefix)) sentByAttempt.add(id.slice(prefix.length));
       const answers = new Map<string, JobItemValue>();
       for (const [id, value] of snapshot.answers)
         if (id.startsWith(prefix)) answers.set(id.slice(prefix.length), value);
-      return { sent, answers };
+      return { sent, sentByAttempt, answers };
     },
     sent: (ids) => journal.sent(ids.map((id) => `${prefix}${id}`)),
     answered: (deviceId, value) =>

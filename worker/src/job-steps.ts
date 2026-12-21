@@ -1007,26 +1007,61 @@ export class JobStepFrame implements JobStepRunner {
         next += 1;
       }
     };
-    const write = async (record: JournalRecord): Promise<void> => {
+    const write = async (
+      record: Omit<JournalRecord, 'attempt'>,
+    ): Promise<void> => {
       await load();
-      // A journal write that cannot land stops the next request (onSend) or the answer that is
-      // already parsed (onResponse). Neither path sends a second command.
-      await this.options.store.writeJson(slot(), record, maximumJournalBytes);
-      records.push(record);
-      next += 1;
+      const entry: JournalRecord =
+        request.attempt === 0
+          ? record
+          : { ...record, attempt: request.attempt };
+      // A superseded attempt can still record an answer while the takeover writes its own
+      // entries. Slots are append-only, so an occupied slot belongs to another writer and this
+      // record takes the next free slot (t_8fe52097). Any other write fault stops the next
+      // request (onSend) or the answer that is already parsed (onResponse); neither path sends
+      // a second command.
+      for (let tries = 0; tries < 10_000; tries += 1) {
+        try {
+          await this.options.store.writeJson(
+            slot(),
+            entry,
+            maximumJournalBytes,
+          );
+          records.push(entry);
+          next += 1;
+          return;
+        } catch (error) {
+          if (!(error instanceof JobFileExistsError)) throw error;
+          next += 1;
+        }
+      }
+      throw new Error('The job round journal has no free slot.');
     };
     const read = async (round: number): Promise<JobStepJournalSnapshot> => {
       await load();
       const sent = new Set<string>();
+      const sentByAttempt = new Set<string>();
       const answers = new Map<string, JobItemValue>();
+      const answerAttempt = new Map<string, number>();
       for (const record of records) {
         if (record.round !== round) continue;
         if (record.sent !== undefined)
-          for (const id of record.sent) sent.add(id);
-        if (record.answer !== undefined)
-          answers.set(record.answer.deviceId, record.answer.value);
+          for (const id of record.sent) {
+            sent.add(id);
+            if ((record.attempt ?? 0) === request.attempt)
+              sentByAttempt.add(id);
+          }
+        if (record.answer !== undefined) {
+          const deviceId = record.answer.deviceId;
+          const attempt = record.attempt ?? 0;
+          // A late answer of a superseded attempt never replaces the answer of a newer one.
+          if ((answerAttempt.get(deviceId) ?? -1) <= attempt) {
+            answers.set(deviceId, record.answer.value);
+            answerAttempt.set(deviceId, attempt);
+          }
+        }
       }
-      return { sent, answers };
+      return { sent, sentByAttempt, answers };
     };
     return {
       forRound: (round: number): JobStepJournal => ({
@@ -4158,6 +4193,8 @@ function settleIssueEvidence(
 /** One written round journal entry: a send of request IDs, or one answered item. */
 interface JournalRecord {
   readonly round: number;
+  /** The batch attempt that wrote the entry; an entry of the first attempt omits it. */
+  readonly attempt?: number;
   readonly sent?: readonly string[];
   readonly answer?: {
     readonly deviceId: string;
@@ -4170,12 +4207,17 @@ function journalRecord(value: unknown): JournalRecord {
   if (!isRecord(value))
     throw new Error('The job round journal entry is invalid.');
   const round = value['round'];
+  const attempt = value['attempt'];
   const sent = value['sent'];
   const answer = value['answer'];
   if (
     typeof round !== 'number' ||
     !Number.isSafeInteger(round) ||
     round < 0 ||
+    (attempt !== undefined &&
+      (typeof attempt !== 'number' ||
+        !Number.isSafeInteger(attempt) ||
+        attempt < 0)) ||
     (sent === undefined && answer === undefined)
   )
     throw new Error('The job round journal entry is invalid.');
@@ -4193,6 +4235,7 @@ function journalRecord(value: unknown): JournalRecord {
     throw new Error('The job round journal entry is invalid.');
   return {
     round,
+    ...(attempt === undefined ? {} : { attempt: attempt as number }),
     ...(sent === undefined ? {} : { sent: sent as readonly string[] }),
     ...(answer === undefined
       ? {}

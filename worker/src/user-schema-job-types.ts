@@ -224,7 +224,11 @@ class CategoryUpdateStep extends CategoryStep implements JobExternalStep {
     const journal = context.journal;
     const snapshot =
       journal === undefined
-        ? { sent: new Set<string>(), answers: new Map<string, JobItemValue>() }
+        ? {
+            sent: new Set<string>(),
+            sentByAttempt: new Set<string>(),
+            answers: new Map<string, JobItemValue>(),
+          }
         : await journal.read();
     const toSend: JobItem[] = [];
     for (const item of group) {

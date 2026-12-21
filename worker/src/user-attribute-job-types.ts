@@ -286,7 +286,11 @@ class UserAttributeUpdateStep
     const journal = context.journal;
     const snapshot =
       journal === undefined
-        ? { sent: new Set<string>(), answers: new Map<string, JobItemValue>() }
+        ? {
+            sent: new Set<string>(),
+            sentByAttempt: new Set<string>(),
+            answers: new Map<string, JobItemValue>(),
+          }
         : await journal.read();
     const toSend: { item: ValueJobItem; user: WorkUser }[] = [];
     for (const [index, item] of requests.entries()) {
