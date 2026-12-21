@@ -642,6 +642,62 @@ test('state 03: filters by Entity ID and shows the Entity outcome column', async
   await expect(page.locator('.footer-rows')).toHaveText('Rows 1–5 of 5');
 });
 
+test('state 03: keeps the approved 75 px Failed and 100 px Succeeded outcome chips in light and dark', async ({
+  page,
+}) => {
+  await signIn(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/audit-records');
+  await expect(page.getByRole('cell', { name: /UPD-001/ })).toBeVisible();
+  await chooseFilter(page, 'Entity ID');
+  await page
+    .getByRole('dialog', { name: 'Entity ID' })
+    .getByRole('textbox', { name: 'Entity ID' })
+    .fill('5CDHZNHYAH');
+  await applyFilter(page);
+  await expect(
+    page.getByRole('button', { name: 'Remove filter Entity ID: 5CDHZNHYAH' }),
+  ).toBeVisible();
+  await page.evaluate(() => document.fonts.ready);
+
+  for (const theme of ['light', 'dark'] as const) {
+    if (theme === 'dark') {
+      await page.getByRole('button', { name: 'Choose theme' }).click();
+      await page.getByRole('menuitem', { name: 'Use dark theme' }).click();
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+      await expect(page.locator('.mat-mdc-menu-panel')).toBeHidden();
+    }
+    // F1: the chip takes the shared 12 px inline padding and 20 px line-height.
+    await expect(page.locator('.status-chip.small.tone-error')).toHaveCount(1);
+    await expect(page.locator('.status-chip.small.tone-success')).toHaveCount(
+      4,
+    );
+    for (const [selector, label, width] of [
+      ['.status-chip.small.tone-error', 'Failed', 75],
+      ['.status-chip.small.tone-success', 'Succeeded', 100],
+    ] as const) {
+      const chip = page.locator(selector).first();
+      await expect(chip, `${theme} ${label}`).toHaveText(label);
+      const chipBox = await chip.boundingBox();
+      expect(chipBox, `${theme} ${label}`).not.toBeNull();
+      expect(
+        Math.abs((chipBox?.width ?? 0) - width),
+        `${theme} ${label} width`,
+      ).toBeLessThan(0.6);
+      expect(
+        Math.abs((chipBox?.height ?? 0) - 24),
+        `${theme} ${label} height`,
+      ).toBeLessThan(0.6);
+      await expect(chip).toHaveCSS('padding-left', '12px');
+      await expect(chip).toHaveCSS('padding-right', '12px');
+      await expect(chip).toHaveCSS('line-height', '20px');
+      await expect(chip).toHaveCSS('font-size', '12px');
+      await expect(chip).toHaveCSS('min-height', '24px');
+      await expect(chip).toHaveCSS('gap', '8px');
+    }
+  }
+});
+
 test('state 04: filters by Action type and Job owner', async ({ page }) => {
   const state = await signIn(page);
   await page.goto('/audit-records');

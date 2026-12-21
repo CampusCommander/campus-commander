@@ -279,6 +279,104 @@ const userDetail = {
   removedAt: null,
 };
 
+const emptyCategories = {
+  categories: [],
+  limits: {
+    categories: 0,
+    categoryLimit: 50,
+    attributes: 0,
+    attributeLimit: 100,
+  },
+  observedAt,
+};
+
+const tallUserDetail = {
+  ...userDetail,
+  customSchemas: {
+    Student: {
+      student_id: '204518',
+      grade_level: '10',
+      graduation_year: '2029',
+      homeroom: '214',
+      programs: [{ value: 'Gifted' }, { value: 'Band' }],
+    },
+    Staff: {
+      building: 'Keller High School',
+      department: 'Mathematics',
+      role: 'Teacher',
+      start_year: '2019',
+    },
+    Device: {
+      take_home: true,
+      model: 'HP Chromebook 11 G5 EE',
+      asset_tag: 'CB725621',
+      notes: 'Assigned for the 2026 school year with a protective case.',
+    },
+  },
+};
+
+const attributeField = (
+  schemaName: string,
+  fieldName: string,
+  displayName: string,
+  multiValued = false,
+) => ({
+  fieldId: `${schemaName}.${fieldName}`,
+  fieldName,
+  displayName,
+  fieldType: 'STRING',
+  multiValued,
+  indexed: true,
+  readAccessType: 'ALL_DOMAIN_USERS',
+  numericIndexingSpec: null,
+  holders: 1,
+});
+
+const attributeCategory = (
+  schemaName: string,
+  displayName: string,
+  fields: ReturnType<typeof attributeField>[],
+) => ({
+  schemaId: `schema-${schemaName.toLowerCase()}`,
+  schemaName,
+  displayName,
+  etag: `"${schemaName.toLowerCase()}-etag"`,
+  fields,
+  holders: 1,
+  readAt: '2026-12-19T08:10:00.000Z',
+});
+
+const tallCategories = {
+  categories: [
+    attributeCategory('Student', 'Student information', [
+      attributeField('Student', 'student_id', 'Student ID'),
+      attributeField('Student', 'grade_level', 'Grade level'),
+      attributeField('Student', 'graduation_year', 'Graduation year'),
+      attributeField('Student', 'homeroom', 'Homeroom'),
+      attributeField('Student', 'programs', 'Programs', true),
+    ]),
+    attributeCategory('Staff', 'Staff information', [
+      attributeField('Staff', 'building', 'Building'),
+      attributeField('Staff', 'department', 'Department'),
+      attributeField('Staff', 'role', 'Role'),
+      attributeField('Staff', 'start_year', 'Start year'),
+    ]),
+    attributeCategory('Device', 'Device program', [
+      attributeField('Device', 'take_home', 'Take-home approved'),
+      attributeField('Device', 'model', 'Model'),
+      attributeField('Device', 'asset_tag', 'Asset tag'),
+      attributeField('Device', 'notes', 'Notes'),
+    ]),
+  ],
+  limits: {
+    categories: 3,
+    categoryLimit: 50,
+    attributes: 13,
+    attributeLimit: 100,
+  },
+  observedAt,
+};
+
 const reportJobDetail = {
   jobId: uuid(9000),
   displayId: 'RPT-001',
@@ -366,6 +464,8 @@ interface MockState {
   deviceARows: unknown[];
   deviceBRows: unknown[];
   userRows: unknown[];
+  userDetail: typeof userDetail;
+  userCategories: unknown;
 }
 
 async function signIn(
@@ -386,6 +486,8 @@ async function signIn(
     deviceARows: history06,
     deviceBRows: [],
     userRows: userHistory,
+    userDetail,
+    userCategories: emptyCategories,
   };
   const syncDevice = {
     sync: {
@@ -543,9 +645,9 @@ async function signIn(
     if (pathname === '/api/users/sync')
       return route.fulfill({ json: syncUser });
     if (pathname === '/api/users/attribute-categories')
-      return route.fulfill({ json: { categories: [] } });
+      return route.fulfill({ json: state.userCategories });
     if (pathname === `/api/users/${userA}`)
-      return route.fulfill({ json: { user: userDetail } });
+      return route.fulfill({ json: { user: state.userDetail } });
     if (pathname === '/api/jobs/RPT-001')
       return route.fulfill({ json: reportJobDetail });
     if (pathname === '/api/jobs/RPT-001/operations')
@@ -1323,6 +1425,117 @@ test('shows the user page Job history with five jobs and its empty state', async
     section.getByRole('button', { name: 'Create report' }),
   ).toBeDisabled();
   await screenshot(page, 'user-no-jobs-light.png');
+});
+
+/**
+ * F2: the Job history section starts 16 px below the user detail cards (R12). The Account and
+ * Organization cards keep their positions and heights with a tall Attributes card and a short one.
+ */
+test('keeps the 16 px user page Job history gap with tall and short Attributes in light and dark', async ({
+  page,
+}) => {
+  const state = await signIn(page);
+  interface CardBox {
+    y: number;
+    height: number;
+    bottom: number;
+  }
+  interface Measurement {
+    gap: number;
+    account: CardBox;
+    org: CardBox;
+    attrs: CardBox;
+  }
+  const cardBox = async (selector: string): Promise<CardBox> => {
+    const rect = await page.locator(selector).first().boundingBox();
+    if (!rect) throw new Error(`no bounding box for ${selector}`);
+    return { y: rect.y, height: rect.height, bottom: rect.y + rect.height };
+  };
+  const measure = async (): Promise<Measurement> => {
+    const account = await cardBox('.detail-layout .account');
+    const org = await cardBox('.detail-layout .org');
+    const attrs = await cardBox('.detail-layout .attrs');
+    const section = await cardBox('app-entity-job-history');
+    const lastCardBottom = Math.max(account.bottom, org.bottom, attrs.bottom);
+    return { gap: section.y - lastCardBottom, account, org, attrs };
+  };
+
+  const measures: Record<string, Measurement> = {};
+  const variants = [
+    {
+      name: 'short',
+      detail: { ...userDetail, customSchemas: {} },
+      categories: emptyCategories,
+    },
+    { name: 'tall', detail: tallUserDetail, categories: tallCategories },
+  ];
+  for (const variant of variants) {
+    state.userDetail = variant.detail;
+    state.userCategories = variant.categories;
+    await openUser(page);
+    await setTheme(page, 'light');
+    await expect(history(page).locator('tbody tr')).toHaveCount(5);
+    if (variant.name === 'tall') {
+      await expect(page.locator('.detail-layout .attr-section')).toHaveCount(3);
+      await expect(page.locator('.detail-layout .annotation')).toHaveCount(13);
+    } else {
+      await expect(page.locator('.detail-layout .attr-section')).toHaveCount(0);
+      await expect(page.locator('.detail-layout .attrs')).toContainText(
+        'No values set',
+      );
+    }
+    for (const theme of ['light', 'dark'] as const) {
+      await setTheme(page, theme);
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await page.evaluate(() => document.fonts.ready);
+      measures[`${variant.name}-${theme}`] = await measure();
+    }
+  }
+
+  for (const theme of ['light', 'dark'] as const) {
+    const short = measures[`short-${theme}`];
+    const tall = measures[`tall-${theme}`];
+    expect(Math.abs(short.gap - 16), `short ${theme} gap`).toBeLessThan(0.6);
+    expect(Math.abs(tall.gap - 16), `tall ${theme} gap`).toBeLessThan(0.6);
+    expect(
+      Math.abs(tall.account.y - short.account.y),
+      `account top ${theme}`,
+    ).toBeLessThan(0.6);
+    expect(
+      Math.abs(tall.account.height - short.account.height),
+      `account height ${theme}`,
+    ).toBeLessThan(0.6);
+    expect(
+      Math.abs(tall.org.y - short.org.y),
+      `organization top ${theme}`,
+    ).toBeLessThan(0.6);
+    expect(
+      Math.abs(tall.org.height - short.org.height),
+      `organization height ${theme}`,
+    ).toBeLessThan(0.6);
+    expect(
+      Math.abs(short.attrs.y - short.account.y),
+      `attributes top ${theme}`,
+    ).toBeLessThan(0.6);
+    expect(
+      Math.abs(short.org.y - (short.account.bottom + 16)),
+      `organization below account ${theme}`,
+    ).toBeLessThan(0.6);
+    expect(tall.attrs.height - short.attrs.height).toBeGreaterThan(100);
+  }
+
+  // The device page gap stays 16 px in both themes.
+  await openDevice(page);
+  for (const theme of ['light', 'dark'] as const) {
+    await setTheme(page, theme);
+    await expect(history(page).locator('tbody tr')).toHaveCount(5);
+    const layout = await cardBox('.device-detail .detail-layout');
+    const section = await cardBox('app-entity-job-history');
+    expect(
+      Math.abs(section.y - layout.bottom - 16),
+      `device ${theme} gap`,
+    ).toBeLessThan(0.6);
+  }
 });
 
 test('G1: without audit:read the device page and the user page show no section and send no Audit request', async ({
