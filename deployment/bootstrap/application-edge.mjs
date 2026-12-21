@@ -44,6 +44,7 @@ const phase3Pages = new Set([
   '/users',
   '/fleet-status',
   '/job-settings',
+  '/audit-records',
 ]);
 const invitationReads = new Set([
   '/api/auth/invitations',
@@ -92,6 +93,11 @@ const schoolRead = new RegExp(
 const schoolWrite = new RegExp(
   `^/api/schools/reviews(?:/${schoolIdPath}/confirm)?$`,
 );
+// Audit cards 11 and 14: the two audit reads, the change report start, and the report file
+// of one report job. The file route names the RPT display ID form of its own route.
+const auditRead = /^\/api\/audit\/(?:records|people)$/;
+const auditReportWrite = /^\/api\/audit\/reports$/;
+const auditReportFile = /^\/api\/audit\/reports\/RPT-\d{3,}\/file$/;
 const deviceRead = /^\/api\/devices\/[A-Za-z0-9_-]{1,128}$/;
 // The users read of design card K8: the sync state, the organization unit list, the attribute
 // category cache, and one user. Card K15 adds the plan read, the plan create, and the plan
@@ -114,7 +120,7 @@ const devicePage = /^\/devices\/(?!update$)[A-Za-z0-9_-]{1,128}$/;
 const userPage = /^\/users\/[A-Za-z0-9_-]{1,128}$/;
 const deviceWrite =
   /^\/api\/devices\/(?:sync|query|groups|by-ids|freshness|selection(?:\/(?:ops|refresh|resolve))?|domain\/refresh)$/;
-const jobDisplayIdPath = '(?:UPD|REF|CMD|STS|EXP|IMP|CAT|UAT|CHG)-\\d{3,}';
+const jobDisplayIdPath = '(?:UPD|REF|CMD|STS|EXP|IMP|CAT|UAT|CHG|RPT)-\\d{3,}';
 const previewIdPath =
   '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
 // The routes of design section 1. A file route names the job kind of its own display ID, so an
@@ -260,6 +266,8 @@ export async function proxyApplication(
         deviceRead.test(pathname) ||
         userRead.test(pathname) ||
         schoolRead.test(pathname) ||
+        auditRead.test(pathname) ||
+        auditReportFile.test(pathname) ||
         jobRead.test(pathname) ||
         scheduleRead.test(pathname) ||
         deviceUpdateRead.test(pathname) ||
@@ -283,6 +291,7 @@ export async function proxyApplication(
         deviceWrite.test(pathname) ||
         userWrite.test(pathname) ||
         schoolWrite.test(pathname) ||
+        auditReportWrite.test(pathname) ||
         jobWrite.test(pathname) ||
         deviceUpdateWrite.test(pathname) ||
         deviceUpdateEdit.test(pathname) ||
@@ -393,7 +402,8 @@ export async function proxyApplication(
           incoming,
           api,
           deviceExportFile.test(pathname) ||
-            deviceImportRejected.test(pathname),
+            deviceImportRejected.test(pathname) ||
+            auditReportFile.test(pathname),
         ),
       );
       incoming.on('error', () => response.destroy());
