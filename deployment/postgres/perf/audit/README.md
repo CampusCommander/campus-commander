@@ -13,14 +13,16 @@ This folder seeds two years at the HIGH volume of `docs/research/audit-technical
 
 Use PostgreSQL 18.6 from the pinned image of `deployment/postgres/qualification.json`, apply every migration, and start with no `cc.google_connection` row. Run Node 24.19.0 from the repository root.
 
+Set `PGPASSWORD` in the shell environment to the migration role password.
+
 ```sh
-export PGPASSWORD='<migration-role-password>'
 export AUDIT_PERF_MIGRATOR_URL='postgresql://cc-migrator@127.0.0.1:<port>/cc-app'
 node deployment/postgres/perf/audit/seed.mjs
 ```
 
+Set `PGPASSWORD` in the shell environment to the application role password.
+
 ```sh
-export PGPASSWORD='<application-role-password>'
 export AUDIT_PERF_APP_URL='postgresql://cc-app@127.0.0.1:<port>/cc-app'
 node deployment/postgres/perf/audit/measure.mjs --out results.json
 ```
