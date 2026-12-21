@@ -134,7 +134,10 @@ afterEach(() => {
 });
 
 describe('jobsReadable', () => {
-  const auth = (grants: { action: string }[] | null, phase = 3) =>
+  const auth = (
+    grants: { action: string; scope?: { kind: string } }[] | null,
+    phase = 3,
+  ) =>
     ({
       metadata: () => ({ phase }),
       session: () =>
@@ -148,6 +151,12 @@ describe('jobsReadable', () => {
                 ).map((action) => ({ action, coverage: 'all' as const })),
               },
             },
+      can: (action: string, resource: { kind: string }) =>
+        phase === 3 &&
+        (grants ?? []).some(
+          (grant) =>
+            grant.action === action && grant.scope?.kind === resource.kind,
+        ),
     }) as unknown as InstanceType<typeof AuthStore>;
 
   it('shows Jobs to a jobs:read holder', () => {
@@ -167,10 +176,31 @@ describe('jobsReadable', () => {
     expect(jobsReadable(auth([{ action: 'users:read' }]))).toBe(true);
   });
 
+  it('shows Jobs to an audit:read holder at platform scope', () => {
+    expect(
+      jobsReadable(
+        auth([{ action: 'audit:read', scope: { kind: 'platform' } }]),
+      ),
+    ).toBe(true);
+  });
+
+  it('shows Jobs to no one for an audit:read grant outside platform scope', () => {
+    expect(
+      jobsReadable(
+        auth([{ action: 'audit:read', scope: { kind: 'district' } }]),
+      ),
+    ).toBe(false);
+  });
+
   it('keeps the activity menu on the Jobs gate', () => {
     // The seen marker of that menu writes through cc.job_reader, so a Users reader stays out.
     expect(jobsActivityReadable(auth([{ action: 'users:read' }]))).toBe(false);
     expect(jobsActivityReadable(auth([{ action: 'jobs:read' }]))).toBe(true);
+    expect(
+      jobsActivityReadable(
+        auth([{ action: 'audit:read', scope: { kind: 'platform' } }]),
+      ),
+    ).toBe(false);
   });
 
   it('hides Jobs without either action', () => {

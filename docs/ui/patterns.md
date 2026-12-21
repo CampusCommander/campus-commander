@@ -366,3 +366,18 @@ Require explicit preview and confirmation for every mutation path.
 - Manage a schedule on its own page (JOB-04). Edit changes the timing only.
 - Pause and Resume need no confirmation. Delete uses the outlined, then the filled destructive button (UI-05).
 - A run keeps the job status labels (JOB-01). The Requested by cell adds a link line "Schedule SCH-NNN".
+
+## Audit records
+
+**AUDIT-01 — Audit records and job history.** Show jobs and platform actions as one read-only record to holders of `audit:read`.
+
+- Source: `docs/ui/designs/2026-12-19-audit-notes.md` and its PNGs, approved by the owner on 2026-12-19.
+- The Audit records page uses the Jobs page frame and the Jobs grid metrics (JOB-03, GRID-01, GRID-04). It has no tabs.
+- One grid holds both record kinds: Record, What, Entity or target, Result, Who, and When. When sorts newest first.
+- A job row links to the job page. A platform action row has no link.
+- Entity type and Entity ID return jobs only. Action type returns platform actions only.
+- An applied Entity ID filter adds the Entity outcome column.
+- The Job history section sits under the detail cards of the device page and the user page (DETAIL-01).
+- The history table uses the Jobs grid cell metrics, a 480 px scroll cap, and the Jobs grid footer.
+- Create report starts one report job. Its receipt is the one-step bulk action sheet with no stepper.
+- A person without `audit:read` sees no Audit records item, no Audit records page, and no Job history section.

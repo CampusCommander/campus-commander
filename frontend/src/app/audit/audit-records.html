@@ -1,0 +1,257 @@
+<div class="jobs audit-records">
+  <header class="page-header">
+    <h1>Audit records</h1>
+    <p class="subtitle">Platform-wide record · Jobs and platform actions</p>
+  </header>
+
+  @if (store.stale()) {
+  <section class="banner" aria-labelledby="audit-stale-title">
+    <h2 id="audit-stale-title">Audit records are stale</h2>
+    <p>
+      Showing the last received audit records. Current data stays visible during
+      refresh.
+    </p>
+    <button
+      mat-stroked-button
+      type="button"
+      [disabled]="store.refreshing()"
+      (click)="refresh()"
+    >
+      Refresh
+    </button>
+  </section>
+  } @if (store.error()) {
+  <p class="error" role="alert">{{ store.error() }}</p>
+  }
+
+  <div class="filter-row">
+    <div class="filters">
+      @for (filter of filters(); track $index) {
+      <span class="chip">
+        <button
+          type="button"
+          #chip
+          class="chip-body"
+          (click)="editingIndex.set($index)"
+        >
+          {{ filterLabel(filter) }}
+        </button>
+        <button
+          type="button"
+          class="chip-remove"
+          [attr.aria-label]="'Remove filter ' + filterLabel(filter)"
+          (click)="remove($index)"
+        >
+          <span class="material-symbols-outlined" aria-hidden="true"
+            >close</span
+          >
+        </button>
+      </span>
+      } @if (filters().length < 20 || editing()) {
+      <app-audit-filter
+        [editing]="editing()"
+        [people]="loadPeople"
+        (applied)="apply($event)"
+        (closed)="editorClosed()"
+      />
+      } @if (filters().length) {
+      <button mat-button type="button" (click)="clear()">Clear filters</button>
+      }
+    </div>
+    <div class="actions">
+      <button
+        mat-stroked-button
+        type="button"
+        [disabled]="store.refreshing()"
+        (click)="refresh()"
+      >
+        Refresh
+      </button>
+    </div>
+  </div>
+
+  <div class="grid-region">
+    <div class="table-scroll" [attr.aria-busy]="store.reading()">
+      <table
+        class="jobs-table audit-table"
+        [class.with-outcome]="showOutcome()"
+      >
+        <caption class="visually-hidden">
+          Audit records, newest first
+        </caption>
+        <thead>
+          <tr>
+            <th scope="col">Record</th>
+            <th scope="col">What</th>
+            <th scope="col">Entity or target</th>
+            <th scope="col">Result</th>
+            @if (showOutcome()) {
+            <th scope="col">Entity outcome</th>
+            }
+            <th scope="col">Who</th>
+            <th scope="col" aria-sort="descending">
+              When<svg
+                class="sort-icon"
+                aria-hidden="true"
+                viewBox="0 0 24 24"
+                width="14"
+                height="14"
+              >
+                <path d="M12 4l-6 6h4v10h4V10h4z" fill="currentColor" />
+              </svg>
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          @if (store.loading() && !store.page()) {
+          <tr class="message-row">
+            <td [attr.colspan]="showOutcome() ? 7 : 6">
+              <div class="grid-message" role="status">
+                <h2>Loading records</h2>
+                <p>Retrieving audit records.</p>
+              </div>
+            </td>
+          </tr>
+          } @else if (store.refused()) {
+          <tr class="message-row">
+            <td [attr.colspan]="showOutcome() ? 7 : 6">
+              <div class="grid-message" role="alert">
+                <h2>Access to audit records was refused</h2>
+                <p>
+                  Your account does not have permission to view audit records.
+                </p>
+              </div>
+            </td>
+          </tr>
+          } @else if (noRecords()) {
+          <tr class="message-row">
+            <td [attr.colspan]="showOutcome() ? 7 : 6">
+              <div class="grid-message" role="status">
+                <h2>No records yet</h2>
+                <p>Jobs and platform actions will appear here.</p>
+              </div>
+            </td>
+          </tr>
+          } @else if (noMatches()) {
+          <tr class="message-row">
+            <td [attr.colspan]="showOutcome() ? 7 : 6">
+              <div class="grid-message" role="status">
+                <h2>No records match these filters</h2>
+                <p>Change or clear the filters to view records.</p>
+                <button mat-stroked-button type="button" (click)="clear()">
+                  Clear filters
+                </button>
+              </div>
+            </td>
+          </tr>
+          } @for (row of rows(); track row.kind + row.id) { @if (row.kind ===
+          'job') {
+          <tr>
+            <td>
+              <div class="job-cell">
+                <a
+                  class="details"
+                  [routerLink]="['/jobs', row.displayId]"
+                  [attr.aria-label]="'Open details for job ' + row.displayId"
+                >
+                  <span class="material-symbols-outlined" aria-hidden="true"
+                    >visibility</span
+                  >
+                </a>
+                <div class="job-text">
+                  <span class="job-id">{{ row.displayId }}</span>
+                  <span class="line">Job</span>
+                </div>
+              </div>
+            </td>
+            <td>{{ jobActionLabel(row.action) }}</td>
+            <td>
+              <span>{{ entityLabel(row.entityType) }}</span>
+              <span class="line">{{ scopeText(row) }}</span>
+            </td>
+            <td>
+              <span>{{ resultLines(row)[0] }}</span>
+              <span class="line">{{ resultLines(row)[1] }}</span>
+            </td>
+            @if (showOutcome()) {
+            <td>
+              @if (outcomeOf(row); as outcome) {
+              <span [class]="'status-chip small tone-' + outcomeTone(outcome)">
+                <span class="dot" aria-hidden="true"></span>{{
+                outcomeLabel(outcome) }}
+              </span>
+              }
+            </td>
+            }
+            <td>
+              {{ whoName(row.owner) }} @if (row.schedule) {
+              <span class="line schedule-line">
+                <span class="material-symbols-outlined" aria-hidden="true"
+                  >event_repeat</span
+                >
+                <a [routerLink]="['/jobs/schedules', row.schedule.displayId]"
+                  >Schedule {{ row.schedule.displayId }}</a
+                >
+              </span>
+              }
+            </td>
+            <td>{{ formatTimestamp(row.at) }}</td>
+          </tr>
+          } @else {
+          <tr>
+            <td>
+              <div class="job-cell">
+                <span class="no-details" aria-hidden="true"></span>
+                <div class="job-text">
+                  <span class="job-id record-kind">Platform action</span>
+                </div>
+              </div>
+            </td>
+            <td>{{ eventLabel(row) }}</td>
+            <td>
+              <span>{{ target(row) }}</span>@if (detailLine(row.detail); as
+              detail) {
+              <span class="line">{{ detail }}</span>
+              }
+            </td>
+            <td></td>
+            @if (showOutcome()) {
+            <td></td>
+            }
+            <td>{{ whoName(row.actor) }}</td>
+            <td>{{ formatTimestamp(row.at) }}</td>
+          </tr>
+          } }
+        </tbody>
+      </table>
+    </div>
+    <footer class="grid-footer">
+      <span class="footer-count" role="status">{{ footerCount() }}</span>
+      <div class="footer-paging">
+        <span class="footer-rows">{{ footerRows() }}</span>
+        <button
+          type="button"
+          class="page-button"
+          aria-label="Previous page"
+          [disabled]="!store.hasPrevious() || store.reading()"
+          (click)="previous()"
+        >
+          <span class="material-symbols-outlined" aria-hidden="true"
+            >chevron_left</span
+          >
+        </button>
+        <button
+          type="button"
+          class="page-button"
+          aria-label="Next page"
+          [disabled]="!store.hasNext() || store.reading()"
+          (click)="next()"
+        >
+          <span class="material-symbols-outlined" aria-hidden="true"
+            >chevron_right</span
+          >
+        </button>
+      </div>
+    </footer>
+  </div>
+</div>

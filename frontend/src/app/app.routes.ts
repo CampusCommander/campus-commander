@@ -281,6 +281,22 @@ export const routes: Routes = [
           import('./access/assignments').then((m) => m.AccessAssignments),
       },
       {
+        path: 'audit-records',
+        title: 'Audit records · Campus Commander',
+        canActivate: [
+          () => {
+            const auth = inject(AuthStore);
+            const router = inject(Router);
+            return (
+              auth.can('audit:read', { kind: 'platform' }) ||
+              router.parseUrl('/account')
+            );
+          },
+        ],
+        loadComponent: () =>
+          import('./audit/audit-records').then((m) => m.AuditRecordsPage),
+      },
+      {
         path: 'account',
         title: 'Your account · Campus Commander',
         loadComponent: () => import('./account/account').then((m) => m.Account),
