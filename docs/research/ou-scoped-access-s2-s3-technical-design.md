@@ -18,7 +18,7 @@ Repository base: `5e096ea0d57c09fbf9ac29e0a58106e63b1788a3`. Every `path:line` c
 - A person is "scoped" for an action when `cc.asset_coverage` answers `scoped` (`M/070:90-124`). A person is "whole-domain" with coverage `all`, or with a root collection that includes descendants (default 12, `M/072:46-69`).
 - The "input path" of an item is the OrgUnit path that the confirm recorded. The "current path" is `org_unit_path` in `cc.devices` or `cc.users`.
 
-This addendum refines OU design sections 10.2 (the S2 and S3 rows), 10.3, 10.4, and 15. It closes EC2, EC14, and EC21. Every other section of the OU design stays in force.
+This addendum refines OU design sections 10.2 (the S2 and S3 rows), 10.3, 10.4, and 15. It narrows default E14 for scheduled runs only (SC15). It closes EC2, EC14, and EC21. Every other section of the OU design stays in force.
 
 The result in five lines:
 
