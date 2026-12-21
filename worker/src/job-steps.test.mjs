@@ -4650,6 +4650,158 @@ test('R7: finalization keeps the recorded write outcomes when verification wrote
   }
 });
 
+test('S7/S8: a takeover attempt sends the device write that a lost attempt journaled', async () => {
+  for (const type of ['deviceUpdate', 'deviceStatus']) {
+    const run = await deviceScenario({ type });
+    let lost = true;
+    if (type === 'deviceUpdate') {
+      const send = run.reader.patchDevices;
+      run.reader.patchDevices = async (
+        credential,
+        customer,
+        writes,
+        signal,
+        options,
+      ) => {
+        if (!lost)
+          return await send(credential, customer, writes, signal, options);
+        lost = false;
+        await options?.onSend?.(writes.map((write) => write.deviceId));
+        throw new Error('the worker stopped after the send left');
+      };
+    } else {
+      const send = run.reader.changeDeviceStatus;
+      run.reader.changeDeviceStatus = async (
+        credential,
+        customer,
+        changes,
+        signal,
+        options,
+      ) => {
+        if (!lost)
+          return await send(credential, customer, changes, signal, options);
+        lost = false;
+        const parts = changes.map((change, index) => ({
+          id: `status:${index}`,
+          action: change.action,
+          ...(change.deprovisionReason === undefined
+            ? {}
+            : { deprovisionReason: change.deprovisionReason }),
+          deviceIds: [change.deviceId],
+        }));
+        await options?.onSend?.(parts);
+        throw new Error('the worker stopped after the send left');
+      };
+    }
+    const begun = await beginRun(run);
+    const executionId = begun.executionId;
+    await splitRun(run, executionId);
+    assert.deepEqual(
+      await refusal(batchCall(run, executionId, 'updateApiData', 0, 0)),
+      { statusCode: 503, code: 'job-step-unavailable' },
+    );
+    assert.deepEqual(run.reader.sent, [], 'the lost attempt sent nothing');
+    // The next attempt takes the batch over. It sends the items that only attempt 0 journaled.
+    assert.deepEqual(await batchCall(run, executionId, 'updateApiData', 0, 1), {
+      outcome: 'succeeded',
+      successCount: 2,
+      failureCount: 0,
+    });
+    assert.deepEqual(run.reader.sent, [['dev-1', 'dev-2']]);
+    const journal = [];
+    for (let round = 2; ; round += 1) {
+      const path = batchResultsRoundPath(
+        run.jobId,
+        executionId,
+        'updateApiData',
+        0,
+        round,
+      );
+      if (!(await run.store.exists(path))) break;
+      journal.push(await run.store.readJson(path, 1_000_000));
+    }
+    assert.deepEqual(
+      journal
+        .filter((one) => one.sent !== undefined)
+        .map((one) => one.attempt ?? 0),
+      [0, 1],
+    );
+  }
+});
+
+test('S8: a held device attempt answers after takeover and keeps its late journal answers', async () => {
+  const run = await deviceScenario({ type: 'deviceUpdate' });
+  let reached;
+  const held = new Promise((resolve) => (reached = resolve));
+  let release;
+  const hold = new Promise((resolve) => (release = resolve));
+  const send = run.reader.patchDevices;
+  let first = true;
+  run.reader.patchDevices = async (
+    credential,
+    customer,
+    writes,
+    signal,
+    options,
+  ) => {
+    if (!first)
+      return await send(credential, customer, writes, signal, options);
+    first = false;
+    await options?.onSend?.(writes.map((write) => write.deviceId));
+    reached();
+    await hold;
+    const succeeded = new Map();
+    for (const write of writes) {
+      const page = deviceOf({ deviceId: write.deviceId, ...write.fields });
+      succeeded.set(write.deviceId, [page]);
+      await options?.onResponse?.({
+        id: write.deviceId,
+        request: { id: write.deviceId },
+        attempts: { quota: 0, transient: 0 },
+        status: 200,
+        outcome: { kind: 'success', page },
+      });
+    }
+    return { succeeded, failed: new Map() };
+  };
+  const begun = await beginRun(run);
+  const executionId = begun.executionId;
+  await splitRun(run, executionId);
+  const original = batchCall(run, executionId, 'updateApiData', 0, 0);
+  await held;
+  // The takeover attempt claims the batch and persists the canonical round while attempt 0 holds.
+  assert.deepEqual(await batchCall(run, executionId, 'updateApiData', 0, 1), {
+    outcome: 'succeeded',
+    successCount: 2,
+    failureCount: 0,
+  });
+  release();
+  // The held attempt writes its two late answers into free journal slots, then its round write
+  // meets the canonical file and answers 409.
+  assert.deepEqual(await refusal(original), {
+    statusCode: 409,
+    code: 'job-file-conflict',
+  });
+  const journal = [];
+  for (let round = 2; ; round += 1) {
+    const path = batchResultsRoundPath(
+      run.jobId,
+      executionId,
+      'updateApiData',
+      0,
+      round,
+    );
+    if (!(await run.store.exists(path))) break;
+    journal.push(await run.store.readJson(path, 1_000_000));
+  }
+  assert.equal(journal.filter((one) => one.sent !== undefined).length, 2);
+  assert.equal(
+    journal.filter((one) => one.answer !== undefined).length,
+    4,
+    'the takeover answers and the two late answers of the held attempt',
+  );
+});
+
 test('R7: a cancel keeps the recorded outcomes and cancels only the unsent batch', async () => {
   // The first batch recorded a success and an unknown before the cancel. The second batch never
   // ran, so its item is `cancelled`. The recorded unknown stays unknown, not cancelled.
