@@ -192,9 +192,7 @@ export class UserDetailPage {
     );
   });
   /** The Job history section needs `audit:read` at platform scope (card 16, Build ruling 1). */
-  protected readonly auditReadable = computed(() =>
-    auditReadable(this.auth),
-  );
+  protected readonly auditReadable = computed(() => auditReadable(this.auth));
   /** The saved line of composition 13, with the job ID as a secondary link. */
   protected readonly savedLine = computed(() => {
     const result = this.saved();

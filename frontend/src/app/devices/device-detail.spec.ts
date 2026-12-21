@@ -69,7 +69,9 @@ async function setup(options: {
   sync?: boolean;
 }) {
   const can = vi.fn((action: string) =>
-    action === 'audit:read' ? (options.audit ?? false) : (options.allowed ?? false),
+    action === 'audit:read'
+      ? (options.audit ?? false)
+      : (options.allowed ?? false),
   );
   const store = {
     device: options.nextPending

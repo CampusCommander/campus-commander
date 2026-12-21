@@ -107,7 +107,8 @@
             <td>
               @if (row.entityOutcome; as outcome) {
               <span [class]="'status-chip small tone-' + outcomeTone(outcome)">
-                <span class="dot" aria-hidden="true"></span>{{ outcomeLabel(outcome) }}
+                <span class="dot" aria-hidden="true"></span>{{
+                outcomeLabel(outcome) }}
               </span>
               }
             </td>

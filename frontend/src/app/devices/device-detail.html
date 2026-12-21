@@ -139,8 +139,7 @@
     [entityId]="deviceId()"
     [title]="current.serialNumber || current.deviceId"
   />
-  }
-  } } } @if (device(); as current) {
+  } } } } @if (device(); as current) {
   <app-device-update-sheet
     [open]="sheetOpen()"
     source="device"

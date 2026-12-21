@@ -23,18 +23,24 @@ import type {
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
 import { actionLabel, formatTimestamp } from '../jobs/job-fields';
-import { personName, auditOutcomeLabel, auditOutcomeTone } from './audit-fields';
+import {
+  personName,
+  auditOutcomeLabel,
+  auditOutcomeTone,
+} from './audit-fields';
 import {
   AUDIT_RECORDS_PAGE_SIZE,
   AuditReadError,
   readAuditRecords,
 } from './audit-reader';
-import { ReportReceiptSheet, type ReportReceiptView } from './report-receipt-sheet';
+import {
+  ReportReceiptSheet,
+  type ReportReceiptView,
+} from './report-receipt-sheet';
 import { ReportStart } from './report-start';
 
 /** The one drafted error line of a failed report start (Build ruling 9, open point 5). */
-export const REPORT_START_ERROR =
-  'Could not start the report job. Try again.';
+export const REPORT_START_ERROR = 'Could not start the report job. Try again.';
 
 /**
  * The Job history section of the device and user pages (audit card 16, mockup states 06 to 08).

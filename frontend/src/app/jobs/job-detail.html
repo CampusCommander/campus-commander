@@ -124,9 +124,9 @@
         <p class="meta-items">{{ file.facts }}</p>
         } @if (file.line) {
         <p class="until">
-          <span class="material-symbols-outlined" aria-hidden="true">{{
-            file.sheet ? 'folder' : 'schedule'
-          }}</span>
+          <span class="material-symbols-outlined" aria-hidden="true"
+            >{{ file.sheet ? 'folder' : 'schedule' }}</span
+          >
           {{ file.line }}
         </p>
         }
@@ -144,9 +144,9 @@
         >{{ SHEET_OPEN_LABEL }}</a
       >
       } } @else if (!file.expired) {
-      <a mat-stroked-button [href]="file.href" download>{{
-        file.downloadLabel
-      }}</a>
+      <a mat-stroked-button [href]="file.href" download
+        >{{ file.downloadLabel }}</a
+      >
       } @else {
       <button mat-stroked-button type="button" disabled>
         {{ file.downloadLabel }}

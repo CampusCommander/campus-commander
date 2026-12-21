@@ -3,7 +3,10 @@ import { By } from '@angular/platform-browser';
 import { Router, provideRouter } from '@angular/router';
 import { CdkTrapFocus } from '@angular/cdk/a11y';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { RECEIPT_HEADING, RECEIPT_NEXT_STEP } from '../jobs/job-receipt-messages';
+import {
+  RECEIPT_HEADING,
+  RECEIPT_NEXT_STEP,
+} from '../jobs/job-receipt-messages';
 import {
   ReportReceiptSheet,
   jobCountText,
@@ -79,9 +82,9 @@ describe('ReportReceiptSheet', () => {
     expect(sheet?.classList.contains('no-stepper')).toBe(true);
     expect(sheet?.getAttribute('role')).toBe('dialog');
     expect(sheet?.getAttribute('aria-labelledby')).toBe('report-receipt-title');
-    expect(element.querySelector('#report-receipt-title')?.textContent?.trim()).toBe(
-      'Report job created',
-    );
+    expect(
+      element.querySelector('#report-receipt-title')?.textContent?.trim(),
+    ).toBe('Report job created');
     expect(element.querySelector('.subtitle')?.textContent?.trim()).toBe(
       'Job RPT-001 · Accepted',
     );

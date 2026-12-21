@@ -1,7 +1,4 @@
-import {
-  ComponentFixture,
-  TestBed,
-} from '@angular/core/testing';
+import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 import type {
   AuditRecordJobRow,
@@ -184,7 +181,10 @@ async function flush(fixture: ComponentFixture<EntityJobHistory>) {
   fixture.detectChanges();
 }
 
-async function shows(fixture: ComponentFixture<EntityJobHistory>, text: string) {
+async function shows(
+  fixture: ComponentFixture<EntityJobHistory>,
+  text: string,
+) {
   await vi.waitFor(() => {
     fixture.detectChanges();
     expect(fixture.nativeElement.textContent).toContain(text);
@@ -212,14 +212,19 @@ describe('EntityJobHistory', () => {
     expect(url.searchParams.get('limit')).toBe('50');
     expect(url.searchParams.get('cursor')).toBeNull();
 
-    expect(element.querySelector('h2')?.textContent?.trim()).toBe('Job history');
+    expect(element.querySelector('h2')?.textContent?.trim()).toBe(
+      'Job history',
+    );
     expect(headers()).toEqual(['Job', 'Requested by', 'Outcome', 'When']);
     expect(
       element.querySelector('thead th:nth-child(4)')?.getAttribute('aria-sort'),
     ).toBe('descending');
-    expect(element.querySelector('caption')?.textContent?.replace(/\s+/g, ' ').trim()).toBe(
-      'Jobs that targeted 5CDHZNHYAH, newest first',
-    );
+    expect(
+      element
+        .querySelector('caption')
+        ?.textContent?.replace(/\s+/g, ' ')
+        .trim(),
+    ).toBe('Jobs that targeted 5CDHZNHYAH, newest first');
 
     const link = element.querySelector<HTMLAnchorElement>(
       'a[aria-label="Open details for job UPD-001"]',
@@ -228,9 +233,9 @@ describe('EntityJobHistory', () => {
     expect(element.textContent).toContain('Update device annotations');
     expect(element.textContent).toContain('Reboot devices');
     expect(
-      element.querySelector<HTMLAnchorElement>(
-        '.schedule-line a',
-      )?.getAttribute('href'),
+      element
+        .querySelector<HTMLAnchorElement>('.schedule-line a')
+        ?.getAttribute('href'),
     ).toBe('/jobs/schedules/SCH-003');
     expect(element.textContent).toContain('Schedule SCH-003');
     const rows = cells();
@@ -248,13 +253,12 @@ describe('EntityJobHistory', () => {
       'Rows 1–2 of 2',
     );
     expect(
-      element
-        .querySelector<HTMLButtonElement>('button[aria-label="Previous page"]')
-        ?.disabled,
+      element.querySelector<HTMLButtonElement>(
+        'button[aria-label="Previous page"]',
+      )?.disabled,
     ).toBe(true);
     expect(
-      element
-        .querySelector<HTMLButtonElement>('button[aria-label="Next page"]')
+      element.querySelector<HTMLButtonElement>('button[aria-label="Next page"]')
         ?.disabled,
     ).toBe(true);
   });
@@ -262,7 +266,14 @@ describe('EntityJobHistory', () => {
   it('shows System when a job has no owner', async () => {
     const { fixture, cells } = setup({
       answer: async () =>
-        Response.json(page([jobRow('UPD-001', 'update-device-annotations', { owner: null, entityOutcome: 'succeeded' })])),
+        Response.json(
+          page([
+            jobRow('UPD-001', 'update-device-annotations', {
+              owner: null,
+              entityOutcome: 'succeeded',
+            }),
+          ]),
+        ),
     });
     await shows(fixture, 'UPD-001');
     expect(cells()[0][1]).toBe('System');
@@ -290,7 +301,9 @@ describe('EntityJobHistory', () => {
     expect(element.querySelector('.footer-count')?.textContent?.trim()).toBe(
       'Loading job count',
     );
-    expect(element.querySelector('.footer-rows')?.textContent?.trim()).toBe('—');
+    expect(element.querySelector('.footer-rows')?.textContent?.trim()).toBe(
+      '—',
+    );
     expect(button('Create report')!.disabled).toBe(true);
   });
 
@@ -302,14 +315,19 @@ describe('EntityJobHistory', () => {
     expect(element.querySelector('[role="alert"]')?.textContent?.trim()).toBe(
       'Audit jobs are unavailable.',
     );
-    expect(element.querySelector('.footer-count')?.textContent?.trim()).toBe('—');
-    expect(element.querySelector('.footer-rows')?.textContent?.trim()).toBe('—');
+    expect(element.querySelector('.footer-count')?.textContent?.trim()).toBe(
+      '—',
+    );
+    expect(element.querySelector('.footer-rows')?.textContent?.trim()).toBe(
+      '—',
+    );
     expect(button('Create report')!.disabled).toBe(true);
   });
 
   it('shows the refusal when the read answers 403', async () => {
     const { fixture, element } = setup({
-      answer: async () => Response.json({ reason: 'forbidden' }, { status: 403 }),
+      answer: async () =>
+        Response.json({ reason: 'forbidden' }, { status: 403 }),
     });
     await vi.waitFor(() => {
       fixture.detectChanges();
@@ -320,7 +338,9 @@ describe('EntityJobHistory', () => {
     expect(element.querySelector('[role="alert"]')?.textContent).toContain(
       'Your account does not have permission to view audit jobs.',
     );
-    expect(element.querySelector('.footer-count')?.textContent?.trim()).toBe('—');
+    expect(element.querySelector('.footer-count')?.textContent?.trim()).toBe(
+      '—',
+    );
   });
 
   it('shows the device empty history with no footer and a disabled Create report', async () => {
@@ -348,9 +368,12 @@ describe('EntityJobHistory', () => {
     expect(element.textContent).toContain(
       'This list shows Campus Commander jobs only. Other changes to this user are not listed.',
     );
-    expect(element.querySelector('caption')?.textContent?.replace(/\s+/g, ' ').trim()).toBe(
-      'Jobs that targeted Amara Okafor, newest first',
-    );
+    expect(
+      element
+        .querySelector('caption')
+        ?.textContent?.replace(/\s+/g, ' ')
+        .trim(),
+    ).toBe('Jobs that targeted Amara Okafor, newest first');
   });
 
   it('uses a singular job count for one job', async () => {
@@ -391,9 +414,11 @@ describe('EntityJobHistory', () => {
 
     next.click();
     await shows(fixture, 'REF-099');
-    expect(new URL(readCalls()[1][0], 'http://example.test').searchParams.get('cursor')).toBe(
-      'cursor-2',
-    );
+    expect(
+      new URL(readCalls()[1][0], 'http://example.test').searchParams.get(
+        'cursor',
+      ),
+    ).toBe('cursor-2');
     expect(element.querySelector('.footer-rows')?.textContent?.trim()).toBe(
       'Rows 51–51 of 55',
     );
@@ -403,7 +428,9 @@ describe('EntityJobHistory', () => {
     previous.click();
     await shows(fixture, 'UPD-001');
     expect(
-      new URL(readCalls()[2][0], 'http://example.test').searchParams.get('cursor'),
+      new URL(readCalls()[2][0], 'http://example.test').searchParams.get(
+        'cursor',
+      ),
     ).toBeNull();
     expect(element.querySelector('.footer-rows')?.textContent?.trim()).toBe(
       'Rows 1–2 of 55',
@@ -432,9 +459,12 @@ describe('EntityJobHistory', () => {
 
     second.resolve(Response.json(page([ref099], 1)));
     await shows(fixture, 'REF-099');
-    expect(element.querySelector('caption')?.textContent?.replace(/\s+/g, ' ').trim()).toBe(
-      'Jobs that targeted Device B, newest first',
-    );
+    expect(
+      element
+        .querySelector('caption')
+        ?.textContent?.replace(/\s+/g, ' ')
+        .trim(),
+    ).toBe('Jobs that targeted Device B, newest first');
 
     first.resolve(Response.json(page([upd001], 1)));
     await flush(fixture);
@@ -451,9 +481,12 @@ describe('EntityJobHistory', () => {
     await shows(fixture, 'UPD-001');
     fixture.componentRef.setInput('title', 'New title');
     fixture.detectChanges();
-    expect(element.querySelector('caption')?.textContent?.replace(/\s+/g, ' ').trim()).toBe(
-      'Jobs that targeted New title, newest first',
-    );
+    expect(
+      element
+        .querySelector('caption')
+        ?.textContent?.replace(/\s+/g, ' ')
+        .trim(),
+    ).toBe('Jobs that targeted New title, newest first');
     expect(readCalls()).toHaveLength(1);
   });
 
@@ -528,9 +561,9 @@ describe('EntityJobHistory', () => {
       button('Create report')!.click();
       await vi.waitFor(() => {
         fixture.detectChanges();
-        expect(element.querySelector('[role="alert"]')?.textContent?.trim()).toBe(
-          'Could not start the report job. Try again.',
-        );
+        expect(
+          element.querySelector('[role="alert"]')?.textContent?.trim(),
+        ).toBe('Could not start the report job. Try again.');
       });
       expect(element.querySelector('.bulk-sheet')).toBeNull();
       expect(button('Create report')!.disabled).toBe(false);

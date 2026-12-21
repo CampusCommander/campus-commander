@@ -2486,9 +2486,9 @@ const reportJob = (overrides: Partial<JobDetail> = {}): JobDetail =>
 
 it('offers the report download on the job page of a finished report job', () => {
   const { element } = setup({ job: reportJob() });
-  expect(
-    element.querySelector('#job-file-title')?.textContent?.trim(),
-  ).toBe('File');
+  expect(element.querySelector('#job-file-title')?.textContent?.trim()).toBe(
+    'File',
+  );
   expect(element.textContent).toContain('change-report-RPT-001.json');
   const download = [...element.querySelectorAll('a')].find(
     (candidate) => candidate.textContent?.trim() === 'Download report',

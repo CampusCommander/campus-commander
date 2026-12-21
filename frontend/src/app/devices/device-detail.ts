@@ -58,9 +58,7 @@ export class DeviceDetailPage {
   /** The three actions of Update device (`docs/ui/rules.md:73`). */
   protected readonly canRead = computed(() => this.authorized('devices:read'));
   /** The Job history section needs `audit:read` at platform scope (card 16, Build ruling 1). */
-  protected readonly auditReadable = computed(() =>
-    auditReadable(this.auth),
-  );
+  protected readonly auditReadable = computed(() => auditReadable(this.auth));
   protected readonly canWrite = computed(() =>
     this.authorized('devices:write'),
   );

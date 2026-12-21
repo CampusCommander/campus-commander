@@ -52,7 +52,10 @@ describe('ReportStart', () => {
       Response.json(receipt, { status: 201 }),
     );
     await starter.start(request);
-    await starter.start({ entityType: 'user', entityId: '110000000000000000001' });
+    await starter.start({
+      entityType: 'user',
+      entityId: '110000000000000000001',
+    });
     expect(auth.request).toHaveBeenCalledTimes(2);
     expect(auth.request).toHaveBeenLastCalledWith(AUDIT_REPORTS_PATH, {
       entityType: 'user',
@@ -87,15 +90,13 @@ describe('ReportStart', () => {
 
   it('clears the pending start after a failure', async () => {
     const auth = {
-      request: vi.fn(
-        async () => Response.json({ reason: 'failed' }, { status: 500 }),
+      request: vi.fn(async () =>
+        Response.json({ reason: 'failed' }, { status: 500 }),
       ),
     };
     const starter = new ReportStart(auth);
     await expect(starter.start(request)).rejects.toMatchObject({ status: 500 });
-    auth.request.mockResolvedValueOnce(
-      Response.json(receipt, { status: 201 }),
-    );
+    auth.request.mockResolvedValueOnce(Response.json(receipt, { status: 201 }));
     await expect(starter.start(request)).resolves.toEqual(receipt);
   });
 });
