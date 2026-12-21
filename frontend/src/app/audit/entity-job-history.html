@@ -93,7 +93,8 @@
               </div>
             </td>
             <td>
-              {{ whoName(row.owner) }} @if (row.schedule) {
+              <span class="owner-line">{{ whoName(row.owner) }}</span>
+              @if (row.schedule) {
               <span class="line schedule-line">
                 <span class="material-symbols-outlined" aria-hidden="true"
                   >event_repeat</span

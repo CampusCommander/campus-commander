@@ -35,6 +35,10 @@
   max-height: 480px;
   overflow: auto;
 }
+/* R1: the owner is one line and a scheduled run adds the schedule line beneath it. */
+.owner-line {
+  display: block;
+}
 /* The small outcome chip of the mockup and the job page. */
 .status-chip.small {
   min-height: 24px;
