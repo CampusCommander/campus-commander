@@ -1,6 +1,6 @@
 # Current work
 
-Updated: 2026-12-19. The active workflow is [Audit planning](#active-workflow-audit-planning).
+Updated: 2026-12-21. The active workflow is [OrgUnit-scoped access S2 and S3 (G03)](#active-workflow-orgunit-scoped-access-s2-and-s3-g03).
 The [feature map](feature-map.md) holds the status of every feature area and the v0 scope.
 
 ## Authorized now
@@ -843,7 +843,7 @@ Replaces: the [fan-out design addendum](superpowers/specs/2026-11-29-job-fan-out
 
 Exclusions:
 
-- Audit planning. It starts after the Jobs work ([active workflow](#active-workflow-audit-planning)).
+- Audit planning. It started after the Jobs work. The owner signed it off on 2026-12-21 ([sign-off](workflows/audit.md#owner-sign-off--2026-12-21)).
 - The schedule start flow of user attribute updates. No approved frame draws it (gap G28).
 - Smart sync, the rule-based dynamic lists. The owner placed it after v0 (gap G29).
 
@@ -910,10 +910,11 @@ These follow-ups stay in the backlog:
 - FU-4: the job page of a refused scheduled run names a Google refusal (B-1). No Google call happened.
 - FU-5: Kestra ends the flows of a refused run as FAILED. The run record and the paused schedule stay correct.
 
-## Active workflow: Audit planning
+## Audit records and entity history (signed off 2026-12-21)
 
-Audit planning (G23) is the first v0 area after the job execution redesign. The [feature map](feature-map.md#v0-order) holds the order of the later v0 areas.
-The owner asked for a planning session before any Audit build.
+The [record](workflows/audit.md) and the [technical design](research/audit-technical-design.md) define the area.
+The [feature map](feature-map.md#v0-order) holds the order of the v0 areas.
+Audit planning (G23) was the first v0 area after the job execution redesign. The owner asked for a planning session before any Audit build.
 His Audit statement of 2026-12-10:
 
 <!-- prettier-ignore -->
@@ -940,4 +941,36 @@ His answer to the eng-lead check, 2026-12-19:
 >
 > We will add an archive action for jobs(their files) and entity index to do in the future. So we retain the last 2 years of data hot then if they go past that we lets them know they will have to wait while an async process rebulld the audit history form the archive. Possibly even soft deletes are removed from the main table and moved to an archive table.
 
-The workflow record is [Audit records and entity history](workflows/audit.md). Status: owner-confirmed on 2026-12-19.
+The workflow record is [Audit records and entity history](workflows/audit.md). Status: owner-confirmed on 2026-12-19 and signed off on 2026-12-21.
+
+### Audit records and entity history sign-off — 2026-12-21
+
+On 2026-12-21 the owner signed off the Audit build. The [sign-off section](workflows/audit.md#owner-sign-off--2026-12-21) quotes the three questions, the chosen answers, and the four owner replies verbatim.
+
+Both hold conditions were met. PR #506 merged the cancel fix. PR #507 merged the speed check scripts under `deployment/postgres/perf/audit/`.
+At two years of high volume, about 158,000 Audit records over about 1,040,000 index rows, every filtered page read had p95 under 300 ms in the database, and every API page read was under 500 ms.
+
+The build is PRs #484 to #505, the Audit edge routes (#503), and the built UI/UX review fixes (#505). The qa rehearsal passed steps Q1 to Q12.
+
+These known items stay recorded:
+
+- The screen reader item is NOT VERIFIED. The accessibility tree is attached.
+- The soft-delete class of a job without an execution was proved in SQL only. Its client path is NOT VERIFIED.
+
+These follow-ups stay open:
+
+- Card `t_3b55b5b4` is parked. It moves the Jobs list to the AG Grid server-side row model.
+- The Audit page has no browser page cache.
+
+## Active workflow: OrgUnit-scoped access S2 and S3 (G03)
+
+OrgUnit-scoped access S2 and S3 (G03) is the next v0 area after Audit records and entity history. The [feature map](feature-map.md#v0-order) holds the order of the later v0 areas.
+The [record](workflows/ou-scoped-access.md) defines the workflow and its [slices](workflows/ou-scoped-access.md#slices). The [technical design](research/ou-scoped-access-technical-design.md) holds the contracts.
+S1 was signed off on 2026-12-11 ([S1 sign-off](workflows/ou-scoped-access.md#s1-sign-off--2026-12-11)).
+
+- S2 adds the write scope: preview exclusions, the OU picker, the move rule, import validation, and the per-item check at each batch claim. It starts after the fan-out runner (`fo` section 6.1).
+- S3 adds job visibility and cancel by scope, with Job Read and Job Manage. It starts after S2 and the fan-out job reads (`fo` section 10).
+
+`fo` is the [job fan-out and fan-in design](superpowers/specs/2026-11-29-job-fan-out-fan-in-design.md).
+A design addendum and its card plan come before the first build card of each slice.
+Each slice ends with an owner sign-off.

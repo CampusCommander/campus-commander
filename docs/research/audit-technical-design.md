@@ -1,6 +1,6 @@
 # Audit technical design
 
-Status: engineering design for the owner-confirmed record. No slice is built.
+Status: engineering design for the owner-confirmed record. The slices of [section 11](#11-card-plan) are built in PRs #484 to #505. The owner signed off the build on 2026-12-21 ([sign-off](../workflows/audit.md#owner-sign-off--2026-12-21)).
 
 Source record: [Audit records and entity history](../workflows/audit.md), cited as `docs/workflows/audit.md:N`.
 Job execution design: [job execution technical design](job-execution-technical-design.md), cited as "design section N".
