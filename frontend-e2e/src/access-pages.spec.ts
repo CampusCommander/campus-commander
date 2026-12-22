@@ -299,9 +299,16 @@ const health = () => ({
   ),
 });
 
+interface RunningJob {
+  displayId: string;
+  entity: 'device' | 'user';
+  skippedCount: number;
+}
+
 interface MockOptions {
   emptyRoles?: boolean;
   theme?: 'light' | 'dark';
+  runningJobs?: RunningJob[];
 }
 
 async function signIn(page: Page, options: MockOptions = {}) {
@@ -412,7 +419,7 @@ async function signIn(page: Page, options: MockOptions = {}) {
             permissions: body.permissions,
           },
           affectedPrincipals: 0,
-          runningJobs: [],
+          runningJobs: options.runningJobs ?? [],
         },
       });
     }
@@ -453,7 +460,7 @@ async function signIn(page: Page, options: MockOptions = {}) {
             permissions: body.permissions,
           },
           affectedPrincipals: 1,
-          runningJobs: [],
+          runningJobs: options.runningJobs ?? [],
         },
       });
     }
@@ -602,6 +609,169 @@ async function openBuildingTechnician(page: Page) {
   );
 }
 
+const SAVED_TITLE = 'Building Technician saved · 1 access assignment uses it';
+const SESSION_SENTENCE =
+  'Signed-in people keep their session. Their next request uses the new permissions.';
+const ONE_JOB: RunningJob[] = [
+  { displayId: 'UPD-041', entity: 'device', skippedCount: 48 },
+];
+const THREE_JOBS: RunningJob[] = [
+  { displayId: 'UPD-041', entity: 'device', skippedCount: 48 },
+  { displayId: 'UAT-012', entity: 'user', skippedCount: 48 },
+  { displayId: 'UPD-042', entity: 'device', skippedCount: 1 },
+];
+const THREE_JOB_LINES = [
+  'Job UPD-041 skips its 48 remaining devices.',
+  'Job UAT-012 skips its 48 remaining users.',
+  'Job UPD-042 skips its 1 remaining device.',
+];
+
+async function saveBuildingTechnician(page: Page): Promise<void> {
+  await openBuildingTechnician(page);
+  await dialog(page).getByRole('checkbox', { name: 'Device Write' }).click();
+  await dialog(page).getByRole('button', { name: 'Save role' }).click();
+  await expect(dialog(page)).toHaveCount(0);
+  await expect(page.locator('.saved-note')).toBeVisible();
+}
+
+async function expectNoteLines(page: Page, jobLines: string[]): Promise<void> {
+  const note = page.locator('.saved-note');
+  await expect(note).toHaveAttribute('role', 'status');
+  await expect(note).toHaveAttribute('aria-labelledby', 'saved-note-title');
+  await expect(note.locator('#saved-note-title')).toHaveCount(1);
+  await expect(note.locator('.saved-head span').last()).toHaveText(SAVED_TITLE);
+  await expect(note.locator('p')).toHaveText([SESSION_SENTENCE, ...jobLines]);
+}
+
+interface Box {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+interface NoteGeometry {
+  note: Box;
+  tableTop: number;
+  icon: Box;
+  title: Box;
+  head: Box;
+  lines: { box: Box; text: Box }[];
+}
+
+async function noteGeometry(page: Page): Promise<NoteGeometry> {
+  return page.evaluate(() => {
+    const bounds = (box: DOMRect): Box => ({
+      left: box.left,
+      right: box.right,
+      top: box.top,
+      bottom: box.bottom,
+    });
+    const noteElement = document.querySelector<HTMLElement>('.saved-note');
+    if (!noteElement) throw new Error('No saved note');
+    const textBounds = (element: Element): Box => {
+      const range = document.createRange();
+      const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+      let node = walker.nextNode();
+      while (node && !(node.textContent ?? '').trim()) node = walker.nextNode();
+      if (!node) throw new Error('No text node');
+      range.selectNodeContents(node);
+      return bounds(range.getBoundingClientRect());
+    };
+    const title = noteElement.querySelector('.saved-head span:last-child');
+    const icon = noteElement.querySelector(
+      '.saved-head .material-symbols-outlined',
+    );
+    const head = noteElement.querySelector('.saved-head');
+    const table = document.querySelector('.list-region');
+    if (!title || !icon || !head || !table)
+      throw new Error('The saved note or the table is missing');
+    return {
+      note: bounds(noteElement.getBoundingClientRect()),
+      tableTop: table.getBoundingClientRect().top,
+      icon: bounds(icon.getBoundingClientRect()),
+      title: textBounds(title),
+      head: bounds(head.getBoundingClientRect()),
+      lines: [...noteElement.querySelectorAll('p')].map((paragraph) => ({
+        box: bounds(paragraph.getBoundingClientRect()),
+        text: textBounds(paragraph),
+      })),
+    };
+  });
+}
+
+function expectNoteGeometry(geometry: NoteGeometry, label: string): void {
+  const near = (actual: number, expected: number, name: string) =>
+    expect(Math.abs(actual - expected), `${label} ${name}`).toBeLessThanOrEqual(
+      1,
+    );
+  // The title, the session sentence, and each job line start at the same x position.
+  for (const [index, line] of geometry.lines.entries()) {
+    near(line.text.left, geometry.title.left, `line ${index} x`);
+  }
+  // The icon does not touch the title.
+  expect(
+    geometry.title.left - geometry.icon.right,
+    `${label} icon gap`,
+  ).toBeGreaterThanOrEqual(4);
+  // No two lines overlap.
+  let previousBottom = geometry.head.bottom;
+  for (const [index, line] of geometry.lines.entries()) {
+    expect(line.box.top, `${label} box ${index} top`).toBeGreaterThanOrEqual(
+      previousBottom - 0.5,
+    );
+    previousBottom = line.box.bottom;
+  }
+  let previousTextBottom = geometry.title.bottom;
+  for (const [index, line] of geometry.lines.entries()) {
+    expect(line.text.top, `${label} text ${index} top`).toBeGreaterThanOrEqual(
+      previousTextBottom - 0.5,
+    );
+    previousTextBottom = line.text.bottom;
+  }
+  // The gap between the note and the table is 12 px.
+  near(geometry.tableTop - geometry.note.bottom, 12, 'table gap');
+}
+
+async function noteContrast(
+  page: Page,
+): Promise<{ icon: number; texts: number[] }> {
+  return page.evaluate(() => {
+    const luminance = (color: string): number => {
+      const channels = color.match(/^rgb\((\d+), (\d+), (\d+)\)$/);
+      if (!channels) throw new Error(`Measure opaque RGB colors: ${color}`);
+      return channels.slice(1).reduce((sum, channel, index) => {
+        const value = Number(channel) / 255;
+        const linear =
+          value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+        return sum + linear * [0.2126, 0.7152, 0.0722][index];
+      }, 0);
+    };
+    const contrast = (foreground: string, background: string): number => {
+      const first = luminance(foreground);
+      const second = luminance(background);
+      return (
+        (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05)
+      );
+    };
+    const note = document.querySelector<HTMLElement>('.saved-note');
+    if (!note) throw new Error('No saved note');
+    const surface = getComputedStyle(note).backgroundColor;
+    const icon = note.querySelector('.saved-head .material-symbols-outlined');
+    const texts = [
+      note.querySelector('.saved-head span:last-child'),
+      ...note.querySelectorAll('p'),
+    ];
+    if (!icon) throw new Error('No icon');
+    return {
+      icon: contrast(getComputedStyle(icon).color, surface),
+      texts: texts.map((element) =>
+        element ? contrast(getComputedStyle(element).color, surface) : 0,
+      ),
+    };
+  });
+}
+
 test('B2 state 01: the roles list', async ({ page }) => {
   await openRoles(page);
   const table = page.getByRole('table', { name: 'Roles', exact: true });
@@ -675,19 +845,74 @@ test('B2 state 06: the assignment editor', async ({ page }) => {
   await shot(page, '06-assignment-editor');
 });
 
-test('B2 state 10: the saved note', async ({ page }) => {
-  await openRoles(page);
-  await openBuildingTechnician(page);
-  await dialog(page).getByRole('checkbox', { name: 'Device Write' }).click();
-  await dialog(page).getByRole('button', { name: 'Save role' }).click();
-  await expect(dialog(page)).toHaveCount(0);
-  await expect(page.locator('.saved-note')).toContainText(
-    'Building Technician saved · 1 access assignment uses it',
-  );
-  await expect(page.locator('.saved-note')).toContainText(
-    'Signed-in people keep their session. Their next request uses the new permissions.',
-  );
+test('S2-F3 state 10: the saved note shows the session sentence and the running job line', async ({
+  page,
+}) => {
+  await openRoles(page, { runningJobs: ONE_JOB });
+  const opener = page.getByRole('button', {
+    name: 'Open role Building Technician',
+  });
+  await saveBuildingTechnician(page);
+  await expectNoteLines(page, ['Job UPD-041 skips its 48 remaining devices.']);
+  await expect(opener).toBeFocused();
+  expectNoteGeometry(await noteGeometry(page), 'light one entry');
   await shot(page, '10-access-saved');
+});
+
+test('S2-F3 state 10 dark: the saved note stays readable and aligned', async ({
+  page,
+}) => {
+  await openRoles(page, { theme: 'dark', runningJobs: ONE_JOB });
+  await saveBuildingTechnician(page);
+  await expectNoteLines(page, ['Job UPD-041 skips its 48 remaining devices.']);
+  const contrast = await noteContrast(page);
+  expect(contrast.icon, 'icon contrast').toBeGreaterThanOrEqual(3);
+  for (const [index, ratio] of contrast.texts.entries()) {
+    expect(ratio, `text ${index} contrast`).toBeGreaterThanOrEqual(4.5);
+  }
+  expectNoteGeometry(await noteGeometry(page), 'dark one entry');
+  await shot(page, '10-access-saved-dark');
+});
+
+test('S2-F3: three entries keep the note alignment in light theme', async ({
+  page,
+}) => {
+  await openRoles(page, { runningJobs: THREE_JOBS });
+  await saveBuildingTechnician(page);
+  await expectNoteLines(page, THREE_JOB_LINES);
+  expectNoteGeometry(await noteGeometry(page), 'light three entries');
+});
+
+test('S2-F3: three entries keep the note alignment in dark theme', async ({
+  page,
+}) => {
+  await openRoles(page, { theme: 'dark', runningJobs: THREE_JOBS });
+  await saveBuildingTechnician(page);
+  await expectNoteLines(page, THREE_JOB_LINES);
+  expectNoteGeometry(await noteGeometry(page), 'dark three entries');
+});
+
+test('S2-F3: at 1024 px every line stays inside the note', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 768 });
+  await openRoles(page, { runningJobs: THREE_JOBS });
+  await saveBuildingTechnician(page);
+  await expectNoteLines(page, THREE_JOB_LINES);
+  const geometry = await noteGeometry(page);
+  for (const [index, line] of geometry.lines.entries()) {
+    expect(line.text.left, `line ${index} text left`).toBeGreaterThanOrEqual(
+      geometry.note.left,
+    );
+    expect(line.text.right, `line ${index} text right`).toBeLessThanOrEqual(
+      geometry.note.right,
+    );
+    expect(line.box.left, `line ${index} box left`).toBeGreaterThanOrEqual(
+      geometry.note.left,
+    );
+    expect(line.box.right, `line ${index} box right`).toBeLessThanOrEqual(
+      geometry.note.right,
+    );
+  }
+  expectNoteGeometry(geometry, '1024');
 });
 
 test('B2 state 12: the roles empty state', async ({ page }) => {
