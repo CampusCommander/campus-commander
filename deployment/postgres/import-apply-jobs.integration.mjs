@@ -1633,6 +1633,85 @@ export async function qualifyImportApplyJobs({
     },
   );
 
+  await check(
+    'S2B6 a missing action refuses import plans before waiting on the plan row',
+    async () => {
+      const planActor = await principal(
+        'plan-scope@example.org',
+        importActions,
+      );
+      const imp = await importJob(planActor);
+      const planId = imp.executionId;
+      await admin(
+        "INSERT INTO cc.import_plans(job_id,revision,state,changed_by,changed_at) VALUES($1,2,'cancelled',$2,clock_timestamp())",
+        [imp.jobId, planActor.id],
+      );
+      await admin(
+        "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='devices:bulk-actions'",
+        [planActor.id],
+      );
+      const holder = await connect('cc-migrator', 'cc-app');
+      const waiter = await connect('cc-app', 'cc-app');
+      try {
+        await holder.query('BEGIN');
+        await holder.query(
+          'SELECT 1 FROM cc.import_plans WHERE job_id=$1 FOR UPDATE',
+          [imp.jobId],
+        );
+        const refused = async (text, values) => {
+          await waiter.query('BEGIN');
+          try {
+            await waiter.query("SET LOCAL lock_timeout='500ms'");
+            const result = await waiter.query(text, values);
+            return result.rows[0].result;
+          } finally {
+            await waiter.query('ROLLBACK');
+          }
+        };
+        const lockAnswer = await refused(
+          'SELECT cc.lock_import_plan($1::uuid,$2::integer,$3::text,$4::uuid,$5::uuid,$6::integer,$7::text[]) AS result',
+          [planActor.id, planActor.version, customer, imp.jobId, planId, 1, []],
+        );
+        assert.deepEqual(
+          lockAnswer,
+          { outcome: 'forbidden' },
+          JSON.stringify(lockAnswer),
+        );
+        const executeAnswer = await refused(
+          'SELECT cc.execute_import_plan($1::uuid,$2::integer,$3::text,$4::uuid,$5::uuid,$6::integer,$7::text[],$8::uuid) AS result',
+          [
+            planActor.id,
+            planActor.version,
+            customer,
+            imp.jobId,
+            planId,
+            1,
+            [],
+            randomUUID(),
+          ],
+        );
+        assert.deepEqual(
+          executeAnswer,
+          { outcome: 'forbidden' },
+          JSON.stringify(executeAnswer),
+        );
+        const cancelAnswer = await refused(
+          'SELECT cc.cancel_import_plan($1::uuid,$2::integer,$3::text,$4::uuid,$5::uuid,$6::integer) AS result',
+          [planActor.id, planActor.version, customer, imp.jobId, planId, 1],
+        );
+        assert.deepEqual(
+          cancelAnswer,
+          { outcome: 'forbidden' },
+          JSON.stringify(cancelAnswer),
+        );
+      } finally {
+        await holder.query('ROLLBACK').catch(() => undefined);
+        await close(holder);
+        await close(waiter);
+      }
+    },
+  );
+
   await clearJobs(admin, 'job_id=ANY($1::uuid[])', [jobs]).catch(
     () => undefined,
   );
