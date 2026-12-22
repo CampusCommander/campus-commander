@@ -412,6 +412,7 @@ async function signIn(page: Page, options: MockOptions = {}) {
             permissions: body.permissions,
           },
           affectedPrincipals: 0,
+          runningJobs: [],
         },
       });
     }
@@ -452,6 +453,7 @@ async function signIn(page: Page, options: MockOptions = {}) {
             permissions: body.permissions,
           },
           affectedPrincipals: 1,
+          runningJobs: [],
         },
       });
     }
