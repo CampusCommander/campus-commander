@@ -1512,13 +1512,18 @@ export async function qualifyAccessRoutes({
     const state10CollectionId = await collectionOf('S2B8 collection', [
       entry(A.orgUnitId, true),
     ]);
+    const secondRoleId = await roleOf('S2B8 second role', BASE_ACTIONS);
     const tech = await principal('S2B8 tech');
     await grant(tech, 'platform-users:manage');
     await assignmentOf(tech, state10RoleId, state10CollectionId);
+    const techSecondAssignment = await assignmentOf(
+      tech,
+      secondRoleId,
+      state10CollectionId,
+    );
     await recompute([tech]);
 
     const other = await principal('S2B8 other');
-    const secondRoleId = await roleOf('S2B8 second role', BASE_ACTIONS);
     await assignmentOf(other, secondRoleId, state10CollectionId);
     await recompute([other]);
 
@@ -1737,8 +1742,12 @@ export async function qualifyAccessRoutes({
     );
 
     await check(
-      'S2-B8 state 10: a kept role answers no job and removing Device Write answers 48',
+      'S2-B8 state 10: a kept role and a second role keep the job out of the list',
       async () => {
+        assert.deepEqual(
+          [...(await service.role(secondRoleId)).permissions].sort(),
+          [...BASE_ACTIONS].sort(),
+        );
         const before = await service.role(state10RoleId);
         const kept = await service.saveRole(
           await sessionOf(admin),
@@ -1752,11 +1761,57 @@ export async function qualifyAccessRoutes({
         );
         assert.deepEqual(kept.runningJobs, []);
 
-        const removed = await service.saveRole(
+        // The same person holds the second role with the same actions on the same collection.
+        const compensated = await service.saveRole(
           await sessionOf(tech),
           state10RoleId,
           {
             expectedRevision: kept.role.revision,
+            name: 'S2B8 role',
+            permissions: BASE_ACTIONS.filter(
+              (action) => action !== 'devices:write',
+            ),
+          },
+          correlation(),
+        );
+        assert.deepEqual(compensated.runningJobs, []);
+        assert.equal(compensated.role.revision, kept.role.revision + 1);
+      },
+    );
+
+    await check(
+      'S2-B8 state 10: removing the compensating assignment answers 48',
+      async () => {
+        const compensated = await service.role(state10RoleId);
+        await service.deleteAssignment(
+          await sessionOf(admin),
+          techSecondAssignment,
+          correlation(),
+        );
+        await recompute([tech]);
+        const me = await service.me(await sessionOf(tech));
+        assert.equal(
+          me.assetCoverage.some((entry) => entry.action === 'devices:write'),
+          false,
+        );
+
+        const restored = await service.saveRole(
+          await sessionOf(admin),
+          state10RoleId,
+          {
+            expectedRevision: compensated.revision,
+            name: 'S2B8 role',
+            permissions: BASE_ACTIONS,
+          },
+          correlation(),
+        );
+        assert.deepEqual(restored.runningJobs, []);
+
+        const removed = await service.saveRole(
+          await sessionOf(tech),
+          state10RoleId,
+          {
+            expectedRevision: restored.role.revision,
             name: 'S2B8 role',
             permissions: BASE_ACTIONS.filter(
               (action) => action !== 'devices:write',
