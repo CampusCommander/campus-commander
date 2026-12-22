@@ -5080,6 +5080,124 @@ it('shows scope-changed at the confirm and prepares a new preview from the draft
   ).toBeGreaterThan(previewsBefore);
 });
 
+it('returns to Edit with the destination named when a selection Prepare new preview answers destination-outside-scope (S2-F1)', async () => {
+  let orgReads = 0;
+  let previewPosts = 0;
+  let targetReads = 0;
+  const { element, draft, save, settle, button } = await setup({
+    request: (path) => {
+      if (path === '/api/devices/updates/org-units') {
+        orgReads++;
+        return Response.json(orgUnitTree);
+      }
+      if (path === '/api/devices/updates/previews') {
+        previewPosts++;
+        return previewPosts === 1
+          ? Response.json(preview, { status: 201 })
+          : Response.json(
+              {
+                reason: 'destination-outside-scope',
+                orgUnitPath: '/Jones Middle',
+              },
+              { status: 400 },
+            );
+      }
+      if (path.includes('/targets')) {
+        targetReads++;
+        return targetReads === 1
+          ? Response.json({ reason: 'scope-changed' }, { status: 409 })
+          : Response.json({ targets, nextCursor: null });
+      }
+      return Response.json({}, { status: 404 });
+    },
+  });
+  draft.setOrgUnit({ orgUnitId: 'ou-jones', path: '/Jones Middle' });
+  await settle();
+  await save();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Your access changed',
+  );
+  expect(button('Prepare new preview')).toBeDefined();
+  expect(orgReads).toBe(1);
+  button('Prepare new preview')?.click();
+  await settle();
+  expect(element.querySelector('li.step.is-active')?.textContent).toContain(
+    'Edit',
+  );
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Update 6 devices',
+  );
+  expect(element.querySelector('[role="alert"]')?.textContent?.trim()).toBe(
+    'You cannot move devices to /Jones Middle. Choose an organization unit in your access.',
+  );
+  expect(draft.changes()).toContainEqual({
+    field: 'orgUnitPath',
+    mode: 'move',
+    value: '/Jones Middle',
+  });
+  expect(button('Save and preview')).toBeDefined();
+  expect(orgReads).toBe(2);
+  expect(previewPosts).toBe(2);
+});
+
+it('returns to Edit with the destination named when a one-device Prepare new preview answers destination-outside-scope (S2-F1)', async () => {
+  let orgReads = 0;
+  let previewPosts = 0;
+  let targetReads = 0;
+  const { element, single, save, settle, button } = await setup({
+    source: 'device',
+    device: deviceDetail(),
+    request: (path) => {
+      if (path === '/api/devices/updates/org-units') {
+        orgReads++;
+        return Response.json(orgUnitTree);
+      }
+      if (path === '/api/devices/updates/edit-previews') {
+        previewPosts++;
+        return previewPosts === 1
+          ? Response.json(devicePreview, { status: 201 })
+          : Response.json(
+              {
+                reason: 'destination-outside-scope',
+                orgUnitPath: '/Jones Middle',
+              },
+              { status: 400 },
+            );
+      }
+      if (path.includes('/targets')) {
+        targetReads++;
+        return targetReads === 1
+          ? Response.json({ reason: 'scope-changed' }, { status: 409 })
+          : Response.json({ targets: deviceTargets, nextCursor: null });
+      }
+      return Response.json({}, { status: 404 });
+    },
+  });
+  single.setOrgUnit({ orgUnitId: 'ou-jones', path: '/Jones Middle' });
+  await settle();
+  await save();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Your access changed',
+  );
+  expect(button('Prepare new preview')).toBeDefined();
+  expect(orgReads).toBe(1);
+  button('Prepare new preview')?.click();
+  await settle();
+  expect(element.querySelector('li.step.is-active')?.textContent).toContain(
+    'Edit',
+  );
+  expect(element.querySelector('[role="alert"]')?.textContent?.trim()).toBe(
+    'You cannot move devices to /Jones Middle. Choose an organization unit in your access.',
+  );
+  expect(single.modeOf('orgUnitPath')).toBe('move');
+  expect(single.valueOf('orgUnitPath')).toBe('/Jones Middle');
+  expect(button('Save and preview')).toBeDefined();
+  expect(orgReads).toBe(2);
+  expect(previewPosts).toBe(2);
+});
+
 it('keeps Choose disabled when the picker opens on a non-writable unit and enables it for a writable one (S2-F1)', async () => {
   const tree = {
     ...orgUnitTree,

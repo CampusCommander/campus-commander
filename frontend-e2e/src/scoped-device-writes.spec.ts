@@ -409,7 +409,7 @@ async function world(page: Page, options: World) {
       counts.updatePreviews++;
       updatePreviewPosts++;
       if (options.mode === 'picker-answers') {
-        if (updatePreviewPosts === 1) {
+        if (updatePreviewPosts !== 2) {
           const body = request.postDataJSON() as {
             changes?: { field: string; value?: string }[];
           };
@@ -726,6 +726,23 @@ test.describe('the device screens of a scoped person', () => {
     await expect(
       sheet.getByRole('button', { name: 'Prepare new preview' }),
     ).toBeVisible();
+
+    // Prepare new preview answers 400 destination-outside-scope again: the sheet keeps
+    // the draft on Edit and names the destination, as the first Save and preview did.
+    const readsBeforeRetry = counts.orgUnitReads;
+    await sheet.getByRole('button', { name: 'Prepare new preview' }).click();
+    await expect(sheet.getByRole('alert')).toHaveText(
+      'You cannot move devices to /Schools/Smith/Students. Choose an organization unit in your access.',
+    );
+    await expect(
+      sheet
+        .locator('.field-block[data-field="orgUnitPath"]')
+        .getByLabel('Destination'),
+    ).toHaveValue('/Schools/Smith/Students');
+    await expect(
+      sheet.getByRole('button', { name: 'Save and preview', exact: true }),
+    ).toBeVisible();
+    expect(counts.orgUnitReads).toBeGreaterThan(readsBeforeRetry);
   });
 
   test('shows scope-changed from the first preview answer with text 2 (S2-F1)', async ({
@@ -812,7 +829,13 @@ test.describe('the device screens of a scoped person', () => {
       process.env['SCOPED_WRITES_SHOTS'] ??
       path.join(process.cwd(), 'dist', 'scoped-writes-shots');
     mkdirSync(shotsDir, { recursive: true });
-    const states = ['review', 'picker', 'scope', 'destination'] as const;
+    const states = [
+      'review',
+      'picker',
+      'scope',
+      'destination',
+      'recovered',
+    ] as const;
     const themes = ['light', 'dark'] as const;
     const viewports = [
       { width: 1440, height: 900 },
@@ -875,6 +898,53 @@ test.describe('the device screens of a scoped person', () => {
             await expect(
               sheet.getByRole('heading', { name: 'Your access changed' }),
             ).toBeVisible();
+          } else if (state === 'recovered') {
+            // scope-changed, then Prepare new preview answers destination-outside-scope:
+            // the sheet returns to Edit with the draft and text 3 named in the alert.
+            await world(page, { mode: 'picker-answers', theme });
+            await openDevices(page);
+            const sheet = await openUpdateSheet(page);
+            await sheet
+              .locator('.field-block[data-field="orgUnitPath"]')
+              .getByRole('combobox')
+              .click();
+            await page
+              .getByRole('option', {
+                name: 'Move to an organization unit',
+                exact: true,
+              })
+              .click();
+            await expect(page.locator('.mat-mdc-select-panel')).toBeHidden();
+            const dialog = picker(page);
+            await expect(dialog).toBeVisible();
+            const expand = dialog.getByRole('button', {
+              name: 'Expand Smith',
+              exact: true,
+            });
+            if ((await expand.count()) > 0) await expand.click();
+            await dialog
+              .getByRole('treeitem', { name: 'Students', exact: true })
+              .click();
+            await dialog
+              .getByRole('button', { name: 'Choose', exact: true })
+              .click();
+            await expect(dialog).toBeHidden();
+            await sheet
+              .getByRole('button', { name: 'Save and preview' })
+              .click();
+            await expect(sheet.getByRole('alert')).toBeVisible();
+            await sheet
+              .getByRole('button', { name: 'Save and preview' })
+              .click();
+            await expect(
+              sheet.getByRole('heading', { name: 'Your access changed' }),
+            ).toBeVisible();
+            await sheet
+              .getByRole('button', { name: 'Prepare new preview' })
+              .click();
+            await expect(sheet.getByRole('alert')).toHaveText(
+              'You cannot move devices to /Schools/Smith/Students. Choose an organization unit in your access.',
+            );
           } else {
             await world(page, { mode: 'grid-destination', theme });
             await openDevices(page);
