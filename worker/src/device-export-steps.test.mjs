@@ -1174,13 +1174,17 @@ test('OU access: a scheduled export of a scoped creator writes a file without th
   };
   const deviceRows = [
     deviceRow('device-1'),
-    deviceRow('device-2', { serial_number: 'serial-device-2' }),
+    deviceRow('device-2', {
+      serial_number: 'serial-outside-2',
+      org_unit_path: '/Schools/Outside',
+    }),
   ];
   const db = exportFrameDatabase(jobRow, deviceRows, {
     screen: (items) =>
       items.map((item) => ({
         itemId: item.id,
-        currentPath: '/Schools/North',
+        currentPath:
+          item.id === 'device-2' ? '/Schools/Outside' : '/Schools/North',
         outside: item.id === 'device-2',
       })),
   });
@@ -1266,5 +1270,9 @@ test('OU access: a scheduled export of a scoped creator writes a file without th
     chunks.push(chunk);
   const text = Buffer.concat(chunks).toString('utf8');
   assert.match(text, /device-1/);
+  assert.match(text, /serial-device-1/);
+  assert.match(text, /\/Schools\/North/);
   assert.doesNotMatch(text, /device-2/);
+  assert.doesNotMatch(text, /serial-outside-2/);
+  assert.doesNotMatch(text, /\/Schools\/Outside/);
 });
