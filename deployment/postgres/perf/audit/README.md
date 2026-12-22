@@ -1,13 +1,28 @@
-# Audit read performance check
+# Audit and Jobs read performance checks
 
-This folder seeds two years at the HIGH volume of `docs/research/audit-technical-design.md` section 9 and measures `cc.read_audit_records`.
+This folder seeds two years at the HIGH volume of `docs/research/audit-technical-design.md` section 9. It adds the OrgUnits, people, and job paths of `docs/research/ou-scoped-access-s2-s3-technical-design.md` section 3.16. It measures `cc.read_audit_records` and the Jobs reads.
 
 ## Files
 
-- `seed.sql` seeds one customer with 7,000 devices, 30,000 users, 20 job owners, 1 auditor, 7,840 jobs and executions, 1,040,000 `cc.entity_job_index` rows, and 150,000 `cc.security_events` rows. It uses plain INSERT only and leaves every append-only trigger enabled.
+- `seed.sql` seeds one customer with 7,000 devices, 30,000 users, 20 job owners, 1 auditor, 7,840 jobs and executions, 1,040,000 `cc.entity_job_index` rows, and 150,000 `cc.security_events` rows. It adds 38 OrgUnits, three people, target paths on 7,800 jobs, and 250 `cc.job_detail_items` rows on one inside job. It uses plain INSERT only and leaves every append-only trigger enabled.
 - `seed.mjs` runs `seed.sql` as the migration role and asserts the counts.
 - `measure.mjs` times `cc.read_audit_records` as the application role on page 1 and page 20, or page 10 for history reads.
+- `measure-jobs.mjs` times the Jobs list page 1 and page 20, the Jobs count, one job read, its item page, and the OU picker as the application role. Each read runs under the rule of today and under the S3 candidate rule.
 - `measure-api.mjs` signs in to an `api-e2e` review stack with Chromium and times five cases through `GET /api/audit/records`. Before the cases, it runs an immediate-body and a 650 ms delayed-body control through the same timer and fails if the timer stops before the JSON body decodes.
+
+## Scoped people and the job paths
+
+The seed hierarchy has 38 OrgUnits: the root `/`, `/Schools`, 12 schools, and `Students` and `Staff` under each school. Device index i lies in School 1 to 12 by a block of 584 devices. User index i lies in School 1 to 12 by a block of 2,500 users.
+
+The seed adds three principals with issuer `https://perf.example.org`:
+
+- `scoped`: Job Read and the device and user actions over School 1 and School 7. The collection holds both schools with descendants. The seed writes the 72 `cc.access_scope_paths` rows for its 12 actions and 6 paths.
+- `root`: Job Read, Device Read, and User Read over a root collection that includes descendants. The seed writes the 114 `cc.access_scope_paths` rows for its 3 actions and 38 paths.
+- `domain`: the built-in Asset Super Admin assignment with a null collection. Its `cc.asset_coverage` for `jobs:read` is `all`.
+
+`target_org_unit_paths` follows the "S3 source" column of section 3.8. Device update, device status, device command, and import apply jobs hold the distinct paths of their target devices. User attribute value jobs hold the distinct paths of their target users. User schema change jobs keep NULL. Of the 7,840 jobs, 1,086 lie fully inside the scoped collection, 2,990 lie partly inside it, and 3,724 lie outside it. The other 40 jobs have a NULL path list. The totals of `cc.entity_job_index` (1,040,000) and `cc.security_events` (150,000) do not change.
+
+One `deviceUpdate` job whose paths all lie inside the scoped collection holds 250 `cc.job_detail_items` rows. `measure-jobs.mjs` reads that job for the job read and the item page.
 
 ## Run
 
@@ -29,7 +44,20 @@ node deployment/postgres/perf/audit/measure.mjs --out results.json
 
 Each page warms for 3 calls and takes 20 samples. p50 is the median, p95 is the nearest-rank 19th sample, and max is the largest sample. Page 1 passes at p95 at most 300 ms. Page 20, and page 10, passes at p95 at most 300 ms and at most twice the page-1 p95. A filter with fewer than 951 matching rows has no page 20, and the result records that page as unavailable with its matching count.
 
-To measure through the API, start the mock review stack, seed its database through the container, then time the same five cases in Chromium:
+The Jobs measure needs TEMP on the disposable database for its two temporary candidate functions. Grant it as the migration role before the measure. The functions live in `pg_temp` of the measure session and vanish on disconnect.
+
+```sh
+psql "$AUDIT_PERF_MIGRATOR_URL" -c 'GRANT TEMP ON DATABASE "cc-app" TO "cc-app"'
+AUDIT_PERF_APP_URL='postgresql://cc-app@127.0.0.1:<port>/cc-app' node deployment/postgres/perf/audit/measure-jobs.mjs --out job-results.json
+```
+
+Each read in `measure-jobs.mjs` warms for 3 calls, takes 20 samples, and passes at p95 under 1,000 ms. The script copies the SQL of `api/src/app/jobs/jobs.ts` for the Jobs count and list (`1458-1528`, `1537-1544`, `1546-1561`, and `EXECUTION_JOIN_SQL` at `560-570`) and the job header (`1805-1815`), the SQL of `api/src/app/jobs/job-execution-item-reads.ts:112-128` for the item page, and the SQL of `api/src/app/jobs/directory-sync.ts:198-211` for the OU picker.
+
+The rule of today is `cc.job_visible(p_actor,p_version,p_customer,p_requested_by)`. The S3 candidate rule resolves `pg_temp.job_viewer` once for each statement and calls `pg_temp.job_in_view` for each row. `job_viewer` resolves the enabled principal, whole-domain coverage, the platform Audit admission, and the assignments whose roles grant a requested job action. `job_in_view` checks one assignment against every path with the primary key of `cc.access_scope_paths`. An empty or NULL path list passes only the requester, whole-domain, and Audit cases. Two assignments that cover the paths only together do not count.
+
+The rule of today shows no job for the three people, so page 20 of its list has no cursor. The script takes the page-20 cursor from page 19 of the S3 candidate list of the same person. It times the page-20 statement of both rules with that cursor. The `rows` field of the count read is the matching total. For the list, job, item, and OU picker reads it is the number of SQL rows returned. The OU picker returns one row with 38 units.
+
+To measure through the API, start the mock review stack, seed its database through the container, then time the same five audit cases in Chromium:
 
 ```sh
 npm exec -- nx run api-e2e:client-review-mock --skip-nx-cache
