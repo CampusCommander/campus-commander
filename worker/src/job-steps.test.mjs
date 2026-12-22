@@ -135,11 +135,18 @@ function fakeDatabase(rows) {
   let writes = 0;
   let inTransaction = false;
   // One lost summary write, to replay the cancel answer of a single step (review R5).
+  const screenCalls = [];
   let failNextFinish = false;
   let beginRefusal = false;
   let claimHandler = () => ({ run: true });
   let claimCode = null;
   let expireResult = 0;
+  let screenHandler = (items) =>
+    items.map((item) => ({
+      itemId: item.id,
+      currentPath: item.entity === null ? null : '/',
+      outside: false,
+    }));
 
   const refuse = () => {
     const error = new Error('refused');
@@ -621,6 +628,10 @@ function fakeDatabase(rows) {
     refuseBeginPermission() {
       beginRefusal = true;
     },
+    onScreen(handler) {
+      screenHandler = handler;
+    },
+    screenCalls,
     onClaim(handler) {
       claimHandler = handler;
     },
@@ -670,6 +681,11 @@ function fakeDatabase(rows) {
         return {
           rows: [{ status: entry.status, attempt: entry.attempt }],
         };
+      }
+      if (text.includes('FROM cc.screen_job_batch_scope')) {
+        const items = JSON.parse(values[2]);
+        screenCalls.push({ values, items, inTransaction });
+        return { rows: screenHandler(items, values) };
       }
       const name = /cc\.([a-z_]+)\(/.exec(text)?.[1];
       if (!name) throw new Error(`unexpected query ${text}`);
@@ -2370,6 +2386,7 @@ function listingType(over = {}) {
   };
   const definition = {
     type: TYPE,
+    itemActions: null,
     head: ['listFromApi'],
     steps: ['updateEntityCache'],
     tail: ['aggregateDataset', 'updateEntityCacheAggregate'],
@@ -6411,6 +6428,7 @@ function pollFixture(script = {}) {
   const definition = {
     type: POLL_TYPE,
     dataKey: 'items',
+    itemActions: null,
     steps: ['issueCommands', 'pollCommands'],
     pollStep: 'pollCommands',
     resultStep: 'pollCommands',
@@ -7950,6 +7968,7 @@ function importFrameType(over = {}) {
     definition: {
       type: FRAME_IMPORT_TYPE,
       dataKey: 'devices',
+      itemActions: null,
       steps: [
         'selectStale',
         'fetchFromApi',
@@ -9306,6 +9325,7 @@ test('a type with an empty steps list plans no batch and runs its head and tail 
   const definition = {
     type: TYPE,
     dataKey: 'orgUnits',
+    itemActions: null,
     head: ['listFromApi'],
     steps: [],
     tail: ['aggregateDataset', 'updateEntityCacheAggregate'],
@@ -10021,5 +10041,720 @@ test('audit index: a failed category create holds a null entityId and its schema
       outcome: 'failed',
       batch: 0,
     },
+  ]);
+});
+
+/** One scoped device job on the frame for the OU access S2-B3 tests. */
+async function scopedDeviceScenario(over = {}) {
+  const type = over.type ?? 'deviceUpdate';
+  const jobId = randomUUID();
+  const customerId = 'C0stepfixture01';
+  const correlationId = randomUUID();
+  const batchSize = over.batchSize ?? 10;
+  const action =
+    over.action ?? (type === 'deviceUpdate' ? 'annotated-location' : 'disable');
+  const items =
+    over.items ??
+    (type === 'deviceUpdate'
+      ? [
+          { 'dev-1': { notes: { before: null, requested: 'New note' } } },
+          { 'dev-2': { notes: { before: null, requested: 'Second note' } } },
+        ]
+      : [
+          { 'dev-1': { status: { before: 'ACTIVE' } } },
+          { 'dev-2': { status: { before: 'ACTIVE' } } },
+        ]);
+  const options =
+    type === 'deviceUpdate'
+      ? {
+          action,
+          actionVersion: 1,
+          changes: [{ field: 'notes', mode: 'set', value: 'New note' }],
+          roundSize: over.roundSize ?? 250,
+        }
+      : {
+          action,
+          deprovisionReason: null,
+          roundSize: over.roundSize ?? 250,
+        };
+  const reader = over.readerDirect ?? deviceReaderOf(over.reader);
+  const dependencies = {
+    database: null,
+    credential: {
+      open: () => ({ subject: 'admin@example.org', accessToken: 'token' }),
+    },
+    reader,
+    publication: {
+      remove: async () => undefined,
+      increment: async () => undefined,
+      publish: async () => undefined,
+    },
+    now: () => new Date('2026-12-12T10:00:00.000Z'),
+    sleep: over.sleep ?? (async () => true),
+  };
+  const definitions = deviceJobTypes(dependencies);
+  const run = await scenario({
+    jobId,
+    type,
+    items,
+    batchSize,
+    config: {
+      type,
+      createdBy: 'device-fixture',
+      createdOn: '2026-12-12T09:59:00.000Z',
+      options,
+      data: {
+        devices: items,
+        ...(over.recorded === undefined ? {} : { recorded: over.recorded }),
+      },
+      jobId,
+      customerId,
+      batchSize,
+      correlationId,
+    },
+    types: new Map(definitions.map((entry) => [entry.type, entry])),
+    now: () => new Date('2026-12-12T10:00:00.000Z'),
+  });
+  dependencies.database = run.database;
+  return { ...run, reader };
+}
+
+/** A screen answer over the item IDs of one call (OU access S2-B3 tests). */
+function screenOf({ outside = [], paths = {} } = {}) {
+  const outsideSet = new Set(outside);
+  return (items) =>
+    items.map((item) => ({
+      itemId: item.id,
+      currentPath:
+        item.entity === null ? null : (paths[item.id] ?? `/Schools/${item.id}`),
+      outside: outsideSet.has(item.id),
+    }));
+}
+
+const finishValuesOf = (run) =>
+  run.database.calls
+    .filter((call) => call.name === 'finish_job_execution_batch')
+    .map((call) => call.values);
+const finalizeValuesOf = (run) =>
+  run.database.calls
+    .filter((call) => call.name === 'finalize_job_execution')
+    .map((call) => call.values);
+const deviceItemsOf = (ids) =>
+  ids.map((id) => ({
+    [id]: { notes: { before: null, requested: 'New note' } },
+  }));
+
+test('OU scope: an outside round gets no send gate call and no provider call; inside items go out once', async () => {
+  const items = deviceItemsOf(['dev-1', 'dev-2']);
+  const run = await scopedDeviceScenario({
+    items,
+    batchSize: 2,
+    roundSize: 1,
+    recorded: {
+      'dev-1': { orgUnitPath: '/Schools/North', serialNumber: 'SN-1' },
+      'dev-2': { orgUnitPath: '/Schools/North', serialNumber: 'SN-2' },
+    },
+  });
+  const screenHistory = [];
+  run.database.onScreen((items) => {
+    screenHistory.push(run.database.calls.map((call) => call.name));
+    return screenOf({ outside: ['dev-1'] })(items);
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  const answer = await batchCall(run, executionId, 'updateApiData', 0, 0);
+  assert.equal(answer.successCount, 1);
+  assert.equal(answer.failureCount, 1);
+  assert.equal(
+    screenHistory[0].includes('read_job_execution'),
+    true,
+    'the check follows the cancel probe',
+  );
+  assert.equal(
+    screenHistory[0].includes('begin_job_execution_send'),
+    false,
+    'the check precedes the send gate',
+  );
+  assert.equal(
+    run.database.screenCalls.every((call) => call.inTransaction === false),
+    true,
+    'each check runs outside the claim transaction',
+  );
+  assert.deepEqual(run.reader.sent, [['dev-2']]);
+  assert.equal(
+    run.database.countOf('begin_job_execution_send'),
+    1,
+    'only the inside round passes a send gate',
+  );
+  // The two round checks carry one item each, and the finish path call the sent item only.
+  assert.deepEqual(
+    run.database.screenCalls.map((call) => call.items.map((item) => item.id)),
+    [['dev-1'], ['dev-2'], ['dev-2']],
+  );
+  assert.deepEqual(run.database.screenCalls[0].items[0], {
+    id: 'dev-1',
+    entity: 'device',
+    actions: ['devices:bulk-actions', 'devices:write'],
+    path: '/Schools/North',
+  });
+  const file = await run.store.readJson(
+    batchResultsPath(run.jobId, executionId, 'updateApiData', 0),
+    1_000_000,
+  );
+  assert.deepEqual(file.failure, [
+    { 'dev-1': { error: 'skipped', reason: 'permission-changed' } },
+  ]);
+});
+
+test('OU scope: access narrows between rounds and the later outside round skips with permission-changed', async () => {
+  const items = deviceItemsOf(['dev-1', 'dev-2']);
+  const run = await scopedDeviceScenario({
+    items,
+    batchSize: 2,
+    roundSize: 1,
+  });
+  let checks = 0;
+  run.database.onScreen((screenItems) => {
+    checks += 1;
+    const outside = checks === 2;
+    return screenItems.map((item) => ({
+      itemId: item.id,
+      currentPath: '/Schools/North',
+      outside,
+    }));
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  const answer = await batchCall(run, executionId, 'updateApiData', 0, 0);
+  assert.equal(answer.successCount, 1);
+  assert.equal(answer.failureCount, 1);
+  assert.deepEqual(run.reader.sent, [['dev-1']]);
+  const roundOne = await run.store.readJson(
+    batchResultsRoundPath(run.jobId, executionId, 'updateApiData', 0, 1),
+    1_000_000,
+  );
+  assert.equal(Object.keys(roundOne.success[0])[0], 'dev-1');
+  const file = await run.store.readJson(
+    batchResultsPath(run.jobId, executionId, 'updateApiData', 0),
+    1_000_000,
+  );
+  assert.equal(file.success.length, 1);
+  assert.deepEqual(file.failure, [
+    { 'dev-2': { error: 'skipped', reason: 'permission-changed' } },
+  ]);
+});
+
+test('OU scope: a check fault, a missing row, and an invalid row each send nothing, and the retry finishes', async () => {
+  const cases = [
+    {
+      name: 'fault',
+      screen: () => {
+        throw new Error('screen unavailable');
+      },
+      expected: { statusCode: 503, code: 'job-step-unavailable' },
+    },
+    {
+      name: 'missing row',
+      screen: () => [],
+      expected: { statusCode: 409, code: 'step-output-mismatch' },
+    },
+    {
+      name: 'invalid row',
+      screen: (items) =>
+        items.map((item) => ({
+          itemId: item.id,
+          currentPath: 7,
+          outside: false,
+        })),
+      expected: { statusCode: 409, code: 'step-output-mismatch' },
+    },
+  ];
+  for (const one of cases) {
+    const run = await scopedDeviceScenario({
+      items: deviceItemsOf(['dev-1']),
+      batchSize: 1,
+    });
+    run.database.onScreen(one.screen);
+    const { executionId } = await beginRun(run);
+    await splitRun(run, executionId);
+    assert.deepEqual(
+      await refusal(batchCall(run, executionId, 'updateApiData', 0, 0)),
+      one.expected,
+      one.name,
+    );
+    assert.deepEqual(run.reader.sent, [], `${one.name}: no provider call`);
+    assert.equal(
+      run.database.countOf('begin_job_execution_send'),
+      0,
+      `${one.name}: no send gate call`,
+    );
+    run.database.onScreen(screenOf());
+    const answer = await batchCall(run, executionId, 'updateApiData', 0, 0);
+    assert.equal(answer.successCount, 1, `${one.name}: retry finishes`);
+    assert.deepEqual(run.reader.sent, [['dev-1']], one.name);
+  }
+});
+
+test('OU scope: a takeover after a partial sent round settles answers, unknown, and skipped items without a write', async () => {
+  const items = deviceItemsOf(['dev-1', 'dev-2', 'dev-3']);
+  const run = await scopedDeviceScenario({
+    items,
+    batchSize: 3,
+    roundSize: 3,
+  });
+  const providerCalls = [];
+  run.reader.patchDevices = async (
+    credential,
+    customer,
+    writes,
+    signal,
+    options,
+  ) => {
+    const sent = writes.slice(0, 2).map((write) => write.deviceId);
+    providerCalls.push(sent);
+    await options?.onSend?.(sent);
+    const first = writes[0];
+    const page = deviceOf({ deviceId: first.deviceId, ...first.fields });
+    await options?.onResponse?.({
+      id: first.deviceId,
+      request: { id: first.deviceId },
+      attempts: { quota: 0, transient: 0 },
+      status: 200,
+      outcome: { kind: 'success', page },
+    });
+    throw new Error('the worker stopped before the round answered');
+  };
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  run.database.onScreen(screenOf());
+  assert.deepEqual(
+    await refusal(batchCall(run, executionId, 'updateApiData', 0, 0)),
+    { statusCode: 503, code: 'job-step-unavailable' },
+  );
+  assert.equal(providerCalls.length, 1);
+  run.database.onScreen(screenOf({ outside: ['dev-1', 'dev-2', 'dev-3'] }));
+  const takeover = await batchCall(run, executionId, 'updateApiData', 0, 1);
+  assert.equal(takeover.successCount, 1);
+  assert.equal(takeover.failureCount, 2);
+  assert.equal(providerCalls.length, 1, 'the takeover sends no write');
+  const file = await run.store.readJson(
+    batchResultsPath(run.jobId, executionId, 'updateApiData', 0),
+    1_000_000,
+  );
+  assert.equal(Object.keys(file.success[0])[0], 'dev-1');
+  assert.deepEqual(file.failure[0], {
+    'dev-2': { error: 'unknown', googleStatus: null, googleReason: null },
+  });
+  assert.deepEqual(file.failure[1], {
+    'dev-3': { error: 'skipped', reason: 'permission-changed' },
+  });
+});
+
+test('OU scope: a takeover after a passed send gate marks no skip, and a held pre-gate owner sends nothing', async () => {
+  // Case 1: the owner passed its send gate (journal held the send) and a takeover finds it outside.
+  {
+    const run = await scopedDeviceScenario({
+      items: deviceItemsOf(['dev-1']),
+      batchSize: 1,
+    });
+    let reached;
+    const started = new Promise((resolve) => (reached = resolve));
+    let release;
+    const held = new Promise((resolve) => (release = resolve));
+    let providerCalls = 0;
+    run.reader.patchDevices = async (
+      credential,
+      customer,
+      writes,
+      signal,
+      options,
+    ) => {
+      providerCalls += 1;
+      await options?.onSend?.(writes.map((write) => write.deviceId));
+      reached();
+      await held;
+      return { succeeded: new Map(), failed: new Map() };
+    };
+    const { executionId } = await beginRun(run);
+    await splitRun(run, executionId);
+    run.database.onScreen(screenOf());
+    const owner = batchCall(run, executionId, 'updateApiData', 0, 0);
+    await started;
+    assert.equal(providerCalls, 1);
+    run.database.onScreen(screenOf({ outside: ['dev-1'] }));
+    const takeover = await batchCall(run, executionId, 'updateApiData', 0, 1);
+    assert.equal(takeover.successCount, 0);
+    assert.equal(takeover.failureCount, 1);
+    assert.equal(providerCalls, 1, 'the takeover sends no provider call');
+    const file = await run.store.readJson(
+      batchResultsPath(run.jobId, executionId, 'updateApiData', 0),
+      1_000_000,
+    );
+    assert.equal(file.failure[0]['dev-1'].error, 'unknown');
+    assert.notEqual(file.failure[0]['dev-1'].error, 'skipped');
+    release();
+    assert.deepEqual(await refusal(owner), {
+      statusCode: 409,
+      code: 'job-file-conflict',
+    });
+  }
+  // Case 2: the held owner has not passed its send gate; the takeover skips the item; the owner
+  // sends nothing after the takeover.
+  {
+    const run = await scopedDeviceScenario({
+      items: deviceItemsOf(['dev-1']),
+      batchSize: 1,
+    });
+    let reached;
+    const started = new Promise((resolve) => (reached = resolve));
+    let release;
+    const held = new Promise((resolve) => (release = resolve));
+    let providerCalls = 0;
+    run.reader.patchDevices = async (
+      credential,
+      customer,
+      writes,
+      signal,
+      options,
+    ) => {
+      providerCalls += 1;
+      reached();
+      await held;
+      await options?.onSend?.(writes.map((write) => write.deviceId));
+      return { succeeded: new Map(), failed: new Map() };
+    };
+    const { executionId } = await beginRun(run);
+    await splitRun(run, executionId);
+    run.database.onScreen(screenOf());
+    const owner = batchCall(run, executionId, 'updateApiData', 0, 0);
+    await started;
+    run.database.onScreen(screenOf({ outside: ['dev-1'] }));
+    const takeover = await batchCall(run, executionId, 'updateApiData', 0, 1);
+    assert.equal(takeover.successCount, 0);
+    assert.equal(takeover.failureCount, 1);
+    assert.equal(providerCalls, 1, 'the takeover sends no provider call');
+    const file = await run.store.readJson(
+      batchResultsPath(run.jobId, executionId, 'updateApiData', 0),
+      1_000_000,
+    );
+    assert.deepEqual(file.failure, [
+      { 'dev-1': { error: 'skipped', reason: 'permission-changed' } },
+    ]);
+    assert.deepEqual(run.reader.sent, []);
+    release();
+    assert.deepEqual(await refusal(owner), {
+      statusCode: 409,
+      code: 'step-busy',
+    });
+    assert.deepEqual(run.reader.sent, [], 'the released owner sends nothing');
+    assert.equal(providerCalls, 1);
+  }
+});
+
+test('OU scope: the success, failure, and skip counts are exact for a mixed batch and a batch that only skips', async () => {
+  // A mixed batch: one success, one rejection that ran, and one outside item that skipped.
+  const mixed = await scopedDeviceScenario({
+    items: deviceItemsOf(['dev-1', 'dev-2', 'dev-3']),
+    batchSize: 3,
+    reader: { rejected: ['dev-3'] },
+  });
+  mixed.database.onScreen(screenOf({ outside: ['dev-2'] }));
+  const mixedBegun = await beginRun(mixed);
+  await splitRun(mixed, mixedBegun.executionId);
+  assert.equal(
+    (await batchCall(mixed, mixedBegun.executionId, 'updateApiData', 0, 0))
+      .successCount,
+    1,
+  );
+  assert.deepEqual(finishValuesOf(mixed).at(-1).slice(6, 9), [1, 2, 1]);
+  assert.deepEqual(finishValuesOf(mixed).at(-1)[9], [
+    '/Schools/dev-1',
+    '/Schools/dev-3',
+  ]);
+  await batchCall(mixed, mixedBegun.executionId, 'verifyApiData', 0, 0);
+  await batchCall(mixed, mixedBegun.executionId, 'updateEntityCache', 0, 0);
+  await finalizeRun(mixed, mixedBegun.executionId);
+  assert.deepEqual(finalizeValuesOf(mixed).at(-1).slice(2, 8), [
+    'completed-with-errors',
+    1,
+    2,
+    'request-failed',
+    1,
+  ]);
+
+  // A batch that only skips: two failures, two skips, no sent path, no provider call.
+  const skipped = await scopedDeviceScenario({
+    items: deviceItemsOf(['dev-1', 'dev-2']),
+    batchSize: 2,
+  });
+  skipped.database.onScreen(screenOf({ outside: ['dev-1', 'dev-2'] }));
+  const skippedBegun = await beginRun(skipped);
+  await splitRun(skipped, skippedBegun.executionId);
+  await batchCall(skipped, skippedBegun.executionId, 'updateApiData', 0, 0);
+  assert.deepEqual(finishValuesOf(skipped).at(-1).slice(6, 10), [0, 2, 2, []]);
+  assert.deepEqual(skipped.reader.sent, []);
+  await batchCall(skipped, skippedBegun.executionId, 'verifyApiData', 0, 0);
+  await batchCall(skipped, skippedBegun.executionId, 'updateEntityCache', 0, 0);
+  await finalizeRun(skipped, skippedBegun.executionId);
+  assert.deepEqual(finalizeValuesOf(skipped).at(-1).slice(2, 8), [
+    'failed',
+    0,
+    2,
+    'permission-changed',
+    2,
+  ]);
+});
+
+test('OU scope: a three-step type passes each step skip count and the final execution counts each skip once', async () => {
+  const run = await scopedDeviceScenario({
+    items: deviceItemsOf(['dev-1', 'dev-2']),
+    batchSize: 2,
+  });
+  run.database.onScreen(screenOf({ outside: ['dev-2'] }));
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  const dataStep = await batchCall(run, executionId, 'updateApiData', 0, 0);
+  assert.deepEqual([dataStep.successCount, dataStep.failureCount], [1, 1]);
+  assert.deepEqual(finishValuesOf(run).at(-1).slice(6, 10), [
+    1,
+    1,
+    1,
+    ['/Schools/dev-1'],
+  ]);
+  await batchCall(run, executionId, 'verifyApiData', 0, 0);
+  assert.deepEqual(finishValuesOf(run).at(-1).slice(6, 9), [1, 1, 1]);
+  await batchCall(run, executionId, 'updateEntityCache', 0, 0);
+  assert.deepEqual(finishValuesOf(run).at(-1).slice(6, 9), [1, 1, 1]);
+  await finalizeRun(run, executionId);
+  assert.deepEqual(finalizeValuesOf(run).at(-1).slice(2, 8), [
+    'completed-with-errors',
+    1,
+    1,
+    'permission-changed',
+    1,
+  ]);
+});
+
+test('OU scope: the finish call holds the current paths of the sent items only', async () => {
+  const run = await scopedDeviceScenario({
+    items: deviceItemsOf(['dev-1', 'dev-2', 'dev-3']),
+    batchSize: 3,
+    reader: { rejected: ['dev-3'] },
+    recorded: {
+      'dev-1': { orgUnitPath: '/Schools/Recorded/North', serialNumber: 'SN-1' },
+      'dev-2': { orgUnitPath: '/Schools/Recorded/South', serialNumber: 'SN-2' },
+    },
+  });
+  run.database.onScreen(
+    screenOf({
+      outside: ['dev-2'],
+      paths: {
+        'dev-1': '/Schools/North',
+        'dev-2': '/Schools/South',
+        'dev-3': '/Schools/East',
+      },
+    }),
+  );
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'updateApiData', 0, 0);
+  assert.deepEqual(finishValuesOf(run).at(-1)[9], [
+    '/Schools/North',
+    '/Schools/East',
+  ]);
+  const roundScreen = run.database.screenCalls[0].items;
+  assert.deepEqual(roundScreen[0], {
+    id: 'dev-1',
+    entity: 'device',
+    actions: ['devices:bulk-actions', 'devices:write'],
+    path: '/Schools/Recorded/North',
+  });
+  assert.equal(roundScreen[1].path, '/Schools/Recorded/South');
+  assert.equal('path' in roundScreen[2], false);
+  const finishScreen = run.database.screenCalls.at(-1).items;
+  assert.deepEqual(
+    finishScreen.map((item) => item.id),
+    ['dev-1', 'dev-3'],
+  );
+});
+
+test('OU scope: a resume from a round file and a resume from a final file read the paths of the sent items', async () => {
+  // Resume from a round file: round 1 is on disk and round 2 sends in this call.
+  {
+    const run = await scopedDeviceScenario({
+      items: deviceItemsOf(['dev-1', 'dev-2']),
+      batchSize: 2,
+      roundSize: 1,
+    });
+    run.database.onScreen(
+      screenOf({
+        paths: {
+          'dev-1': '/Schools/North',
+          'dev-2': '/Schools/South',
+        },
+      }),
+    );
+    const { executionId } = await beginRun(run);
+    await splitRun(run, executionId);
+    await run.database.query(
+      'SELECT cc.claim_job_execution_batch($1,$2,$3,$4,$5) AS result',
+      [run.customerId, executionId, 'updateApiData', 0, 0],
+    );
+    await run.store.writeJson(
+      batchResultsRoundPath(run.jobId, executionId, 'updateApiData', 0, 1),
+      {
+        success: [
+          {
+            'dev-1': {
+              notes: 'New note',
+              observedAt: '2026-12-12T10:00:00.000Z',
+            },
+          },
+        ],
+        failure: [],
+      },
+      1_000_000,
+    );
+    const answer = await batchCall(run, executionId, 'updateApiData', 0, 1);
+    assert.equal(answer.successCount, 2);
+    assert.deepEqual(run.reader.sent, [['dev-2']]);
+    assert.deepEqual(finishValuesOf(run).at(-1)[9], [
+      '/Schools/North',
+      '/Schools/South',
+    ]);
+    assert.deepEqual(
+      run.database.screenCalls.at(-1).items.map((item) => item.id),
+      ['dev-1', 'dev-2'],
+    );
+  }
+  // Resume from a final file: the sent item is dev-1 and the skipped dev-2 adds no path.
+  {
+    const run = await scopedDeviceScenario({
+      items: deviceItemsOf(['dev-1', 'dev-2']),
+      batchSize: 2,
+    });
+    run.database.onScreen(
+      screenOf({
+        paths: {
+          'dev-1': '/Schools/North',
+          'dev-2': '/Schools/South',
+        },
+      }),
+    );
+    const { executionId } = await beginRun(run);
+    await splitRun(run, executionId);
+    await run.database.query(
+      'SELECT cc.claim_job_execution_batch($1,$2,$3,$4,$5) AS result',
+      [run.customerId, executionId, 'updateApiData', 0, 0],
+    );
+    await run.store.writeJson(
+      batchResultsPath(run.jobId, executionId, 'updateApiData', 0),
+      {
+        success: [
+          {
+            'dev-1': {
+              notes: 'New note',
+              observedAt: '2026-12-12T10:00:00.000Z',
+            },
+          },
+        ],
+        failure: [
+          { 'dev-2': { error: 'skipped', reason: 'permission-changed' } },
+        ],
+      },
+      1_000_000,
+    );
+    const answer = await batchCall(run, executionId, 'updateApiData', 0, 1);
+    assert.equal(answer.successCount, 1);
+    assert.equal(answer.failureCount, 1);
+    assert.deepEqual(run.reader.sent, []);
+    assert.deepEqual(finishValuesOf(run).at(-1)[9], ['/Schools/North']);
+    assert.deepEqual(
+      run.database.screenCalls.map((call) => call.items.map((item) => item.id)),
+      [['dev-1']],
+    );
+  }
+});
+
+test('OU scope: a cancel request wins over the scope check and the items end cancelled', async () => {
+  const run = await scopedDeviceScenario({
+    items: deviceItemsOf(['dev-1']),
+    batchSize: 1,
+  });
+  run.database.onScreen(() => {
+    throw new Error('the screen must not run for a cancelled execution');
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  run.database.cancel(executionId);
+  const answer = await batchCall(run, executionId, 'updateApiData', 0, 0);
+  assert.deepEqual(answer, {
+    outcome: 'cancelled',
+    successCount: 0,
+    failureCount: 1,
+  });
+  assert.equal(run.database.screenCalls.length, 0);
+  assert.deepEqual(run.reader.sent, []);
+  const file = await run.store.readJson(
+    batchResultsPath(run.jobId, executionId, 'updateApiData', 0),
+    1_000_000,
+  );
+  assert.deepEqual(file.failure, [{ 'dev-1': { error: 'cancelled' } }]);
+});
+
+test('OU scope: a repeated row refuses the batch and the retry finishes', async () => {
+  const run = await scopedDeviceScenario({
+    items: deviceItemsOf(['dev-1', 'dev-2']),
+    batchSize: 2,
+  });
+  run.database.onScreen((items) => [
+    { itemId: items[0].id, currentPath: '/Schools/North', outside: false },
+    { itemId: items[0].id, currentPath: '/Schools/North', outside: false },
+  ]);
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  assert.deepEqual(
+    await refusal(batchCall(run, executionId, 'updateApiData', 0, 0)),
+    { statusCode: 409, code: 'step-output-mismatch' },
+  );
+  assert.deepEqual(run.reader.sent, []);
+  assert.equal(run.database.countOf('begin_job_execution_send'), 0);
+  run.database.onScreen(screenOf());
+  const answer = await batchCall(run, executionId, 'updateApiData', 0, 0);
+  assert.equal(answer.successCount, 2);
+  assert.deepEqual(run.reader.sent, [['dev-1', 'dev-2']]);
+});
+
+test('OU scope: a round loop test spreads the echo type with its own item actions', async () => {
+  const run = await scenario({
+    items: [echoItem(1), echoItem(2)],
+    batchSize: 2,
+    add: {
+      itemActions: (item) => ({
+        entity: 'device',
+        actions: ['devices:read'],
+        ...(Object.hasOwn(item, 'echo-0001')
+          ? { destination: '/Schools/North' }
+          : {}),
+      }),
+    },
+  });
+  run.database.onScreen(screenOf({ outside: ['echo-0002'] }));
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  const answer = await batchCall(run, executionId, 'updateApiData', 0, 0);
+  assert.deepEqual(
+    [answer.outcome, answer.successCount, answer.failureCount],
+    ['succeeded', 1, 1],
+  );
+  assert.deepEqual(run.spy.sent, ['echo-0001']);
+  assert.deepEqual(run.database.screenCalls[0].items, [
+    {
+      id: 'echo-0001',
+      entity: 'device',
+      actions: ['devices:read'],
+      destination: '/Schools/North',
+    },
+    { id: 'echo-0002', entity: 'device', actions: ['devices:read'] },
   ]);
 });

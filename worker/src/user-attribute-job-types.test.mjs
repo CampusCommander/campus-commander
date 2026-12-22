@@ -208,6 +208,7 @@ after(async () => {
 
 function frameDatabase(options) {
   const calls = [];
+  const screenCalls = [];
   const scenarioJobId = options.jobId;
   const row = {
     jobId: scenarioJobId,
@@ -539,6 +540,7 @@ function frameDatabase(options) {
 
   const database = {
     calls,
+    screenCalls,
     applyCalls,
     connection,
     async query(text, values = []) {
@@ -548,6 +550,17 @@ function frameDatabase(options) {
         if (values[0] !== row.jobId || values[1] !== customerId)
           return { rows: [] };
         return { rows: [{ ...row }] };
+      }
+      if (text.includes('FROM cc.screen_job_batch_scope')) {
+        const items = JSON.parse(values[2]);
+        screenCalls.push({ values, items });
+        return {
+          rows: items.map((item) => ({
+            itemId: item.id,
+            currentPath: item.entity === null ? null : '/',
+            outside: false,
+          })),
+        };
       }
       const name = /cc\.([a-z_]+)\(/.exec(text)?.[1];
       if (!name) throw new Error(`unexpected query ${text}`);
@@ -2357,4 +2370,82 @@ test('R3: consecutive early checkpoint refusals keep the third pass and recover'
   const unresolved = verify.failure.find((entry) => entry.u2 !== undefined);
   assert.equal(unresolved.u2.error, 'unknown');
   assert.equal(unresolved.u2.verifiedBy, 'read-back');
+});
+
+test('OU access: the user value item actions name the entity and both user sources', () => {
+  const [definition] = userAttributeJobTypes({});
+  assert.equal(typeof definition.itemActions, 'function');
+  assert.deepEqual(
+    definition.itemActions(item('u1'), optionsOf({ source: 'selection' })),
+    {
+      entity: 'user',
+      actions: ['users:write', 'users:bulk-actions'],
+    },
+  );
+  assert.deepEqual(
+    definition.itemActions(item('u1'), optionsOf({ source: 'edit-list' })),
+    {
+      entity: 'user',
+      actions: ['users:write'],
+    },
+  );
+  assert.deepEqual(
+    definition.itemActions(item('u1'), optionsOf({ source: 'edit-list' })),
+    {
+      entity: 'user',
+      actions: ['users:write'],
+    },
+  );
+});
+
+test('OU access: the user value handler settles a stopped round without a request', async () => {
+  const writer = writerOf();
+  const [definition] = userAttributeJobTypes({
+    credential: credentialOf(),
+    writer,
+    now: () => stamp,
+  });
+  const skipped = await definition.handlers.updateApiData.sendRound(
+    [item('u1'), item('u2')],
+    contextOf({ cancelRequested: true, stop: 'permission-changed' }),
+  );
+  assert.equal(writer.calls.length, 0);
+  assert.deepEqual(skipped, {
+    success: [],
+    failure: [
+      { u1: { error: 'skipped', reason: 'permission-changed' } },
+      { u2: { error: 'skipped', reason: 'permission-changed' } },
+    ],
+  });
+  const journal = {
+    async read() {
+      return {
+        sent: new Set(['u1']),
+        sentByAttempt: new Set(['u1']),
+        answers: new Map([
+          ['u2', { outcome: 'succeeded', observedAt: stamp.toISOString() }],
+        ]),
+      };
+    },
+    async sent() {
+      return undefined;
+    },
+    async answered() {
+      return undefined;
+    },
+  };
+  const settled = await definition.handlers.updateApiData.sendRound(
+    [item('u1'), item('u2')],
+    contextOf({
+      cancelRequested: true,
+      stop: 'permission-changed',
+      journal,
+    }),
+  );
+  assert.equal(writer.calls.length, 0);
+  assert.deepEqual(settled.success, [
+    { u2: { outcome: 'succeeded', observedAt: stamp.toISOString() } },
+  ]);
+  assert.equal(settled.failure.length, 1);
+  assert.equal(settled.failure[0].u1.error, 'unknown');
 });

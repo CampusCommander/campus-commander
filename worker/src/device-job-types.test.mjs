@@ -1429,3 +1429,221 @@ test('pollCommands stores the first expiry and moves the deadline by one day', a
   // The 15 s delay is earlier than the expiry poll at 10:01:30, so the delay stays.
   assert.equal(arrays.issued[0].d1.pollAfter, '2026-12-12T10:00:15.000Z');
 });
+
+test('OU access: the device family item actions name the entity, each permission, and a move destination', () => {
+  const { dependencies } = dependenciesOf();
+  const [update, status, command] = deviceJobTypes(dependencies);
+  assert.equal(typeof update.itemActions, 'function');
+  assert.deepEqual(
+    update.itemActions(
+      {
+        d1: { orgUnitPath: { before: '/Schools/A', requested: '/Schools/B' } },
+      },
+      {},
+    ),
+    {
+      entity: 'device',
+      actions: ['devices:bulk-actions', 'devices:write'],
+      destination: '/Schools/B',
+    },
+  );
+  assert.deepEqual(
+    update.itemActions(
+      { d1: { notes: { before: null, requested: 'New note' } } },
+      {},
+    ),
+    { entity: 'device', actions: ['devices:bulk-actions', 'devices:write'] },
+  );
+  const statusActions = [
+    ['disable', 'devices:status'],
+    ['reenable', 'devices:status'],
+    ['deprovision', 'devices:deprovision'],
+  ];
+  for (const [action, permission] of statusActions) {
+    assert.deepEqual(
+      status.itemActions({ d1: { status: { before: 'ACTIVE' } } }, { action }),
+      {
+        entity: 'device',
+        actions: ['devices:bulk-actions', permission],
+      },
+      action,
+    );
+  }
+  const commandActions = [
+    ['reboot', 'devices:commands'],
+    ['wipe-users', 'devices:wipe'],
+    ['powerwash', 'devices:wipe'],
+  ];
+  for (const [action, permission] of commandActions) {
+    assert.deepEqual(
+      command.itemActions({ d1: {} }, { action }),
+      {
+        entity: 'device',
+        actions: ['devices:bulk-actions', permission],
+      },
+      action,
+    );
+  }
+  assert.throws(() =>
+    status.itemActions({ d1: {} }, { action: 'not-an-action' }),
+  );
+  assert.throws(() =>
+    command.itemActions({ d1: {} }, { action: 'not-an-action' }),
+  );
+});
+
+test('OU access: the update handler settles a stopped round without a request', async () => {
+  const reader = readerOf();
+  const { dependencies } = dependenciesOf({ reader });
+  const [update] = deviceJobTypes(dependencies);
+  const skipped = await update.handlers.updateApiData.sendRound(
+    updateItems,
+    contextOf({ cancelRequested: true, stop: 'permission-changed' }),
+  );
+  assert.deepEqual(reader.calls, []);
+  assert.deepEqual(skipped, {
+    success: [],
+    failure: [
+      { d1: { error: 'skipped', reason: 'permission-changed' } },
+      { d2: { error: 'skipped', reason: 'permission-changed' } },
+    ],
+  });
+  const journal = {
+    async read() {
+      return {
+        sent: new Set(['d1']),
+        sentByAttempt: new Set(['d1']),
+        answers: new Map([
+          ['d2', { notes: 'New note', observedAt: stamp.toISOString() }],
+        ]),
+      };
+    },
+    async sent() {
+      return undefined;
+    },
+    async answered() {
+      return undefined;
+    },
+  };
+  const settled = await update.handlers.updateApiData.sendRound(
+    updateItems,
+    contextOf({ cancelRequested: true, stop: 'permission-changed', journal }),
+  );
+  assert.deepEqual(reader.calls, []);
+  assert.deepEqual(settled.success, [
+    { d2: { notes: 'New note', observedAt: stamp.toISOString() } },
+  ]);
+  assert.equal(settled.failure.length, 1);
+  assert.equal(settled.failure[0].d1.error, 'unknown');
+});
+
+test('OU access: the status handler settles a stopped round without a request', async () => {
+  const reader = readerOf();
+  const { dependencies } = dependenciesOf({ reader });
+  const [, status] = deviceJobTypes(dependencies);
+  const items = [
+    { d1: { status: { before: 'ACTIVE' } } },
+    { d2: { status: { before: 'ACTIVE' } } },
+  ];
+  const skipped = await status.handlers.updateApiData.sendRound(
+    items,
+    contextOf({
+      step: 'updateApiData',
+      options: { action: 'disable', roundSize: 250 },
+      cancelRequested: true,
+      stop: 'permission-changed',
+    }),
+  );
+  assert.deepEqual(reader.calls, []);
+  assert.deepEqual(skipped, {
+    success: [],
+    failure: [
+      { d1: { error: 'skipped', reason: 'permission-changed' } },
+      { d2: { error: 'skipped', reason: 'permission-changed' } },
+    ],
+  });
+  const journal = {
+    async read() {
+      return {
+        sent: new Set(['d1']),
+        sentByAttempt: new Set(['d1']),
+        answers: new Map([
+          ['d2', { status: 'DISABLED', observedAt: stamp.toISOString() }],
+        ]),
+      };
+    },
+    async sent() {
+      return undefined;
+    },
+    async answered() {
+      return undefined;
+    },
+  };
+  const settled = await status.handlers.updateApiData.sendRound(
+    items,
+    contextOf({
+      step: 'updateApiData',
+      options: { action: 'disable', roundSize: 250 },
+      cancelRequested: true,
+      stop: 'permission-changed',
+      journal,
+    }),
+  );
+  assert.deepEqual(reader.calls, []);
+  assert.deepEqual(settled.success, [
+    { d2: { status: 'DISABLED', observedAt: stamp.toISOString() } },
+  ]);
+  assert.equal(settled.failure[0].d1.error, 'unknown');
+});
+
+test('OU access: the command handler settles a stopped round without a request', async () => {
+  const reader = readerOf();
+  const { dependencies } = dependenciesOf({ reader });
+  const command = commandOf(deviceJobTypes(dependencies));
+  const skipped = await command.handlers.issueCommands.sendRound(
+    [{ d1: {} }, { d2: {} }],
+    contextOf({
+      step: 'issueCommands',
+      options: commandOptions('reboot'),
+      cancelRequested: true,
+      stop: 'permission-changed',
+    }),
+  );
+  assert.deepEqual(reader.calls, []);
+  assert.deepEqual(skipped.success, []);
+  assert.deepEqual(skipped.failure, [
+    { d1: { error: 'skipped', reason: 'permission-changed' } },
+    { d2: { error: 'skipped', reason: 'permission-changed' } },
+  ]);
+  const journal = {
+    async read() {
+      return {
+        sent: new Set(['d1']),
+        sentByAttempt: new Set(['d1']),
+        answers: new Map([['d2', issueEntry('d2').d2]]),
+      };
+    },
+    async sent() {
+      return undefined;
+    },
+    async answered() {
+      return undefined;
+    },
+  };
+  const settled = await command.handlers.issueCommands.sendRound(
+    [{ d1: {} }, { d2: {} }, { d3: {} }],
+    contextOf({
+      step: 'issueCommands',
+      options: commandOptions('reboot'),
+      cancelRequested: true,
+      stop: 'permission-changed',
+      journal,
+    }),
+  );
+  assert.deepEqual(reader.calls, []);
+  assert.deepEqual(settled.issued, [issueEntry('d2')]);
+  assert.deepEqual(settled.failure, [
+    { d1: { error: 'ambiguous' } },
+    { d3: { error: 'skipped', reason: 'permission-changed' } },
+  ]);
+});

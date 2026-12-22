@@ -3074,3 +3074,16 @@ test('two parallel user full-sync batches of 500 users on one shared WorkerRedis
   });
   assert.equal(stub.stats.setCount, 1000);
 });
+
+test('OU access: the four sync types hold no item actions', () => {
+  const { definitions } = types();
+  assert.deepEqual(
+    definitions.map((definition) => [definition.type, definition.itemActions]),
+    [
+      ['deviceSync', null],
+      ['userSync', null],
+      ['deviceFullSync', null],
+      ['userFullSync', null],
+    ],
+  );
+});

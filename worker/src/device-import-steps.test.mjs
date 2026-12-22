@@ -1621,3 +1621,8 @@ for (const { name, body } of tests) {
 }
 if (failed > 0) process.exitCode = 1;
 else console.log(`${tests.length}/${tests.length} import handler tests pass`);
+
+test('OU access: the device import validation type holds no item actions', () => {
+  const definition = type({ database: database() });
+  assert.equal(definition.itemActions, null);
+});
