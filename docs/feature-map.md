@@ -1,6 +1,6 @@
 # Feature map
 
-Updated: 2026-12-19. The eng-lead updates this page at each owner sign-off and at each change of the active workflow.
+Updated: 2026-12-21. The eng-lead updates this page at each owner sign-off and at each change of the active workflow.
 
 This page shows status only. Workflow records define behavior. [current-work.md](current-work.md) names the active workflow.
 
@@ -23,7 +23,7 @@ He did not choose the fourth option, "Live write verification on a real enrolled
 The v0 areas are:
 
 - the job execution redesign
-- Audit planning (G23)
+- Audit records and entity history (G23)
 - Users S4 account actions and Users S5 user export and import (G19)
 - OU management (G20) and Groups and memberships (G21)
 - Add a platform user and invitations (G01, G02), and OrgUnit-scoped access S2 and S3 (G03)
@@ -67,7 +67,7 @@ The v0 column marks the open areas in the v0 scope of 2026-12-16.
 | Shared entity kit                                                                                        | Signed off 2026-12-19 | No  | [shared-entity-kit-technical-design.md](research/shared-entity-kit-technical-design.md)            | None.                                                                                                                                                                     |
 | Google Drive export and import slice (G16)                                                               | Signed off 2026-12-19 | No  | [batch-update-export-import.md](workflows/batch-update-export-import.md)                           | Built in PRs #189 to #200 and #203 to #207. The live Picker import and a live Google Sheet export wait for a later owner session.                                         |
 | Job execution redesign (G17)                                                                             | Signed off 2026-12-19 | No  | [job-execution-technical-design.md](research/job-execution-technical-design.md#14-delivery-slices) | Follow-ups FU-1 to FU-5 sit in the backlog. Defaults D-2 and D-3 name the known items ([sign-off](current-work.md#jobs-drive-slice-and-entity-kit-sign-off--2026-12-19)). |
-| Audit planning (G23)                                                                                     | In progress           | Yes | [current-work.md](current-work.md#active-workflow-audit-planning)                                  | The active workflow. The owner planning session comes before any Audit build.                                                                                             |
+| Audit records and entity history (G23)                                                                   | Signed off 2026-12-21 | No  | [audit.md](workflows/audit.md#owner-sign-off--2026-12-21)                                          | The Audit page has no browser page cache. Card `t_3b55b5b4` is parked to move the Jobs list to the AG Grid server-side row model.                                         |
 | Users S4 account actions (G19)                                                                           | Not started           | Yes | [user-management.md](workflows/user-management.md)                                                 | Design addendum and screens.                                                                                                                                              |
 | Users S5 user export and import (G19)                                                                    | Not started           | Yes | [user-management.md](workflows/user-management.md)                                                 | Design addendum and screens.                                                                                                                                              |
 | OU management: create, rename, move, delete (G20)                                                        | Not started           | Yes | [workflow-gaps.md](workflow-gaps.md)                                                               | Design create, rename, move, delete, destination selection, and counts.                                                                                                   |

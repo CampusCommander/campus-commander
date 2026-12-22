@@ -1,6 +1,6 @@
 # Audit records and entity history
 
-Status: owner-confirmed on 2026-12-19. The owner chose the answer "Confirm the record as written (defaults included)".
+Status: owner-confirmed on 2026-12-19. The owner chose the answer "Confirm the record as written (defaults included)". Built and signed off on 2026-12-21 ([sign-off](#owner-sign-off--2026-12-21)).
 Source: owner direction of 2026-12-10, 2026-12-11, and 2026-12-19, quoted below.
 Design: [Audit mockup and notes](../ui/designs/2026-12-19-audit-notes.md), approved by the owner on 2026-12-19.
 Replaces: none.
@@ -182,3 +182,35 @@ Demonstration on the mock:
 5. A scheduled run shows its run subject as job owner. The schedule is deleted, and the run still shows that person.
 6. A role removal appears as a platform action with who and when. The role row stays, soft deleted.
 7. The filters jobs or actions, entity type, date range, job owner, and action type each narrow the list.
+
+## Owner sign-off — 2026-12-21
+
+The eng-lead asked three sign-off questions on 2026-12-21. The question and option text is eng-lead wording.
+
+- "Sign off Audit?" The owner chose answer "B: hold sign-off until the cancel fix merges and the speed check passes."
+- "Accept three gaps for v0: no serial number lookup in Audit, a scheduled run keeps its link to a deleted schedule, and the 41 drafted event labels." The owner chose answer "A: accept them as they are."
+- "Keep the plain Audit table or convert it to the AG Grid server-side row model?" The owner chose answer "A: keep the plain table."
+
+The owner's replies, verbatim:
+
+<!-- prettier-ignore -->
+> 1)B Lets make sure the paging while data is filtered is performant. If we are having issues we will need to swap to AG-Grid SSRM.
+> 2)A This is OK. To find the history of a specific entity you look at that entity yourself. You woould use the proper device/user/orgunit/group etc to find the specific device you want to look at. The Audit table answers questions like "What devices where changed last friday", or "Who updated the users last July"
+> As long and it handles paging while there are  filter applied  quickly than this is ok.
+> Make a card to swap jobs to ag-grid.
+
+Both hold conditions are met. PR #506 merged the cancel fix. PR #507 merged the speed check scripts under `deployment/postgres/perf/audit/`.
+At two years of high volume, about 158,000 Audit records over about 1,040,000 index rows, every filtered page read had p95 under 300 ms in the database, and every API page read was under 500 ms.
+
+The Audit build is PRs #484 to #505, the Audit edge routes (#503), and the built UI/UX review fixes (#505).
+The qa rehearsal passed steps Q1 to Q12.
+
+These known items stay recorded:
+
+- The screen reader item is NOT VERIFIED. The accessibility tree is attached.
+- The soft-delete class of a job without an execution was proved in SQL only. Its client path is NOT VERIFIED.
+
+These follow-ups stay open:
+
+- Card `t_3b55b5b4` is parked. It moves the Jobs list to the AG Grid server-side row model. The owner: "Make a card to swap jobs to ag-grid."
+- The Audit page has no browser page cache.
