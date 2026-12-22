@@ -1783,12 +1783,18 @@ test('S2-B6: validateRows calls the batch screen once with path, cell actions, a
     assert.ok(!('serialNumber' in Object.values(entry)[0]));
 });
 
-test('S2-B6: outside wins over a failed read, a removed device, a change, and a warning', async () => {
+test('S2-B6: outside wins over a failed read, a removed device, a change, a status exclusion, and a warning', async () => {
   const calls = { value: 0 };
   const definition = type({
     database: database({
       calls,
-      outside: new Set(['dev-out', 'dev-bad', 'dev-removed']),
+      outside: new Set([
+        'dev-out',
+        'dev-bad',
+        'dev-removed',
+        'dev-excl',
+        'dev-warn',
+      ]),
       devices: [
         {
           deviceId: 'dev-out',
@@ -1804,6 +1810,19 @@ test('S2-B6: outside wins over a failed read, a removed device, a change, and a 
         },
         { deviceId: 'dev-bad', orgUnitPath: '/School A' },
         { deviceId: 'dev-removed', orgUnitPath: '/School A', removedAt: now },
+        {
+          deviceId: 'dev-excl',
+          orgUnitPath: '/School A',
+          notes: 'Old',
+          serialNumber: 'SN-EXCL',
+          status: 'DEPROVISIONED',
+        },
+        {
+          deviceId: 'dev-warn',
+          orgUnitPath: '/School A',
+          notes: 'Old',
+          serialNumber: 'SN-WARN',
+        },
       ],
     }),
   });
@@ -1833,6 +1852,30 @@ test('S2-B6: outside wins over a failed read, a removed device, a change, and a 
           notes: 'Old',
         },
       },
+      {
+        'dev-excl': {
+          id: 'dev-excl',
+          serialNumber: 'SN-EXCL',
+          orgUnitPath: '/School A',
+          status: 'DEPROVISIONED',
+          annotatedAssetId: null,
+          annotatedLocation: null,
+          annotatedUser: null,
+          notes: 'Old',
+        },
+      },
+      {
+        'dev-warn': {
+          id: 'dev-warn',
+          serialNumber: 'SN-WARN',
+          orgUnitPath: '/School A',
+          status: 'ACTIVE',
+          annotatedAssetId: null,
+          annotatedLocation: null,
+          annotatedUser: null,
+          notes: 'Old',
+        },
+      },
     ],
     failure: [{ 'dev-bad': { error: 'read-failed' } }],
   };
@@ -1841,6 +1884,16 @@ test('S2-B6: outside wins over a failed read, a removed device, a change, and a 
     notes: 'New',
     status: 'DISABLED',
     orgUnitPath: '/School A/New',
+  });
+  const exclusionCells = cellRow({
+    deviceId: 'dev-excl',
+    notes: 'Old',
+    status: 'DISABLED',
+  });
+  const warningCells = cellRow({
+    deviceId: 'dev-warn',
+    notes: 'Old',
+    status: 'PRE_PROVISIONED',
   });
   const answer = await definition.handlers.validateRows.sendRound(
     [
@@ -1869,12 +1922,24 @@ test('S2-B6: outside wins over a failed read, a removed device, a change, and a 
           cells: cellRow({ deviceId: 'dev-unknown', notes: 'New' }),
         },
       },
+      {
+        'dev-excl': {
+          row: 6,
+          cells: exclusionCells,
+        },
+      },
+      {
+        'dev-warn': {
+          row: 7,
+          cells: warningCells,
+        },
+      },
     ],
     context({}, { step: 'validateRows', result: async () => read }),
   );
   assert.deepEqual(
     calls.screen[0].items.map((item) => item.id),
-    ['dev-out', 'dev-in', 'dev-bad', 'dev-removed'],
+    ['dev-out', 'dev-in', 'dev-bad', 'dev-removed', 'dev-excl', 'dev-warn'],
   );
   const failures = Object.fromEntries(
     answer.failure.map((entry) => [
@@ -1901,6 +1966,27 @@ test('S2-B6: outside wins over a failed read, a removed device, a change, and a 
   assert.deepEqual(failures['dev-removed'].reasons, [
     { column: null, submittedValue: null, reason: 'Outside your access' },
   ]);
+  for (const [id, row] of [
+    ['dev-excl', 6],
+    ['dev-warn', 7],
+  ])
+    assert.deepEqual(
+      failures[id],
+      {
+        error: 'row-rejected',
+        row,
+        reasons: [
+          {
+            column: null,
+            submittedValue: null,
+            reason: 'Outside your access',
+          },
+        ],
+        read: false,
+        observedAt: null,
+      },
+      id,
+    );
   assert.equal(failures['dev-bad'].read, false);
   assert.equal(failures['dev-removed'].read, false);
   assert.equal(failures['dev-unknown'].reasons[0].column, 'Device ID');
@@ -1912,6 +1998,8 @@ test('S2-B6: outside wins over a failed read, a removed device, a change, and a 
     failures['dev-out'],
     failures['dev-bad'],
     failures['dev-removed'],
+    failures['dev-excl'],
+    failures['dev-warn'],
   ]) {
     for (const key of [
       'serialNumber',

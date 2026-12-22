@@ -150,6 +150,7 @@ let headers;
 let newJobs;
 let applyExecutions;
 let people;
+let inventory;
 let cancelNewResult;
 let driveCalls;
 let driveSource;
@@ -213,6 +214,12 @@ function answer(text, values) {
     const row = headers.get(displayId);
     if (!row || row.customerId !== values[0]) return { rows: [] };
     return { rows: [row] };
+  }
+  if (text.includes('FROM cc.devices')) {
+    const wanted = new Set(values[1] ?? []);
+    return {
+      rows: inventory.filter((row) => wanted.has(row.device_id)),
+    };
   }
   if (text.includes('cc.application_principals p WHERE p.id=$1')) {
     const person = people.get(values[0]);
@@ -480,6 +487,7 @@ async function reset(options = {}) {
   headers = new Map();
   newJobs = new Map();
   applyExecutions = new Map();
+  inventory = [];
   people = new Map([[actor, { id: actor, display_name: 'Test person' }]]);
   cancelNewResult = {
     outcome: 'cancelled',
@@ -1280,6 +1288,87 @@ test('G13: the new-model report views, counts, refresh, and changes equal the st
   );
   assert.equal(pastEnd.status, 200);
   assert.equal(pastEnd.body.page, 0);
+});
+
+test('S2-B6: the report views show the validated serial after the inventory serial and path change with no cc.devices query', async () => {
+  const seeded = await seedExecutedReport({ status: 'running' });
+  const validated = await activeStore.readJson(
+    batchResultsPath(seeded.jobId, seeded.executionId, 'validateRows', 0),
+    MAX,
+  );
+  const validatedById = Object.fromEntries(
+    validated.success.map((entry) => Object.entries(entry)[0]),
+  );
+  assert.equal(validatedById.dev2.serialNumber, 'SN-dev2');
+  assert.equal(validatedById.dev2.orgUnitPath, '/School A');
+  inventory = [
+    {
+      device_id: 'dev2',
+      serial_number: 'SN-CHANGED-2',
+      org_unit_path: '/School B',
+    },
+    {
+      device_id: 'dev3',
+      serial_number: 'SN-CHANGED-3',
+      org_unit_path: '/School B',
+    },
+    {
+      device_id: 'dev6',
+      serial_number: 'SN-CHANGED-6',
+      org_unit_path: '/School B',
+    },
+  ];
+  const proposed = await request(
+    '/api/devices/imports/IMP-500/report?view=proposed',
+  );
+  assert.equal(proposed.status, 200, JSON.stringify(proposed.body));
+  assert.deepEqual(
+    proposed.body.lines.map((line) => [line.deviceId, line.serialNumber]),
+    [
+      ['dev2', 'SN-dev2'],
+      ['dev3', 'SN-dev3'],
+      ['dev6', 'SN-dev6'],
+      ['dev6', 'SN-dev6'],
+      ['dev8', 'SN-dev8'],
+    ],
+  );
+  const failed = await request(
+    '/api/devices/imports/IMP-500/report?view=failed',
+  );
+  assert.equal(failed.status, 200, JSON.stringify(failed.body));
+  assert.deepEqual(
+    failed.body.lines.map((line) => [line.deviceId, line.serialNumber]),
+    [
+      ['dev2', 'SN-dev2'],
+      ['dev6', 'SN-dev6'],
+    ],
+  );
+  const validatedAfter = await activeStore.readJson(
+    batchResultsPath(seeded.jobId, seeded.executionId, 'validateRows', 0),
+    MAX,
+  );
+  assert.equal(validatedAfter.success.length, validated.success.length);
+  assert.deepEqual(
+    validatedAfter.success
+      .map((entry) => Object.values(entry)[0])
+      .map((entry) => [entry.serialNumber, entry.orgUnitPath]),
+    [
+      ['SN-dev2', '/School A'],
+      ['SN-dev3', '/School A'],
+      ['SN-dev6', '/School A'],
+      ['SN-dev8', '/School A'],
+    ],
+  );
+  assert.equal(validatedById.dev2.orgUnitPath, '/School A');
+  for (const body of [proposed.body, failed.body]) {
+    const text = JSON.stringify(body);
+    assert.equal(text.includes('SN-CHANGED'), false, text);
+    assert.equal(text.includes('/School B'), false, text);
+  }
+  assert.equal(
+    statements.filter(({ text }) => text.includes('cc.devices')).length,
+    0,
+  );
 });
 
 /** A completed validation whose plan is executed by one CHG job with three items. */

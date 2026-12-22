@@ -719,6 +719,17 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
           ]),
           false,
         );
+        for (const actions of [[null], [''], ['devices:read', '']]) {
+          const answer = await adminRow(
+            'SELECT cc.actions_held($1,$2,$3,$4) AS held',
+            [allCoverage, allState.permission_version, customer, actions],
+          );
+          assert.equal(
+            answer.held,
+            false,
+            `a null or empty action answers false: ${JSON.stringify(actions)}`,
+          );
+        }
         const auditReader = await makePrincipal('audit-reader');
         await grant(auditReader, ['audit:read'], platform);
         const auditState = await stateOf(auditReader);
@@ -734,6 +745,16 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
             'devices:read',
           ]),
           false,
+        );
+        assert.equal(
+          await actionsHeld(
+            auditReader,
+            auditState.permission_version,
+            ['audit:read'],
+            null,
+          ),
+          false,
+          'a null customer answers false even for a platform grant.',
         );
         const nullAnswer = await adminRow(
           'SELECT cc.actions_held($1,$2,$3,$4) AS held',
