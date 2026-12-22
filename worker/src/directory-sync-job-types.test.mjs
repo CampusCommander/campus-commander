@@ -2139,3 +2139,22 @@ test('C8: the userSchemaSync baseline skips a stamped category so its diff and f
   );
   assert.equal(call.values[4], testCategoryFingerprint(CATEGORY_SET));
 });
+
+test('OU access: the two directory sync types hold no item actions', () => {
+  const types = createDirectorySyncJobTypes({
+    database: { query: async () => ({ rows: [] }) },
+    cipher: { open: async () => ({}) },
+    reader: {
+      readOrgUnitTree: async () => [],
+      readUserSchemas: async () => [],
+    },
+    log: () => undefined,
+  });
+  assert.deepEqual(
+    types.map((entry) => [entry.type, entry.itemActions]),
+    [
+      ['orgUnitSync', null],
+      ['userSchemaSync', null],
+    ],
+  );
+});

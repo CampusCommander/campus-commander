@@ -752,6 +752,10 @@ export function userSchemaJobTypes(
       type: USER_SCHEMA_CHANGE_TYPE,
       entityIndex: { entityId: categoryIndexEntityId },
       dataKey: 'categories',
+      itemActions: () => ({
+        entity: null,
+        actions: ['users:schema-manage'],
+      }),
       steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
       resultStep: 'verifyApiData',
       recordedOutcomeStep: 'updateApiData',

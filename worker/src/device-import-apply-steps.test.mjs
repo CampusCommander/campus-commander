@@ -1365,6 +1365,23 @@ function frameDatabase(rows, hooks = {}) {
             ],
           };
         }
+        if (text.includes('FROM cc.screen_job_batch_scope')) {
+          const items = JSON.parse(values[2]);
+          calls.push({
+            name: 'screen_job_batch_scope',
+            values,
+            inTransaction,
+            items,
+          });
+          const rows = hooks.screen
+            ? hooks.screen(items, values)
+            : items.map((item) => ({
+                itemId: item.id,
+                currentPath: item.entity === null ? null : '/',
+                outside: false,
+              }));
+          return { rows };
+        }
         const name = /cc\.([a-z_]+)\(/.exec(text)?.[1];
         if (!name) throw new Error(`unexpected query ${text}`);
         calls.push({ name, values, inTransaction });
@@ -2059,4 +2076,357 @@ test('G22: Unknown precedence stays needs-review when every part is unknown', as
     successCount: 0,
     failureCount: 1,
   });
+});
+
+test('OU access: the import apply item actions name the entity, the permissions, and a move destination', () => {
+  const { dependencies } = dependenciesOf();
+  const definition = importApplyJobType(dependencies);
+  assert.equal(typeof definition.itemActions, 'function');
+  const move = {
+    d1: {
+      notes: { before: 'old', requested: 'new' },
+      orgUnitPath: { before: '/Schools/A', requested: '/Schools/B' },
+    },
+  };
+  assert.deepEqual(definition.itemActions(move, {}), {
+    entity: 'device',
+    actions: ['devices:bulk-actions', 'devices:write'],
+    destination: '/Schools/B',
+  });
+  assert.deepEqual(
+    definition.itemActions(
+      {
+        d1: {
+          notes: { before: 'old', requested: 'new' },
+          status: { before: 'ACTIVE', action: 'disable', reason: null },
+        },
+      },
+      {},
+    ),
+    {
+      entity: 'device',
+      actions: ['devices:bulk-actions', 'devices:write', 'devices:status'],
+    },
+  );
+  assert.deepEqual(
+    definition.itemActions(
+      {
+        d1: {
+          status: { before: 'ACTIVE', action: 'deprovision', reason },
+        },
+      },
+      {},
+    ),
+    {
+      entity: 'device',
+      actions: ['devices:bulk-actions', 'devices:deprovision'],
+    },
+  );
+  assert.deepEqual(
+    definition.itemActions(
+      {
+        d1: {
+          status: { before: 'DISABLED', action: 'reenable', reason: null },
+        },
+      },
+      {},
+    ),
+    {
+      entity: 'device',
+      actions: ['devices:bulk-actions', 'devices:status'],
+    },
+  );
+});
+
+test('OU access: a fully skipped import item stays skipped with its reason and the run ends permission-changed', async () => {
+  const items = [
+    { d1: { status: { before: 'ACTIVE', action: 'disable', reason: null } } },
+  ];
+  const run = await frameRun({
+    items,
+    batchSize: 1,
+    roundSize: 1,
+    hooks: {
+      applied: [],
+      screen: (screenItems) =>
+        screenItems.map((item) => ({
+          itemId: item.id,
+          currentPath: '/Schools/A',
+          outside: true,
+        })),
+    },
+  });
+  assert.deepEqual(await run.batch('updateApiData'), {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 1,
+  });
+  const update = await run.store.readJson(
+    batchResultsPath(run.job, run.execution, 'updateApiData', 0),
+    1_000_000,
+  );
+  assert.deepEqual(update.failure, [
+    { d1: { error: 'skipped', reason: 'permission-changed' } },
+  ]);
+  assert.deepEqual(await run.batch('verifyApiData'), {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 1,
+  });
+  const verified = await run.store.readJson(
+    batchResultsPath(run.job, run.execution, 'verifyApiData', 0),
+    1_000_000,
+  );
+  assert.equal(verified.failure[0].d1.error, 'skipped');
+  assert.equal(verified.failure[0].d1.reason, 'permission-changed');
+  assert.deepEqual(verified.failure[0].d1.parts, {
+    status: 'skipped',
+  });
+  assert.deepEqual(await run.batch('updateEntityCache'), {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 1,
+  });
+  assert.deepEqual(run.hooks.applied, []);
+  const finalized = await run.finalize();
+  assert.equal(finalized.status, 'completed-with-errors');
+  assert.equal(finalized.successCount, 0);
+  assert.equal(finalized.failureCount, 1);
+  assert.equal(
+    run.db.executions.get(run.execution).failure,
+    'permission-changed',
+  );
+});
+
+test('OU access: an import item with one skipped part and one part that ran ends failed with permission-changed and its part codes', async () => {
+  const reader = readerOf();
+  const { dependencies } = dependenciesOf({ reader });
+  const definition = importApplyJobType(dependencies);
+  const journal = {
+    async read() {
+      return {
+        sent: new Set(['fields\u0000d1']),
+        sentByAttempt: new Set(),
+        answers: new Map([['fields\u0000d1', { notes: 'new', observedAt }]]),
+      };
+    },
+    async sent() {
+      return undefined;
+    },
+    async answered() {
+      return undefined;
+    },
+  };
+  const item = {
+    d1: {
+      notes: { before: 'old', requested: 'new' },
+      status: { before: 'ACTIVE', action: 'disable', reason: null },
+    },
+  };
+  const arrays = await definition.handlers.updateApiData.sendRound(
+    [item],
+    contextOf({
+      cancelRequested: true,
+      stop: 'permission-changed',
+      journal,
+    }),
+  );
+  assert.equal(
+    reader.calls.length,
+    0,
+    'a stopped round sends no provider request',
+  );
+  assert.deepEqual(arrays.success, []);
+  assert.equal(arrays.failure.length, 1);
+  const entry = arrays.failure[0].d1;
+  assert.equal(entry.error, 'permission-changed');
+  assert.deepEqual(entry.parts, { fields: 'succeeded', status: 'skipped' });
+  assert.deepEqual(entry.applied, { notes: 'new' });
+  assert.equal(entry.observedAt, observedAt);
+  const verified = await definition.handlers.verifyApiData.verify(
+    arrays,
+    [item],
+    contextOf({ step: 'verifyApiData' }),
+  );
+  assert.deepEqual(verified.failure, arrays.failure);
+});
+
+test('OU access: an import part still unknown after the read-back keeps the item unknown and the run needs review', async () => {
+  const reader = readerOf({
+    patchDevices: (writes) => ({
+      succeeded: new Map(
+        writes.map((write) => [
+          write.deviceId,
+          [observation({ deviceId: write.deviceId, notes: 'new' })],
+        ]),
+      ),
+      failed: new Map(),
+    }),
+    changeDeviceStatus: () => ({
+      answers: [statusResult('d1', 'unknown')],
+      parts: [],
+    }),
+    deviceStates: (ids) =>
+      ids.map((deviceId) => ({ deviceId, status: 'failed' })),
+  });
+  const items = [
+    {
+      d1: {
+        notes: { before: 'old', requested: 'new' },
+        status: { before: 'ACTIVE', action: 'disable', reason: null },
+      },
+    },
+  ];
+  const run = await frameRun({
+    items,
+    batchSize: 1,
+    roundSize: 1,
+    reader,
+    hooks: { applied: [] },
+  });
+  assert.deepEqual(await run.batch('updateApiData'), {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 1,
+  });
+  assert.deepEqual(await run.batch('verifyApiData'), {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 1,
+  });
+  const verified = await run.store.readJson(
+    batchResultsPath(run.job, run.execution, 'verifyApiData', 0),
+    1_000_000,
+  );
+  assert.equal(verified.failure[0].d1.error, 'unknown');
+  assert.deepEqual(verified.failure[0].d1.parts, {
+    fields: 'succeeded',
+    status: 'unknown',
+  });
+  assert.deepEqual(await run.batch('updateEntityCache'), {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 1,
+  });
+  assert.equal(run.hooks.applied.length, 1);
+  const finalized = await run.finalize();
+  assert.equal(finalized.status, 'needs-review');
+  assert.equal(finalized.successCount, 0);
+  assert.equal(finalized.failureCount, 1);
+});
+
+test('OU access: one sent part of an import item adds its run path and a skipped item adds none', async () => {
+  const items = [
+    { d1: { notes: { before: 'old', requested: 'new' } } },
+    {
+      d2: {
+        notes: { before: 'old', requested: 'new' },
+        status: { before: 'ACTIVE', action: 'disable', reason: null },
+      },
+    },
+    {
+      d3: {
+        notes: { before: 'old', requested: 'new' },
+        status: { before: 'ACTIVE', action: 'disable', reason: null },
+      },
+    },
+  ];
+  const paths = {
+    d1: '/Schools/North',
+    d2: '/Schools/South',
+    d3: '/Schools/East',
+  };
+  const run = await frameRun({
+    items,
+    batchSize: 3,
+    roundSize: 3,
+    hooks: {
+      applied: [],
+      screen: (screenItems) =>
+        screenItems.map((item) => ({
+          itemId: item.id,
+          currentPath: paths[item.id],
+          outside: false,
+        })),
+    },
+  });
+  await run.store.writeJson(
+    batchResultsPath(run.job, run.execution, 'updateApiData', 0),
+    {
+      success: [{ d1: { notes: 'new', observedAt } }],
+      failure: [
+        {
+          d2: {
+            error: 'permission-changed',
+            googleStatus: null,
+            googleReason: null,
+            parts: { fields: 'succeeded', status: 'skipped' },
+            applied: { notes: 'new' },
+            observedAt,
+          },
+        },
+        { d3: { error: 'skipped', reason: 'permission-changed' } },
+      ],
+    },
+    1_000_000,
+  );
+  await run.batch('verifyApiData');
+  const finishCalls = run.db.calls.filter(
+    (call) => call.name === 'finish_job_execution_batch',
+  );
+  const finish = finishCalls.at(-1).values;
+  assert.deepEqual(finish.slice(6, 9), [1, 2, 1]);
+  assert.deepEqual(finish[9], ['/Schools/North', '/Schools/South']);
+  const screenCalls = run.db.calls.filter(
+    (call) => call.name === 'screen_job_batch_scope',
+  );
+  assert.deepEqual(
+    screenCalls.at(-1).items.map((item) => item.id),
+    ['d1', 'd2'],
+  );
+});
+
+test('OU access: a skipped part and an unknown sent part keep the item unknown', async () => {
+  const reader = readerOf();
+  const { dependencies } = dependenciesOf({ reader });
+  const definition = importApplyJobType(dependencies);
+  const journal = {
+    async read() {
+      return {
+        sent: new Set(['status\u0000d1']),
+        sentByAttempt: new Set(),
+        answers: new Map(),
+      };
+    },
+    async sent() {
+      return undefined;
+    },
+    async answered() {
+      return undefined;
+    },
+  };
+  const item = {
+    d1: {
+      notes: { before: 'old', requested: 'new' },
+      status: { before: 'ACTIVE', action: 'disable', reason: null },
+    },
+  };
+  const arrays = await definition.handlers.updateApiData.sendRound(
+    [item],
+    contextOf({
+      cancelRequested: true,
+      stop: 'permission-changed',
+      journal,
+    }),
+  );
+  assert.equal(
+    reader.calls.length,
+    0,
+    'a stopped round sends no provider request',
+  );
+  assert.deepEqual(arrays.success, []);
+  assert.equal(arrays.failure.length, 1);
+  const entry = arrays.failure[0].d1;
+  assert.equal(entry.error, 'unknown');
+  assert.deepEqual(entry.parts, { fields: 'skipped', status: 'unknown' });
 });

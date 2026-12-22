@@ -945,6 +945,7 @@ export function createDirectorySyncJobTypes(
     {
       type: 'orgUnitSync',
       dataKey: 'orgUnits',
+      itemActions: null,
       steps: [],
       head: ['listFromApi'],
       tail: ['aggregateDataset', 'updateEntityCacheAggregate'],
@@ -961,6 +962,7 @@ export function createDirectorySyncJobTypes(
     {
       type: 'userSchemaSync',
       dataKey: 'categories',
+      itemActions: null,
       steps: [],
       head: ['listFromApi'],
       tail: ['aggregateDataset', 'updateEntityCacheAggregate'],

@@ -1122,6 +1122,7 @@ const frameSignal = () => AbortSignal.timeout(5_000);
  */
 function frameDatabase(options) {
   const calls = [];
+  const screenCalls = [];
   const scenarioJobId = options.jobId;
   const row = {
     jobId: scenarioJobId,
@@ -1453,6 +1454,7 @@ function frameDatabase(options) {
 
   const database = {
     calls,
+    screenCalls,
     applyCalls,
     connection,
     async query(text, values = []) {
@@ -1462,6 +1464,17 @@ function frameDatabase(options) {
         if (values[0] !== row.jobId || values[1] !== customerId)
           return { rows: [] };
         return { rows: [{ ...row }] };
+      }
+      if (text.includes('FROM cc.screen_job_batch_scope')) {
+        const items = JSON.parse(values[2]);
+        screenCalls.push({ values, items });
+        return {
+          rows: items.map((item) => ({
+            itemId: item.id,
+            currentPath: null,
+            outside: false,
+          })),
+        };
       }
       const name = /cc\.([a-z_]+)\(/.exec(text)?.[1];
       if (!name) throw new Error(`unexpected query ${text}`);
@@ -2022,4 +2035,50 @@ test('real frame: a recorded updateApiData replay sends no second write', async 
     writer.calls.map((call) => call.name),
     ['category', 'updateCategory'],
   );
+});
+
+test('itemActions: the category type names users:schema-manage with no entity path', () => {
+  const [definition] = userSchemaJobTypes(dependenciesOf());
+  const scope = definition.itemActions(item(), editOptions());
+  assert.deepEqual(scope, {
+    entity: null,
+    actions: ['users:schema-manage'],
+  });
+  assert.equal('destination' in scope, false);
+});
+
+test('a skipped category item makes no provider call', async () => {
+  const scenario = await frameScenario();
+  const screenCalls = [];
+  const answerQuery = scenario.database.query;
+  scenario.database.query = async (text, values) => {
+    if (String(text).includes('FROM cc.screen_job_batch_scope')) {
+      const items = JSON.parse(values[2]);
+      screenCalls.push({ values, items });
+      return {
+        rows: items.map((entry) => ({
+          itemId: entry.id,
+          currentPath: null,
+          outside: true,
+        })),
+      };
+    }
+    return await answerQuery(text, values);
+  };
+  const executionId = await startFrameRun(scenario);
+  const answer = await frameStep(scenario, executionId, 'updateApiData');
+  assert.equal(answer.successCount, 0);
+  assert.equal(answer.failureCount, 1);
+  assert.equal(screenCalls.length, 1);
+  const categoryId = Object.keys(item())[0];
+  assert.deepEqual(screenCalls[0].items, [
+    { id: categoryId, entity: null, actions: ['users:schema-manage'] },
+  ]);
+  assert.equal(scenario.writer.calls.length, 0);
+  assert.equal(scenario.reader.calls.length, 0);
+  assert.equal(scenario.credential.opens.length, 0);
+  const file = await frameResultFile(scenario, executionId, 'updateApiData');
+  assert.deepEqual(file.failure, [
+    { [categoryId]: { error: 'skipped', reason: 'permission-changed' } },
+  ]);
 });

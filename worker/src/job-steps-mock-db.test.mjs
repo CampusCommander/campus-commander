@@ -29,6 +29,7 @@ import {
   provision,
 } from '../../deployment/postgres/index.mjs';
 import { handleJobStepDispatch } from './dispatch.ts';
+import { exportJobTypes } from './device-export-steps.ts';
 import { JobStepError, JobStepFrame } from './job-steps.ts';
 import {
   createEchoJobType,
@@ -2520,6 +2521,7 @@ async function createCommandJob(over = {}) {
   const definition = {
     type: 'deviceCommand',
     dataKey: 'devices',
+    itemActions: null,
     steps: ['issueCommands', 'pollCommands'],
     pollStep: 'pollCommands',
     resultStep: 'pollCommands',
@@ -3047,5 +3049,261 @@ test(
       [executionId],
     );
     assert.equal(indexed.count, 0);
+  },
+);
+
+test(
+  'OU access: a scheduled export of a scoped creator skips the outside device on the merged SQL functions',
+  { timeout: 180_000 },
+  async () => {
+    const creatorId = randomUUID();
+    const roleId = randomUUID();
+    const assignmentId = randomUUID();
+    const suffix = randomUUID().slice(0, 8);
+    const insideId = `exp-in-${suffix}`;
+    const outsideId = `exp-out-${suffix}`;
+    const insidePath = '/Schools/North';
+    await migrator.query(
+      `INSERT INTO cc.application_principals(id,issuer,subject,display_name)
+       VALUES($1,'job-steps-fixture',$2,'Job steps scoped export creator')`,
+      [creatorId, creatorId],
+    );
+    await migrator.query(
+      `INSERT INTO cc.access_roles(role_id,name) VALUES($1,$2)`,
+      [roleId, `job-steps-export-${suffix}`],
+    );
+    const collectionId = randomUUID();
+    await migrator.query(
+      `INSERT INTO cc.org_unit_collections(collection_id,customer_id,name)
+       VALUES($1,$2,$3)`,
+      [collectionId, customerId, `job-steps-export-${suffix}`],
+    );
+    await migrator.query(
+      `INSERT INTO cc.access_role_actions(role_id,action)
+       SELECT $1,action FROM unnest(ARRAY['devices:read','devices:bulk-actions','devices:export']) AS action`,
+      [roleId],
+    );
+    await migrator.query(
+      `INSERT INTO cc.access_assignments(assignment_id,principal_id,role_id,collection_id)
+       VALUES($1,$2,$3,$4)`,
+      [assignmentId, creatorId, roleId, collectionId],
+    );
+    await migrator.query(
+      `INSERT INTO cc.access_scope_paths(principal_id,action,org_unit_path,assignment_id)
+       SELECT $1,action,$2,$3
+       FROM unnest(ARRAY['devices:read','devices:bulk-actions','devices:export']) AS action`,
+      [creatorId, insidePath, assignmentId],
+    );
+    await migrator.query(
+      `INSERT INTO cc.devices(customer_id,device_id,serial_number,org_unit_path,last_entity_sync)
+       VALUES($1,$2,$3,$4,clock_timestamp()),($1,$5,$6,'/Schools/South',clock_timestamp())`,
+      [
+        customerId,
+        insideId,
+        `serial-${insideId}`,
+        insidePath,
+        outsideId,
+        `serial-${outsideId}`,
+      ],
+    );
+    const jobId = randomUUID();
+    const correlationId = randomUUID();
+    display += 1;
+    await migrator.query(
+      `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
+        generation,correlation_id,target_count,batch_size,type,workflow,config_path,action)
+       VALUES($1,$2,$3,'device-export','rows','accepted',$4,1,$5,2,2,'deviceExport',
+         'job_execution',$6,'export-devices')`,
+      [
+        jobId,
+        `EXP-${display}`,
+        customerId,
+        creatorId,
+        correlationId,
+        `${jobId}/jobConfig.json`,
+      ],
+    );
+    const scheduleId = randomUUID();
+    await migrator.query(
+      `INSERT INTO cc.job_schedules(schedule_id,job_id,frequency,run_time,timezone,start_date,
+        enabled,kestra_flow_id,created_by)
+       VALUES($1,$2,'daily','02:00','America/New_York',
+         (clock_timestamp() AT TIME ZONE 'America/New_York')::date,true,$3,$4)`,
+      [scheduleId, jobId, `schedule-${scheduleId}`, creatorId],
+    );
+    await store.writeJson(
+      `${jobId}/jobConfig.json`,
+      {
+        type: 'deviceExport',
+        jobId,
+        customerId,
+        batchSize: 2,
+        correlationId,
+        options: {
+          purpose: 'edit',
+          format: 'csv',
+          columns: [],
+          sort: { field: 'serialNumber', direction: 'asc' },
+          driveSubject: null,
+        },
+        data: { devices: [{ [insideId]: {} }, { [outsideId]: {} }] },
+      },
+      1_000_000,
+    );
+    const recorded = [];
+    const recording = {
+      query(text, values) {
+        recorded.push({ text, values });
+        return runtime.query(text, values);
+      },
+      async connect() {
+        const client = await runtime.connect();
+        return {
+          query(text, values) {
+            recorded.push({ text, values });
+            return client.query(text, values);
+          },
+          release() {
+            client.release();
+          },
+        };
+      },
+    };
+    const [definition] = exportJobTypes({
+      database: { query: (text, values) => recording.query(text, values) },
+      drive: async () => {
+        throw new Error('The CSV export opens no Sheet.');
+      },
+    });
+    const frame = new JobStepFrame({
+      database: frameDatabase(recording),
+      store,
+      types: new Map([['deviceExport', definition]]),
+    });
+    runStep = (input, signal) => frame.run(input, signal);
+    const call = async (body) => {
+      const answer = await post({
+        jobId,
+        customerId,
+        correlationId,
+        ...body,
+      });
+      assert.equal(answer.status, 200, JSON.stringify(answer.body));
+      return answer.body;
+    };
+    const begun = await call({
+      step: 'begin',
+      trigger: 'schedule',
+      kestraExecutionId: `kestra-${randomUUID()}`,
+    });
+    const executionId = begun.executionId;
+    await call({ step: 'split', executionId });
+    const built = await call({
+      step: 'buildExport',
+      executionId,
+      batch: 0,
+      attempt: 0,
+    });
+    assert.equal(built.outcome, 'succeeded');
+    assert.equal(built.successCount, 1);
+    assert.equal(built.failureCount, 1);
+    const aggregated = await call({
+      step: 'aggregateDataset',
+      executionId,
+      batch: 0,
+      attempt: 0,
+    });
+    assert.equal(aggregated.outcome, 'succeeded');
+    assert.equal(aggregated.successCount, 1);
+    const finalized = await call({ step: 'finalize', executionId });
+    assert.equal(finalized.status, 'completed-with-errors');
+    assert.equal(finalized.successCount, 1);
+    assert.equal(finalized.failureCount, 1);
+    const execution = await executionRow(executionId);
+    assert.equal(execution.trigger, 'schedule');
+    assert.equal(execution.run_subject, creatorId);
+    assert.equal(execution.status, 'completed-with-errors');
+    assert.equal(execution.success_count, 1);
+    assert.equal(execution.failure_count, 1);
+    assert.equal(execution.skipped_count, 1);
+    assert.equal(execution.failure, 'permission-changed');
+    const batch = await one(
+      `SELECT success_count,failure_count,skipped_count,status
+       FROM cc.job_execution_batches
+       WHERE execution_id=$1 AND step_name='buildExport' AND batch=0`,
+      [executionId],
+    );
+    assert.deepEqual(batch, {
+      success_count: 1,
+      failure_count: 1,
+      skipped_count: 1,
+      status: 'succeeded',
+    });
+    assert.equal(
+      (
+        await one('SELECT target_org_unit_paths FROM cc.jobs WHERE job_id=$1', [
+          jobId,
+        ])
+      ).target_org_unit_paths,
+      null,
+      'a null target path list stays null',
+    );
+    const screens = recorded.filter((entry) =>
+      String(entry.text).includes('cc.screen_job_batch_scope'),
+    );
+    assert.equal(screens.length >= 2, true);
+    assert.deepEqual(JSON.parse(screens[0].values[2]), [
+      {
+        id: insideId,
+        entity: 'device',
+        actions: ['devices:read', 'devices:bulk-actions', 'devices:export'],
+      },
+      {
+        id: outsideId,
+        entity: 'device',
+        actions: ['devices:read', 'devices:bulk-actions', 'devices:export'],
+      },
+    ]);
+    assert.equal(
+      JSON.parse(screens[0].values[2]).every(
+        (item) => !Object.hasOwn(item, 'path'),
+      ),
+      true,
+      'an export item has no recorded path',
+    );
+    assert.deepEqual(
+      JSON.parse(screens[1].values[2]).map((item) => item.id),
+      [insideId],
+      'the finish screen reads the sent item only',
+    );
+    const finish = recorded.find(
+      (entry) =>
+        String(entry.text).includes('cc.finish_job_execution_batch') &&
+        entry.values?.[2] === 'buildExport',
+    );
+    assert.deepEqual(finish.values, [
+      customerId,
+      executionId,
+      'buildExport',
+      0,
+      0,
+      'succeeded',
+      1,
+      1,
+      1,
+      [insidePath],
+    ]);
+    const finalCall = recorded.find((entry) =>
+      String(entry.text).includes('cc.finalize_job_execution'),
+    );
+    assert.deepEqual(finalCall.values, [
+      customerId,
+      executionId,
+      'completed-with-errors',
+      1,
+      1,
+      'permission-changed',
+      1,
+    ]);
   },
 );

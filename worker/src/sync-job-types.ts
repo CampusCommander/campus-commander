@@ -127,6 +127,7 @@ export function createSyncJobTypes(
     {
       type: 'deviceSync',
       dataKey: 'devices',
+      itemActions: null,
       steps: ['fetchFromApi', 'updateEntityCache'],
       resultStep: 'updateEntityCache',
       handlers: {
@@ -138,6 +139,7 @@ export function createSyncJobTypes(
     {
       type: 'userSync',
       dataKey: 'users',
+      itemActions: null,
       steps: ['fetchFromApi', 'updateEntityCache'],
       resultStep: 'updateEntityCache',
       handlers: {
@@ -163,6 +165,7 @@ export function createSyncJobTypes(
 function deviceFullSync(dependencies: SyncJobDependencies): JobTypeDefinition {
   return {
     type: 'deviceFullSync',
+    itemActions: null,
     // The listing pages are the batch source, so the jobConfig holds no item list (ruling 4).
     steps: ['updateEntityCache'],
     head: ['listFromApi'],
@@ -188,6 +191,7 @@ function deviceFullSync(dependencies: SyncJobDependencies): JobTypeDefinition {
 function userFullSync(dependencies: SyncJobDependencies): JobTypeDefinition {
   return {
     type: 'userFullSync',
+    itemActions: null,
     // The listing pages are the batch source, so the jobConfig holds no item list (ruling 4).
     steps: ['updateEntityCache'],
     head: ['listFromApi'],

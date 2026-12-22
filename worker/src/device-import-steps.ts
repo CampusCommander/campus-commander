@@ -580,6 +580,7 @@ export function importJobType(
   return {
     type: DEVICE_IMPORT_TYPE,
     dataKey: 'devices',
+    itemActions: null,
     before: [READ_SOURCE],
     steps: [SELECT_STALE, 'fetchFromApi', UPDATE_CACHE, VALIDATE_ROWS],
     resultStep: VALIDATE_ROWS,

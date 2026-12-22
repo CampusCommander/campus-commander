@@ -156,6 +156,7 @@ export function createEchoJobType(
   return {
     type: ECHO_TYPE,
     dataKey: ECHO_DATA_KEY,
+    itemActions: null,
     steps: ['updateApiData', 'updateEntityCache'],
     before: single?.before,
     after: single?.after,

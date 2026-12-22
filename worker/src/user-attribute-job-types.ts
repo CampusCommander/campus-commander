@@ -321,10 +321,15 @@ class UserAttributeUpdateStep
     if (toSend.length === 0) return arraysOf(group, values);
     const byId = new Map(toSend.map(({ item, user }) => [item.userId, user]));
     // The gate reads the cancel request at the last point before the envelope (t_d9c51c96).
-    if (context.cancelRequested === true) {
+    if (context.cancelRequested === true || context.stop !== undefined) {
       const stamp = this.now();
       for (const { item } of toSend)
-        values.set(item.userId, cancelledValue(stamp));
+        values.set(
+          item.userId,
+          context.stop === undefined
+            ? cancelledValue(stamp)
+            : { error: 'skipped', reason: context.stop },
+        );
       return arraysOf(group, values);
     }
 
@@ -430,7 +435,9 @@ class UserAttributeUpdateStep
                 unknownOf(user, 'request-failed', null, null, null),
                 stamp,
               )
-            : cancelledValue(stamp);
+            : context.stop === undefined
+              ? cancelledValue(stamp)
+              : { error: 'skipped', reason: context.stop };
           values.set(item.userId, value);
           if (sent.has(item.userId) && journal !== undefined)
             await journal.answered(item.userId, value);
@@ -898,6 +905,20 @@ class UserAttributeCacheStep extends UserAttributeStep implements JobCacheStep {
   }
 }
 
+/** The item actions of `userAttributeUpdate` (design section 3.6). */
+function userAttributeItemActions(
+  _item: JobItem,
+  options: Readonly<Record<string, unknown>>,
+) {
+  return {
+    entity: 'user' as const,
+    actions:
+      options['source'] === 'selection'
+        ? ['users:write', 'users:bulk-actions']
+        : ['users:write'],
+  };
+}
+
 /** The value write job type definition (B1, Ruling 2). */
 export function userAttributeJobTypes(
   dependencies: UserAttributeJobDependencies,
@@ -910,6 +931,7 @@ export function userAttributeJobTypes(
       type: USER_ATTRIBUTE_UPDATE_TYPE,
       entityIndex: {},
       dataKey: 'users',
+      itemActions: userAttributeItemActions,
       steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
       resultStep: 'verifyApiData',
       recordedOutcomeStep: 'updateApiData',

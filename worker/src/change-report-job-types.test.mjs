@@ -778,3 +778,13 @@ test('aggregateDataset orders rows inside one millisecond by their full timestam
   );
   assert.deepEqual(report.rows, [rows[1].row, rows[2].row, rows[0].row]);
 });
+
+test('OU access: the two change report types hold no item actions', () => {
+  assert.deepEqual(
+    definitions.map((definition) => [definition.type, definition.itemActions]),
+    [
+      ['deviceChangeReport', null],
+      ['userChangeReport', null],
+    ],
+  );
+});
