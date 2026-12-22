@@ -257,23 +257,28 @@ export async function qualifyImportApplyJobs({
       parentOrgUnitId: '03ph8a2z1jones',
     },
   ];
-  const savedUnits = await admin(
-    'SELECT * FROM cc.org_units WHERE customer_id=$1',
-    [customer],
-  );
-  const savedHierarchy =
-    (
-      await admin('SELECT * FROM cc.org_unit_hierarchy WHERE customer_id=$1', [
-        customer,
-      ])
-    )[0] ?? null;
-  const savedCollectionEntries = await admin(
-    `SELECT e.collection_id,e.org_unit_id,e.last_known_path
-      FROM cc.org_unit_collection_entries e
-      JOIN cc.org_unit_collections c ON c.collection_id=e.collection_id
-      WHERE c.customer_id=$1`,
-    [customer],
-  );
+  const snapshotRows = async (sql, params = [customer]) =>
+    (await adminRow(sql, params)).rows;
+  const saved = {
+    units: await snapshotRows(
+      "SELECT COALESCE(jsonb_agg(to_jsonb(u)),'[]'::jsonb) AS rows FROM cc.org_units u WHERE u.customer_id=$1",
+    ),
+    hierarchy: await snapshotRows(
+      "SELECT COALESCE(jsonb_agg(to_jsonb(h)),'[]'::jsonb) AS rows FROM cc.org_unit_hierarchy h WHERE h.customer_id=$1",
+    ),
+    entries: await snapshotRows(
+      `SELECT COALESCE(jsonb_agg(to_jsonb(e)),'[]'::jsonb) AS rows
+         FROM cc.org_unit_collection_entries e
+         JOIN cc.org_unit_collections c ON c.collection_id=e.collection_id
+        WHERE c.customer_id=$1`,
+    ),
+    deviceSync: await snapshotRows(
+      "SELECT COALESCE(jsonb_agg(to_jsonb(s)),'[]'::jsonb) AS rows FROM cc.device_sync_state s WHERE s.customer_id=$1",
+    ),
+    userSync: await snapshotRows(
+      "SELECT COALESCE(jsonb_agg(to_jsonb(s)),'[]'::jsonb) AS rows FROM cc.user_sync_state s WHERE s.customer_id=$1",
+    ),
+  };
   const allActions = (
     await admin('SELECT action FROM cc.application_actions ORDER BY action')
   ).map((row) => row.action);
@@ -2646,35 +2651,62 @@ export async function qualifyImportApplyJobs({
     },
     { ignoreErrors: true },
   );
-  await admin('DELETE FROM cc.org_unit_hierarchy WHERE customer_id=$1', [
-    customer,
-  ]).catch(() => undefined);
-  if (savedHierarchy !== null) {
-    const columns = Object.keys(savedHierarchy);
-    await admin(
-      `INSERT INTO cc.org_unit_hierarchy(${columns.join(',')}) VALUES(${columns
-        .map((_, index) => `$${index + 1}`)
-        .join(',')})`,
-      columns.map((column) => savedHierarchy[column]),
-    ).catch(() => undefined);
-  }
-  await admin('DELETE FROM cc.org_units WHERE customer_id=$1', [
-    customer,
-  ]).catch(() => undefined);
-  for (const unit of savedUnits) {
-    const columns = Object.keys(unit);
-    await admin(
-      `INSERT INTO cc.org_units(${columns.join(',')}) VALUES(${columns
-        .map((_, index) => `$${index + 1}`)
-        .join(',')})`,
-      columns.map((column) => unit[column]),
-    ).catch(() => undefined);
-  }
-  for (const entry of savedCollectionEntries)
-    await admin(
-      'UPDATE cc.org_unit_collection_entries SET last_known_path=$3 WHERE collection_id=$1 AND org_unit_id=$2',
-      [entry.collection_id, entry.org_unit_id, entry.last_known_path],
-    ).catch(() => undefined);
+  const restoreErrors = [];
+  const restore = async (label, run) => {
+    try {
+      await run();
+    } catch (error) {
+      restoreErrors.push(`${label}: ${error.message}`);
+    }
+  };
+  await restore('org_unit_hierarchy', async () => {
+    await admin('DELETE FROM cc.org_unit_hierarchy WHERE customer_id=$1', [
+      customer,
+    ]);
+    if (saved.hierarchy.length)
+      await admin(
+        'INSERT INTO cc.org_unit_hierarchy SELECT * FROM jsonb_populate_recordset(NULL::cc.org_unit_hierarchy,$1::jsonb)',
+        [JSON.stringify(saved.hierarchy)],
+      );
+  });
+  await restore('org_units', async () => {
+    await admin('DELETE FROM cc.org_units WHERE customer_id=$1', [customer]);
+    if (saved.units.length)
+      await admin(
+        'INSERT INTO cc.org_units SELECT * FROM jsonb_populate_recordset(NULL::cc.org_units,$1::jsonb)',
+        [JSON.stringify(saved.units)],
+      );
+  });
+  await restore('org_unit_collection_entries', async () => {
+    if (saved.entries.length)
+      await admin(
+        `UPDATE cc.org_unit_collection_entries e
+            SET last_known_path=s.last_known_path
+           FROM jsonb_populate_recordset(NULL::cc.org_unit_collection_entries,$1::jsonb) s
+          WHERE e.collection_id=s.collection_id AND e.org_unit_id=s.org_unit_id`,
+        [JSON.stringify(saved.entries)],
+      );
+  });
+  await restore('device_sync_state', async () => {
+    await admin('DELETE FROM cc.device_sync_state WHERE customer_id=$1', [
+      customer,
+    ]);
+    if (saved.deviceSync.length)
+      await admin(
+        'INSERT INTO cc.device_sync_state SELECT * FROM jsonb_populate_recordset(NULL::cc.device_sync_state,$1::jsonb)',
+        [JSON.stringify(saved.deviceSync)],
+      );
+  });
+  await restore('user_sync_state', async () => {
+    await admin('DELETE FROM cc.user_sync_state WHERE customer_id=$1', [
+      customer,
+    ]);
+    if (saved.userSync.length)
+      await admin(
+        'INSERT INTO cc.user_sync_state SELECT * FROM jsonb_populate_recordset(NULL::cc.user_sync_state,$1::jsonb)',
+        [JSON.stringify(saved.userSync)],
+      );
+  });
   await clearJobs(admin, 'job_id=ANY($1::uuid[])', [jobs]).catch(
     () => undefined,
   );
@@ -2690,6 +2722,8 @@ export async function qualifyImportApplyJobs({
     await admin(
       'UPDATE cc.google_connection SET active=false WHERE singleton',
     ).catch(() => undefined);
+  if (restoreErrors.length)
+    failures.push(`cleanup restore: ${restoreErrors.join(' | ')}`);
   if (failures.length)
     throw new Error(`import apply jobs: ${failures.join(' | ')}`);
   return results;
