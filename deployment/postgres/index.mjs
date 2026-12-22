@@ -177,6 +177,7 @@ export async function loadMigrations() {
       '074-audit-records-read',
       '075-report-job-types',
       '076-job-send-admission',
+      '077-batch-scope-screen',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -433,10 +434,10 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.create_job_execution(text,uuid,text,text,text[]),
         cc.start_job_execution_step(text,uuid,text,integer[]),
         cc.claim_job_execution_batch(text,uuid,text,integer,integer),
-        cc.finish_job_execution_batch(text,uuid,text,integer,integer,text,integer,integer),
+        cc.finish_job_execution_batch(text,uuid,text,integer,integer,text,integer,integer,integer,text[]),
         cc.finish_job_execution_step(text,uuid,text,text),
         cc.set_job_execution_awaiting(text,uuid,boolean),
-        cc.finalize_job_execution(text,uuid,text,integer,integer,text) TO ${role}`);
+        cc.finalize_job_execution(text,uuid,text,integer,integer,text,integer) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '041-job-execution-read')) {
       // Design 6.2 step 7 and slice 4 ruling 9. The runtime role reads one execution and its step
@@ -682,6 +683,14 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
       await client.query(
         `GRANT EXECUTE ON FUNCTION
           cc.begin_job_execution_send(text,uuid,text,integer,integer) TO ${role}`,
+      );
+    }
+    if (migrations.some(({ id }) => id === '077-batch-scope-screen')) {
+      // OU access S2-B1. The API role and the worker role both connect as the runtime role, so
+      // it holds EXECUTE on the per-item scope screen. The screen is SECURITY DEFINER with the
+      // fixed search path, and PUBLIC holds nothing (the migration revokes it).
+      await client.query(
+        `GRANT EXECUTE ON FUNCTION cc.screen_job_batch_scope(text,uuid,jsonb) TO ${role}`,
       );
     }
   } finally {

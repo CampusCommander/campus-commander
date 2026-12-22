@@ -44,6 +44,7 @@ import { qualifyStreamScope } from './stream-scope.integration.mjs';
 import { qualifyExportScope } from './export-scope.integration.mjs';
 import { qualifySessionContinuation } from './session-continuation.integration.mjs';
 import { qualifyJobExecutions } from './job-executions.integration.mjs';
+import { qualifyBatchScopeScreen } from './batch-scope-screen.integration.mjs';
 import { qualifyDeviceJobSteps } from './device-job-steps.integration.mjs';
 import { qualifyJobSyncById } from './job-sync-by-id.integration.mjs';
 import { qualifyJobSyncStream } from './job-sync-stream.integration.mjs';
@@ -954,6 +955,16 @@ try {
       migrator: migrators[0],
       connect,
       close,
+    })),
+  );
+  // OU access S2-B1: the per-item scope screen of the S2 and S3 design section 3.6.
+  results.push(
+    ...(await qualifyBatchScopeScreen({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+      password,
     })),
   );
   // The device write family of design sections 6.2, 6.5, 7.1, and 7.2: the start row of the status

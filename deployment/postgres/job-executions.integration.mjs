@@ -146,13 +146,13 @@ export async function qualifyJobExecutions({
   }
 
   let display = 990000;
-  const makeJob = async ({ typed = true } = {}) => {
+  const makeJob = async ({ typed = true, paths = null } = {}) => {
     const jobId = randomUUID();
     display += 1;
     await admin(
       `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
-        generation,correlation_id,target_count,type,workflow,config_path)
-       VALUES($1,$2,$3,'device-update','devices','accepted',$4,1,$5,1,$6,$7,$8)`,
+        generation,correlation_id,target_count,target_org_unit_paths,type,workflow,config_path)
+       VALUES($1,$2,$3,'device-update','devices','accepted',$4,1,$5,1,$9,$6,$7,$8)`,
       [
         jobId,
         `UPD-${display}`,
@@ -162,6 +162,7 @@ export async function qualifyJobExecutions({
         typed ? 'deviceUpdate' : null,
         typed ? 'device_update' : null,
         typed ? `${jobId}/jobConfig.json` : null,
+        paths,
       ],
     );
     jobs.push(jobId);
@@ -282,6 +283,51 @@ export async function qualifyJobExecutions({
       success,
       failure,
       code,
+    ]);
+  const finishBatchFull = (
+    executionId,
+    step,
+    batch,
+    attempt,
+    status,
+    success,
+    failure,
+    skipped,
+    paths,
+    customer = customerId,
+  ) =>
+    call(
+      'SELECT cc.finish_job_execution_batch($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS result',
+      [
+        customer,
+        executionId,
+        step,
+        batch,
+        attempt,
+        status,
+        success,
+        failure,
+        skipped,
+        paths,
+      ],
+    );
+  const finalizeExecutionFull = (
+    executionId,
+    status,
+    success,
+    failure,
+    code,
+    skipped,
+    customer = customerId,
+  ) =>
+    call('SELECT cc.finalize_job_execution($1,$2,$3,$4,$5,$6,$7) AS result', [
+      customer,
+      executionId,
+      status,
+      success,
+      failure,
+      code,
+      skipped,
     ]);
 
   const executionText = (id) =>
@@ -2411,6 +2457,521 @@ export async function qualifyJobExecutions({
     );
 
     // -------------------------------------------------------------------------------------------
+    // OU access S2-B1: skipped counts, run paths, and the replaced function signatures.
+    // -------------------------------------------------------------------------------------------
+    await check(
+      'S2B1 the skipped count columns hold their default and refuse a negative count',
+      async () => {
+        for (const table of ['job_execution_batches', 'job_executions']) {
+          const column = await adminRow(
+            `SELECT data_type,is_nullable,column_default FROM information_schema.columns
+              WHERE table_schema='cc' AND table_name=$1 AND column_name='skipped_count'`,
+            [table],
+          );
+          assert.deepEqual(column, {
+            data_type: 'integer',
+            is_nullable: 'NO',
+            column_default: '0',
+          });
+        }
+        const jobId = await makeJob();
+        const { executionId } = await createExecution(jobId, {
+          steps: ['split'],
+        });
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT skipped_count FROM cc.job_executions WHERE execution_id=$1',
+              [executionId],
+            )
+          ).skipped_count,
+          0,
+        );
+        await startStep(executionId, 'split', [1]);
+        await claimBatch(executionId, 'split', 0, 1);
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT skipped_count FROM cc.job_execution_batches WHERE execution_id=$1 AND step_name=$2 AND batch=0',
+              [executionId, 'split'],
+            )
+          ).skipped_count,
+          0,
+        );
+        await rejectCode(
+          admin(
+            'UPDATE cc.job_executions SET skipped_count=-1 WHERE execution_id=$1',
+            [executionId],
+          ),
+          '23514',
+        );
+        await rejectCode(
+          admin(
+            'UPDATE cc.job_execution_batches SET skipped_count=-1 WHERE execution_id=$1 AND step_name=$2 AND batch=0',
+            [executionId, 'split'],
+          ),
+          '23514',
+        );
+      },
+    );
+
+    await check(
+      'S2B1 finish stores the skip count and grows the job paths with each path once',
+      async () => {
+        const jobId = await makeJob({
+          paths: ['/Schools/Smith', '/Schools/Jones'],
+        });
+        const { executionId } = await createExecution(jobId, {
+          steps: ['split'],
+        });
+        await startStep(executionId, 'split', [4]);
+        await claimBatch(executionId, 'split', 0, 1);
+        const answer = await finishBatchFull(
+          executionId,
+          'split',
+          0,
+          1,
+          'succeeded',
+          1,
+          2,
+          1,
+          ['/Schools/Smith/Students', '/Schools/Jones', '/Schools/Jones'],
+        );
+        assert.equal(answer.outcome, 'succeeded');
+        assert.equal(answer.successCount, 1);
+        assert.equal(answer.failureCount, 2);
+        const batch = await adminRow(
+          'SELECT status,skipped_count,success_count,failure_count FROM cc.job_execution_batches WHERE execution_id=$1 AND step_name=$2 AND batch=0',
+          [executionId, 'split'],
+        );
+        assert.deepEqual(batch, {
+          status: 'succeeded',
+          skipped_count: 1,
+          success_count: 1,
+          failure_count: 2,
+        });
+        assert.deepEqual(
+          (
+            await adminRow(
+              'SELECT target_org_unit_paths FROM cc.jobs WHERE job_id=$1',
+              [jobId],
+            )
+          ).target_org_unit_paths,
+          ['/Schools/Smith', '/Schools/Jones', '/Schools/Smith/Students'],
+        );
+      },
+    );
+
+    await check(
+      'S2B1 a NULL job path list stays NULL and a NULL run path list changes no path',
+      async () => {
+        const nullJob = await makeJob({ paths: null });
+        const nullExec = await createExecution(nullJob, { steps: ['split'] });
+        await startStep(nullExec.executionId, 'split', [2]);
+        await claimBatch(nullExec.executionId, 'split', 0, 1);
+        await finishBatchFull(
+          nullExec.executionId,
+          'split',
+          0,
+          1,
+          'succeeded',
+          2,
+          0,
+          0,
+          ['/Schools/Smith/Students'],
+        );
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT target_org_unit_paths FROM cc.jobs WHERE job_id=$1',
+              [nullJob],
+            )
+          ).target_org_unit_paths,
+          null,
+        );
+        const listJob = await makeJob({ paths: ['/Schools/Smith'] });
+        const listExec = await createExecution(listJob, { steps: ['split'] });
+        await startStep(listExec.executionId, 'split', [2]);
+        await claimBatch(listExec.executionId, 'split', 0, 1);
+        await finishBatchFull(
+          listExec.executionId,
+          'split',
+          0,
+          1,
+          'succeeded',
+          2,
+          0,
+          0,
+          null,
+        );
+        assert.deepEqual(
+          (
+            await adminRow(
+              'SELECT target_org_unit_paths FROM cc.jobs WHERE job_id=$1',
+              [listJob],
+            )
+          ).target_org_unit_paths,
+          ['/Schools/Smith'],
+        );
+      },
+    );
+
+    await check(
+      'S2B1 a repeated finish of a terminal batch answers done and changes no count and no path',
+      async () => {
+        const jobId = await makeJob({ paths: ['/Schools/Smith'] });
+        const { executionId } = await createExecution(jobId, {
+          steps: ['split'],
+        });
+        await startStep(executionId, 'split', [3]);
+        await claimBatch(executionId, 'split', 0, 1);
+        await finishBatchFull(executionId, 'split', 0, 1, 'failed', 1, 1, 1, [
+          '/Schools/Jones/Students',
+        ]);
+        const batchBefore = await batchText(executionId, 'split', 0);
+        const jobBefore = await stateOf(jobId);
+        const pathsBefore = (
+          await adminRow(
+            'SELECT target_org_unit_paths FROM cc.jobs WHERE job_id=$1',
+            [jobId],
+          )
+        ).target_org_unit_paths;
+        const repeated = await finishBatchFull(
+          executionId,
+          'split',
+          0,
+          1,
+          'succeeded',
+          2,
+          0,
+          0,
+          ['/District Office'],
+        );
+        assert.equal(repeated.outcome, 'done');
+        assert.equal(repeated.successCount, 1);
+        assert.equal(repeated.failureCount, 1);
+        assert.equal(await batchText(executionId, 'split', 0), batchBefore);
+        assert.deepEqual(await stateOf(jobId), jobBefore);
+        assert.deepEqual(
+          (
+            await adminRow(
+              'SELECT target_org_unit_paths FROM cc.jobs WHERE job_id=$1',
+              [jobId],
+            )
+          ).target_org_unit_paths,
+          pathsBefore,
+        );
+      },
+    );
+
+    await check(
+      'S2B1 a finish call with the old eight arguments stores zero skipped and keeps the paths',
+      async () => {
+        const jobId = await makeJob({ paths: ['/Schools/Smith'] });
+        const { executionId } = await createExecution(jobId, {
+          steps: ['split'],
+        });
+        await startStep(executionId, 'split', [1]);
+        await claimBatch(executionId, 'split', 0, 1);
+        const answer = await finishBatch(
+          executionId,
+          'split',
+          0,
+          1,
+          'succeeded',
+          1,
+          0,
+        );
+        assert.equal(answer.outcome, 'succeeded');
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT skipped_count FROM cc.job_execution_batches WHERE execution_id=$1 AND step_name=$2 AND batch=0',
+              [executionId, 'split'],
+            )
+          ).skipped_count,
+          0,
+        );
+        assert.deepEqual(
+          (
+            await adminRow(
+              'SELECT target_org_unit_paths FROM cc.jobs WHERE job_id=$1',
+              [jobId],
+            )
+          ).target_org_unit_paths,
+          ['/Schools/Smith'],
+        );
+      },
+    );
+
+    await check(
+      'S2B1 finish refuses a NULL, negative, or above-failure skip count with 22023',
+      async () => {
+        for (const skipped of [null, -1, 2]) {
+          const jobId = await makeJob({ paths: ['/Schools/Smith'] });
+          const { executionId } = await createExecution(jobId, {
+            steps: ['split'],
+          });
+          await startStep(executionId, 'split', [3]);
+          await claimBatch(executionId, 'split', 0, 1);
+          await rejectCode(
+            finishBatchFull(
+              executionId,
+              'split',
+              0,
+              1,
+              'failed',
+              0,
+              1,
+              skipped,
+              ['/Schools/Other'],
+            ),
+            '22023',
+          );
+          assert.deepEqual(
+            await adminRow(
+              'SELECT status,skipped_count FROM cc.job_execution_batches WHERE execution_id=$1 AND step_name=$2 AND batch=0',
+              [executionId, 'split'],
+            ),
+            { status: 'running', skipped_count: 0 },
+          );
+          assert.deepEqual(
+            (
+              await adminRow(
+                'SELECT target_org_unit_paths FROM cc.jobs WHERE job_id=$1',
+                [jobId],
+              )
+            ).target_org_unit_paths,
+            ['/Schools/Smith'],
+          );
+        }
+      },
+    );
+
+    await check(
+      'S2B1 a three-step execution stores the same skip once on the execution',
+      async () => {
+        const jobId = await makeJob({ paths: ['/Schools/Smith'] });
+        const { executionId } = await createExecution(jobId, {
+          steps: ['split', 'updateApiData', 'verifyApiData'],
+        });
+        for (const step of ['split', 'updateApiData', 'verifyApiData']) {
+          await startStep(executionId, step, [3]);
+          await claimBatch(executionId, step, 0, 1);
+          const answer = await finishBatchFull(
+            executionId,
+            step,
+            0,
+            1,
+            'succeeded',
+            1,
+            2,
+            1,
+            ['/Schools/Smith/Students'],
+          );
+          assert.equal(answer.outcome, 'succeeded');
+          await finishStep(executionId, step, 'succeeded');
+        }
+        const answer = await finalizeExecutionFull(
+          executionId,
+          'completed-with-errors',
+          3,
+          6,
+          null,
+          1,
+        );
+        assert.equal(answer.outcome, 'done');
+        assert.equal(answer.status, 'completed-with-errors');
+        assert.deepEqual(
+          await adminRow(
+            'SELECT skipped_count,success_count,failure_count FROM cc.job_executions WHERE execution_id=$1',
+            [executionId],
+          ),
+          { skipped_count: 1, success_count: 3, failure_count: 6 },
+        );
+        const batches = await admin(
+          'SELECT skipped_count FROM cc.job_execution_batches WHERE execution_id=$1 ORDER BY step_name',
+          [executionId],
+        );
+        assert.deepEqual(
+          batches.map((row) => row.skipped_count),
+          [1, 1, 1],
+        );
+      },
+    );
+
+    await check(
+      'S2B1 finalize compares the skip count on a repeat and answers done only for an equal one',
+      async () => {
+        const jobId = await makeJob();
+        const { executionId } = await createExecution(jobId, {
+          steps: ['split'],
+        });
+        await startStep(executionId, 'split', [3]);
+        await claimBatch(executionId, 'split', 0, 1);
+        await finishBatchFull(
+          executionId,
+          'split',
+          0,
+          1,
+          'succeeded',
+          1,
+          2,
+          2,
+          ['/Schools/Smith'],
+        );
+        await finishStep(executionId, 'split', 'succeeded');
+        const first = await finalizeExecutionFull(
+          executionId,
+          'completed-with-errors',
+          1,
+          2,
+          null,
+          2,
+        );
+        assert.equal(first.outcome, 'done');
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT skipped_count FROM cc.job_executions WHERE execution_id=$1',
+              [executionId],
+            )
+          ).skipped_count,
+          2,
+        );
+        const before = await stateOf(jobId);
+        const rowBefore = await executionText(executionId);
+        const equal = await finalizeExecutionFull(
+          executionId,
+          'completed-with-errors',
+          1,
+          2,
+          null,
+          2,
+        );
+        assert.deepEqual(equal, { outcome: 'done', publication: null });
+        assert.deepEqual(await stateOf(jobId), before);
+        assert.equal(await executionText(executionId), rowBefore);
+        await rejectCode(
+          finalizeExecutionFull(
+            executionId,
+            'completed-with-errors',
+            1,
+            2,
+            null,
+            1,
+          ),
+          '22023',
+        );
+        await rejectCode(
+          finalizeExecutionFull(
+            executionId,
+            'completed-with-errors',
+            1,
+            2,
+            null,
+            0,
+          ),
+          '22023',
+        );
+        assert.deepEqual(await stateOf(jobId), before);
+        assert.equal(await executionText(executionId), rowBefore);
+      },
+    );
+
+    await check(
+      'S2B1 finalize refuses a NULL, negative, or above-failure skip count with 22023',
+      async () => {
+        for (const skipped of [null, -1, 2]) {
+          const jobId = await makeJob();
+          const { executionId } = await createExecution(jobId, {
+            steps: ['split'],
+          });
+          await startStep(executionId, 'split', [3]);
+          await claimBatch(executionId, 'split', 0, 1);
+          await finishBatchFull(
+            executionId,
+            'split',
+            0,
+            1,
+            'succeeded',
+            1,
+            2,
+            1,
+            ['/Schools/Smith'],
+          );
+          await finishStep(executionId, 'split', 'succeeded');
+          await rejectCode(
+            finalizeExecutionFull(
+              executionId,
+              'completed-with-errors',
+              1,
+              1,
+              null,
+              skipped,
+            ),
+            '22023',
+          );
+          assert.deepEqual(
+            await adminRow(
+              'SELECT status,skipped_count FROM cc.job_executions WHERE execution_id=$1',
+              [executionId],
+            ),
+            { status: 'running', skipped_count: 0 },
+          );
+        }
+      },
+    );
+
+    await check(
+      'S2B1 exactly one signature of each replaced function exists with the new argument list',
+      async () => {
+        for (const [name, oldArgs, newArgs] of [
+          [
+            'finish_job_execution_batch',
+            'text,uuid,text,integer,integer,text,integer,integer',
+            'text,uuid,text,integer,integer,text,integer,integer,integer,text[]',
+          ],
+          [
+            'finalize_job_execution',
+            'text,uuid,text,integer,integer,text',
+            'text,uuid,text,integer,integer,text,integer',
+          ],
+        ]) {
+          assert.equal(
+            (
+              await adminRow('SELECT to_regprocedure($1) AS oid', [
+                `cc.${name}(${oldArgs})`,
+              ])
+            ).oid,
+            null,
+            `the old ${name} signature is dropped`,
+          );
+          assert.notEqual(
+            (
+              await adminRow('SELECT to_regprocedure($1) AS oid', [
+                `cc.${name}(${newArgs})`,
+              ])
+            ).oid,
+            null,
+            `the new ${name} signature exists`,
+          );
+          const rows = await admin(
+            `SELECT oidvectortypes(p.proargtypes) AS args FROM pg_proc p
+              JOIN pg_namespace n ON n.oid=p.pronamespace
+              WHERE n.nspname='cc' AND p.proname=$1`,
+            [name],
+          );
+          assert.equal(rows.length, 1, `one ${name} signature exists`);
+          assert.equal(
+            rows[0].args.replace(/\s+/g, ''),
+            newArgs.replace(/\s+/g, ''),
+          );
+        }
+      },
+    );
+
+    // -------------------------------------------------------------------------------------------
     // G13: the grants.
     // -------------------------------------------------------------------------------------------
     await check(
@@ -2466,11 +3027,11 @@ export async function qualifyJobExecutions({
           'cc.start_job_execution_step(text,uuid,text,integer[])',
           'cc.claim_job_execution_batch(text,uuid,text,integer,integer)',
           'cc.begin_job_execution_send(text,uuid,text,integer,integer)',
-          'cc.finish_job_execution_batch(text,uuid,text,integer,integer,text,integer,integer)',
+          'cc.finish_job_execution_batch(text,uuid,text,integer,integer,text,integer,integer,integer,text[])',
           'cc.record_job_execution_poll_round(text,uuid,text,integer,integer,integer,integer)',
           'cc.finish_job_execution_step(text,uuid,text,text)',
           'cc.set_job_execution_awaiting(text,uuid,boolean)',
-          'cc.finalize_job_execution(text,uuid,text,integer,integer,text)',
+          'cc.finalize_job_execution(text,uuid,text,integer,integer,text,integer)',
           'cc.enforce_job_schedule_update()',
         ];
         const privateFunctions = [
