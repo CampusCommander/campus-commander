@@ -1,18 +1,19 @@
 import {
   DEVICE_ACTION_PERMISSIONS,
-  isAuthorized,
   type Action,
+  type AssetAction,
+  type AssetCoverage,
   type DeviceAction,
   type ResourceScope,
   type SessionResponse,
 } from '@campus/application-contracts';
 
-/** Every device update route requires these actions at the connected customer's district scope. */
+/** Every device update route requires coverage of these asset actions. */
 export const DEVICE_UPDATE_ACTIONS = [
   'devices:read',
   'devices:write',
   'devices:bulk-actions',
-] as const;
+] as const satisfies readonly AssetAction[];
 
 /**
  * A command or status route checks read and Bulk Actions before any read. The permission of the
@@ -21,7 +22,7 @@ export const DEVICE_UPDATE_ACTIONS = [
 export const DEVICE_ACTION_ROUTE_ACTIONS = [
   'devices:read',
   'devices:bulk-actions',
-] as const;
+] as const satisfies readonly AssetAction[];
 
 export interface DeviceUpdateAuthorizer {
   authorize(
@@ -30,9 +31,14 @@ export interface DeviceUpdateAuthorizer {
     resource: ResourceScope,
     correlationId: string,
   ): Promise<void>;
+  authorizeCoverage(
+    session: SessionResponse,
+    action: AssetAction,
+    correlationId: string,
+  ): Promise<AssetCoverage>;
 }
 
-/** Run one person check per action, in order. The first refusal stops the request. */
+/** Run one direct district grant check per action, in order. The first refusal stops the request. */
 export async function requireDeviceActions(
   auth: DeviceUpdateAuthorizer,
   session: SessionResponse,
@@ -50,32 +56,43 @@ export async function requireDeviceActions(
 }
 
 /**
- * Run the person check of the requested action at district scope, after the family guard. The
- * permission of each action sits in `DEVICE_ACTION_PERMISSIONS`, so a route never guesses one.
+ * Run one coverage check per action, in order. The first refusal stops the request. The source is
+ * `assetCoverage` only, never the direct grants (S2 design section 3.2 and item 5).
+ */
+export async function requireDeviceCoverage(
+  auth: DeviceUpdateAuthorizer,
+  session: SessionResponse,
+  correlationId: string,
+  actions: readonly AssetAction[],
+): Promise<void> {
+  for (const action of actions)
+    await auth.authorizeCoverage(session, action, correlationId);
+}
+
+/**
+ * Run the coverage check of the requested action after the family guard. The permission of each
+ * action sits in `DEVICE_ACTION_PERMISSIONS`, so a route never guesses one.
  */
 export async function requireDeviceAction(
   auth: DeviceUpdateAuthorizer,
   session: SessionResponse,
-  customerId: string,
   correlationId: string,
   action: DeviceAction,
 ): Promise<void> {
-  await requireDeviceActions(auth, session, customerId, correlationId, [
-    DEVICE_ACTION_PERMISSIONS[action],
+  await requireDeviceCoverage(auth, session, correlationId, [
+    DEVICE_ACTION_PERMISSIONS[action] as AssetAction,
   ]);
 }
 
-/** Run the person check of one device update request, in the order of the routes. */
+/** Run the coverage check of one device update request, in the order of the routes. */
 export async function requireDeviceUpdateActions(
   auth: DeviceUpdateAuthorizer,
   session: SessionResponse,
-  customerId: string,
   correlationId: string,
 ): Promise<void> {
-  await requireDeviceActions(
+  await requireDeviceCoverage(
     auth,
     session,
-    customerId,
     correlationId,
     DEVICE_UPDATE_ACTIONS,
   );
@@ -88,8 +105,8 @@ export async function requireDeviceUpdateActions(
  * `devices:deprovision` (record default D13).
  * The read check runs before the job lookup. The write check runs after the operation lookup.
  * A command operation has no Reconcile, so it has no list.
- * The read check accepts `jobs:read` or `jobs:manage`, because `jobs:manage` holds the job
- * visibility of `jobs:read` (engineering default 16).
+ * The read check accepts coverage of `jobs:read` or `jobs:manage`, because `jobs:manage` holds
+ * the job visibility of `jobs:read` (engineering default 16).
  */
 export const RECONCILE_READ_ACTIONS = ['jobs:read', 'jobs:manage'] as const;
 export const RECONCILE_UPDATE_ACTIONS = ['devices:write'] as const;
@@ -107,7 +124,9 @@ export type ReconcileCheck =
   | 'value-write';
 
 /** The action list of one Reconcile check. */
-export function reconcileActions(check: ReconcileCheck): readonly Action[] {
+export function reconcileActions(
+  check: ReconcileCheck,
+): readonly AssetAction[] {
   if (check === 'read') return RECONCILE_READ_ACTIONS;
   if (check === 'deprovision') return RECONCILE_DEPROVISION_ACTIONS;
   if (check === 'value-write') return RECONCILE_VALUE_ACTIONS;
@@ -117,16 +136,14 @@ export function reconcileActions(check: ReconcileCheck): readonly Action[] {
 }
 
 /**
- * The one read action of a Reconcile. A person holding `jobs:manage` reads through it, so a
- * manager never needs `jobs:read` as well. A person holding neither is checked against
+ * The read action of a Reconcile. A session with coverage of `jobs:manage` reads through it, so
+ * a manager never needs `jobs:read` as well. A session with neither is checked against
  * `jobs:read`, so the refusal and its audit row name the read permission.
  */
-function reconcileReadAction(
-  session: SessionResponse,
-  customerId: string,
-): Action {
-  const scope: ResourceScope = { kind: 'district', customerId };
-  return isAuthorized(session.identity.grants, 'jobs:manage', scope)
+function reconcileReadAction(session: SessionResponse): AssetAction {
+  return session.identity.assetCoverage.some(
+    (entry) => entry.action === 'jobs:manage',
+  )
     ? 'jobs:manage'
     : 'jobs:read';
 }
@@ -139,18 +156,26 @@ export async function requireReconcileActions(
   check: ReconcileCheck,
 ): Promise<void> {
   if (check === 'read') {
-    await auth.authorize(
+    await auth.authorizeCoverage(
       session,
-      reconcileReadAction(session, customerId),
-      { kind: 'district', customerId },
+      reconcileReadAction(session),
       correlationId,
     );
     return;
   }
-  await requireDeviceActions(
+  if (check === 'value-write') {
+    await requireDeviceActions(
+      auth,
+      session,
+      customerId,
+      correlationId,
+      reconcileActions(check),
+    );
+    return;
+  }
+  await requireDeviceCoverage(
     auth,
     session,
-    customerId,
     correlationId,
     reconcileActions(check),
   );

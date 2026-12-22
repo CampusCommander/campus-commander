@@ -1189,6 +1189,141 @@ export async function qualifyDevicePreviewConfirm({
         }
       },
     );
+
+    // OU access S2-B5: a scoped person with no grant passes both confirm functions with the
+    // frozen scope revision and creates the schedule of the confirmed job.
+    {
+      const roleId = randomUUID();
+      await migrator.query(
+        'INSERT INTO cc.access_roles(role_id,name) VALUES($1,$2)',
+        [roleId, 'S2B5 Preview Role'],
+      );
+      accessIds.roles.push(roleId);
+      for (const action of [
+        'devices:read',
+        'devices:bulk-actions',
+        'devices:write',
+      ])
+        await migrator.query(
+          'INSERT INTO cc.access_role_actions(role_id,action) VALUES($1,$2)',
+          [roleId, action],
+        );
+      const techLee = await createPrincipal('s2b5-tech-lee', []);
+      const collectionId = randomUUID();
+      await migrator.query(
+        `INSERT INTO cc.org_unit_collections(collection_id,customer_id,name,revision,changed_at,changed_by)
+         VALUES($1,$2,'S2B5 Preview Collection',1,clock_timestamp(),$3)`,
+        [collectionId, customer, techLee],
+      );
+      accessIds.collections.push(collectionId);
+      await migrator.query(
+        `INSERT INTO cc.org_unit_collection_entries(collection_id,org_unit_id,include_descendants,last_known_path)
+         VALUES($1,'s2b4-smith',true,'/Schools/Smith')`,
+        [collectionId],
+      );
+      const assignmentId = randomUUID();
+      await migrator.query(
+        'INSERT INTO cc.access_assignments(assignment_id,principal_id,role_id,collection_id) VALUES($1,$2,$3,$4)',
+        [assignmentId, techLee, roleId, collectionId],
+      );
+      accessIds.assignments.push(assignmentId);
+      accessIds.principals.push(techLee);
+      await migrator.query('SELECT cc.recompute_access_scope($1::uuid[])', [
+        [techLee],
+      ]);
+      await check(
+        'S2B5 a scoped person confirms with the scope revision and creates a schedule',
+        async () => {
+          const state = await adminRow(
+            'SELECT permission_version,scope_revision FROM cc.application_principals WHERE id=$1',
+            [techLee],
+          );
+          const preview = await previewOf(techLee, {
+            permissionVersion: state.permission_version,
+            scopeRevision: state.scope_revision,
+          });
+          const jobId = randomUUID();
+          const client = await connect('cc-app', 'cc-app');
+          let displayId;
+          try {
+            await client.query('BEGIN');
+            assert.deepEqual(
+              await beginOn(
+                client,
+                techLee,
+                state.permission_version,
+                jobId,
+                preview,
+              ),
+              { outcome: 'ready' },
+            );
+            const created = await createJobOn(
+              client,
+              techLee,
+              state.permission_version,
+              jobId,
+            );
+            displayId = created.displayId;
+            const finished = await finishOn(
+              client,
+              techLee,
+              state.permission_version,
+              jobId,
+              preview,
+            );
+            assert.equal(finished.outcome, 'created', JSON.stringify(finished));
+            const scheduled = await resultOn(
+              client,
+              'SELECT cc.create_job_schedule($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AS result',
+              [
+                techLee,
+                state.permission_version,
+                customer,
+                displayId,
+                randomUUID(),
+                'daily',
+                null,
+                null,
+                null,
+                null,
+                null,
+                '09:30',
+                'America/New_York',
+                '2026-12-01',
+                null,
+              ],
+            );
+            assert.equal(scheduled.jobId, jobId);
+            assert.match(scheduled.schedule.scheduleId, /^[a-f0-9-]{36}$/);
+            await client.query('COMMIT');
+          } catch (error) {
+            await client.query('ROLLBACK').catch(() => undefined);
+            throw error;
+          } finally {
+            await closeClient(client);
+          }
+          assert.deepEqual(
+            await adminRow(
+              'SELECT status,requested_by FROM cc.jobs WHERE job_id=$1',
+              [jobId],
+            ),
+            { status: 'accepted', requested_by: techLee },
+          );
+          assert.deepEqual(
+            await adminRow(
+              'SELECT enabled,created_by,frequency,run_time::text AS run_time FROM cc.job_schedules WHERE job_id=$1',
+              [jobId],
+            ),
+            {
+              enabled: true,
+              created_by: techLee,
+              frequency: 'daily',
+              run_time: '09:30:00',
+            },
+          );
+        },
+      );
+    }
   } finally {
     await migrator
       .query('UPDATE cc.google_connection SET active=$1', [wasActive])

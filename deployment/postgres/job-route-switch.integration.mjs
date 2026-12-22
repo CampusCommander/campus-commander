@@ -71,7 +71,10 @@ export async function qualifyJobRouteSwitch({ runtime, migrator }) {
   const jobsService = new JobsService(database);
   const controller = new JobsController(
     jobsService,
-    { authorize: async () => undefined },
+    {
+      authorize: async () => undefined,
+      authorizeCoverage: async () => 'district',
+    },
     routeSwitch,
   );
 
@@ -104,6 +107,9 @@ export async function qualifyJobRouteSwitch({ runtime, migrator }) {
           scope: { kind: 'district', customerId: customer },
         },
       ],
+      assetCoverage: [{ action: 'jobs:read', coverage: 'district' }],
+      scopeRevision: 1,
+      preferences: {},
     },
     csrfToken: 'a'.repeat(64),
     expiresAt: '2026-12-02T12:00:00.000Z',

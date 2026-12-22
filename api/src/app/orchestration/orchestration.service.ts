@@ -19,8 +19,10 @@ export { OrchestrationStartError };
 /** The flow-level pool of `deployment/kestra/job-execution-batch.yaml`. */
 const batchPool = /^(concurrency:\n {2}limit: )\d+$/m;
 
-/** The per-job batch limit of `deployment/kestra/job-execution.yaml`. */
+/** The per-job batch limit of `deployment/kestra/job-execution.yaml` and `-poll.yaml`. */
 const jobBatchLimit = /^( {4}concurrencyLimit: )\d+$/m;
+const jobBatchBlock =
+  /(- id: (?:batches|issue)\n(?: {4}.*\n)*? {4}concurrencyLimit: )\d+$/m;
 
 /** The system code of one failed request, or undefined. */
 function systemCode(error: unknown): string | undefined {
@@ -48,7 +50,11 @@ function definiteExecuteRefusal(error: unknown): boolean {
  * substitutes the number at each upload. A flow without either field stops the start.
  */
 export function withJobConcurrency(flow: string, limit: number): string {
-  const pattern = batchPool.test(flow) ? batchPool : jobBatchLimit;
+  const pattern = batchPool.test(flow)
+    ? batchPool
+    : jobBatchBlock.test(flow)
+      ? jobBatchBlock
+      : jobBatchLimit;
   if (!pattern.test(flow))
     throw new Error('The flow holds no batch concurrency field.');
   return flow.replace(pattern, `$1${limit}`);

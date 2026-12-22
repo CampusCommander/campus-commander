@@ -23,6 +23,14 @@ export async function qualifyDeviceWriteAccess({
   const principals = [];
   const results = [];
   const failures = [];
+  const scopedIds = { roles: [], collections: [], assignments: [] };
+  const writeActions = [
+    'devices:write',
+    'devices:commands',
+    'devices:wipe',
+    'devices:status',
+    'devices:deprovision',
+  ];
   const role = (await runtime.query('SELECT current_user AS name')).rows[0]
     .name;
   const result = (text, values = []) =>
@@ -90,6 +98,55 @@ export async function qualifyDeviceWriteAccess({
         version,
       ])
       .then((rows) => rows.rows[0]);
+  const versionOf = async (principalId) =>
+    (
+      await migrator.query(
+        'SELECT permission_version FROM cc.application_principals WHERE id=$1',
+        [principalId],
+      )
+    ).rows[0].permission_version;
+  const readFor = (actor, version, customerId, generationId) =>
+    result('SELECT cc.device_write_credential($1,$2,$3,$4) AS result', [
+      actor,
+      version,
+      customerId,
+      generationId,
+    ]);
+  const createScoped = async (label, actions) => {
+    const principal = await createPrincipal(label, []);
+    const roleId = randomUUID();
+    const collectionId = randomUUID();
+    const assignmentId = randomUUID();
+    await migrator.query(
+      'INSERT INTO cc.access_roles(role_id,name) VALUES($1,$2)',
+      [roleId, `Device write access ${label} ${roleId}`],
+    );
+    scopedIds.roles.push(roleId);
+    for (const action of actions)
+      await migrator.query(
+        'INSERT INTO cc.access_role_actions(role_id,action) VALUES($1,$2)',
+        [roleId, action],
+      );
+    await migrator.query(
+      'INSERT INTO cc.org_unit_collections(collection_id,customer_id,name) VALUES($1,$2,$3)',
+      [collectionId, customer, `Device write access ${label} ${collectionId}`],
+    );
+    scopedIds.collections.push(collectionId);
+    await migrator.query(
+      `INSERT INTO cc.org_unit_collection_entries(collection_id,org_unit_id,include_descendants,last_known_path)
+       VALUES($1,'s2b5scope',false,'/S2B5Scope')`,
+      [collectionId],
+    );
+    await migrator.query(
+      'INSERT INTO cc.access_assignments(assignment_id,principal_id,role_id,collection_id) VALUES($1,$2,$3,$4)',
+      [assignmentId, principal, roleId, collectionId],
+    );
+    scopedIds.assignments.push(assignmentId);
+    await migrator.query('SELECT cc.recompute_access_scope($1::uuid[])', [
+      [principal],
+    ]);
+    return { principal, version: await versionOf(principal) };
+  };
   const sleep = (milliseconds) =>
     new Promise((resolveSleep) => setTimeout(resolveSleep, milliseconds));
   const waitForBlock = async (waiterPid, holderPid) => {
@@ -107,6 +164,15 @@ export async function qualifyDeviceWriteAccess({
   };
   try {
     await migrator.query('UPDATE cc.google_connection SET active=true');
+    await migrator.query(
+      "DELETE FROM cc.org_units WHERE customer_id=$1 AND org_unit_id='s2b5scope'",
+      [customer],
+    );
+    await migrator.query(
+      `INSERT INTO cc.org_units(customer_id,org_unit_id,org_unit_path,parent_org_unit_id,name)
+       VALUES($1,'s2b5scope','/S2B5Scope',NULL,'S2B5 Scope')`,
+      [customer],
+    );
     const writer = await createPrincipal('writer', [district('devices:write')]);
     const platform = await createPrincipal('platform', [
       ['devices:write', { kind: 'platform' }],
@@ -421,6 +487,107 @@ export async function qualifyDeviceWriteAccess({
     );
 
     await check(
+      'S2B5 each write action alone opens both functions for a scoped person',
+      async () => {
+        for (const action of writeActions) {
+          const scoped = await createScoped(action.replace(':', '-'), [action]);
+          const claim = await settle(read(scoped.principal, scoped.version));
+          assert.equal(
+            claim.error,
+            undefined,
+            `cc.device_write_credential answers a scoped ${action} caller: ${claim.error}`,
+          );
+          assert.deepEqual(
+            claim.value,
+            {
+              customerId: customer,
+              generation,
+              credentialId: connection.credential_id,
+              envelope: stored,
+            },
+            `A scoped ${action} caller receives the active credential.`,
+          );
+          const row = await settle(writerRow(scoped.principal, scoped.version));
+          assert.equal(
+            row.error,
+            undefined,
+            `cc.device_writer answers a scoped ${action} caller: ${row.error}`,
+          );
+          assert.deepEqual(row.value, { customer_id: customer, generation });
+        }
+      },
+    );
+
+    await check(
+      'S2B5 a scoped Device Read alone, an old version, and a disabled person get 42501',
+      async () => {
+        const scopedReader = await createScoped('scoped-reader', [
+          'devices:read',
+        ]);
+        await rejects(
+          read(scopedReader.principal, scopedReader.version),
+          '42501',
+        );
+        const readerRow = await settle(
+          writerRow(scopedReader.principal, scopedReader.version),
+        );
+        assert.equal(readerRow.value, undefined);
+        assert.equal(readerRow.error?.code, '42501');
+
+        const scopedWriter = await createScoped('scoped-writer-old', [
+          'devices:write',
+        ]);
+        await rejects(
+          read(scopedWriter.principal, scopedWriter.version - 1),
+          '42501',
+        );
+        const oldRow = await settle(
+          writerRow(scopedWriter.principal, scopedWriter.version - 1),
+        );
+        assert.equal(oldRow.value, undefined);
+        assert.equal(oldRow.error?.code, '42501');
+
+        const disabled = await createScoped('scoped-disabled', [
+          'devices:write',
+        ]);
+        await migrator.query(
+          'UPDATE cc.application_principals SET enabled=false WHERE id=$1',
+          [disabled.principal],
+        );
+        await rejects(read(disabled.principal, disabled.version), '42501');
+        const disabledRow = await settle(
+          writerRow(disabled.principal, disabled.version),
+        );
+        assert.equal(disabledRow.value, undefined);
+        assert.equal(disabledRow.error?.code, '42501');
+      },
+    );
+
+    await check('S2B5 another customer gets no envelope', async () => {
+      const scopedWriter = await createScoped('scoped-other-customer', [
+        'devices:write',
+      ]);
+      const other = await settle(
+        readFor(
+          scopedWriter.principal,
+          scopedWriter.version,
+          'C0OTHER999',
+          generation,
+        ),
+      );
+      assert.equal(
+        other.value,
+        undefined,
+        `Another customer receives no envelope: ${JSON.stringify(other.value)}`,
+      );
+      assert.notEqual(
+        other.error,
+        undefined,
+        'Another customer rejects the credential read.',
+      );
+    });
+
+    await check(
       'B6 a revocation during the global lock wait releases no envelope',
       async () => {
         const volatility = await adminRow(
@@ -473,6 +640,53 @@ export async function qualifyDeviceWriteAccess({
             '42501',
             'A revocation during the lock wait rejects 42501.',
           );
+        } finally {
+          await holder.query('ROLLBACK').catch(() => undefined);
+          await Promise.allSettled([holder.end(), waiter.end()]);
+        }
+      },
+    );
+
+    await check(
+      'S2B5 a scoped revocation during the global lock wait releases no envelope',
+      async () => {
+        const scoped = await createScoped('scoped-revoked-lock', [
+          'devices:write',
+        ]);
+        const holder = await connect('cc-migrator', 'cc-app');
+        const waiter = await connect('cc-app', 'cc-app');
+        try {
+          const waiterPid = (
+            await waiter.query('SELECT pg_backend_pid() AS pid')
+          ).rows[0].pid;
+          const holderPid = (
+            await holder.query('SELECT pg_backend_pid() AS pid')
+          ).rows[0].pid;
+          await holder.query('BEGIN');
+          await holder.query('SELECT pg_advisory_xact_lock(7240173008)');
+          const pending = settle(
+            waiter.query(
+              'SELECT cc.device_write_credential($1,$2,$3,$4) AS result',
+              [scoped.principal, scoped.version, customer, generation],
+            ),
+          );
+          await waitForBlock(waiterPid, holderPid);
+          await holder.query(
+            'DELETE FROM cc.access_scope_paths WHERE principal_id=$1',
+            [scoped.principal],
+          );
+          await holder.query(
+            'DELETE FROM cc.access_assignments WHERE principal_id=$1',
+            [scoped.principal],
+          );
+          await holder.query(
+            'UPDATE cc.application_principals SET permission_version=permission_version+1 WHERE id=$1',
+            [scoped.principal],
+          );
+          await holder.query('COMMIT');
+          const answer = await pending;
+          assert.equal(answer.value, undefined);
+          assert.equal(answer.error?.code, '42501');
         } finally {
           await holder.query('ROLLBACK').catch(() => undefined);
           await Promise.allSettled([holder.end(), waiter.end()]);
@@ -540,6 +754,14 @@ export async function qualifyDeviceWriteAccess({
     ]);
     for (const id of principals) {
       await migrator.query(
+        'DELETE FROM cc.access_scope_paths WHERE principal_id=$1',
+        [id],
+      );
+      await migrator.query(
+        'DELETE FROM cc.access_assignments WHERE principal_id=$1',
+        [id],
+      );
+      await migrator.query(
         'DELETE FROM cc.application_grants WHERE principal_id=$1',
         [id],
       );
@@ -548,6 +770,30 @@ export async function qualifyDeviceWriteAccess({
         [id],
       );
     }
+    if (scopedIds.roles.length) {
+      await migrator.query(
+        'DELETE FROM cc.access_role_actions WHERE role_id = ANY($1::uuid[])',
+        [scopedIds.roles],
+      );
+      await migrator.query(
+        'DELETE FROM cc.access_roles WHERE role_id = ANY($1::uuid[])',
+        [scopedIds.roles],
+      );
+    }
+    if (scopedIds.collections.length) {
+      await migrator.query(
+        'DELETE FROM cc.org_unit_collection_entries WHERE collection_id = ANY($1::uuid[])',
+        [scopedIds.collections],
+      );
+      await migrator.query(
+        'DELETE FROM cc.org_unit_collections WHERE collection_id = ANY($1::uuid[])',
+        [scopedIds.collections],
+      );
+    }
+    await migrator.query(
+      "DELETE FROM cc.org_units WHERE customer_id=$1 AND org_unit_id='s2b5scope'",
+      [customer],
+    );
   }
   if (failures.length)
     throw new Error(

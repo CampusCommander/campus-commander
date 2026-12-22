@@ -110,6 +110,10 @@ const previewSummary = (extra = {}) => ({
 let previewRoot;
 let previewFiles;
 let previews;
+/** The audit rows of the real coverage check in the current test. */
+let auditRows;
+/** Direct grants of the signed-in person; the coverage check ignores them. */
+let directGrants;
 /** Write one summary file for a read or confirm test. */
 async function seedPreview(extra = {}) {
   await rm(join(previewRoot, 'previews', previewId), {
@@ -147,6 +151,7 @@ before(async () => {
     actionsModule,
     serviceModule,
     authModule,
+    authzModule,
   ] = await Promise.all([
     import('./device-actions.controller.ts'),
     import('../security.ts'),
@@ -155,6 +160,7 @@ before(async () => {
     import('./device-actions.ts'),
     import('./device-actions.service.ts'),
     import('../auth/auth.service.ts'),
+    import('../auth/authorize-action.ts'),
   ]);
   const { DeviceCommandsController, DeviceStatusChangesController } =
     controllerModule;
@@ -164,6 +170,7 @@ before(async () => {
   const { DeviceActions } = actionsModule;
   const { DeviceActionsService } = serviceModule;
   const { AuthService } = authModule;
+  const { authorizeCoverage } = authzModule;
   const [{ DevicePreviewFiles }, { UserPreviewFiles }] = await Promise.all([
     import('./device-preview-files.ts'),
     import('../users/user-preview-files.ts'),
@@ -174,6 +181,8 @@ before(async () => {
 
   checks = [];
   allowed = new Set();
+  auditRows = [];
+  directGrants = [];
   syncAnswer = connected;
   serviceCalls = 0;
   confirmRequests = [];
@@ -231,10 +240,23 @@ before(async () => {
   const auth = {
     authorize: async (_session, action) => {
       checks.push(action);
-      if (!allowed.has(action))
-        throw new ForbiddenException(
-          'This action requires additional permission.',
-        );
+      throw new ForbiddenException(
+        'This action requires additional permission.',
+      );
+    },
+    authorizeCoverage: async (seen, action, correlationId) => {
+      checks.push(action);
+      return authorizeCoverage(
+        {
+          phase: 3,
+          audit: async (event, correlation, actorId, detail) => {
+            auditRows.push({ event, correlation, actorId, detail });
+          },
+        },
+        seen,
+        action,
+        correlationId,
+      );
     },
   };
 
@@ -265,7 +287,18 @@ before(async () => {
     .overrideGuard(AuthGuard)
     .useValue({
       canActivate: (context) => {
-        context.switchToHttp().getRequest().session = session;
+        const request = context.switchToHttp().getRequest();
+        request.session = {
+          ...session,
+          identity: {
+            ...session.identity,
+            grants: directGrants,
+            assetCoverage: [...allowed].map((action) => ({
+              action,
+              coverage: 'all',
+            })),
+          },
+        };
         return true;
       },
     })
@@ -681,6 +714,123 @@ test('a Reboot confirm forwards its typed phrase and answers the refusal', async
     'devices:commands',
   ]);
   confirmFailure = null;
+});
+
+test('each missing action refuses the route family before any service read with one audit row naming it', async (t) => {
+  const cases = [
+    {
+      name: 'read',
+      allowedActions: ['devices:bulk-actions', 'devices:commands'],
+      expected: ['devices:read'],
+      named: 'devices:read',
+    },
+    {
+      name: 'bulk',
+      allowedActions: ['devices:read', 'devices:commands'],
+      expected: ['devices:read', 'devices:bulk-actions'],
+      named: 'devices:bulk-actions',
+    },
+    {
+      name: 'command action',
+      allowedActions: ['devices:read', 'devices:bulk-actions'],
+      expected: ['devices:read', 'devices:bulk-actions', 'devices:commands'],
+      named: 'devices:commands',
+    },
+  ];
+  for (const entry of cases) {
+    await t.test(entry.name, async () => {
+      checks = [];
+      allowed = new Set(entry.allowedActions);
+      directGrants = [
+        {
+          action: 'devices:read',
+          scope: { kind: 'district', customerId: connected.customerId },
+        },
+        {
+          action: 'devices:bulk-actions',
+          scope: { kind: 'district', customerId: connected.customerId },
+        },
+        {
+          action: 'devices:commands',
+          scope: { kind: 'district', customerId: connected.customerId },
+        },
+      ];
+      auditRows = [];
+      syncAnswer = connected;
+      serviceCalls = 0;
+      respond = async () => {
+        serviceCalls += 1;
+        return { rows: [] };
+      };
+      const answer = await post('/api/devices/commands/previews', {
+        ...selection,
+        commandType: 'REBOOT',
+      });
+      assert.equal(answer.status, 403, JSON.stringify(answer.body));
+      assert.deepEqual(checks, entry.expected);
+      assert.equal(serviceCalls, 0, 'A refused request reads no database.');
+      assert.equal(auditRows.length, 1, 'One audit row is written.');
+      assert.equal(auditRows[0].event, 'access-denied');
+      assert.equal(auditRows[0].actorId, session.identity.id);
+      assert.equal(auditRows[0].detail, entry.named);
+    });
+  }
+  allowed = new Set();
+  directGrants = [];
+  auditRows = [];
+});
+
+test('a scoped person without grants opens the command preview with read, bulk, and command coverage', async () => {
+  checks = [];
+  allowed = new Set([
+    'devices:read',
+    'devices:bulk-actions',
+    'devices:commands',
+  ]);
+  directGrants = [];
+  auditRows = [];
+  syncAnswer = connected;
+  respond = async (text) => {
+    if (text.includes('FROM cc.device_sync_state'))
+      return {
+        rows: [
+          {
+            device_id: 'd1',
+            serial_number: 'SN-d1',
+            org_unit_path: '/School A',
+            status: 'ACTIVE',
+            status_observed_at: new Date(),
+            removed_at: null,
+          },
+        ],
+      };
+    if (text.includes('cc.open_device_preview'))
+      return {
+        rows: [
+          {
+            result: {
+              outcome: 'opened',
+              displayId: 'PV-001',
+              preparedAt: new Date().toISOString(),
+              expiresAt: new Date(Date.now() + 900_000).toISOString(),
+            },
+          },
+        ],
+      };
+    return { rows: [] };
+  };
+  const answer = await post('/api/devices/commands/previews', {
+    ...selection,
+    commandType: 'REBOOT',
+  });
+  assert.equal(answer.status, 201, JSON.stringify(answer.body));
+  assert.deepEqual(checks, [
+    'devices:read',
+    'devices:bulk-actions',
+    'devices:commands',
+  ]);
+  assert.deepEqual(auditRows, []);
+  allowed = new Set();
 });
 
 /**
