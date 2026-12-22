@@ -201,6 +201,7 @@ async function seededPreview(options = {}) {
     deprovisionReason: null,
     changes: action === 'annotated-location' ? changes : null,
     targets,
+    outsideAccessCount: 0,
     digest,
     displayId: 'PV-001',
     preparedAt: '2026-12-12T09:55:00.000Z',
@@ -209,6 +210,7 @@ async function seededPreview(options = {}) {
     permissionVersion: 4,
     customerId: customer,
     generation: 1,
+    scopeRevision: 1,
     refreshJobId: null,
   });
   await previews.write(previewId, targets, summary);

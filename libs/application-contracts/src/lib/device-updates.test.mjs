@@ -15,6 +15,7 @@ import {
   DEVICE_WRITE_ACCESS_BUSY_ANSWER,
   DEVICE_WRITE_ACCESS_DENIED_MESSAGE,
   deviceUpdateConfirmRequestSchema,
+  deviceUpdateDestinationRefusalSchema,
   deviceUpdateEditPreviewRequestSchema,
   deviceUpdateEditsSchema,
   deviceUpdateJobReceiptSchema,
@@ -568,6 +569,7 @@ test('a target row carries its baseline, a duplicate serial number, and a confli
     baselineValue: 'AT-01',
     approvedValue: 'AT-02',
     duplicateSerialNumber: 'C0A1-7F2E',
+    duplicateOutsideAccess: false,
     disposition: 'conflict',
     exclusionReason: null,
   };
@@ -594,7 +596,11 @@ test('a target row carries its baseline, a duplicate serial number, and a confli
     }).success,
     false,
   );
-  for (const key of ['baselineValue', 'duplicateSerialNumber']) {
+  for (const key of [
+    'baselineValue',
+    'duplicateSerialNumber',
+    'duplicateOutsideAccess',
+  ]) {
     const target = { ...conflict };
     delete target[key];
     assert.equal(
@@ -603,6 +609,62 @@ test('a target row carries its baseline, a duplicate serial number, and a confli
       `${key} is required.`,
     );
   }
+});
+
+test('a duplicate holder outside access sets duplicateOutsideAccess and names no serial', () => {
+  const target = {
+    deviceId: 'device-1',
+    serialNumber: 'C0A1-7F2D',
+    field: 'annotatedAssetId',
+    observedValue: 'AT-01',
+    baselineValue: 'AT-01',
+    approvedValue: 'AT-02',
+    duplicateSerialNumber: null,
+    duplicateOutsideAccess: true,
+    disposition: 'eligible',
+    exclusionReason: null,
+  };
+  assert.deepEqual(deviceUpdateTargetSchema.parse(target), target);
+  assert.equal(
+    deviceUpdateTargetSchema.safeParse({
+      ...target,
+      duplicateOutsideAccess: 'yes',
+    }).success,
+    false,
+  );
+});
+
+test('the destination refusal answer carries its reason and one path', () => {
+  const refusal = {
+    reason: 'destination-outside-scope',
+    orgUnitPath: '/School B',
+  };
+  assert.deepEqual(
+    deviceUpdateDestinationRefusalSchema.parse(refusal),
+    refusal,
+  );
+  assert.equal(
+    deviceUpdateDestinationRefusalSchema.safeParse({
+      reason: 'destination-outside-scope',
+      orgUnitPath: 'School B',
+    }).success,
+    false,
+  );
+  assert.equal(
+    deviceUpdateDestinationRefusalSchema.safeParse({
+      reason: 'destination-outside-scope',
+      orgUnitPath: '/School B',
+      other: '/School C',
+    }).success,
+    false,
+  );
+  assert.equal(
+    deviceUpdateDestinationRefusalSchema.safeParse({
+      reason: 'invalid-change',
+      orgUnitPath: '/School B',
+    }).success,
+    false,
+  );
 });
 
 test('preview summaries carry the changes, fieldChanges, and the counts', () => {
@@ -690,6 +752,7 @@ test('preview targets carry the frozen rows of one field', () => {
     baselineValue: 'A person',
     approvedValue: 'Another person',
     duplicateSerialNumber: null,
+    duplicateOutsideAccess: false,
     disposition: 'eligible',
     exclusionReason: null,
   };

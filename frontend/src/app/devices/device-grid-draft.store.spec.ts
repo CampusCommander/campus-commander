@@ -98,6 +98,7 @@ function target(
     baselineValue: observedValue,
     approvedValue,
     duplicateSerialNumber: null,
+    duplicateOutsideAccess: false,
     disposition,
     exclusionReason: disposition === 'excluded' ? 'removed' : null,
   };

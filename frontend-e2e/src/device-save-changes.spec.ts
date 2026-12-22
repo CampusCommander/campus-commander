@@ -170,6 +170,7 @@ class SaveChangesSimulator {
           field.disposition === 'excluded' ? null : field.requestedValue,
         duplicateSerialNumber:
           this.duplicateSerials.get(target.deviceId) ?? null,
+        duplicateOutsideAccess: false,
         disposition: field.disposition,
         exclusionReason: target.exclusionReason,
       })),

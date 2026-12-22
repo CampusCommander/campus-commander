@@ -66,6 +66,7 @@ const targets = rows.map((row) => ({
   baselineValue: row.annotatedLocation,
   approvedValue: 'North lab',
   duplicateSerialNumber: null,
+  duplicateOutsideAccess: false,
   disposition: 'eligible',
   exclusionReason: null,
 }));

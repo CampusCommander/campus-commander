@@ -263,6 +263,7 @@ async function seededPreview(targets = [], extra = {}, id = previewId) {
           ? []
           : null,
     targets,
+    outsideAccessCount: 0,
     digest,
     displayId: 'PV-001',
     preparedAt: '2026-12-12T09:55:00.000Z',
@@ -271,6 +272,7 @@ async function seededPreview(targets = [], extra = {}, id = previewId) {
     permissionVersion: 4,
     customerId: customer,
     generation: 1,
+    scopeRevision: 1,
     refreshJobId: null,
     ...extra,
   });
@@ -322,6 +324,11 @@ test('an existing preview answers its receipt and plans nothing', async () => {
   );
   assert.equal(beginCall.values[3], devicePreviewJobId(previewId));
   assert.equal(beginCall.values[5], true, 'The digest matches.');
+  assert.equal(
+    JSON.parse(beginCall.values[4]).scopeRevision,
+    1,
+    'The confirm passes the frozen scope revision.',
+  );
 });
 
 test('a preview of another person or another customer answers 404 before any check', async () => {
@@ -392,6 +399,7 @@ test('every begin refusal answers today status and reason without a plan', async
     [{ outcome: 'preview-unsealed' }, 409, 'preview-unsealed'],
     [{ outcome: 'connection-changed' }, 409, 'connection-changed'],
     [{ outcome: 'permission-changed' }, 409, 'permission-changed'],
+    [{ outcome: 'scope-changed' }, 409, 'scope-changed'],
     [{ outcome: 'nothing-to-update' }, 422, 'nothing-to-update'],
     [{ outcome: 'phrase-mismatch' }, 422, 'phrase-mismatch'],
     [{ outcome: 'not-found' }, 404, 'preview-not-found'],

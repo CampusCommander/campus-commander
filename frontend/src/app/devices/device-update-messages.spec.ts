@@ -284,6 +284,7 @@ describe('draft copy', () => {
               name: 'example.org',
               orgUnitPath: '/',
               parentOrgUnitId: null,
+              writable: true,
             },
           ],
           observedAt: '2026-10-21T12:00:00.000Z',

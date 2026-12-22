@@ -180,6 +180,10 @@ INSERT INTO cc.access_scope_paths(principal_id,action,org_unit_path,assignment_i
   FROM unnest(ARRAY['devices:read','users:read','jobs:read']) AS a(action)
   CROSS JOIN cc.org_units u WHERE u.customer_id='C0auditperf01';
 
+-- The entity read of a device joins the device sync state row.
+INSERT INTO cc.device_sync_state(customer_id,generation,observed_at,device_count)
+  VALUES('C0auditperf01',1,(SELECT anchor FROM perf_params),7000);
+
 -- 7,000 devices and 30,000 users.
 INSERT INTO cc.devices(customer_id,device_id,serial_number,model,org_unit_path,status,last_entity_sync)
   SELECT 'C0auditperf01','DEV-'||lpad(i::text,6,'0'),'SN-'||lpad(i::text,6,'0'),

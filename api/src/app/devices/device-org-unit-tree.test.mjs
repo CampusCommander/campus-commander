@@ -9,6 +9,7 @@ import {
 import {
   DEVICE_ORG_UNIT_SCOPE,
   DeviceOrgUnitTreeRoute,
+  readOrgUnitTreeScope,
 } from './device-org-unit-tree.ts';
 
 /**
@@ -34,6 +35,8 @@ const session = {
     permissionVersion: 1,
     grants: [],
     preferences: {},
+    assetCoverage: [{ action: 'devices:read', coverage: 'all' }],
+    scopeRevision: 1,
   },
   expiresAt: '2026-10-21T12:00:00.000Z',
   csrfToken: 'a'.repeat(64),
@@ -62,6 +65,7 @@ const tree = [
     parentOrgUnitId: 'id:02',
   },
 ];
+const visibleTree = tree.map((entry) => ({ ...entry, writable: true }));
 const hierarchy = (refreshedAt, failure = null) => ({
   revision: 4,
   refreshedAt,
@@ -100,6 +104,8 @@ function createRoute({
   trees = [{ hierarchy: hierarchy(FRESH_AT), units: tree }],
   refresh = async () => outcome(),
   startStale = async () => jobId,
+  scope = async (_session, paths) =>
+    new Map(paths.map((path) => [path, { readable: true, writable: true }])),
   options = {},
 } = {}) {
   const calls = {
@@ -108,6 +114,7 @@ function createRoute({
     tree: [],
     refresh: [],
     startStale: [],
+    scope: [],
   };
   let treeIndex = 0;
   const nextTree = () => {
@@ -146,6 +153,10 @@ function createRoute({
         calls.startStale.push([received, customerId, receivedCorrelation]);
         return startStale();
       },
+      scope: async (received, paths) => {
+        calls.scope.push([received, paths]);
+        return scope(received, paths);
+      },
     },
     { now: () => NOW, ...options },
   );
@@ -158,7 +169,7 @@ test('a fresh cache answers granted with the cached tree and starts no job', asy
   assert.equal(answer.state, 'granted');
   assert.equal(answer.scope, orgUnitScope);
   assert.equal(answer.failure, null);
-  assert.deepEqual(answer.orgUnits, tree);
+  assert.deepEqual(answer.orgUnits, visibleTree);
   assert.equal(answer.observedAt, FRESH_AT);
   assert.equal(answer.stale, false);
   assert.equal(answer.refreshJobId, null);
@@ -187,7 +198,7 @@ test('G10: a stale cache answers at once and starts one job in the background', 
   assert.equal(answer.observedAt, STALE_AT);
   assert.equal(answer.stale, true);
   assert.equal(answer.refreshJobId, jobId);
-  assert.deepEqual(answer.orgUnits, tree);
+  assert.deepEqual(answer.orgUnits, visibleTree);
   assert.deepEqual(calls.refresh, [], 'a stale read never waits for the job');
   assert.deepEqual(calls.startStale, [[session, customer, correlationId]]);
 });
@@ -201,7 +212,7 @@ test('a refused stale start answers the cache with no refresh job', async () => 
   assert.equal(answer.state, 'granted');
   assert.equal(answer.stale, true);
   assert.equal(answer.refreshJobId, null);
-  assert.deepEqual(answer.orgUnits, tree);
+  assert.deepEqual(answer.orgUnits, visibleTree);
   assert.equal(calls.startStale.length, 1);
 });
 
@@ -217,7 +228,7 @@ test('G10: a start failure never fails a stale read and logs the failure', async
   assert.equal(answer.observedAt, STALE_AT);
   assert.equal(answer.stale, true);
   assert.equal(answer.refreshJobId, null);
-  assert.deepEqual(answer.orgUnits, tree);
+  assert.deepEqual(answer.orgUnits, visibleTree);
   assert.equal(calls.startStale.length, 1);
   assert.deepEqual(calls.refresh, []);
 });
@@ -254,7 +265,7 @@ test('a cache that no job ever filled starts the job and waits for the first tre
   assert.equal(answer.state, 'granted');
   assert.equal(answer.stale, false);
   assert.equal(answer.refreshJobId, null);
-  assert.deepEqual(answer.orgUnits, tree);
+  assert.deepEqual(answer.orgUnits, visibleTree);
   assert.equal(answer.observedAt, FRESH_AT);
   assert.equal(calls.tree.length, 2);
   assert.deepEqual(calls.refresh, [[session, customer, correlationId, 30_000]]);
@@ -423,4 +434,208 @@ test('a refused start on an empty cache answers unavailable request-failed', asy
   assert.equal(answer.state, 'unavailable');
   assert.equal(answer.failure, 'request-failed');
   assert.equal(answer.orgUnits, null);
+});
+
+test('a scoped reader receives only readable units and writable answers per entry', async () => {
+  const { route, calls } = createRoute({
+    trees: [{ hierarchy: hierarchy(FRESH_AT), units: tree }],
+    scope: async (_received, paths) => {
+      assert.deepEqual(paths, ['/', '/School A', '/School A/Class 1']);
+      return new Map([
+        ['/', { readable: false, writable: false }],
+        ['/School A', { readable: true, writable: false }],
+        ['/School A/Class 1', { readable: true, writable: true }],
+      ]);
+    },
+  });
+  const answer = await route.read(session, correlationId);
+  assert.equal(answer.state, 'granted');
+  assert.deepEqual(answer.orgUnits, [
+    { ...tree[1], writable: false },
+    { ...tree[2], writable: true },
+  ]);
+  assert.deepEqual(answer, deviceOrgUnitTreeSchema.parse(answer));
+  assert.equal(calls.scope.length, 1);
+  assert.equal(calls.scope[0][0], session);
+});
+
+test('tech.lee receives no Jones unit, reads Smith as not writable, and a whole-domain person gets every unit writable', async () => {
+  const smithJonesTree = [
+    {
+      orgUnitId: 'id:root',
+      name: 'District',
+      orgUnitPath: '/',
+      parentOrgUnitId: null,
+    },
+    {
+      orgUnitId: 'id:schools',
+      name: 'Schools',
+      orgUnitPath: '/Schools',
+      parentOrgUnitId: 'id:root',
+    },
+    {
+      orgUnitId: 'id:smith',
+      name: 'Smith',
+      orgUnitPath: '/Schools/Smith',
+      parentOrgUnitId: 'id:schools',
+    },
+    {
+      orgUnitId: 'id:smith-students',
+      name: 'Smith Students',
+      orgUnitPath: '/Schools/Smith/Students',
+      parentOrgUnitId: 'id:smith',
+    },
+    {
+      orgUnitId: 'id:jones',
+      name: 'Jones',
+      orgUnitPath: '/Schools/Jones',
+      parentOrgUnitId: 'id:schools',
+    },
+    {
+      orgUnitId: 'id:jones-students',
+      name: 'Jones Students',
+      orgUnitPath: '/Schools/Jones/Students',
+      parentOrgUnitId: 'id:jones',
+    },
+  ];
+  const cache = {
+    hierarchy: { ...hierarchy(FRESH_AT), unitCount: smithJonesTree.length },
+    units: smithJonesTree,
+  };
+  const techLee = {
+    ...session,
+    identity: {
+      ...session.identity,
+      displayName: 'tech.lee',
+      assetCoverage: [
+        { action: 'devices:read', coverage: 'scoped' },
+        { action: 'devices:write', coverage: 'scoped' },
+      ],
+      scopeRevision: 2,
+    },
+  };
+  const { route } = createRoute({
+    trees: [cache],
+    scope: async (_received, paths) =>
+      new Map(
+        paths.map((path) => [
+          path,
+          path === '/' || path === '/Schools'
+            ? { readable: false, writable: false }
+            : path.startsWith('/Schools/Smith')
+              ? { readable: true, writable: false }
+              : { readable: false, writable: true },
+        ]),
+      ),
+  });
+  const answer = await route.read(techLee, correlationId);
+  assert.equal(answer.state, 'granted');
+  assert.deepEqual(
+    answer.orgUnits.map((unit) => [unit.orgUnitPath, unit.writable]),
+    [
+      ['/Schools/Smith', false],
+      ['/Schools/Smith/Students', false],
+    ],
+  );
+  assert.equal(
+    answer.orgUnits.some((unit) => unit.orgUnitPath.includes('/Schools/Jones')),
+    false,
+    'tech.lee receives no Jones unit.',
+  );
+  const whole = createRoute({ trees: [cache] });
+  const wholeAnswer = await whole.route.read(session, correlationId);
+  assert.equal(wholeAnswer.orgUnits.length, smithJonesTree.length);
+  assert.ok(wholeAnswer.orgUnits.every((unit) => unit.writable === true));
+});
+
+test('a unit keeps its parentOrgUnitId when the parent is outside the read scope', async () => {
+  const { route } = createRoute({
+    trees: [{ hierarchy: hierarchy(FRESH_AT), units: tree }],
+    scope: async () =>
+      new Map([['/School A/Class 1', { readable: true, writable: false }]]),
+  });
+  const answer = await route.read(session, correlationId);
+  assert.deepEqual(answer.orgUnits, [{ ...tree[2], writable: false }]);
+});
+
+test('a scoped stale cache also applies the read filter and write map', async () => {
+  const { route } = createRoute({
+    trees: [{ hierarchy: hierarchy(STALE_AT), units: tree }],
+    scope: async () =>
+      new Map([['/School A', { readable: true, writable: true }]]),
+  });
+  const answer = await route.read(session, correlationId);
+  assert.equal(answer.stale, true);
+  assert.deepEqual(answer.orgUnits, [{ ...tree[1], writable: true }]);
+});
+
+test('readOrgUnitTreeScope scopes both actions through coverageTestClause', async () => {
+  const calls = [];
+  const scopedSession = {
+    ...session,
+    identity: {
+      ...session.identity,
+      assetCoverage: [
+        { action: 'devices:read', coverage: 'scoped' },
+        { action: 'devices:write', coverage: 'scoped' },
+      ],
+    },
+  };
+  const map = await readOrgUnitTreeScope(
+    {
+      query: async (text, values) => {
+        calls.push({ text, values });
+        return {
+          rows: [
+            {
+              org_unit_path: '/School A',
+              readable: true,
+              writable: false,
+            },
+            {
+              org_unit_path: '/School A/Class 1',
+              readable: true,
+              writable: true,
+            },
+          ],
+        };
+      },
+    },
+    scopedSession,
+    ['/School A', '/School A/Class 1'],
+  );
+  assert.deepEqual(
+    [...map.entries()],
+    [
+      ['/School A', { readable: true, writable: false }],
+      ['/School A/Class 1', { readable: true, writable: true }],
+    ],
+  );
+  assert.deepEqual(calls[0].values, [
+    ['/School A', '/School A/Class 1'],
+    actor,
+    'devices:read',
+    actor,
+    'devices:write',
+  ]);
+  assert.equal(
+    (calls[0].text.match(/cc\.access_scope_paths/g) ?? []).length,
+    2,
+  );
+});
+
+test('readOrgUnitTreeScope skips the scope query for an empty path list', async () => {
+  let called = false;
+  const map = await readOrgUnitTreeScope(
+    {
+      query: async () => {
+        called = true;
+        return { rows: [] };
+      },
+    },
+    session,
+    [],
+  );
+  assert.equal(called, false);
+  assert.equal(map.size, 0);
 });

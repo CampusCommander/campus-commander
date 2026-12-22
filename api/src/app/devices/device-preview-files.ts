@@ -193,6 +193,8 @@ export const devicePreviewSummarySchema = z.strictObject({
   permissionVersion: z.number().int().min(1),
   customerId: z.string().min(1).max(64),
   generation: z.number().int().min(0),
+  /** The scope revision of the session that froze the preview (S2 design 3.3 item 6). */
+  scopeRevision: z.number().int().positive(),
   action: actionSchema,
   actionVersion: z.number().int().min(1),
   deprovisionReason: deprovisionReasonSchema.nullable(),

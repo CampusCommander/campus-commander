@@ -1,5 +1,6 @@
 import {
   ConflictException,
+  ForbiddenException,
   GoneException,
   NotFoundException,
   ServiceUnavailableException,
@@ -7,6 +8,7 @@ import {
 } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  DEVICE_ACTION_PERMISSIONS,
   deviceActionPreviewSchema,
   deviceActionTargetSchema,
   type DeprovisionReason,
@@ -22,9 +24,12 @@ import {
 } from '@campus/application-contracts';
 import {
   deviceWriteFunctionError,
+  countOutsideRead,
+  isForbiddenError,
   measuredAt,
   previewFreezeSummary,
   previewRefreshPort,
+  scopeSessionOf,
   staleDeviceIds,
   type DevicePreviewServiceOptions,
   type PreviewRefresh,
@@ -51,8 +56,12 @@ import {
   validateConfirmSchedule,
 } from '../jobs/job-schedule-confirm';
 import { deviceDescriptor } from './device-query';
-import { FULL_ACCESS } from '../entity-kit/entity-scope';
-import { entitySelectionIdsSql } from '../entity-kit/entity-sql';
+import { entityRead } from '../entity-kit/entity-read';
+import { type ReadScope } from '../entity-kit/entity-scope';
+import {
+  entityScopeTestSql,
+  entitySelectionIdsSql,
+} from '../entity-kit/entity-sql';
 
 /** A command or status preview expires 15 minutes after its preparation. */
 const PREVIEW_MINUTES = 15;
@@ -155,7 +164,10 @@ export function actionTargets(
       disposition: 'eligible',
       exclusionReason: null,
     };
-    if (row['removed_at']) {
+    if (row['outside_write_scope'] === true) {
+      target.disposition = 'excluded';
+      target.exclusionReason = 'outside-write-scope';
+    } else if (row['removed_at']) {
       target.disposition = 'excluded';
       target.exclusionReason = 'removed';
     } else if (!plainDeviceId.test(deviceId)) {
@@ -295,6 +307,37 @@ export class DeviceActions {
     }
   }
 
+  /**
+   * Run one preview read under the read scope of `entityRead` (S2 design 3.3 item 1). A gate
+   * refusal or an empty gate row answers 403 forbidden.
+   */
+  private async gatedRead<T>(
+    session: SessionResponse,
+    run: (
+      client: UpdatesDatabase['connection'],
+      customerId: string,
+      generation: number,
+      scope: ReadScope,
+    ) => Promise<T>,
+  ): Promise<T> {
+    let answer: T | null;
+    try {
+      answer = await entityRead(
+        deviceDescriptor,
+        this.database.connection,
+        [session.identity.id, session.identity.permissionVersion],
+        run,
+        null as T | null,
+      );
+    } catch (error) {
+      if (isForbiddenError(error))
+        throw new ForbiddenException({ reason: 'forbidden' });
+      throw error;
+    }
+    if (answer === null) throw new ForbiddenException({ reason: 'forbidden' });
+    return answer;
+  }
+
   async preview(
     session: SessionResponse,
     current: DeviceSyncState,
@@ -311,24 +354,50 @@ export class DeviceActions {
       throw new ConflictException({ reason: 'selection-expired', expiredAt });
     if (!hasSelection(deviceDescriptor, state))
       throw new UnprocessableEntityException({ reason: 'nothing-selected' });
-    const sql = entitySelectionIdsSql(
-      deviceDescriptor,
-      FULL_ACCESS,
-      current.customerId,
-      state,
+    const sessionScope = scopeSessionOf(session);
+    const required = [
+      'devices:bulk-actions',
+      DEVICE_ACTION_PERMISSIONS[action],
+    ] as const;
+    const result = await this.gatedRead(
+      session,
+      async (client, customerId, _generation, readScope) => {
+        const sql = entitySelectionIdsSql(
+          deviceDescriptor,
+          readScope,
+          customerId,
+          state,
+          undefined,
+          (values) => {
+            const test = entityScopeTestSql(
+              deviceDescriptor,
+              sessionScope,
+              required,
+              values,
+            );
+            return `NOT (${test}) AS outside_write_scope`;
+          },
+        );
+        const rows = (await client.query(sql.text, sql.values)).rows;
+        return { readScope, rows };
+      },
     );
-    const rows = (await this.database.connection.query(sql.text, sql.values))
-      .rows;
-    if (rows.length === 0)
+    const outsideAccessCount = countOutsideRead(
+      result.readScope,
+      result.rows,
+      state.additions,
+      state.exceptions,
+    );
+    if (result.rows.length === 0 && outsideAccessCount === 0)
       throw new UnprocessableEntityException({ reason: 'nothing-selected' });
-    if (rows.length > MAX_ACTION_PREVIEW_TARGETS)
+    if (result.rows.length > MAX_ACTION_PREVIEW_TARGETS)
       throw new UnprocessableEntityException({
         reason: 'selection-too-large',
       });
-    const targets = actionTargets(rows, action);
+    const targets = actionTargets(result.rows, action);
     const digest = actionManifestDigest(action, targets, deprovisionReason);
     // The stateless open call keeps the input checks, the global access lock, and the person check.
-    const result = await this.call<Record<string, unknown>>(
+    const opened = await this.call<Record<string, unknown>>(
       this.database.connection,
       `SELECT cc.open_device_preview($1::uuid,$2::integer,$3::text,$4::text,$5::integer) AS result`,
       [
@@ -339,11 +408,11 @@ export class DeviceActions {
         PREVIEW_MINUTES,
       ],
     );
-    if (result['outcome'] !== 'opened') deviceWriteFunctionError(result);
-    const preparedAt = measuredAt(result['preparedAt']);
-    const expiresAt = measuredAt(result['expiresAt']);
+    if (opened['outcome'] !== 'opened') deviceWriteFunctionError(opened);
+    const preparedAt = measuredAt(opened['preparedAt']);
+    const expiresAt = measuredAt(opened['expiresAt']);
     if (
-      typeof result['displayId'] !== 'string' ||
+      typeof opened['displayId'] !== 'string' ||
       preparedAt === null ||
       expiresAt === null
     )
@@ -370,14 +439,16 @@ export class DeviceActions {
           changes: null,
           fieldChanges: 0,
           targets,
+          outsideAccessCount,
           digest,
-          displayId: result['displayId'] as string,
+          displayId: opened['displayId'] as string,
           preparedAt,
           expiresAt,
           createdBy: session.identity.id,
           permissionVersion: session.identity.permissionVersion,
           customerId: current.customerId,
           generation: current.generation,
+          scopeRevision: session.identity.scopeRevision,
           refreshJobId,
         }),
       ),
@@ -406,6 +477,15 @@ export class DeviceActions {
     return frozen;
   }
 
+  /** Compare the stored scope revision after the owner check (S2 design 3.3 item 10). */
+  private ensureScope(
+    session: SessionResponse,
+    frozen: DevicePreviewSummary,
+  ): void {
+    if (frozen.scopeRevision !== session.identity.scopeRevision)
+      throw new ConflictException({ reason: 'scope-changed' });
+  }
+
   private expired(frozen: DevicePreviewSummary): never {
     throw new GoneException({
       reason: 'preview-expired',
@@ -420,6 +500,7 @@ export class DeviceActions {
     authorize?: DeviceActionAuthorizer,
   ): Promise<DeviceActionPreview> {
     const frozen = await this.load(session, previewId, family, authorize);
+    this.ensureScope(session, frozen);
     if (Date.parse(frozen.expiresAt) <= Date.now()) this.expired(frozen);
     return projectActionPreview(frozen);
   }
@@ -434,6 +515,7 @@ export class DeviceActions {
     authorize?: DeviceActionAuthorizer,
   ): Promise<{ targets: DeviceActionTarget[]; nextCursor: string | null }> {
     const frozen = await this.load(session, previewId, family, authorize);
+    this.ensureScope(session, frozen);
     if (Date.parse(frozen.expiresAt) <= Date.now()) this.expired(frozen);
     const page = await this.previewStore(() =>
       this.previews.actionPage(previewId, frozen, {

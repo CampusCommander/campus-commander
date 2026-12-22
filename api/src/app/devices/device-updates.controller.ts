@@ -21,7 +21,10 @@ import { DirectorySync, readOrgUnitCache } from '../jobs/directory-sync';
 import { JobStart } from '../jobs/job-start';
 import { validateConfirmSchedule } from '../jobs/job-schedule-confirm';
 import { requireDeviceUpdateActions } from './device-updates-actions';
-import { DeviceOrgUnitTreeRoute } from './device-org-unit-tree';
+import {
+  DeviceOrgUnitTreeRoute,
+  readOrgUnitTreeScope,
+} from './device-org-unit-tree';
 import { editPreviewInput, previewInput } from './device-updates';
 import { DeviceUpdatesService } from './device-updates.service';
 import { DeviceWriteAccessRoutes } from './device-write-access-routes';
@@ -84,6 +87,8 @@ export class DeviceUpdatesController {
         ),
       startStale: (session, customerId, correlationId) =>
         directory.startStale(session, customerId, correlationId),
+      scope: (session, paths) =>
+        readOrgUnitTreeScope(database.connection, session, paths),
     });
   }
 

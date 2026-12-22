@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { deviceOrgUnitTreeSchema } from './device-org-unit-tree.ts';
+import {
+  deviceOrgUnitTreeEntrySchema,
+  deviceOrgUnitTreePickerEntrySchema,
+  deviceOrgUnitTreeSchema,
+} from './device-org-unit-tree.ts';
 
 const scope =
   'https://www.googleapis.com/auth/admin.directory.orgunit.readonly';
@@ -12,6 +16,7 @@ const orgUnits = [
     name: 'example.org',
     orgUnitPath: '/',
     parentOrgUnitId: null,
+    writable: true,
   },
 ];
 
@@ -108,6 +113,40 @@ test('the two existing refinements still apply', () => {
   );
   assert.equal(
     deviceOrgUnitTreeSchema.safeParse(granted({ failure: 'network-failure' }))
+      .success,
+    false,
+  );
+});
+
+test('the picker entry schema requires writable and leaves the Google entry schema strict', () => {
+  const googleEntry = {
+    orgUnitId: 'ou-root',
+    name: 'example.org',
+    orgUnitPath: '/',
+    parentOrgUnitId: null,
+  };
+  assert.equal(
+    deviceOrgUnitTreeEntrySchema.safeParse(googleEntry).success,
+    true,
+  );
+  assert.equal(
+    deviceOrgUnitTreeEntrySchema.safeParse({ ...googleEntry, writable: true })
+      .success,
+    false,
+  );
+  assert.equal(
+    deviceOrgUnitTreePickerEntrySchema.safeParse(googleEntry).success,
+    false,
+  );
+  assert.equal(
+    deviceOrgUnitTreePickerEntrySchema.safeParse({
+      ...googleEntry,
+      writable: false,
+    }).success,
+    true,
+  );
+  assert.equal(
+    deviceOrgUnitTreeSchema.safeParse(granted({ orgUnits: [googleEntry] }))
       .success,
     false,
   );

@@ -15,8 +15,8 @@ import type {
   EntityQuery,
   EntitySelection,
 } from './entity-descriptor';
-import { requireScope, scopeClause } from './entity-scope';
-import type { ReadScope } from './entity-scope';
+import { coverageTestClause, requireScope, scopeClause } from './entity-scope';
+import type { ReadScope, ScopeSession } from './entity-scope';
 
 export interface SqlStatement {
   text: string;
@@ -459,13 +459,44 @@ export function entitySelectionOrderedIdsSql<P, S>(
   };
 }
 
-/** The IDs of the selected rows, bounded one above the selection cap. */
+/**
+ * The SQL boolean test of one row path against every required action (S2 design 3.2 items 3 and
+ * 4). Each action takes the clause of `coverageTestClause`, coverage `all` adds no clause, and an
+ * action without a coverage entry answers FALSE before any value is pushed.
+ */
+export function entityScopeTestSql(
+  descriptor: { readonly scopeColumn?: string },
+  session: ScopeSession,
+  actions: readonly Action[],
+  values: unknown[],
+): string {
+  if (actions.length === 0)
+    throw new TypeError('A write test needs at least one action.');
+  const unique = [...new Set(actions)];
+  const entries = unique.map((action) => ({
+    action,
+    entry: session.assetCoverage.find((item) => item.action === action),
+  }));
+  if (entries.some((item) => item.entry === undefined)) return 'FALSE';
+  const clauses: string[] = [];
+  for (const { action, entry } of entries) {
+    if (entry!.coverage === 'all') continue;
+    clauses.push(coverageTestClause(descriptor, session, action, values));
+  }
+  return clauses.length ? clauses.join(' AND ') : 'TRUE';
+}
+
+/**
+ * The IDs of the selected rows, bounded one above the selection cap. An optional extra select
+ * expression runs after the limit parameter, so its placeholders keep their numbers.
+ */
 export function entitySelectionIdsSql<P, S>(
   descriptor: EntityDescriptor<P, S>,
   scope: ReadScope,
   customerId: string,
   selection: EntitySelection<P>,
   limit = 100_001,
+  extraSelect?: (values: unknown[]) => string,
 ): SqlStatement {
   requireScope(scope);
   const values: unknown[] = [customerId];
@@ -473,8 +504,10 @@ export function entitySelectionIdsSql<P, S>(
   const chosen = selectionRowsClause(descriptor, selection, add);
   const scoped = scopeClause(descriptor, scope, values);
   values.push(limit);
+  const limitParameter = `$${values.length}`;
+  const extra = extraSelect ? `,${extraSelect(values)}` : '';
   return {
-    text: `SELECT ${descriptor.selectionSelect} ${descriptor.from} WHERE ${descriptor.customerColumn}=$1${scoped ? ` AND ${scoped}` : ''} AND ${chosen} ORDER BY ${descriptor.idColumn} LIMIT $${values.length}`,
+    text: `SELECT ${descriptor.selectionSelect}${extra} ${descriptor.from} WHERE ${descriptor.customerColumn}=$1${scoped ? ` AND ${scoped}` : ''} AND ${chosen} ORDER BY ${descriptor.idColumn} LIMIT ${limitParameter}`,
     values,
   };
 }

@@ -40,6 +40,7 @@ export function targetCursor(ordinal: unknown, field: unknown): string | null {
 export function previewTargetRow(
   row: UpdatePageRecord,
   duplicateSerialNumber: string | null = null,
+  duplicateOutsideAccess = false,
 ): DeviceUpdateTarget {
   return {
     deviceId: row.deviceId,
@@ -51,6 +52,7 @@ export function previewTargetRow(
     approvedValue: row.requestedValue,
     // The duplicate lookup of addendum section 6 answers this; it never blocks.
     duplicateSerialNumber,
+    duplicateOutsideAccess,
     disposition: row.disposition,
     exclusionReason: row.exclusionReason,
   };
