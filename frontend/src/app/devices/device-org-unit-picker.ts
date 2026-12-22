@@ -64,6 +64,19 @@ export class DeviceOrgUnitPicker {
   protected readonly highlighted = computed<OrgUnitTreeRow | null>(
     () => this.units().find((unit) => unit.id === this.highlightedId()) ?? null,
   );
+  /** Units that the person can read but cannot choose (S2-F1). */
+  protected readonly cannotChoose = computed<ReadonlySet<string>>(
+    () =>
+      new Set(
+        this.units()
+          .filter((unit) => !unit.writable)
+          .map((unit) => unit.id),
+      ),
+  );
+  /** True when the highlighted unit accepts the confirm action. */
+  protected readonly canChoose = computed(
+    () => this.highlighted()?.writable === true,
+  );
 
   constructor() {
     effect(() => {
@@ -88,7 +101,7 @@ export class DeviceOrgUnitPicker {
 
   protected choose(): void {
     const unit = this.highlighted();
-    if (unit) this.chosen.emit(unit);
+    if (unit && unit.writable) this.chosen.emit(unit);
   }
 
   protected cancel(): void {

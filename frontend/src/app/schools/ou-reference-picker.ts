@@ -40,6 +40,11 @@ export class OuReferencePicker {
    */
   readonly query = input('');
   readonly selected = output<string>();
+  /**
+   * Units that the person can see but cannot choose (S2-F1). Such a row keeps focus, the
+   * arrow keys, and its expand button; a click, Enter, and Space do not choose it.
+   */
+  readonly cannotChoose = input<ReadonlySet<string>>(new Set());
   protected readonly collapsed = signal(new Map<string, boolean>());
   private readonly activeId = signal<string | null>(null);
   private readonly element = inject<ElementRef<HTMLElement>>(ElementRef);
@@ -69,12 +74,23 @@ export class OuReferencePicker {
     }
     return units.filter((unit) => keep.has(unit.id));
   });
+  /** The unit ids in the answer. A parent outside the answer makes its child a top unit. */
+  private readonly unitIds = computed(
+    () => new Set(this.units().map((unit) => unit.id)),
+  );
+  /** The parent row of a unit, or null when the answer omits the parent. */
+  private parentOf(unit: Unit): string | null {
+    return unit.parentId !== null && this.unitIds().has(unit.parentId)
+      ? unit.parentId
+      : null;
+  }
   protected readonly children = computed(() => {
     const children = new Map<string | null, Unit[]>();
     for (const unit of this.shown()) {
-      const siblings = children.get(unit.parentId) ?? [];
+      const parentId = this.parentOf(unit);
+      const siblings = children.get(parentId) ?? [];
       siblings.push(unit);
-      children.set(unit.parentId, siblings);
+      children.set(parentId, siblings);
     }
     for (const siblings of children.values())
       siblings.sort(
@@ -166,12 +182,17 @@ export class OuReferencePicker {
   protected expanded(unit: Unit) {
     // A search shows every match and its ancestors, so the tree is open while it runs.
     if (this.searching()) return true;
-    return !(this.collapsed().get(unit.id) ?? unit.parentId !== null);
+    return !(this.collapsed().get(unit.id) ?? this.parentOf(unit) !== null);
   }
 
-  /** The one name of a row. The toggle button does not repeat it in the accessible name. */
+  /** The one name of a row. Only the unit whose path is `/` holds the root name. */
   protected label(unit: Unit) {
-    return unit.parentId === null ? 'Root organizational unit' : unit.name;
+    return unit.path === '/' ? 'Root organizational unit' : unit.name;
+  }
+
+  /** False when the component or the unit itself cannot be chosen (S2-F1). */
+  protected unavailable(unit: Unit): boolean {
+    return this.disabled() || this.cannotChoose().has(unit.id);
   }
 
   protected focus(id: string) {
@@ -180,7 +201,8 @@ export class OuReferencePicker {
 
   protected choose(id: string) {
     this.focus(id);
-    if (!this.disabled()) this.selected.emit(id);
+    const unit = this.units().find((item) => item.id === id);
+    if (unit && !this.unavailable(unit)) this.selected.emit(id);
   }
 
   protected toggle(event: MouseEvent, unit: Unit) {
@@ -234,7 +256,7 @@ export class OuReferencePicker {
       case 'ArrowLeft':
         if (this.children().has(row.unit.id) && this.expanded(row.unit))
           this.setExpanded(row.unit, false);
-        else next = row.unit.parentId ?? undefined;
+        else next = this.parentOf(row.unit) ?? undefined;
         break;
       case 'Enter':
       case ' ':

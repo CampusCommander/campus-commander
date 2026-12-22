@@ -8,7 +8,7 @@ import {
 import {
   deviceOrgUnitTreeSchema,
   type DeviceOrgUnitTree,
-  type DeviceOrgUnitTreeEntry,
+  type DeviceOrgUnitTreePickerEntry,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
 import { DevicePreviewRefresh } from './device-preview-refresh';
@@ -31,6 +31,8 @@ export interface OrgUnitTreeRow {
   name: string;
   path: string;
   parentId: string | null;
+  /** False when the person can read the unit but cannot move devices into it (S2-F1). */
+  writable: boolean;
 }
 
 /**
@@ -122,11 +124,12 @@ export class DeviceOrgUnitTreeStore {
   }
 }
 
-function toRow(unit: DeviceOrgUnitTreeEntry): OrgUnitTreeRow {
+function toRow(unit: DeviceOrgUnitTreePickerEntry): OrgUnitTreeRow {
   return {
     id: unit.orgUnitId,
     name: unit.name,
     path: unit.orgUnitPath,
     parentId: unit.parentOrgUnitId,
+    writable: unit.writable,
   };
 }
