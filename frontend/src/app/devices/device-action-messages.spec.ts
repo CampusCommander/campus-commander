@@ -159,6 +159,9 @@ it('writes every exclusion reason in the step 4 frame form', () => {
   expect(exclusionReasonText('invalid-device-id')).toBe(
     'Device ID cannot be written',
   );
+  expect(exclusionReasonText('outside-write-scope')).toBe(
+    'Outside your access',
+  );
   const target = excluded(7, 'DISABLED', 'device-disabled');
   expect(targetNote(target)).toBe('Excluded · Device is disabled');
   expect(targetCommandText('reboot', target)).toBe('Not sent');
@@ -286,6 +289,83 @@ it('keeps the generic preview problem for an unknown 503 (ruling 7)', () => {
     action: 'reboot',
   });
   expect(problem.title).toBe('The preview is unavailable');
+});
+
+it('names outside-write-scope as Outside your access in the exclusion and count lines (S2-F1)', () => {
+  const target = excluded(7, 'ACTIVE', 'outside-write-scope');
+  expect(targetNote(target)).toBe('Excluded · Outside your access');
+  expect(noEligibleParagraphs('reboot', [target])).toEqual([
+    '1 selected device cannot take this action.',
+    'Eligible: 0 · Outside your access: 1. No job will be created.',
+    'Select active devices to reboot them.',
+  ]);
+});
+
+it('counts the preview selected and excluded devices in the no-eligible card (M2, SC5)', () => {
+  // Zero rows: every selected device is outside the read access.
+  expect(
+    noEligibleParagraphs('reboot', [], { selected: 5, excluded: 5 }),
+  ).toEqual([
+    '5 selected devices cannot take this action.',
+    'Eligible: 0 · 5 excluded. No job will be created.',
+    'Select active devices to reboot them.',
+  ]);
+  const zero = actionProblem('nothing-to-update', {
+    family: 'command',
+    action: 'reboot',
+    targets: [],
+    selected: 5,
+    excluded: 5,
+  });
+  expect(zero.subtitle).toBe('5 selected devices · No job created');
+  expect(zero.paragraphs).toEqual([
+    '5 selected devices cannot take this action.',
+    'Eligible: 0 · 5 excluded. No job will be created.',
+    'Select active devices to reboot them.',
+  ]);
+
+  // Some rows: the rows do not account for every excluded device, so no shared reason.
+  const someRows = [
+    excluded(1, 'ACTIVE', 'device-active'),
+    excluded(2, 'ACTIVE', 'device-active'),
+  ];
+  expect(
+    noEligibleParagraphs('reenable', someRows, { selected: 5, excluded: 5 }),
+  ).toEqual([
+    '5 selected devices cannot take this action.',
+    'Eligible: 0 · 5 excluded. No job will be created.',
+    'Select disabled devices to re-enable access.',
+  ]);
+
+  // Every row: the rows account for all excluded devices, so the shared reason shows.
+  const everyRow = Array.from({ length: 5 }, (_, index) =>
+    excluded(index + 1, 'ACTIVE', 'device-active'),
+  );
+  expect(
+    noEligibleParagraphs('reenable', everyRow, { selected: 5, excluded: 5 }),
+  ).toEqual([
+    'All 5 devices are already active.',
+    'Eligible: 0 · Already active: 5. No job will be created.',
+    'Select disabled devices to re-enable access.',
+  ]);
+});
+
+it('adds scope-changed to actionProblem with the actions of preview-changed (S2-F1)', () => {
+  expect(flowAnswer(409, { reason: 'scope-changed' })).toBe('scope-changed');
+  const scope = actionProblem('scope-changed', {
+    family: 'command',
+    action: 'reboot',
+  });
+  expect(scope.title).toBe('Your access changed');
+  expect(scope.heading).toBe('Prepare a new preview before confirming');
+  expect(scope.paragraphs[0]).toBe(
+    'Your access changed after this preview was prepared. Prepare a new preview.',
+  );
+  const changed = actionProblem('preview-changed', {
+    family: 'command',
+    action: 'reboot',
+  });
+  expect(scope.actions).toEqual(changed.actions);
 });
 
 it('names the family action in the menu note of each entry', () => {

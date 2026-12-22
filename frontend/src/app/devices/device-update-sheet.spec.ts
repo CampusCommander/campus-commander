@@ -1364,6 +1364,7 @@ const earlyAnswers = [
   { answer: 'forbidden', status: 403 },
   { answer: 'permission-changed', status: 409 },
   { answer: 'preview-changed', status: 409 },
+  { answer: 'scope-changed', status: 409 },
   { answer: 'connection-required', status: 409 },
 ] as const;
 
@@ -4831,4 +4832,298 @@ it('retains the schedule body and replays one identical scheduled update confirm
       ([path]) => path === '/api/devices/updates/previews',
     ),
   ).toHaveLength(previewPosts);
+});
+
+it('shows Review with only the M2 count when every selected device is outside the read access (S2-F1)', async () => {
+  const allOutside = {
+    ...preview,
+    fieldChanges: 0,
+    selected: 6,
+    eligible: 0,
+    unchanged: 0,
+    excluded: 6,
+    conflicts: 0,
+  };
+  const { element, type, save, settle, button } = await setup({
+    request: (path) => {
+      if (path === '/api/devices/updates/org-units')
+        return Response.json(orgUnitTree);
+      if (path === '/api/devices/updates/previews')
+        return Response.json(allOutside, { status: 201 });
+      if (path.includes('/targets'))
+        return Response.json({ targets: [], nextCursor: null });
+      return Response.json({}, { status: 404 });
+    },
+  });
+  await type('North lab');
+  await save();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 0 device updates',
+  );
+  expect(element.textContent).toContain(
+    '6 devices · 0 field changes · 6 excluded',
+  );
+  expect(element.querySelectorAll('.targets tbody tr')).toHaveLength(0);
+  expect(button('Continue to confirmation')?.disabled).toBe(true);
+});
+
+it('returns to Edit on destination-outside-scope at a selection save, keeps the draft, and names the destination (S2-F1)', async () => {
+  let orgReads = 0;
+  const { element, request, draft, save, settle } = await setup({
+    request: (path) => {
+      if (path === '/api/devices/updates/org-units') {
+        orgReads++;
+        return Response.json(orgUnitTree);
+      }
+      if (path === '/api/devices/updates/previews')
+        return Response.json(
+          {
+            reason: 'destination-outside-scope',
+            orgUnitPath: '/Jones Middle',
+          },
+          { status: 400 },
+        );
+      return Response.json({}, { status: 404 });
+    },
+  });
+  expect(orgReads).toBe(1);
+  draft.setOrgUnit({ orgUnitId: 'ou-jones', path: '/Jones Middle' });
+  await settle();
+  await save();
+  await settle();
+  expect(element.querySelector('li.step.is-active')?.textContent).toContain(
+    'Edit',
+  );
+  expect(element.querySelector('[role="alert"]')?.textContent?.trim()).toBe(
+    'You cannot move devices to /Jones Middle. Choose an organization unit in your access.',
+  );
+  expect(draft.changes()).toContainEqual({
+    field: 'orgUnitPath',
+    mode: 'move',
+    value: '/Jones Middle',
+  });
+  expect(orgReads).toBe(2);
+  expect(
+    request.mock.calls.some(
+      ([path]) => path === '/api/devices/updates/previews',
+    ),
+  ).toBe(true);
+});
+
+it('returns to Edit on destination-outside-scope at a one-device save, keeps the draft, and names the destination (S2-F1)', async () => {
+  let orgReads = 0;
+  const { element, single, save, settle } = await setup({
+    source: 'device',
+    device: deviceDetail(),
+    request: (path) => {
+      if (path === '/api/devices/updates/org-units') {
+        orgReads++;
+        return Response.json(orgUnitTree);
+      }
+      if (path === '/api/devices/updates/edit-previews')
+        return Response.json(
+          {
+            reason: 'destination-outside-scope',
+            orgUnitPath: '/Jones Middle',
+          },
+          { status: 400 },
+        );
+      return Response.json({}, { status: 404 });
+    },
+  });
+  expect(orgReads).toBe(1);
+  single.setOrgUnit({ orgUnitId: 'ou-jones', path: '/Jones Middle' });
+  await settle();
+  await save();
+  await settle();
+  expect(element.querySelector('li.step.is-active')?.textContent).toContain(
+    'Edit',
+  );
+  expect(element.querySelector('[role="alert"]')?.textContent?.trim()).toBe(
+    'You cannot move devices to /Jones Middle. Choose an organization unit in your access.',
+  );
+  expect(single.modeOf('orgUnitPath')).toBe('move');
+  expect(single.valueOf('orgUnitPath')).toBe('/Jones Middle');
+  expect(orgReads).toBe(2);
+});
+
+it('shows the destination-outside-scope problem card on a grid save and names the destination (S2-F1)', async () => {
+  let orgReads = 0;
+  const { element, button } = await setup({
+    source: 'grid',
+    stage: (grid) =>
+      grid.stageMove(gridRow('d1', 'C0A1-0001'), {
+        id: 'ou-jones',
+        path: '/Jones Middle',
+      }),
+    request: (path) => {
+      if (path === '/api/devices/updates/org-units') {
+        orgReads++;
+        return Response.json(orgUnitTree);
+      }
+      if (path === '/api/devices/updates/edit-previews')
+        return Response.json(
+          {
+            reason: 'destination-outside-scope',
+            orgUnitPath: '/Jones Middle',
+          },
+          { status: 400 },
+        );
+      return Response.json({}, { status: 404 });
+    },
+  });
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'The preview is unavailable',
+  );
+  expect(element.textContent).toContain('Choose organization unit');
+  expect(element.textContent).toContain(
+    'You cannot move devices to /Jones Middle. Choose an organization unit in your access.',
+  );
+  expect(button('Back to devices')).toBeDefined();
+  expect(orgReads).toBe(1);
+});
+
+it('shows scope-changed at a stored read, keeps the draft, and prepares a new preview (S2-F1)', async () => {
+  let targetReads = 0;
+  const { element, request, draft, type, save, settle, button } = await setup({
+    request: (path) => {
+      if (path === '/api/devices/updates/org-units')
+        return Response.json(orgUnitTree);
+      if (path === '/api/devices/updates/previews')
+        return Response.json(preview, { status: 201 });
+      if (path.includes('/targets')) {
+        targetReads++;
+        return targetReads === 1
+          ? Response.json({ reason: 'scope-changed' }, { status: 409 })
+          : Response.json({ targets, nextCursor: null });
+      }
+      return Response.json({}, { status: 404 });
+    },
+  });
+  await type('North lab');
+  await save();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Your access changed',
+  );
+  expect(element.textContent).toContain(
+    'Your access changed after this preview was prepared. Prepare a new preview.',
+  );
+  expect(button('Return to draft')).toBeDefined();
+  expect(button('Prepare new preview')).toBeDefined();
+  expect(draft.changes()).toContainEqual({
+    field: 'annotatedLocation',
+    mode: 'replace',
+    value: 'North lab',
+  });
+  const previewsBefore = request.mock.calls.filter(
+    ([path]) => path === '/api/devices/updates/previews',
+  ).length;
+  button('Prepare new preview')?.click();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 6 device updates',
+  );
+  expect(
+    request.mock.calls.filter(
+      ([path]) => path === '/api/devices/updates/previews',
+    ).length,
+  ).toBeGreaterThan(previewsBefore);
+});
+
+it('shows scope-changed at the confirm and prepares a new preview from the draft (S2-F1)', async () => {
+  const { element, request, draft, type, save, settle, button, acknowledge } =
+    await setup({
+      request: (path) => {
+        if (path === '/api/devices/updates/org-units')
+          return Response.json(orgUnitTree);
+        if (path === '/api/devices/updates/previews')
+          return Response.json(preview, { status: 201 });
+        if (path === previewReadPath) return Response.json(preview);
+        if (path.includes('/targets'))
+          return Response.json({ targets, nextCursor: null });
+        if (path.endsWith('/confirm'))
+          return Response.json({ reason: 'scope-changed' }, { status: 409 });
+        return Response.json({}, { status: 404 });
+      },
+    });
+  await reachConfirm(element, type, save, settle);
+  await acknowledge();
+  button('Create update job')?.click();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Your access changed',
+  );
+  expect(element.textContent).toContain(
+    'Your access changed after this preview was prepared. Prepare a new preview.',
+  );
+  expect(button('Return to draft')).toBeDefined();
+  expect(button('Prepare new preview')).toBeDefined();
+  expect(draft.changes()).toContainEqual({
+    field: 'annotatedLocation',
+    mode: 'replace',
+    value: 'North lab',
+  });
+  const previewsBefore = request.mock.calls.filter(
+    ([path]) => path === '/api/devices/updates/previews',
+  ).length;
+  button('Prepare new preview')?.click();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 6 device updates',
+  );
+  expect(
+    request.mock.calls.filter(
+      ([path]) => path === '/api/devices/updates/previews',
+    ).length,
+  ).toBeGreaterThan(previewsBefore);
+});
+
+it('keeps Choose disabled when the picker opens on a non-writable unit and enables it for a writable one (S2-F1)', async () => {
+  const tree = {
+    ...orgUnitTree,
+    orgUnits: [
+      ...orgUnitTree.orgUnits,
+      {
+        orgUnitId: 'ou-jones',
+        name: 'Jones Middle',
+        orgUnitPath: '/Jones Middle',
+        parentOrgUnitId: 'ou-root',
+        writable: false,
+      },
+    ],
+  };
+  const { picker, pickerButton, orgBlock, settle, draft } = await setup({
+    request: (path) =>
+      path === '/api/devices/updates/org-units'
+        ? Response.json(tree)
+        : Response.json({}, { status: 404 }),
+  });
+  draft.setOrgUnit({ orgUnitId: 'ou-jones', path: '/Jones Middle' });
+  await settle();
+  orgBlock()
+    ?.querySelector<HTMLElement>('[aria-label="Choose organization unit"]')
+    ?.click();
+  await settle();
+  const jones = treeRow(picker(), 'Jones Middle');
+  expect(jones).toBeTruthy();
+  expect(jones?.getAttribute('aria-disabled')).toBe('true');
+  expect(jones?.classList.contains('is-unavailable')).toBe(true);
+  expect(picker()?.querySelector('.selected-path')?.textContent?.trim()).toBe(
+    'Selected: /Jones Middle',
+  );
+  expect(pickerButton('Choose')?.disabled).toBe(true);
+  treeRow(picker(), 'Chrome Devices')?.click();
+  await settle();
+  expect(pickerButton('Choose')?.disabled).toBe(false);
+  expect(picker()?.querySelector('.selected-path')?.textContent?.trim()).toBe(
+    'Selected: /Chrome Devices',
+  );
+  treeRow(picker(), 'Jones Middle')?.click();
+  await settle();
+  expect(picker()?.querySelector('.selected-path')?.textContent?.trim()).toBe(
+    'Selected: /Chrome Devices',
+  );
+  expect(pickerButton('Choose')?.disabled).toBe(false);
 });

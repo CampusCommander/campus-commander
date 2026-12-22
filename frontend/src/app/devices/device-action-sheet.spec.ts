@@ -319,6 +319,8 @@ interface SetupOptions {
   reenableTargets?: DeviceActionTarget[];
   /** The action permissions of the person. The default is the first build's set. */
   actions?: readonly string[];
+  /** The asset coverage of the person. The default follows `actions`. */
+  coverage?: readonly string[];
 }
 
 const DISTRICT_CUSTOMER = 'C0123456';
@@ -364,6 +366,7 @@ async function setup(options: SetupOptions = {}) {
       return ordinary(path, body);
     },
   );
+  const coveredActions = options.coverage ?? options.actions ?? DEFAULT_ACTIONS;
   TestBed.configureTestingModule({
     imports: [DeviceActionSheet],
     providers: [
@@ -374,7 +377,14 @@ async function setup(options: SetupOptions = {}) {
         provide: AuthStore,
         useValue: {
           session: signal({
-            identity: { id: principal, grants: [] },
+            identity: {
+              id: principal,
+              grants: [],
+              assetCoverage: coveredActions.map((action) => ({
+                action,
+                coverage: 'all',
+              })),
+            },
             expiresAt: '2026-10-21T12:00:00.000Z',
             csrfToken: 'a'.repeat(64),
           }),
@@ -490,7 +500,10 @@ it('opens at Choose with the command and its target summary', async () => {
   );
   expect(element.textContent).toContain('6 of 8 selected devices are active.');
   expect(element.textContent).toContain(
-    'Excluded devices stay out of the job. The review lists each excluded device with its reason.',
+    'Excluded devices stay out of the job.',
+  );
+  expect(element.textContent).not.toContain(
+    'The review lists each excluded device with its reason.',
   );
   expect(button('Review Reboot')?.disabled).toBe(false);
 });
@@ -2520,4 +2533,173 @@ it('retains the schedule body and replays one identical scheduled confirm', asyn
       ([path]) => path === '/api/devices/commands/previews',
     ),
   ).toHaveLength(previewPosts);
+});
+
+const SIX_ACTION_COVERAGE = [
+  'devices:read',
+  'devices:bulk-actions',
+  'devices:commands',
+  'devices:wipe',
+  'devices:status',
+  'devices:deprovision',
+] as const;
+
+for (const { name, coverageAction, family, index } of [
+  {
+    name: 'reboot',
+    coverageAction: 'devices:commands',
+    family: 'command',
+    index: 0,
+  },
+  {
+    name: 'wipe-users',
+    coverageAction: 'devices:wipe',
+    family: 'command',
+    index: 1,
+  },
+  {
+    name: 'powerwash',
+    coverageAction: 'devices:wipe',
+    family: 'command',
+    index: 2,
+  },
+  {
+    name: 'disable',
+    coverageAction: 'devices:status',
+    family: 'status',
+    index: 0,
+  },
+  {
+    name: 'reenable',
+    coverageAction: 'devices:status',
+    family: 'status',
+    index: 1,
+  },
+  {
+    name: 'deprovision',
+    coverageAction: 'devices:deprovision',
+    family: 'status',
+    index: 2,
+  },
+] as const) {
+  it(`enables ${name} with its coverage and no grant (S2-F1)`, async () => {
+    const { radios } = await setup({
+      family,
+      coverage: SIX_ACTION_COVERAGE,
+    });
+    expect(radios()[index].disabled).toBe(false);
+  });
+
+  it(`disables ${name} without its ${coverageAction} coverage (S2-F1)`, async () => {
+    const { radios } = await setup({
+      family,
+      coverage: SIX_ACTION_COVERAGE.filter((entry) => entry !== coverageAction),
+    });
+    expect(radios()[index].disabled).toBe(true);
+  });
+}
+
+it('reads the preview selected and excluded counts on the no-eligible card when rows omit devices outside access (M2)', async () => {
+  const { element, button, choose, settle, rows } = await setup({
+    family: 'status',
+    reenable: { ...reenableNone, selected: 5, excluded: 5 },
+    reenableTargets: [],
+  });
+  await choose(1);
+  button('Review Re-enable')?.click();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Nothing to re-enable',
+  );
+  expect(element.textContent).toContain('5 selected devices · No job created');
+  expect(element.textContent).toContain(
+    '5 selected devices cannot take this action.',
+  );
+  expect(element.textContent).toContain(
+    'Eligible: 0 · 5 excluded. No job will be created.',
+  );
+  expect(element.textContent).not.toContain('Already active');
+  expect(rows()).toHaveLength(0);
+});
+
+it('shows scope-changed at the confirm and prepares a new preview from Change action (S2-F1)', async () => {
+  const ordinary = standardRequest(reenablePreview, reenableTargets);
+  let previewOpens = 0;
+  let confirmations = 0;
+  const { element, button, acknowledge, settle } = await setup({
+    request: (path, body) => {
+      if (path === '/api/devices/commands/previews') previewOpens++;
+      if (path.endsWith('/confirm')) {
+        confirmations++;
+        return confirmations === 1
+          ? Response.json({ reason: 'scope-changed' }, { status: 409 })
+          : Response.json(receipt, { status: 201 });
+      }
+      return ordinary(path, body);
+    },
+  });
+  button('Review Reboot')?.click();
+  await settle();
+  button('Continue to confirmation')?.click();
+  await settle();
+  await acknowledge();
+  button('Send Reboot to 6 devices')?.click();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Your access changed',
+  );
+  expect(element.textContent).toContain(
+    'Your access changed after this preview was prepared. Prepare a new preview.',
+  );
+  expect(button('Back to devices')).toBeDefined();
+  expect(button('Change action')).toBeDefined();
+  const opensBefore = previewOpens;
+  button('Change action')?.click();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Choose a device command',
+  );
+  button('Review Reboot')?.click();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 6 Reboot commands',
+  );
+  expect(previewOpens).toBeGreaterThan(opensBefore);
+});
+
+it('drops the dead preview when Review answers 409 scope-changed and prepares a new one (S2-F1)', async () => {
+  const ordinary = standardRequest(reenablePreview, reenableTargets);
+  let previewOpens = 0;
+  let deadReads = 0;
+  const { element, button, settle } = await setup({
+    request: (path, body) => {
+      if (path === '/api/devices/commands/previews') previewOpens++;
+      if (
+        path === `/api/devices/commands/previews/${commandPreviewId}` &&
+        deadReads++ === 0
+      )
+        return Response.json({ reason: 'scope-changed' }, { status: 409 });
+      return ordinary(path, body);
+    },
+  });
+  button('Review Reboot')?.click();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Your access changed',
+  );
+  expect(element.textContent).toContain(
+    'Your access changed after this preview was prepared. Prepare a new preview.',
+  );
+  expect(button('Back to devices')).toBeDefined();
+  expect(button('Change action')).toBeDefined();
+  const opensBefore = previewOpens;
+  button('Change action')?.click();
+  await settle();
+  button('Review Reboot')?.click();
+  await settle();
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Review 6 Reboot commands',
+  );
+  expect(deadReads).toBe(1);
+  expect(previewOpens).toBeGreaterThan(opensBefore);
 });

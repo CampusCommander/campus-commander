@@ -20,11 +20,11 @@ import { GoogleHealthStore } from '../google-connection/health.store';
 import { AuthStore } from '../auth.store';
 
 /**
- * The entry gates that read coverage instead of a grant (S1 design :135, :183).
+ * The entry gates that read coverage instead of a grant (S1 design :135, :183; S2-F1).
  *
- * Only the Bulk Actions trigger and the Export and Reports entries read coverage. The write
- * entries keep their grant checks until S2, so a scoped person without a grant can open the menu
- * and find every write entry disabled with no note box.
+ * The Bulk Actions trigger, the Export and Reports entries, and the three write entries read
+ * coverage. Import keeps its grant checks until S2-F2, and it shows no permission note to a
+ * scoped person who holds the coverage of its three actions (state 17).
  */
 
 @Component({
@@ -304,8 +304,8 @@ describe('the Bulk Actions trigger reads coverage', () => {
   });
 });
 
-describe('the write entries keep their grants', () => {
-  it('keeps Update device, Send command, Change status, and Import disabled for coverage without a grant (U4)', async () => {
+describe('the write entries read coverage (U4)', () => {
+  it('enables Update device, Send command, and Change status for coverage without a grant, and keeps Import disabled without a note', async () => {
     const { element, menuItem, openBulk } = setup({
       // The write coverage of a scoped person, plus the bulk coverage that opens the menu.
       coverage: [
@@ -318,31 +318,28 @@ describe('the write entries keep their grants', () => {
       ],
     });
     await openBulk();
-    expect(menuItem('Update device')?.disabled).toBe(true);
-    expect(menuItem('Send command')?.disabled).toBe(true);
-    expect(menuItem('Change status')?.disabled).toBe(true);
+    expect(menuItem('Update device')?.disabled).toBe(false);
+    expect(menuItem('Send command')?.disabled).toBe(false);
+    expect(menuItem('Change status')?.disabled).toBe(false);
+    // Import keeps its grant gate until S2-F2.
     expect(menuItem('Import')?.disabled).toBe(true);
-    // No note box renders for a person who holds no grant (state 17).
+    // No note box renders for a scoped person who holds the coverage of the entries.
     expect(element.querySelector('.action-note')).toBeNull();
   });
 
   /**
-   * The isolated cases of U4: the read and bulk grants open the menu and satisfy the shared
-   * prerequisites, so only the write grant of the named entry can refuse it. Each case also
-   * carries the target's scoped coverage, so a grant-to-coverage substitution in the caller
-   * enables the entry and fails this check (S1 design :183). Each target gate has its own
-   * check, because a combined drop can fail through another entry.
+   * The isolated cases of U4: each entry enables for its own scoped coverage without a grant,
+   * and stays disabled for a grant without coverage. Each target gate has its own check,
+   * because a combined drop can fail through another entry.
    */
   it.each([
     ['Update device', 'devices:write'],
     ['Send command', 'devices:commands'],
     ['Change status', 'devices:status'],
-    ['Import', 'devices:write'],
   ] as const)(
-    'keeps %s disabled when only its own write grant is missing (U4)',
+    'enables %s for coverage of Device Read, Bulk Actions, and %s without a grant (U4)',
     async (name, action) => {
       const { menuItem, openBulk } = setup({
-        grants: ['devices:read', 'devices:bulk-actions'],
         coverage: [
           { action: 'devices:read', coverage: 'scoped' },
           { action: 'devices:bulk-actions', coverage: 'scoped' },
@@ -350,7 +347,70 @@ describe('the write entries keep their grants', () => {
         ],
       });
       await openBulk();
+      expect(menuItem(name)?.disabled).toBe(false);
+    },
+  );
+
+  it.each([
+    ['Update device', 'devices:write'],
+    ['Send command', 'devices:commands'],
+    ['Change status', 'devices:status'],
+  ] as const)(
+    'disables %s for its grant without coverage (U4)',
+    async (name, action) => {
+      const { menuItem, openBulk } = setup({
+        grants: ['devices:read', 'devices:bulk-actions', action],
+      });
+      await openBulk();
       expect(menuItem(name)?.disabled).toBe(true);
     },
   );
+
+  it.each([
+    ['Update device', 'devices:write'],
+    ['Send command', 'devices:commands'],
+    ['Change status', 'devices:status'],
+  ] as const)(
+    'disables %s when its own coverage is missing beside the grants (U4)',
+    async (name, action) => {
+      const { menuItem, openBulk } = setup({
+        grants: ['devices:read', 'devices:bulk-actions', action],
+        coverage: [
+          { action: 'devices:read', coverage: 'scoped' },
+          { action: 'devices:bulk-actions', coverage: 'scoped' },
+        ],
+      });
+      await openBulk();
+      expect(menuItem(name)?.disabled).toBe(true);
+    },
+  );
+
+  it('keeps Import disabled for coverage of all six menu entries and no grant, and draws no note (state 17)', async () => {
+    const { element, menuItem, openBulk } = setup({
+      coverage: [
+        { action: 'devices:read', coverage: 'scoped' },
+        { action: 'devices:bulk-actions', coverage: 'scoped' },
+        { action: 'devices:write', coverage: 'scoped' },
+        { action: 'devices:commands', coverage: 'scoped' },
+        { action: 'devices:status', coverage: 'scoped' },
+        { action: 'devices:export', coverage: 'scoped' },
+      ],
+    });
+    await openBulk();
+    expect(menuItem('Import')?.disabled).toBe(true);
+    expect(element.querySelector('.action-note')).toBeNull();
+  });
+
+  it('enables Import with its three grants and coverage of its three actions', async () => {
+    const { menuItem, openBulk } = setup({
+      grants: ['devices:read', 'devices:bulk-actions', 'devices:write'],
+      coverage: [
+        { action: 'devices:read', coverage: 'scoped' },
+        { action: 'devices:bulk-actions', coverage: 'scoped' },
+        { action: 'devices:write', coverage: 'scoped' },
+      ],
+    });
+    await openBulk();
+    expect(menuItem('Import')?.disabled).toBe(false);
+  });
 });

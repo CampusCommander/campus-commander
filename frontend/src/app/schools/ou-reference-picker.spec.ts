@@ -136,6 +136,89 @@ it('opens the branch of the selected unit only for a host that opts in', async (
   expect(item('a').getAttribute('aria-expanded')).toBe('true');
 });
 
+it('keeps a non-choosable unit focusable with arrow keys and its expand button, and ignores click, Enter, and Space (S2-F1)', async () => {
+  const { fixture, host, item, key } = await setup();
+  const selected: string[] = [];
+  fixture.componentInstance.selected.subscribe((id) => selected.push(id));
+  fixture.componentRef.setInput('cannotChoose', new Set(['a']));
+  fixture.detectChanges();
+  const a = item('a');
+  expect(a.getAttribute('aria-disabled')).toBe('true');
+  expect(a.classList.contains('is-unavailable')).toBe(true);
+  expect(a.getAttribute('aria-expanded')).toBe('false');
+  // The expand button stays usable.
+  expect(host.querySelector('[aria-label="Expand School A"]')).toBeTruthy();
+  a.focus();
+  expect(document.activeElement).toBe(a);
+  await key('a', 'ArrowRight');
+  expect(a.getAttribute('aria-expanded')).toBe('true');
+  expect(item('child')).toBeTruthy();
+  const collapse = host.querySelector<HTMLElement>(
+    '[aria-label="Collapse School A"]',
+  );
+  collapse?.click();
+  fixture.detectChanges();
+  await fixture.whenStable();
+  expect(item('a').getAttribute('aria-expanded')).toBe('false');
+  // The arrow keys pass through the unavailable unit.
+  item('a').focus();
+  await key('a', 'ArrowDown');
+  expect(document.activeElement).toBe(item('b'));
+  // A click, Enter, and Space on the unavailable unit do not choose it.
+  item('a').click();
+  item('a').focus();
+  await key('a', 'Enter');
+  await key('a', ' ');
+  expect(selected).toEqual([]);
+  // A writable unit still emits.
+  await key('b', 'Enter');
+  expect(selected).toEqual(['b']);
+});
+
+it('keeps every unit choosable when no unavailable set is passed, as the Schools editor does (S2-F1)', async () => {
+  const { fixture, host, item, key } = await setup();
+  const selected: string[] = [];
+  fixture.componentInstance.selected.subscribe((id) => selected.push(id));
+  expect(host.querySelectorAll('[aria-disabled="true"]')).toHaveLength(0);
+  expect(host.querySelectorAll('.is-unavailable')).toHaveLength(0);
+  item('a').click();
+  await key('b', 'Enter');
+  expect(selected).toEqual(['a', 'b']);
+});
+
+it('shows a unit whose parent is absent as a top unit with its own name (S2-F1)', async () => {
+  const { fixture, item } = await setup();
+  fixture.componentRef.setInput('units', [
+    { id: 'root', parentId: null, name: 'Customer', path: '/' },
+    {
+      id: 'jones',
+      parentId: 'absent',
+      name: 'Jones Middle',
+      path: '/District/Jones Middle',
+    },
+    {
+      id: 'smith',
+      parentId: 'root',
+      name: 'Smith Elementary',
+      path: '/Smith Elementary',
+    },
+  ]);
+  fixture.detectChanges();
+  await fixture.whenStable();
+  fixture.detectChanges();
+  expect(item('root').textContent).toContain('Root organizational unit');
+  expect(item('root').getAttribute('aria-label')).toBe(
+    'Root organizational unit',
+  );
+  expect(item('jones').getAttribute('aria-label')).toBe('Jones Middle');
+  expect(item('jones').textContent).toContain('Jones Middle');
+  expect(item('jones').getAttribute('aria-level')).toBe('1');
+  expect(item('smith').getAttribute('aria-label')).toBe('Smith Elementary');
+  expect(item('smith').getAttribute('aria-label')).not.toContain(
+    'Root organizational unit',
+  );
+});
+
 it('reveals the focused identity after reparenting beneath a collapsed ancestor', async () => {
   const { fixture, host, item } = await setup();
   const selected: string[] = [];
