@@ -138,6 +138,7 @@ const commandActions: ReadonlySet<string> = new Set([
 interface TargetRow {
   ordinal: number;
   deviceId: string;
+  serialNumber: string;
   orgUnitPath: string | null;
   observedValue: string | null;
 }
@@ -423,6 +424,7 @@ export class DeviceWriteConfirm {
       (target): TargetRow => ({
         ordinal: target.ordinal,
         deviceId: target.deviceId,
+        serialNumber: target.serialNumber,
         orgUnitPath: target.orgUnitPath,
         observedValue: target.observedValue,
       }),
@@ -439,6 +441,26 @@ export class DeviceWriteConfirm {
     const items = jobItems(frozen.action, targets, fields);
     if (items.length === 0)
       deviceWriteFunctionError({ outcome: 'nothing-to-update' });
+    const targetsById = new Map(
+      targets.map((target) => [target.deviceId, target]),
+    );
+    const recorded = Object.fromEntries(
+      items.flatMap((item) => {
+        const deviceId = Object.keys(item)[0]!;
+        const target = targetsById.get(deviceId);
+        return target === undefined
+          ? []
+          : [
+              [
+                deviceId,
+                {
+                  orgUnitPath: target.orgUnitPath,
+                  serialNumber: target.serialNumber,
+                },
+              ],
+            ];
+      }),
+    );
     const type = updateActions.has(frozen.action)
       ? 'deviceUpdate'
       : statusActions.has(frozen.action)
@@ -469,7 +491,7 @@ export class DeviceWriteConfirm {
                 roundSize,
               }
             : { action: frozen.action, roundSize },
-      data: { devices: items },
+      data: { devices: items, recorded },
       targetCount: items.length,
       action: frozen.action,
       targetOrgUnitPaths: [

@@ -666,13 +666,21 @@ function verifiedOutcome(
   if (entry === undefined) return finished ? 'skipped' : 'pending';
   if (entry.ok) return 'succeeded';
   const parts = entry.value['parts'];
+  if (parts === undefined || parts === null) {
+    return entry.value['error'] === 'skipped' ? 'skipped' : 'failed';
+  }
   const code =
-    typeof parts === 'object' && parts !== null && !Array.isArray(parts)
+    typeof parts === 'object' && !Array.isArray(parts)
       ? (parts as Record<string, unknown>)[
           changeType === 'field' ? 'fields' : 'status'
         ]
       : undefined;
-  if (code === 'succeeded' || code === 'unknown' || code === 'cancelled')
+  if (
+    code === 'succeeded' ||
+    code === 'unknown' ||
+    code === 'cancelled' ||
+    code === 'skipped'
+  )
     return code;
   return 'failed';
 }

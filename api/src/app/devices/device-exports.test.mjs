@@ -94,6 +94,8 @@ let checks;
 let selectionRaw;
 /** The rows that the selection query answers, in grid order. */
 let selectionRows;
+/** The inventory rows that the recorded-values query answers, by device ID. */
+let deviceRows;
 /** The create-function answer of the current test. */
 let createResult;
 /** The export jobs that the file route may answer, by display ID. */
@@ -180,6 +182,15 @@ before(async () => {
         statements.push({ text, values });
         if (text.includes('cc.create_export_job'))
           return { rows: [{ result: createResult }] };
+        if (
+          text.includes('FROM cc.devices') &&
+          text.includes('device_id=ANY($2::text[])')
+        )
+          return {
+            rows: (values[1] ?? [])
+              .map((id) => deviceRows.get(id))
+              .filter((row) => row !== undefined),
+          };
         if (text.includes('cc.read_export_execution')) {
           const [, , requestedCustomer, displayId, number] = values;
           const job = jobs.get(displayId);
@@ -369,6 +380,16 @@ function reset({
     changedAt: at(),
   });
   selectionRows = ['d1', 'd2'];
+  deviceRows = new Map([
+    [
+      'd1',
+      { device_id: 'd1', serial_number: 'SN-d1', org_unit_path: '/Schools/A' },
+    ],
+    [
+      'd2',
+      { device_id: 'd2', serial_number: 'SN-d2', org_unit_path: '/Schools/A' },
+    ],
+  ]);
   storeFails = false;
   fileExists = true;
   startFails = false;
@@ -522,11 +543,13 @@ test('an edit export creates the job and launches it with the frozen selection',
     create.values[10],
     'The launch carries the correlation ID of the job.',
   );
-  assert.deepEqual(
-    starts[0].input.data.devices,
-    [{ d1: {} }, { d2: {} }],
-    'The job data holds one keyed object per kept device, in grid order.',
-  );
+  assert.deepEqual(starts[0].input.data, {
+    devices: [{ d1: {} }, { d2: {} }],
+    recorded: {
+      d1: { orgUnitPath: '/Schools/A', serialNumber: 'SN-d1' },
+      d2: { orgUnitPath: '/Schools/A', serialNumber: 'SN-d2' },
+    },
+  });
   assert.deepEqual(starts[0].input.options, {
     purpose: 'edit',
     format: 'csv',
@@ -548,7 +571,12 @@ test('the job config holds the kept list of the create answer, not the selection
   const answer = await post('/api/devices/exports', editRequest());
   assert.equal(answer.status, 201, JSON.stringify(answer.body));
   assert.deepEqual(answer.body.omittedCount, 1);
-  assert.deepEqual(starts[0].input.data.devices, [{ d2: {} }]);
+  assert.deepEqual(starts[0].input.data, {
+    devices: [{ d2: {} }],
+    recorded: {
+      d2: { orgUnitPath: '/Schools/A', serialNumber: 'SN-d2' },
+    },
+  });
   assert.equal(starts[0].input.targetCount, 1);
 });
 
@@ -758,7 +786,35 @@ test('a selection that resolves to no device still creates the job', async () =>
     null,
     'An empty kept list names no target count.',
   );
-  assert.deepEqual(starts[0].input.data.devices, []);
+  assert.deepEqual(starts[0].input.data, { devices: [], recorded: {} });
+});
+
+test('a kept device without an inventory row gets no recorded entry', async () => {
+  reset();
+  deviceRows.delete('d2');
+  const answer = await post('/api/devices/exports', editRequest());
+  assert.equal(answer.status, 201, JSON.stringify(answer.body));
+  assert.deepEqual(starts[0].input.data, {
+    devices: [{ d1: {} }, { d2: {} }],
+    recorded: {
+      d1: { orgUnitPath: '/Schools/A', serialNumber: 'SN-d1' },
+    },
+  });
+});
+
+test('an inventory move and serial change after confirmation keep the recorded values', async () => {
+  reset();
+  const answer = await post('/api/devices/exports', editRequest());
+  assert.equal(answer.status, 201, JSON.stringify(answer.body));
+  deviceRows.set('d1', {
+    device_id: 'd1',
+    serial_number: 'SN-NEW',
+    org_unit_path: '/Schools/New',
+  });
+  assert.deepEqual(starts[0].input.data.recorded.d1, {
+    orgUnitPath: '/Schools/A',
+    serialNumber: 'SN-d1',
+  });
 });
 
 test('an invalid body answers 400 before any person check', async () => {
@@ -1255,6 +1311,12 @@ async function exportHarness(options = {}) {
   };
   const selected = options.selection ?? ['d1', 'd2'];
   const matches = options.matches ?? selected;
+  const inventoryRow = (deviceId) =>
+    options.inventoryRow?.(deviceId) ?? {
+      device_id: deviceId,
+      serial_number: `SN-${deviceId}`,
+      org_unit_path: '/Schools/A',
+    };
   const create = options.create ?? {
     outcome: 'created',
     receipt: {
@@ -1323,6 +1385,15 @@ async function exportHarness(options = {}) {
         };
       return { rows: [{ result }] };
     }
+    if (
+      text.includes('FROM cc.devices') &&
+      text.includes('device_id=ANY($2::text[])')
+    )
+      return {
+        rows: (values[1] ?? [])
+          .map(inventoryRow)
+          .filter((row) => row !== null && row !== undefined),
+      };
     if (text.includes('SET LOCAL idle_in_transaction_session_timeout = 0')) {
       order.push('sql:setLocal');
       return { rows: [{ result: null }] };
@@ -1540,6 +1611,13 @@ test('a scheduled export creates one job with its schedule in one transaction, a
     '44444444-4444-4444-8444-444444444444',
   );
   assert.equal(harness.writes[0].creation.displayId, 'EXP-001');
+  assert.deepEqual(harness.writes[0].input.data, {
+    devices: [{ d1: {} }, { d2: {} }],
+    recorded: {
+      d1: { orgUnitPath: '/Schools/A', serialNumber: 'SN-d1' },
+      d2: { orgUnitPath: '/Schools/A', serialNumber: 'SN-d2' },
+    },
+  });
   assert.equal(harness.reads.length, 1);
   assert.equal(harness.reads[0].displayId, 'EXP-001');
   assert.equal(harness.discards.length, 0);
@@ -2011,7 +2089,13 @@ test('a scheduled export retry after a rollback uses a new job ID, writes its ma
   const rolledBackId = firstCreate.values[3];
   const orphan = harness.configs.get(rolledBackId);
   assert.ok(orphan);
-  assert.deepEqual(orphan.data.devices, [{ d1: {} }, { d2: {} }]);
+  assert.deepEqual(orphan.data, {
+    devices: [{ d1: {} }, { d2: {} }],
+    recorded: {
+      d1: { orgUnitPath: '/Schools/A', serialNumber: 'SN-d1' },
+      d2: { orgUnitPath: '/Schools/A', serialNumber: 'SN-d2' },
+    },
+  });
   selection.splice(0, selection.length, 'd3');
   const second = await harness.service.request(
     session,
@@ -2049,7 +2133,12 @@ test('a scheduled export retry after a rollback uses a new job ID, writes its ma
   assert.notEqual(config.correlationId, orphan.correlationId);
   assert.equal(config.createdOn, created.at(-1).createdAt);
   assert.equal(config.batchSize, 1000);
-  assert.deepEqual(config.data.devices, [{ d3: {} }]);
+  assert.deepEqual(config.data, {
+    devices: [{ d3: {} }],
+    recorded: {
+      d3: { orgUnitPath: '/Schools/A', serialNumber: 'SN-d3' },
+    },
+  });
   assert.deepEqual(orphan.data.devices, [{ d1: {} }, { d2: {} }]);
   assert.equal(harness.scheduleCalls.length, 2);
 });

@@ -335,6 +335,11 @@ export async function qualifyDeviceWriteConfirm({
             annotatedLocation: { before: null, requested: 'Room 9' },
           },
         });
+        assert.deepEqual(config.data.recorded, {
+          'b9c-a': { orgUnitPath: '/B9c School', serialNumber: 'SN-b9c-a' },
+          'b9c-b': { orgUnitPath: '/B9c School', serialNumber: 'SN-b9c-b' },
+          'b9c-c': { orgUnitPath: '/B9c School', serialNumber: 'SN-b9c-c' },
+        });
         // The start takes the job identity only, and it happens once.
         assert.equal(executionStarts.length, beforeStarts + 1);
         assert.equal(executionStarts.at(-1).jobId, rows[0].job_id);
@@ -445,6 +450,11 @@ export async function qualifyDeviceWriteConfirm({
         });
         assert.deepEqual(config.data.devices.at(0), {
           'b9c-a': { status: { before: 'ACTIVE' } },
+        });
+        assert.deepEqual(config.data.recorded, {
+          'b9c-a': { orgUnitPath: '/B9c School', serialNumber: 'SN-b9c-a' },
+          'b9c-b': { orgUnitPath: '/B9c School', serialNumber: 'SN-b9c-b' },
+          'b9c-c': { orgUnitPath: '/B9c School', serialNumber: 'SN-b9c-c' },
         });
         assert.equal(executionStarts.length, beforeStarts + 1);
         assert.equal(executionStarts.at(-1).jobId, rows[0].job_id);

@@ -561,6 +561,7 @@ export const EXECUTION_JOIN_SQL = `LEFT JOIN LATERAL (
   SELECT e.execution_id AS execution_id, e.number AS execution_number,
     e.status AS execution_status, e.current_step AS execution_current_step,
     e.success_count AS execution_success_count, e.failure_count AS execution_failure_count,
+    e.skipped_count AS execution_skipped_count,
     e.failure AS execution_failure, e.started_at AS execution_started_at,
     e.finished_at AS execution_finished_at, e.cancel_requested_at AS execution_cancel_requested_at,
     e.cancel_requested_by AS execution_cancel_requested_by
@@ -669,6 +670,7 @@ export function executionJobSummary(
       terminal,
       successCount: counted(row['execution_success_count']),
       failureCount: counted(row['execution_failure_count']),
+      skippedCount: counted(row['execution_skipped_count']),
       steps,
     },
     reads,
@@ -707,7 +709,6 @@ export function executionJobSummary(
     progress: progressOf(total, {
       ...counts,
       unknown: 0,
-      skipped: 0,
       expired: 0,
       cancelled: 0,
     }),
@@ -1320,6 +1321,7 @@ export function executionLatestActivity(
       terminal: TERMINAL_EXECUTION_STATUSES.has(status),
       successCount: counted(job['execution_success_count']),
       failureCount: counted(job['execution_failure_count']),
+      skippedCount: counted(job['execution_skipped_count']),
       steps: executionStepsOf(job),
     },
     reads,
@@ -1630,7 +1632,7 @@ export class Jobs {
     pageValues.push(pageSize + 1);
     const rows = await this.rows(
       `SELECT e.execution_id, e.number, e.trigger, e.status, e.failure,
-        e.success_count, e.failure_count, e.current_step,
+        e.success_count, e.failure_count, e.skipped_count, e.current_step,
         to_char(e.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at,
         to_char(e.started_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS started_at,
         to_char(e.finished_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS finished_at,
@@ -1667,6 +1669,7 @@ export class Jobs {
           terminal,
           successCount: counted(row['success_count']),
           failureCount: counted(row['failure_count']),
+          skippedCount: counted(row['skipped_count']),
           steps,
         },
         this.reads,
@@ -1678,7 +1681,6 @@ export class Jobs {
         progress: progressOf(total, {
           ...counts,
           unknown: 0,
-          skipped: 0,
           expired: 0,
           cancelled: 0,
         }),
@@ -1701,8 +1703,9 @@ export class Jobs {
 
   /**
    * The target devices of one visible job, in the order of `jobConfig.json` (slice 11c
-   * Ruling 10). The page reads the file once and attaches serial number and organization unit from
-   * the cache in one query. Full sync jobs and jobs without a devices list answer 409.
+   * Ruling 10). The page reads the file once and answers the serial number and organization unit
+   * that confirmation recorded in the file. Full sync jobs and jobs without a devices list answer
+   * 409.
    */
   async targets(
     session: SessionResponse,
@@ -1738,42 +1741,21 @@ export class Jobs {
         { cause: error },
       );
     }
-    const ids = await readExecutionTargets(store, jobId);
-    if (ids === null)
+    const targets = await readExecutionTargets(store, jobId);
+    if (targets === null)
       throw new ConflictException({ reason: 'job-targets-unavailable' });
-    const pageIds = ids.slice(start, start + pageSize);
-    const end = start + pageIds.length;
-    const cache = new Map<string, Record<string, unknown>>();
-    if (pageIds.length > 0) {
-      const deviceRows = await this.rows(
-        `SELECT d.device_id, d.serial_number, d.org_unit_path
-          FROM cc.devices d
-          JOIN cc.jobs j ON j.job_id=$4
-          WHERE d.customer_id=$3 AND j.customer_id=$3 AND j.deleted_at IS NULL
-            AND cc.job_visible($1,$2,$3,j.requested_by)
-            AND d.device_id=ANY($5::text[])`,
-        [...actor, customerId, jobId, pageIds],
-      );
-      for (const device of deviceRows)
-        cache.set(String(device['device_id']), device);
-    }
+    const page = targets.slice(start, start + pageSize);
+    const end = start + page.length;
     return jobTargetsPageSchema.parse({
-      targets: pageIds.map((deviceId): JobTarget => {
-        const device = cache.get(deviceId);
-        return {
-          deviceId,
-          serialNumber:
-            device?.['serial_number'] == null
-              ? null
-              : String(device['serial_number']),
-          orgUnitPath:
-            device?.['org_unit_path'] == null
-              ? null
-              : String(device['org_unit_path']),
-        };
-      }),
-      matching: ids.length,
-      nextCursor: end < ids.length ? String(end) : null,
+      targets: page.map(
+        (target): JobTarget => ({
+          deviceId: target.deviceId,
+          serialNumber: target.serialNumber,
+          orgUnitPath: target.orgUnitPath,
+        }),
+      ),
+      matching: targets.length,
+      nextCursor: end < targets.length ? String(end) : null,
     });
   }
 
@@ -2277,7 +2259,7 @@ export class Jobs {
       }
       if (candidates.length === 0) continue;
       const details = await this.rows(
-        `SELECT p.i::int AS input_index, u.full_name AS user_name,
+        `SELECT p.i::int AS input_index,
           COALESCE(
             (SELECT f->>'displayName' FROM jsonb_array_elements(c.fields) f
               WHERE f->>'fieldName'=p.field_name LIMIT 1),
@@ -2285,7 +2267,6 @@ export class Jobs {
           ) AS display_name
         FROM unnest($2::int[],$3::text[],$4::text[],$5::text[])
           WITH ORDINALITY AS p(ordinal,user_id,schema_name,field_name,i)
-        LEFT JOIN cc.users u ON u.customer_id=$1 AND u.user_id=p.user_id
         LEFT JOIN cc.user_attribute_categories c
           ON c.customer_id=$1 AND c.schema_name=p.schema_name AND c.removed_at IS NULL
         WHERE $6::integer IS NULL OR
@@ -2323,7 +2304,7 @@ export class Jobs {
           outcome: outcome.outcome,
           failure: outcome.failure,
           google_reason: outcome.googleReason,
-          user_name: detail['user_name'] ?? null,
+          user_name: config.recorded?.get(row.userId)?.name ?? null,
           display_name: detail['display_name'] ?? row.fieldName,
         });
         if (pageRows.length > pageSize) break;

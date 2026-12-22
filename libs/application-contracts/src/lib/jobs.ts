@@ -384,8 +384,9 @@ export const jobExecutionsPageSchema = z.strictObject({
 });
 export type JobExecutionsPage = z.infer<typeof jobExecutionsPageSchema>;
 
-/** One device that a job targets, with its serial number and organization unit from the cache
- * (slice 11c Ruling 10). Both null when the cache holds no row for the device. */
+/** One device that a job targets, with the serial number and organization unit recorded at
+ * confirmation in `jobConfig.json` (slice 11c Ruling 10). Both null when the job holds no recorded
+ * map or no entry for the device. */
 export const jobTargetSchema = z.strictObject({
   deviceId: z.string().min(1).max(128),
   serialNumber: z.string().max(256).nullable(),
@@ -765,7 +766,7 @@ export const jobAttributeRowSchema = z.strictObject({
   /** The operation number of the user, as the operations route and Reconcile name it. */
   operation: z.number().int().min(1),
   userId,
-  /** The user name of the cache, or null when the cache no longer holds the user. */
+  /** The user name recorded at confirmation, or null when the job holds no recorded entry. */
   userName: z.string().max(4096).nullable(),
   primaryEmail: z.email().max(254),
   /** The C1 ID of the attribute (design C1). */

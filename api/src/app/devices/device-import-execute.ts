@@ -132,9 +132,18 @@ interface ExecutedPlanOutcome {
 /** The collected CHG jobConfig data of one plan. */
 interface CollectedApply {
   devices: Record<string, Record<string, unknown>>[];
+  recorded: Record<
+    string,
+    { orgUnitPath: string | null; serialNumber: string | null }
+  >;
   notRun: Record<string, Record<string, DeviceImportNotRunReason>>;
   counts: { conflicts: number; excluded: number };
   targetPaths: string[];
+}
+
+interface RecordedDeviceValue {
+  orgUnitPath: string | null;
+  serialNumber: string | null;
 }
 
 /** One text value, or null for a column that holds no value. */
@@ -506,7 +515,7 @@ export class DeviceImportExecute {
         },
         notRun: collected.notRun,
       },
-      data: { devices: collected.devices },
+      data: { devices: collected.devices, recorded: collected.recorded },
       targetCount: collected.devices.length,
       action: 'apply-device-import',
       targetOrgUnitPaths: collected.targetPaths,
@@ -647,6 +656,7 @@ export class DeviceImportExecute {
       executionId,
     );
     const items = new Map<string, Record<string, unknown>>();
+    const recordedByDevice = new Map<string, RecordedDeviceValue>();
     const notRun = new Map<string, Map<string, DeviceImportNotRunReason>>();
     const order: string[] = [];
     const orderSeen = new Set<string>();
@@ -669,6 +679,7 @@ export class DeviceImportExecute {
         current,
         document,
         items,
+        recordedByDevice,
         notRun,
         order,
         orderSeen,
@@ -682,6 +693,13 @@ export class DeviceImportExecute {
       const value = items.get(deviceId);
       if (value !== undefined) devices.push({ [deviceId]: value });
     }
+    const recorded = Object.fromEntries(
+      order.flatMap((deviceId) => {
+        if (!items.has(deviceId)) return [];
+        const value = recordedByDevice.get(deviceId);
+        return value === undefined ? [] : [[deviceId, value]];
+      }),
+    );
     const notRunJson: Record<
       string,
       Record<string, DeviceImportNotRunReason>
@@ -695,6 +713,7 @@ export class DeviceImportExecute {
     }
     return {
       devices,
+      recorded,
       notRun: notRunJson,
       counts: importNotRunCounts(notRun),
       targetPaths,
@@ -707,6 +726,7 @@ export class DeviceImportExecute {
     current: DeviceSyncState,
     document: ValidateBatchValue,
     items: Map<string, Record<string, unknown>>,
+    recordedByDevice: Map<string, RecordedDeviceValue>,
     notRun: Map<string, Map<string, DeviceImportNotRunReason>>,
     order: string[],
     orderSeen: Set<string>,
@@ -732,7 +752,14 @@ export class DeviceImportExecute {
       const rows = (
         await client.query(batchDevicesSql, [current.customerId, deviceIds])
       ).rows;
-      for (const row of rows) devices.set(String(row['device_id']), row);
+      for (const row of rows) {
+        const deviceId = String(row['device_id']);
+        devices.set(deviceId, row);
+        recordedByDevice.set(deviceId, {
+          orgUnitPath: textOrNull(row['org_unit_path']),
+          serialNumber: textOrNull(row['serial_number']),
+        });
+      }
     }
     const rows: Record<string, unknown>[] = [];
     const linesByOrdinal = new Map<number, { deviceId: string; key: string }>();

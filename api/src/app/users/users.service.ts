@@ -1161,6 +1161,45 @@ export class UsersService {
             reason: 'user-preview-unavailable',
           });
         const users = await this.valueJobData(summary);
+        const userIds = users.map(
+          (item) => Object.keys(item as Record<string, unknown>)[0]!,
+        );
+        const userRows =
+          userIds.length === 0
+            ? []
+            : (
+                await client.query(
+                  `SELECT user_id, full_name, org_unit_path
+                    FROM cc.users
+                    WHERE customer_id=$1 AND user_id=ANY($2::text[])`,
+                  [summary.customerId, userIds],
+                )
+              ).rows;
+        const usersById = new Map(
+          userRows.map((row) => [String(row['user_id']), row] as const),
+        );
+        const recorded = Object.fromEntries(
+          userIds.flatMap((userId) => {
+            const user = usersById.get(userId);
+            return user === undefined
+              ? []
+              : [
+                  [
+                    userId,
+                    {
+                      orgUnitPath:
+                        typeof user['org_unit_path'] === 'string'
+                          ? user['org_unit_path']
+                          : null,
+                      name:
+                        typeof user['full_name'] === 'string'
+                          ? user['full_name']
+                          : null,
+                    },
+                  ],
+                ];
+          }),
+        );
         const startInput: Parameters<JobStart['launch']>[1] = {
           session,
           jobId,
@@ -1174,7 +1213,7 @@ export class UsersService {
             roundSize,
             rowCount: summary.attributeChanges,
           },
-          data: { users },
+          data: { users, recorded },
           targetCount: summary.eligible,
           action: null,
           targetOrgUnitPaths: null,

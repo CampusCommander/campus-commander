@@ -129,6 +129,13 @@ const updateConfig = (overrides = {}) => ({
       { 'device-4': { notes: { before: 'x', requested: null } } },
       { 'device-5': { annotatedLocation: { before: '/A', requested: '/D' } } },
     ],
+    recorded: {
+      'device-1': { orgUnitPath: '/Schools/Old', serialNumber: 'SN-REC-1' },
+      'device-2': { orgUnitPath: '/Schools/Old', serialNumber: 'SN-REC-2' },
+      'device-3': { orgUnitPath: '/Schools/Old', serialNumber: 'SN-REC-3' },
+      'device-4': { orgUnitPath: '/Schools/Old', serialNumber: 'SN-REC-4' },
+      'device-5': { orgUnitPath: '/Schools/Old', serialNumber: 'SN-REC-5' },
+    },
   },
   jobId: JOB,
   customerId: CUSTOMER,
@@ -976,6 +983,98 @@ test('only the changed batch of two reads its files and writes its rows', async 
     jobConfigPath(JOB),
     resultsPath(JOB, EXECUTION),
   ]);
+});
+
+test('the item rows answer the recorded serial and path and the skipped reason', async (t) => {
+  const { store } = await root(t);
+  await store.writeJson(
+    jobConfigPath(JOB),
+    updateConfig({
+      data: {
+        devices: [
+          { 'device-1': { notes: { before: 'old', requested: 'new' } } },
+          { 'device-2': { notes: { before: 'a', requested: 'b' } } },
+        ],
+        recorded: {
+          'device-1': {
+            orgUnitPath: '/Schools/Recorded',
+            serialNumber: 'SN-REC-1',
+          },
+        },
+      },
+      batchSize: 2,
+    }),
+    64 * 1024 * 1024,
+  );
+  await store.writeJson(
+    resultsPath(JOB, EXECUTION),
+    {
+      jobId: JOB,
+      executionId: EXECUTION,
+      success: [],
+      failure: [
+        {
+          'device-1': {
+            error: 'skipped',
+            reason: 'permission-changed',
+          },
+        },
+        { 'device-2': { error: 'notes-failed' } },
+      ],
+    },
+    64 * 1024 * 1024,
+  );
+  const db = database([changed({ item_count: 2 })]);
+  await loader(store, db).load(CUSTOMER, updateJob);
+  const rows = db.replaced[0].rows;
+  assert.deepEqual(
+    rows.map((row) => [
+      row.entityId,
+      row.outcome,
+      row.reason,
+      row.serialNumber,
+      row.orgUnitPath,
+    ]),
+    [
+      [
+        'device-1',
+        'skipped',
+        'permission-changed',
+        'SN-REC-1',
+        '/Schools/Recorded',
+      ],
+      ['device-2', 'failed', 'notes-failed', '', '/'],
+    ],
+  );
+});
+
+test('a malformed recorded map answers 503 job-store-unavailable', async (t) => {
+  const { store } = await root(t);
+  await store.writeJson(
+    jobConfigPath(JOB),
+    updateConfig({
+      data: {
+        devices: [
+          { 'device-1': { notes: { before: 'old', requested: 'new' } } },
+        ],
+        recorded: { 'device-1': { serialNumber: 'SN-ONLY' } },
+      },
+      batchSize: 1,
+    }),
+    64 * 1024 * 1024,
+  );
+  await store.writeJson(
+    batchResultsPath(JOB, EXECUTION, 'verifyApiData', 0),
+    { success: [{ 'device-1': { notes: 'new' } }], failure: [] },
+    64 * 1024 * 1024,
+  );
+  const db = database([changed({ item_count: 1 })]);
+  await assert.rejects(
+    loader(store, db).load(CUSTOMER, updateJob),
+    (error) =>
+      error.getStatus() === 503 &&
+      error.getResponse()['reason'] === 'job-store-unavailable',
+  );
 });
 
 test('a file outside its schema answers 503 job-store-unavailable', async (t) => {

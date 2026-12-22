@@ -511,6 +511,9 @@ test('writeConfirmSchedule runs the schedule insert, jobConfig write, both job f
           },
         },
       ],
+      recorded: {
+        d1: { orgUnitPath: '/Schools/A', serialNumber: 'SN-d1' },
+      },
     },
     targetCount: 1,
     action: 'annotated-location',
@@ -537,6 +540,9 @@ test('writeConfirmSchedule runs the schedule insert, jobConfig write, both job f
   assert.equal(store.written.length, 1);
   assert.equal(store.written[0].value.jobId, jobId);
   assert.equal(store.written[0].value.createdBy, actor);
+  assert.deepEqual(store.written[0].value.data.recorded, {
+    d1: { orgUnitPath: '/Schools/A', serialNumber: 'SN-d1' },
+  });
   const scheduleCall = database.calls.find((call) =>
     call.text.includes('cc.create_job_schedule'),
   );
@@ -628,6 +634,10 @@ test('a scheduled update confirmation creates one job and one schedule, writes j
   assert.equal(store.written.length, 1);
   assert.equal(store.written[0].value.jobId, jobId);
   assert.equal(store.written[0].value.createdBy, actor);
+  assert.deepEqual(store.written[0].value.data.recorded, {
+    d1: { orgUnitPath: '/Schools/A', serialNumber: 'SN-d1' },
+    d2: { orgUnitPath: '/Schools/A', serialNumber: 'SN-d2' },
+  });
   const jobCall = database.calls.find((call) =>
     call.text.includes('cc.create_job('),
   );
@@ -957,7 +967,12 @@ test('a scheduled Reboot confirmation retry after a Kestra fault uses a new job 
   assert.equal(store.written.length, 1);
   assert.equal(store.written[0].value.type, 'deviceCommand');
   assert.equal(store.written[0].value.options.action, 'reboot');
-  assert.deepEqual(store.written[0].value.data.devices, [{ d1: {} }]);
+  assert.deepEqual(store.written[0].value.data, {
+    devices: [{ d1: {} }],
+    recorded: {
+      d1: { orgUnitPath: '/Schools/A', serialNumber: 'SN-d1' },
+    },
+  });
   orchestrationOptions.failAt = undefined;
   const second = await confirm();
   const committedId = second.receipt.jobId;
@@ -988,7 +1003,12 @@ test('a scheduled Reboot confirmation retry after a Kestra fault uses a new job 
   assert.equal(config.correlationId, createCalls[1].values[8]);
   assert.equal(config.type, 'deviceCommand');
   assert.equal(config.options.action, 'reboot');
-  assert.deepEqual(config.data.devices, [{ d1: {} }]);
+  assert.deepEqual(config.data, {
+    devices: [{ d1: {} }],
+    recorded: {
+      d1: { orgUnitPath: '/Schools/A', serialNumber: 'SN-d1' },
+    },
+  });
   assert.equal(await store.exists(`${jobId}/jobConfig.json`), true);
   const deploy = orchestration.calls.find(
     (call) => call.name === 'deployJobFlows',

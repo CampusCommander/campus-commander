@@ -14,6 +14,8 @@ import {
 import {
   maximumJobConfigBytes,
   maximumResultsFileBytes,
+  recordedUserSchema,
+  recordedValuesOf,
 } from './job-execution-reads';
 const VALUE_RESULT_STEP = 'verifyApiData';
 const VALUE_RECORDED_STEP = 'updateApiData';
@@ -81,8 +83,9 @@ export interface UserAttributeOutcome {
   googleReason: string | null;
 }
 const outcomeSchema = z.object({
-  outcome: jobBatchOutcomeSchema,
+  outcome: jobBatchOutcomeSchema.optional(),
   error: z.string().optional(),
+  reason: z.string().optional(),
   fallback: z.string().optional(),
   failure: z.string().optional(),
   googleReason: z.string().nullable().optional(),
@@ -101,6 +104,25 @@ function singleEntry<T = unknown>(value: unknown, what: string): [string, T] {
 }
 function outcomeOf(value: unknown): UserAttributeOutcome {
   const entry = outcomeSchema.parse(value);
+  const googleReason = entry.googleReason ?? null;
+  if (entry.outcome === undefined) {
+    const code = entry.error;
+    if (code === undefined || code.length === 0)
+      throw new Error('The value result entry holds no error code.');
+    if (code === 'skipped')
+      return {
+        outcome: 'skipped',
+        failure: entry.reason ?? null,
+        googleReason,
+      };
+    if (code === 'cancelled' || code === 'unknown')
+      return {
+        outcome: code,
+        failure: code === 'unknown' ? code : null,
+        googleReason,
+      };
+    return { outcome: 'failed', failure: code, googleReason };
+  }
   let failure: string | null = null;
   if (entry.outcome === 'failed' || entry.outcome === 'unknown') {
     failure =
@@ -109,11 +131,13 @@ function outcomeOf(value: unknown): UserAttributeOutcome {
         : (entry.fallback ?? entry.error ?? entry.failure ?? null);
     if (failure === null || failure.length === 0)
       throw new Error('The failed value result holds no failure code.');
+  } else if (entry.outcome === 'skipped') {
+    failure = entry.reason ?? null;
   }
   return {
     outcome: entry.outcome,
     failure,
-    googleReason: entry.googleReason ?? null,
+    googleReason,
   };
 }
 async function readOutcomes(
@@ -159,12 +183,19 @@ export interface UserAttributeJobConfig {
   readonly batchSize: number;
   readonly rowCount: number;
   readonly rowCountByUser: ReadonlyMap<string, number>;
+  readonly recorded: ReadonlyMap<
+    string,
+    { orgUnitPath: string | null; name: string | null }
+  > | null;
 }
 const configUserSchema = z.object({ rows: z.array(z.unknown()) });
 const jobConfigSchema = z.object({
   batchSize: z.number().int().min(1).max(1000),
   options: z.object({ rowCount: z.number().int().nonnegative() }),
-  data: z.object({ users: z.array(jsonDictionarySchema(configUserSchema)) }),
+  data: z.object({
+    users: z.array(jsonDictionarySchema(configUserSchema)),
+    recorded: z.unknown().optional(),
+  }),
 });
 export async function readUserAttributeJobConfig(
   store: JobFileStore,
@@ -185,6 +216,7 @@ export async function readUserAttributeJobConfig(
     batchSize: config.batchSize,
     rowCount: config.options.rowCount,
     rowCountByUser,
+    recorded: recordedValuesOf(config.data.recorded, recordedUserSchema),
   };
 }
 export interface UserAttributeJobOutcomes {

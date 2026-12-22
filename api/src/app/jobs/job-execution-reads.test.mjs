@@ -38,6 +38,7 @@ const step = (overrides = {}) => ({
   items_finished: 8,
   success_sum: 7,
   failure_sum: 1,
+  skipped_sum: 0,
   ...overrides,
 });
 
@@ -130,7 +131,53 @@ test('a terminal execution counts its own two counters', () => {
     },
     JOB_TYPE_READS,
   );
-  assert.deepEqual(counts, { succeeded: 4, failed: 2 });
+  assert.deepEqual(counts, { succeeded: 4, failed: 2, skipped: 0 });
+});
+
+test('a terminal execution subtracts its skipped count from its failure count', () => {
+  const counts = executionProgressCounts(
+    {
+      type: 'deviceUpdate',
+      terminal: true,
+      successCount: 4,
+      failureCount: 5,
+      skippedCount: 2,
+      steps: [
+        step({ step_name: 'verifyApiData', success_sum: 99, skipped_sum: 99 }),
+      ],
+    },
+    JOB_TYPE_READS,
+  );
+  assert.deepEqual(counts, { succeeded: 4, failed: 3, skipped: 2 });
+});
+
+test('a running execution subtracts the skipped count of its result step from its failure count', () => {
+  const counts = executionProgressCounts(
+    {
+      type: 'deviceUpdate',
+      terminal: false,
+      successCount: 0,
+      failureCount: 0,
+      steps: [
+        step({
+          step_name: 'updateApiData',
+          position: 1,
+          success_sum: 5,
+          failure_sum: 4,
+          skipped_sum: 4,
+        }),
+        step({
+          step_name: 'verifyApiData',
+          position: 2,
+          success_sum: 2,
+          failure_sum: 3,
+          skipped_sum: 1,
+        }),
+      ],
+    },
+    JOB_TYPE_READS,
+  );
+  assert.deepEqual(counts, { succeeded: 2, failed: 2, skipped: 1 });
 });
 
 test('a running execution counts the batch sums of its result step alone', () => {
@@ -158,7 +205,7 @@ test('a running execution counts the batch sums of its result step alone', () =>
     },
     JOB_TYPE_READS,
   );
-  assert.deepEqual(counts, { succeeded: 2, failed: 1 });
+  assert.deepEqual(counts, { succeeded: 2, failed: 1, skipped: 0 });
 });
 
 test('a type without a read entry, or no execution, counts nothing while it runs', () => {
@@ -173,7 +220,7 @@ test('a type without a read entry, or no execution, counts nothing while it runs
       },
       JOB_TYPE_READS,
     ),
-    { succeeded: 0, failed: 0 },
+    { succeeded: 0, failed: 0, skipped: 0 },
   );
   assert.deepEqual(
     executionProgressCounts(
@@ -186,7 +233,7 @@ test('a type without a read entry, or no execution, counts nothing while it runs
       },
       JOB_TYPE_READS,
     ),
-    { succeeded: 0, failed: 0 },
+    { succeeded: 0, failed: 0, skipped: 0 },
   );
 });
 
@@ -752,17 +799,37 @@ test('an outputs block outside the schema answers 503 job-store-unavailable', as
   }
 });
 
-test('the target reader answers device IDs in file order and null without a devices key (G11)', async (t) => {
+test('the target reader answers recorded device values in file order and nulls without a map (G11)', async (t) => {
   const store = await jobRoot(t);
   await store.writeJson(
     jobConfigPath(JOB),
-    { data: { devices: [{ 'dev-1': {} }, { 'dev-2': {} }, { 'dev-3': {} }] } },
+    {
+      data: {
+        devices: [{ 'dev-1': {} }, { 'dev-2': {} }, { 'dev-3': {} }],
+        recorded: {
+          'dev-1': { orgUnitPath: '/Schools/Old', serialNumber: 'SN-OLD-1' },
+          'dev-3': { orgUnitPath: '/Schools/Other', serialNumber: 'SN-OLD-3' },
+          __proto__: {
+            orgUnitPath: '/Schools/Proto',
+            serialNumber: 'SN-PROTO',
+          },
+        },
+      },
+    },
     1024 * 1024,
   );
   assert.deepEqual(await readExecutionTargets(store, JOB), [
-    'dev-1',
-    'dev-2',
-    'dev-3',
+    {
+      deviceId: 'dev-1',
+      serialNumber: 'SN-OLD-1',
+      orgUnitPath: '/Schools/Old',
+    },
+    { deviceId: 'dev-2', serialNumber: null, orgUnitPath: null },
+    {
+      deviceId: 'dev-3',
+      serialNumber: 'SN-OLD-3',
+      orgUnitPath: '/Schools/Other',
+    },
   ]);
   const other = await jobRoot(t);
   await other.writeJson(
@@ -771,6 +838,36 @@ test('the target reader answers device IDs in file order and null without a devi
     1024 * 1024,
   );
   assert.equal(await readExecutionTargets(other, JOB), null);
+  const noMap = await jobRoot(t);
+  await noMap.writeJson(
+    jobConfigPath(JOB),
+    { data: { devices: [{ 'dev-1': {} }] } },
+    1024 * 1024,
+  );
+  assert.deepEqual(await readExecutionTargets(noMap, JOB), [
+    { deviceId: 'dev-1', serialNumber: null, orgUnitPath: null },
+  ]);
+  const proto = await jobRoot(t);
+  await proto.writeJson(
+    jobConfigPath(JOB),
+    {
+      data: {
+        devices: [JSON.parse('{"__proto__":{}}')],
+        recorded: JSON.parse(
+          '{"__proto__":{"orgUnitPath":"/Schools/Proto","serialNumber":"SN-PROTO"}}',
+        ),
+      },
+    },
+    1024 * 1024,
+  );
+  const protoTargets = await readExecutionTargets(proto, JOB);
+  assert.deepEqual(protoTargets, [
+    {
+      deviceId: '__proto__',
+      serialNumber: 'SN-PROTO',
+      orgUnitPath: '/Schools/Proto',
+    },
+  ]);
 });
 
 test('a missing or invalid jobConfig answers 503 job-store-unavailable (G11)', async (t) => {
@@ -787,6 +884,19 @@ test('a missing or invalid jobConfig answers 503 job-store-unavailable (G11)', a
     { data: { devices: ['dev-1'] } },
     { data: { devices: [{ 'dev-1': {}, 'dev-2': {} }] } },
     { data: { devices: [{ ['x'.repeat(129)]: {} }] } },
+    { data: { devices: [{ 'dev-1': {} }], recorded: 'bad' } },
+    {
+      data: {
+        devices: [{ 'dev-1': {} }],
+        recorded: { 'dev-1': { serialNumber: 'SN' } },
+      },
+    },
+    {
+      data: {
+        devices: [{ 'dev-1': {} }],
+        recorded: { 'dev-1': { orgUnitPath: 'relative', serialNumber: 'SN' } },
+      },
+    },
     [],
   ]) {
     const store = await jobRoot(t);
