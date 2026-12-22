@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { createJobFileStore } from '@campus/job-files';
 import { AuthModule } from '../auth/auth.module';
 import { CacheModule } from '../cache/cache.module';
 import { CacheService } from '../cache/cache.service';
@@ -13,6 +14,7 @@ import { AccessController } from './access.controller';
 import { AccessService } from './access.service';
 import { OrgUnitRefresh } from './org-unit-refresh';
 import { createOrgUnitRefreshPort } from './org-unit-refresh-port';
+import { RunningJobCounts } from './running-job-counts';
 
 /**
  * The access routes of S1-B5. AuthModule provides the AuthService that AuthGuard resolves, and
@@ -40,13 +42,40 @@ import { createOrgUnitRefreshPort } from './org-unit-refresh-port';
       inject: [DatabaseService, CacheService, JobStart],
     },
     {
+      provide: RunningJobCounts,
+      useFactory: (
+        configuration: ConfigurationService,
+        database: DatabaseService,
+      ) =>
+        new RunningJobCounts(
+          (text, values) => database.connection.query(text, values),
+          () =>
+            createJobFileStore({
+              location: configuration.deployment?.artifacts.location ?? '',
+            }),
+        ),
+      inject: [ConfigurationService, DatabaseService],
+    },
+    {
       provide: AccessService,
       useFactory: (
         configuration: ConfigurationService,
         database: DatabaseService,
         directorySync: DirectorySync,
-      ) => new AccessService(configuration, database, directorySync),
-      inject: [ConfigurationService, DatabaseService, DirectorySync],
+        runningJobCounts: RunningJobCounts,
+      ) =>
+        new AccessService(
+          configuration,
+          database,
+          directorySync,
+          runningJobCounts,
+        ),
+      inject: [
+        ConfigurationService,
+        DatabaseService,
+        DirectorySync,
+        RunningJobCounts,
+      ],
     },
     {
       provide: OrgUnitRefresh,

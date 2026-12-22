@@ -116,6 +116,7 @@ function setup(options: {
             permissions: BT.filter((action) => action !== 'devices:write'),
           },
           affectedPrincipals: 1,
+          runningJobs: [],
         })
       );
     if (path === `/api/access/roles/${IDS.building}`)

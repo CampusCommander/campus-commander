@@ -52,6 +52,7 @@ import {
   parseAccessConnection,
   parseAccessUnits,
 } from './access-units';
+import { RunningJobCounts } from './running-job-counts';
 import {
   DIRECTORY_SYNC_DEADLINE_MILLISECONDS,
   hierarchyFailureCode,
@@ -251,6 +252,7 @@ export class AccessService {
       DirectorySync,
       'refresh' | 'startStale'
     >,
+    private readonly runningJobCounts: RunningJobCounts,
   ) {}
 
   /** A route of phase 3 only answers 404 at every other phase, before any statement. */
@@ -591,18 +593,20 @@ export class AccessService {
     input: CreateAccessRole,
     correlationId: string,
   ) {
-    return accessSaveResultSchema.parse(
-      await this.statement(
-        'SELECT cc.create_access_role($1,$2,$3,$4,$5) AS result',
-        [
-          session.identity.id,
-          session.identity.permissionVersion,
-          input.name,
-          input.permissions,
-          correlationId,
-        ],
-      ),
+    const answer = await this.statement(
+      'SELECT cc.create_access_role($1,$2,$3,$4,$5) AS result',
+      [
+        session.identity.id,
+        session.identity.permissionVersion,
+        input.name,
+        input.permissions,
+        correlationId,
+      ],
     );
+    return accessSaveResultSchema.parse({
+      ...(answer as Record<string, unknown>),
+      runningJobs: [],
+    });
   }
 
   async saveRole(
@@ -611,20 +615,27 @@ export class AccessService {
     input: SaveAccessRole,
     correlationId: string,
   ) {
-    return accessSaveResultSchema.parse(
-      await this.statement(
-        'SELECT cc.save_access_role($1,$2,$3,$4,$5,$6,$7) AS result',
-        [
-          session.identity.id,
-          session.identity.permissionVersion,
-          roleId,
-          input.expectedRevision,
-          input.name,
-          input.permissions,
-          correlationId,
-        ],
-      ),
+    const answer = await this.statement(
+      'SELECT cc.save_access_role($1,$2,$3,$4,$5,$6,$7) AS result',
+      [
+        session.identity.id,
+        session.identity.permissionVersion,
+        roleId,
+        input.expectedRevision,
+        input.name,
+        input.permissions,
+        correlationId,
+      ],
     );
+    // The save statement runs first. Only after it returns do the running job counts read.
+    const runningJobs = await this.runningJobCounts.forRole(
+      roleId,
+      correlationId,
+    );
+    return accessSaveResultSchema.parse({
+      ...(answer as Record<string, unknown>),
+      runningJobs,
+    });
   }
 
   async deleteRole(
