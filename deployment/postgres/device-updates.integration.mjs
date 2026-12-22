@@ -2472,13 +2472,26 @@ export async function qualifyDeviceUpdates({
         assert.equal(summary?.selected, 2);
         assert.equal(summary?.excluded, 1);
         const targetText = JSON.stringify(await targetFile(preview.previewId));
+        const pageText = JSON.stringify(
+          await updates.targets(
+            writerSmithSession,
+            preview.previewId,
+            undefined,
+            undefined,
+            100,
+          ),
+        );
+        const summaryText = JSON.stringify(summary);
         for (const forbidden of [
           's2b4-jones-1',
           'SN-s2b4-jones-secret',
           '/Schools/Jones',
           's2b4-deleted',
-        ])
+        ]) {
           assert.equal(targetText.includes(forbidden), false, forbidden);
+          assert.equal(pageText.includes(forbidden), false, forbidden);
+          assert.equal(summaryText.includes(forbidden), false, forbidden);
+        }
         selectionFor(writerSmith, ['s2b4-smith-1', 's2b4-deleted']);
         const deleted = await updates.preview(writerSmithSession, current, {
           ...key,
