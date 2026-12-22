@@ -1,6 +1,6 @@
 # Current work
 
-Updated: 2026-12-21. The active workflow is [OrgUnit-scoped access S2 and S3 (G03)](#active-workflow-orgunit-scoped-access-s2-and-s3-g03).
+**Not in production.** On 2026-12-22 the owner directed: "Again I want it recorded THIS IS NOT IN PRODUCTION ANYWHERE. We can change anything in any order. We do not have to worry about customer impact of changes yet." Updated: 2026-12-22. The active workflow is [OrgUnit-scoped access S2 and S3 (G03)](#active-workflow-orgunit-scoped-access-s2-and-s3-g03).
 The [feature map](feature-map.md) holds the status of every feature area and the v0 scope.
 
 ## Authorized now
@@ -772,7 +772,7 @@ Existing code remains available for inspection. Its existence does not settle pr
 
 ## Standing constraints
 
-- This is greenfield development. Nothing is live. Development data is disposable.
+- This is greenfield development. It is not in production anywhere. Development data is disposable. Any change can happen in any order, without regard to customer impact.
 - Phases organize development. They are not a customer upgrade journey.
 - Do not add cross-phase migration, legacy compatibility, or development-data preservation work.
 - Defer new backup, restore, deployment-matrix, and capacity projects until a usable product requires them.
