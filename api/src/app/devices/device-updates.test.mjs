@@ -2943,6 +2943,17 @@ test('the edit preview counts an outside or deleted ID without storing it', asyn
     true,
     'The scoped known check carries its scope clause.',
   );
+  const deviceReads = deleted.calls.filter(
+    (call) =>
+      call.text.includes('FROM cc.devices d') &&
+      !call.text.includes('cc.open_device_preview') &&
+      !call.text.includes('cc.entity_read_scope'),
+  );
+  assert.equal(deviceReads.length, 2, 'One known check and one row read.');
+  for (const query of deviceReads) {
+    assert.match(query.text, /cc\.access_scope_paths/);
+    assert.ok(query.values.includes('devices:read'));
+  }
 });
 
 test('a whole-domain person with a scoped asset coverage keeps 422 unknown-device', async () => {
