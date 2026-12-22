@@ -463,6 +463,7 @@ let runningFiles;
 let runningList;
 let runningListFault;
 let runningOpenFault;
+let runningOpenHook;
 let runningOpenHold;
 let runningOpenCount;
 let runningExistsHold;
@@ -479,6 +480,7 @@ function createRunningJobCounts() {
     (text, values = []) => activeDb.connection.query(text, values),
     async () => {
       runningOpenCount += 1;
+      if (runningOpenHook) runningOpenHook();
       if (runningOpenHold) await runningOpenHold;
       if (runningOpenFault) throw runningOpenFault;
       return {
@@ -597,6 +599,7 @@ before(async () => {
   runningList = () => [];
   runningListFault = null;
   runningOpenFault = null;
+  runningOpenHook = null;
   runningOpenHold = null;
   runningOpenCount = 0;
   runningExistsHold = null;
@@ -741,6 +744,7 @@ function arrange(db, actions = [READ, MANAGE], phase = 3) {
   runningList = () => [];
   runningListFault = null;
   runningOpenFault = null;
+  runningOpenHook = null;
   runningOpenHold = null;
   runningOpenCount = 0;
   runningExistsHold = null;
@@ -2470,5 +2474,191 @@ test('S2-B8: a held file read answers 200 at the deadline and late results add n
     } finally {
       watch.stop();
     }
+  }
+});
+
+test('S2-B8: a list dispatch that crosses the deadline swallows the late rejection', async () => {
+  const db = happyDatabase([screenAllOutside()]);
+  arrange(db, [READ, MANAGE]);
+  runningList = () => {
+    runningClock = () => 3000;
+    return Promise.reject(
+      new Error('Secret Name /Schools/Secret device-0001-0'),
+    );
+  };
+  const watch = watchUnhandled();
+  try {
+    const { answer, elapsed } = await boundedSave();
+    assert.equal(answer.status, 200);
+    assert.deepEqual(answer.body.runningJobs, []);
+    assert.ok(elapsed < 1500, `returned at ${elapsed}ms`);
+    assert.equal(runningWarnings.length, 1);
+    assert.match(runningWarnings[0], new RegExp(answer.correlationId));
+    assert.doesNotMatch(runningWarnings[0], /Secret|device-|Schools/);
+    await settleTurn();
+    await settleTurn();
+    assert.deepEqual(watch.events, []);
+    assert.equal(statements(db, 'ended_batches').length, 1);
+    assert.equal(runningOpenCount, 0);
+    assert.equal(statements(db, 'cc.screen_job_batch_scope(').length, 0);
+    const next = await call('GET', '/api/access/roles');
+    assert.equal(next.status, 200);
+  } finally {
+    watch.stop();
+  }
+});
+
+test('S2-B8: a store open dispatch that crosses the deadline swallows the late rejection', async () => {
+  const db = happyDatabase([screenAllOutside()]);
+  arrange(db, [READ, MANAGE]);
+  runningList = () => [runningJobRow(1)];
+  runningOpenHook = () => {
+    runningClock = () => 3000;
+  };
+  runningOpenFault = new Error('Secret Name /Schools/Secret device-0001-0');
+  const existsPaths = [];
+  const readPaths = [];
+  runningExistsHook = (path) => existsPaths.push(path);
+  runningReadHook = (path) => readPaths.push(path);
+  const watch = watchUnhandled();
+  try {
+    const { answer, elapsed } = await boundedSave();
+    assert.equal(answer.status, 200);
+    assert.deepEqual(answer.body.runningJobs, []);
+    assert.ok(elapsed < 1500, `returned at ${elapsed}ms`);
+    assert.equal(runningOpenCount, 1);
+    assert.deepEqual(existsPaths, []);
+    assert.deepEqual(readPaths, []);
+    assert.equal(runningWarnings.length, 1);
+    assert.match(runningWarnings[0], new RegExp(answer.correlationId));
+    assert.doesNotMatch(runningWarnings[0], /Secret|device-|Schools/);
+    await settleTurn();
+    await settleTurn();
+    assert.deepEqual(watch.events, []);
+    assert.equal(runningOpenCount, 1);
+    assert.deepEqual(existsPaths, []);
+    assert.deepEqual(readPaths, []);
+    assert.equal(statements(db, 'cc.screen_job_batch_scope(').length, 0);
+    const next = await call('GET', '/api/access/roles');
+    assert.equal(next.status, 200);
+  } finally {
+    watch.stop();
+  }
+});
+
+test('S2-B8: a file check dispatch that crosses the deadline swallows the late rejection', async () => {
+  const db = happyDatabase([screenAllOutside()]);
+  arrange(db, [READ, MANAGE]);
+  runningList = () => [runningJobRow(1)];
+  runningFiles.set(
+    jobConfigPath(runningJobId(1)),
+    runningJobConfig(runningJobId(1)),
+  );
+  const existsPaths = [];
+  const readPaths = [];
+  runningExistsHook = (path) => {
+    existsPaths.push(path);
+    runningClock = () => 3000;
+    throw new Error('Secret Name /Schools/Secret device-0001-0');
+  };
+  runningReadHook = (path) => readPaths.push(path);
+  const watch = watchUnhandled();
+  try {
+    const { answer, elapsed } = await boundedSave();
+    assert.equal(answer.status, 200);
+    assert.deepEqual(answer.body.runningJobs, []);
+    assert.ok(elapsed < 1500, `returned at ${elapsed}ms`);
+    assert.deepEqual(existsPaths, [jobConfigPath(runningJobId(1))]);
+    assert.deepEqual(readPaths, []);
+    assert.equal(runningWarnings.length, 1);
+    assert.match(runningWarnings[0], new RegExp(answer.correlationId));
+    assert.doesNotMatch(runningWarnings[0], /Secret|device-|Schools/);
+    await settleTurn();
+    await settleTurn();
+    assert.deepEqual(watch.events, []);
+    assert.deepEqual(existsPaths, [jobConfigPath(runningJobId(1))]);
+    assert.deepEqual(readPaths, []);
+    assert.equal(statements(db, 'cc.screen_job_batch_scope(').length, 0);
+    const next = await call('GET', '/api/access/roles');
+    assert.equal(next.status, 200);
+  } finally {
+    watch.stop();
+  }
+});
+
+test('S2-B8: a file read dispatch that crosses the deadline swallows the late rejection', async () => {
+  const db = happyDatabase([screenAllOutside()]);
+  arrange(db, [READ, MANAGE]);
+  runningList = () => [runningJobRow(1)];
+  runningFiles.set(
+    jobConfigPath(runningJobId(1)),
+    runningJobConfig(runningJobId(1)),
+  );
+  const readPaths = [];
+  runningReadHook = (path) => {
+    readPaths.push(path);
+    runningClock = () => 3000;
+    throw new Error('Secret Name /Schools/Secret device-0001-0');
+  };
+  const watch = watchUnhandled();
+  try {
+    const { answer, elapsed } = await boundedSave();
+    assert.equal(answer.status, 200);
+    assert.deepEqual(answer.body.runningJobs, []);
+    assert.ok(elapsed < 1500, `returned at ${elapsed}ms`);
+    assert.deepEqual(readPaths, [jobConfigPath(runningJobId(1))]);
+    assert.equal(runningWarnings.length, 1);
+    assert.match(runningWarnings[0], new RegExp(answer.correlationId));
+    assert.doesNotMatch(runningWarnings[0], /Secret|device-|Schools/);
+    await settleTurn();
+    await settleTurn();
+    assert.deepEqual(watch.events, []);
+    assert.deepEqual(readPaths, [jobConfigPath(runningJobId(1))]);
+    assert.equal(statements(db, 'cc.screen_job_batch_scope(').length, 0);
+    const next = await call('GET', '/api/access/roles');
+    assert.equal(next.status, 200);
+  } finally {
+    watch.stop();
+  }
+});
+
+test('S2-B8: a scope dispatch that crosses the deadline swallows the late rejection', async () => {
+  let screenCalls = 0;
+  const db = happyDatabase([
+    [
+      'cc.screen_job_batch_scope(',
+      () => {
+        screenCalls += 1;
+        runningClock = () => 3000;
+        return Promise.reject(
+          new Error('Secret Name /Schools/Secret device-0001-0'),
+        );
+      },
+    ],
+  ]);
+  arrange(db, [READ, MANAGE]);
+  runningList = () => [runningJobRow(1)];
+  runningFiles.set(
+    jobConfigPath(runningJobId(1)),
+    runningJobConfig(runningJobId(1)),
+  );
+  const watch = watchUnhandled();
+  try {
+    const { answer, elapsed } = await boundedSave();
+    assert.equal(answer.status, 200);
+    assert.deepEqual(answer.body.runningJobs, []);
+    assert.ok(elapsed < 1500, `returned at ${elapsed}ms`);
+    assert.equal(screenCalls, 1);
+    assert.equal(runningWarnings.length, 1);
+    assert.match(runningWarnings[0], new RegExp(answer.correlationId));
+    assert.doesNotMatch(runningWarnings[0], /Secret|device-|Schools/);
+    await settleTurn();
+    await settleTurn();
+    assert.deepEqual(watch.events, []);
+    assert.equal(screenCalls, 1);
+    const next = await call('GET', '/api/access/roles');
+    assert.equal(next.status, 200);
+  } finally {
+    watch.stop();
   }
 });
