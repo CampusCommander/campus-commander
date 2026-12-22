@@ -10,7 +10,8 @@ import { clearJobs } from './job-cleanup.mjs';
  *
  * The fixture uses the people and OrgUnits of planning baseline section 8: `tech.lee@example.org`
  * (Building Technician with Smith Elementary), `lead.diaz@example.org` (Tech Lead with North
- * Cluster), the six OrgUnits, and a device and a user in each unit. Extra principals cover the
+ * Cluster), the six OrgUnits, and a device and a user across the units, including a removed row
+ * of each. Extra principals cover the
  * disabled subject, a subject without coverage, the bulk/write collection pair, the schema
  * holder, and a whole-domain holder. Every check states its fixture, the item, and the expected
  * answer. The suite deletes every row it adds and restores the OrgUnit rows it replaces.
@@ -298,7 +299,6 @@ export async function qualifyBatchScopeScreen({
   const W_SMITH = '/Schools/Smith';
   const W_STUDENTS = '/Schools/Smith/Students';
   const W_STAFF = '/Schools/Smith/Staff';
-  const W_JONES = '/Schools/Jones';
   const W_JONES_STUDENTS = '/Schools/Jones/Students';
 
   const makeDevice = async (label, path, { removed = false } = {}) => {
@@ -325,10 +325,8 @@ export async function qualifyBatchScopeScreen({
   const devSmith = await makeDevice('smith', W_STUDENTS);
   const devSmithStaff = await makeDevice('staff', W_STAFF);
   const devJones = await makeDevice('jones', W_JONES_STUDENTS);
-  const devDistrict = await makeDevice('district', W_DISTRICT);
   const devRemoved = await makeDevice('removed', W_STUDENTS, { removed: true });
   const userSmith = await makeUser('smith', W_STUDENTS);
-  const userSmithStaff = await makeUser('staff', W_STAFF);
   const userJones = await makeUser('jones', W_JONES_STUDENTS);
   const userDistrict = await makeUser('district', W_DISTRICT);
   const userRemoved = await makeUser('removed', W_STUDENTS, { removed: true });
@@ -1353,8 +1351,6 @@ export async function qualifyBatchScopeScreen({
         );
       },
     );
-  } catch (error) {
-    throw error;
   } finally {
     const restore = async (label, body) => {
       try {
