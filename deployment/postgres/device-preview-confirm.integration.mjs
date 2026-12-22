@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { clearJobs } from './job-cleanup.mjs';
+import { clearAccessRows } from './access-cleanup.mjs';
 
 /**
  * Slice 6c1: the stateless device preview functions of migration 054.
@@ -28,6 +29,12 @@ export async function qualifyDevicePreviewConfirm({
   const role = (await runtime.query('SELECT current_user AS name')).rows[0]
     .name;
   const principals = [];
+  const accessIds = {
+    principals: [],
+    roles: [],
+    collections: [],
+    assignments: [],
+  };
   const createdJobs = [];
   const results = [];
   const failures = [];
@@ -115,6 +122,7 @@ export async function qualifyDevicePreviewConfirm({
     return {
       createdBy: actorId,
       permissionVersion: 1,
+      scopeRevision: 1,
       customerId: customer,
       generation,
       action: 'annotated-location',
@@ -257,6 +265,13 @@ export async function qualifyDevicePreviewConfirm({
     if (close) await close(client).catch(() => undefined);
     else await client.end().catch(() => undefined);
   };
+  const priorHierarchy =
+    (
+      await migrator.query(
+        'SELECT * FROM cc.org_unit_hierarchy WHERE customer_id=$1',
+        [customer],
+      )
+    ).rows[0] ?? null;
   try {
     await migrator.query('UPDATE cc.google_connection SET active=true');
     const writer = await createPrincipal('writer', allGrants);
@@ -746,6 +761,434 @@ export async function qualifyDevicePreviewConfirm({
         }
       },
     );
+
+    // OU access S2-B4: both confirm functions check a changed scope revision in the order
+    // permission-changed (current authority), scope-changed, then frozen permission version.
+    await check(
+      'S2B4 both confirm functions answer scope-changed after narrow, widen, publish, and permission-changed otherwise',
+      async () => {
+        const admin = await createPrincipal('s2b4-admin', []);
+        await migrator.query(
+          'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,\'platform-users:manage\',\'{"kind":"platform"}\'::jsonb)',
+          [admin],
+        );
+        const scoped = await createPrincipal('s2b4-scoped', [
+          'devices:bulk-actions',
+          'devices:write',
+        ]);
+        const baseUnits = [
+          {
+            orgUnitId: 's2b4-root',
+            name: 'District',
+            orgUnitPath: '/',
+            parentOrgUnitId: null,
+          },
+          {
+            orgUnitId: 's2b4-schools',
+            name: 'Schools',
+            orgUnitPath: '/Schools',
+            parentOrgUnitId: 's2b4-root',
+          },
+          {
+            orgUnitId: 's2b4-smith',
+            name: 'Smith',
+            orgUnitPath: '/Schools/Smith',
+            parentOrgUnitId: 's2b4-schools',
+          },
+          {
+            orgUnitId: 's2b4-smith-students',
+            name: 'Smith Students',
+            orgUnitPath: '/Schools/Smith/Students',
+            parentOrgUnitId: 's2b4-smith',
+          },
+          {
+            orgUnitId: 's2b4-jones',
+            name: 'Jones',
+            orgUnitPath: '/Schools/Jones',
+            parentOrgUnitId: 's2b4-schools',
+          },
+          {
+            orgUnitId: 's2b4-jones-students',
+            name: 'Jones Students',
+            orgUnitPath: '/Schools/Jones/Students',
+            parentOrgUnitId: 's2b4-jones',
+          },
+        ];
+        const refresh = (client, units) =>
+          resultOn(
+            client,
+            'SELECT cc.refresh_org_units($1,$2,$3,$4,$5::jsonb,$6,$7) AS result',
+            [
+              admin,
+              1,
+              customer,
+              generation,
+              JSON.stringify(units),
+              null,
+              randomUUID(),
+            ],
+          );
+        const publishResult = await refresh(runtime, baseUnits);
+        assert.equal(
+          publishResult.failure,
+          null,
+          JSON.stringify(publishResult),
+        );
+        assert.equal(publishResult.unitCount, baseUnits.length);
+        const roleId = randomUUID();
+        const collectionId = randomUUID();
+        const assignmentId = randomUUID();
+        await migrator.query(
+          'INSERT INTO cc.access_roles(role_id,name) VALUES($1,$2)',
+          [roleId, 'S2B4 Preview Role'],
+        );
+        accessIds.roles.push(roleId);
+        await migrator.query(
+          "INSERT INTO cc.access_role_actions(role_id,action) VALUES($1,'devices:read')",
+          [roleId],
+        );
+        await migrator.query(
+          `INSERT INTO cc.org_unit_collections(collection_id,customer_id,name,revision,changed_at,changed_by)
+           VALUES($1,$2,'S2B4 Preview Collection',1,clock_timestamp(),$3)`,
+          [collectionId, customer, admin],
+        );
+        accessIds.collections.push(collectionId);
+        await migrator.query(
+          `INSERT INTO cc.org_unit_collection_entries(collection_id,org_unit_id,include_descendants,last_known_path)
+           VALUES($1,'s2b4-smith',true,'/Schools/Smith')`,
+          [collectionId],
+        );
+        await migrator.query(
+          'INSERT INTO cc.access_assignments(assignment_id,principal_id,role_id,collection_id) VALUES($1,$2,$3,$4)',
+          [assignmentId, scoped, roleId, collectionId],
+        );
+        accessIds.assignments.push(assignmentId);
+        accessIds.principals.push(scoped);
+        await migrator.query('SELECT cc.recompute_access_scope($1::uuid[])', [
+          [scoped],
+        ]);
+        const stateOf = async (client, id) =>
+          (
+            await client.query(
+              'SELECT permission_version,scope_revision FROM cc.application_principals WHERE id=$1',
+              [id],
+            )
+          ).rows[0];
+        const saveCollection = (client, expected, entries) =>
+          resultOn(
+            client,
+            'SELECT cc.save_org_unit_collection($1,1,$2,$3,$4,$5::jsonb,$6) AS result',
+            [
+              admin,
+              collectionId,
+              expected,
+              'S2B4 Preview Collection',
+              JSON.stringify(entries),
+              randomUUID(),
+            ],
+          );
+        const smithEntry = (includeDescendants) =>
+          JSON.stringify([{ orgUnitId: 's2b4-smith', includeDescendants }]);
+        const frozenPreview = (state) =>
+          previewOf(scoped, {
+            permissionVersion: state.permission_version,
+            scopeRevision: state.scope_revision,
+          });
+        const state = await stateOf(migrator, scoped);
+        assert.equal(state.permission_version, 1);
+        assert.equal(state.scope_revision, 2);
+
+        // A repeated confirm of an existing job still answers scope-changed after the scope move.
+        const existingJob = randomUUID();
+        await createJobOn(
+          runtime,
+          scoped,
+          state.permission_version,
+          existingJob,
+        );
+        const existingPreview = await frozenPreview(state);
+        const narrowEntry = JSON.parse(smithEntry(false));
+        await saveCollection(runtime, 1, narrowEntry);
+        const narrowState = await stateOf(migrator, scoped);
+        assert.equal(narrowState.permission_version, 2);
+        assert.ok(narrowState.scope_revision > state.scope_revision);
+        assert.deepEqual(
+          await begin(
+            scoped,
+            narrowState.permission_version,
+            existingJob,
+            existingPreview,
+          ),
+          { outcome: 'scope-changed' },
+        );
+        assert.equal(await jobCount(existingJob), 1);
+        // begin after narrow: old preview, current session version.
+        const jobNarrow = randomUUID();
+        assert.deepEqual(
+          await begin(
+            scoped,
+            narrowState.permission_version,
+            jobNarrow,
+            existingPreview,
+          ),
+          { outcome: 'scope-changed' },
+        );
+        assert.equal(await jobCount(jobNarrow), 0);
+        // begin after widen.
+        const widenPreview = await frozenPreview(narrowState);
+        await saveCollection(runtime, 2, JSON.parse(smithEntry(true)));
+        const wideState = await stateOf(migrator, scoped);
+        assert.equal(wideState.permission_version, 3);
+        assert.ok(wideState.scope_revision > narrowState.scope_revision);
+        const jobWiden = randomUUID();
+        assert.deepEqual(
+          await begin(
+            scoped,
+            wideState.permission_version,
+            jobWiden,
+            widenPreview,
+          ),
+          { outcome: 'scope-changed' },
+        );
+        assert.equal(await jobCount(jobWiden), 0);
+        // begin after a hierarchy publish.
+        const publishPreview = await frozenPreview(wideState);
+        const renamed = baseUnits.map((unit) => ({
+          ...unit,
+          orgUnitPath: unit.orgUnitPath.startsWith('/Schools/Smith')
+            ? `/Schools/Smith Elementary${unit.orgUnitPath.slice('/Schools/Smith'.length)}`
+            : unit.orgUnitPath,
+        }));
+        await refresh(runtime, renamed);
+        const publishedState = await stateOf(migrator, scoped);
+        assert.equal(
+          publishedState.permission_version,
+          wideState.permission_version,
+          'A hierarchy publish keeps the permission version.',
+        );
+        assert.ok(publishedState.scope_revision > wideState.scope_revision);
+        const jobPublish = randomUUID();
+        assert.deepEqual(
+          await begin(
+            scoped,
+            publishedState.permission_version,
+            jobPublish,
+            publishPreview,
+          ),
+          { outcome: 'scope-changed' },
+        );
+        assert.equal(await jobCount(jobPublish), 0);
+        // begin after the action grant is lost.
+        const lostPreview = await frozenPreview(publishedState);
+        await migrator.query(
+          "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='devices:write'",
+          [scoped],
+        );
+        try {
+          const jobLost = randomUUID();
+          assert.deepEqual(
+            await begin(
+              scoped,
+              publishedState.permission_version,
+              jobLost,
+              lostPreview,
+            ),
+            { outcome: 'permission-changed' },
+          );
+          assert.equal(await jobCount(jobLost), 0);
+        } finally {
+          await migrator.query(
+            "INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,'devices:write',$2)",
+            [
+              scoped,
+              JSON.stringify({ kind: 'district', customerId: customer }),
+            ],
+          );
+        }
+        // begin when only the permission version moved.
+        const versionPreview = await frozenPreview(publishedState);
+        await migrator.query(
+          'UPDATE cc.application_principals SET permission_version=permission_version+1 WHERE id=$1',
+          [scoped],
+        );
+        try {
+          const bumped = await stateOf(migrator, scoped);
+          const jobVersion = randomUUID();
+          assert.deepEqual(
+            await begin(
+              scoped,
+              bumped.permission_version,
+              jobVersion,
+              versionPreview,
+            ),
+            { outcome: 'permission-changed' },
+          );
+          assert.equal(await jobCount(jobVersion), 0);
+        } finally {
+          await migrator.query(
+            'UPDATE cc.application_principals SET permission_version=$2 WHERE id=$1',
+            [scoped, publishedState.permission_version],
+          );
+        }
+
+        // finish: after a collection save that narrows, in one transaction that rolls back.
+        const finishWith = async (mutate, expectedVersion) => {
+          const before = await stateOf(migrator, scoped);
+          const preview = await frozenPreview(before);
+          const jobId = randomUUID();
+          const client = await connect('cc-app', 'cc-app');
+          try {
+            await client.query('BEGIN');
+            assert.deepEqual(
+              await beginOn(
+                client,
+                scoped,
+                before.permission_version,
+                jobId,
+                preview,
+              ),
+              { outcome: 'ready' },
+            );
+            await createJobOn(client, scoped, before.permission_version, jobId);
+            await mutate(client);
+            const after = await stateOf(client, scoped);
+            const version = await expectedVersion(after);
+            const answer = await finishOn(
+              client,
+              scoped,
+              version,
+              jobId,
+              preview,
+            );
+            assert.deepEqual(answer, { outcome: 'scope-changed' });
+            await client.query('ROLLBACK');
+            assert.equal(await jobCount(jobId), 0);
+            assert.deepEqual(await stateOf(migrator, scoped), before);
+          } finally {
+            await closeClient(client);
+          }
+        };
+        const expectedEntry = JSON.parse(smithEntry(true));
+        const expectedRevision = 3; // create + narrow + widen above.
+        await finishWith(
+          async (client) => {
+            await saveCollection(client, expectedRevision, expectedEntry);
+          },
+          async (after) => after.permission_version,
+        );
+        await finishWith(
+          async (client) => {
+            await saveCollection(client, expectedRevision, [
+              { orgUnitId: 's2b4-smith', includeDescendants: false },
+            ]);
+            await saveCollection(client, expectedRevision + 1, expectedEntry);
+          },
+          async (after) => after.permission_version,
+        );
+        await finishWith(
+          async (client) => {
+            const tree = renamed.map((unit) => ({
+              ...unit,
+              orgUnitPath: unit.orgUnitPath.startsWith('/Schools/Smith')
+                ? `/Schools/Smith Renamed${unit.orgUnitPath.slice('/Schools/Smith Elementary'.length)}`
+                : unit.orgUnitPath,
+            }));
+            await refresh(client, tree);
+          },
+          async (after) => after.permission_version,
+        );
+        // finish after the action grant is lost.
+        {
+          const before = await stateOf(migrator, scoped);
+          const preview = await frozenPreview(before);
+          const jobId = randomUUID();
+          const client = await connect('cc-app', 'cc-app');
+          try {
+            await client.query('BEGIN');
+            assert.deepEqual(
+              await beginOn(
+                client,
+                scoped,
+                before.permission_version,
+                jobId,
+                preview,
+              ),
+              { outcome: 'ready' },
+            );
+            await createJobOn(client, scoped, before.permission_version, jobId);
+            await migrator.query(
+              "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='devices:write'",
+              [scoped],
+            );
+            assert.deepEqual(
+              await finishOn(
+                client,
+                scoped,
+                before.permission_version,
+                jobId,
+                preview,
+              ),
+              { outcome: 'permission-changed' },
+            );
+            await client.query('ROLLBACK');
+            assert.equal(await jobCount(jobId), 0);
+          } finally {
+            await closeClient(client);
+            await migrator.query(
+              "INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,'devices:write',$2)",
+              [
+                scoped,
+                JSON.stringify({ kind: 'district', customerId: customer }),
+              ],
+            );
+          }
+        }
+        // finish when only the permission version moved.
+        {
+          const before = await stateOf(migrator, scoped);
+          const preview = await frozenPreview(before);
+          const jobId = randomUUID();
+          const client = await connect('cc-app', 'cc-app');
+          try {
+            await client.query('BEGIN');
+            assert.deepEqual(
+              await beginOn(
+                client,
+                scoped,
+                before.permission_version,
+                jobId,
+                preview,
+              ),
+              { outcome: 'ready' },
+            );
+            await createJobOn(client, scoped, before.permission_version, jobId);
+            await migrator.query(
+              'UPDATE cc.application_principals SET permission_version=permission_version+1 WHERE id=$1',
+              [scoped],
+            );
+            const bumped = await stateOf(client, scoped);
+            assert.deepEqual(
+              await finishOn(
+                client,
+                scoped,
+                bumped.permission_version,
+                jobId,
+                preview,
+              ),
+              { outcome: 'permission-changed' },
+            );
+            await client.query('ROLLBACK');
+            assert.equal(await jobCount(jobId), 0);
+          } finally {
+            await closeClient(client);
+            await migrator.query(
+              'UPDATE cc.application_principals SET permission_version=$2 WHERE id=$1',
+              [scoped, before.permission_version],
+            );
+          }
+        }
+      },
+    );
   } finally {
     await migrator
       .query('UPDATE cc.google_connection SET active=$1', [wasActive])
@@ -754,6 +1197,37 @@ export async function qualifyDevicePreviewConfirm({
       await clearJobs(migrator, 'job_id=ANY($1::uuid[])', [createdJobs]).catch(
         (error) => process.stderr.write(`cleanup jobs: ${error.message}\n`),
       );
+    await clearAccessRows(migrator, accessIds, { ignoreErrors: true });
+    await migrator
+      .query(
+        "DELETE FROM cc.org_units WHERE customer_id=$1 AND org_unit_id LIKE 's2b4-%'",
+        [customer],
+      )
+      .catch(() => undefined);
+    if (priorHierarchy)
+      await migrator
+        .query(
+          `INSERT INTO cc.org_unit_hierarchy(customer_id,revision,refreshed_at,unit_count,failure,failed_at)
+           VALUES($1,$2,$3,$4,$5,$6)
+           ON CONFLICT(customer_id) DO UPDATE SET revision=EXCLUDED.revision,
+             refreshed_at=EXCLUDED.refreshed_at,unit_count=EXCLUDED.unit_count,
+             failure=EXCLUDED.failure,failed_at=EXCLUDED.failed_at`,
+          [
+            customer,
+            priorHierarchy.revision,
+            priorHierarchy.refreshed_at,
+            priorHierarchy.unit_count,
+            priorHierarchy.failure,
+            priorHierarchy.failed_at,
+          ],
+        )
+        .catch(() => undefined);
+    else
+      await migrator
+        .query('DELETE FROM cc.org_unit_hierarchy WHERE customer_id=$1', [
+          customer,
+        ])
+        .catch(() => undefined);
     for (const id of principals.splice(0))
       await migrator
         .query('DELETE FROM cc.application_grants WHERE principal_id=$1', [id])

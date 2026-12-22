@@ -179,6 +179,7 @@ test('the release identifies its SQL migration by content checksum', async () =>
       '076-job-send-admission',
       '077-batch-scope-screen',
       '078-recorded-job-values',
+      '079-preview-scope-revision',
     ],
   );
   for (const migration of migrations)

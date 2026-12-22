@@ -1,10 +1,10 @@
 import { ConflictException } from '@nestjs/common';
 import {
   GOOGLE_CAPABILITIES,
-  deviceOrgUnitTreeEntrySchema,
+  deviceOrgUnitTreePickerEntrySchema,
   deviceOrgUnitTreeSchema,
   type DeviceOrgUnitTree,
-  type DeviceOrgUnitTreeEntry,
+  type DeviceOrgUnitTreePickerEntry,
   type DeviceOrgUnitTreeState,
   type SessionResponse,
 } from '@campus/application-contracts';
@@ -16,6 +16,7 @@ import {
   type DirectorySyncOutcome,
   type OrgUnitTreeCache,
 } from '../jobs/directory-sync';
+import { coverageTestClause } from '../entity-kit/entity-scope';
 import type { DeviceWriteAccessContext } from './device-write-access';
 
 /** The capability and the one scope that the tree read mints, from section 6. */
@@ -59,6 +60,76 @@ export interface OrgUnitTreePort {
     customerId: string,
     correlationId: string,
   ): Promise<string | null>;
+  /** Read the read scope and the Device Write scope of the unit paths (S2 design 3.4). */
+  scope(
+    session: SessionResponse,
+    paths: readonly string[],
+  ): Promise<ReadonlyMap<string, OrgUnitTreeVisibility>>;
+}
+
+/** Whether one unit path is readable and writable for the session (S2 design 3.4). */
+export interface OrgUnitTreeVisibility {
+  readonly readable: boolean;
+  readonly writable: boolean;
+}
+
+/** The connection subset that the picker scope read uses. */
+export interface OrgUnitTreeScopeConnection {
+  query(
+    text: string,
+    values: unknown[],
+  ): Promise<{ rows: Record<string, unknown>[] }>;
+}
+
+/**
+ * The read scope filter and the `writable` answer of each cached unit path (S2 design 3.4).
+ * Coverage `all` of `devices:read` shows every unit; coverage `scoped` shows only the units in
+ * the read scope. A unit is writable for coverage `all` of `devices:write` or for a path in that
+ * scope. The path compare is exact and uses the clause of `coverageTestClause`.
+ */
+export async function readOrgUnitTreeScope(
+  connection: OrgUnitTreeScopeConnection,
+  session: SessionResponse,
+  paths: readonly string[],
+): Promise<Map<string, OrgUnitTreeVisibility>> {
+  const answer = new Map<string, OrgUnitTreeVisibility>();
+  for (const path of paths)
+    answer.set(path, { readable: false, writable: false });
+  if (paths.length === 0) return answer;
+  const values: unknown[] = [paths];
+  const sessionScope = {
+    principalId: session.identity.id,
+    revision: session.identity.scopeRevision,
+    assetCoverage: session.identity.assetCoverage,
+  };
+  const readable = coverageTestClause(
+    { scopeColumn: 'd.org_unit_path' },
+    sessionScope,
+    'devices:read',
+    values,
+  );
+  const writable = coverageTestClause(
+    { scopeColumn: 'd.org_unit_path' },
+    sessionScope,
+    'devices:write',
+    values,
+  );
+  const rows = (
+    await connection.query(
+      `SELECT d.org_unit_path,(${readable}) AS readable,(${writable}) AS writable
+        FROM unnest($1::text[]) AS d(org_unit_path)`,
+      values,
+    )
+  ).rows;
+  for (const row of rows) {
+    const path = row['org_unit_path'];
+    if (typeof path !== 'string') continue;
+    answer.set(path, {
+      readable: row['readable'] === true,
+      writable: row['writable'] === true,
+    });
+  }
+  return answer;
 }
 
 /** The route options. Production uses the tree deadline of Ruling 5. */
@@ -90,7 +161,7 @@ export class DeviceOrgUnitTreeRoute {
   private answer(
     state: DeviceOrgUnitTreeState,
     code: DeviceOrgUnitTree['failure'],
-    orgUnits: DeviceOrgUnitTreeEntry[] | null,
+    orgUnits: DeviceOrgUnitTreePickerEntry[] | null,
     observedAt: string,
     stale = false,
     refreshJobId: string | null = null,
@@ -106,19 +177,27 @@ export class DeviceOrgUnitTreeRoute {
     });
   }
 
-  private granted(
+  private async granted(
+    session: SessionResponse,
     cached: OrgUnitTreeCache,
     stale = false,
     refreshJobId: string | null = null,
-  ): DeviceOrgUnitTree {
-    const orgUnits = cached.units.map((unit) =>
-      deviceOrgUnitTreeEntrySchema.parse({
-        orgUnitId: unit.orgUnitId,
-        name: unit.name,
-        orgUnitPath: unit.orgUnitPath,
-        parentOrgUnitId: unit.parentOrgUnitId,
-      }),
+  ): Promise<DeviceOrgUnitTree> {
+    const access = await this.port.scope(
+      session,
+      cached.units.map((unit) => unit.orgUnitPath),
     );
+    const orgUnits = cached.units
+      .filter((unit) => access.get(unit.orgUnitPath)?.readable === true)
+      .map((unit) =>
+        deviceOrgUnitTreePickerEntrySchema.parse({
+          orgUnitId: unit.orgUnitId,
+          name: unit.name,
+          orgUnitPath: unit.orgUnitPath,
+          parentOrgUnitId: unit.parentOrgUnitId,
+          writable: access.get(unit.orgUnitPath)?.writable === true,
+        }),
+      );
     return this.answer(
       'granted',
       null,
@@ -168,9 +247,9 @@ export class DeviceOrgUnitTreeRoute {
         } catch (error) {
           logSwallowedError('DeviceOrgUnitTreeRoute', error, correlationId);
         }
-        return this.granted(cached, true, refreshJobId);
+        return this.granted(session, cached, true, refreshJobId);
       }
-      return this.granted(cached);
+      return this.granted(session, cached);
     }
     // Ruling 4: a cache that no job ever filled starts the job and waits.
     let outcome: DirectorySyncOutcome;
@@ -187,7 +266,7 @@ export class DeviceOrgUnitTreeRoute {
     }
     const after = await this.port.tree(context.customerId);
     if (after.hierarchy?.refreshedAt != null && after.units.length > 0)
-      return this.granted(after);
+      return this.granted(session, after);
     // Ruling 8: without a tree, answer the failure state of the latest failed execution. Review
     // round 2, R8: the current timeout code wins over an earlier synthetic failure.
     return this.failed(

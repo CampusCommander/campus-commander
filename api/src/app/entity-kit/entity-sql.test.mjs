@@ -17,6 +17,7 @@ import {
   entityPageSql,
   entityRefreshingSql,
   entityRowsByIdSql,
+  entityScopeTestSql,
   entitySelectionCountSql,
   entitySelectionIdsSql,
   entitySelectionOrderedIdsSql,
@@ -462,4 +463,61 @@ test('selectionClause refuses groups on an entity without grouping', () => {
     '(i.item_id=ANY($1::text[]))',
   );
   assert.equal(emptySelection.terms.length, 1);
+});
+
+test('entityScopeTestSql joins one scope clause per scoped action and skips all coverage', () => {
+  const scopeSession = {
+    principalId: '11111111-1111-4111-8111-111111111111',
+    revision: 4,
+    assetCoverage: [
+      { action: 'devices:read', coverage: 'scoped' },
+      { action: 'devices:write', coverage: 'all' },
+    ],
+  };
+  const values = ['C0123456'];
+  const onlyAll = entityScopeTestSql(
+    scopedEntity,
+    scopeSession,
+    ['devices:write'],
+    values,
+  );
+  assert.equal(onlyAll, 'TRUE');
+  assert.deepEqual(values, ['C0123456']);
+  const mixed = entityScopeTestSql(
+    scopedEntity,
+    scopeSession,
+    ['devices:write', 'devices:read', 'devices:read'],
+    values,
+  );
+  assert.match(mixed, /s\.principal_id=\$2/);
+  assert.match(mixed, /s\.action=\$3/);
+  assert.equal(values.length, 3);
+  assert.deepEqual(values.slice(1), [scopeSession.principalId, 'devices:read']);
+  assert.equal(mixed.includes('devices:write'), false);
+});
+
+test('entityScopeTestSql fails closed on a missing coverage or empty action list', () => {
+  const scopeSession = {
+    principalId: '11111111-1111-4111-8111-111111111111',
+    revision: 4,
+    assetCoverage: [
+      { action: 'devices:read', coverage: 'scoped' },
+      { action: 'devices:bulk-actions', coverage: 'all' },
+    ],
+  };
+  const values = ['C0123456'];
+  assert.equal(
+    entityScopeTestSql(
+      scopedEntity,
+      scopeSession,
+      ['devices:bulk-actions', 'devices:write'],
+      values,
+    ),
+    'FALSE',
+  );
+  assert.deepEqual(values, ['C0123456'], 'A missing entry pushes no value.');
+  assert.throws(
+    () => entityScopeTestSql(scopedEntity, scopeSession, [], values),
+    TypeError,
+  );
 });

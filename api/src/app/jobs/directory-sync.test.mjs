@@ -1450,6 +1450,10 @@ test('a stale device OrgUnit read names the started orgUnitSync job (Ruling 2)',
       tree: async () => tree,
       refresh: (...args) => directory.refresh(...args),
       startStale: (...args) => directory.startStale(...args),
+      scope: async (_session, paths) =>
+        new Map(
+          paths.map((path) => [path, { readable: true, writable: true }]),
+        ),
     },
     { now: () => now },
   );
@@ -1469,7 +1473,10 @@ test('a stale device OrgUnit read names the started orgUnitSync job (Ruling 2)',
     assert.equal(answer.state, 'granted');
     assert.equal(answer.stale, true);
     assert.equal(answer.refreshJobId, JOB);
-    assert.deepEqual(answer.orgUnits, tree.units);
+    assert.deepEqual(
+      answer.orgUnits,
+      tree.units.map((unit) => ({ ...unit, writable: true })),
+    );
   }
 });
 

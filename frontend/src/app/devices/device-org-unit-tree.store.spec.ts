@@ -33,6 +33,7 @@ const granted = (over: Partial<DeviceOrgUnitTree> = {}): DeviceOrgUnitTree => ({
       name: 'example.org',
       orgUnitPath: '/',
       parentOrgUnitId: null,
+      writable: true,
     },
   ],
   observedAt,

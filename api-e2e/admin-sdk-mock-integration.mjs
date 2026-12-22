@@ -1992,6 +1992,11 @@ async function runAdminSdkMockIntegration({
     for (const unit of grantedTree.orgUnits) {
       assert.match(unit.orgUnitPath, /^\//, unit.orgUnitPath);
       assert.ok(unit.name.length > 0, 'A unit names its name.');
+      assert.equal(
+        unit.writable,
+        true,
+        `${unit.orgUnitPath} is writable for the administrator.`,
+      );
       if (unit !== root)
         assert.ok(
           ids.has(unit.parentOrgUnitId),

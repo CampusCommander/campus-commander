@@ -18,6 +18,19 @@ export type DeviceOrgUnitTreeEntry = z.infer<
 >;
 
 /**
+ * One entry of the OU picker answer (S2 design 3.4 item 1): the tree entry and whether the
+ * person holds Device Write over the unit. Only `deviceOrgUnitTreeSchema` uses it; the Google
+ * tree schema stays `deviceOrgUnitTreeEntrySchema` for the directory sync job.
+ */
+export const deviceOrgUnitTreePickerEntrySchema =
+  deviceOrgUnitTreeEntrySchema.extend({
+    writable: z.boolean(),
+  });
+export type DeviceOrgUnitTreePickerEntry = z.infer<
+  typeof deviceOrgUnitTreePickerEntrySchema
+>;
+
+/**
  * The three answers of the tree read (section 6). A read always ran, so the
  * write-access state `unchecked` never occurs here.
  */
@@ -36,7 +49,11 @@ const deviceOrgUnitTreeShape = z.strictObject({
   scope: z.string().min(1).max(512),
   failure: googleFailureSchema.nullable(),
   /** The whole tree while granted. Null in the other states. */
-  orgUnits: z.array(deviceOrgUnitTreeEntrySchema).min(1).max(10000).nullable(),
+  orgUnits: z
+    .array(deviceOrgUnitTreePickerEntrySchema)
+    .min(1)
+    .max(10000)
+    .nullable(),
   observedAt: z.iso.datetime({ offset: true }),
   /** True only in a granted answer whose tree is older than the freshness window. */
   stale: z.boolean(),

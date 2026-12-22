@@ -12,6 +12,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   DEVICE_UPDATE_FIELD_ORDER,
   deviceUpdateChangesInOrder,
+  deviceUpdateDestinationRefusalSchema,
   deviceUpdateEditPreviewRequestSchema,
   deviceUpdatePreviewRequestSchema,
   deviceUpdatePreviewSchema,
@@ -37,14 +38,22 @@ import {
   type UpdatePageRecord,
 } from './device-preview-files';
 import { EntityRefresh } from '../entity-kit/entity-refresh';
+import { entityRead } from '../entity-kit/entity-read';
 import {
   parseSelection,
   selectionStorageKey,
   hasSelection,
 } from '../entity-kit/entity-selection';
 import { deviceDescriptor } from './device-query';
-import { FULL_ACCESS } from '../entity-kit/entity-scope';
 import {
+  coverageTestClause,
+  scopeClause,
+  scopeCoversDomain,
+  type ReadScope,
+  type ScopeSession,
+} from '../entity-kit/entity-scope';
+import {
+  entityScopeTestSql,
   entitySelectionIdsSql,
   type SqlStatement,
 } from '../entity-kit/entity-sql';
@@ -59,6 +68,94 @@ const PREVIEW_MINUTES = 15;
 export const MAX_PREVIEW_TARGETS = 100_000;
 /** Device IDs travel into Google request paths. Only plain identifiers enter a job. */
 const plainDeviceId = /^[A-Za-z0-9_-]{1,128}$/;
+/** The actions that a row of a device update needs (S2 design 3.2 item 4). */
+export const UPDATE_WRITE_ACTIONS = [
+  'devices:bulk-actions',
+  'devices:write',
+] as const;
+
+/** The session scope coverage that a write test reads (S2 design 3.2 item 3). */
+export function scopeSessionOf(session: SessionResponse): ScopeSession {
+  return {
+    principalId: session.identity.id,
+    revision: session.identity.scopeRevision,
+    assetCoverage: session.identity.assetCoverage,
+  };
+}
+
+/** Whether a gate refusal raises SQLSTATE 42501. */
+export function isForbiddenError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { code?: unknown }).code === '42501'
+  );
+}
+
+/**
+ * The M2 count (S2 design 3.3 item 2): the explicitly selected IDs that the scoped read did not
+ * return. A whole-domain scope adds none, and an exception is removed, never moved outside.
+ */
+export function countOutsideRead(
+  scope: ReadScope,
+  rows: readonly Record<string, unknown>[],
+  additions: readonly string[],
+  exceptions: readonly string[] = [],
+): number {
+  if (scopeCoversDomain(scope)) return 0;
+  const returned = new Set(rows.map((row) => String(row['device_id'])));
+  const omitted = new Set(exceptions);
+  return [...new Set(additions)].filter(
+    (id) => !returned.has(id) && !omitted.has(id),
+  ).length;
+}
+
+/** The refusal of a destination outside the Device Write scope (S2 design 3.3 item 7). */
+function destinationRefusal(orgUnitPath: string): BadRequestException {
+  return new BadRequestException(
+    deviceUpdateDestinationRefusalSchema.parse({
+      reason: 'destination-outside-scope',
+      orgUnitPath,
+    }),
+  );
+}
+
+/**
+ * Refuse the first destination, in request order, that lies outside the Device Write scope.
+ * The destination needs no bulk scope, and the path compare is exact.
+ */
+async function assertDestinations(
+  client: QueryClient,
+  session: SessionResponse,
+  destinations: readonly string[],
+): Promise<void> {
+  if (destinations.length === 0) return;
+  const values: unknown[] = [];
+  const tuples = destinations.map((destination, index) => {
+    values.push(destination);
+    return `(${index},$${values.length}::text)`;
+  });
+  const test = coverageTestClause(
+    { scopeColumn: 'd.org_unit_path' },
+    scopeSessionOf(session),
+    'devices:write',
+    values,
+  );
+  if (test === 'TRUE') return;
+  if (test === 'FALSE') throw destinationRefusal(destinations[0]);
+  const rows = (
+    await client.query(
+      `SELECT d.ord AS ord,(${test}) AS allowed FROM (VALUES ${tuples.join(',')}) AS d(ord,org_unit_path) ORDER BY d.ord`,
+      values,
+    )
+  ).rows;
+  for (let index = 0; index < destinations.length; index += 1) {
+    const allowed = rows.find((row) => Number(row['ord']) === index)?.[
+      'allowed'
+    ];
+    if (allowed !== true) throw destinationRefusal(destinations[index]);
+  }
+}
 export const measuredAt = (value: unknown) =>
   value instanceof Date
     ? value.toISOString()
@@ -202,11 +299,14 @@ export function previewTargets(
 ): PreviewTarget[] {
   return rows.map((row, index) => {
     const deviceId = String(row['device_id']);
-    const exclusionReason = row['removed_at']
-      ? 'removed'
-      : plainDeviceId.test(deviceId)
-        ? null
-        : 'invalid-device-id';
+    const exclusionReason =
+      row['outside_write_scope'] === true
+        ? 'outside-write-scope'
+        : row['removed_at']
+          ? 'removed'
+          : plainDeviceId.test(deviceId)
+            ? null
+            : 'invalid-device-id';
     const fields = changes.map((change) => {
       const observed = observedValue(row, change.field);
       return {
@@ -289,11 +389,14 @@ export function editPreviewTargets(
         throw new ServiceUnavailableException({
           reason: 'device-store-unavailable',
         });
-      const exclusionReason = row['removed_at']
-        ? 'removed'
-        : plainDeviceId.test(deviceId)
-          ? null
-          : 'invalid-device-id';
+      const exclusionReason =
+        row['outside_write_scope'] === true
+          ? 'outside-write-scope'
+          : row['removed_at']
+            ? 'removed'
+            : plainDeviceId.test(deviceId)
+              ? null
+              : 'invalid-device-id';
       const fields = [...deviceEdits].sort(byField).map((edit) => {
         const current = observedValue(row, edit.field);
         return {
@@ -460,6 +563,8 @@ export interface PreviewFreezeInput {
   changes: DeviceUpdateChange[] | null;
   fieldChanges?: number;
   targets: readonly PreviewTargetLike[];
+  /** The M2 count of selected IDs outside the read scope (S2 design 3.3 item 2). */
+  outsideAccessCount: number;
   digest: string;
   displayId: string;
   preparedAt: string;
@@ -468,6 +573,7 @@ export interface PreviewFreezeInput {
   permissionVersion: number;
   customerId: string;
   generation: number;
+  scopeRevision: number;
   refreshJobId: string | null;
 }
 
@@ -485,6 +591,9 @@ export function previewFreezeSummary(
   let unchanged = 0;
   let excluded = 0;
   let conflicts = 0;
+  const outside = input.outsideAccessCount;
+  if (!Number.isInteger(outside) || outside < 0)
+    throw new TypeError('The outside access count is invalid.');
   let oldest: string | null = null;
   for (const target of input.targets) {
     if (target.disposition === 'eligible') {
@@ -504,15 +613,16 @@ export function previewFreezeSummary(
     permissionVersion: input.permissionVersion,
     customerId: input.customerId,
     generation: input.generation,
+    scopeRevision: input.scopeRevision,
     action: input.action,
     actionVersion: input.actionVersion,
     deprovisionReason: input.deprovisionReason,
     changes: input.changes,
     fieldChanges: input.fieldChanges ?? 0,
-    selected: input.targets.length,
+    selected: input.targets.length + outside,
     eligible,
     unchanged,
-    excluded,
+    excluded: excluded + outside,
     conflicts,
     oldestObservedAt: oldest,
     stale:
@@ -552,20 +662,37 @@ export function projectUpdatePreview(
 /**
  * The inventory devices that hold one of the requested tags (addendum section 6). A removed device
  * keeps no tag that a save could duplicate, so it stays out. The index devices_asset serves it.
+ * The check stays domain-wide; the answer names a serial only inside the read scope of the
+ * session (S2 design 3.3 item 8).
  */
 export function assetTagHoldersSql(
   customerId: string,
   tags: readonly string[],
+  session: SessionResponse,
 ): SqlStatement {
+  const values: unknown[] = [customerId, tags];
+  const inReadScope = coverageTestClause(
+    { scopeColumn: 'd.org_unit_path' },
+    scopeSessionOf(session),
+    'devices:read',
+    values,
+  );
   return {
-    text: `SELECT d.asset_tag,d.device_id,d.serial_number FROM cc.devices d
+    text: `SELECT d.asset_tag,d.device_id,
+      CASE WHEN ${inReadScope} THEN d.serial_number END AS serial_number,
+      (${inReadScope}) AS in_scope
+      FROM cc.devices d
       WHERE d.customer_id=$1 AND d.asset_tag=ANY($2::text[]) AND d.removed_at IS NULL
       ORDER BY d.asset_tag,d.device_id`,
-    values: [customerId, tags],
+    values,
   };
 }
 
 /** The answer of one target row in the duplicate map. */
+interface DuplicateAnswer {
+  readonly serialNumber: string | null;
+  readonly outsideAccess: boolean;
+}
 function assetRowKey(deviceId: unknown, field: unknown): string {
   return `${String(deviceId)}\u0000${String(field)}`;
 }
@@ -630,7 +757,8 @@ export function deviceWriteFunctionError(
   if (
     outcome === 'preview-changed' ||
     outcome === 'permission-changed' ||
-    outcome === 'connection-changed'
+    outcome === 'connection-changed' ||
+    outcome === 'scope-changed'
   )
     throw new ConflictException({ reason: outcome });
   throw new Error(`The device update function returned ${outcome}.`);
@@ -734,6 +862,7 @@ export class DeviceUpdates {
         exclusionReason: string | null;
         deviceId: string;
       }[];
+      outsideAccessCount: number;
       digest: string;
       correlationId: string;
     },
@@ -763,6 +892,7 @@ export class DeviceUpdates {
           changes: input.changes,
           fieldChanges: input.fieldChanges,
           targets: input.targets,
+          outsideAccessCount: input.outsideAccessCount,
           digest: input.digest,
           displayId: opened.displayId,
           preparedAt: opened.preparedAt,
@@ -771,11 +901,43 @@ export class DeviceUpdates {
           permissionVersion: session.identity.permissionVersion,
           customerId: current.customerId,
           generation: current.generation,
+          scopeRevision: session.identity.scopeRevision,
           refreshJobId,
         }),
       ),
     );
     return projectUpdatePreview(frozen);
+  }
+
+  /**
+   * Run one preview read under the read scope of `entityRead` (S2 design 3.3 item 1). A gate
+   * refusal or an empty gate row answers 403 forbidden.
+   */
+  private async gatedRead<T>(
+    session: SessionResponse,
+    run: (
+      client: QueryClient,
+      customerId: string,
+      generation: number,
+      scope: ReadScope,
+    ) => Promise<T>,
+  ): Promise<T> {
+    let answer: T | null;
+    try {
+      answer = await entityRead(
+        deviceDescriptor,
+        this.database.connection,
+        [session.identity.id, session.identity.permissionVersion],
+        run,
+        null as T | null,
+      );
+    } catch (error) {
+      if (isForbiddenError(error))
+        throw new ForbiddenException({ reason: 'forbidden' });
+      throw error;
+    }
+    if (answer === null) throw new ForbiddenException({ reason: 'forbidden' });
+    return answer;
   }
 
   async preview(
@@ -792,22 +954,51 @@ export class DeviceUpdates {
       throw new ConflictException({ reason: 'selection-expired', expiredAt });
     if (!hasSelection(deviceDescriptor, state))
       throw new UnprocessableEntityException({ reason: 'nothing-selected' });
-    const sql = entitySelectionIdsSql(
-      deviceDescriptor,
-      FULL_ACCESS,
-      current.customerId,
-      state,
+    const changes = deviceUpdateChangesInOrder(input.changes);
+    await assertDestinations(
+      this.database.connection,
+      session,
+      changes
+        .filter((change) => change.field === 'orgUnitPath')
+        .map((change) => String(change.value)),
     );
-    const rows = (await this.database.connection.query(sql.text, sql.values))
-      .rows;
-    if (rows.length === 0)
+    const sessionScope = scopeSessionOf(session);
+    const result = await this.gatedRead(
+      session,
+      async (client, customerId, _generation, readScope) => {
+        const sql = entitySelectionIdsSql(
+          deviceDescriptor,
+          readScope,
+          customerId,
+          state,
+          undefined,
+          (values) => {
+            const test = entityScopeTestSql(
+              deviceDescriptor,
+              sessionScope,
+              UPDATE_WRITE_ACTIONS,
+              values,
+            );
+            return `NOT (${test}) AS outside_write_scope`;
+          },
+        );
+        const rows = (await client.query(sql.text, sql.values)).rows;
+        return { readScope, rows };
+      },
+    );
+    const outsideAccessCount = countOutsideRead(
+      result.readScope,
+      result.rows,
+      state.additions,
+      state.exceptions,
+    );
+    if (result.rows.length === 0 && outsideAccessCount === 0)
       throw new UnprocessableEntityException({ reason: 'nothing-selected' });
-    if (rows.length > MAX_PREVIEW_TARGETS)
+    if (result.rows.length > MAX_PREVIEW_TARGETS)
       throw new UnprocessableEntityException({
         reason: 'selection-too-large',
       });
-    const changes = deviceUpdateChangesInOrder(input.changes);
-    const targets = previewTargets(rows, changes);
+    const targets = previewTargets(result.rows, changes);
     return this.freeze(session, current, {
       action: 'annotated-location',
       actionVersion: 3,
@@ -821,6 +1012,7 @@ export class DeviceUpdates {
         0,
       ),
       targets,
+      outsideAccessCount,
       digest: manifestDigest(targets),
       correlationId,
     });
@@ -829,8 +1021,9 @@ export class DeviceUpdates {
   /**
    * Freeze one edit list (addendum sections 1 and 4). The stored EntityCache rows hold the
    * values, so no Google read runs here (design 7.3 and 8). Every target carries its own request,
-   * its observation, and its baseline. A null change list marks the preview as an edit list. An
-   * unknown device ID answers 422 and writes no file.
+   * its observation, and its baseline. A null change list marks the preview as an edit list. A
+   * whole-domain person's unknown device ID answers 422 and writes no file; a scoped person
+   * counts each ID outside the scope instead (S2 design 3.3 item 4).
    */
   async editPreview(
     session: SessionResponse,
@@ -839,49 +1032,88 @@ export class DeviceUpdates {
     correlationId: string = randomUUID(),
   ): Promise<DeviceUpdatePreview> {
     const ids = [...new Set(input.edits.map((edit) => edit.deviceId))];
-    let known: Set<string>;
+    await assertDestinations(
+      this.database.connection,
+      session,
+      input.edits
+        .filter((edit) => edit.field === 'orgUnitPath')
+        .map((edit) => String(edit.value)),
+    );
+    const sessionScope = scopeSessionOf(session);
+    let read: {
+      readScope: ReadScope;
+      known: Set<string>;
+      rows: Record<string, unknown>[];
+    };
     try {
-      known = new Set(
-        (
-          await this.database.connection.query(
-            'SELECT device_id FROM cc.devices WHERE customer_id=$1 AND device_id=ANY($2::text[])',
-            [current.customerId, ids],
-          )
-        ).rows.map((row) => String(row['device_id'])),
+      read = await this.gatedRead(
+        session,
+        async (client, customerId, _generation, readScope) => {
+          const knownValues: unknown[] = [customerId, ids];
+          const knownScope = scopeClause(
+            deviceDescriptor,
+            readScope,
+            knownValues,
+          );
+          const known = new Set(
+            (
+              await client.query(
+                `SELECT d.device_id FROM cc.devices d
+                  WHERE d.customer_id=$1 AND d.device_id=ANY($2::text[])${knownScope ? ` AND ${knownScope}` : ''}`,
+                knownValues,
+              )
+            ).rows.map((row) => String(row['device_id'])),
+          );
+          const rowValues: unknown[] = [customerId, ids];
+          const rowScope = scopeClause(deviceDescriptor, readScope, rowValues);
+          const writeTest = entityScopeTestSql(
+            deviceDescriptor,
+            sessionScope,
+            UPDATE_WRITE_ACTIONS,
+            rowValues,
+          );
+          const rows = (
+            await client.query(
+              `SELECT d.device_id,d.serial_number,d.org_unit_path,d.asset_tag,
+                d.annotated_location,d.annotated_user,d.notes,d.removed_at,d.last_entity_sync,
+                NOT (${writeTest}) AS outside_write_scope
+                FROM cc.devices d
+                WHERE d.customer_id=$1 AND d.device_id=ANY($2::text[])${rowScope ? ` AND ${rowScope}` : ''}
+                ORDER BY d.device_id`,
+              rowValues,
+            )
+          ).rows;
+          return { readScope, known, rows };
+        },
       );
-    } catch {
+    } catch (error) {
+      if (error instanceof ForbiddenException) throw error;
       throw new ServiceUnavailableException({
         reason: 'device-store-unavailable',
       });
     }
+    const { readScope, known, rows } = read;
+    const wholeDomain = scopeCoversDomain(readScope);
     const unknown = ids.filter((id) => !known.has(id));
-    if (unknown.length)
+    if (wholeDomain && unknown.length)
       throw new UnprocessableEntityException({
         reason: 'unknown-device',
         deviceIds: unknown,
       });
-    let rows: Record<string, unknown>[];
-    try {
-      rows = (
-        await this.database.connection.query(
-          `SELECT device_id,serial_number,org_unit_path,asset_tag,annotated_location,
-            annotated_user,notes,removed_at,last_entity_sync
-            FROM cc.devices WHERE customer_id=$1 AND device_id=ANY($2::text[])
-            ORDER BY device_id`,
-          [current.customerId, ids],
-        )
-      ).rows;
-    } catch {
-      throw new ServiceUnavailableException({
-        reason: 'device-store-unavailable',
-      });
-    }
+    const visibleIds = wholeDomain ? ids : ids.filter((id) => known.has(id));
     const stored = new Set(rows.map((row) => String(row['device_id'])));
-    if (ids.some((id) => !stored.has(id)))
+    if (visibleIds.some((id) => !stored.has(id)))
       throw new ServiceUnavailableException({
         reason: 'device-store-unavailable',
       });
-    const targets = editPreviewTargets(rows, input.edits);
+    const visible = new Set(visibleIds);
+    const targets = editPreviewTargets(
+      rows,
+      input.edits.filter((edit) => visible.has(edit.deviceId)),
+    );
+    const outsideAccessCount = wholeDomain ? 0 : unknown.length;
+    if (targets.length === 0 && outsideAccessCount === 0)
+      throw new UnprocessableEntityException({ reason: 'nothing-selected' });
     return this.freeze(session, current, {
       action: 'annotated-location',
       actionVersion: 3,
@@ -895,6 +1127,7 @@ export class DeviceUpdates {
         0,
       ),
       targets,
+      outsideAccessCount,
       digest: manifestDigest(targets),
       correlationId,
     });
@@ -912,6 +1145,15 @@ export class DeviceUpdates {
     return frozen;
   }
 
+  /** Compare the stored scope revision after the owner check (S2 design 3.3 item 10). */
+  private ensureScope(
+    session: SessionResponse,
+    frozen: DevicePreviewSummary,
+  ): void {
+    if (frozen.scopeRevision !== session.identity.scopeRevision)
+      throw new ConflictException({ reason: 'scope-changed' });
+  }
+
   private expired(frozen: DevicePreviewSummary): never {
     throw new GoneException({
       reason: 'preview-expired',
@@ -924,6 +1166,7 @@ export class DeviceUpdates {
     previewId: string,
   ): Promise<DeviceUpdatePreview> {
     const frozen = await this.load(session, previewId);
+    this.ensureScope(session, frozen);
     if (Date.parse(frozen.expiresAt) <= Date.now()) this.expired(frozen);
     return projectUpdatePreview(frozen);
   }
@@ -932,13 +1175,15 @@ export class DeviceUpdates {
    * The duplicate Asset tag warning of addendum section 6. It names a device that holds the request
    * after the save: an inventory device whose tag this preview leaves alone, or another row of this
    * preview with the same request. A swap of two tags therefore names no device. The warning never
-   * blocks.
+   * blocks. The check stays domain-wide; a holder outside the read scope answers no serial and
+   * sets `duplicateOutsideAccess` when every holder is outside (S2 design 3.3 item 8).
    */
   private async duplicates(
+    session: SessionResponse,
     frozen: DevicePreviewSummary,
     page: readonly UpdatePageRecord[],
-  ): Promise<Map<string, string | null>> {
-    const answer = new Map<string, string | null>();
+  ): Promise<Map<string, DuplicateAnswer>> {
+    const answer = new Map<string, DuplicateAnswer>();
     const wanted = page.filter(
       (row) =>
         row.field === 'annotatedAssetId' &&
@@ -961,7 +1206,7 @@ export class DeviceUpdates {
       byRequest.set(row.requestedValue, list);
     }
     const tags = [...new Set(wanted.map((row) => String(row.requestedValue)))];
-    const inventory = assetTagHoldersSql(frozen.customerId, tags);
+    const inventory = assetTagHoldersSql(frozen.customerId, tags, session);
     const holders = (
       await this.database.connection.query(inventory.text, inventory.values)
     ).rows;
@@ -969,20 +1214,32 @@ export class DeviceUpdates {
       const deviceId = row.deviceId;
       const request = String(row.requestedValue);
       // A device that this preview moves to another tag no longer holds the request.
-      let duplicate = holders.find(
+      const remaining = holders.filter(
         (holder) =>
           holder['asset_tag'] === request &&
           String(holder['device_id']) !== deviceId &&
           (written.get(String(holder['device_id'])) ?? request) === request,
-      )?.['serial_number'];
-      if (typeof duplicate !== 'string')
-        duplicate = byRequest
-          .get(request)
-          ?.find((one) => one.deviceId !== deviceId)?.serialNumber;
-      answer.set(
-        assetRowKey(deviceId, 'annotatedAssetId'),
-        typeof duplicate === 'string' ? duplicate : null,
       );
+      const inside = remaining.find(
+        (holder) =>
+          holder['in_scope'] === true &&
+          typeof holder['serial_number'] === 'string',
+      );
+      let duplicate: string | null =
+        inside === undefined ? null : String(inside['serial_number']);
+      if (duplicate === null) {
+        duplicate =
+          byRequest.get(request)?.find((one) => one.deviceId !== deviceId)
+            ?.serialNumber ?? null;
+      }
+      const outsideAccess =
+        duplicate === null &&
+        remaining.length > 0 &&
+        remaining.every((holder) => holder['in_scope'] !== true);
+      answer.set(assetRowKey(deviceId, 'annotatedAssetId'), {
+        serialNumber: duplicate,
+        outsideAccess,
+      });
     }
     return answer;
   }
@@ -995,6 +1252,7 @@ export class DeviceUpdates {
     limit: number | undefined,
   ): Promise<{ targets: DeviceUpdateTarget[]; nextCursor: string | null }> {
     const frozen = await this.load(session, previewId);
+    this.ensureScope(session, frozen);
     if (Date.parse(frozen.expiresAt) <= Date.now()) this.expired(frozen);
     const page = await this.previewStore(() =>
       this.previews.updatePage(previewId, frozen, {
@@ -1003,16 +1261,20 @@ export class DeviceUpdates {
         limit,
       }),
     );
-    const duplicates = await this.duplicates(frozen, page.rows);
+    const duplicates = await this.duplicates(session, frozen, page.rows);
     return {
-      targets: page.rows.map((target) =>
-        deviceUpdateTargetSchema.parse(
+      targets: page.rows.map((target) => {
+        const duplicate = duplicates.get(
+          assetRowKey(target.deviceId, target.field),
+        );
+        return deviceUpdateTargetSchema.parse(
           previewTargetRow(
             target,
-            duplicates.get(assetRowKey(target.deviceId, target.field)) ?? null,
+            duplicate?.serialNumber ?? null,
+            duplicate?.outsideAccess ?? false,
           ),
-        ),
-      ),
+        );
+      }),
       nextCursor: page.nextCursor,
     };
   }

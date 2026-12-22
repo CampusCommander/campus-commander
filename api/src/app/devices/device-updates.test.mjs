@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import {
+  ASSET_ACTIONS,
   deviceSelectionSpecSchema,
   deviceUpdatePreviewRequestSchema,
 } from '@campus/application-contracts';
@@ -13,6 +14,9 @@ import { storeJsonDocument } from '../storage/json-artifact.ts';
 import { authorizeAction } from '../auth/authorize-action.ts';
 import {
   DeviceUpdates,
+  assetTagHoldersSql,
+  countOutsideRead,
+  deviceWriteFunctionError,
   displayNumber,
   editPreviewInput,
   editPreviewTargets,
@@ -41,6 +45,11 @@ const session = {
     permissionVersion: 1,
     grants: [],
     preferences: {},
+    assetCoverage: ASSET_ACTIONS.map((action) => ({
+      action,
+      coverage: 'all',
+    })),
+    scopeRevision: 1,
   },
   expiresAt: '2026-10-19T12:00:00.000Z',
   csrfToken: 'a'.repeat(64),
@@ -56,6 +65,13 @@ const current = {
   startedAt: null,
   checkedAt: null,
   stale: false,
+};
+const gateRow = {
+  customer_id: customer,
+  generation: 1,
+  coverage: 'all',
+  scope_revision: 1,
+  covers_domain: true,
 };
 const device = (id, extra = {}) => ({
   device_id: id,
@@ -163,6 +179,7 @@ async function seedPreview(targets, extra = {}, seeded = memoryPreviewStore()) {
       0,
     ),
     targets,
+    outsideAccessCount: 0,
     digest: manifestDigest(targets),
     displayId: 'PV-001',
     preparedAt: new Date().toISOString(),
@@ -171,6 +188,7 @@ async function seedPreview(targets, extra = {}, seeded = memoryPreviewStore()) {
     permissionVersion: 1,
     customerId: customer,
     generation: 1,
+    scopeRevision: 1,
     refreshJobId: null,
     ...extra,
   });
@@ -396,6 +414,7 @@ test('the targets page reads each request and baseline from its frozen file', as
     {
       connection: {
         query: async (text, values) => {
+          if (text.includes('cc.entity_read_scope')) return { rows: [gateRow] };
           reads.push({ text, values });
           return { rows: [] };
         },
@@ -419,6 +438,7 @@ test('the targets page reads each request and baseline from its frozen file', as
         baselineValue: null,
         approvedValue: 'AT-42',
         duplicateSerialNumber: null,
+        duplicateOutsideAccess: false,
         disposition: 'conflict',
         exclusionReason: null,
       },
@@ -479,6 +499,7 @@ test('a target row reports its own request, observation, and baseline', () => {
       baselineValue: 'Room 1',
       approvedValue: 'Room 12',
       duplicateSerialNumber: null,
+      duplicateOutsideAccess: false,
       disposition: 'eligible',
       exclusionReason: null,
     },
@@ -586,7 +607,12 @@ test('an expired selection answers 409 selection-expired with its expiry time', 
   const changedAt = '2026-10-18T00:00:00.000Z';
   const updates = new DeviceUpdates(
     {
-      connection: { query: async () => ({ rows: [] }) },
+      connection: {
+        query: async (text) =>
+          text.includes('cc.entity_read_scope')
+            ? { rows: [gateRow] }
+            : { rows: [] },
+      },
       transaction: async () => ({}),
     },
     {
@@ -621,7 +647,12 @@ test('an expired selection answers 409 selection-expired with its expiry time', 
 test('an empty selection answers 422 nothing-selected', async () => {
   const updates = new DeviceUpdates(
     {
-      connection: { query: async () => ({ rows: [] }) },
+      connection: {
+        query: async (text) =>
+          text.includes('cc.entity_read_scope')
+            ? { rows: [gateRow] }
+            : { rows: [] },
+      },
       transaction: async () => ({}),
     },
     { get: async () => null },
@@ -683,7 +714,12 @@ test('the confirmation delegates to the write confirmer and answers its receipt'
   };
   const updates = new DeviceUpdates(
     {
-      connection: { query: async () => ({ rows: [] }) },
+      connection: {
+        query: async (text) =>
+          text.includes('cc.entity_read_scope')
+            ? { rows: [gateRow] }
+            : { rows: [] },
+      },
       transaction: async () => {
         throw new Error('The write confirmer owns the transaction.');
       },
@@ -712,7 +748,12 @@ test('the confirmation delegates to the write confirmer and answers its receipt'
 test('an existing confirmation answers the stored receipt', async () => {
   const updates = new DeviceUpdates(
     {
-      connection: { query: async () => ({ rows: [] }) },
+      connection: {
+        query: async (text) =>
+          text.includes('cc.entity_read_scope')
+            ? { rows: [gateRow] }
+            : { rows: [] },
+      },
       transaction: async () => {
         throw new Error('The write confirmer owns the transaction.');
       },
@@ -744,7 +785,12 @@ test('a selection above the 100,000 cap answers 422 selection-too-large', async 
   }));
   const updates = new DeviceUpdates(
     {
-      connection: { query: async () => ({ rows }) },
+      connection: {
+        query: async (text) =>
+          text.includes('cc.entity_read_scope')
+            ? { rows: [gateRow] }
+            : { rows },
+      },
       transaction: async () => {
         throw new Error('No preview write is allowed.');
       },
@@ -778,7 +824,12 @@ test('a selection above the 100,000 cap answers 422 selection-too-large', async 
 test('an unknown preview answers 404 preview-not-found', async () => {
   const updates = new DeviceUpdates(
     {
-      connection: { query: async () => ({ rows: [] }) },
+      connection: {
+        query: async (text) =>
+          text.includes('cc.entity_read_scope')
+            ? { rows: [gateRow] }
+            : { rows: [] },
+      },
       transaction: async () => {
         throw new Error('No write is allowed.');
       },
@@ -837,7 +888,8 @@ test('a preview without change rows answers no changes and its conflict count', 
   const updates = new DeviceUpdates(
     {
       connection: {
-        query: async () => {
+        query: async (text) => {
+          if (text.includes('cc.entity_read_scope')) return { rows: [gateRow] };
           reads += 1;
           return { rows: [] };
         },
@@ -872,6 +924,7 @@ test('the preview open function freezes every target in files', async () => {
     {
       connection: {
         query: async (text, values) => {
+          if (text.includes('cc.entity_read_scope')) return { rows: [gateRow] };
           calls.push({ text, values });
           if (text.includes('cc.open_device_preview'))
             return {
@@ -945,6 +998,7 @@ test('a forbidden preview open answers 403 and writes no file', async () => {
     {
       connection: {
         query: async (text) => {
+          if (text.includes('cc.entity_read_scope')) return { rows: [gateRow] };
           calls.push(text);
           if (text.includes('cc.open_device_preview'))
             return { rows: [{ result: { outcome: 'forbidden' } }] };
@@ -980,6 +1034,7 @@ test('a selection that resolves to no devices answers 422 nothing-selected', asy
     {
       connection: {
         query: async (text) => {
+          if (text.includes('cc.entity_read_scope')) return { rows: [gateRow] };
           calls.push(text);
           return { rows: [] };
         },
@@ -1280,10 +1335,14 @@ test('the edit preview freezes no change list and stores every row value', async
     {
       connection: {
         query: async (text, values) => {
+          if (text.includes('cc.entity_read_scope')) return { rows: [gateRow] };
           calls.push({ text, values });
-          if (text.includes('SELECT device_id FROM cc.devices'))
+          if (
+            text.includes('FROM cc.devices d') &&
+            !text.includes('d.serial_number')
+          )
             return { rows: [{ device_id: 'd1' }] };
-          if (text.includes('SELECT device_id,serial_number')) return { rows };
+          if (text.includes('outside_write_scope')) return { rows };
           if (text.includes('cc.open_device_preview'))
             return {
               rows: [
@@ -1379,9 +1438,13 @@ test('a conflict preview is created, and only confirmation refuses it', async ()
     {
       connection: {
         query: async (text) => {
-          if (text.includes('SELECT device_id FROM cc.devices'))
+          if (text.includes('cc.entity_read_scope')) return { rows: [gateRow] };
+          if (
+            text.includes('FROM cc.devices d') &&
+            !text.includes('d.serial_number')
+          )
             return { rows: [{ device_id: 'd1' }] };
-          if (text.includes('SELECT device_id,serial_number')) return { rows };
+          if (text.includes('outside_write_scope')) return { rows };
           if (text.includes('cc.open_device_preview'))
             return {
               rows: [
@@ -1491,25 +1554,32 @@ const targetOfPageRow = (row) => ({
 });
 
 /** The targets read with the duplicate lookup of addendum section 6. */
-async function duplicateUpdates({ page, frozen = page, holders }) {
+async function duplicateUpdates({
+  page,
+  frozen = page,
+  holders,
+  scopeSession = session,
+}) {
   const calls = [];
   const { previews } = await seedPreview(frozen.map(targetOfPageRow));
-  const updates = new DeviceUpdates(
-    {
-      connection: {
-        query: async (text, values) => {
-          calls.push({ text, values });
-          if (text.includes('d.asset_tag=ANY')) return { rows: holders };
-          return { rows: page };
-        },
+  const database = {
+    connection: {
+      query: async (text, values) => {
+        if (text.includes('cc.entity_read_scope')) return { rows: [gateRow] };
+        calls.push({ text, values });
+        if (text.includes('d.asset_tag=ANY')) return { rows: holders };
+        return { rows: page };
       },
-      transaction: async () => ({}),
     },
+    transaction: async () => ({}),
+  };
+  const updates = new DeviceUpdates(
+    database,
     cacheOf(async () => null),
     unusedConfirmations,
     previewOptions(previews),
   );
-  return { updates, calls };
+  return { updates, calls, scopeSession };
 }
 
 const duplicatesOf = async (harness, limit = 100) =>
@@ -1523,10 +1593,32 @@ const duplicatesOf = async (harness, limit = 100) =>
     )
   ).targets.map((target) => [target.deviceId, target.duplicateSerialNumber]);
 
+const duplicateDetailsOf = async (harness, sessionUsed = session) =>
+  (
+    await harness.updates.targets(
+      sessionUsed,
+      previewId,
+      undefined,
+      undefined,
+      100,
+    )
+  ).targets.map((target) => [
+    target.deviceId,
+    target.duplicateSerialNumber,
+    target.duplicateOutsideAccess,
+  ]);
+
 test('a request equal to another device Asset tag names that serial number', async () => {
   const harness = await duplicateUpdates({
     page: [assetPageRow('d1', 'AT-2')],
-    holders: [{ asset_tag: 'AT-2', device_id: 'd3', serial_number: 'SN-d3' }],
+    holders: [
+      {
+        asset_tag: 'AT-2',
+        device_id: 'd3',
+        serial_number: 'SN-d3',
+        in_scope: true,
+      },
+    ],
   });
   assert.deepEqual(await duplicatesOf(harness), [['d1', 'SN-d3']]);
   assert.deepEqual(
@@ -1540,8 +1632,18 @@ test('a swap of two Asset tags names no device', async () => {
   const harness = await duplicateUpdates({
     page: [assetPageRow('d1', 'AT-2'), assetPageRow('d2', 'AT-1')],
     holders: [
-      { asset_tag: 'AT-1', device_id: 'd1', serial_number: 'SN-d1' },
-      { asset_tag: 'AT-2', device_id: 'd2', serial_number: 'SN-d2' },
+      {
+        asset_tag: 'AT-1',
+        device_id: 'd1',
+        serial_number: 'SN-d1',
+        in_scope: true,
+      },
+      {
+        asset_tag: 'AT-2',
+        device_id: 'd2',
+        serial_number: 'SN-d2',
+        in_scope: true,
+      },
     ],
   });
   assert.deepEqual(await duplicatesOf(harness), [
@@ -1554,7 +1656,14 @@ test('a device that this preview moves to another tag holds no duplicate', async
   const harness = await duplicateUpdates({
     page: [assetPageRow('d1', 'AT-2')],
     frozen: [assetPageRow('d1', 'AT-2'), assetPageRow('d2', 'AT-9')],
-    holders: [{ asset_tag: 'AT-2', device_id: 'd2', serial_number: 'SN-d2' }],
+    holders: [
+      {
+        asset_tag: 'AT-2',
+        device_id: 'd2',
+        serial_number: 'SN-d2',
+        in_scope: true,
+      },
+    ],
   });
   assert.deepEqual(
     await duplicatesOf(harness, 1),
@@ -1585,7 +1694,14 @@ test('the duplicate warning never fills a non-Asset row or a blocked row', async
       },
       assetPageRow('d2', 'AT-2', { disposition: 'unchanged' }),
     ],
-    holders: [{ asset_tag: 'AT-2', device_id: 'd3', serial_number: 'SN-d3' }],
+    holders: [
+      {
+        asset_tag: 'AT-2',
+        device_id: 'd3',
+        serial_number: 'SN-d3',
+        in_scope: true,
+      },
+    ],
   });
   assert.deepEqual(await duplicatesOf(harness), [
     ['d1', null],
@@ -1679,6 +1795,7 @@ test('a stale selection refreshes eligible and unchanged targets except removed 
     {
       connection: {
         query: async (text, values) => {
+          if (text.includes('cc.entity_read_scope')) return { rows: [gateRow] };
           calls.push({ text, values });
           if (text.includes('cc.open_device_preview')) {
             events.push('open');
@@ -1773,6 +1890,7 @@ test('a failed refresh start leaves the stale preview readable without a refresh
     {
       connection: {
         query: async (text) => {
+          if (text.includes('cc.entity_read_scope')) return { rows: [gateRow] };
           if (text.includes('cc.open_device_preview'))
             return {
               rows: [
@@ -1839,6 +1957,7 @@ test('a fresh selection starts no refresh', async () => {
     {
       connection: {
         query: async (text) => {
+          if (text.includes('cc.entity_read_scope')) return { rows: [gateRow] };
           if (text.includes('cc.open_device_preview'))
             return {
               rows: [
@@ -1884,7 +2003,12 @@ test('a fresh selection starts no refresh', async () => {
 
 test('another creator reads 404 and an expired preview answers 410 with expiresAt', async () => {
   const database = {
-    connection: { query: async () => ({ rows: [] }) },
+    connection: {
+      query: async (text) =>
+        text.includes('cc.entity_read_scope')
+          ? { rows: [gateRow] }
+          : { rows: [] },
+    },
     transaction: async () => {
       throw new Error('No write is allowed.');
     },
@@ -1936,6 +2060,7 @@ test('the edit preview refuses an unknown device before opening a preview or wri
     {
       connection: {
         query: async (text, values) => {
+          if (text.includes('cc.entity_read_scope')) return { rows: [gateRow] };
           calls.push({ text, values });
           return { rows: [] };
         },
@@ -1959,8 +2084,15 @@ test('the edit preview refuses an unknown device before opening a preview or wri
       return true;
     },
   );
-  assert.equal(calls.length, 1);
-  assert.match(calls[0].text, /SELECT device_id FROM cc\.devices/);
+  assert.equal(calls.length, 2);
+  assert.match(
+    calls.find(
+      (call) =>
+        call.text.includes('FROM cc.devices d') &&
+        !call.text.includes('d.serial_number'),
+    ).text,
+    /SELECT d\.device_id FROM cc\.devices d/,
+  );
   assert.equal(seeded.store.summaries.size, 0);
   assert.equal(seeded.store.targets.size, 0);
 });
@@ -1973,13 +2105,18 @@ test('the edit preview answers 503 when the inventory check or the row read fail
       {
         connection: {
           query: async (text, values) => {
+            if (text.includes('cc.entity_read_scope'))
+              return { rows: [gateRow] };
             calls.push({ text, values });
-            if (text.includes('SELECT device_id FROM cc.devices')) {
+            if (
+              text.includes('FROM cc.devices d') &&
+              !text.includes('d.serial_number')
+            ) {
               if (failing === 'inventory')
                 throw new Error('The database is gone.');
               return { rows: [{ device_id: 'd1' }] };
             }
-            if (text.includes('SELECT device_id,serial_number'))
+            if (text.includes('outside_write_scope'))
               throw new Error('The database is gone.');
             if (text.includes('cc.open_device_preview'))
               throw new Error('The preview must not open.');
@@ -2022,10 +2159,14 @@ test('the edit preview reads its stored rows with the fresh-read columns after t
     {
       connection: {
         query: async (text, values) => {
+          if (text.includes('cc.entity_read_scope')) return { rows: [gateRow] };
           calls.push({ text, values });
-          if (text.includes('SELECT device_id FROM cc.devices'))
+          if (
+            text.includes('FROM cc.devices d') &&
+            !text.includes('d.serial_number')
+          )
             return { rows: [{ device_id: 'd1' }] };
-          if (text.includes('SELECT device_id,serial_number')) return { rows };
+          if (text.includes('outside_write_scope')) return { rows };
           if (text.includes('cc.open_device_preview'))
             return {
               rows: [
@@ -2064,13 +2205,18 @@ test('the edit preview reads its stored rows with the fresh-read columns after t
     2,
     'One inventory check and one row read.',
   );
-  assert.match(deviceQueries[0].text, /^SELECT device_id FROM cc\.devices/);
+  assert.match(
+    deviceQueries[0].text,
+    /^SELECT d\.device_id FROM cc\.devices d/,
+  );
   assert.equal(
     deviceQueries[1].text,
-    `SELECT device_id,serial_number,org_unit_path,asset_tag,annotated_location,
-            annotated_user,notes,removed_at,last_entity_sync
-            FROM cc.devices WHERE customer_id=$1 AND device_id=ANY($2::text[])
-            ORDER BY device_id`,
+    `SELECT d.device_id,d.serial_number,d.org_unit_path,d.asset_tag,
+                d.annotated_location,d.annotated_user,d.notes,d.removed_at,d.last_entity_sync,
+                NOT (TRUE) AS outside_write_scope
+                FROM cc.devices d
+                WHERE d.customer_id=$1 AND d.device_id=ANY($2::text[])
+                ORDER BY d.device_id`,
   );
   assert.deepEqual(deviceQueries[1].values, [customer, ['d1']]);
   const open = calls.findIndex((call) =>
@@ -2107,6 +2253,8 @@ test('an update preview of 1,000 targets at the stored Notes bound writes and re
       {
         connection: {
           query: async (text) => {
+            if (text.includes('cc.entity_read_scope'))
+              return { rows: [gateRow] };
             if (text.includes('cc.open_device_preview'))
               return {
                 rows: [
@@ -2206,6 +2354,8 @@ test('an edit preview of 500 targets at the stored Notes read bound writes and r
       {
         connection: {
           query: async (text) => {
+            if (text.includes('cc.entity_read_scope'))
+              return { rows: [gateRow] };
             if (text.includes('cc.open_device_preview'))
               return {
                 rows: [
@@ -2219,11 +2369,14 @@ test('an edit preview of 500 targets at the stored Notes read bound writes and r
                   },
                 ],
               };
-            if (text.includes('SELECT device_id FROM cc.devices'))
+            if (
+              text.includes('FROM cc.devices d') &&
+              !text.includes('d.serial_number')
+            )
               return {
                 rows: answerRows.map((row) => ({ device_id: row.device_id })),
               };
-            if (text.includes('SELECT device_id,serial_number'))
+            if (text.includes('outside_write_scope'))
               return { rows: answerRows };
             return { rows: [] };
           },
@@ -2275,4 +2428,895 @@ test('an edit preview of 500 targets at the stored Notes read bound writes and r
   } finally {
     await rm(location, { recursive: true, force: true });
   }
+});
+
+test('the session coverage scopes the duplicate lookup and keeps an outside serial out', async () => {
+  const scoped = {
+    ...session,
+    identity: {
+      ...session.identity,
+      assetCoverage: [
+        { action: 'devices:read', coverage: 'scoped' },
+        { action: 'devices:write', coverage: 'scoped' },
+        { action: 'devices:bulk-actions', coverage: 'all' },
+      ],
+    },
+  };
+  const harness = await duplicateUpdates({
+    page: [assetPageRow('d1', 'AT-2')],
+    holders: [
+      {
+        asset_tag: 'AT-2',
+        device_id: 'd3',
+        serial_number: null,
+        in_scope: false,
+      },
+    ],
+    scopeSession: scoped,
+  });
+  const result = await harness.updates.targets(
+    scoped,
+    previewId,
+    undefined,
+    undefined,
+    100,
+  );
+  assert.deepEqual(
+    result.targets.map((target) => target.duplicateOutsideAccess),
+    [true],
+  );
+  assert.equal(result.targets[0].duplicateSerialNumber, null);
+  const lookup = harness.calls.find((call) =>
+    call.text.includes('d.asset_tag=ANY'),
+  );
+  assert.deepEqual(lookup.values, [customer, ['AT-2'], actor, 'devices:read']);
+  assert.match(lookup.text, /cc\.access_scope_paths/);
+});
+
+test('a duplicate inside the read scope names its serial and clears the outside flag', async () => {
+  const harness = await duplicateUpdates({
+    page: [assetPageRow('d1', 'AT-2')],
+    holders: [
+      {
+        asset_tag: 'AT-2',
+        device_id: 'd3',
+        serial_number: 'SN-d3',
+        in_scope: true,
+      },
+      {
+        asset_tag: 'AT-2',
+        device_id: 'd4',
+        serial_number: null,
+        in_scope: false,
+      },
+    ],
+  });
+  assert.deepEqual(await duplicateDetailsOf(harness), [['d1', 'SN-d3', false]]);
+});
+
+test('an all-coverage person gets no duplicate outside access answer', async () => {
+  const harness = await duplicateUpdates({
+    page: [assetPageRow('d1', 'AT-2')],
+    holders: [
+      {
+        asset_tag: 'AT-2',
+        device_id: 'd3',
+        serial_number: 'SN-d3',
+        in_scope: true,
+      },
+    ],
+  });
+  assert.deepEqual(await duplicateDetailsOf(harness), [['d1', 'SN-d3', false]]);
+});
+
+test('assetTagHoldersSql scopes serials through coverageTestClause', () => {
+  const all = assetTagHoldersSql(customer, ['AT-2'], session);
+  assert.deepEqual(all.values, [customer, ['AT-2']]);
+  assert.match(all.text, /CASE WHEN TRUE THEN d\.serial_number/);
+  assert.match(all.text, /\(TRUE\) AS in_scope/);
+
+  const scopedSession = {
+    ...session,
+    identity: {
+      ...session.identity,
+      assetCoverage: [{ action: 'devices:read', coverage: 'scoped' }],
+    },
+  };
+  const scoped = assetTagHoldersSql(customer, ['AT-2'], scopedSession);
+  assert.deepEqual(scoped.values, [customer, ['AT-2'], actor, 'devices:read']);
+  assert.match(scoped.text, /cc\.access_scope_paths/);
+
+  const missing = assetTagHoldersSql(customer, ['AT-2'], {
+    ...session,
+    identity: { ...session.identity, assetCoverage: [] },
+  });
+  assert.match(missing.text, /CASE WHEN FALSE THEN d\.serial_number/);
+  assert.match(missing.text, /\(FALSE\) AS in_scope/);
+  assert.deepEqual(missing.values, [customer, ['AT-2']]);
+});
+
+test('countOutsideRead counts unique selected IDs the scoped read omitted but not domain people', () => {
+  const readScope = (covers) => ({
+    coverage: 'scoped',
+    principalId: actor,
+    actions: ['devices:read'],
+    revision: 3,
+    coversDomain: covers,
+  });
+  assert.equal(
+    countOutsideRead(
+      readScope(false),
+      [{ device_id: 'd1' }],
+      ['d1', 'gone', 'gone', 'outside', 'exception'],
+      ['exception'],
+    ),
+    2,
+  );
+  assert.equal(countOutsideRead(readScope(true), [], ['gone', 'outside']), 0);
+  assert.equal(
+    countOutsideRead(
+      { ...readScope(false), coverage: 'all', actions: [] },
+      [],
+      ['gone'],
+    ),
+    0,
+  );
+});
+
+test('the M2 count adds one to selected and excluded with no outside identifier stored', async () => {
+  const seeded = memoryPreviewStore();
+  const calls = [];
+  const updates = new DeviceUpdates(
+    {
+      connection: {
+        query: async (text, values) => {
+          if (text.includes('cc.entity_read_scope'))
+            return {
+              rows: [
+                {
+                  ...gateRow,
+                  coverage: 'scoped',
+                  scope_revision: 3,
+                  covers_domain: false,
+                },
+              ],
+            };
+          calls.push({ text, values });
+          if (text.includes('cc.open_device_preview'))
+            return {
+              rows: [
+                {
+                  result: {
+                    outcome: 'opened',
+                    displayId: 'PV-001',
+                    preparedAt: '2026-10-23T12:00:00.000Z',
+                    expiresAt: '2026-10-23T12:15:00.000Z',
+                  },
+                },
+              ],
+            };
+          if (text.includes('FROM cc.device_sync_state'))
+            return {
+              rows: [
+                device('d1', { outside_write_scope: false }),
+                device('d2', { outside_write_scope: true }),
+              ],
+            };
+          return { rows: [] };
+        },
+      },
+      transaction: async () => ({}),
+    },
+    cacheOf(async () =>
+      JSON.stringify({
+        terms: [],
+        groups: [],
+        additions: ['d1', 'd2', 'd3-outside'],
+        exceptions: [],
+        changedAt: new Date().toISOString(),
+      }),
+    ),
+    unusedConfirmations,
+    previewOptions(seeded.previews),
+  );
+  const scoped = {
+    ...session,
+    identity: {
+      ...session.identity,
+      scopeRevision: 3,
+      assetCoverage: [
+        { action: 'devices:read', coverage: 'scoped' },
+        { action: 'devices:write', coverage: 'scoped' },
+        { action: 'devices:bulk-actions', coverage: 'scoped' },
+      ],
+    },
+  };
+  const result = await updates.preview(scoped, current, {
+    ...key,
+    changes: [
+      { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
+    ],
+  });
+  assert.equal(result.selected, 3);
+  assert.equal(result.eligible, 1);
+  assert.equal(result.excluded, 2);
+  const summary = seeded.store.summaries.get(result.previewId);
+  assert.equal(summary.selected, 3);
+  assert.equal(summary.excluded, 2);
+  assert.equal(summary.scopeRevision, 3);
+  assert.equal(JSON.stringify(summary).includes('d3-outside'), false);
+  assert.equal(
+    JSON.stringify([...seeded.store.targets.values()]).includes('d3-outside'),
+    false,
+  );
+  const selection = calls.find((call) =>
+    call.text.includes('FROM cc.device_sync_state'),
+  );
+  assert.match(selection.text, /cc\.access_scope_paths/);
+  assert.ok(selection.values.includes('devices:read'));
+  assert.ok(selection.values.includes('devices:write'));
+  assert.ok(selection.values.includes('devices:bulk-actions'));
+  assert.ok(selection.values.includes(actor));
+});
+
+test('a scoped selection of outside, deleted, and crafted IDs gives the same answer', async () => {
+  const run = async (id) => {
+    const seeded = memoryPreviewStore();
+    const updates = new DeviceUpdates(
+      {
+        connection: {
+          query: async (text) => {
+            if (text.includes('cc.entity_read_scope'))
+              return {
+                rows: [
+                  {
+                    ...gateRow,
+                    coverage: 'scoped',
+                    scope_revision: 3,
+                    covers_domain: false,
+                  },
+                ],
+              };
+            if (text.includes('cc.open_device_preview'))
+              return {
+                rows: [
+                  {
+                    result: {
+                      outcome: 'opened',
+                      displayId: 'PV-001',
+                      preparedAt: '2026-10-23T12:00:00.000Z',
+                      expiresAt: '2026-10-23T12:15:00.000Z',
+                    },
+                  },
+                ],
+              };
+            return { rows: [] };
+          },
+        },
+        transaction: async () => ({}),
+      },
+      cacheOf(async () =>
+        JSON.stringify({
+          terms: [],
+          groups: [],
+          additions: [id],
+          exceptions: [],
+          changedAt: new Date().toISOString(),
+        }),
+      ),
+      unusedConfirmations,
+      previewOptions(seeded.previews),
+    );
+    const scoped = {
+      ...session,
+      identity: {
+        ...session.identity,
+        scopeRevision: 3,
+        assetCoverage: [
+          { action: 'devices:read', coverage: 'scoped' },
+          { action: 'devices:bulk-actions', coverage: 'scoped' },
+          { action: 'devices:write', coverage: 'scoped' },
+        ],
+      },
+    };
+    const result = await updates.preview(scoped, current, {
+      ...key,
+      changes: [{ field: 'annotatedLocation', mode: 'clear' }],
+    });
+    const summary = seeded.store.summaries.get(result.previewId);
+    return {
+      selected: summary.selected,
+      eligible: summary.eligible,
+      excluded: summary.excluded,
+      conflicts: summary.conflicts,
+      targets: [...seeded.store.targets.values()],
+      response: JSON.stringify(result),
+    };
+  };
+  const deleted = await run('deleted-id');
+  const outside = await run('outside-id');
+  const crafted = await run('crafted-id');
+  assert.equal(deleted.selected, 1);
+  assert.equal(deleted.excluded, 1);
+  assert.deepEqual(deleted.targets, []);
+  assert.deepEqual(outside.targets, []);
+  assert.deepEqual(crafted.targets, []);
+  for (const answer of [deleted, outside, crafted])
+    assert.deepEqual(
+      {
+        selected: answer.selected,
+        eligible: answer.eligible,
+        excluded: answer.excluded,
+        conflicts: answer.conflicts,
+      },
+      {
+        selected: deleted.selected,
+        eligible: deleted.eligible,
+        excluded: deleted.excluded,
+        conflicts: deleted.conflicts,
+      },
+    );
+  for (const [answer, id] of [
+    [deleted, 'deleted-id'],
+    [outside, 'outside-id'],
+    [crafted, 'crafted-id'],
+  ])
+    assert.equal(answer.response.includes(id), false);
+});
+
+test('a scoped selection with no rows and no outside count answers nothing-selected', async () => {
+  const updates = new DeviceUpdates(
+    {
+      connection: {
+        query: async (text) => {
+          if (text.includes('cc.entity_read_scope'))
+            return {
+              rows: [
+                {
+                  ...gateRow,
+                  coverage: 'scoped',
+                  scope_revision: 3,
+                  covers_domain: false,
+                },
+              ],
+            };
+          return { rows: [] };
+        },
+      },
+      transaction: async () => ({}),
+    },
+    cacheOf(async () =>
+      JSON.stringify({
+        terms: [
+          [
+            {
+              field: 'serialNumber',
+              operator: 'startsWith',
+              value: 'ZZZ-no-device',
+            },
+          ],
+        ],
+        groups: [],
+        additions: [],
+        exceptions: [],
+        changedAt: new Date().toISOString(),
+      }),
+    ),
+    unusedConfirmations,
+    previewOptions(),
+  );
+  const scoped = {
+    ...session,
+    identity: {
+      ...session.identity,
+      scopeRevision: 3,
+      assetCoverage: [
+        { action: 'devices:read', coverage: 'scoped' },
+        { action: 'devices:bulk-actions', coverage: 'scoped' },
+        { action: 'devices:write', coverage: 'scoped' },
+      ],
+    },
+  };
+  await assert.rejects(
+    updates.preview(scoped, current, {
+      ...key,
+      changes: [{ field: 'annotatedLocation', mode: 'clear' }],
+    }),
+    (error) => {
+      assert.equal(error.getStatus(), 422);
+      assert.deepEqual(error.getResponse(), { reason: 'nothing-selected' });
+      return true;
+    },
+  );
+});
+
+test('outside-write-scope wins over removed and invalid reasons in both target builders', () => {
+  const rows = [
+    device('bad id!', {
+      outside_write_scope: true,
+      removed_at: new Date(),
+    }),
+  ];
+  const preview = previewTargets(rows, [
+    { field: 'annotatedLocation', mode: 'replace', value: 'Room 9' },
+  ]);
+  assert.equal(preview[0].disposition, 'excluded');
+  assert.equal(preview[0].exclusionReason, 'outside-write-scope');
+  const editTargets = editPreviewTargets(rows, [
+    edit('bad id!', 'notes', 'replace', 'Next', null),
+  ]);
+  assert.equal(editTargets[0].disposition, 'excluded');
+  assert.equal(editTargets[0].exclusionReason, 'outside-write-scope');
+});
+
+test('the edit preview counts an outside or deleted ID without storing it', async () => {
+  const run = async (id) => {
+    const seeded = memoryPreviewStore();
+    const calls = [];
+    const updates = new DeviceUpdates(
+      {
+        connection: {
+          query: async (text, values) => {
+            if (text.includes('cc.entity_read_scope'))
+              return {
+                rows: [
+                  {
+                    ...gateRow,
+                    coverage: 'scoped',
+                    scope_revision: 3,
+                    covers_domain: false,
+                  },
+                ],
+              };
+            calls.push({ text, values });
+            if (text.includes('cc.open_device_preview'))
+              return {
+                rows: [
+                  {
+                    result: {
+                      outcome: 'opened',
+                      displayId: 'PV-001',
+                      preparedAt: '2026-10-23T12:00:00.000Z',
+                      expiresAt: '2026-10-23T12:15:00.000Z',
+                    },
+                  },
+                ],
+              };
+            if (
+              text.includes('FROM cc.devices d') &&
+              !text.includes('d.serial_number')
+            )
+              return { rows: [] };
+            return { rows: [] };
+          },
+        },
+        transaction: async () => ({}),
+      },
+      cacheOf(async () => null),
+      unusedConfirmations,
+      previewOptions(seeded.previews),
+    );
+    const scoped = {
+      ...session,
+      identity: {
+        ...session.identity,
+        scopeRevision: 3,
+        assetCoverage: [
+          { action: 'devices:read', coverage: 'scoped' },
+          { action: 'devices:bulk-actions', coverage: 'scoped' },
+          { action: 'devices:write', coverage: 'scoped' },
+        ],
+      },
+    };
+    const result = await updates.editPreview(scoped, current, {
+      edits: [edit(id, 'notes', 'replace', 'Next', null)],
+    });
+    const summary = seeded.store.summaries.get(result.previewId);
+    return { summary, calls, seeded, result };
+  };
+  const deleted = await run('deleted-id');
+  const outside = await run('outside-id');
+  const crafted = await run('crafted-id');
+  for (const answer of [deleted, outside, crafted]) {
+    assert.equal(answer.summary.selected, 1);
+    assert.equal(answer.summary.excluded, 1);
+    assert.deepEqual([...answer.seeded.store.targets.values()], []);
+  }
+  for (const [answer, id] of [
+    [deleted, 'deleted-id'],
+    [outside, 'outside-id'],
+    [crafted, 'crafted-id'],
+  ])
+    assert.equal(JSON.stringify(answer.summary).includes(id), false);
+  assert.equal(
+    deleted.calls.some((call) => call.text.includes('cc.open_device_preview')),
+    true,
+  );
+  assert.equal(
+    deleted.calls
+      .find(
+        (call) =>
+          call.text.includes('FROM cc.devices d') &&
+          !call.text.includes('d.serial_number'),
+      )
+      .text.includes('cc.access_scope_paths'),
+    true,
+    'The scoped known check carries its scope clause.',
+  );
+});
+
+test('a whole-domain person with a scoped asset coverage keeps 422 unknown-device', async () => {
+  let opened = false;
+  const updates = new DeviceUpdates(
+    {
+      connection: {
+        query: async (text) => {
+          if (text.includes('cc.entity_read_scope'))
+            return {
+              rows: [
+                {
+                  ...gateRow,
+                  coverage: 'scoped',
+                  scope_revision: 3,
+                  covers_domain: true,
+                },
+              ],
+            };
+          if (text.includes('cc.open_device_preview')) opened = true;
+          return { rows: [] };
+        },
+      },
+      transaction: async () => ({}),
+    },
+    cacheOf(async () => null),
+    unusedConfirmations,
+    previewOptions(),
+  );
+  const sessionScoped = {
+    ...session,
+    identity: {
+      ...session.identity,
+      scopeRevision: 3,
+      assetCoverage: [
+        { action: 'devices:read', coverage: 'scoped' },
+        { action: 'devices:bulk-actions', coverage: 'scoped' },
+        { action: 'devices:write', coverage: 'scoped' },
+      ],
+    },
+  };
+  await assert.rejects(
+    updates.editPreview(sessionScoped, current, {
+      edits: [edit('ghost', 'notes', 'replace', 'Next', null)],
+    }),
+    (error) => {
+      assert.equal(error.getStatus(), 422);
+      assert.deepEqual(error.getResponse(), {
+        reason: 'unknown-device',
+        deviceIds: ['ghost'],
+      });
+      return true;
+    },
+  );
+  assert.equal(opened, false);
+});
+
+test('the move rule refuses the first destination outside the write scope and writes no file', async () => {
+  const calls = [];
+  const staged = [];
+  const updates = new DeviceUpdates(
+    {
+      connection: {
+        query: async (text, values) => {
+          calls.push({ text, values });
+          if (text.includes('FROM (VALUES'))
+            return {
+              rows: [
+                { ord: 0, allowed: true },
+                { ord: 1, allowed: false },
+              ],
+            };
+          return { rows: [] };
+        },
+      },
+      transaction: async () => {
+        staged.push('unexpected');
+      },
+    },
+    cacheOf(async () => selectionJson),
+    unusedConfirmations,
+    previewOptions(),
+  );
+  const writeScoped = {
+    ...session,
+    identity: {
+      ...session.identity,
+      scopeRevision: 3,
+      assetCoverage: [
+        { action: 'devices:read', coverage: 'all' },
+        { action: 'devices:bulk-actions', coverage: 'all' },
+        { action: 'devices:write', coverage: 'scoped' },
+      ],
+    },
+  };
+  await assert.rejects(
+    updates.preview(writeScoped, current, {
+      ...key,
+      changes: [
+        { field: 'orgUnitPath', mode: 'move', value: '/Schools/Smith/Staff' },
+        {
+          field: 'orgUnitPath',
+          mode: 'move',
+          value: '/Schools/Jones/Students',
+        },
+      ],
+    }),
+    (error) => {
+      assert.equal(error.getStatus(), 400);
+      assert.deepEqual(error.getResponse(), {
+        reason: 'destination-outside-scope',
+        orgUnitPath: '/Schools/Jones/Students',
+      });
+      assert.equal(
+        JSON.stringify(error.getResponse()).includes('/Schools/Smith'),
+        false,
+      );
+      return true;
+    },
+  );
+  const destination = calls.find((call) => call.text.includes('FROM (VALUES'));
+  assert.deepEqual(destination.values.slice(0, 2), [
+    '/Schools/Smith/Staff',
+    '/Schools/Jones/Students',
+  ]);
+  assert.ok(destination.values.includes('devices:write'));
+  assert.ok(destination.values.includes(actor));
+  assert.equal(destination.values.includes('devices:bulk-actions'), false);
+  assert.equal(staged.length, 0);
+});
+
+test('the edit preview refuses a destination outside the write scope and calls no gate', async () => {
+  const calls = [];
+  const updates = new DeviceUpdates(
+    {
+      connection: {
+        query: async (text, values) => {
+          calls.push({ text, values });
+          return { rows: [{ ord: 0, allowed: false }] };
+        },
+      },
+      transaction: async () => ({}),
+    },
+    cacheOf(async () => null),
+    unusedConfirmations,
+    previewOptions(),
+  );
+  const writeScoped = {
+    ...session,
+    identity: {
+      ...session.identity,
+      scopeRevision: 3,
+      assetCoverage: [
+        { action: 'devices:read', coverage: 'all' },
+        { action: 'devices:bulk-actions', coverage: 'all' },
+        { action: 'devices:write', coverage: 'scoped' },
+      ],
+    },
+  };
+  await assert.rejects(
+    updates.editPreview(writeScoped, current, {
+      edits: [edit('d1', 'orgUnitPath', 'move', '/Schools/Jones', null)],
+    }),
+    (error) => {
+      assert.equal(error.getStatus(), 400);
+      assert.deepEqual(error.getResponse(), {
+        reason: 'destination-outside-scope',
+        orgUnitPath: '/Schools/Jones',
+      });
+      return true;
+    },
+  );
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].text.includes('cc.entity_read_scope'), false);
+});
+
+test('a missing write coverage refuses the first destination without a path query', async () => {
+  const calls = [];
+  const updates = new DeviceUpdates(
+    {
+      connection: {
+        query: async (text, values) => {
+          calls.push({ text, values });
+          return { rows: [] };
+        },
+      },
+      transaction: async () => ({}),
+    },
+    cacheOf(async () => selectionJson),
+    unusedConfirmations,
+    previewOptions(),
+  );
+  const withoutWrite = {
+    ...session,
+    identity: {
+      ...session.identity,
+      assetCoverage: [
+        { action: 'devices:read', coverage: 'all' },
+        { action: 'devices:bulk-actions', coverage: 'all' },
+      ],
+    },
+  };
+  await assert.rejects(
+    updates.preview(withoutWrite, current, {
+      ...key,
+      changes: [
+        { field: 'orgUnitPath', mode: 'move', value: '/Schools/Jones' },
+      ],
+    }),
+    (error) => {
+      assert.equal(error.getStatus(), 400);
+      assert.deepEqual(error.getResponse(), {
+        reason: 'destination-outside-scope',
+        orgUnitPath: '/Schools/Jones',
+      });
+      return true;
+    },
+  );
+  assert.equal(calls.length, 0);
+});
+
+test('the move rule compares the destination without a bulk scope', async () => {
+  const calls = [];
+  const seeded = memoryPreviewStore();
+  const updates = new DeviceUpdates(
+    {
+      connection: {
+        query: async (text) => {
+          if (text.includes('cc.entity_read_scope')) return { rows: [gateRow] };
+          calls.push(text);
+          if (text.includes('cc.open_device_preview'))
+            return {
+              rows: [
+                {
+                  result: {
+                    outcome: 'opened',
+                    displayId: 'PV-001',
+                    preparedAt: '2026-10-23T12:00:00.000Z',
+                    expiresAt: '2026-10-23T12:15:00.000Z',
+                  },
+                },
+              ],
+            };
+          if (text.includes('FROM cc.device_sync_state'))
+            return { rows: [device('d1', { outside_write_scope: true })] };
+          return { rows: [] };
+        },
+      },
+      transaction: async () => ({}),
+    },
+    cacheOf(async () => selectionJson),
+    unusedConfirmations,
+    previewOptions(seeded.previews),
+  );
+  const writeAll = {
+    ...session,
+    identity: {
+      ...session.identity,
+      assetCoverage: [
+        { action: 'devices:read', coverage: 'all' },
+        { action: 'devices:write', coverage: 'all' },
+      ],
+    },
+  };
+  const result = await updates.preview(writeAll, current, {
+    ...key,
+    changes: [{ field: 'orgUnitPath', mode: 'move', value: '/Schools/Jones' }],
+  });
+  assert.equal(result.eligible, 0);
+  assert.equal(result.excluded, 1);
+  assert.equal(
+    calls.some((text) => text.includes('FROM (VALUES')),
+    false,
+  );
+  assert.equal(
+    seeded.store.targets.get(`${result.previewId}/0`)[0].exclusionReason,
+    'outside-write-scope',
+  );
+});
+
+test('a scoped write coverage row makes a destination writable', async () => {
+  const calls = [];
+  const seeded = memoryPreviewStore();
+  const updates = new DeviceUpdates(
+    {
+      connection: {
+        query: async (text, values) => {
+          if (text.includes('cc.entity_read_scope')) return { rows: [gateRow] };
+          calls.push({ text, values });
+          if (text.includes('FROM (VALUES'))
+            return { rows: [{ ord: 0, allowed: true }] };
+          if (text.includes('cc.open_device_preview'))
+            return {
+              rows: [
+                {
+                  result: {
+                    outcome: 'opened',
+                    displayId: 'PV-001',
+                    preparedAt: '2026-10-23T12:00:00.000Z',
+                    expiresAt: '2026-10-23T12:15:00.000Z',
+                  },
+                },
+              ],
+            };
+          if (text.includes('FROM cc.device_sync_state'))
+            return { rows: [device('d1', { outside_write_scope: false })] };
+          return { rows: [] };
+        },
+      },
+      transaction: async () => ({}),
+    },
+    cacheOf(async () => selectionJson),
+    unusedConfirmations,
+    previewOptions(seeded.previews),
+  );
+  const writeScoped = {
+    ...session,
+    identity: {
+      ...session.identity,
+      assetCoverage: [
+        { action: 'devices:read', coverage: 'scoped' },
+        { action: 'devices:bulk-actions', coverage: 'scoped' },
+        { action: 'devices:write', coverage: 'scoped' },
+      ],
+    },
+  };
+  const result = await updates.preview(writeScoped, current, {
+    ...key,
+    changes: [{ field: 'orgUnitPath', mode: 'move', value: '/Schools/Smith' }],
+  });
+  assert.equal(result.eligible, 1);
+  const destination = calls.find((call) => call.text.includes('FROM (VALUES'));
+  assert.deepEqual(destination.values[0], '/Schools/Smith');
+  assert.ok(destination.values.includes('devices:write'));
+});
+
+test('stored preview reads answer 409 scope-changed after the scope revision moves', async () => {
+  const targets = previewTargets(
+    [device('d1')],
+    [{ field: 'annotatedLocation', mode: 'replace', value: 'Room 12' }],
+  );
+  const seeded = await seedPreview(targets, { scopeRevision: 2 });
+  const updates = new DeviceUpdates(
+    {
+      connection: { query: async () => ({ rows: [] }) },
+      transaction: async () => ({}),
+    },
+    cacheOf(async () => null),
+    unusedConfirmations,
+    previewOptions(seeded.previews),
+  );
+  const moved = {
+    ...session,
+    identity: { ...session.identity, scopeRevision: 3 },
+  };
+  for (const call of [
+    () => updates.previewById(moved, previewId),
+    () => updates.targets(moved, previewId),
+  ]) {
+    await assert.rejects(call(), (error) => {
+      assert.equal(error.getStatus(), 409);
+      assert.deepEqual(error.getResponse(), { reason: 'scope-changed' });
+      return true;
+    });
+  }
+});
+
+test('deviceWriteFunctionError maps scope-changed to 409', () => {
+  assert.throws(
+    () => deviceWriteFunctionError({ outcome: 'scope-changed' }),
+    (error) => {
+      assert.equal(error.getStatus(), 409);
+      assert.deepEqual(error.getResponse(), { reason: 'scope-changed' });
+      return true;
+    },
+  );
 });

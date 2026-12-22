@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { transformSync } from 'esbuild';
 import 'reflect-metadata';
 import { clearJobs } from './job-cleanup.mjs';
+import { clearAccessRows } from './access-cleanup.mjs';
 
 // The controller and its Nest services carry decorators, and Node's type-stripping loader refuses
 // decorator syntax. Transform only the TypeScript modules that use decorators. Every other module
@@ -110,6 +111,11 @@ const load = async () => {
       resolve(process.cwd(), 'api/src/app/users/user-preview-files.ts'),
     ).href
   );
+  const orgUnitTree = await import(
+    pathToFileURL(
+      resolve(process.cwd(), 'api/src/app/devices/device-org-unit-tree.ts'),
+    ).href
+  );
   return {
     DeviceUpdates: updates.DeviceUpdates,
     DeviceWriteConfirm: confirm.DeviceWriteConfirm,
@@ -127,6 +133,7 @@ const load = async () => {
     DevicesService: devices.DevicesService,
     AuthService: auth.AuthService,
     DatabaseService: database.DatabaseService,
+    readOrgUnitTreeScope: orgUnitTree.readOrgUnitTreeScope,
   };
 };
 
@@ -162,8 +169,15 @@ export async function qualifyDeviceUpdates({
     DevicesService,
     AuthService,
     DatabaseService,
+    readOrgUnitTreeScope,
   } = await load();
   const actor = randomUUID();
+  const accessIds = {
+    principals: [],
+    roles: [],
+    collections: [],
+    assignments: [],
+  };
   const key = { gridId: 'devices', tabId: 'b3' };
   const selectionKey = selectionStorageKey(deviceDescriptor, actor, key);
   const selections = new Map();
@@ -264,6 +278,11 @@ export async function qualifyDeviceUpdates({
       permissionVersion: 1,
       grants: grants(),
       preferences: {},
+      assetCoverage: grants().map((grant) => ({
+        action: grant.action,
+        coverage: 'all',
+      })),
+      scopeRevision: 1,
     },
     expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
     csrfToken: 'a'.repeat(64),
@@ -354,8 +373,148 @@ export async function qualifyDeviceUpdates({
     ...session,
     identity: { ...session.identity, id, permissionVersion: version, grants },
   });
+  const addScopedPrincipal = async (label, actions) => {
+    const id = await createPrincipal(label, actions);
+    accessIds.principals.push(id);
+    return id;
+  };
+  const addRole = async (name, actions) => {
+    const id = randomUUID();
+    await migrator.query(
+      'INSERT INTO cc.access_roles(role_id,name) VALUES($1,$2)',
+      [id, name],
+    );
+    accessIds.roles.push(id);
+    for (const action of actions)
+      await migrator.query(
+        'INSERT INTO cc.access_role_actions(role_id,action) VALUES($1,$2)',
+        [id, action],
+      );
+    return id;
+  };
+  const addCollection = async (name, entries) => {
+    const id = randomUUID();
+    await migrator.query(
+      'INSERT INTO cc.org_unit_collections(collection_id,customer_id,name) VALUES($1,$2,$3)',
+      [id, customer, name],
+    );
+    accessIds.collections.push(id);
+    for (const [unit, includeDescendants] of entries)
+      await migrator.query(
+        `INSERT INTO cc.org_unit_collection_entries(collection_id,org_unit_id,include_descendants,last_known_path)
+          VALUES($1,$2,$3,(SELECT org_unit_path FROM cc.org_units WHERE customer_id=$4 AND org_unit_id=$2))`,
+        [id, unit, includeDescendants, customer],
+      );
+    return id;
+  };
+  const addAssignment = async (principalId, roleId, collectionId) => {
+    const id = randomUUID();
+    await migrator.query(
+      'INSERT INTO cc.access_assignments(assignment_id,principal_id,role_id,collection_id) VALUES($1,$2,$3,$4)',
+      [id, principalId, roleId, collectionId],
+    );
+    accessIds.assignments.push(id);
+    return id;
+  };
+  const coverageOf = async (principalId) =>
+    (
+      await migrator.query(
+        `SELECT a.action, cc.asset_coverage(p.id,p.permission_version,a.action) AS coverage
+           FROM cc.application_principals p JOIN cc.asset_actions a ON true
+           WHERE p.id=$1 ORDER BY a.action`,
+        [principalId],
+      )
+    ).rows
+      .filter((row) => row.coverage === 'all' || row.coverage === 'scoped')
+      .map((row) => ({ action: row.action, coverage: row.coverage }));
+  const revisionOf = async (principalId) =>
+    (
+      await migrator.query(
+        'SELECT scope_revision,permission_version FROM cc.application_principals WHERE id=$1',
+        [principalId],
+      )
+    ).rows[0];
+  const liveSession = async (id, displayName) => {
+    const version = await revisionOf(id);
+    return {
+      ...session,
+      identity: {
+        ...session.identity,
+        id,
+        displayName,
+        permissionVersion: version.permission_version,
+        grants: [],
+        assetCoverage: await coverageOf(id),
+        scopeRevision: version.scope_revision,
+      },
+    };
+  };
+  const selectionFor = (id, additions) => {
+    const storageKey = selectionStorageKey(deviceDescriptor, id, key);
+    selections.set(storageKey, raw({ additions }));
+  };
+  let doubleDisplay = 0;
+  const previewDouble = () => ({
+    connection: {
+      query: async (text, values) => {
+        if (text.includes('cc.open_device_preview'))
+          return {
+            rows: [
+              {
+                result: {
+                  outcome: 'opened',
+                  displayId: `PV-${String(++doubleDisplay).padStart(3, '0')}`,
+                  preparedAt: new Date().toISOString(),
+                  expiresAt: new Date(
+                    Date.now() + 14 * 60 * 1000,
+                  ).toISOString(),
+                },
+              },
+            ],
+          };
+        return runtime.query(text, values);
+      },
+    },
+    transaction: async (run) =>
+      run({ query: (text, values) => runtime.query(text, values) }),
+  });
+  const insertScopedDevice = async (
+    id,
+    { path, tag, serial, status = 'ACTIVE', removed = null },
+  ) =>
+    migrator.query(
+      `INSERT INTO cc.devices(customer_id,device_id,serial_number,model,asset_tag,org_unit_path,
+         annotated_location,status,status_observed_at,last_entity_sync,removed_at)
+       VALUES($1,$2,$3,'S2B4 model',$4,$5,NULL,$6,clock_timestamp(),clock_timestamp(),$7)
+       ON CONFLICT(customer_id,device_id) DO UPDATE SET serial_number=EXCLUDED.serial_number,
+         asset_tag=EXCLUDED.asset_tag,org_unit_path=EXCLUDED.org_unit_path,status=EXCLUDED.status,
+         status_observed_at=EXCLUDED.status_observed_at,removed_at=EXCLUDED.removed_at,
+         last_entity_sync=clock_timestamp()`,
+      [
+        customer,
+        id,
+        serial ?? `SN-${id}`,
+        tag ?? `AT-${id}`,
+        path,
+        status,
+        removed,
+      ],
+    );
   const recordingStorage = () => ({ stored: [], storage: {} });
   const cleanup = async () => {
+    await migrator
+      .query(
+        "DELETE FROM cc.devices WHERE customer_id=$1 AND device_id LIKE 's2b4-%'",
+        [customer],
+      )
+      .catch(() => undefined);
+    await clearAccessRows(migrator, accessIds, { ignoreErrors: true });
+    await migrator
+      .query(
+        "DELETE FROM cc.org_units WHERE customer_id=$1 AND org_unit_id LIKE 's2b4-%'",
+        [customer],
+      )
+      .catch(() => undefined);
     await clearJobs(migrator, 'requested_by=$1', [actor]);
     await migrator.query(
       'DELETE FROM cc.application_grants WHERE principal_id=$1',
@@ -380,6 +539,27 @@ export async function qualifyDeviceUpdates({
       "DELETE FROM cc.devices WHERE customer_id=$1 AND device_id LIKE 'ib5-%'",
       [customer],
     );
+    await clearAccessRows(migrator, accessIds, { ignoreErrors: true });
+    await migrator.query(
+      "DELETE FROM cc.devices WHERE customer_id=$1 AND device_id LIKE 's2b4-%'",
+      [customer],
+    );
+    await migrator.query(
+      "DELETE FROM cc.org_units WHERE customer_id=$1 AND org_unit_id LIKE 's2b4-%'",
+      [customer],
+    );
+    for (const id of accessIds.principals.splice(0)) {
+      await migrator
+        .query('DELETE FROM cc.application_grants WHERE principal_id=$1', [id])
+        .catch(() => undefined);
+      await migrator
+        .query(
+          `DELETE FROM cc.application_principals p WHERE p.id=$1 AND NOT EXISTS (
+             SELECT 1 FROM cc.security_events e WHERE e.actor_id=p.id OR e.target_id=p.id)`,
+          [id],
+        )
+        .catch(() => undefined);
+    }
   };
   try {
     await migrator.query('UPDATE cc.google_connection SET active=true');
@@ -2193,6 +2373,466 @@ export async function qualifyDeviceUpdates({
             ['ib5-f', null],
           ],
           'ib5-f holds no IB5-SHARED tag after this save.',
+        );
+      },
+    );
+
+    // OU access S2-B4: scoped reads, the M2 count, the write test, duplicate tags, the move
+    // rule, stored-preview scope changes, and the picker scope read.
+    await migrator.query(
+      `INSERT INTO cc.org_units(customer_id,org_unit_id,org_unit_path,parent_org_unit_id,name)
+       VALUES
+         ($1,'s2b4-root','/',NULL,'District'),
+         ($1,'s2b4-schools','/Schools','s2b4-root','Schools'),
+         ($1,'s2b4-smith','/Schools/Smith','s2b4-schools','Smith'),
+         ($1,'s2b4-smith-students','/Schools/Smith/Students','s2b4-smith','Smith Students'),
+         ($1,'s2b4-smith-staff','/Schools/Smith/Staff','s2b4-smith','Smith Staff'),
+         ($1,'s2b4-jones','/Schools/Jones','s2b4-schools','Jones'),
+         ($1,'s2b4-jones-students','/Schools/Jones/Students','s2b4-jones','Jones Students')
+       ON CONFLICT(customer_id,org_unit_id) DO UPDATE SET
+         org_unit_path=EXCLUDED.org_unit_path,parent_org_unit_id=EXCLUDED.parent_org_unit_id,
+         name=EXCLUDED.name`,
+      [customer],
+    );
+    await insertScopedDevice('s2b4-smith-1', {
+      path: '/Schools/Smith/Students',
+      tag: 'S2B4-IN',
+      serial: 'SN-s2b4-smith-1',
+    });
+    await insertScopedDevice('s2b4-smith-removed', {
+      path: '/Schools/Smith/Staff',
+      tag: 'S2B4-REMOVED',
+      serial: 'SN-s2b4-smith-removed',
+      removed: new Date(),
+    });
+    await insertScopedDevice('s2b4-smith-dup', {
+      path: '/Schools/Smith/Staff',
+      tag: 'S2B4-DUP-INSIDE',
+      serial: 'SN-s2b4-dup-inside',
+    });
+    await insertScopedDevice('s2b4-jones-1', {
+      path: '/Schools/Jones/Students',
+      tag: 'S2B4-JONES',
+      serial: 'SN-s2b4-jones-secret',
+    });
+    await insertScopedDevice('s2b4-jones-dup', {
+      path: '/Schools/Jones/Students',
+      tag: 'S2B4-DUP-OUTSIDE',
+      serial: 'SN-s2b4-dup-outside-secret',
+    });
+    // The writerSmith person has district write grants and a Smith Device Read assignment.
+    const writerSmith = await addScopedPrincipal('writer-smith', [
+      'devices:bulk-actions',
+      'devices:write',
+    ]);
+    const readRole = await addRole('S2B4 Read Role', ['devices:read']);
+    const smithCollection = await addCollection('S2B4 Smith', [
+      ['s2b4-smith', true],
+    ]);
+    await addAssignment(writerSmith, readRole, smithCollection);
+    await migrator.query('SELECT cc.recompute_access_scope($1::uuid[])', [
+      [writerSmith],
+    ]);
+    const writerSmithSession = await liveSession(writerSmith, 'Writer Smith');
+    assert.equal(
+      writerSmithSession.identity.assetCoverage.find(
+        (one) => one.action === 'devices:read',
+      )?.coverage,
+      'scoped',
+    );
+    assert.equal(
+      writerSmithSession.identity.assetCoverage.find(
+        (one) => one.action === 'devices:bulk-actions',
+      )?.coverage,
+      'all',
+    );
+
+    await check(
+      'S2B4 M2 the selection count hides the Jones device and equals a deleted ID answer',
+      async () => {
+        selectionFor(writerSmith, ['s2b4-smith-1', 's2b4-jones-1']);
+        const preview = await updates.preview(writerSmithSession, current, {
+          ...key,
+          changes: [
+            { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
+          ],
+        });
+        assert.equal(preview.selected, 2);
+        assert.equal(preview.eligible, 1);
+        assert.equal(preview.excluded, 1);
+        const responseText = JSON.stringify(preview);
+        for (const forbidden of [
+          's2b4-jones-1',
+          'SN-s2b4-jones-secret',
+          '/Schools/Jones',
+          's2b4-deleted',
+        ])
+          assert.equal(responseText.includes(forbidden), false, forbidden);
+        const summary = await previews.summary(preview.previewId);
+        assert.equal(summary?.selected, 2);
+        assert.equal(summary?.excluded, 1);
+        const targetText = JSON.stringify(await targetFile(preview.previewId));
+        for (const forbidden of [
+          's2b4-jones-1',
+          'SN-s2b4-jones-secret',
+          '/Schools/Jones',
+          's2b4-deleted',
+        ])
+          assert.equal(targetText.includes(forbidden), false, forbidden);
+        selectionFor(writerSmith, ['s2b4-smith-1', 's2b4-deleted']);
+        const deleted = await updates.preview(writerSmithSession, current, {
+          ...key,
+          changes: [
+            { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
+          ],
+        });
+        assert.equal(deleted.selected, 2);
+        assert.equal(deleted.eligible, 1);
+        assert.equal(deleted.excluded, 1);
+        assert.deepEqual(
+          [
+            preview.selected,
+            preview.eligible,
+            preview.excluded,
+            preview.conflicts,
+          ],
+          [
+            deleted.selected,
+            deleted.eligible,
+            deleted.excluded,
+            deleted.conflicts,
+          ],
+        );
+        assert.equal(JSON.stringify(deleted).includes('s2b4-deleted'), false);
+      },
+    );
+
+    await check(
+      'S2B4 M2 the edit list count hides the Jones device and equals a deleted ID answer',
+      async () => {
+        const edit = (deviceId) => ({
+          deviceId,
+          field: 'notes',
+          mode: 'replace',
+          value: 'S2B4 note',
+          baselineValue: null,
+        });
+        const outside = await updates.editPreview(writerSmithSession, current, {
+          edits: [edit('s2b4-smith-1'), edit('s2b4-jones-1')],
+        });
+        assert.equal(outside.selected, 2);
+        assert.equal(outside.eligible, 1);
+        assert.equal(outside.excluded, 1);
+        const deleted = await updates.editPreview(writerSmithSession, current, {
+          edits: [edit('s2b4-smith-1'), edit('s2b4-deleted')],
+        });
+        assert.equal(deleted.selected, 2);
+        assert.equal(deleted.eligible, 1);
+        assert.equal(deleted.excluded, 1);
+        for (const preview of [outside, deleted]) {
+          const text =
+            JSON.stringify(preview) +
+            JSON.stringify(await targetFile(preview.previewId));
+          for (const forbidden of [
+            's2b4-jones-1',
+            'SN-s2b4-jones-secret',
+            '/Schools/Jones',
+            's2b4-deleted',
+          ])
+            assert.equal(text.includes(forbidden), false, forbidden);
+        }
+      },
+    );
+
+    await check(
+      'S2B4 duplicate asset tag: inside, outside, and in both places',
+      async () => {
+        const previewWith = async (tag) => {
+          const preview = await updates.editPreview(
+            writerSmithSession,
+            current,
+            {
+              edits: [
+                {
+                  deviceId: 's2b4-smith-1',
+                  field: 'annotatedAssetId',
+                  mode: 'replace',
+                  value: tag,
+                  baselineValue: 'S2B4-IN',
+                },
+              ],
+            },
+          );
+          const page = await updates.targets(
+            writerSmithSession,
+            preview.previewId,
+            undefined,
+            undefined,
+            100,
+          );
+          return page.targets[0];
+        };
+        const inside = await previewWith('S2B4-DUP-INSIDE');
+        assert.equal(inside.duplicateSerialNumber, 'SN-s2b4-dup-inside');
+        assert.equal(inside.duplicateOutsideAccess, false);
+        const outside = await previewWith('S2B4-DUP-OUTSIDE');
+        assert.equal(outside.duplicateSerialNumber, null);
+        assert.equal(outside.duplicateOutsideAccess, true);
+        await migrator.query(
+          `UPDATE cc.devices SET asset_tag='S2B4-DUP-BOTH' WHERE customer_id=$1 AND device_id IN
+            ('s2b4-smith-dup','s2b4-jones-dup')`,
+          [customer],
+        );
+        try {
+          const both = await previewWith('S2B4-DUP-BOTH');
+          assert.equal(both.duplicateSerialNumber, 'SN-s2b4-dup-inside');
+          assert.equal(both.duplicateOutsideAccess, false);
+          assert.equal(
+            JSON.stringify(both).includes('s2b4-dup-outside-secret'),
+            false,
+          );
+        } finally {
+          await migrator.query(
+            `UPDATE cc.devices SET asset_tag=CASE device_id WHEN 's2b4-smith-dup' THEN 'S2B4-DUP-INSIDE'
+              ELSE 'S2B4-DUP-OUTSIDE' END WHERE customer_id=$1 AND device_id IN
+              ('s2b4-smith-dup','s2b4-jones-dup')`,
+            [customer],
+          );
+        }
+      },
+    );
+
+    await check(
+      'S2B4 stored update preview reads answer 409 scope-changed with no row in the answer',
+      async () => {
+        selectionFor(writerSmith, ['s2b4-smith-1']);
+        const preview = await updates.preview(writerSmithSession, current, {
+          ...key,
+          changes: [
+            { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
+          ],
+        });
+        const bumped = (
+          await migrator.query(
+            'UPDATE cc.application_principals SET scope_revision=scope_revision+1 WHERE id=$1 RETURNING scope_revision',
+            [writerSmith],
+          )
+        ).rows[0].scope_revision;
+        try {
+          const moved = {
+            ...writerSmithSession,
+            identity: { ...writerSmithSession.identity, scopeRevision: bumped },
+          };
+          for (const call of [
+            () => updates.previewById(moved, preview.previewId),
+            () =>
+              updates.targets(
+                moved,
+                preview.previewId,
+                undefined,
+                undefined,
+                100,
+              ),
+          ]) {
+            const error = await rejects(call(), 'scope-changed', 409);
+            assert.deepEqual(error.getResponse(), { reason: 'scope-changed' });
+            const text = JSON.stringify(error.getResponse());
+            assert.equal(text.includes('s2b4-smith-1'), false);
+          }
+        } finally {
+          await migrator.query(
+            'UPDATE cc.application_principals SET scope_revision=$2 WHERE id=$1',
+            [writerSmith, writerSmithSession.identity.scopeRevision],
+          );
+        }
+      },
+    );
+
+    // The split scoped writer has no grant. It reads Smith and bulk-acts on Smith, but holds
+    // Device Write over Jones only. The database double answers only cc.open_device_preview.
+    const splitWriter = await addScopedPrincipal('split-writer', []);
+    const readBulkRole = await addRole('S2B4 Read Bulk', [
+      'devices:read',
+      'devices:bulk-actions',
+    ]);
+    const writeRole = await addRole('S2B4 Write Role', [
+      'devices:write',
+      'devices:commands',
+      'devices:status',
+      'devices:wipe',
+      'devices:deprovision',
+    ]);
+    const jonesCollection = await addCollection('S2B4 Jones', [
+      ['s2b4-jones', true],
+    ]);
+    await addAssignment(splitWriter, readBulkRole, smithCollection);
+    await addAssignment(splitWriter, writeRole, jonesCollection);
+    await migrator.query('SELECT cc.recompute_access_scope($1::uuid[])', [
+      [splitWriter],
+    ]);
+    const splitSession = await liveSession(splitWriter, 'Split Writer');
+    const doubledUpdates = new DeviceUpdates(
+      previewDouble(),
+      cache,
+      confirmationsFor(database),
+      { previews, jobStart: jobStartFor(database) },
+    );
+
+    await check(
+      'S2B4 write test excludes a row when bulk and write scopes differ, also when removed',
+      async () => {
+        selectionFor(splitWriter, ['s2b4-smith-1', 's2b4-smith-removed']);
+        const preview = await doubledUpdates.preview(splitSession, current, {
+          ...key,
+          changes: [
+            { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
+          ],
+        });
+        assert.equal(preview.selected, 2);
+        assert.equal(preview.eligible, 0);
+        assert.equal(preview.excluded, 2);
+        const page = await doubledUpdates.targets(
+          splitSession,
+          preview.previewId,
+          undefined,
+          undefined,
+          100,
+        );
+        assert.deepEqual(
+          page.targets.map((target) => [
+            target.deviceId,
+            target.exclusionReason,
+          ]),
+          [
+            ['s2b4-smith-1', 'outside-write-scope'],
+            ['s2b4-smith-removed', 'outside-write-scope'],
+          ],
+        );
+      },
+    );
+
+    await check(
+      'S2B4 destination outside the write scope answers 400 in both previews with no folder',
+      async () => {
+        selectionFor(splitWriter, ['s2b4-smith-1']);
+        const before = await previewFolders();
+        const selectionError = await rejects(
+          doubledUpdates.preview(splitSession, current, {
+            ...key,
+            changes: [
+              {
+                field: 'orgUnitPath',
+                mode: 'move',
+                value: '/Schools/Smith/Staff',
+              },
+            ],
+          }),
+          'destination-outside-scope',
+          400,
+        );
+        assert.deepEqual(selectionError.getResponse(), {
+          reason: 'destination-outside-scope',
+          orgUnitPath: '/Schools/Smith/Staff',
+        });
+        assert.deepEqual(await previewFolders(), before);
+        const editError = await rejects(
+          doubledUpdates.editPreview(splitSession, current, {
+            edits: [
+              {
+                deviceId: 's2b4-smith-1',
+                field: 'orgUnitPath',
+                mode: 'move',
+                value: '/Schools/Smith/Students',
+                baselineValue: '/Schools/Smith/Students',
+              },
+            ],
+          }),
+          'destination-outside-scope',
+          400,
+        );
+        assert.deepEqual(editError.getResponse(), {
+          reason: 'destination-outside-scope',
+          orgUnitPath: '/Schools/Smith/Students',
+        });
+        assert.deepEqual(await previewFolders(), before);
+        // A destination in the write scope needs no bulk scope.
+        const allowed = await doubledUpdates.preview(splitSession, current, {
+          ...key,
+          changes: [
+            {
+              field: 'orgUnitPath',
+              mode: 'move',
+              value: '/Schools/Jones/Students',
+            },
+          ],
+        });
+        assert.equal(allowed.selected, 1);
+      },
+    );
+
+    await check(
+      'S2B4 the picker scope read filters Smith for devices:read and tests devices:write',
+      async () => {
+        const paths = [
+          '/',
+          '/Schools',
+          '/Schools/Smith',
+          '/Schools/Smith/Students',
+          '/Schools/Jones',
+          '/Schools/Jones/Students',
+        ];
+        // writerSmith reads Smith only; its district write grants make every unit writable.
+        const reader = await readOrgUnitTreeScope(
+          runtime,
+          writerSmithSession,
+          paths,
+        );
+        assert.deepEqual(reader.get('/Schools/Smith/Students'), {
+          readable: true,
+          writable: true,
+        });
+        assert.deepEqual(reader.get('/Schools/Jones/Students'), {
+          readable: false,
+          writable: true,
+        });
+        assert.deepEqual(reader.get('/'), { readable: false, writable: true });
+        // splitWriter writes Jones only; devices:write includes read, so it reads both.
+        const scoped = await readOrgUnitTreeScope(runtime, splitSession, paths);
+        assert.deepEqual(scoped.get('/Schools/Smith'), {
+          readable: true,
+          writable: false,
+        });
+        assert.deepEqual(scoped.get('/Schools/Jones'), {
+          readable: true,
+          writable: true,
+        });
+        assert.deepEqual(scoped.get('/Schools/Jones/Students'), {
+          readable: true,
+          writable: true,
+        });
+        assert.deepEqual(scoped.get('/Schools'), {
+          readable: false,
+          writable: false,
+        });
+      },
+    );
+
+    await check(
+      'S2B4 the closed gate still refuses the scoped writer without a double',
+      async () => {
+        selectionFor(splitWriter, ['s2b4-smith-1']);
+        const error = await rejects(
+          updates.preview(splitSession, current, {
+            ...key,
+            changes: [
+              { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
+            ],
+          }),
+        );
+        assert.equal(error.getStatus(), 403);
+        assert.equal(
+          JSON.stringify(error.getResponse()).includes('s2b4-smith-1'),
+          false,
         );
       },
     );

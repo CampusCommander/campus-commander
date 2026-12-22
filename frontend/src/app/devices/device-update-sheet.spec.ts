@@ -114,6 +114,7 @@ const deviceTargets: DeviceUpdateTarget[] = [
     baselineValue: 'HS-0401',
     approvedValue: 'HS-0402',
     duplicateSerialNumber: null,
+    duplicateOutsideAccess: false,
     disposition: 'eligible',
     exclusionReason: null,
   },
@@ -130,18 +131,21 @@ const orgUnitTree = {
       name: 'example.org',
       orgUnitPath: '/',
       parentOrgUnitId: null,
+      writable: true,
     },
     {
       orgUnitId: 'ou-chrome',
       name: 'Chrome Devices',
       orgUnitPath: '/Chrome Devices',
       parentOrgUnitId: 'ou-root',
+      writable: true,
     },
     {
       orgUnitId: 'ou-cart',
       name: 'Cart Devices',
       orgUnitPath: '/Chrome Devices/Cart Devices',
       parentOrgUnitId: 'ou-chrome',
+      writable: true,
     },
   ],
   observedAt: '2026-10-21T12:00:00.000Z',
@@ -173,6 +177,7 @@ const targets = [
     baselineValue: 'Science wing',
     approvedValue: 'North lab',
     duplicateSerialNumber: null,
+    duplicateOutsideAccess: false,
     disposition: 'eligible' as const,
     exclusionReason: null,
   },
@@ -184,6 +189,7 @@ const targets = [
     baselineValue: null,
     approvedValue: 'North lab',
     duplicateSerialNumber: null,
+    duplicateOutsideAccess: false,
     disposition: 'eligible' as const,
     exclusionReason: null,
   },
@@ -195,6 +201,7 @@ const targets = [
     baselineValue: 'Science wing',
     approvedValue: null,
     duplicateSerialNumber: null,
+    duplicateOutsideAccess: false,
     disposition: 'excluded' as const,
     exclusionReason: 'removed',
   },
@@ -227,6 +234,7 @@ function targetRows(
     baselineValue: observedValue,
     approvedValue: disposition === 'excluded' ? null : approvedValue,
     duplicateSerialNumber: null,
+    duplicateOutsideAccess: false,
     disposition,
     exclusionReason: disposition === 'excluded' ? 'removed' : null,
   }));
@@ -2025,6 +2033,7 @@ const moveTargets: DeviceUpdateTarget[] = [
     baselineValue: moveSource,
     approvedValue: '/Chrome Devices/Cart Devices',
     duplicateSerialNumber: null,
+    duplicateOutsideAccess: false,
     disposition: 'eligible' as const,
     exclusionReason: null,
   })),
@@ -2036,6 +2045,7 @@ const moveTargets: DeviceUpdateTarget[] = [
     baselineValue: null,
     approvedValue: null,
     duplicateSerialNumber: null,
+    duplicateOutsideAccess: false,
     disposition: 'excluded' as const,
     exclusionReason: 'removed',
   },
@@ -2827,6 +2837,7 @@ const editTarget = (
   baselineValue: observedValue,
   approvedValue,
   duplicateSerialNumber: null,
+  duplicateOutsideAccess: false,
   disposition,
   exclusionReason: disposition === 'excluded' ? 'removed' : null,
 });
@@ -3315,6 +3326,7 @@ it('names the duplicate Asset tag on a one-change receipt (B3)', async () => {
   const target = {
     ...editTarget('d1', 'C0A1-0001', 'notes', 'eligible', 'Hinge repaired'),
     duplicateSerialNumber: 'OTHER-SERIAL-1',
+    duplicateOutsideAccess: false,
   };
   const ui = await setup({
     source: 'grid',
@@ -3338,6 +3350,7 @@ it('names the duplicate Asset tag at Review and on the receipt (B3)', async () =
   const duplicate = {
     ...editTarget('d1', 'C0A1-0001', 'notes', 'eligible', 'Hinge repaired'),
     duplicateSerialNumber: 'OTHER-SERIAL-2',
+    duplicateOutsideAccess: false,
   };
   const ui = await setup({
     source: 'grid',
