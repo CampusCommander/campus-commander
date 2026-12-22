@@ -916,7 +916,12 @@ test('a person without the import permissions receives 403 before any credential
   ]);
 });
 
-test('a scoped person with every asset action and no grant gets 403 from the session before any credential read', async () => {
+test('a scoped person with every asset action and no grant gets 403 from the session before any credential read', async (t) => {
+  t.mock.method(JWT.prototype, 'getAccessToken', async () => {
+    throw new Error(
+      'The route must not exchange without the import permission.',
+    );
+  });
   const db = driveDatabase();
   arrange({ db, grants: [] });
   currentSession = {
@@ -938,7 +943,12 @@ test('a scoped person with every asset action and no grant gets 403 from the ses
   ]);
 });
 
-test('a scoped person with every asset action and no grant gets 403 from the tab list before any credential read', async () => {
+test('a scoped person with every asset action and no grant gets 403 from the tab list before any credential read', async (t) => {
+  t.mock.method(JWT.prototype, 'getAccessToken', async () => {
+    throw new Error(
+      'The route must not exchange without the import permission.',
+    );
+  });
   const db = driveDatabase();
   arrange({ db, grants: [] });
   currentSession = {
