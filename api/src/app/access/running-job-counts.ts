@@ -414,6 +414,55 @@ class DeadlineReached extends Error {
   }
 }
 
+const DEADLINE_SIGNAL = Symbol('running-job-count-deadline');
+
+/**
+ * One deadline for the whole count. The clock checks honor the injected test clock, and the
+ * timer bounds every awaited dependency, so a held promise cannot keep the save waiting past it.
+ */
+class CountDeadline {
+  private readonly signal: Promise<typeof DEADLINE_SIGNAL>;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private fired = false;
+
+  constructor(
+    private readonly now: () => number,
+    private readonly at: number,
+  ) {
+    const remaining = Math.max(0, at - now());
+    this.signal = new Promise<typeof DEADLINE_SIGNAL>((resolve) => {
+      this.timer = setTimeout(() => {
+        this.fired = true;
+        resolve(DEADLINE_SIGNAL);
+      }, remaining);
+    });
+  }
+
+  get passed(): boolean {
+    return this.fired || this.now() >= this.at;
+  }
+
+  check(): void {
+    if (this.passed) throw new DeadlineReached();
+  }
+
+  /** Await one dependency until the deadline, then stop the count with DeadlineReached. */
+  async wait<T>(operation: Promise<T>): Promise<T> {
+    this.check();
+    const settled = await Promise.race([
+      operation.then((value) => ({ value })),
+      this.signal.then(() => undefined),
+    ]);
+    this.check();
+    return (settled as { readonly value: T }).value;
+  }
+
+  close(): void {
+    if (this.timer !== undefined) clearTimeout(this.timer);
+    this.timer = undefined;
+  }
+}
+
 export interface RunningJobCountsOptions {
   /** The test clock. The production clock is `Date.now`. */
   readonly now?: () => number;
@@ -451,70 +500,83 @@ export class RunningJobCounts {
     roleId: string,
     correlationId: string,
   ): Promise<RunningJobCount[]> {
-    const deadline = this.now() + RUNNING_JOB_TIME_LIMIT_MS;
-    let rows: Record<string, unknown>[];
+    const deadline = new CountDeadline(
+      this.now,
+      this.now() + RUNNING_JOB_TIME_LIMIT_MS,
+    );
     try {
-      const answer = await this.query(LIST_SQL, [
-        roleId,
-        [...RUNNING_JOB_TYPES],
-      ]);
-      rows = answer.rows ?? [];
-    } catch (error) {
-      this.warn(
-        'The running job list could not be read.',
-        error,
-        correlationId,
-      );
-      return [];
-    }
-    if (this.now() >= deadline) return [];
-    let jobs: RunningJobRow[];
-    try {
-      jobs = listRowSchema
-        .array()
-        .parse(rows)
-        .map((row) => ({
-          jobId: row.job_id,
-          displayId: row.display_id,
-          customerId: row.customer_id,
-          type: row.type,
-          executionId: row.execution_id,
-          endedBatches: new Set(
-            (row.ended_batches ?? []).map((batch) => Number(batch)),
-          ),
-        }));
-    } catch (error) {
-      this.warn(
-        'The running job list could not be read.',
-        error,
-        correlationId,
-      );
-      return [];
-    }
-    const counts: RunningJobCount[] = [];
-    for (const job of jobs) {
-      if (counts.length >= RUNNING_JOB_ENTRY_LIMIT) break;
-      if (this.now() >= deadline) break;
+      let rows: Record<string, unknown>[];
       try {
-        const skippedCount = await this.countJob(job, deadline);
-        if (skippedCount > 0) {
-          if (this.now() >= deadline) break;
-          counts.push({
-            displayId: job.displayId,
-            entity: ENTITIES[job.type],
-            skippedCount,
-          });
-        }
+        const answer = await deadline.wait(
+          this.query(LIST_SQL, [roleId, [...RUNNING_JOB_TYPES]]),
+        );
+        rows = answer.rows ?? [];
       } catch (error) {
-        if (error instanceof DeadlineReached) break;
+        if (error instanceof DeadlineReached) this.warnTimeout(correlationId);
+        else
+          this.warn(
+            'The running job list could not be read.',
+            error,
+            correlationId,
+          );
+        return [];
+      }
+      let jobs: RunningJobRow[];
+      try {
+        jobs = listRowSchema
+          .array()
+          .parse(rows)
+          .map((row) => ({
+            jobId: row.job_id,
+            displayId: row.display_id,
+            customerId: row.customer_id,
+            type: row.type,
+            executionId: row.execution_id,
+            endedBatches: new Set(
+              (row.ended_batches ?? []).map((batch) => Number(batch)),
+            ),
+          }));
+      } catch (error) {
         this.warn(
-          'The running job count could not be read.',
+          'The running job list could not be read.',
           error,
           correlationId,
         );
+        return [];
       }
+      const counts: RunningJobCount[] = [];
+      for (const job of jobs) {
+        if (counts.length >= RUNNING_JOB_ENTRY_LIMIT) break;
+        if (deadline.passed) {
+          this.warnTimeout(correlationId);
+          break;
+        }
+        try {
+          const skippedCount = await this.countJob(job, deadline);
+          if (skippedCount > 0) {
+            deadline.check();
+            counts.push({
+              displayId: job.displayId,
+              entity: ENTITIES[job.type],
+              skippedCount,
+            });
+          }
+        } catch (error) {
+          if (error instanceof DeadlineReached) {
+            this.warnTimeout(correlationId);
+            break;
+          }
+          this.warn(
+            'The running job count could not be read.',
+            error,
+            correlationId,
+          );
+        }
+      }
+      return counts;
+    } finally {
+      deadline.close();
     }
-    return counts;
   }
 
   private async store(): Promise<JobFileStore> {
@@ -536,15 +598,15 @@ export class RunningJobCounts {
     store: JobFileStore,
     path: string,
     maxBytes: number,
-    check: () => void,
+    deadline: CountDeadline,
   ): Promise<unknown | undefined> {
-    check();
-    const exists = await store.exists(path);
-    check();
+    deadline.check();
+    const exists = await deadline.wait(store.exists(path));
+    deadline.check();
     if (!exists) return undefined;
     try {
-      const value = await store.readJson(path, maxBytes);
-      check();
+      const value = await deadline.wait(store.readJson(path, maxBytes));
+      deadline.check();
       return value;
     } catch (error) {
       if (error instanceof JobFileNotFoundError) return undefined;
@@ -555,19 +617,16 @@ export class RunningJobCounts {
   /** The unfinished items of one job, screened in chunks of at most 1,000 items. */
   private async countJob(
     job: RunningJobRow,
-    deadline: number,
+    deadline: CountDeadline,
   ): Promise<number> {
-    const check = () => {
-      if (this.now() >= deadline) throw new DeadlineReached();
-    };
-    check();
-    const store = await this.store();
-    check();
+    deadline.check();
+    const store = await deadline.wait(this.store());
+    deadline.check();
     const document = await this.readJson(
       store,
       jobConfigPath(job.jobId),
       maximumJobConfigBytes,
-      check,
+      deadline,
     );
     if (document === undefined)
       throw new Error('The job config file is missing.');
@@ -584,7 +643,7 @@ export class RunningJobCounts {
       batchIndex * config.data.batchSize < items.length;
       batchIndex += 1
     ) {
-      check();
+      deadline.check();
       const batchItems = items.slice(
         batchIndex * config.data.batchSize,
         (batchIndex + 1) * config.data.batchSize,
@@ -597,7 +656,7 @@ export class RunningJobCounts {
         store,
         batchResultsPath(job.jobId, job.executionId, dataStep, batchIndex),
         maximumResultsFileBytes,
-        check,
+        deadline,
       );
       if (finalFile !== undefined) resultIdsOf(finalFile, endedIds);
       // An export batch holds one round. Another type splits the batch by the round size.
@@ -607,7 +666,7 @@ export class RunningJobCounts {
           : Math.ceil(batchItems.length / roundSize);
       // A round in flight has no round file, so its items still count.
       for (let round = 1; round <= roundCount; round += 1) {
-        check();
+        deadline.check();
         const roundFile = await this.readJson(
           store,
           batchResultsRoundPath(
@@ -618,7 +677,7 @@ export class RunningJobCounts {
             round,
           ),
           maximumResultsFileBytes,
-          check,
+          deadline,
         );
         if (roundFile !== undefined) resultIdsOf(roundFile, endedIds);
       }
@@ -646,17 +705,28 @@ export class RunningJobCounts {
       start < screenItems.length;
       start += RUNNING_JOB_SCREEN_CHUNK
     ) {
-      check();
+      deadline.check();
       const chunk = screenItems.slice(start, start + RUNNING_JOB_SCREEN_CHUNK);
-      const answer = await this.query(
-        'SELECT item_id,outside FROM cc.screen_job_batch_scope($1,$2,$3::jsonb)',
-        [job.customerId, job.executionId, JSON.stringify(chunk)],
+      const answer = await deadline.wait(
+        this.query(
+          'SELECT item_id,outside FROM cc.screen_job_batch_scope($1,$2,$3::jsonb)',
+          [job.customerId, job.executionId, JSON.stringify(chunk)],
+        ),
       );
-      check();
+      deadline.check();
       skippedCount += outsideCountOf(chunk, answer.rows ?? []);
     }
-    check();
+    deadline.check();
     return skippedCount;
+  }
+
+  /** Log one swallowed timeout with its correlation ID and no job value. */
+  private warnTimeout(correlationId: string): void {
+    this.warn(
+      'The running job count deadline passed.',
+      new DeadlineReached(),
+      correlationId,
+    );
   }
 
   /**
