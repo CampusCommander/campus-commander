@@ -1278,18 +1278,28 @@ export class DeviceUpdateSheet {
     }
   }
 
+  /**
+   * A destination outside the person's access keeps the draft on Edit. The save error names
+   * the destination, and the picker reads the tree again so the new limits show at once
+   * (S2-F1, text 3).
+   */
+  private showDestinationOutsideScope(orgUnitPath: string | null): void {
+    this.problem.set(null);
+    this.problemDetail.set('');
+    this.status.set('ready');
+    this.step.set('edit');
+    const destination = this.draftValue('orgUnitPath') || orgUnitPath;
+    this.saveError.set(destinationOutsideScopeText(destination || null));
+    void this.orgUnitTree.load();
+  }
+
   /** Keep the draft page's own inline answers for a failed preview request. */
   private showPrepareProblem(
     answer: FlowProblemKind,
     orgUnitPath: string | null = null,
   ): void {
     if (answer === 'destination-outside-scope') {
-      // The draft keeps its destination. The picker reads the tree again, so the new
-      // access limits show at once (S2-F1, text 3).
-      this.step.set('edit');
-      const destination = this.draftValue('orgUnitPath') || orgUnitPath;
-      this.saveError.set(destinationOutsideScopeText(destination || null));
-      void this.orgUnitTree.load();
+      this.showDestinationOutsideScope(orgUnitPath);
       return;
     }
     if (answer === 'selection-expired') {
@@ -1796,10 +1806,16 @@ export class DeviceUpdateSheet {
           this.showProblem('confirm-receipt-unavailable');
           return;
         case 'problem':
+          if (preparation.answer === 'destination-outside-scope') {
+            // The destination remains in the draft; Edit names it and keeps the draft.
+            this.showDestinationOutsideScope(preparation.orgUnitPath ?? null);
+            return;
+          }
           this.showProblem(
             preparation.answer,
             preparation.expiresAt,
             this.preview()?.displayId,
+            preparation.orgUnitPath ?? null,
           );
           if (preparation.answer === 'offline')
             this.problemDetail.set(
@@ -1843,10 +1859,16 @@ export class DeviceUpdateSheet {
         this.showProblem('confirm-receipt-unavailable');
         return;
       case 'problem':
+        if (preparation.answer === 'destination-outside-scope') {
+          // The destination remains in the draft; Edit names it and keeps the draft.
+          this.showDestinationOutsideScope(preparation.orgUnitPath ?? null);
+          return;
+        }
         this.showProblem(
           preparation.answer,
           preparation.expiresAt,
           this.preview()?.displayId,
+          preparation.orgUnitPath ?? null,
         );
         if (preparation.answer === 'offline')
           this.problemDetail.set(
