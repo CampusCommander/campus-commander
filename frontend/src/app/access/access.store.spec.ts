@@ -586,6 +586,52 @@ it('drops every held answer when the permission version changes', async () => {
   await vi.waitFor(() => expect(store.roles()?.items).toHaveLength(1));
 });
 
+it('sends the role and the running jobs of each role write', async () => {
+  const record = {
+    roleId: uuid(1),
+    name: 'Building Technician',
+    builtin: null,
+    revision: 4,
+    permissions: ['devices:read'],
+  };
+  const runningJobs = [
+    { displayId: 'UPD-041', entity: 'device', skippedCount: 48 },
+    { displayId: 'UAT-012', entity: 'user', skippedCount: 1 },
+  ];
+  const request = vi.fn(async () =>
+    Response.json({
+      receiptId: uuid(30),
+      correlationId: uuid(31),
+      role: record,
+      affectedPrincipals: 1,
+      runningJobs,
+    }),
+  );
+  const { store } = setup(request);
+  expect(
+    await store.createRole({
+      name: 'Building Technician',
+      permissions: ['devices:read'],
+    }),
+  ).toEqual({ ok: true, value: { role: record, runningJobs } });
+  expect(
+    await store.saveRole(uuid(1), {
+      expectedRevision: 3,
+      name: 'Building Technician',
+      permissions: ['devices:read'],
+    }),
+  ).toEqual({ ok: true, value: { role: record, runningJobs } });
+  expect(request).toHaveBeenCalledWith('/api/access/roles', {
+    name: 'Building Technician',
+    permissions: ['devices:read'],
+  });
+  expect(request).toHaveBeenCalledWith(`/api/access/roles/${uuid(1)}`, {
+    expectedRevision: 3,
+    name: 'Building Technician',
+    permissions: ['devices:read'],
+  });
+});
+
 it('sends one roles read for 1 row and for 200 rows', async () => {
   let count = 1;
   const request = vi.fn(async () =>

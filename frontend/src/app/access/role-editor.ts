@@ -18,7 +18,7 @@ import type { AssetAction } from '@campus/application-contracts';
 import {
   AccessStore,
   type AccessPermissionCatalog,
-  type AccessRoleRecord,
+  type AccessRoleSave,
   type AccessWriteFailure,
 } from './access.store';
 import { AccessHelp } from './access-help';
@@ -134,7 +134,7 @@ export class AccessRoleEditor {
   readonly assignmentCount = input(0);
   readonly catalog = input<AccessPermissionCatalog | null>(null);
   readonly closed = output<void>();
-  readonly saved = output<AccessRoleRecord>();
+  readonly saved = output<AccessRoleSave>();
   readonly deleted = output<void>();
 
   protected readonly helpOpen = signal(false);
