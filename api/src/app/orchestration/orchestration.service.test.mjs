@@ -436,6 +436,13 @@ test('withJobConcurrency refuses a flow that holds no concurrency field', async 
     module.withJobConcurrency('    concurrencyLimit: 2\n', 9),
     '    concurrencyLimit: 9\n',
   );
+  assert.equal(
+    module.withJobConcurrency(
+      '  - id: head\n    concurrencyLimit: 1\n  - id: batches\n    concurrencyLimit: 2\n  - id: tail\n    concurrencyLimit: 1\n',
+      9,
+    ),
+    '  - id: head\n    concurrencyLimit: 1\n  - id: batches\n    concurrencyLimit: 9\n  - id: tail\n    concurrencyLimit: 1\n',
+  );
 });
 
 test('putScheduleFlow posts one YAML document and refuses an invalid flow ID', async () => {

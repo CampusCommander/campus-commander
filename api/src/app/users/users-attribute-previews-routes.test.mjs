@@ -186,6 +186,9 @@ let jobCreates;
 let jobLaunches;
 let sqlTexts;
 let transactionActive;
+let realAuthorize;
+let authorizeAudit;
+let authorizeAction;
 /** The value preview body cap of card K23b, in wire bytes: 64 MiB. */
 const PREVIEW_CAP = 67_108_864;
 
@@ -198,6 +201,7 @@ before(async () => {
     bodyModule,
     filesModule,
     plansModule,
+    authzModule,
   ] = await Promise.all([
     import('./users.controller.ts'),
     import('./users.service.ts'),
@@ -206,6 +210,7 @@ before(async () => {
     import('../request-body.ts'),
     import('./user-preview-files.ts'),
     import('./user-category-plans.ts'),
+    import('../auth/authorize-action.ts'),
   ]);
   const { UsersController } = controllerModule;
   const { UsersService } = serviceModule;
@@ -214,6 +219,7 @@ before(async () => {
   const { previewBodyParser, previewBodyError } = bodyModule;
   UserPreviewFiles = filesModule.UserPreviewFiles;
   userCategoryJobId = plansModule.userCategoryJobId;
+  authorizeAction = authzModule.authorizeAction;
   class CacheService {}
   class DatabaseService {}
   class AuthService {}
@@ -357,8 +363,19 @@ before(async () => {
   };
   const orchestration = {};
   const auth = {
-    async authorize(_session, action) {
+    async authorize(_session, action, resource, correlationId) {
       checks.push(action);
+      if (realAuthorize)
+        return authorizeAction(
+          {
+            phase: 3,
+            audit: async (...entry) => authorizeAudit.push(entry),
+          },
+          _session,
+          action,
+          resource,
+          correlationId,
+        );
       if (!allowed.has(action))
         throw new ForbiddenException(
           'This action requires additional permission.',
@@ -451,6 +468,23 @@ before(async () => {
             permissionVersion: 1,
             grants: [],
             preferences: {},
+            assetCoverage: [
+              'devices:read',
+              'devices:write',
+              'devices:deprovision',
+              'devices:bulk-actions',
+              'devices:commands',
+              'devices:wipe',
+              'devices:status',
+              'devices:export',
+              'users:read',
+              'users:schema-manage',
+              'users:write',
+              'users:bulk-actions',
+              'jobs:read',
+              'jobs:manage',
+            ].map((action) => ({ action, coverage: 'scoped' })),
+            scopeRevision: 1,
           },
           expiresAt: '2027-01-01T00:00:00.000Z',
           csrfToken: 'a'.repeat(64),
@@ -480,6 +514,8 @@ after(async () => {
 beforeEach(async () => {
   routeRespond = defaultRoute;
   allowed = new Set(['users:write', 'users:bulk-actions']);
+  realAuthorize = false;
+  authorizeAudit = [];
   checks = [];
   readCalls = [];
   storedSelection = [selectionRow('u1', 'B11'), selectionRow('u2', 'B12')];
@@ -863,6 +899,48 @@ test('a session without users:write answers 403 from each value preview route', 
     assert.equal(answer.status, 403, JSON.stringify(answer.body));
     assert.deepEqual(answer.body, { reason: 'forbidden' });
   }
+});
+
+test('a scoped person with every asset action and no grant answers 403 from each value preview route and stores nothing', async () => {
+  realAuthorize = true;
+  allowed = new Set();
+
+  // The create routes reach the district check of `users.service.ts` after the base read.
+  const selection = await post(
+    '/api/users/attribute-previews',
+    selectionBody(),
+  );
+  assert.equal(selection.status, 403, JSON.stringify(selection.body));
+  const edit = await post('/api/users/attribute-previews', editBody());
+  assert.equal(edit.status, 403, JSON.stringify(edit.body));
+  assert.deepEqual(checks, ['users:write', 'users:write']);
+  assert.equal(authorizeAudit.length, 2);
+  for (const [event, , actorId, detail] of authorizeAudit) {
+    assert.equal(event, 'access-denied');
+    assert.equal(actorId, actor);
+    assert.equal(detail, 'users:write');
+  }
+  assert.deepEqual(await previewFolders(), []);
+
+  // The read, targets, and confirm routes refuse at the SQL grant gate.
+  routeRespond = async () => {
+    throw Object.assign(new Error('refused'), { code: '42501' });
+  };
+  const refused = [
+    await get(`/api/users/attribute-previews/${previewId}`),
+    await get(`/api/users/attribute-previews/${previewId}/targets`),
+    await post(`/api/users/attribute-previews/${previewId}/confirm`, {
+      manifestDigest: digest,
+      acknowledged: true,
+    }),
+  ];
+  for (const answer of refused) {
+    assert.equal(answer.status, 403, JSON.stringify(answer.body));
+    assert.deepEqual(answer.body, { reason: 'forbidden' });
+  }
+  assert.deepEqual(await previewFolders(), []);
+  assert.equal(jobCreates.length, 0);
+  assert.equal(jobLaunches.length, 0);
 });
 
 test('a selection preview without users:bulk-actions answers 403 and stores nothing', async () => {

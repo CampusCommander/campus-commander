@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import { MOCK_SCOPES, mockExitedError } from './admin-sdk-mock-fixture.mjs';
 import { GOOGLE_SETUP_SCOPES } from '../libs/application-contracts/src/lib/google-capabilities.ts';
 import { qualifyDeviceWritesOnMock } from './device-write-mock.mjs';
+import { qualifyDeviceWriteScopeOnMock } from './device-write-scope-mock.mjs';
 import {
   DEVICE_WRITE_ACCESS_DENIED_MESSAGE,
   deviceOrgUnitTreeMessage,
@@ -2210,6 +2211,18 @@ async function runAdminSdkMockIntegration({
     writeScope,
     session,
   });
+  // OU access S2-B5 scenario case 6: the scoped writer runs both save outcomes on the mock.
+  writeResults.push(
+    ...(await qualifyDeviceWriteScopeOnMock({
+      migrator,
+      mock,
+      request,
+      ca,
+      publicOrigin,
+      customer,
+      writeScope,
+    })),
+  );
   // Q1b: the adversarial attacks run after the P2 checks in the same fresh installation.
   if (process.env.CC_Q1_ATTACKS === '1') {
     const { runDeviceWriteAttacks } = await import(

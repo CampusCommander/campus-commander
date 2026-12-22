@@ -34,7 +34,7 @@ registerHooks({
 });
 
 const require = createRequire(import.meta.url);
-const { ForbiddenException, Module } = require('@nestjs/common');
+const { Module } = require('@nestjs/common');
 const { Test } = require('@nestjs/testing');
 
 const selection = {
@@ -53,6 +53,12 @@ const session = {
     permissionVersion: 1,
     grants: [],
     preferences: {},
+    assetCoverage: [
+      { action: 'devices:read', coverage: 'scoped' },
+      { action: 'devices:write', coverage: 'scoped' },
+      { action: 'devices:bulk-actions', coverage: 'scoped' },
+    ],
+    scopeRevision: 1,
   },
   expiresAt: '2026-10-19T12:00:00.000Z',
   csrfToken: 'a'.repeat(64),
@@ -81,8 +87,13 @@ let editAnswers;
 let confirmations;
 /** The answer of the next confirmation. */
 let confirmAnswer;
-/** Whether the signed-in person holds every checked permission in the current test. */
-let authAllowed = true;
+/** The asset actions that the signed-in person covers in the current test. */
+const ALL_ACTIONS = ['devices:read', 'devices:write', 'devices:bulk-actions'];
+let coveredActions = new Set(ALL_ACTIONS);
+/** Direct grants of the signed-in person; the coverage check ignores them. */
+let directGrants = [];
+/** The audit rows of the real coverage check in the current test. */
+let auditRows = [];
 
 before(async () => {
   const [
@@ -93,6 +104,7 @@ before(async () => {
     updatesModule,
     authModule,
     accessModule,
+    authzModule,
   ] = await Promise.all([
     import('./device-updates.controller.ts'),
     import('../security.ts'),
@@ -101,6 +113,7 @@ before(async () => {
     import('./device-updates.service.ts'),
     import('../auth/auth.service.ts'),
     import('./device-write-access.service.ts'),
+    import('../auth/authorize-action.ts'),
   ]);
   const { DeviceUpdatesController } = controllerModule;
   const { ApplicationExceptionFilter, securityHeaders } = securityModule;
@@ -109,6 +122,7 @@ before(async () => {
   const { DeviceUpdatesService } = updatesModule;
   const { AuthService } = authModule;
   const { DeviceWriteAccessService } = accessModule;
+  const { authorizeCoverage } = authzModule;
 
   // esbuild does not emit decorator metadata, so the harness names the constructor tokens.
   Reflect.defineMetadata(
@@ -184,11 +198,20 @@ before(async () => {
         provide: AuthService,
         useValue: {
           authorize: async () => {
-            if (!authAllowed)
-              throw new ForbiddenException(
-                'This action requires additional permission.',
-              );
+            throw new Error('The coverage route must not read direct grants.');
           },
+          authorizeCoverage: async (seen, action, correlationId) =>
+            authorizeCoverage(
+              {
+                phase: 3,
+                audit: async (event, correlation, actorId, detail) => {
+                  auditRows.push({ event, correlation, actorId, detail });
+                },
+              },
+              seen,
+              action,
+              correlationId,
+            ),
         },
       },
       { provide: DeviceWriteAccessService, useValue: {} },
@@ -202,7 +225,18 @@ before(async () => {
     .overrideGuard(AuthGuard)
     .useValue({
       canActivate: (context) => {
-        context.switchToHttp().getRequest().session = session;
+        const request = context.switchToHttp().getRequest();
+        request.session = {
+          ...session,
+          identity: {
+            ...session.identity,
+            grants: directGrants,
+            assetCoverage: [...coveredActions].map((action) => ({
+              action,
+              coverage: 'scoped',
+            })),
+          },
+        };
         return true;
       },
     })
@@ -228,10 +262,152 @@ async function preview(payload) {
   return { status: response.status, body: await response.json() };
 }
 
+test('a scoped person with every coverage passes each opened route without grants', async () => {
+  coveredActions = new Set(ALL_ACTIONS);
+  directGrants = [];
+  auditRows = [];
+  syncAnswer = connected;
+  const before = previews.length;
+  const editsBefore = editPreviews.length;
+  const selection = await preview(body('notes', 'replace', 'A note'));
+  assert.equal(selection.status, 201, JSON.stringify(selection.body));
+  const edit = await editPreview(
+    editBody([
+      {
+        deviceId: 'd1',
+        field: 'notes',
+        mode: 'replace',
+        value: 'A note',
+        baselineValue: null,
+      },
+    ]),
+  );
+  assert.equal(edit.status, 201, JSON.stringify(edit.body));
+  const read = await get(`/api/devices/updates/previews/${previewId}`);
+  assert.equal(read.status, 200, JSON.stringify(read.body));
+  const targets = await get(
+    `/api/devices/updates/previews/${previewId}/targets`,
+  );
+  assert.equal(targets.status, 200, JSON.stringify(targets.body));
+  const response = await fetch(
+    `${origin}/api/devices/updates/previews/${previewId}/confirm`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(confirmBody),
+    },
+  );
+  assert.equal(response.status, 201);
+  assert.equal(previews.length, before + 1);
+  assert.equal(editPreviews.length, editsBefore + 1);
+  assert.deepEqual(auditRows, []);
+});
+
+test('each missing action refuses before any service call with one audit row naming it', async (t) => {
+  for (const action of ALL_ACTIONS) {
+    await t.test(action, async () => {
+      coveredActions = new Set(ALL_ACTIONS.filter((entry) => entry !== action));
+      directGrants = [];
+      auditRows = [];
+      syncAnswer = connected;
+      const before = previews.length;
+      const editsBefore = editPreviews.length;
+      const previewReadsBefore = previewReads;
+      const targetReadsBefore = targetReads;
+      const confirmationsBefore = confirmations.length;
+      const selection = await preview(body('notes', 'replace', 'A note'));
+      assert.equal(selection.status, 403, JSON.stringify(selection.body));
+      const edit = await editPreview(
+        editBody([
+          {
+            deviceId: 'd1',
+            field: 'notes',
+            mode: 'replace',
+            value: 'A note',
+            baselineValue: null,
+          },
+        ]),
+      );
+      assert.equal(edit.status, 403, JSON.stringify(edit.body));
+      const read = await get(`/api/devices/updates/previews/${previewId}`);
+      assert.equal(read.status, 403, JSON.stringify(read.body));
+      const targets = await get(
+        `/api/devices/updates/previews/${previewId}/targets`,
+      );
+      assert.equal(targets.status, 403, JSON.stringify(targets.body));
+      const response = await fetch(
+        `${origin}/api/devices/updates/previews/${previewId}/confirm`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(confirmBody),
+        },
+      );
+      assert.equal(response.status, 403);
+      assert.equal(previews.length, before, 'No preview service call runs.');
+      assert.equal(editPreviews.length, editsBefore, 'No edit review runs.');
+      assert.equal(previewReads, previewReadsBefore, 'No preview read runs.');
+      assert.equal(targetReads, targetReadsBefore, 'No target read runs.');
+      assert.equal(
+        confirmations.length,
+        confirmationsBefore,
+        'No confirm runs.',
+      );
+      assert.equal(
+        auditRows.length,
+        5,
+        'One access-denied row per refused route.',
+      );
+      for (const row of auditRows) {
+        assert.equal(row.event, 'access-denied');
+        assert.equal(row.actorId, session.identity.id);
+        assert.equal(row.detail, action);
+        assert.match(
+          row.correlation,
+          /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+        );
+      }
+    });
+  }
+  coveredActions = new Set(ALL_ACTIONS);
+});
+
+test('direct grants without coverage answer 403 from each opened route', async () => {
+  coveredActions = new Set();
+  directGrants = [
+    {
+      action: 'devices:read',
+      scope: { kind: 'district', customerId: connected.customerId },
+    },
+    {
+      action: 'devices:write',
+      scope: { kind: 'district', customerId: connected.customerId },
+    },
+    {
+      action: 'devices:bulk-actions',
+      scope: { kind: 'district', customerId: connected.customerId },
+    },
+  ];
+  auditRows = [];
+  syncAnswer = connected;
+  const before = previews.length;
+  const selection = await preview(body('notes', 'replace', 'A note'));
+  assert.equal(selection.status, 403, JSON.stringify(selection.body));
+  assert.equal(previews.length, before, 'No preview service call runs.');
+  assert.deepEqual(
+    auditRows.map((row) => row.detail),
+    ['devices:read'],
+    'The refusal names the first missing coverage action.',
+  );
+  coveredActions = new Set(ALL_ACTIONS);
+  directGrants = [];
+  auditRows = [];
+});
+
 test('a person without grants receives 403 from each preview route and creates no preview', async () => {
   const before = previews.length;
   const editsBefore = editPreviews.length;
-  authAllowed = false;
+  coveredActions = new Set();
   try {
     const selection = await preview(body('notes', 'replace', 'A note'));
     assert.equal(selection.status, 403, JSON.stringify(selection.body));
@@ -248,7 +424,7 @@ test('a person without grants receives 403 from each preview route and creates n
     );
     assert.equal(edit.status, 403, JSON.stringify(edit.body));
   } finally {
-    authAllowed = true;
+    coveredActions = new Set(ALL_ACTIONS);
   }
   assert.equal(
     previews.length,

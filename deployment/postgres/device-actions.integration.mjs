@@ -879,6 +879,7 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
         const calls = [];
         const auth = {
           authorize: async (_session, action) => calls.push(action),
+          authorizeCoverage: async (_session, action) => calls.push(action),
         };
         await requireDeviceActions(
           auth,
@@ -897,13 +898,7 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
           'reenable',
           'deprovision',
         ])
-          await requireDeviceAction(
-            auth,
-            session,
-            customer,
-            randomUUID(),
-            action,
-          );
+          await requireDeviceAction(auth, session, randomUUID(), action);
         assert.deepEqual(calls, [
           'devices:commands',
           'devices:wipe',
@@ -1662,22 +1657,130 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
     );
 
     await check(
-      'S2B4 the closed gate refuses the scoped action writer without a double',
+      'S2B5 the open gate admits the split scoped action writer without a double',
       async () => {
         freshFor(splitWriter, ['s2b4-action-smith']);
-        const before = await previewFolders();
-        const error = await (async () => {
-          try {
-            await actions.preview(splitSession, current, 'reboot', key);
-          } catch (caught) {
-            return caught;
-          }
-          assert.fail('expected the preview route to refuse');
-        })();
-        assert.equal(error.getStatus(), 403);
+        const preview = await actions.preview(
+          splitSession,
+          current,
+          'reboot',
+          key,
+        );
+        assert.equal(preview.selected, 1);
+        assert.equal(preview.eligible, 0);
+        assert.equal(preview.excluded, 1);
+        const page = await actions.targets(
+          splitSession,
+          preview.previewId,
+          COMMAND_PREVIEW_FAMILY,
+          undefined,
+          undefined,
+          100,
+        );
+        assert.deepEqual(
+          page.targets.map((target) => [
+            target.deviceId,
+            target.disposition,
+            target.exclusionReason,
+          ]),
+          [['s2b4-action-smith', 'excluded', 'outside-write-scope']],
+        );
         const opened = await directOpen(splitWriter, 'reboot');
-        assert.deepEqual(opened, { outcome: 'forbidden' });
-        assert.deepEqual(await previewFolders(), before);
+        assert.equal(opened.outcome, 'opened');
+        assert.match(opened.displayId, /^PV-/);
+      },
+    );
+
+    // The baseline Building Technician has scoped coverage only and no district or platform
+    // grant. The command and status chains run against the real database, with no double.
+    const techLee = await addScopedPrincipal('tech-lee', []);
+    const techLeeRole = await addRole('S2B5 Building Technician', [
+      'devices:read',
+      'devices:write',
+      'devices:bulk-actions',
+      'devices:commands',
+      'devices:status',
+      'users:read',
+    ]);
+    await addAssignment(techLee, techLeeRole, smithCollection);
+    await migrator.query('SELECT cc.recompute_access_scope($1::uuid[])', [
+      [techLee],
+    ]);
+    const techLeeSession = await liveSession(techLee, 'Tech Lee');
+
+    await check(
+      'S2B5 tech.lee previews and confirms command and status without a double',
+      async () => {
+        freshFor(techLee, ['s2b4-action-smith', 's2b4-action-jones']);
+        for (const [action, family, option] of [
+          ['reboot', COMMAND_PREVIEW_FAMILY, 'COMMAND'],
+          ['disable', STATUS_PREVIEW_FAMILY, 'STATUS'],
+        ]) {
+          const preview = await actions.preview(
+            techLeeSession,
+            current,
+            action,
+            key,
+          );
+          assert.equal(preview.selected, 2);
+          assert.equal(preview.eligible, 1);
+          assert.equal(preview.excluded, 1);
+          const page = await actions.targets(
+            techLeeSession,
+            preview.previewId,
+            family,
+            undefined,
+            undefined,
+            100,
+          );
+          const rows = new Map(
+            page.targets.map((target) => [
+              target.deviceId,
+              [target.disposition, target.exclusionReason],
+            ]),
+          );
+          assert.equal(page.targets.length, 1);
+          assert.deepEqual(rows.get('s2b4-action-smith'), ['eligible', null]);
+          assert.equal(rows.has('s2b4-action-jones'), false);
+          for (const text of [
+            JSON.stringify(preview),
+            JSON.stringify(page),
+            JSON.stringify(await targetFile(preview.previewId)),
+          ])
+            for (const forbidden of [
+              's2b4-action-jones',
+              'SN-s2b4-action-jones-secret',
+              '/Schools/Jones',
+            ])
+              assert.equal(text.includes(forbidden), false, forbidden);
+          const accepted = await actions.confirm(
+            techLeeSession,
+            current,
+            preview.previewId,
+            { manifestDigest: preview.manifestDigest, acknowledged: true },
+            family,
+          );
+          assert.equal(accepted.existing, false);
+          assert.match(accepted.receipt.displayId, /^(CMD|STS)-\d{3,}$/);
+          const job = (
+            await migrator.query(
+              'SELECT status,kind,type,requested_by FROM cc.jobs WHERE job_id=$1',
+              [accepted.receipt.jobId],
+            )
+          ).rows[0];
+          assert.deepEqual(job, {
+            status: 'accepted',
+            kind: action === 'reboot' ? 'device-command' : 'device-status',
+            type: action === 'reboot' ? 'deviceCommand' : 'deviceStatus',
+            requested_by: techLee,
+          });
+          assert.equal(
+            accepted.receipt.displayId.startsWith(
+              option === 'COMMAND' ? 'CMD-' : 'STS-',
+            ),
+            true,
+          );
+        }
       },
     );
   } finally {
