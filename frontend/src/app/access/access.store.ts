@@ -16,6 +16,7 @@ import {
   assetPermissionCatalogSchema,
   orgUnitRefreshSchema,
   platformPrincipalPageSchema,
+  type AccessRunningJob,
   type PlatformPrincipal,
   type SessionResponse,
 } from '@campus/application-contracts';
@@ -28,6 +29,11 @@ type AccessRoleList = z.infer<typeof accessRoleListSchema>;
 export type AccessRoleListItem = AccessRoleList['items'][number];
 type AccessRoleDetail = z.infer<typeof accessRoleDetailSchema>;
 export type AccessRoleRecord = z.infer<typeof accessRoleRecordSchema>;
+/** The saved role and the running jobs that its save affects (design 3.13, S2-B8). */
+export interface AccessRoleSave {
+  readonly role: AccessRoleRecord;
+  readonly runningJobs: readonly AccessRunningJob[];
+}
 type AccessCollectionList = z.infer<typeof accessCollectionListSchema>;
 export type AccessCollectionListItem = AccessCollectionList['items'][number];
 export type AccessCollectionDetail = z.infer<
@@ -515,7 +521,7 @@ export const AccessStore = signalStore(
       const writeRole = async (
         path: string,
         body: unknown,
-      ): Promise<AccessWriteResult<AccessRoleRecord>> => {
+      ): Promise<AccessWriteResult<AccessRoleSave>> => {
         try {
           const response = await auth.request(path, body);
           if (!response.ok) return refusal(response);
@@ -526,10 +532,10 @@ export const AccessStore = signalStore(
               reason: 'unavailable',
               assignmentCount: null,
             };
+          const saved = answer as Extract<AccessSaveResult, { role: unknown }>;
           return {
             ok: true,
-            value: (answer as Extract<AccessSaveResult, { role: unknown }>)
-              .role,
+            value: { role: saved.role, runningJobs: saved.runningJobs },
           };
         } catch {
           return { ok: false, reason: 'unavailable', assignmentCount: null };
@@ -539,7 +545,7 @@ export const AccessStore = signalStore(
       const createRole = (input: {
         name: string;
         permissions: string[];
-      }): Promise<AccessWriteResult<AccessRoleRecord>> =>
+      }): Promise<AccessWriteResult<AccessRoleSave>> =>
         writeRole('/api/access/roles', input);
 
       const saveRole = (
@@ -549,7 +555,7 @@ export const AccessStore = signalStore(
           name: string;
           permissions: string[];
         },
-      ): Promise<AccessWriteResult<AccessRoleRecord>> =>
+      ): Promise<AccessWriteResult<AccessRoleSave>> =>
         writeRole(`/api/access/roles/${encodeURIComponent(roleId)}`, input);
 
       const deleteRole = async (

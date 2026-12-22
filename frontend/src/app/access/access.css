@@ -271,7 +271,7 @@
   height: 20px;
 }
 
-/* The session sentence of state 10 aligns with the saved head title (mockup :2804, :2809). */
+/* The note paragraphs of state 10 align with the saved head title (mockup :2804, :2809). */
 .saved-note p {
   margin: 0;
   padding-inline-start: 28px;

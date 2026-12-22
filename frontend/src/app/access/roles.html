@@ -68,6 +68,9 @@
       Signed-in people keep their session. Their next request uses the new
       permissions.
     </p>
+    @for (job of runningJobs(); track $index) {
+    <p>{{ jobLine(job) }}</p>
+    }
   </section>
   }
 
