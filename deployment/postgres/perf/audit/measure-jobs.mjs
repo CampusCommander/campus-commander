@@ -121,6 +121,8 @@ await client.query(`
     actions text[],
     assignments uuid[]
   )`);
+// The Audit admission counts for a job read action list only, so a cancel call that passes
+// only jobs:manage does not treat audit:read as the manage permission (design 3.10).
 await client.query(`
   CREATE FUNCTION pg_temp.job_viewer(p_actor uuid,p_version integer,p_actions text[])
   RETURNS pg_temp.job_viewer_state LANGUAGE plpgsql STABLE AS $$
@@ -152,6 +154,8 @@ await client.query(`
     RETURN state;
   END;
   $$`);
+// One assignment must hold a scope row for every path. Two assignments that cover the
+// paths only together do not count (design 3.8).
 await client.query(`
   CREATE FUNCTION pg_temp.job_in_view(p_viewer pg_temp.job_viewer_state,
     p_requested_by uuid,p_paths text[]) RETURNS boolean LANGUAGE plpgsql STABLE AS $$
