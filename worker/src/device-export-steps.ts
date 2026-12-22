@@ -197,6 +197,14 @@ const sheetIntentSchema = z.object({
   columns: z.number().int().min(1),
 });
 
+/** The item actions of `deviceExport` (design section 3.6). */
+function exportItemActions() {
+  return {
+    entity: 'device' as const,
+    actions: ['devices:read', 'devices:bulk-actions', 'devices:export'],
+  };
+}
+
 /** The two type definitions of the export family. */
 export function exportJobTypes(
   dependencies: ExportJobDependencies,
@@ -209,6 +217,7 @@ export function exportJobTypes(
     {
       type: DEVICE_EXPORT_TYPE,
       dataKey: 'devices',
+      itemActions: exportItemActions,
       steps: [BUILD_EXPORT],
       resultStep: BUILD_EXPORT,
       // `aggregateDataset` joins the batch files for both formats, and `writeSheet` runs for a

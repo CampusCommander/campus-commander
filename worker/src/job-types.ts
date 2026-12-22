@@ -32,14 +32,14 @@ export function finishedFailure(
     }),
   );
   const one = codes.size === 1 ? [...codes][0] : undefined;
-  return status === 'completed'
-    ? null
-    : status === 'cancelled'
-      ? 'interrupted'
-      : typeof one === 'string' &&
-          deviceSyncFailureSchema.safeParse(one).success
-        ? one
-        : 'request-failed';
+  if (status === 'completed') return null;
+  if (status === 'cancelled') return 'interrupted';
+  // OU access S2-B3: a run whose failures are all skips ends with `permission-changed`.
+  if (one === 'skipped') return 'permission-changed';
+  return typeof one === 'string' &&
+    deviceSyncFailureSchema.safeParse(one).success
+    ? one
+    : 'request-failed';
 }
 
 /**
@@ -173,6 +173,13 @@ export interface JobStepContext {
    * for every other type.
    */
   readonly cancelRequested?: boolean;
+  /**
+   * The permission stop of this round (OU access S2-B3). The frame sets it with
+   * `cancelRequested` for outside items of a round that holds a journal record. A handler
+   * settles an unsent item as `{error:'skipped',reason:stop}` in place of `cancelled` and sends
+   * no request.
+   */
+  readonly stop?: string;
   /**
    * The send gate of this batch call. It reads the cancel request at the last point before a
    * Google request leaves the worker, under the batch claim lock that also records the operation
@@ -510,6 +517,23 @@ export interface JobEntityIndex {
 }
 
 /**
+ * The scope answer of one job item (OU access S2-B3, design section 3.6). `entity` names the
+ * scoped entity kind, or null for an item without one (a category change). `actions` holds the
+ * permission strings that the item exercises, and `destination` holds a move destination path.
+ */
+export interface JobItemScope {
+  readonly entity: 'device' | 'user' | null;
+  readonly actions: readonly string[];
+  readonly destination?: string;
+}
+
+/** The per-item scope rule of a job type. A type whose items check no scope answers null. */
+export type JobItemActions = (
+  item: JobItem,
+  options: Readonly<Record<string, unknown>>,
+) => JobItemScope;
+
+/**
  * One job type of the frame. `steps` holds the batched steps, not `begin`, `split`, or `finalize`.
  * `before` and `after` hold the single steps of the type (slice 9a scope item 1 and ruling 2).
  */
@@ -521,6 +545,12 @@ export interface JobTypeDefinition {
    * writes no index row. The frame reads this field, never the job type table.
    */
   readonly entityIndex?: JobEntityIndex;
+  /**
+   * The per-item scope check of the round loop (OU access S2-B3, design section 3.6). Null for
+   * a type whose items check no scope; otherwise the entity, the actions, and the destination of
+   * one item. Required, so a new type states its answer explicitly.
+   */
+  readonly itemActions: JobItemActions | null;
   /**
    * The array key of the jobConfig `data` object. A type that reads its items from its own files
    * (`listFromApi`) holds none: its jobConfig data stays empty (eng-lead ruling 4).

@@ -9,6 +9,7 @@ import {
   DeviceUpdateStep,
   DeviceVerifyStep,
   READ_BACK_WAIT_MS,
+  deviceActionPermission,
   deviceIdOf,
   failureCode,
   groupItems,
@@ -111,6 +112,8 @@ interface PartResult {
   observedAt: string | null;
   googleStatus: number | null;
   googleReason: string | null;
+  /** The reason of a skipped part, when the part is skipped. */
+  reason: string | null;
 }
 
 /** The parts of one device item, as far as the step has settled them. */
@@ -173,6 +176,7 @@ function partFromEntry(entry: JobItem, kind: 'fields' | 'status'): PartResult {
       observedAt,
       googleStatus: null,
       googleReason: null,
+      reason: null,
     };
   }
   return {
@@ -185,6 +189,10 @@ function partFromEntry(entry: JobItem, kind: 'fields' | 'status'): PartResult {
       typeof value['googleStatus'] === 'number' ? value['googleStatus'] : null,
     googleReason:
       typeof value['googleReason'] === 'string' ? value['googleReason'] : null,
+    reason:
+      code === 'skipped' && typeof value['reason'] === 'string'
+        ? boundedResultText(value['reason'])
+        : null,
   };
 }
 
@@ -250,13 +258,35 @@ function mergedEntry(
       parts[kind]?.ok === true
         ? 'succeeded'
         : boundedApplyText((parts[kind] as PartResult).code);
+  const allSkipped =
+    failed.length === present.length &&
+    failed.every((kind) => parts[kind]?.code === 'skipped');
+  const anySkipped = failed.some((kind) => parts[kind]?.code === 'skipped');
+  const unsentCodes = new Set(['skipped', 'cancelled', 'connection-changed']);
+  const anyRan = present.some((kind) => {
+    const part = parts[kind] as PartResult;
+    return part.ok || !unsentCodes.has(part.code);
+  });
+  let errorCode = first.code;
+  if (anySkipped) {
+    if (allSkipped) errorCode = 'skipped';
+    else if (failed.some((kind) => parts[kind]?.code === 'unknown'))
+      errorCode = 'unknown';
+    else if (anyRan) errorCode = 'permission-changed';
+  }
   const value: Record<string, unknown> = {
-    error: boundedApplyText(first.code),
+    error: boundedApplyText(errorCode),
     googleStatus: first.googleStatus,
     googleReason:
       first.googleReason === null ? null : boundedApplyText(first.googleReason),
     parts: codes,
   };
+  if (allSkipped) {
+    const reason = failed
+      .map((kind) => (parts[kind] as PartResult).reason)
+      .find((entry): entry is string => entry !== null);
+    if (reason !== undefined) value['reason'] = boundedApplyText(reason);
+  }
   const rest = failed.slice(1);
   if (rest.length > 0) {
     // The top-level Google fields name the first failed part only. Each other failed part keeps
@@ -362,6 +392,7 @@ function storedParts(value: JobItemValue): MergedParts {
         observedAt: stamp,
         googleStatus: null,
         googleReason: null,
+        reason: null,
       };
     } else {
       const google = googleOf(kind);
@@ -372,6 +403,10 @@ function storedParts(value: JobItemValue): MergedParts {
         observedAt: null,
         googleStatus: google.googleStatus,
         googleReason: google.googleReason,
+        reason:
+          code === 'skipped' && typeof value['reason'] === 'string'
+            ? boundedResultText(value['reason'])
+            : null,
       };
     }
   }
@@ -435,7 +470,11 @@ function projectStatus(item: JobItem): JobItem {
  * or `{error: 'unknown'}` with no part codes. Every part of the item takes that terminal code, so
  * verification keeps one disposition per change and never resends the item.
  */
-function frameParts(item: JobItem, code: string): MergedParts {
+function frameParts(
+  item: JobItem,
+  code: string,
+  reason: string | null = null,
+): MergedParts {
   const parts: MergedParts = {};
   const failedPart = (): PartResult => ({
     ok: false,
@@ -444,6 +483,8 @@ function frameParts(item: JobItem, code: string): MergedParts {
     observedAt: null,
     googleStatus: null,
     googleReason: null,
+    reason:
+      code === 'skipped' && reason !== null ? boundedResultText(reason) : null,
   });
   if (projectFields(item) !== null) parts.fields = failedPart();
   if (statusSpecOf(item) !== null) parts.status = failedPart();
@@ -636,7 +677,9 @@ class ImportApplyVerifyStep implements JobVerifyStep {
       const item = items.get(deviceId);
       if (item === undefined)
         throw new Error('The import apply failure entry holds no batch item.');
-      const merged = mergedEntry(deviceId, frameParts(item, code));
+      const reason =
+        typeof value['reason'] === 'string' ? value['reason'] : null;
+      const merged = mergedEntry(deviceId, frameParts(item, code, reason));
       failures.push(merged.failure as JobItem);
     }
     const unknown: { deviceId: string; value: JobItemValue }[] = [];
@@ -901,6 +944,22 @@ class ImportApplyCacheStep implements JobCacheStep {
   }
 }
 
+/** The item actions of `deviceImportApply` (design section 3.6). */
+function importApplyItemActions(item: JobItem) {
+  const { value } = entryValue(item);
+  const actions = ['devices:bulk-actions'];
+  if (projectFields(item) !== null) actions.push('devices:write');
+  const status = statusSpecOf(item);
+  if (status !== null) actions.push(deviceActionPermission(status.action));
+  const change = value['orgUnitPath'];
+  const requested = isRecord(change) ? change['requested'] : undefined;
+  return {
+    entity: 'device' as const,
+    actions,
+    ...(typeof requested === 'string' ? { destination: requested } : {}),
+  };
+}
+
 /** The import apply type of the production frame. */
 export function importApplyJobType(
   dependencies: DeviceJobDependencies,
@@ -909,6 +968,7 @@ export function importApplyJobType(
     type: DEVICE_IMPORT_APPLY_TYPE,
     entityIndex: {},
     dataKey: 'devices',
+    itemActions: importApplyItemActions,
     steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
     resultStep: 'verifyApiData',
     recordedOutcomeStep: 'updateApiData',

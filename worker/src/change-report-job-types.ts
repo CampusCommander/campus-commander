@@ -115,6 +115,7 @@ function reportDefinition(
   return {
     type,
     dataKey,
+    itemActions: null,
     steps: [READ_ENTITY_CHANGES],
     resultStep: READ_ENTITY_CHANGES,
     after: [AGGREGATE_DATASET],

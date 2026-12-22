@@ -24,6 +24,7 @@ import type {
   JobFinishedContext,
   JobFollowUp,
   JobItem,
+  JobItemScope,
   JobItemValue,
   JobListItemPage,
   JobListStep,
@@ -585,14 +586,17 @@ export class JobStepFrame implements JobStepRunner {
       config,
       file,
     );
-    await this.state('cc.finalize_job_execution', [
+    const finalizeValues: unknown[] = [
       request.customerId,
       executionId,
       file.status,
       file.success.length,
       file.failure.length,
       file.failureCode ?? 'permission-changed',
-    ]);
+    ];
+    if (definition.itemActions !== null)
+      finalizeValues.push(skippedCount(file.failure));
+    await this.state('cc.finalize_job_execution', finalizeValues);
   }
 
   /** Design 6.2 step 1. */
@@ -732,6 +736,8 @@ export class JobStepFrame implements JobStepRunner {
         view,
         job.displayId,
         config.options,
+        definition,
+        config,
       );
     }
     if (!definition.steps.includes(request.step))
@@ -765,11 +771,17 @@ export class JobStepFrame implements JobStepRunner {
         context,
       );
     if ('verify' in handler)
-      return await this.verifyBatch(request, definition, handler, context);
+      return await this.verifyBatch(
+        request,
+        definition,
+        handler,
+        context,
+        config,
+      );
     // A poll step runs in the job flow, never through the batch route (card 6b ruling 2).
     if ('poll' in handler) throw new JobStepError(409, 'step-unknown');
     if (!('apply' in handler)) throw new JobStepError(409, 'step-unknown');
-    return await this.cacheBatch(request, definition, handler, context);
+    return await this.cacheBatch(request, definition, handler, context, config);
   }
 
   /**
@@ -786,6 +798,8 @@ export class JobStepFrame implements JobStepRunner {
     view: ExecutionView,
     displayId: string,
     options: Readonly<Record<string, unknown>>,
+    definition: JobTypeDefinition,
+    config: JobConfig,
   ): Promise<JobStepBatchAnswer> {
     const finalPath = batchResultsPath(
       request.jobId,
@@ -829,6 +843,9 @@ export class JobStepFrame implements JobStepRunner {
           request,
           arrays,
           cancelled ? () => 'cancelled' : outcomeOf,
+          undefined,
+          definition,
+          config,
         );
       }
       if (claim['cancelRequested'] === true)
@@ -839,6 +856,9 @@ export class JobStepFrame implements JobStepRunner {
           request,
           { success: [], failure: [] },
           () => 'cancelled',
+          undefined,
+          definition,
+          config,
         );
       const context: JobStepContext = {
         jobId: request.jobId,
@@ -860,7 +880,14 @@ export class JobStepFrame implements JobStepRunner {
       // repeats it refuses the call instead of losing an item (slice 9a ruling 2).
       if (arrays.success.length + arrays.failure.length !== 1)
         throw new JobStepError(409, 'step-output-mismatch');
-      return await this.finishBatch(request, arrays, outcomeOf);
+      return await this.finishBatch(
+        request,
+        arrays,
+        outcomeOf,
+        undefined,
+        definition,
+        config,
+      );
     } catch (error) {
       // The same ownership release as the batched steps: the repeated attempt claims again (R1).
       await this.release(request);
@@ -1134,6 +1161,9 @@ export class JobStepFrame implements JobStepRunner {
           request,
           await this.readArrays(finalPath),
           outcomeOf,
+          undefined,
+          definition,
+          config,
         );
       const items = await this.stepItems(request, definition, handler);
       const rounds = handler.rounds(items, config.options);
@@ -1251,23 +1281,102 @@ export class JobStepFrame implements JobStepRunner {
           }
           break;
         }
-        const sent = await handler.sendRound(group, {
-          ...context,
-          journal: journal.forRound(index),
-          sendGate,
-        });
-        this.assertCoverage(sent, group);
+        const itemActions = definition.itemActions;
+        let roundArrays: JobStepArrays;
+        if (itemActions === null) {
+          const sent = await handler.sendRound(group, {
+            ...context,
+            journal: journal.forRound(index),
+            sendGate,
+          });
+          this.assertCoverage(sent, group);
+          roundArrays = sent;
+        } else {
+          // The per-item scope check runs after the cancel probe and before any round file
+          // publication or send (OU access S2-B3, design section 3.6).
+          const requestItems = group.map((item) => {
+            const scope = itemActions(item, config.options);
+            validateScope(scope);
+            return screenItemOf(item, scope, config);
+          });
+          const screened = await this.screenScopeItems(request, requestItems);
+          const inside: JobItem[] = [];
+          const outside: JobItem[] = [];
+          for (const item of group) {
+            const row = screened.get(entityId(item));
+            if (row === undefined)
+              throw new JobStepError(409, 'step-output-mismatch');
+            if (row.outside) outside.push(item);
+            else inside.push(item);
+          }
+          if (outside.length === 0) {
+            const sent = await handler.sendRound(group, {
+              ...context,
+              journal: journal.forRound(index),
+              sendGate,
+            });
+            this.assertCoverage(sent, group);
+            roundArrays = sent;
+          } else {
+            const snapshot = await journal.forRound(index).read();
+            const holdsRecord =
+              snapshot.sent.size > 0 || snapshot.answers.size > 0;
+            const parts: (JobStepArrays | undefined)[] = [];
+            if (holdsRecord) {
+              // A takeover after a record settles the outside items from the journal, with no
+              // send gate and no request. An item without a record becomes skipped through `stop`.
+              const stopped = await handler.sendRound(outside, {
+                ...context,
+                journal: journal.forRound(index),
+                cancelRequested: true,
+                stop: 'permission-changed',
+              });
+              this.assertCoverage(stopped, outside);
+              parts.push(stopped);
+            } else {
+              // No record in the round means no item left the worker. The runner writes the skip.
+              parts.push({
+                success: [],
+                failure: outside.map((item) => ({
+                  [entityId(item)]: {
+                    error: 'skipped',
+                    reason: 'permission-changed',
+                  },
+                })),
+              });
+            }
+            if (inside.length > 0) {
+              const sent = await handler.sendRound(inside, {
+                ...context,
+                journal: journal.forRound(index),
+                sendGate,
+              });
+              this.assertCoverage(sent, inside);
+              parts.push(sent);
+            }
+            roundArrays = joinRoundArrays(group, parts);
+            this.assertCoverage(roundArrays, group);
+          }
+        }
         // A single round has no intermediate resume point: it publishes with the final batch
         // file inside the same claim transaction. Several rounds keep a checkpoint per round.
         if (rounds.length === 1) {
-          singleRound = { path: roundPath, arrays: sent };
-        } else if (!(await publishRound(index, roundPath, sent))) {
+          singleRound = { path: roundPath, arrays: roundArrays };
+        } else if (!(await publishRound(index, roundPath, roundArrays))) {
           return zeroAnswer();
         }
-        recordArrays(outcomes, sent);
+        recordArrays(outcomes, roundArrays);
       }
       const arrays = assemble(items, outcomes, cancelled);
-      return await this.finishBatch(request, arrays, outcomeOf, singleRound);
+      return await this.finishBatch(
+        request,
+        arrays,
+        outcomeOf,
+        singleRound,
+        definition,
+        config,
+        items,
+      );
     } catch (error) {
       // The Kestra runtime repeats this task with the same attempt, so a failed owner gives the
       // claim back before it answers (review round 1, R1). A live duplicate never reaches here.
@@ -1296,6 +1405,88 @@ export class JobStepFrame implements JobStepRunner {
   }
 
   /**
+   * Ask `cc.screen_job_batch_scope` for the current path and the scope answer of each item (OU
+   * access S2-B3, design section 3.6). The call runs outside every claim transaction. Any missing,
+   * repeated, or invalid row refuses the batch.
+   */
+  private async screenScopeItems(
+    request: JobStepBatchRequest,
+    items: readonly ScopeScreenItem[],
+  ): Promise<
+    Map<
+      string,
+      { readonly currentPath: string | null; readonly outside: boolean }
+    >
+  > {
+    if (items.length === 0) return new Map();
+    const rows = await this.query(
+      'SELECT item_id AS "itemId",current_path AS "currentPath",outside FROM cc.screen_job_batch_scope($1,$2,$3::jsonb)',
+      [request.customerId, request.executionId, JSON.stringify(items)],
+    );
+    const expected = new Set(items.map((item) => item.id));
+    if (rows.length !== items.length)
+      throw new JobStepError(409, 'step-output-mismatch');
+    const answer = new Map<
+      string,
+      { readonly currentPath: string | null; readonly outside: boolean }
+    >();
+    for (const row of rows) {
+      const id = row['itemId'] ?? row['item_id'];
+      const currentPath = Object.hasOwn(row, 'currentPath')
+        ? row['currentPath']
+        : row['current_path'];
+      const outside = row['outside'];
+      if (
+        typeof id !== 'string' ||
+        !expected.has(id) ||
+        answer.has(id) ||
+        typeof outside !== 'boolean' ||
+        (currentPath !== null && typeof currentPath !== 'string')
+      )
+        throw new JobStepError(409, 'step-output-mismatch');
+      answer.set(id, { currentPath, outside });
+    }
+    if (answer.size !== expected.size)
+      throw new JobStepError(409, 'step-output-mismatch');
+    return answer;
+  }
+
+  /**
+   * The current paths of the items that a batch sent, from the same scope function before the
+   * claim transaction opens. Null when the type names no entity path, such as a category job.
+   */
+  private async finishPaths(
+    request: JobStepBatchRequest,
+    definition: JobTypeDefinition,
+    config: JobConfig,
+    canonical: JobStepArrays,
+    items: readonly JobItem[],
+  ): Promise<string[] | null> {
+    const itemActions = definition.itemActions;
+    if (itemActions === null) return null;
+    const sent = sentKeys(canonical);
+    const screenItems: ScopeScreenItem[] = [];
+    let pathBearing = false;
+    for (const item of items) {
+      const scope = itemActions(item, config.options);
+      validateScope(scope);
+      if (scope.entity === null) continue;
+      pathBearing = true;
+      if (!sent.has(entityId(item))) continue;
+      screenItems.push(screenItemOf(item, scope, config));
+    }
+    if (!pathBearing) return null;
+    if (screenItems.length === 0) return [];
+    const rows = await this.screenScopeItems(request, screenItems);
+    const paths: string[] = [];
+    for (const item of screenItems) {
+      const row = rows.get(item.id);
+      if (typeof row?.currentPath === 'string') paths.push(row.currentPath);
+    }
+    return [...new Set(paths)];
+  }
+
+  /**
    * Design 6.2 step 2a, slice 6a scope item 1. The verify step reads its input file, settles the
    * items, and writes its complete answer. The claim, the fence, the existing-file finish, and the
    * publication follow `cacheBatch`; the answer must hold each input entity ID exactly once.
@@ -1305,6 +1496,7 @@ export class JobStepFrame implements JobStepRunner {
     definition: JobTypeDefinition,
     handler: JobVerifyStep,
     context: JobStepContext,
+    config: JobConfig,
   ): Promise<JobStepBatchAnswer> {
     const inputPath = batchResultsPath(
       request.jobId,
@@ -1337,6 +1529,9 @@ export class JobStepFrame implements JobStepRunner {
           request,
           await this.readArrays(finalPath),
           outcomeOf,
+          undefined,
+          definition,
+          config,
         );
       const input = await this.readArrays(inputPath);
       // The requested values come from the batch items of the job, because a failure entry of the
@@ -1345,7 +1540,15 @@ export class JobStepFrame implements JobStepRunner {
       const verified = await handler.verify(input, data, context);
       if (!sameEntityIds(input, verified))
         throw new JobStepError(409, 'step-output-mismatch');
-      return await this.finishBatch(request, verified, outcomeOf);
+      return await this.finishBatch(
+        request,
+        verified,
+        outcomeOf,
+        undefined,
+        definition,
+        config,
+        data,
+      );
     } catch (error) {
       // The same ownership release as the external and cache steps: the repeated attempt claims
       // again (review round 1, R1).
@@ -1359,6 +1562,7 @@ export class JobStepFrame implements JobStepRunner {
     definition: JobTypeDefinition,
     handler: JobCacheStep,
     context: JobStepContext,
+    config: JobConfig,
   ): Promise<JobStepBatchAnswer> {
     // A full sync reads one Google page per batch, so its input is a round file (ruling 4).
     const inputPath = handler.inputPath
@@ -1394,6 +1598,9 @@ export class JobStepFrame implements JobStepRunner {
           request,
           await this.readArrays(finalPath),
           () => 'succeeded',
+          undefined,
+          definition,
+          config,
         );
       const input = await this.readArrays(inputPath);
       // Review round 1, R3: the claim's cancellation answer reaches the cache handler, so a type
@@ -1406,7 +1613,14 @@ export class JobStepFrame implements JobStepRunner {
       // The same coverage rule as the external step: the cache step answers every item of its
       // input, the carried data-step failures included (eng-lead ruling 2026-12-14).
       this.assertCoverage(arrays, [...input.success, ...input.failure]);
-      return await this.finishBatch(request, arrays, () => 'succeeded');
+      return await this.finishBatch(
+        request,
+        arrays,
+        () => 'succeeded',
+        undefined,
+        definition,
+        config,
+      );
     } catch (error) {
       // The same ownership release as the external step: the repeated attempt claims again (R1).
       await this.release(request);
@@ -1987,6 +2201,8 @@ export class JobStepFrame implements JobStepRunner {
             step,
             batch,
             await this.readArrays(finalPath),
+            definition,
+            config,
           );
           if (finished === 'stale') {
             done = false;
@@ -2067,6 +2283,8 @@ export class JobStepFrame implements JobStepRunner {
             step,
             batch,
             canonical,
+            definition,
+            config,
           );
           if (finished === 'stale') {
             done = false;
@@ -2267,6 +2485,8 @@ export class JobStepFrame implements JobStepRunner {
     step: JobStepName,
     batch: number,
     arrays: JobStepArrays,
+    definition: JobTypeDefinition,
+    config: JobConfig,
   ): Promise<'finished' | 'done' | 'stale'> {
     const path = batchResultsPath(
       request.jobId,
@@ -2274,6 +2494,22 @@ export class JobStepFrame implements JobStepRunner {
       step,
       batch,
     );
+    let paths: string[] | null | undefined;
+    let sentBefore: Set<string> | undefined;
+    if (definition.itemActions !== null) {
+      const originals = await this.batchItems(request, definition);
+      const canonicalBefore = (await this.options.store.exists(path))
+        ? await this.readArrays(path)
+        : arrays;
+      sentBefore = sentKeys(canonicalBefore);
+      paths = await this.finishPaths(
+        request,
+        definition,
+        config,
+        canonicalBefore,
+        originals,
+      );
+    }
     return await this.options.database.transaction(async (tx) => {
       await tx.query('SET LOCAL idle_in_transaction_session_timeout = 0');
       const fence = await this.claim(request, tx);
@@ -2293,18 +2529,30 @@ export class JobStepFrame implements JobStepRunner {
       const canonical = await this.readArrays(path);
       if ((canonical.issued?.length ?? 0) > 0)
         throw new JobStepError(409, 'job-file-conflict');
+      if (definition.itemActions !== null) {
+        const sentNow = sentKeys(canonical);
+        if (
+          sentBefore === undefined ||
+          sentNow.size !== sentBefore.size ||
+          [...sentNow].some((id) => !sentBefore?.has(id))
+        )
+          throw new JobStepError(409, 'job-file-conflict');
+      }
+      const values: unknown[] = [
+        request.customerId,
+        request.executionId,
+        step,
+        batch,
+        request.attempt,
+        outcomeOf(canonical),
+        canonical.success.length,
+        canonical.failure.length,
+      ];
+      if (definition.itemActions !== null)
+        values.push(skippedCount(canonical.failure), paths ?? null);
       const answer = await this.state(
         'cc.finish_job_execution_batch',
-        [
-          request.customerId,
-          request.executionId,
-          step,
-          batch,
-          request.attempt,
-          outcomeOf(canonical),
-          canonical.success.length,
-          canonical.failure.length,
-        ],
+        values,
         tx,
       );
       if (answer['outcome'] === 'done') return 'done';
@@ -3819,7 +4067,10 @@ export class JobStepFrame implements JobStepRunner {
     request: JobStepBatchRequest,
     arrays: JobStepArrays,
     statusFor: (arrays: JobStepArrays) => 'succeeded' | 'cancelled',
-    roundFile?: { path: string; arrays: JobStepArrays },
+    roundFile: { path: string; arrays: JobStepArrays } | undefined,
+    definition: JobTypeDefinition,
+    config: JobConfig,
+    items?: readonly JobItem[],
   ): Promise<JobStepBatchAnswer> {
     const path = batchResultsPath(
       request.jobId,
@@ -3833,6 +4084,28 @@ export class JobStepFrame implements JobStepRunner {
       (await this.options.store.exists(roundFile.path))
     )
       throw new JobStepError(409, 'job-file-conflict');
+    // The scope screen call of the finish paths runs before the claim transaction opens. A batch
+    // that resumes from a round file or from a final file reads the paths of items this call did
+    // not check (OU access S2-B3, design section 3.6).
+    let paths: string[] | null | undefined;
+    let sentBefore: Set<string> | undefined;
+    if (definition.itemActions !== null) {
+      const originals =
+        items === undefined
+          ? await this.batchItems(request, definition)
+          : items;
+      const canonicalBefore = (await this.options.store.exists(path))
+        ? await this.readArrays(path)
+        : arrays;
+      sentBefore = sentKeys(canonicalBefore);
+      paths = await this.finishPaths(
+        request,
+        definition,
+        config,
+        canonicalBefore,
+        originals,
+      );
+    }
     // The design 4.3 claim fence stays held through publication (R3): a higher attempt waits, so
     // the transaction must outlive the pool idle deadline; a closed session still ends the claim.
     return await this.options.database.transaction(async (tx) => {
@@ -3868,21 +4141,33 @@ export class JobStepFrame implements JobStepRunner {
         }
       }
       const status = statusFor(canonical);
+      if (definition.itemActions !== null) {
+        const sentNow = sentKeys(canonical);
+        if (
+          sentBefore === undefined ||
+          sentNow.size !== sentBefore.size ||
+          [...sentNow].some((id) => !sentBefore?.has(id))
+        )
+          throw new JobStepError(409, 'job-file-conflict');
+      }
       // An accepted item that waits for its poll counts as a success of the issue step (card 6b
       // ruling 6), so the row counts every item of the batch exactly once.
       const issuedCount = canonical.issued?.length ?? 0;
+      const values: unknown[] = [
+        request.customerId,
+        request.executionId,
+        request.step,
+        request.batch,
+        request.attempt,
+        status,
+        canonical.success.length + issuedCount,
+        canonical.failure.length,
+      ];
+      if (definition.itemActions !== null)
+        values.push(skippedCount(canonical.failure), paths ?? null);
       const answer = await this.state(
         'cc.finish_job_execution_batch',
-        [
-          request.customerId,
-          request.executionId,
-          request.step,
-          request.batch,
-          request.attempt,
-          status,
-          canonical.success.length + issuedCount,
-          canonical.failure.length,
-        ],
+        values,
         tx,
       );
       // The stale answer of the SQL function holds no counts (040:542-543), so answer zeros (R4).
@@ -4046,14 +4331,20 @@ export class JobStepFrame implements JobStepRunner {
       file,
       locators,
     );
-    const answer = await this.state('cc.finalize_job_execution', [
+    const finalizeValues: unknown[] = [
       request.customerId,
       request.executionId,
       file.status,
       file.success.length,
       file.failure.length,
       failure,
-    ]);
+    ];
+    if (definition.itemActions !== null)
+      finalizeValues.push(skippedCount(file.failure));
+    const answer = await this.state(
+      'cc.finalize_job_execution',
+      finalizeValues,
+    );
     return { finalized: typeof answer['status'] === 'string' };
   }
 
@@ -4111,6 +4402,138 @@ function systemCode(error: unknown): string | undefined {
     return typeof code === 'string' ? code : undefined;
   }
   return undefined;
+}
+
+/** One item sent to `cc.screen_job_batch_scope` (OU access S2-B3, design section 3.6). */
+interface ScopeScreenItem {
+  readonly id: string;
+  readonly entity: 'device' | 'user' | null;
+  readonly actions: readonly string[];
+  readonly path?: string;
+  readonly destination?: string;
+}
+
+/** Refuse an item scope answer that the screen function could not read. */
+function validateScope(scope: unknown): asserts scope is JobItemScope {
+  if (
+    !isRecord(scope) ||
+    (scope['entity'] !== 'device' &&
+      scope['entity'] !== 'user' &&
+      scope['entity'] !== null) ||
+    !Array.isArray(scope['actions']) ||
+    scope['actions'].some((action) => typeof action !== 'string') ||
+    (scope['destination'] !== undefined &&
+      typeof scope['destination'] !== 'string')
+  )
+    throw new JobStepError(409, 'step-output-mismatch');
+}
+
+/** The recorded OrgUnit path of one item of the job input, when `data.recorded` holds it. */
+function recordedPath(config: JobConfig, id: string): string | undefined {
+  const recorded = config.data['recorded'];
+  if (!isRecord(recorded) || !Object.hasOwn(recorded, id)) return undefined;
+  const entry = recorded[id];
+  if (!isRecord(entry)) return undefined;
+  const path = entry['orgUnitPath'];
+  return typeof path === 'string' && path.length > 0 ? path : undefined;
+}
+
+/** One item of the screen call: entity, actions, destination, and recorded path. */
+function screenItemOf(
+  item: JobItem,
+  scope: JobItemScope,
+  config: JobConfig,
+): ScopeScreenItem {
+  const id = entityId(item);
+  const path = scope.entity === null ? undefined : recordedPath(config, id);
+  return {
+    id,
+    entity: scope.entity,
+    actions: [...scope.actions],
+    ...(path === undefined ? {} : { path }),
+    ...(scope.entity !== null && scope.destination !== undefined
+      ? { destination: scope.destination }
+      : {}),
+  };
+}
+
+/** Join the inside, stopped, and skipped answers of one round in the group order. */
+function joinRoundArrays(
+  group: readonly JobItem[],
+  parts: readonly (JobStepArrays | undefined)[],
+): JobStepArrays {
+  const entries = new Map<
+    string,
+    { readonly kind: 'success' | 'failure' | 'issued'; readonly item: JobItem }
+  >();
+  for (const part of parts) {
+    if (part === undefined) continue;
+    for (const item of part.success)
+      entries.set(entityId(item), { kind: 'success', item });
+    for (const item of part.failure)
+      entries.set(entityId(item), { kind: 'failure', item });
+    for (const item of part.issued ?? [])
+      entries.set(entityId(item), { kind: 'issued', item });
+  }
+  const success: JobItem[] = [];
+  const failure: JobItem[] = [];
+  const issued: JobItem[] = [];
+  for (const item of group) {
+    const entry = entries.get(entityId(item));
+    if (entry === undefined) continue;
+    if (entry.kind === 'success') success.push(entry.item);
+    else if (entry.kind === 'failure') failure.push(entry.item);
+    else issued.push(entry.item);
+  }
+  const meta = parts.find((part) => part?.meta !== undefined)?.meta;
+  return {
+    success,
+    failure,
+    ...(issued.length === 0 ? {} : { issued }),
+    ...(meta === undefined ? {} : { meta }),
+  };
+}
+
+const UNSENT_PART_CODES = new Set([
+  'skipped',
+  'cancelled',
+  'connection-changed',
+]);
+
+/**
+ * True when a result entry shows that its item left the worker, or does not show whether it
+ * left. A skipped, cancelled, or `connection-changed` item without a sent part did not leave.
+ * One sent part of an import item is enough (OU access S2-B3, scope item 7).
+ */
+function entryPossiblySent(entry: JobItem): boolean {
+  const value = entry[entityId(entry)];
+  if (!isRecord(value)) return true;
+  const parts = value['parts'];
+  if (isRecord(parts)) {
+    const codes = Object.values(parts).filter(
+      (code): code is string => typeof code === 'string',
+    );
+    if (codes.length === 0) return true;
+    return codes.some((code) => !UNSENT_PART_CODES.has(code));
+  }
+  const error = value['error'];
+  if (typeof error !== 'string') return true;
+  return !UNSENT_PART_CODES.has(error);
+}
+
+/** The entity IDs of the result entries that the batch sent. */
+function sentKeys(arrays: JobStepArrays): Set<string> {
+  const sent = new Set<string>();
+  for (const entry of arrays.success) sent.add(entityId(entry));
+  for (const entry of arrays.issued ?? []) sent.add(entityId(entry));
+  for (const entry of arrays.failure)
+    if (entryPossiblySent(entry)) sent.add(entityId(entry));
+  return sent;
+}
+
+/** The number of skipped entries in one result array. */
+function skippedCount(failure: readonly JobItem[]): number {
+  return failure.filter((entry) => failureCode(entry) === 'skipped').length;
 }
 
 function entityId(item: JobItem): string {

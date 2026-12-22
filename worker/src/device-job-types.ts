@@ -16,7 +16,11 @@ import {
   type IssuedDeviceCommand,
 } from '@campus/google-connection';
 import type { DeviceObservation } from '@campus/application-contracts';
-import { boundedResultText } from '@campus/application-contracts';
+import {
+  DEVICE_ACTION_PERMISSIONS,
+  boundedResultText,
+  type DeviceAction,
+} from '@campus/application-contracts';
 import {
   classifyCommandPoll,
   classifyStatus,
@@ -365,9 +369,14 @@ class DeviceIssueStep extends DeviceStep implements JobExternalStep {
     // A cancel stops every issue that did not leave the worker (design 6.2, card ruling 8). The
     // recorded items keep their answers and an uncertain sent item stays ambiguous (review R2).
     // The gate reads the cancel request at the last point before the request (card t_d9c51c96).
-    if (context.cancelRequested === true) {
+    if (context.cancelRequested === true || context.stop !== undefined) {
       for (const item of toSend)
-        values.set(deviceIdOf(item), { error: 'cancelled' });
+        values.set(
+          deviceIdOf(item),
+          context.stop === undefined
+            ? { error: 'cancelled' }
+            : skippedValue(context.stop),
+        );
       return commandArrays(group, values);
     }
     // The connection read of this round runs before every Google call (card 6a scope item 3).
@@ -456,7 +465,11 @@ class DeviceIssueStep extends DeviceStep implements JobExternalStep {
         if (values.has(deviceId)) continue;
         values.set(
           deviceId,
-          left.has(deviceId) ? { error: 'ambiguous' } : { error: 'cancelled' },
+          left.has(deviceId)
+            ? { error: 'ambiguous' }
+            : context.stop === undefined
+              ? { error: 'cancelled' }
+              : skippedValue(context.stop),
         );
       }
       return commandArrays(group, values);
@@ -675,7 +688,50 @@ class DevicePollStep extends DeviceStep implements JobPollStep {
   }
 }
 
-/** The two type definitions of the device family. */
+/** The district permission of one device action, from the shared action map (S2-B3). */
+export function deviceActionPermission(action: unknown): string {
+  if (
+    typeof action === 'string' &&
+    Object.hasOwn(DEVICE_ACTION_PERMISSIONS, action)
+  )
+    return DEVICE_ACTION_PERMISSIONS[action as DeviceAction];
+  throw new Error('The job item names no device action.');
+}
+
+/** The requested destination of a move in an update item, when the item moves the device. */
+function updateDestination(item: JobItem): string | undefined {
+  const value = item[deviceIdOf(item)];
+  const change = value?.['orgUnitPath'];
+  if (typeof change !== 'object' || change === null) return undefined;
+  const requested = (change as Record<string, unknown>)['requested'];
+  return typeof requested === 'string' ? requested : undefined;
+}
+
+/** The item actions of `deviceUpdate` (design section 3.6). */
+function deviceUpdateItemActions(item: JobItem) {
+  const destination = updateDestination(item);
+  return {
+    entity: 'device' as const,
+    actions: ['devices:bulk-actions', 'devices:write'],
+    ...(destination === undefined ? {} : { destination }),
+  };
+}
+
+/** The item actions of `deviceStatus` and `deviceCommand` (design section 3.6). */
+function deviceActionItemActions(
+  _item: JobItem,
+  options: Readonly<Record<string, unknown>>,
+) {
+  return {
+    entity: 'device' as const,
+    actions: [
+      'devices:bulk-actions',
+      deviceActionPermission(options['action']),
+    ],
+  };
+}
+
+/** The three type definitions of the device family. */
 export function deviceJobTypes(
   dependencies: DeviceJobDependencies,
 ): JobTypeDefinition[] {
@@ -692,6 +748,7 @@ export function deviceJobTypes(
       type: DEVICE_UPDATE_TYPE,
       entityIndex: {},
       dataKey: 'devices',
+      itemActions: deviceUpdateItemActions,
       steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
       resultStep: 'verifyApiData',
       recordedOutcomeStep: 'updateApiData',
@@ -705,6 +762,7 @@ export function deviceJobTypes(
       type: DEVICE_STATUS_TYPE,
       entityIndex: {},
       dataKey: 'devices',
+      itemActions: deviceActionItemActions,
       steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
       resultStep: 'verifyApiData',
       recordedOutcomeStep: 'updateApiData',
@@ -721,6 +779,7 @@ export function deviceJobTypes(
       type: DEVICE_COMMAND_TYPE,
       entityIndex: {},
       dataKey: 'devices',
+      itemActions: deviceActionItemActions,
       steps: ['issueCommands', 'pollCommands'],
       pollStep: 'pollCommands',
       resultStep: 'pollCommands',
@@ -787,8 +846,15 @@ export class DeviceUpdateStep extends DeviceStep implements JobExternalStep {
       return updateArrays(group, operationById, settled, sentIds, this.now());
     // The gate reads the cancel request under the batch claim lock at the last point before each
     // request leaves the worker (card t_d9c51c96). A recorded cancel sends nothing.
-    if (context.cancelRequested === true)
-      return updateArrays(group, operationById, settled, sentIds, this.now());
+    if (context.cancelRequested === true || context.stop !== undefined)
+      return updateArrays(
+        group,
+        operationById,
+        settled,
+        sentIds,
+        this.now(),
+        stopUnsent(context),
+      );
     const connection = await this.connection(context);
     if (connection.outcome !== 'ready')
       return updateArrays(
@@ -899,7 +965,14 @@ export class DeviceUpdateStep extends DeviceStep implements JobExternalStep {
       if (!(error instanceof JobSendCancelled)) throw error;
       // The gate stopped a request. Answers that arrived keep their outcome, a request that left
       // without an answer stays unknown, and every unsent item becomes cancelled (t_d9c51c96).
-      return updateArrays(group, operationById, settled, sentIds, this.now());
+      return updateArrays(
+        group,
+        operationById,
+        settled,
+        sentIds,
+        this.now(),
+        stopUnsent(context),
+      );
     }
     const completedAt = this.now();
     for (const operation of operations) {
@@ -975,7 +1048,7 @@ export class DeviceStatusStep extends DeviceStep implements JobExternalStep {
       );
     // The gate reads the cancel request under the batch claim lock at the last point before each
     // request leaves the worker (card t_d9c51c96). A recorded cancel sends nothing.
-    if (context.cancelRequested === true)
+    if (context.cancelRequested === true || context.stop !== undefined)
       return statusArrays(
         group,
         operationById,
@@ -983,6 +1056,7 @@ export class DeviceStatusStep extends DeviceStep implements JobExternalStep {
         sentIds,
         this.now(),
         action,
+        stopUnsent(context),
       );
     const connection = await this.connection(context);
     if (connection.outcome !== 'ready')
@@ -1108,6 +1182,7 @@ export class DeviceStatusStep extends DeviceStep implements JobExternalStep {
         sentIds,
         this.now(),
         action,
+        stopUnsent(context),
       );
     }
     const answers = new Map(
@@ -1577,6 +1652,18 @@ export function failureCode(entry: JobItem): string | null {
   const value = entry[deviceIdOf(entry)];
   const code = value?.['error'];
   return typeof code === 'string' ? code : null;
+}
+
+/** The entry of an unsent item of a stopped round (OU access S2-B3). */
+function skippedValue(reason: string): JobItemValue {
+  return { error: 'skipped', reason };
+}
+
+/** The unsent answer of a stopped round, or undefined for the cancel answer of today. */
+function stopUnsent(context: JobStepContext): (() => JobItemValue) | undefined {
+  return context.stop === undefined
+    ? undefined
+    : () => skippedValue(context.stop as string);
 }
 
 /** The fields of one update item, in item order. */
