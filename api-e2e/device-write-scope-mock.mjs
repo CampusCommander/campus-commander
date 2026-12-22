@@ -1015,7 +1015,7 @@ export async function qualifyDeviceWriteScopeOnMock({
       'The inside device took the import value.',
     );
     assert.equal(
-      outsideAfter.annotatedLocation,
+      outsideAfter.annotatedLocation ?? null,
       outsideBefore.annotatedLocation ?? null,
       'The outside device changed in the mock.',
     );
