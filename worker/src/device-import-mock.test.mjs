@@ -64,9 +64,19 @@ function csvFile(rows) {
 }
 
 /** The database of the run: the step credential and the cached device rows. */
-function database(stored, cache) {
+function database(stored, cache, outside = new Set()) {
   return {
     async query(sql, values = []) {
+      if (sql.includes('screen_job_batch_scope')) {
+        const items = JSON.parse(values[2]);
+        return {
+          rows: items.map((item) => ({
+            itemId: item.id,
+            currentPath: item.path,
+            outside: outside.has(item.id),
+          })),
+        };
+      }
       if (sql.includes('read_job_step_connection'))
         return {
           rows: [
@@ -158,6 +168,7 @@ test('the parse, the stale read, the Google refresh, and the compare round trip'
         annotated_user: device.annotatedUser ?? null,
         notes: 'Stale note',
         org_unit_path: device.orgUnitPath,
+        serial_number: device.serialNumber ?? null,
         // An old stamp makes every candidate stale (design section 6, step 8).
         last_entity_sync: new Date('2026-01-01T00:00:00.000Z'),
         removed_at: null,

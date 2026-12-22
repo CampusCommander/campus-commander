@@ -799,6 +799,67 @@ export async function qualifyJobSchedules({
     );
 
     await check(
+      'S2B6 a scoped creator schedules a user attribute job and a missing action refuses the schedule',
+      async () => {
+        const roleId = randomUUID();
+        const collectionId = randomUUID();
+        const assignmentId = randomUUID();
+        const path = '/OrgUnits/s2b6-schedule-scope';
+        const scoped = await principal('s2b6-scoped-schedule');
+        const missing = await principal('s2b6-missing-schedule');
+        await admin('INSERT INTO cc.access_roles(role_id,name) VALUES($1,$2)', [
+          roleId,
+          `s2b6-schedule-${roleId}`,
+        ]);
+        await admin(
+          "INSERT INTO cc.access_role_actions(role_id,action) VALUES($1,'users:write')",
+          [roleId],
+        );
+        await admin(
+          'INSERT INTO cc.org_unit_collections(collection_id,customer_id,name) VALUES($1,$2,$3)',
+          [collectionId, customerId, `s2b6-schedule-${collectionId}`],
+        );
+        await admin(
+          'INSERT INTO cc.access_assignments(assignment_id,principal_id,role_id,collection_id) VALUES($1,$2,$3,$4)',
+          [assignmentId, scoped, roleId, collectionId],
+        );
+        await admin(
+          "INSERT INTO cc.access_scope_paths(principal_id,action,org_unit_path,assignment_id) VALUES($1,'users:write',$2,$3)",
+          [scoped, path, assignmentId],
+        );
+        try {
+          const job = await makeJob({
+            type: 'userAttributeUpdate',
+            requestedBy: scoped,
+          });
+          const created = await create(scoped, job);
+          assert.equal(created.schedule.frequency, 'daily');
+          assert.equal(await scheduleCount(job.jobId), 1);
+          const refusedJob = await makeJob({
+            type: 'userAttributeUpdate',
+            requestedBy: missing,
+          });
+          await assert.rejects(
+            create(missing, refusedJob),
+            (error) => error.code === '22023' && error.detail === 'forbidden',
+          );
+          assert.equal(await scheduleCount(refusedJob.jobId), 0);
+        } finally {
+          await clearAccessRows(
+            admin,
+            {
+              principals: [scoped, missing],
+              roles: [roleId],
+              collections: [collectionId],
+              assignments: [assignmentId],
+            },
+            { ignoreErrors: true },
+          );
+        }
+      },
+    );
+
+    await check(
       'a second create and a running execution are refused (Ruling 5)',
       async () => {
         const job = await makeJob();

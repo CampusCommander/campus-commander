@@ -7,7 +7,12 @@ import {
   DEVICE_EDIT_TEMPLATE_COLUMNS,
   createCsvWriter,
 } from '@campus/application-contracts';
-import { createJobFileStore, resultsPath, uploadPath } from '@campus/job-files';
+import {
+  batchResultsPath,
+  createJobFileStore,
+  resultsPath,
+  uploadPath,
+} from '@campus/job-files';
 import { JobStepFrame } from '../../worker/src/job-steps.ts';
 import { importJobType } from '../../worker/src/device-import-steps.ts';
 import { readExecutionImportOutputs } from '../../api/src/app/jobs/job-execution-reads.ts';
@@ -184,16 +189,20 @@ export async function qualifyImportValidationJobs({
       );
     return text;
   };
-  const addFreshDevice = async (deviceId) => {
+  const addFreshDevice = async (
+    deviceId,
+    orgUnitPath = '/School A',
+    notes = 'Old note',
+  ) => {
     await admin('SELECT cc.upsert_devices($1,$2,$3,$4)', [
       customer,
       JSON.stringify([
         {
           deviceId,
           serialNumber: `SN-${deviceId}`,
-          orgUnitPath: '/School A',
+          orgUnitPath,
           status: 'ACTIVE',
-          notes: 'Old note',
+          notes,
           annotatedLocation: null,
           annotatedUser: null,
           assetTag: null,
@@ -208,7 +217,11 @@ export async function qualifyImportValidationJobs({
    * real temporary job root. The Google reader, the credential cipher, and the org unit tree return
    * fixed answers, so no live Google call runs.
    */
-  const runImportFrame = async (created, csvText) => {
+  const runImportFrame = async (
+    created,
+    csvText,
+    { orgUnitPaths = ['/School A'], afterBegin } = {},
+  ) => {
     const directory = await mkdtemp(join(tmpdir(), 'cc-imp9b-'));
     frameDirectories.push(directory);
     const store = await createJobFileStore({ location: directory });
@@ -271,13 +284,12 @@ export async function qualifyImportValidationJobs({
         }),
       },
       orgUnits: {
-        readOrgUnitTree: async () => [
-          {
-            orgUnitId: 'ou-1',
-            orgUnitPath: '/School A',
+        readOrgUnitTree: async () =>
+          orgUnitPaths.map((orgUnitPath, index) => ({
+            orgUnitId: `ou-${index + 1}`,
+            orgUnitPath,
             parentOrgUnitId: null,
-          },
-        ],
+          })),
       },
       reader: { deviceStates: async () => [] },
       cache: {
@@ -319,6 +331,7 @@ export async function qualifyImportValidationJobs({
         },
         signal,
       );
+    await afterBegin?.();
     await invoke('readSource', { batch: 0 });
     const split = await invoke('split');
     for (const batch of split.batches)
@@ -527,6 +540,203 @@ export async function qualifyImportValidationJobs({
       );
       assert.equal(again.result.outcome, 'done');
       assert.equal(again.result.publication, null);
+    },
+  );
+
+  await check(
+    'S2B6 a scoped validation rejects an outside row and stores the serial and path of an inside row',
+    async () => {
+      const insideId = `imp-in-${randomUUID().slice(0, 8)}`;
+      const destId = `imp-dest-${randomUUID().slice(0, 8)}`;
+      const outsideId = `imp-out-${randomUUID().slice(0, 8)}`;
+      const insidePath = `/S2B6 In ${randomUUID().slice(0, 6)}`;
+      const outsidePath = `/S2B6 Out ${randomUUID().slice(0, 6)}`;
+      const insideUnit = randomUUID();
+      const outsideUnit = randomUUID();
+      const roleId = randomUUID();
+      const collectionId = randomUUID();
+      const scopedId = randomUUID();
+      const assignmentId = randomUUID();
+      await admin(
+        `INSERT INTO cc.org_units(customer_id,org_unit_id,org_unit_path,parent_org_unit_id,name)
+         VALUES($1,$2,$3,NULL,$4),($1,$5,$6,NULL,$7)`,
+        [
+          customer,
+          insideUnit,
+          insidePath,
+          'S2B6 In',
+          outsideUnit,
+          outsidePath,
+          'S2B6 Out',
+        ],
+      );
+      try {
+        await admin('INSERT INTO cc.access_roles(role_id,name) VALUES($1,$2)', [
+          roleId,
+          `S2B6 validation ${randomUUID().slice(0, 8)}`,
+        ]);
+        for (const action of [
+          'devices:read',
+          'devices:write',
+          'devices:bulk-actions',
+        ])
+          await admin(
+            'INSERT INTO cc.access_role_actions(role_id,action) VALUES($1,$2)',
+            [roleId, action],
+          );
+        await admin(
+          'INSERT INTO cc.org_unit_collections(collection_id,customer_id,name) VALUES($1,$2,$3)',
+          [
+            collectionId,
+            customer,
+            `S2B6 validation ${randomUUID().slice(0, 8)}`,
+          ],
+        );
+        await admin(
+          `INSERT INTO cc.org_unit_collection_entries(collection_id,org_unit_id,include_descendants,last_known_path)
+           VALUES($1,$2,true,$3)`,
+          [collectionId, insideUnit, insidePath],
+        );
+        await admin(
+          'INSERT INTO cc.application_principals(id,issuer,subject,display_name,enabled) VALUES($1,$2,$3,$4,true)',
+          [
+            scopedId,
+            issuer,
+            `s2b6-validation-${randomUUID()}`,
+            'S2B6 validation scoped',
+          ],
+        );
+        principals.push(scopedId);
+        await admin(
+          'INSERT INTO cc.access_assignments(assignment_id,principal_id,role_id,collection_id) VALUES($1,$2,$3,$4)',
+          [assignmentId, scopedId, roleId, collectionId],
+        );
+        await admin('SELECT cc.recompute_access_scope($1::uuid[])', [
+          [scopedId],
+        ]);
+        const scopedState = await adminRow(
+          'SELECT permission_version,scope_revision FROM cc.application_principals WHERE id=$1',
+          [scopedId],
+        );
+        const scopedActor = {
+          id: scopedId,
+          version: scopedState.permission_version,
+        };
+        await addFreshDevice(insideId, insidePath, 'Old note');
+        await addFreshDevice(destId, insidePath, 'Old note');
+        await addFreshDevice(outsideId, outsidePath, 'Old note');
+        const created = await create(scopedActor);
+        const result = await runImportFrame(
+          created,
+          csvOf([
+            { deviceId: insideId, notes: 'New note' },
+            {
+              deviceId: destId,
+              notes: 'New note',
+              orgUnitPath: outsidePath,
+            },
+            { deviceId: outsideId, notes: 'New note' },
+          ]),
+          { orgUnitPaths: [insidePath, outsidePath] },
+        );
+        assert.deepEqual(result.finalized, {
+          status: 'completed',
+          successCount: 1,
+          failureCount: 2,
+        });
+        const written = await result.store.readJson(
+          resultsPath(created.jobId, result.executionId),
+          1_000_000,
+        );
+        assert.equal(written.success.length, 1);
+        assert.equal(written.failure.length, 2);
+        const rows = await result.store.readJson(
+          batchResultsPath(
+            created.jobId,
+            result.executionId,
+            'validateRows',
+            0,
+          ),
+          1_000_000,
+        );
+        assert.equal(rows.success.length, 1);
+        assert.equal(rows.failure.length, 2);
+        const success = rows.success[0][insideId];
+        assert.equal(success.serialNumber, `SN-${insideId}`);
+        assert.equal(success.orgUnitPath, insidePath);
+        for (const id of [destId, outsideId]) {
+          const failure = rows.failure.find((entry) => id in entry)[id];
+          assert.equal(failure.read, false, id);
+          assert.equal(failure.observedAt, null, id);
+          assert.deepEqual(
+            failure.reasons,
+            [
+              {
+                column: null,
+                submittedValue: null,
+                reason: 'Outside your access',
+              },
+            ],
+            id,
+          );
+          for (const key of [
+            'serialNumber',
+            'orgUnitPath',
+            'status',
+            'warnings',
+          ])
+            assert.ok(!(key in failure), `${id} leaks ${key}`);
+        }
+        const createdMissing = await create(scopedActor);
+        const missingResult = await runImportFrame(
+          createdMissing,
+          csvOf([{ deviceId: insideId, notes: 'New note' }]),
+          {
+            orgUnitPaths: [insidePath, outsidePath],
+            afterBegin: async () => {
+              await admin(
+                "DELETE FROM cc.access_scope_paths WHERE principal_id=$1 AND action='devices:write'",
+                [scopedId],
+              );
+            },
+          },
+        );
+        assert.equal(missingResult.finalized.status, 'completed-with-errors');
+        const missingRows = await missingResult.store.readJson(
+          batchResultsPath(
+            createdMissing.jobId,
+            missingResult.executionId,
+            'validateRows',
+            0,
+          ),
+          1_000_000,
+        );
+        assert.equal(missingRows.success.length, 0);
+        assert.equal(missingRows.failure.length, 1);
+        assert.deepEqual(missingRows.failure[0][insideId].reasons, [
+          {
+            column: null,
+            submittedValue: null,
+            reason: 'Outside your access',
+          },
+        ]);
+      } finally {
+        await admin(
+          'DELETE FROM cc.access_assignments WHERE assignment_id=$1',
+          [assignmentId],
+        ).catch(() => undefined);
+        await admin(
+          'DELETE FROM cc.org_unit_collections WHERE collection_id=$1',
+          [collectionId],
+        ).catch(() => undefined);
+        await admin('DELETE FROM cc.access_roles WHERE role_id=$1', [
+          roleId,
+        ]).catch(() => undefined);
+        await admin(
+          'DELETE FROM cc.org_units WHERE customer_id=$1 AND org_unit_id=ANY($2::text[])',
+          [customer, [insideUnit, outsideUnit]],
+        ).catch(() => undefined);
+      }
     },
   );
 

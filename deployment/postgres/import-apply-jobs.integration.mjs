@@ -465,6 +465,207 @@ export async function qualifyImportApplyJobs({
   );
 
   await check(
+    'S2B6 scoped coverage opens import jobs and plan functions, and a missing action refuses them',
+    async () => {
+      const roleId = randomUUID();
+      const collectionId = randomUUID();
+      const assignmentId = randomUUID();
+      const scopedId = randomUUID();
+      const actions = ['devices:read', 'devices:write', 'devices:bulk-actions'];
+      await admin('INSERT INTO cc.access_roles(role_id,name) VALUES($1,$2)', [
+        roleId,
+        `S2B6 import apply ${randomUUID().slice(0, 8)}`,
+      ]);
+      for (const action of actions)
+        await admin(
+          'INSERT INTO cc.access_role_actions(role_id,action) VALUES($1,$2)',
+          [roleId, action],
+        );
+      await admin(
+        'INSERT INTO cc.org_unit_collections(collection_id,customer_id,name) VALUES($1,$2,$3)',
+        [
+          collectionId,
+          customer,
+          `S2B6 import apply ${randomUUID().slice(0, 8)}`,
+        ],
+      );
+      await admin(
+        'INSERT INTO cc.application_principals(id,issuer,subject,display_name,enabled) VALUES($1,$2,$3,$4,true)',
+        [scopedId, issuer, `s2b6-apply-${randomUUID()}`, 'S2B6 import apply'],
+      );
+      principals.push(scopedId);
+      try {
+        await admin(
+          'INSERT INTO cc.access_assignments(assignment_id,principal_id,role_id,collection_id) VALUES($1,$2,$3,$4)',
+          [assignmentId, scopedId, roleId, collectionId],
+        );
+        for (const action of actions)
+          await admin(
+            "INSERT INTO cc.access_scope_paths(principal_id,action,org_unit_path,assignment_id) VALUES($1,$2,'/OrgUnits/s2b6-apply',$3)",
+            [scopedId, action, assignmentId],
+          );
+        const scoped = { id: scopedId, version: 1 };
+        const imp = await importJob(scoped);
+        const applyJob = await createJob(
+          scoped,
+          'deviceImportApply',
+          'apply-device-import',
+          1,
+        );
+        const locked = await lock(scoped, imp.jobId, imp.executionId, 1, []);
+        assert.equal(locked.outcome, 'locked');
+        const written = await execute(
+          scoped,
+          imp.jobId,
+          imp.executionId,
+          1,
+          [],
+          applyJob.jobId,
+        );
+        assert.equal(written.outcome, 'executed');
+        await admin(
+          "DELETE FROM cc.access_scope_paths WHERE principal_id=$1 AND action='devices:write'",
+          [scopedId],
+        );
+        assert.equal(
+          (await lock(scoped, imp.jobId, imp.executionId, 2, [])).outcome,
+          'forbidden',
+        );
+        assert.equal(
+          (
+            await execute(
+              scoped,
+              imp.jobId,
+              imp.executionId,
+              2,
+              [],
+              applyJob.jobId,
+            )
+          ).outcome,
+          'forbidden',
+        );
+        const cancelled = await call(
+          'SELECT cc.cancel_import_plan($1::uuid,$2::integer,$3::text,$4::uuid,$5::uuid,$6::integer) AS result',
+          [scoped.id, scoped.version, customer, imp.jobId, imp.executionId, 2],
+        );
+        assert.equal(cancelled.outcome, 'forbidden');
+      } finally {
+        await admin('DELETE FROM cc.access_scope_paths WHERE principal_id=$1', [
+          scopedId,
+        ]).catch(() => undefined);
+        await admin(
+          'DELETE FROM cc.access_assignments WHERE assignment_id=$1',
+          [assignmentId],
+        ).catch(() => undefined);
+        await admin(
+          'DELETE FROM cc.org_unit_collections WHERE collection_id=$1',
+          [collectionId],
+        ).catch(() => undefined);
+        await admin('DELETE FROM cc.access_roles WHERE role_id=$1', [
+          roleId,
+        ]).catch(() => undefined);
+      }
+    },
+  );
+
+  await check(
+    'S2B6 a changed or null execution scope revision answers scope-changed at lock and execute',
+    async () => {
+      const scoped = await principal(
+        'scope-changed@example.org',
+        importActions,
+      );
+      const imp = await importJob(scoped);
+      const applyJob = await createJob(
+        scoped,
+        'deviceImportApply',
+        'apply-device-import',
+        1,
+      );
+      await admin(
+        'UPDATE cc.application_principals SET scope_revision=scope_revision+1 WHERE id=$1',
+        [scoped.id],
+      );
+      const locked = await lock(scoped, imp.jobId, imp.executionId, 1, []);
+      assert.deepEqual(locked, { outcome: 'scope-changed' });
+      const executed = await execute(
+        scoped,
+        imp.jobId,
+        imp.executionId,
+        1,
+        [],
+        applyJob.jobId,
+      );
+      assert.deepEqual(executed, { outcome: 'scope-changed' });
+      assert.equal(
+        (
+          await adminRow(
+            'SELECT count(*)::integer AS count FROM cc.import_plans WHERE job_id=$1',
+            [imp.jobId],
+          )
+        ).count,
+        0,
+      );
+      const nullImp = await createJob(
+        scoped,
+        'deviceImportValidate',
+        'validate-device-import',
+      );
+      const nullExecution = randomUUID();
+      await admin(
+        `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
+          folder_path,run_subject,scope_revision,status,started_at,finished_at,success_count,
+          failure_count)
+         VALUES($1::uuid,$2::uuid,1,'start',$3,$4,$5::uuid,NULL,'completed',clock_timestamp(),
+           clock_timestamp(),1,0)`,
+        [
+          nullExecution,
+          nullImp.jobId,
+          `s2b6-null-${nullExecution}`,
+          `${nullImp.jobId}/${nullExecution}`,
+          scoped.id,
+        ],
+      );
+      await admin(
+        "UPDATE cc.jobs SET status='completed',finished_at=clock_timestamp() WHERE job_id=$1",
+        [nullImp.jobId],
+      );
+      const nullApply = await createJob(
+        scoped,
+        'deviceImportApply',
+        'apply-device-import',
+        1,
+      );
+      const nullLocked = await lock(
+        scoped,
+        nullImp.jobId,
+        nullExecution,
+        1,
+        [],
+      );
+      assert.deepEqual(nullLocked, { outcome: 'scope-changed' });
+      const nullExecuted = await execute(
+        scoped,
+        nullImp.jobId,
+        nullExecution,
+        1,
+        [],
+        nullApply.jobId,
+      );
+      assert.deepEqual(nullExecuted, { outcome: 'scope-changed' });
+      assert.equal(
+        (
+          await adminRow(
+            'SELECT count(*)::integer AS count FROM cc.import_plans WHERE job_id=$1',
+            [nullImp.jobId],
+          )
+        ).count,
+        0,
+      );
+    },
+  );
+
+  await check(
     'G10 execute_import_plan refuses another requester apply job and the check constraint holds',
     async () => {
       const imp = await importJob();

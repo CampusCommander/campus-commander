@@ -77,7 +77,7 @@ const load = async () => {
     STATUS_PREVIEW_FAMILY: actions.STATUS_PREVIEW_FAMILY,
     actionManifestDigest: actions.actionManifestDigest,
     DEVICE_ACTION_ROUTE_ACTIONS: guards.DEVICE_ACTION_ROUTE_ACTIONS,
-    requireDeviceActions: guards.requireDeviceActions,
+    requireDeviceCoverage: guards.requireDeviceCoverage,
     requireDeviceAction: guards.requireDeviceAction,
     selectionStorageKey: selection.selectionStorageKey,
     deviceDescriptor: query.deviceDescriptor,
@@ -111,7 +111,7 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
     COMMAND_PREVIEW_FAMILY,
     STATUS_PREVIEW_FAMILY,
     DEVICE_ACTION_ROUTE_ACTIONS,
-    requireDeviceActions,
+    requireDeviceCoverage,
     requireDeviceAction,
     selectionStorageKey,
     deviceDescriptor,
@@ -881,10 +881,9 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
           authorize: async (_session, action) => calls.push(action),
           authorizeCoverage: async (_session, action) => calls.push(action),
         };
-        await requireDeviceActions(
+        await requireDeviceCoverage(
           auth,
           session,
-          customer,
           randomUUID(),
           DEVICE_ACTION_ROUTE_ACTIONS,
         );

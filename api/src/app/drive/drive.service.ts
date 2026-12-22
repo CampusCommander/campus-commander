@@ -43,7 +43,7 @@ import {
   type DeviceImportDriveSource,
 } from '../devices/device-imports';
 import { DevicesService } from '../devices/devices.service';
-import { requireDeviceActions } from '../devices/device-updates-actions';
+import { requireDeviceCoverage } from '../devices/device-updates-actions';
 
 /**
  * The Drive access, session, and tab list of the devices dialog
@@ -332,16 +332,15 @@ export class DriveService {
   }
 
   /**
-   * Resolve the connected customer, then run the import permission checks in order (record:109-115).
+   * Resolve the connected customer, then run the import coverage checks in order (record:109-115).
    * A missing connection leaves nothing to exchange.
    */
   private async current(session: SessionResponse, correlationId: string) {
     const current = await this.devices.sync(session);
     if (!current) throw this.unavailable('setup');
-    await requireDeviceActions(
+    await requireDeviceCoverage(
       this.auth,
       session,
-      current.customerId,
       correlationId,
       DEVICE_IMPORT_ACTIONS,
     );

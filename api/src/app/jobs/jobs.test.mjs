@@ -4861,6 +4861,8 @@ test('a validation detail of an executed plan reads its CHG job and outcome coun
               },
             ],
             warnings: [],
+            serialNumber: 'SN-a',
+            orgUnitPath: '/Schools/A',
           },
         },
         {
@@ -4876,6 +4878,8 @@ test('a validation detail of an executed plan reads its CHG job and outcome coun
               },
             ],
             warnings: [],
+            serialNumber: 'SN-b',
+            orgUnitPath: '/Schools/B',
           },
         },
       ],
