@@ -177,16 +177,15 @@ function headerDatabase(job = {}) {
   ]);
 }
 
-const session = (actions) => ({
+const session = (actions, grants = []) => ({
   identity: {
     id: ACTOR,
     displayName: 'Grace Hopper',
     permissions: ['identity:read'],
     permissionVersion: 1,
-    grants: actions.map((action) => ({
-      action,
-      scope: { kind: 'district', customerId: CUSTOMER },
-    })),
+    grants,
+    assetCoverage: actions.map((action) => ({ action, coverage: 'all' })),
+    scopeRevision: 1,
     preferences: { theme: 'system', navigationCollapsed: false },
   },
   expiresAt: '2026-10-23T13:00:00.000Z',
@@ -231,7 +230,7 @@ before(async () => {
   const { AuthGuard } = guardModule;
   const { JobsService } = jobsServiceModule;
   const { AuthService } = authModule;
-  const { authorizeAction } = authzModule;
+  const { authorizeAction, authorizeCoverage } = authzModule;
   const { JobRouteSwitch } = routeSwitchModule;
   jobOperation = jobsModule.jobOperation;
 
@@ -302,6 +301,16 @@ before(async () => {
               resource,
               correlationId,
             ),
+          authorizeCoverage: (value, action, correlationId) =>
+            authorizeCoverage(
+              {
+                phase: 3,
+                audit: async (...entry) => auditEvents.push(entry),
+              },
+              value,
+              action,
+              correlationId,
+            ),
         },
       },
     ],
@@ -344,13 +353,39 @@ async function reconcile(displayId) {
 }
 
 /** Name one test's caller, rows, audit store, and flows. */
-function arrange(db, actions) {
+function arrange(db, actions, grants = []) {
   activeDb = db;
-  currentSession = session(actions);
+  currentSession = session(actions, grants);
   auditEvents = [];
   executionReconcileCalls = [];
   executionGrants = [];
 }
+
+test('a scoped person without grants reconciles with jobs:manage and status coverage', async () => {
+  const db = headerDatabase({
+    display_id: 'STS-007',
+    type: 'deviceStatus',
+    batch_count: null,
+    action: 'disable',
+  });
+  arrange(db, ['jobs:manage', 'devices:status']);
+
+  const answer = await reconcile('STS-007');
+
+  assert.equal(answer.status, 202, JSON.stringify(answer.body));
+  assert.deepEqual(executionGrants, ['read', 'status']);
+  assert.deepEqual(auditEvents, []);
+});
+
+test('a jobs:manage coverage alone passes the reconcile read check', async () => {
+  const db = valueReconcileDatabase();
+  arrange(db, ['jobs:manage']);
+
+  const answer = await reconcile('UAT-002');
+
+  assert.equal(answer.status, 404);
+  assert.deepEqual(auditEvents, []);
+});
 
 test('the reconcile route answers 404 operation-not-found for a job that is not a value job', async () => {
   for (const kind of [

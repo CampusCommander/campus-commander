@@ -16,7 +16,7 @@ import {
   deviceActionConfirmRequestSchema,
   deviceCommandPreviewRequestSchema,
   deviceStatusPreviewRequestSchema,
-  type Action,
+  type AssetAction,
   type DeviceAction,
   type DeviceSyncState,
   type SessionResponse,
@@ -32,8 +32,8 @@ import {
 import { DeviceActionsService } from './device-actions.service';
 import {
   DEVICE_ACTION_ROUTE_ACTIONS,
-  requireDeviceActions,
   requireDeviceAction,
+  requireDeviceCoverage,
 } from './device-updates-actions';
 import { DevicesService } from './devices.service';
 
@@ -50,17 +50,10 @@ async function resolveCustomer(
   auth: AuthService,
   session: SessionResponse,
   correlationId: string,
-  actions: readonly Action[],
+  actions: readonly AssetAction[],
 ) {
   const sync = await devices.sync(session);
-  if (sync)
-    await requireDeviceActions(
-      auth,
-      session,
-      sync.customerId,
-      correlationId,
-      actions,
-    );
+  if (sync) await requireDeviceCoverage(auth, session, correlationId, actions);
   return sync;
 }
 
@@ -74,13 +67,7 @@ function actionAuthorizer(
   current: DeviceSyncState,
 ) {
   return (action: DeviceAction) =>
-    requireDeviceAction(
-      auth,
-      request.session,
-      current.customerId,
-      request.correlationId,
-      action,
-    );
+    requireDeviceAction(auth, request.session, request.correlationId, action);
 }
 
 /** The command family of section 7. Its body names one of the three command types. */

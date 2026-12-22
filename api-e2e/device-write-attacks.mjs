@@ -329,7 +329,7 @@ export function s9ForbiddenBatchBesideSuccess({ batches, operations }) {
  * The harness session of one review identity. A 401 re-signs the identity,
  * because a Redis restart removes every session (scope item 11).
  */
-function createSessions({ request, ca, publicOrigin }) {
+export function createSessions({ request, ca, publicOrigin }) {
   const signIn = async (identity) => {
     const start = await request(`${publicOrigin}/api/auth/login`, { ca });
     assert.equal(start.status, 303, start.text);
@@ -363,7 +363,7 @@ function createSessions({ request, ca, publicOrigin }) {
 }
 
 /** The mock control API: the faults list is the counter and the send barrier. */
-function createMock({ mock }) {
+export function createMock({ mock }) {
   const control = async (path, { method = 'GET', body } = {}) => {
     const response = await fetch(`${mock.controlUrl}${path}`, {
       method,
@@ -1038,7 +1038,7 @@ export function createSeeder({ db, api, session, customer }) {
 }
 
 /** One API helper around a session. A 401 re-signs and replays once. */
-function createApi({ request, ca, publicOrigin, sessions }) {
+export function createApi({ request, ca, publicOrigin, sessions }) {
   const call = async (
     session,
     path,

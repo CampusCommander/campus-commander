@@ -69,13 +69,8 @@ export class DeviceUpdatesController {
     const directory = new DirectorySync({ database, cache, jobStart });
     this.orgUnits = new DeviceOrgUnitTreeRoute({
       connection: (session) => access.connection(session),
-      authorize: (session, customerId, correlationId) =>
-        requireDeviceUpdateActions(
-          this.auth,
-          session,
-          customerId,
-          correlationId,
-        ),
+      authorize: (session, _customerId, correlationId) =>
+        requireDeviceUpdateActions(this.auth, session, correlationId),
       tree: (customerId) =>
         readOrgUnitCache({ connection: database.connection }, customerId),
       refresh: (session, customerId, correlationId, deadlineMilliseconds) =>
@@ -92,14 +87,13 @@ export class DeviceUpdatesController {
     });
   }
 
-  /** Resolve the connected customer, then require the read and both write actions for it. */
+  /** Resolve the connected customer, then require the read and both write coverages. */
   private async current(request: AuthenticatedRequest) {
     const sync = await this.devices.sync(request.session);
     if (sync)
       await requireDeviceUpdateActions(
         this.auth,
         request.session,
-        sync.customerId,
         request.correlationId,
       );
     return sync;

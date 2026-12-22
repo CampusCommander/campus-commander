@@ -134,6 +134,26 @@ const EXPORT_GRANTS = [
   { action: 'devices:export', scope: district() },
 ];
 
+/** Every asset action of migration 039, for a scoped person with no direct grant. */
+const ALL_ASSET_ACTIONS = [
+  'devices:read',
+  'devices:write',
+  'devices:deprovision',
+  'devices:bulk-actions',
+  'devices:commands',
+  'devices:wipe',
+  'devices:status',
+  'devices:export',
+  'users:read',
+  'users:schema-manage',
+  'users:write',
+  'users:bulk-actions',
+  'jobs:read',
+  'jobs:manage',
+];
+const scopedCoverage = () =>
+  ALL_ASSET_ACTIONS.map((action) => ({ action, coverage: 'scoped' }));
+
 /** The connected customer, as `cc.read_device_sync` answers it. */
 const SYNC = {
   customerId: CUSTOMER,
@@ -319,7 +339,7 @@ before(async () => {
   const { AuthService } = authModule;
   const { DevicesService } = devicesModule;
   const { DriveService } = driveServiceModule;
-  const { authorizeAction } = authzModule;
+  const { authorizeAction, authorizeCoverage } = authzModule;
 
   // esbuild does not emit decorator metadata, so the harness names the constructor tokens.
   Reflect.defineMetadata('design:paramtypes', [DriveService], DriveController);
@@ -363,6 +383,16 @@ before(async () => {
         value,
         action,
         resource,
+        correlationId,
+      ),
+    authorizeCoverage: (value, action, correlationId) =>
+      authorizeCoverage(
+        {
+          phase: 3,
+          audit: async (...entry) => auditEvents.push(entry),
+        },
+        value,
+        action,
         correlationId,
       ),
     driveSubject: async () => currentSubject,
@@ -884,6 +914,58 @@ test('a person without the import permissions receives 403 before any credential
   assert.deepEqual(auditEvents, [
     ['access-denied', answer.correlationId, ACTOR, 'devices:write'],
   ]);
+});
+
+test('a scoped person with every asset action and no grant gets 403 from the session before any credential read', async (t) => {
+  t.mock.method(JWT.prototype, 'getAccessToken', async () => {
+    throw new Error(
+      'The route must not exchange without the import permission.',
+    );
+  });
+  const db = driveDatabase();
+  arrange({ db, grants: [] });
+  currentSession = {
+    ...session([]),
+    identity: {
+      ...session([]).identity,
+      assetCoverage: scopedCoverage(),
+      scopeRevision: 1,
+    },
+  };
+
+  const answer = await mint();
+
+  assert.equal(answer.status, 403);
+  assert.equal(statements(db, 'cc.device_write_credential').length, 0);
+  assert.equal(statements(db, 'cc.read_google_drive_access').length, 0);
+  assert.deepEqual(auditEvents, [
+    ['access-denied', answer.correlationId, ACTOR, 'devices:read'],
+  ]);
+});
+
+test('a scoped person with every asset action and no grant gets 403 from the tab list before any credential read', async (t) => {
+  t.mock.method(JWT.prototype, 'getAccessToken', async () => {
+    throw new Error(
+      'The route must not exchange without the import permission.',
+    );
+  });
+  const db = driveDatabase();
+  arrange({ db, grants: [] });
+  currentSession = {
+    ...session([]),
+    identity: {
+      ...session([]).identity,
+      assetCoverage: scopedCoverage(),
+      scopeRevision: 1,
+    },
+  };
+
+  const answer = await tabs(SHEET_ID);
+
+  assert.equal(answer.status, 403);
+  assert.equal(statements(db, 'cc.device_write_credential').length, 0);
+  assert.equal(statements(db, 'cc.read_google_drive_access').length, 0);
+  assert.equal(answer.correlationId !== undefined, true);
 });
 
 test('a store refusal of the credential answers 403 and exchanges nothing', async (t) => {

@@ -156,6 +156,9 @@ let driveCalls;
 let driveSource;
 let driveFails;
 let sequence;
+let realAuthorize;
+let authorizeAudit;
+let authorizeAction;
 
 const statusGrant = (action) => ({
   action: action === 'deprovision' ? 'devices:deprovision' : 'devices:status',
@@ -294,8 +297,19 @@ const auth = {
   recordDeniedRequest: async (correlationId, actorId) => {
     denied.push({ correlationId, actorId });
   },
-  authorize: async (_session, action) => {
+  authorize: async (_session, action, resource, correlationId) => {
     checks.push(action);
+    if (realAuthorize)
+      return authorizeAction(
+        {
+          phase: 3,
+          audit: async (...entry) => authorizeAudit.push(entry),
+        },
+        _session,
+        action,
+        resource,
+        correlationId,
+      );
     if (!allowed.has(action))
       throw new ForbiddenException(
         'This action requires additional permission.',
@@ -320,6 +334,7 @@ before(async () => {
     guardImport,
     securityImport,
     startImport,
+    authzImport,
   ] = await Promise.all([
     import('./device-imports.controller.ts'),
     import('./device-imports.service.ts'),
@@ -329,6 +344,7 @@ before(async () => {
     import('../auth/auth.guard.ts'),
     import('../security.ts'),
     import('../jobs/job-start.ts'),
+    import('../auth/authorize-action.ts'),
   ]);
   const { DeviceImportsController } = controllerImport;
   const { DeviceImportsService } = serviceImport;
@@ -338,6 +354,7 @@ before(async () => {
   const { AuthGuard } = guardImport;
   const { ApplicationExceptionFilter, securityHeaders } = securityImport;
   const { JobStart } = startImport;
+  authorizeAction = authzImport.authorizeAction;
   serviceClass = DeviceImportsService;
   startClass = JobStart;
   executeClass = DeviceImportExecuteService;
@@ -423,6 +440,9 @@ async function reset(options = {}) {
   allowed = new Set(actions);
   grants = statusActions.map(statusGrant);
   session.identity.grants = grants;
+  delete session.identity.assetCoverage;
+  realAuthorize = false;
+  authorizeAudit = [];
   denied = [];
   statements = [];
   readJsonPaths = [];
@@ -2199,6 +2219,70 @@ test('the report, rejected file, cancel, and revalidate ask the import permissio
       JSON.stringify(revalidateAnswer.body),
     );
   }
+});
+
+test('a scoped person with every asset action and no grant gets 403 from each import route before any plan or job call', async () => {
+  await reset();
+  realAuthorize = true;
+  session.identity.grants = [];
+  session.identity.assetCoverage = [
+    'devices:read',
+    'devices:write',
+    'devices:bulk-actions',
+    'devices:commands',
+    'devices:wipe',
+    'devices:status',
+    'devices:deprovision',
+    'devices:export',
+    'users:read',
+    'users:write',
+    'users:bulk-actions',
+    'users:schema-manage',
+    'jobs:read',
+    'jobs:manage',
+  ].map((action) => ({ action, coverage: 'scoped' }));
+  await seedCompleted();
+  const beforeStatements = statements.length;
+  checks = [];
+  authorizeAudit = [];
+  const answers = [
+    await upload(uploadQuery, csv),
+    await post('/api/devices/imports/drive', {
+      mode: 'sync-changes',
+      fileId: 'fixture-file',
+      tabId: 0,
+    }),
+    await request('/api/devices/imports/IMP-500/report?view=proposed'),
+    await request('/api/devices/imports/IMP-500/rejected'),
+    await post('/api/devices/imports/IMP-500/cancel', {
+      planId: '66666666-6666-4666-8666-666666666666',
+      planRevision: 1,
+    }),
+    await post('/api/devices/imports/IMP-500/execute', {
+      planId: '66666666-6666-4666-8666-666666666666',
+      planRevision: 1,
+      typedPhrase: null,
+    }),
+    await post('/api/devices/imports/IMP-500/revalidate', {}),
+  ];
+  for (const answer of answers)
+    assert.equal(answer.status, 403, JSON.stringify(answer.body));
+  assert.deepEqual(checks, Array(7).fill('devices:read'));
+  assert.equal(authorizeAudit.length, 7);
+  for (const [event, , actorId, detail] of authorizeAudit) {
+    assert.equal(event, 'access-denied');
+    assert.equal(actorId, actor);
+    assert.equal(detail, 'devices:read');
+  }
+  assert.equal(created.length, 0, 'No import job was created.');
+  assert.equal(started.length, 0, 'No job was launched.');
+  assert.equal(abandoned.length, 0, 'No job row was abandoned.');
+  assert.equal(driveCalls.length, 0, 'No Drive read ran.');
+  assert.equal(
+    statements.length,
+    beforeStatements,
+    'No plan or job statement ran after the refusal.',
+  );
 });
 
 function serialQueries(jobId) {

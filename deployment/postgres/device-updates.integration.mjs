@@ -129,6 +129,7 @@ const load = async () => {
     deviceDescriptor: query.deviceDescriptor,
     requireDeviceUpdateActions: actions.requireDeviceUpdateActions,
     authorizeAction: authorize.authorizeAction,
+    authorizeCoverage: authorize.authorizeCoverage,
     DeviceUpdatesController: controller.DeviceUpdatesController,
     DevicesService: devices.DevicesService,
     AuthService: auth.AuthService,
@@ -165,6 +166,7 @@ export async function qualifyDeviceUpdates({
     deviceDescriptor,
     requireDeviceUpdateActions,
     authorizeAction,
+    authorizeCoverage,
     DeviceUpdatesController,
     DevicesService,
     AuthService,
@@ -369,9 +371,20 @@ export async function qualifyDeviceUpdates({
       [id],
     );
   };
-  const sessionFor = (id, version, grants = session.identity.grants) => ({
+  const sessionFor = (
+    id,
+    version,
+    grants = session.identity.grants,
+    assetCoverage = session.identity.assetCoverage,
+  ) => ({
     ...session,
-    identity: { ...session.identity, id, permissionVersion: version, grants },
+    identity: {
+      ...session.identity,
+      id,
+      permissionVersion: version,
+      grants,
+      assetCoverage,
+    },
   });
   const addScopedPrincipal = async (label, actions) => {
     const id = await createPrincipal(label, actions);
@@ -508,6 +521,8 @@ export async function qualifyDeviceUpdates({
         [customer],
       )
       .catch(() => undefined);
+    for (const id of accessIds.principals)
+      await clearJobs(migrator, 'requested_by=$1', [id]).catch(() => undefined);
     await clearAccessRows(migrator, accessIds, { ignoreErrors: true });
     await migrator
       .query(
@@ -1239,22 +1254,32 @@ export async function qualifyDeviceUpdates({
             scope: { kind: 'district', customerId: customer },
           }),
         );
+        const limitedCoverage = limitedGrants.map((grant) => ({
+          action: grant.action,
+          coverage: 'district',
+        }));
         const correlationId = randomUUID();
+        const audit = async (event, id, actorId, detail) => {
+          await migrator.query(
+            'INSERT INTO cc.security_events(id,actor_id,event,correlation_id,detail) VALUES($1,$2,$3,$4,$5)',
+            [randomUUID(), actorId, event, id, detail],
+          );
+        };
         const auth = {
           async authorize(authorizedSession, action, resource, correlation) {
             await authorizeAction(
-              {
-                phase: 3,
-                audit: async (event, id, actorId, detail) => {
-                  await migrator.query(
-                    'INSERT INTO cc.security_events(id,actor_id,event,correlation_id,detail) VALUES($1,$2,$3,$4,$5)',
-                    [randomUUID(), actorId, event, id, detail],
-                  );
-                },
-              },
+              { phase: 3, audit },
               authorizedSession,
               action,
               resource,
+              correlation,
+            );
+          },
+          async authorizeCoverage(authorizedSession, action, correlation) {
+            return authorizeCoverage(
+              { phase: 3, audit },
+              authorizedSession,
+              action,
               correlation,
             );
           },
@@ -1264,8 +1289,7 @@ export async function qualifyDeviceUpdates({
           try {
             await requireDeviceUpdateActions(
               auth,
-              sessionFor(limited, 1, limitedGrants),
-              customer,
+              sessionFor(limited, 1, limitedGrants, limitedCoverage),
               correlationId,
             );
           } catch (failure) {
@@ -1306,6 +1330,10 @@ export async function qualifyDeviceUpdates({
             scope: { kind: 'district', customerId: customer },
           }),
         );
+        const limitedCoverage = limitedGrants.map((grant) => ({
+          action: grant.action,
+          coverage: 'district',
+        }));
         const controllerKey = {
           gridId: 'devices',
           tabId: '66666666-6666-4666-8666-666666666666',
@@ -1337,7 +1365,7 @@ export async function qualifyDeviceUpdates({
           authService,
         );
         const request = {
-          session: sessionFor(limited, 1, limitedGrants),
+          session: sessionFor(limited, 1, limitedGrants, limitedCoverage),
           correlationId,
         };
         const foldersBefore = await previewFolders();
@@ -2831,22 +2859,150 @@ export async function qualifyDeviceUpdates({
     );
 
     await check(
-      'S2B4 the closed gate still refuses the scoped writer without a double',
+      'S2B5 the open gate opens the scoped writer preview and excludes the item outside both scopes',
       async () => {
         selectionFor(splitWriter, ['s2b4-smith-1']);
-        const error = await rejects(
-          updates.preview(splitSession, current, {
-            ...key,
-            changes: [
-              { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
-            ],
-          }),
+        const preview = await updates.preview(splitSession, current, {
+          ...key,
+          changes: [
+            { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
+          ],
+        });
+        assert.equal(preview.selected, 1);
+        assert.equal(preview.eligible, 0);
+        assert.equal(preview.excluded, 1);
+        const page = await updates.targets(
+          splitSession,
+          preview.previewId,
+          undefined,
+          undefined,
+          100,
         );
-        assert.equal(error.getStatus(), 403);
-        assert.equal(
-          JSON.stringify(error.getResponse()).includes('s2b4-smith-1'),
-          false,
+        assert.deepEqual(
+          page.targets.map((target) => [
+            target.deviceId,
+            target.exclusionReason,
+          ]),
+          [['s2b4-smith-1', 'outside-write-scope']],
         );
+        assert.equal(JSON.stringify(preview).includes('s2b4-smith-1'), false);
+      },
+    );
+
+    // The baseline Building Technician has scoped coverage only and no district or platform
+    // grant. The whole chain runs against the real database, with no database double.
+    const techLee = await addScopedPrincipal('tech-lee', []);
+    const techLeeRole = await addRole('S2B5 Building Technician', [
+      'devices:read',
+      'devices:write',
+      'devices:bulk-actions',
+      'devices:commands',
+      'devices:status',
+      'users:read',
+    ]);
+    await addAssignment(techLee, techLeeRole, smithCollection);
+    await migrator.query('SELECT cc.recompute_access_scope($1::uuid[])', [
+      [techLee],
+    ]);
+    const techLeeSession = await liveSession(techLee, 'Tech Lee');
+    assert.deepEqual(
+      techLeeSession.identity.assetCoverage.map((one) => [
+        one.action,
+        one.coverage,
+      ]),
+      [
+        ['devices:bulk-actions', 'scoped'],
+        ['devices:commands', 'scoped'],
+        ['devices:read', 'scoped'],
+        ['devices:status', 'scoped'],
+        ['devices:write', 'scoped'],
+        ['users:read', 'scoped'],
+      ].filter(([action]) =>
+        techLeeSession.identity.assetCoverage.some(
+          (one) => one.action === action,
+        ),
+      ),
+    );
+
+    await check(
+      'S2B5 tech.lee previews and confirms with no database double',
+      async () => {
+        selectionFor(techLee, ['s2b4-smith-1', 's2b4-jones-1']);
+        const preview = await updates.preview(techLeeSession, current, {
+          ...key,
+          changes: [
+            { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
+          ],
+        });
+        assert.equal(preview.selected, 2);
+        assert.equal(preview.eligible, 1);
+        assert.equal(preview.excluded, 1);
+        const page = await updates.targets(
+          techLeeSession,
+          preview.previewId,
+          undefined,
+          undefined,
+          100,
+        );
+        assert.deepEqual(
+          page.targets.map((target) => target.deviceId),
+          ['s2b4-smith-1'],
+        );
+        const edit = await updates.editPreview(techLeeSession, current, {
+          edits: [
+            {
+              deviceId: 's2b4-smith-1',
+              field: 'notes',
+              mode: 'replace',
+              value: 'S2B5 edit',
+              baselineValue: null,
+            },
+            {
+              deviceId: 's2b4-jones-1',
+              field: 'notes',
+              mode: 'replace',
+              value: 'S2B5 edit',
+              baselineValue: null,
+            },
+          ],
+        });
+        assert.equal(edit.selected, 2);
+        assert.equal(edit.eligible, 1);
+        assert.equal(edit.excluded, 1);
+        for (const text of [
+          JSON.stringify(preview),
+          JSON.stringify(page),
+          JSON.stringify(edit),
+          JSON.stringify(await targetFile(preview.previewId)),
+        ])
+          for (const forbidden of [
+            's2b4-jones-1',
+            'SN-s2b4-jones-secret',
+            '/Schools/Jones',
+          ])
+            assert.equal(text.includes(forbidden), false, forbidden);
+        const confirmed = await updates.confirm(
+          techLeeSession,
+          current,
+          preview.previewId,
+          { manifestDigest: preview.manifestDigest, acknowledged: true },
+        );
+        assert.equal(confirmed.existing, false);
+        assert.equal(confirmed.receipt.deviceCount, 1);
+        assert.equal(confirmed.receipt.updateCount, 1);
+        const job = (
+          await migrator.query(
+            'SELECT j.status,j.kind,j.type,j.action,j.requested_by FROM cc.jobs j WHERE j.job_id=$1',
+            [confirmed.receipt.jobId],
+          )
+        ).rows[0];
+        assert.deepEqual(job, {
+          status: 'accepted',
+          kind: 'device-update',
+          type: 'deviceUpdate',
+          action: 'annotated-location',
+          requested_by: techLee,
+        });
       },
     );
   } finally {

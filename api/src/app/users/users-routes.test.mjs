@@ -111,6 +111,10 @@ let jobStart;
 let previewFiles;
 let previewRoot;
 let userCategoryJobId;
+let realAuthorize;
+let authorizeAudit;
+let authorizeAction;
+let authorizeCoverageAction;
 
 before(async () => {
   const [
@@ -122,6 +126,7 @@ before(async () => {
     previewModule,
     plansModule,
     tasks,
+    authzModule,
   ] = await Promise.all([
     import('./users.controller.ts'),
     import('./users.service.ts'),
@@ -136,6 +141,7 @@ before(async () => {
       AuthService: class AuthService {},
       GoogleConnectionService: class GoogleConnectionService {},
     }),
+    import('../auth/authorize-action.ts'),
   ]);
   const { UsersController } = controllerModule;
   const { UsersService } = serviceModule;
@@ -144,6 +150,8 @@ before(async () => {
   const { OrchestrationService } = orchestrationModule;
   const { UserPreviewFiles } = previewModule;
   userCategoryJobId = plansModule.userCategoryJobId;
+  authorizeAction = authzModule.authorizeAction;
+  authorizeCoverageAction = authzModule.authorizeCoverage;
   previewRoot = await mkdtemp(join(tmpdir(), 'cc-users-routes-'));
   previewFiles = new UserPreviewFiles(previewRoot);
 
@@ -264,15 +272,36 @@ before(async () => {
     },
   };
   const auth = {
-    async authorize(_session, action) {
+    async authorize(_session, action, resource, correlationId) {
       checks.push(action);
+      if (realAuthorize)
+        return authorizeAction(
+          {
+            phase: 3,
+            audit: async (...entry) => authorizeAudit.push(entry),
+          },
+          _session,
+          action,
+          resource,
+          correlationId,
+        );
       if (!allowed.has(action))
         throw new ForbiddenException(
           'This action requires additional permission.',
         );
     },
-    async authorizeCoverage(_session, action) {
+    async authorizeCoverage(_session, action, correlationId) {
       checks.push(action);
+      if (realAuthorize)
+        return authorizeCoverageAction(
+          {
+            phase: 3,
+            audit: async (...entry) => authorizeAudit.push(entry),
+          },
+          _session,
+          action,
+          correlationId,
+        );
       if (!allowed.has(action))
         throw new ForbiddenException(
           'This action requires additional permission.',
@@ -342,6 +371,23 @@ before(async () => {
             permissionVersion: 1,
             grants: [],
             preferences: {},
+            assetCoverage: [
+              'devices:read',
+              'devices:write',
+              'devices:deprovision',
+              'devices:bulk-actions',
+              'devices:commands',
+              'devices:wipe',
+              'devices:status',
+              'devices:export',
+              'users:read',
+              'users:schema-manage',
+              'users:write',
+              'users:bulk-actions',
+              'jobs:read',
+              'jobs:manage',
+            ].map((action) => ({ action, coverage: 'scoped' })),
+            scopeRevision: 1,
           },
           expiresAt: '2027-01-01T00:00:00.000Z',
           csrfToken: 'a'.repeat(64),
@@ -367,6 +413,8 @@ after(async () => {
 
 beforeEach(() => {
   routeRespond = defaultRoute;
+  realAuthorize = false;
+  authorizeAudit = [];
 });
 
 async function post(path, payload) {
@@ -763,6 +811,46 @@ test('an absent users:schema-manage answers 403 from each plan route', async () 
       `${method} ${path} checked ${JSON.stringify(checks)}`,
     );
   }
+});
+
+test('a scoped person with every asset action and no grant answers 403 from each category plan route without a stored plan or job', async () => {
+  realAuthorize = true;
+  allowed = new Set();
+  checks = [];
+  authorizeAudit = [];
+  const { id } = await seedPlan();
+  const previewsDir = join(previewRoot, 'previews');
+  const beforeFolders = (await readdir(previewsDir)).sort();
+  routeRespond = async (text, values) => {
+    if (text.includes('cc.read_category_plan_base'))
+      return { rows: [{ result: planBase }] };
+    return defaultRoute(text, values);
+  };
+
+  const answers = [
+    await post('/api/users/attribute-categories/plans', {
+      kind: 'delete-category',
+      schemaId: 'schem=StudentInfo',
+      baseEtag: 'etag-1',
+    }),
+    await get(`/api/users/attribute-categories/plans/${id}`),
+    await post(`/api/users/attribute-categories/plans/${id}/confirm`, {
+      digest: 'a'.repeat(64),
+      acknowledged: true,
+    }),
+  ];
+
+  for (const answer of answers)
+    assert.equal(answer.status, 403, JSON.stringify(answer.body));
+  assert.ok(checks.length >= 3);
+  assert.ok(checks.every((action) => action === 'users:schema-manage'));
+  assert.equal(authorizeAudit.length, checks.length);
+  for (const [event, , actorId, detail] of authorizeAudit) {
+    assert.equal(event, 'access-denied');
+    assert.equal(actorId, actor);
+    assert.equal(detail, 'users:schema-manage');
+  }
+  assert.deepEqual((await readdir(previewsDir)).sort(), beforeFolders);
 });
 
 test('the plan route stores one plan file under the schema-manage gate', async () => {

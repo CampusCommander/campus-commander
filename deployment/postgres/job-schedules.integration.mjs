@@ -203,6 +203,7 @@ export async function qualifyJobSchedules({
     action,
     requestedBy = requester,
     typed = true,
+    targetPaths = null,
   } = {}) => {
     // FX-6: every scheduled or started device update carries action `annotated-location`, which
     // the confirm route requires. Other types keep their explicit action or null.
@@ -216,14 +217,15 @@ export async function qualifyJobSchedules({
     display += 1;
     await admin(
       `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,entity_type,status,
-        requested_by,generation,correlation_id,target_count,type,workflow,config_path,action)
-       VALUES($1,$2,$3,'device-update','all-devices','device','accepted',$4,1,$5,NULL,$6,$7,$8,$9)`,
+        requested_by,generation,correlation_id,target_count,target_org_unit_paths,type,workflow,config_path,action)
+       VALUES($1,$2,$3,'device-update','all-devices','device','accepted',$4,1,$5,NULL,$6,$7,$8,$9,$10)`,
       [
         jobId,
         `UPD-${display}`,
         customerId,
         requestedBy,
         randomUUID(),
+        targetPaths,
         typed ? type : null,
         typed ? 'device_update' : null,
         typed ? `${jobId}/jobConfig.json` : null,
@@ -4405,6 +4407,424 @@ export async function qualifyJobSchedules({
         assert.deepEqual([...securityEventSchema.options].sort(), sqlNames);
       },
     );
+
+    // OU access S2-B5: a partly lost scope runs, a lost action pauses, a manager change keeps
+    // the creator as the run subject, and a scheduled run after an OrgUnit rename keeps its
+    // devices (design sections 3.7 and 3.15 row 3.7).
+    {
+      const access = {
+        principals: [],
+        roles: [],
+        collections: [],
+        assignments: [],
+      };
+      const savedUnits = await adminRow(
+        "SELECT COALESCE(jsonb_agg(to_jsonb(u)),'[]'::jsonb) AS rows FROM cc.org_units u WHERE u.customer_id=$1",
+        [customerId],
+      );
+      const savedHierarchy =
+        (
+          await adminRow(
+            'SELECT to_jsonb(h) AS row FROM cc.org_unit_hierarchy h WHERE h.customer_id=$1',
+            [customerId],
+          )
+        )?.row ?? null;
+      const savedEntries = await adminRow(
+        "SELECT COALESCE(jsonb_agg(to_jsonb(e)),'[]'::jsonb) AS rows FROM cc.org_unit_collection_entries e JOIN cc.org_unit_collections c ON c.collection_id=e.collection_id WHERE c.customer_id=$1",
+        [customerId],
+      );
+      const savedDevices = await adminRow(
+        "SELECT COALESCE(jsonb_agg(to_jsonb(d)),'[]'::jsonb) AS rows FROM cc.devices d WHERE d.customer_id=$1 AND d.device_id='s2b5-rename-device'",
+        [customerId],
+      );
+      const generation = (
+        await adminRow(
+          'SELECT generation FROM cc.google_connection WHERE customer_id=$1',
+          [customerId],
+        )
+      ).generation;
+      const baseUnits = [
+        {
+          orgUnitId: '03ph8a2z1root',
+          name: 'example.org',
+          orgUnitPath: '/',
+          parentOrgUnitId: null,
+        },
+        {
+          orgUnitId: '03ph8a2z1district',
+          name: 'District Office',
+          orgUnitPath: '/District Office',
+          parentOrgUnitId: '03ph8a2z1root',
+        },
+        {
+          orgUnitId: '03ph8a2z1schools',
+          name: 'Schools',
+          orgUnitPath: '/Schools',
+          parentOrgUnitId: '03ph8a2z1root',
+        },
+        {
+          orgUnitId: '03ph8a2z1smith',
+          name: 'Smith',
+          orgUnitPath: '/Schools/Smith',
+          parentOrgUnitId: '03ph8a2z1schools',
+        },
+        {
+          orgUnitId: '03ph8a2z1students',
+          name: 'Students',
+          orgUnitPath: '/Schools/Smith/Students',
+          parentOrgUnitId: '03ph8a2z1smith',
+        },
+        {
+          orgUnitId: '03ph8a2z1staff',
+          name: 'Staff',
+          orgUnitPath: '/Schools/Smith/Staff',
+          parentOrgUnitId: '03ph8a2z1smith',
+        },
+        {
+          orgUnitId: '03ph8a2z1jones',
+          name: 'Jones',
+          orgUnitPath: '/Schools/Jones',
+          parentOrgUnitId: '03ph8a2z1schools',
+        },
+        {
+          orgUnitId: '03ph8a2z1jstudents',
+          name: 'Jones Students',
+          orgUnitPath: '/Schools/Jones/Students',
+          parentOrgUnitId: '03ph8a2z1jones',
+        },
+      ];
+      const publishUnits = (units) =>
+        admin('SELECT cc.publish_org_units($1,$2,$3::jsonb,$4) AS result', [
+          customerId,
+          generation,
+          JSON.stringify(units),
+          platformAdmin,
+        ]);
+      const addRole = async (name, actions) => {
+        const id = randomUUID();
+        await admin('INSERT INTO cc.access_roles(role_id,name) VALUES($1,$2)', [
+          id,
+          name,
+        ]);
+        access.roles.push(id);
+        for (const action of actions)
+          await admin(
+            'INSERT INTO cc.access_role_actions(role_id,action) VALUES($1,$2)',
+            [id, action],
+          );
+        return id;
+      };
+      const addCollection = async (name, entries) => {
+        const id = randomUUID();
+        await admin(
+          'INSERT INTO cc.org_unit_collections(collection_id,customer_id,name) VALUES($1,$2,$3)',
+          [id, customerId, name],
+        );
+        access.collections.push(id);
+        for (const [unitId, includeDescendants] of entries)
+          await admin(
+            `INSERT INTO cc.org_unit_collection_entries(collection_id,org_unit_id,include_descendants,last_known_path)
+             VALUES($1,$2,$3,(SELECT org_unit_path FROM cc.org_units WHERE customer_id=$4 AND org_unit_id=$2))`,
+            [id, unitId, includeDescendants, customerId],
+          );
+        return id;
+      };
+      const addAssignee = async (label, roleId, collectionId) => {
+        const id = await principal(`s2b5 ${label}`);
+        access.principals.push(id);
+        const assignmentId = randomUUID();
+        await admin(
+          'INSERT INTO cc.access_assignments(assignment_id,principal_id,role_id,collection_id) VALUES($1,$2,$3,$4)',
+          [assignmentId, id, roleId, collectionId],
+        );
+        access.assignments.push(assignmentId);
+        await admin('SELECT cc.recompute_access_scope($1::uuid[])', [[id]]);
+        return id;
+      };
+      const saveCollection = (collectionId, revision, entries) =>
+        call(
+          'SELECT cc.save_org_unit_collection($1,$2,$3,$4,$5,$6::jsonb,$7) AS result',
+          [
+            platformAdmin,
+            1,
+            collectionId,
+            revision,
+            'S2B5 Schedule Collection',
+            JSON.stringify(entries),
+            randomUUID(),
+          ],
+        );
+      const saveRole = (roleId, revision, name, permissions) =>
+        call(
+          'SELECT cc.save_access_role($1,$2,$3,$4,$5,$6::text[],$7) AS result',
+          [platformAdmin, 1, roleId, revision, name, permissions, randomUUID()],
+        );
+      try {
+        await publishUnits(baseUnits);
+        await check(
+          'S2B5 a partly lost scope runs, and a lost action pauses its schedule',
+          async () => {
+            const roleId = await addRole('S2B5 Schedule Role', [
+              'devices:read',
+              'devices:bulk-actions',
+              'devices:write',
+            ]);
+            const collectionId = await addCollection(
+              'S2B5 Schedule Collection',
+              [
+                ['03ph8a2z1smith', true],
+                ['03ph8a2z1jones', true],
+              ],
+            );
+            const creator = await addAssignee(
+              'partly-lost',
+              roleId,
+              collectionId,
+            );
+            const job = await makeJob({
+              action: 'annotated-location',
+              requestedBy: creator,
+              targetPaths: [
+                '/Schools/Smith/Students',
+                '/Schools/Jones/Students',
+              ],
+            });
+            const created = await create(creator, job);
+            await saveCollection(collectionId, 1, [
+              { orgUnitId: '03ph8a2z1smith', includeDescendants: true },
+            ]);
+            const afterNarrow = await adminRow(
+              'SELECT permission_version,scope_revision FROM cc.application_principals WHERE id=$1',
+              [creator],
+            );
+            assert.equal(afterNarrow.permission_version, 2);
+            assert.ok(afterNarrow.scope_revision > 1);
+            const admitted = await begin(job, 'schedule');
+            assert.equal(admitted.failure, undefined, JSON.stringify(admitted));
+            const execution = await adminRow(
+              'SELECT trigger,failure,run_subject FROM cc.job_executions WHERE execution_id=$1',
+              [admitted.executionId],
+            );
+            assert.deepEqual(execution, {
+              trigger: 'schedule',
+              failure: null,
+              run_subject: creator,
+            });
+            await saveRole(roleId, 1, 'S2B5 Schedule Role', [
+              'devices:read',
+              'devices:bulk-actions',
+            ]);
+            const refused = await begin(job, 'schedule');
+            assert.equal(refused.failure, 'permission-changed');
+            assert.deepEqual(
+              await adminRow(
+                'SELECT enabled,paused_reason FROM cc.job_schedules WHERE schedule_id=$1',
+                [created.schedule.scheduleId],
+              ),
+              { enabled: false, paused_reason: 'permission-changed' },
+            );
+          },
+        );
+        await check(
+          'S2B5 a manager change or resume keeps the scoped creator as the run subject',
+          async () => {
+            const roleId = await addRole('S2B5 Manager Role', [
+              'devices:read',
+              'devices:bulk-actions',
+              'devices:write',
+            ]);
+            const collectionId = await addCollection(
+              'S2B5 Manager Collection',
+              [['03ph8a2z1smith', true]],
+            );
+            const creator = await addAssignee(
+              'manager-creator',
+              roleId,
+              collectionId,
+            );
+            const job = await makeJob({
+              action: 'annotated-location',
+              requestedBy: creator,
+              targetPaths: ['/Schools/Smith/Students'],
+            });
+            const created = await create(creator, job);
+            await change(manager, job, { runTime: '10:15' });
+            await setEnabled(manager, job, false);
+            await setEnabled(manager, job, true);
+            const scheduleRow = await adminRow(
+              'SELECT enabled,created_by,changed_by FROM cc.job_schedules WHERE schedule_id=$1',
+              [created.schedule.scheduleId],
+            );
+            assert.equal(scheduleRow.enabled, true);
+            assert.equal(scheduleRow.created_by, creator);
+            assert.equal(scheduleRow.changed_by, manager);
+            const admitted = await begin(job, 'schedule');
+            assert.equal(admitted.failure, undefined, JSON.stringify(admitted));
+            assert.equal(
+              (
+                await adminRow(
+                  'SELECT run_subject,failure FROM cc.job_executions WHERE execution_id=$1',
+                  [admitted.executionId],
+                )
+              ).run_subject,
+              creator,
+            );
+          },
+        );
+        await check(
+          'S2B5 a scoped person without grants cannot change, pause, resume, or delete another schedule',
+          async () => {
+            const roleId = await addRole('S2B5 Other Schedule Role', [
+              'devices:read',
+              'devices:bulk-actions',
+              'devices:write',
+            ]);
+            const collectionId = await addCollection('S2B5 Other Collection', [
+              ['03ph8a2z1smith', true],
+            ]);
+            const creator = await addAssignee(
+              'schedule-owner',
+              roleId,
+              collectionId,
+            );
+            const job = await makeJob({
+              action: 'annotated-location',
+              requestedBy: creator,
+              targetPaths: ['/Schools/Smith/Students'],
+            });
+            const created = await create(creator, job);
+            const allActions = (
+              await admin('SELECT action FROM cc.asset_actions ORDER BY action')
+            ).map((row) => row.action);
+            const allRoleId = await addRole(
+              'S2B5 All Asset Actions',
+              allActions,
+            );
+            const allCollectionId = await addCollection('S2B5 All Collection', [
+              ['03ph8a2z1smith', true],
+            ]);
+            const other = await addAssignee(
+              'all-coverage',
+              allRoleId,
+              allCollectionId,
+            );
+            await rejectDetail(
+              change(other, job, { runTime: '10:20' }),
+              'job-not-found',
+            );
+            await rejectDetail(setEnabled(other, job, false), 'job-not-found');
+            await rejectDetail(remove(other, job), 'job-not-found');
+            const row = await adminRow(
+              'SELECT enabled,deleted_at FROM cc.job_schedules WHERE schedule_id=$1',
+              [created.schedule.scheduleId],
+            );
+            assert.equal(row.enabled, true);
+            assert.equal(row.deleted_at, null);
+          },
+        );
+        await check(
+          'S2B5 a scheduled run after an OrgUnit rename keeps its devices',
+          async () => {
+            const roleId = await addRole('S2B5 Rename Role', [
+              'devices:read',
+              'devices:bulk-actions',
+              'devices:write',
+            ]);
+            const collectionId = await addCollection('S2B5 Rename Collection', [
+              ['03ph8a2z1smith', true],
+            ]);
+            const creator = await addAssignee(
+              'rename-creator',
+              roleId,
+              collectionId,
+            );
+            const job = await makeJob({
+              action: 'annotated-location',
+              requestedBy: creator,
+              targetPaths: ['/Schools/Smith/Students'],
+            });
+            await create(creator, job);
+            const renamed = baseUnits.map((unit) => ({
+              ...unit,
+              orgUnitPath: unit.orgUnitPath.startsWith('/Schools/Smith')
+                ? `/Schools/Smith Elementary${unit.orgUnitPath.slice('/Schools/Smith'.length)}`
+                : unit.orgUnitPath,
+            }));
+            await publishUnits(renamed);
+            const paths = (
+              await admin(
+                "SELECT org_unit_path FROM cc.access_scope_paths WHERE principal_id=$1 AND action='devices:read' ORDER BY org_unit_path",
+                [creator],
+              )
+            ).map((row) => row.org_unit_path);
+            assert.ok(paths.includes('/Schools/Smith Elementary/Students'));
+            assert.equal(paths.includes('/Schools/Smith/Students'), false);
+            const admitted = await begin(job, 'schedule');
+            assert.equal(admitted.failure, undefined, JSON.stringify(admitted));
+            await admin(
+              `INSERT INTO cc.devices(customer_id,device_id,serial_number,org_unit_path,last_entity_sync)
+               VALUES($1,'s2b5-rename-device','SN-s2b5-rename','/Schools/Smith Elementary/Students',clock_timestamp())`,
+              [customerId],
+            );
+            const screen = await runtime.query(
+              'SELECT item_id,outside FROM cc.screen_job_batch_scope($1,$2,$3::jsonb)',
+              [
+                customerId,
+                admitted.executionId,
+                JSON.stringify([
+                  {
+                    id: 's2b5-rename-device',
+                    entity: 'device',
+                    actions: ['devices:bulk-actions', 'devices:write'],
+                    path: '/Schools/Smith/Students',
+                  },
+                ]),
+              ],
+            );
+            assert.deepEqual(
+              screen.rows.map((row) => [row.item_id, row.outside]),
+              [['s2b5-rename-device', false]],
+            );
+          },
+        );
+      } finally {
+        await admin(
+          "DELETE FROM cc.devices WHERE customer_id=$1 AND device_id='s2b5-rename-device'",
+          [customerId],
+        ).catch(() => undefined);
+        await clearAccessRows(admin, access, { ignoreErrors: true });
+        await admin(
+          'DELETE FROM cc.org_unit_collection_entries e USING cc.org_unit_collections c WHERE c.collection_id=e.collection_id AND c.customer_id=$1',
+          [customerId],
+        ).catch(() => undefined);
+        if (savedEntries.rows.length)
+          await admin(
+            'INSERT INTO cc.org_unit_collection_entries SELECT * FROM jsonb_populate_recordset(NULL::cc.org_unit_collection_entries,$1::jsonb)',
+            [JSON.stringify(savedEntries.rows)],
+          ).catch(() => undefined);
+        await admin('DELETE FROM cc.org_units WHERE customer_id=$1', [
+          customerId,
+        ]).catch(() => undefined);
+        await admin('DELETE FROM cc.org_unit_hierarchy WHERE customer_id=$1', [
+          customerId,
+        ]).catch(() => undefined);
+        if (savedUnits.rows.length)
+          await admin(
+            'INSERT INTO cc.org_units SELECT * FROM jsonb_populate_recordset(NULL::cc.org_units,$1::jsonb)',
+            [JSON.stringify(savedUnits.rows)],
+          ).catch(() => undefined);
+        if (savedHierarchy)
+          await admin(
+            'INSERT INTO cc.org_unit_hierarchy SELECT * FROM jsonb_populate_record(NULL::cc.org_unit_hierarchy,$1::jsonb)',
+            [JSON.stringify(savedHierarchy)],
+          ).catch(() => undefined);
+        if (savedDevices.rows.length)
+          await admin(
+            'INSERT INTO cc.devices SELECT * FROM jsonb_populate_recordset(NULL::cc.devices,$1::jsonb)',
+            [JSON.stringify(savedDevices.rows)],
+          ).catch(() => undefined);
+      }
+    }
   } finally {
     await clean();
     if (seededKinds.length)

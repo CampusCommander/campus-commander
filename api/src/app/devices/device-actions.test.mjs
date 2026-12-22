@@ -21,6 +21,7 @@ import {
   DEVICE_ACTION_ROUTE_ACTIONS,
   requireDeviceAction,
   requireDeviceActions,
+  requireDeviceCoverage,
   requireReconcileActions,
 } from './device-updates-actions.ts';
 
@@ -739,13 +740,20 @@ test('an empty selection answers 422 nothing-selected before any query', async (
   assert.equal(queried, false, 'An empty selection reaches no database.');
 });
 
-test('the family guard checks read and Bulk Actions, then the permission of each requested action', async () => {
+test('the family guard checks coverage of read and Bulk Actions, then the permission of each requested action', async () => {
   const calls = [];
-  const auth = { authorize: async (_session, action) => calls.push(action) };
-  await requireDeviceActions(
+  const auth = {
+    authorize: async () => {
+      throw new Error('The coverage route must not read direct grants.');
+    },
+    authorizeCoverage: async (_session, action) => {
+      calls.push(action);
+      return 'all';
+    },
+  };
+  await requireDeviceCoverage(
     auth,
     session,
-    customer,
     correlationId,
     DEVICE_ACTION_ROUTE_ACTIONS,
   );
@@ -757,7 +765,7 @@ test('the family guard checks read and Bulk Actions, then the permission of each
     'reenable',
     'deprovision',
   ])
-    await requireDeviceAction(auth, session, customer, correlationId, action);
+    await requireDeviceAction(auth, session, correlationId, action);
   assert.deepEqual(calls, [
     'devices:read',
     'devices:bulk-actions',
@@ -773,23 +781,26 @@ test('the family guard checks read and Bulk Actions, then the permission of each
 test('an action refusal answers 403 and the read checks still run first', async () => {
   const calls = [];
   const auth = {
-    authorize: async (_session, action) => {
+    authorize: async () => {
+      throw new Error('The coverage route must not read direct grants.');
+    },
+    authorizeCoverage: async (_session, action) => {
       calls.push(action);
       if (action === 'devices:wipe')
         throw new ForbiddenException(
           'This action requires additional permission.',
         );
+      return 'all';
     },
   };
-  await requireDeviceActions(
+  await requireDeviceCoverage(
     auth,
     session,
-    customer,
     correlationId,
     DEVICE_ACTION_ROUTE_ACTIONS,
   );
   await assert.rejects(
-    requireDeviceAction(auth, session, customer, correlationId, 'powerwash'),
+    requireDeviceAction(auth, session, correlationId, 'powerwash'),
     (error) => {
       assert.ok(error instanceof ForbiddenException);
       assert.equal(error.getStatus(), 403);
@@ -800,6 +811,32 @@ test('an action refusal answers 403 and the read checks still run first', async 
     'devices:read',
     'devices:bulk-actions',
     'devices:wipe',
+  ]);
+});
+
+test('the import and Drive guard keeps its district grant check', async () => {
+  const calls = [];
+  const auth = {
+    authorize: async (_session, action, resource, correlation) => {
+      calls.push([action, resource, correlation]);
+    },
+    authorizeCoverage: async () => {
+      throw new Error(
+        'requireDeviceActions must keep the district grant check.',
+      );
+    },
+  };
+  await requireDeviceActions(auth, session, customer, correlationId, [
+    'devices:read',
+    'devices:write',
+  ]);
+  assert.deepEqual(calls, [
+    ['devices:read', { kind: 'district', customerId: customer }, correlationId],
+    [
+      'devices:write',
+      { kind: 'district', customerId: customer },
+      correlationId,
+    ],
   ]);
 });
 
@@ -882,7 +919,7 @@ test('a stored action that the person may not use answers 403', async () => {
   );
 });
 
-test('each Reconcile check runs its own action at the district scope', async () => {
+test('each Reconcile check runs its own coverage action', async () => {
   const cases = [
     { check: 'read', action: 'jobs:read' },
     { check: 'update', action: 'devices:write' },
@@ -890,49 +927,60 @@ test('each Reconcile check runs its own action at the district scope', async () 
     { check: 'deprovision', action: 'devices:deprovision' },
   ];
   for (const { check, action } of cases) {
+    const limited = {
+      ...session,
+      identity: {
+        ...session.identity,
+        grants: [],
+        assetCoverage: [{ action, coverage: 'scoped' }],
+      },
+    };
     const calls = [];
     const auth = {
-      authorize: async (_session, granted, resource, correlation) => {
-        calls.push([granted, resource, correlation]);
+      authorize: async () => {
+        throw new Error('The Reconcile coverage check must not read grants.');
+      },
+      authorizeCoverage: async (_session, granted, correlation) => {
+        calls.push([granted, correlation]);
+        return 'scoped';
       },
     };
     await requireReconcileActions(
       auth,
-      session,
+      limited,
       customer,
       correlationId,
       check,
     );
-    assert.deepEqual(calls, [
-      [action, { kind: 'district', customerId: customer }, correlationId],
-    ]);
+    assert.deepEqual(calls, [[action, correlationId]]);
   }
 });
 
-test('a jobs:manage-only person reads and reconciles with the manage action', async () => {
+test('a jobs:manage coverage reads and reconciles with the manage action', async () => {
   const manager = {
     ...session,
     identity: {
       ...session.identity,
-      grants: [
-        {
-          action: 'jobs:manage',
-          scope: { kind: 'district', customerId: customer },
-        },
+      grants: [],
+      assetCoverage: [
+        { action: 'jobs:manage', coverage: 'all' },
+        { action: 'devices:write', coverage: 'all' },
       ],
     },
   };
   const calls = [];
   const auth = {
-    authorize: async (_session, granted, resource, correlation) => {
-      calls.push([granted, resource, correlation]);
+    authorize: async () => {
+      throw new Error('The Reconcile coverage check must not read grants.');
+    },
+    authorizeCoverage: async (_session, action, correlation) => {
+      calls.push([action, correlation]);
+      return 'all';
     },
   };
   await requireReconcileActions(auth, manager, customer, correlationId, 'read');
-  // The manage grant carries the job read, so the read check never asks for jobs:read as well.
-  assert.deepEqual(calls, [
-    ['jobs:manage', { kind: 'district', customerId: customer }, correlationId],
-  ]);
+  // The manage coverage carries the job read, so the check never asks for jobs:read as well.
+  assert.deepEqual(calls, [['jobs:manage', correlationId]]);
   // The device action of each Reconcile stays.
   calls.length = 0;
   await requireReconcileActions(
@@ -942,10 +990,47 @@ test('a jobs:manage-only person reads and reconciles with the manage action', as
     correlationId,
     'update',
   );
-  assert.deepEqual(
-    calls.map(([action]) => action),
-    ['devices:write'],
+  assert.deepEqual(calls, [['devices:write', correlationId]]);
+});
+
+test('a read refusal asks for jobs:read and value-write keeps the district check', async () => {
+  const reader = {
+    ...session,
+    identity: {
+      ...session.identity,
+      grants: [],
+      assetCoverage: [],
+    },
+  };
+  const coverageCalls = [];
+  const grantCalls = [];
+  const auth = {
+    authorize: async (_session, action, resource, correlation) => {
+      grantCalls.push([action, resource, correlation]);
+    },
+    authorizeCoverage: async (_session, action, correlation) => {
+      coverageCalls.push([action, correlation]);
+      throw new ForbiddenException(
+        'This action requires additional permission.',
+      );
+    },
+  };
+  await assert.rejects(
+    requireReconcileActions(auth, reader, customer, correlationId, 'read'),
+    ForbiddenException,
   );
+  assert.deepEqual(coverageCalls, [['jobs:read', correlationId]]);
+  assert.deepEqual(grantCalls, []);
+  await requireReconcileActions(
+    auth,
+    session,
+    customer,
+    correlationId,
+    'value-write',
+  );
+  assert.deepEqual(grantCalls, [
+    ['users:write', { kind: 'district', customerId: customer }, correlationId],
+  ]);
 });
 
 test('Ruling 6: a stale status-excluded Re-enable target refreshes once after the open', async () => {
