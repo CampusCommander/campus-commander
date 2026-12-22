@@ -521,3 +521,38 @@ test('entityScopeTestSql fails closed on a missing coverage or empty action list
     TypeError,
   );
 });
+
+test('entitySelectionIdsSql appends the extra select after the limit parameter', () => {
+  const scopeSession = {
+    principalId: '11111111-1111-4111-8111-111111111111',
+    revision: 4,
+    assetCoverage: [{ action: 'devices:write', coverage: 'scoped' }],
+  };
+  const ids = entitySelectionIdsSql(
+    scopedEntity,
+    FULL_ACCESS,
+    'C1',
+    { terms: [], additions: ['i9'], exceptions: [] },
+    5,
+    (values) => {
+      const test = entityScopeTestSql(
+        scopedEntity,
+        scopeSession,
+        ['devices:write'],
+        values,
+      );
+      return `NOT (${test}) AS outside_write_scope`;
+    },
+  );
+  assert.equal(
+    ids.text,
+    'SELECT i.item_id,NOT (EXISTS(SELECT 1 FROM cc.access_scope_paths s WHERE s.principal_id=$4 AND s.action=$5 AND s.org_unit_path=i.org_unit_path)) AS outside_write_scope FROM cc.test_items i WHERE i.customer_id=$1 AND (i.item_id=ANY($2::text[])) ORDER BY i.item_id LIMIT $3',
+  );
+  assert.deepEqual(ids.values, [
+    'C1',
+    ['i9'],
+    5,
+    scopeSession.principalId,
+    'devices:write',
+  ]);
+});
