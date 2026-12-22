@@ -5,6 +5,11 @@ import { createRequire, registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 import esbuild from 'esbuild';
+import {
+  batchResultsPath,
+  batchResultsRoundPath,
+  jobConfigPath,
+} from '@campus/job-files';
 
 /**
  * Node's type stripping does not transform the Nest decorators of the API sources. Compile the
@@ -141,6 +146,7 @@ function saveAnswer(kind, values) {
         correlationId,
         role: roleRecord,
         affectedPrincipals: 0,
+        runningJobs: [],
       },
     };
   if (kind === 'collection')
@@ -371,7 +377,9 @@ function database(routes) {
         for (const [needle, answer] of routes) {
           if (text.includes(needle)) {
             const rows =
-              typeof answer === 'function' ? answer(values, text) : answer;
+              typeof answer === 'function'
+                ? await answer(values, text)
+                : answer;
             return { rows: Array.isArray(rows) ? rows : [rows] };
           }
         }
@@ -382,9 +390,17 @@ function database(routes) {
 }
 
 /** The happy-path database: every read answer, and every save answer of its own route. */
-function happyDatabase() {
+function happyDatabase(extraRoutes = []) {
   return database([
+    ...extraRoutes,
     ...readAnswers,
+    [
+      'ended_batches',
+      () => {
+        if (runningListFault) throw runningListFault;
+        return runningList();
+      },
+    ],
     ['cc.create_access_role(', (values) => saveAnswer('role', values)],
     ['cc.save_access_role(', (values) => saveAnswer('role', values)],
     ['cc.delete_access_role(', (values) => saveAnswer('delete', values)],
@@ -442,6 +458,98 @@ let directoryStale;
 let activeDb;
 let currentSession;
 let signedOut;
+let runningClock;
+let runningFiles;
+let runningList;
+let runningListFault;
+let runningOpenFault;
+let runningOpenHook;
+let runningOpenHold;
+let runningOpenCount;
+let runningExistsHold;
+let runningReadJsonHold;
+let runningExistsHook;
+let runningReadHook;
+let runningWarnings;
+let runningJobCounts;
+let RunningJobCountsClass;
+
+/** The reader of one test. Each arrange gets a fresh store cache and retry state. */
+function createRunningJobCounts() {
+  return new RunningJobCountsClass(
+    (text, values = []) => activeDb.connection.query(text, values),
+    async () => {
+      runningOpenCount += 1;
+      if (runningOpenHook) runningOpenHook();
+      if (runningOpenHold) await runningOpenHold;
+      if (runningOpenFault) throw runningOpenFault;
+      return {
+        async exists(path) {
+          if (runningExistsHook) runningExistsHook(path);
+          if (runningExistsHold) await runningExistsHold;
+          return runningFiles.has(path);
+        },
+        async readJson(path) {
+          if (runningReadHook) runningReadHook(path);
+          if (runningReadJsonHold) await runningReadJsonHold;
+          return runningFiles.get(path);
+        },
+      };
+    },
+    {
+      now: () => runningClock(),
+      logger: { warn: (message) => runningWarnings.push(String(message)) },
+    },
+  );
+}
+
+/** The delayed handle whose late result a held-promise test releases after the response. */
+function heldPromise() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+/** Let every promise reaction of a late release run before the assertions. */
+const settleTurn = () => new Promise((resolve) => setImmediate(resolve));
+
+/** Collect unhandled rejections while a test releases a late failure. */
+function watchUnhandled() {
+  const events = [];
+  const listener = (reason) => events.push(reason);
+  process.on('unhandledRejection', listener);
+  return {
+    events,
+    stop: () => process.off('unhandledRejection', listener),
+  };
+}
+
+/** One role save with a ceiling, so a missing deadline fails instead of hanging. */
+async function boundedSave(ceilingMs = 5000) {
+  const started = Date.now();
+  const controller = new AbortController();
+  let timer;
+  try {
+    const answer = await Promise.race([
+      call('POST', `/api/access/roles/${ROLE_ID}`, saveRoleBody, {
+        signal: controller.signal,
+      }),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error('The save waited past its ceiling.'));
+        }, ceilingMs);
+      }),
+    ]);
+    return { answer, elapsed: Date.now() - started };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 before(async () => {
   const [
@@ -454,6 +562,7 @@ before(async () => {
     authModule,
     authzModule,
     configurationModule,
+    runningJobCountsModule,
   ] = await Promise.all([
     import('./access.controller.ts'),
     import('../security.ts'),
@@ -464,6 +573,7 @@ before(async () => {
     import('../auth/auth.service.ts'),
     import('../auth/authorize-action.ts'),
     import('../configuration/configuration.service.ts'),
+    import('./running-job-counts.ts'),
   ]);
   const { AccessController } = controllerModule;
   const { ApplicationExceptionFilter, securityHeaders } = securityModule;
@@ -473,6 +583,8 @@ before(async () => {
   const { AuthService } = authModule;
   const { authorizeAction } = authzModule;
   const { ConfigurationService } = configurationModule;
+  const { RunningJobCounts } = runningJobCountsModule;
+  RunningJobCountsClass = RunningJobCounts;
   assert.ok(refreshPortModule.createOrgUnitRefreshPort);
 
   configuration = { deployment: { phase: 3 }, auth: { publicOrigin: '' } };
@@ -482,6 +594,20 @@ before(async () => {
   directoryCalls = [];
   directoryRefresh = null;
   directoryStale = null;
+  runningClock = () => 0;
+  runningFiles = new Map();
+  runningList = () => [];
+  runningListFault = null;
+  runningOpenFault = null;
+  runningOpenHook = null;
+  runningOpenHold = null;
+  runningOpenCount = 0;
+  runningExistsHold = null;
+  runningReadJsonHold = null;
+  runningExistsHook = null;
+  runningReadHook = null;
+  runningWarnings = [];
+  runningJobCounts = createRunningJobCounts();
   directorySync = {
     async refresh(value, customerId, correlationId, deadlineMilliseconds) {
       directoryCalls.push([
@@ -518,6 +644,10 @@ before(async () => {
       },
     },
     directorySync,
+    {
+      forRole: (roleId, correlationId) =>
+        runningJobCounts.forRole(roleId, correlationId),
+    },
   );
   // The session, the audit store, and the browser checks read this double. The permission
   // decision, `authorizeAction`, and the guard are real.
@@ -609,6 +739,20 @@ function arrange(db, actions = [READ, MANAGE], phase = 3) {
   directoryCalls = [];
   directoryRefresh = null;
   directoryStale = null;
+  runningClock = () => 0;
+  runningFiles = new Map();
+  runningList = () => [];
+  runningListFault = null;
+  runningOpenFault = null;
+  runningOpenHook = null;
+  runningOpenHold = null;
+  runningOpenCount = 0;
+  runningExistsHold = null;
+  runningReadJsonHold = null;
+  runningExistsHook = null;
+  runningReadHook = null;
+  runningWarnings = [];
+  runningJobCounts = createRunningJobCounts();
 }
 
 /** One request of the test client. Every POST carries the browser security headers. */
@@ -627,6 +771,7 @@ async function call(method, path, body, overrides = {}) {
   const response = await fetch(`${origin}${path}`, {
     method,
     headers,
+    ...(overrides.signal === undefined ? {} : { signal: overrides.signal }),
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     ...(overrides.rawBody === undefined ? {} : { body: overrides.rawBody }),
   });
@@ -1485,4 +1630,1035 @@ test('an unknown role and an unknown collection answer 404 before the output par
     `/api/access/collections/${COLLECTION_ID}`,
   );
   assert.equal(collection.status, 404);
+});
+
+const runningJobId = (index) =>
+  `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`;
+const runningExecutionId = (index) =>
+  `00000000-0000-4000-9000-${String(index).padStart(12, '0')}`;
+
+function runningJobRow(index, overrides = {}) {
+  return {
+    job_id: runningJobId(index),
+    display_id: `UPD-${String(index).padStart(3, '0')}`,
+    customer_id: CUSTOMER,
+    type: 'deviceUpdate',
+    execution_id: runningExecutionId(index),
+    ended_batches: [],
+    ...overrides,
+  };
+}
+
+/** A jobConfig whose items are device updates under one recorded path each. */
+function runningJobConfig(jobId, count = 1, overrides = {}) {
+  const items = Array.from({ length: count }, (_, index) => ({
+    [`device-${jobId.slice(-4)}-${index}`]: { name: 'Secret Name' },
+  }));
+  const recorded = Object.fromEntries(
+    items.map((item, index) => [
+      Object.keys(item)[0],
+      { orgUnitPath: `/Schools/Secret-${index}` },
+    ]),
+  );
+  return {
+    type: overrides.type ?? 'deviceUpdate',
+    jobId,
+    customerId: CUSTOMER,
+    batchSize: overrides.batchSize ?? 100,
+    options: overrides.options ?? { roundSize: 250 },
+    data: {
+      [overrides.dataKey ?? 'devices']: items,
+      recorded,
+    },
+  };
+}
+
+function screenAllOutside() {
+  return [
+    'cc.screen_job_batch_scope(',
+    (values) =>
+      JSON.parse(values[2]).map((item) => ({
+        item_id: item.id,
+        outside: true,
+      })),
+  ];
+}
+
+test('S2-B8: saveRole runs the save statement first, then the list; createRole runs no list', async () => {
+  const events = [];
+  const db = happyDatabase([
+    [
+      'cc.save_access_role(',
+      (values) => {
+        events.push('save');
+        return saveAnswer('role', values);
+      },
+    ],
+    [
+      'ended_batches',
+      () => {
+        events.push('list');
+        return [];
+      },
+    ],
+  ]);
+  arrange(db, [READ, MANAGE]);
+  const saved = await call(
+    'POST',
+    `/api/access/roles/${ROLE_ID}`,
+    saveRoleBody,
+  );
+  assert.equal(saved.status, 200);
+  assert.deepEqual(saved.body.runningJobs, []);
+  assert.deepEqual(events, ['save', 'list']);
+  assert.equal(runningOpenCount, 0);
+
+  const createdDb = happyDatabase();
+  arrange(createdDb, [READ, MANAGE]);
+  const created = await call('POST', '/api/access/roles', roleBody);
+  assert.equal(created.status, 201);
+  assert.deepEqual(created.body.runningJobs, []);
+  assert.equal(createdDb.calls.length, 1);
+  assert.equal(statements(createdDb, 'ended_batches').length, 0);
+  assert.equal(runningOpenCount, 0);
+});
+
+test('S2-B8: a refused save runs no list statement', async () => {
+  const db = database([
+    [
+      'cc.save_access_role(',
+      () => {
+        throw failure('22023', 'name-invalid');
+      },
+    ],
+  ]);
+  arrange(db, [READ, MANAGE]);
+  const answer = await call(
+    'POST',
+    `/api/access/roles/${ROLE_ID}`,
+    saveRoleBody,
+  );
+  assert.equal(answer.status, 400);
+  assert.deepEqual(answer.body, { reason: 'name-invalid' });
+  assert.equal(db.calls.length, 1);
+  assert.equal(statements(db, 'ended_batches').length, 0);
+});
+
+test('S2-B8: a failed list statement answers 200 with an empty list and one warning', async () => {
+  const db = happyDatabase();
+  arrange(db, [READ, MANAGE]);
+  runningListFault = new Error('The list failed.');
+  const answer = await call(
+    'POST',
+    `/api/access/roles/${ROLE_ID}`,
+    saveRoleBody,
+  );
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.body.runningJobs, []);
+  assert.equal(runningWarnings.length, 1);
+  assert.match(runningWarnings[0], new RegExp(answer.correlationId));
+});
+
+test('S2-B8: a missing jobConfig omits its job and keeps the count of another job', async () => {
+  const screenItems = [];
+  const db = happyDatabase([
+    [
+      'cc.screen_job_batch_scope(',
+      (values) => {
+        const items = JSON.parse(values[2]);
+        screenItems.push(...items);
+        return items.map((item) => ({ item_id: item.id, outside: true }));
+      },
+    ],
+  ]);
+  arrange(db, [READ, MANAGE]);
+  runningList = () => [
+    runningJobRow(1),
+    runningJobRow(2, { display_id: 'UPD-042' }),
+  ];
+  runningFiles.set(
+    jobConfigPath(runningJobId(2)),
+    runningJobConfig(runningJobId(2)),
+  );
+  const answer = await call(
+    'POST',
+    `/api/access/roles/${ROLE_ID}`,
+    saveRoleBody,
+  );
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.body.runningJobs, [
+    { displayId: 'UPD-042', entity: 'device', skippedCount: 1 },
+  ]);
+  assert.equal(runningWarnings.length, 1);
+  assert.match(runningWarnings[0], new RegExp(answer.correlationId));
+  assert.doesNotMatch(runningWarnings[0], /Secret|device-|Schools/);
+  assert.deepEqual(screenItems, [
+    {
+      id: 'device-0002-0',
+      entity: 'device',
+      actions: ['devices:bulk-actions', 'devices:write'],
+      path: '/Schools/Secret-0',
+    },
+  ]);
+});
+
+test('S2-B8: a malformed result file omits its job and keeps the count of another job', async () => {
+  const db = happyDatabase([screenAllOutside()]);
+  arrange(db, [READ, MANAGE]);
+  runningList = () => [
+    runningJobRow(1),
+    runningJobRow(2, { display_id: 'UPD-042' }),
+  ];
+  runningFiles.set(
+    jobConfigPath(runningJobId(1)),
+    runningJobConfig(runningJobId(1)),
+  );
+  runningFiles.set(
+    batchResultsPath(
+      runningJobId(1),
+      runningExecutionId(1),
+      'updateApiData',
+      0,
+    ),
+    { success: 'not-an-array', failure: [] },
+  );
+  runningFiles.set(
+    jobConfigPath(runningJobId(2)),
+    runningJobConfig(runningJobId(2)),
+  );
+  const answer = await call(
+    'POST',
+    `/api/access/roles/${ROLE_ID}`,
+    saveRoleBody,
+  );
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.body.runningJobs, [
+    { displayId: 'UPD-042', entity: 'device', skippedCount: 1 },
+  ]);
+  assert.equal(runningWarnings.length, 1);
+  assert.match(runningWarnings[0], new RegExp(answer.correlationId));
+  assert.doesNotMatch(runningWarnings[0], /Secret|device-|Schools/);
+});
+
+test('S2-B8: a result file with an entry ends only its item', async () => {
+  const screened = [];
+  const db = happyDatabase([
+    [
+      'cc.screen_job_batch_scope(',
+      (values) => {
+        const items = JSON.parse(values[2]);
+        screened.push(...items.map((item) => item.id));
+        return items.map((item) => ({
+          item_id: item.id,
+          outside: item.id.endsWith('-0') || item.id.endsWith('-1'),
+        }));
+      },
+    ],
+  ]);
+  arrange(db, [READ, MANAGE]);
+  runningList = () => [runningJobRow(1)];
+  runningFiles.set(
+    jobConfigPath(runningJobId(1)),
+    runningJobConfig(runningJobId(1), 3),
+  );
+  runningFiles.set(
+    batchResultsPath(
+      runningJobId(1),
+      runningExecutionId(1),
+      'updateApiData',
+      0,
+    ),
+    { success: [{ 'device-0001-0': {} }], failure: [] },
+  );
+  const answer = await call(
+    'POST',
+    `/api/access/roles/${ROLE_ID}`,
+    saveRoleBody,
+  );
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.body.runningJobs, [
+    { displayId: 'UPD-001', entity: 'device', skippedCount: 1 },
+  ]);
+  assert.deepEqual(screened, ['device-0001-1', 'device-0001-2']);
+});
+
+test('S2-B8: an ended batch ends its items without a result file', async () => {
+  const db = happyDatabase([screenAllOutside()]);
+  arrange(db, [READ, MANAGE]);
+  runningList = () => [runningJobRow(1, { ended_batches: [0] })];
+  runningFiles.set(
+    jobConfigPath(runningJobId(1)),
+    runningJobConfig(runningJobId(1), 2),
+  );
+  const answer = await call(
+    'POST',
+    `/api/access/roles/${ROLE_ID}`,
+    saveRoleBody,
+  );
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.body.runningJobs, []);
+});
+
+test('S2-B8: failure and issued result entries end their items too', async () => {
+  const screened = [];
+  const db = happyDatabase([
+    [
+      'cc.screen_job_batch_scope(',
+      (values) => {
+        const items = JSON.parse(values[2]);
+        screened.push(...items.map((item) => item.id));
+        return items.map((item) => ({ item_id: item.id, outside: true }));
+      },
+    ],
+  ]);
+  arrange(db, [READ, MANAGE]);
+  runningList = () => [runningJobRow(1)];
+  runningFiles.set(
+    jobConfigPath(runningJobId(1)),
+    runningJobConfig(runningJobId(1), 4),
+  );
+  runningFiles.set(
+    batchResultsRoundPath(
+      runningJobId(1),
+      runningExecutionId(1),
+      'updateApiData',
+      0,
+      1,
+    ),
+    {
+      success: [],
+      failure: [{ 'device-0001-0': {} }],
+      issued: [{ 'device-0001-1': {} }],
+    },
+  );
+  runningFiles.set(
+    batchResultsPath(
+      runningJobId(1),
+      runningExecutionId(1),
+      'updateApiData',
+      0,
+    ),
+    { success: [{ 'device-0001-2': {} }], failure: [] },
+  );
+  const answer = await call(
+    'POST',
+    `/api/access/roles/${ROLE_ID}`,
+    saveRoleBody,
+  );
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.body.runningJobs, [
+    { displayId: 'UPD-001', entity: 'device', skippedCount: 1 },
+  ]);
+  assert.deepEqual(screened, ['device-0001-3']);
+});
+
+test('S2-B8: an export batch reads one round and skips a later journal record', async () => {
+  const db = happyDatabase([screenAllOutside()]);
+  arrange(db, [READ, MANAGE]);
+  runningList = () => [
+    runningJobRow(1, { type: 'deviceExport', display_id: 'EXP-001' }),
+  ];
+  runningFiles.set(
+    jobConfigPath(runningJobId(1)),
+    runningJobConfig(runningJobId(1), 3, {
+      type: 'deviceExport',
+      options: { roundSize: 1, format: 'csv' },
+    }),
+  );
+  runningFiles.set(
+    batchResultsRoundPath(
+      runningJobId(1),
+      runningExecutionId(1),
+      'buildExport',
+      0,
+      1,
+    ),
+    { success: [{ 'device-0001-0': {} }], failure: [] },
+  );
+  runningFiles.set(
+    batchResultsRoundPath(
+      runningJobId(1),
+      runningExecutionId(1),
+      'buildExport',
+      0,
+      2,
+    ),
+    { round: 1, attempt: 1, sent: ['device-0001-1'] },
+  );
+  const answer = await call(
+    'POST',
+    `/api/access/roles/${ROLE_ID}`,
+    saveRoleBody,
+  );
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.body.runningJobs, [
+    { displayId: 'EXP-001', entity: 'device', skippedCount: 2 },
+  ]);
+});
+
+test('S2-B8: the scope screen receives at most 1,000 items per call', async () => {
+  const sizes = [];
+  const db = happyDatabase([
+    [
+      'cc.screen_job_batch_scope(',
+      (values) => {
+        const items = JSON.parse(values[2]);
+        sizes.push(items.length);
+        return items.map((item) => ({ item_id: item.id, outside: true }));
+      },
+    ],
+  ]);
+  arrange(db, [READ, MANAGE]);
+  runningList = () => [runningJobRow(1)];
+  runningFiles.set(
+    jobConfigPath(runningJobId(1)),
+    runningJobConfig(runningJobId(1), 1001),
+  );
+  const answer = await call(
+    'POST',
+    `/api/access/roles/${ROLE_ID}`,
+    saveRoleBody,
+  );
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.body.runningJobs, [
+    { displayId: 'UPD-001', entity: 'device', skippedCount: 1001 },
+  ]);
+  assert.deepEqual(sizes, [1000, 1]);
+});
+
+test('S2-B8: the role answer stops at 20 running jobs', async () => {
+  const screened = [];
+  const db = happyDatabase([
+    [
+      'cc.screen_job_batch_scope(',
+      (values) => {
+        const items = JSON.parse(values[2]);
+        screened.push(...items.map((item) => item.id));
+        return items.map((item) => ({ item_id: item.id, outside: true }));
+      },
+    ],
+  ]);
+  arrange(db, [READ, MANAGE]);
+  runningList = () =>
+    Array.from({ length: 25 }, (_, index) => runningJobRow(index + 1));
+  for (let index = 1; index <= 25; index += 1)
+    runningFiles.set(
+      jobConfigPath(runningJobId(index)),
+      runningJobConfig(runningJobId(index)),
+    );
+  const answer = await call(
+    'POST',
+    `/api/access/roles/${ROLE_ID}`,
+    saveRoleBody,
+  );
+  assert.equal(answer.status, 200);
+  assert.equal(answer.body.runningJobs.length, 20);
+  assert.deepEqual(
+    answer.body.runningJobs.map((entry) => entry.displayId),
+    Array.from(
+      { length: 20 },
+      (_, index) => `UPD-${String(index + 1).padStart(3, '0')}`,
+    ),
+  );
+  assert.equal(screened.length, 20);
+});
+
+test('S2-B8: the role answer stops at 3 seconds and omits a job that did not finish', async () => {
+  let clock = 0;
+  let screenCalls = 0;
+  const db = happyDatabase([
+    [
+      'cc.screen_job_batch_scope(',
+      (values) => {
+        screenCalls += 1;
+        if (values[1] === runningExecutionId(2)) clock = 3000;
+        return JSON.parse(values[2]).map((item) => ({
+          item_id: item.id,
+          outside: true,
+        }));
+      },
+    ],
+  ]);
+  arrange(db, [READ, MANAGE]);
+  runningClock = () => clock;
+  runningList = () => [runningJobRow(1), runningJobRow(2), runningJobRow(3)];
+  for (let index = 1; index <= 3; index += 1)
+    runningFiles.set(
+      jobConfigPath(runningJobId(index)),
+      runningJobConfig(runningJobId(index)),
+    );
+  runningReadHook = (path) => {
+    if (path === jobConfigPath(runningJobId(2))) clock = 2999;
+  };
+  const answer = await call(
+    'POST',
+    `/api/access/roles/${ROLE_ID}`,
+    saveRoleBody,
+  );
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.body.runningJobs, [
+    { displayId: 'UPD-001', entity: 'device', skippedCount: 1 },
+  ]);
+  assert.equal(screenCalls, 2);
+});
+
+test('S2-B8: a job fault warning holds the correlation ID and no item or path', async () => {
+  const warnings = [];
+  const reader = new RunningJobCountsClass(
+    async (text) => {
+      if (text.includes('ended_batches')) return { rows: [runningJobRow(1)] };
+      throw new Error('unexpected screen call');
+    },
+    async () => ({
+      async exists() {
+        throw new Error(
+          'Secret Name /Schools/Secret device-0001-0 is unreadable.',
+        );
+      },
+      async readJson() {
+        throw new Error('unreachable');
+      },
+    }),
+    {
+      now: () => 0,
+      logger: { warn: (message) => warnings.push(String(message)) },
+    },
+  );
+  const correlationId = '00000000-0000-4000-8000-00000000ffff';
+  assert.deepEqual(await reader.forRole(ROLE_ID, correlationId), []);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], new RegExp(correlationId));
+  assert.doesNotMatch(warnings[0], /Secret|device-|Schools/);
+});
+
+test('S2-B8: a device command reads issueCommands and a move sends its destination without a path', async () => {
+  const screened = [];
+  const db = happyDatabase([
+    [
+      'cc.screen_job_batch_scope(',
+      (values) => {
+        const items = JSON.parse(values[2]);
+        screened.push(...items);
+        return items.map((item) => ({ item_id: item.id, outside: true }));
+      },
+    ],
+  ]);
+  arrange(db, [READ, MANAGE]);
+  runningList = () => [
+    runningJobRow(1, { type: 'deviceCommand', display_id: 'CMD-001' }),
+  ];
+  runningFiles.set(
+    jobConfigPath(runningJobId(1)),
+    runningJobConfig(runningJobId(1), 1, {
+      type: 'deviceCommand',
+      options: { action: 'reboot', roundSize: 250 },
+    }),
+  );
+  runningFiles.set(
+    batchResultsRoundPath(
+      runningJobId(1),
+      runningExecutionId(1),
+      'issueCommands',
+      0,
+      1,
+    ),
+    { success: [{ 'device-0001-0': {} }], failure: [] },
+  );
+  const ended = await call(
+    'POST',
+    `/api/access/roles/${ROLE_ID}`,
+    saveRoleBody,
+  );
+  assert.equal(ended.status, 200);
+  assert.deepEqual(ended.body.runningJobs, []);
+  assert.deepEqual(screened, []);
+
+  runningList = () => [runningJobRow(2)];
+  runningFiles.set(jobConfigPath(runningJobId(2)), {
+    type: 'deviceUpdate',
+    jobId: runningJobId(2),
+    customerId: CUSTOMER,
+    batchSize: 100,
+    options: { roundSize: 250 },
+    data: {
+      devices: [
+        {
+          'device-move': {
+            orgUnitPath: {
+              before: '/Schools/Secret-0',
+              requested: '/Schools/New',
+            },
+          },
+        },
+      ],
+      recorded: {},
+    },
+  });
+  const moved = await call(
+    'POST',
+    `/api/access/roles/${ROLE_ID}`,
+    saveRoleBody,
+  );
+  assert.equal(moved.status, 200);
+  assert.deepEqual(moved.body.runningJobs, [
+    { displayId: 'UPD-002', entity: 'device', skippedCount: 1 },
+  ]);
+  assert.deepEqual(screened, [
+    {
+      id: 'device-move',
+      entity: 'device',
+      actions: ['devices:bulk-actions', 'devices:write'],
+      destination: '/Schools/New',
+    },
+  ]);
+});
+
+test('S2-B8: the reader opens the store on first use and retries a failed open', async () => {
+  let opens = 0;
+  let failOpen = true;
+  let rows = [];
+  const warnings = [];
+  const config = runningJobConfig(runningJobId(1));
+  const reader = new RunningJobCountsClass(
+    async (text, values = []) => {
+      if (text.includes('ended_batches')) return { rows };
+      const items = JSON.parse(values[2]);
+      return {
+        rows: items.map((item) => ({ item_id: item.id, outside: true })),
+      };
+    },
+    async () => {
+      opens += 1;
+      if (failOpen) throw new Error('The store open failed.');
+      return {
+        async exists(path) {
+          return path === jobConfigPath(runningJobId(1));
+        },
+        async readJson() {
+          return config;
+        },
+      };
+    },
+    {
+      now: () => 0,
+      logger: { warn: (message) => warnings.push(String(message)) },
+    },
+  );
+  const correlationId = '00000000-0000-4000-8000-00000000ffff';
+  assert.deepEqual(await reader.forRole(ROLE_ID, correlationId), []);
+  assert.equal(opens, 0);
+
+  rows = [runningJobRow(1)];
+  assert.deepEqual(await reader.forRole(ROLE_ID, correlationId), []);
+  assert.equal(opens, 1);
+  assert.equal(warnings.length, 1);
+
+  failOpen = false;
+  assert.deepEqual(await reader.forRole(ROLE_ID, correlationId), [
+    { displayId: 'UPD-001', entity: 'device', skippedCount: 1 },
+  ]);
+  assert.equal(opens, 2);
+  assert.deepEqual(await reader.forRole(ROLE_ID, correlationId), [
+    { displayId: 'UPD-001', entity: 'device', skippedCount: 1 },
+  ]);
+  assert.equal(opens, 2);
+});
+
+test('S2-B8: a held list statement answers 200 at the deadline and late results add no work', async () => {
+  for (const late of ['resolve', 'reject']) {
+    const db = happyDatabase([screenAllOutside()]);
+    arrange(db, [READ, MANAGE]);
+    const gate = heldPromise();
+    runningList = () => gate.promise;
+    const watch = watchUnhandled();
+    try {
+      const { answer, elapsed } = await boundedSave();
+      assert.equal(answer.status, 200);
+      assert.deepEqual(answer.body.runningJobs, []);
+      assert.ok(elapsed >= 2800, `${late} returned at ${elapsed}ms`);
+      assert.ok(elapsed < 4500, `${late} returned at ${elapsed}ms`);
+      assert.equal(runningWarnings.length, 1);
+      assert.match(runningWarnings[0], new RegExp(answer.correlationId));
+      assert.doesNotMatch(runningWarnings[0], /Secret|device-|Schools/);
+      assert.equal(runningOpenCount, 0);
+      if (late === 'resolve') gate.resolve([runningJobRow(1)]);
+      else gate.reject(new Error('Secret Name /Schools/Secret device-0001-0'));
+      await settleTurn();
+      await settleTurn();
+      assert.equal(statements(db, 'ended_batches').length, 1);
+      assert.equal(statements(db, 'cc.screen_job_batch_scope(').length, 0);
+      assert.equal(runningOpenCount, 0);
+      assert.equal(runningWarnings.length, 1);
+      assert.deepEqual(watch.events, []);
+    } finally {
+      watch.stop();
+    }
+  }
+});
+
+test('S2-B8: a held scope query answers 200 at the deadline, keeps finished counts, and stops later jobs', async () => {
+  for (const late of ['resolve', 'reject']) {
+    const gate = heldPromise();
+    let screenCalls = 0;
+    const db = happyDatabase([
+      [
+        'cc.screen_job_batch_scope(',
+        (values) => {
+          screenCalls += 1;
+          if (values[1] === runningExecutionId(2)) return gate.promise;
+          return JSON.parse(values[2]).map((item) => ({
+            item_id: item.id,
+            outside: true,
+          }));
+        },
+      ],
+    ]);
+    arrange(db, [READ, MANAGE]);
+    const readPaths = [];
+    runningList = () => [runningJobRow(1), runningJobRow(2), runningJobRow(3)];
+    for (let index = 1; index <= 3; index += 1)
+      runningFiles.set(
+        jobConfigPath(runningJobId(index)),
+        runningJobConfig(runningJobId(index)),
+      );
+    runningReadHook = (path) => readPaths.push(path);
+    const watch = watchUnhandled();
+    try {
+      const { answer, elapsed } = await boundedSave();
+      assert.equal(answer.status, 200);
+      assert.deepEqual(answer.body.runningJobs, [
+        { displayId: 'UPD-001', entity: 'device', skippedCount: 1 },
+      ]);
+      assert.ok(elapsed >= 2800, `${late} returned at ${elapsed}ms`);
+      assert.ok(elapsed < 4500, `${late} returned at ${elapsed}ms`);
+      assert.equal(screenCalls, 2);
+      assert.deepEqual(readPaths, [
+        jobConfigPath(runningJobId(1)),
+        jobConfigPath(runningJobId(2)),
+      ]);
+      assert.equal(runningWarnings.length, 1);
+      assert.match(runningWarnings[0], new RegExp(answer.correlationId));
+      assert.doesNotMatch(runningWarnings[0], /Secret|device-|Schools/);
+      if (late === 'resolve')
+        gate.resolve([{ item_id: 'device-0002-0', outside: true }]);
+      else gate.reject(new Error('Secret Name /Schools/Secret device-0001-0'));
+      await settleTurn();
+      await settleTurn();
+      assert.equal(screenCalls, 2);
+      assert.deepEqual(readPaths, [
+        jobConfigPath(runningJobId(1)),
+        jobConfigPath(runningJobId(2)),
+      ]);
+      assert.equal(runningWarnings.length, 1);
+      assert.deepEqual(watch.events, []);
+    } finally {
+      watch.stop();
+    }
+  }
+});
+
+test('S2-B8: a held store open answers 200 at the deadline and late results add no work', async () => {
+  for (const late of ['resolve', 'reject']) {
+    const db = happyDatabase([screenAllOutside()]);
+    arrange(db, [READ, MANAGE]);
+    runningList = () => [runningJobRow(1)];
+    runningFiles.set(
+      jobConfigPath(runningJobId(1)),
+      runningJobConfig(runningJobId(1)),
+    );
+    const gate = heldPromise();
+    runningOpenHold = gate.promise;
+    const existsPaths = [];
+    runningExistsHook = (path) => existsPaths.push(path);
+    const watch = watchUnhandled();
+    try {
+      const { answer, elapsed } = await boundedSave();
+      assert.equal(answer.status, 200);
+      assert.deepEqual(answer.body.runningJobs, []);
+      assert.ok(elapsed >= 2800, `${late} returned at ${elapsed}ms`);
+      assert.ok(elapsed < 4500, `${late} returned at ${elapsed}ms`);
+      assert.equal(runningOpenCount, 1);
+      assert.deepEqual(existsPaths, []);
+      assert.equal(runningWarnings.length, 1);
+      assert.match(runningWarnings[0], new RegExp(answer.correlationId));
+      assert.doesNotMatch(runningWarnings[0], /Secret|device-|Schools/);
+      if (late === 'resolve') gate.resolve();
+      else gate.reject(new Error('Secret Name /Schools/Secret device-0001-0'));
+      await settleTurn();
+      await settleTurn();
+      assert.equal(runningOpenCount, 1);
+      assert.deepEqual(existsPaths, []);
+      assert.equal(statements(db, 'cc.screen_job_batch_scope(').length, 0);
+      assert.equal(runningWarnings.length, 1);
+      assert.deepEqual(watch.events, []);
+    } finally {
+      watch.stop();
+    }
+  }
+});
+
+test('S2-B8: a held file check answers 200 at the deadline and late results add no work', async () => {
+  for (const late of ['resolve', 'reject']) {
+    const db = happyDatabase([screenAllOutside()]);
+    arrange(db, [READ, MANAGE]);
+    runningList = () => [runningJobRow(1)];
+    runningFiles.set(
+      jobConfigPath(runningJobId(1)),
+      runningJobConfig(runningJobId(1)),
+    );
+    const gate = heldPromise();
+    runningExistsHold = gate.promise;
+    const existsPaths = [];
+    const readPaths = [];
+    runningExistsHook = (path) => existsPaths.push(path);
+    runningReadHook = (path) => readPaths.push(path);
+    const watch = watchUnhandled();
+    try {
+      const { answer, elapsed } = await boundedSave();
+      assert.equal(answer.status, 200);
+      assert.deepEqual(answer.body.runningJobs, []);
+      assert.ok(elapsed >= 2800, `${late} returned at ${elapsed}ms`);
+      assert.ok(elapsed < 4500, `${late} returned at ${elapsed}ms`);
+      assert.deepEqual(existsPaths, [jobConfigPath(runningJobId(1))]);
+      assert.deepEqual(readPaths, []);
+      assert.equal(runningWarnings.length, 1);
+      assert.match(runningWarnings[0], new RegExp(answer.correlationId));
+      assert.doesNotMatch(runningWarnings[0], /Secret|device-|Schools/);
+      if (late === 'resolve') gate.resolve(true);
+      else gate.reject(new Error('Secret Name /Schools/Secret device-0001-0'));
+      await settleTurn();
+      await settleTurn();
+      assert.deepEqual(existsPaths, [jobConfigPath(runningJobId(1))]);
+      assert.deepEqual(readPaths, []);
+      assert.equal(statements(db, 'cc.screen_job_batch_scope(').length, 0);
+      assert.equal(runningWarnings.length, 1);
+      assert.deepEqual(watch.events, []);
+    } finally {
+      watch.stop();
+    }
+  }
+});
+
+test('S2-B8: a held file read answers 200 at the deadline and late results add no work', async () => {
+  for (const late of ['resolve', 'reject']) {
+    const db = happyDatabase([screenAllOutside()]);
+    arrange(db, [READ, MANAGE]);
+    runningList = () => [runningJobRow(1)];
+    runningFiles.set(
+      jobConfigPath(runningJobId(1)),
+      runningJobConfig(runningJobId(1)),
+    );
+    const gate = heldPromise();
+    runningReadJsonHold = gate.promise;
+    const readPaths = [];
+    runningReadHook = (path) => readPaths.push(path);
+    const watch = watchUnhandled();
+    try {
+      const { answer, elapsed } = await boundedSave();
+      assert.equal(answer.status, 200);
+      assert.deepEqual(answer.body.runningJobs, []);
+      assert.ok(elapsed >= 2800, `${late} returned at ${elapsed}ms`);
+      assert.ok(elapsed < 4500, `${late} returned at ${elapsed}ms`);
+      assert.deepEqual(readPaths, [jobConfigPath(runningJobId(1))]);
+      assert.equal(runningWarnings.length, 1);
+      assert.match(runningWarnings[0], new RegExp(answer.correlationId));
+      assert.doesNotMatch(runningWarnings[0], /Secret|device-|Schools/);
+      if (late === 'resolve') gate.resolve(runningJobConfig(runningJobId(1)));
+      else gate.reject(new Error('Secret Name /Schools/Secret device-0001-0'));
+      await settleTurn();
+      await settleTurn();
+      assert.deepEqual(readPaths, [jobConfigPath(runningJobId(1))]);
+      assert.equal(statements(db, 'cc.screen_job_batch_scope(').length, 0);
+      assert.equal(runningWarnings.length, 1);
+      assert.deepEqual(watch.events, []);
+    } finally {
+      watch.stop();
+    }
+  }
+});
+
+test('S2-B8: a list dispatch that crosses the deadline swallows the late rejection', async () => {
+  const db = happyDatabase([screenAllOutside()]);
+  arrange(db, [READ, MANAGE]);
+  runningList = () => {
+    runningClock = () => 3000;
+    return Promise.reject(
+      new Error('Secret Name /Schools/Secret device-0001-0'),
+    );
+  };
+  const watch = watchUnhandled();
+  try {
+    const { answer, elapsed } = await boundedSave();
+    assert.equal(answer.status, 200);
+    assert.deepEqual(answer.body.runningJobs, []);
+    assert.ok(elapsed < 1500, `returned at ${elapsed}ms`);
+    assert.equal(runningWarnings.length, 1);
+    assert.match(runningWarnings[0], new RegExp(answer.correlationId));
+    assert.doesNotMatch(runningWarnings[0], /Secret|device-|Schools/);
+    await settleTurn();
+    await settleTurn();
+    assert.deepEqual(watch.events, []);
+    assert.equal(statements(db, 'ended_batches').length, 1);
+    assert.equal(runningOpenCount, 0);
+    assert.equal(statements(db, 'cc.screen_job_batch_scope(').length, 0);
+    const next = await call('GET', '/api/access/roles');
+    assert.equal(next.status, 200);
+  } finally {
+    watch.stop();
+  }
+});
+
+test('S2-B8: a store open dispatch that crosses the deadline swallows the late rejection', async () => {
+  const db = happyDatabase([screenAllOutside()]);
+  arrange(db, [READ, MANAGE]);
+  runningList = () => [runningJobRow(1)];
+  runningOpenHook = () => {
+    runningClock = () => 3000;
+  };
+  runningOpenFault = new Error('Secret Name /Schools/Secret device-0001-0');
+  const existsPaths = [];
+  const readPaths = [];
+  runningExistsHook = (path) => existsPaths.push(path);
+  runningReadHook = (path) => readPaths.push(path);
+  const watch = watchUnhandled();
+  try {
+    const { answer, elapsed } = await boundedSave();
+    assert.equal(answer.status, 200);
+    assert.deepEqual(answer.body.runningJobs, []);
+    assert.ok(elapsed < 1500, `returned at ${elapsed}ms`);
+    assert.equal(runningOpenCount, 1);
+    assert.deepEqual(existsPaths, []);
+    assert.deepEqual(readPaths, []);
+    assert.equal(runningWarnings.length, 1);
+    assert.match(runningWarnings[0], new RegExp(answer.correlationId));
+    assert.doesNotMatch(runningWarnings[0], /Secret|device-|Schools/);
+    await settleTurn();
+    await settleTurn();
+    assert.deepEqual(watch.events, []);
+    assert.equal(runningOpenCount, 1);
+    assert.deepEqual(existsPaths, []);
+    assert.deepEqual(readPaths, []);
+    assert.equal(statements(db, 'cc.screen_job_batch_scope(').length, 0);
+    const next = await call('GET', '/api/access/roles');
+    assert.equal(next.status, 200);
+  } finally {
+    watch.stop();
+  }
+});
+
+test('S2-B8: a file check dispatch that crosses the deadline swallows the late rejection', async () => {
+  const db = happyDatabase([screenAllOutside()]);
+  arrange(db, [READ, MANAGE]);
+  runningList = () => [runningJobRow(1)];
+  runningFiles.set(
+    jobConfigPath(runningJobId(1)),
+    runningJobConfig(runningJobId(1)),
+  );
+  const existsPaths = [];
+  const readPaths = [];
+  runningExistsHook = (path) => {
+    existsPaths.push(path);
+    runningClock = () => 3000;
+    throw new Error('Secret Name /Schools/Secret device-0001-0');
+  };
+  runningReadHook = (path) => readPaths.push(path);
+  const watch = watchUnhandled();
+  try {
+    const { answer, elapsed } = await boundedSave();
+    assert.equal(answer.status, 200);
+    assert.deepEqual(answer.body.runningJobs, []);
+    assert.ok(elapsed < 1500, `returned at ${elapsed}ms`);
+    assert.deepEqual(existsPaths, [jobConfigPath(runningJobId(1))]);
+    assert.deepEqual(readPaths, []);
+    assert.equal(runningWarnings.length, 1);
+    assert.match(runningWarnings[0], new RegExp(answer.correlationId));
+    assert.doesNotMatch(runningWarnings[0], /Secret|device-|Schools/);
+    await settleTurn();
+    await settleTurn();
+    assert.deepEqual(watch.events, []);
+    assert.deepEqual(existsPaths, [jobConfigPath(runningJobId(1))]);
+    assert.deepEqual(readPaths, []);
+    assert.equal(statements(db, 'cc.screen_job_batch_scope(').length, 0);
+    const next = await call('GET', '/api/access/roles');
+    assert.equal(next.status, 200);
+  } finally {
+    watch.stop();
+  }
+});
+
+test('S2-B8: a file read dispatch that crosses the deadline swallows the late rejection', async () => {
+  const db = happyDatabase([screenAllOutside()]);
+  arrange(db, [READ, MANAGE]);
+  runningList = () => [runningJobRow(1)];
+  runningFiles.set(
+    jobConfigPath(runningJobId(1)),
+    runningJobConfig(runningJobId(1)),
+  );
+  const readPaths = [];
+  runningReadHook = (path) => {
+    readPaths.push(path);
+    runningClock = () => 3000;
+    throw new Error('Secret Name /Schools/Secret device-0001-0');
+  };
+  const watch = watchUnhandled();
+  try {
+    const { answer, elapsed } = await boundedSave();
+    assert.equal(answer.status, 200);
+    assert.deepEqual(answer.body.runningJobs, []);
+    assert.ok(elapsed < 1500, `returned at ${elapsed}ms`);
+    assert.deepEqual(readPaths, [jobConfigPath(runningJobId(1))]);
+    assert.equal(runningWarnings.length, 1);
+    assert.match(runningWarnings[0], new RegExp(answer.correlationId));
+    assert.doesNotMatch(runningWarnings[0], /Secret|device-|Schools/);
+    await settleTurn();
+    await settleTurn();
+    assert.deepEqual(watch.events, []);
+    assert.deepEqual(readPaths, [jobConfigPath(runningJobId(1))]);
+    assert.equal(statements(db, 'cc.screen_job_batch_scope(').length, 0);
+    const next = await call('GET', '/api/access/roles');
+    assert.equal(next.status, 200);
+  } finally {
+    watch.stop();
+  }
+});
+
+test('S2-B8: a scope dispatch that crosses the deadline swallows the late rejection', async () => {
+  let screenCalls = 0;
+  const db = happyDatabase([
+    [
+      'cc.screen_job_batch_scope(',
+      () => {
+        screenCalls += 1;
+        runningClock = () => 3000;
+        return Promise.reject(
+          new Error('Secret Name /Schools/Secret device-0001-0'),
+        );
+      },
+    ],
+  ]);
+  arrange(db, [READ, MANAGE]);
+  runningList = () => [runningJobRow(1)];
+  runningFiles.set(
+    jobConfigPath(runningJobId(1)),
+    runningJobConfig(runningJobId(1)),
+  );
+  const watch = watchUnhandled();
+  try {
+    const { answer, elapsed } = await boundedSave();
+    assert.equal(answer.status, 200);
+    assert.deepEqual(answer.body.runningJobs, []);
+    assert.ok(elapsed < 1500, `returned at ${elapsed}ms`);
+    assert.equal(screenCalls, 1);
+    assert.equal(runningWarnings.length, 1);
+    assert.match(runningWarnings[0], new RegExp(answer.correlationId));
+    assert.doesNotMatch(runningWarnings[0], /Secret|device-|Schools/);
+    await settleTurn();
+    await settleTurn();
+    assert.deepEqual(watch.events, []);
+    assert.equal(screenCalls, 1);
+    const next = await call('GET', '/api/access/roles');
+    assert.equal(next.status, 200);
+  } finally {
+    watch.stop();
+  }
 });

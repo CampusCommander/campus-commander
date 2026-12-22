@@ -64,7 +64,11 @@ const load = async () => {
   const module = (path) =>
     import(pathToFileURL(resolve(process.cwd(), path)).href);
   const service = await module('api/src/app/access/access.service.ts');
-  return { AccessService: service.AccessService };
+  const counts = await module('api/src/app/access/running-job-counts.ts');
+  return {
+    AccessService: service.AccessService,
+    RunningJobCounts: counts.RunningJobCounts,
+  };
 };
 
 /** The six held actions of the root role: five device actions and one user read. */
@@ -428,7 +432,7 @@ export async function qualifyAccessTiming({
     return row;
   };
 
-  const { AccessService } = await load();
+  const { AccessService, RunningJobCounts } = await load();
   const service = new AccessService(
     { deployment: { phase: 3 } },
     {
@@ -436,6 +440,13 @@ export async function qualifyAccessTiming({
         query: (text, values = []) => runtime.query(text, values),
       },
     },
+    undefined,
+    new RunningJobCounts(
+      (text, values = []) => runtime.query(text, values),
+      async () => {
+        throw new Error('The timing fixture reads no job file.');
+      },
+    ),
   );
   const sessionOf = async (principalId) => {
     const row = (

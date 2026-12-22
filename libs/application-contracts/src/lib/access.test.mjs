@@ -360,6 +360,7 @@ test('X1: each section 8 schema accepts one valid example', () => {
         correlationId: IDS.correlation,
         role: ROLE_EXAMPLE,
         affectedPrincipals: 2,
+        runningJobs: [],
       },
     ],
     [
@@ -534,4 +535,73 @@ test('X2: accessRejectionSchema lists exactly the 8.5 reasons plus limit-reached
     }),
   );
   assert.throws(() => accessRejectionSchema.parse({ reason: 'unchanged' }));
+});
+
+/** S2-B8: the role save answer carries at most 20 running job counts of at least one. */
+test('S2-B8: a role save requires runningJobs, at most 20 entries, and no zero count', () => {
+  const answer = {
+    receiptId: IDS.receipt,
+    correlationId: IDS.correlation,
+    role: ROLE_EXAMPLE,
+    affectedPrincipals: 2,
+    runningJobs: [
+      { displayId: 'UPD-041', entity: 'device', skippedCount: 48 },
+      { displayId: 'UAT-007', entity: 'user', skippedCount: 1 },
+    ],
+  };
+  assert.deepEqual(accessSaveResultSchema.parse(answer), answer);
+  const { runningJobs: _runningJobs, ...withoutRunningJobs } = answer;
+  assert.throws(() => accessSaveResultSchema.parse(withoutRunningJobs));
+  const one = { displayId: 'UPD-041', entity: 'device', skippedCount: 1 };
+  assert.throws(() =>
+    accessSaveResultSchema.parse({
+      ...answer,
+      runningJobs: Array.from({ length: 21 }, (_, index) => ({
+        ...one,
+        displayId: `UPD-${String(index + 1).padStart(3, '0')}`,
+      })),
+    }),
+  );
+  assert.throws(() =>
+    accessSaveResultSchema.parse({
+      ...answer,
+      runningJobs: [{ ...one, skippedCount: 0 }],
+    }),
+  );
+  assert.throws(() =>
+    accessSaveResultSchema.parse({
+      ...answer,
+      runningJobs: [{ ...one, entity: 'category' }],
+    }),
+  );
+  assert.throws(() =>
+    accessSaveResultSchema.parse({
+      ...answer,
+      runningJobs: [{ ...one, displayId: 'BAD-1' }],
+    }),
+  );
+  assert.throws(() =>
+    accessSaveResultSchema.parse({
+      ...answer,
+      runningJobs: [{ ...one, extra: true }],
+    }),
+  );
+  // The other two save members keep their shape and hold no runningJobs field.
+  assert.throws(() =>
+    accessSaveResultSchema.parse({
+      receiptId: IDS.receipt,
+      correlationId: IDS.correlation,
+      collection: COLLECTION_EXAMPLE,
+      affectedPrincipals: 0,
+      runningJobs: [],
+    }),
+  );
+  assert.doesNotThrow(() =>
+    accessSaveResultSchema.parse({
+      receiptId: IDS.receipt,
+      correlationId: IDS.correlation,
+      collection: COLLECTION_EXAMPLE,
+      affectedPrincipals: 0,
+    }),
+  );
 });

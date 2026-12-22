@@ -1,12 +1,29 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { chmod, mkdtemp, rm } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
-import { resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { transformSync } from 'esbuild';
 import 'reflect-metadata';
+import {
+  JOB_BATCH_INPUT_MAX_BYTES,
+  JOB_RESULTS_MAX_BYTES,
+} from '@campus/application-contracts';
+import {
+  batchResultsPath,
+  batchResultsRoundPath,
+  createJobFileStore,
+  jobConfigPath,
+} from '@campus/job-files';
+import { deviceJobTypes } from '../../worker/src/device-job-types.ts';
+import { exportJobTypes } from '../../worker/src/device-export-steps.ts';
+import { importApplyJobType } from '../../worker/src/device-import-apply-steps.ts';
+import { userAttributeJobTypes } from '../../worker/src/user-attribute-job-types.ts';
 import { clearAccessRows } from './access-cleanup.mjs';
+import { clearJobs } from './job-cleanup.mjs';
 
 /**
  * S1-B5: the access routes of S1 design 3.8 and 3.10 read and write through PostgreSQL as the
@@ -49,7 +66,12 @@ const load = async () => {
   const module = (path) =>
     import(pathToFileURL(resolve(process.cwd(), path)).href);
   const service = await module('api/src/app/access/access.service.ts');
-  return { AccessService: service.AccessService };
+  const counts = await module('api/src/app/access/running-job-counts.ts');
+  return {
+    AccessService: service.AccessService,
+    RunningJobCounts: counts.RunningJobCounts,
+    RUNNING_JOB_ITEM_ACTIONS: counts.RUNNING_JOB_ITEM_ACTIONS,
+  };
 };
 
 /** The catalog order and its size, from OU design 7.2. */
@@ -92,6 +114,9 @@ export async function qualifyAccessRoutes({
   const correlations = [];
   // Every device row that the C and P fixture adds (S1-B5a Scope item 5).
   const devices = [];
+  const users = [];
+  const jobIds = [];
+  let artifactDirectory;
   const saved = {
     connection,
     units: (
@@ -293,7 +318,12 @@ export async function qualifyAccessRoutes({
       action,
     ]);
 
-  const { AccessService } = await load();
+  const { AccessService, RunningJobCounts, RUNNING_JOB_ITEM_ACTIONS } =
+    await load();
+  const runningJobCounts = new RunningJobCounts(
+    (text, values = []) => runtime.query(text, values),
+    () => createJobFileStore({ location: artifactDirectory }),
+  );
   const service = new AccessService(
     { deployment: { phase: 3 } },
     {
@@ -301,6 +331,8 @@ export async function qualifyAccessRoutes({
         query: (text, values = []) => runtime.query(text, values),
       },
     },
+    undefined,
+    runningJobCounts,
   );
 
   const reader = await principal('reader');
@@ -1331,7 +1363,617 @@ export async function qualifyAccessRoutes({
         );
       },
     );
+
+    artifactDirectory = await mkdtemp(join(tmpdir(), 'cc-s2b8-'));
+    await chmod(artifactDirectory, 0o700);
+    const s2b8Store = await createJobFileStore({
+      location: artifactDirectory,
+    });
+    const BASE_ACTIONS = [
+      'devices:read',
+      'devices:write',
+      'devices:bulk-actions',
+      'devices:commands',
+      'devices:status',
+      'devices:deprovision',
+      'devices:wipe',
+      'devices:export',
+      'users:read',
+      'users:write',
+      'users:bulk-actions',
+    ];
+    const JOB_KIND = {
+      deviceUpdate: 'device-update',
+      userAttributeUpdate: 'user-attribute-update',
+      userSchemaChange: 'user-schema-change',
+    };
+    const JOB_PREFIX = {
+      deviceUpdate: 'UPD',
+      userAttributeUpdate: 'UAT',
+      userSchemaChange: 'CAT',
+    };
+    const JOB_SEQUENCE = {
+      deviceUpdate: 'cc.job_number_upd',
+      userAttributeUpdate: 'cc.job_number_uat',
+      userSchemaChange: 'cc.job_number_cat',
+    };
+    const addJob = async (
+      type,
+      { status = 'running', deleted = false } = {},
+    ) => {
+      const jobId = randomUUID();
+      const displayId = (
+        await sql('SELECT cc.job_display_id($1,nextval($2)) AS id', [
+          JOB_PREFIX[type],
+          JOB_SEQUENCE[type],
+        ])
+      ).rows[0].id;
+      await sql(
+        `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,entity_type,status,
+          requested_by,generation,target_count,correlation_id,type,workflow,config_path,
+          deleted_at,deleted_by)
+        VALUES($1,$2,$3,$4,'devices',$5,$6,$7,1,1,$8,$9,'job-execution',$10,
+          CASE WHEN $11 THEN clock_timestamp() ELSE NULL END,
+          CASE WHEN $11 THEN $12::uuid ELSE NULL END)`,
+        [
+          jobId,
+          displayId,
+          customer,
+          JOB_KIND[type],
+          type.startsWith('user') ? 'user' : 'device',
+          status,
+          admin,
+          randomUUID(),
+          type,
+          `${jobId}/jobConfig.json`,
+          deleted,
+          admin,
+        ],
+      );
+      jobIds.push(jobId);
+      return { jobId, displayId };
+    };
+    const addExecution = async (
+      jobId,
+      {
+        number = 1,
+        status = 'running',
+        runSubject = null,
+        failure = null,
+        cancelRequested = false,
+      } = {},
+    ) => {
+      const executionId = randomUUID();
+      const terminal = [
+        'completed',
+        'completed-with-errors',
+        'failed',
+        'needs-review',
+        'cancelled',
+      ].includes(status);
+      await sql(
+        `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,
+          kestra_execution_id,folder_path,run_subject,status,started_at,finished_at,
+          failure,cancel_requested_at,cancel_requested_by)
+        VALUES($1,$2,$3,'start',$4,$5,$6,$7,
+          CASE WHEN $8 THEN clock_timestamp() ELSE NULL END,
+          CASE WHEN $9 THEN clock_timestamp() ELSE NULL END,
+          $10,
+          CASE WHEN $11 THEN clock_timestamp() ELSE NULL END,
+          CASE WHEN $11 THEN $12::uuid ELSE NULL END)`,
+        [
+          executionId,
+          jobId,
+          number,
+          `s2b8-${executionId}`,
+          `${jobId}/${executionId}`,
+          runSubject,
+          status,
+          status !== 'queued',
+          terminal,
+          failure,
+          cancelRequested,
+          admin,
+        ],
+      );
+      return { executionId };
+    };
+    const writeJobConfig = async (
+      jobId,
+      type,
+      items,
+      {
+        dataKey = 'devices',
+        batchSize = 100,
+        roundSize = 250,
+        options = {},
+      } = {},
+    ) => {
+      await s2b8Store.writeJson(
+        jobConfigPath(jobId),
+        {
+          type,
+          jobId,
+          customerId: customer,
+          batchSize,
+          options: { roundSize, ...options },
+          data: {
+            [dataKey]: items.map(({ id }) => ({ [id]: {} })),
+            recorded: Object.fromEntries(
+              items.map(({ id, path }) => [id, { orgUnitPath: path }]),
+            ),
+          },
+        },
+        JOB_BATCH_INPUT_MAX_BYTES,
+      );
+    };
+
+    const state10RoleId = await roleOf('S2B8 role', BASE_ACTIONS);
+    const state10CollectionId = await collectionOf('S2B8 collection', [
+      entry(A.orgUnitId, true),
+    ]);
+    const secondRoleId = await roleOf('S2B8 second role', BASE_ACTIONS);
+    const tech = await principal('S2B8 tech');
+    await grant(tech, 'platform-users:manage');
+    await assignmentOf(tech, state10RoleId, state10CollectionId);
+    const techSecondAssignment = await assignmentOf(
+      tech,
+      secondRoleId,
+      state10CollectionId,
+    );
+    await recompute([tech]);
+
+    const other = await principal('S2B8 other');
+    await assignmentOf(other, secondRoleId, state10CollectionId);
+    await recompute([other]);
+
+    const staleTech = await principal('S2B8 stale tech');
+    const staleAssignment = await assignmentOf(
+      staleTech,
+      state10RoleId,
+      state10CollectionId,
+    );
+    await service.deleteAssignment(
+      await sessionOf(admin),
+      staleAssignment,
+      correlation(),
+    );
+    await recompute([staleTech]);
+
+    const userTech = await principal('S2B8 user tech');
+    const userRoleId = await roleOf('S2B8 user role', BASE_ACTIONS);
+    await assignmentOf(userTech, userRoleId, state10CollectionId);
+    await recompute([userTech]);
+
+    const mainDeviceIds = [];
+    for (let index = 0; index < 120; index += 1) {
+      const deviceId = `s2b8-dev-${String(index).padStart(3, '0')}-${randomUUID().slice(0, 8)}`;
+      await sql(
+        `INSERT INTO cc.devices(customer_id,device_id,serial_number,org_unit_path,
+          last_entity_sync,removed_at)
+          VALUES($1,$2,$3,$4,clock_timestamp(),NULL)`,
+        [customer, deviceId, `S2B8 ${deviceId}`, AB.orgUnitPath],
+      );
+      devices.push(deviceId);
+      mainDeviceIds.push(deviceId);
+    }
+    const outsideDeviceId = `s2b8-out-${randomUUID().slice(0, 8)}`;
+    await sql(
+      `INSERT INTO cc.devices(customer_id,device_id,serial_number,org_unit_path,
+        last_entity_sync,removed_at)
+        VALUES($1,$2,$3,$4,clock_timestamp(),NULL)`,
+      [customer, outsideDeviceId, `S2B8 ${outsideDeviceId}`, C.orgUnitPath],
+    );
+    devices.push(outsideDeviceId);
+    const s2b8User = `s2b8-user-${randomUUID().slice(0, 8)}`;
+    await sql(
+      `INSERT INTO cc.users(customer_id,user_id,primary_email,org_unit_path,suspended,
+        archived,two_step_enrolled,last_entity_sync)
+        VALUES($1,$2,$3,$4,false,false,false,clock_timestamp())`,
+      [customer, s2b8User, `${s2b8User}@example.org`, AB.orgUnitPath],
+    );
+    users.push(s2b8User);
+
+    const mainJob = await addJob('deviceUpdate');
+    const mainExecution = await addExecution(mainJob.jobId, {
+      runSubject: tech,
+      status: 'running',
+    });
+    const mainItems = mainDeviceIds.map((id) => ({
+      id,
+      path: AB.orgUnitPath,
+    }));
+    await writeJobConfig(mainJob.jobId, 'deviceUpdate', mainItems, {
+      batchSize: 100,
+      roundSize: 8,
+    });
+    for (let round = 1; round <= 9; round += 1) {
+      const ids = mainDeviceIds.slice((round - 1) * 8, round * 8);
+      await s2b8Store.writeJson(
+        batchResultsRoundPath(
+          mainJob.jobId,
+          mainExecution.executionId,
+          'updateApiData',
+          0,
+          round,
+        ),
+        { success: ids.map((id) => ({ [id]: {} })), failure: [] },
+        JOB_RESULTS_MAX_BYTES,
+      );
+    }
+    // Batch 0 holds ceil(100/8)=13 rounds. Slot 14 is a journal record, not a result.
+    await s2b8Store.writeJson(
+      batchResultsRoundPath(
+        mainJob.jobId,
+        mainExecution.executionId,
+        'updateApiData',
+        0,
+        14,
+      ),
+      { round: 13, attempt: 1, sent: [mainDeviceIds[72]] },
+      JOB_RESULTS_MAX_BYTES,
+    );
+
+    const oneItem = [{ id: mainDeviceIds[0], path: AB.orgUnitPath }];
+    const finishedJob = await addJob('deviceUpdate');
+    await addExecution(finishedJob.jobId, {
+      runSubject: tech,
+      status: 'completed',
+    });
+    await writeJobConfig(finishedJob.jobId, 'deviceUpdate', oneItem);
+
+    const failedJob = await addJob('deviceUpdate');
+    await addExecution(failedJob.jobId, {
+      runSubject: tech,
+      status: 'failed',
+      failure: 'permission-denied',
+    });
+    await writeJobConfig(failedJob.jobId, 'deviceUpdate', oneItem);
+
+    const refusedJob = await addJob('deviceUpdate');
+    await addExecution(refusedJob.jobId, {
+      runSubject: tech,
+      status: 'running',
+      failure: 'permission-denied',
+    });
+    await writeJobConfig(refusedJob.jobId, 'deviceUpdate', oneItem);
+
+    const cancelJob = await addJob('deviceUpdate');
+    await addExecution(cancelJob.jobId, {
+      runSubject: tech,
+      status: 'running',
+      cancelRequested: true,
+    });
+    await writeJobConfig(cancelJob.jobId, 'deviceUpdate', oneItem);
+
+    const deletedJob = await addJob('deviceUpdate', { deleted: true });
+    await addExecution(deletedJob.jobId, {
+      runSubject: tech,
+      status: 'running',
+    });
+    await writeJobConfig(deletedJob.jobId, 'deviceUpdate', oneItem);
+
+    const endedJob = await addJob('deviceUpdate');
+    const endedExecution = await addExecution(endedJob.jobId, {
+      runSubject: tech,
+      status: 'running',
+    });
+    await writeJobConfig(endedJob.jobId, 'deviceUpdate', oneItem);
+    await sql(
+      'INSERT INTO cc.job_execution_steps(execution_id,step_name,position,status) VALUES($1,$2,0,$3)',
+      [endedExecution.executionId, 'updateApiData', 'succeeded'],
+    );
+    await sql(
+      `INSERT INTO cc.job_execution_batches(execution_id,step_name,batch,status,
+        attempt,item_count,success_count,failure_count,finished_at)
+        VALUES($1,$2,0,$3,1,1,1,0,clock_timestamp())`,
+      [endedExecution.executionId, 'updateApiData', 'succeeded'],
+    );
+
+    const categoryJob = await addJob('userSchemaChange', { status: 'queued' });
+    await addExecution(categoryJob.jobId, {
+      runSubject: tech,
+      status: 'running',
+    });
+    await writeJobConfig(
+      categoryJob.jobId,
+      'userSchemaChange',
+      [{ id: s2b8User, path: AB.orgUnitPath }],
+      { dataKey: 'users' },
+    );
+
+    const duplicateJob = await addJob('deviceUpdate');
+    await addExecution(duplicateJob.jobId, {
+      number: 1,
+      runSubject: tech,
+      status: 'running',
+    });
+    const newExecution = await addExecution(duplicateJob.jobId, {
+      number: 2,
+      runSubject: tech,
+      status: 'queued',
+    });
+    await writeJobConfig(duplicateJob.jobId, 'deviceUpdate', oneItem);
+    await s2b8Store.writeJson(
+      batchResultsPath(
+        duplicateJob.jobId,
+        newExecution.executionId,
+        'updateApiData',
+        0,
+      ),
+      { success: [{ [mainDeviceIds[0]]: {} }], failure: [] },
+      JOB_RESULTS_MAX_BYTES,
+    );
+
+    const otherJob = await addJob('deviceUpdate');
+    await addExecution(otherJob.jobId, {
+      runSubject: other,
+      status: 'running',
+    });
+    await writeJobConfig(otherJob.jobId, 'deviceUpdate', [
+      { id: outsideDeviceId, path: C.orgUnitPath },
+    ]);
+
+    const unassigned = await principal('S2B8 unassigned');
+    const unassignedJob = await addJob('deviceUpdate');
+    await addExecution(unassignedJob.jobId, {
+      runSubject: unassigned,
+      status: 'running',
+    });
+    await writeJobConfig(unassignedJob.jobId, 'deviceUpdate', oneItem);
+
+    const staleJob = await addJob('deviceUpdate');
+    await addExecution(staleJob.jobId, {
+      runSubject: staleTech,
+      status: 'running',
+    });
+    await writeJobConfig(staleJob.jobId, 'deviceUpdate', oneItem);
+
+    const userJob = await addJob('userAttributeUpdate', { status: 'queued' });
+    await addExecution(userJob.jobId, {
+      runSubject: userTech,
+      status: 'running',
+    });
+    await writeJobConfig(
+      userJob.jobId,
+      'userAttributeUpdate',
+      [{ id: s2b8User, path: AB.orgUnitPath }],
+      { dataKey: 'users', options: { source: 'edit-list' } },
+    );
+
+    await check(
+      'S2-B8 state 10: a kept role and a second role keep the job out of the list',
+      async () => {
+        assert.deepEqual(
+          [...(await service.role(secondRoleId)).permissions].sort(),
+          [...BASE_ACTIONS].sort(),
+        );
+        const before = await service.role(state10RoleId);
+        const kept = await service.saveRole(
+          await sessionOf(admin),
+          state10RoleId,
+          {
+            expectedRevision: before.revision,
+            name: 'S2B8 role',
+            permissions: BASE_ACTIONS,
+          },
+          correlation(),
+        );
+        assert.deepEqual(kept.runningJobs, []);
+
+        // The same person holds the second role with the same actions on the same collection.
+        const compensated = await service.saveRole(
+          await sessionOf(tech),
+          state10RoleId,
+          {
+            expectedRevision: kept.role.revision,
+            name: 'S2B8 role',
+            permissions: BASE_ACTIONS.filter(
+              (action) => action !== 'devices:write',
+            ),
+          },
+          correlation(),
+        );
+        assert.deepEqual(compensated.runningJobs, []);
+        assert.equal(compensated.role.revision, kept.role.revision + 1);
+      },
+    );
+
+    await check(
+      'S2-B8 state 10: removing the compensating assignment answers 48',
+      async () => {
+        const compensated = await service.role(state10RoleId);
+        await service.deleteAssignment(
+          await sessionOf(admin),
+          techSecondAssignment,
+          correlation(),
+        );
+        await recompute([tech]);
+        const me = await service.me(await sessionOf(tech));
+        assert.equal(
+          me.assetCoverage.some((entry) => entry.action === 'devices:write'),
+          false,
+        );
+
+        const restored = await service.saveRole(
+          await sessionOf(admin),
+          state10RoleId,
+          {
+            expectedRevision: compensated.revision,
+            name: 'S2B8 role',
+            permissions: BASE_ACTIONS,
+          },
+          correlation(),
+        );
+        assert.deepEqual(restored.runningJobs, []);
+
+        const removed = await service.saveRole(
+          await sessionOf(tech),
+          state10RoleId,
+          {
+            expectedRevision: restored.role.revision,
+            name: 'S2B8 role',
+            permissions: BASE_ACTIONS.filter(
+              (action) => action !== 'devices:write',
+            ),
+          },
+          correlation(),
+        );
+        assert.deepEqual(removed.runningJobs, [
+          {
+            displayId: mainJob.displayId,
+            entity: 'device',
+            skippedCount: 48,
+          },
+        ]);
+      },
+    );
+
+    await check(
+      'S2-B8: queued, running, and awaiting-devices executions each give a line',
+      async () => {
+        const statusRoleId = await roleOf('S2B8 status role', BASE_ACTIONS);
+        const statusTech = await principal('S2B8 status tech');
+        await assignmentOf(statusTech, statusRoleId, state10CollectionId);
+        await recompute([statusTech]);
+        const statusJobs = [];
+        for (const status of ['queued', 'running', 'awaiting-devices']) {
+          const job = await addJob('deviceUpdate');
+          await addExecution(job.jobId, {
+            runSubject: statusTech,
+            status,
+          });
+          await writeJobConfig(job.jobId, 'deviceUpdate', oneItem);
+          statusJobs.push(job);
+        }
+        const before = await service.role(statusRoleId);
+        const saved = await service.saveRole(
+          await sessionOf(admin),
+          statusRoleId,
+          {
+            expectedRevision: before.revision,
+            name: 'S2B8 status role',
+            permissions: BASE_ACTIONS.filter(
+              (action) => action !== 'devices:write',
+            ),
+          },
+          correlation(),
+        );
+        assert.equal(saved.runningJobs.length, 3);
+        const byId = new Map(
+          saved.runningJobs.map((entry) => [entry.displayId, entry]),
+        );
+        for (const job of statusJobs)
+          assert.deepEqual(byId.get(job.displayId), {
+            displayId: job.displayId,
+            entity: 'device',
+            skippedCount: 1,
+          });
+      },
+    );
+
+    await check('S2-B8: a user value job answers the entity user', async () => {
+      const before = await service.role(userRoleId);
+      const saved = await service.saveRole(
+        await sessionOf(admin),
+        userRoleId,
+        {
+          expectedRevision: before.revision,
+          name: 'S2B8 user role',
+          permissions: BASE_ACTIONS.filter(
+            (action) => action !== 'users:write',
+          ),
+        },
+        correlation(),
+      );
+      assert.deepEqual(saved.runningJobs, [
+        {
+          displayId: userJob.displayId,
+          entity: 'user',
+          skippedCount: 1,
+        },
+      ]);
+    });
+
+    await check(
+      'S2-B8: the API item action map equals the worker itemActions',
+      async () => {
+        const [update, status, command] = deviceJobTypes({});
+        const exportDefinition = exportJobTypes({}).find(
+          (definition) => definition.type === 'deviceExport',
+        );
+        const importApplyDefinition = importApplyJobType({});
+        const userDefinition = userAttributeJobTypes({}).find(
+          (definition) => definition.type === 'userAttributeUpdate',
+        );
+        const worker = {
+          deviceUpdate: update.itemActions,
+          deviceStatus: status.itemActions,
+          deviceCommand: command.itemActions,
+          deviceExport: exportDefinition.itemActions,
+          deviceImportApply: importApplyDefinition.itemActions,
+          userAttributeUpdate: userDefinition.itemActions,
+        };
+        assert.deepEqual(
+          Object.keys(RUNNING_JOB_ITEM_ACTIONS).sort(),
+          Object.keys(worker).sort(),
+        );
+        const compare = (type, item, options = {}) =>
+          assert.deepEqual(
+            RUNNING_JOB_ITEM_ACTIONS[type](item, options),
+            worker[type](item, options),
+            `${type} ${JSON.stringify(item)} ${JSON.stringify(options)}`,
+          );
+        const deviceId = 's2b8-map-device';
+        compare('deviceUpdate', {
+          [deviceId]: { notes: { before: null, requested: 'x' } },
+        });
+        compare('deviceUpdate', {
+          [deviceId]: {
+            orgUnitPath: { before: '/S1B5/A', requested: '/S1B5/C' },
+          },
+        });
+        const allActions = [
+          'disable',
+          'reenable',
+          'deprovision',
+          'reboot',
+          'wipe-users',
+          'powerwash',
+        ];
+        for (const action of allActions) {
+          compare('deviceStatus', { [deviceId]: {} }, { action });
+          compare('deviceCommand', { [deviceId]: {} }, { action });
+        }
+        compare('deviceExport', { [deviceId]: {} });
+        for (const source of ['selection', 'edit-list'])
+          compare('userAttributeUpdate', { 's2b8-map-user': {} }, { source });
+        compare('deviceImportApply', {
+          [deviceId]: { annotatedLocation: { before: null, requested: 'x' } },
+        });
+        for (const action of ['disable', 'reenable'])
+          compare('deviceImportApply', {
+            [deviceId]: { status: { action } },
+          });
+        compare('deviceImportApply', {
+          [deviceId]: { status: { action: 'deprovision', reason: 'stolen' } },
+        });
+        compare('deviceImportApply', {
+          [deviceId]: {
+            orgUnitPath: { before: '/S1B5/A', requested: '/S1B5/C' },
+          },
+        });
+        compare('deviceImportApply', {
+          [deviceId]: {
+            notes: { before: null, requested: 'x' },
+            status: { action: 'disable' },
+          },
+        });
+      },
+    );
   } finally {
+    if (artifactDirectory)
+      await rm(artifactDirectory, { recursive: true, force: true });
     if (outsiderCreated) {
       const adminSession = await connect('postgres', 'cc-app');
       try {
@@ -1349,6 +1991,9 @@ export async function qualifyAccessRoutes({
     await sql('DELETE FROM cc.devices WHERE device_id=ANY($1::text[])', [
       devices,
     ]);
+    await sql('DELETE FROM cc.users WHERE user_id=ANY($1::text[])', [users]);
+    if (jobIds.length)
+      await clearJobs(sql, 'j.job_id=ANY($1::uuid[])', [jobIds]);
     await clearAccessRows(sql, { principals, roles, collections, assignments });
     await sql(
       'DELETE FROM cc.application_grants WHERE principal_id=ANY($1::uuid[])',

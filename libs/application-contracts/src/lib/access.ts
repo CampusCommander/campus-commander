@@ -1,5 +1,7 @@
 import * as z from 'zod';
 import type { Action } from './authorization';
+import { entityTypeSchema } from './entity-types';
+import { jobDisplayIdSchema } from './job-identifiers';
 
 /**
  * The asset actions of OU design 7.2. A role holds these actions, and coverage answers for them
@@ -354,6 +356,17 @@ export const accessAssignmentPageSchema = z.strictObject({
   items: z.array(accessAssignmentRowSchema).max(100),
 });
 
+/**
+ * One running job that the saved role affects (OU access S2-B8, design section 3.13). The count
+ * is the number of unfinished items of the job that its run subject no longer covers.
+ */
+export const accessRunningJobSchema = z.strictObject({
+  displayId: jobDisplayIdSchema,
+  entity: entityTypeSchema,
+  skippedCount: z.number().int().min(1),
+});
+export type AccessRunningJob = z.infer<typeof accessRunningJobSchema>;
+
 /** The answer of a create or a save (scope item 8). */
 export const accessSaveResultSchema = z.union([
   z.strictObject({
@@ -361,6 +374,7 @@ export const accessSaveResultSchema = z.union([
     correlationId: z.uuid(),
     role: accessRoleRecordSchema,
     affectedPrincipals: z.number().int().nonnegative(),
+    runningJobs: z.array(accessRunningJobSchema).max(20),
   }),
   z.strictObject({
     receiptId: z.uuid(),
