@@ -446,15 +446,23 @@ class CountDeadline {
     if (this.passed) throw new DeadlineReached();
   }
 
-  /** Await one dependency until the deadline, then stop the count with DeadlineReached. */
+  /**
+   * Await one dependency until the deadline, then stop the count with DeadlineReached. The
+   * dependency has already started when this call arrives, so both handlers attach before the
+   * expiry check can exit: a later rejection stays observed instead of becoming unhandled.
+   */
   async wait<T>(operation: Promise<T>): Promise<T> {
-    this.check();
-    const settled = await Promise.race([
+    const settled = Promise.race([
       operation.then((value) => ({ value })),
       this.signal.then(() => undefined),
     ]);
+    // Observe the race before the expiry check exits, so a rejection on either path stays
+    // handled even though the caller never awaits the race.
+    void settled.catch(() => undefined);
     this.check();
-    return (settled as { readonly value: T }).value;
+    const outcome = await settled;
+    this.check();
+    return (outcome as { readonly value: T }).value;
   }
 
   close(): void {
