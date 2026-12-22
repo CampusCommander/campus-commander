@@ -5461,7 +5461,7 @@ export async function qualifyJobExecutions({
     );
 
     await check(
-      '11c1 G11: the runtime targets page keeps jobConfig order, attaches the cache, and refuses full sync',
+      '11c1 G11: the runtime targets page keeps jobConfig order, reads the recorded values, and refuses full sync',
       async () => {
         const job = await typedJob({
           kind: 'device-update',
@@ -5483,6 +5483,16 @@ export async function qualifyJobExecutions({
                 { 'dev-11c1-b': {} },
                 { 'dev-11c1-c': {} },
               ],
+              recorded: {
+                'dev-11c1-a': {
+                  serialNumber: 'SN-REC-A',
+                  orgUnitPath: '/Schools/A',
+                },
+                'dev-11c1-b': {
+                  serialNumber: 'SN-REC-B',
+                  orgUnitPath: '/Schools/Old',
+                },
+              },
             },
             jobId: job.jobId,
             customerId,
@@ -5495,7 +5505,7 @@ export async function qualifyJobExecutions({
           devices.push(id);
         await admin(
           `INSERT INTO cc.devices(customer_id,device_id,serial_number,org_unit_path,last_entity_sync)
-           VALUES($1,'dev-11c1-b','SN-11C1-B','/Schools/B',clock_timestamp())`,
+           VALUES($1,'dev-11c1-b','SN-CURRENT-B','/Schools/Current',clock_timestamp())`,
           [customerId],
         );
         const one = await reads.targets(
@@ -5508,11 +5518,15 @@ export async function qualifyJobExecutions({
         assert.equal(one.matching, 3);
         assert.equal(one.nextCursor, '2');
         assert.deepEqual(one.targets, [
-          { deviceId: 'dev-11c1-a', serialNumber: null, orgUnitPath: null },
+          {
+            deviceId: 'dev-11c1-a',
+            serialNumber: 'SN-REC-A',
+            orgUnitPath: '/Schools/A',
+          },
           {
             deviceId: 'dev-11c1-b',
-            serialNumber: 'SN-11C1-B',
-            orgUnitPath: '/Schools/B',
+            serialNumber: 'SN-REC-B',
+            orgUnitPath: '/Schools/Old',
           },
         ]);
         const two = await reads.targets(

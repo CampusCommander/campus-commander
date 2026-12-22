@@ -1516,6 +1516,96 @@ test('G16 and G17: the report and counts of an executed plan read notRun, operat
   });
 });
 
+test('a skipped verify entry answers skipped in the report and counts, each part by its own code, and the Failed view omits it', async () => {
+  const seeded = await seedExecutedReport({ status: 'running' });
+  await writeJsonReplace(
+    batchResultsPath(
+      seeded.applyJobId,
+      seeded.applyExecutionId,
+      'verifyApiData',
+      0,
+    ),
+    {
+      success: [],
+      failure: [
+        {
+          dev2: {
+            error: 'skipped',
+            reason: 'permission-changed',
+            observedAt,
+          },
+        },
+      ],
+    },
+  );
+  await writeJsonReplace(
+    batchResultsPath(
+      seeded.applyJobId,
+      seeded.applyExecutionId,
+      'verifyApiData',
+      2,
+    ),
+    {
+      success: [],
+      failure: [
+        {
+          dev6: {
+            error: 'permission-changed',
+            googleStatus: null,
+            googleReason: null,
+            parts: { fields: 'skipped', status: 'succeeded' },
+            observedAt,
+          },
+        },
+      ],
+    },
+  );
+  const proposed = await request(
+    '/api/devices/imports/IMP-500/report?view=proposed',
+  );
+  assert.equal(proposed.status, 200, JSON.stringify(proposed.body));
+  assert.deepEqual(
+    proposed.body.lines.map((line) => [
+      line.deviceId,
+      line.change.type,
+      line.outcome,
+    ]),
+    [
+      ['dev2', 'field', 'skipped'],
+      ['dev3', 'status', 'pending'],
+      ['dev6', 'field', 'skipped'],
+      ['dev6', 'status', 'succeeded'],
+      ['dev8', 'field', null],
+    ],
+  );
+  const failed = await request(
+    '/api/devices/imports/IMP-500/report?view=failed',
+  );
+  assert.equal(failed.status, 200, JSON.stringify(failed.body));
+  assert.equal(failed.body.total, 0);
+  assert.deepEqual(failed.body.lines, []);
+  const { importApplyExecutionCounts } = await import('./device-imports.ts');
+  assert.deepEqual(
+    await importApplyExecutionCounts(
+      database.connection,
+      activeStore,
+      seeded.jobId,
+      seeded.executionId,
+      { jobId: seeded.applyJobId, displayId: seeded.applyDisplayId },
+    ),
+    {
+      succeeded: 1,
+      failed: 0,
+      unknown: 0,
+      skipped: 2,
+      expired: 0,
+      cancelled: 0,
+      pending: 1,
+      notRun: 1,
+    },
+  );
+});
+
 test('R9: source and comparison warnings merge in row order across a page boundary', async () => {
   const seeded = await seedCompleted();
   const recordsPath = batchPath(

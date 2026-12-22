@@ -472,6 +472,10 @@ test('an update action creates the deviceUpdate job and launches it after the co
       },
       { d2: { notes: { before: null, requested: 'New note' } } },
     ],
+    recorded: {
+      d1: { orgUnitPath: '/Schools/A', serialNumber: 'SN-d1' },
+      d2: { orgUnitPath: '/Schools/A', serialNumber: 'SN-d2' },
+    },
   });
   assert.deepEqual(database.events, [
     'cc.begin_device_preview_confirm',
@@ -641,6 +645,17 @@ test('R4a: the exact stored bytes fit and one byte less refuses before the row',
     capture.inputs[0],
     '1970-01-01T00:00:00.000Z',
   );
+  const withoutMap = capture.start.jobConfigBytes(
+    {
+      ...capture.inputs[0],
+      data: { devices: capture.inputs[0].data.devices },
+    },
+    '1970-01-01T00:00:00.000Z',
+  );
+  assert.ok(
+    withoutMap < bytes,
+    'The recorded map counts in the jobConfig size check.',
+  );
 
   const fitDatabase = databaseOf(routes());
   const fitSeeded = await seededPreview(target, {}, ids[1]);
@@ -661,7 +676,7 @@ test('R4a: the exact stored bytes fit and one byte less refuses before the row',
   const shortSeeded = await seededPreview(target, {}, ids[2]);
   const short = serviceOf(
     shortDatabase,
-    bytes - 1,
+    withoutMap,
     ids[2],
     shortSeeded.previews,
   );
@@ -785,6 +800,9 @@ test('G13: a target without an eligible field is no item of the job', async () =
   assert.equal(input.targetCount, 1);
   assert.deepEqual(input.data, {
     devices: [{ d1: { notes: { before: null, requested: 'New note' } } }],
+    recorded: {
+      d1: { orgUnitPath: '/Schools/A', serialNumber: 'SN-d1' },
+    },
   });
   assert.equal(
     database.calls.every((call) =>
@@ -834,6 +852,9 @@ test('G12: jobConfig holds only eligible targets and eligible fields, never excl
     devices: [
       { d1: { annotatedLocation: { before: 'Room 1', requested: 'Room 2' } } },
     ],
+    recorded: {
+      d1: { orgUnitPath: '/Schools/A', serialNumber: 'SN-d1' },
+    },
   });
   const summaryValues = JSON.parse(
     database.calls.find((call) =>
@@ -886,6 +907,10 @@ test('a status action creates the deviceStatus job with the frozen action', asyn
       { d1: { status: { before: 'ACTIVE' } } },
       { d2: { status: { before: 'DISABLED' } } },
     ],
+    recorded: {
+      d1: { orgUnitPath: '/Schools/A', serialNumber: 'SN-d1' },
+      d2: { orgUnitPath: '/Schools/A', serialNumber: 'SN-d2' },
+    },
   });
   assert.equal(
     database.calls.every((call) =>
@@ -1012,7 +1037,13 @@ test('a command action creates the deviceCommand job with the frozen action', as
   assert.equal(input.type, 'deviceCommand');
   assert.equal(input.action, 'powerwash');
   assert.deepEqual(input.options, { action: 'powerwash', roundSize: 100 });
-  assert.deepEqual(input.data, { devices: [{ d1: {} }, { d2: {} }] });
+  assert.deepEqual(input.data, {
+    devices: [{ d1: {} }, { d2: {} }],
+    recorded: {
+      d1: { orgUnitPath: '/Schools/A', serialNumber: 'SN-d1' },
+      d2: { orgUnitPath: '/Schools/A', serialNumber: 'SN-d2' },
+    },
+  });
   assert.equal(
     database.calls.every((call) =>
       /cc\.(begin_device_preview_confirm|finish_device_preview_confirm|job_settings)\b|pg_advisory_xact_lock|FROM cc\.jobs/.test(

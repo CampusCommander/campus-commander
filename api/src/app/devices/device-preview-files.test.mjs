@@ -540,6 +540,59 @@ test('target files write and read with the shared device target cap', async () =
   }
 });
 
+test('the eligible targets carry the recorded serial number, path, and observed value', async () => {
+  const location = await root();
+  try {
+    const previews = new DevicePreviewFiles(new UserPreviewFiles(location));
+    const updates = updateTargets(1);
+    const update = await previews.write(
+      previewId,
+      updates,
+      updateSummary(updates),
+    );
+    assert.deepEqual(await previews.eligible(previewId, update), {
+      targets: [
+        {
+          ordinal: 0,
+          deviceId: 'd0000',
+          serialNumber: 'SN-0',
+          orgUnitPath: '/School A',
+          observedValue: null,
+        },
+      ],
+      fields: [
+        {
+          ordinal: 0,
+          field: 'annotatedLocation',
+          baselineValue: 'Room 0',
+          requestedValue: 'Room 0',
+        },
+      ],
+    });
+
+    const actions = actionTargets(2);
+    const action = await previews.write(
+      otherPreviewId,
+      actions,
+      actionSummary(actions, 'reenable'),
+    );
+    assert.deepEqual(await previews.eligible(otherPreviewId, action), {
+      targets: [
+        {
+          ordinal: 1,
+          deviceId: 'd0001',
+          serialNumber: 'SN-1',
+          orgUnitPath: '/School A',
+          observedValue: 'ACTIVE',
+        },
+      ],
+      fields: [],
+    });
+  } finally {
+    await rm(location, { recursive: true, force: true });
+  }
+});
+
 test('a 1,000-target chunk above the shared default writes and reads through the real store', async () => {
   const location = await root();
   try {

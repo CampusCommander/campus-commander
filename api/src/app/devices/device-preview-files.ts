@@ -232,6 +232,7 @@ export interface UpdatePageRecord {
 export interface EligibleTargetRecord {
   ordinal: number;
   deviceId: string;
+  serialNumber: string;
   orgUnitPath: string | null;
   observedValue: string | null;
 }
@@ -554,6 +555,7 @@ export class DevicePreviewFiles {
           targets.push({
             ordinal: target.ordinal,
             deviceId: target.deviceId,
+            serialNumber: target.serialNumber,
             orgUnitPath: target.orgUnitPath,
             observedValue: null,
           });
@@ -578,6 +580,7 @@ export class DevicePreviewFiles {
           targets.push({
             ordinal: target.ordinal,
             deviceId: target.deviceId,
+            serialNumber: target.serialNumber,
             orgUnitPath: target.orgUnitPath,
             observedValue: target.observedStatus,
           });

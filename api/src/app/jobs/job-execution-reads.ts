@@ -9,6 +9,7 @@ import {
   JOB_BATCH_INPUT_MAX_BYTES,
   JOB_RESULTS_MAX_BYTES,
   deprovisionReasonSchema,
+  jsonDictionarySchema,
   deviceExportFileName,
   deviceImportChangeSummarySchema,
   deviceImportCountsSchema,
@@ -65,6 +66,47 @@ export interface ExecutionStepState {
   items_finished: number;
   success_sum: number;
   failure_sum: number;
+  skipped_sum: number;
+}
+
+/** One recorded device value of `jobConfig.json` `data.recorded`. */
+export const recordedDeviceSchema = z.strictObject({
+  orgUnitPath: z.string().min(1).max(4096).startsWith('/').nullable(),
+  serialNumber: z.string().max(256).nullable(),
+});
+export type RecordedDevice = z.infer<typeof recordedDeviceSchema>;
+
+/** One recorded user value of `jobConfig.json` `data.recorded`. */
+export const recordedUserSchema = z.strictObject({
+  orgUnitPath: z.string().min(1).max(4096).startsWith('/').nullable(),
+  name: z.string().max(4096).nullable(),
+});
+export type RecordedUser = z.infer<typeof recordedUserSchema>;
+
+/** One target of a job read: its ID and the values recorded at confirmation. */
+export interface ExecutionTarget {
+  deviceId: string;
+  serialNumber: string | null;
+  orgUnitPath: string | null;
+}
+
+/**
+ * Parse the recorded values map of one job config for the item, target, and user value reads.
+ * The map is keyed by the entity ID and an absent map answers null. A malformed map throws, so
+ * each caller answers 503 `job-store-unavailable` as each other file fault does.
+ */
+export function recordedValuesOf<T>(
+  value: unknown,
+  schema: z.ZodType<T>,
+): ReadonlyMap<string, T> | null {
+  if (value === undefined) return null;
+  const parsed = jsonDictionarySchema(schema).safeParse(value);
+  if (!parsed.success)
+    throw new Error('The job config recorded values are outside the schema.');
+  const entries = Object.entries(parsed.data);
+  if (entries.some(([id]) => id.length < 1 || id.length > 128))
+    throw new Error('The job config recorded values hold an invalid ID.');
+  return new Map(entries);
 }
 
 /** One entry of the read map (design 4.3 and 5.6). */
@@ -148,8 +190,10 @@ function resultStepOf(
 
 /**
  * The counts that the progress block shows for one new-model job (ruling 3). A terminal
- * execution counts its own two counters. Another execution counts the batch sums of the result
+ * execution counts its own counters. Another execution counts the batch sums of the result
  * step of its type. A type without a result step, and a job without an execution, count 0.
+ * A skipped entry is part of the failure count, so the failed answer subtracts the skipped
+ * count.
  */
 export function executionProgressCounts(
   input: {
@@ -157,16 +201,24 @@ export function executionProgressCounts(
     terminal: boolean;
     successCount: number;
     failureCount: number;
+    skippedCount?: number;
     steps: readonly ExecutionStepState[];
   },
   reads: Readonly<Record<string, JobTypeRead>> = JOB_TYPE_READS,
-): { succeeded: number; failed: number } {
-  if (input.terminal)
-    return { succeeded: input.successCount, failed: input.failureCount };
-  const step = resultStepOf(input.type, input.steps, reads);
+): { succeeded: number; failed: number; skipped: number } {
+  const failureTotal = input.terminal ? input.failureCount : 0;
+  const step = input.terminal
+    ? undefined
+    : resultStepOf(input.type, input.steps, reads);
+  const failedTotal = input.terminal ? failureTotal : (step?.failure_sum ?? 0);
+  const skipped = Math.max(
+    0,
+    input.terminal ? (input.skippedCount ?? 0) : (step?.skipped_sum ?? 0),
+  );
   return {
-    succeeded: step?.success_sum ?? 0,
-    failed: step?.failure_sum ?? 0,
+    succeeded: input.terminal ? input.successCount : (step?.success_sum ?? 0),
+    failed: Math.max(0, failedTotal - skipped),
+    skipped,
   };
 }
 
@@ -435,17 +487,19 @@ export async function readExecutionExportFile(
 }
 
 /**
- * Read the target device list of one new-model job (slice 11c Ruling 10). The list sits in the
+ * Read the target devices of one new-model job (slice 11c Ruling 10). The list sits in the
  * `data.devices` block of `jobConfig.json`, and the read keeps the write cap of the same file.
  * The list, the header, the filters, the activity panel, and the device read no file. Each entry
- * holds one device ID key. A missing file, an unreadable file, an absent `data` object, or a
- * malformed `devices` block answers 503 `job-store-unavailable`. A document whose `data` holds no
- * `devices` key answers null, so the route answers 409 `job-targets-unavailable`.
+ * holds one device ID key. The serial number and the path come from the `data.recorded` map, so a
+ * job without a map answers null for both. A missing file, an unreadable file, an absent `data`
+ * object, or a malformed `devices` or `recorded` block answers 503 `job-store-unavailable`. A
+ * document whose `data` holds no `devices` key answers null, so the route answers 409
+ * `job-targets-unavailable`.
  */
 export async function readExecutionTargets(
   store: JobFileStore,
   jobId: string,
-): Promise<string[] | null> {
+): Promise<ExecutionTarget[] | null> {
   try {
     const document = await store.readJson(
       jobConfigPath(jobId),
@@ -460,11 +514,15 @@ export async function readExecutionTargets(
     const data = (document as Record<string, unknown>)['data'];
     if (typeof data !== 'object' || data === null || Array.isArray(data))
       throw new Error('The job config holds no data object.');
+    const recorded = recordedValuesOf(
+      (data as Record<string, unknown>)['recorded'],
+      recordedDeviceSchema,
+    );
     if (!('devices' in data)) return null;
     const devices = (data as Record<string, unknown>)['devices'];
     if (!Array.isArray(devices))
       throw new Error('The job config devices block is not a list.');
-    return devices.map((entry) => {
+    return devices.map((entry): ExecutionTarget => {
       if (typeof entry !== 'object' || entry === null || Array.isArray(entry))
         throw new Error('The job config holds a malformed device entry.');
       const keys = Object.keys(entry);
@@ -473,7 +531,12 @@ export async function readExecutionTargets(
       const id = keys[0];
       if (typeof id !== 'string' || id.length < 1 || id.length > 128)
         throw new Error('The job config holds an invalid device ID.');
-      return id;
+      const value = recorded?.get(id);
+      return {
+        deviceId: id,
+        serialNumber: value?.serialNumber ?? null,
+        orgUnitPath: value?.orgUnitPath ?? null,
+      };
     });
   } catch (error) {
     throw new ServiceUnavailableException(
@@ -713,7 +776,8 @@ export async function attachExecutionSteps(
       COALESCE(b.item_total,0)::int AS item_total,
       COALESCE(b.items_finished,0)::int AS items_finished,
       COALESCE(b.success_sum,0)::int AS success_sum,
-      COALESCE(b.failure_sum,0)::int AS failure_sum
+      COALESCE(b.failure_sum,0)::int AS failure_sum,
+      COALESCE(b.skipped_sum,0)::int AS skipped_sum
       FROM cc.job_execution_steps s
       JOIN cc.job_executions e ON e.execution_id=s.execution_id
       JOIN cc.jobs j ON j.job_id=e.job_id
@@ -722,7 +786,8 @@ export async function attachExecutionSteps(
           sum(b.item_count) FILTER (WHERE b.status IN ('succeeded','failed','cancelled'))::int
             AS items_finished,
           sum(b.success_count)::int AS success_sum,
-          sum(b.failure_count)::int AS failure_sum
+          sum(b.failure_count)::int AS failure_sum,
+          sum(b.skipped_count)::int AS skipped_sum
         FROM cc.job_execution_batches b
         WHERE b.execution_id=s.execution_id AND b.step_name=s.step_name) b ON true
       WHERE s.execution_id=ANY($4::uuid[]) AND j.customer_id=$3

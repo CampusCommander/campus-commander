@@ -178,6 +178,7 @@ export async function loadMigrations() {
       '075-report-job-types',
       '076-job-send-admission',
       '077-batch-scope-screen',
+      '078-recorded-job-values',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),

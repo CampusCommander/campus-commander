@@ -1088,6 +1088,119 @@ test('a typed same-name replacement keeps the info type of each change', async (
   assert.equal(jobStoreCalls, 1);
 });
 
+test('a UAT page answers a bare skipped entry and a bare cancelled entry and the Failed view holds neither', async () => {
+  const jobId = '12121212-1212-4212-8212-121212121212';
+  const executionId = '67676767-6767-4767-8767-676767676767';
+  const store = await createJobFileStore({ location: artifactRoot });
+  const users = ['u1', 'u2', 'u3'].map((userId) => ({
+    [userId]: {
+      primaryEmail: `${userId}@example.org`,
+      rows: [
+        {
+          schemaName: 'StudentInfo',
+          fieldName: 'Grade',
+          before: 5,
+          requested: 6,
+        },
+      ],
+    },
+  }));
+  await store.writeJson(
+    jobConfigPath(jobId),
+    {
+      type: 'userAttributeUpdate',
+      jobId,
+      batchSize: 500,
+      options: { rowCount: 3 },
+      data: {
+        users,
+        recorded: {
+          u1: { name: 'Alex Rivera', orgUnitPath: '/Schools/Old' },
+          u2: { name: 'Bo Chen', orgUnitPath: '/Schools/Old' },
+          u3: { name: 'Cy Diaz', orgUnitPath: '/Schools/Old' },
+        },
+      },
+    },
+    1024 * 1024,
+  );
+  await store.writeJson(
+    batchPath(jobId, executionId, 'updateApiData', 0),
+    { batch: 0, users },
+    1024 * 1024,
+  );
+  await store.writeJson(
+    batchResultsPath(jobId, executionId, 'verifyApiData', 0),
+    {
+      success: [{ u1: { outcome: 'succeeded' } }],
+      failure: [
+        { u2: { error: 'skipped', reason: 'permission-changed' } },
+        { u3: { error: 'cancelled' } },
+      ],
+    },
+    1024 * 1024,
+  );
+  const row = typedRow({
+    job_id: jobId,
+    display_id: 'UAT-012',
+    kind: 'user-attribute-update',
+    entity_type: 'user',
+    scope_kind: 'rows',
+    type: 'userAttributeUpdate',
+    action: null,
+    target_count: 3,
+    execution_id: executionId,
+    execution_number: 1,
+    execution_status: 'completed-with-errors',
+    execution_success_count: 1,
+    execution_failure_count: 2,
+    execution_started_at: new Date(Date.now() - 1000),
+    execution_finished_at: new Date(),
+    config_path: `${jobId}/jobConfig.json`,
+  });
+  activeDb = database([
+    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['FROM cc.job_execution_steps s', []],
+    ['p.display_name AS requested_by_name', [row]],
+    [
+      'FROM unnest($2::int[]',
+      (values) => [
+        { input_index: 1, display_name: 'Grade' },
+        { input_index: 2, display_name: 'Grade' },
+        { input_index: 3, display_name: 'Grade' },
+      ],
+    ],
+  ]);
+  currentSession = session();
+  jobStoreCalls = 0;
+  const all = await get('/api/jobs/UAT-012/attribute-rows?limit=50');
+  assert.equal(all.status, 200, JSON.stringify(all.body));
+  assert.deepEqual(
+    all.body.rows.map((entry) => [
+      entry.userId,
+      entry.userName,
+      entry.outcome,
+      entry.failureText,
+    ]),
+    [
+      ['u1', 'Alex Rivera', 'succeeded', null],
+      [
+        'u2',
+        'Bo Chen',
+        'skipped',
+        'The permission to set attributes changed before this user was written.',
+      ],
+      ['u3', 'Cy Diaz', 'cancelled', null],
+    ],
+  );
+  assert.deepEqual(all.body.totals, { all: 3, failed: 0 });
+  assert.equal(statements(activeDb, 'cc.users').length, 0);
+
+  const failed = await get('/api/jobs/UAT-012/attribute-rows?view=failed');
+  assert.equal(failed.status, 200, JSON.stringify(failed.body));
+  assert.deepEqual(failed.body.rows, []);
+  assert.deepEqual(failed.body.totals, { all: 3, failed: 0 });
+});
+
 test('a typed UAT route reads its value rows from the job files and hides another caller job', async () => {
   const jobId = '11111111-1111-4111-8111-111111111111';
   const executionId = '66666666-6666-4666-8666-666666666666';
@@ -1115,6 +1228,9 @@ test('a typed UAT route reads its value rows from the job files and hides anothe
             },
           },
         ],
+        recorded: {
+          u1: { name: 'Alex Rivera', orgUnitPath: '/Schools/Old' },
+        },
       },
     },
     1024 * 1024,
@@ -1175,7 +1291,7 @@ test('a typed UAT route reads its value rows from the job files and hides anothe
       (values) => [
         {
           input_index: 1,
-          user_name: 'Alex Rivera',
+          user_name: 'Alex Current',
           display_name: 'Grade',
         },
       ],
@@ -1204,6 +1320,11 @@ test('a typed UAT route reads its value rows from the job files and hides anothe
     nextCursor: null,
   });
   assert.equal(jobStoreCalls, 1);
+  assert.equal(
+    statements(activeDb, 'cc.users').length,
+    0,
+    'The value rows join no cc.users name.',
+  );
 
   jobStoreCalls = 0;
   activeDb = database([

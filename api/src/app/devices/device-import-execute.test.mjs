@@ -658,6 +658,13 @@ test('G1 and G16: Execute builds the CHG jobConfig from the validation files in 
       },
       { 'dev-j': { notes: { before: 'clear-me', requested: null } } },
     ],
+    recorded: {
+      'dev-b': { orgUnitPath: '/OU/Shared', serialNumber: 'SN-dev-b' },
+      'dev-c': { orgUnitPath: '/OU/Shared', serialNumber: 'SN-dev-c' },
+      'dev-g': { orgUnitPath: '/OU/G', serialNumber: 'SN-dev-g' },
+      'dev-h': { orgUnitPath: null, serialNumber: 'SN-dev-h' },
+      'dev-j': { orgUnitPath: '/OU/Shared', serialNumber: 'SN-dev-j' },
+    },
   });
   assert.deepEqual(answer, {
     plan: {
@@ -1091,6 +1098,57 @@ test('the jobConfig and results bounds answer 413 selection-too-large before the
     assert.equal(start.state.creates.length, 0);
     assert.equal(start.state.launches.length, 0);
   }
+});
+
+test('the recorded map counts in the jobConfig bound before the CHG row', async () => {
+  const first = fixture();
+  first.db.state.readResult = importJob();
+  seedMainPlan(first.store, first.db);
+  first.db.state.executeResult = {
+    outcome: 'executed',
+    plan: storedPlan('executed'),
+  };
+  await first.execute.execute(
+    session,
+    connected,
+    'IMP-500',
+    request,
+    'correlation-1',
+  );
+  const input = first.start.state.creates[0].input;
+  const createdOn = at().toISOString();
+  const fullBytes = first.start.jobStart.jobConfigBytes(input, createdOn);
+  const withoutMap = first.start.jobStart.jobConfigBytes(
+    { ...input, data: { devices: input.data.devices } },
+    createdOn,
+  );
+  assert.ok(withoutMap < fullBytes, 'The map adds bytes to the jobConfig.');
+
+  const second = fixture();
+  second.db.state.readResult = importJob();
+  seedMainPlan(second.store, second.db);
+  second.db.state.executeResult = {
+    outcome: 'executed',
+    plan: storedPlan('executed'),
+  };
+  second.start.state.maximumJobConfigBytes = withoutMap;
+  await assert.rejects(
+    () =>
+      second.execute.execute(
+        session,
+        connected,
+        'IMP-500',
+        request,
+        'correlation-1',
+      ),
+    (error) => {
+      assert.equal(error.getStatus(), 413);
+      assert.deepEqual(error.getResponse(), { reason: 'selection-too-large' });
+      return true;
+    },
+  );
+  assert.equal(second.start.state.creates.length, 0);
+  assert.equal(second.start.state.launches.length, 0);
 });
 
 test('the results bound charges each item its success entry plus one failure entry', () => {

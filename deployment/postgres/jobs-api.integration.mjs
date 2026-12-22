@@ -1517,7 +1517,19 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
             jobId,
             batchSize: 500,
             options: { rowCount: 4 },
-            data: { users: configUsers },
+            data: {
+              users: configUsers,
+              recorded: {
+                'j4-value-a': {
+                  name: 'Ada Recorded',
+                  orgUnitPath: '/Schools/Old',
+                },
+                'j4-value-b': {
+                  name: 'Sam Recorded',
+                  orgUnitPath: '/Schools/Old',
+                },
+              },
+            },
           },
           [batchPath(jobId, executionId, 'updateApiData', 0)]: {
             batch: 0,
@@ -1553,6 +1565,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
               seen.push([
                 row.operation,
                 row.userId,
+                row.userName,
                 row.attribute,
                 row.outcome,
                 row.failureText,
@@ -1562,11 +1575,26 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
             path = `/api/jobs/${displayId}/attribute-rows?limit=1&cursor=${encodeURIComponent(body.nextCursor)}`;
           }
           assert.deepEqual(seen, [
-            [1, 'j4-value-a', 'attr:ReviewInfo.Grade', 'succeeded', null],
-            [1, 'j4-value-a', 'attr:ReviewInfo.Homeroom', 'succeeded', null],
+            [
+              1,
+              'j4-value-a',
+              'Ada Recorded',
+              'attr:ReviewInfo.Grade',
+              'succeeded',
+              null,
+            ],
+            [
+              1,
+              'j4-value-a',
+              'Ada Recorded',
+              'attr:ReviewInfo.Homeroom',
+              'succeeded',
+              null,
+            ],
             [
               2,
               'j4-value-b',
+              'Sam Recorded',
               'attr:ReviewInfo.Grade',
               'failed',
               'Google could not find this user.',
@@ -1574,6 +1602,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
             [
               2,
               'j4-value-b',
+              'Sam Recorded',
               'attr:ReviewInfo.Homeroom',
               'failed',
               'Google could not find this user.',

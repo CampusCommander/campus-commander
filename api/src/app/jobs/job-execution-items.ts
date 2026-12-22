@@ -14,6 +14,9 @@ import {
   TERMINAL_EXECUTION_STATUSES,
   maximumJobConfigBytes,
   maximumResultsFileBytes,
+  recordedDeviceSchema,
+  recordedValuesOf,
+  type RecordedDevice,
 } from './job-execution-reads';
 import { operationFieldOrder } from './jobs';
 
@@ -105,6 +108,8 @@ export interface ExecutionItemRow {
   field: string | null;
   baselineValue: string | null;
   requestedValue: string | null;
+  serialNumber: string;
+  orgUnitPath: string;
   outcome: JobBatchOutcome;
   reason: string | null;
   googleStatus: number | null;
@@ -140,6 +145,7 @@ interface ConfigItem {
 
 interface JobConfigItems {
   items: readonly ConfigItem[];
+  recorded: ReadonlyMap<string, RecordedDevice> | null;
 }
 
 interface ResultEntry {
@@ -183,7 +189,10 @@ const configSchema = z.object({
   jobId: z.uuid(),
   customerId: z.string().min(1).max(64),
   batchSize: z.number().int().min(1),
-  data: z.object({ devices: z.array(z.unknown()).max(1_000_000) }),
+  data: z.object({
+    devices: z.array(z.unknown()).max(1_000_000),
+    recorded: z.unknown().optional(),
+  }),
 });
 
 const fieldValueSchema = z.strictObject({
@@ -371,6 +380,7 @@ function jobConfigItemsOf(
     return invalid('The job config names another job.');
   return {
     items: parsed.data.data.devices.map((item) => configItemOf(item, kind)),
+    recorded: recordedValuesOf(parsed.data.data.recorded, recordedDeviceSchema),
   };
 }
 
@@ -687,11 +697,19 @@ export class JobExecutionItemLoader {
         return invalid('The job config holds no item of the operation.');
       const entry = index.get(item.deviceId);
       const outcome = outcomeOf(entry, results !== null);
+      const recorded = config.recorded?.get(item.deviceId);
       const base = {
         operationNumber: operation,
         entityId: item.deviceId,
         outcome,
-        reason: entry?.kind === 'failure' ? textOf(entry, 'error') : null,
+        reason:
+          entry?.kind === 'failure'
+            ? outcome === 'skipped'
+              ? textOf(entry, 'reason')
+              : textOf(entry, 'error')
+            : null,
+        serialNumber: recorded?.serialNumber ?? '',
+        orgUnitPath: recorded?.orgUnitPath ?? '/',
         googleStatus:
           typeof entry?.values['googleStatus'] === 'number'
             ? (entry.values['googleStatus'] as number)

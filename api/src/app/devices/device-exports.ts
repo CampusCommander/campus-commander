@@ -551,7 +551,54 @@ export class DeviceExports {
       throw new ServiceUnavailableException({
         reason: 'job-store-unavailable',
       });
-    return result;
+    if (result['outcome'] !== 'created') return result;
+    const kept = result['devices'];
+    if (!Array.isArray(kept) || kept.some((id) => typeof id !== 'string'))
+      throw new ServiceUnavailableException({
+        reason: 'job-store-unavailable',
+      });
+    let rows: Record<string, unknown>[];
+    try {
+      rows = (
+        await client.query(
+          `SELECT device_id, serial_number, org_unit_path
+            FROM cc.devices
+            WHERE customer_id=$1 AND device_id=ANY($2::text[])`,
+          [current.customerId, kept],
+        )
+      ).rows;
+    } catch (error) {
+      throw new ServiceUnavailableException(
+        { reason: 'job-store-unavailable' },
+        { cause: error },
+      );
+    }
+    const byId = new Map(
+      rows.map((row) => [String(row['device_id']), row] as const),
+    );
+    const recorded = Object.fromEntries(
+      kept.flatMap((deviceId) => {
+        const row = byId.get(deviceId);
+        return row === undefined
+          ? []
+          : [
+              [
+                deviceId,
+                {
+                  orgUnitPath:
+                    typeof row['org_unit_path'] === 'string'
+                      ? row['org_unit_path']
+                      : null,
+                  serialNumber:
+                    typeof row['serial_number'] === 'string'
+                      ? row['serial_number']
+                      : null,
+                },
+              ],
+            ];
+      }),
+    );
+    return { ...result, recorded };
   }
 
   private startOf(
@@ -566,6 +613,15 @@ export class DeviceExports {
   ): JobStartInput {
     const kept = result['devices'];
     if (!Array.isArray(kept) || kept.some((id) => typeof id !== 'string'))
+      throw new ServiceUnavailableException({
+        reason: 'job-store-unavailable',
+      });
+    const recorded = result['recorded'];
+    if (
+      typeof recorded !== 'object' ||
+      recorded === null ||
+      Array.isArray(recorded)
+    )
       throw new ServiceUnavailableException({
         reason: 'job-store-unavailable',
       });
@@ -584,7 +640,7 @@ export class DeviceExports {
       },
       // The kept list is the frozen order of the job (design 5.1 and Ruling 5). The frame reads
       // one keyed object per item, so each device ID becomes its empty object in grid order.
-      data: { devices: kept.map((id) => ({ [id]: {} })) },
+      data: { devices: kept.map((id) => ({ [id]: {} })), recorded },
       targetCount,
       action: null,
       targetOrgUnitPaths: null,

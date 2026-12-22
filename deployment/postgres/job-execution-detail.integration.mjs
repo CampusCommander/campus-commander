@@ -129,6 +129,12 @@ export async function qualifyJobExecutionDetail({
     );
     devices.add(deviceId);
   }
+  // A move and rename after the confirm: the loaded item rows must keep the recorded values.
+  await admin(
+    `UPDATE cc.devices SET serial_number='SN-CURRENT', org_unit_path='/Schools/Current'
+      WHERE customer_id=$1 AND device_id=ANY($2::text[])`,
+    [customer, [...devices]],
+  );
 
   let display = 910;
   const workflowOf = (type) =>
@@ -181,7 +187,13 @@ export async function qualifyJobExecutionDetail({
   /** One execution row. A terminal row carries its finish time and its counts. */
   const makeExecution = async (
     jobId,
-    { number = 1, status = 'running', success = 0, failure = 0 } = {},
+    {
+      number = 1,
+      status = 'running',
+      success = 0,
+      failure = 0,
+      skipped = 0,
+    } = {},
   ) => {
     const executionId = randomUUID();
     const terminal = [
@@ -193,9 +205,10 @@ export async function qualifyJobExecutionDetail({
     ].includes(status);
     await admin(
       `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
-        status,folder_path,started_at,finished_at,success_count,failure_count,run_subject)
+        status,folder_path,started_at,finished_at,success_count,failure_count,skipped_count,
+        run_subject)
        VALUES($1,$2,$3,'start',$4,$5,$6,clock_timestamp(),
-         CASE WHEN $7 THEN clock_timestamp() END,$8,$9,(SELECT requested_by FROM cc.jobs WHERE job_id=$2))`,
+         CASE WHEN $7 THEN clock_timestamp() END,$8,$9,$10,(SELECT requested_by FROM cc.jobs WHERE job_id=$2))`,
       [
         executionId,
         jobId,
@@ -206,6 +219,7 @@ export async function qualifyJobExecutionDetail({
         terminal,
         success,
         failure,
+        skipped,
       ],
     );
     return executionId;
@@ -408,6 +422,14 @@ export async function qualifyJobExecutionDetail({
           },
         },
       ],
+      recorded: {
+        ...Object.fromEntries(
+          [1, 2, 3, 4, 5].map((index) => [
+            `device-${index}`,
+            { serialNumber: `SN-000${index}`, orgUnitPath: '/Schools/A' },
+          ]),
+        ),
+      },
     },
     jobId,
     customerId: customer,
@@ -430,6 +452,17 @@ export async function qualifyJobExecutionDetail({
     await check(
       'G13: the runtime role executes both new functions and holds no privilege on the load table',
       async () => {
+        assert.equal(
+          (
+            await adminRow(
+              `SELECT count(*)::int AS count FROM pg_proc
+                WHERE pronamespace='cc'::regnamespace
+                  AND proname='replace_execution_detail_batch'`,
+            )
+          ).count,
+          1,
+          'replace_execution_detail_batch has one signature after every migration',
+        );
         for (const signature of [
           'cc.begin_execution_detail_load(text,uuid,text[])',
           'cc.replace_execution_detail_batch(uuid,uuid,integer,text,jsonb)',
@@ -515,6 +548,8 @@ export async function qualifyJobExecutionDetail({
               operationNumber,
               fieldPosition: 1,
               entityId: 'device-1',
+              serialNumber: 'SN-ROW-1',
+              orgUnitPath: '/Schools/Row',
               field: 'annotatedLocation',
               baselineValue: '/A',
               requestedValue: '/B',
@@ -585,6 +620,15 @@ export async function qualifyJobExecutionDetail({
           ),
           1,
         );
+        const written = await adminRow(
+          `SELECT serial_number,org_unit_path FROM cc.job_detail_items
+              WHERE job_id=$1 AND operation_number=1`,
+          [jobId],
+        );
+        assert.deepEqual(written, {
+          serial_number: 'SN-ROW-1',
+          org_unit_path: '/Schools/Row',
+        });
       },
     );
 
@@ -1550,7 +1594,7 @@ export async function qualifyJobExecutionDetail({
             [6, 1, 2, 'annotatedLocation', 'failed'],
           ],
         );
-        // The current device row supplies the serial number and the OrgUnit path (Ruling 5).
+        // The recorded values supply the serial number and the OrgUnit path, not the moved row.
         assert.equal(rows[0].serial_number, 'SN-0001');
         assert.equal(rows[0].org_unit_path, '/Schools/A');
         assert.equal(rows[0].observed_value, '/B');
@@ -1673,6 +1717,284 @@ export async function qualifyJobExecutionDetail({
         // A second load reads no changed batch, because the terminal state key stays `final`.
         const again = await loader.load(customer, job);
         assert.equal(again.batches, 0);
+      },
+    );
+
+    // -----------------------------------------------------------------------------------------
+    // S2-B2: skipped items count once, keep the recorded values, and subtract from failed.
+    // -----------------------------------------------------------------------------------------
+    await check(
+      'S2-B2 ended execution: the detail counts successes, failures, and skips with pending zero',
+      async () => {
+        const { jobId, displayId } = await makeJob({ target: 6 });
+        const executionId = await makeExecution(jobId, {
+          status: 'completed-with-errors',
+          success: 3,
+          failure: 3,
+          skipped: 2,
+        });
+        await makeStep(executionId, 'updateApiData', 0, 3);
+        const { root, store } = await makeRoot();
+        await store.writeJson(
+          jobConfigPath(jobId),
+          updateConfig(jobId),
+          maxBytes,
+        );
+        await store.writeJson(
+          resultsPath(jobId, executionId),
+          {
+            jobId,
+            executionId,
+            status: 'completed-with-errors',
+            startedAt: clockText(),
+            finishedAt: clockText(),
+            success: [
+              {
+                'device-1': {
+                  annotatedLocation: '/B',
+                  observedAt: clockText(),
+                  verifiedBy: 'read-back',
+                },
+              },
+              { 'device-2': { notes: 'new', observedAt: clockText() } },
+              {
+                'device-3': {
+                  annotatedLocation: '/C',
+                  notes: 'q',
+                  observedAt: clockText(),
+                },
+              },
+            ],
+            failure: [
+              {
+                'device-4': {
+                  error: 'skipped',
+                  reason: 'permission-changed',
+                },
+              },
+              {
+                'device-5': {
+                  error: 'skipped',
+                  reason: 'permission-changed',
+                },
+              },
+              {
+                'device-missing': {
+                  error: 'device-not-found',
+                  googleStatus: 404,
+                  googleReason: 'notFound',
+                },
+              },
+            ],
+          },
+          maxBytes,
+        );
+        const loader = makeLoader({ store, root });
+        const job = {
+          job_id: jobId,
+          type: 'deviceUpdate',
+          action: 'annotated-location',
+        };
+        const answer = await loader.load(customer, job);
+        assert.equal(answer.batches, 3);
+        const skipped = await admin(
+          `SELECT operation_number,outcome,reason,serial_number,org_unit_path
+            FROM cc.job_detail_items WHERE job_id=$1
+              AND outcome='skipped' ORDER BY operation_number`,
+          [jobId],
+        );
+        assert.deepEqual(skipped, [
+          {
+            operation_number: 4,
+            outcome: 'skipped',
+            reason: 'permission-changed',
+            serial_number: 'SN-0004',
+            org_unit_path: '/Schools/A',
+          },
+          {
+            operation_number: 5,
+            outcome: 'skipped',
+            reason: 'permission-changed',
+            serial_number: 'SN-0005',
+            org_unit_path: '/Schools/A',
+          },
+        ]);
+        const base = baseDetail(displayId, 'update-device-annotations', 6);
+        const readsApi = makeReads({ loader, base });
+        const detail = await readsApi.detail(session, customer, displayId);
+        assert.deepEqual(
+          [
+            detail.progress.total,
+            detail.progress.succeeded,
+            detail.progress.failed,
+            detail.progress.unknown,
+            detail.progress.skipped,
+            detail.progress.pending,
+          ],
+          [6, 3, 1, 0, 2, 0],
+        );
+        const attention = await readsApi.operations(
+          session,
+          customer,
+          displayId,
+          true,
+        );
+        assert.deepEqual(
+          attention.operations.map((row) => row.outcome),
+          ['failed'],
+        );
+      },
+    );
+
+    await check(
+      'S2-B2 running execution: a skip in updateApiData and verifyApiData counts once with pending zero',
+      async () => {
+        const { jobId, displayId } = await makeJob({
+          target: 3,
+          batchSize: 3,
+        });
+        const executionId = await makeExecution(jobId);
+        await makeStep(executionId, 'updateApiData', 0, 1);
+        await makeStep(executionId, 'verifyApiData', 1, 1);
+        await makeBatch(executionId, 'updateApiData', 0, 0, 3);
+        await makeBatch(executionId, 'verifyApiData', 0, 0, 3);
+        const { root, store } = await makeRoot();
+        const config = updateConfig(jobId, {
+          data: {
+            devices: [
+              {
+                'device-1': {
+                  annotatedLocation: { before: '/A', requested: '/B' },
+                },
+              },
+              {
+                'device-2': { notes: { before: 'old', requested: 'new' } },
+              },
+              {
+                'device-3': {
+                  annotatedLocation: { before: '/A', requested: '/C' },
+                },
+              },
+            ],
+            recorded: {
+              'device-1': {
+                serialNumber: 'SN-RUN-1',
+                orgUnitPath: '/Schools/Run',
+              },
+              'device-2': {
+                serialNumber: 'SN-RUN-2',
+                orgUnitPath: '/Schools/Run',
+              },
+              'device-3': {
+                serialNumber: 'SN-RUN-3',
+                orgUnitPath: '/Schools/Run',
+              },
+            },
+          },
+          batchSize: 3,
+        });
+        await store.writeJson(jobConfigPath(jobId), config, maxBytes);
+        const skip = {
+          error: 'skipped',
+          reason: 'permission-changed',
+        };
+        await store.writeJson(
+          batchResultsPath(jobId, executionId, 'updateApiData', 0),
+          {
+            success: [
+              { 'device-2': { notes: 'new', observedAt: clockText() } },
+              {
+                'device-3': {
+                  annotatedLocation: '/C',
+                  observedAt: clockText(),
+                },
+              },
+            ],
+            failure: [{ 'device-1': skip }],
+          },
+          maxBytes,
+        );
+        const loader = makeLoader({ store, root });
+        const job = {
+          job_id: jobId,
+          type: 'deviceUpdate',
+          action: 'annotated-location',
+        };
+        const first = await loader.load(customer, job);
+        assert.equal(first.batches, 1);
+        const base = baseDetail(displayId, 'update-device-annotations', 3);
+        const readsApi = makeReads({ loader, base });
+        const firstDetail = await readsApi.detail(session, customer, displayId);
+        assert.deepEqual(
+          [
+            firstDetail.progress.total,
+            firstDetail.progress.succeeded,
+            firstDetail.progress.failed,
+            firstDetail.progress.skipped,
+            firstDetail.progress.pending,
+          ],
+          [3, 2, 0, 1, 0],
+        );
+        await store.writeJson(
+          batchResultsPath(jobId, executionId, 'verifyApiData', 0),
+          {
+            success: [
+              {
+                'device-3': {
+                  annotatedLocation: '/C',
+                  observedAt: clockText(),
+                },
+              },
+            ],
+            failure: [
+              { 'device-1': skip },
+              { 'device-2': { error: 'notes-failed' } },
+            ],
+          },
+          maxBytes,
+        );
+        await admin(
+          `UPDATE cc.job_execution_batches SET status='succeeded', attempt=1
+            WHERE execution_id=$1 AND step_name='verifyApiData' AND batch=0`,
+          [executionId],
+        );
+        const second = await loader.load(customer, job);
+        assert.equal(second.batches, 1);
+        assert.deepEqual(
+          (
+            await admin(
+              `SELECT operation_number,outcome,reason,serial_number,org_unit_path
+                FROM cc.job_detail_items WHERE job_id=$1 ORDER BY operation_number`,
+              [jobId],
+            )
+          ).map((row) => [
+            row.operation_number,
+            row.outcome,
+            row.reason,
+            row.serial_number,
+            row.org_unit_path,
+          ]),
+          [
+            [1, 'skipped', 'permission-changed', 'SN-RUN-1', '/Schools/Run'],
+            [2, 'failed', 'notes-failed', 'SN-RUN-2', '/Schools/Run'],
+            [3, 'succeeded', null, 'SN-RUN-3', '/Schools/Run'],
+          ],
+        );
+        const secondDetail = await readsApi.detail(
+          session,
+          customer,
+          displayId,
+        );
+        assert.deepEqual(
+          [
+            secondDetail.progress.total,
+            secondDetail.progress.succeeded,
+            secondDetail.progress.failed,
+            secondDetail.progress.skipped,
+            secondDetail.progress.pending,
+          ],
+          [3, 1, 1, 1, 0],
+        );
       },
     );
 

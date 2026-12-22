@@ -180,6 +180,7 @@ let defaultRoute;
 let readCalls;
 let storedSelection;
 let storedValues;
+let userInventoryRows;
 let jobSettings;
 let jobCreates;
 let jobLaunches;
@@ -240,6 +241,13 @@ before(async () => {
     if (text.includes('cc.user_attribute_writer'))
       return { rows: [{ customer_id: customer, generation: 1 }] };
     if (text.includes('u.custom_schemas')) return { rows: storedSelection };
+    if (text.includes('SELECT user_id, full_name, org_unit_path'))
+      return {
+        rows: values[1].flatMap((userId) => {
+          const row = userInventoryRows.get(userId);
+          return row === undefined ? [] : [row];
+        }),
+      };
     if (
       text.includes('SELECT user_id,full_name FROM cc.users') &&
       text.includes('user_id=ANY')
@@ -478,6 +486,24 @@ beforeEach(async () => {
   storedValues = new Map([
     ['u1', { StudentInfo: { Homeroom: 'B11' } }],
     ['u2', { StudentInfo: { Homeroom: 'B11' } }],
+  ]);
+  userInventoryRows = new Map([
+    [
+      'u1',
+      {
+        user_id: 'u1',
+        full_name: 'Alex Rivera',
+        org_unit_path: '/Schools/A',
+      },
+    ],
+    [
+      'u2',
+      {
+        user_id: 'u2',
+        full_name: 'Bo Chen',
+        org_unit_path: '/Schools/B',
+      },
+    ],
   ]);
   jobSettings = { googleBatchLimit: 250 };
   jobCreates = [];
@@ -1392,6 +1418,9 @@ test('a confirm answers the UAT receipt and a repeated confirm answers it again'
         },
       },
     ],
+    recorded: {
+      u1: { name: 'Alex Rivera', orgUnitPath: '/Schools/A' },
+    },
   });
   assert.equal(sqlTexts.some(oldPreviewWrite), false);
   const beginText = sqlTexts.find((text) =>
@@ -1413,6 +1442,34 @@ test('a confirm answers the UAT receipt and a repeated confirm answers it again'
   assert.equal(finishes, 1);
   assert.equal(jobCreates.length, 1);
   assert.equal(jobLaunches.length, 1);
+});
+
+test('a value job omits the recorded entry of a user without an inventory row', async () => {
+  await seedValuePreview();
+  userInventoryRows.delete('u1');
+  const first = await post(
+    `/api/users/attribute-previews/${previewId}/confirm`,
+    { manifestDigest: digest, acknowledged: true },
+  );
+  assert.equal(first.status, 201, JSON.stringify(first.body));
+  assert.deepEqual(jobCreates[0].input.data, {
+    users: [
+      {
+        u1: {
+          primaryEmail: 'u1@example.org',
+          rows: [
+            {
+              schemaName: 'StudentInfo',
+              fieldName: 'Homeroom',
+              before: 'B11',
+              requested: 'B12',
+            },
+          ],
+        },
+      },
+    ],
+    recorded: {},
+  });
 });
 
 test('G11: two concurrent confirms create one job through the derived job ID', async () => {

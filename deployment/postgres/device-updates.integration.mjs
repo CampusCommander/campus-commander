@@ -533,6 +533,9 @@ export async function qualifyDeviceUpdates({
             },
           },
         ]);
+        assert.deepEqual(config.data.recorded, {
+          'b3-a': { orgUnitPath: '/B3 School', serialNumber: 'SN-b3-a' },
+        });
         assert.equal(
           (
             await stat(
