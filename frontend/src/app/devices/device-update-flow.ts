@@ -35,6 +35,8 @@ export type FlowAnswerKind =
   | 'preview-expired'
   | 'preview-changed'
   | 'permission-changed'
+  | 'scope-changed'
+  | 'destination-outside-scope'
   | 'connection-changed'
   | 'connection-required'
   | 'nothing-to-update'
@@ -91,6 +93,8 @@ export interface FlowProblemContext {
   expiresAt?: string | null;
   /** The person may open the Google connection page. */
   canOpenConnection?: boolean;
+  /** The destination of a `400 destination-outside-scope` answer. */
+  orgUnitPath?: string | null;
 }
 
 const PRESERVED = 'Draft preserved · No job created';
@@ -134,8 +138,11 @@ export function flowAnswer(
   if (status === 410 && reason === 'preview-expired') return 'preview-expired';
   if (status === 404 && reason === 'preview-not-found')
     return 'preview-not-found';
+  if (status === 400 && reason === 'destination-outside-scope')
+    return 'destination-outside-scope';
   if (status === 403) return 'forbidden';
   if (status === 409 && reason === 'preview-changed') return 'preview-changed';
+  if (status === 409 && reason === 'scope-changed') return 'scope-changed';
   if (status === 409 && reason === 'preview-conflict')
     return 'preview-conflict';
   if (status === 409 && reason === 'permission-changed')
@@ -161,6 +168,20 @@ export function flowExpiry(body: unknown): string | null {
   return typeof expiresAt === 'string' ? expiresAt : null;
 }
 
+/** The destination of a `400 destination-outside-scope` answer. */
+export function flowDestination(body: unknown): string | null {
+  const orgUnitPath = (body as { orgUnitPath?: unknown } | null)?.orgUnitPath;
+  return typeof orgUnitPath === 'string' ? orgUnitPath : null;
+}
+
+/** Text 3 of the S2-F1 design: the destination is outside the person's access. */
+export function destinationOutsideScopeText(
+  orgUnitPath: string | null,
+): string {
+  const destination = orgUnitPath?.trim() || 'that organization unit';
+  return `You cannot move devices to ${destination}. Choose an organization unit in your access.`;
+}
+
 /**
  * An answer to a replayed confirmation can hide a job that the first request created.
  * The API checks current authority and the frozen action version before it returns an
@@ -174,6 +195,7 @@ export function confirmationMayExist(answer: FlowProblemKind): boolean {
     answer === 'forbidden' ||
     answer === 'permission-changed' ||
     answer === 'preview-changed' ||
+    answer === 'scope-changed' ||
     answer === 'connection-required'
   );
 }
@@ -212,6 +234,27 @@ export function flowProblem(
           'Your draft remains available. A new preview rechecks targets, permissions, current values, and expiry.',
         ],
         actions: [returnToDraft(), prepareNewPreview],
+      };
+    case 'scope-changed':
+      return {
+        kind,
+        title: 'Your access changed',
+        subtitle: PRESERVED,
+        heading: 'Prepare a new preview before confirming',
+        paragraphs: [
+          'Your access changed after this preview was prepared. Prepare a new preview.',
+          'Your draft remains available. A new preview rechecks targets, permissions, current values, and expiry.',
+        ],
+        actions: [returnToDraft(), prepareNewPreview],
+      };
+    case 'destination-outside-scope':
+      return {
+        kind,
+        title: 'The preview is unavailable',
+        subtitle: NO_JOB,
+        heading: 'Choose organization unit',
+        paragraphs: [destinationOutsideScopeText(context.orgUnitPath ?? null)],
+        actions: [backToDevices(true)],
       };
     case 'permission-changed':
       return {
@@ -687,6 +730,8 @@ export function exclusionReasonText(reason: string | null): string {
       return 'Removed from inventory';
     case 'invalid-device-id':
       return 'Device ID cannot be written';
+    case 'outside-write-scope':
+      return 'Outside your access';
     default:
       return 'Not eligible for this update';
   }
@@ -753,8 +798,8 @@ export function targetGroups(
 export interface DuplicateTagEvidence {
   /** The device that the job writes. */
   serialNumber: string;
-  /** The device that already holds the requested tag. */
-  duplicateSerialNumber: string;
+  /** The device that already holds the requested tag, or null when it is outside access. */
+  duplicateSerialNumber: string | null;
   approvedValue: string;
 }
 
@@ -768,18 +813,21 @@ export function duplicateTagEvidence(
   return targets
     .filter(
       (target) =>
-        target.duplicateSerialNumber !== null &&
+        (target.duplicateSerialNumber !== null ||
+          target.duplicateOutsideAccess) &&
         target.disposition === 'eligible',
     )
     .map((target) => ({
       serialNumber: targetDeviceText(target),
-      duplicateSerialNumber: target.duplicateSerialNumber as string,
+      duplicateSerialNumber: target.duplicateSerialNumber ?? null,
       approvedValue: target.approvedValue ?? '',
     }));
 }
 
 /** One warning line: "SERIAL · OTHER already holds VALUE. The asset tag repeats." */
 export function duplicateTagLine(evidence: DuplicateTagEvidence): string {
+  if (evidence.duplicateSerialNumber === null)
+    return `${evidence.serialNumber} · A device outside your access already holds ${evidence.approvedValue}`;
   return `${evidence.serialNumber} · ${evidence.duplicateSerialNumber} already holds ${evidence.approvedValue}. The asset tag repeats.`;
 }
 
@@ -841,6 +889,8 @@ export type FlowRead<T> =
       ok: false;
       answer: FlowProblemKind;
       expiresAt: string | null;
+      /** The destination of a `400 destination-outside-scope` answer. */
+      orgUnitPath?: string | null;
     };
 
 export interface PreviewData {
@@ -1008,6 +1058,9 @@ export class DeviceUpdateFlow {
         ok: false,
         answer: flowAnswer(response.status, body) ?? 'confirm-uncertain',
         expiresAt: flowExpiry(body),
+        ...(flowDestination(body) === null
+          ? {}
+          : { orgUnitPath: flowDestination(body) }),
       };
     } catch {
       return { ok: false, answer: 'confirm-uncertain', expiresAt: null };
@@ -1023,6 +1076,9 @@ export class DeviceUpdateFlow {
       ok: false,
       answer: flowAnswer(status, body) ?? fallback,
       expiresAt: flowExpiry(body),
+      ...(flowDestination(body) === null
+        ? {}
+        : { orgUnitPath: flowDestination(body) }),
     };
   }
 }

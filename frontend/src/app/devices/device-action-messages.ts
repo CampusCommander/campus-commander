@@ -199,8 +199,7 @@ export function actionNoun(action: DeviceAction, count: number): string {
   return count === 1 ? 'status change' : 'status changes';
 }
 
-export const EXCLUDED_HELP =
-  'Excluded devices stay out of the job. The review lists each excluded device with its reason.';
+export const EXCLUDED_HELP = 'Excluded devices stay out of the job.';
 
 /** The frozen-targets sentence of the action sheets (mockup choice 4). */
 export const ACTION_FROZEN_TARGETS =
@@ -495,6 +494,8 @@ export function exclusionReasonText(reason: string | null): string {
       return 'Removed from inventory';
     case 'invalid-device-id':
       return 'Device ID cannot be written';
+    case 'outside-write-scope':
+      return 'Outside your access';
     default:
       return 'Device cannot take this action';
   }
@@ -543,6 +544,8 @@ function reasonLabel(reason: string | null): string {
       return 'Removed';
     case 'invalid-device-id':
       return 'Unusable device ID';
+    case 'outside-write-scope':
+      return 'Outside your access';
     default:
       return 'Excluded';
   }
@@ -591,23 +594,24 @@ export function noEligibleHeading(action: DeviceAction): string {
 export function noEligibleParagraphs(
   action: DeviceAction,
   targets: readonly DeviceActionTarget[],
+  counts: { selected?: number; excluded?: number } = {},
 ): readonly string[] {
   const excluded = targets.filter(
     (target) => target.disposition === 'excluded',
   );
-  const count = excluded.length.toLocaleString('en-US');
+  // The preview counts every selected device, including devices outside the read access
+  // that the rows omit (rule M2). A shared reason needs a row for every excluded device.
+  const total = counts.excluded ?? excluded.length;
+  const count = total.toLocaleString('en-US');
   const reasons = new Set(excluded.map((target) => target.exclusionReason));
-  const uniform = reasons.size === 1 ? [...reasons][0] : null;
+  const uniform =
+    excluded.length === total && reasons.size === 1 ? [...reasons][0] : null;
   const allActive = action === 'reenable' && uniform === 'device-active';
   const first = allActive
-    ? excluded.length === 1
-      ? `${countLabel(
-          excluded.length,
-          'selected device',
-          'selected devices',
-        )} is already active.`
-      : `All ${countLabel(excluded.length, 'device', 'devices')} are already active.`
-    : `${count} selected ${excluded.length === 1 ? 'device' : 'devices'} cannot take this action.`;
+    ? total === 1
+      ? `${countLabel(total, 'selected device', 'selected devices')} is already active.`
+      : `All ${countLabel(total, 'device', 'devices')} are already active.`
+    : `${count} selected ${total === 1 ? 'device' : 'devices'} cannot take this action.`;
   const second = uniform
     ? `Eligible: 0 · ${reasonLabel(uniform)}: ${count}. No job will be created.`
     : `Eligible: 0 · ${count} excluded. No job will be created.`;
@@ -668,6 +672,9 @@ export interface ActionProblemContext {
   action: DeviceAction | null;
   /** The frozen targets of a no-eligible preview. */
   targets?: readonly DeviceActionTarget[];
+  /** The preview counts; devices outside the read access appear only in these counts. */
+  selected?: number;
+  excluded?: number;
   displayId?: string | null;
   expiresAt?: string | null;
   canOpenConnection?: boolean;
@@ -712,6 +719,18 @@ export function actionProblem(
         ],
         actions: [backToDevices(), changeAction(true)],
       };
+    case 'scope-changed':
+      return {
+        kind,
+        title: 'Your access changed',
+        subtitle: NO_JOB,
+        heading: 'Prepare a new preview before confirming',
+        paragraphs: [
+          'Your access changed after this preview was prepared. Prepare a new preview.',
+          'Choose the action again to prepare a new preview.',
+        ],
+        actions: [backToDevices(), changeAction(true)],
+      };
     case 'permission-changed':
       return {
         kind,
@@ -749,16 +768,18 @@ export function actionProblem(
       };
     case 'nothing-to-update': {
       const target = action ?? 'reboot';
+      const selected = context.selected ?? context.targets?.length ?? 0;
       return {
         kind,
         title: noEligibleTitle(target),
-        subtitle: `${(context.targets?.length ?? 0).toLocaleString(
-          'en-US',
-        )} selected ${
-          context.targets?.length === 1 ? 'device' : 'devices'
+        subtitle: `${selected.toLocaleString('en-US')} selected ${
+          selected === 1 ? 'device' : 'devices'
         } · ${NO_JOB}`,
         heading: noEligibleHeading(target),
-        paragraphs: noEligibleParagraphs(target, context.targets ?? []),
+        paragraphs: noEligibleParagraphs(target, context.targets ?? [], {
+          selected,
+          excluded: context.excluded,
+        }),
         actions: [
           backToDevices(),
           ...(context.family === 'status' ? [changeAction(true)] : []),
@@ -901,6 +922,7 @@ export function actionProblem(
     // receives one, so it shows the generic preview recovery.
     case 'save-too-large':
     case 'preview-conflict':
+    case 'destination-outside-scope':
       return {
         kind,
         title: 'The preview is unavailable',

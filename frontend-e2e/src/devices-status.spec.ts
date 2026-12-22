@@ -76,6 +76,12 @@ async function signIn(page: Page) {
               .filter((grant) =>
                 [
                   'devices:read',
+                  'devices:bulk-actions',
+                  'devices:write',
+                  'devices:commands',
+                  'devices:status',
+                  'devices:wipe',
+                  'devices:deprovision',
                   'users:read',
                   'jobs:read',
                   'jobs:manage',

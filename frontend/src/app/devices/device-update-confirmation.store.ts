@@ -53,7 +53,7 @@ const submittedConfirmationSchema = z.strictObject({
     .array(
       z.strictObject({
         serialNumber: z.string().max(256),
-        duplicateSerialNumber: z.string().max(256),
+        duplicateSerialNumber: z.string().max(256).nullable(),
         approvedValue: z.string().max(4096),
       }),
     )
@@ -113,6 +113,8 @@ export type PreviewPreparation =
       kind: 'problem';
       answer: FlowProblemKind;
       expiresAt: string | null;
+      /** The destination of a `400 destination-outside-scope` answer. */
+      orgUnitPath?: string | null;
     }
   | { kind: 'uncertain'; submitted: SubmittedConfirmation };
 
@@ -241,6 +243,9 @@ export class DeviceUpdateConfirmationStore {
           kind: 'problem',
           answer: prepared.answer,
           expiresAt: prepared.expiresAt,
+          ...(prepared.orgUnitPath
+            ? { orgUnitPath: prepared.orgUnitPath }
+            : {}),
         };
   }
 

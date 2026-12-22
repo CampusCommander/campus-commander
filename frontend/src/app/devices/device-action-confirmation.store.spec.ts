@@ -130,6 +130,7 @@ for (const answer of [
   'forbidden',
   'permission-changed',
   'preview-changed',
+  'scope-changed',
   'connection-required',
 ] as const) {
   it(`keeps the confirmation when a replay answers ${answer}`, async () => {

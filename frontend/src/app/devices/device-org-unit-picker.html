@@ -28,6 +28,7 @@
         [selectedId]="highlighted()?.id ?? null"
         [revealSelected]="true"
         [query]="query()"
+        [cannotChoose]="cannotChoose()"
         (selected)="select($event)"
       />
       @if (highlighted(); as unit) {
@@ -39,7 +40,7 @@
       <button
         mat-flat-button
         type="button"
-        [disabled]="!highlighted()"
+        [disabled]="!canChoose()"
         (click)="choose()"
       >
         {{ confirmLabel() }}

@@ -47,3 +47,6 @@
 [aria-disabled='true'] {
   cursor: default;
 }
+[role='treeitem'].is-unavailable {
+  color: var(--cc-text-disabled);
+}

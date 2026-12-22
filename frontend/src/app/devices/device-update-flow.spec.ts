@@ -14,7 +14,10 @@ import {
   changeSentence,
   changeSentences,
   confirmationHeading,
+  confirmationMayExist,
   confirmationMetaLine,
+  duplicateTagNotes,
+  exclusionReasonText,
   previewCountLine,
   sentenceText,
   targetGroups,
@@ -468,4 +471,79 @@ it('groups the frozen targets by device, with the exclusion reason once', () => 
   expect(groups[0].excluded).toBeNull();
   expect(groups[1].excluded).toBe('Excluded · Removed from inventory');
   expect(groups[1].rows).toHaveLength(2);
+});
+
+it('maps outside-write-scope to the approved exclusion text and group line (S2-F1)', () => {
+  expect(exclusionReasonText('outside-write-scope')).toBe(
+    'Outside your access',
+  );
+  const groups = targetGroups([
+    {
+      deviceId: 'device-9',
+      serialNumber: 'SCOPE1',
+      field: 'annotatedLocation',
+      observedValue: 'Old',
+      baselineValue: 'Old',
+      approvedValue: 'New',
+      duplicateSerialNumber: null,
+      duplicateOutsideAccess: false,
+      disposition: 'excluded',
+      exclusionReason: 'outside-write-scope',
+    },
+  ]);
+  expect(groups[0].excluded).toBe('Excluded · Outside your access');
+});
+
+it('maps scope-changed and destination-outside-scope answers and their problem cards (S2-F1)', () => {
+  expect(flowAnswer(409, { reason: 'scope-changed' })).toBe('scope-changed');
+  expect(
+    flowAnswer(400, {
+      reason: 'destination-outside-scope',
+      orgUnitPath: '/Jones Middle',
+    }),
+  ).toBe('destination-outside-scope');
+  // A repeated confirm can answer scope-changed after the first request created a job.
+  expect(confirmationMayExist('scope-changed')).toBe(true);
+
+  const scope = flowProblem('scope-changed', {});
+  expect(scope.title).toBe('Your access changed');
+  expect(scope.heading).toBe('Prepare a new preview before confirming');
+  expect(scope.paragraphs[0]).toBe(
+    'Your access changed after this preview was prepared. Prepare a new preview.',
+  );
+  // It has the actions of preview-changed.
+  expect(scope.actions.map((action) => action.label)).toEqual(
+    flowProblem('preview-changed', {}).actions.map((action) => action.label),
+  );
+
+  const destination = flowProblem('destination-outside-scope', {
+    orgUnitPath: '/Jones Middle',
+  });
+  expect(destination.title).toBe('The preview is unavailable');
+  expect(destination.heading).toBe('Choose organization unit');
+  expect(destination.paragraphs).toEqual([
+    'You cannot move devices to /Jones Middle. Choose an organization unit in your access.',
+  ]);
+  expect(destination.actions.map((action) => action.label)).toEqual([
+    'Back to devices',
+  ]);
+});
+
+it('shows text 1 for a duplicate asset tag outside the access (S2-F1)', () => {
+  expect(
+    duplicateTagNotes([
+      {
+        deviceId: 'device-3',
+        serialNumber: 'C0A1-0003',
+        field: 'annotatedAssetId',
+        observedValue: 'OLD',
+        baselineValue: 'OLD',
+        approvedValue: 'NEW',
+        duplicateSerialNumber: null,
+        duplicateOutsideAccess: true,
+        disposition: 'eligible',
+        exclusionReason: null,
+      },
+    ]),
+  ).toEqual(['C0A1-0003 · A device outside your access already holds NEW']);
 });

@@ -168,6 +168,7 @@ for (const answer of [
   'forbidden',
   'permission-changed',
   'preview-changed',
+  'scope-changed',
   'connection-required',
 ] as const) {
   it(`keeps the confirmation and starts no preview when a replay answers ${answer}`, async () => {
@@ -213,6 +214,25 @@ it('ignores and clears a malformed record', () => {
   );
   expect(store.pending()).toEqual([]);
   expect(sessionStorage.length).toBe(0);
+});
+
+it('restores a kept confirmation whose duplicate serial is null (S2-F1)', () => {
+  const { store } = setup();
+  const record = {
+    ...submitted,
+    submittedBy: principal,
+    duplicates: [
+      {
+        serialNumber: 'C0A1-0003',
+        duplicateSerialNumber: null,
+        approvedValue: 'CB401',
+      },
+    ],
+  };
+  store.retain(record);
+  expect(store.retained(previewId)).toEqual(record);
+  expect(store.pending()).toEqual([record]);
+  expect(sessionStorage.length).toBe(1);
 });
 
 it('forwards the replacement changes to the preview request', async () => {

@@ -150,9 +150,18 @@ function sessionBody(grants: string[]) {
       })),
       assetCoverage: grants
         .filter((action) =>
-          ['devices:read', 'users:read', 'jobs:read', 'jobs:manage'].includes(
-            action,
-          ),
+          [
+            'devices:read',
+            'devices:bulk-actions',
+            'devices:write',
+            'devices:commands',
+            'devices:status',
+            'devices:wipe',
+            'devices:deprovision',
+            'users:read',
+            'jobs:read',
+            'jobs:manage',
+          ].includes(action),
         )
         .map((action) => ({ action, coverage: 'all' as const })),
       preferences: { theme: 'light', navigationCollapsed: false },

@@ -15,11 +15,12 @@ import { DatePipe } from '@angular/common';
 import { Router, RouterLink } from '@angular/router';
 import { MatButtonModule } from '@angular/material/button';
 import type {
-  Action,
+  AssetAction,
   DeviceBattery,
   DeviceDetail,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
+import { covered } from '../access-scope/asset-coverage';
 import { EntityJobHistory } from '../audit/entity-job-history';
 import { auditReadable } from '../audit/audit-fields';
 import { DevicesStore } from './devices.store';
@@ -56,14 +57,14 @@ export class DeviceDetailPage {
   >('loading');
   protected readonly busy = signal(false);
   /** The three actions of Update device (`docs/ui/rules.md:73`). */
-  protected readonly canRead = computed(() => this.authorized('devices:read'));
+  protected readonly canRead = computed(() => this.coveredHere('devices:read'));
   /** The Job history section needs `audit:read` at platform scope (card 16, Build ruling 1). */
   protected readonly auditReadable = computed(() => auditReadable(this.auth));
   protected readonly canWrite = computed(() =>
-    this.authorized('devices:write'),
+    this.coveredHere('devices:write'),
   );
   protected readonly canBulk = computed(() =>
-    this.authorized('devices:bulk-actions'),
+    this.coveredHere('devices:bulk-actions'),
   );
   /** The reason that Update device is disabled, or null when it is enabled. */
   protected readonly updateNote = computed(() =>
@@ -165,12 +166,10 @@ export class DeviceDetailPage {
     await this.router.navigate(['/devices', row.deviceId]);
   }
 
-  /** One permission for the connected customer, as the Devices page reads it. */
-  private authorized(action: Action): boolean {
+  /** One asset action reads its coverage for the connected customer (S2-F1). */
+  private coveredHere(action: AssetAction): boolean {
     const customerId = this.store.sync()?.customerId;
-    return (
-      !!customerId && this.auth.can(action, { kind: 'district', customerId })
-    );
+    return !!customerId && covered(this.auth, action);
   }
 
   protected identity(device: DeviceDetail): string {
