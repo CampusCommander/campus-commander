@@ -211,6 +211,31 @@ it('sends every effective permission in catalog order with the opened revision',
   });
 });
 
+it('emits the saved role and its running jobs', async () => {
+  const runningJobs = [
+    { displayId: 'UPD-041', entity: 'device' as const, skippedCount: 48 },
+    { displayId: 'UAT-012', entity: 'user' as const, skippedCount: 1 },
+  ];
+  const { fixture, element } = await openEditor(async () =>
+    Response.json({
+      receiptId: '22222222-2222-4222-8222-222222222222',
+      correlationId: '33333333-3333-4333-8333-333333333333',
+      role: roleRecord(),
+      affectedPrincipals: 1,
+      runningJobs,
+    }),
+  );
+  const emitted: unknown[] = [];
+  fixture.componentInstance.saved.subscribe((value) => emitted.push(value));
+  checkbox(element, 'Device Write').click();
+  fixture.detectChanges();
+  await fixture.whenStable();
+  await click(fixture, element, 'Save role');
+  await vi.waitFor(() =>
+    expect(emitted).toEqual([{ role: roleRecord(), runningJobs }]),
+  );
+});
+
 it('enables Save role only after a change and disables it on return', async () => {
   const { fixture, element } = await openEditor(async () => saveAnswer());
   expect(button(element, 'Save role').disabled).toBe(true);
