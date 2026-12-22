@@ -143,6 +143,11 @@ export async function qualifyDeviceWriteConfirm({
       permissionVersion: 1,
       grants,
       preferences: {},
+      assetCoverage: grants.map((grant) => ({
+        action: grant.action,
+        coverage: 'all',
+      })),
+      scopeRevision: 1,
     },
     expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
     csrfToken: 'a'.repeat(64),

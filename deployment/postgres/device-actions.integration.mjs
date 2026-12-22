@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { transformSync } from 'esbuild';
 import 'reflect-metadata';
 import { clearJobs } from './job-cleanup.mjs';
+import { clearAccessRows } from './access-cleanup.mjs';
 
 // The controllers and their Nest services carry decorators. Transform only those modules, as the
 // step 4 integration check does. Every other module keeps the default loader.
@@ -123,6 +124,12 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
   } = await load();
   const actor = randomUUID();
   const createdPrincipals = [actor];
+  const accessIds = {
+    principals: [],
+    roles: [],
+    collections: [],
+    assignments: [],
+  };
   // The artifacts and devices of the card B3 checks below. Each one leaves in cleanup().
   const artifacts = new Set();
   const key = {
@@ -156,6 +163,8 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
   );
   const previewFiles = async () =>
     (await readdir(artifactDirectory, { recursive: true })).map(String).sort();
+  const previewFolders = async () =>
+    (await readdir(join(artifactDirectory, 'previews')).catch(() => [])).sort();
   const targetFile = async (previewId, ordinal = 0) =>
     JSON.parse(
       await readFile(
@@ -222,6 +231,9 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
       action,
       scope: { kind: 'district', customerId: customer },
     }));
+  const coverageOf = (
+    names = session.identity.grants.map((grant) => grant.action),
+  ) => names.map((action) => ({ action, coverage: 'all' }));
   const session = {
     identity: {
       id: actor,
@@ -230,6 +242,13 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
       permissionVersion: 1,
       grants: grants(),
       preferences: {},
+      assetCoverage: coverageOf([
+        'devices:read',
+        'devices:bulk-actions',
+        'devices:commands',
+        'devices:status',
+      ]),
+      scopeRevision: 1,
     },
     expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
     csrfToken: 'a'.repeat(64),
@@ -240,7 +259,120 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
       ...session.identity,
       id,
       grants: grants(names),
+      assetCoverage: coverageOf(names),
     },
+  });
+  const addScopedPrincipal = async (label, names) => {
+    const id = await createPrincipal(label, names);
+    accessIds.principals.push(id);
+    return id;
+  };
+  const addRole = async (name, actions) => {
+    const id = randomUUID();
+    await migrator.query(
+      'INSERT INTO cc.access_roles(role_id,name) VALUES($1,$2)',
+      [id, name],
+    );
+    accessIds.roles.push(id);
+    for (const action of actions)
+      await migrator.query(
+        'INSERT INTO cc.access_role_actions(role_id,action) VALUES($1,$2)',
+        [id, action],
+      );
+    return id;
+  };
+  const addCollection = async (name, entries) => {
+    const id = randomUUID();
+    await migrator.query(
+      'INSERT INTO cc.org_unit_collections(collection_id,customer_id,name) VALUES($1,$2,$3)',
+      [id, customer, name],
+    );
+    accessIds.collections.push(id);
+    for (const [unit, includeDescendants] of entries)
+      await migrator.query(
+        `INSERT INTO cc.org_unit_collection_entries(collection_id,org_unit_id,include_descendants,last_known_path)
+         VALUES($1,$2,$3,(SELECT org_unit_path FROM cc.org_units WHERE customer_id=$4 AND org_unit_id=$2))`,
+        [id, unit, includeDescendants, customer],
+      );
+    return id;
+  };
+  const addAssignment = async (principalId, roleId, collectionId) => {
+    const id = randomUUID();
+    await migrator.query(
+      'INSERT INTO cc.access_assignments(assignment_id,principal_id,role_id,collection_id) VALUES($1,$2,$3,$4)',
+      [id, principalId, roleId, collectionId],
+    );
+    accessIds.assignments.push(id);
+    return id;
+  };
+  const liveCoverage = async (principalId) =>
+    (
+      await migrator.query(
+        `SELECT a.action,cc.asset_coverage(p.id,p.permission_version,a.action) AS coverage
+           FROM cc.application_principals p JOIN cc.asset_actions a ON true
+           WHERE p.id=$1 ORDER BY a.action`,
+        [principalId],
+      )
+    ).rows
+      .filter((row) => row.coverage === 'all' || row.coverage === 'scoped')
+      .map((row) => ({ action: row.action, coverage: row.coverage }));
+  const liveSession = async (id, displayName) => {
+    const principal = (
+      await migrator.query(
+        'SELECT permission_version,scope_revision FROM cc.application_principals WHERE id=$1',
+        [id],
+      )
+    ).rows[0];
+    return {
+      ...session,
+      identity: {
+        ...session.identity,
+        id,
+        displayName,
+        permissionVersion: principal.permission_version,
+        grants: [],
+        assetCoverage: await liveCoverage(id),
+        scopeRevision: principal.scope_revision,
+      },
+    };
+  };
+  const insertScopedDevice = async (
+    id,
+    { path, tag, serial, status = 'ACTIVE' },
+  ) =>
+    migrator.query(
+      `INSERT INTO cc.devices(customer_id,device_id,serial_number,model,asset_tag,org_unit_path,
+         status,status_observed_at,last_entity_sync,removed_at)
+       VALUES($1,$2,$3,'S2B4 action model',$4,$5,$6,clock_timestamp(),clock_timestamp(),NULL)
+       ON CONFLICT(customer_id,device_id) DO UPDATE SET serial_number=EXCLUDED.serial_number,
+         asset_tag=EXCLUDED.asset_tag,org_unit_path=EXCLUDED.org_unit_path,status=EXCLUDED.status,
+         status_observed_at=EXCLUDED.status_observed_at,last_entity_sync=clock_timestamp()`,
+      [customer, id, serial ?? `SN-${id}`, tag ?? `AT-${id}`, path, status],
+    );
+  let doubleDisplay = 0;
+  const previewDouble = () => ({
+    connection: {
+      query: async (text, values) => {
+        if (text.includes('cc.open_device_preview'))
+          return {
+            rows: [
+              {
+                result: {
+                  outcome: 'opened',
+                  displayId: `PV-${String(++doubleDisplay).padStart(3, '0')}`,
+                  preparedAt: new Date().toISOString(),
+                  expiresAt: new Date(
+                    Date.now() + 14 * 60 * 1000,
+                  ).toISOString(),
+                },
+              },
+            ],
+          };
+        return runtime.query(text, values);
+      },
+    },
+    transaction: async (run) =>
+      run({ query: (text, values) => runtime.query(text, values) }),
   });
   const check = async (name, body) => {
     try {
@@ -319,6 +451,19 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
     );
   };
   const cleanup = async () => {
+    await migrator
+      .query(
+        "DELETE FROM cc.devices WHERE customer_id=$1 AND device_id LIKE 's2b4-%'",
+        [customer],
+      )
+      .catch(() => undefined);
+    await clearAccessRows(migrator, accessIds, { ignoreErrors: true });
+    await migrator
+      .query(
+        "DELETE FROM cc.org_units WHERE customer_id=$1 AND org_unit_id LIKE 's2b4-%'",
+        [customer],
+      )
+      .catch(() => undefined);
     for (const id of createdPrincipals.slice(1)) await removePrincipal(id);
     await removePrincipal(actor);
     for (const id of artifacts)
@@ -327,6 +472,15 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
         .catch(() => undefined);
     await migrator.query(
       "DELETE FROM cc.devices WHERE customer_id=$1 AND (device_id LIKE 'b3a-%' OR device_id LIKE 'b6-%')",
+      [customer],
+    );
+    await migrator.query(
+      "DELETE FROM cc.devices WHERE customer_id=$1 AND device_id LIKE 's2b4-%'",
+      [customer],
+    );
+    await clearAccessRows(migrator, accessIds, { ignoreErrors: true });
+    await migrator.query(
+      "DELETE FROM cc.org_units WHERE customer_id=$1 AND org_unit_id LIKE 's2b4-%'",
       [customer],
     );
   };
@@ -1234,6 +1388,296 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
           devicePreviewJobId(preview.previewId),
           'The derived job ID fences the preview to one command job.',
         );
+      },
+    );
+
+    // OU access S2-B4: scoped action previews, the M2 count, the write test, and stored scope
+    // changes for the command and status families.
+    await migrator.query(
+      `INSERT INTO cc.org_units(customer_id,org_unit_id,org_unit_path,parent_org_unit_id,name)
+       VALUES
+         ($1,'s2b4-root','/',NULL,'District'),
+         ($1,'s2b4-schools','/Schools','s2b4-root','Schools'),
+         ($1,'s2b4-smith','/Schools/Smith','s2b4-schools','Smith'),
+         ($1,'s2b4-smith-students','/Schools/Smith/Students','s2b4-smith','Smith Students'),
+         ($1,'s2b4-smith-staff','/Schools/Smith/Staff','s2b4-smith','Smith Staff'),
+         ($1,'s2b4-jones','/Schools/Jones','s2b4-schools','Jones'),
+         ($1,'s2b4-jones-students','/Schools/Jones/Students','s2b4-jones','Jones Students')
+       ON CONFLICT(customer_id,org_unit_id) DO UPDATE SET
+         org_unit_path=EXCLUDED.org_unit_path,parent_org_unit_id=EXCLUDED.parent_org_unit_id,
+         name=EXCLUDED.name`,
+      [customer],
+    );
+    await insertScopedDevice('s2b4-action-smith', {
+      path: '/Schools/Smith/Students',
+      tag: 'S2B4-ACT-IN',
+      serial: 'SN-s2b4-action-smith',
+    });
+    await insertScopedDevice('s2b4-action-jones', {
+      path: '/Schools/Jones/Students',
+      tag: 'S2B4-ACT-JONES',
+      serial: 'SN-s2b4-action-jones-secret',
+    });
+    // The writerSmith person has district action grants and a Smith Device Read assignment.
+    const writerSmith = await addScopedPrincipal('writer-smith', [
+      'devices:bulk-actions',
+      'devices:commands',
+      'devices:status',
+    ]);
+    const readRole = await addRole('S2B4 Read Role', ['devices:read']);
+    const smithCollection = await addCollection('S2B4 Smith', [
+      ['s2b4-smith', true],
+    ]);
+    await addAssignment(writerSmith, readRole, smithCollection);
+    await migrator.query('SELECT cc.recompute_access_scope($1::uuid[])', [
+      [writerSmith],
+    ]);
+    const writerSmithSession = await liveSession(
+      writerSmith,
+      'Action Writer Smith',
+    );
+    assert.equal(
+      writerSmithSession.identity.assetCoverage.find(
+        (one) => one.action === 'devices:read',
+      )?.coverage,
+      'scoped',
+    );
+
+    await check(
+      'S2B4 action M2 counts outside IDs for a command and a status change without a leak',
+      async () => {
+        for (const action of ['reboot', 'disable']) {
+          const family =
+            action === 'reboot'
+              ? COMMAND_PREVIEW_FAMILY
+              : STATUS_PREVIEW_FAMILY;
+          freshFor(writerSmith, ['s2b4-action-smith', 's2b4-action-jones']);
+          const outside = await actions.preview(
+            writerSmithSession,
+            current,
+            action,
+            key,
+          );
+          assert.equal(outside.selected, 2);
+          assert.equal(outside.eligible, 1);
+          assert.equal(outside.excluded, 1);
+          const stored = await previews.summary(outside.previewId);
+          assert.equal(stored?.selected, 2);
+          assert.equal(stored?.excluded, 1);
+          const page = await actions.targets(
+            writerSmithSession,
+            outside.previewId,
+            family,
+            undefined,
+            undefined,
+            100,
+          );
+          const text =
+            JSON.stringify(outside) +
+            JSON.stringify(stored) +
+            JSON.stringify(page) +
+            JSON.stringify(await targetFile(outside.previewId));
+          for (const forbidden of [
+            's2b4-action-jones',
+            'SN-s2b4-action-jones-secret',
+            '/Schools/Jones',
+            's2b4-action-deleted',
+          ])
+            assert.equal(
+              text.includes(forbidden),
+              false,
+              `${action}: ${forbidden}`,
+            );
+          freshFor(writerSmith, ['s2b4-action-smith', 's2b4-action-deleted']);
+          const deleted = await actions.preview(
+            writerSmithSession,
+            current,
+            action,
+            key,
+          );
+          assert.equal(deleted.selected, 2);
+          assert.equal(deleted.eligible, 1);
+          assert.equal(deleted.excluded, 1);
+          assert.deepEqual(
+            [
+              outside.selected,
+              outside.eligible,
+              outside.excluded,
+              outside.conflicts,
+            ],
+            [
+              deleted.selected,
+              deleted.eligible,
+              deleted.excluded,
+              deleted.conflicts,
+            ],
+          );
+          assert.equal(
+            JSON.stringify(deleted).includes('s2b4-action-deleted'),
+            false,
+          );
+        }
+      },
+    );
+
+    await check(
+      'S2B4 stored action preview reads answer 409 scope-changed for command and status',
+      async () => {
+        for (const action of ['reboot', 'disable']) {
+          const family =
+            action === 'reboot'
+              ? COMMAND_PREVIEW_FAMILY
+              : STATUS_PREVIEW_FAMILY;
+          freshFor(writerSmith, ['s2b4-action-smith']);
+          const preview = await actions.preview(
+            writerSmithSession,
+            current,
+            action,
+            key,
+          );
+          const bumped = (
+            await migrator.query(
+              'UPDATE cc.application_principals SET scope_revision=scope_revision+1 WHERE id=$1 RETURNING scope_revision',
+              [writerSmith],
+            )
+          ).rows[0].scope_revision;
+          try {
+            const moved = {
+              ...writerSmithSession,
+              identity: {
+                ...writerSmithSession.identity,
+                scopeRevision: bumped,
+              },
+            };
+            const authorize = async () => undefined;
+            for (const call of [
+              () =>
+                actions.previewById(
+                  moved,
+                  preview.previewId,
+                  family,
+                  authorize,
+                ),
+              () =>
+                actions.targets(
+                  moved,
+                  preview.previewId,
+                  family,
+                  undefined,
+                  undefined,
+                  100,
+                  authorize,
+                ),
+            ]) {
+              await assert.rejects(call(), (error) => {
+                assert.equal(error.getStatus(), 409);
+                assert.deepEqual(error.getResponse(), {
+                  reason: 'scope-changed',
+                });
+                assert.equal(
+                  JSON.stringify(error.getResponse()).includes(
+                    's2b4-action-smith',
+                  ),
+                  false,
+                );
+                return true;
+              });
+            }
+          } finally {
+            await migrator.query(
+              'UPDATE cc.application_principals SET scope_revision=$2 WHERE id=$1',
+              [writerSmith, writerSmithSession.identity.scopeRevision],
+            );
+          }
+        }
+      },
+    );
+
+    // The split scoped writer has no grant. Bulk sits on Smith; commands and status sit on Jones.
+    const splitWriter = await addScopedPrincipal('split-writer', []);
+    const readBulkRole = await addRole('S2B4 Read Bulk', [
+      'devices:read',
+      'devices:bulk-actions',
+    ]);
+    const commandRole = await addRole('S2B4 Command Role', [
+      'devices:commands',
+    ]);
+    const statusRole = await addRole('S2B4 Status Role', ['devices:status']);
+    const jonesCollection = await addCollection('S2B4 Jones', [
+      ['s2b4-jones', true],
+    ]);
+    await addAssignment(splitWriter, readBulkRole, smithCollection);
+    await addAssignment(splitWriter, commandRole, jonesCollection);
+    await addAssignment(splitWriter, statusRole, jonesCollection);
+    await migrator.query('SELECT cc.recompute_access_scope($1::uuid[])', [
+      [splitWriter],
+    ]);
+    const splitSession = await liveSession(splitWriter, 'Action Split Writer');
+    const doubledActions = new DeviceActions(
+      previewDouble(),
+      cache,
+      confirmations,
+      { previews, jobStart },
+    );
+
+    await check(
+      'S2B4 action write test needs bulk and the action scope for each row',
+      async () => {
+        for (const action of ['reboot', 'disable']) {
+          const family =
+            action === 'reboot'
+              ? COMMAND_PREVIEW_FAMILY
+              : STATUS_PREVIEW_FAMILY;
+          freshFor(splitWriter, ['s2b4-action-smith', 's2b4-action-jones']);
+          const preview = await doubledActions.preview(
+            splitSession,
+            current,
+            action,
+            key,
+          );
+          assert.equal(preview.selected, 2);
+          assert.equal(preview.eligible, 0);
+          assert.equal(preview.excluded, 2);
+          const page = await doubledActions.targets(
+            splitSession,
+            preview.previewId,
+            family,
+            undefined,
+            undefined,
+            100,
+          );
+          assert.deepEqual(
+            page.targets.map((target) => [
+              target.deviceId,
+              target.disposition,
+              target.exclusionReason,
+            ]),
+            [
+              ['s2b4-action-jones', 'excluded', 'outside-write-scope'],
+              ['s2b4-action-smith', 'excluded', 'outside-write-scope'],
+            ],
+          );
+        }
+      },
+    );
+
+    await check(
+      'S2B4 the closed gate refuses the scoped action writer without a double',
+      async () => {
+        freshFor(splitWriter, ['s2b4-action-smith']);
+        const before = await previewFolders();
+        const error = await (async () => {
+          try {
+            await actions.preview(splitSession, current, 'reboot', key);
+          } catch (caught) {
+            return caught;
+          }
+          assert.fail('expected the preview route to refuse');
+        })();
+        assert.equal(error.getStatus(), 403);
+        const opened = await directOpen(splitWriter, 'reboot');
+        assert.deepEqual(opened, { outcome: 'forbidden' });
+        assert.deepEqual(await previewFolders(), before);
       },
     );
   } finally {

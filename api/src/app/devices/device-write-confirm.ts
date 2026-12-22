@@ -158,6 +158,7 @@ function previewSummaryValues(
   return {
     createdBy: frozen.createdBy,
     permissionVersion: frozen.permissionVersion,
+    scopeRevision: frozen.scopeRevision,
     generation: frozen.generation,
     action: frozen.action,
     actionVersion: frozen.actionVersion,

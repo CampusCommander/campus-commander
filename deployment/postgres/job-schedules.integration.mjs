@@ -2772,6 +2772,7 @@ export async function qualifyJobSchedules({
             displayId: 'PV-000001',
             createdBy: actor,
             permissionVersion: 1,
+            scopeRevision: 1,
             customerId,
             generation,
             action: 'reboot',

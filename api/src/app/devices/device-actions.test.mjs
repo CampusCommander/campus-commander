@@ -5,6 +5,7 @@ import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ForbiddenException } from '@nestjs/common';
+import { ASSET_ACTIONS } from '@campus/application-contracts';
 import {
   COMMAND_PREVIEW_FAMILY,
   STATUS_PREVIEW_FAMILY,
@@ -35,6 +36,11 @@ const session = {
     permissionVersion: 1,
     grants: [],
     preferences: {},
+    assetCoverage: ASSET_ACTIONS.map((action) => ({
+      action,
+      coverage: 'all',
+    })),
+    scopeRevision: 1,
   },
   expiresAt: '2026-10-21T12:00:00.000Z',
   csrfToken: 'a'.repeat(64),
@@ -52,6 +58,13 @@ const current = {
   stale: false,
 };
 const stamp = new Date('2026-10-21T10:00:00.000Z');
+const gateRow = {
+  customer_id: customer,
+  generation: 1,
+  coverage: 'all',
+  scope_revision: 1,
+  covers_domain: true,
+};
 const device = (id, status, extra = {}) => ({
   device_id: id,
   serial_number: `SN-${id}`,
@@ -76,6 +89,7 @@ const previewSummary = (extra = {}) => ({
   permissionVersion: 1,
   customerId: customer,
   generation: 1,
+  scopeRevision: 1,
   action: 'reenable',
   actionVersion: 1,
   deprovisionReason: null,
@@ -165,8 +179,12 @@ const receipt = (overrides = {}) => ({
   updateCount: 1,
   ...overrides,
 });
-const actionsWith = (database, previews = previewStore().previews) =>
-  new DeviceActions(database, cacheOf(), unusedConfirmations, {
+const actionsWith = (
+  database,
+  previews = previewStore().previews,
+  cache = cacheOf(),
+) =>
+  new DeviceActions(database, cache, unusedConfirmations, {
     previews,
     jobStart: jobStartStub,
   });
@@ -440,6 +458,7 @@ test('a Re-enable preview of ACTIVE devices freezes zero eligible and excludes t
   const { store, previews } = previewStore();
   const actions = actionsWith(
     databaseOf(async (text, values) => {
+      if (text.includes('cc.entity_read_scope')) return { rows: [gateRow] };
       calls.push({ text, values });
       if (text.includes('FROM cc.device_sync_state'))
         return { rows: [device('d1', 'ACTIVE')] };
@@ -493,6 +512,7 @@ test('a Deprovision preview freezes its reason and its digest in the summary fil
   const reason = 'DEPROVISION_REASON_SAME_MODEL_REPLACEMENT';
   const actions = actionsWith(
     databaseOf(async (text, values) => {
+      if (text.includes('cc.entity_read_scope')) return { rows: [gateRow] };
       calls.push({ text, values });
       if (text.includes('FROM cc.device_sync_state'))
         return { rows: [device('d1', 'ACTIVE'), device('d2', 'DISABLED')] };
@@ -551,7 +571,11 @@ test('a confirmation delegates to the write confirmer with the trimmed phrase', 
     deprovisionReason: 'DEPROVISION_REASON_RETIRING_DEVICE',
   });
   const actions = new DeviceActions(
-    databaseOf(async () => ({ rows: [] })),
+    databaseOf(async (text) =>
+      text.includes('cc.entity_read_scope')
+        ? { rows: [gateRow] }
+        : { rows: [] },
+    ),
     cacheOf(),
     confirmations,
     { previews, jobStart: jobStartStub },
@@ -584,7 +608,11 @@ test('a confirmation of another route family answers 404 before the confirmer', 
   let confirmed = 0;
   const { previews } = await seededPreview({ action: 'reboot' });
   const actions = new DeviceActions(
-    databaseOf(async () => ({ rows: [] })),
+    databaseOf(async (text) =>
+      text.includes('cc.entity_read_scope')
+        ? { rows: [gateRow] }
+        : { rows: [] },
+    ),
     cacheOf(),
     {
       confirm: async () => {
@@ -614,7 +642,11 @@ test('a confirmation of another route family answers 404 before the confirmer', 
 test('a status route does not read a command preview', async () => {
   const { previews } = await seededPreview({ action: 'reboot' });
   const actions = actionsWith(
-    databaseOf(async () => ({ rows: [] })),
+    databaseOf(async (text) =>
+      text.includes('cc.entity_read_scope')
+        ? { rows: [gateRow] }
+        : { rows: [] },
+    ),
     previews,
   );
   await assert.rejects(
@@ -630,7 +662,11 @@ test('a status route does not read a command preview', async () => {
 test('a command route does not read a status preview', async () => {
   const { previews } = await seededPreview({ action: 'disable' });
   const actions = actionsWith(
-    databaseOf(async () => ({ rows: [] })),
+    databaseOf(async (text) =>
+      text.includes('cc.entity_read_scope')
+        ? { rows: [gateRow] }
+        : { rows: [] },
+    ),
     previews,
   );
   await assert.rejects(
@@ -648,6 +684,7 @@ test('a forbidden action preview open answers 403 and writes no file', async () 
   const { store, previews } = previewStore();
   const actions = actionsWith(
     databaseOf(async (text, values) => {
+      if (text.includes('cc.entity_read_scope')) return { rows: [gateRow] };
       calls.push({ text, values });
       if (text.includes('FROM cc.device_sync_state'))
         return { rows: [device('d1', 'ACTIVE')] };
@@ -677,7 +714,8 @@ test('an empty selection answers 422 nothing-selected before any query', async (
   const actions = new DeviceActions(
     {
       connection: {
-        query: async () => {
+        query: async (text) => {
+          if (text.includes('cc.entity_read_scope')) return { rows: [gateRow] };
           queried = true;
           return { rows: [] };
         },
@@ -773,7 +811,11 @@ test('a preview read checks the permission of the stored action', async () => {
     deprovisionReason: reason,
   });
   const actions = actionsWith(
-    databaseOf(async () => ({ rows: [] })),
+    databaseOf(async (text) =>
+      text.includes('cc.entity_read_scope')
+        ? { rows: [gateRow] }
+        : { rows: [] },
+    ),
     previews,
   );
   const preview = await actions.previewById(
@@ -791,7 +833,11 @@ test("another person's preview answers 404 before the action check", async () =>
   const calls = [];
   const { previews } = await seededPreview({ createdBy: otherActor });
   const actions = actionsWith(
-    databaseOf(async () => ({ rows: [] })),
+    databaseOf(async (text) =>
+      text.includes('cc.entity_read_scope')
+        ? { rows: [gateRow] }
+        : { rows: [] },
+    ),
     previews,
   );
   await assert.rejects(
@@ -816,7 +862,11 @@ test('a stored action that the person may not use answers 403', async () => {
     deprovisionReason: 'DEPROVISION_REASON_RETIRING_DEVICE',
   });
   const actions = actionsWith(
-    databaseOf(async () => ({ rows: [] })),
+    databaseOf(async (text) =>
+      text.includes('cc.entity_read_scope')
+        ? { rows: [gateRow] }
+        : { rows: [] },
+    ),
     previews,
   );
   await assert.rejects(
@@ -906,6 +956,7 @@ test('Ruling 6: a stale status-excluded Re-enable target refreshes once after th
   const { store, previews } = previewStore();
   const actions = new DeviceActions(
     databaseOf(async (text, values) => {
+      if (text.includes('cc.entity_read_scope')) return { rows: [gateRow] };
       calls.push({ text, values });
       if (text.includes('FROM cc.device_sync_state'))
         return {
@@ -995,6 +1046,7 @@ test('Ruling 6: a stale action preview refreshes exactly its stale non-removed t
   const { previews } = previewStore();
   const actions = new DeviceActions(
     databaseOf(async (text) => {
+      if (text.includes('cc.entity_read_scope')) return { rows: [gateRow] };
       if (text.includes('FROM cc.device_sync_state'))
         return {
           rows: [
@@ -1057,6 +1109,7 @@ test('a fresh action preview starts no refresh and answers a null refreshJobId',
   const { previews } = previewStore();
   const actions = new DeviceActions(
     databaseOf(async (text) => {
+      if (text.includes('cc.entity_read_scope')) return { rows: [gateRow] };
       if (text.includes('FROM cc.device_sync_state'))
         return {
           rows: [device('d1', 'ACTIVE', { status_observed_at: freshAt })],
@@ -1096,6 +1149,7 @@ test('a failed refresh start answers the stale action preview with a null refres
   const { store, previews } = previewStore();
   const actions = new DeviceActions(
     databaseOf(async (text) => {
+      if (text.includes('cc.entity_read_scope')) return { rows: [gateRow] };
       if (text.includes('FROM cc.device_sync_state'))
         return {
           rows: [
@@ -1135,7 +1189,8 @@ test('an expired action preview answers 410 with expiresAt', async () => {
   const expiredAt = '2020-01-01T00:00:00.000Z';
   const { previews } = await seededPreview({ expiresAt: expiredAt });
   const actions = actionsWith(
-    databaseOf(async () => {
+    databaseOf(async (text) => {
+      if (text.includes('cc.entity_read_scope')) return { rows: [gateRow] };
       throw new Error('An expired preview reads no database row.');
     }),
     previews,
@@ -1171,6 +1226,7 @@ test('a status preview of 1,000 targets at the 4,096-character path bound writes
     let answerRows = rows;
     const actions = actionsWith(
       databaseOf(async (text) => {
+        if (text.includes('cc.entity_read_scope')) return { rows: [gateRow] };
         if (text.includes('cc.open_device_preview'))
           return { rows: [{ result: opened() }] };
         return { rows: answerRows };
@@ -1234,6 +1290,7 @@ test('a command preview of 1,000 targets at the 4,096-character path bound write
     let answerRows = rows;
     const actions = actionsWith(
       databaseOf(async (text) => {
+        if (text.includes('cc.entity_read_scope')) return { rows: [gateRow] };
         if (text.includes('cc.open_device_preview'))
           return { rows: [{ result: opened() }] };
         return { rows: answerRows };
@@ -1289,7 +1346,11 @@ test('a Reboot confirmation forwards its schedule to the write confirmer', async
   };
   const { previews } = await seededPreview({ action: 'reboot' });
   const actions = new DeviceActions(
-    databaseOf(async () => ({ rows: [] })),
+    databaseOf(async (text) =>
+      text.includes('cc.entity_read_scope')
+        ? { rows: [gateRow] }
+        : { rows: [] },
+    ),
     cacheOf(),
     {
       async confirm(request) {
@@ -1336,7 +1397,11 @@ test('a status schedule and a non-Reboot command schedule refuse 409 before the 
     let confirmed = 0;
     const { previews } = await seededPreview({ action });
     const actions = new DeviceActions(
-      databaseOf(async () => ({ rows: [] })),
+      databaseOf(async (text) =>
+        text.includes('cc.entity_read_scope')
+          ? { rows: [gateRow] }
+          : { rows: [] },
+      ),
       cacheOf(),
       {
         async confirm() {
@@ -1381,7 +1446,11 @@ test('a null schedule refuses 400 before the confirmer', async () => {
   let confirmed = 0;
   const { previews } = await seededPreview({ action: 'reboot' });
   const actions = new DeviceActions(
-    databaseOf(async () => ({ rows: [] })),
+    databaseOf(async (text) =>
+      text.includes('cc.entity_read_scope')
+        ? { rows: [gateRow] }
+        : { rows: [] },
+    ),
     cacheOf(),
     {
       async confirm() {
@@ -1406,4 +1475,199 @@ test('a null schedule refuses 400 before the confirmer', async () => {
     },
   );
   assert.equal(confirmed, 0);
+});
+
+test('outside-write-scope wins over removed, invalid, and status reasons in actionTargets', () => {
+  const targets = actionTargets(
+    [
+      device('bad id!', 'ACTIVE', {
+        outside_write_scope: true,
+        removed_at: new Date(),
+      }),
+      device('d2', 'DEPROVISIONED', {
+        outside_write_scope: true,
+      }),
+    ],
+    'reenable',
+  );
+  for (const target of targets) {
+    assert.equal(target.disposition, 'excluded');
+    assert.equal(target.exclusionReason, 'outside-write-scope');
+  }
+});
+
+test('an action preview counts outside selected IDs and uses the bulk and action scope tests', async () => {
+  const calls = [];
+  const { store, previews } = previewStore();
+  const cache = cacheOf(async () =>
+    JSON.stringify({
+      terms: [],
+      groups: [],
+      additions: ['d1', 'd2', 'd3-outside'],
+      exceptions: [],
+      changedAt: new Date().toISOString(),
+    }),
+  );
+  const actions = actionsWith(
+    databaseOf(async (text, values) => {
+      if (text.includes('cc.entity_read_scope'))
+        return {
+          rows: [
+            {
+              ...gateRow,
+              coverage: 'scoped',
+              scope_revision: 3,
+              covers_domain: false,
+            },
+          ],
+        };
+      calls.push({ text, values });
+      if (text.includes('FROM cc.device_sync_state'))
+        return {
+          rows: [
+            device('d1', 'ACTIVE', { outside_write_scope: false }),
+            device('d2', 'ACTIVE', { outside_write_scope: true }),
+          ],
+        };
+      if (text.includes('cc.open_device_preview'))
+        return { rows: [{ result: opened() }] };
+      return { rows: [] };
+    }),
+    previews,
+    cache,
+  );
+  const scoped = {
+    ...session,
+    identity: {
+      ...session.identity,
+      scopeRevision: 3,
+      assetCoverage: [
+        { action: 'devices:read', coverage: 'scoped' },
+        { action: 'devices:bulk-actions', coverage: 'scoped' },
+        { action: 'devices:commands', coverage: 'scoped' },
+        { action: 'devices:status', coverage: 'scoped' },
+      ],
+    },
+  };
+  const preview = await actions.preview(scoped, current, 'reboot', key);
+  assert.equal(preview.selected, 3);
+  assert.equal(preview.eligible, 1);
+  assert.equal(preview.excluded, 2);
+  const summary = store.summaries.get(preview.previewId);
+  assert.equal(summary.selected, 3);
+  assert.equal(summary.excluded, 2);
+  assert.equal(summary.scopeRevision, 3);
+  assert.equal(JSON.stringify(summary).includes('d3-outside'), false);
+  assert.equal(
+    JSON.stringify([...store.targets.values()]).includes('d3-outside'),
+    false,
+  );
+  const selection = calls.find((call) =>
+    call.text.includes('FROM cc.device_sync_state'),
+  );
+  assert.match(selection.text, /cc\.access_scope_paths/);
+  assert.ok(selection.values.includes('devices:read'));
+  assert.ok(selection.values.includes('devices:bulk-actions'));
+  assert.ok(selection.values.includes('devices:commands'));
+  const targets = store.targets.get(`${preview.previewId}/0`);
+  assert.equal(
+    targets.find((target) => target.deviceId === 'd2').exclusionReason,
+    'outside-write-scope',
+  );
+});
+
+test('stored action preview reads answer 409 scope-changed after the scope revision moves', async () => {
+  const { previews } = await seededPreview({ scopeRevision: 2 });
+  const actions = actionsWith(
+    databaseOf(async () => ({ rows: [] })),
+    previews,
+  );
+  const moved = {
+    ...session,
+    identity: { ...session.identity, scopeRevision: 3 },
+  };
+  const authorize = async () => undefined;
+  for (const call of [
+    () =>
+      actions.previewById(moved, previewId, STATUS_PREVIEW_FAMILY, authorize),
+    () =>
+      actions.targets(
+        moved,
+        previewId,
+        STATUS_PREVIEW_FAMILY,
+        undefined,
+        undefined,
+        100,
+        authorize,
+      ),
+  ]) {
+    await assert.rejects(call(), (error) => {
+      assert.equal(error.getStatus(), 409);
+      assert.deepEqual(error.getResponse(), { reason: 'scope-changed' });
+      return true;
+    });
+  }
+});
+
+test('a preview whose action coverage is missing fails every write test', async () => {
+  for (const missing of ['devices:bulk-actions', 'devices:status']) {
+    const calls = [];
+    const { store, previews } = previewStore();
+    const cache = cacheOf(async () =>
+      JSON.stringify({
+        terms: [],
+        groups: [],
+        additions: ['d1'],
+        exceptions: [],
+        changedAt: new Date().toISOString(),
+      }),
+    );
+    const actions = actionsWith(
+      databaseOf(async (text, values) => {
+        if (text.includes('cc.entity_read_scope'))
+          return {
+            rows: [
+              {
+                ...gateRow,
+                coverage: 'scoped',
+                scope_revision: 3,
+                covers_domain: false,
+              },
+            ],
+          };
+        calls.push({ text, values });
+        if (text.includes('FROM cc.device_sync_state'))
+          return {
+            rows: [device('d1', 'ACTIVE', { outside_write_scope: true })],
+          };
+        if (text.includes('cc.open_device_preview'))
+          return { rows: [{ result: opened() }] };
+        return { rows: [] };
+      }),
+      previews,
+      cache,
+    );
+    const incomplete = {
+      ...session,
+      identity: {
+        ...session.identity,
+        scopeRevision: 3,
+        assetCoverage: [
+          { action: 'devices:read', coverage: 'scoped' },
+          { action: 'devices:bulk-actions', coverage: 'scoped' },
+          { action: 'devices:status', coverage: 'scoped' },
+        ].filter((entry) => entry.action !== missing),
+      },
+    };
+    const preview = await actions.preview(incomplete, current, 'disable', key);
+    assert.equal(preview.selected, 1);
+    assert.equal(preview.eligible, 0);
+    assert.equal(preview.excluded, 1);
+    const selection = calls.find((call) =>
+      call.text.includes('FROM cc.device_sync_state'),
+    );
+    assert.ok(selection.text.includes('NOT (FALSE) AS outside_write_scope'));
+    const targets = store.targets.get(`${preview.previewId}/0`);
+    assert.equal(targets[0].exclusionReason, 'outside-write-scope');
+  }
 });

@@ -632,6 +632,7 @@ export async function qualifyDevicePreviewCleanup({
           const preview = {
             createdBy: principal,
             permissionVersion: 1,
+            scopeRevision: 1,
             generation: 1,
             action: item.action,
             actionVersion: item.actionVersion,

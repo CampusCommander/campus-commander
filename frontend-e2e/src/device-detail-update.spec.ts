@@ -224,6 +224,7 @@ class SingleDeviceSimulator {
         approvedValue:
           field.disposition === 'excluded' ? null : field.requestedValue,
         duplicateSerialNumber: null,
+        duplicateOutsideAccess: false,
         disposition: field.disposition,
         exclusionReason: target.exclusionReason,
       })),

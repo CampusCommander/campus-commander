@@ -25,6 +25,17 @@ export type ReadScope = { readonly coverage: 'all' } | ScopedReadScope;
 
 export const FULL_ACCESS: ReadScope = Object.freeze({ coverage: 'all' });
 
+/** The session values of one write test (S2 design 3.2 item 3): the principal and the entries. */
+export interface ScopeSession {
+  readonly principalId: string;
+  readonly revision: number;
+  /** The coverage of every action of the session identity. */
+  readonly assetCoverage: readonly {
+    readonly action: Action;
+    readonly coverage: 'all' | 'scoped';
+  }[];
+}
+
 /** Every statement builder calls this first, so a forgotten scope fails closed. */
 export function requireScope(scope: ReadScope): ReadScope {
   if (typeof scope !== 'object' || scope === null)
@@ -64,6 +75,45 @@ export function scopeClause(
   values.push(descriptor.readAction);
   const action = `$${values.length}`;
   return `EXISTS(SELECT 1 FROM cc.access_scope_paths s WHERE s.principal_id=${principal} AND s.action=${action} AND s.org_unit_path=${descriptor.scopeColumn})`;
+}
+
+/**
+ * The SQL boolean test of one row path against the coverage of one required action (S2 design
+ * 3.2 item 3). Coverage `all` answers TRUE, a missing entry answers FALSE, and coverage `scoped`
+ * answers the clause of `scopeClause` for that action. No path test exists outside this clause.
+ */
+export function coverageTestClause(
+  descriptor: { readonly scopeColumn?: string },
+  session: ScopeSession,
+  action: Action,
+  values: unknown[],
+): string {
+  if (typeof session !== 'object' || session === null)
+    throw new TypeError('A scope session is required.');
+  if (
+    typeof session.principalId !== 'string' ||
+    session.principalId.length === 0
+  )
+    throw new TypeError('A scoped test needs a principal.');
+  if (!Number.isInteger(session.revision) || session.revision < 1)
+    throw new TypeError('A scoped test needs a revision.');
+  const entry = session.assetCoverage.find((item) => item.action === action);
+  if (!entry) return 'FALSE';
+  if (entry.coverage === 'all') return 'TRUE';
+  if (entry.coverage !== 'scoped')
+    throw new TypeError('The coverage is unknown.');
+  const clause = scopeClause(
+    { scopeColumn: descriptor.scopeColumn, readAction: action },
+    {
+      coverage: 'scoped',
+      principalId: session.principalId,
+      actions: [action],
+      revision: session.revision,
+      coversDomain: false,
+    },
+    values,
+  );
+  return clause as string;
 }
 
 /**

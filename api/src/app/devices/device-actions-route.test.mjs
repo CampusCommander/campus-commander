@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 import esbuild from 'esbuild';
+import { ASSET_ACTIONS } from '@campus/application-contracts';
 
 /**
  * Node's type stripping does not transform the Nest decorators of the API sources. Compile the
@@ -57,12 +58,24 @@ const session = {
     permissionVersion: 1,
     grants: [],
     preferences: {},
+    assetCoverage: ASSET_ACTIONS.map((action) => ({
+      action,
+      coverage: 'all',
+    })),
+    scopeRevision: 1,
   },
   expiresAt: '2026-10-23T12:00:00.000Z',
   csrfToken: 'a'.repeat(64),
 };
 const connected = { customerId: 'C0123456', generation: 1 };
 const previewId = '33333333-3333-4333-8333-333333333333';
+const gateRow = {
+  customer_id: connected.customerId,
+  generation: 1,
+  coverage: 'all',
+  scope_revision: 1,
+  covers_domain: true,
+};
 const digest = 'a'.repeat(64);
 const otherActor = '22222222-2222-4222-8222-222222222222';
 const RETIRING = 'DEPROVISION_REASON_RETIRING_DEVICE';
@@ -74,6 +87,7 @@ const previewSummary = (extra = {}) => ({
   permissionVersion: 1,
   customerId: connected.customerId,
   generation: 1,
+  scopeRevision: 1,
   action: 'reboot',
   actionVersion: 1,
   deprovisionReason: null,
@@ -176,7 +190,12 @@ before(async () => {
   };
   respond = async () => ({ rows: [] });
   const database = {
-    connection: { query: (text, values) => respond(text, values) },
+    connection: {
+      query: (text, values) =>
+        text.includes('cc.entity_read_scope')
+          ? Promise.resolve({ rows: [gateRow] })
+          : respond(text, values),
+    },
     transaction: async (run) => run({ query: async () => ({ rows: [] }) }),
   };
   const actions = new DeviceActions(

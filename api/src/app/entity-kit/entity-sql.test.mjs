@@ -17,6 +17,7 @@ import {
   entityPageSql,
   entityRefreshingSql,
   entityRowsByIdSql,
+  entityScopeTestSql,
   entitySelectionCountSql,
   entitySelectionIdsSql,
   entitySelectionOrderedIdsSql,
@@ -462,4 +463,96 @@ test('selectionClause refuses groups on an entity without grouping', () => {
     '(i.item_id=ANY($1::text[]))',
   );
   assert.equal(emptySelection.terms.length, 1);
+});
+
+test('entityScopeTestSql joins one scope clause per scoped action and skips all coverage', () => {
+  const scopeSession = {
+    principalId: '11111111-1111-4111-8111-111111111111',
+    revision: 4,
+    assetCoverage: [
+      { action: 'devices:read', coverage: 'scoped' },
+      { action: 'devices:write', coverage: 'all' },
+    ],
+  };
+  const values = ['C0123456'];
+  const onlyAll = entityScopeTestSql(
+    scopedEntity,
+    scopeSession,
+    ['devices:write'],
+    values,
+  );
+  assert.equal(onlyAll, 'TRUE');
+  assert.deepEqual(values, ['C0123456']);
+  const mixed = entityScopeTestSql(
+    scopedEntity,
+    scopeSession,
+    ['devices:write', 'devices:read', 'devices:read'],
+    values,
+  );
+  assert.match(mixed, /s\.principal_id=\$2/);
+  assert.match(mixed, /s\.action=\$3/);
+  assert.equal(values.length, 3);
+  assert.deepEqual(values.slice(1), [scopeSession.principalId, 'devices:read']);
+  assert.equal(mixed.includes('devices:write'), false);
+});
+
+test('entityScopeTestSql fails closed on a missing coverage or empty action list', () => {
+  const scopeSession = {
+    principalId: '11111111-1111-4111-8111-111111111111',
+    revision: 4,
+    assetCoverage: [
+      { action: 'devices:read', coverage: 'scoped' },
+      { action: 'devices:bulk-actions', coverage: 'all' },
+    ],
+  };
+  const values = ['C0123456'];
+  assert.equal(
+    entityScopeTestSql(
+      scopedEntity,
+      scopeSession,
+      ['devices:bulk-actions', 'devices:write'],
+      values,
+    ),
+    'FALSE',
+  );
+  assert.deepEqual(values, ['C0123456'], 'A missing entry pushes no value.');
+  assert.throws(
+    () => entityScopeTestSql(scopedEntity, scopeSession, [], values),
+    TypeError,
+  );
+});
+
+test('entitySelectionIdsSql appends the extra select after the limit parameter', () => {
+  const scopeSession = {
+    principalId: '11111111-1111-4111-8111-111111111111',
+    revision: 4,
+    assetCoverage: [{ action: 'devices:write', coverage: 'scoped' }],
+  };
+  const ids = entitySelectionIdsSql(
+    scopedEntity,
+    FULL_ACCESS,
+    'C1',
+    { terms: [], additions: ['i9'], exceptions: [] },
+    5,
+    (values) => {
+      const test = entityScopeTestSql(
+        scopedEntity,
+        scopeSession,
+        ['devices:write'],
+        values,
+      );
+      return `NOT (${test}) AS outside_write_scope`;
+    },
+  );
+  assert.equal(
+    ids.text,
+    'SELECT i.item_id,NOT (EXISTS(SELECT 1 FROM cc.access_scope_paths s WHERE s.principal_id=$4 AND s.action=$5 AND s.org_unit_path=i.org_unit_path)) AS outside_write_scope FROM cc.test_items i WHERE i.customer_id=$1 AND (i.item_id=ANY($2::text[])) ORDER BY i.item_id LIMIT $3',
+  );
+  assert.deepEqual(ids.values, [
+    'C1',
+    ['i9'],
+    5,
+    scopeSession.principalId,
+    'devices:write',
+  ]);
 });

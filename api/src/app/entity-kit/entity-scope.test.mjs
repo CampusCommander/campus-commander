@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   FULL_ACCESS,
+  coverageTestClause,
   requireScope,
   scopeClause,
   scopeCoversDomain,
@@ -165,5 +166,90 @@ test('the scoped domain answer follows the member and fails closed', () => {
   assert.equal(
     scopeCoversDomain({ ...scoped, coversDomain: undefined }),
     false,
+  );
+});
+
+const scopeSession = {
+  principalId: '11111111-1111-4111-8111-111111111111',
+  revision: 4,
+  assetCoverage: [
+    { action: 'devices:read', coverage: 'scoped' },
+    { action: 'devices:write', coverage: 'all' },
+  ],
+};
+
+test('coverageTestClause passes all coverage and fails a missing action', () => {
+  const values = ['C0123456'];
+  assert.equal(
+    coverageTestClause(
+      { scopeColumn: 'd.org_unit_path' },
+      scopeSession,
+      'devices:write',
+      values,
+    ),
+    'TRUE',
+  );
+  assert.deepEqual(values, ['C0123456']);
+  assert.equal(
+    coverageTestClause(
+      { scopeColumn: 'd.org_unit_path' },
+      scopeSession,
+      'devices:bulk-actions',
+      values,
+    ),
+    'FALSE',
+  );
+  assert.deepEqual(values, ['C0123456']);
+  assert.equal(
+    coverageTestClause(
+      { scopeColumn: 'd.org_unit_path' },
+      { ...scopeSession, assetCoverage: [] },
+      'devices:read',
+      values,
+    ),
+    'FALSE',
+  );
+});
+
+test('coverageTestClause scopes through scopeClause and refuses invalid input', () => {
+  const values = ['C0123456'];
+  const clause = coverageTestClause(
+    { scopeColumn: 'd.org_unit_path' },
+    scopeSession,
+    'devices:read',
+    values,
+  );
+  assert.deepEqual(values, [
+    'C0123456',
+    scopeSession.principalId,
+    'devices:read',
+  ]);
+  assert.ok(clause.includes('s.org_unit_path=d.org_unit_path'));
+  assert.throws(
+    () =>
+      coverageTestClause(
+        { scopeColumn: 'd.org_unit_path' },
+        {
+          ...scopeSession,
+          assetCoverage: [{ action: 'devices:read', coverage: 'weird' }],
+        },
+        'devices:read',
+        [],
+      ),
+    TypeError,
+  );
+  assert.throws(
+    () =>
+      coverageTestClause(
+        { scopeColumn: 'd.org_unit_path' },
+        { ...scopeSession, revision: 0 },
+        'devices:read',
+        [],
+      ),
+    TypeError,
+  );
+  assert.throws(
+    () => coverageTestClause({}, scopeSession, 'devices:read', []),
+    TypeError,
   );
 });

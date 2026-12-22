@@ -102,6 +102,7 @@ function updateSummary(targets, extra = {}) {
     deprovisionReason: null,
     changes: [{ field: 'annotatedLocation', mode: 'replace', value: 'Room' }],
     targets,
+    outsideAccessCount: 0,
     digest,
     displayId: 'PV-001',
     preparedAt: '2026-12-12T09:55:00.000Z',
@@ -110,6 +111,7 @@ function updateSummary(targets, extra = {}) {
     permissionVersion: 1,
     customerId: customer,
     generation: 1,
+    scopeRevision: 1,
     refreshJobId: null,
     ...extra,
   });
@@ -122,6 +124,7 @@ function actionSummary(targets, action = 'reenable') {
     deprovisionReason: null,
     changes: null,
     targets,
+    outsideAccessCount: 0,
     digest,
     displayId: 'PV-001',
     preparedAt: '2026-12-12T09:55:00.000Z',
@@ -130,6 +133,7 @@ function actionSummary(targets, action = 'reenable') {
     permissionVersion: 1,
     customerId: customer,
     generation: 1,
+    scopeRevision: 1,
     refreshJobId: null,
   });
 }

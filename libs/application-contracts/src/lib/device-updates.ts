@@ -130,11 +130,26 @@ export const deviceUpdateTargetSchema = z.strictObject({
   approvedValue: z.string().max(4096).nullable(),
   /** The serial number of another device that holds the requested Asset tag. */
   duplicateSerialNumber: serialNumber.nullable(),
+  /** True when every holder of the requested Asset tag lies outside the read scope. */
+  duplicateOutsideAccess: z.boolean(),
   disposition: z.enum(['eligible', 'unchanged', 'excluded', 'conflict']),
   /** Present for an excluded target only: for example `removed`. */
   exclusionReason: z.string().min(1).max(64).nullable(),
 });
 export type DeviceUpdateTarget = z.infer<typeof deviceUpdateTargetSchema>;
+
+/**
+ * The 400 answer of a selection or edit preview whose Organization unit destination lies outside
+ * the Device Write scope (S2 design 3.3 item 7). It carries the first refused destination that
+ * the request sent and no other path.
+ */
+export const deviceUpdateDestinationRefusalSchema = z.strictObject({
+  reason: z.literal('destination-outside-scope'),
+  orgUnitPath: z.string().min(1).max(4096).startsWith('/'),
+});
+export type DeviceUpdateDestinationRefusal = z.infer<
+  typeof deviceUpdateDestinationRefusalSchema
+>;
 
 /** One targets page. The route caps a page at 1,000 rows. */
 export const deviceUpdateTargetsSchema = z
