@@ -13,6 +13,7 @@ import type {
   UserSyncState,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
+import { AccessMeStore } from '../access-scope/access-me.store';
 import { UsersPage } from './users';
 import { UsersStore } from './users.store';
 import { UserGrid } from './user-grid';
@@ -102,6 +103,10 @@ function setup(options: {
   offline?: boolean;
   freshness?: { stale: number; refreshing: boolean } | null;
   actions?: string[];
+  /** The coverage list of the asset actions. The default follows `actions`. */
+  coverage?: string[];
+  /** The grant list that `auth.can` answers. The default follows `actions`. */
+  grants?: string[];
   selectedCount?: number;
   categories?: UserAttributeCategory[] | null;
   request?: ReturnType<typeof vi.fn>;
@@ -114,15 +119,26 @@ function setup(options: {
   const sync = signal(options.sync);
   const predicates = signal<UserPredicate[]>(options.predicates ?? []);
   const emptyFilter = signal(options.emptyFilter ?? false);
-  const actions = new Set(options.actions ?? ['users:read']);
+  const grants = new Set(options.grants ?? options.actions ?? ['users:read']);
+  const coverage = new Set(options.coverage ?? options.actions ?? ['users:read']);
+  const assetCoverage = [...coverage].map((action) => ({
+    action,
+    coverage: 'scoped' as const,
+  }));
   /** The signed-in person. A spec may change it to model a sign-in. */
   const authSession = signal<{
-    identity: { id: string; permissionVersion: number };
-  } | null>(
-    options.principal
-      ? { identity: { id: options.principal, permissionVersion: 1 } }
-      : null,
-  );
+    identity: {
+      id: string;
+      permissionVersion: number;
+      assetCoverage: { action: string; coverage: 'scoped' }[];
+    };
+  } | null>({
+    identity: {
+      id: options.principal ?? 'local-test-principal',
+      permissionVersion: 1,
+      assetCoverage,
+    },
+  });
   const store = {
     session: authSession,
     sync,
@@ -212,11 +228,15 @@ function setup(options: {
       { provide: UsersStore, useValue: store },
       { provide: UserGrid, useClass: GridStub },
       {
+        provide: AccessMeStore,
+        useValue: { ensure: vi.fn(), names: signal<string[]>([]) },
+      },
+      {
         provide: AuthStore,
         useValue: {
           session: authSession,
           metadata: signal({ phase: 3 }),
-          can: (action: string) => actions.has(action),
+          can: (action: string) => grants.has(action),
           request: options.request ?? vi.fn(),
           interrupted: () => false,
         },
@@ -667,6 +687,38 @@ describe('the Users page', () => {
     expect(button(fixture, 'Bulk Actions')).toBeUndefined();
     expect(text(fixture)).not.toContain('Set attributes');
   });
+
+  it('shows Bulk Actions with coverage of users:write and users:bulk-actions and no grant (S2-F2)', () => {
+    setup({
+      sync: ready(),
+      page: { matching: 25, total: 25, observedAt: null },
+      grants: ['connection:diagnose'],
+      coverage: ['users:write', 'users:bulk-actions'],
+      selectedCount: 25,
+    });
+    const fixture = render();
+    const bulk = button(fixture, 'Bulk Actions') as HTMLButtonElement;
+    expect(bulk).toBeTruthy();
+    expect(bulk.disabled).toBe(false);
+  });
+
+  it.each(['users:write', 'users:bulk-actions'] as const)(
+    'hides Bulk Actions without coverage of %s with both grants (S2-F2)',
+    (missing) => {
+      setup({
+        sync: ready(),
+        page: { matching: 25, total: 25, observedAt: null },
+        grants: ['users:write', 'users:bulk-actions'],
+        coverage: ['users:write', 'users:bulk-actions'].filter(
+          (action) => action !== missing,
+        ),
+        selectedCount: 25,
+      });
+      const fixture = render();
+      expect(button(fixture, 'Bulk Actions')).toBeUndefined();
+      expect(text(fixture)).not.toContain('Set attributes');
+    },
+  );
 });
 
 const previewId = '11111111-1111-4111-8111-111111111111';
@@ -906,6 +958,53 @@ describe('the in-grid attribute draft (design K26)', () => {
     const save = button(fixture, 'Save changes') as HTMLButtonElement;
     expect(save.disabled).toBe(true);
     expect(store).toBeDefined();
+  });
+
+  it('enables cell editing with coverage of users:write and no grant (S2-F2)', () => {
+    setup({
+      sync: ready(),
+      grants: ['connection:diagnose'],
+      coverage: ['users:write'],
+      page: { matching: 20, total: 20, observedAt: null },
+    });
+    const fixture = render();
+    const page = fixture.componentInstance as unknown as {
+      editable: () => boolean;
+    };
+    expect(page.editable()).toBe(true);
+  });
+
+  it('keeps cell editing read-only without coverage of users:write with its grant, and when offline (S2-F2)', () => {
+    setup({
+      sync: ready(),
+      grants: ['users:write'],
+      coverage: [],
+      page: { matching: 20, total: 20, observedAt: null },
+    });
+    const offline = render();
+    expect(
+      (
+        offline.componentInstance as unknown as {
+          editable: () => boolean;
+        }
+      ).editable(),
+    ).toBe(false);
+    TestBed.resetTestingModule();
+    setup({
+      sync: ready(),
+      grants: ['connection:diagnose'],
+      coverage: ['users:write'],
+      offline: true,
+      page: { matching: 20, total: 20, observedAt: null },
+    });
+    const fixture = render();
+    expect(
+      (
+        fixture.componentInstance as unknown as {
+          editable: () => boolean;
+        }
+      ).editable(),
+    ).toBe(false);
   });
 
   it('saves one pending change in one step', async () => {
@@ -1165,7 +1264,7 @@ describe('the in-grid attribute draft (design K26)', () => {
     );
     // The page navigates away before the answer arrives, and another person signs in.
     fixture.destroy();
-    session.set({ identity: { id: second, permissionVersion: 1 } });
+    session.set({ identity: { id: second, permissionVersion: 1, assetCoverage: [] } });
     const confirmations = TestBed.inject(UserAttributeConfirmationStore);
     confirmations.restore();
     return { release, confirmations, scope };

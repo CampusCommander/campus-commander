@@ -18,6 +18,7 @@ import { FleetStatusStore } from '../fleet-status/fleet-status.store';
 import { DeviceWriteAccessStore } from './device-write-access.store';
 import { GoogleHealthStore } from '../google-connection/health.store';
 import { AuthStore } from '../auth.store';
+import { IMPORT_PERMISSION_MESSAGE } from './device-export-messages';
 
 /**
  * The entry gates that read coverage instead of a grant (S1 design :135, :183; S2-F1).
@@ -305,7 +306,7 @@ describe('the Bulk Actions trigger reads coverage', () => {
 });
 
 describe('the write entries read coverage (U4)', () => {
-  it('enables Update device, Send command, and Change status for coverage without a grant, and keeps Import disabled without a note', async () => {
+  it('enables Update device, Send command, Change status, and Import for coverage without a grant, and draws no note', async () => {
     const { element, menuItem, openBulk } = setup({
       // The write coverage of a scoped person, plus the bulk coverage that opens the menu.
       coverage: [
@@ -321,8 +322,7 @@ describe('the write entries read coverage (U4)', () => {
     expect(menuItem('Update device')?.disabled).toBe(false);
     expect(menuItem('Send command')?.disabled).toBe(false);
     expect(menuItem('Change status')?.disabled).toBe(false);
-    // Import keeps its grant gate until S2-F2.
-    expect(menuItem('Import')?.disabled).toBe(true);
+    expect(menuItem('Import')?.disabled).toBe(false);
     // No note box renders for a scoped person who holds the coverage of the entries.
     expect(element.querySelector('.action-note')).toBeNull();
   });
@@ -385,25 +385,8 @@ describe('the write entries read coverage (U4)', () => {
     },
   );
 
-  it('keeps Import disabled for coverage of all six menu entries and no grant, and draws no note (state 17)', async () => {
+  it('enables Import for coverage of Device Read, Device Write, and Device Bulk Actions and no grant (S2-F2)', async () => {
     const { element, menuItem, openBulk } = setup({
-      coverage: [
-        { action: 'devices:read', coverage: 'scoped' },
-        { action: 'devices:bulk-actions', coverage: 'scoped' },
-        { action: 'devices:write', coverage: 'scoped' },
-        { action: 'devices:commands', coverage: 'scoped' },
-        { action: 'devices:status', coverage: 'scoped' },
-        { action: 'devices:export', coverage: 'scoped' },
-      ],
-    });
-    await openBulk();
-    expect(menuItem('Import')?.disabled).toBe(true);
-    expect(element.querySelector('.action-note')).toBeNull();
-  });
-
-  it('enables Import with its three grants and coverage of its three actions', async () => {
-    const { menuItem, openBulk } = setup({
-      grants: ['devices:read', 'devices:bulk-actions', 'devices:write'],
       coverage: [
         { action: 'devices:read', coverage: 'scoped' },
         { action: 'devices:bulk-actions', coverage: 'scoped' },
@@ -412,5 +395,29 @@ describe('the write entries read coverage (U4)', () => {
     });
     await openBulk();
     expect(menuItem('Import')?.disabled).toBe(false);
+    expect(menuItem('Import')?.getAttribute('aria-describedby')).toBeNull();
+    expect(element.textContent).not.toContain(IMPORT_PERMISSION_MESSAGE);
   });
+
+  it.each(['devices:read', 'devices:write', 'devices:bulk-actions'] as const)(
+    'disables Import with the built note without coverage of %s, with the three grants (S2-F2)',
+    async (missing) => {
+      const ALL: Entry[] = [
+        { action: 'devices:read', coverage: 'scoped' },
+        { action: 'devices:bulk-actions', coverage: 'scoped' },
+        { action: 'devices:write', coverage: 'scoped' },
+      ];
+      const { element, menuItem, openBulk } = setup({
+        grants: ['devices:read', 'devices:bulk-actions', 'devices:write'],
+        coverage: ALL.filter((entry) => entry.action !== missing),
+      });
+      await openBulk();
+      expect(menuItem('Import')?.disabled).toBe(true);
+      const id = menuItem('Import')?.getAttribute('aria-describedby');
+      expect(id).not.toBeNull();
+      expect(element.querySelector(`[id="${id}"]`)?.textContent).toContain(
+        IMPORT_PERMISSION_MESSAGE,
+      );
+    },
+  );
 });

@@ -16,6 +16,7 @@ import { DatePipe } from '@angular/common';
 import { Router, RouterLink } from '@angular/router';
 import { MatButtonModule } from '@angular/material/button';
 import type { UserDetail } from '@campus/application-contracts';
+import { covered } from '../access-scope/asset-coverage';
 import { AuthStore } from '../auth.store';
 import { EntityJobHistory } from '../audit/entity-job-history';
 import { auditReadable } from '../audit/audit-fields';
@@ -176,7 +177,7 @@ export class UserDetailPage {
   protected readonly categories = computed(
     () => this.store.categories()?.categories ?? [],
   );
-  /** A person without `users:write` sees no Edit button (card scope, design K25). */
+  /** A person without coverage of `users:write` sees no Edit button (design K25, S2-F2). */
   protected readonly canEdit = computed(() => {
     const sync = this.store.sync();
     return (
@@ -185,10 +186,7 @@ export class UserDetailPage {
       // The card on screen must be the user of the route, so a held replacement read never
       // opens a form whose target differs from the heading (R2-A).
       this.displayedUserId() === this.userId() &&
-      this.auth.can('users:write', {
-        kind: 'district',
-        customerId: sync.customerId,
-      })
+      covered(this.auth, 'users:write')
     );
   });
   /** The Job history section needs `audit:read` at platform scope (card 16, Build ruling 1). */

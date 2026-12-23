@@ -20,6 +20,7 @@ import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import type { Subscription } from 'rxjs';
 import type {
   Action,
+  AssetAction,
   UserAttributeEdit,
   UserAttributePreview,
   UserFleetStatus,
@@ -39,6 +40,7 @@ import {
 } from '../entity-kit/entity-messages';
 import type { GridState } from 'ag-grid-community';
 import { AuthStore } from '../auth.store';
+import { covered } from '../access-scope/asset-coverage';
 import { ScopeCaption } from '../access-scope/scope-caption';
 import {
   BULK_ACTIONS_LABEL,
@@ -175,7 +177,8 @@ export class UsersPage implements OnInit, OnDestroy {
   /** Bulk Actions needs both the selection and the value write (B section 11). */
   protected readonly canSetAttributes = computed(
     () =>
-      this.authorized('users:write') && this.authorized('users:bulk-actions'),
+      this.coveredHere('users:write') &&
+      this.coveredHere('users:bulk-actions'),
   );
   protected readonly bulkOpen = signal(false);
   protected readonly bulkMenuOpen = signal(false);
@@ -203,7 +206,7 @@ export class UsersPage implements OnInit, OnDestroy {
    * draft stays visible otherwise, so a restored change is never lost.
    */
   protected readonly editable = computed(
-    () => this.authorized('users:write') && !this.store.offline(),
+    () => this.coveredHere('users:write') && !this.store.offline(),
   );
 
   /** Show pending changes draws the draft's users instead of the current query (DRAFT-02). */
@@ -321,6 +324,11 @@ export class UsersPage implements OnInit, OnDestroy {
     return (
       !!customerId && this.auth.can(action, { kind: 'district', customerId })
     );
+  }
+
+  /** One asset action reads its coverage for the connected customer (S2-F2). */
+  private coveredHere(action: AssetAction): boolean {
+    return !!this.sync()?.customerId && covered(this.auth, action);
   }
 
   /** The identity and permission version that a pending landing belongs to. */

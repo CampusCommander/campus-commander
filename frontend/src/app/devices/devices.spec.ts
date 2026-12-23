@@ -965,6 +965,49 @@ describe('Bulk Actions', () => {
     expect(menuItem('Import')?.getAttribute('aria-describedby')).toBeNull();
   });
 
+  it('enables Import with coverage of Device Read, Device Write, and Device Bulk Actions and no grant (S2-F2)', async () => {
+    const { element, openBulk, menuItem } = setup({
+      sync: ready(),
+      page: counted,
+      coverage: ['devices:read', 'devices:write', 'devices:bulk-actions'],
+      grants: [],
+    });
+    await openBulk();
+    expect(menuItem('Import')?.disabled).toBe(false);
+    expect(menuItem('Import')?.getAttribute('aria-describedby')).toBeNull();
+    expect(element.textContent).not.toContain(IMPORT_PERMISSION_MESSAGE);
+  });
+
+  it.each(['devices:read', 'devices:write', 'devices:bulk-actions'] as const)(
+    'disables Import with the built permission note without coverage of %s, with the three grants (S2-F2)',
+    async (missing) => {
+      const { element, button, fixture, menuItem } = setup({
+        sync: ready(),
+        page: counted,
+        grants: ['devices:read', 'devices:write', 'devices:bulk-actions'],
+        coverage: ['devices:read', 'devices:write', 'devices:bulk-actions'].filter(
+          (action) => action !== missing,
+        ),
+      });
+      // A missing Bulk Actions coverage disables the trigger itself, so the menu opens
+      // through its directive, as the built page does for a keyboard user.
+      const trigger = fixture.debugElement
+        .queryAll(By.css('button'))
+        .find((node) => node.nativeElement === button('Bulk Actions'))
+        ?.injector.get(MatMenuTrigger);
+      trigger?.openMenu();
+      fixture.detectChanges();
+      await fixture.whenStable();
+      fixture.detectChanges();
+      expect(menuItem('Import')?.disabled).toBe(true);
+      const id = menuItem('Import')?.getAttribute('aria-describedby');
+      expect(id).not.toBeNull();
+      expect(element.querySelector(`[id="${id}"]`)?.textContent).toContain(
+        IMPORT_PERMISSION_MESSAGE,
+      );
+    },
+  );
+
   it('shows no permission note to a person who holds none of the six permissions', () => {
     const { element, button } = setup({
       sync: ready(),
