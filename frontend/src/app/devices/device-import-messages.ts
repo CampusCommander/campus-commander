@@ -720,6 +720,8 @@ export function executeFailureText(
       return `The typed word does not match. Type ${DEPROVISION_PHRASE_LABEL}, then execute again.`;
     case 'plan-conflict':
       return 'The plan changed since you opened it. Reload the review, then execute again.';
+    case 'scope-changed':
+      return 'Your access changed after this check. Check the file again.';
     case 'plan-expired':
       return 'The plan expired. Validate the file again.';
     case 'nothing-to-run':

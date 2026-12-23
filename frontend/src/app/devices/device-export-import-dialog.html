@@ -1316,7 +1316,19 @@
         <span class="error" role="alert">{{ error }}</span>
         }
       </div>
-      @switch (planView().state) { @case ('open') {
+      @if (executeScopeChanged()) {
+      <button
+        mat-stroked-button
+        type="button"
+        [disabled]="actionBusy()"
+        (click)="revalidate()"
+      >
+        {{ VALIDATE_AGAIN_LABEL }}
+      </button>
+      <button mat-flat-button type="button" disabled>
+        {{ executeLabel() }}
+      </button>
+      } @else { @switch (planView().state) { @case ('open') {
       <button
         mat-stroked-button
         type="button"
@@ -1360,7 +1372,7 @@
       <button mat-flat-button type="button" disabled>
         {{ executeLabel() }}
       </button>
-      } } } @case ('confirm') {
+      } } } } @case ('confirm') {
       <div class="export-state">
         @if (planView().chip) {
         <span

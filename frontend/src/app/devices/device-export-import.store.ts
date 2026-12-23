@@ -147,6 +147,10 @@ interface ReportRead {
   readonly error: string;
 }
 
+/** The plan stays open when the scope of Execute changes before a new validation. */
+const PLAN_STAYS_OPEN_TEXT =
+  'Cannot reach Campus Commander. The plan stays open.';
+
 /**
  * The state of the Export, Reports, and Import dialog of the Devices page (design section 9).
  *
@@ -269,6 +273,11 @@ export class DeviceExportImportStore {
   /** The plan cancel and Validate again requests (states 19 and 20). */
   readonly actionBusy = signal(false);
   readonly actionError = signal('');
+  /**
+   * An Execute answered `scope-changed`. The review shows Validate again and the disabled
+   * Execute until a new validation or another import ends this state (state 19).
+   */
+  readonly executeScopeChanged = signal(false);
 
   /** The Execute confirmation of state 16: the typed phrase and its request. */
   readonly typedPhrase = signal('');
@@ -1686,9 +1695,7 @@ export class DeviceExportImportStore {
       return true;
     } catch {
       if (owned())
-        this.actionError.set(
-          'Cannot reach Campus Commander. The plan stays open.',
-        );
+        this.actionError.set(PLAN_STAYS_OPEN_TEXT);
       return false;
     } finally {
       // Only the owning request clears its own busy state, never a successor's (R1).
@@ -1738,7 +1745,9 @@ export class DeviceExportImportStore {
     } catch {
       if (owned())
         this.actionError.set(
-          'Cannot reach Campus Commander. The plan stays expired.',
+          this.executeScopeChanged()
+            ? PLAN_STAYS_OPEN_TEXT
+            : 'Cannot reach Campus Commander. The plan stays expired.',
         );
       return false;
     } finally {
@@ -1809,6 +1818,20 @@ export class DeviceExportImportStore {
       if (!owned()) return false;
       if (!response.ok) {
         const reason = await refusalReason(response);
+        if (!owned()) return false;
+        if (response.status === 409 && reason === 'scope-changed') {
+          // Read the import again first. A lost answer of an earlier Execute can have run the
+          // plan, and an executed plan opens its results without Validate again.
+          await this.readDetail(null);
+          if (!owned()) return false;
+          if (this.step() === 'results') return false;
+          this.executeError.set('');
+          this.executeScopeChanged.set(true);
+          this.actionError.set(executeFailureText(response.status, reason));
+          this.step.set('report');
+          this.helpTopic.set(null);
+          return false;
+        }
         if (owned())
           this.executeError.set(executeFailureText(response.status, reason));
         return false;
@@ -2389,6 +2412,7 @@ export class DeviceExportImportStore {
     this.typedPhrase.set('');
     this.executeBusy.set(false);
     this.executeError.set('');
+    this.executeScopeChanged.set(false);
     this.planJobs.set([]);
     this.executionCounts.set(null);
     this.resultsRequest++;
@@ -2396,6 +2420,7 @@ export class DeviceExportImportStore {
     this.resetReportFacts();
     this.actionBusy.set(false);
     this.actionError.set('');
+    this.executeScopeChanged.set(false);
     this.cache.clear();
   }
 
@@ -2425,6 +2450,7 @@ export class DeviceExportImportStore {
     this.reportPages.set({ proposed: 1, rejected: 1, warnings: 1, failed: 1 });
     this.reportLoading.set(false);
     this.reportError.set('');
+    this.executeScopeChanged.set(false);
   }
 
   /** Drop the job and its reads when fresh Import setup replaces them (R5). */

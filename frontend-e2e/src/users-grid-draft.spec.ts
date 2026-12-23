@@ -512,6 +512,8 @@ async function mockApi(page: Page): Promise<void> {
                 [
                   'devices:read',
                   'users:read',
+                  'users:write',
+                  'users:bulk-actions',
                   'jobs:read',
                   'jobs:manage',
                 ].includes(grant.action),

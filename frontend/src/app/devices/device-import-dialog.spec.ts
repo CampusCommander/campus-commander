@@ -1900,3 +1900,144 @@ describe('the approved Import composition', () => {
     expect(text()).toContain('256 characters');
   });
 });
+
+/** S2-F2: scope-changed at the execute returns to the review with the state 19 action bar. */
+describe('scope-changed at the execute (S2-F2)', () => {
+  const openPlan = {
+    planId,
+    revision: 1,
+    state: 'open' as const,
+    expiresAt: future(),
+    changedBy: null,
+    changedAt: null,
+  };
+  const SCOPE_CHANGED_TEXT =
+    'Your access changed after this check. Check the file again.';
+  const OFFLINE_TEXT = 'Cannot reach Campus Commander. The plan stays open.';
+  const completedDetail = () =>
+    importDetail({
+      status: 'completed',
+      plan: openPlan,
+      importSummary: {
+        mode: 'sync-changes',
+        planState: 'open',
+        proposed: 12,
+        rejected: 2,
+        refusal: null,
+      },
+    });
+  const reportOf = (view: string) =>
+    report({
+      view,
+      plan: view === 'proposed' ? openPlan : null,
+      total: view === 'proposed' ? 12 : 0,
+      lines: view === 'proposed' ? [proposedLine] : [],
+    });
+  const acceptedReceipt = {
+    jobId,
+    displayId: 'IMP-001',
+    status: 'accepted',
+    mode: 'sync-changes',
+    name: 'devices.csv',
+    sizeBytes: 7_936,
+  };
+
+  it('returns to the review with text 4, Validate again, and a disabled Execute', async () => {
+    const { store, render, text, button, calls, panel } = setup({
+      detail: completedDetail(),
+      reports: reportOf,
+      receipt: acceptedReceipt,
+      answer: (path) =>
+        path.endsWith('/execute')
+          ? Promise.resolve(
+              response({ reason: 'scope-changed' }, 409),
+            )
+          : undefined,
+    });
+    store.openJob('IMP-001');
+    await render();
+    button(/^Execute/)!.click();
+    await render();
+    expect(store.step()).toBe('confirm');
+    button(/^Execute/)!.click();
+    await render();
+    await render();
+    expect(store.step()).toBe('report');
+    expect(store.executeScopeChanged()).toBe(true);
+    expect(text()).toContain(SCOPE_CHANGED_TEXT);
+    expect(
+      panel()?.querySelector('.export-state .error')?.textContent?.trim(),
+    ).toBe(SCOPE_CHANGED_TEXT);
+    expect(button('Back to review')).toBeUndefined();
+    const validate = button('Validate again');
+    expect(validate).toBeDefined();
+    expect(validate?.hasAttribute('disabled')).toBe(false);
+    expect(button(/^Execute/)?.hasAttribute('disabled')).toBe(true);
+    // The store reads the import again after the execute refusal.
+    const paths = calls.map((call) => call.path);
+    const executedAt = paths.findIndex((path) => path.endsWith('/execute'));
+    expect(executedAt).toBeGreaterThanOrEqual(0);
+    expect(paths.slice(executedAt + 1)).toContain('/api/jobs/IMP-001');
+
+    validate!.click();
+    await render();
+    await render();
+    expect(calls.some((call) => call.path.endsWith('/revalidate'))).toBe(true);
+    expect(store.executeScopeChanged()).toBe(false);
+    expect(text()).not.toContain(SCOPE_CHANGED_TEXT);
+  });
+
+  it('shows the built plan-stays-open sentence when Validate again cannot reach the server', async () => {
+    const { store, render, text, button } = setup({
+      detail: completedDetail(),
+      reports: reportOf,
+      answer: (path) => {
+        if (path.endsWith('/execute'))
+          return Promise.resolve(response({ reason: 'scope-changed' }, 409));
+        if (path.endsWith('/revalidate'))
+          return Promise.reject(new Error('offline'));
+        return undefined;
+      },
+    });
+    store.openJob('IMP-001');
+    await render();
+    button(/^Execute/)!.click();
+    await render();
+    button(/^Execute/)!.click();
+    await render();
+    await render();
+    expect(text()).toContain(SCOPE_CHANGED_TEXT);
+    button('Validate again')!.click();
+    await render();
+    expect(store.step()).toBe('report');
+    expect(store.executeScopeChanged()).toBe(true);
+    expect(text()).toContain(OFFLINE_TEXT);
+    expect(text()).not.toContain('The plan stays expired.');
+    expect(button('Validate again')?.hasAttribute('disabled')).toBe(false);
+    expect(button(/^Execute/)?.hasAttribute('disabled')).toBe(true);
+  });
+
+  it('ends the scope-changed state with another import', async () => {
+    const { store, render, text, button } = setup({
+      detail: completedDetail(),
+      reports: reportOf,
+      answer: (path) =>
+        path.endsWith('/execute')
+          ? Promise.resolve(response({ reason: 'scope-changed' }, 409))
+          : undefined,
+    });
+    store.openJob('IMP-001');
+    await render();
+    button(/^Execute/)!.click();
+    await render();
+    button(/^Execute/)!.click();
+    await render();
+    await render();
+    expect(store.executeScopeChanged()).toBe(true);
+    store.importAgain();
+    await render();
+    expect(store.step()).toBe('import');
+    expect(store.executeScopeChanged()).toBe(false);
+    expect(text()).not.toContain(SCOPE_CHANGED_TEXT);
+  });
+});
