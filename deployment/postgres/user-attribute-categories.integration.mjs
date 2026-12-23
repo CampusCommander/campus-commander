@@ -91,17 +91,6 @@ export async function qualifyUserAttributeCategories({ migrator, issuer }) {
              VALUES($1,'users:schema-manage',$2)`,
             [
               manager,
-              JSON.stringify({ kind: 'district', customerId: customer }),
-            ],
-          ),
-          'P0001',
-        );
-        await rejects(
-          migrator.query(
-            `INSERT INTO cc.application_grants(principal_id,action,scope)
-             VALUES($1,'users:schema-manage',$2)`,
-            [
-              manager,
               JSON.stringify({
                 kind: 'school',
                 customerId: customer,

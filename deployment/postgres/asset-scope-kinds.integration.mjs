@@ -312,12 +312,12 @@ export async function qualifyAssetScopeKinds({
       async () => {
         const actor = await platformAdmin('review-actor');
         const target = await principal('review-target');
-        const sampleAction = ASSET_ACTIONS[0];
-        await rejects(review(actor, target, [[sampleAction, district]]), {
-          code: '42501',
-          detail: 'delegation',
-        });
-        await rejects(review(actor, target, [[sampleAction, platform]]), {
+        for (const action of ASSET_ACTIONS)
+          await rejects(review(actor, target, [[action, district]]), {
+            code: '42501',
+            detail: 'delegation',
+          });
+        await rejects(review(actor, target, [[ASSET_ACTIONS[0], platform]]), {
           code: '22023',
           detail: 'asset-grant-refused',
         });

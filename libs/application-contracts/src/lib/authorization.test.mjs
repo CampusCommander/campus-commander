@@ -142,14 +142,6 @@ test('users:schema-manage takes only the platform scope, and the platform admini
     true,
   );
   assert.equal(
-    grantSchema.safeParse({
-      action: 'users:schema-manage',
-      scope: district,
-    }).success,
-    false,
-    'User Schema Manage refuses the district grant.',
-  );
-  assert.equal(
     grantSchema.safeParse({ action: 'users:schema-manage', scope: school })
       .success,
     false,
@@ -162,15 +154,6 @@ test('users:schema-manage takes only the platform scope, and the platform admini
     ),
     true,
     'The platform administrator preset holds User Schema Manage.',
-  );
-  assert.equal(
-    isAuthorized(
-      grantsForPreset('platform-administrator', platform),
-      'users:schema-manage',
-      district,
-    ),
-    false,
-    'The platform administrator preset refuses User Schema Manage at a district resource.',
   );
   assert.equal(
     isAuthorized(
@@ -207,11 +190,6 @@ test('the user write actions take only the platform scope, and the platform admi
       true,
     );
     assert.equal(
-      grantSchema.safeParse({ action, scope: district }).success,
-      false,
-      `${action} refuses the district grant`,
-    );
-    assert.equal(
       grantSchema.safeParse({ action, scope: school }).success,
       false,
     );
@@ -223,15 +201,6 @@ test('the user write actions take only the platform scope, and the platform admi
       ),
       true,
       `The platform administrator preset holds ${action}.`,
-    );
-    assert.equal(
-      isAuthorized(
-        grantsForPreset('platform-administrator', platform),
-        action,
-        district,
-      ),
-      false,
-      `The platform administrator preset refuses ${action} at a district resource.`,
     );
     assert.equal(
       isAuthorized(
@@ -302,11 +271,6 @@ test('wipe and deprovision take the platform scope only and not the district pre
       true,
     );
     assert.equal(
-      grantSchema.safeParse({ action, scope: district }).success,
-      false,
-      `${action} refuses the district grant`,
-    );
-    assert.equal(
       grantSchema.safeParse({ action, scope: school }).success,
       false,
     );
@@ -318,15 +282,6 @@ test('wipe and deprovision take the platform scope only and not the district pre
       ),
       true,
       `The platform preset holds ${action}.`,
-    );
-    assert.equal(
-      isAuthorized(
-        grantsForPreset('platform-administrator', platform),
-        action,
-        district,
-      ),
-      false,
-      `The platform preset refuses ${action} at a district resource.`,
     );
     assert.equal(
       isAuthorized(

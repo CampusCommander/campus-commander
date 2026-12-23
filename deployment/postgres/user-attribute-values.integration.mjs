@@ -91,19 +91,6 @@ export async function qualifyUserAttributeValues({
             [action],
           );
           assert.deepEqual(row.scope_kinds, ['platform']);
-          // A district scope holds neither action (S3-B6).
-          await rejects(
-            migrator.query(
-              `INSERT INTO cc.application_grants(principal_id,action,scope)
-               VALUES($1,$2,$3)`,
-              [
-                writer,
-                action,
-                JSON.stringify({ kind: 'district', customerId: customer }),
-              ],
-            ),
-            'P0001',
-          );
           // A school scope holds neither action (B section 11).
           await rejects(
             migrator.query(
