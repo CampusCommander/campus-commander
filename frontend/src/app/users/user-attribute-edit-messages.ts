@@ -20,8 +20,18 @@ export const ATTRIBUTE_COLUMN_STATUS = 'Status';
 export const ATTRIBUTE_STATUS_READY = 'Proposed';
 export const ATTRIBUTE_STATUS_NO_CHANGE = 'No change needed';
 export const ATTRIBUTE_STATUS_CONFLICT = 'Conflict';
+/** The term of the review count and its tab for a user outside the write scope (S2-F2). */
+export const ATTRIBUTE_STATUS_EXCLUDED = 'Excluded';
+/** The exclusion line of an excluded user row and of the details status cell (S2-F2). */
+export const ATTRIBUTE_EXCLUDED_LINE = 'Excluded · Outside your access';
+/** The New value cell of an excluded row (S2-F2). */
+export const ATTRIBUTE_NOT_UPDATED_TEXT = 'Not updated';
 export const ATTRIBUTE_NO_CHANGE_TEXT =
   'No change needed. The card already holds these values.';
+/** "1 excluded": the count line of a details preview without a row (S2-F2). */
+export function attributeExcludedCountText(count: number): string {
+  return `${count.toLocaleString('en-US')} excluded`;
+}
 export const ATTRIBUTE_CONFLICT_TITLE = 'A value changed in Google';
 
 /** The state lines of the flow. */

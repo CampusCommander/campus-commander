@@ -1568,4 +1568,121 @@ describe('the Custom attributes card form', () => {
     expect(capped.waitForJob).toHaveBeenCalledTimes(3);
     expect(confirmations.pending(user.userId)).toBeNull();
   });
+
+  it('shows the exclusion line in Status and Not updated in New value for an excluded row (S2-F2)', async () => {
+    const withExcluded = flow({
+      prepare: vi.fn().mockResolvedValue({
+        ok: true,
+        value: preview({
+          selected: 2,
+          eligible: 1,
+          unchanged: 0,
+          conflicts: 0,
+          excluded: 1,
+          attributeChanges: 2,
+        }),
+      }),
+      readTargets: vi.fn().mockResolvedValue({
+        ok: true,
+        value: [
+          target(),
+          target({
+            attribute: 'attr:Student.homeroom',
+            currentValue: '214',
+            newValue: null,
+            disposition: 'excluded',
+          }),
+        ],
+      }),
+    });
+    const { element, type, button } = await setup({ flow: withExcluded });
+    type('attr:Student.grade_level', '11');
+    type('attr:Student.homeroom', '216');
+    button('Save changes')?.click();
+    await vi.waitFor(() =>
+      expect(element.textContent).toContain('Current value'),
+    );
+    const rows = [...element.querySelectorAll('tbody tr')].map((row) =>
+      [...row.querySelectorAll('th, td')].map((cell) =>
+        cell.textContent?.replace(/\s+/g, ' ').trim(),
+      ),
+    );
+    expect(rows[0]).toEqual(['Grade level', '10', '11', 'Proposed']);
+    expect(rows[1]).toEqual([
+      'Homeroom',
+      '214',
+      'Not updated',
+      'Excluded · Outside your access',
+    ]);
+    expect(button('Confirm')?.disabled).toBe(false);
+  });
+
+  it('shows 1 excluded for a count-only preview without a false No change needed line (S2-F2)', async () => {
+    const countOnly = flow({
+      prepare: vi.fn().mockResolvedValue({
+        ok: true,
+        value: preview({
+          selected: 1,
+          eligible: 0,
+          unchanged: 0,
+          conflicts: 0,
+          excluded: 1,
+          attributeChanges: 0,
+        }),
+      }),
+      readTargets: vi.fn().mockResolvedValue({ ok: true, value: [] }),
+    });
+    const { element, type, button } = await setup({ flow: countOnly });
+    type('attr:Student.grade_level', '11');
+    button('Save changes')?.click();
+    await vi.waitFor(() =>
+      expect(element.textContent).toContain('1 excluded'),
+    );
+    expect(element.querySelector('.flow-note')?.textContent?.trim()).toBe(
+      '1 excluded',
+    );
+    expect(element.textContent).not.toContain(
+      'No change needed. The card already holds these values.',
+    );
+    expect(element.querySelectorAll('tbody tr').length).toBe(0);
+    expect(button('Confirm')?.disabled).toBe(true);
+  });
+
+  it('keeps Conflict as the statusText of every unknown disposition (S2-F2)', async () => {
+    const { fixture } = await setup();
+    const internal = fixture.componentInstance as unknown as {
+      statusText: (disposition: string) => string;
+    };
+    expect(internal.statusText('conflict')).toBe('Conflict');
+    expect(internal.statusText('excluded')).toBe('Conflict');
+  });
+
+  it('shows no Excluded line while excluded is zero (S2-F2)', async () => {
+    const plain = flow({
+      prepare: vi.fn().mockResolvedValue({
+        ok: true,
+        value: preview({ attributeChanges: 2, selected: 2, eligible: 2 }),
+      }),
+      readTargets: vi.fn().mockResolvedValue({
+        ok: true,
+        value: [
+          target(),
+          target({
+            attribute: 'attr:Student.homeroom',
+            currentValue: '214',
+            newValue: '216',
+          }),
+        ],
+      }),
+    });
+    const { element, type, button } = await setup({ flow: plain });
+    type('attr:Student.grade_level', '11');
+    type('attr:Student.homeroom', '216');
+    button('Save changes')?.click();
+    await vi.waitFor(() =>
+      expect(element.textContent).toContain('Current value'),
+    );
+    expect(element.textContent).not.toContain('Excluded');
+    expect(element.textContent).not.toContain('1 excluded');
+  });
 });

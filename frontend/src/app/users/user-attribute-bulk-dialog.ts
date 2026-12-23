@@ -61,10 +61,13 @@ import {
   ATTRIBUTE_CONFIRM_UNCERTAIN_HINT,
   ATTRIBUTE_CONFLICT_TITLE,
   ATTRIBUTE_CREATING_JOB_TEXT,
+  ATTRIBUTE_EXCLUDED_LINE,
+  ATTRIBUTE_NOT_UPDATED_TEXT,
   ATTRIBUTE_PREPARING_TEXT,
   ATTRIBUTE_RETRY_ROWS_LABEL,
   ATTRIBUTE_SAVING_TEXT,
   ATTRIBUTE_STATUS_CONFLICT,
+  ATTRIBUTE_STATUS_EXCLUDED,
   ATTRIBUTE_STATUS_NO_CHANGE,
   ATTRIBUTE_STATUS_READY,
 } from './user-attribute-edit-messages';
@@ -139,7 +142,7 @@ type BulkStep =
   | 'result'
   | 'unreadable';
 
-type ReviewView = 'eligible' | 'unchanged';
+type ReviewView = 'eligible' | 'unchanged' | 'excluded';
 type ResultView = JobAttributeRowView;
 
 /**
@@ -388,7 +391,12 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
     const preview = this.preview();
     // The rows are user-attribute rows. Proposed counts the eligible rows that the
     // confirmation writes; No change needed counts the server's user count.
-    return [
+    const tabs: {
+      view: ReviewView;
+      label: string;
+      count: number;
+      unit: string;
+    }[] = [
       {
         view: 'eligible' as const,
         label: ATTRIBUTE_STATUS_READY,
@@ -402,14 +410,23 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
         unit: 'users',
       },
     ];
+    // The Excluded tab shows only while the count is above zero (S2-F2).
+    if (preview && preview.excluded > 0)
+      tabs.push({
+        view: 'excluded' as const,
+        label: ATTRIBUTE_STATUS_EXCLUDED,
+        count: preview.excluded,
+        unit: 'users',
+      });
+    return tabs;
   });
   /** The server row total of the current review view, for the pager. */
   protected readonly reviewTotal = computed(() => {
     const preview = this.preview();
     if (!preview) return 0;
-    return this.reviewView() === 'eligible'
-      ? preview.attributeChanges
-      : preview.unchanged;
+    if (this.reviewView() === 'eligible') return preview.attributeChanges;
+    if (this.reviewView() === 'excluded') return preview.excluded;
+    return preview.unchanged;
   });
   protected readonly reviewPagerText = computed(() => {
     const total = this.reviewTotal();
@@ -423,6 +440,12 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
         'proposed change',
         'proposed changes',
       );
+    if (this.reviewView() === 'excluded') {
+      // Rule M2: the count can exceed the rows, so the total names the excluded count.
+      const excluded = `${total.toLocaleString('en-US')} excluded`;
+      if (count === 0) return `0 rows · ${excluded}`;
+      return `${start}–${start + count - 1} rows · ${excluded}`;
+    }
     // The no-change view lists users, and an edit-list preview can hold several rows for
     // one user. Name both units instead of counting rows as changes.
     const users = countLabel(total, 'user', 'users');
@@ -1337,6 +1360,9 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
   protected readonly ATTRIBUTE_BOOL_LABELS = ATTRIBUTE_BOOL_LABELS;
   protected readonly ATTRIBUTE_CONFLICT_TITLE = ATTRIBUTE_CONFLICT_TITLE;
   protected readonly ATTRIBUTE_STATUS_CONFLICT = ATTRIBUTE_STATUS_CONFLICT;
+  protected readonly ATTRIBUTE_STATUS_EXCLUDED = ATTRIBUTE_STATUS_EXCLUDED;
+  protected readonly ATTRIBUTE_EXCLUDED_LINE = ATTRIBUTE_EXCLUDED_LINE;
+  protected readonly ATTRIBUTE_NOT_UPDATED_TEXT = ATTRIBUTE_NOT_UPDATED_TEXT;
   protected readonly ATTRIBUTE_STATUS_NO_CHANGE = ATTRIBUTE_STATUS_NO_CHANGE;
   protected readonly ATTRIBUTE_STATUS_READY = ATTRIBUTE_STATUS_READY;
 }

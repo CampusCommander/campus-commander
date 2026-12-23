@@ -176,6 +176,18 @@
   line-height: 16px;
 }
 
+/* One excluded user row shows the exclusion line under the user name (S2-F2). */
+.row-excluded {
+  color: var(--cc-text-secondary);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+/* The New value cell of an excluded row reads Not updated, without the arrow (S2-F2). */
+.not-updated {
+  color: var(--cc-status-error-text);
+}
+
 /* The review and the results take the approved content height, not the full wrap. */
 .export-dialog.is-wide {
   height: auto;

@@ -149,6 +149,12 @@
 .review-status.is-unchanged {
   color: var(--cc-text-secondary);
 }
+.review-status.is-excluded {
+  color: var(--cc-text-secondary);
+}
+.not-updated {
+  color: var(--cc-status-error-text);
+}
 .review-retry {
   margin-block-start: var(--cc-space-md);
 }

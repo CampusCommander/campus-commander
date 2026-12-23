@@ -1344,4 +1344,122 @@ describe('the Set attributes dialog', () => {
     expect(equation).toContain('Expired');
     expect(equation).toContain('Pending');
   });
+
+  it('shows Excluded in the count sum and tab, with the exclusion line and Not updated (S2-F2)', async () => {
+    build(
+      preview({
+        selected: 21,
+        eligible: 18,
+        unchanged: 1,
+        conflicts: 0,
+        excluded: 2,
+        attributeChanges: 18,
+      }),
+    );
+    await settle();
+    expect(dialog.step()).toBe('review');
+    const equation = (
+      element.querySelector('.count-equation')?.textContent ?? ''
+    ).replace(/\s+/g, '');
+    expect(equation).toBe('21Users=1Nochangeneeded+18Proposed+2Excluded');
+    expect(button('Excluded')).toBeTruthy();
+
+    bulk.readTargetsPage.mockResolvedValue({
+      ok: true,
+      value: {
+        targets: [
+          target(1, {
+            userName: 'Aisha Rahman',
+            disposition: 'excluded',
+            newValue: null,
+          }),
+        ],
+        nextCursor: null,
+      },
+    });
+    (button('Excluded') as HTMLButtonElement).click();
+    await settle();
+
+    expect(bulk.readTargetsPage).toHaveBeenLastCalledWith(
+      previewId,
+      'excluded',
+      null,
+    );
+    expect(text()).toContain('1–1 rows · 2 excluded');
+    const rowElement = element.querySelector('tbody tr') as HTMLElement;
+    expect(rowElement.textContent).toContain('Aisha Rahman');
+    expect(rowElement.textContent).toContain('Excluded · Outside your access');
+    expect(rowElement.textContent).toContain('Not updated');
+    expect(rowElement.querySelector('.val-new')).toBeNull();
+    expect(rowElement.textContent).not.toContain('arrow_forward');
+  });
+
+  it('shows only the excluded count when no row holds it, and keeps Confirm disabled without an eligible user (S2-F2)', async () => {
+    bulk.readTargetsPage.mockResolvedValue({
+      ok: true,
+      value: { targets: [], nextCursor: null },
+    });
+    build(
+      preview({
+        selected: 25,
+        eligible: 0,
+        unchanged: 0,
+        conflicts: 0,
+        excluded: 25,
+        attributeChanges: 0,
+      }),
+    );
+    await settle();
+    expect(dialog.step()).toBe('review');
+    (button('Excluded') as HTMLButtonElement).click();
+    await settle();
+    expect(text()).toContain('0 rows · 25 excluded');
+    expect(text()).toContain('No rows in this view.');
+    expect(element.querySelector('tbody')?.textContent).not.toContain(
+      '@example.org',
+    );
+    const confirm = button('Set attributes on 0 users') as HTMLButtonElement;
+    expect(confirm.disabled).toBe(true);
+  });
+
+  it('allows a count above its rows without inventing a row (S2-F2)', async () => {
+    build(
+      preview({
+        selected: 21,
+        eligible: 18,
+        unchanged: 0,
+        conflicts: 0,
+        excluded: 3,
+        attributeChanges: 18,
+      }),
+    );
+    await settle();
+    bulk.readTargetsPage.mockResolvedValue({
+      ok: true,
+      value: {
+        targets: [
+          target(7, {
+            userName: 'Aisha Rahman',
+            disposition: 'excluded',
+            newValue: null,
+          }),
+        ],
+        nextCursor: null,
+      },
+    });
+    (button('Excluded') as HTMLButtonElement).click();
+    await settle();
+    expect(element.querySelectorAll('tbody tr').length).toBe(1);
+    expect(text()).toContain('1–1 rows · 3 excluded');
+  });
+
+  it('shows no Excluded term or tab while excluded is zero (S2-F2)', async () => {
+    build(preview());
+    await settle();
+    expect(text()).not.toContain('Excluded');
+    expect(button('Excluded')).toBeUndefined();
+    expect((element.querySelector('.count-equation')?.textContent ?? '')).not.toContain(
+      'Excluded',
+    );
+  });
 });

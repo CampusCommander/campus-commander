@@ -276,6 +276,12 @@
                 <dd>{{ preview()?.conflicts }}</dd>
                 <dt>{{ ATTRIBUTE_STATUS_CONFLICT }}</dt>
               </div>
+              } @if (preview()?.excluded) {
+              <span class="count-sign" aria-hidden="true">+</span>
+              <div class="count-term">
+                <dd>{{ preview()?.excluded }}</dd>
+                <dt>{{ ATTRIBUTE_STATUS_EXCLUDED }}</dt>
+              </div>
               }
             </dl>
             @if (changeLine(); as line) {
@@ -393,6 +399,10 @@
                             <span class="row-attribute"
                               >{{ attributeLabel(row.attribute) }}</span
                             >
+                            } @if (row.disposition === 'excluded') {
+                            <span class="row-excluded">{{
+                              ATTRIBUTE_EXCLUDED_LINE
+                            }}</span>
                             }
                           </span>
                         </span>
@@ -411,6 +421,11 @@
                         >
                       </td>
                       <td>
+                        @if (row.disposition === 'excluded') {
+                        <span class="not-updated">{{
+                          ATTRIBUTE_NOT_UPDATED_TEXT
+                        }}</span>
+                        } @else {
                         <span class="val-new">
                           <span
                             class="material-symbols-outlined"
@@ -423,6 +438,7 @@
                             >{{ valueText(row.newValue) }}</span
                           >
                         </span>
+                        }
                       </td>
                     </tr>
                     }

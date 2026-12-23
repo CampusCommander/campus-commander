@@ -53,7 +53,9 @@ import {
   ATTRIBUTE_CONFIRM_UNCERTAIN_HINT,
   ATTRIBUTE_CONFLICT_TITLE,
   ATTRIBUTE_CREATING_JOB_TEXT,
+  ATTRIBUTE_EXCLUDED_LINE,
   ATTRIBUTE_NO_CHANGE_TEXT,
+  ATTRIBUTE_NOT_UPDATED_TEXT,
   ATTRIBUTE_PREPARING_TEXT,
   ATTRIBUTE_RETRY_ROWS_LABEL,
   ATTRIBUTE_REVIEW_TITLE,
@@ -63,6 +65,7 @@ import {
   ATTRIBUTE_STATUS_NO_CHANGE,
   ATTRIBUTE_STATUS_READY,
   attributeConflictText,
+  attributeExcludedCountText,
 } from './user-attribute-edit-messages';
 import {
   attributeDraftResult,
@@ -157,6 +160,8 @@ export class UserAttributeEditor implements OnInit {
     saving: ATTRIBUTE_SAVING_TEXT,
     reviewTitle: ATTRIBUTE_REVIEW_TITLE,
     noChange: ATTRIBUTE_NO_CHANGE_TEXT,
+    excludedLine: ATTRIBUTE_EXCLUDED_LINE,
+    notUpdated: ATTRIBUTE_NOT_UPDATED_TEXT,
     conflictTitle: ATTRIBUTE_CONFLICT_TITLE,
     retryRows: ATTRIBUTE_RETRY_ROWS_LABEL,
     backToForm: ATTRIBUTE_BACK_TO_FORM_LABEL,
@@ -284,8 +289,23 @@ export class UserAttributeEditor implements OnInit {
       preview !== null &&
       preview.eligible === 0 &&
       preview.conflicts === 0 &&
+      preview.excluded === 0 &&
       this.reviewError() === ''
     );
+  });
+
+  /**
+   * The excluded count that holds no row of its own (rule M2, S2-F2). An edit list whose
+   * user lies outside the read scope answers one count and no target row.
+   */
+  protected readonly excludedCount = computed(() => {
+    const preview = this.preview();
+    if (!preview || preview.excluded === 0) return '';
+    const rows = this.targets().filter(
+      (target) => target.disposition === 'excluded',
+    ).length;
+    const count = Math.max(0, preview.excluded - rows);
+    return count > 0 ? attributeExcludedCountText(count) : '';
   });
 
   protected draftOf(key: string): AttributeDraft | null {
