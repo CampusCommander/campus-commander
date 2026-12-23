@@ -520,3 +520,201 @@ app-device-export-help {
 .tone-neutral .dot {
   background: var(--cc-text-disabled);
 }
+
+/* Narrow dialogs (320 px screenshots, S2-F2): the wrap gives the step the room, the action
+   bar wraps its status above its actions, the tabs wrap, and one report row becomes a stack.
+   The desktop layout above stays unchanged. */
+@media (max-width: 599px) {
+  .picker-wrap {
+    padding: var(--cc-space-sm);
+  }
+  .export-dialog,
+  .export-dialog.is-wide {
+    width: 100%;
+    max-width: 100%;
+    max-height: 100%;
+  }
+  .export-head {
+    gap: var(--cc-space-sm);
+    padding: var(--cc-space-md);
+  }
+  .export-head h2 {
+    font-size: 20px;
+    line-height: 26px;
+  }
+  .export-body {
+    padding: 0 var(--cc-space-md) var(--cc-space-md);
+  }
+  .export-actions {
+    flex-wrap: wrap;
+    align-items: center;
+    min-height: 0;
+    gap: var(--cc-space-sm);
+    padding: var(--cc-space-md);
+  }
+  .export-actions > .export-state {
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 2px var(--cc-space-sm);
+    margin: 0 0 var(--cc-space-xs);
+  }
+  .export-actions > .export-state .status-chip {
+    flex: none;
+  }
+  .export-actions > .export-state .error {
+    flex-basis: 100%;
+  }
+  .export-actions > .mdc-button {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding-inline: var(--cc-space-sm);
+  }
+  .report-views {
+    flex-wrap: wrap;
+    gap: var(--cc-space-xs);
+    padding: 0 0 var(--cc-space-xs);
+  }
+  .report-tabs {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+  .report-tabs ::ng-deep .mat-mdc-tab-header {
+    height: auto;
+  }
+  .report-tabs ::ng-deep .mat-mdc-tab-label-container {
+    overflow: visible;
+  }
+  .report-tabs ::ng-deep .mat-mdc-tab-list {
+    overflow: visible;
+  }
+  .report-tabs ::ng-deep .mat-mdc-tab-links {
+    flex-wrap: wrap;
+    height: auto;
+  }
+  .report-tabs ::ng-deep .mat-mdc-tab-link {
+    flex: 0 0 auto;
+    height: 40px;
+    padding-inline: var(--cc-space-sm);
+  }
+  .report-tabs ::ng-deep .mat-mdc-tab-header-pagination {
+    display: none;
+  }
+  .report-views > .download-rejected {
+    margin-inline-start: 0;
+    width: 100%;
+    justify-content: flex-start;
+  }
+  .report-table-wrap {
+    overflow-x: hidden;
+  }
+  .report-table:not(.rs) {
+    display: block;
+    width: 100%;
+    table-layout: auto;
+  }
+  .report-table:not(.rs) colgroup {
+    display: none;
+  }
+  .report-table:not(.rs) thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+  .report-table:not(.rs) tbody {
+    display: block;
+  }
+  .report-table:not(.rs) tbody tr {
+    display: block;
+    padding: var(--cc-space-sm) var(--cc-space-md);
+    border-block-end: 1px solid var(--cc-border);
+  }
+  .report-table:not(.rs) tbody tr:last-child {
+    border-block-end: 0;
+  }
+  .report-table:not(.rs) tbody tr > th,
+  .report-table:not(.rs) tbody tr > td {
+    display: block;
+    width: auto !important;
+    height: auto !important;
+    min-height: 0 !important;
+    padding: 2px 0 !important;
+    border: 0 !important;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+  }
+  .report-table:not(.rs) tbody tr > td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    color: var(--cc-text-secondary);
+    font-size: 11px;
+    line-height: 16px;
+  }
+  .report-table:not(.rs):not(.bulk) tbody tr {
+    padding: 2px var(--cc-space-sm);
+  }
+  .report-table:not(.rs):not(.bulk) tbody tr > td {
+    font-size: 12px;
+    line-height: 16px;
+  }
+  .report-table:not(.rs):not(.bulk) tbody tr > td[data-label]::before {
+    display: inline;
+    margin-inline-end: var(--cc-space-xs);
+    font-size: 10px;
+    line-height: 14px;
+  }
+  .report-table:not(.rs) tbody tr.message-row {
+    padding: 0;
+  }
+  .report-table:not(.rs) tbody tr.message-row td {
+    padding: var(--cc-space-md) !important;
+  }
+  .report-panel:has(.report-table:not(.bulk):not(.rs)) {
+    min-height: 380px;
+  }
+  .step {
+    gap: var(--cc-space-md);
+  }
+  .export-head {
+    padding: var(--cc-space-sm) var(--cc-space-md);
+  }
+  .export-head h2 {
+    font-size: 20px;
+    line-height: 24px;
+  }
+  .export-sub {
+    font-size: 12px;
+    line-height: 16px;
+  }
+  .count-equation {
+    gap: var(--cc-space-sm);
+  }
+  .count-term dd,
+  .count-sign {
+    font-size: 16px;
+    line-height: 22px;
+  }
+  .count-term dt {
+    font-size: 12px;
+    line-height: 16px;
+  }
+  .change-line {
+    font-size: 13px;
+    line-height: 18px;
+  }
+  .meta-line {
+    font-size: 11px;
+    line-height: 14px;
+  }
+  .report-table:not(.rs) .cut {
+    max-width: none;
+    overflow: visible;
+    text-overflow: clip;
+    white-space: normal;
+  }
+}

@@ -1,5 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
+import { mkdirSync } from 'node:fs';
+import path from 'node:path';
 import {
   DEVICE_EDIT_TEMPLATE_HEADERS,
   devicePageSchema,
@@ -848,6 +850,15 @@ test.describe('Import', () => {
     await expect(dialog(page)).toContainText(
       'The status "Gone" is not a Google status.',
     );
+    const rejectedRow = dialog(page)
+      .locator('.report-table tbody tr')
+      .filter({ hasText: 'C0A1-0004' });
+    await expect(rejectedRow.locator('.col-reason')).toContainText(
+      'The status "Gone" is not a Google status.',
+    );
+    await expect(rejectedRow.locator('.col-reason')).not.toContainText(
+      'Rejected',
+    );
     await expect(dialog(page)).toContainText('Download rejected rows');
     await shot(page, '14-review-rejected');
 
@@ -1262,5 +1273,256 @@ test.describe('Import', () => {
     await streams.waitForOpen('/api/events');
     expect(await streams.openUrls()).toEqual(['/api/events']);
     expect(await streams.constructedCount('/api/events')).toBe(1);
+  });
+});
+
+test.describe('S2-F2 import screens for a scoped person', () => {
+  const s2f2Shot = async (page: Page, name: string) => {
+    await page.mouse.move(4, 4);
+    await page.evaluate(() => document.fonts.ready);
+    const dir =
+      process.env['S2F2_IMPORT_SHOTS'] ??
+      path.join(process.cwd(), 'dist', 'e2e-evidence', 's2f2-import');
+    await mkdir(dir, { recursive: true });
+    await page.screenshot({ path: path.join(dir, name), fullPage: false });
+  };
+
+  const openReview = async (
+    page: Page,
+    theme: 'light' | 'dark' = 'light',
+    setup?: () => Promise<void>,
+  ) => {
+    await openDevices(page, 'completed', theme);
+    if (setup) await setup();
+    await page.goto('/devices?job=IMP-001');
+    await expect(dialog(page)).toBeVisible();
+    await expect(dialog(page)).toContainText('7 field changes on 6 devices');
+  };
+
+  const executeScopeChanged = async (page: Page) => {
+    await page.route('**/api/devices/imports/IMP-001/execute', (route) =>
+      route.fulfill({ status: 409, json: { reason: 'scope-changed' } }),
+    );
+  };
+
+  const runExecute = async (page: Page) => {
+    await dialog(page)
+      .getByRole('button', { name: /^Execute/ })
+      .click();
+    await expect(
+      dialog(page).getByRole('button', { name: 'Back to review' }),
+    ).toBeVisible();
+    await dialog(page)
+      .getByRole('button', { name: /^Execute/ })
+      .click();
+  };
+
+  test('a rejected row shows the server reason in the Reason cell (S2-F2)', async ({
+    page,
+  }) => {
+    await openReview(page);
+    await dialog(page).getByRole('tab', { name: /Rejected/ }).click();
+    const row = dialog(page)
+      .locator('.report-table tbody tr')
+      .filter({ hasText: 'C0A1-0004' });
+    await expect(row.locator('.col-reason')).toContainText(
+      'The status "Gone" is not a Google status.',
+    );
+    const second = dialog(page)
+      .locator('.report-table tbody tr')
+      .filter({ hasText: 'C0A9-9999' });
+    await expect(second.locator('.col-reason')).toContainText(
+      'The device is not in the inventory of this customer.',
+    );
+  });
+
+  test('Execute scope-changed returns to the review with text 4 and Validate again (S2-F2)', async ({
+    page,
+  }) => {
+    await openReview(page);
+    await executeScopeChanged(page);
+    await runExecute(page);
+    await expect(dialog(page)).toContainText(
+      'Your access changed after this check. Check the file again.',
+    );
+    await expect(
+      dialog(page).getByRole('button', { name: 'Validate again' }),
+    ).toBeEnabled();
+    await expect(
+      dialog(page).getByRole('button', { name: /^Execute/ }),
+    ).toBeDisabled();
+    await expect(dialog(page)).not.toContainText('Cancel import');
+    await expect(dialog(page)).not.toContainText(
+      'Your access changed after this preview was prepared. Prepare a new preview.',
+    );
+  });
+
+  test('Validate again without a server answer keeps the plan and shows the built sentence (S2-F2)', async ({
+    page,
+  }) => {
+    await openReview(page);
+    await executeScopeChanged(page);
+    await runExecute(page);
+    await expect(
+      dialog(page).getByRole('button', { name: 'Validate again' }),
+    ).toBeVisible();
+    await page.route('**/api/devices/imports/IMP-001/revalidate', (route) =>
+      route.abort('failed'),
+    );
+    await dialog(page).getByRole('button', { name: 'Validate again' }).click();
+    await expect(dialog(page)).toContainText(
+      'Cannot reach Campus Commander. The plan stays open.',
+    );
+    await expect(
+      dialog(page).getByRole('button', { name: 'Validate again' }),
+    ).toBeEnabled();
+    await expect(
+      dialog(page).getByRole('button', { name: /^Execute/ }),
+    ).toBeDisabled();
+  });
+
+  test('Validate again in the scope-changed state starts a new validation (S2-F2)', async ({
+    page,
+  }) => {
+    await openReview(page);
+    await executeScopeChanged(page);
+    await runExecute(page);
+    await page.route('**/api/devices/imports/IMP-001/revalidate', (route) =>
+      route.fulfill({
+        status: 202,
+        json: {
+          jobId: '2f1c6a0e-6d3b-4a1f-9f0e-3c4ce0b6a910',
+          displayId: 'IMP-002',
+          status: 'accepted',
+          mode: 'sync-changes',
+          name: 'devices.csv',
+          sizeBytes: 7936,
+        },
+      }),
+    );
+    await page.route('**/api/jobs/IMP-002', (route) =>
+      route.fulfill({
+        json: {
+          ...importJob('running'),
+          jobId: '2f1c6a0e-6d3b-4a1f-9f0e-3c4ce0b6a910',
+          displayId: 'IMP-002',
+        },
+      }),
+    );
+    await dialog(page).getByRole('button', { name: 'Validate again' }).click();
+    await expect(dialog(page)).toContainText('Job IMP-002 · Running');
+    await expect(dialog(page)).toContainText('Stop validation');
+    await expect(dialog(page)).not.toContainText(
+      'Your access changed after this check. Check the file again.',
+    );
+    await expect(
+      dialog(page).getByRole('button', { name: 'Validate again' }),
+    ).toHaveCount(0);
+  });
+
+  test('a replay Execute scope-changed opens the results of an executed plan with no Validate again (S2-F2)', async ({
+    page,
+  }) => {
+    let executed = false;
+    await openReview(page, 'light', async () => {
+      await page.route('**/api/devices/imports/IMP-001/execute', (route) => {
+        executed = true;
+        return route.fulfill({
+          status: 409,
+          json: { reason: 'scope-changed' },
+        });
+      });
+      await page.route('**/api/jobs/IMP-001', (route) => {
+        if (!executed) return route.fulfill({ json: importJob('completed') });
+        return route.fulfill({
+          json: {
+            ...importJob('completed'),
+            plan: {
+              ...openPlan,
+              state: 'executed',
+              changedBy: person,
+              changedAt: past(),
+            },
+            executionCounts: {
+              succeeded: 8,
+              failed: 0,
+              unknown: 0,
+              skipped: 0,
+              expired: 0,
+              cancelled: 0,
+              pending: 0,
+              notRun: 0,
+            },
+            planJobs: [],
+            importSummary: {
+              ...importJob('completed').importSummary,
+              planState: 'executed',
+            },
+          },
+        });
+      });
+    });
+    await runExecute(page);
+    await expect(dialog(page)).toContainText('Executed');
+    await expect(dialog(page).getByRole('button', { name: 'Done' })).toBeVisible();
+    await expect(
+      dialog(page).getByRole('button', { name: 'Validate again' }),
+    ).toHaveCount(0);
+    await expect(
+      dialog(page).getByRole('button', { name: /^Execute/ }),
+    ).toHaveCount(0);
+    await expect(dialog(page)).not.toContainText(
+      'Your access changed after this check. Check the file again.',
+    );
+  });
+
+  test('captures the import review with text 4 and with a rejected row in both themes (S2-F2)', async ({
+    page,
+  }) => {
+    for (const theme of ['light', 'dark'] as const) {
+      await openDevices(page, 'completed', theme);
+      await page.goto('/devices?job=IMP-001');
+      await expect(dialog(page)).toBeVisible();
+      await dialog(page).getByRole('tab', { name: /Rejected/ }).click();
+      await expect(
+        dialog(page).locator('.report-table tbody .col-reason').first(),
+      ).toContainText('The status "Gone" is not a Google status.');
+      for (const width of [1440, 320] as const) {
+        await page.setViewportSize({ width, height: width === 320 ? 800 : 900 });
+        await page.evaluate(() => document.fonts.ready);
+        expect(
+          await page.evaluate(
+            () =>
+              document.documentElement.scrollWidth <=
+              document.documentElement.clientWidth,
+          ),
+        ).toBe(true);
+        await s2f2Shot(page, `import-review-rejected-${theme}-${width}.png`);
+      }
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.unroute('**/api/**');
+      await openDevices(page, 'completed', theme);
+      await page.goto('/devices?job=IMP-001');
+      await expect(dialog(page)).toBeVisible();
+      await executeScopeChanged(page);
+      await runExecute(page);
+      await expect(dialog(page)).toContainText(
+        'Your access changed after this check. Check the file again.',
+      );
+      for (const width of [1440, 320] as const) {
+        await page.setViewportSize({ width, height: width === 320 ? 800 : 900 });
+        await page.evaluate(() => document.fonts.ready);
+        expect(
+          await page.evaluate(
+            () =>
+              document.documentElement.scrollWidth <=
+              document.documentElement.clientWidth,
+          ),
+        ).toBe(true);
+        await s2f2Shot(page, `import-review-scope-changed-${theme}-${width}.png`);
+      }
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.unroute('**/api/**');
+    }
   });
 });

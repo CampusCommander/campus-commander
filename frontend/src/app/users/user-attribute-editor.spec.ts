@@ -1648,6 +1648,53 @@ describe('the Custom attributes card form', () => {
     expect(button('Confirm')?.disabled).toBe(true);
   });
 
+  it('shows the excluded count above its rows in the flow note (S2-F2)', async () => {
+    const withCount = flow({
+      prepare: vi.fn().mockResolvedValue({
+        ok: true,
+        value: preview({
+          selected: 3,
+          eligible: 2,
+          unchanged: 0,
+          conflicts: 0,
+          excluded: 3,
+          attributeChanges: 3,
+        }),
+      }),
+      readTargets: vi.fn().mockResolvedValue({
+        ok: true,
+        value: [
+          target(),
+          target({
+            attribute: 'attr:Student.homeroom',
+            currentValue: '214',
+            newValue: null,
+            disposition: 'excluded',
+          }),
+        ],
+      }),
+    });
+    const { element, type, button } = await setup({ flow: withCount });
+    type('attr:Student.grade_level', '11');
+    type('attr:Student.homeroom', '216');
+    button('Save changes')?.click();
+    await vi.waitFor(() =>
+      expect(element.querySelector('.flow-note')?.textContent?.trim()).toBe(
+        '2 excluded',
+      ),
+    );
+    const rows = [...element.querySelectorAll('tbody tr')].map((row) =>
+      [...row.querySelectorAll('th, td')].map((cell) =>
+        cell.textContent?.replace(/\s+/g, ' ').trim(),
+      ),
+    );
+    expect(rows).toEqual([
+      ['Grade level', '10', '11', 'Proposed'],
+      ['Homeroom', '214', 'Not updated', 'Excluded · Outside your access'],
+    ]);
+    expect(button('Confirm')?.disabled).toBe(false);
+  });
+
   it('keeps Conflict as the statusText of every unknown disposition (S2-F2)', async () => {
     const { fixture } = await setup();
     const internal = fixture.componentInstance as unknown as {

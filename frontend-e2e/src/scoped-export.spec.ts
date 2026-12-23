@@ -522,6 +522,19 @@ test.describe('the export omitted line', () => {
     await shot(page, '17-scoped-export-omitted');
   });
 
+  test('Import is enabled for a scoped person with its three coverages and no grant', async ({
+    page,
+  }) => {
+    await world(page, { scoped: true, omittedCount: 2 });
+    await openDevices(page);
+    await expect(page.locator('.action-note')).toHaveCount(0);
+    await page.getByRole('button', { name: 'Bulk Actions' }).click();
+    const item = page.getByRole('menuitem', { name: 'Import', exact: true });
+    await expect(item).toBeEnabled();
+    await expect(item).not.toHaveAttribute('aria-describedby', /.+/);
+    await page.keyboard.press('Escape');
+  });
+
   test('B2 renders no line for a receipt without the key and for a count of 0', async ({
     page,
   }) => {

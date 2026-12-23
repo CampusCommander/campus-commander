@@ -380,7 +380,7 @@
                     } @for (row of reviewRows(); track row.userId +
                     row.attribute) {
                     <tr>
-                      <td>
+                      <td [attr.data-label]="BULK_USER_COLUMN">
                         <span class="user-cell">
                           <a
                             class="user-link"
@@ -407,12 +407,12 @@
                           </span>
                         </span>
                       </td>
-                      <td>
+                      <td [attr.data-label]="BULK_EMAIL_COLUMN">
                         <span class="cut" [title]="row.primaryEmail"
                           >{{ row.primaryEmail }}</span
                         >
                       </td>
-                      <td>
+                      <td [attr.data-label]="ATTRIBUTE_COLUMN_CURRENT">
                         <span
                           class="cut current-value"
                           [class.not-set]="row.currentValue === null"
@@ -420,7 +420,7 @@
                           >{{ valueText(row.currentValue) }}</span
                         >
                       </td>
-                      <td>
+                      <td [attr.data-label]="ATTRIBUTE_COLUMN_NEW">
                         @if (row.disposition === 'excluded') {
                         <span class="not-updated">{{
                           ATTRIBUTE_NOT_UPDATED_TEXT
@@ -632,7 +632,7 @@
                     </tr>
                     } @for (row of resultRows(); track resultRowKey(row)) {
                     <tr>
-                      <td>
+                      <td [attr.data-label]="BULK_USER_COLUMN">
                         <span class="user-cell">
                           <a
                             class="user-link"
@@ -655,12 +655,12 @@
                           </span>
                         </span>
                       </td>
-                      <td>
+                      <td [attr.data-label]="BULK_EMAIL_COLUMN">
                         <span class="cut" [title]="row.primaryEmail"
                           >{{ row.primaryEmail }}</span
                         >
                       </td>
-                      <td>
+                      <td [attr.data-label]="ATTRIBUTE_COLUMN_CURRENT">
                         <span
                           class="cut current-value"
                           [class.not-set]="row.currentValue === null"
