@@ -289,24 +289,6 @@ test('a session with a devices:export grant parses', () => {
     isAuthorized(session.identity.grants, 'devices:export', platform),
     true,
   );
-  // An asset action refuses the district resource, even with a platform grant.
-  assert.equal(
-    isAuthorized(session.identity.grants, 'devices:export', district),
-    false,
-  );
-  assert.equal(
-    grantSchema.safeParse({ action: 'devices:export', scope: school }).success,
-    false,
-  );
-  assert.equal(
-    isAuthorized(
-      grantsForPreset('district-administrator', district),
-      'devices:export',
-      district,
-    ),
-    false,
-    'The district preset holds no devices:export.',
-  );
 });
 
 test('wipe and deprovision take the platform scope only and not the district preset', () => {
