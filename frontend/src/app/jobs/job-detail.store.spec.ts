@@ -1442,19 +1442,24 @@ describe('lost job state', () => {
           { status: 403 },
         );
       if (body !== undefined) return Response.json({}, { status: 202 });
-      if (path.includes('/operations'))
+      if (path.includes('/attribute-rows'))
         return lost
           ? Response.json({ reason: 'job-not-found' }, { status: 404 })
-          : Response.json(operationsPage());
-      return Response.json(detail({ canCancel: true }));
+          : Response.json({
+              rows: [attributeRow()],
+              totals: { all: 18, failed: 1 },
+              nextCursor: null,
+            });
+      return Response.json(valueDetail({ canCancel: true }));
     });
-    await store.init('UPD-006');
+    await store.init('UAT-003');
+    expect(store.attributeTotals()).toEqual({ all: 18, failed: 1 });
     await store.cancel();
     expect(store.cancelError()).toBe(
       'You do not have permission to cancel this job.',
     );
     refuse = false;
-    await store.reconcile(operation());
+    await store.reconcile(operation({ operationId: 'UPD-003-1' }));
     expect(store.notice()).toContain('Reconcile started');
     expect(store.reconciling().size).toBe(1);
 
@@ -1467,6 +1472,7 @@ describe('lost job state', () => {
     expect(store.reconcileError()).toBe('');
     expect(store.reconciling().size).toBe(0);
     expect(store.cancelling()).toBe(false);
+    expect(store.attributeRows()).toEqual([]);
     expect(store.attributeTotals()).toEqual({ all: 0, failed: 0 });
   });
 });
