@@ -545,34 +545,143 @@ export async function qualifySyncCleanup({
   );
 
   await check(
-    'G7: a refused reader sees no failure of the newest full sync job',
+    'G7: the requester, an Asset Super Admin, and a root collection read the newest sync failure; a stranger and a scoped person over one school read no failure and no telemetry failure',
     async () => {
       await withScratch(async ({ sql, runtime: scratchRuntime }) => {
         const { customer, principal: owner } = await seedCustomer(
           sql,
           'Visible',
         );
+        const publish = async (units) =>
+          sql.query(
+            'SELECT cc.publish_org_units($1,1,$2::jsonb,$3) AS result',
+            [customer, JSON.stringify(units), owner],
+          );
+        await publish([
+          {
+            orgUnitId: '03ph8a2z1root',
+            name: 'example.org',
+            orgUnitPath: '/',
+            parentOrgUnitId: null,
+          },
+          {
+            orgUnitId: '03ph8a2z1smith',
+            name: 'Smith',
+            orgUnitPath: '/Schools/Smith',
+            parentOrgUnitId: '03ph8a2z1root',
+          },
+          {
+            orgUnitId: '03ph8a2z1jones',
+            name: 'Jones',
+            orgUnitPath: '/Schools/Jones',
+            parentOrgUnitId: '03ph8a2z1root',
+          },
+        ]);
         const stranger = randomUUID();
         await sql.query(
           `INSERT INTO cc.application_principals(id,issuer,subject,display_name,enabled,permission_version)
            VALUES($1,'https://issuer.example.test',$2,'Stranger',true,1)`,
           [stranger, `stranger-${randomUUID()}`],
         );
-        for (const principal of [owner, stranger])
-          for (const action of ['devices:read', 'users:read'])
-            await seedGrant(sql, principal, action, customer);
-        await seedFullSyncJob(sql, {
+        for (const action of ['devices:read', 'users:read']) {
+          await seedGrant(sql, stranger, action, customer);
+          await seedGrant(sql, owner, action, customer);
+        }
+        const addPerson = async (label) => {
+          const id = randomUUID();
+          await sql.query(
+            `INSERT INTO cc.application_principals(id,issuer,subject,display_name,enabled,permission_version)
+             VALUES($1,'https://issuer.example.test',$2,$3,true,1)`,
+            [id, `${label}-${randomUUID()}`, `S3B3 ${label}`],
+          );
+          return id;
+        };
+        const role = async (name, actions) => {
+          const id = randomUUID();
+          await sql.query(
+            'INSERT INTO cc.access_roles(role_id,name) VALUES($1,$2)',
+            [id, name],
+          );
+          for (const action of actions)
+            await sql.query(
+              'INSERT INTO cc.access_role_actions(role_id,action) VALUES($1,$2)',
+              [id, action],
+            );
+          return id;
+        };
+        const collection = async (name, unitId) => {
+          const id = randomUUID();
+          await sql.query(
+            'INSERT INTO cc.org_unit_collections(collection_id,customer_id,name) VALUES($1,$2,$3)',
+            [id, customer, name],
+          );
+          await sql.query(
+            `INSERT INTO cc.org_unit_collection_entries(collection_id,org_unit_id,include_descendants)
+             VALUES($1,$2,true)`,
+            [id, unitId],
+          );
+          return id;
+        };
+        const assign = async (person, roleId, collectionId) => {
+          await sql.query(
+            'INSERT INTO cc.access_assignments(assignment_id,principal_id,role_id,collection_id) VALUES($1,$2,$3,$4)',
+            [randomUUID(), person, roleId, collectionId],
+          );
+        };
+        const syncRole = await role('S3B3 Sync Reader', [
+          'jobs:read',
+          'devices:read',
+          'users:read',
+        ]);
+        const rootPerson = await addPerson('root-reader');
+        const rootCollection = await collection(
+          'S3B3 Sync Root',
+          '03ph8a2z1root',
+        );
+        await assign(rootPerson, syncRole, rootCollection);
+        const scopedPerson = await addPerson('smith-reader');
+        const smithCollection = await collection(
+          'S3B3 Sync Smith',
+          '03ph8a2z1smith',
+        );
+        await assign(scopedPerson, syncRole, smithCollection);
+        const jonesPerson = await addPerson('jones-reader');
+        const jonesCollection = await collection(
+          'S3B3 Sync Jones',
+          '03ph8a2z1jones',
+        );
+        await assign(jonesPerson, syncRole, jonesCollection);
+        const asa = await addPerson('asset-super-admin');
+        const superRole = (
+          await sql.query(
+            "SELECT role_id FROM cc.access_roles WHERE builtin='asset-super-admin'",
+          )
+        ).rows[0].role_id;
+        await assign(asa, superRole, null);
+        await sql.query(
+          'SELECT cc.recompute_access_scope(ARRAY[$1,$2,$3]::uuid[])',
+          [rootPerson, scopedPerson, jonesPerson],
+        );
+        const deviceJob = await seedFullSyncJob(sql, {
           customer,
           principal: owner,
           type: 'deviceFullSync',
           displayNumber: 1,
         });
-        await seedFullSyncJob(sql, {
+        const userJob = await seedFullSyncJob(sql, {
           customer,
           principal: owner,
           type: 'userFullSync',
           displayNumber: 2,
         });
+        await sql.query(
+          `INSERT INTO cc.device_sync_state(customer_id,generation,observed_at,device_count,
+             telemetry_failure,telemetry_failure_requested_by)
+           VALUES($1,1,clock_timestamp(),0,'network-failure',$2)
+           ON CONFLICT (customer_id) DO UPDATE SET telemetry_failure='network-failure',
+             telemetry_failure_requested_by=$2`,
+          [customer, owner],
+        );
         const read = async (signature, actor) =>
           (
             await scratchRuntime.query(`SELECT ${signature}($1,1) AS result`, [
@@ -580,13 +689,110 @@ export async function qualifySyncCleanup({
             ])
           ).rows[0].result;
         for (const signature of ['cc.read_device_sync', 'cc.read_user_sync']) {
-          const visible = await read(signature, owner);
-          assert.equal(visible.failure, 'network-failure');
-          const hidden = await read(signature, stranger);
+          for (const [label, actor] of [
+            ['requester', owner],
+            ['Asset Super Admin', asa],
+            ['root collection', rootPerson],
+          ]) {
+            const visible = await read(signature, actor);
+            assert.equal(
+              visible.failure,
+              'network-failure',
+              `${signature} shows the failure to the ${label}`,
+            );
+          }
+          for (const [label, actor] of [
+            ['stranger', stranger],
+            ['scoped Smith reader', scopedPerson],
+            ['scoped Jones reader', jonesPerson],
+          ]) {
+            const hidden = await read(signature, actor);
+            assert.equal(
+              hidden.failure,
+              null,
+              `${signature} hides the failure from the ${label}`,
+            );
+          }
+        }
+        for (const [label, actor] of [
+          ['requester', owner],
+          ['root collection', rootPerson],
+          ['Asset Super Admin', asa],
+        ]) {
+          const state = await read('cc.read_device_sync', actor);
           assert.equal(
-            hidden.failure,
+            state.telemetryFailure,
+            'network-failure',
+            `telemetry failure shows to the ${label}`,
+          );
+        }
+        for (const [label, actor] of [
+          ['stranger', stranger],
+          ['scoped Smith reader', scopedPerson],
+          ['scoped Jones reader', jonesPerson],
+        ]) {
+          const state = await read('cc.read_device_sync', actor);
+          assert.equal(
+            state.telemetryFailure,
             null,
-            `${signature} hides the failure from a refused reader`,
+            `telemetry failure stays hidden from the ${label}`,
+          );
+        }
+        // Give the two sync jobs a known path. The failure follows the job paths: the Smith
+        // reader now sees it, and the Jones reader and the stranger do not. The telemetry
+        // failure still passes NULL paths, so it stays hidden from both scoped readers.
+        await sql.query(
+          'UPDATE cc.jobs SET target_org_unit_paths=$2::text[] WHERE job_id=ANY($1::uuid[])',
+          [[deviceJob, userJob], ['/Schools/Smith']],
+        );
+        for (const signature of ['cc.read_device_sync', 'cc.read_user_sync']) {
+          for (const [label, actor] of [
+            ['requester', owner],
+            ['Asset Super Admin', asa],
+            ['root collection', rootPerson],
+            ['scoped Smith reader', scopedPerson],
+          ]) {
+            const visible = await read(signature, actor);
+            assert.equal(
+              visible.failure,
+              'network-failure',
+              `${signature} follows the job paths for the ${label}`,
+            );
+          }
+          for (const [label, actor] of [
+            ['stranger', stranger],
+            ['scoped Jones reader', jonesPerson],
+          ]) {
+            const hidden = await read(signature, actor);
+            assert.equal(
+              hidden.failure,
+              null,
+              `${signature} follows the job paths and hides the failure from the ${label}`,
+            );
+          }
+        }
+        for (const [label, actor] of [
+          ['requester', owner],
+          ['Asset Super Admin', asa],
+          ['root collection', rootPerson],
+        ]) {
+          const state = await read('cc.read_device_sync', actor);
+          assert.equal(
+            state.telemetryFailure,
+            'network-failure',
+            `telemetry failure still shows to the ${label}`,
+          );
+        }
+        for (const [label, actor] of [
+          ['stranger', stranger],
+          ['scoped Smith reader', scopedPerson],
+          ['scoped Jones reader', jonesPerson],
+        ]) {
+          const state = await read('cc.read_device_sync', actor);
+          assert.equal(
+            state.telemetryFailure,
+            null,
+            `telemetry failure passes NULL paths and stays hidden from the ${label}`,
           );
         }
       });

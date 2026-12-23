@@ -7,7 +7,7 @@ This folder seeds two years at the HIGH volume of `docs/research/audit-technical
 - `seed.sql` seeds one customer with 7,000 devices, 30,000 users, 20 job owners, 1 auditor, 7,840 jobs and executions, 1,040,000 `cc.entity_job_index` rows, and 150,000 `cc.security_events` rows. It adds 38 OrgUnits, three people, target paths on 7,800 jobs, and 250 `cc.job_detail_items` rows on one inside job. It uses plain INSERT only and leaves every append-only trigger enabled.
 - `seed.mjs` runs `seed.sql` as the migration role and asserts the counts.
 - `measure.mjs` times `cc.read_audit_records` as the application role on page 1 and page 20, or page 10 for history reads.
-- `measure-jobs.mjs` times the Jobs list page 1 and page 20, the Jobs count, one job read, its item page, and the OU picker as the application role. Each read runs under the rule of today and under the S3 candidate rule.
+- `measure-jobs.mjs` times the Jobs list page 1 and page 20, the Jobs count, one job read, its item page, and the OU picker as the application role. Each read runs under the rule of today and under the S3 rule with the real `cc.job_viewer`, `cc.job_in_view`, and five-argument `cc.job_visible` functions.
 - `measure-api.mjs` signs in to an `api-e2e` review stack with Chromium and times five cases through `GET /api/audit/records`. Before the cases, it runs an immediate-body and a 650 ms delayed-body control through the same timer and fails if the timer stops before the JSON body decodes.
 - `measure-previews.mjs` times the update, command, and status preview selection statements, one update targets page, the OrgUnit picker, and the user value preview selection statement for the `scoped` and `domain` people with 7,000 selected devices and 30,000 selected users.
 - `measure-user-previews.mjs` times the user value preview reads of section 3.16 for the `scoped` and `domain` people over 30,000 selected users: the selection preview, the edit preview of 500 users, one 100-target page of a frozen 500-target preview, and the category plan base. It adds one category with a value on every user first, and it times the whole-domain selection statement of the commit before S2-B7 as the base row.
@@ -46,10 +46,9 @@ node deployment/postgres/perf/audit/measure.mjs --out results.json
 
 Each page warms for 3 calls and takes 20 samples. p50 is the median, p95 is the nearest-rank 19th sample, and max is the largest sample. Page 1 passes at p95 at most 300 ms. Page 20, and page 10, passes at p95 at most 300 ms and at most twice the page-1 p95. A filter with fewer than 951 matching rows has no page 20, and the result records that page as unavailable with its matching count.
 
-The Jobs measure needs TEMP on the disposable database for its two temporary candidate functions. Grant it as the migration role before the measure. The functions live in `pg_temp` of the measure session and vanish on disconnect.
+The Jobs measure calls the real migration 084 functions as the application role. It needs no TEMP grant.
 
 ```sh
-psql "$AUDIT_PERF_MIGRATOR_URL" -c 'GRANT TEMP ON DATABASE "cc-app" TO "cc-app"'
 AUDIT_PERF_APP_URL='postgresql://cc-app@127.0.0.1:<port>/cc-app' node deployment/postgres/perf/audit/measure-jobs.mjs --out job-results.json
 ```
 
@@ -71,7 +70,7 @@ node --import ./libs/application-contracts/test-register.mjs \
   deployment/postgres/perf/audit/measure-user-previews.mjs --out user-preview-results.json
 ```
 
-The rule of today is `cc.job_visible(p_actor,p_version,p_customer,p_requested_by)`. The S3 candidate rule resolves `pg_temp.job_viewer` once for each statement and calls `pg_temp.job_in_view` for each row. `job_viewer` resolves the enabled principal, whole-domain coverage, the platform Audit admission, and the assignments whose roles grant a requested job action. `job_in_view` checks one assignment against every path with the primary key of `cc.access_scope_paths`. An empty or NULL path list passes only the requester, whole-domain, and Audit cases. Two assignments that cover the paths only together do not count.
+The rule of today is `cc.job_visible(p_actor,p_version,p_customer,p_requested_by)`. The S3 rule resolves `cc.job_viewer` once for each list or count statement in a materialized CTE and calls `cc.job_in_view` for each row. The job read and the item page call the five-argument `cc.job_visible`. `cc.job_viewer` resolves the enabled principal, whole-domain coverage, the platform Audit admission, and the assignments whose roles grant a requested job action. `cc.job_in_view` checks one assignment against every path with the primary key of `cc.access_scope_paths`. An empty or NULL path list passes only the requester, whole-domain, and Audit cases. Two assignments that cover the paths only together do not count.
 
 The rule of today shows no job for the three people, so page 20 of its list has no cursor. The script takes the page-20 cursor from page 19 of the S3 candidate list of the same person. It times the page-20 statement of both rules with that cursor. The `rows` field of the count read is the matching total. For the list, job, item, and OU picker reads it is the number of SQL rows returned. The OU picker returns one row with 38 units.
 

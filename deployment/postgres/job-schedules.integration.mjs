@@ -4890,6 +4890,25 @@ export async function qualifyJobSchedules({
           'SELECT cc.save_access_role($1,$2,$3,$4,$5,$6::text[],$7) AS result',
           [platformAdmin, 1, roleId, revision, name, permissions, randomUUID()],
         );
+      const createApiJob = async (actor, type, targetPaths) => {
+        const jobId = randomUUID();
+        const answer = await call(
+          'SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8::text[],$9,NULL,NULL) AS result',
+          [
+            actor,
+            1,
+            customerId,
+            jobId,
+            type,
+            'job_execution',
+            null,
+            targetPaths,
+            randomUUID(),
+          ],
+        );
+        jobs.push(jobId);
+        return answer;
+      };
       try {
         await publishUnits(baseUnits);
         await check(
@@ -5003,7 +5022,7 @@ export async function qualifyJobSchedules({
           },
         );
         await check(
-          'S2B5 a scoped person without grants cannot change, pause, resume, or delete another schedule',
+          'S2B5 a scoped manager over the job paths changes, pauses, resumes, and deletes another schedule; a manager over another school cannot',
           async () => {
             const roleId = await addRole('S2B5 Other Schedule Role', [
               'devices:read',
@@ -5024,33 +5043,525 @@ export async function qualifyJobSchedules({
               targetPaths: ['/Schools/Smith/Students'],
             });
             const created = await create(creator, job);
-            const allActions = (
-              await admin('SELECT action FROM cc.asset_actions ORDER BY action')
-            ).map((row) => row.action);
-            const allRoleId = await addRole(
-              'S2B5 All Asset Actions',
-              allActions,
-            );
-            const allCollectionId = await addCollection('S2B5 All Collection', [
-              ['03ph8a2z1smith', true],
+            const managerRole = await addRole('S2B5 Scoped Manager Role', [
+              'devices:read',
+              'jobs:manage',
             ]);
+            const managerCollection = await addCollection(
+              'S2B5 Scoped Manager Collection',
+              [['03ph8a2z1smith', true]],
+            );
             const other = await addAssignee(
-              'all-coverage',
-              allRoleId,
-              allCollectionId,
+              'scoped-manager',
+              managerRole,
+              managerCollection,
+            );
+            const jonesRole = await addRole('S2B5 Jones Manager Role', [
+              'jobs:manage',
+            ]);
+            const jonesCollection = await addCollection(
+              'S2B5 Jones Manager Collection',
+              [['03ph8a2z1jones', true]],
+            );
+            const jonesManager = await addAssignee(
+              'jones-manager',
+              jonesRole,
+              jonesCollection,
             );
             await rejectDetail(
-              change(other, job, { runTime: '10:20' }),
+              change(jonesManager, job, { runTime: '10:20' }),
               'job-not-found',
             );
-            await rejectDetail(setEnabled(other, job, false), 'job-not-found');
-            await rejectDetail(remove(other, job), 'job-not-found');
-            const row = await adminRow(
-              'SELECT enabled,deleted_at FROM cc.job_schedules WHERE schedule_id=$1',
+            await rejectDetail(
+              setEnabled(jonesManager, job, false),
+              'job-not-found',
+            );
+            await rejectDetail(remove(jonesManager, job), 'job-not-found');
+            await change(other, job, { runTime: '10:20' });
+            await setEnabled(other, job, false);
+            await setEnabled(other, job, true);
+            let row = await adminRow(
+              'SELECT enabled,created_by,changed_by,run_time FROM cc.job_schedules WHERE schedule_id=$1',
               [created.schedule.scheduleId],
             );
             assert.equal(row.enabled, true);
-            assert.equal(row.deleted_at, null);
+            assert.equal(row.created_by, creator);
+            assert.equal(row.changed_by, other);
+            assert.equal(String(row.run_time), '10:20:00');
+            await remove(other, job);
+            row = await adminRow(
+              'SELECT deleted_at FROM cc.job_schedules WHERE schedule_id=$1',
+              [created.schedule.scheduleId],
+            );
+            assert.ok(row.deleted_at);
+          },
+        );
+        await check(
+          'S3B3 a scoped manager creates on another person job only with the start authority, and a manager change or resume keeps the creator',
+          async () => {
+            const roleId = await addRole('S3B3 Start Role', ['devices:read']);
+            const collectionId = await addCollection('S3B3 Start Collection', [
+              ['03ph8a2z1smith', true],
+            ]);
+            const requesterScoped = await addAssignee(
+              'start-requester',
+              roleId,
+              collectionId,
+            );
+            const job = await makeJob({
+              action: 'annotated-location',
+              requestedBy: requesterScoped,
+              targetPaths: ['/Schools/Smith/Students'],
+            });
+            const manageOnlyRole = await addRole('S3B3 Manage Only Role', [
+              'jobs:manage',
+            ]);
+            const manageOnlyCollection = await addCollection(
+              'S3B3 Manage Only Collection',
+              [['03ph8a2z1smith', true]],
+            );
+            const manageOnly = await addAssignee(
+              'manage-only',
+              manageOnlyRole,
+              manageOnlyCollection,
+            );
+            await rejectDetail(create(manageOnly, job), 'forbidden');
+            const managerRole = await addRole('S3B3 Manager Role', [
+              'jobs:manage',
+              'devices:read',
+              'devices:bulk-actions',
+              'devices:write',
+            ]);
+            const managerCollection = await addCollection(
+              'S3B3 Manager Collection',
+              [['03ph8a2z1smith', true]],
+            );
+            const scopedManager = await addAssignee(
+              'scoped-manager',
+              managerRole,
+              managerCollection,
+            );
+            const made = await create(scopedManager, job);
+            let row = await adminRow(
+              'SELECT created_by FROM cc.job_schedules WHERE schedule_id=$1',
+              [made.schedule.scheduleId],
+            );
+            assert.equal(row.created_by, scopedManager);
+            const first = await begin(job, 'schedule');
+            assert.equal(first.failure, undefined, JSON.stringify(first));
+            assert.equal(
+              (
+                await adminRow(
+                  'SELECT run_subject FROM cc.job_executions WHERE execution_id=$1',
+                  [first.executionId],
+                )
+              ).run_subject,
+              scopedManager,
+            );
+            await change(manageOnly, job, { runTime: '10:25' });
+            await setEnabled(manageOnly, job, false);
+            await setEnabled(manageOnly, job, true);
+            row = await adminRow(
+              'SELECT created_by,changed_by,enabled FROM cc.job_schedules WHERE schedule_id=$1',
+              [made.schedule.scheduleId],
+            );
+            assert.equal(row.created_by, scopedManager);
+            assert.equal(row.changed_by, manageOnly);
+            assert.equal(row.enabled, true);
+            const second = await begin(job, 'schedule');
+            assert.equal(second.failure, undefined, JSON.stringify(second));
+            assert.equal(
+              (
+                await adminRow(
+                  'SELECT run_subject FROM cc.job_executions WHERE execution_id=$1',
+                  [second.executionId],
+                )
+              ).run_subject,
+              scopedManager,
+            );
+          },
+        );
+        await check(
+          'S3B3 a root collection, an Asset Super Admin, and a district grant manage another person schedule',
+          async () => {
+            const roleId = await addRole('S3B3 Requester Role', [
+              'devices:read',
+            ]);
+            const collectionId = await addCollection(
+              'S3B3 Requester Collection',
+              [['03ph8a2z1smith', true]],
+            );
+            const requesterScoped = await addAssignee(
+              'manager-requester',
+              roleId,
+              collectionId,
+            );
+            const managers = [];
+            const rootRole = await addRole('S3B3 Root Manager Role', [
+              'jobs:manage',
+              'devices:read',
+              'devices:bulk-actions',
+              'devices:write',
+            ]);
+            const rootCollection = await addCollection('S3B3 Root Collection', [
+              ['03ph8a2z1root', true],
+            ]);
+            managers.push({
+              label: 'root',
+              id: await addAssignee('root-manager', rootRole, rootCollection),
+            });
+            const superRole = (
+              await adminRow(
+                "SELECT role_id FROM cc.access_roles WHERE builtin='asset-super-admin'",
+              )
+            ).role_id;
+            const superId = await principal('s3b3 super admin');
+            access.principals.push(superId);
+            const superAssignment = randomUUID();
+            await admin(
+              'INSERT INTO cc.access_assignments(assignment_id,principal_id,role_id,collection_id) VALUES($1,$2,$3,NULL)',
+              [superAssignment, superId, superRole],
+            );
+            access.assignments.push(superAssignment);
+            managers.push({ label: 'super', id: superId });
+            const grantId = await principal('s3b3 district manager', [
+              'jobs:manage',
+              'devices:read',
+              'devices:bulk-actions',
+              'devices:write',
+            ]);
+            access.principals.push(grantId);
+            managers.push({ label: 'grant', id: grantId });
+            for (const manager of managers) {
+              const job = await makeJob({
+                action: 'annotated-location',
+                requestedBy: requesterScoped,
+                targetPaths: ['/Schools/Smith/Students'],
+              });
+              const made = await create(manager.id, job);
+              let row = await adminRow(
+                'SELECT created_by FROM cc.job_schedules WHERE schedule_id=$1',
+                [made.schedule.scheduleId],
+              );
+              assert.equal(
+                row.created_by,
+                manager.id,
+                `${manager.label} create`,
+              );
+              await change(manager.id, job, { runTime: '10:30' });
+              await setEnabled(manager.id, job, false);
+              await setEnabled(manager.id, job, true);
+              await remove(manager.id, job);
+              row = await adminRow(
+                'SELECT deleted_at,created_by FROM cc.job_schedules WHERE schedule_id=$1',
+                [made.schedule.scheduleId],
+              );
+              assert.ok(row.deleted_at, `${manager.label} delete`);
+              assert.equal(
+                row.created_by,
+                manager.id,
+                `${manager.label} creator`,
+              );
+            }
+            // The requester who did not create the schedule, a jobs:read holder, and Audit
+            // cannot manage it, though all three see it.
+            const readerRole = await addRole('S3B3 Read Only Role', [
+              'jobs:read',
+              'devices:read',
+            ]);
+            const readerCollection = await addCollection(
+              'S3B3 Read Only Collection',
+              [['03ph8a2z1smith', true]],
+            );
+            const reader = await addAssignee(
+              'read-only',
+              readerRole,
+              readerCollection,
+            );
+            const auditor = await principal('s3b3 auditor');
+            access.principals.push(auditor);
+            await admin(
+              'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,\'audit:read\',\'{"kind":"platform"}\'::jsonb)',
+              [auditor],
+            );
+            const job = await makeJob({
+              action: 'annotated-location',
+              requestedBy: requesterScoped,
+              targetPaths: ['/Schools/Smith/Students'],
+            });
+            const made = await create(grantId, job);
+            for (const actor of [requesterScoped, reader, auditor]) {
+              await rejectDetail(
+                change(actor, job, { runTime: '10:35' }),
+                'forbidden',
+              );
+              await rejectDetail(setEnabled(actor, job, false), 'forbidden');
+              await rejectDetail(remove(actor, job), 'forbidden');
+            }
+            await rejectDetail(create(reader, job), 'forbidden');
+            const readSchedule = await runtimeRow(
+              'SELECT cc.read_job_schedule($1,$2,$3,$4) AS answer',
+              [auditor, 1, customerId, job.displayId],
+            );
+            assert.equal(
+              readSchedule.answer.scheduleId,
+              made.schedule.scheduleId,
+            );
+          },
+        );
+        await check(
+          'S3B3 a schedule with no manager pauses, and only whole-domain jobs:manage resumes or deletes it',
+          async () => {
+            const roleId = await addRole('S3B3 No Manager Role', [
+              'devices:read',
+              'devices:bulk-actions',
+              'devices:write',
+            ]);
+            const collectionId = await addCollection(
+              'S3B3 No Manager Collection',
+              [['03ph8a2z1jones', true]],
+            );
+            const creator = await addAssignee(
+              'no-manager-creator',
+              roleId,
+              collectionId,
+            );
+            const job = await makeJob({
+              action: 'annotated-location',
+              requestedBy: creator,
+              targetPaths: ['/Schools/Jones/Students'],
+            });
+            const created = await create(creator, job);
+            await admin(
+              'UPDATE cc.application_principals SET enabled=false WHERE id=$1',
+              [creator],
+            );
+            await call(
+              'SELECT cc.save_org_unit_collection($1,$2,$3,$4,$5,$6::jsonb,$7) AS result',
+              [
+                platformAdmin,
+                1,
+                collectionId,
+                1,
+                'S3B3 No Manager Collection',
+                JSON.stringify([
+                  { orgUnitId: '03ph8a2z1smith', includeDescendants: true },
+                ]),
+                randomUUID(),
+              ],
+            );
+            const refused = await begin(job, 'schedule');
+            assert.equal(refused.failure, 'permission-changed');
+            assert.deepEqual(
+              await adminRow(
+                'SELECT enabled,paused_reason FROM cc.job_schedules WHERE schedule_id=$1',
+                [created.schedule.scheduleId],
+              ),
+              { enabled: false, paused_reason: 'permission-changed' },
+            );
+            const smithManagerRole = await addRole('S3B3 Smith Manager Role', [
+              'jobs:manage',
+            ]);
+            const smithManagerCollection = await addCollection(
+              'S3B3 Smith Manager Collection',
+              [['03ph8a2z1smith', true]],
+            );
+            const smithManager = await addAssignee(
+              'smith-manager',
+              smithManagerRole,
+              smithManagerCollection,
+            );
+            await rejectDetail(
+              change(smithManager, job, { runTime: '10:40' }),
+              'job-not-found',
+            );
+            await change(manager, job, { runTime: '10:40' });
+            await setEnabled(manager, job, true);
+            let row = await adminRow(
+              'SELECT enabled,created_by,paused_reason FROM cc.job_schedules WHERE schedule_id=$1',
+              [created.schedule.scheduleId],
+            );
+            assert.equal(row.enabled, true);
+            assert.equal(row.created_by, creator);
+            assert.equal(row.paused_reason, null);
+            const again = await begin(job, 'schedule');
+            assert.equal(again.failure, 'permission-changed');
+            row = await adminRow(
+              'SELECT enabled,paused_reason FROM cc.job_schedules WHERE schedule_id=$1',
+              [created.schedule.scheduleId],
+            );
+            assert.deepEqual(row, {
+              enabled: false,
+              paused_reason: 'permission-changed',
+            });
+            await remove(manager, job);
+            row = await adminRow(
+              'SELECT deleted_at FROM cc.job_schedules WHERE schedule_id=$1',
+              [created.schedule.scheduleId],
+            );
+            assert.ok(row.deleted_at);
+          },
+        );
+        await check(
+          'S3B3 a category job and an import job are refused to a manager who sees the job and to the requester',
+          async () => {
+            const managerRole = await addRole('S3B3 Category Manager Role', [
+              'jobs:manage',
+              'devices:read',
+            ]);
+            const managerCollection = await addCollection(
+              'S3B3 Category Manager Collection',
+              [['03ph8a2z1smith', true]],
+            );
+            const scopedManager = await addAssignee(
+              'category-manager',
+              managerRole,
+              managerCollection,
+            );
+            const category = await createApiJob(
+              platformAdmin,
+              'userSchemaChange',
+              null,
+            );
+            await admin(
+              "UPDATE cc.jobs SET scope_name='/Schools/Smith' WHERE job_id=$1",
+              [category.jobId],
+            );
+            await rejectDetail(
+              create(platformAdmin, category),
+              'job-type-unschedulable|userSchemaChange|',
+            );
+            await rejectDetail(
+              create(manager, category),
+              'job-type-unschedulable|userSchemaChange|',
+            );
+            await rejectDetail(
+              create(scopedManager, category),
+              'job-not-found',
+            );
+            const importJob = await createApiJob(
+              requester,
+              'deviceImportValidate',
+              null,
+            );
+            await rejectDetail(
+              create(requester, importJob),
+              'job-type-unschedulable|deviceImportValidate|',
+            );
+            await rejectDetail(
+              create(manager, importJob),
+              'job-type-unschedulable|deviceImportValidate|',
+            );
+            await rejectDetail(
+              create(scopedManager, importJob),
+              'job-not-found',
+            );
+          },
+        );
+        await check(
+          'S3B3 a save that narrows the manager while change waits on the job row commits, and the writer answers job-not-found and writes nothing',
+          async () => {
+            const roleId = await addRole('S3B3 Race Role', [
+              'devices:read',
+              'devices:bulk-actions',
+              'devices:write',
+              'jobs:manage',
+            ]);
+            const collectionId = await addCollection('S3B3 Race Collection', [
+              ['03ph8a2z1smith', true],
+              ['03ph8a2z1jones', true],
+            ]);
+            const creator = await addAssignee(
+              'race-creator',
+              roleId,
+              collectionId,
+            );
+            const job = await makeJob({
+              action: 'annotated-location',
+              requestedBy: requester,
+              targetPaths: ['/Schools/Smith/Students'],
+            });
+            const created = await create(creator, job);
+            const before = await adminRow(
+              'SELECT enabled,created_by,changed_by,changed_at FROM cc.job_schedules WHERE schedule_id=$1',
+              [created.schedule.scheduleId],
+            );
+            const eventsBefore = (
+              await adminRow(
+                "SELECT count(*)::int AS count FROM cc.security_events WHERE event='job-schedule-changed' AND target_id=$1",
+                [job.jobId],
+              )
+            ).count;
+            await admin('BEGIN');
+            let pending;
+            try {
+              await adminRow(
+                'SELECT job_id FROM cc.jobs WHERE job_id=$1 FOR UPDATE',
+                [job.jobId],
+              );
+              const pid = (await second.query('SELECT pg_backend_pid() AS pid'))
+                .rows[0].pid;
+              pending = second
+                .query(
+                  'SELECT cc.change_job_schedule($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AS result',
+                  [
+                    creator,
+                    1,
+                    customerId,
+                    job.displayId,
+                    randomUUID(),
+                    'daily',
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    '10:45',
+                    'America/New_York',
+                    '2026-01-01',
+                    null,
+                  ],
+                )
+                .catch((error) => error);
+              let blocked = false;
+              for (let index = 0; index < 200; index += 1) {
+                const row = await adminRow(
+                  'SELECT $2::int = ANY(pg_blocking_pids($1::int)) AS blocked',
+                  [pid, (await admin('SELECT pg_backend_pid() AS pid'))[0].pid],
+                );
+                if (row.blocked) {
+                  blocked = true;
+                  break;
+                }
+                await new Promise((resolveDelay) =>
+                  setTimeout(resolveDelay, 25),
+                );
+              }
+              assert.equal(
+                blocked,
+                true,
+                'the writer did not wait on the job row',
+              );
+              await saveRole(roleId, 1, 'S3B3 Race Role', ['devices:read']);
+            } finally {
+              await admin('COMMIT');
+              await pending?.catch(() => undefined);
+            }
+            const failure = await pending;
+            assert.equal(failure.code, '22023');
+            assert.equal(failure.detail, 'job-not-found');
+            const after = await adminRow(
+              'SELECT enabled,created_by,changed_by,changed_at FROM cc.job_schedules WHERE schedule_id=$1',
+              [created.schedule.scheduleId],
+            );
+            assert.deepEqual(after, before);
+            const eventsAfter = (
+              await adminRow(
+                "SELECT count(*)::int AS count FROM cc.security_events WHERE event='job-schedule-changed' AND target_id=$1",
+                [job.jobId],
+              )
+            ).count;
+            assert.equal(eventsAfter, eventsBefore);
           },
         );
         await check(
