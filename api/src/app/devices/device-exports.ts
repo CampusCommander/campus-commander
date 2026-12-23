@@ -557,48 +557,7 @@ export class DeviceExports {
       throw new ServiceUnavailableException({
         reason: 'job-store-unavailable',
       });
-    let rows: Record<string, unknown>[];
-    try {
-      rows = (
-        await client.query(
-          `SELECT device_id, serial_number, org_unit_path
-            FROM cc.devices
-            WHERE customer_id=$1 AND device_id=ANY($2::text[])`,
-          [current.customerId, kept],
-        )
-      ).rows;
-    } catch (error) {
-      throw new ServiceUnavailableException(
-        { reason: 'job-store-unavailable' },
-        { cause: error },
-      );
-    }
-    const byId = new Map(
-      rows.map((row) => [String(row['device_id']), row] as const),
-    );
-    const recorded = Object.fromEntries(
-      kept.flatMap((deviceId) => {
-        const row = byId.get(deviceId);
-        return row === undefined
-          ? []
-          : [
-              [
-                deviceId,
-                {
-                  orgUnitPath:
-                    typeof row['org_unit_path'] === 'string'
-                      ? row['org_unit_path']
-                      : null,
-                  serialNumber:
-                    typeof row['serial_number'] === 'string'
-                      ? row['serial_number']
-                      : null,
-                },
-              ],
-            ];
-      }),
-    );
-    return { ...result, recorded };
+    return result;
   }
 
   private startOf(
@@ -643,6 +602,8 @@ export class DeviceExports {
       data: { devices: kept.map((id) => ({ [id]: {} })), recorded },
       targetCount,
       action: null,
+      // `cc.create_export_job` stored the job row with its target paths. This start input writes
+      // only the jobConfig and the schedule, so this null never reaches `cc.jobs`.
       targetOrgUnitPaths: null,
       correlationId,
     };

@@ -191,7 +191,7 @@ function databaseOf({ rows = ['u1', 'u2', 'u3'] } = {}) {
               {
                 result: {
                   ids: JSON.parse(values[4]),
-                  paths: [],
+                  paths: null,
                 },
               },
             ],

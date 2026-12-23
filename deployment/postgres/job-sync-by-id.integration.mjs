@@ -451,10 +451,13 @@ export async function qualifyJobSyncById({
     },
   );
 
-  await check('G2: an ID without a stored row names no path', async () => {
+  await check('G2: an ID without a stored row makes the whole path list null', async () => {
     const answer = await targets(full, 'device', [d1, 'missing1']);
     assert.deepEqual(answer.ids, [d1, 'missing1']);
-    assert.deepEqual(answer.paths, ['/Schools/A']);
+    assert.equal(answer.paths, null);
+    const userAnswer = await targets(full, 'user', [u1, 'missing1']);
+    assert.deepEqual(userAnswer.ids, [u1, 'missing1']);
+    assert.equal(userAnswer.paths, null);
   });
 
   await check(
@@ -534,14 +537,15 @@ export async function qualifyJobSyncById({
       const scoped = await scopedPrincipal('/Schools/A');
       const kept = await targets(scoped, 'device', [d2, d1]);
       assert.deepEqual(kept.ids, [d1]);
-      const job = await create(scoped, 'deviceSync', 1);
+      const job = await create(scoped, 'deviceSync', 1, kept.paths);
       const row = await adminRow(
-        'SELECT requested_by,entity_type,generation FROM cc.jobs WHERE job_id=$1',
+        'SELECT requested_by,entity_type,generation,target_org_unit_paths FROM cc.jobs WHERE job_id=$1',
         [job.jobId],
       );
       assert.equal(row.requested_by, scoped);
       assert.equal(row.entity_type, 'device');
       assert.equal(row.generation, connection.generation);
+      assert.deepEqual(row.target_org_unit_paths, ['/Schools/A']);
     },
   );
 
@@ -551,13 +555,32 @@ export async function qualifyJobSyncById({
       const scoped = await scopedPrincipal('/Schools/A', 'users:read');
       const kept = await targets(scoped, 'user', [u1]);
       assert.deepEqual(kept.ids, [u1]);
-      const job = await create(scoped, 'userSync', 1);
+      const job = await create(scoped, 'userSync', 1, kept.paths);
       const row = await adminRow(
-        'SELECT requested_by,entity_type FROM cc.jobs WHERE job_id=$1',
+        'SELECT requested_by,entity_type,target_org_unit_paths FROM cc.jobs WHERE job_id=$1',
         [job.jobId],
       );
       assert.equal(row.requested_by, scoped);
       assert.equal(row.entity_type, 'user');
+      assert.deepEqual(row.target_org_unit_paths, ['/Schools/A']);
+    },
+  );
+
+  await check(
+    'R1: a requested sync with one unknown ID beside a known ID stores a null path list',
+    async () => {
+      const devicePaths = await targets(full, 'device', [d1, 'missing1']);
+      assert.equal(devicePaths.paths, null);
+      const deviceJob = await create(full, 'deviceSync', 2, devicePaths.paths);
+      const userPaths = await targets(full, 'user', [u1, 'missing1']);
+      assert.equal(userPaths.paths, null);
+      const userJob = await create(full, 'userSync', 2, userPaths.paths);
+      const rows = await admin(
+        'SELECT job_id,target_org_unit_paths FROM cc.jobs WHERE job_id=ANY($1::uuid[])',
+        [[deviceJob.jobId, userJob.jobId]],
+      );
+      assert.equal(rows.length, 2);
+      assert.ok(rows.every((row) => row.target_org_unit_paths === null));
     },
   );
 

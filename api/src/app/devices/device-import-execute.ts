@@ -51,6 +51,7 @@ import {
   type JobStartInput,
 } from '../jobs/job-start';
 import { readExecutionImportOutputs } from '../jobs/job-execution-reads';
+import { jobTargetPaths } from '../jobs/job-target-paths';
 
 /**
  * Execute of one import plan
@@ -139,7 +140,7 @@ interface CollectedApply {
   >;
   notRun: Record<string, Record<string, DeviceImportNotRunReason>>;
   counts: { conflicts: number; excluded: number };
-  targetPaths: string[];
+  targetPaths: string[] | null;
 }
 
 interface RecordedDeviceValue {
@@ -680,8 +681,6 @@ export class DeviceImportExecute {
     const order: string[] = [];
     const orderSeen = new Set<string>();
     const itemSeen = new Set<string>();
-    const pathSeen = new Set<string>();
-    const targetPaths: string[] = [];
     for (let batch = 0; batch < counts.length; batch += 1) {
       const document = await readImportValidationBatch(
         this.files,
@@ -704,14 +703,15 @@ export class DeviceImportExecute {
         order,
         orderSeen,
         itemSeen,
-        pathSeen,
-        targetPaths,
       );
     }
+    const itemIds: string[] = [];
     const devices: Record<string, Record<string, unknown>>[] = [];
     for (const deviceId of order) {
       const value = items.get(deviceId);
-      if (value !== undefined) devices.push({ [deviceId]: value });
+      if (value === undefined) continue;
+      itemIds.push(deviceId);
+      devices.push({ [deviceId]: value });
     }
     const recorded = Object.fromEntries(
       order.flatMap((deviceId) => {
@@ -720,6 +720,17 @@ export class DeviceImportExecute {
         return value === undefined ? [] : [[deviceId, value]];
       }),
     );
+    const moveDestinations: Record<string, unknown> = {};
+    for (const deviceId of itemIds) {
+      const entry = items.get(deviceId)!;
+      if (!Object.hasOwn(entry, 'orgUnitPath')) continue;
+      const change = entry['orgUnitPath'];
+      moveDestinations[deviceId] =
+        typeof change === 'object' && change !== null
+          ? (change as Record<string, unknown>)['requested']
+          : undefined;
+    }
+    const targetPaths = jobTargetPaths(itemIds, recorded, moveDestinations);
     const notRunJson: Record<
       string,
       Record<string, DeviceImportNotRunReason>
@@ -752,8 +763,6 @@ export class DeviceImportExecute {
     order: string[],
     orderSeen: Set<string>,
     itemSeen: Set<string>,
-    pathSeen: Set<string>,
-    targetPaths: string[],
   ): Promise<void> {
     const deviceIds: string[] = [];
     const seen = new Set<string>();
@@ -859,11 +868,6 @@ export class DeviceImportExecute {
     for (const deviceId of deviceIds) {
       if (!items.has(deviceId) || itemSeen.has(deviceId)) continue;
       itemSeen.add(deviceId);
-      const path = devices.get(deviceId)?.['org_unit_path'];
-      if (typeof path === 'string' && !pathSeen.has(path)) {
-        pathSeen.add(path);
-        targetPaths.push(path);
-      }
     }
   }
 }

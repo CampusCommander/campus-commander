@@ -16,6 +16,7 @@ import {
   type JobStartInput,
 } from '../jobs/job-start';
 import { JobScheduleReads } from '../jobs/job-schedule-reads';
+import { jobTargetPaths } from '../jobs/job-target-paths';
 import {
   assertScheduleAdmitted,
   committedPreviewConfirmationJobId,
@@ -462,6 +463,18 @@ export class DeviceWriteConfirm {
             ];
       }),
     );
+    const itemIds = items.map((item) => Object.keys(item)[0]!);
+    const moveDestinations: Record<string, unknown> = {};
+    for (const item of items) {
+      const deviceId = Object.keys(item)[0]!;
+      const entry = item[deviceId] as Record<string, unknown>;
+      if (!Object.hasOwn(entry, 'orgUnitPath')) continue;
+      const change = entry['orgUnitPath'];
+      moveDestinations[deviceId] =
+        typeof change === 'object' && change !== null
+          ? (change as Record<string, unknown>)['requested']
+          : undefined;
+    }
     const type = updateActions.has(frozen.action)
       ? 'deviceUpdate'
       : statusActions.has(frozen.action)
@@ -495,13 +508,11 @@ export class DeviceWriteConfirm {
       data: { devices: items, recorded },
       targetCount: items.length,
       action: frozen.action,
-      targetOrgUnitPaths: [
-        ...new Set(
-          targets
-            .map((target) => target.orgUnitPath)
-            .filter((path): path is string => path !== null),
-        ),
-      ],
+      targetOrgUnitPaths: jobTargetPaths(
+        itemIds,
+        recorded,
+        moveDestinations,
+      ),
       correlationId: randomUUID(),
     };
     // Review round 1 R4: a deterministic capacity refusal runs before the job row commits, so a

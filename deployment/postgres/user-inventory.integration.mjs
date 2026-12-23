@@ -118,14 +118,14 @@ export async function qualifyUserInventory({
     ]);
 
     await check(
-      'a fresh database runs every migration through 082',
+      'a fresh database runs every migration through 083',
       async () => {
         const ids = (
           await migrator.query(
             'SELECT id FROM cc.schema_migrations ORDER BY id',
           )
         ).rows.map((row) => row.id);
-        assert.deepEqual(ids.slice(-42), [
+        assert.deepEqual(ids.slice(-43), [
           '043-sync-by-id-jobs',
           '044-device-job-steps',
           '045-device-command-jobs',
@@ -168,8 +168,9 @@ export async function qualifyUserInventory({
           '080-device-write-scope',
           '081-import-scope',
           '082-user-write-scope',
+          '083-job-target-paths',
         ]);
-        assert.equal(ids.length, 86);
+        assert.equal(ids.length, 87);
       },
     );
 
@@ -437,20 +438,20 @@ export async function qualifyUserInventory({
           // A user refresh reads cc.users only. A device ID never borrows a device path.
           const crossJob = await createJob(usersOnly, 'user', [deviceId]);
           assert.deepEqual(crossJob.targets.ids, [deviceId]);
-          assert.deepEqual(crossJob.targets.paths, []);
-          assert.deepEqual(await targetPaths(crossJob.jobId), []);
+          assert.equal(crossJob.targets.paths, null);
+          assert.equal(await targetPaths(crossJob.jobId), null);
           // A device refresh reads cc.devices only. A user ID never borrows a user path.
           const crossDeviceJob = await createJob(devicesOnly, 'device', [
             userId,
           ]);
           assert.deepEqual(crossDeviceJob.targets.ids, [userId]);
-          assert.deepEqual(crossDeviceJob.targets.paths, []);
-          assert.deepEqual(await targetPaths(crossDeviceJob.jobId), []);
-          // A missing target keeps its ID with no path and an empty header list.
+          assert.equal(crossDeviceJob.targets.paths, null);
+          assert.equal(await targetPaths(crossDeviceJob.jobId), null);
+          // A missing target keeps its ID and makes the whole path list NULL.
           const missingJob = await createJob(usersOnly, 'user', [missingId]);
           assert.deepEqual(missingJob.targets.ids, [missingId]);
-          assert.deepEqual(missingJob.targets.paths, []);
-          assert.deepEqual(await targetPaths(missingJob.jobId), []);
+          assert.equal(missingJob.targets.paths, null);
+          assert.equal(await targetPaths(missingJob.jobId), null);
         } finally {
           // The later full-sync and device checks read the whole inventory.
           await migrator.query(

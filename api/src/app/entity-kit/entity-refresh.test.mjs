@@ -32,7 +32,7 @@ function fakes(
     startFails = false,
     addFails = false,
     targetsFail = false,
-    targets = (ids) => ({ ids, paths: [] }),
+    targets = (ids) => ({ ids, paths: null }),
   } = {},
 ) {
   const calls = [];
@@ -107,7 +107,7 @@ test('the claim key and the job type come from the descriptor', async () => {
     assert.deepEqual(input.options, {});
     assert.deepEqual(input.data, { [dataKey]: [{ x1: {} }] });
     assert.equal(input.targetCount, 1);
-    assert.deepEqual(input.targetOrgUnitPaths, []);
+    assert.equal(input.targetOrgUnitPaths, null);
     assert.equal(input.correlationId, correlation);
     assert.equal(input.customerId, 'C0123456');
     assert.equal(input.session, session);
@@ -221,7 +221,7 @@ test('a stale row read starts one sync job and calls only the scope store path',
   };
   const store = async (sql, values) => {
     calls.push({ name: /cc\.(\w+)/.exec(sql)[1], values });
-    return { ids: JSON.parse(values[4]), paths: [] };
+    return { ids: JSON.parse(values[4]), paths: null };
   };
   const refresh = new EntityRefresh(deviceDescriptor, cache, jobStart, store);
   const jobId = await refresh.request(session, 'C0123456', ['d1'], correlation);
