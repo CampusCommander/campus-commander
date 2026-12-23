@@ -1786,6 +1786,171 @@ describe('the in-grid attribute draft (design K26)', () => {
       TestBed.inject(UserAttributeConfirmationStore).editsFor(previewId),
     ).toEqual([]);
   });
+
+  it('opens Review for one excluded edit (S2-F2)', async () => {
+    const request = routes({
+      '/api/users/attribute-previews': () =>
+        Response.json(
+          previewAnswer({
+            attributeChanges: 0,
+            selected: 1,
+            eligible: 0,
+            unchanged: 0,
+            conflicts: 0,
+            excluded: 1,
+          }),
+        ),
+      [`/api/users/attribute-previews/${previewId}/targets`]: () =>
+        Response.json({
+          targets: [
+            {
+              userId: '1100000000000000001',
+              userName: 'Amara Okafor',
+              primaryEmail: 'amara.okafor@example.org',
+              attribute: 'attr:Student.grade_level',
+              currentValue: 9,
+              newValue: null,
+              disposition: 'excluded',
+              observedAt: '2026-11-16T12:00:00.000Z',
+            },
+          ],
+          nextCursor: null,
+        }),
+    });
+    const { draft } = page({ sync: ready(), request });
+    draft.stageText(userRow(), attributeColumn(), '11');
+    const fixture = render();
+    button(fixture, 'Save changes')!.click();
+    await settle(fixture);
+    const dialog = fixture.nativeElement.querySelector('.dialog-stub');
+    expect(dialog).not.toBeNull();
+    expect(dialog!.textContent).toContain(previewId);
+    // The excluded edit stays in the draft while Review shows it.
+    expect(draft.counts().changes).toBe(1);
+    expect(
+      TestBed.inject(UserAttributeConfirmationStore).editsFor(previewId),
+    ).toEqual([]);
+  });
+
+  /** The two target rows of a save of two edits: the first eligible, the second excluded. */
+  const mixedTargets = {
+    targets: [
+      {
+        userId: '1100000000000000001',
+        userName: 'Amara Okafor',
+        primaryEmail: 'amara.okafor@example.org',
+        attribute: 'attr:Student.grade_level',
+        currentValue: 9,
+        newValue: [11],
+        disposition: 'eligible',
+        observedAt: '2026-11-16T12:00:00.000Z',
+      },
+      {
+        userId: '1100000000000000002',
+        userName: 'Aaron Whitfield',
+        primaryEmail: 'aaron.whitfield@example.org',
+        attribute: 'attr:Student.grade_level',
+        currentValue: 7,
+        newValue: null,
+        disposition: 'excluded',
+        observedAt: '2026-11-16T12:00:00.000Z',
+      },
+    ],
+    nextCursor: null,
+  };
+
+  it('settles only the eligible edit of a mixed save and keeps the excluded edit (S2-F2)', async () => {
+    const principal = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const mixed = previewAnswer({
+      attributeChanges: 1,
+      selected: 2,
+      eligible: 1,
+      unchanged: 0,
+      conflicts: 0,
+      excluded: 1,
+    });
+    const request = routes({
+      '/api/users/attribute-previews': () => Response.json(mixed),
+      [`/api/users/attribute-previews/${previewId}/targets`]: () =>
+        Response.json(mixedTargets),
+    });
+    const { draft, store } = page({ sync: ready(), request, principal });
+    stageTwo(draft);
+    const fixture = render();
+    button(fixture, 'Save changes')!.click();
+    await settle(fixture);
+    const confirmations = TestBed.inject(UserAttributeConfirmationStore);
+    // Only the eligible edit is retained for the confirmation and its recovery.
+    const retained = confirmations.editsFor(previewId);
+    expect(retained).toHaveLength(1);
+    expect(retained[0]?.userId).toBe('1100000000000000001');
+    const scope = `grid:${store.selectionTab}`;
+    expect(
+      confirmations.begin(scope, mixed as never, ['Grade level']),
+    ).toBe(principal);
+    confirmations.accept(principal, scope, mixed as never, ['Grade level'], 'UAT-014');
+    const dialog = fixture.debugElement.query(By.directive(BulkDialogStub));
+    dialog.componentInstance.accepted.emit('UAT-014');
+    jobSettles();
+    fixture.detectChanges();
+    await settle(fixture);
+    expect(draft.entries().map((entry) => entry.userId)).toEqual([
+      '1100000000000000002',
+    ]);
+    expect(draft.settledUserIds()).toEqual(['1100000000000000001']);
+  });
+
+  it('keeps the excluded edit when a reload recovers the accepted receipt (S2-F2)', async () => {
+    const principal = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const mixed = previewAnswer({
+      attributeChanges: 1,
+      selected: 2,
+      eligible: 1,
+      unchanged: 0,
+      conflicts: 0,
+      excluded: 1,
+    });
+    const request = routes({
+      '/api/users/attribute-previews': () => Response.json(mixed),
+      [`/api/users/attribute-previews/${previewId}/targets`]: () =>
+        Response.json(mixedTargets),
+    });
+    const first = page({ sync: ready(), request, principal });
+    stageTwo(first.draft);
+    const firstFixture = render();
+    button(firstFixture, 'Save changes')!.click();
+    await settle(firstFixture);
+    const confirmations = TestBed.inject(UserAttributeConfirmationStore);
+    const retained = confirmations.editsFor(previewId);
+    expect(retained).toHaveLength(1);
+    const scope = `grid:${first.store.selectionTab}`;
+    // The dialog accepted the job, and the page reloaded before its job answered.
+    sessionStorage.setItem(
+      `${USER_ATTRIBUTE_CONFIRMATION_PREFIX}${principal}.${scope}`,
+      JSON.stringify({
+        userId: scope,
+        submittedBy: principal,
+        preview: mixed,
+        attributeNames: ['Grade level'],
+        edits: retained,
+        message: '',
+        phase: 'accepted',
+        displayId: 'UAT-014',
+      }),
+    );
+    firstFixture.destroy();
+    TestBed.resetTestingModule();
+    const second = page({ sync: ready(), request: routes({}), principal });
+    const job = jobSettles();
+    const secondFixture = render();
+    await settle(secondFixture);
+    expect(job).toHaveBeenCalled();
+    expect(second.draft.entries().map((entry) => entry.userId)).toEqual([
+      '1100000000000000002',
+    ]);
+    expect(second.draft.settledUserIds()).toEqual(['1100000000000000001']);
+    expect(second.draft.valueFor(userRow({ userId: '1100000000000000002' }), attributeColumn())).toBe('10');
+  });
 });
 
 const INVALID_LINK_TEXT =

@@ -23,6 +23,7 @@ import type {
   AssetAction,
   UserAttributeEdit,
   UserAttributePreview,
+  UserAttributeTarget,
   UserFleetStatus,
   UserPredicate,
   UserRow,
@@ -55,7 +56,7 @@ import {
   UserAttributeEditFlow,
   attributeJobOutcome,
 } from './user-attribute-edit-flow';
-import { UserAttributeGridDraft } from './user-attribute-grid-draft';
+import { UserAttributeGridDraft, draftKey } from './user-attribute-grid-draft';
 import {
   ATTRIBUTE_CREATING_JOB_TEXT,
   ATTRIBUTE_UNSETTLED_TEXT,
@@ -551,12 +552,12 @@ export class UsersPage implements OnInit, OnDestroy {
     const preview = answer.value;
     // The frozen edit list travels with the preview, so recovery compares against this
     // list and the one-step decision counts what Save actually sent (R2-B, R2-E).
-    this.confirmations.retainEdits(preview.previewId, edits);
     this.prepared.set(preview);
     // One pending change confirms at once when the preview reads one eligible row
-    // (owner direction, 2026-10-23, design K26). A conflict or unchanged answer still
-    // reads its frozen row first, so a single conflict blocks Save (acceptance 3).
+    // (owner direction, 2026-10-23, design K26). A conflict, excluded, or unchanged
+    // answer still reads its frozen row first (S2-F2).
     if (edits.length === 1 && isSinglePreview(preview)) {
+      this.confirmations.retainEdits(preview.previewId, edits);
       await this.confirmPrepared(preview, edits);
       return;
     }
@@ -576,21 +577,44 @@ export class UsersPage implements OnInit, OnDestroy {
     const unchanged = this.draft.applyPreview(targets.value, edits);
     // An unchanged row holds the preview's current value, so read the on-screen row.
     if (unchanged.length) void this.store.refreshHeldRows(unchanged);
-    // A single edit that the preview did not read as one eligible row follows that
-    // answer: a conflict blocks Save and an unchanged row leaves the draft. No dialog
-    // will consume the preview, so its frozen list has no owner (R3-B).
-    if (edits.length === 1) {
+    // Only the edits whose frozen row is eligible confirm and settle (S2-F2).
+    const eligibleEdits = this.eligibleEditsOf(edits, targets.value, preview);
+    // A single edit whose preview holds no excluded user follows its row answer: a
+    // conflict blocks Save and an unchanged row leaves the draft. No dialog will consume
+    // the preview, so its frozen list has no owner (R3-B).
+    if (edits.length === 1 && preview.excluded === 0) {
       this.releasePrepared(preview);
       return;
     }
-    // Two or more changes open the Set attributes dialog at Review (design K26). The
-    // dialog shows a conflict row, and the grid's Save stays disabled afterwards (R1-C).
-    if (preview.eligible > 0 || preview.conflicts > 0) {
+    // Two or more changes, or one excluded change, open the Set attributes dialog at
+    // Review (design K26, S2-F2). The dialog shows a conflict or excluded row, and the
+    // grid's Save stays disabled afterwards (R1-C).
+    if (
+      preview.eligible > 0 ||
+      preview.conflicts > 0 ||
+      preview.excluded > 0
+    ) {
+      this.confirmations.retainEdits(preview.previewId, eligibleEdits);
       this.reviewOpen.set(true);
     } else {
       // An unchanged-only preview opens no dialog, so its list has no owner (R3-B).
       this.releasePrepared(preview);
     }
+  }
+
+  /** The submitted edits whose frozen row is eligible, and so can confirm and settle. */
+  private eligibleEditsOf(
+    edits: readonly UserAttributeEdit[],
+    targets: readonly UserAttributeTarget[],
+    preview: UserAttributePreview,
+  ): UserAttributeEdit[] {
+    if (preview.eligible === 0) return [];
+    const ineligible = new Set(
+      targets
+        .filter((target) => target.disposition !== 'eligible')
+        .map((target) => draftKey(target)),
+    );
+    return edits.filter((edit) => !ineligible.has(draftKey(edit)));
   }
 
   /** Confirm one prepared preview and hand its receipt to the page. */
@@ -904,6 +928,7 @@ function isSinglePreview(preview: UserAttributePreview): boolean {
     preview.attributeChanges === 1 &&
     preview.eligible === 1 &&
     preview.conflicts === 0 &&
-    preview.unchanged === 0
+    preview.unchanged === 0 &&
+    preview.excluded === 0
   );
 }
