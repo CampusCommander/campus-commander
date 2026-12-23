@@ -20,7 +20,7 @@ import {
   deviceImportPlanCancelRequestSchema,
   deviceImportReportQuerySchema,
   googleDriveImportRequestSchema,
-  type Action,
+  type AssetAction,
   type DeviceImportExecuteAnswer,
   type DeviceImportPlanCancelAnswer,
   type DeviceImportReceipt,
@@ -42,7 +42,7 @@ import {
 } from './device-imports';
 import { DeviceImportExecuteService } from './device-import-execute.service';
 import { DeviceImportsService } from './device-imports.service';
-import { requireDeviceActions } from './device-updates-actions';
+import { requireDeviceCoverage } from './device-updates-actions';
 import { DevicesService } from './devices.service';
 
 /**
@@ -62,19 +62,18 @@ export class DeviceImportsController {
   ) {}
 
   /**
-   * Resolve the connected customer, then run one person check per action in order. The caller must
-   * hold every action at the customer's district scope, and the first refusal stops the request.
+   * Resolve the connected customer, then run one coverage check per action in order. The first
+   * refusal stops the request. The source is `assetCoverage` only, never the direct grants.
    */
   private async current(
     request: AuthenticatedRequest,
-    actions: readonly Action[],
+    actions: readonly AssetAction[],
   ): Promise<DeviceSyncState> {
     const sync = await this.devices.sync(request.session);
     if (!sync) throw new ConflictException({ reason: 'connection-required' });
-    await requireDeviceActions(
+    await requireDeviceCoverage(
       this.auth,
       request.session,
-      sync.customerId,
       request.correlationId,
       actions,
     );
@@ -200,12 +199,11 @@ export class DeviceImportsController {
     const statusPermissions = statuses.map(
       (action) => DEVICE_ACTION_PERMISSIONS[action],
     );
-    await requireDeviceActions(
+    await requireDeviceCoverage(
       this.auth,
       request.session,
-      current.customerId,
       request.correlationId,
-      statusPermissions,
+      statusPermissions as readonly AssetAction[],
     );
     return this.executeFlow.execute(
       request.session,

@@ -149,8 +149,8 @@ let writeMaxBytes;
 let headers;
 let newJobs;
 let applyExecutions;
-let serials;
 let people;
+let inventory;
 let cancelNewResult;
 let driveCalls;
 let driveSource;
@@ -159,6 +159,7 @@ let sequence;
 let realAuthorize;
 let authorizeAudit;
 let authorizeAction;
+let authorizeCoverage;
 
 const statusGrant = (action) => ({
   action: action === 'deprovision' ? 'devices:deprovision' : 'devices:status',
@@ -214,12 +215,10 @@ function answer(text, values) {
     if (!row || row.customerId !== values[0]) return { rows: [] };
     return { rows: [row] };
   }
-  if (text.includes('SELECT device_id,left(serial_number,256)')) {
-    const ids = values[1];
+  if (text.includes('FROM cc.devices')) {
+    const wanted = new Set(values[1] ?? []);
     return {
-      rows: ids
-        .filter((id) => serials.has(id))
-        .map((id) => ({ device_id: id, serial_number: serials.get(id) })),
+      rows: inventory.filter((row) => wanted.has(row.device_id)),
     };
   }
   if (text.includes('cc.application_principals p WHERE p.id=$1')) {
@@ -315,6 +314,27 @@ const auth = {
         'This action requires additional permission.',
       );
   },
+  authorizeCoverage: async (_session, action, correlationId) => {
+    checks.push(action);
+    if (realAuthorize)
+      return authorizeCoverage(
+        {
+          phase: 3,
+          audit: async (...entry) => authorizeAudit.push(entry),
+        },
+        _session,
+        action,
+        correlationId,
+      );
+    const entry = (_session.identity.assetCoverage ?? []).find(
+      (candidate) =>
+        candidate.action === action &&
+        (candidate.coverage === 'all' || candidate.coverage === 'scoped'),
+    );
+    if (!entry)
+      throw new ForbiddenException('This action requires asset coverage.');
+    return entry;
+  },
 };
 
 let appConfiguration;
@@ -355,6 +375,7 @@ before(async () => {
   const { ApplicationExceptionFilter, securityHeaders } = securityImport;
   const { JobStart } = startImport;
   authorizeAction = authzImport.authorizeAction;
+  authorizeCoverage = authzImport.authorizeCoverage;
   serviceClass = DeviceImportsService;
   startClass = JobStart;
   executeClass = DeviceImportExecuteService;
@@ -440,7 +461,16 @@ async function reset(options = {}) {
   allowed = new Set(actions);
   grants = statusActions.map(statusGrant);
   session.identity.grants = grants;
-  delete session.identity.assetCoverage;
+  const coverageActions = new Set([
+    ...actions,
+    ...statusActions.map((status) =>
+      status === 'deprovision' ? 'devices:deprovision' : 'devices:status',
+    ),
+  ]);
+  session.identity.assetCoverage = [...coverageActions].map((action) => ({
+    action,
+    coverage: 'all',
+  }));
   realAuthorize = false;
   authorizeAudit = [];
   denied = [];
@@ -457,11 +487,7 @@ async function reset(options = {}) {
   headers = new Map();
   newJobs = new Map();
   applyExecutions = new Map();
-  serials = new Map([
-    ['dev2', 'SN-2'],
-    ['dev3', 'SN-3'],
-    ['dev5', 'SN-5'],
-  ]);
+  inventory = [];
   people = new Map([[actor, { id: actor, display_name: 'Test person' }]]);
   cancelNewResult = {
     outcome: 'cancelled',
@@ -717,6 +743,8 @@ const validateBatch = {
           },
         ],
         warnings: [],
+        serialNumber: 'SN-2',
+        orgUnitPath: '/School A',
       },
     },
     {
@@ -732,6 +760,8 @@ const validateBatch = {
           },
         ],
         warnings: ['A change was ignored.'],
+        serialNumber: 'SN-3',
+        orgUnitPath: '/School A',
       },
     },
   ],
@@ -1213,7 +1243,7 @@ test('G13: the new-model report views, counts, refresh, and changes equal the st
   assert.equal(proposed.body.lines[1].change.type, 'status');
   assert.equal(proposed.body.plan.state, 'open');
   assert.equal(proposed.body.plan.revision, 1);
-  assert.equal(serialQueries(seeded.jobId).length, 1);
+  assert.equal(serialQueries(seeded.jobId).length, 0);
 
   const rejected = await request(
     `/api/devices/imports/IMP-500/report?view=rejected`,
@@ -1260,6 +1290,87 @@ test('G13: the new-model report views, counts, refresh, and changes equal the st
   assert.equal(pastEnd.body.page, 0);
 });
 
+test('S2-B6: the report views show the validated serial after the inventory serial and path change with no cc.devices query', async () => {
+  const seeded = await seedExecutedReport({ status: 'running' });
+  const validated = await activeStore.readJson(
+    batchResultsPath(seeded.jobId, seeded.executionId, 'validateRows', 0),
+    MAX,
+  );
+  const validatedById = Object.fromEntries(
+    validated.success.map((entry) => Object.entries(entry)[0]),
+  );
+  assert.equal(validatedById.dev2.serialNumber, 'SN-dev2');
+  assert.equal(validatedById.dev2.orgUnitPath, '/School A');
+  inventory = [
+    {
+      device_id: 'dev2',
+      serial_number: 'SN-CHANGED-2',
+      org_unit_path: '/School B',
+    },
+    {
+      device_id: 'dev3',
+      serial_number: 'SN-CHANGED-3',
+      org_unit_path: '/School B',
+    },
+    {
+      device_id: 'dev6',
+      serial_number: 'SN-CHANGED-6',
+      org_unit_path: '/School B',
+    },
+  ];
+  const proposed = await request(
+    '/api/devices/imports/IMP-500/report?view=proposed',
+  );
+  assert.equal(proposed.status, 200, JSON.stringify(proposed.body));
+  assert.deepEqual(
+    proposed.body.lines.map((line) => [line.deviceId, line.serialNumber]),
+    [
+      ['dev2', 'SN-dev2'],
+      ['dev3', 'SN-dev3'],
+      ['dev6', 'SN-dev6'],
+      ['dev6', 'SN-dev6'],
+      ['dev8', 'SN-dev8'],
+    ],
+  );
+  const failed = await request(
+    '/api/devices/imports/IMP-500/report?view=failed',
+  );
+  assert.equal(failed.status, 200, JSON.stringify(failed.body));
+  assert.deepEqual(
+    failed.body.lines.map((line) => [line.deviceId, line.serialNumber]),
+    [
+      ['dev2', 'SN-dev2'],
+      ['dev6', 'SN-dev6'],
+    ],
+  );
+  const validatedAfter = await activeStore.readJson(
+    batchResultsPath(seeded.jobId, seeded.executionId, 'validateRows', 0),
+    MAX,
+  );
+  assert.equal(validatedAfter.success.length, validated.success.length);
+  assert.deepEqual(
+    validatedAfter.success
+      .map((entry) => Object.values(entry)[0])
+      .map((entry) => [entry.serialNumber, entry.orgUnitPath]),
+    [
+      ['SN-dev2', '/School A'],
+      ['SN-dev3', '/School A'],
+      ['SN-dev6', '/School A'],
+      ['SN-dev8', '/School A'],
+    ],
+  );
+  assert.equal(validatedById.dev2.orgUnitPath, '/School A');
+  for (const body of [proposed.body, failed.body]) {
+    const text = JSON.stringify(body);
+    assert.equal(text.includes('SN-CHANGED'), false, text);
+    assert.equal(text.includes('/School B'), false, text);
+  }
+  assert.equal(
+    statements.filter(({ text }) => text.includes('cc.devices')).length,
+    0,
+  );
+});
+
 /** A completed validation whose plan is executed by one CHG job with three items. */
 async function seedExecutedReport({ status = 'running' } = {}) {
   const seeded = await seedCompleted();
@@ -1281,6 +1392,8 @@ async function seedExecutedReport({ status = 'running' } = {}) {
             },
           ],
           warnings: [],
+          serialNumber: 'SN-dev2',
+          orgUnitPath: '/School A',
         },
       },
       {
@@ -1296,6 +1409,8 @@ async function seedExecutedReport({ status = 'running' } = {}) {
             },
           ],
           warnings: [],
+          serialNumber: 'SN-dev3',
+          orgUnitPath: '/School A',
         },
       },
       {
@@ -1318,6 +1433,8 @@ async function seedExecutedReport({ status = 'running' } = {}) {
             },
           ],
           warnings: [],
+          serialNumber: 'SN-dev6',
+          orgUnitPath: '/School A',
         },
       },
       {
@@ -1333,6 +1450,8 @@ async function seedExecutedReport({ status = 'running' } = {}) {
             },
           ],
           warnings: [],
+          serialNumber: 'SN-dev8',
+          orgUnitPath: '/School A',
         },
       },
     ],
@@ -1673,6 +1792,8 @@ test('R9: source and comparison warnings merge in row order across a page bounda
           row,
           lines: [],
           warnings: [`comparison warning ${row}`],
+          serialNumber: null,
+          orgUnitPath: null,
         },
       })),
       failure: [],
@@ -2221,28 +2342,29 @@ test('the report, rejected file, cancel, and revalidate ask the import permissio
   }
 });
 
-test('a scoped person with every asset action and no grant gets 403 from each import route before any plan or job call', async () => {
+const scopedCoverage = [
+  'devices:read',
+  'devices:write',
+  'devices:bulk-actions',
+  'devices:commands',
+  'devices:wipe',
+  'devices:status',
+  'devices:deprovision',
+  'devices:export',
+  'users:read',
+  'users:write',
+  'users:bulk-actions',
+  'users:schema-manage',
+  'jobs:read',
+  'jobs:manage',
+].map((action) => ({ action, coverage: 'scoped' }));
+
+test('a scoped person with every asset action and no grant passes each import route', async () => {
   await reset();
   realAuthorize = true;
   session.identity.grants = [];
-  session.identity.assetCoverage = [
-    'devices:read',
-    'devices:write',
-    'devices:bulk-actions',
-    'devices:commands',
-    'devices:wipe',
-    'devices:status',
-    'devices:deprovision',
-    'devices:export',
-    'users:read',
-    'users:write',
-    'users:bulk-actions',
-    'users:schema-manage',
-    'jobs:read',
-    'jobs:manage',
-  ].map((action) => ({ action, coverage: 'scoped' }));
+  session.identity.assetCoverage = scopedCoverage;
   await seedCompleted();
-  const beforeStatements = statements.length;
   checks = [];
   authorizeAudit = [];
   const answers = [
@@ -2258,31 +2380,230 @@ test('a scoped person with every asset action and no grant gets 403 from each im
       planId: '66666666-6666-4666-8666-666666666666',
       planRevision: 1,
     }),
-    await post('/api/devices/imports/IMP-500/execute', {
-      planId: '66666666-6666-4666-8666-666666666666',
-      planRevision: 1,
-      typedPhrase: null,
-    }),
     await post('/api/devices/imports/IMP-500/revalidate', {}),
   ];
-  for (const answer of answers)
-    assert.equal(answer.status, 403, JSON.stringify(answer.body));
-  assert.deepEqual(checks, Array(7).fill('devices:read'));
-  assert.equal(authorizeAudit.length, 7);
-  for (const [event, , actorId, detail] of authorizeAudit) {
-    assert.equal(event, 'access-denied');
-    assert.equal(actorId, actor);
-    assert.equal(detail, 'devices:read');
-  }
-  assert.equal(created.length, 0, 'No import job was created.');
-  assert.equal(started.length, 0, 'No job was launched.');
-  assert.equal(abandoned.length, 0, 'No job row was abandoned.');
-  assert.equal(driveCalls.length, 0, 'No Drive read ran.');
-  assert.equal(
-    statements.length,
-    beforeStatements,
-    'No plan or job statement ran after the refusal.',
+  assert.deepEqual(
+    answers.map((answer) => answer.status),
+    [201, 201, 200, 200, 201, 201],
+    JSON.stringify(answers.map((answer) => answer.body)),
   );
+  const three = ['devices:read', 'devices:write', 'devices:bulk-actions'];
+  assert.deepEqual(checks, [
+    ...three,
+    ...three,
+    ...three,
+    'devices:read',
+    ...three,
+    ...three,
+  ]);
+  assert.equal(authorizeAudit.length, 0);
+});
+
+test('a scoped person without one import action gets 403 with one access-denied row from each import route', async () => {
+  const three = ['devices:read', 'devices:write', 'devices:bulk-actions'];
+  const routeCalls = [
+    {
+      name: 'upload',
+      actions: three,
+      call: () => upload(uploadQuery, csv),
+      seed: seedCompleted,
+    },
+    {
+      name: 'drive',
+      actions: three,
+      call: () =>
+        post('/api/devices/imports/drive', {
+          mode: 'sync-changes',
+          fileId: 'fixture-file',
+          tabId: 0,
+        }),
+      seed: seedCompleted,
+    },
+    {
+      name: 'report',
+      actions: three,
+      call: () => request('/api/devices/imports/IMP-500/report?view=proposed'),
+      seed: seedCompleted,
+    },
+    {
+      name: 'cancel',
+      actions: three,
+      call: () =>
+        post('/api/devices/imports/IMP-500/cancel', {
+          planId: '66666666-6666-4666-8666-666666666666',
+          planRevision: 1,
+        }),
+      seed: seedCompleted,
+    },
+    {
+      name: 'revalidate',
+      actions: three,
+      call: () => post('/api/devices/imports/IMP-500/revalidate', {}),
+      seed: seedCompleted,
+    },
+    {
+      name: 'execute',
+      actions: three,
+      call: () =>
+        post('/api/devices/imports/IMP-500/execute', {
+          planId: '66666666-6666-4666-8666-666666666666',
+          planRevision: 1,
+          typedPhrase: null,
+        }),
+      seed: seedNew,
+    },
+    {
+      name: 'execute status action',
+      actions: ['devices:status', 'devices:deprovision'],
+      call: () =>
+        post('/api/devices/imports/IMP-500/execute', {
+          planId: '66666666-6666-4666-8666-666666666666',
+          planRevision: 1,
+          typedPhrase: null,
+        }),
+      seed: seedNew,
+      needsThree: true,
+      sequence: [
+        'devices:read',
+        'devices:write',
+        'devices:bulk-actions',
+        'devices:status',
+        'devices:status',
+        'devices:deprovision',
+      ],
+    },
+    {
+      name: 'rejected',
+      actions: ['devices:read'],
+      call: () => request('/api/devices/imports/IMP-500/rejected'),
+      seed: seedCompleted,
+    },
+  ];
+  for (const route of routeCalls) {
+    for (const missing of route.actions) {
+      await reset();
+      realAuthorize = true;
+      session.identity.grants = [];
+      session.identity.assetCoverage = scopedCoverage.filter(
+        (entry) => entry.action !== missing,
+      );
+      await route.seed();
+      checks = [];
+      authorizeAudit = [];
+      created = [];
+      abandoned = [];
+      started = [];
+      driveCalls.length = 0;
+      statements = [];
+      writeMaxBytes = [];
+      const answer = await route.call();
+      assert.equal(
+        answer.status,
+        403,
+        `${route.name} missing ${missing}: ${JSON.stringify(answer.body)}`,
+      );
+      const correlationId = answer.headers.get('x-correlation-id');
+      const expectedChecks = route.sequence ?? route.actions;
+      const cut = expectedChecks.indexOf(missing);
+      assert.deepEqual(
+        checks,
+        expectedChecks.slice(0, cut + 1),
+        `${route.name} missing ${missing}: action order.`,
+      );
+      assert.deepEqual(
+        authorizeAudit,
+        [['access-denied', correlationId, actor, missing]],
+        `${route.name} missing ${missing}: one audit row names the action.`,
+      );
+      assert.equal(created.length, 0, `${route.name}: no new job row.`);
+      assert.equal(started.length, 0, `${route.name}: no start.`);
+      assert.equal(abandoned.length, 0, `${route.name}: no abandoned job row.`);
+      assert.equal(driveCalls.length, 0, `${route.name}: no Drive read.`);
+      assert.equal(writeMaxBytes.length, 0, `${route.name}: no file write.`);
+      if (!route.needsThree)
+        assert.equal(
+          statements.length,
+          0,
+          `${route.name}: no statement ran after the refusal.`,
+        );
+    }
+  }
+});
+
+test('a session with all import grants and no coverage gets 403 and writes nothing', async () => {
+  await reset();
+  realAuthorize = true;
+  session.identity.grants = [
+    {
+      action: 'devices:read',
+      scope: { kind: 'district', customerId: customer },
+    },
+    {
+      action: 'devices:write',
+      scope: { kind: 'district', customerId: customer },
+    },
+    {
+      action: 'devices:bulk-actions',
+      scope: { kind: 'district', customerId: customer },
+    },
+  ];
+  session.identity.assetCoverage = [];
+  await seedCompleted();
+  checks = [];
+  authorizeAudit = [];
+  created = [];
+  started = [];
+  abandoned = [];
+  writeMaxBytes = [];
+  statements = [];
+  driveCalls.length = 0;
+  const answers = [
+    await upload(uploadQuery, csv),
+    await post('/api/devices/imports/drive', {
+      mode: 'sync-changes',
+      fileId: 'fixture-file',
+      tabId: 0,
+    }),
+  ];
+  for (const answer of answers) {
+    assert.equal(answer.status, 403, JSON.stringify(answer.body));
+    assert.equal(created.length, 0);
+    assert.equal(started.length, 0);
+    assert.equal(abandoned.length, 0);
+    assert.equal(driveCalls.length, 0);
+    assert.equal(writeMaxBytes.length, 0);
+  }
+  assert.equal(statements.length, 0);
+  assert.deepEqual(
+    authorizeAudit.map((entry) => entry[3]),
+    ['devices:read', 'devices:read'],
+  );
+});
+
+test('a scoped person with no grant passes Execute coverage of the recorded status actions', async () => {
+  await reset();
+  realAuthorize = true;
+  session.identity.grants = [];
+  session.identity.assetCoverage = scopedCoverage;
+  await seedNew();
+  checks = [];
+  authorizeAudit = [];
+  const answer = await post('/api/devices/imports/IMP-500/execute', {
+    planId: '66666666-6666-4666-8666-666666666666',
+    planRevision: 1,
+    typedPhrase: null,
+  });
+  assert.equal(answer.status, 503, JSON.stringify(answer.body));
+  assert.deepEqual(answer.body, { reason: 'job-store-unavailable' });
+  assert.deepEqual(checks, [
+    'devices:read',
+    'devices:write',
+    'devices:bulk-actions',
+    'devices:status',
+    'devices:status',
+    'devices:deprovision',
+  ]);
+  assert.equal(authorizeAudit.length, 0);
 });
 
 function serialQueries(jobId) {
@@ -2455,6 +2776,8 @@ test('a proposed report page reads only the batches named by the validateRows in
             row: 2,
             lines: [changeLine('a1'), changeLine('a2')],
             warnings: [],
+            serialNumber: null,
+            orgUnitPath: null,
           },
         },
         {
@@ -2462,6 +2785,8 @@ test('a proposed report page reads only the batches named by the validateRows in
             row: 3,
             lines: [changeLine('b1'), changeLine('b2'), changeLine('b3')],
             warnings: [],
+            serialNumber: null,
+            orgUnitPath: null,
           },
         },
       ],
@@ -2479,6 +2804,8 @@ test('a proposed report page reads only the batches named by the validateRows in
               changeLine('c4'),
             ],
             warnings: [],
+            serialNumber: null,
+            orgUnitPath: null,
           },
         },
         {
@@ -2486,6 +2813,8 @@ test('a proposed report page reads only the batches named by the validateRows in
             row: 5,
             lines: [changeLine('d1'), changeLine('d2'), changeLine('d3')],
             warnings: [],
+            serialNumber: null,
+            orgUnitPath: null,
           },
         },
       ],
@@ -2605,6 +2934,8 @@ test('G19: a report page at 50,000 rows answers under 1,000 ms at p95', async ()
             },
           ],
           warnings: [],
+          serialNumber: null,
+          orgUnitPath: null,
         },
       });
     }
@@ -2685,6 +3016,8 @@ test('G19 executed plan: a report page at 50,000 rows through CHG facts answers 
             },
           ],
           warnings: [],
+          serialNumber: null,
+          orgUnitPath: null,
         },
       });
     }

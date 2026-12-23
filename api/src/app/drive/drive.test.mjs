@@ -106,6 +106,18 @@ function serviceAccount() {
 
 const district = (customerId = CUSTOMER) => ({ kind: 'district', customerId });
 
+/** The asset actions of every session, for the coverage guard of S2-B6. */
+const coverageOfGrants = (grants) => {
+  const actions = new Map();
+  for (const grant of grants)
+    if (
+      grant.action.startsWith('devices:') ||
+      grant.action.startsWith('users:')
+    )
+      actions.set(grant.action, { action: grant.action, coverage: 'all' });
+  return [...actions.values()];
+};
+
 /** The session of the next request. `grants` are the permission grants of the person. */
 const session = (grants) => ({
   identity: {
@@ -114,6 +126,7 @@ const session = (grants) => ({
     permissions: ['identity:read'],
     permissionVersion: PERMISSION_VERSION,
     grants,
+    assetCoverage: coverageOfGrants(grants),
     preferences: { theme: 'system', navigationCollapsed: false },
   },
   expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
@@ -916,12 +929,8 @@ test('a person without the import permissions receives 403 before any credential
   ]);
 });
 
-test('a scoped person with every asset action and no grant gets 403 from the session before any credential read', async (t) => {
-  t.mock.method(JWT.prototype, 'getAccessToken', async () => {
-    throw new Error(
-      'The route must not exchange without the import permission.',
-    );
-  });
+test('a scoped person with every asset action and no grant receives the session token', async (t) => {
+  exchange(t);
   const db = driveDatabase();
   arrange({ db, grants: [] });
   currentSession = {
@@ -935,20 +944,50 @@ test('a scoped person with every asset action and no grant gets 403 from the ses
 
   const answer = await mint();
 
-  assert.equal(answer.status, 403);
-  assert.equal(statements(db, 'cc.device_write_credential').length, 0);
-  assert.equal(statements(db, 'cc.read_google_drive_access').length, 0);
-  assert.deepEqual(auditEvents, [
-    ['access-denied', answer.correlationId, ACTOR, 'devices:read'],
-  ]);
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  assert.equal(answer.body.accessToken, TOKEN);
+  assert.equal(statements(db, 'cc.device_write_credential').length, 1);
+  assert.equal(statements(db, 'cc.read_google_drive_access').length, 1);
+  assert.deepEqual(auditEvents, []);
 });
 
-test('a scoped person with every asset action and no grant gets 403 from the tab list before any credential read', async (t) => {
+test('a scoped person without one import action gets 403 before any credential read', async (t) => {
   t.mock.method(JWT.prototype, 'getAccessToken', async () => {
     throw new Error(
       'The route must not exchange without the import permission.',
     );
   });
+  for (const missing of [
+    'devices:read',
+    'devices:write',
+    'devices:bulk-actions',
+  ]) {
+    const db = driveDatabase();
+    arrange({ db, grants: [] });
+    currentSession = {
+      ...session([]),
+      identity: {
+        ...session([]).identity,
+        assetCoverage: scopedCoverage().filter(
+          (entry) => entry.action !== missing,
+        ),
+        scopeRevision: 1,
+      },
+    };
+
+    const answer = await mint();
+
+    assert.equal(answer.status, 403, JSON.stringify(answer.body));
+    assert.equal(statements(db, 'cc.device_write_credential').length, 0);
+    assert.equal(statements(db, 'cc.read_google_drive_access').length, 0);
+    assert.deepEqual(auditEvents, [
+      ['access-denied', answer.correlationId, ACTOR, missing],
+    ]);
+  }
+});
+
+test('a scoped person with every asset action and no grant reads the tab list', async (t) => {
+  exchange(t);
   const db = driveDatabase();
   arrange({ db, grants: [] });
   currentSession = {
@@ -959,13 +998,101 @@ test('a scoped person with every asset action and no grant gets 403 from the tab
       scopeRevision: 1,
     },
   };
+  const transporter = Object.getPrototypeOf(new OAuth2Client().transporter);
+  t.mock.method(transporter, 'request', async (options) => {
+    const url = new URL(options.url);
+    if (url.pathname === `/drive/v3/files/${SHEET_ID}`)
+      return {
+        status: 200,
+        headers: new Headers(),
+        data: {
+          name: 'Devices',
+          mimeType: 'application/vnd.google-apps.spreadsheet',
+          modifiedTime: NOW,
+        },
+      };
+    return {
+      status: 200,
+      headers: new Headers(),
+      data: {
+        sheets: [{ properties: { sheetId: 0, title: 'Devices', index: 0 } }],
+      },
+    };
+  });
 
   const answer = await tabs(SHEET_ID);
 
-  assert.equal(answer.status, 403);
-  assert.equal(statements(db, 'cc.device_write_credential').length, 0);
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  assert.equal(answer.body.tabs[0].tabId, 0);
+  assert.equal(statements(db, 'cc.device_write_credential').length, 1);
   assert.equal(statements(db, 'cc.read_google_drive_access').length, 0);
-  assert.equal(answer.correlationId !== undefined, true);
+  assert.deepEqual(auditEvents, []);
+});
+
+test('a scoped person without one import action gets 403 from the tab list before any credential or Drive read', async (t) => {
+  const transporter = Object.getPrototypeOf(new OAuth2Client().transporter);
+  t.mock.method(transporter, 'request', async () => {
+    throw new Error(
+      'The route must not read Drive without the import permission.',
+    );
+  });
+  for (const missing of [
+    'devices:read',
+    'devices:write',
+    'devices:bulk-actions',
+  ]) {
+    const db = driveDatabase();
+    arrange({ db, grants: [] });
+    currentSession = {
+      ...session([]),
+      identity: {
+        ...session([]).identity,
+        assetCoverage: scopedCoverage().filter(
+          (entry) => entry.action !== missing,
+        ),
+        scopeRevision: 1,
+      },
+    };
+
+    const answer = await tabs(SHEET_ID);
+
+    assert.equal(answer.status, 403, JSON.stringify(answer.body));
+    assert.equal(statements(db, 'cc.device_write_credential').length, 0);
+    assert.equal(statements(db, 'cc.read_google_drive_access').length, 0);
+    assert.deepEqual(auditEvents, [
+      ['access-denied', answer.correlationId, ACTOR, missing],
+    ]);
+  }
+});
+
+test('a person with all import grants and no coverage gets 403 from the session and the tab list', async (t) => {
+  t.mock.method(JWT.prototype, 'getAccessToken', async () => {
+    throw new Error('The route must not exchange without coverage.');
+  });
+  const transporter = Object.getPrototypeOf(new OAuth2Client().transporter);
+  t.mock.method(transporter, 'request', async () => {
+    throw new Error('The route must not read Drive without coverage.');
+  });
+  for (const call of [mint, () => tabs(SHEET_ID)]) {
+    const db = driveDatabase();
+    arrange({ db, grants: IMPORT_GRANTS });
+    currentSession = {
+      ...session(IMPORT_GRANTS),
+      identity: {
+        ...session(IMPORT_GRANTS).identity,
+        assetCoverage: [],
+      },
+    };
+
+    const answer = await call();
+
+    assert.equal(answer.status, 403, JSON.stringify(answer.body));
+    assert.equal(statements(db, 'cc.device_write_credential').length, 0);
+    assert.equal(statements(db, 'cc.read_google_drive_access').length, 0);
+    assert.deepEqual(auditEvents, [
+      ['access-denied', answer.correlationId, ACTOR, 'devices:read'],
+    ]);
+  }
 });
 
 test('a store refusal of the credential answers 403 and exchanges nothing', async (t) => {

@@ -1,5 +1,6 @@
 import * as z from 'zod';
 import {
+  DEVICE_ACTION_PERMISSIONS,
   DEVICE_EDIT_TEMPLATE_COLUMNS,
   DEVICE_IMPORT_NOT_RUN_TEXTS,
   DEVICE_IMPORT_REJECTION_TEXTS,
@@ -109,6 +110,28 @@ const FIELD_COLUMNS: readonly {
 
 /** Device IDs travel into Google request paths. Only plain identifiers enter a job. */
 const PLAIN_DEVICE_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+/** The asset actions that one import row asks for, decided by its cells before any compare. */
+function rowScopeActions(cells: readonly string[]): string[] {
+  const actions = new Set<string>(['devices:bulk-actions']);
+  for (const column of FIELD_COLUMNS) {
+    const cell = deviceEditUnescapeCell(cells[column.column] ?? '');
+    if (deviceEditFieldCellIntent(cell).intent !== 'keep')
+      actions.add('devices:write');
+  }
+  const statusCell = deviceEditUnescapeCell(cells[STATUS_COLUMN] ?? '');
+  const statusIntent = deviceEditStatusCellIntent(statusCell);
+  if (statusIntent.ok && statusIntent.intent.intent !== 'none')
+    actions.add(DEVICE_ACTION_PERMISSIONS[statusIntent.intent.intent]);
+  return [...actions];
+}
+
+/** The move destination of one import row: the assigned Organization unit cell, when it assigns. */
+function rowScopeDestination(cells: readonly string[]): string | undefined {
+  const cell = deviceEditUnescapeCell(cells[ORG_UNIT_COLUMN] ?? '');
+  const intent = deviceEditFieldCellIntent(cell);
+  return intent.intent === 'assign' ? intent.value : undefined;
+}
 
 /** The status that each status action asks Google for (design section 6, step 16). */
 const STATUS_RESULT: Readonly<Record<DeviceStatusAction, string>> =
@@ -1259,12 +1282,65 @@ class ValidateRowsStep implements JobExternalStep {
     const rows = (
       await this.dependencies.database.query(
         `SELECT device_id,status,asset_tag,annotated_location,annotated_user,notes,
-          org_unit_path,last_entity_sync,removed_at FROM cc.devices
+          org_unit_path,serial_number,last_entity_sync,removed_at FROM cc.devices
           WHERE customer_id=$1 AND device_id=ANY($2::text[])`,
         [context.customerId, ids],
       )
     ).rows;
     const stored = new Map(rows.map((row) => [String(row['device_id']), row]));
+    const scopeItems = group.flatMap((item) => {
+      const id = deviceIdOf(item);
+      const device = stored.get(id);
+      if (device === undefined) return [];
+      const value = valueOf(item);
+      const cells = Array.isArray(value['cells'])
+        ? (value['cells'] as string[])
+        : [];
+      const entry: Record<string, unknown> = {
+        id,
+        entity: 'device',
+        actions: rowScopeActions(cells),
+        path:
+          typeof device['org_unit_path'] === 'string'
+            ? device['org_unit_path']
+            : null,
+      };
+      const destination = rowScopeDestination(cells);
+      if (destination !== undefined) entry['destination'] = destination;
+      return [entry];
+    });
+    const outsideIds = new Set<string>();
+    if (scopeItems.length > 0) {
+      const scopeRows = (
+        await this.dependencies.database.query(
+          'SELECT item_id AS "itemId",current_path AS "currentPath",outside FROM cc.screen_job_batch_scope($1,$2,$3::jsonb)',
+          [context.customerId, context.executionId, JSON.stringify(scopeItems)],
+        )
+      ).rows;
+      const expected = new Set(
+        scopeItems.map((entry) => entry['id'] as string),
+      );
+      if (scopeRows.length !== scopeItems.length)
+        throw new Error('The row scope answer holds one row for each item.');
+      const seen = new Set<string>();
+      for (const row of scopeRows) {
+        const id = row['itemId'] ?? row['item_id'];
+        const currentPath = Object.hasOwn(row, 'currentPath')
+          ? row['currentPath']
+          : row['current_path'];
+        const outside = row['outside'];
+        if (
+          typeof id !== 'string' ||
+          !expected.has(id) ||
+          seen.has(id) ||
+          typeof outside !== 'boolean' ||
+          (currentPath !== null && typeof currentPath !== 'string')
+        )
+          throw new Error('The row scope answer is invalid.');
+        seen.add(id);
+        if (outside) outsideIds.add(id);
+      }
+    }
     const outcomes = group.map((item) => {
       const id = deviceIdOf(item);
       const value = valueOf(item);
@@ -1280,6 +1356,28 @@ class ValidateRowsStep implements JobExternalStep {
           : [],
       );
       const wasRead = readIds.has(id);
+      if (outsideIds.has(id))
+        return {
+          id,
+          sourceRow,
+          wasRead: false,
+          duplicateTags,
+          failure: {
+            error: 'row-rejected',
+            row: sourceRow,
+            reasons: [
+              {
+                column: null,
+                submittedValue: null,
+                reason: DEVICE_IMPORT_REJECTION_TEXTS['outside-write-scope'],
+              },
+            ],
+            read: false,
+            observedAt: null,
+          },
+          success: null,
+          observedAt: null,
+        };
       if (failedReads.has(id))
         return {
           id,
@@ -1378,6 +1476,14 @@ class ValidateRowsStep implements JobExternalStep {
           row: sourceRow,
           lines: compared.lines,
           warnings: compared.warnings,
+          serialNumber:
+            typeof device['serial_number'] === 'string'
+              ? device['serial_number'].slice(0, 256)
+              : null,
+          orgUnitPath:
+            typeof device['org_unit_path'] === 'string'
+              ? device['org_unit_path']
+              : null,
           read: wasRead,
           observedAt,
         },

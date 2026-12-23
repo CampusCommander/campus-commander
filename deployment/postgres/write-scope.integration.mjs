@@ -161,6 +161,15 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
         action,
       ])
     ).allowed;
+  const actionsHeld = async (actor, version, actions, customerId = customer) =>
+    (
+      await adminRow('SELECT cc.actions_held($1,$2,$3,$4) AS held', [
+        actor,
+        version,
+        customerId,
+        actions,
+      ])
+    ).held;
 
   const makeDevice = async (id, path) => {
     await admin(
@@ -297,6 +306,62 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
       ],
     );
   };
+  const coverageActor = async (label, actions, collectionId = null) => {
+    const role = await makeRole(`S2B6 ${label}`, actions);
+    const actor = await makePrincipal(label);
+    const collection =
+      collectionId ??
+      (await makeCollection(`S2B6 collection ${label}`, [
+        ['03ph8a2z1smith', true],
+      ]));
+    await assign(actor, role, collection);
+    await recompute([actor]);
+    const state = await stateOf(actor);
+    return { actor, version: state.permission_version, state };
+  };
+  const finishQueuedExecution = async (executionId) => {
+    await admin(
+      "UPDATE cc.job_executions SET status='running',started_at=clock_timestamp() WHERE execution_id=$1",
+      [executionId],
+    );
+    await admin(
+      "UPDATE cc.job_executions SET status='completed',finished_at=clock_timestamp() WHERE execution_id=$1",
+      [executionId],
+    );
+  };
+  const completedValidation = async (actor) => {
+    const job = await makeJob({
+      type: 'deviceImportValidate',
+      kind: 'device-import',
+      requestedBy: actor,
+      targetCount: null,
+      targetPaths: null,
+    });
+    const created = await value(
+      'SELECT cc.create_job_execution($1,$2,$3,$4,$5) AS result',
+      [customer, job.jobId, 'start', `s2b6-${randomUUID()}`, ['validateRows']],
+    );
+    const row = await adminRow(
+      'SELECT execution_id,scope_revision,status FROM cc.job_executions WHERE execution_id=$1',
+      [created.executionId],
+    );
+    const state = await stateOf(actor);
+    assert.equal(
+      row.scope_revision,
+      state.scope_revision,
+      'create_job_execution stores the scope revision of the run subject.',
+    );
+    await finishQueuedExecution(created.executionId);
+    await admin(
+      "UPDATE cc.jobs SET status='completed',finished_at=clock_timestamp() WHERE job_id=$1",
+      [job.jobId],
+    );
+    return {
+      jobId: job.jobId,
+      displayId: job.displayId,
+      planId: created.executionId,
+    };
+  };
 
   try {
     await admin('UPDATE cc.google_connection SET active=true WHERE singleton');
@@ -427,6 +492,7 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
       'S2B5 each replaced function keeps one signature with its released grants',
       async () => {
         const expected = [
+          ['actions_held', 'cc.actions_held(uuid,integer,text,text[])', true],
           ['write_capable', 'cc.write_capable(uuid,text,text)', true],
           ['device_writer', 'cc.device_writer(uuid,integer)', false],
           [
@@ -496,6 +562,205 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
             `${signature} stays executable by its owner ${row.owner}.`,
           );
         }
+      },
+    );
+
+    await check(
+      'S2B6 actions_held admits asset coverage and keeps other actions as grants',
+      async () => {
+        const three = ['devices:read', 'devices:write', 'devices:bulk-actions'];
+        const allState = await stateOf(allCoverage);
+        const fullState = await stateOf(fullSmith);
+        const rootState = await stateOf(rootActor);
+        const superState = await stateOf(superAdmin);
+        const bulkState = await stateOf(bulkOnly);
+        const districtState = await stateOf(districtActor);
+        const platformState = await stateOf(platformActor);
+        const otherState = await stateOf(otherActor);
+        const neitherState = await stateOf(neither);
+        const disabledState = await stateOf(disabled);
+        const leadStateNow = await stateOf(leadDiaz);
+        assert.equal(
+          await actionsHeld(allCoverage, allState.permission_version, three),
+          true,
+        );
+        for (const action of three)
+          assert.equal(
+            await actionsHeld(allCoverage, allState.permission_version, [
+              action,
+            ]),
+            true,
+            `all coverage admits ${action}`,
+          );
+        assert.equal(
+          await actionsHeld(fullSmith, fullState.permission_version, three),
+          true,
+        );
+        assert.equal(
+          await actionsHeld(rootActor, rootState.permission_version, three),
+          true,
+        );
+        assert.equal(
+          await actionsHeld(superAdmin, superState.permission_version, three),
+          true,
+        );
+        assert.equal(
+          await actionsHeld(techLee, techLeeState.permission_version, three),
+          true,
+        );
+        assert.equal(
+          await actionsHeld(bulkOnly, bulkState.permission_version, [
+            'devices:bulk-actions',
+          ]),
+          true,
+        );
+        assert.equal(
+          await actionsHeld(bulkOnly, bulkState.permission_version, three),
+          false,
+          'one missing action refuses the list.',
+        );
+        assert.equal(
+          await actionsHeld(districtActor, districtState.permission_version, [
+            'devices:bulk-actions',
+            'devices:write',
+          ]),
+          true,
+        );
+        assert.equal(
+          await actionsHeld(
+            districtActor,
+            districtState.permission_version,
+            three,
+          ),
+          false,
+        );
+        assert.equal(
+          await actionsHeld(platformActor, platformState.permission_version, [
+            'devices:bulk-actions',
+            'devices:write',
+            'devices:commands',
+          ]),
+          true,
+        );
+        assert.equal(
+          await actionsHeld(neither, neitherState.permission_version, three),
+          false,
+        );
+        assert.equal(
+          await actionsHeld(neither, neitherState.permission_version, [
+            'devices:read',
+          ]),
+          false,
+        );
+        assert.equal(
+          await actionsHeld(disabled, disabledState.permission_version, three),
+          false,
+          'a disabled principal holds no action.',
+        );
+        assert.equal(
+          await actionsHeld(
+            allCoverage,
+            allState.permission_version + 1,
+            three,
+          ),
+          false,
+          'an old permission version holds no action.',
+        );
+        assert.equal(
+          await actionsHeld(leadDiaz, leadStateNow.permission_version, three),
+          false,
+          'a read-only role holds no import action.',
+        );
+        assert.equal(
+          await actionsHeld(
+            allCoverage,
+            allState.permission_version,
+            three,
+            otherCustomer,
+          ),
+          false,
+          'another customer is not the connection customer.',
+        );
+        assert.equal(
+          await actionsHeld(
+            otherActor,
+            otherState.permission_version,
+            three,
+            otherCustomer,
+          ),
+          false,
+        );
+        assert.equal(
+          await actionsHeld(
+            otherActor,
+            otherState.permission_version,
+            ['devices:bulk-actions', 'devices:write'],
+            customer,
+          ),
+          false,
+        );
+        assert.equal(
+          await actionsHeld(allCoverage, allState.permission_version, [
+            'audit:read',
+          ]),
+          false,
+          'an asset holder without an Audit grant holds no audit:read.',
+        );
+        assert.equal(
+          await actionsHeld(allCoverage, allState.permission_version, [
+            'audit:not-real',
+          ]),
+          false,
+        );
+        assert.equal(
+          await actionsHeld(allCoverage, allState.permission_version, [
+            'devices:read',
+            'audit:not-real',
+          ]),
+          false,
+        );
+        for (const actions of [[null], [''], ['devices:read', '']]) {
+          const answer = await adminRow(
+            'SELECT cc.actions_held($1,$2,$3,$4) AS held',
+            [allCoverage, allState.permission_version, customer, actions],
+          );
+          assert.equal(
+            answer.held,
+            false,
+            `a null or empty action answers false: ${JSON.stringify(actions)}`,
+          );
+        }
+        const auditReader = await makePrincipal('audit-reader');
+        await grant(auditReader, ['audit:read'], platform);
+        const auditState = await stateOf(auditReader);
+        assert.equal(
+          await actionsHeld(auditReader, auditState.permission_version, [
+            'audit:read',
+          ]),
+          true,
+        );
+        assert.equal(
+          await actionsHeld(auditReader, auditState.permission_version, [
+            'audit:read',
+            'devices:read',
+          ]),
+          false,
+        );
+        assert.equal(
+          await actionsHeld(
+            auditReader,
+            auditState.permission_version,
+            ['audit:read'],
+            null,
+          ),
+          false,
+          'a null customer answers false even for a platform grant.',
+        );
+        const nullAnswer = await adminRow(
+          'SELECT cc.actions_held($1,$2,$3,$4) AS held',
+          [allCoverage, allState.permission_version, customer, null],
+        );
+        assert.equal(nullAnswer.held, false);
       },
     );
 
@@ -1081,19 +1346,191 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
     );
 
     await check(
-      'S2B5 import jobs and plans, user jobs and schedules keep their grant tests in SQL',
+      'S2B6 start branches open import and user jobs to scoped coverage and keep audit:read as a grant',
       async () => {
         const allState = await stateOf(allCoverage);
         const version = allState.permission_version;
-        for (const type of [
-          'deviceImportValidate',
-          'userAttributeUpdate',
-          'userSchemaChange',
-        ])
+        for (const [type, prefix] of [
+          ['deviceImportValidate', 'IMP-'],
+          ['deviceImportApply', 'CHG-'],
+          ['userAttributeUpdate', 'UAT-'],
+          ['userSchemaChange', 'CAT-'],
+        ]) {
+          const created = await createJob(
+            allCoverage,
+            version,
+            randomUUID(),
+            type,
+            null,
+            null,
+            null,
+          );
+          assert.ok(
+            created.displayId.startsWith(prefix),
+            `${type} start: ${JSON.stringify(created)}`,
+          );
+        }
+        const audit = await makePrincipal('audit-start');
+        await grant(audit, ['audit:read'], platform);
+        const auditState = await stateOf(audit);
+        assert.equal(
+          await actionsHeld(audit, auditState.permission_version, [
+            'audit:read',
+          ]),
+          true,
+          'audit:read stays a platform grant.',
+        );
+        assert.equal(
+          await actionsHeld(allCoverage, version, ['audit:read']),
+          false,
+          'asset coverage does not grant audit:read.',
+        );
+        await rejects(
+          createJob(
+            allCoverage,
+            version,
+            randomUUID(),
+            'deviceChangeReport',
+            null,
+            null,
+            null,
+          ),
+          { code: '22023', detail: 'permission-changed' },
+        );
+        const userWrite = await coverageActor('user-write', ['users:write']);
+        const userJob = await makeJob({
+          type: 'userAttributeUpdate',
+          kind: 'user-attribute-update',
+          entity: 'user',
+          requestedBy: userWrite.actor,
+          targetCount: null,
+          targetPaths: null,
+        });
+        const correlationId = randomUUID();
+        const startDate = new Date(Date.now() + 86_400_000)
+          .toISOString()
+          .slice(0, 10);
+        const scheduled = await value(
+          'SELECT cc.create_job_schedule($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AS result',
+          [
+            userWrite.actor,
+            userWrite.version,
+            customer,
+            userJob.displayId,
+            correlationId,
+            'daily',
+            null,
+            null,
+            null,
+            null,
+            null,
+            '09:30',
+            'America/New_York',
+            startDate,
+            null,
+          ],
+        );
+        assert.equal(
+          scheduled.correlationId,
+          correlationId,
+          JSON.stringify(scheduled),
+        );
+        assert.match(
+          scheduled.schedule.scheduleId,
+          /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+        );
+      },
+    );
+
+    await check(
+      'S2B6 a missing action refuses each start branch and each import plan function',
+      async () => {
+        const three = ['devices:read', 'devices:write', 'devices:bulk-actions'];
+        const missingActors = {
+          'devices:read': await coverageActor('no-device-actions', []),
+          'devices:write': await coverageActor('missing-write', [
+            'devices:read',
+            'devices:bulk-actions',
+          ]),
+          'devices:bulk-actions': await coverageActor('missing-bulk', [
+            'devices:read',
+            'devices:write',
+          ]),
+        };
+        for (const missing of three) {
+          const { actor, version } = missingActors[missing];
+          for (const type of ['deviceImportValidate', 'deviceImportApply']) {
+            await rejects(
+              createJob(actor, version, randomUUID(), type, null, null, null),
+              { code: '22023', detail: 'permission-changed' },
+            );
+          }
+          const applyJob = await makeJob({
+            type: 'deviceImportApply',
+            kind: 'device-import-apply',
+            requestedBy: actor,
+            targetCount: null,
+            targetPaths: null,
+          });
+          const began = await beginExecution(applyJob.jobId, 'start', [
+            'executeImport',
+          ]);
+          assert.equal(
+            began.failure,
+            'permission-changed',
+            `begin import apply missing ${missing}`,
+          );
+          const validateJob = await makeJob({
+            type: 'deviceImportValidate',
+            kind: 'device-import',
+            requestedBy: actor,
+            targetCount: null,
+            targetPaths: null,
+          });
+          const planId = randomUUID();
+          const locked = await value(
+            'SELECT cc.lock_import_plan($1,$2,$3,$4,$5,$6,$7) AS result',
+            [actor, version, customer, validateJob.jobId, planId, 1, []],
+          );
+          assert.equal(
+            locked.outcome,
+            'forbidden',
+            `lock missing ${missing}: ${JSON.stringify(locked)}`,
+          );
+          const executed = await value(
+            'SELECT cc.execute_import_plan($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+            [
+              actor,
+              version,
+              customer,
+              validateJob.jobId,
+              planId,
+              1,
+              [],
+              randomUUID(),
+            ],
+          );
+          assert.equal(
+            executed.outcome,
+            'forbidden',
+            `execute missing ${missing}: ${JSON.stringify(executed)}`,
+          );
+          const cancelled = await value(
+            'SELECT cc.cancel_import_plan($1,$2,$3,$4,$5,$6) AS result',
+            [actor, version, customer, validateJob.jobId, planId, 1],
+          );
+          assert.equal(
+            cancelled.outcome,
+            'forbidden',
+            `cancel missing ${missing}: ${JSON.stringify(cancelled)}`,
+          );
+        }
+        const fullState = await stateOf(fullSmith);
+        for (const type of ['userAttributeUpdate', 'userSchemaChange']) {
           await rejects(
             createJob(
-              allCoverage,
-              version,
+              fullSmith,
+              fullState.permission_version,
               randomUUID(),
               type,
               null,
@@ -1102,69 +1539,26 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
             ),
             { code: '22023', detail: 'permission-changed' },
           );
-
-        const applyJob = await makeJob({
-          type: 'deviceImportApply',
-          kind: 'device-import-apply',
-          requestedBy: allCoverage,
-          targetCount: null,
-          targetPaths: null,
-        });
-        const beginImport = await beginExecution(applyJob.jobId, 'start', [
-          'executeImport',
-        ]);
-        assert.equal(beginImport.failure, 'permission-changed');
-
-        const validateJob = await makeJob({
-          type: 'deviceImportValidate',
-          kind: 'device-import',
-          requestedBy: allCoverage,
-          targetCount: null,
-          targetPaths: null,
-          status: 'completed',
-        });
-        const planId = randomUUID();
-        const plan = await value(
-          'SELECT cc.lock_import_plan($1,$2,$3,$4,$5,$6,$7) AS result',
-          [allCoverage, version, customer, validateJob.jobId, planId, 1, []],
-        );
-        assert.equal(plan.outcome, 'forbidden');
-        const applied = await value(
-          'SELECT cc.execute_import_plan($1,$2,$3,$4,$5,$6,$7,$8) AS result',
-          [
-            allCoverage,
-            version,
-            customer,
-            validateJob.jobId,
-            planId,
-            1,
-            [],
-            randomUUID(),
-          ],
-        );
-        assert.equal(applied.outcome, 'forbidden');
-        const cancelled = await value(
-          'SELECT cc.cancel_import_plan($1,$2,$3,$4,$5,$6) AS result',
-          [allCoverage, version, customer, validateJob.jobId, planId, 1],
-        );
-        assert.equal(cancelled.outcome, 'forbidden');
-
-        const userJob = await makeJob({
+        }
+        const scheduleJob = await makeJob({
           type: 'userAttributeUpdate',
           kind: 'user-attribute-update',
           entity: 'user',
-          requestedBy: allCoverage,
+          requestedBy: fullSmith,
           targetCount: null,
           targetPaths: null,
         });
+        const startDate = new Date(Date.now() + 86_400_000)
+          .toISOString()
+          .slice(0, 10);
         await rejects(
           value(
             'SELECT cc.create_job_schedule($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AS result',
             [
-              allCoverage,
-              version,
+              fullSmith,
+              fullState.permission_version,
               customer,
-              userJob.displayId,
+              scheduleJob.displayId,
               randomUUID(),
               'daily',
               null,
@@ -1174,16 +1568,405 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
               null,
               '09:30',
               'America/New_York',
-              '2026-12-01',
+              startDate,
               null,
             ],
           ),
           { code: '22023', detail: 'forbidden' },
         );
-        const userRun = await beginExecution(userJob.jobId, 'start', [
-          'updateApiData',
+      },
+    );
+
+    await check(
+      'S2B6 import plans open for scoped coverage, honor status permissions, and return the stored receipt',
+      async () => {
+        const allState = await stateOf(allCoverage);
+        const version = allState.permission_version;
+        const validation = await completedValidation(allCoverage);
+        const locked = await value(
+          'SELECT cc.lock_import_plan($1,$2,$3,$4,$5,$6,$7) AS result',
+          [
+            allCoverage,
+            version,
+            customer,
+            validation.jobId,
+            validation.planId,
+            1,
+            [],
+          ],
+        );
+        assert.equal(locked.outcome, 'locked', JSON.stringify(locked));
+        assert.equal(locked.plan.planId, validation.planId);
+        assert.equal(locked.plan.revision, 1);
+        assert.equal(locked.plan.state, 'open');
+        const applyJob = await makeJob({
+          type: 'deviceImportApply',
+          kind: 'device-import-apply',
+          requestedBy: allCoverage,
+          targetCount: null,
+          targetPaths: null,
+        });
+        const executed = await value(
+          'SELECT cc.execute_import_plan($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+          [
+            allCoverage,
+            version,
+            customer,
+            validation.jobId,
+            validation.planId,
+            1,
+            [],
+            applyJob.jobId,
+          ],
+        );
+        assert.equal(executed.outcome, 'executed', JSON.stringify(executed));
+        assert.equal(executed.plan.state, 'executed');
+        assert.equal(executed.plan.revision, 2);
+        assert.equal(executed.plan.changedBy, allCoverage);
+        const receipt = await value(
+          'SELECT cc.lock_import_plan($1,$2,$3,$4,$5,$6,$7) AS result',
+          [
+            allCoverage,
+            version,
+            customer,
+            validation.jobId,
+            validation.planId,
+            1,
+            [],
+          ],
+        );
+        assert.equal(receipt.outcome, 'executed', JSON.stringify(receipt));
+        assert.equal(receipt.applyJob.jobId, applyJob.jobId);
+        assert.equal(receipt.applyJob.displayId, applyJob.displayId);
+
+        const canceling = await completedValidation(allCoverage);
+        const cancelled = await value(
+          'SELECT cc.cancel_import_plan($1,$2,$3,$4,$5,$6) AS result',
+          [
+            allCoverage,
+            version,
+            customer,
+            canceling.jobId,
+            canceling.planId,
+            1,
+          ],
+        );
+        assert.equal(cancelled.outcome, 'cancelled', JSON.stringify(cancelled));
+        assert.equal(cancelled.plan.revision, 2);
+        assert.equal(cancelled.plan.state, 'cancelled');
+
+        const importOnly = await coverageActor('import-only', [
+          'devices:read',
+          'devices:write',
+          'devices:bulk-actions',
         ]);
-        assert.equal(userRun.failure, 'permission-changed');
+        const statusJob = await completedValidation(importOnly.actor);
+        const deniedLock = await value(
+          'SELECT cc.lock_import_plan($1,$2,$3,$4,$5,$6,$7) AS result',
+          [
+            importOnly.actor,
+            importOnly.version,
+            customer,
+            statusJob.jobId,
+            statusJob.planId,
+            1,
+            ['devices:status'],
+          ],
+        );
+        assert.equal(
+          deniedLock.outcome,
+          'forbidden',
+          JSON.stringify(deniedLock),
+        );
+        const allowedLock = await value(
+          'SELECT cc.lock_import_plan($1,$2,$3,$4,$5,$6,$7) AS result',
+          [
+            importOnly.actor,
+            importOnly.version,
+            customer,
+            statusJob.jobId,
+            statusJob.planId,
+            1,
+            [],
+          ],
+        );
+        assert.equal(
+          allowedLock.outcome,
+          'locked',
+          JSON.stringify(allowedLock),
+        );
+        const statusApply = await makeJob({
+          type: 'deviceImportApply',
+          kind: 'device-import-apply',
+          requestedBy: importOnly.actor,
+          targetCount: null,
+          targetPaths: null,
+        });
+        const deniedExecute = await value(
+          'SELECT cc.execute_import_plan($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+          [
+            importOnly.actor,
+            importOnly.version,
+            customer,
+            statusJob.jobId,
+            statusJob.planId,
+            1,
+            ['devices:status'],
+            statusApply.jobId,
+          ],
+        );
+        assert.equal(
+          deniedExecute.outcome,
+          'forbidden',
+          JSON.stringify(deniedExecute),
+        );
+        const planRows = await adminRow(
+          'SELECT count(*)::int AS count FROM cc.import_plans WHERE job_id=$1',
+          [statusJob.jobId],
+        );
+        assert.equal(
+          planRows.count,
+          0,
+          'a forbidden execute writes no plan row.',
+        );
+      },
+    );
+
+    await check(
+      'S2B6 a changed or null scope revision answers scope-changed and cancel still cancels',
+      async () => {
+        const stale = await coverageActor('stale-scope', [
+          'devices:read',
+          'devices:write',
+          'devices:bulk-actions',
+        ]);
+        const validation = await completedValidation(stale.actor);
+        const extraRole = await makeRole('S2B6 Extra Scope', [
+          'devices:commands',
+        ]);
+        await assign(stale.actor, extraRole, smith);
+        await recompute([stale.actor]);
+        const after = await stateOf(stale.actor);
+        assert.equal(
+          after.permission_version,
+          stale.version,
+          'recompute keeps the permission version.',
+        );
+        assert.notEqual(
+          after.scope_revision,
+          stale.state.scope_revision,
+          'recompute raises the scope revision.',
+        );
+        const applyJob = await makeJob({
+          type: 'deviceImportApply',
+          kind: 'device-import-apply',
+          requestedBy: stale.actor,
+          targetCount: null,
+          targetPaths: null,
+        });
+        const staleLock = await value(
+          'SELECT cc.lock_import_plan($1,$2,$3,$4,$5,$6,$7) AS result',
+          [
+            stale.actor,
+            stale.version,
+            customer,
+            validation.jobId,
+            validation.planId,
+            1,
+            [],
+          ],
+        );
+        assert.deepEqual(staleLock, { outcome: 'scope-changed' });
+        const staleExecute = await value(
+          'SELECT cc.execute_import_plan($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+          [
+            stale.actor,
+            stale.version,
+            customer,
+            validation.jobId,
+            validation.planId,
+            1,
+            [],
+            applyJob.jobId,
+          ],
+        );
+        assert.deepEqual(staleExecute, { outcome: 'scope-changed' });
+        const planRows = await adminRow(
+          'SELECT count(*)::int AS count FROM cc.import_plans WHERE job_id=$1',
+          [validation.jobId],
+        );
+        assert.equal(planRows.count, 0, 'scope-changed writes no plan row.');
+        const cancelled = await value(
+          'SELECT cc.cancel_import_plan($1,$2,$3,$4,$5,$6) AS result',
+          [
+            stale.actor,
+            stale.version,
+            customer,
+            validation.jobId,
+            validation.planId,
+            1,
+          ],
+        );
+        assert.equal(
+          cancelled.outcome,
+          'cancelled',
+          'cancel does not compare the scope revision.',
+        );
+
+        const allState = await stateOf(allCoverage);
+        const nullJob = await makeJob({
+          type: 'deviceImportValidate',
+          kind: 'device-import',
+          requestedBy: allCoverage,
+          targetCount: null,
+          targetPaths: null,
+        });
+        const nullExecution = await makeExecution(nullJob.jobId, {
+          runSubject: allCoverage,
+        });
+        await finishQueuedExecution(nullExecution);
+        await admin(
+          "UPDATE cc.jobs SET status='completed',finished_at=clock_timestamp() WHERE job_id=$1",
+          [nullJob.jobId],
+        );
+        const nullApply = await makeJob({
+          type: 'deviceImportApply',
+          kind: 'device-import-apply',
+          requestedBy: allCoverage,
+          targetCount: null,
+          targetPaths: null,
+        });
+        const nullLock = await value(
+          'SELECT cc.lock_import_plan($1,$2,$3,$4,$5,$6,$7) AS result',
+          [
+            allCoverage,
+            allState.permission_version,
+            customer,
+            nullJob.jobId,
+            nullExecution,
+            1,
+            [],
+          ],
+        );
+        assert.deepEqual(nullLock, { outcome: 'scope-changed' });
+        const nullExecute = await value(
+          'SELECT cc.execute_import_plan($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+          [
+            allCoverage,
+            allState.permission_version,
+            customer,
+            nullJob.jobId,
+            nullExecution,
+            1,
+            [],
+            nullApply.jobId,
+          ],
+        );
+        assert.deepEqual(nullExecute, { outcome: 'scope-changed' });
+        const nullRows = await adminRow(
+          'SELECT count(*)::int AS count FROM cc.import_plans WHERE job_id=$1',
+          [nullJob.jobId],
+        );
+        assert.equal(nullRows.count, 0, 'a null revision writes no plan row.');
+      },
+    );
+
+    await check(
+      'S2B6 user writer gates and user confirmations keep their grant tests for scoped coverage',
+      async () => {
+        const allState = await stateOf(allCoverage);
+        const version = allState.permission_version;
+        await rejects(
+          value('SELECT cc.user_attribute_writer($1,$2) AS result', [
+            allCoverage,
+            version,
+          ]),
+          { code: '42501' },
+        );
+        await rejects(
+          value('SELECT cc.user_schema_manager($1,$2) AS result', [
+            allCoverage,
+            version,
+          ]),
+          { code: '42501' },
+        );
+        const expiry = new Date(Date.now() + 3_600_000).toISOString();
+        const categoryPlan = {
+          createdBy: allCoverage,
+          permissionVersion: version,
+          action: 'create-category',
+          expiresAt: expiry,
+        };
+        const category = await value(
+          'SELECT cc.begin_user_category_confirm($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+          [
+            allCoverage,
+            version,
+            customer,
+            generation,
+            randomUUID(),
+            JSON.stringify(categoryPlan),
+            true,
+            true,
+          ],
+        );
+        assert.equal(category.outcome, 'forbidden', JSON.stringify(category));
+        const valuePreview = {
+          createdBy: allCoverage,
+          permissionVersion: version,
+          source: 'edit-list',
+          expiresAt: expiry,
+          etags: [],
+        };
+        const valueConfirm = await value(
+          'SELECT cc.begin_user_value_confirm($1,$2,$3,$4,$5,$6,$7,$8,$9) AS result',
+          [
+            allCoverage,
+            version,
+            customer,
+            generation,
+            randomUUID(),
+            JSON.stringify(valuePreview),
+            true,
+            false,
+            true,
+          ],
+        );
+        assert.equal(
+          valueConfirm.outcome,
+          'forbidden',
+          JSON.stringify(valueConfirm),
+        );
+        const categoryJob = await makeJob({
+          type: 'userSchemaChange',
+          kind: 'user-schema-change',
+          entity: 'user',
+          requestedBy: allCoverage,
+          targetCount: null,
+          targetPaths: null,
+        });
+        await rejects(
+          value(
+            'SELECT cc.finish_user_category_confirm($1,$2,$3,$4) AS result',
+            [allCoverage, version, customer, categoryJob.jobId],
+          ),
+          { code: '42501' },
+        );
+        const valueJob = await makeJob({
+          type: 'userAttributeUpdate',
+          kind: 'user-attribute-update',
+          entity: 'user',
+          requestedBy: allCoverage,
+          targetCount: null,
+          targetPaths: null,
+        });
+        await rejects(
+          value(
+            'SELECT cc.finish_user_value_confirm($1,$2,$3,$4,$5) AS result',
+            [allCoverage, version, customer, valueJob.jobId, false],
+          ),
+          { code: '42501' },
+        );
       },
     );
 

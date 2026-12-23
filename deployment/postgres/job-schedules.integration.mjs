@@ -799,6 +799,134 @@ export async function qualifyJobSchedules({
     );
 
     await check(
+      'S2B6 a scoped creator schedules a user attribute job, its run marks only outside users, and a lost action pauses the schedule',
+      async () => {
+        const roleId = randomUUID();
+        const roleName = `s2b6-schedule-${roleId}`;
+        const collectionId = randomUUID();
+        const assignmentId = randomUUID();
+        const path = '/OrgUnits/s2b6-schedule-scope';
+        const scoped = await principal('s2b6-scoped-schedule');
+        const missing = await principal('s2b6-missing-schedule');
+        await admin('INSERT INTO cc.access_roles(role_id,name) VALUES($1,$2)', [
+          roleId,
+          roleName,
+        ]);
+        await admin(
+          "INSERT INTO cc.access_role_actions(role_id,action) VALUES($1,'users:write')",
+          [roleId],
+        );
+        await admin(
+          'INSERT INTO cc.org_unit_collections(collection_id,customer_id,name) VALUES($1,$2,$3)',
+          [collectionId, customerId, roleName],
+        );
+        await admin(
+          'INSERT INTO cc.access_assignments(assignment_id,principal_id,role_id,collection_id) VALUES($1,$2,$3,$4)',
+          [assignmentId, scoped, roleId, collectionId],
+        );
+        await admin(
+          "INSERT INTO cc.access_scope_paths(principal_id,action,org_unit_path,assignment_id) VALUES($1,'users:write',$2,$3)",
+          [scoped, path, assignmentId],
+        );
+        try {
+          const job = await makeJob({
+            type: 'userAttributeUpdate',
+            requestedBy: scoped,
+          });
+          const created = await create(scoped, job);
+          assert.equal(created.schedule.frequency, 'daily');
+          assert.equal(await scheduleCount(job.jobId), 1);
+          const admitted = await begin(job, 'schedule');
+          assert.equal(admitted.failure, undefined, JSON.stringify(admitted));
+          const users = [
+            ['s2b6-user-in', path],
+            ['s2b6-user-out', '/OrgUnits/other'],
+          ];
+          for (const [id, userPath] of users)
+            await admin(
+              `INSERT INTO cc.users(customer_id,user_id,primary_email,org_unit_path,suspended,archived,two_step_enrolled,last_entity_sync)
+               VALUES($1,$2,$3,$4,false,false,false,clock_timestamp())`,
+              [customerId, id, `${id}@example.org`, userPath],
+            );
+          const screen = await runtime.query(
+            'SELECT item_id,outside FROM cc.screen_job_batch_scope($1,$2,$3::jsonb)',
+            [
+              customerId,
+              admitted.executionId,
+              JSON.stringify([
+                {
+                  id: 's2b6-user-in',
+                  entity: 'user',
+                  actions: ['users:write'],
+                  path,
+                },
+                {
+                  id: 's2b6-user-out',
+                  entity: 'user',
+                  actions: ['users:write'],
+                  path: '/OrgUnits/other',
+                },
+              ]),
+            ],
+          );
+          assert.deepEqual(
+            screen.rows.map((row) => [row.item_id, row.outside]),
+            [
+              ['s2b6-user-in', false],
+              ['s2b6-user-out', true],
+            ],
+          );
+          const saved = await call(
+            'SELECT cc.save_access_role($1,$2,$3,$4,$5,$6::text[],$7) AS result',
+            [
+              platformAdmin,
+              1,
+              roleId,
+              1,
+              roleName,
+              ['devices:read'],
+              randomUUID(),
+            ],
+          );
+          assert.equal(saved.affectedPrincipals, 1);
+          const refused = await begin(job, 'schedule');
+          assert.equal(refused.failure, 'permission-changed');
+          assert.deepEqual(
+            await adminRow(
+              'SELECT enabled,paused_reason FROM cc.job_schedules WHERE schedule_id=$1',
+              [created.schedule.scheduleId],
+            ),
+            { enabled: false, paused_reason: 'permission-changed' },
+          );
+          const refusedJob = await makeJob({
+            type: 'userAttributeUpdate',
+            requestedBy: missing,
+          });
+          await assert.rejects(
+            create(missing, refusedJob),
+            (error) => error.code === '22023' && error.detail === 'forbidden',
+          );
+          assert.equal(await scheduleCount(refusedJob.jobId), 0);
+        } finally {
+          await admin(
+            "DELETE FROM cc.users WHERE customer_id=$1 AND user_id IN ('s2b6-user-in','s2b6-user-out')",
+            [customerId],
+          ).catch(() => undefined);
+          await clearAccessRows(
+            admin,
+            {
+              principals: [scoped, missing],
+              roles: [roleId],
+              collections: [collectionId],
+              assignments: [assignmentId],
+            },
+            { ignoreErrors: true },
+          );
+        }
+      },
+    );
+
+    await check(
       'a second create and a running execution are refused (Ruling 5)',
       async () => {
         const job = await makeJob();

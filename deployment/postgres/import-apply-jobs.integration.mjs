@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { clearAccessRows } from './access-cleanup.mjs';
 import { clearJobs } from './job-cleanup.mjs';
 
 /**
@@ -201,6 +206,433 @@ export async function qualifyImportApplyJobs({
     const executionId = await finishedExecution(created.jobId);
     return { ...created, executionId };
   };
+
+  // S2-B6: real access definitions and an OrgUnit tree for the scope-change flows of acceptance 5.
+  const load = (path) =>
+    import(pathToFileURL(resolve(import.meta.dirname, '../..', path)).href);
+  const SMITH = '03ph8a2z1smith';
+  const SMITH_STUDENTS = '03ph8a2z1students';
+  const SMITH_STAFF = '03ph8a2z1staff';
+  const tree = () => [
+    {
+      orgUnitId: '03ph8a2z1root',
+      name: 'example.org',
+      orgUnitPath: '/',
+      parentOrgUnitId: null,
+    },
+    {
+      orgUnitId: '03ph8a2z1schools',
+      name: 'Schools',
+      orgUnitPath: '/Schools',
+      parentOrgUnitId: '03ph8a2z1root',
+    },
+    {
+      orgUnitId: SMITH,
+      name: 'Smith',
+      orgUnitPath: '/Schools/Smith',
+      parentOrgUnitId: '03ph8a2z1schools',
+    },
+    {
+      orgUnitId: SMITH_STUDENTS,
+      name: 'Students',
+      orgUnitPath: '/Schools/Smith/Students',
+      parentOrgUnitId: SMITH,
+    },
+    {
+      orgUnitId: SMITH_STAFF,
+      name: 'Staff',
+      orgUnitPath: '/Schools/Smith/Staff',
+      parentOrgUnitId: SMITH,
+    },
+    {
+      orgUnitId: '03ph8a2z1jones',
+      name: 'Jones',
+      orgUnitPath: '/Schools/Jones',
+      parentOrgUnitId: '03ph8a2z1schools',
+    },
+    {
+      orgUnitId: '03ph8a2z1jstudents',
+      name: 'Jones Students',
+      orgUnitPath: '/Schools/Jones/Students',
+      parentOrgUnitId: '03ph8a2z1jones',
+    },
+  ];
+  const snapshotRows = async (sql, params = [customer]) =>
+    (await adminRow(sql, params)).rows;
+  const saved = {
+    units: await snapshotRows(
+      "SELECT COALESCE(jsonb_agg(to_jsonb(u)),'[]'::jsonb) AS rows FROM cc.org_units u WHERE u.customer_id=$1",
+    ),
+    hierarchy: await snapshotRows(
+      "SELECT COALESCE(jsonb_agg(to_jsonb(h)),'[]'::jsonb) AS rows FROM cc.org_unit_hierarchy h WHERE h.customer_id=$1",
+    ),
+    entries: await snapshotRows(
+      `SELECT COALESCE(jsonb_agg(to_jsonb(e)),'[]'::jsonb) AS rows
+         FROM cc.org_unit_collection_entries e
+         JOIN cc.org_unit_collections c ON c.collection_id=e.collection_id
+        WHERE c.customer_id=$1`,
+    ),
+    deviceSync: await snapshotRows(
+      "SELECT COALESCE(jsonb_agg(to_jsonb(s)),'[]'::jsonb) AS rows FROM cc.device_sync_state s WHERE s.customer_id=$1",
+    ),
+    userSync: await snapshotRows(
+      "SELECT COALESCE(jsonb_agg(to_jsonb(s)),'[]'::jsonb) AS rows FROM cc.user_sync_state s WHERE s.customer_id=$1",
+    ),
+  };
+  const allActions = (
+    await admin('SELECT action FROM cc.application_actions ORDER BY action')
+  ).map((row) => row.action);
+  const adminActor = await principal('s2b6-admin@example.org', allActions);
+  const createdRoles = [];
+  const createdCollections = [];
+  const createdAssignments = [];
+  const stateOf = (id) =>
+    adminRow(
+      'SELECT permission_version,scope_revision,enabled FROM cc.application_principals WHERE id=$1',
+      [id],
+    );
+  const publishUnits = (units) =>
+    admin('SELECT cc.publish_org_units($1,$2,$3::jsonb,$4) AS result', [
+      customer,
+      connection.generation,
+      JSON.stringify(units),
+      adminActor.id,
+    ]);
+  const makeRole = async (name, actions) => {
+    const roleId = randomUUID();
+    await admin('INSERT INTO cc.access_roles(role_id,name) VALUES($1,$2)', [
+      roleId,
+      name,
+    ]);
+    for (const action of actions)
+      await admin(
+        'INSERT INTO cc.access_role_actions(role_id,action) VALUES($1,$2)',
+        [roleId, action],
+      );
+    createdRoles.push(roleId);
+    return roleId;
+  };
+  const makeCollection = async (name, entries) => {
+    const collectionId = randomUUID();
+    createdCollections.push(collectionId);
+    await admin(
+      'INSERT INTO cc.org_unit_collections(collection_id,customer_id,name) VALUES($1,$2,$3)',
+      [collectionId, customer, name],
+    );
+    for (const [orgUnitId, includeDescendants] of entries)
+      await admin(
+        `INSERT INTO cc.org_unit_collection_entries(collection_id,org_unit_id,include_descendants,last_known_path)
+          VALUES($1,$2,$3,(SELECT org_unit_path FROM cc.org_units WHERE customer_id=$4 AND org_unit_id=$2))`,
+        [collectionId, orgUnitId, includeDescendants, customer],
+      );
+    return collectionId;
+  };
+  const assignRole = async (principalId, roleId, collectionId) => {
+    const assignmentId = randomUUID();
+    createdAssignments.push(assignmentId);
+    await admin(
+      'INSERT INTO cc.access_assignments(assignment_id,principal_id,role_id,collection_id) VALUES($1,$2,$3,$4)',
+      [assignmentId, principalId, roleId, collectionId],
+    );
+    return assignmentId;
+  };
+  const recompute = (ids) =>
+    admin('SELECT cc.recompute_access_scope($1::uuid[])', [ids]);
+  const scopedPrincipal = async (label, actions, entries) => {
+    const who = await principal(
+      `s2b6-${label}-${randomUUID()}@example.org`,
+      [],
+    );
+    const roleName = `S2B6 ${label} ${randomUUID().slice(0, 8)}`;
+    const collectionName = `S2B6 ${label} ${randomUUID().slice(0, 8)}`;
+    const roleId = await makeRole(roleName, actions);
+    const collectionId = await makeCollection(collectionName, entries);
+    await assignRole(who.id, roleId, collectionId);
+    await recompute([who.id]);
+    const state = await stateOf(who.id);
+    return {
+      id: who.id,
+      version: state.permission_version,
+      scopeRevision: state.scope_revision,
+      roleId,
+      roleName,
+      collectionId,
+      collectionName,
+    };
+  };
+  const refreshState = async (who) => {
+    const state = await stateOf(who.id);
+    who.version = state.permission_version;
+    who.scopeRevision = state.scope_revision;
+    return state;
+  };
+  const saveRole = (who, roleId, expected, name, permissions) =>
+    call(
+      'SELECT cc.save_access_role($1::uuid,$2::integer,$3::uuid,$4::integer,$5::text,$6::text[],$7::uuid) AS result',
+      [who.id, who.version, roleId, expected, name, permissions, randomUUID()],
+    );
+  const saveCollection = async (who, collectionId, expected, name, entries) =>
+    call(
+      'SELECT cc.save_org_unit_collection($1::uuid,$2::integer,$3::uuid,$4::integer,$5::text,$6::jsonb,$7::uuid) AS result',
+      [
+        who.id,
+        who.version,
+        collectionId,
+        expected,
+        name,
+        JSON.stringify(
+          entries.map(([orgUnitId, includeDescendants]) => ({
+            orgUnitId,
+            includeDescendants,
+          })),
+        ),
+        randomUUID(),
+      ],
+    );
+  const cancelImport = (who, jobId, planId, revision = 1) =>
+    call(
+      'SELECT cc.cancel_import_plan($1::uuid,$2::integer,$3::text,$4::uuid,$5::uuid,$6::integer) AS result',
+      [who.id, who.version, customer, jobId, planId, revision],
+    );
+  const beginExecution = async (jobId) => {
+    const row = await adminRow(
+      'SELECT cc.create_job_execution($1,$2,$3,$4,$5) AS result',
+      [customer, jobId, 'start', randomUUID(), ['validateRows']],
+    );
+    return row.result.executionId;
+  };
+  const completeExecution = async (
+    executionId,
+    status = 'completed',
+    success = 1,
+    failure = 0,
+  ) => {
+    await admin('SELECT cc.start_job_execution_step($1,$2,$3,$4)', [
+      customer,
+      executionId,
+      'validateRows',
+      [1],
+    ]);
+    await admin('SELECT cc.claim_job_execution_batch($1,$2,$3,$4,$5)', [
+      customer,
+      executionId,
+      'validateRows',
+      0,
+      0,
+    ]);
+    await admin(
+      'SELECT cc.finish_job_execution_batch($1,$2,$3,$4,$5,$6,$7,$8)',
+      [
+        customer,
+        executionId,
+        'validateRows',
+        0,
+        0,
+        'succeeded',
+        success,
+        failure,
+      ],
+    );
+    await admin('SELECT cc.finish_job_execution_step($1,$2,$3,$4)', [
+      customer,
+      executionId,
+      'validateRows',
+      'succeeded',
+    ]);
+    await admin('SELECT cc.finalize_job_execution($1,$2,$3,$4,$5,$6)', [
+      customer,
+      executionId,
+      status,
+      success,
+      failure,
+      null,
+    ]);
+    return executionId;
+  };
+  const insertDevice = async (deviceId, orgUnitPath, serialNumber) => {
+    devices.push(deviceId);
+    await admin(
+      `INSERT INTO cc.devices(customer_id,device_id,serial_number,org_unit_path,status,notes,last_entity_sync)
+        VALUES($1,$2,$3,$4,'ACTIVE','Old notes',clock_timestamp())`,
+      [customer, deviceId, serialNumber, orgUnitPath],
+    );
+  };
+  const applyJobCount = async (principalId) =>
+    (
+      await adminRow(
+        "SELECT count(*)::integer AS count FROM cc.jobs WHERE customer_id=$1 AND kind='device-import-apply' AND requested_by=$2",
+        [customer, principalId],
+      )
+    ).count;
+  const plansFor = async (jobId) =>
+    (
+      await adminRow(
+        'SELECT count(*)::integer AS count FROM cc.import_plans WHERE job_id=$1',
+        [jobId],
+      )
+    ).count;
+  let tempDir;
+  let store;
+  let paths;
+  let jobStart;
+  let executeApi;
+  let importsApi;
+  let executeClass;
+  let current;
+  const writeJson = (relative, value) =>
+    store.writeJson(relative, value, 16 * 1024 * 1024);
+  const databaseFor = (client) => ({
+    connection: { query: (text, values) => client.query(text, values) },
+    async transaction(run) {
+      await client.query('BEGIN');
+      try {
+        const result = await run(client);
+        await client.query('COMMIT');
+        return result;
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      }
+    },
+  });
+  const setupApi = async () => {
+    if (executeApi !== undefined) return;
+    const [{ DeviceImports }, { DeviceImportExecute }, { JobStart }, jobFiles] =
+      await Promise.all([
+        load('api/src/app/devices/device-imports.ts'),
+        load('api/src/app/devices/device-import-execute.ts'),
+        load('api/src/app/jobs/job-start.ts'),
+        load('libs/job-files/src/index.ts'),
+      ]);
+    tempDir = await mkdtemp(join(tmpdir(), 'cc-s2b6-import-'));
+    paths = jobFiles;
+    store = await jobFiles.createJobFileStore({ location: tempDir });
+    const database = databaseFor(runtime);
+    jobStart = new JobStart({
+      database,
+      orchestration: {
+        startJobExecution: async () => `kestra-${randomUUID()}`,
+      },
+      location: tempDir,
+      installerBatchConcurrency: null,
+      workflows: new Map([
+        ['deviceImportValidate', 'job_execution'],
+        ['deviceImportApply', 'job_execution'],
+      ]),
+      store: async (location) => jobFiles.createJobFileStore({ location }),
+    });
+    executeClass = DeviceImportExecute;
+    executeApi = new DeviceImportExecute(database, jobStart, store, {});
+    importsApi = new DeviceImports(database, store, jobStart, {});
+    current = { customerId: customer, generation: connection.generation };
+  };
+  const routeSession = (who) => ({
+    identity: {
+      id: who.id,
+      displayName: 'S2B6 scoped actor',
+      permissions: [],
+      permissionVersion: who.version,
+      grants: [],
+      assetCoverage: importActions.map((action) => ({
+        action,
+        coverage: 'scoped',
+      })),
+      preferences: {},
+      scopeRevision: who.scopeRevision,
+    },
+    expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+    csrfToken: 'a'.repeat(64),
+  });
+  const emptyOutputs = (name, sizeBytes, modeName) => ({
+    outputs: {
+      counts: {
+        rows: 0,
+        unchanged: 0,
+        noChangeNeeded: 0,
+        proposed: 0,
+        rejected: 0,
+      },
+      refresh: { staleDevicesRead: 0, oldestObservedAt: null },
+      changes: {
+        fieldChanges: 0,
+        fieldChangeDevices: 0,
+        disable: 0,
+        reenable: 0,
+        deprovision: [],
+      },
+      warnings: 0,
+      refusal: null,
+      source: { name, sizeBytes, mode: modeName },
+    },
+  });
+  const writeValidationFiles = async (
+    jobId,
+    executionId,
+    deviceId,
+    orgUnitPath,
+    serialNumber,
+  ) => {
+    await writeJson(paths.stepIndexPath(jobId, executionId, 'validateRows'), {
+      version: 1,
+      proposedLines: [1],
+    });
+    await writeJson(
+      paths.batchResultsPath(jobId, executionId, 'validateRows', 0),
+      {
+        success: [
+          {
+            [deviceId]: {
+              row: 2,
+              lines: [
+                {
+                  changeType: 'field',
+                  field: 'notes',
+                  mode: 'replace',
+                  currentValue: 'Old notes',
+                  newValue: 'New notes',
+                },
+              ],
+              warnings: [],
+              serialNumber,
+              orgUnitPath,
+            },
+          },
+        ],
+        failure: [],
+      },
+    );
+    await writeJson(paths.resultsPath(jobId, executionId), {
+      outputs: {
+        counts: {
+          rows: 1,
+          unchanged: 0,
+          noChangeNeeded: 0,
+          proposed: 1,
+          rejected: 0,
+        },
+        refresh: { staleDevicesRead: 0, oldestObservedAt: null },
+        changes: {
+          fieldChanges: 1,
+          fieldChangeDevices: 1,
+          disable: 0,
+          reenable: 0,
+          deprovision: [],
+        },
+        warnings: 0,
+        refusal: null,
+        source: { name: 'devices.csv', sizeBytes: 128, mode: 'sync-changes' },
+      },
+    });
+  };
+  const runExecute = (who, displayId, planId, permissions = []) =>
+    executeApi.execute(
+      routeSession(who),
+      current,
+      displayId,
+      { planId, planRevision: 1, typedPhrase: null },
+      randomUUID(),
+      permissions,
+    );
 
   await check(
     'G14 deviceImportApply row: kind, CHG id, start permissions, and precedence',
@@ -461,6 +893,699 @@ export async function qualifyImportApplyJobs({
       );
       assert.equal(cancelled.outcome, 'conflict');
       assert.equal(cancelled.plan.state, 'executed');
+    },
+  );
+
+  await check(
+    'S2B6 scoped coverage opens import jobs and plan functions, and a lost action through a role save refuses them',
+    async () => {
+      await publishUnits(tree());
+      const scoped = await scopedPrincipal('apply', importActions, [
+        [SMITH, true],
+      ]);
+      const imp = await importJob(scoped);
+      const applyJob = await createJob(
+        scoped,
+        'deviceImportApply',
+        'apply-device-import',
+        1,
+      );
+      const locked = await lock(scoped, imp.jobId, imp.executionId, 1, []);
+      assert.equal(locked.outcome, 'locked');
+      const written = await execute(
+        scoped,
+        imp.jobId,
+        imp.executionId,
+        1,
+        [],
+        applyJob.jobId,
+      );
+      assert.equal(written.outcome, 'executed');
+      const saved = await saveRole(
+        adminActor,
+        scoped.roleId,
+        1,
+        scoped.roleName,
+        ['devices:read', 'devices:write'],
+      );
+      assert.equal(saved.affectedPrincipals, 1);
+      const state = await refreshState(scoped);
+      assert.equal(state.permission_version, 2);
+      assert.deepEqual(
+        await admin(
+          "SELECT action FROM cc.access_scope_paths WHERE principal_id=$1 AND action='devices:bulk-actions'",
+          [scoped.id],
+        ),
+        [],
+        'the lost action leaves no scope path',
+      );
+      assert.equal(
+        (await lock(scoped, imp.jobId, imp.executionId, 2, [])).outcome,
+        'forbidden',
+      );
+      assert.equal(
+        (
+          await execute(
+            scoped,
+            imp.jobId,
+            imp.executionId,
+            2,
+            [],
+            applyJob.jobId,
+          )
+        ).outcome,
+        'forbidden',
+      );
+      assert.equal(
+        (await cancelImport(scoped, imp.jobId, imp.executionId, 2)).outcome,
+        'forbidden',
+      );
+    },
+  );
+
+  await check(
+    'S2B6 a changed or null execution scope revision answers scope-changed at lock and execute',
+    async () => {
+      const scoped = await principal(
+        'scope-changed@example.org',
+        importActions,
+      );
+      const imp = await importJob(scoped);
+      const applyJob = await createJob(
+        scoped,
+        'deviceImportApply',
+        'apply-device-import',
+        1,
+      );
+      await admin(
+        'UPDATE cc.application_principals SET scope_revision=scope_revision+1 WHERE id=$1',
+        [scoped.id],
+      );
+      const locked = await lock(scoped, imp.jobId, imp.executionId, 1, []);
+      assert.deepEqual(locked, { outcome: 'scope-changed' });
+      const executed = await execute(
+        scoped,
+        imp.jobId,
+        imp.executionId,
+        1,
+        [],
+        applyJob.jobId,
+      );
+      assert.deepEqual(executed, { outcome: 'scope-changed' });
+      assert.equal(
+        (
+          await adminRow(
+            'SELECT count(*)::integer AS count FROM cc.import_plans WHERE job_id=$1',
+            [imp.jobId],
+          )
+        ).count,
+        0,
+      );
+      const nullImp = await createJob(
+        scoped,
+        'deviceImportValidate',
+        'validate-device-import',
+      );
+      const nullExecution = randomUUID();
+      await admin(
+        `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
+          folder_path,run_subject,scope_revision,status,started_at,finished_at,success_count,
+          failure_count)
+         VALUES($1::uuid,$2::uuid,1,'start',$3,$4,$5::uuid,NULL,'completed',clock_timestamp(),
+           clock_timestamp(),1,0)`,
+        [
+          nullExecution,
+          nullImp.jobId,
+          `s2b6-null-${nullExecution}`,
+          `${nullImp.jobId}/${nullExecution}`,
+          scoped.id,
+        ],
+      );
+      await admin(
+        "UPDATE cc.jobs SET status='completed',finished_at=clock_timestamp() WHERE job_id=$1",
+        [nullImp.jobId],
+      );
+      const nullApply = await createJob(
+        scoped,
+        'deviceImportApply',
+        'apply-device-import',
+        1,
+      );
+      const nullLocked = await lock(
+        scoped,
+        nullImp.jobId,
+        nullExecution,
+        1,
+        [],
+      );
+      assert.deepEqual(nullLocked, { outcome: 'scope-changed' });
+      const nullExecuted = await execute(
+        scoped,
+        nullImp.jobId,
+        nullExecution,
+        1,
+        [],
+        nullApply.jobId,
+      );
+      assert.deepEqual(nullExecuted, { outcome: 'scope-changed' });
+      assert.equal(
+        (
+          await adminRow(
+            'SELECT count(*)::integer AS count FROM cc.import_plans WHERE job_id=$1',
+            [nullImp.jobId],
+          )
+        ).count,
+        0,
+      );
+    },
+  );
+
+  await check(
+    'S2B6 a real collection save that narrows or widens, a hierarchy publish, and a save during validation answer scope-changed while cancel still cancels',
+    async () => {
+      await setupApi();
+      const rejectsScopeChanged = async (run) => {
+        await assert.rejects(run, (error) => {
+          assert.equal(error.getStatus(), 409);
+          assert.deepEqual(error.getResponse(), { reason: 'scope-changed' });
+          return true;
+        });
+      };
+      const resultsFor = (imp) =>
+        writeJson(
+          paths.resultsPath(imp.jobId, imp.executionId),
+          emptyOutputs('devices.csv', 128, 'sync-changes'),
+        );
+
+      // A save that narrows the collection from Smith to Smith Students only.
+      const narrow = await scopedPrincipal('narrow', importActions, [
+        [SMITH, true],
+      ]);
+      const narrowBefore = await stateOf(narrow.id);
+      const narrowImp = await importJob(narrow);
+      await resultsFor(narrowImp);
+      const narrowApply = await createJob(
+        narrow,
+        'deviceImportApply',
+        'apply-device-import',
+        1,
+      );
+      const savedNarrow = await saveCollection(
+        adminActor,
+        narrow.collectionId,
+        1,
+        narrow.collectionName,
+        [[SMITH_STUDENTS, false]],
+      );
+      assert.equal(savedNarrow.affectedPrincipals, 1);
+      const narrowAfter = await refreshState(narrow);
+      assert.equal(
+        narrowAfter.permission_version,
+        narrowBefore.permission_version + 1,
+      );
+      assert.equal(narrowAfter.scope_revision, narrowBefore.scope_revision + 1);
+      const narrowApplyBefore = await applyJobCount(narrow.id);
+      await rejectsScopeChanged(() =>
+        runExecute(narrow, narrowImp.displayId, narrowImp.executionId),
+      );
+      assert.equal(await applyJobCount(narrow.id), narrowApplyBefore);
+      assert.equal(await plansFor(narrowImp.jobId), 0);
+      assert.deepEqual(
+        await lock(narrow, narrowImp.jobId, narrowImp.executionId, 1, []),
+        { outcome: 'scope-changed' },
+      );
+      assert.deepEqual(
+        await execute(
+          narrow,
+          narrowImp.jobId,
+          narrowImp.executionId,
+          1,
+          [],
+          narrowApply.jobId,
+        ),
+        { outcome: 'scope-changed' },
+      );
+      assert.equal(await plansFor(narrowImp.jobId), 0);
+      const cancelled = await cancelImport(
+        narrow,
+        narrowImp.jobId,
+        narrowImp.executionId,
+        1,
+      );
+      assert.equal(cancelled.outcome, 'cancelled');
+      assert.equal(cancelled.plan.revision, 2);
+      assert.equal(cancelled.plan.state, 'cancelled');
+
+      // A save that widens the collection from Smith Students to all of Smith.
+      const widen = await scopedPrincipal('widen', importActions, [
+        [SMITH_STUDENTS, false],
+      ]);
+      const widenBefore = await stateOf(widen.id);
+      const widenImp = await importJob(widen);
+      await resultsFor(widenImp);
+      const widenApply = await createJob(
+        widen,
+        'deviceImportApply',
+        'apply-device-import',
+        1,
+      );
+      const savedWiden = await saveCollection(
+        adminActor,
+        widen.collectionId,
+        1,
+        widen.collectionName,
+        [[SMITH, true]],
+      );
+      assert.equal(savedWiden.affectedPrincipals, 1);
+      const widenAfter = await refreshState(widen);
+      assert.equal(
+        widenAfter.permission_version,
+        widenBefore.permission_version + 1,
+      );
+      assert.equal(widenAfter.scope_revision, widenBefore.scope_revision + 1);
+      const widenApplyBefore = await applyJobCount(widen.id);
+      await rejectsScopeChanged(() =>
+        runExecute(widen, widenImp.displayId, widenImp.executionId),
+      );
+      assert.equal(await applyJobCount(widen.id), widenApplyBefore);
+      assert.equal(await plansFor(widenImp.jobId), 0);
+      assert.deepEqual(
+        await lock(widen, widenImp.jobId, widenImp.executionId, 1, []),
+        { outcome: 'scope-changed' },
+      );
+      assert.deepEqual(
+        await execute(
+          widen,
+          widenImp.jobId,
+          widenImp.executionId,
+          1,
+          [],
+          widenApply.jobId,
+        ),
+        { outcome: 'scope-changed' },
+      );
+      assert.equal(await plansFor(widenImp.jobId), 0);
+
+      // A real OrgUnit hierarchy publish that changes a path in the scoped subtree.
+      const published = await scopedPrincipal('publish', importActions, [
+        [SMITH, true],
+      ]);
+      const publishBefore = await stateOf(published.id);
+      const publishImp = await importJob(published);
+      await resultsFor(publishImp);
+      const publishApply = await createJob(
+        published,
+        'deviceImportApply',
+        'apply-device-import',
+        1,
+      );
+      const hierarchyBefore = await adminRow(
+        'SELECT revision FROM cc.org_unit_hierarchy WHERE customer_id=$1',
+        [customer],
+      );
+      const movedTree = tree();
+      movedTree.find((unit) => unit.orgUnitId === SMITH_STAFF).orgUnitPath =
+        '/Schools/Smith/Faculty';
+      await publishUnits(movedTree);
+      const hierarchyAfter = await adminRow(
+        'SELECT revision FROM cc.org_unit_hierarchy WHERE customer_id=$1',
+        [customer],
+      );
+      assert.ok(
+        hierarchyAfter.revision > hierarchyBefore.revision,
+        'the hierarchy revision rises on a path change',
+      );
+      const publishAfter = await refreshState(published);
+      assert.notEqual(
+        publishAfter.scope_revision,
+        publishBefore.scope_revision,
+      );
+      const publishApplyBefore = await applyJobCount(published.id);
+      await rejectsScopeChanged(() =>
+        runExecute(published, publishImp.displayId, publishImp.executionId),
+      );
+      assert.equal(await applyJobCount(published.id), publishApplyBefore);
+      assert.equal(await plansFor(publishImp.jobId), 0);
+      assert.deepEqual(
+        await lock(published, publishImp.jobId, publishImp.executionId, 1, []),
+        { outcome: 'scope-changed' },
+      );
+      assert.deepEqual(
+        await execute(
+          published,
+          publishImp.jobId,
+          publishImp.executionId,
+          1,
+          [],
+          publishApply.jobId,
+        ),
+        { outcome: 'scope-changed' },
+      );
+      assert.equal(await plansFor(publishImp.jobId), 0);
+      await publishUnits(tree());
+
+      // A real collection save while a validation execution is still running.
+      const during = await scopedPrincipal('during', importActions, [
+        [SMITH, true],
+      ]);
+      const duringBefore = await stateOf(during.id);
+      const duringJob = await createJob(
+        during,
+        'deviceImportValidate',
+        'validate-device-import',
+      );
+      const duringExecution = await beginExecution(duringJob.jobId);
+      const duringApplyJob = await createJob(
+        during,
+        'deviceImportApply',
+        'apply-device-import',
+        1,
+      );
+      const captured = await adminRow(
+        'SELECT scope_revision FROM cc.job_executions WHERE execution_id=$1',
+        [duringExecution],
+      );
+      assert.equal(captured.scope_revision, duringBefore.scope_revision);
+      const savedDuring = await saveCollection(
+        adminActor,
+        during.collectionId,
+        1,
+        during.collectionName,
+        [[SMITH_STUDENTS, false]],
+      );
+      assert.equal(savedDuring.affectedPrincipals, 1);
+      const duringAfter = await refreshState(during);
+      assert.equal(
+        duringAfter.permission_version,
+        duringBefore.permission_version + 1,
+      );
+      assert.equal(duringAfter.scope_revision, duringBefore.scope_revision + 1);
+      await completeExecution(duringExecution);
+      await writeJson(
+        paths.resultsPath(duringJob.jobId, duringExecution),
+        emptyOutputs('devices.csv', 128, 'sync-changes'),
+      );
+      const duringApplyBefore = await applyJobCount(during.id);
+      await rejectsScopeChanged(() =>
+        runExecute(during, duringJob.displayId, duringExecution),
+      );
+      assert.equal(await applyJobCount(during.id), duringApplyBefore);
+      assert.equal(await plansFor(duringJob.jobId), 0);
+      assert.deepEqual(
+        await lock(during, duringJob.jobId, duringExecution, 1, []),
+        { outcome: 'scope-changed' },
+      );
+      assert.deepEqual(
+        await execute(
+          during,
+          duringJob.jobId,
+          duringExecution,
+          1,
+          [],
+          duringApplyJob.jobId,
+        ),
+        { outcome: 'scope-changed' },
+      );
+      assert.equal(await plansFor(duringJob.jobId), 0);
+    },
+  );
+
+  await check(
+    'S2B6 a repeated Execute after a scope change answers the stored receipt and creates no second job, and a lost action answers forbidden',
+    async () => {
+      await setupApi();
+      const repeated = await scopedPrincipal('repeat', importActions, [
+        [SMITH, true],
+      ]);
+      const repeatedBefore = await stateOf(repeated.id);
+      const deviceId = `s2b6-repeat-${randomUUID().slice(0, 8)}`;
+      await insertDevice(deviceId, '/Schools/Smith/Students', 'SN-repeat');
+      const job = await createJob(
+        repeated,
+        'deviceImportValidate',
+        'validate-device-import',
+      );
+      const executionId = await finishedExecution(job.jobId);
+      await writeValidationFiles(
+        job.jobId,
+        executionId,
+        deviceId,
+        '/Schools/Smith/Students',
+        'SN-repeat',
+      );
+      const first = await runExecute(repeated, job.displayId, executionId);
+      assert.equal(first.plan.state, 'executed');
+      assert.equal(first.receipts.length, 1);
+      const applyJobId = first.receipts[0].jobId;
+      jobs.push(applyJobId);
+      assert.equal(await applyJobCount(repeated.id), 1);
+      const saved = await saveCollection(
+        adminActor,
+        repeated.collectionId,
+        1,
+        repeated.collectionName,
+        [[SMITH_STUDENTS, false]],
+      );
+      assert.equal(saved.affectedPrincipals, 1);
+      const afterSave = await refreshState(repeated);
+      assert.equal(
+        afterSave.permission_version,
+        repeatedBefore.permission_version + 1,
+      );
+      assert.equal(afterSave.scope_revision, repeatedBefore.scope_revision + 1);
+      const repeat = await runExecute(repeated, job.displayId, executionId);
+      assert.equal(repeat.plan.state, 'executed');
+      assert.deepEqual(repeat.receipts, first.receipts);
+      assert.equal(await applyJobCount(repeated.id), 1);
+      assert.deepEqual(
+        await adminRow(
+          'SELECT revision,state,apply_job_id FROM cc.import_plans WHERE job_id=$1',
+          [job.jobId],
+        ),
+        { revision: 2, state: 'executed', apply_job_id: applyJobId },
+      );
+      const dropped = await saveRole(
+        adminActor,
+        repeated.roleId,
+        1,
+        repeated.roleName,
+        ['devices:read', 'devices:write'],
+      );
+      assert.equal(dropped.affectedPrincipals, 1);
+      const afterRole = await refreshState(repeated);
+      assert.equal(
+        afterRole.permission_version,
+        repeatedBefore.permission_version + 2,
+      );
+      await assert.rejects(
+        () => runExecute(repeated, job.displayId, executionId),
+        (error) => {
+          assert.equal(error.getStatus(), 403);
+          return true;
+        },
+      );
+      assert.equal(await applyJobCount(repeated.id), 1);
+    },
+  );
+
+  await check(
+    'S2B6 two concurrent Execute calls through the API create one apply job',
+    async () => {
+      await setupApi();
+      const concurrent = await scopedPrincipal('concurrent', importActions, [
+        [SMITH, true],
+      ]);
+      const deviceId = `s2b6-conc-${randomUUID().slice(0, 8)}`;
+      await insertDevice(deviceId, '/Schools/Smith', 'SN-conc');
+      const job = await createJob(
+        concurrent,
+        'deviceImportValidate',
+        'validate-device-import',
+      );
+      const executionId = await finishedExecution(job.jobId);
+      await writeValidationFiles(
+        job.jobId,
+        executionId,
+        deviceId,
+        '/Schools/Smith',
+        'SN-conc',
+      );
+      const first = await connect('cc-app', 'cc-app');
+      const second = await connect('cc-app', 'cc-app');
+      const tolerant = {
+        openRead: (p) => store.openRead(p),
+        exists: (p) => store.exists(p),
+        write: (p, source, maxBytes) => store.write(p, source, maxBytes),
+        readJson: async (p, maxBytes) => {
+          for (let round = 0; round < 80; round += 1) {
+            if (await store.exists(p)) return store.readJson(p, maxBytes);
+            await new Promise((resolve) => setTimeout(resolve, 25));
+          }
+          return store.readJson(p, maxBytes);
+        },
+      };
+      try {
+        const firstExecute = new executeClass(
+          databaseFor(first),
+          jobStart,
+          tolerant,
+          {},
+        );
+        const secondExecute = new executeClass(
+          databaseFor(second),
+          jobStart,
+          tolerant,
+          {},
+        );
+        const session = routeSession(concurrent);
+        const request = {
+          planId: executionId,
+          planRevision: 1,
+          typedPhrase: null,
+        };
+        const [firstAnswer, secondAnswer] = await Promise.all([
+          firstExecute.execute(
+            session,
+            current,
+            job.displayId,
+            request,
+            randomUUID(),
+            [],
+          ),
+          secondExecute.execute(
+            session,
+            current,
+            job.displayId,
+            request,
+            randomUUID(),
+            [],
+          ),
+        ]);
+        assert.equal(firstAnswer.plan.state, 'executed');
+        assert.equal(secondAnswer.plan.state, 'executed');
+        const applyJobId = firstAnswer.receipts[0].jobId;
+        assert.deepEqual(secondAnswer.receipts, firstAnswer.receipts);
+        jobs.push(applyJobId);
+        assert.equal(await applyJobCount(concurrent.id), 1);
+        assert.deepEqual(
+          await adminRow(
+            'SELECT revision,state,apply_job_id FROM cc.import_plans WHERE job_id=$1',
+            [job.jobId],
+          ),
+          { revision: 2, state: 'executed', apply_job_id: applyJobId },
+        );
+      } finally {
+        await close(first);
+        await close(second);
+      }
+    },
+  );
+
+  await check(
+    'S2B6 after scope-changed the revalidate route prepares a new plan and that plan executes',
+    async () => {
+      await setupApi();
+      const routeActor = await scopedPrincipal('revalidate', importActions, [
+        [SMITH, true],
+      ]);
+      const deviceId = `s2b6-route-${randomUUID().slice(0, 8)}`;
+      await insertDevice(deviceId, '/Schools/Smith/Students', 'SN-route');
+      const oldJob = await createJob(
+        routeActor,
+        'deviceImportValidate',
+        'validate-device-import',
+      );
+      await writeJson(paths.jobConfigPath(oldJob.jobId), {
+        type: 'deviceImportValidate',
+        jobId: oldJob.jobId,
+        customerId: customer,
+        options: {
+          mode: 'sync-changes',
+          source: {
+            type: 'csv',
+            path: paths.uploadPath(oldJob.jobId),
+            name: 'devices.csv',
+            sizeBytes: 128,
+          },
+          statusPermissions: [],
+        },
+        data: { devices: [] },
+        batchSize: 1000,
+      });
+      await store.write(
+        paths.uploadPath(oldJob.jobId),
+        Buffer.from('Device ID\r\n'),
+        1 << 20,
+      );
+      const oldExecution = await finishedExecution(oldJob.jobId);
+      await writeJson(
+        paths.resultsPath(oldJob.jobId, oldExecution),
+        emptyOutputs('devices.csv', 128, 'sync-changes'),
+      );
+      const saved = await saveCollection(
+        adminActor,
+        routeActor.collectionId,
+        1,
+        routeActor.collectionName,
+        [[SMITH_STUDENTS, false]],
+      );
+      assert.equal(saved.affectedPrincipals, 1);
+      await refreshState(routeActor);
+      const applyBefore = await applyJobCount(routeActor.id);
+      await assert.rejects(
+        () => runExecute(routeActor, oldJob.displayId, oldExecution),
+        (error) => {
+          assert.equal(error.getStatus(), 409);
+          assert.deepEqual(error.getResponse(), { reason: 'scope-changed' });
+          return true;
+        },
+      );
+      assert.equal(await applyJobCount(routeActor.id), applyBefore);
+      assert.equal(await plansFor(oldJob.jobId), 0);
+      const receipt = await importsApi.revalidate(
+        routeSession(routeActor),
+        current,
+        oldJob.displayId,
+        randomUUID(),
+      );
+      jobs.push(receipt.jobId);
+      assert.notEqual(receipt.jobId, oldJob.jobId);
+      assert.equal(receipt.status, 'accepted');
+      assert.equal(receipt.mode, 'sync-changes');
+      const newExecution = await finishedExecution(receipt.jobId);
+      await writeValidationFiles(
+        receipt.jobId,
+        newExecution,
+        deviceId,
+        '/Schools/Smith/Students',
+        'SN-route',
+      );
+      const answer = await runExecute(
+        routeActor,
+        receipt.displayId,
+        newExecution,
+      );
+      assert.equal(answer.plan.state, 'executed');
+      assert.equal(answer.receipts.length, 1);
+      const chgJobId = answer.receipts[0].jobId;
+      jobs.push(chgJobId);
+      assert.deepEqual(
+        await adminRow(
+          'SELECT revision,state,apply_job_id FROM cc.import_plans WHERE job_id=$1',
+          [receipt.jobId],
+        ),
+        { revision: 2, state: 'executed', apply_job_id: chgJobId },
+      );
+      assert.equal(await applyJobCount(routeActor.id), 1);
+      const chg = await adminRow(
+        'SELECT kind,type,requested_by FROM cc.jobs WHERE job_id=$1',
+        [chgJobId],
+      );
+      assert.deepEqual(chg, {
+        kind: 'device-import-apply',
+        type: 'deviceImportApply',
+        requested_by: routeActor.id,
+      });
     },
   );
 
@@ -1432,6 +2557,156 @@ export async function qualifyImportApplyJobs({
     },
   );
 
+  await check(
+    'S2B6 a missing action refuses import plans before waiting on the plan row',
+    async () => {
+      const planActor = await principal(
+        'plan-scope@example.org',
+        importActions,
+      );
+      const imp = await importJob(planActor);
+      const planId = imp.executionId;
+      await admin(
+        "INSERT INTO cc.import_plans(job_id,revision,state,changed_by,changed_at) VALUES($1,2,'cancelled',$2,clock_timestamp())",
+        [imp.jobId, planActor.id],
+      );
+      await admin(
+        "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='devices:bulk-actions'",
+        [planActor.id],
+      );
+      const holder = await connect('cc-migrator', 'cc-app');
+      const waiter = await connect('cc-app', 'cc-app');
+      try {
+        await holder.query('BEGIN');
+        await holder.query(
+          'SELECT 1 FROM cc.import_plans WHERE job_id=$1 FOR UPDATE',
+          [imp.jobId],
+        );
+        const refused = async (text, values) => {
+          await waiter.query('BEGIN');
+          try {
+            await waiter.query("SET LOCAL lock_timeout='500ms'");
+            const result = await waiter.query(text, values);
+            return result.rows[0].result;
+          } finally {
+            await waiter.query('ROLLBACK');
+          }
+        };
+        const lockAnswer = await refused(
+          'SELECT cc.lock_import_plan($1::uuid,$2::integer,$3::text,$4::uuid,$5::uuid,$6::integer,$7::text[]) AS result',
+          [planActor.id, planActor.version, customer, imp.jobId, planId, 1, []],
+        );
+        assert.deepEqual(
+          lockAnswer,
+          { outcome: 'forbidden' },
+          JSON.stringify(lockAnswer),
+        );
+        const executeAnswer = await refused(
+          'SELECT cc.execute_import_plan($1::uuid,$2::integer,$3::text,$4::uuid,$5::uuid,$6::integer,$7::text[],$8::uuid) AS result',
+          [
+            planActor.id,
+            planActor.version,
+            customer,
+            imp.jobId,
+            planId,
+            1,
+            [],
+            randomUUID(),
+          ],
+        );
+        assert.deepEqual(
+          executeAnswer,
+          { outcome: 'forbidden' },
+          JSON.stringify(executeAnswer),
+        );
+        const cancelAnswer = await refused(
+          'SELECT cc.cancel_import_plan($1::uuid,$2::integer,$3::text,$4::uuid,$5::uuid,$6::integer) AS result',
+          [planActor.id, planActor.version, customer, imp.jobId, planId, 1],
+        );
+        assert.deepEqual(
+          cancelAnswer,
+          { outcome: 'forbidden' },
+          JSON.stringify(cancelAnswer),
+        );
+      } finally {
+        await holder.query('ROLLBACK').catch(() => undefined);
+        await close(holder);
+        await close(waiter);
+      }
+    },
+  );
+
+  if (tempDir !== undefined)
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  await admin('DELETE FROM cc.access_definition_changes WHERE actor_id=$1', [
+    adminActor.id,
+  ]).catch(() => undefined);
+  await clearAccessRows(
+    admin,
+    {
+      principals,
+      roles: createdRoles,
+      collections: createdCollections,
+      assignments: createdAssignments,
+    },
+    { ignoreErrors: true },
+  );
+  const restoreErrors = [];
+  const restore = async (label, run) => {
+    try {
+      await run();
+    } catch (error) {
+      restoreErrors.push(`${label}: ${error.message}`);
+    }
+  };
+  await restore('org_unit_hierarchy', async () => {
+    await admin('DELETE FROM cc.org_unit_hierarchy WHERE customer_id=$1', [
+      customer,
+    ]);
+    if (saved.hierarchy.length)
+      await admin(
+        'INSERT INTO cc.org_unit_hierarchy SELECT * FROM jsonb_populate_recordset(NULL::cc.org_unit_hierarchy,$1::jsonb)',
+        [JSON.stringify(saved.hierarchy)],
+      );
+  });
+  await restore('org_units', async () => {
+    await admin('DELETE FROM cc.org_units WHERE customer_id=$1', [customer]);
+    if (saved.units.length)
+      await admin(
+        'INSERT INTO cc.org_units SELECT * FROM jsonb_populate_recordset(NULL::cc.org_units,$1::jsonb)',
+        [JSON.stringify(saved.units)],
+      );
+  });
+  await restore('org_unit_collection_entries', async () => {
+    if (saved.entries.length)
+      await admin(
+        `UPDATE cc.org_unit_collection_entries e
+            SET last_known_path=s.last_known_path
+           FROM jsonb_populate_recordset(NULL::cc.org_unit_collection_entries,$1::jsonb) s
+          WHERE e.collection_id=s.collection_id AND e.org_unit_id=s.org_unit_id`,
+        [JSON.stringify(saved.entries)],
+      );
+  });
+  await restore('device_sync_state', async () => {
+    await admin('DELETE FROM cc.device_sync_state WHERE customer_id=$1', [
+      customer,
+    ]);
+    if (saved.deviceSync.length)
+      await admin(
+        'INSERT INTO cc.device_sync_state SELECT * FROM jsonb_populate_recordset(NULL::cc.device_sync_state,$1::jsonb)',
+        [JSON.stringify(saved.deviceSync)],
+      );
+  });
+  await restore('user_sync_state', async () => {
+    await admin('DELETE FROM cc.user_sync_state WHERE customer_id=$1', [
+      customer,
+    ]);
+    if (saved.userSync.length)
+      await admin(
+        'INSERT INTO cc.user_sync_state SELECT * FROM jsonb_populate_recordset(NULL::cc.user_sync_state,$1::jsonb)',
+        [JSON.stringify(saved.userSync)],
+      );
+  });
   await clearJobs(admin, 'job_id=ANY($1::uuid[])', [jobs]).catch(
     () => undefined,
   );
@@ -1447,6 +2722,8 @@ export async function qualifyImportApplyJobs({
     await admin(
       'UPDATE cc.google_connection SET active=false WHERE singleton',
     ).catch(() => undefined);
+  if (restoreErrors.length)
+    failures.push(`cleanup restore: ${restoreErrors.join(' | ')}`);
   if (failures.length)
     throw new Error(`import apply jobs: ${failures.join(' | ')}`);
   return results;

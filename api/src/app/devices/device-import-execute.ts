@@ -29,6 +29,7 @@ import {
   type ActionPreviewTarget,
 } from './device-actions';
 import { editPreviewTargets, type PreviewTarget } from './device-updates';
+import { DEVICE_IMPORT_ACTIONS } from './device-imports';
 import {
   importNotRunCounts,
   importPlanAnswer,
@@ -149,6 +150,20 @@ interface RecordedDeviceValue {
 /** One text value, or null for a column that holds no value. */
 function textOrNull(value: unknown): string | null {
   return typeof value === 'string' ? value : null;
+}
+
+/**
+ * Whether the session holds one of the required actions of Execute with `scoped` coverage. Such a
+ * session must compare the current path of each device with its validated path.
+ */
+function holdsScopedAction(
+  session: SessionResponse,
+  permissions: readonly string[],
+): boolean {
+  const required = new Set<string>([...DEVICE_IMPORT_ACTIONS, ...permissions]);
+  return (session.identity.assetCoverage ?? []).some(
+    (entry) => required.has(entry.action) && entry.coverage === 'scoped',
+  );
 }
 
 /** The status reason of one change, or null for an eligible target. */
@@ -495,6 +510,7 @@ export class DeviceImportExecute {
       current,
       job,
       executionId,
+      holdsScopedAction(session, permissions),
     );
     // Step 6: no item keeps the plan open and creates no row or file.
     if (collected.devices.length === 0)
@@ -569,6 +585,8 @@ export class DeviceImportExecute {
     value: Record<string, unknown>,
   ): Promise<never> {
     const outcome = String(value['outcome']);
+    if (outcome === 'scope-changed')
+      throw new ConflictException({ reason: 'scope-changed' });
     if (outcome === 'conflict')
       throw new ConflictException({
         reason: 'plan-conflict',
@@ -649,6 +667,7 @@ export class DeviceImportExecute {
     current: DeviceSyncState,
     job: StoredImportJob,
     executionId: string,
+    scoped: boolean,
   ): Promise<CollectedApply> {
     const counts = await readProposedLineCounts(
       this.files,
@@ -678,6 +697,7 @@ export class DeviceImportExecute {
         client,
         current,
         document,
+        scoped,
         items,
         recordedByDevice,
         notRun,
@@ -725,6 +745,7 @@ export class DeviceImportExecute {
     client: QueryClient,
     current: DeviceSyncState,
     document: ValidateBatchValue,
+    scoped: boolean,
     items: Map<string, Record<string, unknown>>,
     recordedByDevice: Map<string, RecordedDeviceValue>,
     notRun: Map<string, Map<string, DeviceImportNotRunReason>>,
@@ -761,6 +782,16 @@ export class DeviceImportExecute {
         });
       }
     }
+    const moved = new Set<string>();
+    if (scoped) {
+      for (const item of document.success)
+        for (const [deviceId, value] of Object.entries(item)) {
+          const currentPath = textOrNull(
+            devices.get(deviceId)?.['org_unit_path'] ?? null,
+          );
+          if (currentPath !== value.orgUnitPath) moved.add(deviceId);
+        }
+    }
     const rows: Record<string, unknown>[] = [];
     const linesByOrdinal = new Map<number, { deviceId: string; key: string }>();
     const keysByDevice = new Map<string, string[]>();
@@ -772,14 +803,14 @@ export class DeviceImportExecute {
           const index = ordinal;
           ordinal += 1;
           const key = changeKeyOf(line);
-          linesByOrdinal.set(index, { deviceId, key });
           const keys = keysByDevice.get(deviceId) ?? [];
           if (!keys.includes(key)) keys.push(key);
           keysByDevice.set(deviceId, keys);
+          if (moved.has(deviceId)) continue;
+          linesByOrdinal.set(index, { deviceId, key });
           rows.push(planRowOf(deviceId, index, line, device));
         }
       }
-    const split = planPage(rows);
     const setNotRun = (
       deviceId: string,
       key: string,
@@ -790,6 +821,10 @@ export class DeviceImportExecute {
       changes.set(key, reason);
       notRun.set(deviceId, changes);
     };
+    for (const deviceId of moved)
+      for (const key of keysByDevice.get(deviceId) ?? [])
+        setNotRun(deviceId, key, 'changed-after-validation');
+    const split = planPage(rows);
     for (const disposition of split.dispositions) {
       const info = linesByOrdinal.get(disposition.ordinal);
       if (info === undefined)

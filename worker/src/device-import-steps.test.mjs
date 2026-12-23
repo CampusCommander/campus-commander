@@ -70,11 +70,31 @@ const csv = async (rows) => {
 };
 
 /** The database double. Each query answers one device set and counts its calls. */
-function database({ devices = [], holders = [], calls = { value: 0 } } = {}) {
+function database({
+  devices = [],
+  holders = [],
+  calls = { value: 0 },
+  outside = new Set(),
+} = {}) {
   return {
     calls,
     async query(sql, values = []) {
       calls.value += 1;
+      if (sql.includes('screen_job_batch_scope')) {
+        const items = JSON.parse(values[2]);
+        (calls.screen ??= []).push({
+          customerId: values[0],
+          executionId: values[1],
+          items,
+        });
+        return {
+          rows: items.map((item) => ({
+            itemId: item.id,
+            currentPath: item.path,
+            outside: outside.has(item.id) || outside.has('*'),
+          })),
+        };
+      }
       if (sql.includes('read_job_step_connection'))
         return {
           rows: [
@@ -128,7 +148,11 @@ function database({ devices = [], holders = [], calls = { value: 0 } } = {}) {
             annotated_location: device.annotatedLocation ?? null,
             annotated_user: device.annotatedUser ?? null,
             notes: device.notes ?? null,
-            org_unit_path: device.orgUnitPath ?? '/School A',
+            org_unit_path:
+              device.orgUnitPath === undefined
+                ? '/School A'
+                : device.orgUnitPath,
+            serial_number: device.serialNumber ?? null,
             last_entity_sync: device.lastEntitySync ?? now,
             removed_at: device.removedAt ?? null,
           })),
@@ -935,6 +959,16 @@ test('G18: validateRows writes no per-row row to PostgreSQL', async () => {
     database: {
       async query(sql, values = []) {
         queries.push({ sql, values });
+        if (sql.includes('screen_job_batch_scope')) {
+          const items = JSON.parse(values[2]);
+          return {
+            rows: items.map((item) => ({
+              itemId: item.id,
+              currentPath: item.path,
+              outside: false,
+            })),
+          };
+        }
         if (sql.includes('FROM cc.devices'))
           return {
             rows: [
@@ -946,6 +980,7 @@ test('G18: validateRows writes no per-row row to PostgreSQL', async () => {
                 annotated_user: null,
                 notes: null,
                 org_unit_path: '/School A',
+                serial_number: null,
                 last_entity_sync: now,
                 removed_at: null,
               },
@@ -1607,6 +1642,573 @@ test('the validateRows index counts the proposed lines of every batch', () => {
     ],
   });
   assert.deepEqual(index, { version: 1, proposedLines: [2, 1] });
+});
+
+test('S2-B6: validateRows calls the batch screen once with path, cell actions, and destination', async () => {
+  const calls = { value: 0 };
+  const definition = type({
+    database: database({
+      calls,
+      devices: [
+        {
+          deviceId: 'dev-a',
+          orgUnitPath: '/School A',
+          notes: 'Old',
+          serialNumber: 'S'.repeat(300),
+        },
+        { deviceId: 'dev-b', orgUnitPath: '/School A', serialNumber: 'SN-b' },
+        { deviceId: 'dev-c', orgUnitPath: '/School A', serialNumber: null },
+        {
+          deviceId: 'dev-d',
+          orgUnitPath: '/School A',
+          notes: 'Old',
+          serialNumber: 'SN-d',
+        },
+        { deviceId: 'dev-n', orgUnitPath: null, serialNumber: 'SN-n' },
+      ],
+    }),
+  });
+  const read = {
+    success: [
+      {
+        'dev-a': {
+          id: 'dev-a',
+          serialNumber: 'S'.repeat(300),
+          orgUnitPath: '/School A',
+        },
+      },
+      {
+        'dev-b': {
+          id: 'dev-b',
+          serialNumber: 'SN-b',
+          orgUnitPath: '/School A',
+        },
+      },
+      {
+        'dev-c': { id: 'dev-c', serialNumber: null, orgUnitPath: '/School A' },
+      },
+      {
+        'dev-d': {
+          id: 'dev-d',
+          serialNumber: 'SN-d',
+          orgUnitPath: '/School A',
+        },
+      },
+      { 'dev-n': { id: 'dev-n', serialNumber: 'SN-n', orgUnitPath: null } },
+    ],
+    failure: [],
+  };
+  const answer = await definition.handlers.validateRows.sendRound(
+    [
+      {
+        'dev-a': {
+          row: 1,
+          cells: cellRow({
+            deviceId: 'dev-a',
+            notes: 'New',
+            orgUnitPath: '/School A/New',
+          }),
+        },
+      },
+      {
+        'dev-b': {
+          row: 2,
+          cells: cellRow({ deviceId: 'dev-b', status: 'DISABLED' }),
+        },
+      },
+      { 'dev-c': { row: 3, cells: cellRow({ deviceId: 'dev-c' }) } },
+      {
+        'dev-d': {
+          row: 4,
+          cells: cellRow({
+            deviceId: 'dev-d',
+            notes: '[clear]',
+            status: 'DEPROVISION:RETIRING_DEVICE',
+          }),
+        },
+      },
+      { 'dev-n': { row: 5, cells: cellRow({ deviceId: 'dev-n' }) } },
+    ],
+    context({}, { step: 'validateRows', result: async () => read }),
+  );
+  assert.equal(calls.screen.length, 1);
+  assert.equal(calls.screen[0].customerId, customer);
+  assert.equal(calls.screen[0].executionId, executionId);
+  assert.deepEqual(calls.screen[0].items, [
+    {
+      id: 'dev-a',
+      entity: 'device',
+      actions: ['devices:bulk-actions', 'devices:write'],
+      path: '/School A',
+      destination: '/School A/New',
+    },
+    {
+      id: 'dev-b',
+      entity: 'device',
+      actions: ['devices:bulk-actions', 'devices:status'],
+      path: '/School A',
+    },
+    {
+      id: 'dev-c',
+      entity: 'device',
+      actions: ['devices:bulk-actions'],
+      path: '/School A',
+    },
+    {
+      id: 'dev-d',
+      entity: 'device',
+      actions: ['devices:bulk-actions', 'devices:write', 'devices:deprovision'],
+      path: '/School A',
+    },
+    {
+      id: 'dev-n',
+      entity: 'device',
+      actions: ['devices:bulk-actions'],
+      path: null,
+    },
+  ]);
+  const byId = Object.fromEntries(
+    answer.success.map((entry) => [
+      Object.keys(entry)[0],
+      Object.values(entry)[0],
+    ]),
+  );
+  assert.equal(byId['dev-a'].serialNumber, 'S'.repeat(256));
+  assert.equal(byId['dev-a'].orgUnitPath, '/School A');
+  assert.equal(byId['dev-c'].serialNumber, null);
+  assert.equal(byId['dev-c'].orgUnitPath, '/School A');
+  assert.equal(byId['dev-n'].serialNumber, 'SN-n');
+  assert.equal(byId['dev-n'].orgUnitPath, null);
+  for (const entry of answer.failure)
+    assert.ok(!('serialNumber' in Object.values(entry)[0]));
+});
+
+test('S2-B6: outside wins over a failed read, a removed device, a change, a status exclusion, and a warning', async () => {
+  const calls = { value: 0 };
+  const definition = type({
+    database: database({
+      calls,
+      outside: new Set([
+        'dev-out',
+        'dev-bad',
+        'dev-removed',
+        'dev-excl',
+        'dev-warn',
+      ]),
+      devices: [
+        {
+          deviceId: 'dev-out',
+          orgUnitPath: '/School A',
+          notes: 'Old',
+          serialNumber: 'SN-OUT',
+        },
+        {
+          deviceId: 'dev-in',
+          orgUnitPath: '/School A',
+          notes: 'Old',
+          serialNumber: 'SN-IN',
+        },
+        { deviceId: 'dev-bad', orgUnitPath: '/School A' },
+        { deviceId: 'dev-removed', orgUnitPath: '/School A', removedAt: now },
+        {
+          deviceId: 'dev-excl',
+          orgUnitPath: '/School A',
+          notes: 'Old',
+          serialNumber: 'SN-EXCL',
+          status: 'DEPROVISIONED',
+        },
+        {
+          deviceId: 'dev-warn',
+          orgUnitPath: '/School A',
+          notes: 'Old',
+          serialNumber: 'SN-WARN',
+        },
+      ],
+    }),
+  });
+  const read = {
+    success: [
+      {
+        'dev-out': {
+          id: 'dev-out',
+          serialNumber: 'SN-OUT',
+          orgUnitPath: '/School A',
+          status: 'ACTIVE',
+          annotatedAssetId: null,
+          annotatedLocation: null,
+          annotatedUser: null,
+          notes: 'Old',
+        },
+      },
+      {
+        'dev-in': {
+          id: 'dev-in',
+          serialNumber: 'SN-IN',
+          orgUnitPath: '/School A',
+          status: 'ACTIVE',
+          annotatedAssetId: null,
+          annotatedLocation: null,
+          annotatedUser: null,
+          notes: 'Old',
+        },
+      },
+      {
+        'dev-excl': {
+          id: 'dev-excl',
+          serialNumber: 'SN-EXCL',
+          orgUnitPath: '/School A',
+          status: 'DEPROVISIONED',
+          annotatedAssetId: null,
+          annotatedLocation: null,
+          annotatedUser: null,
+          notes: 'Old',
+        },
+      },
+      {
+        'dev-warn': {
+          id: 'dev-warn',
+          serialNumber: 'SN-WARN',
+          orgUnitPath: '/School A',
+          status: 'ACTIVE',
+          annotatedAssetId: null,
+          annotatedLocation: null,
+          annotatedUser: null,
+          notes: 'Old',
+        },
+      },
+    ],
+    failure: [{ 'dev-bad': { error: 'read-failed' } }],
+  };
+  const outsideCells = cellRow({
+    deviceId: 'dev-out',
+    notes: 'New',
+    status: 'DISABLED',
+    orgUnitPath: '/School A/New',
+  });
+  const exclusionCells = cellRow({
+    deviceId: 'dev-excl',
+    notes: 'Old',
+    status: 'DISABLED',
+  });
+  const warningCells = cellRow({
+    deviceId: 'dev-warn',
+    notes: 'Old',
+    status: 'PRE_PROVISIONED',
+  });
+  const answer = await definition.handlers.validateRows.sendRound(
+    [
+      { 'dev-out': { row: 1, cells: outsideCells } },
+      {
+        'dev-in': {
+          row: 2,
+          cells: cellRow({ deviceId: 'dev-in', notes: 'New' }),
+        },
+      },
+      {
+        'dev-bad': {
+          row: 3,
+          cells: cellRow({ deviceId: 'dev-bad', notes: 'New' }),
+        },
+      },
+      {
+        'dev-removed': {
+          row: 4,
+          cells: cellRow({ deviceId: 'dev-removed', notes: 'New' }),
+        },
+      },
+      {
+        'dev-unknown': {
+          row: 5,
+          cells: cellRow({ deviceId: 'dev-unknown', notes: 'New' }),
+        },
+      },
+      {
+        'dev-excl': {
+          row: 6,
+          cells: exclusionCells,
+        },
+      },
+      {
+        'dev-warn': {
+          row: 7,
+          cells: warningCells,
+        },
+      },
+    ],
+    context({}, { step: 'validateRows', result: async () => read }),
+  );
+  assert.deepEqual(
+    calls.screen[0].items.map((item) => item.id),
+    ['dev-out', 'dev-in', 'dev-bad', 'dev-removed', 'dev-excl', 'dev-warn'],
+  );
+  const failures = Object.fromEntries(
+    answer.failure.map((entry) => [
+      Object.keys(entry)[0],
+      Object.values(entry)[0],
+    ]),
+  );
+  assert.deepEqual(failures['dev-out'], {
+    error: 'row-rejected',
+    row: 1,
+    reasons: [
+      {
+        column: null,
+        submittedValue: null,
+        reason: 'Outside your access',
+      },
+    ],
+    read: false,
+    observedAt: null,
+  });
+  assert.deepEqual(failures['dev-bad'].reasons, [
+    { column: null, submittedValue: null, reason: 'Outside your access' },
+  ]);
+  assert.deepEqual(failures['dev-removed'].reasons, [
+    { column: null, submittedValue: null, reason: 'Outside your access' },
+  ]);
+  for (const [id, row] of [
+    ['dev-excl', 6],
+    ['dev-warn', 7],
+  ])
+    assert.deepEqual(
+      failures[id],
+      {
+        error: 'row-rejected',
+        row,
+        reasons: [
+          {
+            column: null,
+            submittedValue: null,
+            reason: 'Outside your access',
+          },
+        ],
+        read: false,
+        observedAt: null,
+      },
+      id,
+    );
+  assert.equal(failures['dev-bad'].read, false);
+  assert.equal(failures['dev-removed'].read, false);
+  assert.equal(failures['dev-unknown'].reasons[0].column, 'Device ID');
+  assert.equal(
+    failures['dev-unknown'].reasons[0].reason,
+    'Campus Commander holds no device with this ID. Import never creates devices.',
+  );
+  for (const entry of [
+    failures['dev-out'],
+    failures['dev-bad'],
+    failures['dev-removed'],
+    failures['dev-excl'],
+    failures['dev-warn'],
+  ]) {
+    for (const key of [
+      'serialNumber',
+      'orgUnitPath',
+      'status',
+      'value',
+      'warnings',
+      'lines',
+    ])
+      assert.ok(!(key in entry), key);
+  }
+  assert.equal(answer.success.length, 1);
+  const inside = answer.success[0]['dev-in'];
+  assert.equal(inside.serialNumber, 'SN-IN');
+  assert.equal(inside.orgUnitPath, '/School A');
+  assert.equal(inside.lines[0].field, 'notes');
+});
+
+test('S2-B6 Rule M2: every outside condition gives the same result entry except the ID and row', async () => {
+  const staleAt = new Date(Date.parse(now) - 7 * 86_400_000).toISOString();
+  const devices = [
+    {
+      deviceId: 'dev-stale',
+      orgUnitPath: '/School A',
+      notes: 'Old',
+      serialNumber: 'SN-STALE',
+      lastEntitySync: staleAt,
+    },
+    {
+      deviceId: 'dev-failed',
+      orgUnitPath: '/School A',
+      serialNumber: 'SN-FAILED',
+    },
+    {
+      deviceId: 'dev-removed',
+      orgUnitPath: '/School A',
+      serialNumber: 'SN-REMOVED',
+      removedAt: now,
+    },
+    {
+      deviceId: 'dev-deprov',
+      orgUnitPath: '/School A',
+      serialNumber: 'SN-DEPROV',
+      notes: 'Old',
+    },
+    {
+      deviceId: 'dev-equal',
+      orgUnitPath: '/School A',
+      serialNumber: 'SN-EQUAL',
+      notes: 'Old',
+    },
+  ];
+  const definition = type({
+    database: database({
+      outside: new Set(devices.map((device) => device.deviceId)),
+      devices,
+    }),
+  });
+  const read = {
+    success: devices
+      .filter(
+        (device) => !['dev-failed', 'dev-removed'].includes(device.deviceId),
+      )
+      .map((device) => ({
+        [device.deviceId]: {
+          id: device.deviceId,
+          serialNumber: device.serialNumber,
+          orgUnitPath: '/School A',
+          status: 'ACTIVE',
+          annotatedAssetId: null,
+          annotatedLocation: null,
+          annotatedUser: null,
+          notes: 'Old',
+        },
+      })),
+    failure: [{ 'dev-failed': { error: 'read-failed' } }],
+  };
+  const answer = await definition.handlers.validateRows.sendRound(
+    [
+      {
+        'dev-stale': {
+          row: 1,
+          cells: cellRow({ deviceId: 'dev-stale', notes: 'New' }),
+        },
+      },
+      {
+        'dev-failed': {
+          row: 2,
+          cells: cellRow({ deviceId: 'dev-failed', notes: 'New' }),
+        },
+      },
+      {
+        'dev-removed': {
+          row: 3,
+          cells: cellRow({ deviceId: 'dev-removed', notes: 'New' }),
+        },
+      },
+      {
+        'dev-deprov': {
+          row: 4,
+          cells: cellRow({
+            deviceId: 'dev-deprov',
+            status: 'DEPROVISION:RETIRING_DEVICE',
+          }),
+        },
+      },
+      {
+        'dev-equal': {
+          row: 5,
+          cells: cellRow({ deviceId: 'dev-equal', notes: 'Old' }),
+        },
+      },
+    ],
+    context({}, { step: 'validateRows', result: async () => read }),
+  );
+  assert.equal(answer.success.length, 0);
+  const entries = Object.fromEntries(
+    answer.failure.map((entry) => [
+      Object.keys(entry)[0],
+      Object.values(entry)[0],
+    ]),
+  );
+  const expected = {
+    error: 'row-rejected',
+    reasons: [
+      {
+        column: null,
+        submittedValue: null,
+        reason: 'Outside your access',
+      },
+    ],
+    read: false,
+    observedAt: null,
+  };
+  let row = 1;
+  for (const id of devices.map((device) => device.deviceId)) {
+    const { row: actualRow, ...rest } = entries[id];
+    assert.equal(actualRow, row);
+    assert.deepEqual(rest, expected, id);
+    row += 1;
+  }
+  const serialized = JSON.stringify(answer);
+  for (const leaked of [
+    'SN-',
+    'Old',
+    'ACTIVE',
+    'RETIRING_DEVICE',
+    staleAt,
+    now,
+  ])
+    assert.ok(!serialized.includes(leaked), leaked);
+});
+
+test('S2-B6: validateRows throws on a failed screen call and on each malformed answer', async () => {
+  const devices = [{ deviceId: 'dev-a', orgUnitPath: '/School A' }];
+  const item = {
+    'dev-a': {
+      row: 1,
+      cells: cellRow({ deviceId: 'dev-a', notes: 'New' }),
+    },
+  };
+  const read = { success: [], failure: [] };
+  const base = database({ devices });
+  const original = base.query.bind(base);
+  const definition = () => type({ database: base });
+
+  let calls = 0;
+  base.query = async (sql, values = []) => {
+    if (sql.includes('screen_job_batch_scope')) {
+      calls += 1;
+      throw new Error('connection lost');
+    }
+    return original(sql, values);
+  };
+  const before = calls;
+  await assert.rejects(
+    definition().handlers.validateRows.sendRound(
+      [item],
+      context({}, { step: 'validateRows', result: async () => read }),
+    ),
+    /connection lost/,
+  );
+  assert.equal(calls, before + 1);
+  assert.ok(calls > 0);
+  assert.equal(calls, 1, 'the step does not retry a failed screen call.');
+
+  for (const rows of [
+    [],
+    [
+      { itemId: 'dev-a', currentPath: '/School A', outside: false },
+      { itemId: 'dev-a', currentPath: '/School A', outside: false },
+    ],
+    [{ itemId: 'dev-a', currentPath: 3, outside: false }],
+    [{ itemId: 'dev-a', currentPath: '/School A', outside: 'no' }],
+    [{ itemId: 'dev-other', currentPath: '/School A', outside: false }],
+    [{ itemId: 'dev-a', outside: false }],
+  ]) {
+    base.query = async (sql, values = []) => {
+      if (sql.includes('screen_job_batch_scope')) return { rows };
+      return original(sql, values);
+    };
+    await assert.rejects(
+      definition().handlers.validateRows.sendRound(
+        [item],
+        context({}, { step: 'validateRows', result: async () => read }),
+      ),
+      /The row scope answer (holds one row for each item|is invalid)\./,
+    );
+  }
 });
 
 let failed = 0;

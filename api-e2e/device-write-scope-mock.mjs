@@ -795,50 +795,301 @@ export async function qualifyDeviceWriteScopeOnMock({
       'S2-B5 scenario case 6: each skipped item has reason permission-changed and keeps its old value in the mock, and the mock counts one patch for each sent device: pass',
     );
 
-    // A new preview and the two import-style routes answer 403 after Device Write is gone.
-    techLee = await sessions.signIn('tech-lee');
-    const tabId = await selectDevices(techLee, devices);
-    const deniedPreview = await api.call(
-      techLee,
-      '/api/devices/updates/previews',
+    // S2-B6: the import paths open to tech-lee with the three import actions. The collection
+    // keeps the first OrgUnit only, so one file row is inside the scope and one is outside.
+    const roleRestored = await api.call(
+      admin,
+      `/api/access/roles/${role.roleId}`,
       {
         method: 'POST',
         body: {
-          gridId: 'devices',
-          tabId,
-          changes: [
-            {
-              field: 'annotatedLocation',
-              mode: 'replace',
-              value: `S2B5 denied ${runId.slice(0, 8)}`,
-            },
+          expectedRevision: role.revision,
+          name: roleName,
+          permissions: [
+            'devices:read',
+            'devices:bulk-actions',
+            'devices:write',
           ],
         },
       },
     );
-    assert.equal(deniedPreview.status, 403, deniedPreview.text);
-    const upload = await api.call(
-      techLee,
-      '/api/devices/imports?mode=sync-changes&name=devices.csv',
+    assert.equal(roleRestored.status, 200, roleRestored.text);
+    role = parseJson(roleRestored.text, 'The role restore').role;
+    const collectionNarrowed = await api.call(
+      admin,
+      `/api/access/collections/${collection.collectionId}`,
       {
         method: 'POST',
-        body: {},
-        headers: { 'content-type': 'text/csv' },
+        body: {
+          expectedRevision: collection.revision,
+          name: collectionName,
+          entries: entriesOf([chosen.first]),
+        },
       },
     );
-    assert.equal(upload.status, 403, upload.text);
-    const drive = await api.call(techLee, '/api/google/drive/session', {
+    assert.equal(collectionNarrowed.status, 200, collectionNarrowed.text);
+    collection = parseJson(
+      collectionNarrowed.text,
+      'The collection narrow save',
+    ).collection;
+    techLee = await sessions.signIn('tech-lee');
+    const insideId = chosen.devices[0];
+    const outsideId = chosen.devices[2];
+    const insideValue = `S2B6 inside ${runId.slice(0, 8)}`;
+    const outsideValue = `S2B6 outside ${runId.slice(0, 8)}`;
+    const { DEVICE_EDIT_TEMPLATE_HEADERS, deviceEditRowChecksum } =
+      await import(
+        '../libs/application-contracts/src/lib/device-edit-template.ts'
+      );
+    const csvCell = (value) => `"${String(value).replaceAll('"', '""')}"`;
+    const csvRow = async (deviceId, location) => {
+      const checksum = await deviceEditRowChecksum({
+        deviceId,
+        status: null,
+        annotatedAssetId: null,
+        annotatedLocation: null,
+        annotatedUser: null,
+        notes: null,
+        orgUnitPath: null,
+      });
+      return [deviceId, '', '', '', '', location, '', '', '', checksum]
+        .map(csvCell)
+        .join(',');
+    };
+    const csv = [
+      DEVICE_EDIT_TEMPLATE_HEADERS.map(csvCell).join(','),
+      await csvRow(insideId, insideValue),
+      await csvRow(outsideId, outsideValue),
+      '',
+    ].join('\r\n');
+    const rawUpload = (session, path, body) =>
+      new Promise((resolve, reject) => {
+        const payload = Buffer.from(body, 'utf8');
+        const target = new URL(`${publicOrigin}${path}`);
+        const req = https.request(
+          {
+            host: target.hostname,
+            port: target.port,
+            path: `${target.pathname}${target.search}`,
+            method: 'POST',
+            ca,
+            ...(target.hostname === 'host.docker.internal'
+              ? {
+                  lookup: (_host, _options, done) =>
+                    done(null, [{ address: '127.0.0.1', family: 4 }]),
+                }
+              : {}),
+            headers: {
+              cookie: session.cookie,
+              origin: publicOrigin,
+              'x-csrf-token': session.csrfToken,
+              'content-type': 'text/csv; charset=utf-8',
+              'content-length': payload.length,
+            },
+            timeout: 20_000,
+          },
+          (response) => {
+            let text = '';
+            response.on('data', (chunk) => (text += chunk));
+            response.on('end', () =>
+              resolve({ status: response.statusCode, text }),
+            );
+          },
+        );
+        req.on('error', reject);
+        req.on('timeout', () =>
+          req.destroy(new Error('The import upload timed out.')),
+        );
+        req.end(payload);
+      });
+    const upload = await rawUpload(
+      techLee,
+      `/api/devices/imports?mode=sync-changes&name=s2b6-${runId.slice(0, 8)}.csv`,
+      csv,
+    );
+    assert.ok(
+      [200, 201].includes(upload.status),
+      `The import upload answered ${upload.status}: ${upload.text}`,
+    );
+    const receipt = parseJson(upload.text, 'The import receipt');
+    const validationJob = await waitUntil(
+      'S2-B6: the import validation job did not end',
+      async () => {
+        const response = await api.call(
+          techLee,
+          `/api/jobs/${encodeURIComponent(receipt.displayId)}`,
+        );
+        if (response.status !== 200) return null;
+        const job = parseJson(response.text, 'The import validation job');
+        return TERMINAL.has(job.status) ? job : null;
+      },
+      { timeout: 600_000, interval: 500 },
+    );
+    const proposedResponse = await api.call(
+      techLee,
+      `/api/devices/imports/${encodeURIComponent(receipt.displayId)}/report?view=proposed`,
+    );
+    assert.equal(proposedResponse.status, 200, proposedResponse.text);
+    const proposed = parseJson(proposedResponse.text, 'The proposed report');
+    assert.equal(proposed.counts.proposed, 1, JSON.stringify(proposed.counts));
+    assert.equal(proposed.counts.rejected, 1, JSON.stringify(proposed.counts));
+    assert.equal(proposed.lines.length, 1);
+    assert.equal(proposed.lines[0].deviceId, insideId);
+    assert.ok(proposed.plan, 'The proposed report holds no plan.');
+    const rejectedResponse = await api.call(
+      techLee,
+      `/api/devices/imports/${encodeURIComponent(receipt.displayId)}/report?view=rejected`,
+    );
+    assert.equal(rejectedResponse.status, 200, rejectedResponse.text);
+    const rejectedReport = parseJson(
+      rejectedResponse.text,
+      'The rejected report',
+    );
+    const outsideLine = rejectedReport.lines.find(
+      (line) => line.deviceId === outsideId,
+    );
+    assert.ok(outsideLine, JSON.stringify(rejectedReport.lines));
+    assert.equal(outsideLine.reason, 'Outside your access');
+    const beforeExecute = await mockDevice({
+      mock,
+      token: mockAccessToken,
+      customer,
+      deviceId: insideId,
+    });
+    const outsideBefore = await mockDevice({
+      mock,
+      token: mockAccessToken,
+      customer,
+      deviceId: outsideId,
+    });
+    const patchesBeforeExecute = await faults.patchCount();
+    const executed = await api.call(
+      techLee,
+      `/api/devices/imports/${encodeURIComponent(receipt.displayId)}/execute`,
+      {
+        method: 'POST',
+        body: {
+          planId: proposed.plan.planId,
+          planRevision: proposed.plan.revision,
+          typedPhrase: null,
+        },
+      },
+    );
+    assert.equal(executed.status, 200, executed.text);
+    const executeAnswer = parseJson(executed.text, 'The execute answer');
+    const applyDisplayId = executeAnswer.receipts[0].displayId;
+    await waitUntil(
+      'S2-B6: the import apply job did not end',
+      async () => {
+        const response = await api.call(
+          techLee,
+          `/api/jobs/${encodeURIComponent(applyDisplayId)}`,
+        );
+        if (response.status !== 200) return null;
+        const job = parseJson(response.text, 'The import apply job');
+        return TERMINAL.has(job.status) ? job : null;
+      },
+      { timeout: 600_000, interval: 500 },
+    );
+    const patchesAfterExecute = await faults.patchCount();
+    const insideAfter = await mockDevice({
+      mock,
+      token: mockAccessToken,
+      customer,
+      deviceId: insideId,
+    });
+    const outsideAfter = await mockDevice({
+      mock,
+      token: mockAccessToken,
+      customer,
+      deviceId: outsideId,
+    });
+    assert.equal(
+      patchesAfterExecute - patchesBeforeExecute,
+      1,
+      'The apply job sent one patch for the inside device only.',
+    );
+    assert.equal(
+      insideAfter.annotatedLocation,
+      insideValue,
+      'The inside device took the import value.',
+    );
+    assert.equal(
+      outsideAfter.annotatedLocation ?? null,
+      outsideBefore.annotatedLocation ?? null,
+      'The outside device changed in the mock.',
+    );
+    assert.notEqual(
+      insideAfter.annotatedLocation,
+      beforeExecute.annotatedLocation ?? null,
+    );
+    const driveSession = await api.call(techLee, '/api/google/drive/session', {
       method: 'POST',
       body: {},
     });
-    assert.equal(drive.status, 403, drive.text);
+    assert.equal(driveSession.status, 409, driveSession.text);
+    const driveAnswer = parseJson(driveSession.text, 'The Drive session');
+    assert.equal(driveAnswer.reason, 'drive-unavailable');
+    assert.equal(driveAnswer.cause, 'setup');
+    const roleRemovedWrite = await api.call(
+      admin,
+      `/api/access/roles/${role.roleId}`,
+      {
+        method: 'POST',
+        body: {
+          expectedRevision: role.revision,
+          name: roleName,
+          permissions: ['devices:read', 'devices:bulk-actions'],
+        },
+      },
+    );
+    assert.equal(roleRemovedWrite.status, 200, roleRemovedWrite.text);
+    role = parseJson(roleRemovedWrite.text, 'The role save').role;
+    techLee = await sessions.signIn('tech-lee');
+    const uploadDenied = await rawUpload(
+      techLee,
+      `/api/devices/imports?mode=sync-changes&name=denied.csv`,
+      csv,
+    );
+    assert.equal(uploadDenied.status, 403, uploadDenied.text);
+    const executeDenied = await api.call(
+      techLee,
+      `/api/devices/imports/${encodeURIComponent(receipt.displayId)}/execute`,
+      {
+        method: 'POST',
+        body: {
+          planId: proposed.plan.planId,
+          planRevision: proposed.plan.revision,
+          typedPhrase: null,
+        },
+      },
+    );
+    assert.equal(executeDenied.status, 403, executeDenied.text);
+    const driveDenied = await api.call(techLee, '/api/google/drive/session', {
+      method: 'POST',
+      body: {},
+    });
+    assert.equal(driveDenied.status, 403, driveDenied.text);
+    record.importScope = {
+      displayId: receipt.displayId,
+      validationStatus: validationJob.status,
+      proposed: proposed.counts.proposed,
+      rejected: proposed.counts.rejected,
+      outsideReason: outsideLine.reason,
+      applyDisplayId,
+      patches: patchesAfterExecute - patchesBeforeExecute,
+      driveStatus: driveSession.status,
+      driveCause: driveAnswer.cause,
+    };
     record.final = {
-      previewStatus: deniedPreview.status,
       importUploadStatus: upload.status,
-      driveSessionStatus: drive.status,
+      driveSessionStatus: driveSession.status,
+      uploadAfterWriteRemoved: uploadDenied.status,
+      executeAfterWriteRemoved: executeDenied.status,
+      driveAfterWriteRemoved: driveDenied.status,
     };
     results.push(
-      'S2-B5 scenario case 6: the preview, the import upload, and the Drive session answer 403 without Device Write: pass',
+      'S2-B6 scenario: tech-lee imports one inside row and one outside row, the report shows Outside your access, Execute sends one patch, the Drive session answers setup, and the upload, Execute, and Drive session answer 403 without Device Write: pass',
     );
     completed = true;
     return results;

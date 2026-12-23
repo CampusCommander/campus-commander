@@ -20,7 +20,6 @@ import { UserPreviewFiles } from '../users/user-preview-files.ts';
 import {
   DEVICE_ACTION_ROUTE_ACTIONS,
   requireDeviceAction,
-  requireDeviceActions,
   requireDeviceCoverage,
   requireReconcileActions,
 } from './device-updates-actions.ts';
@@ -814,32 +813,6 @@ test('an action refusal answers 403 and the read checks still run first', async 
   ]);
 });
 
-test('the import and Drive guard keeps its district grant check', async () => {
-  const calls = [];
-  const auth = {
-    authorize: async (_session, action, resource, correlation) => {
-      calls.push([action, resource, correlation]);
-    },
-    authorizeCoverage: async () => {
-      throw new Error(
-        'requireDeviceActions must keep the district grant check.',
-      );
-    },
-  };
-  await requireDeviceActions(auth, session, customer, correlationId, [
-    'devices:read',
-    'devices:write',
-  ]);
-  assert.deepEqual(calls, [
-    ['devices:read', { kind: 'district', customerId: customer }, correlationId],
-    [
-      'devices:write',
-      { kind: 'district', customerId: customer },
-      correlationId,
-    ],
-  ]);
-});
-
 test('a preview read checks the permission of the stored action', async () => {
   const calls = [];
   const reason = 'DEPROVISION_REASON_RETIRING_DEVICE';
@@ -993,7 +966,7 @@ test('a jobs:manage coverage reads and reconciles with the manage action', async
   assert.deepEqual(calls, [['devices:write', correlationId]]);
 });
 
-test('a read refusal asks for jobs:read and value-write keeps the district check', async () => {
+test('a read refusal asks for jobs:read', async () => {
   const reader = {
     ...session,
     identity: {
@@ -1021,16 +994,6 @@ test('a read refusal asks for jobs:read and value-write keeps the district check
   );
   assert.deepEqual(coverageCalls, [['jobs:read', correlationId]]);
   assert.deepEqual(grantCalls, []);
-  await requireReconcileActions(
-    auth,
-    session,
-    customer,
-    correlationId,
-    'value-write',
-  );
-  assert.deepEqual(grantCalls, [
-    ['users:write', { kind: 'district', customerId: customer }, correlationId],
-  ]);
 });
 
 test('Ruling 6: a stale status-excluded Re-enable target refreshes once after the open', async () => {

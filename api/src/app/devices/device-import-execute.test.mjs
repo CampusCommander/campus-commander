@@ -344,6 +344,8 @@ function seedMainPlan(store, db) {
             },
           ],
           warnings: [],
+          serialNumber: null,
+          orgUnitPath: null,
         },
       },
       {
@@ -359,6 +361,8 @@ function seedMainPlan(store, db) {
             },
           ],
           warnings: [],
+          serialNumber: null,
+          orgUnitPath: null,
         },
       },
       {
@@ -381,6 +385,8 @@ function seedMainPlan(store, db) {
             },
           ],
           warnings: [],
+          serialNumber: null,
+          orgUnitPath: null,
         },
       },
       {
@@ -403,6 +409,8 @@ function seedMainPlan(store, db) {
             },
           ],
           warnings: [],
+          serialNumber: null,
+          orgUnitPath: null,
         },
       },
     ],
@@ -430,6 +438,8 @@ function seedMainPlan(store, db) {
             },
           ],
           warnings: [],
+          serialNumber: null,
+          orgUnitPath: null,
         },
       },
       {
@@ -445,6 +455,8 @@ function seedMainPlan(store, db) {
             },
           ],
           warnings: [],
+          serialNumber: null,
+          orgUnitPath: null,
         },
       },
       {
@@ -467,6 +479,8 @@ function seedMainPlan(store, db) {
             },
           ],
           warnings: [],
+          serialNumber: null,
+          orgUnitPath: null,
         },
       },
       {
@@ -482,6 +496,8 @@ function seedMainPlan(store, db) {
             },
           ],
           warnings: [],
+          serialNumber: null,
+          orgUnitPath: null,
         },
       },
       {
@@ -497,6 +513,8 @@ function seedMainPlan(store, db) {
             },
           ],
           warnings: [],
+          serialNumber: null,
+          orgUnitPath: null,
         },
       },
       {
@@ -519,6 +537,8 @@ function seedMainPlan(store, db) {
             },
           ],
           warnings: [],
+          serialNumber: null,
+          orgUnitPath: null,
         },
       },
     ],
@@ -741,6 +761,8 @@ test('nothing-to-run: only left-out changes keep the plan open and create no row
             },
           ],
           warnings: [],
+          serialNumber: null,
+          orgUnitPath: null,
         },
       },
     ],
@@ -799,6 +821,8 @@ test('a missing validation batch file answers 503 job-store-unavailable', async 
             },
           ],
           warnings: [],
+          serialNumber: null,
+          orgUnitPath: null,
         },
       },
     ],
@@ -867,6 +891,12 @@ test('conflict, expired, missing, and forbidden lock outcomes answer their built
       reason: null,
       state: null,
     },
+    {
+      result: { outcome: 'scope-changed' },
+      status: 409,
+      reason: 'scope-changed',
+      state: null,
+    },
   ]) {
     const { db, execute } = fixture();
     db.state.readResult = importJob();
@@ -898,6 +928,142 @@ test('conflict, expired, missing, and forbidden lock outcomes answer their built
         return true;
       },
     );
+  }
+});
+
+test('S2-B6: a scoped Execute leaves a device that moved after validation unrecorded and untargeted', async () => {
+  const seed = (store, db) => {
+    store.write(stepIndexPath(jobId, executionId, 'validateRows'), {
+      version: 1,
+      proposedLines: [2],
+    });
+    store.write(batchResultsPath(jobId, executionId, 'validateRows', 0), {
+      success: [
+        {
+          'dev-b': {
+            row: 2,
+            lines: [
+              {
+                changeType: 'field',
+                field: 'notes',
+                mode: 'replace',
+                currentValue: 'old-b',
+                newValue: 'new-b',
+              },
+            ],
+            warnings: [],
+            serialNumber: 'SN-dev-b',
+            orgUnitPath: '/OU/Validated',
+          },
+        },
+        {
+          'dev-c': {
+            row: 3,
+            lines: [
+              {
+                changeType: 'field',
+                field: 'notes',
+                mode: 'replace',
+                currentValue: 'old-c',
+                newValue: 'new-c',
+              },
+            ],
+            warnings: [],
+            serialNumber: 'SN-dev-c',
+            orgUnitPath: '/OU/Shared',
+          },
+        },
+      ],
+      failure: [],
+    });
+    const device = (id, overrides) => ({
+      device_id: id,
+      serial_number: `SN-${id}`,
+      org_unit_path: '/OU/Shared',
+      annotated_location: null,
+      asset_tag: null,
+      annotated_user: null,
+      notes: `old-${id.slice(-1)}`,
+      status: 'ACTIVE',
+      status_observed_at: null,
+      last_entity_sync: observedAt,
+      removed_at: null,
+      ...overrides,
+    });
+    db.state.devices.set(
+      'dev-b',
+      device('dev-b', { org_unit_path: '/OU/Outside' }),
+    );
+    db.state.devices.set(
+      'dev-c',
+      device('dev-c', { org_unit_path: '/OU/Shared' }),
+    );
+  };
+  const scopedSession = {
+    ...session,
+    identity: {
+      ...session.identity,
+      assetCoverage: [{ action: 'devices:write', coverage: 'scoped' }],
+    },
+  };
+  for (const [name, actorSession, expectMoved] of [
+    ['scoped', scopedSession, true],
+    [
+      'all',
+      {
+        ...session,
+        identity: {
+          ...session.identity,
+          assetCoverage: [{ action: 'devices:write', coverage: 'all' }],
+        },
+      },
+      false,
+    ],
+  ]) {
+    const { store, db, start, execute } = fixture();
+    db.state.readResult = importJob();
+    seed(store, db);
+    db.state.executeResult = {
+      outcome: 'executed',
+      plan: storedPlan('executed'),
+    };
+    const answer = await execute.execute(
+      actorSession,
+      connected,
+      'IMP-500',
+      request,
+      'correlation-1',
+      ['devices:write', 'devices:bulk-actions'],
+    );
+    const input = start.state.creates[0].input;
+    if (expectMoved) {
+      assert.equal(name, 'scoped');
+      assert.equal(input.targetCount, 1);
+      assert.deepEqual(Object.keys(input.data.recorded), ['dev-c']);
+      assert.deepEqual(Object.keys(input.data.devices[0]), ['dev-c']);
+      assert.deepEqual(input.options.notRun, {
+        'dev-b': { notes: 'changed-after-validation' },
+      });
+      assert.deepEqual(input.targetOrgUnitPaths, ['/OU/Shared']);
+      assert.ok(!JSON.stringify(input.data.recorded).includes('/OU/Outside'));
+      assert.ok(
+        !JSON.stringify(input.targetOrgUnitPaths).includes('/OU/Outside'),
+      );
+      assert.equal(answer.receipts[0].deviceCount, 1);
+    } else {
+      assert.equal(name, 'all');
+      assert.equal(input.targetCount, 2);
+      assert.deepEqual(Object.keys(input.data.recorded).sort(), [
+        'dev-b',
+        'dev-c',
+      ]);
+      assert.deepEqual(input.targetOrgUnitPaths, ['/OU/Outside', '/OU/Shared']);
+      assert.deepEqual(input.options.notRun, {});
+      assert.deepEqual(input.data.recorded['dev-b'], {
+        orgUnitPath: '/OU/Outside',
+        serialNumber: 'SN-dev-b',
+      });
+    }
   }
 });
 
@@ -1187,6 +1353,8 @@ test('G19: Execute of a 50,000-row plan reads one device page and answers under 
           },
         ],
         warnings: [],
+        serialNumber: null,
+        orgUnitPath: null,
       },
     });
     db.state.devices.set(deviceId, {

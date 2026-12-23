@@ -28,10 +28,9 @@ import {
   deviceStatusActionSchema,
   deviceUpdateFieldSchema,
   googleDriveImportReceiptSchema,
-  isAuthorized,
   jobImportPlanSchema,
   matchDeviceEditHeaders,
-  type Action,
+  type AssetAction,
   type CsvRecord,
   type DeviceDriveSourceType,
   type DeviceEditColumnKey,
@@ -96,17 +95,17 @@ const REPORT_STATUSES: readonly string[] = [
   'completed-with-errors',
 ];
 
-/** Every import request checks these actions at the connected customer's district scope. */
-export const DEVICE_IMPORT_ACTIONS: readonly Action[] = [
+/** Every import request requires coverage of these asset actions. */
+export const DEVICE_IMPORT_ACTIONS = [
   'devices:read',
   'devices:write',
   'devices:bulk-actions',
-];
+] as const satisfies readonly AssetAction[];
 
-/** A rejected-rows download checks the job visibility and this read action (design section 1). */
-export const DEVICE_IMPORT_DOWNLOAD_ACTIONS: readonly Action[] = [
+/** A rejected-rows download requires coverage of this read action (design section 1). */
+export const DEVICE_IMPORT_DOWNLOAD_ACTIONS = [
   'devices:read',
-];
+] as const satisfies readonly AssetAction[];
 
 /** The status actions whose permission the job row records (design section 6, step 1). */
 export const DEVICE_IMPORT_STATUS_ACTIONS: readonly DeviceStatusAction[] = [
@@ -223,10 +222,6 @@ const readImportJobSql = 'SELECT cc.read_import_job($1,$2,$3,$4) AS result';
 /** The plan cancel of one new-model validation job (migration 047). */
 const cancelImportPlanSql =
   'SELECT cc.cancel_import_plan($1,$2,$3,$4,$5,$6) AS result';
-
-/** The serial numbers of the devices on one page of the proposed view. */
-const importDeviceSerialSql = `SELECT device_id,left(serial_number,256) AS serial_number
-  FROM cc.devices WHERE customer_id=$1 AND device_id=ANY($2::text[])`;
 
 /** The person behind one plan change. The plan columns keep the principal ID alone. */
 const planPersonSql =
@@ -367,6 +362,8 @@ const validateSuccessSchema = z.object({
   row: z.number().int().min(2),
   lines: z.array(changeLineSchema),
   warnings: z.array(z.string()),
+  serialNumber: z.string().max(256).nullable(),
+  orgUnitPath: z.string().nullable(),
   read: z.boolean().optional(),
   observedAt: z.string().nullable().optional(),
 });
@@ -449,6 +446,7 @@ export interface ApplyChangeState {
 interface FailedChange {
   row: number;
   deviceId: string;
+  serialNumber: string | null;
   line: ChangeLineValue;
   state: ApplyChangeState & { outcome: JobOutcome };
 }
@@ -598,7 +596,12 @@ export async function* importProposedLines(
   files: Pick<JobFileStore, 'readJson'>,
   jobId: string,
   executionId: string,
-): AsyncGenerator<{ row: number; deviceId: string; line: ChangeLineValue }> {
+): AsyncGenerator<{
+  row: number;
+  deviceId: string;
+  serialNumber: string | null;
+  line: ChangeLineValue;
+}> {
   for (let batch = 0; ; batch += 1) {
     const document = await readImportValidationBatch(
       files,
@@ -610,7 +613,12 @@ export async function* importProposedLines(
     for (const item of document.success)
       for (const [deviceId, value] of Object.entries(item))
         for (const line of value.lines)
-          yield { row: value.row, deviceId, line };
+          yield {
+            row: value.row,
+            deviceId,
+            serialNumber: value.serialNumber,
+            line,
+          };
   }
 }
 
@@ -899,22 +907,19 @@ export class DeviceImports {
     this.clock = clock;
   }
 
-  /** The status permissions of the requester, for the job row of design section 6. */
+  /** The status permissions of the requester, from the coverage of the session. */
   statusPermissions(
     session: SessionResponse,
-    current: DeviceSyncState,
+    _current: DeviceSyncState,
   ): DeviceStatusAction[] {
-    const resource = {
-      kind: 'district' as const,
-      customerId: current.customerId,
-    };
-    return DEVICE_IMPORT_STATUS_ACTIONS.filter((action) =>
-      isAuthorized(
-        session.identity.grants,
-        DEVICE_ACTION_PERMISSIONS[action],
-        resource,
-      ),
-    );
+    return DEVICE_IMPORT_STATUS_ACTIONS.filter((action) => {
+      const permission = DEVICE_ACTION_PERMISSIONS[action];
+      return (session.identity.assetCoverage ?? []).some(
+        (entry) =>
+          entry.action === permission &&
+          (entry.coverage === 'all' || entry.coverage === 'scoped'),
+      );
+    });
   }
 
   /** The row of one visible job in the job execution pattern (040). The type tells a new-model
@@ -1225,26 +1230,6 @@ export class DeviceImports {
     }
     feed([...reader.push(decode(undefined)), ...reader.end()]);
     for (const row of out.splice(0)) yield row;
-  }
-
-  /** The serial numbers of the devices on one page, keyed by device ID. */
-  private async serialNumbersOf(
-    customerId: string,
-    deviceIds: readonly string[],
-  ): Promise<Map<string, string | null>> {
-    if (deviceIds.length === 0) return new Map();
-    const rows = (
-      await this.database.connection.query(importDeviceSerialSql, [
-        customerId,
-        [...new Set(deviceIds)],
-      ])
-    ).rows;
-    return new Map(
-      rows.map((row) => [
-        String(row['device_id']),
-        typeof row['serial_number'] === 'string' ? row['serial_number'] : null,
-      ]),
-    );
   }
 
   /**
@@ -1649,6 +1634,7 @@ export class DeviceImports {
           failures.push({
             row: entry.row,
             deviceId: entry.deviceId,
+            serialNumber: entry.serialNumber,
             line: entry.line,
             state: {
               notRun: state.notRun,
@@ -1666,19 +1652,15 @@ export class DeviceImports {
 
   /** One page of the failed view, from its already selected failures. */
   private async failedLinesOf(
-    customerId: string,
+    _customerId: string,
     changes: readonly FailedChange[],
   ): Promise<DeviceImportReportLine[]> {
     if (changes.length === 0) return [];
-    const serials = await this.serialNumbersOf(
-      customerId,
-      changes.map((entry) => entry.deviceId),
-    );
     return changes.map((entry) =>
       deviceImportReportLineSchema.parse({
         row: entry.row,
         deviceId: entry.deviceId,
-        serialNumber: serials.get(entry.deviceId) ?? null,
+        serialNumber: entry.serialNumber,
         change: changeOfLine(entry.line),
         column: null,
         submittedValue: null,
@@ -1714,7 +1696,7 @@ export class DeviceImports {
 
   /** One page of the proposed view, from the validateRows index and batchResults files. */
   private async newProposedLines(
-    customerId: string,
+    _customerId: string,
     jobId: string,
     executionId: string,
     offset: number,
@@ -1731,6 +1713,7 @@ export class DeviceImports {
     const picked: {
       row: number;
       deviceId: string;
+      serialNumber: string | null;
       line: ChangeLineValue;
     }[] = [];
     for (
@@ -1749,7 +1732,12 @@ export class DeviceImports {
               continue;
             }
             if (picked.length < DEVICE_IMPORT_REPORT_PAGE_SIZE)
-              picked.push({ row: value.row, deviceId, line });
+              picked.push({
+                row: value.row,
+                deviceId,
+                serialNumber: value.serialNumber,
+                line,
+              });
             if (picked.length >= DEVICE_IMPORT_REPORT_PAGE_SIZE) break;
           }
           if (picked.length >= DEVICE_IMPORT_REPORT_PAGE_SIZE) break;
@@ -1757,10 +1745,6 @@ export class DeviceImports {
         if (picked.length >= DEVICE_IMPORT_REPORT_PAGE_SIZE) break;
       }
     }
-    const serials = await this.serialNumbersOf(
-      customerId,
-      picked.map((entry) => entry.deviceId),
-    );
     const cache = new Map<number, Map<string, VerifyEntry> | null>();
     const states: ApplyChangeState[] = [];
     for (const entry of picked)
@@ -1784,7 +1768,7 @@ export class DeviceImports {
       return deviceImportReportLineSchema.parse({
         row: entry.row,
         deviceId: entry.deviceId,
-        serialNumber: serials.get(entry.deviceId) ?? null,
+        serialNumber: entry.serialNumber,
         change: changeOfLine(entry.line),
         column: null,
         submittedValue: null,
