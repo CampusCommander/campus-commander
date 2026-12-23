@@ -1694,8 +1694,7 @@ export class DeviceExportImportStore {
       }
       return true;
     } catch {
-      if (owned())
-        this.actionError.set(PLAN_STAYS_OPEN_TEXT);
+      if (owned()) this.actionError.set(PLAN_STAYS_OPEN_TEXT);
       return false;
     } finally {
       // Only the owning request clears its own busy state, never a successor's (R1).

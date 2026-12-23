@@ -1635,9 +1635,7 @@ describe('the Custom attributes card form', () => {
     const { element, type, button } = await setup({ flow: countOnly });
     type('attr:Student.grade_level', '11');
     button('Save changes')?.click();
-    await vi.waitFor(() =>
-      expect(element.textContent).toContain('1 excluded'),
-    );
+    await vi.waitFor(() => expect(element.textContent).toContain('1 excluded'));
     expect(element.querySelector('.flow-note')?.textContent?.trim()).toBe(
       '1 excluded',
     );
@@ -1972,10 +1970,11 @@ describe('the Custom attributes card form', () => {
     );
     // A kept confirmation record exists for the preview while a stored read runs.
     const store = TestBed.inject(UserAttributeConfirmationStore);
-    store.begin(user.userId, preview({ attributeChanges: 2, selected: 2, eligible: 2 }), [
-      'Grade level',
-      'Homeroom',
-    ]);
+    store.begin(
+      user.userId,
+      preview({ attributeChanges: 2, selected: 2, eligible: 2 }),
+      ['Grade level', 'Homeroom'],
+    );
     const internal = fixture.componentInstance as unknown as {
       loadRows(): Promise<void>;
     };

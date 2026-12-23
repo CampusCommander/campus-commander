@@ -340,8 +340,7 @@ async function setup(options: {
               id: 'synthetic-user-detail',
               grants: [],
               assetCoverage: (
-                options.coverage ??
-                (options.canWrite ? ['users:write'] : [])
+                options.coverage ?? (options.canWrite ? ['users:write'] : [])
               ).map((action) => ({ action, coverage: 'scoped' as const })),
             },
             expiresAt: '2026-11-20T12:00:00.000Z',
@@ -353,7 +352,8 @@ async function setup(options: {
             if (action === 'users:write')
               return (
                 options.grants?.includes('users:write') ??
-                (options.canWrite ?? false)
+                options.canWrite ??
+                false
               );
             return false;
           }),

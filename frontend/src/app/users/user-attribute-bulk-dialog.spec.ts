@@ -1461,15 +1461,14 @@ describe('the Set attributes dialog', () => {
     await settle();
     expect(text()).not.toContain('Excluded');
     expect(button('Excluded')).toBeUndefined();
-    expect((element.querySelector('.count-equation')?.textContent ?? '')).not.toContain(
-      'Excluded',
-    );
+    expect(
+      element.querySelector('.count-equation')?.textContent ?? '',
+    ).not.toContain('Excluded');
   });
 
   const SCOPE_CHANGED_TEXT =
     'Your access changed after this preview was prepared. Prepare a new preview.';
-  const KEPT_SCOPE_TEXT =
-    'Your access changed. Your changes are still here.';
+  const KEPT_SCOPE_TEXT = 'Your access changed. Your changes are still here.';
 
   it('returns to Setup with the value and text 2 when a first confirm answers scope-changed (S2-F2)', async () => {
     edit.confirm.mockResolvedValueOnce({

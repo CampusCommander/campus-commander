@@ -275,47 +275,17 @@ function targetsFor(kind: PreviewKind, disposition: string | null) {
   let rows: ReturnType<typeof target>[] = [];
   if (kind === 'selection-excluded') {
     rows = [
-      target(
-        1,
-        'attr:Student.programs',
-        ['Band'],
-        ['Band', 'ESL'],
-        'excluded',
-      ),
+      target(1, 'attr:Student.programs', ['Band'], ['Band', 'ESL'], 'excluded'),
     ];
   } else if (kind === 'selection-mixed') {
     rows = [
-      target(
-        0,
-        'attr:Student.programs',
-        ['Band'],
-        ['Band', 'ESL'],
-        'eligible',
-      ),
-      target(
-        1,
-        'attr:Student.programs',
-        ['Band'],
-        ['Band', 'ESL'],
-        'excluded',
-      ),
+      target(0, 'attr:Student.programs', ['Band'], ['Band', 'ESL'], 'eligible'),
+      target(1, 'attr:Student.programs', ['Band'], ['Band', 'ESL'], 'excluded'),
     ];
   } else if (kind === 'grid-mixed') {
     rows = [
-      target(
-        0,
-        'attr:Student.grade_level',
-        10,
-        [12],
-        'eligible',
-      ),
-      target(
-        1,
-        'attr:Student.grade_level',
-        11,
-        [10],
-        'excluded',
-      ),
+      target(0, 'attr:Student.grade_level', 10, [12], 'eligible'),
+      target(1, 'attr:Student.grade_level', 11, [10], 'excluded'),
     ];
   } else if (kind === 'details-eligible') {
     rows = [target(0, 'attr:Student.grade_level', 10, [11], 'eligible')];
@@ -449,9 +419,7 @@ async function world(page: Page, options: Options = {}): Promise<Scenario> {
       scenario.lastPreview = preview;
       return route.fulfill({ status: 201, json: preview });
     }
-    if (
-      /^\/api\/users\/attribute-previews\/[^/]+\/targets$/.test(routePath)
-    ) {
+    if (/^\/api\/users\/attribute-previews\/[^/]+\/targets$/.test(routePath)) {
       scenario.targetsCalls += 1;
       if (scenario.targetsMode === 'scope-changed')
         return route.fulfill({
@@ -463,9 +431,7 @@ async function world(page: Page, options: Options = {}): Promise<Scenario> {
         json: targetsFor(scenario.previewKind, disposition),
       });
     }
-    if (
-      /^\/api\/users\/attribute-previews\/[^/]+\/confirm$/.test(routePath)
-    ) {
+    if (/^\/api\/users\/attribute-previews\/[^/]+\/confirm$/.test(routePath)) {
       scenario.confirmCalls += 1;
       scenario.confirmPaths.push(routePath);
       if (scenario.confirmKind === 'lost-then-scope-changed') {
@@ -496,7 +462,10 @@ async function world(page: Page, options: Options = {}): Promise<Scenario> {
       const userId = decodeURIComponent(single[1]!);
       const index = people.findIndex((_, at) => userIdOf(at) === userId);
       if (index === -1)
-        return route.fulfill({ status: 404, json: { reason: 'user-not-found' } });
+        return route.fulfill({
+          status: 404,
+          json: { reason: 'user-not-found' },
+        });
       return route.fulfill({
         json: { user: { ...rowOf(index), removedAt: null } },
       });
@@ -964,9 +933,9 @@ test('without coverage of User Write the grid has no Bulk Actions and no editabl
 }) => {
   const scenario = await world(page, { coverage: 'read-bulk' });
   await openUsers(page, scenario);
-  await expect(
-    page.getByRole('button', { name: 'Bulk Actions' }),
-  ).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Bulk Actions' })).toHaveCount(
+    0,
+  );
   await showAttributes(page);
   const grade = cell(page, 'Amara Okafor', 'attr:Student.grade_level');
   await grade.dblclick();
@@ -1009,7 +978,8 @@ test('captures the user states in the light and dark themes at both widths (S2-F
       await page.evaluate(() => document.fonts.ready);
       expect(
         await page.evaluate(
-          () => document.documentElement.scrollWidth <=
+          () =>
+            document.documentElement.scrollWidth <=
             document.documentElement.clientWidth,
         ),
       ).toBe(true);
@@ -1037,14 +1007,16 @@ test('captures the user states in the light and dark themes at both widths (S2-F
     await page
       .locator('[data-attribute="attr:Student.grade_level"] input')
       .fill('12');
-    await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+    await page
+      .getByRole('button', { name: 'Save changes', exact: true })
+      .click();
     await expect(page.locator('section.attrs')).toContainText(NOT_UPDATED);
     for (const width of [1440, 320] as const) {
       await page.setViewportSize({ width, height: width === 320 ? 800 : 900 });
       await page.evaluate(() => document.fonts.ready);
-      await page.locator('section.attrs').evaluate((el) =>
-        el.scrollIntoView({ block: 'start' }),
-      );
+      await page
+        .locator('section.attrs')
+        .evaluate((el) => el.scrollIntoView({ block: 'start' }));
       await page.evaluate(() => window.scrollBy(0, -72));
       await page.evaluate(() => document.fonts.ready);
       expect(
@@ -1081,7 +1053,8 @@ test('captures the user states in the light and dark themes at both widths (S2-F
       await page.evaluate(() => document.fonts.ready);
       expect(
         await page.evaluate(
-          () => document.documentElement.scrollWidth <=
+          () =>
+            document.documentElement.scrollWidth <=
             document.documentElement.clientWidth,
         ),
       ).toBe(true);

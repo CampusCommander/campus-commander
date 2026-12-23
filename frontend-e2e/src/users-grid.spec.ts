@@ -572,6 +572,7 @@ async function signIn(page: Page, options: SignInOptions = {}) {
           expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
         },
       });
+    }
     if (path === '/api/users/sync') {
       if (options.syncFails)
         return route.fulfill({ status: 503, json: { code: 'unavailable' } });

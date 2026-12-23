@@ -260,9 +260,8 @@
           [class.is-unchanged]="target.disposition === 'unchanged'"
           [class.is-excluded]="target.disposition === 'excluded'"
         >
-          @if (target.disposition === 'excluded') {
-          {{ labels.excludedLine }}
-          } @else { {{ statusText(target.disposition) }} }
+          @if (target.disposition === 'excluded') { {{ labels.excludedLine }} }
+          @else { {{ statusText(target.disposition) }} }
         </td>
       </tr>
       }

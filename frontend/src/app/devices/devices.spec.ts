@@ -985,9 +985,11 @@ describe('Bulk Actions', () => {
         sync: ready(),
         page: counted,
         grants: ['devices:read', 'devices:write', 'devices:bulk-actions'],
-        coverage: ['devices:read', 'devices:write', 'devices:bulk-actions'].filter(
-          (action) => action !== missing,
-        ),
+        coverage: [
+          'devices:read',
+          'devices:write',
+          'devices:bulk-actions',
+        ].filter((action) => action !== missing),
       });
       // A missing Bulk Actions coverage disables the trigger itself, so the menu opens
       // through its directive, as the built page does for a keyboard user.

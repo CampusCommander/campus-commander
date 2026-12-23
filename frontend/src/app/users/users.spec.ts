@@ -121,7 +121,9 @@ function setup(options: {
   const predicates = signal<UserPredicate[]>(options.predicates ?? []);
   const emptyFilter = signal(options.emptyFilter ?? false);
   const grants = new Set(options.grants ?? options.actions ?? ['users:read']);
-  const coverage = new Set(options.coverage ?? options.actions ?? ['users:read']);
+  const coverage = new Set(
+    options.coverage ?? options.actions ?? ['users:read'],
+  );
   const assetCoverage = [...coverage].map((action) => ({
     action,
     coverage: 'scoped' as const,
@@ -1265,7 +1267,9 @@ describe('the in-grid attribute draft (design K26)', () => {
     );
     // The page navigates away before the answer arrives, and another person signs in.
     fixture.destroy();
-    session.set({ identity: { id: second, permissionVersion: 1, assetCoverage: [] } });
+    session.set({
+      identity: { id: second, permissionVersion: 1, assetCoverage: [] },
+    });
     const confirmations = TestBed.inject(UserAttributeConfirmationStore);
     confirmations.restore();
     return { release, confirmations, scope };
@@ -1886,10 +1890,16 @@ describe('the in-grid attribute draft (design K26)', () => {
     expect(retained).toHaveLength(1);
     expect(retained[0]?.userId).toBe('1100000000000000001');
     const scope = `grid:${store.selectionTab}`;
-    expect(
-      confirmations.begin(scope, mixed as never, ['Grade level']),
-    ).toBe(principal);
-    confirmations.accept(principal, scope, mixed as never, ['Grade level'], 'UAT-014');
+    expect(confirmations.begin(scope, mixed as never, ['Grade level'])).toBe(
+      principal,
+    );
+    confirmations.accept(
+      principal,
+      scope,
+      mixed as never,
+      ['Grade level'],
+      'UAT-014',
+    );
     const dialog = fixture.debugElement.query(By.directive(BulkDialogStub));
     dialog.componentInstance.accepted.emit('UAT-014');
     jobSettles();
@@ -1950,13 +1960,17 @@ describe('the in-grid attribute draft (design K26)', () => {
       '1100000000000000002',
     ]);
     expect(second.draft.settledUserIds()).toEqual(['1100000000000000001']);
-    expect(second.draft.valueFor(userRow({ userId: '1100000000000000002' }), attributeColumn())).toBe('10');
+    expect(
+      second.draft.valueFor(
+        userRow({ userId: '1100000000000000002' }),
+        attributeColumn(),
+      ),
+    ).toBe('10');
   });
 
   const SCOPE_CHANGED_TEXT =
     'Your access changed after this preview was prepared. Prepare a new preview.';
-  const KEPT_SCOPE_TEXT =
-    'Your access changed. Your changes are still here.';
+  const KEPT_SCOPE_TEXT = 'Your access changed. Your changes are still here.';
 
   it('releases the dead preview and shows text 2 when the first confirm answers scope-changed (S2-F2)', async () => {
     const request = routes({
@@ -1974,9 +1988,7 @@ describe('the in-grid attribute draft (design K26)', () => {
       tone: 'error',
     });
     expect(draft.entries()).toHaveLength(1);
-    expect(
-      fixture.nativeElement.querySelector('.dialog-stub'),
-    ).toBeNull();
+    expect(fixture.nativeElement.querySelector('.dialog-stub')).toBeNull();
     expect(
       TestBed.inject(UserAttributeConfirmationStore).pending(
         `grid:${store.selectionTab}`,
@@ -1988,9 +2000,7 @@ describe('the in-grid attribute draft (design K26)', () => {
       ),
     ).toHaveLength(1);
     expect(
-      request.mock.calls.filter(([path]) =>
-        String(path).endsWith('/targets'),
-      ),
+      request.mock.calls.filter(([path]) => String(path).endsWith('/targets')),
     ).toHaveLength(0);
   });
 

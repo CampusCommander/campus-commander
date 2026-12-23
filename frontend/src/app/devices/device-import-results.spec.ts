@@ -468,7 +468,8 @@ function api(
     }
     if (path.includes('/report?')) {
       const view = new URL(path, 'http://localhost').searchParams.get('view');
-      if (view === 'rejected' && state.rejected) return response(state.rejected());
+      if (view === 'rejected' && state.rejected)
+        return response(state.rejected());
       return response(view === 'failed' ? state.failed() : state.proposed());
     }
     if (path.includes('/rejected')) return response({});
@@ -2272,8 +2273,7 @@ describe('Execute and its results', () => {
 /** S2-F2: the import rejection reason and an executed plan after a lost answer. */
 describe('the import rejection reason and scope-changed at the execute', () => {
   it('shows the server reason text of a rejected row in the Reason cell', async () => {
-    const reason =
-      'The org unit /Outside is outside the file template.';
+    const reason = 'The org unit /Outside is outside the file template.';
     const rejectedView = report({
       view: 'rejected',
       pageCount: 1,

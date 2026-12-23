@@ -687,7 +687,9 @@
                     </tr>
                     } @for (line of lines(); track $index) {
                     <tr>
-                      <td class="col-row" data-label="Row">{{ line.row ?? '' }}</td>
+                      <td class="col-row" data-label="Row">
+                        {{ line.row ?? '' }}
+                      </td>
                       <td class="col-device" data-label="Device">
                         @if (line.deviceId) {
                         <span class="device-cell">
@@ -720,7 +722,9 @@
                         {{ line.reason }}
                       </td>
                       } @case ('rejected') {
-                      <td class="col-change" data-label="Cell">{{ line.column }}</td>
+                      <td class="col-change" data-label="Cell">
+                        {{ line.column }}
+                      </td>
                       <td class="col-value" data-label="Submitted value">
                         <span class="cut" [title]="line.submittedValue ?? ''"
                           >{{ line.submittedValue }}</span
@@ -1042,7 +1046,9 @@
                     </tr>
                     } @for (line of lines(); track $index) {
                     <tr>
-                      <td class="col-row" data-label="Row">{{ line.row ?? '' }}</td>
+                      <td class="col-row" data-label="Row">
+                        {{ line.row ?? '' }}
+                      </td>
                       <td class="col-device" data-label="Device">
                         @if (line.deviceId) {
                         <span class="device-cell">

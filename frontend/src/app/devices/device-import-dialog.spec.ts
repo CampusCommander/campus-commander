@@ -1949,9 +1949,7 @@ describe('scope-changed at the execute (S2-F2)', () => {
       receipt: acceptedReceipt,
       answer: (path) =>
         path.endsWith('/execute')
-          ? Promise.resolve(
-              response({ reason: 'scope-changed' }, 409),
-            )
+          ? Promise.resolve(response({ reason: 'scope-changed' }, 409))
           : undefined,
     });
     store.openJob('IMP-001');

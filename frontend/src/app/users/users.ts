@@ -179,8 +179,7 @@ export class UsersPage implements OnInit, OnDestroy {
   /** Bulk Actions needs both the selection and the value write (B section 11). */
   protected readonly canSetAttributes = computed(
     () =>
-      this.coveredHere('users:write') &&
-      this.coveredHere('users:bulk-actions'),
+      this.coveredHere('users:write') && this.coveredHere('users:bulk-actions'),
   );
   protected readonly bulkOpen = signal(false);
   protected readonly bulkMenuOpen = signal(false);
@@ -593,11 +592,7 @@ export class UsersPage implements OnInit, OnDestroy {
     // Two or more changes, or one excluded change, open the Set attributes dialog at
     // Review (design K26, S2-F2). The dialog shows a conflict or excluded row, and the
     // grid's Save stays disabled afterwards (R1-C).
-    if (
-      preview.eligible > 0 ||
-      preview.conflicts > 0 ||
-      preview.excluded > 0
-    ) {
+    if (preview.eligible > 0 || preview.conflicts > 0 || preview.excluded > 0) {
       this.confirmations.retainEdits(preview.previewId, eligibleEdits);
       this.reviewOpen.set(true);
     } else {

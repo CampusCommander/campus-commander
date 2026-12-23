@@ -1321,7 +1321,9 @@ test.describe('S2-F2 import screens for a scoped person', () => {
     page,
   }) => {
     await openReview(page);
-    await dialog(page).getByRole('tab', { name: /Rejected/ }).click();
+    await dialog(page)
+      .getByRole('tab', { name: /Rejected/ })
+      .click();
     const row = dialog(page)
       .locator('.report-table tbody tr')
       .filter({ hasText: 'C0A1-0004' });
@@ -1464,7 +1466,9 @@ test.describe('S2-F2 import screens for a scoped person', () => {
     });
     await runExecute(page);
     await expect(dialog(page)).toContainText('Executed');
-    await expect(dialog(page).getByRole('button', { name: 'Done' })).toBeVisible();
+    await expect(
+      dialog(page).getByRole('button', { name: 'Done' }),
+    ).toBeVisible();
     await expect(
       dialog(page).getByRole('button', { name: 'Validate again' }),
     ).toHaveCount(0);
@@ -1483,12 +1487,17 @@ test.describe('S2-F2 import screens for a scoped person', () => {
       await openDevices(page, 'completed', theme);
       await page.goto('/devices?job=IMP-001');
       await expect(dialog(page)).toBeVisible();
-      await dialog(page).getByRole('tab', { name: /Rejected/ }).click();
+      await dialog(page)
+        .getByRole('tab', { name: /Rejected/ })
+        .click();
       await expect(
         dialog(page).locator('.report-table tbody .col-reason').first(),
       ).toContainText('The status "Gone" is not a Google status.');
       for (const width of [1440, 320] as const) {
-        await page.setViewportSize({ width, height: width === 320 ? 800 : 900 });
+        await page.setViewportSize({
+          width,
+          height: width === 320 ? 800 : 900,
+        });
         await page.evaluate(() => document.fonts.ready);
         expect(
           await page.evaluate(
@@ -1510,7 +1519,10 @@ test.describe('S2-F2 import screens for a scoped person', () => {
         'Your access changed after this check. Check the file again.',
       );
       for (const width of [1440, 320] as const) {
-        await page.setViewportSize({ width, height: width === 320 ? 800 : 900 });
+        await page.setViewportSize({
+          width,
+          height: width === 320 ? 800 : 900,
+        });
         await page.evaluate(() => document.fonts.ready);
         expect(
           await page.evaluate(
@@ -1519,7 +1531,10 @@ test.describe('S2-F2 import screens for a scoped person', () => {
               document.documentElement.clientWidth,
           ),
         ).toBe(true);
-        await s2f2Shot(page, `import-review-scope-changed-${theme}-${width}.png`);
+        await s2f2Shot(
+          page,
+          `import-review-scope-changed-${theme}-${width}.png`,
+        );
       }
       await page.setViewportSize({ width: 1440, height: 900 });
       await page.unroute('**/api/**');
