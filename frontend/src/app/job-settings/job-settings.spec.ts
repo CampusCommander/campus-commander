@@ -1183,6 +1183,26 @@ describe('Job settings Sync schedules tab', () => {
     expect(page.element.querySelector('app-schedule-edit-sheet')).toBeNull();
   });
 
+  it('ignores openEdit for a schedule with canManage false even when its row allows Edit', async () => {
+    const row = syncSchedule({ canManage: true });
+    const page = await mount({
+      grants: jobsManageGrants,
+      assetCoverage: jobsManageCoverage,
+      request: syncRequest({ device: row }),
+    });
+    await openSyncTab(page);
+    expect(
+      page.element.querySelectorAll('button[id^="edit-schedule-"]'),
+    ).toHaveLength(1);
+    (
+      page.fixture.componentInstance as unknown as {
+        openEdit: (value: typeof row) => void;
+      }
+    ).openEdit({ ...row, canManage: false });
+    await page.flush();
+    expect(page.element.querySelector('app-schedule-edit-sheet')).toBeNull();
+  });
+
   it('shows Edit on the row whose canManage is true for a jobs:read holder', async () => {
     const page = await mount({
       grants: jobsReadGrants,
