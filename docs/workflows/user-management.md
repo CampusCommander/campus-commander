@@ -1,6 +1,6 @@
 # Google users and custom attributes
 
-Status: slice S1 signed off on 2026-11-18, slice S2 signed off on 2026-11-24, and slice S3 signed off on 2026-11-28. The live read-only check stays open.
+Status: slice S1 signed off on 2026-11-18, slice S2 signed off on 2026-11-24, and slice S3 signed off on 2026-11-28. The live read-only check stays open. On 2026-12-23 the owner started the design and mockups of slice S4.
 On 2026-11-16 the owner answered questions U1 to U7 and approved the screens. The [design addendum](../superpowers/specs/2026-11-16-user-management-design.md) holds the card plan.
 
 On 2026-11-01 the owner started this workflow, development order step 6 (gap G19). Owner, in the main chat:
@@ -113,6 +113,67 @@ The screen approval accepted four named defaults:
 The other defaults are baseline section 7, document A section 15.4, and the engineering defaults of document B section 15.
 They are engineering choices. The owner can change each one.
 
+## Slice S4: account actions
+
+The eng-lead listed five account actions: Suspend, Reactivate, Move to OU, Sign out, and Require password change.
+He asked when to start the design and mockups. Option A was: "now, while the last OU access cards finish. It's design work only, so it won't hold them up."
+
+On 2026-12-23 the owner answered. Owner, in the main chat:
+
+> A, go ahead and start the design and mockups now. Though I would like to add password reset now. For now we will just add that as a single user action. Do not plan on a bulk action for that yet.
+
+The screens and the technical design are in progress. No S4 build starts before the owner approves the screens.
+
+What it decides:
+
+- Design and mockups of S4 start now, beside the last OU access cards.
+- Password reset joins S4. It replaces the exclusion "password handoff" for this one action.
+- Password reset acts on one user. No bulk entry, no import column, no schedule, and no plan for one.
+
+| Action                  | One user | Many users | Google call     |
+| ----------------------- | -------- | ---------- | --------------- |
+| Suspend                 | Yes      | Yes        | `users.patch`   |
+| Reactivate              | Yes      | Yes        | `users.patch`   |
+| Move to OU              | Yes      | Yes        | `users.patch`   |
+| Sign out                | Yes      | Yes        | `users.signOut` |
+| Require password change | Yes      | Yes        | `users.patch`   |
+| Reset password          | Yes      | **No**     | `users.patch`   |
+
+Require password change keeps the present password and asks for a new one at the next sign-in.
+Reset password replaces the password now. The screens must keep the two apart in plain words.
+
+### S4 engineering defaults
+
+Each item is an engineering default. The owner can change each one.
+
+D1. Reset password has its own permission, User Password Reset. User Write does not grant it. Only the all-actions roles hold it at first. It includes User Read and follows OU scope.
+D2. The new password is created automatically or typed. The automatic choice is on at first. Google accepts 8 to 100 characters.
+D3. "Ask for a new password at next sign-in" is on at first. The person can turn it off.
+D4. The password shows once with a Copy button and a warning. Closing the dialog removes it. A lost password needs a new reset.
+D5. No password is stored or recorded. No readable password reaches a table, job, workflow state, Redis, log, error report, Audit record, URL, or browser storage. The Audit record names the person, the user, the time, and the result.
+D6. When Google does not answer, the dialog says that the result is unknown and offers a new reset. It never claims success.
+D7. Reset password is refused for a Google super administrator and a delegated administrator. Suspend, Sign out, Move to OU, and Require password change warn for them. All six actions are refused for the account that Campus Commander uses to connect.
+D8. Bulk Suspend and bulk Sign out ask for the action word, as Powerwash does. The other actions use the confirm step without a typed word.
+D9. A user who already has the state is excluded with the reason: an active user in Reactivate, a suspended user in Suspend, a user already in the destination OU. Sign out and Require password change apply to every eligible user.
+D10. From the user details, an action opens one small confirm dialog without a review table. The result shows in the same dialog.
+D11. No undo. Reactivate reverses Suspend. A move back is a new move.
+D12. After a write, Campus Commander reads the user back. The grid and the details show the new state.
+
+### S4 exclusions
+
+User creation and deletion, archive and unarchive, bulk password reset, sending a password by email or text, printing passwords, licenses, aliases, group membership, admin roles, Classroom, and Users export and import (S5).
+
+### S4 completion steps
+
+Completion runs on admin-sdk-mock:
+
+1. Suspend several users with one exclusion, and see each result. Reactivate one of them from its details.
+2. Move users to another OU. A limited person cannot pick an OU outside their access.
+3. Sign out users, and require a password change.
+4. Reset the password of one user. See it once, copy it, and close. It is found nowhere afterwards: not in the job, the Audit record, the database, or the logs.
+5. A person without User Password Reset cannot reset, on the screen or through the API. A Google administrator is refused.
+6. The Audit page shows each action with the person, the user, and the result.
+
 ## Design
 
 | Figma node | Name                          | Use                                                                 |
@@ -127,8 +188,8 @@ Slices S4 and S5 need their own screens.
 
 ## Exclusions and later slices
 
-- Later slices: S4 account actions and S5 export and import. Each gets its own design addendum and screens (baseline section 6).
-- Excluded: user creation and deletion, password handoff, licenses, alias editing, group membership (G21), admin roles, Classroom, and platform access.
+- Later slices: S4 account actions, which now includes Reset password for one user, and S5 export and import. Each gets its own design addendum and screens (baseline section 6).
+- Excluded: user creation and deletion, bulk password reset, sending or printing a password, licenses, alias editing, group membership (G21), admin roles, Classroom, and platform access.
 
 ## Preconditions and live checks
 
