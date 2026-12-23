@@ -17,7 +17,7 @@ These results describe the current npm lockfile. They do not establish image or 
 | NgRx Signals                       | 22.0.0              | Application session and preference state                      |
 | openid-client                      | 6.8.8               | OIDC authorization code validation                            |
 | Redis client                       | 5.11.0              | Shared sessions and bounded diagnostic reservations           |
-| Axios                              | 1.21.0              | Published security fixes                                      |
+| Axios                              | 1.22.0              | Published security fixes                                      |
 | Multer override                    | 2.3.0               | Replace the vulnerable Nest transitive version                |
 | qs override                        | 6.16.0              | Replace the vulnerable Express transitive version             |
 | Nx and official Nx plugins         | 23.2.1              | Align plugins and remove the vulnerable image-size dependency |
@@ -56,4 +56,4 @@ npx nx run-many -t lint,test -p api,frontend,application-contracts,deployment,wo
 npx nx run api-e2e:auth-integration
 ```
 
-References: [Angular security advisory](https://github.com/advisories/GHSA-hh8m-fm6v-7cvg), [Multer 2.3.0](https://github.com/expressjs/multer/releases/tag/v2.3.0), [Axios 1.21.0](https://github.com/axios/axios/releases/tag/v1.21.0), and [Zod imports](https://zod.dev/error-customization).
+References: [Angular security advisory](https://github.com/advisories/GHSA-hh8m-fm6v-7cvg), [Multer 2.3.0](https://github.com/expressjs/multer/releases/tag/v2.3.0), [Axios 1.22.0](https://github.com/axios/axios/releases/tag/v1.22.0), and [Zod imports](https://zod.dev/error-customization).
