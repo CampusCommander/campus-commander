@@ -45,6 +45,7 @@ import { qualifyExportScope } from './export-scope.integration.mjs';
 import { qualifySessionContinuation } from './session-continuation.integration.mjs';
 import { qualifyJobExecutions } from './job-executions.integration.mjs';
 import { qualifyBatchScopeScreen } from './batch-scope-screen.integration.mjs';
+import { qualifyJobPaths } from './job-paths.integration.mjs';
 import { qualifyWriteScope } from './write-scope.integration.mjs';
 import { qualifyDeviceJobSteps } from './device-job-steps.integration.mjs';
 import { qualifyJobSyncById } from './job-sync-by-id.integration.mjs';
@@ -963,6 +964,17 @@ try {
   // OU access S2-B1: the per-item scope screen of the S2 and S3 design section 3.6.
   results.push(
     ...(await qualifyBatchScopeScreen({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+      password,
+    })),
+  );
+  // OU access S3-B2: the paths each job records and the rename rewrite (design sections 3.6,
+  // 3.8, and 3.14).
+  results.push(
+    ...(await qualifyJobPaths({
       runtime,
       migrator: migrators[0],
       connect,

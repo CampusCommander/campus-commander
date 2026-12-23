@@ -36,7 +36,7 @@ const syncTargets = z.object({
     .array(z.string().regex(/^[A-Za-z0-9_-]{1,128}$/))
     .min(1)
     .max(100_000),
-  paths: z.array(z.string()),
+  paths: z.array(z.string()).nullable(),
 });
 
 /**

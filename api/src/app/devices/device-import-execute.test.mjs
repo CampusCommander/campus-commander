@@ -656,7 +656,8 @@ test('G1 and G16: Execute builds the CHG jobConfig from the validation files in 
       'dev-j': { annotatedLocation: 'no-change-needed' },
     },
   });
-  assert.deepEqual(input.targetOrgUnitPaths, ['/OU/Shared', '/OU/G']);
+  // dev-h holds no recorded path, so the whole target path list is unknown (S3-B2).
+  assert.equal(input.targetOrgUnitPaths, null);
   assert.deepEqual(input.data, {
     devices: [
       {
@@ -1065,6 +1066,87 @@ test('S2-B6: a scoped Execute leaves a device that moved after validation unreco
       });
     }
   }
+});
+
+test('an import move records the source path and the destination once', async () => {
+  const { store, db, start, execute } = fixture();
+  db.state.readResult = importJob();
+  store.write(stepIndexPath(jobId, executionId, 'validateRows'), {
+    version: 1,
+    proposedLines: [2],
+  });
+  store.write(batchResultsPath(jobId, executionId, 'validateRows', 0), {
+    success: [
+      {
+        'dev-b': {
+          row: 2,
+          lines: [
+            {
+              changeType: 'field',
+              field: 'orgUnitPath',
+              mode: 'move',
+              currentValue: '/OU/Smith',
+              newValue: '/OU/Jones',
+            },
+          ],
+          warnings: [],
+          serialNumber: 'SN-dev-b',
+          orgUnitPath: '/OU/Smith',
+        },
+      },
+      {
+        'dev-c': {
+          row: 3,
+          lines: [
+            {
+              changeType: 'field',
+              field: 'orgUnitPath',
+              mode: 'move',
+              currentValue: '/OU/Smith',
+              newValue: '/OU/Jones',
+            },
+          ],
+          warnings: [],
+          serialNumber: 'SN-dev-c',
+          orgUnitPath: '/OU/Smith',
+        },
+      },
+    ],
+    failure: [],
+  });
+  const device = (id) => ({
+    device_id: id,
+    serial_number: `SN-${id}`,
+    org_unit_path: '/OU/Smith',
+    annotated_location: null,
+    asset_tag: null,
+    annotated_user: null,
+    notes: null,
+    status: 'ACTIVE',
+    status_observed_at: null,
+    last_entity_sync: observedAt,
+    removed_at: null,
+  });
+  db.state.devices.set('dev-b', device('dev-b'));
+  db.state.devices.set('dev-c', device('dev-c'));
+  db.state.executeResult = {
+    outcome: 'executed',
+    plan: storedPlan('executed'),
+  };
+  await execute.execute(
+    session,
+    connected,
+    'IMP-500',
+    request,
+    'correlation-1',
+  );
+  const input = start.state.creates[0].input;
+  assert.equal(input.type, 'deviceImportApply');
+  assert.deepEqual(input.targetOrgUnitPaths, ['/OU/Smith', '/OU/Jones']);
+  assert.deepEqual(input.data.recorded, {
+    'dev-b': { orgUnitPath: '/OU/Smith', serialNumber: 'SN-dev-b' },
+    'dev-c': { orgUnitPath: '/OU/Smith', serialNumber: 'SN-dev-c' },
+  });
 });
 
 test('a plan with a Deprovision needs the exact trimmed phrase before the lock', async () => {

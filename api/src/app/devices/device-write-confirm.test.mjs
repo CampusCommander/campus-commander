@@ -506,6 +506,91 @@ test('an update action creates the deviceUpdate job and launches it after the co
   );
 });
 
+test('an update move records the source path and the destination once', async () => {
+  const { previews } = await seededPreview(
+    [
+      updateTargetOf(
+        0,
+        'd1',
+        [fieldOf('orgUnitPath', '/Schools/Smith', '/Schools/Jones')],
+        { orgUnitPath: '/Schools/Smith' },
+      ),
+      updateTargetOf(
+        1,
+        'd2',
+        [fieldOf('orgUnitPath', '/Schools/Smith', '/Schools/Jones')],
+        { orgUnitPath: '/Schools/Smith' },
+      ),
+    ],
+    {
+      changes: [
+        { field: 'orgUnitPath', mode: 'move', value: '/Schools/Jones' },
+      ],
+    },
+  );
+  const database = databaseOf([
+    begin({ outcome: 'ready' }),
+    settings(100),
+    finish({ outcome: 'created', receipt: receiptOf() }),
+  ]);
+  const jobStart = jobStartOf();
+  await new DeviceWriteConfirm(database, jobStart, previews).confirm(
+    requestOf(),
+  );
+  const input = jobStart.calls.create[0].input;
+  assert.equal(input.type, 'deviceUpdate');
+  assert.deepEqual(input.targetOrgUnitPaths, [
+    '/Schools/Smith',
+    '/Schools/Jones',
+  ]);
+  assert.deepEqual(input.data.recorded, {
+    d1: { orgUnitPath: '/Schools/Smith', serialNumber: 'SN-d1' },
+    d2: { orgUnitPath: '/Schools/Smith', serialNumber: 'SN-d2' },
+  });
+});
+
+test('an update move without a text destination makes the whole path list null', async () => {
+  const { previews } = await seededPreview(
+    [updateTargetOf(0, 'd1', [fieldOf('orgUnitPath', '/Schools/Smith', null)])],
+    {
+      changes: [
+        { field: 'orgUnitPath', mode: 'move', value: '/Schools/Jones' },
+      ],
+    },
+  );
+  const database = databaseOf([
+    begin({ outcome: 'ready' }),
+    settings(100),
+    finish({ outcome: 'created', receipt: receiptOf({ updateCount: 1 }) }),
+  ]);
+  const jobStart = jobStartOf();
+  await new DeviceWriteConfirm(database, jobStart, previews).confirm(
+    requestOf(),
+  );
+  assert.equal(jobStart.calls.create[0].input.targetOrgUnitPaths, null);
+});
+
+test('a null recorded path beside a known path makes the whole path list null', async () => {
+  const { previews } = await seededPreview([
+    updateTargetOf(0, 'd1', [fieldOf('notes', null, 'New note')], {
+      orgUnitPath: null,
+    }),
+    updateTargetOf(1, 'd2', [fieldOf('notes', null, 'Other note')], {
+      orgUnitPath: '/Schools/A',
+    }),
+  ]);
+  const database = databaseOf([
+    begin({ outcome: 'ready' }),
+    settings(100),
+    finish({ outcome: 'created', receipt: receiptOf() }),
+  ]);
+  const jobStart = jobStartOf();
+  await new DeviceWriteConfirm(database, jobStart, previews).confirm(
+    requestOf(),
+  );
+  assert.equal(jobStart.calls.create[0].input.targetOrgUnitPaths, null);
+});
+
 test('R4: a jobConfig above the cap is refused before the job row and the finish', async () => {
   const { previews } = await seededPreview([
     updateTargetOf(0, 'd1', [fieldOf('notes', null, 'New note')]),
@@ -905,6 +990,7 @@ test('a status action creates the deviceStatus job with the frozen action', asyn
   const input = jobStart.calls.create[0].input;
   assert.equal(input.type, 'deviceStatus');
   assert.equal(input.action, 'deprovision');
+  assert.deepEqual(input.targetOrgUnitPaths, ['/Schools/A']);
   assert.deepEqual(input.options, {
     action: 'deprovision',
     deprovisionReason: RETIRING,
@@ -1044,6 +1130,7 @@ test('a command action creates the deviceCommand job with the frozen action', as
   const input = jobStart.calls.create[0].input;
   assert.equal(input.type, 'deviceCommand');
   assert.equal(input.action, 'powerwash');
+  assert.deepEqual(input.targetOrgUnitPaths, ['/Schools/A']);
   assert.deepEqual(input.options, { action: 'powerwash', roundSize: 100 });
   assert.deepEqual(input.data, {
     devices: [{ d1: {} }, { d2: {} }],

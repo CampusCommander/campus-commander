@@ -2499,19 +2499,22 @@ export async function qualifyJobSchedules({
         );
         for (const entry of entries) jobs.push(entry.jobId);
         const rows = await admin(
-          `SELECT j.type,s.system,s.end_date,to_char(s.run_time,'HH24:MI') AS run_time,
+          `SELECT j.type,j.target_org_unit_paths,s.system,s.end_date,
+            to_char(s.run_time,'HH24:MI') AS run_time,
             s.timezone,s.enabled,s.start_date
            FROM cc.job_schedules s JOIN cc.jobs j ON j.job_id=s.job_id
            WHERE s.system ORDER BY j.type`,
         );
         assert.equal(rows.length, 2);
         assert.equal(rows[0].type, 'deviceFullSync');
+        assert.equal(rows[0].target_org_unit_paths, null);
         assert.equal(rows[0].system, true);
         assert.equal(rows[0].end_date, null);
         assert.equal(rows[0].run_time, '02:00');
         assert.equal(rows[0].timezone, 'America/New_York');
         assert.equal(rows[0].enabled, true);
         assert.equal(rows[1].type, 'userFullSync');
+        assert.equal(rows[1].target_org_unit_paths, null);
         assert.equal(rows[1].system, true);
         assert.equal(rows[1].end_date, null);
         assert.equal(rows[1].run_time, '03:00');
@@ -3175,6 +3178,206 @@ export async function qualifyJobSchedules({
             'putScheduleFlow',
           ]);
           jobs.push(committedId);
+        } finally {
+          await rm(artifactDirectory, { recursive: true, force: true });
+        }
+      },
+    );
+
+    await check(
+      'S3B2 a scheduled device update move stores the source path and the destination once',
+      async () => {
+        const [
+          { DeviceWriteConfirm },
+          { DevicePreviewFiles },
+          { UserPreviewFiles },
+          { JobStart },
+          { JobSchedulesService },
+          { JobScheduleReads },
+          { previewFreezeSummary },
+        ] = await Promise.all([
+          load('api/src/app/devices/device-write-confirm.ts'),
+          load('api/src/app/devices/device-preview-files.ts'),
+          load('api/src/app/users/user-preview-files.ts'),
+          load('api/src/app/jobs/job-start.ts'),
+          load('api/src/app/jobs/job-schedules.ts'),
+          load('api/src/app/jobs/job-schedule-reads.ts'),
+          load('api/src/app/devices/device-updates.ts'),
+        ]);
+        const actor = await principal('scheduled-move', [
+          'devices:read',
+          'devices:write',
+          'devices:bulk-actions',
+          'jobs:read',
+        ]);
+        const artifactDirectory = await mkdtemp(
+          join(tmpdir(), 'cc-jobs-sched-move-'),
+        );
+        try {
+          const previews = new DevicePreviewFiles(
+            new UserPreviewFiles(artifactDirectory),
+          );
+          const previewId = randomUUID();
+          const digest = 'd'.repeat(64);
+          const generation = Number(
+            (
+              await adminRow(
+                'SELECT generation FROM cc.google_connection WHERE customer_id=$1',
+                [customerId],
+              )
+            ).generation,
+          );
+          const now = new Date();
+          const startDate = new Date(now.getTime() + 2 * 86_400_000)
+            .toISOString()
+            .slice(0, 10);
+          const target = {
+            ordinal: 0,
+            deviceId: 'scheduled-move-device',
+            serialNumber: 'SN-MOVE',
+            orgUnitPath: '/Schools/Smith',
+            observedAt: null,
+            disposition: 'eligible',
+            exclusionReason: null,
+            fields: [
+              {
+                field: 'orgUnitPath',
+                requestedValue: '/Schools/Jones',
+                observedValue: '/Schools/Smith',
+                baselineValue: '/Schools/Smith',
+                disposition: 'eligible',
+              },
+            ],
+          };
+          const changes = [
+            { field: 'orgUnitPath', mode: 'move', value: '/Schools/Jones' },
+          ];
+          const summary = previewFreezeSummary({
+            displayId: 'PV-000002',
+            createdBy: actor,
+            permissionVersion: 1,
+            customerId: customerId,
+            generation,
+            scopeRevision: 1,
+            action: 'annotated-location',
+            actionVersion: 3,
+            deprovisionReason: null,
+            changes,
+            fieldChanges: 1,
+            targets: [target],
+            outsideAccessCount: 0,
+            digest,
+            preparedAt: now.toISOString(),
+            expiresAt: new Date(now.getTime() + 3_600_000).toISOString(),
+            refreshJobId: null,
+          });
+          await previews.write(previewId, [target], summary);
+          const orchestration = {
+            async deployJobFlows() {
+              return undefined;
+            },
+            async putScheduleFlow() {
+              return undefined;
+            },
+            async deleteScheduleFlow() {
+              return undefined;
+            },
+            async scheduleFlowMatches() {
+              return true;
+            },
+            async startJobExecution() {
+              return `kestra-${randomUUID()}`;
+            },
+          };
+          const database = {
+            connection: {
+              query: (text, values) => runtime.query(text, values),
+            },
+            async transaction(run) {
+              await runtime.query('BEGIN');
+              try {
+                const result = await run(runtime);
+                await runtime.query('COMMIT');
+                return result;
+              } catch (error) {
+                await runtime.query('ROLLBACK');
+                throw error;
+              }
+            },
+          };
+          const jobStart = new JobStart({
+            database,
+            orchestration,
+            location: artifactDirectory,
+            installerBatchConcurrency: null,
+            workflows: new Map([['deviceUpdate', 'job_execution']]),
+          });
+          const schedules = new JobSchedulesService(
+            { deployment: { phase: 3 } },
+            database,
+            undefined,
+            orchestration,
+          );
+          const reads = new JobScheduleReads(database);
+          const confirmations = new DeviceWriteConfirm(
+            database,
+            jobStart,
+            previews,
+            { schedule: { schedules, jobStart }, reads },
+          );
+          const answer = await confirmations.confirm({
+            actorId: actor,
+            permissionVersion: 1,
+            customerId,
+            previewId,
+            manifestDigest: digest,
+            typedPhrase: null,
+            schedule: {
+              frequency: 'daily',
+              runTime: '09:00',
+              timeZone: 'America/New_York',
+              startDate,
+            },
+          });
+          assert.equal(answer.existing, false);
+          jobs.push(answer.receipt.jobId);
+          const job = await adminRow(
+            'SELECT type,action,target_count,target_org_unit_paths FROM cc.jobs WHERE job_id=$1',
+            [answer.receipt.jobId],
+          );
+          assert.equal(job.type, 'deviceUpdate');
+          assert.equal(job.action, 'annotated-location');
+          assert.equal(job.target_count, 1);
+          assert.deepEqual(job.target_org_unit_paths, [
+            '/Schools/Smith',
+            '/Schools/Jones',
+          ]);
+          const config = JSON.parse(
+            await readFile(
+              join(
+                artifactDirectory,
+                'jobs',
+                answer.receipt.jobId,
+                'jobConfig.json',
+              ),
+              'utf8',
+            ),
+          );
+          assert.deepEqual(config.data.recorded, {
+            'scheduled-move-device': {
+              orgUnitPath: '/Schools/Smith',
+              serialNumber: 'SN-MOVE',
+            },
+          });
+          assert.equal(
+            (
+              await adminRow(
+                'SELECT count(*)::int AS count FROM cc.job_schedules WHERE job_id=$1',
+                [answer.receipt.jobId],
+              )
+            ).count,
+            1,
+          );
         } finally {
           await rm(artifactDirectory, { recursive: true, force: true });
         }

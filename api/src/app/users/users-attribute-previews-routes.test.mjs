@@ -1506,6 +1506,7 @@ test('a confirm answers the UAT receipt and a repeated confirm answers it again'
   assert.equal(input.jobId, receipt.jobId);
   assert.equal(input.jobId, userCategoryJobId(previewId));
   assert.equal(input.targetCount, 1);
+  assert.deepEqual(input.targetOrgUnitPaths, ['/Schools/A']);
   assert.deepEqual(input.options, {
     source: 'selection',
     changes: selectionPreview.changes,
@@ -1589,6 +1590,59 @@ test('a value job omits the recorded entry of a user without an inventory row', 
     ],
     recorded: {},
   });
+  assert.equal(jobCreates[0].input.targetOrgUnitPaths, null);
+});
+
+test('a value job with a null recorded path beside a known path stores no path list', async () => {
+  await seedValuePreview({
+    targets: [
+      {
+        ordinal: 0,
+        userId: 'u1',
+        userName: 'Alex Rivera',
+        primaryEmail: 'u1@example.org',
+        observedAt: at,
+        disposition: 'eligible',
+        rows: [
+          {
+            schemaName: 'StudentInfo',
+            fieldName: 'Homeroom',
+            currentValue: 'B11',
+            newValue: 'B12',
+            disposition: 'eligible',
+          },
+        ],
+      },
+      {
+        ordinal: 1,
+        userId: 'u2',
+        userName: 'Bo Chen',
+        primaryEmail: 'u2@example.org',
+        observedAt: at,
+        disposition: 'eligible',
+        rows: [
+          {
+            schemaName: 'StudentInfo',
+            fieldName: 'Homeroom',
+            currentValue: 'B12',
+            newValue: 'B13',
+            disposition: 'eligible',
+          },
+        ],
+      },
+    ],
+  });
+  userInventoryRows.get('u2').org_unit_path = null;
+  const answer = await post(
+    `/api/users/attribute-previews/${previewId}/confirm`,
+    { manifestDigest: digest, acknowledged: true },
+  );
+  assert.equal(answer.status, 201, JSON.stringify(answer.body));
+  assert.deepEqual(jobCreates[0].input.data.recorded, {
+    u1: { name: 'Alex Rivera', orgUnitPath: '/Schools/A' },
+    u2: { name: 'Bo Chen', orgUnitPath: null },
+  });
+  assert.equal(jobCreates[0].input.targetOrgUnitPaths, null);
 });
 
 test('G11: two concurrent confirms create one job through the derived job ID', async () => {

@@ -1135,6 +1135,13 @@ export async function qualifyUserAttributePreviewRoutes({
           orgUnitPath: '/Schools/Smith',
           name: 'Smith Student',
         });
+        assert.deepEqual(
+          await one(
+            'SELECT target_org_unit_paths FROM cc.jobs WHERE job_id=$1',
+            [receipt.jobId],
+          ),
+          { target_org_unit_paths: ['/Schools/Smith'] },
+        );
 
         const steps = ['updateApiData', 'verifyApiData', 'updateEntityCache'];
         const started = await callRuntime(
@@ -1272,6 +1279,73 @@ export async function qualifyUserAttributePreviewRoutes({
         await callRuntime(
           'SELECT cc.finalize_job_execution($1,$2,$3,$4,$5,$6) AS result',
           [customer, scheduled.executionId, 'failed', 0, 1, 'request-failed'],
+        );
+      },
+    );
+
+    await check(
+      'S2B7 a value job with a null recorded path beside a known path stores a null target path list',
+      async () => {
+        const writerSession = await identityOf(writer, 'S2B7 Writer');
+        const secondId = 's2b7-prev-smith-two';
+        userIds.push(secondId);
+        await migrator.query(
+          `INSERT INTO cc.users(customer_id,user_id,primary_email,org_unit_path,full_name,suspended,archived,
+            two_step_enrolled,custom_schemas,last_entity_sync,removed_at)
+           VALUES($1,$2,$3,'/Schools/Smith','Smith Student Three',false,false,true,$4,clock_timestamp(),NULL)`,
+          [
+            customer,
+            secondId,
+            `${secondId}@example.org`,
+            JSON.stringify({ StudentInfo: { Homeroom: 'B31' } }),
+          ],
+        );
+        const tabId = randomUUID();
+        select(writer, tabId, {
+          additions: ['s2b7-prev-smith', secondId],
+        });
+        const answer = await request(
+          'POST',
+          '/attribute-previews',
+          selectionBody(tabId),
+          writerSession,
+        );
+        assert.equal(answer.status, 201, JSON.stringify(answer.body));
+        const preview = userAttributePreviewSchema.parse(answer.body);
+        assert.equal(preview.eligible, 2);
+        await migrator.query(
+          'DELETE FROM cc.users WHERE customer_id=$1 AND user_id=$2',
+          [customer, secondId],
+        );
+        const confirmed = await request(
+          'POST',
+          `/attribute-previews/${preview.previewId}/confirm`,
+          { manifestDigest: preview.manifestDigest, acknowledged: true },
+          writerSession,
+        );
+        assert.equal(confirmed.status, 201, JSON.stringify(confirmed.body));
+        const receipt = userAttributeJobReceiptSchema.parse(confirmed.body);
+        jobIds.push(receipt.jobId);
+        const config = JSON.parse(
+          await readFile(
+            join(artifactDirectory, 'jobs', receipt.jobId, 'jobConfig.json'),
+            'utf8',
+          ),
+        );
+        // No stored row at confirm time: recorded has no entry for the second target, so the
+        // whole path list is unknown while the first target still has a recorded path.
+        assert.deepEqual(config.data.recorded, {
+          's2b7-prev-smith': {
+            orgUnitPath: '/Schools/Smith',
+            name: 'Smith Student',
+          },
+        });
+        assert.deepEqual(
+          await one(
+            'SELECT target_org_unit_paths FROM cc.jobs WHERE job_id=$1',
+            [receipt.jobId],
+          ),
+          { target_org_unit_paths: null },
         );
       },
     );

@@ -180,17 +180,43 @@ before(async () => {
     connection: {
       query: async (text, values = []) => {
         statements.push({ text, values });
-        if (text.includes('cc.create_export_job'))
-          return { rows: [{ result: createResult }] };
-        if (
-          text.includes('FROM cc.devices') &&
-          text.includes('device_id=ANY($2::text[])')
-        )
+        if (text.includes('cc.create_export_job')) {
+          const recorded = Object.fromEntries(
+            (Array.isArray(createResult?.devices)
+              ? createResult.devices
+              : []
+            ).flatMap((id) => {
+              const row = deviceRows.get(id);
+              return row === undefined
+                ? []
+                : [
+                    [
+                      id,
+                      {
+                        orgUnitPath:
+                          typeof row['org_unit_path'] === 'string'
+                            ? row['org_unit_path']
+                            : null,
+                        serialNumber:
+                          typeof row['serial_number'] === 'string'
+                            ? row['serial_number']
+                            : null,
+                      },
+                    ],
+                  ];
+            }),
+          );
           return {
-            rows: (values[1] ?? [])
-              .map((id) => deviceRows.get(id))
-              .filter((row) => row !== undefined),
+            rows: [
+              {
+                result:
+                  createResult?.outcome === 'created'
+                    ? { ...createResult, recorded }
+                    : createResult,
+              },
+            ],
           };
+        }
         if (text.includes('cc.read_export_execution')) {
           const [, , requestedCustomer, displayId, number] = values;
           const job = jobs.get(displayId);
@@ -1372,9 +1398,39 @@ async function exportHarness(options = {}) {
     if (text.includes('cc.create_export_job')) {
       order.push('sql:createExport');
       if (options.createError) throw options.createError;
-      const result = options.createFor
+      const base = options.createFor
         ? options.createFor(selected.slice(), values[3])
         : create;
+      const result =
+        base?.outcome === 'created'
+          ? {
+              ...base,
+              recorded: Object.fromEntries(
+                (Array.isArray(base.devices) ? base.devices : []).flatMap(
+                  (deviceId) => {
+                    const row = inventoryRow(deviceId);
+                    return row === null || row === undefined
+                      ? []
+                      : [
+                          [
+                            deviceId,
+                            {
+                              orgUnitPath:
+                                typeof row['org_unit_path'] === 'string'
+                                  ? row['org_unit_path']
+                                  : null,
+                              serialNumber:
+                                typeof row['serial_number'] === 'string'
+                                  ? row['serial_number']
+                                  : null,
+                            },
+                          ],
+                        ];
+                  },
+                ),
+              ),
+            }
+          : base;
       if (options.rememberCreated && transaction)
         transaction.pendingCreated = {
           jobId: values[3],
@@ -1385,15 +1441,6 @@ async function exportHarness(options = {}) {
         };
       return { rows: [{ result }] };
     }
-    if (
-      text.includes('FROM cc.devices') &&
-      text.includes('device_id=ANY($2::text[])')
-    )
-      return {
-        rows: (values[1] ?? [])
-          .map(inventoryRow)
-          .filter((row) => row !== null && row !== undefined),
-      };
     if (text.includes('SET LOCAL idle_in_transaction_session_timeout = 0')) {
       order.push('sql:setLocal');
       return { rows: [{ result: null }] };

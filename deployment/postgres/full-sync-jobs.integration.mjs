@@ -539,7 +539,8 @@ export async function qualifyFullSyncJobs({
       const deviceJob = await start(owner, 'deviceFullSync');
       assert.match(deviceJob.answer.displayId, /^REF-[0-9]+$/);
       const row = await adminRow(
-        `SELECT type,kind,scope_kind,target_count,workflow,requested_by,config_path
+        `SELECT type,kind,scope_kind,target_count,workflow,requested_by,config_path,
+                target_org_unit_paths
            FROM cc.jobs WHERE job_id=$1`,
         [deviceJob.jobId],
       );
@@ -551,16 +552,19 @@ export async function qualifyFullSyncJobs({
         workflow: 'job_execution',
         requested_by: owner,
         config_path: `${deviceJob.jobId}/jobConfig.json`,
+        target_org_unit_paths: null,
       });
       const userJob = await start(owner, 'userFullSync');
       const userRow = await adminRow(
-        'SELECT type,scope_kind,target_count FROM cc.jobs WHERE job_id=$1',
+        `SELECT type,scope_kind,target_count,target_org_unit_paths
+           FROM cc.jobs WHERE job_id=$1`,
         [userJob.jobId],
       );
       assert.deepEqual(userRow, {
         type: 'userFullSync',
         scope_kind: 'all-devices',
         target_count: null,
+        target_org_unit_paths: null,
       });
     },
   );

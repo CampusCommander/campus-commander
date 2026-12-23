@@ -102,6 +102,7 @@ import { EntityPager } from '../entity-kit/entity-pager';
 import { EntityDomainRefresh } from '../entity-kit/entity-domain-refresh';
 import { EntityRefresh } from '../entity-kit/entity-refresh';
 import { JobStart } from '../jobs/job-start';
+import { jobTargetPaths } from '../jobs/job-target-paths';
 import { DirectorySync } from '../jobs/directory-sync';
 import { OrchestrationService } from '../orchestration/orchestration.service';
 import {
@@ -1365,7 +1366,7 @@ export class UsersService {
           data: { users, recorded },
           targetCount: summary.eligible,
           action: null,
-          targetOrgUnitPaths: null,
+          targetOrgUnitPaths: jobTargetPaths(userIds, recorded),
           correlationId,
         };
         const creation = await this.jobStart.create(client, startInput);
