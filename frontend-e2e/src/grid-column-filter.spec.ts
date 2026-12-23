@@ -23,12 +23,12 @@ const observedAt = at(1);
 const shots = process.env['GRID_FILTER_SHOTS'] ?? 'dist/grid-column-filter';
 
 const grants = [
-  { action: 'devices:read', scope: { kind: 'district', customerId } },
-  { action: 'devices:write', scope: { kind: 'district', customerId } },
-  { action: 'devices:bulk-actions', scope: { kind: 'district', customerId } },
-  { action: 'users:read', scope: { kind: 'district', customerId } },
-  { action: 'users:write', scope: { kind: 'district', customerId } },
-  { action: 'users:bulk-actions', scope: { kind: 'district', customerId } },
+  { action: 'devices:read', scope: { kind: 'platform' } },
+  { action: 'devices:write', scope: { kind: 'platform' } },
+  { action: 'devices:bulk-actions', scope: { kind: 'platform' } },
+  { action: 'users:read', scope: { kind: 'platform' } },
+  { action: 'users:write', scope: { kind: 'platform' } },
+  { action: 'users:bulk-actions', scope: { kind: 'platform' } },
 ];
 
 /** Six devices. The contact dates give the Between and Before-or-empty answers a count. */

@@ -201,7 +201,7 @@ async function setup(
       id: options.viewerId ?? dana.id,
       displayName: 'Dana Whitfield',
       grants: options.grants ?? [
-        { action: 'jobs:read', scope: { kind: 'district' } },
+        { action: 'jobs:read', scope: { kind: 'platform' } },
       ],
       assetCoverage: options.assetCoverage ?? [
         { action: 'jobs:read', coverage: 'all' as const },

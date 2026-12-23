@@ -31,17 +31,17 @@ type Grant = {
 
 /** The Platform Admin persona of the stored frames 01 to 08. */
 const grants: Grant[] = [
-  { action: 'devices:read', scope: { kind: 'district', customerId } },
-  { action: 'devices:write', scope: { kind: 'district', customerId } },
-  { action: 'devices:commands', scope: { kind: 'district', customerId } },
-  { action: 'devices:status', scope: { kind: 'district', customerId } },
-  { action: 'devices:export', scope: { kind: 'district', customerId } },
+  { action: 'devices:read', scope: { kind: 'platform' } },
+  { action: 'devices:write', scope: { kind: 'platform' } },
+  { action: 'devices:commands', scope: { kind: 'platform' } },
+  { action: 'devices:status', scope: { kind: 'platform' } },
+  { action: 'devices:export', scope: { kind: 'platform' } },
   {
     action: 'devices:bulk-actions',
-    scope: { kind: 'district', customerId },
+    scope: { kind: 'platform' },
   },
-  { action: 'users:read', scope: { kind: 'district', customerId } },
-  { action: 'jobs:read', scope: { kind: 'district', customerId } },
+  { action: 'users:read', scope: { kind: 'platform' } },
+  { action: 'jobs:read', scope: { kind: 'platform' } },
   { action: 'job-settings:read', scope: { kind: 'platform' } },
   { action: 'connection:diagnose', scope: { kind: 'district', customerId } },
   { action: 'connection:read', scope: { kind: 'platform' } },
@@ -51,12 +51,12 @@ const grants: Grant[] = [
 ];
 /** The device-only person of frame 09: Device Read and Job Read, without User Read. */
 const devicesOnlyGrants: Grant[] = [
-  { action: 'devices:read', scope: { kind: 'district', customerId } },
-  { action: 'jobs:read', scope: { kind: 'district', customerId } },
+  { action: 'devices:read', scope: { kind: 'platform' } },
+  { action: 'jobs:read', scope: { kind: 'platform' } },
 ];
 /** The user-only person of frame 06: User Read without Device Read or Job Read. */
 const usersOnlyGrants: Grant[] = [
-  { action: 'users:read', scope: { kind: 'district', customerId } },
+  { action: 'users:read', scope: { kind: 'platform' } },
 ];
 
 const sync = (overrides: Record<string, unknown> = {}) => ({
@@ -1828,7 +1828,7 @@ test('sends a person with neither Device Read nor User Read to the account page'
   page,
 }, testInfo) => {
   await signIn(page, {
-    grants: [{ action: 'jobs:read', scope: { kind: 'district', customerId } }],
+    grants: [{ action: 'jobs:read', scope: { kind: 'platform' } }],
   });
   await page.goto('/fleet-status');
   await expect(page).toHaveURL(/\/account/);

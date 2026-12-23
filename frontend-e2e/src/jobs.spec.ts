@@ -284,7 +284,7 @@ async function signIn(
             permissions: [],
             grants: grants.map((action) => ({
               action,
-              scope: { kind: 'district', customerId },
+              scope: { kind: 'platform' },
             })),
             assetCoverage: grants
               .filter((action) =>

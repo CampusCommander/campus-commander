@@ -186,6 +186,7 @@ export async function loadMigrations() {
       '083-job-target-paths',
       '084-job-visibility',
       '085-job-visible-drop',
+      '086-asset-scope-kinds',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),

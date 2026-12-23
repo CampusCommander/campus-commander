@@ -5,8 +5,8 @@ import { pathToFileURL } from 'node:url';
 
 /**
  * B6: the write check opens the active credential of one generation.
- * A caller holds devices:write at the platform scope or the district scope of the
- * customer. The envelope leaves the function still encrypted.
+ * A caller holds devices:write at platform scope. The envelope leaves the function still
+ * encrypted.
  */
 export async function qualifyDeviceWriteAccess({
   runtime,
@@ -80,10 +80,7 @@ export async function qualifyDeviceWriteAccess({
     principals.push(id);
     return id;
   };
-  const district = (action) => [
-    action,
-    { kind: 'district', customerId: customer },
-  ];
+  const platformGrant = (action) => [action, { kind: 'platform' }];
   const read = (actor, version = 1) =>
     result('SELECT cc.device_write_credential($1,$2,$3,$4) AS result', [
       actor,
@@ -173,11 +170,12 @@ export async function qualifyDeviceWriteAccess({
        VALUES($1,'s2b5scope','/S2B5Scope',NULL,'S2B5 Scope')`,
       [customer],
     );
-    const writer = await createPrincipal('writer', [district('devices:write')]);
     const platform = await createPrincipal('platform', [
       ['devices:write', { kind: 'platform' }],
     ]);
-    const reader = await createPrincipal('reader', [district('devices:read')]);
+    const reader = await createPrincipal('reader', [
+      platformGrant('devices:read'),
+    ]);
     const stored = (
       await migrator.query(
         'SELECT envelope FROM cc.google_credentials WHERE id=$1',
@@ -185,35 +183,26 @@ export async function qualifyDeviceWriteAccess({
       )
     ).rows[0].envelope;
 
-    const claim = await read(writer);
+    const claim = await read(platform);
     assert.deepEqual(claim, {
       customerId: customer,
       generation,
       credentialId: connection.credential_id,
       envelope: stored,
     });
-    results.push(
-      'a district writer receives the active credential of the generation: pass',
-    );
-
-    assert.deepEqual(
-      await read(platform),
-      claim,
-      'A platform writer receives the same credential.',
-    );
     results.push('a platform writer receives the active credential: pass');
 
     await rejects(read(reader), '42501');
     results.push('devices:read alone does not open the credential: pass');
 
-    await rejects(read(writer, 2), '42501');
+    await rejects(read(platform, 2), '42501');
     results.push(
       'a stale permission version does not open the credential: pass',
     );
 
     await rejects(
       result('SELECT cc.device_write_credential($1,$2,$3,$4)', [
-        writer,
+        platform,
         1,
         customer,
         generation + 1,
@@ -254,7 +243,7 @@ export async function qualifyDeviceWriteAccess({
     );
 
     await check(
-      'B6 cc.device_writer resolves district and platform writers and rejects readers',
+      'B6 cc.device_writer resolves a platform writer and rejects a reader',
       async () => {
         const present = await adminRow(
           `SELECT to_regprocedure('cc.device_writer(uuid,integer)') IS NOT NULL AS present`,
@@ -264,16 +253,6 @@ export async function qualifyDeviceWriteAccess({
           true,
           'The cc.device_writer function exists.',
         );
-        const districtWriter = await settle(writerRow(writer));
-        assert.equal(
-          districtWriter.error,
-          undefined,
-          `cc.device_writer answers a district writer: ${districtWriter.error}`,
-        );
-        assert.deepEqual(districtWriter.value, {
-          customer_id: customer,
-          generation,
-        });
         const platformWriter = await settle(writerRow(platform));
         assert.equal(
           platformWriter.error,
@@ -284,18 +263,18 @@ export async function qualifyDeviceWriteAccess({
           customer_id: customer,
           generation,
         });
-        const districtReader = await settle(writerRow(reader));
+        const readerResult = await settle(writerRow(reader));
         assert.equal(
-          districtReader.value,
+          readerResult.value,
           undefined,
-          `cc.device_writer answers a devices:read caller: ${JSON.stringify(districtReader.value)}`,
+          `cc.device_writer answers a devices:read caller: ${JSON.stringify(readerResult.value)}`,
         );
         assert.equal(
-          districtReader.error?.code,
+          readerResult.error?.code,
           '42501',
           'A devices:read caller rejects 42501.',
         );
-        const staleWriter = await settle(writerRow(writer, 2));
+        const staleWriter = await settle(writerRow(platform, 2));
         assert.equal(
           staleWriter.error?.code,
           '42501',
@@ -309,7 +288,7 @@ export async function qualifyDeviceWriteAccess({
       async () => {
         for (const action of ['devices:wipe', 'devices:deprovision']) {
           const solo = await createPrincipal(action.replace(':', '-'), [
-            district(action),
+            platformGrant(action),
           ]);
           const opened = await settle(read(solo));
           assert.equal(
@@ -378,26 +357,23 @@ export async function qualifyDeviceWriteAccess({
             read: async () => projection,
             check: async () => projection,
           });
-        for (const [label, principal] of [
-          ['district', writer],
-          ['platform', platform],
-        ]) {
+        {
           const session = {
-            identity: { id: principal, permissionVersion: 1 },
+            identity: { id: platform, permissionVersion: 1 },
           };
           const access = routeFor();
           const readAnswer = await settle(access.read(session, correlation));
           assert.equal(
             readAnswer.error,
             undefined,
-            `GET passes for a ${label} devices:write writer: ${readAnswer.error}`,
+            `GET passes for a platform devices:write writer: ${readAnswer.error}`,
           );
           assert.deepEqual(readAnswer.value, projection);
           const checkAnswer = await settle(access.check(session, correlation));
           assert.equal(
             checkAnswer.error,
             undefined,
-            `POST passes for a ${label} devices:write writer: ${checkAnswer.error}`,
+            `POST passes for a platform devices:write writer: ${checkAnswer.error}`,
           );
           assert.deepEqual(checkAnswer.value, projection);
         }
@@ -426,7 +402,7 @@ export async function qualifyDeviceWriteAccess({
         await migrator.query('UPDATE cc.google_connection SET active=false');
         try {
           const disconnected = await rejects(
-            read(writer),
+            read(platform),
             'P0001',
             'connection-disconnected',
           );
@@ -444,7 +420,11 @@ export async function qualifyDeviceWriteAccess({
              VALUES(true,$1,$2,$3,$4)`,
             [randomUUID(), customer, connection.credential_id, generation],
           );
-          await rejects(read(writer), 'P0001', 'restore-revalidation-required');
+          await rejects(
+            read(platform),
+            'P0001',
+            'restore-revalidation-required',
+          );
         } finally {
           await migrator.query('DELETE FROM cc.google_restore_gate');
           if (prior)
@@ -468,7 +448,7 @@ export async function qualifyDeviceWriteAccess({
       'B6 a revoked principal answers 42501 before a moved generation answers 409',
       async () => {
         const revoked = await createPrincipal('precedence', [
-          district('devices:write'),
+          platformGrant('devices:write'),
         ]);
         await migrator.query(
           "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='devices:write'",
@@ -600,7 +580,7 @@ export async function qualifyDeviceWriteAccess({
           'The credential read stays VOLATILE.',
         );
         const revoked = await createPrincipal('revoked', [
-          district('devices:write'),
+          platformGrant('devices:write'),
         ]);
         const holder = await connect('cc-migrator', 'cc-app');
         const waiter = await connect('cc-app', 'cc-app');
@@ -698,7 +678,7 @@ export async function qualifyDeviceWriteAccess({
       'B6 a re-grant during the global lock wait returns the envelope',
       async () => {
         const regranted = await createPrincipal('regranted', [
-          district('devices:write'),
+          platformGrant('devices:write'),
         ]);
         const holder = await connect('cc-migrator', 'cc-app');
         const waiter = await connect('cc-app', 'cc-app');
@@ -724,10 +704,7 @@ export async function qualifyDeviceWriteAccess({
           );
           await holder.query(
             "INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,'devices:write',$2)",
-            [
-              regranted,
-              JSON.stringify({ kind: 'district', customerId: customer }),
-            ],
+            [regranted, JSON.stringify({ kind: 'platform' })],
           );
           await holder.query('COMMIT');
           const answer = await pending;

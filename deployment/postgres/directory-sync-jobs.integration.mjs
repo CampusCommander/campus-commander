@@ -633,10 +633,7 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
       assert.equal(none.length, 0, 'a refused start writes no job row');
       // One existing single-action type keeps its merged admission and refusal.
       const reader = await principal('device-reader');
-      await grant(reader, 'devices:read', {
-        kind: 'district',
-        customerId: customer,
-      });
+      await grant(reader, 'devices:read', { kind: 'platform' });
       const sync = await start(reader, 'deviceSync');
       assert.equal(sync.answer.displayId.startsWith('REF-'), true);
       await rejectDetail(
@@ -812,10 +809,7 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
       );
       // Another type: the apply must refuse before the publish writes any unit.
       const reader = await principal('fence-reader');
-      await grant(reader, 'devices:read', {
-        kind: 'district',
-        customerId: customer,
-      });
+      await grant(reader, 'devices:read', { kind: 'platform' });
       const otherType = await start(reader, 'deviceSync');
       await rejectCode(
         apply(otherType.jobId, tree, await readAt(1000)),
@@ -1440,10 +1434,7 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
         '22023',
       );
       const deviceReader = await principal('schema-fence-device');
-      await grant(deviceReader, 'devices:read', {
-        kind: 'district',
-        customerId: customer,
-      });
+      await grant(deviceReader, 'devices:read', { kind: 'platform' });
       const deviceJob = await start(deviceReader, 'deviceSync');
       await rejectCode(
         applySchema(deviceJob.jobId, [listing], await dbTime()),

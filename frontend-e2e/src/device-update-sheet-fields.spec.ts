@@ -21,9 +21,9 @@ const evidenceDir =
   process.env['EVIDENCE_DIR'] ?? path.join(process.cwd(), 'dist/e2e-evidence');
 
 const grants = [
-  { action: 'devices:read', scope: { kind: 'district', customerId } },
-  { action: 'devices:write', scope: { kind: 'district', customerId } },
-  { action: 'devices:bulk-actions', scope: { kind: 'district', customerId } },
+  { action: 'devices:read', scope: { kind: 'platform' } },
+  { action: 'devices:write', scope: { kind: 'platform' } },
+  { action: 'devices:bulk-actions', scope: { kind: 'platform' } },
 ];
 
 const serials = [

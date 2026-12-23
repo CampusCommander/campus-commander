@@ -22,11 +22,7 @@ export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
     for (const id of [reader, otherReader])
       await migrator.query(
         'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
-        [
-          id,
-          'devices:read',
-          JSON.stringify({ kind: 'district', customerId: customer }),
-        ],
+        [id, 'devices:read', JSON.stringify({ kind: 'platform' })],
       );
     const result = (sql, values) =>
       runtime.query(sql, values).then((r) => r.rows[0].result);

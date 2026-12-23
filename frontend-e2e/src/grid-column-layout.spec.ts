@@ -34,15 +34,15 @@ const at = (hoursAgo: number) =>
 const observedAt = at(1);
 
 const grants = [
-  { action: 'devices:read', scope: { kind: 'district', customerId } },
-  { action: 'devices:write', scope: { kind: 'district', customerId } },
-  { action: 'devices:commands', scope: { kind: 'district', customerId } },
-  { action: 'devices:status', scope: { kind: 'district', customerId } },
-  { action: 'devices:export', scope: { kind: 'district', customerId } },
-  { action: 'devices:bulk-actions', scope: { kind: 'district', customerId } },
-  { action: 'users:read', scope: { kind: 'district', customerId } },
-  { action: 'users:write', scope: { kind: 'district', customerId } },
-  { action: 'users:bulk-actions', scope: { kind: 'district', customerId } },
+  { action: 'devices:read', scope: { kind: 'platform' } },
+  { action: 'devices:write', scope: { kind: 'platform' } },
+  { action: 'devices:commands', scope: { kind: 'platform' } },
+  { action: 'devices:status', scope: { kind: 'platform' } },
+  { action: 'devices:export', scope: { kind: 'platform' } },
+  { action: 'devices:bulk-actions', scope: { kind: 'platform' } },
+  { action: 'users:read', scope: { kind: 'platform' } },
+  { action: 'users:write', scope: { kind: 'platform' } },
+  { action: 'users:bulk-actions', scope: { kind: 'platform' } },
 ];
 
 const deviceRows = ['C0A1-0001', 'C0A1-0002', 'C0A1-0003'].map(

@@ -50,7 +50,7 @@ A command without a result after the watch window settles Unknown with reason `n
 All scopes use the `https://www.googleapis.com/auth/` prefix.
 A command call targets one device [1]. A status change takes 1 to 50 device IDs and answers per device [3].
 
-| Action                    | Bulk Actions entry | Permissions at district scope                                 |
+| Action                    | Bulk Actions entry | Permissions from an access assignment or from Platform Admin  |
 | ------------------------- | ------------------ | ------------------------------------------------------------- |
 | Wipe user data, Powerwash | Send command       | `devices:read`, `devices:bulk-actions`, `devices:wipe`        |
 | Deprovision               | Change status      | `devices:read`, `devices:bulk-actions`, `devices:deprovision` |

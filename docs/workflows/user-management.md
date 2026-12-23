@@ -1,6 +1,6 @@
 # Google users and custom attributes
 
-Status: slice S1 signed off on 2026-11-18, slice S2 signed off on 2026-11-24, and slice S3 signed off on 2026-11-28. The live read-only check stays open. On 2026-12-23 the owner started the design and mockups of slice S4.
+Status: slice S1 signed off on 2026-11-18, slice S2 signed off on 2026-11-24, and slice S3 signed off on 2026-11-28. The live read-only check stays open. On 2026-12-23 the owner started the design and mockups of slice S4. The S4 screens are approved, and the S4 build started.
 On 2026-11-16 the owner answered questions U1 to U7 and approved the screens. The [design addendum](../superpowers/specs/2026-11-16-user-management-design.md) holds the card plan.
 
 On 2026-11-01 the owner started this workflow, development order step 6 (gap G19). Owner, in the main chat:
@@ -77,7 +77,7 @@ On 2026-11-16 the owner answered "All recommended". Each question takes option 1
 | U3  | Which slice builds first?                                                                              | S1 Browse users, then S2 Manage categories, then S3 Set attribute values.                                                                                           |
 | U4  | Who can see category definitions (the recorded open item)?                                             | Every person with User Read sees the Custom attributes tab read only. User Schema Manage adds create, edit, and delete.                                             |
 | U5  | Can Bulk "Set attributes" write one value to an identifier attribute such as Student ID on many users? | Yes. Bulk offers every attribute, and the review lists every user. Identifier values go in one user at a time or through the later import.                          |
-| U6  | Does S1 ship User Read at district scope before OrgUnit collections exist?                             | Yes. S1 checks User Read for the whole domain, as Device Read does today (`docs/workflows/device-browsing.md:61`). The query takes an OrgUnit scope from the start. |
+| U6  | Does S1 ship User Read for the whole domain before OrgUnit collections exist?                          | Yes. S1 checks User Read for the whole domain, as Device Read does today (`docs/workflows/device-browsing.md:61`). The query takes an OrgUnit scope from the start. |
 | U7  | When an attribute or a category goes away, does Campus Commander clear the values on users first?      | No. Campus Commander sends only the category change. Check L3 proves what Google does with the values before the build.                                             |
 
 U4 answers the definition read of the open item at `docs/workflows/platform-access.md:701` for the Custom attributes tab.
@@ -122,7 +122,22 @@ On 2026-12-23 the owner answered. Owner, in the main chat:
 
 > A, go ahead and start the design and mockups now. Though I would like to add password reset now. For now we will just add that as a single user action. Do not plan on a bulk action for that yet.
 
-The screens and the technical design are in progress. No S4 build starts before the owner approves the screens.
+On 2026-12-23 the owner approved the S4 screens, states 01 to 20. Owner, in the main chat: "I accept all recommendations". The [notes](../ui/designs/2026-12-23-user-account-actions-notes.md) hold the states and the build rulings. The [technical design](../superpowers/specs/2026-12-23-user-account-actions-design.md) holds the contracts and the card plan.
+
+### Owner answers, 2026-12-23
+
+On 2026-12-23 the eng-lead asked the owner five questions about S4, each with a recommendation. The owner accepted each recommendation.
+
+1. Question: "Do you approve the screens?" Answer: yes, states 01 to 20.
+2. Question: "What does a person without the password reset permission see?" Answer: A, no Reset password entry.
+3. Question: "Can the eng-lead publish an update to the mock Google service?" Answer: yes. It adds sign-out, the Google admin roles, and the extra alias addresses.
+4. S4-Q1: "Who can reset the password of a person who signs in to Campus Commander?" Answer: A, only a full platform administrator.
+5. S4-Q2: "Does Campus Commander check Google for admin roles right before each password reset?" Answer: A, yes. The reset stops when the check fails.
+
+Two items stay open, each with its own later yes:
+
+- The new scopes in the live Google delegation.
+- Each live write.
 
 What it decides:
 
@@ -146,13 +161,13 @@ Reset password replaces the password now. The screens must keep the two apart in
 
 Each item is an engineering default. The owner can change each one.
 
-D1. Reset password has its own permission, User Password Reset. User Write does not grant it. Only the all-actions roles hold it at first. It includes User Read and follows OU scope.
+D1. Reset password has its own permission, User Password Reset. User Write does not grant it. Only the all-actions roles hold it at first. It includes User Read and follows OU scope. A person without User Password Reset sees no Reset password entry (answer 2, state 17).
 D2. The new password is created automatically or typed. The automatic choice is on at first. Google accepts 8 to 100 characters.
 D3. "Ask for a new password at next sign-in" is on at first. The person can turn it off.
 D4. The password shows once with a Copy button and a warning. Closing the dialog removes it. A lost password needs a new reset.
 D5. No password is stored or recorded. No readable password reaches a table, job, workflow state, Redis, log, error report, Audit record, URL, or browser storage. The Audit record names the person, the user, the time, and the result.
 D6. When Google does not answer, the dialog says that the result is unknown and offers a new reset. It never claims success.
-D7. Reset password is refused for a Google super administrator and a delegated administrator. Suspend, Sign out, Move to OU, and Require password change warn for them. All six actions are refused for the account that Campus Commander uses to connect.
+D7. Reset password is refused for a Google super administrator and a delegated administrator. Suspend, Sign out, Move to OU, and Require password change warn for them. All six actions are refused for the account that Campus Commander uses to connect. Only a full platform administrator can reset the password of a person who signs in to Campus Commander (S4-Q1, answer 4). Campus Commander checks Google for admin roles right before each password reset, and the reset stops when the check fails (S4-Q2, answer 5).
 D8. Bulk Suspend and bulk Sign out ask for the action word, as Powerwash does. The other actions use the confirm step without a typed word.
 D9. A user who already has the state is excluded with the reason: an active user in Reactivate, a suspended user in Suspend, a user already in the destination OU. Sign out and Require password change apply to every eligible user.
 D10. From the user details, an action opens one small confirm dialog without a review table. The result shows in the same dialog.
@@ -184,7 +199,7 @@ Completion runs on admin-sdk-mock:
 
 Each Figma frame name carries the state number of its stored PNG.
 States 13 to 15 close the design gap of default 3, the number range inputs. The owner approved them on 2026-11-18.
-Slices S4 and S5 need their own screens.
+Slice S5 needs its own screens.
 
 ## Exclusions and later slices
 

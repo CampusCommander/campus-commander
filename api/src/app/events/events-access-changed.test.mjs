@@ -83,12 +83,7 @@ const session = (
     permissions: ['identity:read'],
     permissionVersion,
     grants: everyJob
-      ? [
-          {
-            action: 'jobs:read',
-            scope: { kind: 'district', customerId: CUSTOMER },
-          },
-        ]
+      ? [{ action: 'jobs:read', scope: { kind: 'platform' } }]
       : [],
     assetCoverage: [
       ...(deviceCoverage === null
@@ -119,15 +114,9 @@ const auditReader = (permissionVersion, scopeRevision) => {
   return reader;
 };
 
-/** A scoped Jobs reader: jobs:read at district scope with scoped coverage. */
+/** A scoped Jobs reader: jobs:read scoped coverage, with no direct grant. */
 const scopedJobsReader = (permissionVersion, scopeRevision) => {
   const reader = session(permissionVersion, scopeRevision, false, null);
-  reader.identity.grants = [
-    {
-      action: 'jobs:read',
-      scope: { kind: 'district', customerId: CUSTOMER },
-    },
-  ];
   reader.identity.assetCoverage = [{ action: 'jobs:read', coverage: 'scoped' }];
   return reader;
 };
@@ -222,14 +211,10 @@ const users = {
 const jobs = {
   async customer(seen) {
     calls.customer += 1;
-    // cc.job_reader admits jobs:read, jobs:manage, or devices:read alone (039-ou-scoped-access).
-    const covered =
-      seen.identity.grants.some((grant) =>
-        ['jobs:read', 'jobs:manage'].includes(grant.action),
-      ) ||
-      seen.identity.assetCoverage.some(
-        (entry) => entry.action === 'devices:read',
-      );
+    // cc.job_reader admits coverage of jobs:read, jobs:manage, or devices:read alone.
+    const covered = seen.identity.assetCoverage.some((entry) =>
+      ['jobs:read', 'jobs:manage', 'devices:read'].includes(entry.action),
+    );
     if (!covered) throw new ForbiddenException({ reason: 'forbidden' });
     return CUSTOMER;
   },

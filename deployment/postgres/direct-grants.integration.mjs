@@ -308,7 +308,7 @@ export async function qualifyDirectGrants({
     }
 
     await check(
-      'P1 the review refuses an asset action at platform or district scope, alone or beside customer:read',
+      'P1 the review refuses an asset action at platform scope, alone or beside customer:read',
       async () => {
         // Preconditions: actor P1 is a full platform administrator; target P1 holds no grant.
         const actor = await platformAdmin('p1-actor');
@@ -328,12 +328,6 @@ export async function qualifyDirectGrants({
           [
             { action: 'customer:read', scope: platform },
             { action: 'jobs:manage', scope: platform },
-          ],
-          [
-            {
-              action: 'devices:read',
-              scope: { kind: 'district', customerId: customer },
-            },
           ],
         ];
         for (const grants of proposals) {
@@ -416,12 +410,6 @@ export async function qualifyDirectGrants({
             { action: 'customer:read', scope: platform },
             { action: 'jobs:manage', scope: platform },
           ],
-          [
-            {
-              action: 'devices:read',
-              scope: { kind: 'district', customerId: customer },
-            },
-          ],
         ];
         for (const grants of proposals) {
           const before = await versionOf(target);
@@ -482,15 +470,14 @@ export async function qualifyDirectGrants({
     );
 
     await check(
-      'P5 a target with fixture district asset grants takes a proposal without asset actions',
+      'P5 a target with fixture platform asset grants takes a proposal without asset actions',
       async () => {
         // Preconditions: actor P5 is a full platform administrator; target P5 holds fixture
-        // devices:read and devices:write grants at the stored connection district.
+        // devices:read and devices:write grants at platform scope.
         const actor = await platformAdmin('p5-actor');
         const target = await principal('p5-target');
-        const district = { kind: 'district', customerId: customer };
-        await grant(target, 'devices:read', district);
-        await grant(target, 'devices:write', district);
+        await grant(target, 'devices:read', platform);
+        await grant(target, 'devices:write', platform);
         const first = await change(actor, 1, target, 1, true, [
           { action: 'customer:read', scope: platform },
         ]);

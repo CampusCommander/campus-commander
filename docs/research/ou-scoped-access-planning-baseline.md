@@ -193,7 +193,7 @@ S2 and S3 depend on the fan-out pipeline (`fo` sections 3, 6.1, 10). Q6 sets the
 9. An import row outside the write scope is rejected with the reason "Outside your access".
 10. A collection entry whose OrgUnit no longer exists stays. It shows "This OrgUnit no longer exists in Google" and grants nothing.
 11. A collection needs at least one OrgUnit. Collection and role names are unique, case-insensitive.
-12. A collection with `/` and Include descendants covers the whole domain. No separate district choice exists for asset roles.
+12. A collection with `/` and Include descendants covers the whole domain. No separate district choice exists for asset roles. Platform Admin holds each asset action at platform scope; a district grant exists for no asset action.
 13. Asset Super Admin needs no collection. Its assignment shows "All assets".
 14. Non-asset actions keep their platform and district kinds: connection, customer settings, platform users, and diagnostics. Only Platform Admin holds them (`pa:626`).
 15. The role editor marks User Schema Manage "Applies to the whole domain" (B5).

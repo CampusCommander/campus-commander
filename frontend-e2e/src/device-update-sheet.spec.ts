@@ -12,9 +12,9 @@ const jobId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
 const evidenceDir = path.join(process.cwd(), 'dist/e2e-evidence');
 
 const grants = [
-  { action: 'devices:read', scope: { kind: 'district', customerId } },
-  { action: 'devices:write', scope: { kind: 'district', customerId } },
-  { action: 'devices:bulk-actions', scope: { kind: 'district', customerId } },
+  { action: 'devices:read', scope: { kind: 'platform' } },
+  { action: 'devices:write', scope: { kind: 'platform' } },
+  { action: 'devices:bulk-actions', scope: { kind: 'platform' } },
 ];
 
 const rows = Array.from({ length: 6 }, (_, index) => ({

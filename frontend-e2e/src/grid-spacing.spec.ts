@@ -6,6 +6,7 @@ import {
   type Route,
 } from '@playwright/test';
 import {
+  ASSET_ACTIONS,
   devicePageSchema,
   userPageSchema,
 } from '@campus/application-contracts';
@@ -144,10 +145,11 @@ function sessionBody(grants: string[]) {
       displayName: 'District operator',
       permissionVersion: 1,
       permissions: [],
-      grants: grants.map((action) => ({
-        action,
-        scope: { kind: 'district', customerId },
-      })),
+      grants: grants.map((action) =>
+        (ASSET_ACTIONS as readonly string[]).includes(action)
+          ? { action, scope: { kind: 'platform' as const } }
+          : { action, scope: { kind: 'district' as const, customerId } },
+      ),
       assetCoverage: grants
         .filter((action) =>
           [

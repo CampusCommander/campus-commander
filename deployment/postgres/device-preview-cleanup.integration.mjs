@@ -122,11 +122,7 @@ export async function qualifyDevicePreviewCleanup({
     sql.query(
       `INSERT INTO cc.application_grants(principal_id,action,scope)
        VALUES($1,$2,$3::jsonb)`,
-      [
-        principal,
-        action,
-        JSON.stringify({ kind: 'district', customerId: customer }),
-      ],
+      [principal, action, JSON.stringify({ kind: 'platform' })],
     );
 
   await check(

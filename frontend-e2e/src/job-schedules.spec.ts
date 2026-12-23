@@ -285,7 +285,7 @@ interface Grant {
 const grants = (actions: string[]): Grant[] =>
   actions.map((action) => ({
     action,
-    scope: { kind: 'district', customerId },
+    scope: { kind: 'platform' },
   }));
 
 interface MockOptions {
@@ -1096,7 +1096,7 @@ test.describe('Jobs Schedules', () => {
       viewer: priya,
       canManage: true,
       grants: [
-        { action: 'jobs:read', scope: { kind: 'district', customerId } },
+        { action: 'jobs:read', scope: { kind: 'platform' } },
         {
           action: 'platform-users:manage',
           scope: { kind: 'platform' },
@@ -1474,22 +1474,10 @@ const lee = {
   displayName: 'Lee Okafor',
 };
 const platformAdminGrants: Grant[] = [
-  {
-    action: 'devices:read',
-    scope: { kind: 'district', customerId: approvedCustomerId },
-  },
-  {
-    action: 'users:read',
-    scope: { kind: 'district', customerId: approvedCustomerId },
-  },
-  {
-    action: 'jobs:read',
-    scope: { kind: 'district', customerId: approvedCustomerId },
-  },
-  {
-    action: 'jobs:manage',
-    scope: { kind: 'district', customerId: approvedCustomerId },
-  },
+  { action: 'devices:read', scope: { kind: 'platform' } },
+  { action: 'users:read', scope: { kind: 'platform' } },
+  { action: 'jobs:read', scope: { kind: 'platform' } },
+  { action: 'jobs:manage', scope: { kind: 'platform' } },
   { action: 'connection:read', scope: { kind: 'platform' } },
   { action: 'customer:read', scope: { kind: 'platform' } },
   {
@@ -1504,10 +1492,7 @@ const platformAdminGrants: Grant[] = [
   { action: 'platform-users:manage', scope: { kind: 'platform' } },
 ];
 const devicesReaderGrants: Grant[] = [
-  {
-    action: 'devices:read',
-    scope: { kind: 'district', customerId: approvedCustomerId },
-  },
+  { action: 'devices:read', scope: { kind: 'platform' } },
 ];
 
 const approvedSchedule = (overrides: Record<string, unknown> = {}) => ({

@@ -98,10 +98,7 @@ export async function qualifyDeviceWriteSwitch({ runtime, migrator }) {
     );
     return { id, version: row.permission_version };
   };
-  const district = (action) => [
-    action,
-    { kind: 'district', customerId: customer },
-  ];
+  const platformGrant = (action) => [action, { kind: 'platform' }];
 
   /** One job header. */
   const makeJobHeader = async ({
@@ -152,7 +149,9 @@ export async function qualifyDeviceWriteSwitch({ runtime, migrator }) {
     await check(
       'the write slot covers the user kinds only, so two running device jobs run together',
       async () => {
-        const actor = await makePrincipal({ grants: [district('jobs:read')] });
+        const actor = await makePrincipal({
+          grants: [platformGrant('jobs:read')],
+        });
         const first = await makeJobHeader({
           requestedBy: actor.id,
           batchCount: 2,
@@ -182,7 +181,9 @@ export async function qualifyDeviceWriteSwitch({ runtime, migrator }) {
     await check(
       'the receipt counts the target count of a device job',
       async () => {
-        const actor = await makePrincipal({ grants: [district('jobs:read')] });
+        const actor = await makePrincipal({
+          grants: [platformGrant('jobs:read')],
+        });
         const job = await makeJobHeader({
           requestedBy: actor.id,
           targetCount: 7,

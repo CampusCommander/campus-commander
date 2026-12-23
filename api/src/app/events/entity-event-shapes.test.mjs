@@ -76,7 +76,7 @@ const session = {
     permissionVersion: 1,
     grants: ['jobs:read', 'devices:read', 'users:read'].map((action) => ({
       action,
-      scope: { kind: 'district', customerId: CUSTOMER },
+      scope: { kind: 'platform' },
     })),
     // Each asset grant of the fixture holds the equal coverage entry (S1 design EC2).
     assetCoverage: [

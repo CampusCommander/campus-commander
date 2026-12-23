@@ -125,12 +125,7 @@ const sessionFor = (id: string) => ({
     displayName: 'District Admin',
     permissionVersion: 1,
     permissions: [],
-    grants: [
-      {
-        action: 'jobs:read',
-        scope: { kind: 'district', customerId: 'C0123456' },
-      },
-    ],
+    grants: [{ action: 'jobs:read', scope: { kind: 'platform' } }],
     preferences: { theme: 'light', navigationCollapsed: false },
   },
   csrfToken: 'a'.repeat(64),

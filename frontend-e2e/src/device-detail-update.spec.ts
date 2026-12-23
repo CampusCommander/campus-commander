@@ -34,9 +34,9 @@ const jobId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
 const jobDisplayId = 'UPD-008';
 
 const fullGrants = [
-  { action: 'devices:read', scope: { kind: 'district', customerId } },
-  { action: 'devices:write', scope: { kind: 'district', customerId } },
-  { action: 'devices:bulk-actions', scope: { kind: 'district', customerId } },
+  { action: 'devices:read', scope: { kind: 'platform' } },
+  { action: 'devices:write', scope: { kind: 'platform' } },
+  { action: 'devices:bulk-actions', scope: { kind: 'platform' } },
 ];
 
 const evidenceDir =
