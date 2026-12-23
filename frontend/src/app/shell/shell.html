@@ -185,23 +185,21 @@
     }
   </nav>
   <header>
-    <span class="header-title"
-      >{{ router.url.startsWith('/devices') ? 'Devices' :
-      router.url.startsWith('/fleet-status') ? 'Fleet Status' :
-      router.url.startsWith('/users') ? 'Users' : router.url.startsWith('/jobs')
-      ? 'Jobs' : router.url.startsWith('/schools') ? 'Schools' :
-      router.url.startsWith('/customer-settings') ? 'Customer settings' :
-      router.url.startsWith('/job-settings') ? 'Job settings' :
-      router.url.startsWith('/google-connection') ? 'Google customer connection'
-      : router.url.startsWith('/platform-users') ? 'Platform access' :
-      router.url.startsWith('/invitations') ? 'Platform invitations' :
-      router.url.startsWith('/access/roles') ? 'Roles' :
-      router.url.startsWith('/access/collections') ? 'OrgUnit collections' :
-      router.url.startsWith('/access/assignments') ? 'Access assignments' :
-      router.url.startsWith('/audit-records') ? 'Audit records' :
-      router.url.startsWith('/diagnostics') ? 'Diagnostics' : 'Your account'
-      }}</span
-    >
+    @let pageTitle = router.url.startsWith('/devices') ? 'Devices' :
+    router.url.startsWith('/fleet-status') ? 'Fleet Status' :
+    router.url.startsWith('/users') ? 'Users' : router.url.startsWith('/jobs') ?
+    'Jobs' : router.url.startsWith('/schools') ? 'Schools' :
+    router.url.startsWith('/customer-settings') ? 'Customer settings' :
+    router.url.startsWith('/job-settings') ? 'Job settings' :
+    router.url.startsWith('/google-connection') ? 'Google customer connection' :
+    router.url.startsWith('/platform-users') ? 'Platform access' :
+    router.url.startsWith('/invitations') ? 'Platform invitations' :
+    router.url.startsWith('/access/roles') ? 'Roles' :
+    router.url.startsWith('/access/collections') ? 'OrgUnit collections' :
+    router.url.startsWith('/access/assignments') ? 'Access assignments' :
+    router.url.startsWith('/audit-records') ? 'Audit records' :
+    router.url.startsWith('/diagnostics') ? 'Diagnostics' : 'Your account';
+    <span class="header-title" [title]="pageTitle">{{ pageTitle }}</span>
     <div class="header-actions">
       @if (jobsActivityReadable()) {
       <app-job-activity />
@@ -229,11 +227,16 @@
       </mat-menu>
       <button
         mat-button
+        class="account-button"
         [matMenuTriggerFor]="account"
-        aria-label="Open user menu"
+        [attr.aria-label]="
+          auth.session()?.identity?.displayName ?? 'Open user menu'
+        "
       >
         <mat-icon fontSet="material-symbols-outlined">account_circle</mat-icon
-        ><span>{{ auth.session()?.identity?.displayName }}</span>
+        ><span class="account-label"
+          >{{ auth.session()?.identity?.displayName }}</span
+        >
       </button>
       <mat-menu #account="matMenu"
         ><button mat-menu-item (click)="auth.logout()">

@@ -82,27 +82,42 @@ p {
   max-width: none;
   white-space: nowrap;
 }
-/* The Devices toolbar menus are overlay content. Open each menu 4 px from its button. */
-.devices-toolbar-menu {
+/* The toolbar menus of Devices and Users are overlay content. Open each menu 4 px from
+   its button (GRID-01). */
+.toolbar-menu {
   margin-block-start: var(--cc-space-xs);
 }
-.devices-toolbar-menu.mat-menu-above {
+.toolbar-menu.mat-menu-above {
   margin-block-start: 0;
   margin-block-end: var(--cc-space-xs);
 }
 /* A Material 3 menu item with supporting text shows the label over the reason. */
-.devices-toolbar-menu .mat-mdc-menu-item:has(.refresh-menu-support) {
+.toolbar-menu .mat-mdc-menu-item:has(.refresh-menu-support) {
   min-height: 64px;
   padding-block: var(--cc-space-sm);
 }
-.devices-toolbar-menu .refresh-menu-label,
-.devices-toolbar-menu .refresh-menu-support {
+.toolbar-menu .refresh-menu-label,
+.toolbar-menu .refresh-menu-support {
   display: block;
 }
-.devices-toolbar-menu .refresh-menu-support {
+.toolbar-menu .refresh-menu-support {
   color: var(--cc-text-secondary);
   font-size: 12px;
   line-height: 16px;
+}
+/* A disabled entry keeps its reason at the full secondary color. The label alone is
+   dimmed; Material dims the whole entry to 0.38 (UI-09). */
+.toolbar-menu .mat-mdc-menu-item[disabled] {
+  opacity: 1;
+}
+.toolbar-menu .mat-mdc-menu-item[disabled] .mat-mdc-menu-item-text {
+  opacity: 1;
+}
+.toolbar-menu .mat-mdc-menu-item[disabled] .refresh-menu-label,
+.toolbar-menu
+  .mat-mdc-menu-item[disabled]
+  .mat-mdc-menu-item-text:not(:has(.refresh-menu-label)) {
+  opacity: 0.38;
 }
 .error {
   color: var(--cc-status-error-text);
