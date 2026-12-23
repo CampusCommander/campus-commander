@@ -183,7 +183,7 @@ export function projectCategoryPlan(
 export interface UserCategoryPlanPort {
   /** The cached set under the schema-manage gate. Null means no connection. */
   base(session: SessionResponse): Promise<UserCategoryPlanBase | null>;
-  /** Require `users:schema-manage` at the connected customer's district scope. */
+  /** Require coverage of `users:schema-manage` at the connected customer. */
   authorize(
     session: SessionResponse,
     customerId: string,

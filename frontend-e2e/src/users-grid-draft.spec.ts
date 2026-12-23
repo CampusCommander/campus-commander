@@ -370,6 +370,7 @@ function previewOf(edits: EditBody[], id = previewId) {
     eligible: state.conflict ? edits.length - 1 : edits.length,
     unchanged: 0,
     conflicts: state.conflict ? 1 : 0,
+    excluded: 0,
     oldestObservedAt: observedAt,
     stale: false,
     preparedAt: observedAt,

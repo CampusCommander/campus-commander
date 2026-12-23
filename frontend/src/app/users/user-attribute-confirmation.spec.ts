@@ -32,6 +32,7 @@ function preview(id = previewId): UserAttributePreview {
     eligible: 2,
     unchanged: 0,
     conflicts: 0,
+    excluded: 0,
     oldestObservedAt: '2026-11-16T12:00:00.000Z',
     stale: false,
     preparedAt: '2026-11-16T12:00:00.000Z',

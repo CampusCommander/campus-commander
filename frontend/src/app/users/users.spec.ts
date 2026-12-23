@@ -683,6 +683,7 @@ function previewAnswer(extra: Record<string, unknown> = {}) {
     eligible: 1,
     unchanged: 0,
     conflicts: 0,
+    excluded: 0,
     oldestObservedAt: '2026-11-16T12:00:00.000Z',
     stale: false,
     preparedAt: '2026-11-16T12:00:00.000Z',
@@ -855,6 +856,7 @@ describe('the in-grid attribute draft (design K26)', () => {
             eligible: 0,
             unchanged: 0,
             conflicts: 1,
+            excluded: 0,
           }),
         ),
       [`/api/users/attribute-previews/${previewId}/targets`]: () =>

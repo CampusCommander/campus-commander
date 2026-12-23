@@ -1096,12 +1096,14 @@ export type UserAttributePreviewSource = z.infer<
   typeof userAttributePreviewSourceSchema
 >;
 
-/** The three dispositions of one preview row (B section 8.4). C equals R gives Unchanged, C
- * differs from B gives Conflict, and every other row is Eligible. */
+/** The four dispositions of one preview row (B section 8.4). C equals R gives Unchanged, C
+ * differs from B gives Conflict, and every other row is Eligible. `excluded` has one cause,
+ * `outside-write-scope`, so the target row gains no reason field. */
 export const userAttributeDispositionSchema = z.enum([
   'eligible',
   'unchanged',
   'conflict',
+  'excluded',
 ]);
 export type UserAttributeDisposition = z.infer<
   typeof userAttributeDispositionSchema
@@ -1121,6 +1123,7 @@ export const userAttributePreviewSchema = z
     eligible: count,
     unchanged: count,
     conflicts: count,
+    excluded: count,
     oldestObservedAt: timestamp.nullable(),
     stale: z.boolean(),
     preparedAt: timestamp,
@@ -1130,7 +1133,10 @@ export const userAttributePreviewSchema = z
   .refine(
     (preview) =>
       preview.selected ===
-      preview.eligible + preview.unchanged + preview.conflicts,
+      preview.eligible +
+        preview.unchanged +
+        preview.conflicts +
+        preview.excluded,
     { message: 'The selected count sums its dispositions.' },
   )
   .refine(

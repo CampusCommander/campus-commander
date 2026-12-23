@@ -704,7 +704,9 @@ try {
   );
   results.push(
     ...(await qualifyUserAttributePreviewRoutes({
+      runtime,
       migrator: migrators[0],
+      issuer,
     })),
   );
   results.push(

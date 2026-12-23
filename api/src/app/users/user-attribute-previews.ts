@@ -82,6 +82,8 @@ export interface UserAttributePreviewUser {
   userName?: string | null;
   customSchemas: UserCustomSchemas;
   observedAt: string | null;
+  /** The write test of this user's path failed, so each row stays out of the value job. */
+  outsideWriteScope?: boolean;
 }
 
 /** One frozen row of one preview, in the Google form that the value worker sends (B section 8.2). */
@@ -127,6 +129,8 @@ export interface UserAttributePreviewStore {
   changes: UserAttributeChange[];
   digest: string;
   targets: PreviewTargetDraft[];
+  /** The explicit IDs that the scoped read did not return (the M2 count). */
+  outsideCount: number;
   fields: PreviewField[];
   etags: { schemaName: string; etag: string }[];
   expiresMinutes: number;
@@ -136,6 +140,7 @@ export interface UserAttributePreviewStore {
 export interface UserAttributeSelectionRead {
   customerId: string;
   generation: number;
+  outsideCount: number;
   users: UserAttributePreviewUser[];
 }
 
@@ -143,7 +148,7 @@ export interface UserAttributeSelectionRead {
 export interface UserAttributePreviewPort {
   /** The cached set under the write gate. Null means no connection. */
   base(session: SessionResponse): Promise<UserAttributePreviewBase | null>;
-  /** Require `users:write` and, for a selection, `users:bulk-actions` at the district. */
+  /** Require coverage of `users:write` and, for a selection, `users:bulk-actions`. */
   authorize(
     session: SessionResponse,
     customerId: string,
@@ -167,25 +172,37 @@ export interface UserAttributePreviewPort {
   usersByIds(
     session: SessionResponse,
     userIds: readonly string[],
-  ): Promise<
-    { userId: string; primaryEmail: string; userName?: string | null }[]
-  >;
+  ): Promise<{
+    wholeDomain: boolean;
+    users: { userId: string; primaryEmail: string; userName?: string | null }[];
+  }>;
   /**
-   * The stored custom schemas of the named users under the write gate. Null means that the cache
-   * holds no row for the user (C10). This is the edit-preview seam of owner question 1 (Ruling 6).
+   * The stored custom schemas of the named users under the write gate and the read scope. A
+   * scoped read leaves out the users that it does not return, and each returned user carries the
+   * write test of its row. This is the edit-preview seam of owner question 1 (Ruling 6).
    */
   editValues(
     session: SessionResponse,
     userIds: readonly string[],
     customFieldMask: readonly string[],
-  ): Promise<Map<string, UserCustomSchemas | null>>;
+  ): Promise<{
+    wholeDomain: boolean;
+    values: Map<
+      string,
+      { customSchemas: UserCustomSchemas; outsideWriteScope: boolean }
+    >;
+  }>;
   /** Store the preview under the write gate. */
   create(
     session: SessionResponse,
     store: UserAttributePreviewStore,
   ): Promise<unknown>;
-  /** The summary, to its creator only. */
-  read(session: SessionResponse, previewId: string): Promise<unknown>;
+  /** The summary, to its creator only. The compare answers `scope-changed` (SC20). */
+  read(
+    session: SessionResponse,
+    previewId: string,
+    compareScope: boolean,
+  ): Promise<unknown>;
   /** One page of the frozen rows, to its creator only. */
   targets(
     session: SessionResponse,
@@ -694,9 +711,23 @@ function previewRow(
   entered: readonly Canonical[],
   raw: unknown,
   baseline?: readonly Canonical[],
+  excluded = false,
 ): PreviewRowDraft {
   const current = currentEntries(raw, field);
   const currentCanonical = current.map((entry) => entry.canonical);
+  if (excluded) {
+    // An excluded row keeps the current value and a null new value. No mode applies to it, so
+    // the list limit of the user never refuses the preview.
+    return {
+      schemaName,
+      fieldName,
+      currentValue: googleCurrent(current, field),
+      newValue: null,
+      current: wireValue(googleForm(currentCanonical, field)),
+      requested: null,
+      disposition: 'excluded',
+    };
+  }
   const final = finalValue(mode, entered, current, field);
   // Add and Replace build a new list, so the final list must fit Google's list rule (B section 8.2).
   if (field.multiValued && (mode === 'add' || mode === 'replace'))
@@ -723,6 +754,8 @@ function previewRow(
 function targetDisposition(
   rows: readonly PreviewRowDraft[],
 ): UserAttributeDisposition {
+  // `excluded` wins over conflict, eligible, and unchanged, because no mode applies to the user.
+  if (rows.some((row) => row.disposition === 'excluded')) return 'excluded';
   if (rows.some((row) => row.disposition === 'conflict')) return 'conflict';
   if (rows.some((row) => row.disposition === 'eligible')) return 'eligible';
   return 'unchanged';
@@ -771,6 +804,8 @@ export function selectionPreviewTargets(
         change.mode,
         values,
         raw,
+        undefined,
+        user.outsideWriteScope === true,
       );
     });
     const disposition = targetDisposition(rows);
@@ -855,6 +890,7 @@ export function editPreviewTargets(
             values,
             raw,
             baseline,
+            user.outsideWriteScope === true,
           );
         });
       return {
@@ -909,7 +945,8 @@ function previewFunctionError(result: Record<string, unknown>): never {
     outcome === 'category-changed' ||
     outcome === 'connection-changed' ||
     outcome === 'preview-conflict' ||
-    outcome === 'permission-changed'
+    outcome === 'permission-changed' ||
+    outcome === 'scope-changed'
   )
     throw new ConflictException({ reason: outcome });
   return storeFailure();
@@ -1011,7 +1048,9 @@ export class UserAttributePreviews {
         reason: 'selection-too-large',
         limit: USER_ATTRIBUTE_PREVIEW_USERS_LIMIT,
       });
-    if (read.users.length === 0)
+    // A selection by filter adds nothing. `nothing-selected` answers only when the rows and the
+    // M2 count are both zero.
+    if (read.users.length === 0 && read.outsideCount === 0)
       throw new UnprocessableEntityException({ reason: 'nothing-selected' });
     const changes = checkedChanges(request.changes, base);
     const targets = selectionPreviewTargets(read.users, request.changes, base);
@@ -1024,6 +1063,7 @@ export class UserAttributePreviews {
       changes,
       digest,
       targets,
+      outsideCount: read.outsideCount,
       fields: previewFields(base, request.changes),
       etags: previewEtags(
         base,
@@ -1046,9 +1086,9 @@ export class UserAttributePreviews {
       fieldOf(base, schemaName, fieldName);
     }
     const userIds = [...new Set(request.edits.map((edit) => edit.userId))];
-    const known = await this.port.usersByIds(session, userIds);
+    const knownRead = await this.port.usersByIds(session, userIds);
     const knownById = new Map(
-      known.map(
+      knownRead.users.map(
         (user) =>
           [
             user.userId,
@@ -1056,12 +1096,16 @@ export class UserAttributePreviews {
           ] as const,
       ),
     );
-    const missing = userIds.filter((userId) => !knownById.has(userId));
-    if (missing.length)
-      throw new UnprocessableEntityException({
-        reason: 'user-not-found',
-        userIds: missing,
-      });
+    // A whole-domain person keeps 422 `user-not-found`. A scoped person counts every explicit ID
+    // that the read does not return, so missing IDs answer no name, email, or path.
+    if (knownRead.wholeDomain) {
+      const missing = userIds.filter((userId) => !knownById.has(userId));
+      if (missing.length)
+        throw new UnprocessableEntityException({
+          reason: 'user-not-found',
+          userIds: missing,
+        });
+    }
     const observedAt = new Date().toISOString();
     const mask = [
       ...new Set(
@@ -1070,21 +1114,29 @@ export class UserAttributePreviews {
     ];
     // The edit preview compares against the stored values of `cc.users` (design 7.3, Ruling 6).
     // One port member is the seam of owner question 1.
-    const values = await this.port.editValues(session, userIds, mask);
-    const absent = userIds.filter(
-      (userId) => !values.has(userId) || values.get(userId) === null,
+    const valuesRead = await this.port.editValues(session, userIds, mask);
+    const wholeDomain = knownRead.wholeDomain || valuesRead.wholeDomain;
+    if (wholeDomain) {
+      const absent = userIds.filter((userId) => !valuesRead.values.has(userId));
+      if (absent.length)
+        throw new UnprocessableEntityException({
+          reason: 'user-not-found',
+          userIds: absent,
+        });
+    }
+    const retained = userIds.filter(
+      (userId) => knownById.has(userId) && valuesRead.values.has(userId),
     );
-    if (absent.length)
-      throw new UnprocessableEntityException({
-        reason: 'user-not-found',
-        userIds: absent,
-      });
+    // A user that the second edit read loses joins the M2 count, like a deleted, unknown, or
+    // outside user.
+    const outsideCount = wholeDomain ? 0 : userIds.length - retained.length;
     const users = new Map<string, UserAttributePreviewUser>(
-      userIds.map((userId) => {
+      retained.map((userId) => {
         const stored = knownById.get(userId) as {
           primaryEmail: string;
           userName?: string | null;
         };
+        const entry = valuesRead.values.get(userId)!;
         return [
           userId,
           {
@@ -1093,13 +1145,15 @@ export class UserAttributePreviews {
             ...(stored.userName !== undefined
               ? { userName: stored.userName }
               : {}),
-            customSchemas: values.get(userId) ?? {},
+            customSchemas: entry.customSchemas,
             observedAt,
+            outsideWriteScope: entry.outsideWriteScope,
           },
         ];
       }),
     );
-    const targets = editPreviewTargets(users, request.edits, base);
+    const edits = request.edits.filter((edit) => users.has(edit.userId));
+    const targets = editPreviewTargets(users, edits, base);
     const digest = previewDigest('edit-list', [], targets);
     return {
       customerId: base.customerId,
@@ -1109,6 +1163,7 @@ export class UserAttributePreviews {
       changes: [],
       digest,
       targets,
+      outsideCount,
       fields: previewFields(
         base,
         request.edits.map((edit) => editAttribute(edit.attribute)),
@@ -1146,7 +1201,7 @@ export class UserAttributePreviews {
     previewId: string,
     correlationId: string,
   ): Promise<UserAttributePreview> {
-    const result = resultOf(await this.port.read(session, previewId));
+    const result = resultOf(await this.port.read(session, previewId, true));
     if (result['outcome'] !== 'preview') previewFunctionError(result);
     await this.port.authorize(
       session,
@@ -1196,8 +1251,9 @@ export class UserAttributePreviews {
     correlationId: string,
   ): Promise<{ receipt: UserAttributeJobReceipt; existing: boolean }> {
     // The preview read answers the connected customer before the person check, so a missing or
-    // expired preview never reaches the job function.
-    const read = resultOf(await this.port.read(session, previewId));
+    // expired preview never reaches the job function. This call skips the scope compare, because
+    // the SQL function owns the confirm answer.
+    const read = resultOf(await this.port.read(session, previewId, false));
     if (read['outcome'] !== 'preview') previewFunctionError(read);
     const preview = summaryOf(read['preview']);
     await this.port.authorize(

@@ -1190,6 +1190,108 @@ export async function qualifyReadScopeSwitch({
     );
 
     await check(
+      'S2B7 a scoped schema manager reads whole-domain category holder counts in the list and plan base, while the same person without it and the value preview base stay scoped',
+      async () => {
+        const managerRole = await createRole(
+          admin,
+          'S1B7 scoped schema manager',
+          ['users:read', 'users:write', 'users:schema-manage'],
+          correlation(),
+        );
+        const readerRole = await createRole(
+          admin,
+          'S1B7 scoped value reader',
+          ['users:read', 'users:write'],
+          correlation(),
+        );
+        const manager = await principal('scoped-schema-manager');
+        await createAssignment(
+          admin,
+          manager,
+          managerRole,
+          smithCollection,
+          correlation(),
+        );
+        const reader = await principal('scoped-value-reader');
+        await createAssignment(
+          admin,
+          reader,
+          readerRole,
+          smithCollection,
+          correlation(),
+        );
+        const global = await answer(
+          migrator,
+          'SELECT cc.user_attribute_categories_projection($1) AS result',
+          [customer],
+        );
+        const holdersOf = (categories) =>
+          Object.fromEntries(
+            categories.map((category) => [
+              category.schemaName,
+              [category.holders, category.fields[0].holders],
+            ]),
+          );
+        assert.deepEqual(holdersOf(global.categories), {
+          GuardianInfo: [1, 1],
+          StudentInfo: [4, 4],
+        });
+        const managerState = await versionOf(manager);
+        const managerList = await answer(
+          runtime,
+          'SELECT cc.read_user_attribute_categories($1,$2) AS result',
+          [manager, managerState.permission_version],
+        );
+        assert.deepEqual(
+          holdersOf(managerList.categories),
+          { GuardianInfo: [1, 1], StudentInfo: [4, 4] },
+          'A scoped schema manager reads whole-domain list counts.',
+        );
+        assert.deepEqual(managerList.limits, global.limits);
+        const managerPlan = await answer(
+          runtime,
+          'SELECT cc.read_category_plan_base($1,$2) AS result',
+          [manager, managerState.permission_version],
+        );
+        assert.deepEqual(
+          holdersOf(managerPlan.categories),
+          { GuardianInfo: [1, 1], StudentInfo: [4, 4] },
+          'A scoped schema manager reads whole-domain plan base counts.',
+        );
+        assert.deepEqual(managerPlan.limits, global.limits);
+        assert.equal(managerPlan.customerId, customer);
+        const readerState = await versionOf(reader);
+        const readerList = await answer(
+          runtime,
+          'SELECT cc.read_user_attribute_categories($1,$2) AS result',
+          [reader, readerState.permission_version],
+        );
+        assert.deepEqual(
+          holdersOf(readerList.categories),
+          { GuardianInfo: [1, 1], StudentInfo: [2, 2] },
+          'The same scoped person without users:schema-manage keeps scoped list counts.',
+        );
+        for (const actor of [manager, reader]) {
+          const state = await versionOf(actor);
+          const base = await answer(
+            runtime,
+            'SELECT cc.read_user_value_preview_base($1,$2) AS result',
+            [actor, state.permission_version],
+          );
+          assert.deepEqual(
+            holdersOf(base.categories),
+            { GuardianInfo: [1, 1], StudentInfo: [2, 2] },
+            'The value preview base always answers scoped counts.',
+          );
+          const rendered = JSON.stringify(base);
+          assert.equal(rendered.includes('example.org'), false);
+          assert.equal(rendered.includes('s1b7-user-smith'), false);
+          assert.equal(rendered.includes('s1b7-user-jones'), false);
+        }
+      },
+    );
+
+    await check(
       'P2 the private helper functions refuse direct runtime execution',
       async () => {
         // Both helpers are private definers. PUBLIC lost EXECUTE, so the runtime role is

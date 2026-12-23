@@ -58,6 +58,7 @@ const jobRow = (overrides = {}) => ({
   generation: 1,
   target_count: 3,
   target_org_unit_paths: ['/Schools/A'],
+  scope_name: null,
   succeeded: 2,
   failed: 1,
   unknown: 0,
@@ -183,6 +184,7 @@ const jobColumns = new Set([
   'generation',
   'target_count',
   'target_org_unit_paths',
+  'scope_name',
   'succeeded',
   'failed',
   'unknown',
@@ -3690,13 +3692,46 @@ test('a typed CAT list row keeps its scope name from job metadata', () => {
     type: 'userSchemaChange',
     action: 'create-category',
     target_count: 1,
-    target_org_unit_paths: ['Student details'],
+    scope_name: 'Student details',
+    target_org_unit_paths: null,
     execution_status: 'completed',
     execution_started_at: now,
     execution_finished_at: now,
   });
   const summary = jobSummary(typed);
   assert.deepEqual(summary.category, { scopeName: 'Student details' });
+  // SC17: a category named like an OrgUnit path answers its scope_name, not the path column.
+  const pathNamed = executionJobRow({
+    kind: 'user-schema-change',
+    entity_type: 'user',
+    display_id: 'CAT-013',
+    type: 'userSchemaChange',
+    action: 'create-category',
+    target_count: 1,
+    scope_name: '/Schools/Smith',
+    target_org_unit_paths: null,
+    execution_status: 'completed',
+    execution_started_at: now,
+    execution_finished_at: now,
+  });
+  assert.deepEqual(jobSummary(pathNamed).category, {
+    scopeName: '/Schools/Smith',
+  });
+  // SC17: a path-looking value in the old path column is never read as the category name.
+  const pathOnly = executionJobRow({
+    kind: 'user-schema-change',
+    entity_type: 'user',
+    display_id: 'CAT-012',
+    type: 'userSchemaChange',
+    action: 'create-category',
+    target_count: 1,
+    scope_name: null,
+    target_org_unit_paths: ['/Schools/Smith'],
+    execution_status: 'completed',
+    execution_started_at: now,
+    execution_finished_at: now,
+  });
+  assert.equal('category' in jobSummary(pathOnly), false);
   // A typeless category row reads no plan row and carries no category block.
   const typeless = jobRow({
     kind: 'user-schema-change',

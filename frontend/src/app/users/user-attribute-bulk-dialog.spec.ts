@@ -103,6 +103,7 @@ function preview(
     eligible: 18,
     unchanged: 7,
     conflicts: 0,
+    excluded: 0,
     oldestObservedAt: observedAt,
     stale: false,
     preparedAt: observedAt,
@@ -529,6 +530,7 @@ describe('the Set attributes dialog', () => {
         eligible: 1,
         unchanged: 0,
         conflicts: 1,
+        excluded: 0,
       }),
     );
     await settle();

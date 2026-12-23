@@ -182,6 +182,7 @@ export async function loadMigrations() {
       '079-preview-scope-revision',
       '080-device-write-scope',
       '081-import-scope',
+      '082-user-write-scope',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -573,7 +574,7 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.read_category_plan_base(uuid,integer),
         cc.apply_user_category_job(text,uuid,integer,jsonb),
         cc.begin_user_category_confirm(uuid,integer,text,integer,uuid,jsonb,boolean,boolean),
-        cc.finish_user_category_confirm(uuid,integer,text,uuid) TO ${role}`);
+        cc.finish_user_category_confirm(uuid,integer,text,uuid,text) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '050-job-schedule-runs')) {
       // Slice 11b Rulings 1, 2, 4, 7, 8, and 11. The worker gate claims one schedule trigger, the

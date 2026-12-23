@@ -65,6 +65,7 @@ const jobRow = (overrides = {}) => ({
   generation: 1,
   target_count: 1,
   target_org_unit_paths: null,
+  scope_name: null,
   succeeded: 1,
   failed: 0,
   unknown: 0,
@@ -349,7 +350,8 @@ async function seedCategoryJob({
     job_id: jobId,
     display_id: displayId,
     action,
-    target_org_unit_paths: [scopeName],
+    scope_name: scopeName,
+    target_org_unit_paths: null,
     status: executionStatus,
     execution_status: executionStatus,
   });
@@ -361,7 +363,8 @@ test('the list names the category and value actions, their labels, and the scope
       display_id: 'CAT-001',
       kind: 'user-schema-change',
       action: 'create-category',
-      target_org_unit_paths: ['Student info'],
+      scope_name: 'Student info',
+      target_org_unit_paths: null,
       status: 'completed',
       execution_status: 'completed',
     }),
@@ -415,7 +418,8 @@ test('a typed CAT list row reads its scope name from target paths and opens no f
   const row = typedRow({
     display_id: 'CAT-010',
     action: 'edit-category',
-    target_org_unit_paths: ['Student records'],
+    scope_name: 'Student records',
+    target_org_unit_paths: null,
     execution_started_at: now,
     execution_finished_at: now,
   });

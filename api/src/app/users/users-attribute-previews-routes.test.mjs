@@ -124,6 +124,7 @@ const selectionPreview = {
   eligible: 1,
   unchanged: 1,
   conflicts: 0,
+  excluded: 0,
   oldestObservedAt: at,
   stale: false,
   preparedAt,
@@ -138,6 +139,7 @@ const editPreview = {
   eligible: 1,
   unchanged: 0,
   conflicts: 1,
+  excluded: 0,
 };
 const receipt = {
   jobId,
@@ -189,6 +191,26 @@ let transactionActive;
 let realAuthorize;
 let authorizeAudit;
 let authorizeAction;
+let authorizeCoverageAction;
+const FULL_COVERAGE = [
+  'devices:read',
+  'devices:write',
+  'devices:deprovision',
+  'devices:bulk-actions',
+  'devices:commands',
+  'devices:wipe',
+  'devices:status',
+  'devices:export',
+  'users:read',
+  'users:schema-manage',
+  'users:write',
+  'users:bulk-actions',
+  'jobs:read',
+  'jobs:manage',
+];
+let coverageActions;
+let selectionAdditions;
+let selectionExceptions;
 /** The value preview body cap of card K23b, in wire bytes: 64 MiB. */
 const PREVIEW_CAP = 67_108_864;
 
@@ -219,7 +241,7 @@ before(async () => {
   const { previewBodyParser, previewBodyError } = bodyModule;
   UserPreviewFiles = filesModule.UserPreviewFiles;
   userCategoryJobId = plansModule.userCategoryJobId;
-  authorizeAction = authzModule.authorizeAction;
+  authorizeCoverageAction = authzModule.authorizeCoverage;
   class CacheService {}
   class DatabaseService {}
   class AuthService {}
@@ -242,11 +264,23 @@ before(async () => {
   sqlTexts = [];
   defaultRoute = async (text, values) => {
     sqlTexts.push(text);
+    if (text.includes('cc.entity_read_scope'))
+      return {
+        rows: [
+          {
+            customer_id: customer,
+            generation: 1,
+            coverage: 'all',
+            scope_revision: 1,
+            covers_domain: true,
+          },
+        ],
+      };
     if (text.includes('cc.read_user_value_preview_base'))
       return { rows: [{ result: base }] };
     if (text.includes('cc.user_attribute_writer'))
       return { rows: [{ customer_id: customer, generation: 1 }] };
-    if (text.includes('u.custom_schemas')) return { rows: storedSelection };
+    if (text.includes('u.last_entity_sync')) return { rows: storedSelection };
     if (text.includes('SELECT user_id, full_name, org_unit_path'))
       return {
         rows: values[1].flatMap((userId) => {
@@ -269,7 +303,7 @@ before(async () => {
                 : null,
         })),
       };
-    if (text.includes('SELECT user_id,primary_email,full_name FROM cc.users'))
+    if (text.includes('FROM cc.users u') && text.includes('u.full_name'))
       return {
         rows: values[1]
           .filter((userId) => storedValues.has(userId))
@@ -282,15 +316,17 @@ before(async () => {
                 : userId === 'u2'
                   ? 'Bo Chen'
                   : null,
+            outside_write_scope: false,
           })),
       };
-    if (text.includes('SELECT user_id,custom_schemas FROM cc.users'))
+    if (text.includes('FROM cc.users u') && text.includes('u.custom_schemas'))
       return {
         rows: values[1]
           .filter((userId) => storedValues.has(userId))
           .map((userId) => ({
             user_id: userId,
             custom_schemas: storedValues.get(userId),
+            outside_write_scope: false,
           })),
       };
     if (text.includes("clock_timestamp() AT TIME ZONE 'UTC'"))
@@ -351,8 +387,8 @@ before(async () => {
       return key.startsWith('cc:user-selection:')
         ? JSON.stringify({
             terms: [],
-            additions: ['u1', 'u2'],
-            exceptions: [],
+            additions: selectionAdditions,
+            exceptions: selectionExceptions,
             changedAt: at,
           })
         : null;
@@ -381,8 +417,18 @@ before(async () => {
           'This action requires additional permission.',
         );
     },
-    async authorizeCoverage(_session, action) {
+    async authorizeCoverage(_session, action, correlationId) {
       checks.push(action);
+      if (realAuthorize)
+        return authorizeCoverageAction(
+          {
+            phase: 3,
+            audit: async (...entry) => authorizeAudit.push(entry),
+          },
+          _session,
+          action,
+          correlationId,
+        );
       if (!allowed.has(action))
         throw new ForbiddenException(
           'This action requires additional permission.',
@@ -468,22 +514,10 @@ before(async () => {
             permissionVersion: 1,
             grants: [],
             preferences: {},
-            assetCoverage: [
-              'devices:read',
-              'devices:write',
-              'devices:deprovision',
-              'devices:bulk-actions',
-              'devices:commands',
-              'devices:wipe',
-              'devices:status',
-              'devices:export',
-              'users:read',
-              'users:schema-manage',
-              'users:write',
-              'users:bulk-actions',
-              'jobs:read',
-              'jobs:manage',
-            ].map((action) => ({ action, coverage: 'scoped' })),
+            assetCoverage: coverageActions.map((action) => ({
+              action,
+              coverage: 'all',
+            })),
             scopeRevision: 1,
           },
           expiresAt: '2027-01-01T00:00:00.000Z',
@@ -515,6 +549,9 @@ beforeEach(async () => {
   routeRespond = defaultRoute;
   allowed = new Set(['users:write', 'users:bulk-actions']);
   realAuthorize = false;
+  coverageActions = [...FULL_COVERAGE];
+  selectionAdditions = ['u1', 'u2'];
+  selectionExceptions = [];
   authorizeAudit = [];
   checks = [];
   readCalls = [];
@@ -607,8 +644,8 @@ async function seedValuePreview(overrides = {}) {
       ],
     },
   ];
-  const counts = { eligible: 0, unchanged: 0, conflict: 0 };
-  const rowCounts = { eligible: 0, unchanged: 0, conflict: 0 };
+  const counts = { eligible: 0, unchanged: 0, conflict: 0, excluded: 0 };
+  const rowCounts = { eligible: 0, unchanged: 0, conflict: 0, excluded: 0 };
   const changesSet = new Set();
   for (const target of targets) {
     counts[target.disposition] += 1;
@@ -621,8 +658,8 @@ async function seedValuePreview(overrides = {}) {
   const targetFiles = [];
   for (let index = 0; index < targets.length; index += 1000) {
     const chunk = targets.slice(index, index + 1000);
-    const fileTargets = { eligible: 0, unchanged: 0, conflict: 0 };
-    const fileRows = { eligible: 0, unchanged: 0, conflict: 0 };
+    const fileTargets = { eligible: 0, unchanged: 0, conflict: 0, excluded: 0 };
+    const fileRows = { eligible: 0, unchanged: 0, conflict: 0, excluded: 0 };
     let rowTotal = 0;
     for (const target of chunk) {
       fileTargets[target.disposition] += 1;
@@ -646,14 +683,16 @@ async function seedValuePreview(overrides = {}) {
     customerId: customer,
     createdBy: overrides.createdBy ?? actor,
     permissionVersion: overrides.permissionVersion ?? 1,
+    scopeRevision: overrides.scopeRevision ?? 1,
     generation: 1,
     source,
     changes,
     attributeChanges: rowCounts.eligible,
-    selected: targets.length,
+    selected: targets.length + (overrides.excluded ?? 0),
     eligible: counts.eligible,
     unchanged: counts.unchanged,
     conflicts: counts.conflict,
+    excluded: counts.excluded + (overrides.excluded ?? 0),
     changeCount: changesSet.size,
     oldestObservedAt: overrides.oldestObservedAt ?? at,
     preparedAt: overrides.preparedAt ?? at,
@@ -853,7 +892,7 @@ function useLargePreviewMocks(baseline, users = 400) {
   routeRespond = async (text, values) => {
     if (text.includes('cc.read_user_value_preview_base'))
       return { rows: [{ result: wide }] };
-    if (text.includes('SELECT user_id,primary_email,full_name FROM cc.users'))
+    if (text.includes('FROM cc.users u') && text.includes('u.full_name'))
       return {
         rows: values[1].map((userId) => ({
           user_id: userId,
@@ -861,7 +900,7 @@ function useLargePreviewMocks(baseline, users = 400) {
           full_name: null,
         })),
       };
-    if (text.includes('SELECT user_id,custom_schemas FROM cc.users'))
+    if (text.includes('FROM cc.users u') && text.includes('u.custom_schemas'))
       return {
         rows: values[1].map((userId) => ({
           user_id: userId,
@@ -901,9 +940,10 @@ test('a session without users:write answers 403 from each value preview route', 
   }
 });
 
-test('a scoped person with every asset action and no grant answers 403 from each value preview route and stores nothing', async () => {
+test('a person without users:write coverage answers 403 from each value preview route and stores nothing', async () => {
   realAuthorize = true;
   allowed = new Set();
+  coverageActions = FULL_COVERAGE.filter((action) => action !== 'users:write');
 
   // The create routes reach the district check of `users.service.ts` after the base read.
   const selection = await post(
@@ -1035,8 +1075,9 @@ test('an edit-list preview reads stored values with no Google call and freezes a
   assert.deepEqual(checks, ['users:write']);
   assert.equal(readCalls.length, 0);
   assert.equal(
-    sqlTexts.some((text) =>
-      text.includes('SELECT user_id,custom_schemas FROM cc.users'),
+    sqlTexts.some(
+      (text) =>
+        text.includes('FROM cc.users u') && text.includes('u.custom_schemas'),
     ),
     true,
   );
@@ -1081,7 +1122,7 @@ test('an unknown edit user answers 422 user-not-found before any store', async (
 test('a stored user without custom schemas answers 422 user-not-found', async () => {
   const fallback = routeRespond;
   routeRespond = async (text, values) => {
-    if (text.includes('SELECT user_id,custom_schemas FROM cc.users'))
+    if (text.includes('FROM cc.users u') && text.includes('u.custom_schemas'))
       return { rows: [] };
     if (text.includes('u.custom_schemas')) return { rows: storedSelection };
     return fallback(text, values);
@@ -1810,7 +1851,7 @@ test('a supported 2,500-edit body parses through the API body cap', async () => 
   routeRespond = async (text, values) => {
     if (text.includes('cc.read_user_value_preview_base'))
       return { rows: [{ result: wide }] };
-    if (text.includes('SELECT user_id,primary_email,full_name FROM cc.users'))
+    if (text.includes('FROM cc.users u') && text.includes('u.full_name'))
       return {
         rows: Array.from({ length: 500 }, (_, index) => ({
           user_id: `user-${index}`,
@@ -1818,7 +1859,7 @@ test('a supported 2,500-edit body parses through the API body cap', async () => 
           full_name: null,
         })),
       };
-    if (text.includes('SELECT user_id,custom_schemas FROM cc.users'))
+    if (text.includes('FROM cc.users u') && text.includes('u.custom_schemas'))
       return {
         rows: Array.from({ length: 500 }, (_, index) => ({
           user_id: `user-${index}`,
@@ -2051,7 +2092,7 @@ test('a supported multi-value edit list of 600 edits passes the body cap', async
   routeRespond = async (text, values) => {
     if (text.includes('cc.read_user_value_preview_base'))
       return { rows: [{ result: wide }] };
-    if (text.includes('SELECT user_id,primary_email,full_name FROM cc.users'))
+    if (text.includes('FROM cc.users u') && text.includes('u.full_name'))
       return {
         rows: values[1].map((userId) => ({
           user_id: userId,
@@ -2059,7 +2100,7 @@ test('a supported multi-value edit list of 600 edits passes the body cap', async
           full_name: null,
         })),
       };
-    if (text.includes('SELECT user_id,custom_schemas FROM cc.users'))
+    if (text.includes('FROM cc.users u') && text.includes('u.custom_schemas'))
       return {
         rows: values[1].map((userId) => ({
           user_id: userId,
@@ -2165,4 +2206,287 @@ test('an edit list with escaped JSON values passes the body cap', async () => {
     body,
   });
   assert.equal(response.status, 201, await response.text());
+});
+
+test('a selection preview marks a row outside write scope as excluded and drops every mode', async () => {
+  storedSelection = [
+    { ...selectionRow('u1', 'B11'), outside_write_scope: false },
+    { ...selectionRow('u2', 'B12'), outside_write_scope: true },
+  ];
+  const answer = await post('/api/users/attribute-previews', selectionBody());
+  assert.equal(answer.status, 201, JSON.stringify(answer.body));
+  const preview = userAttributePreviewSchema.parse(answer.body);
+  assert.equal(preview.selected, 2);
+  assert.equal(preview.eligible, 1);
+  assert.equal(preview.unchanged, 0);
+  assert.equal(preview.conflicts, 0);
+  assert.equal(preview.excluded, 1);
+  assert.equal(preview.attributeChanges, 1);
+  const targets = await previewFiles.readTargets(preview.previewId, 0);
+  assert.deepEqual(
+    targets.map((target) => [target.userId, target.disposition]),
+    [
+      ['u1', 'eligible'],
+      ['u2', 'excluded'],
+    ],
+  );
+  assert.deepEqual(
+    targets[1].rows.map((row) => [
+      row.fieldName,
+      row.currentValue,
+      row.newValue,
+      row.disposition,
+    ]),
+    [['Homeroom', 'B12', null, 'excluded']],
+  );
+});
+
+test('a scoped selection preview counts explicit IDs outside the read scope and skips exceptions', async () => {
+  const fallback = routeRespond;
+  routeRespond = async (text, values) => {
+    if (text.includes('cc.entity_read_scope'))
+      return {
+        rows: [
+          {
+            customer_id: customer,
+            generation: 1,
+            coverage: 'scoped',
+            scope_revision: 1,
+            covers_domain: false,
+          },
+        ],
+      };
+    return fallback(text, values);
+  };
+  selectionAdditions = ['u1', 'u2', 'u9'];
+  const answer = await post('/api/users/attribute-previews', selectionBody());
+  assert.equal(answer.status, 201, JSON.stringify(answer.body));
+  const preview = userAttributePreviewSchema.parse(answer.body);
+  assert.equal(preview.selected, 3);
+  assert.equal(preview.eligible, 1);
+  assert.equal(preview.unchanged, 1);
+  assert.equal(preview.excluded, 1);
+  assert.equal(JSON.stringify(answer.body).includes('u9'), false);
+  const summary = await previewFiles.readSummary(preview.previewId);
+  assert.equal(summary.selected, 3);
+  assert.equal(summary.excluded, 1);
+  const targets = await previewFiles.readTargets(preview.previewId, 0);
+  assert.deepEqual(
+    targets.map((target) => target.userId),
+    ['u1', 'u2'],
+  );
+
+  selectionExceptions = ['u9'];
+  const excepted = await post('/api/users/attribute-previews', selectionBody());
+  assert.equal(excepted.status, 201, JSON.stringify(excepted.body));
+  const exceptedPreview = userAttributePreviewSchema.parse(excepted.body);
+  assert.equal(exceptedPreview.selected, 2);
+  assert.equal(exceptedPreview.excluded, 0);
+  assert.equal(exceptedPreview.eligible, 1);
+  assert.equal(exceptedPreview.unchanged, 1);
+});
+
+test('a scoped edit preview counts unknown, outside, and lost IDs without naming them', async () => {
+  const fallback = routeRespond;
+  routeRespond = async (text, values) => {
+    if (text.includes('cc.entity_read_scope'))
+      return {
+        rows: [
+          {
+            customer_id: customer,
+            generation: 1,
+            coverage: 'scoped',
+            scope_revision: 1,
+            covers_domain: false,
+          },
+        ],
+      };
+    if (text.includes('FROM cc.users u') && text.includes('u.full_name'))
+      return {
+        rows: values[1]
+          .filter((userId) => ['u1', 'u2'].includes(userId))
+          .map((userId) => ({
+            user_id: userId,
+            primary_email: `${userId}@example.org`,
+            full_name: userId === 'u1' ? 'Alex Rivera' : 'Bo Chen',
+            outside_write_scope: false,
+          })),
+      };
+    if (text.includes('FROM cc.users u') && text.includes('u.custom_schemas'))
+      // u2 disappears between the two edit reads, as a concurrent delete does.
+      return {
+        rows: ['u1'].map((userId) => ({
+          user_id: userId,
+          custom_schemas: storedValues.get(userId),
+          outside_write_scope: false,
+        })),
+      };
+    return fallback(text, values);
+  };
+  const edit = (userId) => ({
+    userId,
+    attribute: 'attr:StudentInfo.Homeroom',
+    mode: 'set',
+    values: ['B12'],
+    baselineValue: 'B11',
+  });
+  const answer = await post(
+    '/api/users/attribute-previews',
+    editBody([edit('u1'), edit('u2'), edit('u9')]),
+  );
+  assert.equal(answer.status, 201, JSON.stringify(answer.body));
+  const preview = userAttributePreviewSchema.parse(answer.body);
+  assert.equal(preview.selected, 3);
+  assert.equal(preview.eligible, 1);
+  assert.equal(preview.unchanged, 0);
+  assert.equal(preview.conflicts, 0);
+  assert.equal(preview.excluded, 2);
+  assert.equal(preview.attributeChanges, 1);
+  const wire = JSON.stringify(answer.body);
+  assert.equal(wire.includes('u2'), false);
+  assert.equal(wire.includes('u9'), false);
+  assert.equal(wire.includes('Bo Chen'), false);
+  const summary = await previewFiles.readSummary(preview.previewId);
+  assert.equal(summary.selected, 3);
+  assert.equal(summary.excluded, 2);
+  const targets = await previewFiles.readTargets(preview.previewId, 0);
+  assert.deepEqual(
+    targets.map((target) => target.userId),
+    ['u1'],
+  );
+});
+
+test('a scoped edit preview with only outside IDs answers a preview and no nothing-selected', async () => {
+  const fallback = routeRespond;
+  routeRespond = async (text, values) => {
+    if (text.includes('cc.entity_read_scope'))
+      return {
+        rows: [
+          {
+            customer_id: customer,
+            generation: 1,
+            coverage: 'scoped',
+            scope_revision: 1,
+            covers_domain: false,
+          },
+        ],
+      };
+    if (text.includes('FROM cc.users u')) return { rows: [] };
+    return fallback(text, values);
+  };
+  const answer = await post(
+    '/api/users/attribute-previews',
+    editBody([
+      {
+        userId: 'u9',
+        attribute: 'attr:StudentInfo.Homeroom',
+        mode: 'set',
+        values: ['B12'],
+        baselineValue: 'B11',
+      },
+    ]),
+  );
+  assert.equal(answer.status, 201, JSON.stringify(answer.body));
+  const preview = userAttributePreviewSchema.parse(answer.body);
+  assert.equal(preview.selected, 1);
+  assert.equal(preview.excluded, 1);
+  assert.equal(preview.eligible, 0);
+  assert.equal(preview.unchanged, 0);
+  assert.equal(preview.conflicts, 0);
+  assert.equal(JSON.stringify(answer.body).includes('u9'), false);
+});
+
+test('a stored preview with another scope revision answers 409 before expiry and reads no target file', async () => {
+  const id = '66666666-6666-4666-8666-666666666666';
+  const expiredAt = new Date(Date.now() - 60_000).toISOString();
+  await seedValuePreview({
+    previewId: id,
+    scopeRevision: 2,
+    expiresAt: expiredAt,
+  });
+  const summary = await get(`/api/users/attribute-previews/${id}`);
+  assert.equal(summary.status, 409, JSON.stringify(summary.body));
+  assert.deepEqual(summary.body, { reason: 'scope-changed' });
+
+  let reads = 0;
+  const original = previewFiles.readJson.bind(previewFiles);
+  previewFiles.readJson = async (...args) => {
+    if (String(args[1]).startsWith('targets')) reads += 1;
+    return original(...args);
+  };
+  try {
+    const page = await get(`/api/users/attribute-previews/${id}/targets`);
+    assert.equal(page.status, 409, JSON.stringify(page.body));
+    assert.deepEqual(page.body, { reason: 'scope-changed' });
+    assert.equal(reads, 0);
+  } finally {
+    previewFiles.readJson = original;
+  }
+
+  // The confirm route skips the local scope compare; the SQL function answers scope-changed.
+  const confirmId = '88888888-8888-4888-8888-888888888888';
+  await seedValuePreview({ previewId: confirmId, scopeRevision: 2 });
+  let begins = 0;
+  const fallback = routeRespond;
+  routeRespond = async (text, values) => {
+    if (text.includes('cc.begin_user_value_confirm')) {
+      begins += 1;
+      return { rows: [{ result: { outcome: 'scope-changed' } }] };
+    }
+    return fallback(text, values);
+  };
+  try {
+    const confirm = await post(
+      `/api/users/attribute-previews/${confirmId}/confirm`,
+      {
+        manifestDigest: digest,
+        acknowledged: true,
+      },
+    );
+    assert.equal(confirm.status, 409, JSON.stringify(confirm.body));
+    assert.deepEqual(confirm.body, { reason: 'scope-changed' });
+    assert.equal(begins, 1);
+  } finally {
+    routeRespond = fallback;
+  }
+
+  // The owner check comes before the scope revision.
+  const otherId = '77777777-7777-4777-8777-777777777777';
+  await seedValuePreview({
+    previewId: otherId,
+    createdBy: '99999999-9999-4999-8999-999999999999',
+    scopeRevision: 2,
+    expiresAt: expiredAt,
+  });
+  const other = await get(`/api/users/attribute-previews/${otherId}`);
+  assert.equal(other.status, 404, JSON.stringify(other.body));
+  assert.deepEqual(other.body, { reason: 'preview-not-found' });
+});
+
+test('a person without users:read coverage answers 403 at the read gate after the write gate', async () => {
+  const fallback = routeRespond;
+  routeRespond = async (text, values) => {
+    if (text.includes('cc.entity_read_scope')) {
+      sqlTexts.push(text);
+      throw Object.assign(new Error('User read authority is required.'), {
+        code: '42501',
+      });
+    }
+    return fallback(text, values);
+  };
+  for (const body of [selectionBody(), editBody()]) {
+    sqlTexts.length = 0;
+    const answer = await post('/api/users/attribute-previews', body);
+    assert.equal(answer.status, 403, JSON.stringify(answer.body));
+    assert.deepEqual(answer.body, { reason: 'forbidden' });
+    const writerAt = sqlTexts.findIndex((text) =>
+      text.includes('cc.user_attribute_writer'),
+    );
+    const readAt = sqlTexts.findIndex((text) =>
+      text.includes('cc.entity_read_scope'),
+    );
+    assert.ok(writerAt >= 0, 'the write gate runs first');
+    assert.ok(readAt > writerAt, 'the read gate follows the write gate');
+    assert.deepEqual(await previewFolders(), []);
+  }
 });

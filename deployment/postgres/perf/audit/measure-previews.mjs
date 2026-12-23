@@ -38,6 +38,7 @@ import {
 import { DevicePreviewFiles } from '../../../../api/src/app/devices/device-preview-files.ts';
 import { UserPreviewFiles } from '../../../../api/src/app/users/user-preview-files.ts';
 import { readOrgUnitTreeScope } from '../../../../api/src/app/devices/device-org-unit-tree.ts';
+import { selectionTargetsSql } from '../../../../api/src/app/users/user-query.ts';
 
 const connectionString = process.env.AUDIT_PERF_APP_URL;
 assert.ok(
@@ -53,6 +54,7 @@ const P95_TARGET_MS = 1000;
 const PAGE_SIZE = 100;
 const CUSTOMER_ID = 'C0auditperf01';
 const SELECTED_COUNT = 7000;
+const USER_COUNT = 30_000;
 
 const perfUuid = (label) => {
   const hash = createHash('md5').update(label).digest('hex');
@@ -157,19 +159,30 @@ try {
     revision: session.identity.scopeRevision,
     assetCoverage: session.identity.assetCoverage,
   });
-  const readScopeOf = (session) => {
+  const readScopeOf = (session, action = 'devices:read') => {
     const coverage = session.identity.assetCoverage.find(
-      (entry) => entry.action === 'devices:read',
+      (entry) => entry.action === action,
     );
     if (coverage?.coverage === 'all') return { coverage: 'all' };
     assert.equal(coverage?.coverage, 'scoped');
     return {
       coverage: 'scoped',
       principalId: session.identity.id,
-      actions: ['devices:read'],
+      actions: [action],
       revision: session.identity.scopeRevision,
       coversDomain: false,
     };
+  };
+  const userIds = Array.from(
+    { length: USER_COUNT },
+    (_, index) => `USER-${String(index + 1).padStart(6, '0')}`,
+  );
+  const userSelection = {
+    terms: [],
+    groups: [],
+    additions: userIds,
+    exceptions: [],
+    changedAt: new Date().toISOString(),
   };
   const previewStatement = (session, actions) => {
     const scope = readScopeOf(session);
@@ -341,10 +354,37 @@ try {
           paths,
         ),
     );
+
+    // S2-B7: the user value preview selection read over all 30,000 seeded users.
+    const userStatement = selectionTargetsSql(
+      readScopeOf(session, 'users:read'),
+      CUSTOMER_ID,
+      userSelection,
+      100_001,
+      sessionScope(session),
+    );
+    const userRows = await measure(
+      'user-value-preview',
+      subject,
+      (result) => result.rows.length,
+      () => client.query(userStatement.text, userStatement.values),
+    );
+    if (subject === 'domain')
+      assert.equal(
+        userRows.rows.length,
+        USER_COUNT,
+        'The domain person reads 30,000 users.',
+      );
+    else
+      assert.ok(
+        userRows.rows.length > 0 && userRows.rows.length < USER_COUNT,
+        'The scoped person reads only the selected users inside the collection.',
+      );
   }
   const output = {
     seed: 'deployment/postgres/perf/audit/seed.sql (S3-B1)',
     selectedDevices: SELECTED_COUNT,
+    selectedUsers: USER_COUNT,
     warmups: WARMUPS,
     samples: SAMPLES,
     p95TargetMs: P95_TARGET_MS,
