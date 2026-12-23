@@ -1685,4 +1685,260 @@ describe('the Custom attributes card form', () => {
     expect(element.textContent).not.toContain('Excluded');
     expect(element.textContent).not.toContain('1 excluded');
   });
+
+  const SCOPE_CHANGED_TEXT =
+    'Your access changed after this preview was prepared. Prepare a new preview.';
+  const KEPT_SCOPE_TEXT = 'Your access changed. Your changes are still here.';
+
+  it('returns to the fields with text 2 when a first confirm answers scope-changed (S2-F2)', async () => {
+    const confirm = vi.fn().mockResolvedValue({
+      ok: false,
+      message: SCOPE_CHANGED_TEXT,
+      uncertain: false,
+      reason: 'scope-changed',
+    });
+    const { element, input, type, button, mocked } = await setup({
+      flow: reviewFlow(confirm),
+    });
+    type('attr:Student.grade_level', '11');
+    type('attr:Student.homeroom', '216');
+    button('Save changes')?.click();
+    await vi.waitFor(() =>
+      expect(element.textContent).toContain('Current value'),
+    );
+    button('Confirm')?.click();
+    await vi.waitFor(() =>
+      expect(element.textContent).toContain(SCOPE_CHANGED_TEXT),
+    );
+    expect(element.querySelector('.attribute-form')).not.toBeNull();
+    expect(element.querySelector('.review')).toBeNull();
+    expect(element.querySelector('[role="alert"]')?.textContent?.trim()).toBe(
+      SCOPE_CHANGED_TEXT,
+    );
+    expect(input('attr:Student.grade_level')?.value).toBe('11');
+    expect(input('attr:Student.homeroom')?.value).toBe('216');
+    expect(button('Retry')).toBeUndefined();
+    expect(mocked.prepare).toHaveBeenCalledTimes(1);
+    expect(mocked.confirm).toHaveBeenCalledTimes(1);
+    expect(
+      TestBed.inject(UserAttributeConfirmationStore).pending(user.userId),
+    ).toBeNull();
+  });
+
+  it('returns to the fields with text 2 when the preview read answers scope-changed (S2-F2)', async () => {
+    const scoped = flow({
+      prepare: vi.fn().mockResolvedValue({
+        ok: true,
+        value: preview({ attributeChanges: 2, selected: 2, eligible: 2 }),
+      }),
+      readTargets: vi.fn().mockResolvedValue({
+        ok: false,
+        message: SCOPE_CHANGED_TEXT,
+        reason: 'scope-changed',
+      }),
+    });
+    const { element, input, type, button, mocked } = await setup({
+      flow: scoped,
+    });
+    type('attr:Student.grade_level', '11');
+    type('attr:Student.homeroom', '216');
+    button('Save changes')?.click();
+    await vi.waitFor(() =>
+      expect(element.textContent).toContain(SCOPE_CHANGED_TEXT),
+    );
+    expect(element.querySelector('.attribute-form')).not.toBeNull();
+    expect(element.querySelector('.review')).toBeNull();
+    expect(input('attr:Student.grade_level')?.value).toBe('11');
+    expect(input('attr:Student.homeroom')?.value).toBe('216');
+    expect(button('Retry')).toBeUndefined();
+    expect(mocked.confirm).not.toHaveBeenCalled();
+    expect(mocked.readTargets).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not retry a dead preview after Retry reads scope-changed (S2-F2)', async () => {
+    const readTargets = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        message: 'Campus Commander could not read the preview. Retry the save.',
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        message: SCOPE_CHANGED_TEXT,
+        reason: 'scope-changed',
+      });
+    const scoped = flow({
+      prepare: vi.fn().mockResolvedValue({
+        ok: true,
+        value: preview({ attributeChanges: 2, selected: 2, eligible: 2 }),
+      }),
+      readTargets,
+    });
+    const { element, input, type, button, mocked } = await setup({
+      flow: scoped,
+    });
+    type('attr:Student.grade_level', '11');
+    type('attr:Student.homeroom', '216');
+    button('Save changes')?.click();
+    await vi.waitFor(() =>
+      expect(element.textContent).toContain(
+        'Campus Commander could not read the preview. Retry the save.',
+      ),
+    );
+    button('Retry')?.click();
+    await vi.waitFor(() =>
+      expect(element.textContent).toContain(SCOPE_CHANGED_TEXT),
+    );
+    expect(element.querySelector('.attribute-form')).not.toBeNull();
+    expect(input('attr:Student.grade_level')?.value).toBe('11');
+    expect(input('attr:Student.homeroom')?.value).toBe('216');
+    expect(button('Retry')).toBeUndefined();
+    expect(readTargets).toHaveBeenCalledTimes(2);
+    expect(mocked.confirm).not.toHaveBeenCalled();
+  });
+
+  it('keeps the record and shows the built text when a replay answers scope-changed (S2-F2)', async () => {
+    const confirm = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        message: UNCERTAIN_TEXT,
+        uncertain: true,
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        message: SCOPE_CHANGED_TEXT,
+        uncertain: false,
+        reason: 'scope-changed',
+      });
+    const { element, type, button, mocked } = await setup({
+      flow: reviewFlow(confirm),
+    });
+    type('attr:Student.grade_level', '11');
+    type('attr:Student.homeroom', '216');
+    button('Save changes')?.click();
+    await vi.waitFor(() =>
+      expect(element.textContent).toContain('Current value'),
+    );
+    button('Confirm')?.click();
+    await vi.waitFor(() =>
+      expect(element.textContent).toContain(UNCERTAIN_HINT),
+    );
+    button('Confirm')?.click();
+    await vi.waitFor(() =>
+      expect(element.textContent).toContain(KEPT_SCOPE_TEXT),
+    );
+    expect(element.textContent).not.toContain(SCOPE_CHANGED_TEXT);
+    expect(element.querySelector('h3[role="alert"]')?.textContent?.trim()).toBe(
+      KEPT_SCOPE_TEXT,
+    );
+    expect(button('Confirm')).toBeDefined();
+    const store = TestBed.inject(UserAttributeConfirmationStore);
+    expect(store.pending(user.userId)?.phase).toBe('uncertain');
+    expect(store.pending(user.userId)?.message).toBe(KEPT_SCOPE_TEXT);
+    expect(mocked.prepare).toHaveBeenCalledTimes(1);
+    expect(mocked.confirm).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the record and shows the built text when a reload replay answers scope-changed (S2-F2)', async () => {
+    sessionStorage.clear();
+    const principal = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const session = signal({ identity: { id: principal } });
+    const stored = preview();
+    sessionStorage.setItem(
+      `${USER_ATTRIBUTE_CONFIRMATION_PREFIX}${principal}.${user.userId}`,
+      JSON.stringify({
+        userId: user.userId,
+        submittedBy: principal,
+        preview: stored,
+        attributeNames: ['Grade level'],
+        edits: [
+          {
+            userId: user.userId,
+            attribute: 'attr:Student.grade_level',
+            mode: 'set',
+            values: [11],
+            baselineValue: 10,
+          },
+        ],
+        message: '',
+        phase: 'confirming',
+        displayId: null,
+      }),
+    );
+    const mocked = flow({
+      confirm: vi.fn().mockResolvedValue({
+        ok: false,
+        message: SCOPE_CHANGED_TEXT,
+        uncertain: false,
+        reason: 'scope-changed',
+      }),
+    });
+    const { element, button } = await setup({ session, flow: mocked });
+    await vi.waitFor(() =>
+      expect(element.textContent).toContain(KEPT_SCOPE_TEXT),
+    );
+    expect(element.textContent).not.toContain(SCOPE_CHANGED_TEXT);
+    expect(mocked.confirm).toHaveBeenCalledTimes(1);
+    expect(mocked.prepare).not.toHaveBeenCalled();
+    expect(button('Confirm')).toBeDefined();
+    const store = TestBed.inject(UserAttributeConfirmationStore);
+    expect(store.pending(user.userId)?.phase).toBe('uncertain');
+    expect(store.pending(user.userId)?.message).toBe(KEPT_SCOPE_TEXT);
+    expect(store.pending(user.userId)?.preview.previewId).toBe(previewId);
+    sessionStorage.clear();
+  });
+
+  it('keeps the record and shows the built text when a stored read answers scope-changed with a kept confirmation (S2-F2)', async () => {
+    const inFlight = flow({
+      prepare: vi.fn().mockResolvedValue({
+        ok: true,
+        value: preview({ attributeChanges: 2, selected: 2, eligible: 2 }),
+      }),
+      readTargets: vi
+        .fn()
+        .mockResolvedValueOnce({
+          ok: true,
+          value: [
+            target(),
+            target({
+              attribute: 'attr:Student.homeroom',
+              currentValue: '214',
+              newValue: '216',
+            }),
+          ],
+        })
+        .mockResolvedValueOnce({
+          ok: false,
+          message: SCOPE_CHANGED_TEXT,
+          reason: 'scope-changed',
+        }),
+    });
+    const { fixture, element, type, button } = await setup({
+      flow: inFlight,
+    });
+    type('attr:Student.grade_level', '11');
+    type('attr:Student.homeroom', '216');
+    button('Save changes')?.click();
+    await vi.waitFor(() =>
+      expect(element.textContent).toContain('Current value'),
+    );
+    // A kept confirmation record exists for the preview while a stored read runs.
+    const store = TestBed.inject(UserAttributeConfirmationStore);
+    store.begin(user.userId, preview({ attributeChanges: 2, selected: 2, eligible: 2 }), [
+      'Grade level',
+      'Homeroom',
+    ]);
+    const internal = fixture.componentInstance as unknown as {
+      loadRows(): Promise<void>;
+    };
+    await internal.loadRows();
+    fixture.detectChanges();
+    await vi.waitFor(() =>
+      expect(element.textContent).toContain(KEPT_SCOPE_TEXT),
+    );
+    expect(element.textContent).not.toContain(SCOPE_CHANGED_TEXT);
+    expect(store.pending(user.userId)?.phase).toBe('confirming');
+    expect(inFlight.prepare).toHaveBeenCalledTimes(1);
+  });
 });

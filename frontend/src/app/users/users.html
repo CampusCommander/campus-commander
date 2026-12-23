@@ -402,6 +402,7 @@
     [confirmationScope]="reviewOpen() ? gridScope : null"
     (categoriesRetry)="store.loadCategories()"
     (accepted)="reviewAccepted($event)"
+    (scopeChanged)="reviewScopeChanged($event)"
     (closed)="reviewOpen() ? closeReview() : closeBulk()"
   />
   }

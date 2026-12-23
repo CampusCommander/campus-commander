@@ -59,6 +59,7 @@ import {
 import { UserAttributeGridDraft, draftKey } from './user-attribute-grid-draft';
 import {
   ATTRIBUTE_CREATING_JOB_TEXT,
+  ATTRIBUTE_PERMISSION_CHANGED_TEXT,
   ATTRIBUTE_UNSETTLED_TEXT,
 } from './user-attribute-edit-messages';
 import { USER_GRID_ID } from './user-descriptor';
@@ -568,6 +569,9 @@ export class UsersPage implements OnInit, OnDestroy {
     this.saving.set(false);
     if (this.destroyed) return;
     if (!targets.ok) {
+      // The dead preview is released, and the draft bar shows text 2 (S2-F2).
+      if (targets.reason === 'scope-changed')
+        this.confirmations.resolve(preview.previewId);
       this.draft.refuse(targets.message);
       // The preview is abandoned before a confirmation owns it (R3-B).
       this.releasePrepared(preview);
@@ -648,15 +652,20 @@ export class UsersPage implements OnInit, OnDestroy {
       if (answer.uncertain || unresolved) {
         // The answer may have created the job. Keep the preview and its digest, so the
         // next Save replays this confirmation instead of preparing another (R1-B, R2-D).
+        // A repeated confirm that answers scope-changed shows the built sentence (S2-F2).
+        const message =
+          answer.reason === 'scope-changed'
+            ? ATTRIBUTE_PERMISSION_CHANGED_TEXT
+            : answer.message;
         this.confirmations.uncertain(
           submittedBy,
           this.gridScope,
           preview,
           names,
-          answer.message,
+          message,
         );
         if (this.destroyed) return;
-        this.draft.refuse(answer.message);
+        this.draft.refuse(message);
         return;
       }
       this.confirmations.refuse(
@@ -668,6 +677,9 @@ export class UsersPage implements OnInit, OnDestroy {
       );
       if (this.destroyed) return;
       this.confirmations.resolve(preview.previewId);
+      // A first confirm that answers scope-changed releases its dead preview and shows
+      // text 2 in the draft bar (S2-F2).
+      if (answer.reason === 'scope-changed') this.releasePrepared(preview);
       this.draft.refuse(answer.message);
       return;
     }
@@ -743,6 +755,16 @@ export class UsersPage implements OnInit, OnDestroy {
       return;
     }
     if (entry.displayId) this.acceptSubmitted(entry.displayId, entry.edits);
+  }
+
+  /**
+   * The dialog's grid save answered 409 scope-changed without a kept confirmation. The
+   * dialog closed; the draft stays and its bar shows text 2 (S2-F2).
+   */
+  protected reviewScopeChanged(message: string): void {
+    this.draft.refuse(message);
+    const preview = this.prepared();
+    if (preview) this.confirmations.resolve(preview.previewId);
   }
 
   /**

@@ -253,6 +253,8 @@ describe('the Set attributes dialog', () => {
     categoryError = '',
     /** The signed-in person, for a spec that seeds a retained confirmation. */
     session?: () => { identity: { id: string } } | null,
+    /** The grid confirmation scope of a prepared grid save. */
+    confirmationScope: string | null = null,
   ): void {
     TestBed.configureTestingModule({
       providers: [
@@ -268,6 +270,7 @@ describe('the Set attributes dialog', () => {
     fixture.componentRef.setInput('categories', categoryList);
     fixture.componentRef.setInput('categoriesError', categoryError);
     fixture.componentRef.setInput('prepared', prepared);
+    fixture.componentRef.setInput('confirmationScope', confirmationScope);
     fixture.detectChanges();
     element = fixture.nativeElement as HTMLElement;
     dialog = fixture.componentInstance as unknown as DialogInternals;
@@ -1461,5 +1464,257 @@ describe('the Set attributes dialog', () => {
     expect((element.querySelector('.count-equation')?.textContent ?? '')).not.toContain(
       'Excluded',
     );
+  });
+
+  const SCOPE_CHANGED_TEXT =
+    'Your access changed after this preview was prepared. Prepare a new preview.';
+  const KEPT_SCOPE_TEXT =
+    'Your access changed. Your changes are still here.';
+
+  it('returns to Setup with the value and text 2 when a first confirm answers scope-changed (S2-F2)', async () => {
+    edit.confirm.mockResolvedValueOnce({
+      ok: false,
+      message: SCOPE_CHANGED_TEXT,
+      uncertain: false,
+      reason: 'scope-changed',
+    });
+    build();
+    await openProgramsReview();
+    (button('Set attributes on 18 users') as HTMLButtonElement).click();
+    await settle();
+    expect(dialog.step()).toBe('setup');
+    expect(text()).toContain(SCOPE_CHANGED_TEXT);
+    expect(text()).toContain('ESL');
+    expect(button('Retry')).toBeUndefined();
+    expect(bulk.prepare).toHaveBeenCalledTimes(1);
+    expect(bulk.readTargetsPage).toHaveBeenCalledTimes(1);
+    const scope = `bulk-selection:users:${tabId}`;
+    expect(
+      TestBed.inject(UserAttributeConfirmationStore).pending(scope),
+    ).toBeNull();
+  });
+
+  it('closes a grid preview and emits text 2 when a first confirm answers scope-changed (S2-F2)', async () => {
+    const gridScope = `grid:users:${tabId}`;
+    const prepared = preview({
+      source: 'edit-list',
+      changes: null,
+      attributeChanges: 2,
+      selected: 2,
+      eligible: 2,
+      unchanged: 0,
+    });
+    edit.confirm.mockResolvedValueOnce({
+      ok: false,
+      message: SCOPE_CHANGED_TEXT,
+      uncertain: false,
+      reason: 'scope-changed',
+    });
+    const changes: string[] = [];
+    let closed = 0;
+    build(prepared, categories, '', undefined, gridScope);
+    fixture.componentInstance.scopeChanged.subscribe((message) =>
+      changes.push(message),
+    );
+    fixture.componentInstance.closed.subscribe(() => (closed += 1));
+    await settle();
+    (button('Set attributes on 2 users') as HTMLButtonElement).click();
+    await settle();
+    expect(changes).toEqual([SCOPE_CHANGED_TEXT]);
+    expect(closed).toBe(1);
+    expect(dialog.step()).not.toBe('setup');
+    expect(bulk.prepare).not.toHaveBeenCalled();
+    expect(
+      TestBed.inject(UserAttributeConfirmationStore).pending(gridScope),
+    ).toBeNull();
+  });
+
+  it('returns to Setup with text 2 when a stored read answers scope-changed (S2-F2)', async () => {
+    build();
+    await openProgramsReview();
+    bulk.readTargetsPage.mockResolvedValueOnce({
+      ok: false,
+      message: SCOPE_CHANGED_TEXT,
+      reason: 'scope-changed',
+    });
+    (button('Next review page') as HTMLButtonElement).click();
+    await settle();
+    expect(dialog.step()).toBe('setup');
+    expect(text()).toContain(SCOPE_CHANGED_TEXT);
+    expect(text()).toContain('ESL');
+    expect(button('Retry')).toBeUndefined();
+    expect(bulk.prepare).toHaveBeenCalledTimes(1);
+    const scope = `bulk-selection:users:${tabId}`;
+    expect(
+      TestBed.inject(UserAttributeConfirmationStore).pending(scope),
+    ).toBeNull();
+  });
+
+  it('closes a grid preview and emits text 2 when a stored read answers scope-changed (S2-F2)', async () => {
+    const gridScope = `grid:users:${tabId}`;
+    const prepared = preview({
+      source: 'edit-list',
+      changes: null,
+      attributeChanges: 2,
+      selected: 2,
+      eligible: 2,
+      unchanged: 0,
+    });
+    bulk.readTargetsPage.mockResolvedValueOnce({
+      ok: false,
+      message: SCOPE_CHANGED_TEXT,
+      reason: 'scope-changed',
+    });
+    const changes: string[] = [];
+    let closed = 0;
+    build(prepared, categories, '', undefined, gridScope);
+    fixture.componentInstance.scopeChanged.subscribe((message) =>
+      changes.push(message),
+    );
+    fixture.componentInstance.closed.subscribe(() => (closed += 1));
+    await settle();
+    expect(changes).toEqual([SCOPE_CHANGED_TEXT]);
+    expect(closed).toBe(1);
+    expect(dialog.step()).not.toBe('setup');
+    expect(bulk.prepare).not.toHaveBeenCalled();
+    expect(
+      TestBed.inject(UserAttributeConfirmationStore).pending(gridScope),
+    ).toBeNull();
+  });
+
+  it('keeps the record and shows the built text when a replay answers scope-changed (S2-F2)', async () => {
+    edit.confirm
+      .mockResolvedValueOnce({
+        ok: false,
+        message: 'Cannot reach Campus Commander. Your changes are still here.',
+        uncertain: true,
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        message: SCOPE_CHANGED_TEXT,
+        uncertain: false,
+        reason: 'scope-changed',
+      });
+    build();
+    await openProgramsReview();
+    (button('Set attributes on 18 users') as HTMLButtonElement).click();
+    await settle();
+    const scope = `bulk-selection:users:${tabId}`;
+    const store = TestBed.inject(UserAttributeConfirmationStore);
+    expect(store.pending(scope)?.phase).toBe('uncertain');
+    (button('Set attributes on 18 users') as HTMLButtonElement).click();
+    await settle();
+    expect(text()).toContain(KEPT_SCOPE_TEXT);
+    expect(text()).not.toContain(SCOPE_CHANGED_TEXT);
+    expect(store.pending(scope)?.phase).toBe('uncertain');
+    expect(store.pending(scope)?.message).toBe(KEPT_SCOPE_TEXT);
+    expect(bulk.prepare).toHaveBeenCalledTimes(1);
+    expect(edit.confirm).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the record and shows the built text when a stored read answers scope-changed (S2-F2)', async () => {
+    edit.confirm.mockResolvedValueOnce({
+      ok: false,
+      message: 'Cannot reach Campus Commander. Your changes are still here.',
+      uncertain: true,
+    });
+    build();
+    await openProgramsReview();
+    (button('Set attributes on 18 users') as HTMLButtonElement).click();
+    await settle();
+    const scope = `bulk-selection:users:${tabId}`;
+    const store = TestBed.inject(UserAttributeConfirmationStore);
+    bulk.readTargetsPage.mockResolvedValueOnce({
+      ok: false,
+      message: SCOPE_CHANGED_TEXT,
+      reason: 'scope-changed',
+    });
+    (button('Next review page') as HTMLButtonElement).click();
+    await settle();
+    expect(text()).toContain(KEPT_SCOPE_TEXT);
+    expect(text()).not.toContain(SCOPE_CHANGED_TEXT);
+    expect(button('Retry')).toBeUndefined();
+    expect(store.pending(scope)?.phase).toBe('uncertain');
+    expect(store.pending(scope)?.preview.previewId).toBe(previewId);
+    expect(bulk.prepare).toHaveBeenCalledTimes(1);
+    expect(edit.confirm).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the record and shows the built text when a reload replay answers scope-changed (S2-F2)', async () => {
+    const principal = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const session = signal({ identity: { id: principal } });
+    const stored = preview();
+    const scope = `bulk-selection:users:${tabId}`;
+    sessionStorage.setItem(
+      `${USER_ATTRIBUTE_CONFIRMATION_PREFIX}${principal}.${scope}`,
+      JSON.stringify({
+        userId: scope,
+        submittedBy: principal,
+        preview: stored,
+        attributeNames: ['Programs'],
+        edits: [],
+        message: '',
+        phase: 'confirming',
+        displayId: null,
+      }),
+    );
+    edit.confirm.mockResolvedValueOnce({
+      ok: false,
+      message: SCOPE_CHANGED_TEXT,
+      uncertain: false,
+      reason: 'scope-changed',
+    });
+    build(null, categories, '', session);
+    await settle();
+    expect(edit.confirm).toHaveBeenCalledTimes(1);
+    expect(bulk.prepare).not.toHaveBeenCalled();
+    expect(text()).toContain(KEPT_SCOPE_TEXT);
+    expect(text()).not.toContain(SCOPE_CHANGED_TEXT);
+    const store = TestBed.inject(UserAttributeConfirmationStore);
+    expect(store.pending(scope)?.phase).toBe('uncertain');
+    expect(store.pending(scope)?.message).toBe(KEPT_SCOPE_TEXT);
+    expect(store.pending(scope)?.preview.previewId).toBe(previewId);
+  });
+
+  it('keeps a restored grid confirmation and shows the built text when its stored read answers scope-changed (S2-F2)', async () => {
+    const principal = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const session = signal({ identity: { id: principal } });
+    const gridScope = `grid:users:${tabId}`;
+    const prepared = preview({
+      source: 'edit-list',
+      changes: null,
+      attributeChanges: 2,
+      selected: 2,
+      eligible: 2,
+      unchanged: 0,
+    });
+    sessionStorage.setItem(
+      `${USER_ATTRIBUTE_CONFIRMATION_PREFIX}${principal}.${gridScope}`,
+      JSON.stringify({
+        userId: gridScope,
+        submittedBy: principal,
+        preview: prepared,
+        attributeNames: ['Programs'],
+        edits: [],
+        message: 'Cannot reach Campus Commander. Your changes are still here.',
+        phase: 'uncertain',
+        displayId: null,
+      }),
+    );
+    bulk.readTargetsPage.mockResolvedValueOnce({
+      ok: false,
+      message: SCOPE_CHANGED_TEXT,
+      reason: 'scope-changed',
+    });
+    build(prepared, categories, '', session, gridScope);
+    await settle();
+    expect(text()).toContain(KEPT_SCOPE_TEXT);
+    expect(text()).not.toContain(SCOPE_CHANGED_TEXT);
+    expect(button('Retry')).toBeUndefined();
+    expect(bulk.prepare).not.toHaveBeenCalled();
+    expect(edit.confirm).not.toHaveBeenCalled();
+    const store = TestBed.inject(UserAttributeConfirmationStore);
+    expect(store.pending(gridScope)?.phase).toBe('uncertain');
+    expect(store.pending(gridScope)?.preview.previewId).toBe(previewId);
   });
 });

@@ -63,6 +63,7 @@ import {
   ATTRIBUTE_CREATING_JOB_TEXT,
   ATTRIBUTE_EXCLUDED_LINE,
   ATTRIBUTE_NOT_UPDATED_TEXT,
+  ATTRIBUTE_PERMISSION_CHANGED_TEXT,
   ATTRIBUTE_PREPARING_TEXT,
   ATTRIBUTE_RETRY_ROWS_LABEL,
   ATTRIBUTE_SAVING_TEXT,
@@ -222,6 +223,8 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
   readonly accepted = output<string>();
   /** Asks the page to read the category cache again. */
   readonly categoriesRetry = output<void>();
+  /** A grid save's preview died at 409 scope-changed, with text 2 (S2-F2). */
+  readonly scopeChanged = output<string>();
 
   private readonly flow = inject(UserAttributeBulkFlow);
   private readonly editFlow = inject(UserAttributeEditFlow);
@@ -965,12 +968,54 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
     if (this.done || request !== this.reviewRequest) return;
     this.reviewLoading.set(false);
     if (!answer.ok) {
+      if (answer.reason === 'scope-changed') {
+        this.scopeChangedRead(preview, answer.message);
+        return;
+      }
       this.reviewError.set(answer.message);
       this.reviewRows.set([]);
       this.reviewNext.set(null);
       return;
     }
     this.applyReviewPage(answer.value);
+  }
+
+  /**
+   * A stored read answered 409 scope-changed. A kept confirmation keeps its record and
+   * shows the built kept sentence instead of text 2. Without one the dead preview is
+   * released: a selection returns to Setup, and a grid save closes with text 2 (S2-F2).
+   */
+  private scopeChangedRead(
+    preview: UserAttributePreview,
+    message: string,
+  ): void {
+    this.reviewError.set(null);
+    if (this.confirmations.isPending(preview.previewId)) {
+      this.error.set(ATTRIBUTE_PERMISSION_CHANGED_TEXT);
+      return;
+    }
+    if (this.prepared()) {
+      this.releasePreparedPreview(preview, message);
+      return;
+    }
+    this.confirmations.resolve(preview.previewId);
+    this.confirming.set(false);
+    this.preview.set(null);
+    this.step.set('setup');
+    this.error.set(message);
+    this.reviewRows.set([]);
+    this.reviewNext.set(null);
+    this.focusStep();
+  }
+
+  /** Close a grid save whose preview died, and let the page show text 2 in its bar. */
+  private releasePreparedPreview(
+    preview: UserAttributePreview,
+    message: string,
+  ): void {
+    this.confirmations.resolve(preview.previewId);
+    this.scopeChanged.emit(message);
+    this.close();
   }
 
   private applyReviewPage(page: UserAttributeTargetsPage): void {
@@ -1055,17 +1100,23 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
     );
     if (!answer.ok && (answer.uncertain || unresolved)) {
       // The answer may have created the job. Keep the preview, its digest, and the
-      // submitted names until a receipt answers this same confirmation (R1-B).
+      // submitted names until a receipt answers this same confirmation (R1-B). A repeated
+      // confirm that answers scope-changed keeps the record and shows the built sentence
+      // instead of text 2 (S2-F2).
+      const message =
+        answer.reason === 'scope-changed'
+          ? ATTRIBUTE_PERMISSION_CHANGED_TEXT
+          : answer.message;
       this.confirmations.uncertain(
         submittedBy,
         this.scopeKey,
         preview,
         names,
-        answer.message,
+        message,
       );
       if (this.done) return;
       this.confirming.set(false);
-      this.error.set(`${answer.message} ${ATTRIBUTE_CONFIRM_UNCERTAIN_HINT}`);
+      this.error.set(`${message} ${ATTRIBUTE_CONFIRM_UNCERTAIN_HINT}`);
       this.focusStep();
       return;
     }
@@ -1082,11 +1133,19 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
         answer.message,
       );
       if (this.done) return;
+      // A grid save must not land on Setup, because Setup prepares from the grid
+      // selection and not from the draft (S2-F2).
+      if (answer.reason === 'scope-changed' && this.prepared()) {
+        this.releasePreparedPreview(preview, answer.message);
+        return;
+      }
       this.confirmations.resolve(preview.previewId);
       this.confirming.set(false);
       this.preview.set(null);
       this.step.set('setup');
       this.error.set(answer.message);
+      this.reviewRows.set([]);
+      this.reviewNext.set(null);
       this.focusStep();
       return;
     }

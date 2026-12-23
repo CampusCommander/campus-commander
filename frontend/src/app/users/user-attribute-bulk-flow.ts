@@ -14,6 +14,7 @@ import {
 import { AuthStore } from '../auth.store';
 import {
   attributeAnswerMessage,
+  attributeAnswerReason,
   type AttributeFlowAnswer,
 } from './user-attribute-edit-flow';
 import {
@@ -100,6 +101,7 @@ export class UserAttributeBulkFlow {
         return {
           ok: false,
           message: attributeAnswerMessage(response.status, body, 'grid'),
+          reason: attributeAnswerReason(response.status, body),
         };
       }
       const parsed = parse(body);
@@ -124,6 +126,7 @@ export class UserAttributeBulkFlow {
         return {
           ok: false,
           message: attributeAnswerMessage(response.status, body, 'grid'),
+          reason: attributeAnswerReason(response.status, body),
         };
       const parsed = parse(body);
       return parsed.success

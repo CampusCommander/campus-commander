@@ -63,6 +63,9 @@ export const ATTRIBUTE_OFFLINE_TEXT =
   'Cannot reach Campus Commander. Your changes are still here.';
 export const ATTRIBUTE_PERMISSION_CHANGED_TEXT =
   'Your access changed. Your changes are still here.';
+/** Text 2 of the S2-F2 design: the preview no longer matches the person's access. */
+export const ATTRIBUTE_SCOPE_CHANGED_TEXT =
+  'Your access changed after this preview was prepared. Prepare a new preview.';
 
 /**
  * The grid save and Set attributes name Google and the users, not the card. The details
