@@ -408,6 +408,9 @@ export async function qualifyJobPaths({
   const pidOf = async (session) =>
     (await session.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
 
+  const settle = (promise) =>
+    promise.then((value) => ({ value }), (error) => ({ error }));
+
   const waitRowBlocked = async (waiterPid, holderPid) => {
     for (let attempt = 0; attempt < 200; attempt += 1) {
       const blocked = (
@@ -803,6 +806,7 @@ export async function qualifyJobPaths({
           const executionId = await insertExecution(job.jobId);
           const holder = await openSession();
           const waiter = await openSession();
+          let pending = null;
           try {
             const cancelCorrelation = randomUUID();
             correlations.push(cancelCorrelation);
@@ -814,14 +818,16 @@ export async function qualifyJobPaths({
             await waiter.query('BEGIN');
             const waiterPid = await pidOf(waiter);
             const holderPid = await pidOf(holder);
-            const pending = waiter.query(
-              'SELECT cc.publish_org_units($1,$2,$3::jsonb,$4) AS result',
-              [
-                customer,
-                generation,
-                JSON.stringify(treeOf({ smith: '/Schools/Smith Cancel' })),
-                platformAdmin,
-              ],
+            pending = settle(
+              waiter.query(
+                'SELECT cc.publish_org_units($1,$2,$3::jsonb,$4) AS result',
+                [
+                  customer,
+                  generation,
+                  JSON.stringify(treeOf({ smith: '/Schools/Smith Cancel' })),
+                  platformAdmin,
+                ],
+              ),
             );
             await waitRowBlocked(waiterPid, holderPid);
             const cancelled = await holder.query(
@@ -836,7 +842,10 @@ export async function qualifyJobPaths({
             );
             assert.equal(cancelled.rows[0].result.outcome, 'requested');
             await holder.query('COMMIT');
-            const answer = await pending;
+            const settled = await pending;
+            pending = null;
+            if (settled.error) throw settled.error;
+            const answer = settled.value;
             await waiter.query('COMMIT');
             assert.equal(answer.rows[0].result.revision > 0, true);
             assert.deepEqual(await jobPaths(job.jobId), [
@@ -848,6 +857,7 @@ export async function qualifyJobPaths({
             );
             assert.ok(execution.cancel_requested_at);
           } finally {
+            await pending?.catch(() => undefined);
             await close(holder).catch(() => undefined);
             await close(waiter).catch(() => undefined);
           }
@@ -914,6 +924,7 @@ export async function qualifyJobPaths({
           const job = await createJob(['/Schools/Smith']);
           const holder = await openSession();
           const waiter = await openSession();
+          let pending = null;
           try {
             await holder.query('BEGIN');
             await holder.query(
@@ -923,19 +934,23 @@ export async function qualifyJobPaths({
             await waiter.query('BEGIN');
             const waiterPid = await pidOf(waiter);
             const holderPid = await pidOf(holder);
-            const pending = waiter.query(
-              'SELECT cc.publish_org_units($1,$2,$3::jsonb,$4) AS result',
-              [
-                customer,
-                generation,
-                JSON.stringify(treeOf({ smith: '/Schools/Smith Scheduled' })),
-                platformAdmin,
-              ],
+            pending = settle(
+              waiter.query(
+                'SELECT cc.publish_org_units($1,$2,$3::jsonb,$4) AS result',
+                [
+                  customer,
+                  generation,
+                  JSON.stringify(treeOf({ smith: '/Schools/Smith Scheduled' })),
+                  platformAdmin,
+                ],
+              ),
             );
             await waitRowBlocked(waiterPid, holderPid);
             await scheduleJob(job, holder);
             await holder.query('COMMIT');
-            await pending;
+            const settled = await pending;
+            pending = null;
+            if (settled.error) throw settled.error;
             await waiter.query('COMMIT');
             assert.deepEqual(await jobPaths(job.jobId), [
               '/Schools/Smith Scheduled',
@@ -950,6 +965,7 @@ export async function qualifyJobPaths({
               1,
             );
           } finally {
+            await pending?.catch(() => undefined);
             await close(holder).catch(() => undefined);
             await close(waiter).catch(() => undefined);
           }
@@ -1093,6 +1109,7 @@ export async function qualifyJobPaths({
               : null;
           const holder = await openSession();
           const worker = await openSession();
+          let pending = null;
           try {
             await holder.query('BEGIN');
             await holder.query(
@@ -1102,16 +1119,17 @@ export async function qualifyJobPaths({
             await worker.query('BEGIN');
             const workerPid = await pidOf(worker);
             const holderPid = await pidOf(holder);
-            let pending;
             if (kind === 'publish') {
-              pending = worker.query(
-                'SELECT cc.publish_org_units($1,$2,$3::jsonb,$4) AS result',
-                [
-                  customer,
-                  generation,
-                  JSON.stringify(renamedUnits),
-                  platformAdmin,
-                ],
+              pending = settle(
+                worker.query(
+                  'SELECT cc.publish_org_units($1,$2,$3::jsonb,$4) AS result',
+                  [
+                    customer,
+                    generation,
+                    JSON.stringify(renamedUnits),
+                    platformAdmin,
+                  ],
+                ),
               );
             } else if (kind === 'apply') {
               const readAt = (
@@ -1125,29 +1143,33 @@ export async function qualifyJobPaths({
                   [customer],
                 )
               ).fingerprint;
-              pending = worker.query(
-                'SELECT cc.apply_org_unit_sync($1,$2,$3::jsonb,$4::timestamptz,$5) AS result',
-                [
-                  customer,
-                  syncJob.jobId,
-                  JSON.stringify(renamedUnits),
-                  readAt,
-                  fingerprint,
-                ],
+              pending = settle(
+                worker.query(
+                  'SELECT cc.apply_org_unit_sync($1,$2,$3::jsonb,$4::timestamptz,$5) AS result',
+                  [
+                    customer,
+                    syncJob.jobId,
+                    JSON.stringify(renamedUnits),
+                    readAt,
+                    fingerprint,
+                  ],
+                ),
               );
             } else {
               const refreshCorrelation = randomUUID();
               correlations.push(refreshCorrelation);
-              pending = worker.query(
-                'SELECT cc.refresh_org_units($1,$2,$3,$4,$5::jsonb,NULL,$6) AS result',
-                [
-                  platformAdmin,
-                  adminVersion,
-                  customer,
-                  generation,
-                  JSON.stringify(renamedUnits),
-                  refreshCorrelation,
-                ],
+              pending = settle(
+                worker.query(
+                  'SELECT cc.refresh_org_units($1,$2,$3,$4,$5::jsonb,NULL,$6) AS result',
+                  [
+                    platformAdmin,
+                    adminVersion,
+                    customer,
+                    generation,
+                    JSON.stringify(renamedUnits),
+                    refreshCorrelation,
+                  ],
+                ),
               );
             }
             await waitRowBlocked(workerPid, holderPid);
@@ -1156,10 +1178,13 @@ export async function qualifyJobPaths({
               'SELECT 1 FROM cc.google_connection WHERE singleton FOR UPDATE',
             );
             await holder.query('COMMIT');
-            await pending;
+            const settled = await pending;
+            pending = null;
+            if (settled.error) throw settled.error;
             await worker.query('COMMIT');
             assert.deepEqual(await jobPaths(changed.jobId), [renamedPath]);
           } finally {
+            await pending?.catch(() => undefined);
             await close(holder).catch(() => undefined);
             await close(worker).catch(() => undefined);
           }
