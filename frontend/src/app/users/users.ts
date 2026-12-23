@@ -601,19 +601,23 @@ export class UsersPage implements OnInit, OnDestroy {
     }
   }
 
-  /** The submitted edits whose frozen row is eligible, and so can confirm and settle. */
+  /**
+   * The submitted edits whose frozen row is eligible, and so can confirm and settle. An
+   * edit with no target row is outside the read access, deleted, or unknown: the preview
+   * counts it in `excluded` and holds no row for it (rule M2), so it stays in the draft.
+   */
   private eligibleEditsOf(
     edits: readonly UserAttributeEdit[],
     targets: readonly UserAttributeTarget[],
     preview: UserAttributePreview,
   ): UserAttributeEdit[] {
     if (preview.eligible === 0) return [];
-    const ineligible = new Set(
+    const eligible = new Set(
       targets
-        .filter((target) => target.disposition !== 'eligible')
+        .filter((target) => target.disposition === 'eligible')
         .map((target) => draftKey(target)),
     );
-    return edits.filter((edit) => !ineligible.has(draftKey(edit)));
+    return edits.filter((edit) => eligible.has(draftKey(edit)));
   }
 
   /** Confirm one prepared preview and hand its receipt to the page. */

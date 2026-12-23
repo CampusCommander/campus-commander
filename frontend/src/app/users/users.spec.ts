@@ -1732,7 +1732,31 @@ describe('the in-grid attribute draft (design K26)', () => {
           }),
         ),
       [`/api/users/attribute-previews/${previewId}/targets`]: () =>
-        Response.json({ targets: [], nextCursor: null }),
+        Response.json({
+          targets: [
+            {
+              userId: '1100000000000000001',
+              userName: 'Amara Okafor',
+              primaryEmail: 'amara.okafor@example.org',
+              attribute: 'attr:Student.grade_level',
+              currentValue: 9,
+              newValue: [11],
+              disposition: 'eligible',
+              observedAt: '2026-11-16T12:00:00.000Z',
+            },
+            {
+              userId: '1100000000000000002',
+              userName: 'Aaron Whitfield',
+              primaryEmail: 'aaron.whitfield@example.org',
+              attribute: 'attr:Student.grade_level',
+              currentValue: 7,
+              newValue: [10],
+              disposition: 'eligible',
+              observedAt: '2026-11-16T12:00:00.000Z',
+            },
+          ],
+          nextCursor: null,
+        }),
     });
     const { draft, store } = page({ sync: ready(), request });
     stageTwo(draft);
@@ -1960,6 +1984,131 @@ describe('the in-grid attribute draft (design K26)', () => {
       '1100000000000000002',
     ]);
     expect(second.draft.settledUserIds()).toEqual(['1100000000000000001']);
+    expect(
+      second.draft.valueFor(
+        userRow({ userId: '1100000000000000002' }),
+        attributeColumn(),
+      ),
+    ).toBe('10');
+  });
+
+  /** The one target row of a count-only mixed save: the excluded user has no row (rule M2). */
+  const countOnlyTargets = {
+    targets: [mixedTargets.targets[0]],
+    nextCursor: null,
+  };
+
+  it('keeps a count-only excluded edit out of the confirmation and in the draft (S2-F2)', async () => {
+    const principal = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const mixed = previewAnswer({
+      attributeChanges: 1,
+      selected: 2,
+      eligible: 1,
+      unchanged: 0,
+      conflicts: 0,
+      excluded: 1,
+    });
+    const request = routes({
+      '/api/users/attribute-previews': () => Response.json(mixed),
+      [`/api/users/attribute-previews/${previewId}/targets`]: () =>
+        Response.json(countOnlyTargets),
+    });
+    const { draft, store } = page({ sync: ready(), request, principal });
+    stageTwo(draft);
+    const fixture = render();
+    button(fixture, 'Save changes')!.click();
+    await settle(fixture);
+    const confirmations = TestBed.inject(UserAttributeConfirmationStore);
+    // The excluded edit has no target row, so the confirmation holds the eligible edit only.
+    const retained = confirmations.editsFor(previewId);
+    expect(retained).toHaveLength(1);
+    expect(retained[0]?.userId).toBe('1100000000000000001');
+    const scope = `grid:${store.selectionTab}`;
+    expect(confirmations.begin(scope, mixed as never, ['Grade level'])).toBe(
+      principal,
+    );
+    confirmations.accept(
+      principal,
+      scope,
+      mixed as never,
+      ['Grade level'],
+      'UAT-014',
+    );
+    const dialog = fixture.debugElement.query(By.directive(BulkDialogStub));
+    dialog.componentInstance.accepted.emit('UAT-014');
+    jobSettles();
+    fixture.detectChanges();
+    await settle(fixture);
+    // The excluded edit stays pending in the draft and shows its staged value.
+    expect(draft.entries().map((entry) => entry.userId)).toEqual([
+      '1100000000000000002',
+    ]);
+    expect(draft.entries()[0]?.state).toBe('pending');
+    expect(draft.settledUserIds()).toEqual(['1100000000000000001']);
+    expect(
+      draft.settledFor('1100000000000000002', attributeColumn().id),
+    ).toBeNull();
+    expect(
+      draft.valueFor(
+        userRow({ userId: '1100000000000000002' }),
+        attributeColumn(),
+      ),
+    ).toBe('10');
+  });
+
+  it('keeps a count-only excluded edit when a reload recovers the accepted receipt (S2-F2)', async () => {
+    const principal = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const mixed = previewAnswer({
+      attributeChanges: 1,
+      selected: 2,
+      eligible: 1,
+      unchanged: 0,
+      conflicts: 0,
+      excluded: 1,
+    });
+    const request = routes({
+      '/api/users/attribute-previews': () => Response.json(mixed),
+      [`/api/users/attribute-previews/${previewId}/targets`]: () =>
+        Response.json(countOnlyTargets),
+    });
+    const first = page({ sync: ready(), request, principal });
+    stageTwo(first.draft);
+    const firstFixture = render();
+    button(firstFixture, 'Save changes')!.click();
+    await settle(firstFixture);
+    const confirmations = TestBed.inject(UserAttributeConfirmationStore);
+    const retained = confirmations.editsFor(previewId);
+    expect(retained).toHaveLength(1);
+    const scope = `grid:${first.store.selectionTab}`;
+    // The dialog accepted the job, and the page reloaded before its job answered.
+    sessionStorage.setItem(
+      `${USER_ATTRIBUTE_CONFIRMATION_PREFIX}${principal}.${scope}`,
+      JSON.stringify({
+        userId: scope,
+        submittedBy: principal,
+        preview: mixed,
+        attributeNames: ['Grade level'],
+        edits: retained,
+        message: '',
+        phase: 'accepted',
+        displayId: 'UAT-014',
+      }),
+    );
+    firstFixture.destroy();
+    TestBed.resetTestingModule();
+    const second = page({ sync: ready(), request: routes({}), principal });
+    const job = jobSettles();
+    const secondFixture = render();
+    await settle(secondFixture);
+    expect(job).toHaveBeenCalled();
+    expect(second.draft.entries().map((entry) => entry.userId)).toEqual([
+      '1100000000000000002',
+    ]);
+    expect(second.draft.entries()[0]?.state).toBe('pending');
+    expect(second.draft.settledUserIds()).toEqual(['1100000000000000001']);
+    expect(
+      second.draft.settledFor('1100000000000000002', attributeColumn().id),
+    ).toBeNull();
     expect(
       second.draft.valueFor(
         userRow({ userId: '1100000000000000002' }),
