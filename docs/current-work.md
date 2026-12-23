@@ -974,3 +974,7 @@ S1 was signed off on 2026-12-11 ([S1 sign-off](workflows/ou-scoped-access.md#s1-
 `fo` is the [job fan-out and fan-in design](superpowers/specs/2026-11-29-job-fan-out-fan-in-design.md).
 A design addendum and its card plan come before the first build card of each slice.
 Each slice ends with an owner sign-off.
+
+On 2026-12-23 the owner started the design and mockups of Users S4 account actions beside this workflow.
+Owner, in the main chat: "A, go ahead and start the design and mockups now. Though I would like to add password reset now. For now we will just add that as a single user action. Do not plan on a bulk action for that yet."
+The [S4 section](workflows/user-management.md#slice-s4-account-actions) of the record holds the actions, the defaults, and the exclusions.
