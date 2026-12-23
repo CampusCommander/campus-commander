@@ -44,7 +44,7 @@ export async function qualifyDeviceWriteConfirm({
   issuer,
 }) {
   const [
-    { DeviceUpdates },
+    { DeviceUpdates, previewFreezeSummary },
     { DeviceActions },
     { selectionStorageKey },
     { deviceDescriptor },
@@ -326,6 +326,7 @@ export async function qualifyDeviceWriteConfirm({
         assert.equal(rows[0].workflow, 'job_execution');
         assert.equal(rows[0].status, 'accepted');
         assert.equal(Number(rows[0].target_count), 3);
+        assert.deepEqual(rows[0].target_org_unit_paths, ['/B9c School']);
         assert.equal(rows[0].batch_count, null);
         // Slice 6a writes no old-model row, so nothing but the job and its file hold the plan.
         assert.equal(rows.length, 1);
@@ -445,6 +446,7 @@ export async function qualifyDeviceWriteConfirm({
         assert.equal(rows[0].workflow, 'job_execution');
         assert.equal(rows[0].status, 'accepted');
         assert.equal(rows[0].action, 'deprovision');
+        assert.deepEqual(rows[0].target_org_unit_paths, ['/B9c School']);
         // The jobConfig names the status change and its reason, and no other value.
         const config = await jobConfigOf(rows[0].job_id);
         assert.equal(config.type, 'deviceStatus');
@@ -465,6 +467,151 @@ export async function qualifyDeviceWriteConfirm({
         assert.equal(executionStarts.at(-1).jobId, rows[0].job_id);
         // The preview keeps its frozen targets, as the update path does.
         assert.equal(await targetCount(action.previewId), 3);
+      },
+    );
+
+    await check(
+      'S3B2 an update move from Smith to Jones stores both paths once and the recorded source path',
+      async () => {
+        for (const id of ['b9c-m1', 'b9c-m2'])
+          await migrator.query(
+            `INSERT INTO cc.devices(customer_id,device_id,serial_number,model,org_unit_path,status,last_entity_sync)
+             VALUES($1,$2,$3,'B9c model','/B9c School/Smith','ACTIVE',clock_timestamp())`,
+            [customer, id, `SN-${id}`],
+          );
+        const moveKey = {
+          gridId: 'devices',
+          tabId: `b9c-move-${randomUUID()}`,
+        };
+        selections.set(
+          selectionStorageKey(deviceDescriptor, actor, moveKey),
+          raw(['b9c-m1', 'b9c-m2']),
+        );
+        const preview = await updates.preview(session, current, {
+          ...moveKey,
+          changes: [
+            {
+              field: 'orgUnitPath',
+              mode: 'move',
+              value: '/B9c School/Jones',
+            },
+          ],
+        });
+        assert.equal(preview.eligible, 2);
+        const answer = await updates.confirm(
+          session,
+          current,
+          preview.previewId,
+          {
+            manifestDigest: preview.manifestDigest,
+            acknowledged: true,
+          },
+        );
+        assert.equal(answer.existing, false);
+        const rows = await newJobRows(preview.previewId);
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].type, 'deviceUpdate');
+        assert.deepEqual(rows[0].target_org_unit_paths, [
+          '/B9c School/Smith',
+          '/B9c School/Jones',
+        ]);
+        const config = await jobConfigOf(rows[0].job_id);
+        assert.deepEqual(config.data.recorded, {
+          'b9c-m1': {
+            orgUnitPath: '/B9c School/Smith',
+            serialNumber: 'SN-b9c-m1',
+          },
+          'b9c-m2': {
+            orgUnitPath: '/B9c School/Smith',
+            serialNumber: 'SN-b9c-m2',
+          },
+        });
+      },
+    );
+
+    await check(
+      'S3B2 a frozen target with a null path beside a known path stores a null path list',
+      async () => {
+        const previewId = randomUUID();
+        const digest = 'b'.repeat(64);
+        const now = new Date();
+        const targets = [
+          {
+            ordinal: 0,
+            deviceId: 'b9c-null',
+            serialNumber: 'SN-b9c-null',
+            orgUnitPath: null,
+            observedAt: null,
+            disposition: 'eligible',
+            exclusionReason: null,
+            fields: [
+              {
+                field: 'notes',
+                baselineValue: null,
+                requestedValue: 'New note',
+                observedValue: null,
+                disposition: 'eligible',
+              },
+            ],
+          },
+          {
+            ordinal: 1,
+            deviceId: 'b9c-known',
+            serialNumber: 'SN-b9c-known',
+            orgUnitPath: '/B9c School',
+            observedAt: null,
+            disposition: 'eligible',
+            exclusionReason: null,
+            fields: [
+              {
+                field: 'notes',
+                baselineValue: null,
+                requestedValue: 'Another note',
+                observedValue: null,
+                disposition: 'eligible',
+              },
+            ],
+          },
+        ];
+        const summary = previewFreezeSummary({
+          action: 'annotated-location',
+          actionVersion: 3,
+          deprovisionReason: null,
+          changes: [],
+          targets,
+          outsideAccessCount: 0,
+          digest,
+          displayId: 'PV-900001',
+          preparedAt: now.toISOString(),
+          expiresAt: new Date(now.getTime() + 15 * 60 * 1000).toISOString(),
+          createdBy: actor,
+          permissionVersion: 1,
+          customerId: customer,
+          generation,
+          scopeRevision: 1,
+          refreshJobId: null,
+        });
+        await previews.write(previewId, targets, summary);
+        const answer = await confirmations.confirm({
+          actorId: actor,
+          permissionVersion: 1,
+          customerId: customer,
+          previewId,
+          manifestDigest: digest,
+          typedPhrase: null,
+        });
+        assert.equal(answer.existing, false);
+        const rows = await newJobRows(previewId);
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].target_org_unit_paths, null);
+        const config = await jobConfigOf(rows[0].job_id);
+        assert.deepEqual(config.data.recorded, {
+          'b9c-null': { orgUnitPath: null, serialNumber: 'SN-b9c-null' },
+          'b9c-known': {
+            orgUnitPath: '/B9c School',
+            serialNumber: 'SN-b9c-known',
+          },
+        });
       },
     );
 

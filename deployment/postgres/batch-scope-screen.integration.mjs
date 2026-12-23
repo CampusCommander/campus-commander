@@ -889,6 +889,47 @@ export async function qualifyBatchScopeScreen({
     );
 
     await check(
+      'S2B1-7b: a removed device and user answer their last stored path in current_path and keep the case 5 outside answer',
+      async () => {
+        const technician = await executionFor(techLee, 'start');
+        const scopedRows = await screen(technician, [
+          deviceItem(devRemoved, ['devices:read'], W_STUDENTS),
+          userItem(userRemoved, ['users:read'], W_STUDENTS),
+          deviceItem(missingDevice, ['devices:read'], W_STUDENTS),
+          userItem(missingUser, ['users:read'], W_STUDENTS),
+          deviceItem(devSmith, ['devices:read'], W_STUDENTS),
+        ]);
+        assert.deepEqual(scopedRows, [
+          { item_id: devRemoved, current_path: W_STUDENTS, outside: true },
+          { item_id: userRemoved, current_path: W_STUDENTS, outside: true },
+          { item_id: missingDevice, current_path: null, outside: true },
+          { item_id: missingUser, current_path: null, outside: true },
+          {
+            item_id: devSmith,
+            current_path: '/Schools/Smith/Students',
+            outside: false,
+          },
+        ]);
+        const holder = await executionFor(wholeDomain, 'start');
+        const allRows = await screen(holder, [
+          deviceItem(devRemoved, ['devices:read'], null),
+          userItem(userRemoved, ['users:read'], null),
+        ]);
+        assert.deepEqual(allRows, [
+          { item_id: devRemoved, current_path: W_STUDENTS, outside: false },
+          { item_id: userRemoved, current_path: W_STUDENTS, outside: false },
+        ]);
+        const scheduled = await executionFor(techLee, 'schedule');
+        assert.deepEqual(
+          await screen(scheduled, [
+            deviceItem(devRemoved, ['devices:read'], null),
+          ]),
+          [{ item_id: devRemoved, current_path: W_STUDENTS, outside: true }],
+        );
+      },
+    );
+
+    await check(
       'S2B1-8: coverage all passes without a path or an inventory row on a device item and a user item',
       async () => {
         const holder = await executionFor(wholeDomain, 'start');

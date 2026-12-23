@@ -183,6 +183,7 @@ export async function loadMigrations() {
       '080-device-write-scope',
       '081-import-scope',
       '082-user-write-scope',
+      '083-job-target-paths',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),

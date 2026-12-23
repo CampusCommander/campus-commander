@@ -624,6 +624,63 @@ export async function qualifyImportApplyJobs({
       },
     });
   };
+  const writeMoveValidationFiles = async (
+    jobId,
+    executionId,
+    entries,
+    sourcePath,
+    destinationPath,
+  ) => {
+    await writeJson(paths.stepIndexPath(jobId, executionId, 'validateRows'), {
+      version: 1,
+      proposedLines: [entries.length],
+    });
+    await writeJson(
+      paths.batchResultsPath(jobId, executionId, 'validateRows', 0),
+      {
+        success: entries.map((entry, index) => ({
+          [entry.deviceId]: {
+            row: index + 2,
+            lines: [
+              {
+                changeType: 'field',
+                field: 'orgUnitPath',
+                mode: 'move',
+                currentValue: sourcePath,
+                newValue: destinationPath,
+              },
+            ],
+            warnings: [],
+            serialNumber: entry.serialNumber,
+            orgUnitPath: sourcePath,
+          },
+        })),
+        failure: [],
+      },
+    );
+    await writeJson(paths.resultsPath(jobId, executionId), {
+      outputs: {
+        counts: {
+          rows: entries.length,
+          unchanged: 0,
+          noChangeNeeded: 0,
+          proposed: entries.length,
+          rejected: 0,
+        },
+        refresh: { staleDevicesRead: 0, oldestObservedAt: null },
+        changes: {
+          fieldChanges: entries.length,
+          fieldChangeDevices: entries.length,
+          disable: 0,
+          reenable: 0,
+          deprovision: [],
+        },
+        warnings: 0,
+        refusal: null,
+        source: { name: 'devices.csv', sizeBytes: 128, mode: 'sync-changes' },
+      },
+    });
+  };
   const runExecute = (who, displayId, planId, permissions = []) =>
     executeApi.execute(
       routeSession(who),
@@ -893,6 +950,65 @@ export async function qualifyImportApplyJobs({
       );
       assert.equal(cancelled.outcome, 'conflict');
       assert.equal(cancelled.plan.state, 'executed');
+    },
+  );
+
+  await check(
+    'S3B2 an import apply move records the source path and the destination once',
+    async () => {
+      await setupApi();
+      const suffix = randomUUID().slice(0, 8);
+      const source = '/Schools/Smith/Students';
+      const destination = '/Schools/Jones/Students';
+      const entries = [
+        { deviceId: `s2b7-imp-${suffix}-1`, serialNumber: 'SN-s2b7-1' },
+        { deviceId: `s2b7-imp-${suffix}-2`, serialNumber: 'SN-s2b7-2' },
+      ];
+      for (const entry of entries)
+        await insertDevice(entry.deviceId, source, entry.serialNumber);
+      const validate = await createJob(
+        actor,
+        'deviceImportValidate',
+        'validate-device-import',
+      );
+      const validationExecution = await finishedExecution(validate.jobId);
+      await writeMoveValidationFiles(
+        validate.jobId,
+        validationExecution,
+        entries,
+        source,
+        destination,
+      );
+      const answer = await runExecute(
+        actor,
+        validate.displayId,
+        validationExecution,
+      );
+      assert.equal(answer.plan.state, 'executed');
+      assert.equal(answer.receipts.length, 1);
+      const applyJobId = answer.receipts[0].jobId;
+      jobs.push(applyJobId);
+      const row = await adminRow(
+        'SELECT type,target_count,target_org_unit_paths FROM cc.jobs WHERE job_id=$1',
+        [applyJobId],
+      );
+      assert.equal(row.type, 'deviceImportApply');
+      assert.equal(row.target_count, 2);
+      assert.deepEqual(row.target_org_unit_paths, [source, destination]);
+      const config = await store.readJson(
+        paths.jobConfigPath(applyJobId),
+        4 * 1024 * 1024,
+      );
+      assert.deepEqual(config.data.recorded, {
+        [entries[0].deviceId]: {
+          orgUnitPath: source,
+          serialNumber: 'SN-s2b7-1',
+        },
+        [entries[1].deviceId]: {
+          orgUnitPath: source,
+          serialNumber: 'SN-s2b7-2',
+        },
+      });
     },
   );
 

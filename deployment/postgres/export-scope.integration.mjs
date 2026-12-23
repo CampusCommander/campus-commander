@@ -544,7 +544,7 @@ export async function qualifyExportScope({
   const jobHeader = async (jobId) =>
     (
       await sql(
-        'SELECT target_count,status,kind FROM cc.jobs WHERE job_id=$1',
+        'SELECT target_count,status,kind,target_org_unit_paths FROM cc.jobs WHERE job_id=$1',
         [jobId],
       )
     ).rows[0];
@@ -621,6 +621,14 @@ export async function qualifyExportScope({
           ['s1b8-dev-u1b', 's1b8-dev-u1a'],
           'The kept list holds the U1 devices in input order.',
         );
+        assert.deepEqual(scoped.recorded, {
+          's1b8-dev-u1b': { orgUnitPath: U1, serialNumber: 'SN-s1b8-dev-u1b' },
+          's1b8-dev-u1a': { orgUnitPath: U1, serialNumber: 'SN-s1b8-dev-u1a' },
+        });
+        assert.deepEqual(
+          (await jobHeader(scoped.receipt.jobId)).target_org_unit_paths,
+          [U1],
+        );
 
         // Coverage all keeps every input ID, an unknown one included, as at the base.
         const wide = await createExport({
@@ -637,6 +645,79 @@ export async function qualifyExportScope({
           'unknown-device',
           's1b8-dev-u1a',
         ]);
+        assert.deepEqual(wide.recorded, {
+          's1b8-dev-u2a': { orgUnitPath: U2, serialNumber: 'SN-s1b8-dev-u2a' },
+          's1b8-dev-u1a': { orgUnitPath: U1, serialNumber: 'SN-s1b8-dev-u1a' },
+        });
+        assert.equal(
+          (await jobHeader(wide.receipt.jobId)).target_org_unit_paths,
+          null,
+          'One kept device with no row makes the whole path list NULL.',
+        );
+      },
+    );
+
+    await check(
+      'P1b a scoped export keeps only its devices and paths, and a whole-domain export stores every kept path',
+      async () => {
+        const smith = await scopedPerson('P1b smith', [
+          [['devices:read', 'devices:bulk-actions', 'devices:export'], [U1]],
+        ]);
+        const smithVersion = (await versionOf(smith)).permission_version;
+        const scoped = await createExport({
+          actor: smith,
+          version: smithVersion,
+          devices: ['s1b8-dev-u2a', 's1b8-dev-u1b', 's1b8-dev-u1a'],
+        });
+        assert.equal(scoped.outcome, 'created', JSON.stringify(scoped));
+        jobs.push(scoped.receipt.jobId);
+        assert.deepEqual(scoped.devices, ['s1b8-dev-u1b', 's1b8-dev-u1a']);
+        assert.equal(scoped.receipt.omittedCount, 1);
+        assert.deepEqual(scoped.recorded, {
+          's1b8-dev-u1b': { orgUnitPath: U1, serialNumber: 'SN-s1b8-dev-u1b' },
+          's1b8-dev-u1a': { orgUnitPath: U1, serialNumber: 'SN-s1b8-dev-u1a' },
+        });
+        assert.deepEqual(
+          (await jobHeader(scoped.receipt.jobId)).target_org_unit_paths,
+          [U1],
+        );
+        const district = await principal('P1b district');
+        for (const action of [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:export',
+        ])
+          await grant(district, action, {
+            kind: 'district',
+            customerId: customer,
+          });
+        const districtVersion = (await versionOf(district)).permission_version;
+        const all = await createExport({
+          actor: district,
+          version: districtVersion,
+          devices: ['s1b8-dev-root', 's1b8-dev-u1a', 's1b8-dev-u2a'],
+        });
+        assert.equal(all.outcome, 'created', JSON.stringify(all));
+        jobs.push(all.receipt.jobId);
+        assert.deepEqual(all.devices, [
+          's1b8-dev-root',
+          's1b8-dev-u1a',
+          's1b8-dev-u2a',
+        ]);
+        assert.deepEqual(all.recorded, {
+          's1b8-dev-root': {
+            orgUnitPath: '/',
+            serialNumber: 'SN-s1b8-dev-root',
+          },
+          's1b8-dev-u1a': { orgUnitPath: U1, serialNumber: 'SN-s1b8-dev-u1a' },
+          's1b8-dev-u2a': { orgUnitPath: U2, serialNumber: 'SN-s1b8-dev-u2a' },
+        });
+        assert.deepEqual(
+          [
+            ...(await jobHeader(all.receipt.jobId)).target_org_unit_paths,
+          ].sort(),
+          ['/', U1, U2].sort(),
+        );
       },
     );
 
@@ -1123,6 +1204,79 @@ export async function qualifyExportScope({
           'The omitted count equals the input count.',
         );
         assert.equal((await jobHeader(created.receipt.jobId)).target_count, 0);
+      },
+    );
+
+    await check(
+      'P7b a device move that commits while the export create waits gives one consistent answer',
+      async () => {
+        const person = await scopedPerson('P7b', [
+          [['devices:read', 'devices:bulk-actions', 'devices:export'], [U1]],
+        ]);
+        const version = (await versionOf(person)).permission_version;
+        const holder = await connect('cc-migrator');
+        const waiter = await connect('cc-app');
+        let pending = null;
+        try {
+          const holderPid = (
+            await holder.query('SELECT pg_backend_pid() AS pid')
+          ).rows[0].pid;
+          const waiterPid = (
+            await waiter.query('SELECT pg_backend_pid() AS pid')
+          ).rows[0].pid;
+          await holder.query('BEGIN');
+          await holder.query(
+            'UPDATE cc.devices SET org_unit_path=$1 WHERE customer_id=$2 AND device_id=$3',
+            [U1, customer, 's1b8-dev-u2b'],
+          );
+          await holder.query(
+            'SELECT observation FROM cc.google_connection WHERE singleton FOR UPDATE',
+          );
+          pending = settle(
+            answer(waiter, createSql, [
+              person,
+              version,
+              customer,
+              randomUUID(),
+              'edit',
+              'csv',
+              'serialNumber',
+              'asc',
+              [],
+              JSON.stringify(['s1b8-dev-u2b']),
+              randomUUID(),
+              null,
+              null,
+            ]),
+          );
+          await waitForBlock(waiterPid, holderPid);
+          await holder.query('COMMIT');
+          const settled = await pending;
+          pending = null;
+          assert.equal(settled.error, null, String(settled.error));
+          assert.equal(settled.value.outcome, 'created');
+          jobs.push(settled.value.receipt.jobId);
+          assert.deepEqual(settled.value.devices, ['s1b8-dev-u2b']);
+          assert.deepEqual(settled.value.recorded, {
+            's1b8-dev-u2b': {
+              orgUnitPath: U1,
+              serialNumber: 'SN-s1b8-dev-u2b',
+            },
+          });
+          assert.deepEqual(
+            (await jobHeader(settled.value.receipt.jobId))
+              .target_org_unit_paths,
+            [U1],
+          );
+        } finally {
+          await pending?.catch(() => undefined);
+          await holder.query('ROLLBACK').catch(() => undefined);
+          await Promise.allSettled([holder.end(), waiter.end()]);
+          await sql(
+            'UPDATE cc.devices SET org_unit_path=$1 WHERE customer_id=$2 AND device_id=$3',
+            [U2, customer, 's1b8-dev-u2b'],
+          );
+        }
       },
     );
 

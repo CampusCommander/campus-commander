@@ -3005,6 +3005,59 @@ export async function qualifyDeviceUpdates({
         });
       },
     );
+
+    await check(
+      'S3B2 a grid-save move from Smith to Jones stores both paths once and the recorded source path',
+      async () => {
+        const edit = await updates.editPreview(session, current, {
+          edits: [
+            {
+              deviceId: 's2b4-smith-1',
+              field: 'orgUnitPath',
+              mode: 'move',
+              value: '/Schools/Jones/Students',
+              baselineValue: '/Schools/Smith/Students',
+            },
+          ],
+        });
+        assert.equal(edit.eligible, 1);
+        const confirmed = await updates.confirm(
+          session,
+          current,
+          edit.previewId,
+          { manifestDigest: edit.manifestDigest, acknowledged: true },
+        );
+        assert.equal(confirmed.existing, false);
+        const job = (
+          await migrator.query(
+            'SELECT type,target_org_unit_paths FROM cc.jobs WHERE job_id=$1',
+            [confirmed.receipt.jobId],
+          )
+        ).rows[0];
+        assert.equal(job.type, 'deviceUpdate');
+        assert.deepEqual(job.target_org_unit_paths, [
+          '/Schools/Smith/Students',
+          '/Schools/Jones/Students',
+        ]);
+        const config = JSON.parse(
+          await readFile(
+            join(
+              artifactDirectory,
+              'jobs',
+              confirmed.receipt.jobId,
+              'jobConfig.json',
+            ),
+            'utf8',
+          ),
+        );
+        assert.deepEqual(config.data.recorded, {
+          's2b4-smith-1': {
+            orgUnitPath: '/Schools/Smith/Students',
+            serialNumber: 'SN-s2b4-smith-1',
+          },
+        });
+      },
+    );
   } finally {
     await migrator.query('UPDATE cc.google_connection SET active=$1', [
       wasActive,

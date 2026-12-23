@@ -149,7 +149,7 @@ export async function qualifyExportJobs({
   const header = async (jobId) =>
     (
       await admin(
-        `SELECT kind,scope_kind,type,workflow,action,status,target_count,config_path
+        `SELECT kind,scope_kind,type,workflow,action,status,target_count,target_org_unit_paths,config_path
           FROM cc.jobs WHERE job_id=$1`,
         [jobId],
       )
@@ -195,6 +195,10 @@ export async function qualifyExportJobs({
       assert.equal(created.receipt.rows, 2);
       assert.equal(created.receipt.omittedCount, 0);
       assert.deepEqual(created.devices, ['exp-b', 'exp-a']);
+      assert.deepEqual(created.recorded, {
+        'exp-a': { orgUnitPath: '/School A', serialNumber: 'SN-exp-a' },
+        'exp-b': { orgUnitPath: '/School A', serialNumber: 'SN-exp-b' },
+      });
       const row = await header(created.jobId);
       assert.equal(row.kind, 'device-export');
       assert.equal(row.scope_kind, 'rows');
@@ -203,12 +207,77 @@ export async function qualifyExportJobs({
       assert.equal(row.action, 'export-devices');
       assert.equal(row.status, 'accepted');
       assert.equal(row.target_count, 2);
+      assert.deepEqual(row.target_org_unit_paths, ['/School A']);
       assert.equal(row.config_path, `${created.jobId}/jobConfig.json`);
     },
   );
 
   await check(
-    'an empty kept list creates the job with a zero count',
+    'an export stores every distinct kept device path once when the devices span units',
+    async () => {
+      const actor = {
+        id: await principal('EXP paths', [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:export',
+        ]),
+      };
+      actor.version = await version(actor.id);
+      await device('exp-path-a', '/School A');
+      await device('exp-path-b', '/School B');
+      await device('exp-path-c', '/School A');
+      const created = await create({
+        actor,
+        input: ['exp-path-a', 'exp-path-b', 'exp-path-c'],
+      });
+      assert.equal(created.outcome, 'created', JSON.stringify(created));
+      assert.deepEqual(created.recorded, {
+        'exp-path-a': {
+          orgUnitPath: '/School A',
+          serialNumber: 'SN-exp-path-a',
+        },
+        'exp-path-b': {
+          orgUnitPath: '/School B',
+          serialNumber: 'SN-exp-path-b',
+        },
+        'exp-path-c': {
+          orgUnitPath: '/School A',
+          serialNumber: 'SN-exp-path-c',
+        },
+      });
+      const row = await header(created.jobId);
+      assert.deepEqual(row.target_org_unit_paths, ['/School A', '/School B']);
+    },
+  );
+
+  await check(
+    'an export with one kept device that has no row stores a null path list and no recorded entry',
+    async () => {
+      const actor = {
+        id: await principal('EXP missing row', [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:export',
+        ]),
+      };
+      actor.version = await version(actor.id);
+      await device('exp-known', '/School A');
+      const created = await create({
+        actor,
+        input: ['exp-known', 'exp-no-row'],
+      });
+      assert.equal(created.outcome, 'created', JSON.stringify(created));
+      assert.deepEqual(created.devices, ['exp-known', 'exp-no-row']);
+      assert.deepEqual(created.recorded, {
+        'exp-known': { orgUnitPath: '/School A', serialNumber: 'SN-exp-known' },
+      });
+      const row = await header(created.jobId);
+      assert.equal(row.target_org_unit_paths, null);
+    },
+  );
+
+  await check(
+    'an empty kept list creates the job with a zero count and a null path list',
     async () => {
       const actor = {
         id: await principal('EXP empty', [
@@ -222,9 +291,11 @@ export async function qualifyExportJobs({
       assert.equal(created.outcome, 'created', JSON.stringify(created));
       assert.equal(created.receipt.rows, 0);
       assert.deepEqual(created.devices, []);
+      assert.deepEqual(created.recorded, {});
       const row = await header(created.jobId);
       assert.equal(row.scope_kind, 'rows');
       assert.equal(row.target_count, 0);
+      assert.equal(row.target_org_unit_paths, null);
     },
   );
 

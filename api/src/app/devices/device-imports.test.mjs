@@ -942,6 +942,7 @@ test('an upload writes upload.csv once and stores its path and empty data in job
   assert.equal(created.length, 1);
   assert.equal(created[0].values[4], 'deviceImportValidate');
   assert.equal(created[0].values[5], 'job_execution');
+  assert.equal(created[0].values[7], null);
   assert.equal(created[0].values[10], 'sync-changes');
   assert.equal(writeMaxBytes[0], 1 << 30, 'The upload cap is 1 GiB.');
   const jobId = answer.body.jobId;
@@ -1165,6 +1166,8 @@ test('a Drive import stores the Drive source facts in jobConfig and starts the v
     driveSubject: 'person@example.org',
   });
   assert.equal(started.length, 1);
+  assert.equal(created.length, 1);
+  assert.equal(created[0].values[7], null);
 });
 
 test('Drive checks permissions before reading Drive and propagates each refusal', async () => {
@@ -2201,6 +2204,7 @@ test('G17: revalidate names the old source path and the requester current status
   assert.equal(answer.body.name, 'devices.csv');
   assert.equal(answer.body.sizeBytes, 1234);
   assert.equal(created.length, 1);
+  assert.equal(created[0].values[7], null);
   const newJobId = answer.body.jobId;
   assert.notEqual(newJobId, seeded.jobId);
   const config = await activeStore.readJson(jobConfigPath(newJobId), MAX);
