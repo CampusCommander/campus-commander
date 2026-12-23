@@ -409,7 +409,10 @@ export async function qualifyJobPaths({
     (await session.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
 
   const settle = (promise) =>
-    promise.then((value) => ({ value }), (error) => ({ error }));
+    promise.then(
+      (value) => ({ value }),
+      (error) => ({ error }),
+    );
 
   const waitRowBlocked = async (waiterPid, holderPid) => {
     for (let attempt = 0; attempt < 200; attempt += 1) {
