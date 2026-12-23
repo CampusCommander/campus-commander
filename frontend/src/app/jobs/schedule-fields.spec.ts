@@ -116,19 +116,27 @@ const execution = (overrides: Partial<JobExecution> = {}): JobExecution => ({
 });
 
 const auth = (
-  grants: { action: string; scope?: { kind: string } }[],
-  id = dana.id,
-  phase = 3,
+  coverage: { action: string; coverage: 'all' | 'scoped' }[] = [],
+  options: {
+    grants?: { action: string; scope?: { kind: string } }[];
+    id?: string;
+    phase?: number;
+    auditPlatform?: boolean;
+  } = {},
 ) =>
   ({
-    metadata: () => ({ phase }),
+    metadata: () => ({ phase: options.phase ?? 3 }),
     session: () => ({
       identity: {
-        id,
-        grants,
-        assetCoverage: [],
+        id: options.id ?? dana.id,
+        grants: options.grants ?? [],
+        assetCoverage: coverage,
       },
     }),
+    can: (action: string, scope?: { kind?: string }) =>
+      !!options.auditPlatform &&
+      action === 'audit:read' &&
+      scope?.kind === 'platform',
   }) as unknown as InstanceType<typeof AuthStore>;
 
 describe('schedule text and fields', () => {
@@ -418,103 +426,41 @@ function scheduleStartTextFor(value: JobSchedule): string {
 }
 
 describe('schedule viewer rules', () => {
-  it('gives the full view to jobs:read or jobs:manage at customer scope', () => {
+  it('gives the full view to coverage all of a job action, or audit at platform scope', () => {
     expect(
-      scheduleFullView(
-        auth([{ action: 'jobs:read', scope: { kind: 'district' } }]),
-      ),
+      scheduleFullView(auth([{ action: 'jobs:read', coverage: 'all' }])),
+    ).toBe(true);
+    expect(
+      scheduleFullView(auth([{ action: 'jobs:manage', coverage: 'all' }])),
+    ).toBe(true);
+    expect(
+      scheduleFullView(auth([{ action: 'jobs:read', coverage: 'scoped' }])),
+    ).toBe(true);
+    expect(
+      scheduleFullView(auth([{ action: 'jobs:manage', coverage: 'scoped' }])),
     ).toBe(true);
     expect(
       scheduleFullView(
-        auth([{ action: 'jobs:manage', scope: { kind: 'platform' } }]),
-      ),
-    ).toBe(true);
-    expect(
-      scheduleFullView(
-        auth([{ action: 'jobs:read', scope: { kind: 'school' } }]),
+        auth([], {
+          grants: [{ action: 'jobs:read', scope: { kind: 'district' } }],
+        }),
       ),
     ).toBe(false);
+    expect(scheduleFullView(auth([], { auditPlatform: true }))).toBe(true);
     expect(
-      scheduleFullView(
-        auth([{ action: 'users:read', scope: { kind: 'district' } }]),
-      ),
-    ).toBe(false);
-    expect(scheduleFullView(auth([], dana.id, 2))).toBe(false);
-  });
-
-  it('lets the creator, a platform admin, or a Manage jobs holder change a schedule', () => {
-    const own = schedule();
-    expect(
-      canManageSchedule(
-        auth([{ action: 'jobs:read', scope: { kind: 'district' } }], priya.id),
-        own,
-      ),
-    ).toBe(false);
-    expect(
-      canManageSchedule(
-        auth([{ action: 'jobs:read', scope: { kind: 'district' } }], priya.id),
-        own,
-      ),
-    ).toBe(false);
-    expect(
-      canManageSchedule(
-        auth([{ action: 'jobs:read', scope: { kind: 'district' } }], priya.id),
-        { ...own, createdBy: priya },
-      ),
-    ).toBe(true);
-    expect(
-      canManageSchedule(
-        auth(
-          [{ action: 'platform-users:manage', scope: { kind: 'platform' } }],
-          priya.id,
-        ),
-        own,
-      ),
-    ).toBe(true);
-    expect(
-      canManageSchedule(
-        auth(
-          [{ action: 'jobs:manage', scope: { kind: 'district' } }],
-          priya.id,
-        ),
-        own,
-      ),
-    ).toBe(true);
-    expect(
-      canManageSchedule(
-        auth([{ action: 'jobs:manage', scope: { kind: 'school' } }], priya.id),
-        own,
-      ),
+      scheduleFullView(auth([{ action: 'users:read', coverage: 'all' }])),
     ).toBe(false);
   });
 
-  it('limits a system schedule to a platform admin or a Manage jobs holder', () => {
-    const system = schedule({
-      system: true,
-      createdBy: reserved,
-      job: {
-        displayId: 'REF-231',
-        action: 'refresh-inventory',
-        entityType: 'device',
-        targetCount: null,
-      },
-    });
-    expect(canManageSchedule(auth([], dana.id), system)).toBe(false);
-    expect(canManageSchedule(auth([], reserved.id), system)).toBe(false);
-    const admin = auth(
-      [{ action: 'platform-users:manage', scope: { kind: 'platform' } }],
-      priya.id,
-    );
-    expect(canManageSchedule(admin, system)).toBe(true);
-    expect(canDeleteSchedule(admin, system)).toBe(false);
-    const manager = auth(
-      [{ action: 'jobs:manage', scope: { kind: 'district' } }],
-      priya.id,
-    );
-    expect(canManageSchedule(manager, system)).toBe(true);
-    expect(canDeleteSchedule(manager, system)).toBe(false);
-    expect(canDeleteSchedule(auth([], dana.id), schedule())).toBe(true);
-    expect(canDeleteSchedule(auth([], priya.id), schedule())).toBe(false);
+  it('reads schedule.canManage and keeps Delete off a system schedule', () => {
+    const own = schedule({ canManage: true });
+    expect(canManageSchedule(own)).toBe(true);
+    expect(canDeleteSchedule(own)).toBe(true);
+    expect(canManageSchedule(schedule({ canManage: false }))).toBe(false);
+    expect(canDeleteSchedule(schedule({ canManage: false }))).toBe(false);
+    const system = schedule({ system: true, canManage: true });
+    expect(canManageSchedule(system)).toBe(true);
+    expect(canDeleteSchedule(system)).toBe(false);
   });
 
   it('maps every refusal to a message that keeps the schedule', () => {

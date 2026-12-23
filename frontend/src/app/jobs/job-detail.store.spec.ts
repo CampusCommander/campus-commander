@@ -1040,14 +1040,17 @@ describe('Cancel', () => {
     expect(store.cancelError()).toBe('');
   });
 
-  it('shows the permission refusal without a reread', async () => {
-    const { store, requestMock } = setup(async (path) =>
-      path.endsWith('/cancel')
-        ? Response.json({ reason: 'cancel-not-permitted' }, { status: 403 })
-        : path.includes('/operations')
-          ? Response.json(operationsPage())
-          : Response.json(detail()),
-    );
+  it('reads again after a 403 refusal and keeps the server answer', async () => {
+    const allowed = true;
+    const { store, requestMock } = setup(async (path) => {
+      if (path.endsWith('/cancel'))
+        return Response.json(
+          { reason: 'cancel-not-permitted' },
+          { status: 403 },
+        );
+      if (path.includes('/operations')) return Response.json(operationsPage());
+      return Response.json(detail({ canCancel: allowed }));
+    });
     await store.init('UPD-006');
     const before = requestMock.mock.calls.length;
 
@@ -1055,8 +1058,82 @@ describe('Cancel', () => {
     expect(store.cancelError()).toBe(
       'You do not have permission to cancel this job.',
     );
-    expect(requestMock.mock.calls.length).toBe(before + 1);
+    // The command, the job read, and its operations read.
+    expect(requestMock.mock.calls.length).toBe(before + 3);
+    expect(store.job()?.canCancel).toBe(true);
     expect(store.cancelling()).toBe(false);
+  });
+
+  it('shows the 403 refusal after a reread that answers canCancel false', async () => {
+    let allowed = false;
+    const { store, requestMock } = setup(async (path) => {
+      if (path.endsWith('/cancel'))
+        return Response.json(
+          { reason: 'cancel-not-permitted' },
+          { status: 403 },
+        );
+      if (path.includes('/operations')) return Response.json(operationsPage());
+      return Response.json(detail({ canCancel: allowed }));
+    });
+    // Start with the control permitted, then let the reread remove it.
+    allowed = true;
+    await store.init('UPD-006');
+    allowed = false;
+    const before = requestMock.mock.calls.length;
+
+    expect(await store.cancel()).toBe(false);
+    expect(requestMock.mock.calls.length).toBe(before + 3);
+    expect(store.job()?.canCancel).toBe(false);
+    expect(store.cancelError()).toBe(
+      'You do not have permission to cancel this job.',
+    );
+  });
+
+  it('waits for a queued reread after a 403 before cancel returns', async () => {
+    let releaseOperations: (response: Response) => void = () => undefined;
+    let holdOperations = true;
+    let operationsRequested = false;
+    let allowed = true;
+    const { store } = setup((path) => {
+      if (path.endsWith('/cancel'))
+        return Promise.resolve(
+          Response.json({ reason: 'cancel-not-permitted' }, { status: 403 }),
+        );
+      if (path.includes('/operations')) {
+        if (holdOperations) {
+          operationsRequested = true;
+          return new Promise<Response>((resolve) => {
+            releaseOperations = resolve;
+          });
+        }
+        return Promise.resolve(Response.json(operationsPage()));
+      }
+      return Promise.resolve(Response.json(detail({ canCancel: allowed })));
+    });
+    const init = store.init('UPD-006');
+    await vi.waitFor(() => expect(operationsRequested).toBe(true));
+    expect(store.job()?.canCancel).toBe(true);
+    allowed = false;
+
+    const cancel = store.cancel();
+    await vi.waitFor(() =>
+      expect(store.cancelError()).toBe(
+        'You do not have permission to cancel this job.',
+      ),
+    );
+    let finished = false;
+    void cancel.then(() => {
+      finished = true;
+    });
+    await flush();
+    // The reread is queued behind the held operations read; cancel has not returned yet.
+    expect(finished).toBe(false);
+    holdOperations = false;
+    releaseOperations(Response.json(operationsPage()));
+    expect(await cancel).toBe(false);
+    expect(finished).toBe(true);
+    expect(store.job()?.canCancel).toBe(false);
+    await init;
   });
 
   it('reads again when the job finished before the request', async () => {
@@ -1353,29 +1430,6 @@ describe('value jobs', () => {
     expect(store.shownIndex()).toBe(0);
   });
 
-  it('reconciles a value row through its operation number', async () => {
-    let accept: (response: Response) => void = () => undefined;
-    const { store } = setup(async (path) => {
-      if (path === '/api/jobs/UAT-003/operations/7/reconcile')
-        return new Promise<Response>((resolve) => (accept = resolve));
-      if (path.includes('/attribute-rows'))
-        return Response.json({
-          rows: [attributeRow({ outcome: 'unknown' })],
-          totals: { all: 18, failed: 0 },
-          nextCursor: null,
-        });
-      return Response.json(valueDetail());
-    });
-    await store.init('UAT-003');
-    const pending = store.reconcileValue(attributeRow({ outcome: 'unknown' }));
-    await flush();
-    expect(store.reconciling().has('value:7')).toBe(true);
-    accept(Response.json({}, { status: 202 }));
-    await pending;
-    expect(store.notice()).toBe('Reconcile started for Avery Chen.');
-    expect(store.reconciling().has('value:7')).toBe(true);
-  });
-
   it('keeps the value rows when the attribute read fails', async () => {
     const { store } = setup(async (path) => {
       if (path.includes('/attribute-rows'))
@@ -1386,5 +1440,86 @@ describe('value jobs', () => {
     expect(store.job()?.displayId).toBe('UAT-003');
     expect(store.operationsError()).toBe('Result rows are unavailable.');
     expect(store.error()).toBe('');
+  });
+
+  it('treats a 404 of the attribute rows as a lost view with no retry', async () => {
+    const { store, requestMock } = setup(async (path) => {
+      if (path.includes('/attribute-rows'))
+        return Response.json({ reason: 'job-not-found' }, { status: 404 });
+      return Response.json(valueDetail());
+    });
+    await store.init('UAT-003');
+    expect(store.missing()).toBe(true);
+    expect(store.job()).toBeNull();
+    expect(store.attributeRows()).toEqual([]);
+    expect(store.attributeTotals()).toEqual({ all: 0, failed: 0 });
+    expect(store.operationsError()).toBe('');
+    expect(store.error()).toBe('');
+    expect(requestMock).toHaveBeenCalledTimes(2);
+    await flush();
+    expect(requestMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('lost job state', () => {
+  it('clears every job field when /operations answers 404', async () => {
+    const { store, requestMock } = setup(async (path) => {
+      if (path.includes('/operations'))
+        return Response.json({ reason: 'job-not-found' }, { status: 404 });
+      return Response.json(detail());
+    });
+    await store.init('UPD-006');
+    expect(store.missing()).toBe(true);
+    expect(store.job()).toBeNull();
+    expect(store.operations()).toEqual([]);
+    expect(store.operationsError()).toBe('');
+    expect(store.error()).toBe('');
+    expect(requestMock).toHaveBeenCalledTimes(2);
+    await flush();
+    expect(requestMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('clears totals, refusal, notice, and Reconcile state on a lost job', async () => {
+    let lost = false;
+    let refuse = true;
+    const { store } = setup(async (path, body) => {
+      if (body !== undefined && refuse)
+        return Response.json(
+          { reason: 'cancel-not-permitted' },
+          { status: 403 },
+        );
+      if (body !== undefined) return Response.json({}, { status: 202 });
+      if (path.includes('/attribute-rows'))
+        return lost
+          ? Response.json({ reason: 'job-not-found' }, { status: 404 })
+          : Response.json({
+              rows: [attributeRow()],
+              totals: { all: 18, failed: 1 },
+              nextCursor: null,
+            });
+      return Response.json(valueDetail({ canCancel: true }));
+    });
+    await store.init('UAT-003');
+    expect(store.attributeTotals()).toEqual({ all: 18, failed: 1 });
+    await store.cancel();
+    expect(store.cancelError()).toBe(
+      'You do not have permission to cancel this job.',
+    );
+    refuse = false;
+    await store.reconcile(operation({ operationId: 'UPD-003-1' }));
+    expect(store.notice()).toContain('Reconcile started');
+    expect(store.reconciling().size).toBe(1);
+
+    lost = true;
+    await store.refresh();
+    expect(store.missing()).toBe(true);
+    expect(store.job()).toBeNull();
+    expect(store.cancelError()).toBe('');
+    expect(store.notice()).toBe('');
+    expect(store.reconcileError()).toBe('');
+    expect(store.reconciling().size).toBe(0);
+    expect(store.cancelling()).toBe(false);
+    expect(store.attributeRows()).toEqual([]);
+    expect(store.attributeTotals()).toEqual({ all: 0, failed: 0 });
   });
 });

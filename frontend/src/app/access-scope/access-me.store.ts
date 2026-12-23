@@ -14,7 +14,12 @@ import { coverageOf } from './asset-coverage';
 type AccessMe = ReturnType<typeof accessMeSchema.parse>;
 
 /** The read actions whose scoped coverage needs the collection names of the person. */
-const CAPTION_ACTIONS = ['devices:read', 'users:read'] as const;
+const CAPTION_ACTIONS = [
+  'devices:read',
+  'users:read',
+  'jobs:read',
+  'jobs:manage',
+] as const;
 
 /** The names of one answer, and the identity and scope revision they belong to. */
 interface Published {

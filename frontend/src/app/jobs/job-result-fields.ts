@@ -50,17 +50,11 @@ export const NO_CATEGORY_CHANGES = 'No changes recorded for this job.';
 /** The empty All view of a value job. No approved screen draws it. */
 export const NO_VALUE_RESULTS = 'No results recorded for this job.';
 
-/** The reconcile mark of one value row. The job page holds one job at a time. */
-export function valueReconcileKey(operation: number): string {
-  return `value:${operation}`;
-}
-
 /**
  * The identity of one rendered value row. J4 returns one row per user AND
  * attribute, so the attribute joins the operation number. The built Set
  * attributes results table uses the same rule
- * (`resultRowKey` in users/user-attribute-bulk-dialog.ts). The Reconcile
- * action keeps its operation number through `valueReconcileKey`.
+ * (`resultRowKey` in users/user-attribute-bulk-dialog.ts).
  */
 export function valueRowKey(row: JobAttributeRow): string {
   return `${row.operation}:${row.attribute}`;
@@ -156,7 +150,7 @@ function categoryEffect(row: JobCategoryRow): string {
 /** One rendered row of the state 10 table. */
 export interface ValueResultRow {
   key: string;
-  /** The stored row, for the Reconcile action and the user link. */
+  /** The stored row, for the user link. */
   row: JobAttributeRow;
   user: string;
   /** The attribute display name, shown under the user name when the page holds several. */
@@ -170,14 +164,11 @@ export interface ValueResultRow {
   label: string;
   tone: OutcomeTone;
   failureText: string | null;
-  reconciling: boolean;
+  skipped: boolean;
 }
 
 /** One row of the value result table (UM state 10). */
-export function valueResultRow(
-  row: JobAttributeRow,
-  reconciling: boolean,
-): ValueResultRow {
+export function valueResultRow(row: JobAttributeRow): ValueResultRow {
   return {
     key: valueRowKey(row),
     row,
@@ -187,10 +178,13 @@ export function valueResultRow(
     currentUnset: row.currentValue === null,
     next: attributeWireText(row.newValue),
     nextUnset: row.newValue === null,
-    label: reconciling ? 'Reconciling' : OUTCOME_LABELS[row.outcome],
-    tone: reconciling ? 'info' : outcomeTone(row.outcome),
-    failureText: row.outcome === 'failed' ? row.failureText : null,
-    reconciling,
+    label: OUTCOME_LABELS[row.outcome],
+    tone: outcomeTone(row.outcome),
+    failureText:
+      row.outcome === 'failed' || row.outcome === 'skipped'
+        ? row.failureText
+        : null,
+    skipped: row.outcome === 'skipped',
   };
 }
 

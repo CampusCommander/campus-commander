@@ -199,6 +199,41 @@ describe('JobReader', () => {
     expect(reader.revision('job-a')).toBe(2);
   });
 
+  it('requestSettled waits for the read in flight and the queued read', async () => {
+    const finishes: ((revisions: JobRevisions | null) => void)[] = [];
+    const read = vi.fn(
+      () =>
+        new Promise<JobRevisions | null>((resolve) => {
+          finishes.push(resolve);
+        }),
+    );
+    const reader = new JobReader(read);
+    const first = reader.request();
+    let settled = false;
+    const waiting = reader.requestSettled().then(() => {
+      settled = true;
+    });
+    await flush();
+    expect(read).toHaveBeenCalledTimes(1);
+    finishes[0](one('job-a', 1));
+    await flush();
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(settled).toBe(false);
+    finishes[1](one('job-a', 2));
+    await waiting;
+    await first;
+    expect(settled).toBe(true);
+    expect(reader.revision('job-a')).toBe(2);
+  });
+
+  it('requestSettled reads now and resolves after the read', async () => {
+    const read = vi.fn(async () => one('job-a', 1));
+    const reader = new JobReader(read);
+    await reader.requestSettled();
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(reader.revision('job-a')).toBe(1);
+  });
+
   it('stops scheduled reads without losing the held revisions', async () => {
     const read = vi.fn(async () => one('job-a', 1));
     const reader = new JobReader(read);

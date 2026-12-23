@@ -9,7 +9,9 @@ import {
   type JobOutcome,
   type JobStatus,
   type JobUnknownActivityOperation,
+  type AssetAction,
 } from '@campus/application-contracts';
+import { covered } from '../access-scope/asset-coverage';
 import type { AuthStore } from '../auth.store';
 import { countLabel } from '../count-label';
 import { statusText } from '../devices/device-fields';
@@ -340,15 +342,14 @@ export function operationNumber(operationId: string): string | null {
 }
 
 /**
- * Reconcile of an update operation needs jobs:read and devices:write
- * (2026-10-16-device-write-jobs-design.md:469, OQ6). Reconcile of a status
- * operation needs jobs:read and devices:status (2026-10-21-device-command-jobs-design.md:241).
- * A Deprovision operation needs jobs:read and devices:deprovision (record ruling 1).
- * A value row writes user attributes, so its Reconcile needs jobs:read and users:write
- * (B section 11). A command row offers none, because the operations grid excludes it
- * (record default 4, D13).
- * An import job holds both row types, so its grant follows the row: a status row needs the grant
- * of its own action and a field row needs devices:write (IMP-2 addendum section 9).
+ * Reconcile of an update operation needs `covered` for `jobs:read` or `jobs:manage`, and coverage
+ * of `devices:write`. Reconcile of a status operation needs coverage of `devices:status`. A
+ * Deprovision operation needs coverage of `devices:deprovision`. A value row offers none, because
+ * `Jobs.reconcile` refuses every value job with 404. A command row offers none, because the
+ * operations grid excludes it (record default 4, D13). An import job holds both row types, so the
+ * action follows the row: a status row needs the action of the row and a field row needs
+ * devices:write (IMP-2 addendum section 9). The server applies this rule in
+ * `requireReconcileActions` (`api/src/app/devices/device-updates-actions.ts`).
  */
 export function canReconcile(
   auth: InstanceType<typeof AuthStore>,
@@ -357,21 +358,24 @@ export function canReconcile(
 ): boolean {
   if (auth.metadata()?.phase !== 3) return false;
   if (isCommandJob(job)) return false;
-  const grants = auth.session()?.identity.grants ?? [];
-  const action = reconcileGrant(job, operation);
-  return (
-    grants.some(
-      (grant) => grant.action === 'jobs:read' || grant.action === 'jobs:manage',
-    ) && grants.some((grant) => grant.action === action)
-  );
+  // A value job has no item read, so Jobs.reconcile refuses it with 404.
+  if (
+    job.action === 'set-attributes' ||
+    job.action === 'create-category' ||
+    job.action === 'edit-category' ||
+    job.action === 'delete-category'
+  )
+    return false;
+  if (!covered(auth, 'jobs:read') && !covered(auth, 'jobs:manage'))
+    return false;
+  return covered(auth, reconcileGrant(job, operation));
 }
 
-/** The one grant that Reconcile of a row needs. An import row names its own action. */
+/** The one asset action that Reconcile of a row needs. An import row names its own action. */
 function reconcileGrant(
   job: Pick<JobDetail, 'action' | 'statusAction'>,
   operation: Pick<JobOperation, 'operation'> | null,
-): string {
-  if (job.action === 'set-attributes') return 'users:write';
+): AssetAction {
   // A status row of an import job answers its own operation, and a field row answers none.
   const statusAction =
     job.action === 'apply-device-import'
@@ -414,34 +418,16 @@ export function isFinishedJob(status: JobStatus): boolean {
   );
 }
 
-/**
- * The requester or a `jobs:manage` grant can cancel (record:75, design section 6).
- * The administrator preset holds `jobs:manage`, so it passes here.
- */
-export function canCancel(
-  auth: InstanceType<typeof AuthStore>,
-  job: Pick<JobDetail, 'requestedBy'>,
-): boolean {
-  if (auth.metadata()?.phase !== 3) return false;
-  const session = auth.session();
-  const grants = session?.identity.grants ?? [];
-  if (grants.some((grant) => grant.action === 'jobs:manage')) return true;
-  return session?.identity.id === job.requestedBy.id;
-}
-
 /** The three states of the toolbar control (design section 6, choices 1, 2, and 8). */
 export type CancelState = 'none' | 'request' | 'requested';
 
 /**
- * The control shows while work remains that has not reached Google.
+ * The control shows while the server permits Cancel and work remains that has not reached Google.
  * Awaiting devices, a finished job, and a job without pending work hide it (record:73).
  * A stored request shows the disabled control until the job ends.
  */
-export function cancelState(
-  auth: InstanceType<typeof AuthStore>,
-  job: JobDetail,
-): CancelState {
-  if (!canCancel(auth, job)) return 'none';
+export function cancelState(job: JobDetail): CancelState {
+  if (!job.canCancel) return 'none';
   if (job.cancelRequest)
     return isFinishedJob(job.status) ? 'none' : 'requested';
   if (isFinishedJob(job.status) || job.status === 'awaiting-devices')
@@ -789,6 +775,11 @@ export function rowFailureText(
   job: Pick<JobDetail, 'action'>,
   operation: JobOperation,
 ): string | null {
+  if (
+    operation.outcome === 'skipped' &&
+    operation.outcomeReason === 'permission-changed'
+  )
+    return 'The permission for this device changed before the request was sent.';
   if (operation.outcome !== 'failed') return null;
   if (
     isCommandOperation(operation) &&

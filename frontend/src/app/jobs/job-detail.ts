@@ -17,7 +17,6 @@ import { RouterLink } from '@angular/router';
 import { MatButtonModule } from '@angular/material/button';
 import { MatTabsModule } from '@angular/material/tabs';
 import type {
-  JobAttributeRow,
   JobAttributeRowView,
   JobOperation,
 } from '@campus/application-contracts';
@@ -81,7 +80,6 @@ import {
   valueResultRow,
   valueRowsFooter,
   valueRowsShowAttribute,
-  valueReconcileKey,
   type CategoryResultRow,
   type ValueResultRow,
 } from './job-result-fields';
@@ -122,6 +120,29 @@ export class JobDetailPage implements OnChanges, OnDestroy {
         this.shownJobId = jobId;
         this.shownIdentity = identity;
         this.inspecting.set(null);
+      });
+    });
+    // A lost job clears the open question and moves focus to Back to jobs.
+    effect(() => {
+      const missing = this.store.missing();
+      const job = this.store.job();
+      if (!missing && job) return;
+      untracked(() => {
+        this.cancelOpen.set(false);
+        if (!job) this.inspecting.set(null);
+        if (missing) this.focusCancel();
+      });
+    });
+    // A read that removes Cancel closes the open question with the built refusal.
+    effect(() => {
+      const job = this.store.job();
+      if (!job || !this.cancelOpen() || job.canCancel) return;
+      untracked(() => {
+        this.cancelOpen.set(false);
+        this.store.cancelError.set(
+          'You do not have permission to cancel this job.',
+        );
+        this.focusCancel();
       });
     });
   }
@@ -204,7 +225,7 @@ export class JobDetailPage implements OnChanges, OnDestroy {
   /** Whether the toolbar offers the cancel, shows it disabled, or hides it. */
   protected readonly cancelControl = computed(() => {
     const job = this.store.job();
-    return job ? cancelState(this.auth, job) : 'none';
+    return job ? cancelState(job) : 'none';
   });
   /** The question of the open cancel dialog. */
   protected readonly cancelQuestion = computed<CancelQuestion | null>(() => {
@@ -331,15 +352,10 @@ export class JobDetailPage implements OnChanges, OnDestroy {
   ];
   protected readonly resultsViewLabel = RESULTS_VIEW_LABEL;
   protected readonly attributeView = computed(() => this.store.attributeView());
-  /** The value result table of UM state 10, with the built Reconcile action. */
-  protected readonly valueRows = computed<readonly ValueResultRow[]>(() => {
-    const marks = this.store.reconciling();
-    return this.store
-      .attributeRows()
-      .map((row) =>
-        valueResultRow(row, marks.has(valueReconcileKey(row.operation))),
-      );
-  });
+  /** The value result table of UM state 10. */
+  protected readonly valueRows = computed<readonly ValueResultRow[]>(() =>
+    this.store.attributeRows().map((row) => valueResultRow(row)),
+  );
   protected readonly valueTotals = computed(() => this.store.attributeTotals());
   /** A loaded page of more than one attribute names each row's attribute (K27 rule). */
   protected readonly valueShowsAttribute = computed(() =>
@@ -388,11 +404,6 @@ export class JobDetailPage implements OnChanges, OnDestroy {
   /** Read the chosen view of the value results from its first page. */
   protected setAttributeView(view: JobAttributeRowView): void {
     this.store.setAttributeView(view);
-  }
-
-  /** Reconcile one unknown value row, as the device operation table reconciles a device. */
-  protected reconcileValue(row: JobAttributeRow): void {
-    void this.store.reconcileValue(row);
   }
 
   /** Open the question. A stored request, a held request, or a hidden control opens nothing. */

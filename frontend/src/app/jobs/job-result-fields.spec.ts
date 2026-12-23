@@ -14,7 +14,6 @@ import {
   categoryRowsFooter,
   jobResultKind,
   valueEmptyText,
-  valueReconcileKey,
   valueResultRow,
   valueRowKey,
   valueRowsFooter,
@@ -200,7 +199,7 @@ describe('categoryResultRow', () => {
 
 describe('valueResultRow', () => {
   it('reads an unset current value as Not set', () => {
-    const row = valueResultRow(valueRow(), false);
+    const row = valueResultRow(valueRow());
     expect(row.key).toBe('7:attr:grade.name');
     expect(row.attribute).toBe('Grade');
     expect(row.user).toBe('Avery Chen');
@@ -219,7 +218,6 @@ describe('valueResultRow', () => {
         currentValue: 'Six',
         newValue: null,
       }),
-      false,
     );
     expect(row.current).toBe('Six');
     expect(row.currentUnset).toBe(false);
@@ -236,29 +234,33 @@ describe('valueResultRow', () => {
         outcome: 'failed',
         failureText: 'The value must be a whole number.',
       }),
-      false,
     );
     expect(row.user).toBe('avery@example.org');
     expect(row.current).toBe('No');
     expect(row.next).toBe('Yes');
     expect(row.failureText).toBe('The value must be a whole number.');
     expect(row.tone).toBe('error');
+    expect(row.skipped).toBe(false);
   });
 
-  it('shows Reconciling over the Unknown chip while the request is held', () => {
-    const row = valueResultRow(valueRow({ outcome: 'unknown' }), true);
-    expect(row.label).toBe('Reconciling');
-    expect(row.tone).toBe('info');
-    expect(row.reconciling).toBe(true);
+  it('passes the server skip text through and keeps Skip neutral', () => {
+    const text =
+      'The permission to set attributes changed before this user was written.';
+    const row = valueResultRow(
+      valueRow({ outcome: 'skipped', failureText: text }),
+    );
+    expect(row.failureText).toBe(text);
+    expect(row.label).toBe('Skipped');
+    expect(row.tone).toBe('neutral');
+    expect(row.skipped).toBe(true);
   });
 });
 
 describe('value row identity', () => {
   it('keys the two attribute rows of one user by operation and attribute', () => {
-    const grade = valueResultRow(valueRow(), false);
+    const grade = valueResultRow(valueRow());
     const room = valueResultRow(
       valueRow({ attribute: 'attr:room.name', displayName: 'Room' }),
-      false,
     );
     expect(grade.key).toBe('7:attr:grade.name');
     expect(room.key).toBe('7:attr:room.name');
@@ -364,9 +366,5 @@ describe('result labels', () => {
     expect(NO_VALUE_RESULTS).toBe('No results recorded for this job.');
     expect(valueEmptyText('all')).toBe(NO_VALUE_RESULTS);
     expect(valueEmptyText('failed')).toBe('No failed changes.');
-  });
-
-  it('keeps one reconcile key per operation', () => {
-    expect(valueReconcileKey(7)).toBe('value:7');
   });
 });
