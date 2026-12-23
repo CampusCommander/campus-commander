@@ -393,6 +393,30 @@ export async function qualifyJobVisibility({
     return { jobId, displayId: `REF-${causalSequence}` };
   };
 
+  const insertReportJob = async (requestedBy, type) => {
+    causalSequence += 1;
+    const jobId = randomUUID();
+    await admin(
+      `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,entity_type,status,
+         requested_by,generation,target_count,correlation_id,type,workflow,config_path,action)
+       VALUES($1,$2,$3,'change-report','all-devices',
+         (SELECT entity_type FROM cc.job_type_kinds WHERE type=$4),'accepted',
+         $5,$6,NULL,$7,$4,'job_execution',$8,NULL)`,
+      [
+        jobId,
+        `RPT-${causalSequence}`,
+        customerId,
+        type,
+        requestedBy,
+        generation,
+        randomUUID(),
+        `${jobId}/jobConfig.json`,
+      ],
+    );
+    jobs.push(jobId);
+    return { jobId, displayId: `RPT-${causalSequence}` };
+  };
+
   const filesStub = {
     async readJson() {
       return { options: { purpose: 'edit' } };
@@ -1090,9 +1114,7 @@ export async function qualifyJobVisibility({
             );
           }
         }
-        const report = await createJob(auditor, 1, 'deviceChangeReport', null, {
-          workflow: 'job_execution',
-        });
+        const report = await insertReportJob(auditor, 'deviceChangeReport');
         assert.equal(
           (
             await adminRow(
@@ -2620,10 +2642,16 @@ export async function qualifyJobVisibility({
             type === 'orgUnitSync'
               ? null
               : ['/Schools/Smith/Students'];
-          const job = await createJob(actor, 1, type, paths, {
-            targetCount: type === 'deviceExport' ? 1 : null,
-            action,
-          });
+          const reportType = [
+            'deviceChangeReport',
+            'userChangeReport',
+          ].includes(type);
+          const job = reportType
+            ? await insertReportJob(actor, type)
+            : await createJob(actor, 1, type, paths, {
+                targetCount: type === 'deviceExport' ? 1 : null,
+                action,
+              });
           const requestedBy = actor;
           for (const [label, person] of people) {
             const old = await value(
