@@ -604,7 +604,7 @@ function setup(options: SetupOptions = {}) {
     options.grants ?? ['jobs:read', 'devices:read', 'devices:write']
   ).map((action) => ({
     action,
-    scope: { kind: 'district', customerId: 'C0123456' },
+    scope: { kind: 'platform' },
   }));
   const session = signal({
     identity: {

@@ -344,12 +344,7 @@ test('C2 a session without a coverage entry receives the job feed alone after on
   // The sync read passes, and the direct grant is present. The identity holds no coverage entry,
   // as `cc.asset_coverage` answers for a person without scope paths.
   const reader = session({
-    grants: [
-      {
-        action: 'devices:read',
-        scope: { kind: 'district', customerId: CUSTOMER },
-      },
-    ],
+    grants: [{ action: 'devices:read', scope: { kind: 'platform' } }],
   });
   const stream = await open({
     reader,

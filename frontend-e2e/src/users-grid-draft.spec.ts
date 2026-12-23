@@ -27,9 +27,9 @@ const evidenceDir =
   process.env['EVIDENCE_DIR'] ?? path.join(process.cwd(), 'dist/e2e-evidence');
 
 const grants = [
-  { action: 'users:read', scope: { kind: 'district', customerId } },
-  { action: 'users:write', scope: { kind: 'district', customerId } },
-  { action: 'users:bulk-actions', scope: { kind: 'district', customerId } },
+  { action: 'users:read', scope: { kind: 'platform' } },
+  { action: 'users:write', scope: { kind: 'platform' } },
+  { action: 'users:bulk-actions', scope: { kind: 'platform' } },
 ];
 
 /** The first fourteen users of the approved screen (state 01). */

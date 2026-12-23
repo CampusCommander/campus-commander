@@ -215,12 +215,7 @@ test('C1 currentFor reads coverage and a district grant alone answers 403', asyn
     authorizeCoverage(
       deps,
       sessionOf({
-        grants: [
-          {
-            action: 'devices:read',
-            scope: { kind: 'district', customerId: customer },
-          },
-        ],
+        grants: [{ action: 'devices:read', scope: { kind: 'platform' } }],
       }),
       'devices:read',
       'corr-2',

@@ -1,6 +1,10 @@
 import { signal, type WritableSignal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import type { JobActivity, JobSummary } from '@campus/application-contracts';
+import {
+  ASSET_ACTIONS,
+  type JobActivity,
+  type JobSummary,
+} from '@campus/application-contracts';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AuthStore } from '../auth.store';
 import {
@@ -24,7 +28,9 @@ const sessionFor = (id: string, grants = ['jobs:read']) => ({
     permissions: [],
     grants: grants.map((action) => ({
       action,
-      scope: { kind: 'district', customerId },
+      scope: (ASSET_ACTIONS as readonly string[]).includes(action)
+        ? { kind: 'platform' as const }
+        : { kind: 'district' as const, customerId },
     })),
     assetCoverage: grants.map((action) => ({
       action,

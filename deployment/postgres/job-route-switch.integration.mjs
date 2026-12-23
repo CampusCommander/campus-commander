@@ -73,7 +73,7 @@ export async function qualifyJobRouteSwitch({ runtime, migrator }) {
     jobsService,
     {
       authorize: async () => undefined,
-      authorizeCoverage: async () => 'district',
+      authorizeCoverage: async () => 'all',
     },
     routeSwitch,
   );
@@ -92,9 +92,7 @@ export async function qualifyJobRouteSwitch({ runtime, migrator }) {
       );
     return id;
   };
-  const reader = await principal([
-    ['jobs:read', { kind: 'district', customerId: customer }],
-  ]);
+  const reader = await principal([['jobs:read', { kind: 'platform' }]]);
   const session = {
     identity: {
       id: reader,
@@ -104,10 +102,10 @@ export async function qualifyJobRouteSwitch({ runtime, migrator }) {
       grants: [
         {
           action: 'jobs:read',
-          scope: { kind: 'district', customerId: customer },
+          scope: { kind: 'platform' },
         },
       ],
-      assetCoverage: [{ action: 'jobs:read', coverage: 'district' }],
+      assetCoverage: [{ action: 'jobs:read', coverage: 'all' }],
       scopeRevision: 1,
       preferences: {},
     },

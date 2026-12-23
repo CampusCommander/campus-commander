@@ -21,8 +21,9 @@ import { DriveService } from './drive.service';
  * The three Drive routes of the devices dialog
  * (`docs/superpowers/specs/2026-10-30-device-drive-slice-design.md`, sections 1, 4, and 5).
  *
- * The access read checks `devices:read` in the store. The session and tab list routes check the
- * import permissions at the connected customer's district. The session answer carries the token
+ * The access read checks `devices:read` coverage in the store. The session and tab list routes
+ * check the import permissions, which come from an access assignment or from Platform Admin. The
+ * session answer carries the token
  * once, and every response of the application carries `cache-control: no-store`.
  */
 @Controller('api/google/drive')

@@ -104,7 +104,7 @@ function serviceAccount() {
   };
 }
 
-const district = (customerId = CUSTOMER) => ({ kind: 'district', customerId });
+const platformScope = () => ({ kind: 'platform' });
 
 /** The asset actions of every session, for the coverage guard of S2-B6. */
 const coverageOfGrants = (grants) => {
@@ -133,18 +133,18 @@ const session = (grants) => ({
   csrfToken: CSRF,
 });
 
-/** The import permissions of a district administrator (record:109-115). */
+/** The import permissions of a platform holder (record:109-115). */
 const IMPORT_GRANTS = [
-  { action: 'devices:read', scope: district() },
-  { action: 'devices:write', scope: district() },
-  { action: 'devices:bulk-actions', scope: district() },
+  { action: 'devices:read', scope: platformScope() },
+  { action: 'devices:write', scope: platformScope() },
+  { action: 'devices:bulk-actions', scope: platformScope() },
 ];
 
-/** The export permissions of a district administrator (design section 1). */
+/** The export permissions of a platform holder (design section 1). */
 const EXPORT_GRANTS = [
-  { action: 'devices:read', scope: district() },
-  { action: 'devices:bulk-actions', scope: district() },
-  { action: 'devices:export', scope: district() },
+  { action: 'devices:read', scope: platformScope() },
+  { action: 'devices:bulk-actions', scope: platformScope() },
+  { action: 'devices:export', scope: platformScope() },
 ];
 
 /** Every asset action of migration 039, for a scoped person with no direct grant. */
@@ -918,7 +918,7 @@ test('the session refuses a request body with a field', async () => {
 
 test('a person without the import permissions receives 403 before any credential read', async () => {
   const db = driveDatabase();
-  arrange({ db, grants: [{ action: 'devices:read', scope: district() }] });
+  arrange({ db, grants: [{ action: 'devices:read', scope: platformScope() }] });
 
   const answer = await mint();
 

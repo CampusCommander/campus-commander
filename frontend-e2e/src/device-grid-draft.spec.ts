@@ -20,9 +20,9 @@ const storageKey = `cc.device-update-draft.${principal}`;
 const SOURCE = '/Chrome Devices/Lowell Academy/One to One';
 const DESTINATION = '/Chrome Devices/Cart Devices';
 const grants = [
-  { action: 'devices:read', scope: { kind: 'district', customerId } },
-  { action: 'devices:write', scope: { kind: 'district', customerId } },
-  { action: 'devices:bulk-actions', scope: { kind: 'district', customerId } },
+  { action: 'devices:read', scope: { kind: 'platform' } },
+  { action: 'devices:write', scope: { kind: 'platform' } },
+  { action: 'devices:bulk-actions', scope: { kind: 'platform' } },
 ];
 
 const evidenceDir =
@@ -335,7 +335,7 @@ test('keeps the grid read-only without the three update actions', async ({
   page,
 }) => {
   await openDevices(page, seedRows(), [
-    { action: 'devices:read', scope: { kind: 'district', customerId } },
+    { action: 'devices:read', scope: { kind: 'platform' } },
   ]);
   const target = cell(page, 'C0A1-0001', 'assetTag');
   await target.dblclick();

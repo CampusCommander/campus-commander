@@ -36,9 +36,9 @@ const session = (grants = []) => ({
   expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
   csrfToken: 'a'.repeat(64),
 });
-const district = (action, customerId = CUSTOMER) => ({
+const platformGrant = (action) => ({
   action,
-  scope: { kind: 'district', customerId },
+  scope: { kind: 'platform' },
 });
 
 /**
@@ -46,7 +46,7 @@ const district = (action, customerId = CUSTOMER) => ({
  * stream that leaves it out. Each answer is a value or a function of the session.
  */
 function ping({
-  next = session([district('devices:read')]),
+  next = session([platformGrant('devices:read')]),
   jobCustomer = CUSTOMER,
   device = false,
   deviceCustomer = { customerId: CUSTOMER },
@@ -228,7 +228,7 @@ test('a ping closes the stream when the device probe fails', async () => {
 });
 
 test('the device open rule needs the deployment phase and the devices:read coverage', () => {
-  const reader = session([district('devices:read')]);
+  const reader = session([platformGrant('devices:read')]);
   assert.equal(feedReadable(deviceDescriptor, 3, reader, CUSTOMER), true);
   // A platform grant holds the same coverage entry.
   assert.equal(
@@ -247,7 +247,7 @@ test('the device open rule needs the deployment phase and the devices:read cover
     feedReadable(
       deviceDescriptor,
       3,
-      session([district('jobs:read')]),
+      session([platformGrant('jobs:read')]),
       CUSTOMER,
     ),
     false,
@@ -257,13 +257,13 @@ test('the device open rule needs the deployment phase and the devices:read cover
     feedReadable(
       deviceDescriptor,
       3,
-      session([district('jobs:manage')]),
+      session([platformGrant('jobs:manage')]),
       CUSTOMER,
     ),
     false,
   );
-  // A district grant without a coverage entry opens nothing.
-  const granted = session([district('devices:read')]);
+  // An asset grant without a coverage entry opens nothing.
+  const granted = session([platformGrant('devices:read')]);
   granted.identity.assetCoverage = [];
   assert.equal(feedReadable(deviceDescriptor, 3, granted, CUSTOMER), false);
   // Authorization applies in phase 3 only, as `authorizeCoverage` decides it.

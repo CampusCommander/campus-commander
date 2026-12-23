@@ -250,7 +250,7 @@ export class DeviceActionSheet {
   protected readonly isDeprovision = computed(
     () => this.selected() === 'deprovision',
   );
-  /** The district scope of the connected customer (design 2.1). */
+  /** The connected customer (design 2.1). */
   private readonly customerId = computed(
     () => this.store.sync()?.customerId ?? null,
   );

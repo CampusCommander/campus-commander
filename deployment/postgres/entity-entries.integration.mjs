@@ -111,11 +111,7 @@ export async function qualifyEntityEntries({ runtime, migrator, issuer }) {
     for (const id of [actor, other])
       await migrator.query(
         'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
-        [
-          id,
-          'devices:read',
-          JSON.stringify({ kind: 'district', customerId: customer }),
-        ],
+        [id, 'devices:read', JSON.stringify({ kind: 'platform' })],
       );
 
     const observation = (deviceId, annotatedLocation) => ({

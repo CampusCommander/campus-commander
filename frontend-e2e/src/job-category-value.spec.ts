@@ -250,7 +250,7 @@ async function signIn(page: Page) {
             grants: ['jobs:read', 'users:read', 'users:write'].map(
               (action) => ({
                 action,
-                scope: { kind: 'district', customerId },
+                scope: { kind: 'platform' },
               }),
             ),
             assetCoverage: ['jobs:read', 'users:read'].map((action) => ({

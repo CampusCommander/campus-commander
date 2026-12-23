@@ -324,7 +324,7 @@ before(async () => {
     },
   };
   // The route reads the coverage of each export action, never a direct grant. No `authorize` method
-  // exists, so a route that falls back to the district check fails this suite (S1 design 3.3).
+  // exists, so a route that falls back to a grant check fails this suite (S1 design 3.3).
   auth = {
     authorizeCoverage: async (_session, action) => {
       checks.push(action);
@@ -1076,12 +1076,12 @@ test('A1 the route checks the coverage of the three actions in order and no gran
     ['devices:read', 'devices:bulk-actions', 'devices:export'],
     'The route checks the three export actions in that order.',
   );
-  // The fake holds no `authorize` method, so a route that fell back to the district grant check
+  // The fake holds no `authorize` method, so a route that fell back to the grant check
   // throws here instead of answering.
   assert.equal(
     Object.hasOwn(auth, 'authorize'),
     false,
-    'The route holds no district grant check.',
+    'The route holds no grant check.',
   );
   // A refusal of either later action answers 403 before any selection or create statement.
   for (const missing of ['devices:bulk-actions', 'devices:export']) {

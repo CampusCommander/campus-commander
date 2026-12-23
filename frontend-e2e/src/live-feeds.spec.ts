@@ -18,7 +18,7 @@ const grants = [
   'devices:status',
 ].map((action) => ({
   action,
-  scope: { kind: 'district', customerId },
+  scope: { kind: 'platform' },
 }));
 
 const jobSummary = {

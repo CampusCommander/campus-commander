@@ -95,10 +95,7 @@ export async function qualifyDeviceWriteJobs({
       );
     return id;
   };
-  const district = (customerId = customer) => ({
-    kind: 'district',
-    customerId,
-  });
+  const platform = () => ({ kind: 'platform' });
   try {
     // The three actions of section 2.1 come from the 017 producer. This check runs before the
     // principal and grant fixtures, so it measures the schema alone (review F10).
@@ -112,36 +109,35 @@ export async function qualifyDeviceWriteJobs({
           [
             {
               action: 'devices:bulk-actions',
-              scope_kinds: ['platform', 'district'],
+              scope_kinds: ['platform'],
             },
-            { action: 'devices:write', scope_kinds: ['platform', 'district'] },
-            { action: 'jobs:read', scope_kinds: ['platform', 'district'] },
+            { action: 'devices:write', scope_kinds: ['platform'] },
+            { action: 'jobs:read', scope_kinds: ['platform'] },
           ],
         );
       },
     );
     const reader = await principal(`${randomUUID()}`, [
-      ['devices:read', district()],
+      ['devices:read', platform()],
     ]);
     const other = await principal(`${randomUUID()}`, [
-      ['devices:read', district()],
+      ['devices:read', platform()],
     ]);
     const auditor = await principal(`${randomUUID()}`, [
-      ['devices:read', district()],
-      ['jobs:read', district()],
+      ['devices:read', platform()],
+      ['jobs:read', platform()],
     ]);
     const foreign = await principal(`${randomUUID()}`, [
-      ['devices:read', district()],
-      ['jobs:read', district('C-other')],
+      ['devices:read', platform()],
     ]);
     const platformReader = await principal(`${randomUUID()}`, [
-      ['devices:read', district()],
-      ['jobs:read', { kind: 'platform' }],
+      ['devices:read', platform()],
+      ['jobs:read', platform()],
     ]);
     const confirmer = await principal(`${randomUUID()}`, [
-      ['devices:read', district()],
-      ['devices:write', district()],
-      ['devices:bulk-actions', district()],
+      ['devices:read', platform()],
+      ['devices:write', platform()],
+      ['devices:bulk-actions', platform()],
     ]);
 
     const device = (deviceId, extra = {}) => ({

@@ -79,10 +79,6 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
       )
     )?.row ?? null;
 
-  const district = (customerId = customer) => ({
-    kind: 'district',
-    customerId,
-  });
   const platform = { kind: 'platform' };
   const makePrincipal = async (label, { enabled = true } = {}) => {
     const id = randomUUID();
@@ -459,12 +455,6 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
     await assign(superAdmin, superAdminRole, null);
     await recompute([superAdmin]);
 
-    const districtActor = await makePrincipal('district');
-    await grant(
-      districtActor,
-      ['devices:bulk-actions', ...writeActions],
-      district(),
-    );
     const platformActor = await makePrincipal('platform');
     await grant(
       platformActor,
@@ -472,12 +462,6 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
       platform,
     );
     const otherCustomer = 'C9999999';
-    const otherActor = await makePrincipal('other-customer');
-    await grant(
-      otherActor,
-      ['devices:bulk-actions', ...writeActions],
-      district(otherCustomer),
-    );
 
     const allActions = (
       await admin('SELECT action FROM cc.asset_actions ORDER BY action')
@@ -576,9 +560,7 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
         const rootState = await stateOf(rootActor);
         const superState = await stateOf(superAdmin);
         const bulkState = await stateOf(bulkOnly);
-        const districtState = await stateOf(districtActor);
         const platformState = await stateOf(platformActor);
-        const otherState = await stateOf(otherActor);
         const neitherState = await stateOf(neither);
         const disabledState = await stateOf(disabled);
         const leadStateNow = await stateOf(leadDiaz);
@@ -620,21 +602,6 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
           await actionsHeld(bulkOnly, bulkState.permission_version, three),
           false,
           'one missing action refuses the list.',
-        );
-        assert.equal(
-          await actionsHeld(districtActor, districtState.permission_version, [
-            'devices:bulk-actions',
-            'devices:write',
-          ]),
-          true,
-        );
-        assert.equal(
-          await actionsHeld(
-            districtActor,
-            districtState.permission_version,
-            three,
-          ),
-          false,
         );
         assert.equal(
           await actionsHeld(platformActor, platformState.permission_version, [
@@ -682,24 +649,6 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
           ),
           false,
           'another customer is not the connection customer.',
-        );
-        assert.equal(
-          await actionsHeld(
-            otherActor,
-            otherState.permission_version,
-            three,
-            otherCustomer,
-          ),
-          false,
-        );
-        assert.equal(
-          await actionsHeld(
-            otherActor,
-            otherState.permission_version,
-            ['devices:bulk-actions', 'devices:write'],
-            customer,
-          ),
-          false,
         );
         assert.equal(
           await actionsHeld(allCoverage, allState.permission_version, [
@@ -844,7 +793,7 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
     );
 
     await check(
-      'S2B5 write_capable admits a root collection, Asset Super Admin, district and platform grants',
+      'S2B5 write_capable admits a root collection, Asset Super Admin, and platform grants',
       async () => {
         const actions = [
           'annotated-location',
@@ -859,7 +808,6 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
           for (const [label, actor] of [
             ['root collection', rootActor],
             ['Asset Super Admin', superAdmin],
-            ['district grant', districtActor],
             ['platform grant', platformActor],
           ])
             assert.equal(
@@ -867,16 +815,6 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
               true,
               `${label} admits ${action}`,
             );
-          assert.equal(
-            await writeCapable(otherActor, action),
-            false,
-            `another customer refuses ${action}`,
-          );
-          assert.equal(
-            await writeCapable(otherActor, action, otherCustomer),
-            false,
-            `a p_customer that is not the connection customer refuses ${action}`,
-          );
           assert.equal(
             await writeCapable(platformActor, action, otherCustomer),
             false,
@@ -1186,13 +1124,13 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
           0,
         );
 
-        // A district grant of bulk and write gives `cc.write_capable` both of its coverages.
+        // A platform grant of bulk and write gives `cc.write_capable` both of its coverages.
         // The direct grants do not include devices:read, so the coverage_action branch refuses it.
         const noRead = await makePrincipal('no-read');
         await grant(
           noRead,
           ['devices:bulk-actions', 'devices:write'],
-          district(),
+          platform,
         );
         await recompute([noRead]);
         assert.equal(await writeCapable(noRead, 'annotated-location'), true);
@@ -1233,7 +1171,7 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
         await grant(
           noReadExport,
           ['devices:bulk-actions', 'devices:export'],
-          district(),
+          platform,
         );
         await recompute([noReadExport]);
         const noReadExportJob = await makeJob({
@@ -1986,7 +1924,7 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
     );
 
     await check(
-      'S2B7 the six user gates admit scoped, root, Asset Super Admin, district, and platform people and refuse a missing action, a disabled person, and an old version',
+      'S2B7 the six user gates admit scoped, root, Asset Super Admin, and platform people and refuse a missing action, a disabled person, and an old version',
       async () => {
         const userActions = [
           'users:read',
@@ -1997,8 +1935,6 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
         const userRole = await makeRole('S2B7 User Actions', userActions);
         const rootUser = await makePrincipal('s2b7-root-user');
         await assign(rootUser, userRole, rootCollection);
-        const districtUser = await makePrincipal('s2b7-district-user');
-        await grant(districtUser, userActions, district());
         const platformUser = await makePrincipal('s2b7-platform-user');
         await grant(platformUser, userActions, platform);
         await assign(disabled, userRole, smith);
@@ -2007,7 +1943,6 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
           ['scoped', allCoverage],
           ['root collection', rootUser],
           ['asset super admin', superAdmin],
-          ['district grant', districtUser],
           ['platform grant', platformUser],
         ];
         const expiry = new Date(Date.now() + 3_600_000).toISOString();

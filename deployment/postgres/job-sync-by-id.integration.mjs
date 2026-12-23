@@ -116,11 +116,7 @@ export async function qualifyJobSyncById({
   async function grant(principalId, action) {
     await admin(
       'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
-      [
-        principalId,
-        action,
-        JSON.stringify({ kind: 'district', customerId: customer }),
-      ],
+      [principalId, action, JSON.stringify({ kind: 'platform' })],
     );
   }
   /** One scoped person: a role with the read action, one collection, and one scope path. */

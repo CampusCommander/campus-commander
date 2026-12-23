@@ -375,18 +375,9 @@ test('each missing action refuses before any service call with one audit row nam
 test('direct grants without coverage answer 403 from each opened route', async () => {
   coveredActions = new Set();
   directGrants = [
-    {
-      action: 'devices:read',
-      scope: { kind: 'district', customerId: connected.customerId },
-    },
-    {
-      action: 'devices:write',
-      scope: { kind: 'district', customerId: connected.customerId },
-    },
-    {
-      action: 'devices:bulk-actions',
-      scope: { kind: 'district', customerId: connected.customerId },
-    },
+    { action: 'devices:read', scope: { kind: 'platform' } },
+    { action: 'devices:write', scope: { kind: 'platform' } },
+    { action: 'devices:bulk-actions', scope: { kind: 'platform' } },
   ];
   auditRows = [];
   syncAnswer = connected;

@@ -24,18 +24,18 @@ const walkEvidenceDir =
 const selected = 8;
 
 const grants = [
-  { action: 'devices:read', scope: { kind: 'district', customerId } },
-  { action: 'devices:write', scope: { kind: 'district', customerId } },
-  { action: 'devices:commands', scope: { kind: 'district', customerId } },
-  { action: 'devices:status', scope: { kind: 'district', customerId } },
-  { action: 'devices:bulk-actions', scope: { kind: 'district', customerId } },
+  { action: 'devices:read', scope: { kind: 'platform' } },
+  { action: 'devices:write', scope: { kind: 'platform' } },
+  { action: 'devices:commands', scope: { kind: 'platform' } },
+  { action: 'devices:status', scope: { kind: 'platform' } },
+  { action: 'devices:bulk-actions', scope: { kind: 'platform' } },
 ];
 
 /** Every grant that the mock session can carry. The default set omits wipe. */
 const allGrants = [
   ...grants,
-  { action: 'devices:wipe', scope: { kind: 'district', customerId } },
-  { action: 'devices:deprovision', scope: { kind: 'district', customerId } },
+  { action: 'devices:wipe', scope: { kind: 'platform' } },
+  { action: 'devices:deprovision', scope: { kind: 'platform' } },
 ];
 
 const rows = Array.from({ length: 6 }, (_, index) => ({

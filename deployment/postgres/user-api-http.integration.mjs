@@ -61,11 +61,7 @@ export async function qualifyUserApiHttp({
   );
   await migrator.query(
     'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
-    [
-      actor,
-      'users:read',
-      JSON.stringify({ kind: 'district', customerId: customer }),
-    ],
+    [actor, 'users:read', JSON.stringify({ kind: 'platform' })],
   );
 
   const grades = {

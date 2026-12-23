@@ -385,7 +385,7 @@ export async function openFeed<Sync extends EntityFeedSync>(
  * The open rule of one entity feed as a check that writes no audit row (S1 design 3.4 item 3).
  * `authorizeCoverage` answers the same rule, and it records every denial. A stream that repeats
  * this check on each ping must not write a denial per ping, so the rule reads the identity
- * coverage alone. It reads no grant, so a district grant without a coverage entry opens nothing.
+ * coverage alone. It reads no grant, so a grant without a coverage entry opens nothing.
  *
  * The customer decides nothing here: a coverage entry is the whole rule. The parameter keeps its
  * place, because section 4 fixes the argument order.

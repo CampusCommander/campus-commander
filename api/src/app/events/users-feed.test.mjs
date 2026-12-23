@@ -32,9 +32,9 @@ const session = (grants = []) => ({
   expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
   csrfToken: 'a'.repeat(64),
 });
-const district = (action, customerId = CUSTOMER) => ({
+const platformGrant = (action) => ({
   action,
-  scope: { kind: 'district', customerId },
+  scope: { kind: 'platform' },
 });
 
 /**
@@ -43,7 +43,7 @@ const district = (action, customerId = CUSTOMER) => ({
  * session.
  */
 function probe({
-  next = session([district('users:read')]),
+  next = session([platformGrant('users:read')]),
   jobCustomer = CUSTOMER,
   users = false,
   usersCustomer = { customerId: CUSTOMER },

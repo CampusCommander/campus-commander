@@ -76,11 +76,7 @@ export async function qualifyUserCategoryPlanHttp({
   );
   await migrator.query(
     'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
-    [
-      actor,
-      'users:schema-manage',
-      JSON.stringify({ kind: 'district', customerId: customer }),
-    ],
+    [actor, 'users:schema-manage', JSON.stringify({ kind: 'platform' })],
   );
   const scopedActor = randomUUID();
   const scopedRole = randomUUID();

@@ -9,7 +9,6 @@ import { JobActivityStore } from './job-activity.store';
 import type { JobEventSource } from './job-stream';
 
 const maya = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
-const customerId = 'C0123456';
 
 @Component({ selector: 'app-test-route', template: '' })
 class TestRoute {}
@@ -89,7 +88,7 @@ function configure(options: Options = {}) {
               permissions: [],
               grants: grants.map((action) => ({
                 action,
-                scope: { kind: 'district', customerId },
+                scope: { kind: 'platform' },
               })),
               assetCoverage: grants.map((action) => ({
                 action,
@@ -691,12 +690,7 @@ it('removes a Recent row from the open panel at its 24-hour expiry', async () =>
               displayName: 'Maya Chen',
               permissionVersion: 1,
               permissions: [],
-              grants: [
-                {
-                  action: 'jobs:read',
-                  scope: { kind: 'district', customerId },
-                },
-              ],
+              grants: [{ action: 'jobs:read', scope: { kind: 'platform' } }],
               assetCoverage: [
                 { action: 'jobs:read', coverage: 'all' as const },
               ],

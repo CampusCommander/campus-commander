@@ -132,7 +132,7 @@ const assetAuth = (
         id: person.id,
         grants: (options.grants ?? []).map((action) => ({
           action,
-          scope: { kind: 'district', customerId: 'C0123456' },
+          scope: { kind: 'platform' },
         })),
         assetCoverage: coverage.map((action) => ({ action, coverage: 'all' })),
       },

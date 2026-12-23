@@ -24,12 +24,7 @@ const sessionFor = (id: string) => ({
     displayName: id === alex ? 'Alex Rivera' : 'Maya Chen',
     permissionVersion: 1,
     permissions: [],
-    grants: [
-      {
-        action: 'jobs:read',
-        scope: { kind: 'district', customerId: 'C0123456' },
-      },
-    ],
+    grants: [{ action: 'jobs:read', scope: { kind: 'platform' } }],
     assetCoverage: [{ action: 'jobs:read', coverage: 'all' as const }],
     preferences: { theme: 'light', navigationCollapsed: false },
   },

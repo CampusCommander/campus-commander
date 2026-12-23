@@ -113,10 +113,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
       );
     return id;
   };
-  const district = (customerId = customer) => ({
-    kind: 'district',
-    customerId,
-  });
+  const platformScope = () => ({ kind: 'platform' });
   const session = (id, grants) => ({
     identity: {
       id,
@@ -450,40 +447,39 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
   };
 
   const owner = await principal(`owner-${randomUUID()}`, [
-    ['devices:read', district()],
+    ['devices:read', platformScope()],
   ]);
   const reader = await principal(`reader-${randomUUID()}`, [
-    ['devices:read', district()],
+    ['devices:read', platformScope()],
   ]);
   const auditor = await principal(`auditor-${randomUUID()}`, [
-    ['devices:read', district()],
-    ['jobs:read', district()],
+    ['devices:read', platformScope()],
+    ['jobs:read', platformScope()],
   ]);
   const jobReader = await principal(`jobreader-${randomUUID()}`, [
-    ['jobs:read', district()],
+    ['jobs:read', platformScope()],
   ]);
   const platform = await principal(`platform-${randomUUID()}`, [
-    ['devices:read', district()],
+    ['devices:read', platformScope()],
     ['jobs:read', { kind: 'platform' }],
   ]);
   const foreign = await principal(`foreign-${randomUUID()}`, [
-    ['devices:read', district()],
-    ['jobs:read', district('C-other')],
+    ['devices:read', platformScope()],
   ]);
   const disabled = await principal(
     `disabled-${randomUUID()}`,
-    [['jobs:read', district()]],
+    [['jobs:read', platformScope()]],
     false,
   );
   const ownerSession = session(owner, [
-    { action: 'devices:read', scope: district() },
+    { action: 'devices:read', scope: platformScope() },
   ]);
   const auditorSession = session(auditor, [
-    { action: 'devices:read', scope: district() },
-    { action: 'jobs:read', scope: district() },
+    { action: 'devices:read', scope: platformScope() },
+    { action: 'jobs:read', scope: platformScope() },
   ]);
   const jobReaderSession = session(jobReader, [
-    { action: 'jobs:read', scope: district() },
+    { action: 'jobs:read', scope: platformScope() },
   ]);
 
   try {
@@ -680,8 +676,8 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
       async () => {
         await reset();
         const userReader = await principal(`user-reader-${randomUUID()}`, [
-          ['users:read', district()],
-          ['jobs:read', district()],
+          ['users:read', platformScope()],
+          ['jobs:read', platformScope()],
         ]);
         const refreshId = randomUUID();
         const refresh = await statement(
@@ -744,8 +740,8 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           { [refreshId]: 'user', [syncId]: 'user', [deviceId]: 'device' },
         );
         const userSession = session(userReader, [
-          { action: 'users:read', scope: district() },
-          { action: 'jobs:read', scope: district() },
+          { action: 'users:read', scope: platformScope() },
+          { action: 'jobs:read', scope: platformScope() },
         ]);
         const page = await jobs.list(userSession, customer, {}, undefined, 10);
         const listed = new Map(page.jobs.map((job) => [job.jobId, job]));
@@ -1239,7 +1235,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         assert.equal(auditorPage.jobs.length, 2);
         const platformPage = await jobs.list(
           session(platform, [
-            { action: 'devices:read', scope: district() },
+            { action: 'devices:read', scope: platformScope() },
             { action: 'jobs:read', scope: { kind: 'platform' } },
           ]),
           customer,
@@ -1250,8 +1246,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         assert.equal(platformPage.jobs.length, 2);
         const foreignPage = await jobs.list(
           session(foreign, [
-            { action: 'devices:read', scope: district() },
-            { action: 'jobs:read', scope: district('C-other') },
+            { action: 'devices:read', scope: platformScope() },
           ]),
           customer,
           {},
@@ -2010,8 +2005,8 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         // One job runs at a time per customer, so the two jobs wait in the queue.
         const mine = await header({ requestedBy: owner, status: 'queued' });
         const theirs = await header({ requestedBy: reader, status: 'queued' });
-        const readGrant = { action: 'devices:read', scope: district() };
-        const jobsGrant = { action: 'jobs:read', scope: district() };
+        const readGrant = { action: 'devices:read', scope: platformScope() };
+        const jobsGrant = { action: 'jobs:read', scope: platformScope() };
         const ownerStream = await openStream(owner, [readGrant]);
         const auditorStream = await openStream(auditor, [readGrant, jobsGrant]);
         // jobs:read alone opens the stream, without devices:read.
@@ -2113,8 +2108,8 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
       async () => {
         await reset();
         await header({ requestedBy: owner, status: 'running' });
-        const readGrant = { action: 'devices:read', scope: district() };
-        const jobsGrant = { action: 'jobs:read', scope: district() };
+        const readGrant = { action: 'devices:read', scope: platformScope() };
+        const jobsGrant = { action: 'jobs:read', scope: platformScope() };
         const everyJobStream = await openStream(auditor, [
           readGrant,
           jobsGrant,
@@ -2159,17 +2154,17 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
       'the one stream gives A, B, and C their own columns and every device ID',
       async () => {
         await reset();
-        const readGrant = { action: 'devices:read', scope: district() };
-        const jobsGrant = { action: 'jobs:read', scope: district() };
+        const readGrant = { action: 'devices:read', scope: platformScope() };
+        const jobsGrant = { action: 'jobs:read', scope: platformScope() };
         const a = await principal(`stream-a-${randomUUID()}`, [
-          ['devices:read', district()],
+          ['devices:read', platformScope()],
         ]);
         const b = await principal(`stream-b-${randomUUID()}`, [
-          ['devices:read', district()],
+          ['devices:read', platformScope()],
         ]);
         const c = await principal(`stream-c-${randomUUID()}`, [
-          ['devices:read', district()],
-          ['jobs:read', district()],
+          ['devices:read', platformScope()],
+          ['jobs:read', platformScope()],
         ]);
         // Step 1 of section 2.1: B's Refresh all read the Directory and its telemetry read failed.
         await admin(
@@ -2419,13 +2414,13 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
       'P3 a dropped job-finished frame leaves the stream open, and the next batch is its next frame',
       async () => {
         await reset();
-        const readGrant = { action: 'devices:read', scope: district() };
+        const readGrant = { action: 'devices:read', scope: platformScope() };
         // A reads devices alone and B requests the job, so the job is hidden from A.
         const a = await principal(`stream-p3-a-${randomUUID()}`, [
-          ['devices:read', district()],
+          ['devices:read', platformScope()],
         ]);
         const b = await principal(`stream-p3-b-${randomUUID()}`, [
-          ['devices:read', district()],
+          ['devices:read', platformScope()],
         ]);
         await admin(
           `UPDATE cc.device_sync_state SET observed_at=clock_timestamp(),device_count=0,
@@ -2482,9 +2477,9 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
       'P4 a stale permission version drops the job-finished frame of the requester own job',
       async () => {
         await reset();
-        const readGrant = { action: 'devices:read', scope: district() };
+        const readGrant = { action: 'devices:read', scope: platformScope() };
         const b = await principal(`stream-p4-b-${randomUUID()}`, [
-          ['devices:read', district()],
+          ['devices:read', platformScope()],
         ]);
         const version = (
           await adminRow(
@@ -2563,10 +2558,10 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
       async () => {
         await reset();
         const readerId = await principal(`stream-t1-${randomUUID()}`, [
-          ['devices:read', district()],
+          ['devices:read', platformScope()],
         ]);
         const otherId = await principal(`stream-t1-other-${randomUUID()}`, [
-          ['devices:read', district()],
+          ['devices:read', platformScope()],
         ]);
         const visible = await header({
           requestedBy: readerId,
@@ -2579,7 +2574,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           failure: 'quota',
         });
         const reader = session(readerId, [
-          { action: 'devices:read', scope: district() },
+          { action: 'devices:read', scope: platformScope() },
         ]);
         const sample = async (jobId) => {
           const started = process.hrtime.bigint();
@@ -2620,11 +2615,11 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
       'a ping closes the one stream when jobs:read is revoked',
       async () => {
         await reset();
-        const readGrant = { action: 'devices:read', scope: district() };
-        const jobsGrant = { action: 'jobs:read', scope: district() };
+        const readGrant = { action: 'devices:read', scope: platformScope() };
+        const jobsGrant = { action: 'jobs:read', scope: platformScope() };
         const c = await principal(`stream-r-${randomUUID()}`, [
-          ['devices:read', district()],
-          ['jobs:read', district()],
+          ['devices:read', platformScope()],
+          ['jobs:read', platformScope()],
         ]);
         await admin(
           `UPDATE cc.device_sync_state SET observed_at=clock_timestamp(),device_count=0,
@@ -2654,11 +2649,11 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
       'a jobs:manage-only principal sees every job of the customer (S12)',
       async () => {
         const owner = await principal(`cancel-owner-${randomUUID()}`, [
-          ['devices:read', district()],
-          ['jobs:read', district()],
+          ['devices:read', platformScope()],
+          ['jobs:read', platformScope()],
         ]);
         const manager = await principal(`cancel-manager-${randomUUID()}`, [
-          ['jobs:manage', district()],
+          ['jobs:manage', platformScope()],
         ]);
         const job = await header({ requestedBy: owner, status: 'queued' });
         const visible = await statement(
@@ -2671,9 +2666,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           [manager, 1],
         );
         assert.equal(reader[0].customer, customer);
-        const foreign = await principal(`cancel-foreign-${randomUUID()}`, [
-          ['jobs:manage', district('C-other')],
-        ]);
+        const foreign = await principal(`cancel-foreign-${randomUUID()}`, []);
         assert.equal(
           (
             await statement(
@@ -2691,7 +2684,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
       'an audit:read principal at platform scope sees the job of another person and cc.audit_reader returns the connection',
       async () => {
         const owner = await principal(`audit-owner-${randomUUID()}`, [
-          ['jobs:read', district()],
+          ['jobs:read', platformScope()],
         ]);
         const auditor = await principal(`audit-reader-${randomUUID()}`, [
           ['audit:read', { kind: 'platform' }],
@@ -2807,8 +2800,8 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
       async () => {
         const owner = await principal(`audit-owner-${randomUUID()}`, []);
         const other = await principal(`audit-none-${randomUUID()}`, [
-          ['devices:read', district()],
-          ['users:read', district()],
+          ['devices:read', platformScope()],
+          ['users:read', platformScope()],
         ]);
         const job = await header({ requestedBy: owner, status: 'queued' });
         try {
@@ -2881,7 +2874,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
       async () => {
         const superAdmin = await principal(`audit-super-${randomUUID()}`, []);
         const owner = await principal(`audit-owner-${randomUUID()}`, [
-          ['jobs:read', district()],
+          ['jobs:read', platformScope()],
         ]);
         const job = await header({ requestedBy: owner, status: 'queued' });
         try {
@@ -2970,10 +2963,10 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
       async () => {
         await reset();
         const reader = await principal(`c7-reader-${randomUUID()}`, [
-          ['jobs:read', district()],
+          ['jobs:read', platformScope()],
         ]);
         const readerSession = session(reader, [
-          { action: 'jobs:read', scope: district() },
+          { action: 'jobs:read', scope: platformScope() },
         ]);
         const job = await header({
           requestedBy: owner,
@@ -3055,10 +3048,10 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
       async () => {
         await reset();
         const reader = await principal(`c7-list-${randomUUID()}`, [
-          ['jobs:read', district()],
+          ['jobs:read', platformScope()],
         ]);
         const readerSession = session(reader, [
-          { action: 'jobs:read', scope: district() },
+          { action: 'jobs:read', scope: platformScope() },
         ]);
         const job = await header({
           requestedBy: owner,

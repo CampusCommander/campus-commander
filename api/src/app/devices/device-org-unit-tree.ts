@@ -39,7 +39,7 @@ export interface OrgUnitTreePort {
   connection(
     session: SessionResponse,
   ): Promise<DeviceWriteAccessContext | null>;
-  /** Run the person check of DEVICE_UPDATE_ACTIONS for the connected district. */
+  /** Run the coverage check of DEVICE_UPDATE_ACTIONS for the connected customer. */
   authorize(
     session: SessionResponse,
     customerId: string,

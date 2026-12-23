@@ -60,10 +60,7 @@ export async function qualifyUserAttributeValues({
     principals.push(id);
     return id;
   };
-  const district = (action) => [
-    action,
-    { kind: 'district', customerId: customer },
-  ];
+  const platformGrant = (action) => [action, { kind: 'platform' }];
   /** One value job header of the kind that 027 adds. */
   const createValueJob = async (actor, displayId, status = 'accepted') => {
     const jobId = randomUUID();
@@ -81,23 +78,31 @@ export async function qualifyUserAttributeValues({
      WHERE cc.full_platform_administrator(p.id) ORDER BY p.created_at,p.id LIMIT 1`,
   );
   const writer = await createPrincipal('value-writer', [
-    district('users:write'),
+    platformGrant('users:write'),
   ]);
 
   try {
     await check(
-      'K22 users:write and users:bulk-actions take the platform and district scopes',
+      'K22 users:write and users:bulk-actions take the platform scope only',
       async () => {
         for (const action of ['users:write', 'users:bulk-actions']) {
           const row = await adminRow(
             'SELECT scope_kinds FROM cc.application_actions WHERE action=$1',
             [action],
           );
-          assert.deepEqual(row.scope_kinds, ['platform', 'district']);
-          await migrator.query(
-            `INSERT INTO cc.application_grants(principal_id,action,scope)
-             VALUES($1,$2,$3)`,
-            [writer, action, JSON.stringify({ kind: 'platform' })],
+          assert.deepEqual(row.scope_kinds, ['platform']);
+          // A district scope holds neither action (S3-B6).
+          await rejects(
+            migrator.query(
+              `INSERT INTO cc.application_grants(principal_id,action,scope)
+               VALUES($1,$2,$3)`,
+              [
+                writer,
+                action,
+                JSON.stringify({ kind: 'district', customerId: customer }),
+              ],
+            ),
+            'P0001',
           );
           // A school scope holds neither action (B section 11).
           await rejects(

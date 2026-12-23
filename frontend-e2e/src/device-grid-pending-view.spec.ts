@@ -19,9 +19,9 @@ const observedAt = '2026-10-19T12:00:00.000Z';
 const principal = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const storageKey = `cc.device-update-draft.${principal}`;
 const grants = [
-  { action: 'devices:read', scope: { kind: 'district', customerId } },
-  { action: 'devices:write', scope: { kind: 'district', customerId } },
-  { action: 'devices:bulk-actions', scope: { kind: 'district', customerId } },
+  { action: 'devices:read', scope: { kind: 'platform' } },
+  { action: 'devices:write', scope: { kind: 'platform' } },
+  { action: 'devices:bulk-actions', scope: { kind: 'platform' } },
 ];
 
 const evidenceDir =

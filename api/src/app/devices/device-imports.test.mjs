@@ -163,7 +163,7 @@ let authorizeCoverage;
 
 const statusGrant = (action) => ({
   action: action === 'deprovision' ? 'devices:deprovision' : 'devices:status',
-  scope: { kind: 'district', customerId: customer },
+  scope: { kind: 'platform' },
 });
 
 function answer(text, values) {
@@ -2538,18 +2538,9 @@ test('a session with all import grants and no coverage gets 403 and writes nothi
   await reset();
   realAuthorize = true;
   session.identity.grants = [
-    {
-      action: 'devices:read',
-      scope: { kind: 'district', customerId: customer },
-    },
-    {
-      action: 'devices:write',
-      scope: { kind: 'district', customerId: customer },
-    },
-    {
-      action: 'devices:bulk-actions',
-      scope: { kind: 'district', customerId: customer },
-    },
+    { action: 'devices:read', scope: { kind: 'platform' } },
+    { action: 'devices:write', scope: { kind: 'platform' } },
+    { action: 'devices:bulk-actions', scope: { kind: 'platform' } },
   ];
   session.identity.assetCoverage = [];
   await seedCompleted();

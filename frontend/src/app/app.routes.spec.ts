@@ -8,7 +8,17 @@ import {
 } from '@angular/router';
 import { AuthStore } from './auth.store';
 import { routes } from './app.routes';
-import { ASSET_ACTIONS } from '@campus/application-contracts';
+import {
+  ASSET_ACTIONS,
+  grantsForPreset,
+  isAuthorized,
+  type AssetAction,
+  type AssetCoverage,
+  type Grant,
+  type ResourceScope,
+} from '@campus/application-contracts';
+
+const CUSTOMER_ID = 'C0123456';
 
 function shellPaths(): (string | undefined)[] {
   const shell = routes.find((route) => route.path === '');
@@ -20,10 +30,55 @@ function shellRoute(path: string) {
   return shell?.children?.find((route) => route.path === path);
 }
 
+function guardedShellPaths(): string[] {
+  const shell = routes.find((route) => route.path === '');
+  return (shell?.children ?? [])
+    .filter(
+      (route) => route.path && route.path !== '**' && route.canActivate?.length,
+    )
+    .map((route) => route.path as string);
+}
+
+function identityFor(
+  grants: Grant[],
+  assetCoverage: { action: AssetAction; coverage: AssetCoverage }[],
+) {
+  return {
+    id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    displayName: 'Example Person',
+    permissions: ['identity:read'] as const,
+    permissionVersion: 1,
+    grants,
+    assetCoverage,
+    scopeRevision: 1,
+    preferences: { theme: 'system' as const, navigationCollapsed: false },
+  };
+}
+
 function guardResult(
-  grants: string[],
+  actions: string[] = [],
   path = 'fleet-status',
+  options: {
+    grants?: Grant[];
+    assetCoverage?: { action: AssetAction; coverage: AssetCoverage }[];
+  } = {},
 ): boolean | UrlTree {
+  const grants: Grant[] =
+    options.grants ??
+    actions.map((action) => ({
+      action: action as Grant['action'],
+      scope: { kind: 'platform' as const },
+    }));
+  const assetCoverage =
+    options.assetCoverage ??
+    (options.grants
+      ? []
+      : ASSET_ACTIONS.filter((action) =>
+          grants.some(
+            (grant) =>
+              grant.action === action && grant.scope.kind === 'platform',
+          ),
+        ).map((action) => ({ action, coverage: 'all' as const })));
   TestBed.resetTestingModule();
   TestBed.configureTestingModule({
     providers: [
@@ -32,19 +87,9 @@ function guardResult(
         provide: AuthStore,
         useValue: {
           metadata: () => ({ phase: 3 }),
-          session: signal({
-            identity: {
-              id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-              grants: grants.map((action) => ({
-                action,
-                scope: { kind: 'platform' },
-              })),
-              assetCoverage: ASSET_ACTIONS.filter((action) =>
-                grants.includes(action),
-              ).map((action) => ({ action, coverage: 'all' as const })),
-            },
-          }),
-          can: (action: string) => grants.includes(action),
+          session: signal({ identity: identityFor(grants, assetCoverage) }),
+          can: (action: Grant['action'], resource: ResourceScope) =>
+            isAuthorized(grants, action, resource),
         } as unknown as InstanceType<typeof AuthStore>,
       },
     ],
@@ -220,6 +265,116 @@ it('sends a person without audit:read from Audit records to the account page', (
     ['audit:write'],
   ]) {
     const result = guardResult(grants, 'audit-records');
+    expect(result).toBeInstanceOf(UrlTree);
+    expect(result instanceof UrlTree ? result.toString() : '').toBe('/account');
+  }
+});
+
+const nonAssetDistrictActions = [
+  'customer:read',
+  'customer:write',
+  'connection:read',
+  'connection:diagnose',
+  'schools:read',
+  'schools:manage',
+  'security-events:read',
+  'job-settings:read',
+  'job-settings:manage',
+] as const;
+
+const assetShellPaths = [
+  'devices',
+  'devices/:deviceId',
+  'fleet-status',
+  'users',
+  'users/:userId',
+  'jobs',
+  'jobs/schedules/:scheduleDisplayId',
+  'jobs/:displayId',
+];
+
+const assetPagesOpen = (
+  grants: Grant[],
+  assetCoverage: { action: AssetAction; coverage: AssetCoverage }[],
+) => {
+  for (const path of assetShellPaths)
+    expect(
+      guardResult([], path, { grants, assetCoverage }),
+      `${path} opens`,
+    ).toBe(true);
+};
+
+const nonAssetPagesClosed = (
+  grants: Grant[],
+  assetCoverage: { action: AssetAction; coverage: AssetCoverage }[],
+) => {
+  for (const path of guardedShellPaths().filter(
+    (name) => !assetShellPaths.includes(name),
+  )) {
+    const result = guardResult([], path, { grants, assetCoverage });
+    expect(result, `${path} closes`).toBeInstanceOf(UrlTree);
+    expect(result instanceof UrlTree ? result.toString() : '').toBe('/account');
+  }
+};
+
+it('the Platform Admin preset keeps the nine district actions, the 14 asset coverages, and every guarded shell page', () => {
+  const grants = grantsForPreset('platform-administrator', {
+    kind: 'platform',
+  });
+  const assetCoverage = ASSET_ACTIONS.map((action) => ({
+    action,
+    coverage: 'all' as const,
+  }));
+  for (const action of nonAssetDistrictActions)
+    expect(
+      isAuthorized(grants, action, {
+        kind: 'district',
+        customerId: CUSTOMER_ID,
+      }),
+      action,
+    ).toBe(true);
+  for (const action of ASSET_ACTIONS)
+    expect(
+      isAuthorized(grants, action, {
+        kind: 'district',
+        customerId: CUSTOMER_ID,
+      }),
+      `${action} refuses the district resource`,
+    ).toBe(false);
+  for (const path of guardedShellPaths())
+    expect(
+      guardResult([], path, { grants, assetCoverage }),
+      `${path} opens`,
+    ).toBe(true);
+});
+
+it('an Asset Super Admin without grants opens the asset pages through coverage all and keeps the non-asset pages closed', () => {
+  const grants: Grant[] = [];
+  const assetCoverage = ASSET_ACTIONS.map((action) => ({
+    action,
+    coverage: 'all' as const,
+  }));
+  assetPagesOpen(grants, assetCoverage);
+  nonAssetPagesClosed(grants, assetCoverage);
+});
+
+it('a root-collection holder without grants opens the asset pages through coverage scoped and keeps the non-asset pages closed', () => {
+  const grants: Grant[] = [];
+  const assetCoverage = ASSET_ACTIONS.map((action) => ({
+    action,
+    coverage: 'scoped' as const,
+  }));
+  assetPagesOpen(grants, assetCoverage);
+  nonAssetPagesClosed(grants, assetCoverage);
+});
+
+it('asset grants alone without coverage open no shell page', () => {
+  const grants = ASSET_ACTIONS.map((action) => ({
+    action,
+    scope: { kind: 'platform' as const },
+  }));
+  for (const path of assetShellPaths) {
+    const result = guardResult([], path, { grants, assetCoverage: [] });
     expect(result).toBeInstanceOf(UrlTree);
     expect(result instanceof UrlTree ? result.toString() : '').toBe('/account');
   }
