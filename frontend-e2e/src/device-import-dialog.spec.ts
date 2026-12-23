@@ -28,6 +28,12 @@ const grants = [
   { action: 'devices:export', scope: { kind: 'district', customerId } },
   { action: 'connection:diagnose', scope: { kind: 'district', customerId } },
 ];
+/** The S2-F2 scoped person: the three coverages of Import and no grant. */
+const scopedCoverage = [
+  { action: 'devices:read', coverage: 'scoped' as const },
+  { action: 'devices:write', coverage: 'scoped' as const },
+  { action: 'devices:bulk-actions', coverage: 'scoped' as const },
+];
 const rows = Array.from({ length: 6 }, (_, index) => ({
   deviceId: `synthetic-device-${index + 1}`,
   serialNumber: `C0A1-000${index + 1}`,
@@ -475,6 +481,7 @@ async function signIn(
   page: Page,
   name: ImportCase = 'completed',
   theme: 'light' | 'dark' = 'light',
+  session: 'district' | 'scoped' = 'district',
 ) {
   await installLiveStreams(page);
   await page.route('**/api/**', async (route) => {
@@ -500,27 +507,30 @@ async function signIn(
             ...person,
             permissionVersion: 1,
             permissions: [],
-            grants,
-            assetCoverage: grants
-              .filter((grant) =>
-                [
-                  'devices:read',
-                  'devices:bulk-actions',
-                  'devices:export',
-                  'devices:write',
-                  'devices:commands',
-                  'devices:status',
-                  'devices:wipe',
-                  'devices:deprovision',
-                  'users:read',
-                  'jobs:read',
-                  'jobs:manage',
-                ].includes(grant.action),
-              )
-              .map((grant) => ({
-                action: grant.action,
-                coverage: 'all' as const,
-              })),
+            grants: session === 'scoped' ? [] : grants,
+            assetCoverage:
+              session === 'scoped'
+                ? scopedCoverage
+                : grants
+                    .filter((grant) =>
+                      [
+                        'devices:read',
+                        'devices:bulk-actions',
+                        'devices:export',
+                        'devices:write',
+                        'devices:commands',
+                        'devices:status',
+                        'devices:wipe',
+                        'devices:deprovision',
+                        'users:read',
+                        'jobs:read',
+                        'jobs:manage',
+                      ].includes(grant.action),
+                    )
+                    .map((grant) => ({
+                      action: grant.action,
+                      coverage: 'all' as const,
+                    })),
             preferences: { theme, navigationCollapsed: false },
           },
           csrfToken: 'a'.repeat(64),
@@ -655,8 +665,9 @@ async function openDevices(
   page: Page,
   name: ImportCase = 'completed',
   theme: 'light' | 'dark' = 'light',
+  session: 'district' | 'scoped' = 'district',
 ) {
-  await signIn(page, name, theme);
+  await signIn(page, name, theme, session);
   await page.goto('/devices');
   await expect(
     page.getByRole('heading', { name: 'Devices', exact: true }),
@@ -1292,7 +1303,7 @@ test.describe('S2-F2 import screens for a scoped person', () => {
     theme: 'light' | 'dark' = 'light',
     setup?: () => Promise<void>,
   ) => {
-    await openDevices(page, 'completed', theme);
+    await openDevices(page, 'completed', theme, 'scoped');
     if (setup) await setup();
     await page.goto('/devices?job=IMP-001');
     await expect(dialog(page)).toBeVisible();
@@ -1316,6 +1327,25 @@ test.describe('S2-F2 import screens for a scoped person', () => {
       .getByRole('button', { name: /^Execute/ })
       .click();
   };
+
+  test('the Import entry is enabled for a scoped person with three coverages and no grant (S2-F2)', async ({
+    page,
+  }) => {
+    await openDevices(page, 'completed', 'light', 'scoped');
+    await bulk(page).click();
+    const item = page.getByRole('menuitem', {
+      name: 'Import',
+      exact: true,
+    });
+    await expect(item).toBeEnabled();
+    await expect(item).not.toHaveAttribute('aria-describedby', /.+/);
+    await item.click();
+    await expect(dialog(page)).toBeVisible();
+    await expect(dialog(page)).toContainText('Import mode');
+    await expect(dialog(page)).not.toContainText(
+      'You need the devices:read, devices:write, and devices:bulk-actions permissions to import devices. Ask your administrator for access.',
+    );
+  });
 
   test('a rejected row shows the server reason in the Reason cell (S2-F2)', async ({
     page,
@@ -1484,7 +1514,7 @@ test.describe('S2-F2 import screens for a scoped person', () => {
     page,
   }) => {
     for (const theme of ['light', 'dark'] as const) {
-      await openDevices(page, 'completed', theme);
+      await openDevices(page, 'completed', theme, 'scoped');
       await page.goto('/devices?job=IMP-001');
       await expect(dialog(page)).toBeVisible();
       await dialog(page)
@@ -1510,7 +1540,7 @@ test.describe('S2-F2 import screens for a scoped person', () => {
       }
       await page.setViewportSize({ width: 1440, height: 900 });
       await page.unroute('**/api/**');
-      await openDevices(page, 'completed', theme);
+      await openDevices(page, 'completed', theme, 'scoped');
       await page.goto('/devices?job=IMP-001');
       await expect(dialog(page)).toBeVisible();
       await executeScopeChanged(page);
