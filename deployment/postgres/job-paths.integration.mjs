@@ -807,17 +807,10 @@ export async function qualifyJobPaths({
             const cancelCorrelation = randomUUID();
             correlations.push(cancelCorrelation);
             await holder.query('BEGIN');
-            const cancelled = await holder.query(
-              'SELECT cc.request_job_execution_cancel($1,$2,$3,$4,$5) AS result',
-              [
-                platformAdmin,
-                adminVersion,
-                customer,
-                job.displayId,
-                cancelCorrelation,
-              ],
+            await holder.query(
+              'SELECT 1 FROM cc.jobs WHERE job_id=$1 FOR UPDATE',
+              [job.jobId],
             );
-            assert.equal(cancelled.rows[0].result.outcome, 'requested');
             await waiter.query('BEGIN');
             const waiterPid = await pidOf(waiter);
             const holderPid = await pidOf(holder);
@@ -831,6 +824,17 @@ export async function qualifyJobPaths({
               ],
             );
             await waitRowBlocked(waiterPid, holderPid);
+            const cancelled = await holder.query(
+              'SELECT cc.request_job_execution_cancel($1,$2,$3,$4,$5) AS result',
+              [
+                platformAdmin,
+                adminVersion,
+                customer,
+                job.displayId,
+                cancelCorrelation,
+              ],
+            );
+            assert.equal(cancelled.rows[0].result.outcome, 'requested');
             await holder.query('COMMIT');
             const answer = await pending;
             await waiter.query('COMMIT');
@@ -912,7 +916,10 @@ export async function qualifyJobPaths({
           const waiter = await openSession();
           try {
             await holder.query('BEGIN');
-            await scheduleJob(job, holder);
+            await holder.query(
+              'SELECT 1 FROM cc.jobs WHERE job_id=$1 FOR UPDATE',
+              [job.jobId],
+            );
             await waiter.query('BEGIN');
             const waiterPid = await pidOf(waiter);
             const holderPid = await pidOf(holder);
@@ -926,6 +933,7 @@ export async function qualifyJobPaths({
               ],
             );
             await waitRowBlocked(waiterPid, holderPid);
+            await scheduleJob(job, holder);
             await holder.query('COMMIT');
             await pending;
             await waiter.query('COMMIT');
@@ -1071,6 +1079,89 @@ export async function qualifyJobPaths({
           } finally {
             await close(publisher).catch(() => undefined);
             await close(waiter).catch(() => undefined);
+          }
+        }
+        // The publish, apply, and refresh functions take the job locks before the connection row.
+        for (const kind of ['publish', 'apply', 'refresh']) {
+          await publish(treeOf());
+          const changed = await createJob(['/Schools/Smith']);
+          const renamedPath = `/Schools/Smith Locked ${kind}`;
+          const renamedUnits = treeOf({ smith: renamedPath });
+          const syncJob =
+            kind === 'apply'
+              ? await createJob(null, { type: 'orgUnitSync' })
+              : null;
+          const holder = await openSession();
+          const worker = await openSession();
+          try {
+            await holder.query('BEGIN');
+            await holder.query(
+              'SELECT 1 FROM cc.jobs WHERE job_id=$1 FOR UPDATE',
+              [changed.jobId],
+            );
+            await worker.query('BEGIN');
+            const workerPid = await pidOf(worker);
+            const holderPid = await pidOf(holder);
+            let pending;
+            if (kind === 'publish') {
+              pending = worker.query(
+                'SELECT cc.publish_org_units($1,$2,$3::jsonb,$4) AS result',
+                [
+                  customer,
+                  generation,
+                  JSON.stringify(renamedUnits),
+                  platformAdmin,
+                ],
+              );
+            } else if (kind === 'apply') {
+              const readAt = (
+                await adminRow(
+                  "SELECT (clock_timestamp() + interval '2 minutes')::text AS at",
+                )
+              ).at;
+              const fingerprint = (
+                await adminRow(
+                  'SELECT cc.org_unit_tree_fingerprint($1) AS fingerprint',
+                  [customer],
+                )
+              ).fingerprint;
+              pending = worker.query(
+                'SELECT cc.apply_org_unit_sync($1,$2,$3::jsonb,$4::timestamptz,$5) AS result',
+                [
+                  customer,
+                  syncJob.jobId,
+                  JSON.stringify(renamedUnits),
+                  readAt,
+                  fingerprint,
+                ],
+              );
+            } else {
+              const refreshCorrelation = randomUUID();
+              correlations.push(refreshCorrelation);
+              pending = worker.query(
+                'SELECT cc.refresh_org_units($1,$2,$3,$4,$5::jsonb,NULL,$6) AS result',
+                [
+                  platformAdmin,
+                  adminVersion,
+                  customer,
+                  generation,
+                  JSON.stringify(renamedUnits),
+                  refreshCorrelation,
+                ],
+              );
+            }
+            await waitRowBlocked(workerPid, holderPid);
+            // The job lock comes before the connection lock, so this statement returns at once.
+            await holder.query(
+              'SELECT 1 FROM cc.google_connection WHERE singleton FOR UPDATE',
+            );
+            await holder.query('COMMIT');
+            await pending;
+            await worker.query('COMMIT');
+            assert.deepEqual(await jobPaths(changed.jobId), [renamedPath]);
+          } finally {
+            await close(holder).catch(() => undefined);
+            await close(worker).catch(() => undefined);
           }
         }
         // An access save beside a publish also commits.
