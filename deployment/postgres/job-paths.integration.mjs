@@ -95,12 +95,17 @@ export async function qualifyJobPaths({
     );
     seededConnection = true;
   }
-  const generation = (
-    await adminRow(
-      'SELECT generation FROM cc.google_connection WHERE customer_id=$1',
+  const connectionRow = await adminRow(
+    'SELECT generation,active FROM cc.google_connection WHERE customer_id=$1',
+    [customer],
+  );
+  const generation = connectionRow.generation;
+  const wasActive = connectionRow.active;
+  if (!wasActive)
+    await admin(
+      'UPDATE cc.google_connection SET active=true WHERE customer_id=$1',
       [customer],
-    )
-  ).generation;
+    );
 
   // Snapshot all existing rows that a publish of this customer can change.
   const savedUnits = (
@@ -1352,6 +1357,12 @@ export async function qualifyJobPaths({
           [JSON.stringify(savedScopePaths)],
         );
     });
+    await restore('connection active', () =>
+      admin(
+        'UPDATE cc.google_connection SET active=$2 WHERE customer_id=$1',
+        [customer, wasActive],
+      ),
+    );
     if (seededConnection) {
       await restore('connection', () =>
         admin('DELETE FROM cc.google_connection WHERE customer_id=$1', [
