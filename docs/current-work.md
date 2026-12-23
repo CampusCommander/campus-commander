@@ -978,3 +978,6 @@ Each slice ends with an owner sign-off.
 On 2026-12-23 the owner started the design and mockups of Users S4 account actions beside this workflow.
 Owner, in the main chat: "A, go ahead and start the design and mockups now. Though I would like to add password reset now. For now we will just add that as a single user action. Do not plan on a bulk action for that yet."
 The [S4 section](workflows/user-management.md#slice-s4-account-actions) of the record holds the actions, the defaults, and the exclusions.
+
+On 2026-12-23 the owner approved the S4 screens, states 01 to 20. Owner, in the main chat: "I accept all recommendations".
+The S4 build started. The [notes](ui/designs/2026-12-23-user-account-actions-notes.md) hold the states and the build rulings.
