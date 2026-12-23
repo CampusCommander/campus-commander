@@ -1162,17 +1162,25 @@ describe('Job settings Sync schedules tab', () => {
   });
 
   it('hides Edit schedule from a jobs:manage holder when canManage is false', async () => {
+    const schedule = syncSchedule({ canManage: false });
     const page = await mount({
       grants: jobsManageGrants,
       assetCoverage: jobsManageCoverage,
       request: syncRequest({
-        device: syncSchedule({ canManage: false }),
+        device: schedule,
       }),
     });
     await openSyncTab(page);
     expect(
       page.element.querySelectorAll('button[id^="edit-schedule-"]'),
     ).toHaveLength(0);
+    (
+      page.fixture.componentInstance as unknown as {
+        openEdit: (value: typeof schedule) => void;
+      }
+    ).openEdit(schedule);
+    await page.flush();
+    expect(page.element.querySelector('app-schedule-edit-sheet')).toBeNull();
   });
 
   it('shows Edit on the row whose canManage is true for a jobs:read holder', async () => {
