@@ -160,7 +160,7 @@ export async function qualifyJobPaths({
     'platform-users:manage',
   ])
     await admin(
-      "INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,'{\"kind\":\"platform\"}'::jsonb)",
+      'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,\'{"kind":"platform"}\'::jsonb)',
       [platformAdmin, action],
     );
   const adminVersion = (
@@ -341,7 +341,7 @@ export async function qualifyJobPaths({
     const config = row.config_path
       ? (
           await adminRow(
-            "SELECT to_jsonb(x) AS row FROM cc.jobs x WHERE x.job_id=$1",
+            'SELECT to_jsonb(x) AS row FROM cc.jobs x WHERE x.job_id=$1',
             [jobId],
           )
         ).row
@@ -366,10 +366,7 @@ export async function qualifyJobPaths({
     return executionId;
   };
 
-  const addBatch = async (
-    executionId,
-    options = {},
-  ) => {
+  const addBatch = async (executionId, options = {}) => {
     const step = options.step ?? 'execute';
     const batch = options.batch ?? 0;
     const batchCount = options.batchCount ?? 1;
@@ -380,9 +377,9 @@ export async function qualifyJobPaths({
       [executionId, step, batchCount, batchesDone],
     );
     for (let index = 0; index < batchCount; index += 1) {
-      const status = index === batch ? (options.status ?? 'running') : 'pending';
-      const attempt =
-        status === 'running' ? (options.attempt ?? 1) : null;
+      const status =
+        index === batch ? (options.status ?? 'running') : 'pending';
+      const attempt = status === 'running' ? (options.attempt ?? 1) : null;
       await admin(
         `INSERT INTO cc.job_execution_batches(execution_id,step_name,batch,status,attempt,item_count,started_at)
          VALUES($1,$2,$3,$4,$5::integer,1,CASE WHEN $5::integer IS NOT NULL THEN clock_timestamp() END)`,
@@ -391,11 +388,7 @@ export async function qualifyJobPaths({
     }
   };
 
-  const finishBatch = (
-    executionId,
-    options = {},
-    session = migrator,
-  ) =>
+  const finishBatch = (executionId, options = {}, session = migrator) =>
     session.query(
       'SELECT cc.finish_job_execution_batch($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS result',
       [
@@ -589,10 +582,7 @@ export async function qualifyJobPaths({
           '/Schools/Smith Elementary/Staff',
           '/Schools/Smith Elementary/Jones',
         ])
-          assert.ok(
-            scopePaths.includes(path),
-            `tech.lee scope has ${path}`,
-          );
+          assert.ok(scopePaths.includes(path), `tech.lee scope has ${path}`);
         for (const path of [
           '/Schools/Smith Elementary/Students',
           '/Schools/Smith Elementary/Jones',
@@ -608,10 +598,7 @@ export async function qualifyJobPaths({
       'S3B2-2: a swap and a chain update every stored list in one pass',
       async () => {
         await publish(treeOf());
-        const swapA = await createJob([
-          '/Schools/Smith',
-          '/District Office',
-        ]);
+        const swapA = await createJob(['/Schools/Smith', '/District Office']);
         const swapB = await createJob(['/Schools/Jones/Students']);
         await publish(
           treeOf({
@@ -631,10 +618,7 @@ export async function qualifyJobPaths({
         ]);
 
         await publish(treeOf());
-        const chain = await createJob([
-          '/Schools/Smith',
-          '/Schools/Jones',
-        ]);
+        const chain = await createJob(['/Schools/Smith', '/Schools/Jones']);
         // One unit takes the old path of the other: Jones moves to /Schools/Jones/High
         // and Smith takes /Schools/Jones. A single pass maps the old Jones path once.
         await publish(
@@ -741,7 +725,10 @@ export async function qualifyJobPaths({
         ]) {
           const after = await jobSnapshot(jobId);
           assert.equal(after.revision, snapshot.revision);
-          assert.equal(after.changed_at.getTime(), snapshot.changed_at.getTime());
+          assert.equal(
+            after.changed_at.getTime(),
+            snapshot.changed_at.getTime(),
+          );
           assert.equal(after.publications, snapshot.publications);
         }
 
@@ -934,9 +921,7 @@ export async function qualifyJobPaths({
               [
                 customer,
                 generation,
-                JSON.stringify(
-                  treeOf({ smith: '/Schools/Smith Scheduled' }),
-                ),
+                JSON.stringify(treeOf({ smith: '/Schools/Smith Scheduled' })),
                 platformAdmin,
               ],
             );
@@ -1265,10 +1250,10 @@ export async function qualifyJobPaths({
       'S3B2-7: the new helper executes only as its owner and PUBLIC holds no grant',
       async () => {
         await assert.rejects(
-          runtime.query(
-            'SELECT cc.lock_org_unit_job_paths($1,$2::jsonb)',
-            [customer, '[]'],
-          ),
+          runtime.query('SELECT cc.lock_org_unit_job_paths($1,$2::jsonb)', [
+            customer,
+            '[]',
+          ]),
           (error) =>
             error.code === '42501' && /permission denied/.test(error.message),
         );
@@ -1358,10 +1343,10 @@ export async function qualifyJobPaths({
         );
     });
     await restore('connection active', () =>
-      admin(
-        'UPDATE cc.google_connection SET active=$2 WHERE customer_id=$1',
-        [customer, wasActive],
-      ),
+      admin('UPDATE cc.google_connection SET active=$2 WHERE customer_id=$1', [
+        customer,
+        wasActive,
+      ]),
     );
     if (seededConnection) {
       await restore('connection', () =>

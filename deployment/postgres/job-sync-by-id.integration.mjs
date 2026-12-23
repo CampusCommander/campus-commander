@@ -451,14 +451,17 @@ export async function qualifyJobSyncById({
     },
   );
 
-  await check('G2: an ID without a stored row makes the whole path list null', async () => {
-    const answer = await targets(full, 'device', [d1, 'missing1']);
-    assert.deepEqual(answer.ids, [d1, 'missing1']);
-    assert.equal(answer.paths, null);
-    const userAnswer = await targets(full, 'user', [u1, 'missing1']);
-    assert.deepEqual(userAnswer.ids, [u1, 'missing1']);
-    assert.equal(userAnswer.paths, null);
-  });
+  await check(
+    'G2: an ID without a stored row makes the whole path list null',
+    async () => {
+      const answer = await targets(full, 'device', [d1, 'missing1']);
+      assert.deepEqual(answer.ids, [d1, 'missing1']);
+      assert.equal(answer.paths, null);
+      const userAnswer = await targets(full, 'user', [u1, 'missing1']);
+      assert.deepEqual(userAnswer.ids, [u1, 'missing1']);
+      assert.equal(userAnswer.paths, null);
+    },
+  );
 
   await check(
     'G3: a scoped person keeps the IDs on the read scope path',

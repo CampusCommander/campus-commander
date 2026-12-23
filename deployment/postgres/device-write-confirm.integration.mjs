@@ -479,7 +479,10 @@ export async function qualifyDeviceWriteConfirm({
              VALUES($1,$2,$3,'B9c model','/B9c School/Smith','ACTIVE',clock_timestamp())`,
             [customer, id, `SN-${id}`],
           );
-        const moveKey = { gridId: 'devices', tabId: `b9c-move-${randomUUID()}` };
+        const moveKey = {
+          gridId: 'devices',
+          tabId: `b9c-move-${randomUUID()}`,
+        };
         selections.set(
           selectionStorageKey(deviceDescriptor, actor, moveKey),
           raw(['b9c-m1', 'b9c-m2']),
@@ -495,10 +498,15 @@ export async function qualifyDeviceWriteConfirm({
           ],
         });
         assert.equal(preview.eligible, 2);
-        const answer = await updates.confirm(session, current, preview.previewId, {
-          manifestDigest: preview.manifestDigest,
-          acknowledged: true,
-        });
+        const answer = await updates.confirm(
+          session,
+          current,
+          preview.previewId,
+          {
+            manifestDigest: preview.manifestDigest,
+            acknowledged: true,
+          },
+        );
         assert.equal(answer.existing, false);
         const rows = await newJobRows(preview.previewId);
         assert.equal(rows.length, 1);
@@ -509,8 +517,14 @@ export async function qualifyDeviceWriteConfirm({
         ]);
         const config = await jobConfigOf(rows[0].job_id);
         assert.deepEqual(config.data.recorded, {
-          'b9c-m1': { orgUnitPath: '/B9c School/Smith', serialNumber: 'SN-b9c-m1' },
-          'b9c-m2': { orgUnitPath: '/B9c School/Smith', serialNumber: 'SN-b9c-m2' },
+          'b9c-m1': {
+            orgUnitPath: '/B9c School/Smith',
+            serialNumber: 'SN-b9c-m1',
+          },
+          'b9c-m2': {
+            orgUnitPath: '/B9c School/Smith',
+            serialNumber: 'SN-b9c-m2',
+          },
         });
       },
     );
@@ -593,7 +607,10 @@ export async function qualifyDeviceWriteConfirm({
         const config = await jobConfigOf(rows[0].job_id);
         assert.deepEqual(config.data.recorded, {
           'b9c-null': { orgUnitPath: null, serialNumber: 'SN-b9c-null' },
-          'b9c-known': { orgUnitPath: '/B9c School', serialNumber: 'SN-b9c-known' },
+          'b9c-known': {
+            orgUnitPath: '/B9c School',
+            serialNumber: 'SN-b9c-known',
+          },
         });
       },
     );

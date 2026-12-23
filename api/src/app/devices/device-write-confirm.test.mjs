@@ -551,13 +551,11 @@ test('an update move records the source path and the destination once', async ()
 
 test('an update move without a text destination makes the whole path list null', async () => {
   const { previews } = await seededPreview(
-    [
-      updateTargetOf(0, 'd1', [
-        fieldOf('orgUnitPath', '/Schools/Smith', null),
-      ]),
-    ],
+    [updateTargetOf(0, 'd1', [fieldOf('orgUnitPath', '/Schools/Smith', null)])],
     {
-      changes: [{ field: 'orgUnitPath', mode: 'move', value: '/Schools/Jones' }],
+      changes: [
+        { field: 'orgUnitPath', mode: 'move', value: '/Schools/Jones' },
+      ],
     },
   );
   const database = databaseOf([

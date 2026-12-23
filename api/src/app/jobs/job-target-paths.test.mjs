@@ -44,10 +44,11 @@ test('a move destination joins the recorded paths of its item', () => {
     a: { orgUnitPath: '/Schools/A' },
     b: { orgUnitPath: '/Schools/B' },
   };
-  assert.deepEqual(
-    jobTargetPaths(['a', 'b'], recorded, { a: '/Schools/C' }),
-    ['/Schools/A', '/Schools/C', '/Schools/B'],
-  );
+  assert.deepEqual(jobTargetPaths(['a', 'b'], recorded, { a: '/Schools/C' }), [
+    '/Schools/A',
+    '/Schools/C',
+    '/Schools/B',
+  ]);
   assert.deepEqual(
     jobTargetPaths(['a', 'b'], recorded, {
       a: '/Schools/A',
@@ -66,8 +67,7 @@ test('a move without a text destination makes the whole list null', () => {
 
 test('a move of another item does not change this list', () => {
   const recorded = { a: { orgUnitPath: '/Schools/A' } };
-  assert.deepEqual(
-    jobTargetPaths(['a'], recorded, { b: '/Schools/B' }),
-    ['/Schools/A'],
-  );
+  assert.deepEqual(jobTargetPaths(['a'], recorded, { b: '/Schools/B' }), [
+    '/Schools/A',
+  ]);
 });

@@ -1129,7 +1129,10 @@ test('an import move records the source path and the destination once', async ()
   });
   db.state.devices.set('dev-b', device('dev-b'));
   db.state.devices.set('dev-c', device('dev-c'));
-  db.state.executeResult = { outcome: 'executed', plan: storedPlan('executed') };
+  db.state.executeResult = {
+    outcome: 'executed',
+    plan: storedPlan('executed'),
+  };
   await execute.execute(
     session,
     connected,

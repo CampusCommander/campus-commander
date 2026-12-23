@@ -625,9 +625,10 @@ export async function qualifyExportScope({
           's1b8-dev-u1b': { orgUnitPath: U1, serialNumber: 'SN-s1b8-dev-u1b' },
           's1b8-dev-u1a': { orgUnitPath: U1, serialNumber: 'SN-s1b8-dev-u1a' },
         });
-        assert.deepEqual((await jobHeader(scoped.receipt.jobId)).target_org_unit_paths, [
-          U1,
-        ]);
+        assert.deepEqual(
+          (await jobHeader(scoped.receipt.jobId)).target_org_unit_paths,
+          [U1],
+        );
 
         // Coverage all keeps every input ID, an unknown one included, as at the base.
         const wide = await createExport({
@@ -676,9 +677,10 @@ export async function qualifyExportScope({
           's1b8-dev-u1b': { orgUnitPath: U1, serialNumber: 'SN-s1b8-dev-u1b' },
           's1b8-dev-u1a': { orgUnitPath: U1, serialNumber: 'SN-s1b8-dev-u1a' },
         });
-        assert.deepEqual((await jobHeader(scoped.receipt.jobId)).target_org_unit_paths, [
-          U1,
-        ]);
+        assert.deepEqual(
+          (await jobHeader(scoped.receipt.jobId)).target_org_unit_paths,
+          [U1],
+        );
         const district = await principal('P1b district');
         for (const action of [
           'devices:read',
@@ -703,12 +705,17 @@ export async function qualifyExportScope({
           's1b8-dev-u2a',
         ]);
         assert.deepEqual(all.recorded, {
-          's1b8-dev-root': { orgUnitPath: '/', serialNumber: 'SN-s1b8-dev-root' },
+          's1b8-dev-root': {
+            orgUnitPath: '/',
+            serialNumber: 'SN-s1b8-dev-root',
+          },
           's1b8-dev-u1a': { orgUnitPath: U1, serialNumber: 'SN-s1b8-dev-u1a' },
           's1b8-dev-u2a': { orgUnitPath: U2, serialNumber: 'SN-s1b8-dev-u2a' },
         });
         assert.deepEqual(
-          [...(await jobHeader(all.receipt.jobId)).target_org_unit_paths].sort(),
+          [
+            ...(await jobHeader(all.receipt.jobId)).target_org_unit_paths,
+          ].sort(),
           ['/', U1, U2].sort(),
         );
       },
@@ -1211,10 +1218,12 @@ export async function qualifyExportScope({
         const waiter = await connect('cc-app');
         let pending = null;
         try {
-          const holderPid = (await holder.query('SELECT pg_backend_pid() AS pid'))
-            .rows[0].pid;
-          const waiterPid = (await waiter.query('SELECT pg_backend_pid() AS pid'))
-            .rows[0].pid;
+          const holderPid = (
+            await holder.query('SELECT pg_backend_pid() AS pid')
+          ).rows[0].pid;
+          const waiterPid = (
+            await waiter.query('SELECT pg_backend_pid() AS pid')
+          ).rows[0].pid;
           await holder.query('BEGIN');
           await holder.query(
             'UPDATE cc.devices SET org_unit_path=$1 WHERE customer_id=$2 AND device_id=$3',
@@ -1255,7 +1264,8 @@ export async function qualifyExportScope({
             },
           });
           assert.deepEqual(
-            (await jobHeader(settled.value.receipt.jobId)).target_org_unit_paths,
+            (await jobHeader(settled.value.receipt.jobId))
+              .target_org_unit_paths,
             [U1],
           );
         } finally {

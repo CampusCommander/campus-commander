@@ -232,9 +232,18 @@ export async function qualifyExportJobs({
       });
       assert.equal(created.outcome, 'created', JSON.stringify(created));
       assert.deepEqual(created.recorded, {
-        'exp-path-a': { orgUnitPath: '/School A', serialNumber: 'SN-exp-path-a' },
-        'exp-path-b': { orgUnitPath: '/School B', serialNumber: 'SN-exp-path-b' },
-        'exp-path-c': { orgUnitPath: '/School A', serialNumber: 'SN-exp-path-c' },
+        'exp-path-a': {
+          orgUnitPath: '/School A',
+          serialNumber: 'SN-exp-path-a',
+        },
+        'exp-path-b': {
+          orgUnitPath: '/School B',
+          serialNumber: 'SN-exp-path-b',
+        },
+        'exp-path-c': {
+          orgUnitPath: '/School A',
+          serialNumber: 'SN-exp-path-c',
+        },
       });
       const row = await header(created.jobId);
       assert.deepEqual(row.target_org_unit_paths, ['/School A', '/School B']);

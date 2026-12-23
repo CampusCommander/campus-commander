@@ -508,11 +508,7 @@ export class DeviceWriteConfirm {
       data: { devices: items, recorded },
       targetCount: items.length,
       action: frozen.action,
-      targetOrgUnitPaths: jobTargetPaths(
-        itemIds,
-        recorded,
-        moveDestinations,
-      ),
+      targetOrgUnitPaths: jobTargetPaths(itemIds, recorded, moveDestinations),
       correlationId: randomUUID(),
     };
     // Review round 1 R4: a deterministic capacity refusal runs before the job row commits, so a
