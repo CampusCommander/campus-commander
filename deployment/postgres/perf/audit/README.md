@@ -10,6 +10,7 @@ This folder seeds two years at the HIGH volume of `docs/research/audit-technical
 - `measure-jobs.mjs` times the Jobs list page 1 and page 20, the Jobs count, one job read, its item page, and the OU picker as the application role. Each read runs under the rule of today and under the S3 candidate rule.
 - `measure-api.mjs` signs in to an `api-e2e` review stack with Chromium and times five cases through `GET /api/audit/records`. Before the cases, it runs an immediate-body and a 650 ms delayed-body control through the same timer and fails if the timer stops before the JSON body decodes.
 - `measure-previews.mjs` times the update, command, and status preview selection statements, one update targets page, the OrgUnit picker, and the user value preview selection statement for the `scoped` and `domain` people with 7,000 selected devices and 30,000 selected users.
+- `measure-user-previews.mjs` times the user value preview reads of section 3.16 for the `scoped` and `domain` people over 30,000 selected users: the selection preview, the edit preview of 500 users, one 100-target page of a frozen 500-target preview, and the category plan base. It adds one category with a value on every user first, and it times the whole-domain selection statement of the commit before S2-B7 as the base row.
 
 ## Scoped people and the job paths
 
@@ -61,6 +62,14 @@ AUDIT_PERF_APP_URL='postgresql://cc-app@127.0.0.1:<port>/cc-app' node --import .
 ```
 
 `measure-previews.mjs` warms for 3 calls, takes 20 samples, and passes each read at p95 under 1,000 ms. The update, command, and status preview cases time the preview selection statement with the read scope and the per-row write test of its action permissions. The targets page times `DeviceUpdates.targets` on a frozen edit preview with 7,000 Asset tag targets in one 100-target page. The picker times `readOrgUnitTreeScope` over the 38 seeded OrgUnits. The user value preview case times `selectionTargetsSql` over 30,000 selected users with the `users:read` scope and the `users:write` and `users:bulk-actions` write test. The speed table holds one row for the `scoped` person and one row for the whole-domain `domain` person.
+
+`measure-user-previews.mjs` also warms for 3 calls, takes 20 samples, and passes each read at p95 under 1,000 ms. It needs both connection variables, because it adds the `users:schema-manage` action to the scoped role, recomputes the scoped scope, and inserts the `PerfCat` category and its user values before it times the reads. The selection preview times `selectionTargetsSql`. The edit preview times `UsersService.previewUsersByIds` and `UsersService.previewEditValues` for 500 users. The targets page times `UsersService.readValuePreviewTargets` on a frozen 500-target preview. The category plan base times `cc.read_category_plan_base`. The base row times the whole-domain selection statement of the commit before S2-B7.
+
+```sh
+node --import ./libs/application-contracts/test-register.mjs \
+  --import ./deployment/postgres/api-types.mjs \
+  deployment/postgres/perf/audit/measure-user-previews.mjs --out user-preview-results.json
+```
 
 The rule of today is `cc.job_visible(p_actor,p_version,p_customer,p_requested_by)`. The S3 candidate rule resolves `pg_temp.job_viewer` once for each statement and calls `pg_temp.job_in_view` for each row. `job_viewer` resolves the enabled principal, whole-domain coverage, the platform Audit admission, and the assignments whose roles grant a requested job action. `job_in_view` checks one assignment against every path with the primary key of `cc.access_scope_paths`. An empty or NULL path list passes only the requester, whole-domain, and Audit cases. Two assignments that cover the paths only together do not count.
 

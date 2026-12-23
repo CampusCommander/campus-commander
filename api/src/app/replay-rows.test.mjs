@@ -970,6 +970,9 @@ test('R2: an attribute preview keeps 403 after its cached base read', async () =
       async authorize() {
         return undefined;
       },
+      async authorizeCoverage() {
+        return 'all';
+      },
     },
     {},
   );

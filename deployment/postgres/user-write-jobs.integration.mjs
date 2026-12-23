@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { clearAccessRows } from './access-cleanup.mjs';
 import { clearJobs } from './job-cleanup.mjs';
 
 /**
@@ -26,12 +27,43 @@ export async function qualifyUserWriteJobs({
   const jobIds = [];
   const schemaIds = [];
   const userIds = [];
+  const accessIds = {
+    principals: [],
+    roles: [],
+    collections: [],
+    assignments: [],
+  };
   const admin = (text, values = []) =>
     migrator.query(text, values).then((answer) => answer.rows);
   const adminRow = (text, values = []) =>
     migrator.query(text, values).then((answer) => answer.rows[0]);
   const call = (text, values = []) =>
     runtime.query(text, values).then((answer) => answer.rows[0]?.result);
+  const callOn = (client, text, values = []) =>
+    client.query(text, values).then((answer) => answer.rows[0]?.result);
+  const jobCount = async (jobId) =>
+    Number(
+      (
+        await adminRow(
+          'SELECT count(*)::integer AS n FROM cc.jobs WHERE job_id=$1',
+          [jobId],
+        )
+      ).n,
+    );
+  const orgUnitsBefore =
+    (
+      await adminRow(
+        "SELECT COALESCE(jsonb_agg(to_jsonb(u)),'[]'::jsonb) AS rows FROM cc.org_units u WHERE u.customer_id=$1",
+        [customer],
+      )
+    )?.rows ?? [];
+  const hierarchyBefore =
+    (
+      await adminRow(
+        'SELECT to_jsonb(h) AS row FROM cc.org_unit_hierarchy h WHERE h.customer_id=$1',
+        [customer],
+      )
+    )?.row ?? null;
   const check = async (name, body) => {
     try {
       await body();
@@ -1020,12 +1052,16 @@ export async function qualifyUserWriteJobs({
           overrides.hasEligible ?? true,
         ],
       );
-    const valueJob = async (jobId = randomUUID(), actorId = valueActor) => {
+    const valueJob = async (
+      jobId = randomUUID(),
+      actorId = valueActor,
+      version = 1,
+    ) => {
       const created = await call(
         'SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS result',
         [
           actorId,
-          1,
+          version,
           customer,
           jobId,
           'userAttributeUpdate',
@@ -1040,10 +1076,10 @@ export async function qualifyUserWriteJobs({
       jobIds.push(jobId);
       return { jobId, created };
     };
-    const valueFinish = (actorId, jobId, bulk) =>
+    const valueFinish = (actorId, jobId, bulk, version = 1) =>
       call('SELECT cc.finish_user_value_confirm($1,$2,$3,$4,$5) AS result', [
         actorId,
-        1,
+        version,
         customer,
         jobId,
         bulk,
@@ -1305,6 +1341,336 @@ export async function qualifyUserWriteJobs({
               WHERE id=$1`,
             [valueActor, before.permission_version, before.scope_revision],
           );
+        }
+      },
+    );
+
+    await check(
+      'U2c: value begin answers scope-changed after narrow, widen, publish, and repeat, forbidden after a lost action or version alone, and an access save waits for the commit',
+      async () => {
+        await seedCategory('schema=r8b-cat', 'r8bCat', '"v1"', [
+          'Homeroom',
+          'Room',
+        ]);
+        const { default: pg } = await import('pg');
+        const accessAdmin = await principal('s2b7-access-admin', []);
+        await admin(
+          'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,\'platform-users:manage\',\'{"kind":"platform"}\'::jsonb)',
+          [accessAdmin],
+        );
+        const baseUnits = [
+          {
+            orgUnitId: 's2b7-root',
+            name: 'District',
+            orgUnitPath: '/',
+            parentOrgUnitId: null,
+          },
+          {
+            orgUnitId: 's2b7-schools',
+            name: 'Schools',
+            orgUnitPath: '/Schools',
+            parentOrgUnitId: 's2b7-root',
+          },
+          {
+            orgUnitId: 's2b7-smith',
+            name: 'Smith',
+            orgUnitPath: '/Schools/Smith',
+            parentOrgUnitId: 's2b7-schools',
+          },
+          {
+            orgUnitId: 's2b7-smith-students',
+            name: 'Smith Students',
+            orgUnitPath: '/Schools/Smith/Students',
+            parentOrgUnitId: 's2b7-smith',
+          },
+          {
+            orgUnitId: 's2b7-jones',
+            name: 'Jones',
+            orgUnitPath: '/Schools/Jones',
+            parentOrgUnitId: 's2b7-schools',
+          },
+        ];
+        const refresh = (client, units) =>
+          callOn(
+            client,
+            'SELECT cc.refresh_org_units($1,$2,$3,$4,$5::jsonb,$6,$7) AS result',
+            [
+              accessAdmin,
+              1,
+              customer,
+              generation,
+              JSON.stringify(units),
+              null,
+              randomUUID(),
+            ],
+          );
+        const published = await refresh(runtime, baseUnits);
+        assert.equal(published.failure, null, JSON.stringify(published));
+        assert.equal(published.unitCount, baseUnits.length);
+        const roleId = randomUUID();
+        accessIds.roles.push(roleId);
+        await admin('INSERT INTO cc.access_roles(role_id,name) VALUES($1,$2)', [
+          roleId,
+          'S2B7 Value Scope Role',
+        ]);
+        for (const action of ['users:write', 'users:bulk-actions'])
+          await admin(
+            'INSERT INTO cc.access_role_actions(role_id,action) VALUES($1,$2)',
+            [roleId, action],
+          );
+        const collectionId = randomUUID();
+        accessIds.collections.push(collectionId);
+        await admin(
+          `INSERT INTO cc.org_unit_collections(collection_id,customer_id,name,revision,changed_at,changed_by)
+           VALUES($1,$2,'S2B7 Value Scope',1,clock_timestamp(),$3)`,
+          [collectionId, customer, accessAdmin],
+        );
+        await admin(
+          `INSERT INTO cc.org_unit_collection_entries(collection_id,org_unit_id,include_descendants,last_known_path)
+           VALUES($1,'s2b7-smith',true,'/Schools/Smith')`,
+          [collectionId],
+        );
+        const scoped = await principal('s2b7-scoped-value', []);
+        accessIds.principals.push(scoped);
+        const assignmentId = randomUUID();
+        accessIds.assignments.push(assignmentId);
+        await admin(
+          'INSERT INTO cc.access_assignments(assignment_id,principal_id,role_id,collection_id) VALUES($1,$2,$3,$4)',
+          [assignmentId, scoped, roleId, collectionId],
+        );
+        await admin('SELECT cc.recompute_access_scope($1::uuid[])', [[scoped]]);
+        const stateOf = (client, id) =>
+          client
+            .query(
+              'SELECT permission_version,scope_revision FROM cc.application_principals WHERE id=$1',
+              [id],
+            )
+            .then((answer) => answer.rows[0]);
+        const saveCollection = (client, expected, entries) =>
+          callOn(
+            client,
+            'SELECT cc.save_org_unit_collection($1,1,$2,$3,$4,$5::jsonb,$6) AS result',
+            [
+              accessAdmin,
+              collectionId,
+              expected,
+              'S2B7 Value Scope',
+              JSON.stringify(entries),
+              randomUUID(),
+            ],
+          );
+        const smithEntry = (includeDescendants) => [
+          { orgUnitId: 's2b7-smith', includeDescendants },
+        ];
+        const summaryOf = async (state) => ({
+          ...(await valueSummary()),
+          createdBy: scoped,
+          permissionVersion: state.permission_version,
+          scopeRevision: state.scope_revision,
+        });
+        const initial = await stateOf(migrator, scoped);
+        assert.equal(initial.permission_version, 1);
+        assert.equal(initial.scope_revision, 2);
+
+        // A repeated confirm of an existing job answers scope-changed after the scope move.
+        const existingJob = randomUUID();
+        await valueJob(existingJob, scoped, initial.permission_version);
+        const frozen0 = await summaryOf(initial);
+        await saveCollection(runtime, 1, smithEntry(false));
+        const narrow = await stateOf(migrator, scoped);
+        assert.equal(narrow.permission_version, 2);
+        assert.ok(narrow.scope_revision > initial.scope_revision);
+        assert.deepEqual(
+          await valueBegin(frozen0, existingJob, {
+            version: narrow.permission_version,
+          }),
+          { outcome: 'scope-changed' },
+        );
+        assert.equal(await jobCount(existingJob), 1);
+        const jobNarrow = randomUUID();
+        assert.deepEqual(
+          await valueBegin(frozen0, jobNarrow, {
+            version: narrow.permission_version,
+          }),
+          { outcome: 'scope-changed' },
+        );
+        assert.equal(await jobCount(jobNarrow), 0);
+
+        // A save that widens the collection.
+        const frozenNarrow = await summaryOf(narrow);
+        await saveCollection(runtime, 2, smithEntry(true));
+        const wide = await stateOf(migrator, scoped);
+        assert.equal(wide.permission_version, 3);
+        assert.ok(wide.scope_revision > narrow.scope_revision);
+        const jobWiden = randomUUID();
+        assert.deepEqual(
+          await valueBegin(frozenNarrow, jobWiden, {
+            version: wide.permission_version,
+          }),
+          { outcome: 'scope-changed' },
+        );
+        assert.equal(await jobCount(jobWiden), 0);
+
+        // A hierarchy publish moves the scope revision and keeps the permission version.
+        const frozenWide = await summaryOf(wide);
+        const renamed = baseUnits.map((unit) => ({
+          ...unit,
+          orgUnitPath: unit.orgUnitPath.startsWith('/Schools/Smith')
+            ? `/Schools/Smith Elementary${unit.orgUnitPath.slice('/Schools/Smith'.length)}`
+            : unit.orgUnitPath,
+        }));
+        await refresh(runtime, renamed);
+        const publishedState = await stateOf(migrator, scoped);
+        assert.equal(
+          publishedState.permission_version,
+          wide.permission_version,
+          'A hierarchy publish keeps the permission version.',
+        );
+        assert.ok(publishedState.scope_revision > wide.scope_revision);
+        const jobPublish = randomUUID();
+        assert.deepEqual(
+          await valueBegin(frozenWide, jobPublish, {
+            version: publishedState.permission_version,
+          }),
+          { outcome: 'scope-changed' },
+        );
+        assert.equal(await jobCount(jobPublish), 0);
+
+        // A lost action answers forbidden before the revision, even though the recompute moved it.
+        const beforeLost = await stateOf(migrator, scoped);
+        const frozenLost = await summaryOf(beforeLost);
+        await admin(
+          "DELETE FROM cc.access_role_actions WHERE role_id=$1 AND action='users:write'",
+          [roleId],
+        );
+        await admin('SELECT cc.recompute_access_scope($1::uuid[])', [[scoped]]);
+        const afterLost = await stateOf(migrator, scoped);
+        assert.equal(
+          afterLost.permission_version,
+          beforeLost.permission_version,
+        );
+        assert.ok(afterLost.scope_revision > beforeLost.scope_revision);
+        const jobLost = randomUUID();
+        assert.deepEqual(
+          await valueBegin(frozenLost, jobLost, {
+            version: afterLost.permission_version,
+          }),
+          { outcome: 'forbidden' },
+        );
+        assert.equal(await jobCount(jobLost), 0);
+        await admin(
+          "INSERT INTO cc.access_role_actions(role_id,action) VALUES($1,'users:write')",
+          [roleId],
+        );
+        await admin('SELECT cc.recompute_access_scope($1::uuid[])', [[scoped]]);
+
+        // A lost bulk action refuses a selection preview the same way.
+        const beforeBulk = await stateOf(migrator, scoped);
+        const frozenBulk = await summaryOf(beforeBulk);
+        await admin(
+          "DELETE FROM cc.access_role_actions WHERE role_id=$1 AND action='users:bulk-actions'",
+          [roleId],
+        );
+        await admin('SELECT cc.recompute_access_scope($1::uuid[])', [[scoped]]);
+        const afterBulk = await stateOf(migrator, scoped);
+        const jobNoBulk = randomUUID();
+        assert.deepEqual(
+          await valueBegin(frozenBulk, jobNoBulk, {
+            version: afterBulk.permission_version,
+          }),
+          { outcome: 'forbidden' },
+        );
+        assert.equal(await jobCount(jobNoBulk), 0);
+        await admin(
+          "INSERT INTO cc.access_role_actions(role_id,action) VALUES($1,'users:bulk-actions')",
+          [roleId],
+        );
+        await admin('SELECT cc.recompute_access_scope($1::uuid[])', [[scoped]]);
+
+        // A changed permission version alone keeps the same scope revision and answers forbidden.
+        const beforeVersion = await stateOf(migrator, scoped);
+        const frozenVersion = await summaryOf(beforeVersion);
+        await admin(
+          'UPDATE cc.application_principals SET permission_version=permission_version+1 WHERE id=$1',
+          [scoped],
+        );
+        try {
+          const bumped = await stateOf(migrator, scoped);
+          assert.equal(bumped.scope_revision, beforeVersion.scope_revision);
+          const jobVersion = randomUUID();
+          assert.deepEqual(
+            await valueBegin(frozenVersion, jobVersion, {
+              version: bumped.permission_version,
+            }),
+            { outcome: 'forbidden' },
+          );
+          assert.equal(await jobCount(jobVersion), 0);
+        } finally {
+          await admin(
+            'UPDATE cc.application_principals SET permission_version=$2 WHERE id=$1',
+            [scoped, beforeVersion.permission_version],
+          );
+        }
+
+        // An access save during the open confirm waits for the commit.
+        {
+          const before = await stateOf(migrator, scoped);
+          const frozen = await summaryOf(before);
+          const jobId = randomUUID();
+          const other = new pg.Client(runtime.connectionParameters);
+          await other.connect();
+          let pending = null;
+          try {
+            await runtime.query('BEGIN');
+            const admitted = await valueBegin(frozen, jobId, {
+              version: before.permission_version,
+            });
+            assert.equal(admitted.outcome, 'ready', JSON.stringify(admitted));
+            await valueJob(jobId, scoped, before.permission_version);
+            assert.deepEqual(
+              await valueFinish(scoped, jobId, true, before.permission_version),
+              { outcome: 'finished', jobId },
+            );
+            let settled = false;
+            pending = other
+              .query(
+                'SELECT cc.save_org_unit_collection($1,1,$2,$3,$4,$5::jsonb,$6) AS result',
+                [
+                  accessAdmin,
+                  collectionId,
+                  3,
+                  'S2B7 Value Scope',
+                  JSON.stringify(smithEntry(false)),
+                  randomUUID(),
+                ],
+              )
+              .then((answer) => {
+                settled = true;
+                return answer.rows[0]?.result;
+              });
+            await new Promise((done) => setTimeout(done, 150));
+            assert.equal(
+              settled,
+              false,
+              'The access save waits on the global access lock.',
+            );
+            await runtime.query('COMMIT');
+            const saved = await pending;
+            assert.ok(saved?.collection, JSON.stringify(saved));
+            const after = await stateOf(migrator, scoped);
+            assert.ok(
+              after.permission_version > before.permission_version,
+              'The save runs after the commit.',
+            );
+            assert.ok(after.scope_revision > before.scope_revision);
+          } catch (error) {
+            await runtime.query('ROLLBACK').catch(() => undefined);
+            await pending?.catch(() => undefined);
+            throw error;
+          } finally {
+            await pending?.catch(() => undefined);
+            await other.end().catch(() => undefined);
+          }
         }
       },
     );
@@ -1694,6 +2060,30 @@ export async function qualifyUserWriteJobs({
     );
   } finally {
     await reset();
+    await clearAccessRows(migrator, accessIds, { ignoreErrors: true });
+    // The check always writes its own units, so it deletes them and restores the saved state.
+    await admin('DELETE FROM cc.org_units WHERE customer_id=$1', [customer]);
+    await admin('DELETE FROM cc.org_unit_hierarchy WHERE customer_id=$1', [
+      customer,
+    ]);
+    if (orgUnitsBefore.length > 0)
+      await admin(
+        'INSERT INTO cc.org_units SELECT * FROM jsonb_populate_recordset(NULL::cc.org_units,$1::jsonb)',
+        [JSON.stringify(orgUnitsBefore)],
+      );
+    if (hierarchyBefore)
+      await admin(
+        `INSERT INTO cc.org_unit_hierarchy(customer_id,revision,refreshed_at,unit_count,failure,failed_at)
+         VALUES($1,$2,$3,$4,$5,$6)`,
+        [
+          customer,
+          hierarchyBefore.revision,
+          hierarchyBefore.refreshed_at,
+          hierarchyBefore.unit_count,
+          hierarchyBefore.failure,
+          hierarchyBefore.failed_at,
+        ],
+      );
     for (const id of principals) {
       await admin('DELETE FROM cc.application_grants WHERE principal_id=$1', [
         id,

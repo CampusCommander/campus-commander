@@ -1986,6 +1986,394 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
     );
 
     await check(
+      'S2B7 the six user gates admit scoped, root, Asset Super Admin, district, and platform people and refuse a missing action, a disabled person, and an old version',
+      async () => {
+        const userActions = [
+          'users:read',
+          'users:write',
+          'users:bulk-actions',
+          'users:schema-manage',
+        ];
+        const userRole = await makeRole('S2B7 User Actions', userActions);
+        const rootUser = await makePrincipal('s2b7-root-user');
+        await assign(rootUser, userRole, rootCollection);
+        const districtUser = await makePrincipal('s2b7-district-user');
+        await grant(districtUser, userActions, district());
+        const platformUser = await makePrincipal('s2b7-platform-user');
+        await grant(platformUser, userActions, platform);
+        await assign(disabled, userRole, smith);
+        await recompute([rootUser, disabled]);
+        const people = [
+          ['scoped', allCoverage],
+          ['root collection', rootUser],
+          ['asset super admin', superAdmin],
+          ['district grant', districtUser],
+          ['platform grant', platformUser],
+        ];
+        const expiry = new Date(Date.now() + 3_600_000).toISOString();
+        const valuePreview = (actor, state, version) => ({
+          createdBy: actor,
+          permissionVersion: version,
+          scopeRevision: state.scope_revision,
+          source: 'selection',
+          expiresAt: expiry,
+          etags: [],
+        });
+        const categoryPlan = (actor, version) => ({
+          createdBy: actor,
+          permissionVersion: version,
+          action: 'create-category',
+          expiresAt: expiry,
+        });
+        for (const [label, actor] of people) {
+          const state = await stateOf(actor);
+          const version = state.permission_version;
+          assert.equal(
+            (
+              await runtimeRow(
+                'SELECT w.customer_id FROM cc.user_attribute_writer($1,$2) w',
+                [actor, version],
+              )
+            ).customer_id,
+            customer,
+            `${label}: cc.user_attribute_writer`,
+          );
+          assert.equal(
+            (
+              await adminRow(
+                'SELECT w.customer_id FROM cc.user_schema_manager($1,$2) w',
+                [actor, version],
+              )
+            ).customer_id,
+            customer,
+            `${label}: cc.user_schema_manager`,
+          );
+          const valueBegin = await value(
+            'SELECT cc.begin_user_value_confirm($1,$2,$3,$4,$5,$6,$7,$8,$9) AS result',
+            [
+              actor,
+              version,
+              customer,
+              generation,
+              randomUUID(),
+              JSON.stringify(valuePreview(actor, state, version)),
+              true,
+              false,
+              true,
+            ],
+          );
+          assert.equal(
+            valueBegin.outcome,
+            'ready',
+            `${label}: begin_user_value_confirm ${JSON.stringify(valueBegin)}`,
+          );
+          const valueJob = await makeJob({
+            type: 'userAttributeUpdate',
+            kind: 'user-attribute-update',
+            entity: 'user',
+            requestedBy: actor,
+            targetCount: null,
+            targetPaths: null,
+          });
+          assert.deepEqual(
+            await value(
+              'SELECT cc.finish_user_value_confirm($1,$2,$3,$4,$5) AS result',
+              [actor, version, customer, valueJob.jobId, true],
+            ),
+            { outcome: 'finished', jobId: valueJob.jobId },
+            `${label}: finish_user_value_confirm`,
+          );
+          const categoryBegin = await value(
+            'SELECT cc.begin_user_category_confirm($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+            [
+              actor,
+              version,
+              customer,
+              generation,
+              randomUUID(),
+              JSON.stringify(categoryPlan(actor, version)),
+              true,
+              true,
+            ],
+          );
+          assert.equal(
+            categoryBegin.outcome,
+            'ready',
+            `${label}: begin_user_category_confirm ${JSON.stringify(categoryBegin)}`,
+          );
+          const categoryJob = await makeJob({
+            type: 'userSchemaChange',
+            kind: 'user-schema-change',
+            entity: 'user',
+            requestedBy: actor,
+            targetCount: null,
+            targetPaths: null,
+          });
+          assert.deepEqual(
+            await value(
+              'SELECT cc.finish_user_category_confirm($1,$2,$3,$4,$5) AS result',
+              [actor, version, customer, categoryJob.jobId, `${label} scope`],
+            ),
+            { outcome: 'finished', jobId: categoryJob.jobId },
+            `${label}: finish_user_category_confirm`,
+          );
+        }
+
+        // A missing action fails its gate, and the two standalone gates refuse it outright.
+        const missing = async (label, omitted) => {
+          const role = await makeRole(
+            `S2B7 User Missing ${label}`,
+            userActions.filter((action) => action !== omitted),
+          );
+          const actor = await makePrincipal(`s2b7-missing-${label}`);
+          await assign(actor, role, smith);
+          await recompute([actor]);
+          return { actor, state: await stateOf(actor) };
+        };
+        const noWrite = await missing('write', 'users:write');
+        const noBulk = await missing('bulk', 'users:bulk-actions');
+        const noSchema = await missing('schema', 'users:schema-manage');
+        await rejects(
+          value('SELECT cc.user_attribute_writer($1,$2) AS result', [
+            noWrite.actor,
+            noWrite.state.permission_version,
+          ]),
+          { code: '42501' },
+        );
+        await rejects(
+          admin('SELECT cc.user_schema_manager($1,$2) AS result', [
+            noSchema.actor,
+            noSchema.state.permission_version,
+          ]),
+          { code: '42501' },
+        );
+        assert.deepEqual(
+          await value(
+            'SELECT cc.begin_user_value_confirm($1,$2,$3,$4,$5,$6,$7,$8,$9) AS result',
+            [
+              noWrite.actor,
+              noWrite.state.permission_version,
+              customer,
+              generation,
+              randomUUID(),
+              JSON.stringify(
+                valuePreview(
+                  noWrite.actor,
+                  noWrite.state,
+                  noWrite.state.permission_version,
+                ),
+              ),
+              true,
+              false,
+              true,
+            ],
+          ),
+          { outcome: 'forbidden' },
+        );
+        assert.deepEqual(
+          await value(
+            'SELECT cc.begin_user_value_confirm($1,$2,$3,$4,$5,$6,$7,$8,$9) AS result',
+            [
+              noBulk.actor,
+              noBulk.state.permission_version,
+              customer,
+              generation,
+              randomUUID(),
+              JSON.stringify(
+                valuePreview(
+                  noBulk.actor,
+                  noBulk.state,
+                  noBulk.state.permission_version,
+                ),
+              ),
+              true,
+              false,
+              true,
+            ],
+          ),
+          { outcome: 'forbidden' },
+        );
+        const refusedJob = async (actor) => {
+          const job = await makeJob({
+            type: 'userAttributeUpdate',
+            kind: 'user-attribute-update',
+            entity: 'user',
+            requestedBy: actor,
+            targetCount: null,
+            targetPaths: null,
+          });
+          return job.jobId;
+        };
+        await rejects(
+          value(
+            'SELECT cc.finish_user_value_confirm($1,$2,$3,$4,$5) AS result',
+            [
+              noWrite.actor,
+              noWrite.state.permission_version,
+              customer,
+              await refusedJob(noWrite.actor),
+              true,
+            ],
+          ),
+          { code: '42501' },
+        );
+        await rejects(
+          value(
+            'SELECT cc.finish_user_value_confirm($1,$2,$3,$4,$5) AS result',
+            [
+              noBulk.actor,
+              noBulk.state.permission_version,
+              customer,
+              await refusedJob(noBulk.actor),
+              true,
+            ],
+          ),
+          { code: '42501' },
+        );
+        assert.deepEqual(
+          await value(
+            'SELECT cc.begin_user_category_confirm($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+            [
+              noSchema.actor,
+              noSchema.state.permission_version,
+              customer,
+              generation,
+              randomUUID(),
+              JSON.stringify(
+                categoryPlan(noSchema.actor, noSchema.state.permission_version),
+              ),
+              true,
+              true,
+            ],
+          ),
+          { outcome: 'forbidden' },
+        );
+        const refusedCategory = await makeJob({
+          type: 'userSchemaChange',
+          kind: 'user-schema-change',
+          entity: 'user',
+          requestedBy: noSchema.actor,
+          targetCount: null,
+          targetPaths: null,
+        });
+        await rejects(
+          value(
+            'SELECT cc.finish_user_category_confirm($1,$2,$3,$4,$5) AS result',
+            [
+              noSchema.actor,
+              noSchema.state.permission_version,
+              customer,
+              refusedCategory.jobId,
+              'refused scope',
+            ],
+          ),
+          { code: '42501' },
+        );
+
+        // A disabled person that holds all four user actions still fails every gate.
+        const disabledState = await stateOf(disabled);
+        assert.equal(
+          await adminRow('SELECT cc.asset_coverage($1,$2,$3) AS coverage', [
+            disabled,
+            disabledState.permission_version,
+            'users:write',
+          ]).then((row) => row.coverage),
+          null,
+          'A disabled person holds no coverage.',
+        );
+        await rejects(
+          value('SELECT cc.user_attribute_writer($1,$2) AS result', [
+            disabled,
+            disabledState.permission_version,
+          ]),
+          { code: '42501' },
+        );
+        await rejects(
+          admin('SELECT cc.user_schema_manager($1,$2) AS result', [
+            disabled,
+            disabledState.permission_version,
+          ]),
+          { code: '42501' },
+        );
+        assert.deepEqual(
+          await value(
+            'SELECT cc.begin_user_value_confirm($1,$2,$3,$4,$5,$6,$7,$8,$9) AS result',
+            [
+              disabled,
+              disabledState.permission_version,
+              customer,
+              generation,
+              randomUUID(),
+              JSON.stringify(
+                valuePreview(
+                  disabled,
+                  disabledState,
+                  disabledState.permission_version,
+                ),
+              ),
+              true,
+              false,
+              true,
+            ],
+          ),
+          { outcome: 'forbidden' },
+        );
+        assert.deepEqual(
+          await value(
+            'SELECT cc.begin_user_category_confirm($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+            [
+              disabled,
+              disabledState.permission_version,
+              customer,
+              generation,
+              randomUUID(),
+              JSON.stringify(
+                categoryPlan(disabled, disabledState.permission_version),
+              ),
+              true,
+              true,
+            ],
+          ),
+          { outcome: 'forbidden' },
+        );
+        await rejects(
+          value(
+            'SELECT cc.finish_user_value_confirm($1,$2,$3,$4,$5) AS result',
+            [
+              disabled,
+              disabledState.permission_version,
+              customer,
+              await refusedJob(disabled),
+              true,
+            ],
+          ),
+          { code: '42501' },
+        );
+        const disabledCategory = await makeJob({
+          type: 'userSchemaChange',
+          kind: 'user-schema-change',
+          entity: 'user',
+          requestedBy: disabled,
+          targetCount: null,
+          targetPaths: null,
+        });
+        await rejects(
+          value(
+            'SELECT cc.finish_user_category_confirm($1,$2,$3,$4,$5) AS result',
+            [
+              disabled,
+              disabledState.permission_version,
+              customer,
+              disabledCategory.jobId,
+              'disabled scope',
+            ],
+          ),
+          { code: '42501' },
+        );
+      },
+    );
+
+    await check(
       'S2B5 cancel accepts the requester and refuses a job of another person',
       async () => {
         const ownJob = await makeJob({
