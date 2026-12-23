@@ -518,18 +518,26 @@ describe('the users store', () => {
     store.leave();
   });
 
-  it('grants the schema manage control to the users:schema-manage permission (U4)', () => {
+  it('grants the schema manage control to coverage of users:schema-manage (U4, S2-F2)', () => {
+    for (const coverage of ['scoped', 'all'] as const) {
+      expect(
+        usersSchemaManageable({
+          metadata: () => ({ phase: 3 }),
+          session: () => ({
+            ...sessionFor('actor', ['users:read']),
+            identity: {
+              ...sessionFor('actor', ['users:read']).identity,
+              assetCoverage: [{ action: 'users:schema-manage', coverage }],
+            },
+          }),
+        } as unknown as InstanceType<typeof AuthStore>),
+      ).toBe(true);
+    }
     expect(
       usersSchemaManageable({
         metadata: () => ({ phase: 3 }),
         session: () =>
           sessionFor('actor', ['users:read', 'users:schema-manage']),
-      } as unknown as InstanceType<typeof AuthStore>),
-    ).toBe(true);
-    expect(
-      usersSchemaManageable({
-        metadata: () => ({ phase: 3 }),
-        session: () => sessionFor('actor', ['users:read']),
       } as unknown as InstanceType<typeof AuthStore>),
     ).toBe(false);
   });

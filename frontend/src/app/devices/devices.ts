@@ -327,14 +327,6 @@ export class DevicesPage implements OnInit, OnDestroy {
   protected readonly exportCovered = computed(() =>
     covered(this.auth, 'devices:export'),
   );
-  /** Import's three actions hold coverage, so its disabled entry shows no false note. */
-  protected readonly importCovered = computed(
-    () =>
-      !!this.sync()?.customerId &&
-      this.readCovered() &&
-      this.bulkCovered() &&
-      covered(this.auth, 'devices:write'),
-  );
   /** The three actions of Update device. Without them every grid cell stays read-only. */
   protected readonly gridEditable = computed(
     () => this.canRead() && this.canWrite() && this.canBulk(),
@@ -420,20 +412,13 @@ export class DevicesPage implements OnInit, OnDestroy {
         canBulk: this.bulkCovered(),
         canEntry: this.exportCovered(),
       }),
-      import: (() => {
-        // S2-F1: Import keeps its grant gate until S2-F2. A scoped person with coverage
-        // of its three actions sees the entry disabled without a permission note (state 17).
-        const note = exportEntryNote({
-          ...shared,
-          entry: 'import',
-          canRead: this.authorized('devices:read'),
-          canBulk: this.authorized('devices:bulk-actions'),
-          canEntry: this.authorized('devices:write'),
-        });
-        if (note?.text && !shared.offline && this.importCovered())
-          return { ...note, text: '' };
-        return note;
-      })(),
+      import: exportEntryNote({
+        ...shared,
+        entry: 'import',
+        canRead: this.readCovered(),
+        canBulk: this.bulkCovered(),
+        canEntry: this.coveredHere('devices:write'),
+      }),
     };
   });
   /** One disabled state per Bulk Actions entry, with or without a note (N2 A). */

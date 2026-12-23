@@ -457,6 +457,7 @@ function api(
     proposed: () => DeviceImportReport;
     failed: () => DeviceImportReport;
     operations: () => readonly JobOperation[];
+    rejected?: () => DeviceImportReport;
   },
   answer: () => Response = () => response(executeAnswer()),
 ) {
@@ -467,6 +468,8 @@ function api(
     }
     if (path.includes('/report?')) {
       const view = new URL(path, 'http://localhost').searchParams.get('view');
+      if (view === 'rejected' && state.rejected)
+        return response(state.rejected());
       return response(view === 'failed' ? state.failed() : state.proposed());
     }
     if (path.includes('/rejected')) return response({});
@@ -2264,5 +2267,137 @@ describe('Execute and its results', () => {
     );
     // The one import job has no update job to wait for (R7).
     expect(cells[3]).toBe('Pending');
+  });
+});
+
+/** S2-F2: the import rejection reason and an executed plan after a lost answer. */
+describe('the import rejection reason and scope-changed at the execute', () => {
+  it('shows the server reason text of a rejected row in the Reason cell', async () => {
+    const reason = 'The org unit /Outside is outside the file template.';
+    const rejectedView = report({
+      view: 'rejected',
+      pageCount: 1,
+      total: 1,
+      counts: {
+        rows: 1,
+        unchanged: 0,
+        noChangeNeeded: 0,
+        proposed: 0,
+        rejected: 1,
+      },
+      lines: [
+        {
+          row: 2,
+          deviceId: null,
+          serialNumber: null,
+          change: null,
+          column: 'orgUnitPath',
+          submittedValue: '/Outside',
+          reason,
+          notRun: null,
+          jobDisplayId: null,
+          operationNumber: null,
+          outcome: null,
+        },
+      ],
+      plan: openPlan,
+    });
+    const request = api({
+      detail: () =>
+        importDetail({
+          importSummary: {
+            mode: 'sync-changes',
+            planState: 'open',
+            proposed: 0,
+            rejected: 1,
+            refusal: null,
+          },
+        }),
+      proposed: () => report(),
+      rejected: () => rejectedView,
+      failed: () => report({ view: 'failed', lines: [], total: 0 }),
+      operations: () => [],
+    });
+    const { store, render, panel } = setup(request);
+    store.openJob('IMP-001');
+    await render();
+    expect(store.step()).toBe('report');
+    expect(store.reportView()).toBe('rejected');
+    const cell = panel()?.querySelector('td.col-reason');
+    expect(cell?.textContent?.replace(/\s+/g, ' ').trim()).toContain(reason);
+  });
+
+  it('opens the results of an executed plan after a lost answer and offers no Validate again (S2-F2)', async () => {
+    const executedDetail = importDetail({
+      revision: 8,
+      status: 'completed',
+      plan: executedPlan,
+      planJobs: runningJobs,
+      executionCounts: {
+        succeeded: 2,
+        failed: 0,
+        unknown: 0,
+        skipped: 0,
+        expired: 0,
+        cancelled: 0,
+        pending: 2,
+        notRun: 0,
+      },
+      importSummary: {
+        mode: 'sync-changes',
+        planState: 'executed',
+        proposed: 4,
+        rejected: 2,
+        refusal: null,
+      },
+    });
+    let executed = false;
+    let executes = 0;
+    const request = vi.fn(async (path: string) => {
+      if (path.endsWith('/execute')) {
+        executes += 1;
+        if (executes === 1) throw new Error('lost answer');
+        executed = true;
+        return response({ reason: 'scope-changed' }, 409);
+      }
+      if (path.includes('/operations?')) {
+        return response(operationsPage([]));
+      }
+      if (path.includes('/report?')) {
+        const view = new URL(path, 'http://localhost').searchParams.get('view');
+        return response(
+          report({
+            view: view === 'failed' ? 'failed' : 'proposed',
+            plan: executed ? executedPlan : openPlan,
+            lines: executed ? report().lines : [report().lines[0]],
+            total: view === 'failed' ? 0 : 4,
+          }),
+        );
+      }
+      if (path.includes('/rejected')) return response({});
+      return response(executed ? executedDetail : importDetail());
+    });
+    const { store, render, text } = setup(
+      request as unknown as ReturnType<typeof api>,
+    );
+    store.openJob('IMP-001');
+    await render();
+    expect(store.step()).toBe('report');
+    store.openConfirm();
+    await render();
+    expect(store.step()).toBe('confirm');
+
+    expect(await store.execute()).toBe(false);
+    await render();
+    expect(store.step()).toBe('confirm');
+    expect(store.executeError()).toContain('may have run');
+
+    expect(await store.execute()).toBe(false);
+    await render();
+    expect(store.step()).toBe('results');
+    expect(text()).toContain('Executed');
+    expect(text()).not.toContain('Validate again');
+    expect(text()).not.toContain('Your access changed after this check.');
+    expect(executes).toBe(2);
   });
 });

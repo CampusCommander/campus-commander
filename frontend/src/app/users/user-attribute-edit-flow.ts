@@ -32,6 +32,7 @@ import {
   ATTRIBUTE_PREVIEW_UNAVAILABLE_TEXT,
   ATTRIBUTE_READ_FAILED_TEXT,
   ATTRIBUTE_REFUSED_TEXT,
+  ATTRIBUTE_SCOPE_CHANGED_TEXT,
   ATTRIBUTE_SIZE_LIMIT_TEXT,
   ATTRIBUTE_UNSETTLED_TEXT,
 } from './user-attribute-edit-messages';
@@ -42,10 +43,13 @@ import {
  */
 export type AttributeTextSurface = 'card' | 'grid';
 
+/** The reason that tells a dead preview apart from a kept confirmation (S2-F2). */
+export type AttributeFlowReason = 'scope-changed';
+
 /** One flow answer: the value, or the sentence that the form shows. */
 export type AttributeFlowAnswer<T> =
   | { ok: true; value: T }
-  | { ok: false; message: string };
+  | { ok: false; message: string; reason?: AttributeFlowReason };
 
 /**
  * The answer of one confirmation. A refusal is a definite answer from Campus Commander.
@@ -54,7 +58,12 @@ export type AttributeFlowAnswer<T> =
  */
 export type AttributeConfirmAnswer =
   | { ok: true; value: UserAttributeJobReceipt }
-  | { ok: false; message: string; uncertain: boolean };
+  | {
+      ok: false;
+      message: string;
+      uncertain: boolean;
+      reason?: AttributeFlowReason;
+    };
 
 /** The five job statuses that need no more reads (job contracts, section 1.2). */
 const TERMINAL_STATUSES: ReadonlySet<string> = new Set([
@@ -121,6 +130,7 @@ export function attributeAnswerMessage(
     if (reason === 'preview-conflict') return ATTRIBUTE_PREVIEW_CONFLICT_TEXT;
     if (reason === 'preview-expired') return ATTRIBUTE_PREVIEW_EXPIRED_TEXT;
     if (reason === 'preview-changed') return ATTRIBUTE_PREVIEW_CHANGED_TEXT;
+    if (reason === 'scope-changed') return ATTRIBUTE_SCOPE_CHANGED_TEXT;
     if (reason === 'connection-required' || reason === 'connection-changed')
       return ATTRIBUTE_CONNECTION_TEXT;
     if (reason === 'permission-changed')
@@ -151,6 +161,26 @@ export function attributeAnswerMessage(
       ? ATTRIBUTE_GRID_PREVIEW_UNAVAILABLE_TEXT
       : ATTRIBUTE_PREVIEW_UNAVAILABLE_TEXT;
   return message ?? ATTRIBUTE_REFUSED_TEXT;
+}
+
+/** The reason of one refused answer that a caller acts on (S2-F2). */
+export function attributeAnswerReason(
+  status: number,
+  body: unknown,
+): AttributeFlowReason | undefined {
+  const answer =
+    body !== null && typeof body === 'object'
+      ? (body as Record<string, unknown>)
+      : {};
+  const reason =
+    typeof answer['reason'] === 'string'
+      ? answer['reason']
+      : typeof answer['code'] === 'string'
+        ? answer['code']
+        : '';
+  return status === 409 && reason === 'scope-changed'
+    ? 'scope-changed'
+    : undefined;
 }
 
 /** The invalid preview sentence of one surface. */
@@ -213,6 +243,7 @@ export class UserAttributeEditFlow {
         return {
           ok: false,
           message: attributeAnswerMessage(response.status, body, surface),
+          reason: attributeAnswerReason(response.status, body),
         };
       const page = userAttributeTargetsPageSchema.safeParse(body);
       return page.success
@@ -256,6 +287,7 @@ export class UserAttributeEditFlow {
         return {
           ok: false,
           message: attributeAnswerMessage(response.status, body, surface),
+          reason: attributeAnswerReason(response.status, body),
           // A server failure may have committed the job. Only a client refusal is final.
           uncertain: response.status >= 500,
         };
@@ -286,6 +318,7 @@ export class UserAttributeEditFlow {
         return {
           ok: false,
           message: attributeAnswerMessage(response.status, body, surface),
+          reason: attributeAnswerReason(response.status, body),
         };
       const job = jobDetailSchema.safeParse(body);
       return job.success
@@ -361,6 +394,7 @@ export class UserAttributeEditFlow {
         return {
           ok: false,
           message: attributeAnswerMessage(response.status, body, surface),
+          reason: attributeAnswerReason(response.status, body),
         };
       const parsed = parse(body);
       return parsed.success

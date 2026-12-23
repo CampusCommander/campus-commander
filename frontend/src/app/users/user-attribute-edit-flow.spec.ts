@@ -111,6 +111,48 @@ describe('the job read of a surface', () => {
       message: 'The values did not save.',
     });
   });
+
+  it('maps scope-changed with text 2 and carries the reason on reads and confirms (S2-F2)', async () => {
+    const text =
+      'Your access changed after this preview was prepared. Prepare a new preview.';
+    expect(attributeAnswerMessage(409, { reason: 'scope-changed' })).toBe(text);
+    expect(
+      attributeAnswerMessage(409, { reason: 'scope-changed' }, 'grid'),
+    ).toBe(text);
+    expect(attributeAnswerMessage(409, { reason: 'preview-changed' })).toBe(
+      'The preview changed. Save the changes again.',
+    );
+    const request = vi.fn();
+    TestBed.configureTestingModule({
+      providers: [{ provide: AuthStore, useValue: { request } }],
+    });
+    const flow = TestBed.inject(UserAttributeEditFlow);
+    request.mockResolvedValueOnce(
+      Response.json({ reason: 'scope-changed' }, { status: 409 }),
+    );
+    expect(await flow.readTargetsPage('p1', null)).toEqual({
+      ok: false,
+      message: text,
+      reason: 'scope-changed',
+    });
+    request.mockResolvedValueOnce(
+      Response.json({ reason: 'scope-changed' }, { status: 409 }),
+    );
+    expect(await flow.readTargets('p1', 'grid')).toEqual({
+      ok: false,
+      message: text,
+      reason: 'scope-changed',
+    });
+    request.mockResolvedValueOnce(
+      Response.json({ reason: 'scope-changed' }, { status: 409 }),
+    );
+    expect(await flow.confirm('p1', 'digest', 'grid')).toEqual({
+      ok: false,
+      message: text,
+      uncertain: false,
+      reason: 'scope-changed',
+    });
+  });
 });
 
 /**

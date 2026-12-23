@@ -379,6 +379,29 @@ describe('the user attribute grid draft', () => {
     expect(draft.valueFor(user, column)).toBe('12');
   });
 
+  it('settles only the accepted edits whose frozen row was eligible (S2-F2)', () => {
+    const draft = configure();
+    const column: UserAttributeColumn = attributeColumn();
+    const first = student({ grade_level: 9 });
+    const second = row({
+      userId: '1100000000000000002',
+      fullName: 'Aaron Whitfield',
+      customSchemas: { Student: { grade_level: 9 } },
+    });
+    draft.stageText(first, column, '11');
+    draft.stageText(second, column, '10');
+    const eligible = draft
+      .edits()
+      .filter((edit) => edit.userId === first.userId);
+    draft.accept(eligible, 'UAT-500');
+    // The excluded edit stays in the draft and draws no saved value.
+    expect(draft.entries().map((entry) => entry.userId)).toEqual([
+      second.userId,
+    ]);
+    expect(draft.settledUserIds()).toEqual([first.userId]);
+    expect(draft.valueFor(second, column)).toBe('10');
+  });
+
   it('clears the saved mark when the row holds the written value', () => {
     const draft = configure();
     const column: UserAttributeColumn = attributeColumn();

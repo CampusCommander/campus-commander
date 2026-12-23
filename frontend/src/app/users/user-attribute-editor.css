@@ -149,6 +149,42 @@
 .review-status.is-unchanged {
   color: var(--cc-text-secondary);
 }
+.review-status.is-excluded {
+  color: var(--cc-text-secondary);
+}
+.not-updated {
+  color: var(--cc-status-error-text);
+}
+@media (max-width: 599px) {
+  .review-table {
+    font-size: 12px;
+    line-height: 16px;
+    table-layout: fixed;
+  }
+  .review-table th,
+  .review-table td {
+    padding: var(--cc-space-xs) 2px;
+  }
+  .review-table thead th {
+    font-size: 10px;
+  }
+  .review-table th:nth-child(1),
+  .review-table td:nth-child(1) {
+    width: 24%;
+  }
+  .review-table th:nth-child(2),
+  .review-table td:nth-child(2) {
+    width: 18%;
+  }
+  .review-table th:nth-child(3),
+  .review-table td:nth-child(3) {
+    width: 26%;
+  }
+  .review-table th:nth-child(4),
+  .review-table td:nth-child(4) {
+    width: 32%;
+  }
+}
 .review-retry {
   margin-block-start: var(--cc-space-md);
 }

@@ -75,16 +75,11 @@ export function usersReadable(auth: InstanceType<typeof AuthStore>): boolean {
   return covered(auth, 'users:read');
 }
 
-/** Whether the session holds the User Schema Manage permission (U4). */
+/** Whether the session holds coverage of User Schema Manage (U4, S2-F2). */
 export function usersSchemaManageable(
   auth: InstanceType<typeof AuthStore>,
 ): boolean {
-  return (
-    auth.metadata()?.phase === 3 &&
-    !!auth
-      .session()
-      ?.identity.grants.some((grant) => grant.action === 'users:schema-manage')
-  );
+  return covered(auth, 'users:schema-manage');
 }
 
 const defaultView = (): UserView => ({

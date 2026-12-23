@@ -539,7 +539,10 @@ async function signIn(page: Page, options: SignInOptions = {}) {
           build: 'client-review',
         },
       });
-    if (path === '/api/auth/session')
+    if (path === '/api/auth/session') {
+      const sessionGrants = options.omitBulk
+        ? grants.filter((grant) => grant.action !== 'users:bulk-actions')
+        : grants;
       return route.fulfill({
         json: {
           identity: {
@@ -547,14 +550,14 @@ async function signIn(page: Page, options: SignInOptions = {}) {
             displayName: 'District operator',
             permissionVersion: 1,
             permissions: [],
-            grants: options.omitBulk
-              ? grants.filter((grant) => grant.action !== 'users:bulk-actions')
-              : grants,
-            assetCoverage: grants
+            grants: sessionGrants,
+            assetCoverage: sessionGrants
               .filter((grant) =>
                 [
                   'devices:read',
                   'users:read',
+                  'users:write',
+                  'users:bulk-actions',
                   'jobs:read',
                   'jobs:manage',
                 ].includes(grant.action),
@@ -569,6 +572,7 @@ async function signIn(page: Page, options: SignInOptions = {}) {
           expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
         },
       });
+    }
     if (path === '/api/users/sync') {
       if (options.syncFails)
         return route.fulfill({ status: 503, json: { code: 'unavailable' } });

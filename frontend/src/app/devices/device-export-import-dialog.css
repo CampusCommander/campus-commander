@@ -6,6 +6,24 @@
  */
 :host {
   display: contents;
+  --sp-x: var(--cc-space-xs);
+  --sp-s: var(--cc-space-sm);
+  --sp-m: var(--cc-space-md);
+  --sp-l: var(--cc-space-lg);
+  --sp-xl: var(--cc-space-xl);
+  --sp-xxl: var(--cc-space-xxxl);
+  --tx2: var(--cc-text-secondary);
+  --tx1: var(--cc-text-primary);
+  --lnk: var(--cc-text-link);
+  --bd: var(--cc-border);
+  --etx: var(--cc-status-error-text);
+  --wtx: var(--cc-status-warning-text);
+  --err: var(--cc-status-error);
+  --wrn: var(--cc-status-warning);
+  --surf: var(--cc-surface-card);
+  --hov: var(--cc-surface-hover);
+  --rad: var(--cc-radius-control);
+  --chip: var(--cc-radius-chip);
 }
 
 .export-dialog {
@@ -15,8 +33,8 @@
   max-width: 100%;
   max-height: 100%;
   border-radius: var(--mat-sys-corner-extra-large, 28px);
-  background: var(--cc-surface-card);
-  color: var(--cc-text-primary);
+  background: var(--surf);
+  color: var(--tx1);
   box-shadow: 0 8px 24px rgb(32 33 36 / 18%);
   pointer-events: auto;
   overflow: hidden;
@@ -50,8 +68,8 @@
 /* The help pane host: the 520 px column of state 06, docked beside the 480 px step. */
 app-device-export-help {
   grid-area: help;
-  border-block-start: 1px solid var(--cc-border);
-  border-inline-start: 1px solid var(--cc-border);
+  border-block-start: 1px solid var(--bd);
+  border-inline-start: 1px solid var(--bd);
 }
 
 /* An accessibility-only label: it stays in the accessibility tree and takes no space. */
@@ -72,9 +90,8 @@ app-device-export-help {
   display: flex;
   flex: none;
   align-items: flex-start;
-  gap: var(--cc-space-lg);
-  padding: var(--cc-space-lg) var(--cc-space-lg) var(--cc-space-lg)
-    var(--cc-space-xl);
+  gap: var(--sp-l);
+  padding: var(--sp-l) var(--sp-l) var(--sp-l) var(--sp-xl);
 }
 
 .export-titles {
@@ -96,24 +113,24 @@ app-device-export-help {
 }
 
 .export-sub {
-  margin: var(--cc-space-xs) 0 0;
-  color: var(--cc-text-secondary);
+  margin: var(--sp-x) 0 0;
+  color: var(--tx2);
 }
 
 .export-sub a {
-  color: var(--cc-text-link);
+  color: var(--lnk);
 }
 
 .export-tools {
   display: flex;
   flex: none;
   align-items: center;
-  gap: var(--cc-space-sm);
+  gap: var(--sp-s);
   margin-block-start: -4px;
 }
 
 .export-tools .mat-mdc-icon-button {
-  color: var(--cc-text-secondary);
+  color: var(--tx2);
 }
 
 /* The open help button takes the open style of the Activity button. */
@@ -130,7 +147,7 @@ app-device-export-help {
 }
 
 .export-dialog.has-help .export-main {
-  border-block-start: 1px solid var(--cc-border);
+  border-block-start: 1px solid var(--bd);
 }
 
 .export-body {
@@ -139,12 +156,12 @@ app-device-export-help {
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  padding: 0 var(--cc-space-xl) var(--cc-space-xl);
+  padding: 0 var(--sp-xl) var(--sp-xl);
   overflow-y: auto;
 }
 
 .export-dialog.has-help .export-body {
-  padding-block-start: var(--cc-space-lg);
+  padding-block-start: var(--sp-l);
 }
 
 /* The action bar: the state at the left, the actions at the right, the primary action last. */
@@ -152,24 +169,24 @@ app-device-export-help {
   display: flex;
   flex: none;
   align-items: center;
-  gap: var(--cc-space-sm);
+  gap: var(--sp-s);
   min-height: 72px;
-  padding: var(--cc-space-lg) var(--cc-space-xl);
-  border-block-start: 1px solid var(--cc-border);
+  padding: var(--sp-l) var(--sp-xl);
+  border-block-start: 1px solid var(--bd);
 }
 
 .export-state {
   display: flex;
   flex: 1;
   align-items: center;
-  gap: var(--cc-space-sm);
+  gap: var(--sp-s);
   min-width: 0;
-  margin: 0 var(--cc-space-lg) 0 0;
-  color: var(--cc-text-secondary);
+  margin: 0 var(--sp-l) 0 0;
+  color: var(--tx2);
 }
 
 .export-state.error {
-  color: var(--cc-status-error-text);
+  color: var(--etx);
 }
 
 .export-state > span:last-child {
@@ -179,7 +196,7 @@ app-device-export-help {
 .export-state .quiet {
   display: inline-flex;
   align-items: center;
-  gap: var(--cc-space-xs);
+  gap: var(--sp-x);
   font-size: 12px;
   line-height: 16px;
 }
@@ -197,7 +214,7 @@ app-device-export-help {
 .step {
   display: flex;
   flex-direction: column;
-  gap: var(--cc-space-xl);
+  gap: var(--sp-xl);
   min-width: 0;
 }
 /* The configure step keeps the 24 px gap between its format and report groups.
@@ -207,13 +224,13 @@ app-device-export-help {
   gap: 0;
 }
 .step.configure > * + * {
-  margin-block-start: var(--cc-space-xl);
+  margin-block-start: var(--sp-xl);
 }
 .step.configure > app-when-to-run.when-block {
   margin-block-start: 20px;
 }
 .step.configure > app-when-to-run + .run-note {
-  margin-block-start: var(--cc-space-md);
+  margin-block-start: var(--sp-m);
 }
 
 .group {
@@ -221,15 +238,15 @@ app-device-export-help {
 }
 
 .list-label {
-  margin: 0 0 var(--cc-space-sm);
-  color: var(--cc-text-secondary);
+  margin: 0 0 var(--sp-s);
+  color: var(--tx2);
   font-size: 12px;
   line-height: 16px;
   font-weight: 500;
 }
 .run-note {
-  margin: var(--cc-space-md) 0 0;
-  color: var(--cc-text-secondary);
+  margin: var(--sp-m) 0 0;
+  color: var(--tx2);
   font-size: 12px;
   line-height: 16px;
 }
@@ -244,7 +261,7 @@ app-device-export-help {
 .col-chips {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--cc-space-sm);
+  gap: var(--sp-s);
   margin: 0;
   padding: 0;
   list-style: none;
@@ -254,10 +271,10 @@ app-device-export-help {
   display: inline-flex;
   align-items: center;
   min-height: 28px;
-  padding: 0 var(--cc-space-md);
-  border-radius: var(--cc-radius-chip);
-  background: var(--cc-surface-hover);
-  color: var(--cc-text-primary);
+  padding: 0 var(--sp-m);
+  border-radius: var(--chip);
+  background: var(--hov);
+  color: var(--tx1);
   white-space: nowrap;
 }
 
@@ -274,7 +291,7 @@ app-device-export-help {
   display: grid;
   grid-template-columns: 24px minmax(0, 1fr) auto;
   grid-template-rows: 40px auto;
-  column-gap: var(--cc-space-md);
+  column-gap: var(--sp-m);
   align-items: center;
 }
 
@@ -284,7 +301,7 @@ app-device-export-help {
   inset-inline-start: 11.5px;
   inset-block: 32px -8px;
   width: 1px;
-  background: var(--cc-border);
+  background: var(--bd);
 }
 
 .phase-dot {
@@ -293,7 +310,7 @@ app-device-export-help {
   width: 24px;
   height: 24px;
   border-radius: 50%;
-  background: var(--cc-text-secondary);
+  background: var(--tx2);
   color: var(--cc-text-on-accent);
   font-size: 12px;
   line-height: 16px;
@@ -306,30 +323,30 @@ app-device-export-help {
 }
 
 .phase.is-failed .phase-dot {
-  background: var(--cc-status-error);
+  background: var(--err);
 }
 
 .phase-label {
-  color: var(--cc-text-secondary);
+  color: var(--tx2);
 }
 
 .phase.is-done .phase-label {
-  color: var(--cc-text-primary);
+  color: var(--tx1);
 }
 
 .phase.is-current .phase-label,
 .phase.is-stopped .phase-label {
-  color: var(--cc-text-primary);
+  color: var(--tx1);
   font-weight: 500;
 }
 
 .phase.is-failed .phase-label {
-  color: var(--cc-status-error-text);
+  color: var(--etx);
   font-weight: 500;
 }
 
 .phase-detail {
-  color: var(--cc-text-secondary);
+  color: var(--tx2);
   font-size: 12px;
   line-height: 16px;
   font-variant-numeric: tabular-nums;
@@ -337,38 +354,38 @@ app-device-export-help {
 }
 
 .phase.is-current .phase-detail {
-  color: var(--cc-text-primary);
+  color: var(--tx1);
   font-weight: 500;
 }
 
 .phase.is-failed .phase-detail {
-  color: var(--cc-status-error-text);
+  color: var(--etx);
 }
 
 .phase > .mat-mdc-progress-bar {
   grid-column: 2 / -1;
-  margin-block: 0 var(--cc-space-sm);
+  margin-block: 0 var(--sp-s);
 }
 
 .note {
   margin: 0;
-  color: var(--cc-text-secondary);
+  color: var(--tx2);
 }
 
 /* The one-way note of a failed or stopped export. */
 .action-note {
   display: flex;
   flex-direction: column;
-  gap: var(--cc-space-xs);
+  gap: var(--sp-x);
   margin: 0;
-  padding: var(--cc-space-md) var(--cc-card-padding);
-  border: 1px solid var(--cc-border);
-  border-radius: var(--cc-radius-control);
-  background: var(--cc-surface-hover);
+  padding: var(--sp-m) var(--cc-card-padding);
+  border: 1px solid var(--bd);
+  border-radius: var(--rad);
+  background: var(--hov);
 }
 
 .action-note.error {
-  border-color: var(--cc-status-error-text);
+  border-color: var(--etx);
 }
 
 .action-note p {
@@ -376,18 +393,18 @@ app-device-export-help {
 }
 
 .action-note.error p {
-  color: var(--cc-status-error-text);
+  color: var(--etx);
 }
 
 /* The ready file: one card with the name, the facts, and the expiry (states 05 and 08). */
 .file-card {
   display: grid;
   grid-template-columns: 48px minmax(0, 1fr);
-  column-gap: var(--cc-space-lg);
-  padding: var(--cc-space-lg);
-  border: 1px solid var(--cc-border);
-  border-radius: var(--cc-radius-control);
-  background: var(--cc-surface-card);
+  column-gap: var(--sp-l);
+  padding: var(--sp-l);
+  border: 1px solid var(--bd);
+  border-radius: var(--rad);
+  background: var(--surf);
 }
 
 .file-glyph {
@@ -395,9 +412,9 @@ app-device-export-help {
   place-items: center;
   width: 48px;
   height: 48px;
-  border-radius: var(--cc-radius-control);
-  background: var(--cc-surface-hover);
-  color: var(--cc-text-secondary);
+  border-radius: var(--rad);
+  background: var(--hov);
+  color: var(--tx2);
 }
 
 .file-main {
@@ -407,7 +424,7 @@ app-device-export-help {
 .file-head {
   display: flex;
   align-items: center;
-  gap: var(--cc-space-sm);
+  gap: var(--sp-s);
   min-width: 0;
 }
 
@@ -425,10 +442,10 @@ app-device-export-help {
 .meta-items {
   display: flex;
   flex-wrap: wrap;
-  margin: var(--cc-space-xs) 0 0;
+  margin: var(--sp-x) 0 0;
   padding: 0;
   list-style: none;
-  color: var(--cc-text-secondary);
+  color: var(--tx2);
   font-size: 12px;
   line-height: 16px;
   font-variant-numeric: tabular-nums;
@@ -440,15 +457,15 @@ app-device-export-help {
 
 .meta-items li + li::before {
   content: '\00B7';
-  margin-inline: var(--cc-space-xs);
+  margin-inline: var(--sp-x);
 }
 
 .until {
   display: flex;
   align-items: center;
-  gap: var(--cc-space-xs);
-  margin: var(--cc-space-sm) 0 0;
-  color: var(--cc-text-secondary);
+  gap: var(--sp-x);
+  margin: var(--sp-s) 0 0;
+  color: var(--tx2);
   font-size: 12px;
   line-height: 16px;
 }
@@ -461,13 +478,13 @@ app-device-export-help {
 .status-chip {
   display: inline-flex;
   align-items: center;
-  gap: var(--cc-space-sm);
+  gap: var(--sp-s);
   max-width: 100%;
   min-height: 32px;
-  padding-inline: var(--cc-space-md);
-  border: 1px solid var(--cc-border);
-  border-radius: var(--cc-radius-chip);
-  background: var(--cc-surface-card);
+  padding-inline: var(--sp-m);
+  border: 1px solid var(--bd);
+  border-radius: var(--chip);
+  background: var(--surf);
   white-space: nowrap;
 }
 
@@ -498,25 +515,99 @@ app-device-export-help {
 }
 
 .tone-warning {
-  color: var(--cc-status-warning-text);
+  color: var(--wtx);
 }
 
 .tone-warning .dot {
-  background: var(--cc-status-warning);
+  background: var(--wrn);
 }
 
 .tone-error {
-  color: var(--cc-status-error-text);
+  color: var(--etx);
 }
 
 .tone-error .dot {
-  background: var(--cc-status-error);
+  background: var(--err);
 }
 
 .tone-neutral {
-  color: var(--cc-text-secondary);
+  color: var(--tx2);
 }
 
 .tone-neutral .dot {
   background: var(--cc-text-disabled);
+}
+
+/* Narrow dialogs (320 px screenshots, S2-F2). The desktop layout stays unchanged. */
+@media (max-width: 599px) {
+  .picker-wrap {
+    padding: var(--sp-s);
+  }
+  .export-head {
+    gap: var(--sp-s);
+    padding: var(--sp-s) var(--sp-m);
+  }
+  .export-head h2 {
+    font-size: 20px;
+    line-height: 24px;
+  }
+  .export-sub {
+    font-size: 12px;
+    line-height: 16px;
+  }
+  .export-body {
+    padding: 0 var(--sp-m) var(--sp-s);
+  }
+  .step {
+    gap: var(--sp-m);
+  }
+  .count-equation {
+    gap: var(--sp-s);
+  }
+  .count-term dd,
+  .count-sign {
+    font-size: 16px;
+    line-height: 22px;
+  }
+  .count-term dt {
+    font-size: 12px;
+    line-height: 16px;
+  }
+  .change-line {
+    font-size: 13px;
+    line-height: 18px;
+  }
+  .meta-line {
+    font-size: 11px;
+    line-height: 14px;
+  }
+  .export-actions {
+    flex-wrap: wrap;
+    min-height: 0;
+    gap: var(--sp-s);
+    padding: var(--sp-m);
+  }
+  .export-actions > .export-state {
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+    gap: 2px var(--sp-s);
+    margin: 0 0 var(--sp-x);
+  }
+  .export-actions > .export-state .error {
+    flex-basis: 100%;
+  }
+  .export-actions > .mdc-button {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding-inline: var(--sp-s);
+  }
+  .report-table:not(.rs) .change-chip {
+    padding-inline: 0;
+    font-size: 10px;
+    line-height: 14px;
+    white-space: normal;
+  }
+  .report-table:not(.rs) .change-chip .dot {
+    display: none;
+  }
 }

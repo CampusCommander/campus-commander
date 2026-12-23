@@ -277,4 +277,23 @@ describe('the Users bulk value flow', () => {
       message: 'Campus Commander could not read the results. Retry.',
     });
   });
+
+  it('names scope-changed with text 2 and carries the reason on a stored read (S2-F2)', async () => {
+    const { request, flow } = requests();
+    const text =
+      'Your access changed after this preview was prepared. Prepare a new preview.';
+    request.mockImplementation(() =>
+      Response.json({ reason: 'scope-changed' }, { status: 409 }),
+    );
+    expect(await flow.readTargetsPage(previewId, 'eligible', null)).toEqual({
+      ok: false,
+      message: text,
+      reason: 'scope-changed',
+    });
+    expect(await flow.prepare({ gridId: 'users', tabId }, [])).toEqual({
+      ok: false,
+      message: text,
+      reason: 'scope-changed',
+    });
+  });
 });
