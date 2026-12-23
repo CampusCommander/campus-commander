@@ -240,9 +240,17 @@ async function openMenu(page: Page, trigger: Locator) {
   await trigger.click();
   const menu = page.getByRole('menu');
   await expect(menu).toBeVisible();
+  await settleMenu(menu);
   await expect(menu).toHaveCSS('opacity', '1');
   await expect(trigger).toHaveAttribute('aria-expanded', 'true');
   return menu;
+}
+
+/** Wait for the panel enter animation so boxes and contrast measure the resting menu. */
+async function settleMenu(menu: Locator) {
+  await menu.evaluate((element) =>
+    Promise.all(element.getAnimations().map((animation) => animation.finished)),
+  );
 }
 
 /**

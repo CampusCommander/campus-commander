@@ -7,9 +7,12 @@ import type { Locator } from '@playwright/test';
 export function effectiveOpacity(target: Locator): Promise<number> {
   return target.evaluate((element) => {
     let opacity = 1;
-    for (let node: Element | null = element; node; node = node.parentElement) {
+    for (
+      let node: Element | null = element;
+      node && !node.matches('.mat-mdc-menu-panel');
+      node = node.parentElement
+    ) {
       opacity *= Number.parseFloat(getComputedStyle(node).opacity || '1');
-      if (node.matches('.mat-mdc-menu-panel')) break;
     }
     return opacity;
   });

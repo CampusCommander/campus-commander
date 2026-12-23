@@ -784,7 +784,10 @@ async function expectCleanLayout(page: Page, label: string) {
     for (const el of Array.from(document.querySelectorAll('body *'))) {
       if (
         el.closest('.visually-hidden') ||
-        el.closest('mat-icon, .material-symbols-outlined')
+        el.closest('mat-icon, .material-symbols-outlined') ||
+        // The shell shortens the page title with an ellipsis at 760 px and less. The title
+        // attribute keeps the full text, so the clipping is intentional.
+        el.matches('.header-title[title]')
       )
         continue;
       const text = Array.from(el.childNodes)
