@@ -497,11 +497,7 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
       );
     await fixture.migrator.query(
       'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
-      [
-        userReader,
-        'users:read',
-        JSON.stringify({ kind: 'district', customerId: userCustomer }),
-      ],
+      [userReader, 'users:read', JSON.stringify({ kind: 'platform' })],
     );
     for (const row of userRows)
       await fixture.migrator.query(
@@ -630,11 +626,7 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
       );
     await migrator.query(
       'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
-      [
-        reader,
-        'devices:read',
-        JSON.stringify({ kind: 'district', customerId: customer }),
-      ],
+      [reader, 'devices:read', JSON.stringify({ kind: 'platform' })],
     );
     // A leftover of a failed earlier run is not part of this fixture.
     await migrator.query(

@@ -106,8 +106,8 @@ function setup(options: {
   const grants =
     options.grants ??
     ([
-      { action: 'jobs:read', scope: { kind: 'district' } },
-      { action: 'devices:read', scope: { kind: 'district' } },
+      { action: 'jobs:read', scope: { kind: 'platform' } },
+      { action: 'devices:read', scope: { kind: 'platform' } },
     ] as { action: string; scope?: { kind: string } }[]);
   TestBed.configureTestingModule({
     providers: [
@@ -189,9 +189,9 @@ it('shows the Jobs and Schedules tabs and the schedule link line in Requested by
   expect(rows[1].querySelector('.schedule-line')).toBeNull();
 });
 
-it('shows the own-view subtitle for a viewer without district jobs access', () => {
+it('shows the own-view subtitle for a viewer without the jobs:read coverage', () => {
   const { element } = setup({
-    grants: [{ action: 'devices:read', scope: { kind: 'district' } }],
+    grants: [{ action: 'devices:read', scope: { kind: 'platform' } }],
   });
   expect(element.querySelector('.subtitle')?.textContent?.trim()).toBe(
     'Your activity · Jobs and schedules that you started',

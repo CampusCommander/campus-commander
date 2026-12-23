@@ -568,14 +568,8 @@ test('a missing bulk-actions grant answers 403 and audits access-denied', async 
       identity: {
         ...session.identity,
         grants: [
-          {
-            action: 'devices:read',
-            scope: { kind: 'district', customerId: customer },
-          },
-          {
-            action: 'devices:write',
-            scope: { kind: 'district', customerId: customer },
-          },
+          { action: 'devices:read', scope: { kind: 'platform' } },
+          { action: 'devices:write', scope: { kind: 'platform' } },
         ],
       },
     },
@@ -589,7 +583,7 @@ test('a missing bulk-actions grant answers 403 and audits access-denied', async 
       },
       request.session,
       'devices:bulk-actions',
-      { kind: 'district', customerId: customer },
+      { kind: 'platform' },
       request.correlationId,
     ),
     (error) => {

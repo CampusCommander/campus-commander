@@ -74,21 +74,13 @@ export async function qualifyJobVisibility({
   // ---------------------------------------------------------------------------------------
   // Fixture: the connection, the OrgUnit tree, the people, the collections, and the grants.
   // ---------------------------------------------------------------------------------------
-  async function principal(
-    label,
-    { district = [], platform = [], enabled = true } = {},
-  ) {
+  async function principal(label, { platform = [], enabled = true } = {}) {
     const id = randomUUID();
     await admin(
       'INSERT INTO cc.application_principals(id,issuer,subject,display_name,enabled) VALUES($1,$2,$3,$4,$5)',
       [id, issuer, `s3b3-${label}-${id.slice(0, 8)}`, `S3B3 ${label}`, enabled],
     );
     principals.push(id);
-    for (const action of district)
-      await admin(
-        'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
-        [id, action, JSON.stringify({ kind: 'district', customerId })],
-      );
     for (const action of platform)
       await admin(
         'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
@@ -582,26 +574,23 @@ export async function qualifyJobVisibility({
       [staleViewer.id],
     );
     const requester = await principal('requester', {
-      district: [
+      platform: [
         'devices:read',
         'devices:bulk-actions',
         'devices:write',
         'devices:export',
         'users:read',
         'users:write',
+        'users:schema-manage',
       ],
-      platform: ['users:schema-manage'],
     });
     const scopedRequester = await assignee(
       'scoped.requester',
       creatorRole,
       scopedRequesterCollection,
     );
-    const districtReader = await principal('district.reader', {
-      district: ['jobs:read'],
-    });
-    const districtManager = await principal('district.manager', {
-      district: [
+    const grantManager = await principal('grant.manager', {
+      platform: [
         'jobs:manage',
         'devices:read',
         'devices:bulk-actions',
@@ -819,8 +808,8 @@ export async function qualifyJobVisibility({
           false,
           'a Smith-only viewer does not see case 5',
         );
-        // Requester, whole-domain, root collection, Asset Super Admin, district and platform
-        // grants, and Audit.
+        // Requester, whole-domain, root collection, Asset Super Admin, platform grants, and
+        // Audit.
         assert.equal(await visible(techLee.id, 1, techLee.id, paths4), true);
         assert.equal(await visible(requester, 1, requester, paths5), true);
         assert.equal(await visible(requester, 1, requester, null), true);
@@ -828,7 +817,6 @@ export async function qualifyJobVisibility({
         for (const [label, actor] of [
           ['root collection', rootReader.id],
           ['Asset Super Admin', superAdmin],
-          ['district jobs:read', districtReader],
           ['platform jobs:read', platformReader],
           ['platform admin', platformAdmin],
           ['Audit', auditor],
@@ -920,10 +908,6 @@ export async function qualifyJobVisibility({
         );
         assert.equal(
           (await viewerOf(auditor, 1, ['jobs:read', 'jobs:manage'])).sees_every,
-          true,
-        );
-        assert.equal(
-          (await viewerOf(districtReader, 1, ['jobs:read'])).sees_every,
           true,
         );
         assert.equal(
@@ -1043,10 +1027,6 @@ export async function qualifyJobVisibility({
           assert.equal(await visible(rootReader.id, 1, requester, paths), true);
           assert.equal(await visible(superAdmin, 1, requester, paths), true);
           assert.equal(
-            await visible(districtReader, 1, requester, paths),
-            true,
-          );
-          assert.equal(
             await visible(platformReader, 1, requester, paths),
             true,
           );
@@ -1128,7 +1108,6 @@ export async function qualifyJobVisibility({
           for (const actor of [
             rootReader.id,
             superAdmin,
-            districtReader,
             platformReader,
             platformAdmin,
             auditor,
@@ -1513,7 +1492,6 @@ export async function qualifyJobVisibility({
         for (const actor of [
           rootReader.id,
           superAdmin,
-          districtReader,
           platformReader,
           platformAdmin,
           auditor,
@@ -2094,7 +2072,7 @@ export async function qualifyJobVisibility({
           ['scoped manager', smithManager.id],
           ['root manager', rootManager.id],
           ['Asset Super Admin', superAdmin],
-          ['district manager', districtManager],
+          ['grant manager', grantManager],
           ['platform admin', platformAdmin],
         ]) {
           const fresh = await createJob(
@@ -2776,8 +2754,7 @@ export async function qualifyJobVisibility({
           ['smith.reader', smithReader.id],
           ['jones.viewer', jonesViewer.id],
           ['platform admin', platformAdmin],
-          ['district reader', districtReader],
-          ['district manager', districtManager],
+          ['grant manager', grantManager],
           ['platform reader', platformReader],
           ['audit', auditor],
           ['asset super admin', superAdmin],
@@ -2897,10 +2874,7 @@ export async function qualifyJobVisibility({
           ['jobs:read', 'scoped'],
           ['jobs:manage', 'scoped'],
         ]);
-        const districtReaderSession = sessionOf(districtReader, [
-          ['jobs:read', 'all'],
-        ]);
-        const districtManagerSession = sessionOf(districtManager, [
+        const grantManagerSession = sessionOf(grantManager, [
           ['jobs:read', 'all'],
           ['jobs:manage', 'all'],
         ]);
@@ -3034,7 +3008,7 @@ export async function qualifyJobVisibility({
           { targetCount: 2, action: 'annotated-location' },
         );
         const jonesJob = await createJob(
-          districtManager,
+          grantManager,
           1,
           'deviceUpdate',
           ['/Schools/Jones/Students'],
@@ -3082,7 +3056,7 @@ export async function qualifyJobVisibility({
         });
         await insertExecution(jonesJob.jobId, {
           status: 'running',
-          runSubject: districtManager,
+          runSubject: grantManager,
         });
         const applyJob = await createJob(
           requester,
@@ -3252,7 +3226,7 @@ export async function qualifyJobVisibility({
         );
         assert.deepEqual(
           new Set(leadRequesters.requesters.map((person) => person.id)),
-          new Set([requester, districtManager]),
+          new Set([requester, grantManager]),
         );
 
         statements.length = 0;
@@ -3323,7 +3297,6 @@ export async function qualifyJobVisibility({
           ['smith reader', smithReaderSession],
           ['Audit', auditorSession],
           ['root reader', rootReaderSession],
-          ['district reader', districtReaderSession],
           ['platform reader', platformReaderSession],
           ['lead', leadSession],
         ]) {
@@ -3705,7 +3678,6 @@ export async function qualifyJobVisibility({
         for (const [label, session] of [
           ['requester', requesterSession],
           ['root reader', rootReaderSession],
-          ['district reader', districtReaderSession],
           ['platform reader', platformReaderSession],
           ['Audit', auditorSession],
           ['Asset Super Admin', superAdminSession],
@@ -3722,7 +3694,6 @@ export async function qualifyJobVisibility({
           ['smith manager', smithManagerSession, false],
           ['lead', leadSession, false],
           ['root reader', rootReaderSession, false],
-          ['district reader', districtReaderSession, true],
           ['platform reader', platformReaderSession, true],
           ['platform admin', platformAdminSession, true],
           ['Asset Super Admin', superAdminSession, true],
@@ -3779,7 +3750,7 @@ export async function qualifyJobVisibility({
           { targetCount: 2, action: 'annotated-location' },
         );
         const jonesScheduleJob = await createJob(
-          districtManager,
+          grantManager,
           1,
           'deviceUpdate',
           ['/Schools/Jones/Students'],
@@ -3789,7 +3760,7 @@ export async function qualifyJobVisibility({
           await scheduleOf(smithScheduleJob.displayId)(requester)
         ).schedule;
         const jonesScheduleAnswer = (
-          await scheduleOf(jonesScheduleJob.displayId)(districtManager)
+          await scheduleOf(jonesScheduleJob.displayId)(grantManager)
         ).schedule;
         const foreignJob = await createJob(
           requester,
@@ -3799,7 +3770,7 @@ export async function qualifyJobVisibility({
           { targetCount: 2, action: 'annotated-location' },
         );
         const foreignScheduleAnswer = (
-          await scheduleOf(foreignJob.displayId)(districtManager)
+          await scheduleOf(foreignJob.displayId)(grantManager)
         ).schedule;
         const removedScheduleJob = await createJob(
           requester,
@@ -3889,13 +3860,13 @@ export async function qualifyJobVisibility({
           true,
         );
         const systemForManager = await scheduleReads.readByJob(
-          districtManagerSession,
+          grantManagerSession,
           customerId,
           systemDisplayId,
         );
         assert.equal(systemForManager?.canManage, true);
         const systemForReader = await scheduleReads.readByJob(
-          districtReaderSession,
+          platformReaderSession,
           customerId,
           systemDisplayId,
         );
@@ -4048,8 +4019,7 @@ export async function qualifyJobVisibility({
           ['lead', leadSession],
           ['root reader', rootReaderSession],
           ['root manager', rootManagerSession],
-          ['district reader', districtReaderSession],
-          ['district manager', districtManagerSession],
+          ['grant manager', grantManagerSession],
           ['platform reader', platformReaderSession],
           ['platform admin', platformAdminSession],
           ['Asset Super Admin', superAdminSession],
@@ -4115,7 +4085,7 @@ export async function qualifyJobVisibility({
               requester,
               smithManager.id,
               rootManager.id,
-              districtManager,
+              grantManager,
               platformAdmin,
               superAdmin,
             ].includes(entry[1].identity.id)
@@ -4257,12 +4227,12 @@ export async function qualifyJobVisibility({
             foreignJob.displayId,
             smithManagerSession,
           ],
-          ['system', systemForReader, systemDisplayId, districtReaderSession],
+          ['system', systemForReader, systemDisplayId, platformReaderSession],
           [
             'system manager',
             systemForManager,
             systemDisplayId,
-            districtManagerSession,
+            grantManagerSession,
           ],
           [
             'system super',
@@ -4328,7 +4298,7 @@ export async function qualifyJobVisibility({
         // Paging: hidden jobs between visible jobs keep each page full, in server order, with
         // no repeat and no gap, and the status, person, and date filters keep the view.
         const pagerRequester = await principal('pager.requester', {
-          district: [
+          platform: [
             'devices:read',
             'devices:write',
             'devices:bulk-actions',

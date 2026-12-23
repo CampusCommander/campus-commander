@@ -229,7 +229,7 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
   ) =>
     names.map((action) => ({
       action,
-      scope: { kind: 'district', customerId: customer },
+      scope: { kind: 'platform' },
     }));
   const coverageOf = (
     names = session.identity.grants.map((grant) => grant.action),
@@ -427,11 +427,7 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
     for (const action of names)
       await migrator.query(
         'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
-        [
-          id,
-          action,
-          JSON.stringify({ kind: 'district', customerId: customer }),
-        ],
+        [id, action, JSON.stringify({ kind: 'platform' })],
       );
     return id;
   };
@@ -1412,7 +1408,7 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
       tag: 'S2B4-ACT-JONES',
       serial: 'SN-s2b4-action-jones-secret',
     });
-    // The writerSmith person has district action grants and a Smith Device Read assignment.
+    // The writerSmith person has platform action grants and a Smith Device Read assignment.
     const writerSmith = await addScopedPrincipal('writer-smith', [
       'devices:bulk-actions',
       'devices:commands',
@@ -1690,8 +1686,8 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
       },
     );
 
-    // The baseline Building Technician has scoped coverage only and no district or platform
-    // grant. The command and status chains run against the real database, with no double.
+    // The baseline Building Technician has scoped coverage only and no direct platform grant.
+    // The command and status chains run against the real database, with no double.
     const techLee = await addScopedPrincipal('tech-lee', []);
     const techLeeRole = await addRole('S2B5 Building Technician', [
       'devices:read',

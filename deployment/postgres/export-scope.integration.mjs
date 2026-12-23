@@ -589,23 +589,21 @@ export async function qualifyExportScope({
     await check(
       'P1 coverage admits the three actions and reads no device row for coverage all',
       async () => {
-        // Preconditions: one assignment with the three actions on U1, and one person with district
-        // grants of the same three actions.
+        // Preconditions: one assignment with the three actions on U1, and one person with
+        // platform grants of the same three actions.
         const smith = await scopedPerson('P1 smith', [
           [['devices:read', 'devices:bulk-actions', 'devices:export'], [U1]],
         ]);
-        const district = await principal('P1 district');
+        const platformActor = await principal('P1 platform');
         for (const action of [
           'devices:read',
           'devices:bulk-actions',
           'devices:export',
         ])
-          await grant(district, action, {
-            kind: 'district',
-            customerId: customer,
-          });
+          await grant(platformActor, action, platform);
         const smithVersion = (await versionOf(smith)).permission_version;
-        const districtVersion = (await versionOf(district)).permission_version;
+        const platformVersion = (await versionOf(platformActor))
+          .permission_version;
 
         const scoped = await createExport({
           actor: smith,
@@ -632,8 +630,8 @@ export async function qualifyExportScope({
 
         // Coverage all keeps every input ID, an unknown one included, as at the base.
         const wide = await createExport({
-          actor: district,
-          version: districtVersion,
+          actor: platformActor,
+          version: platformVersion,
           devices: ['s1b8-dev-u2a', 'unknown-device', 's1b8-dev-u1a'],
         });
         assert.equal(wide.outcome, 'created', JSON.stringify(wide));
@@ -681,20 +679,18 @@ export async function qualifyExportScope({
           (await jobHeader(scoped.receipt.jobId)).target_org_unit_paths,
           [U1],
         );
-        const district = await principal('P1b district');
+        const platformActor = await principal('P1b platform');
         for (const action of [
           'devices:read',
           'devices:bulk-actions',
           'devices:export',
         ])
-          await grant(district, action, {
-            kind: 'district',
-            customerId: customer,
-          });
-        const districtVersion = (await versionOf(district)).permission_version;
+          await grant(platformActor, action, platform);
+        const platformVersion = (await versionOf(platformActor))
+          .permission_version;
         const all = await createExport({
-          actor: district,
-          version: districtVersion,
+          actor: platformActor,
+          version: platformVersion,
           devices: ['s1b8-dev-root', 's1b8-dev-u1a', 's1b8-dev-u2a'],
         });
         assert.equal(all.outcome, 'created', JSON.stringify(all));
@@ -775,16 +771,6 @@ export async function qualifyExportScope({
         const person = await scopedPerson('P2b person', [
           [['devices:read', 'devices:bulk-actions', 'devices:export'], [U1]],
         ]);
-        const elsewhere = await principal('P2b elsewhere');
-        for (const action of [
-          'devices:read',
-          'devices:bulk-actions',
-          'devices:export',
-        ])
-          await grant(elsewhere, action, {
-            kind: 'district',
-            customerId: 'C0s1b8-elsewhere',
-          });
         const outsider = await principal('P2b outsider');
         const created = await createNewExport({
           actor: person,
@@ -816,7 +802,7 @@ export async function qualifyExportScope({
             target_count: 2,
           },
         );
-        for (const actor of [elsewhere, outsider]) {
+        for (const actor of [outsider]) {
           const refused = await createNewExport({
             actor,
             version: (await versionOf(actor)).permission_version,
@@ -1417,7 +1403,7 @@ export async function qualifyExportScope({
       'P9 the Sheet credential read answers the envelope of a scoped person',
       async () => {
         // Preconditions: a scoped person with the three actions, one without devices:export, one
-        // disabled, one with a stale version, and one with district grants.
+        // disabled, one with a stale version, and one with platform grants.
         const scoped = await scopedPerson('P9 scoped', [
           [['devices:read', 'devices:bulk-actions', 'devices:export'], [U1]],
         ]);
@@ -1425,16 +1411,13 @@ export async function qualifyExportScope({
           [['devices:read', 'devices:bulk-actions'], [U1]],
         ]);
         const disabled = await principal('P9 disabled', { enabled: false });
-        const district = await principal('P9 district');
+        const platformActor = await principal('P9 platform');
         for (const action of [
           'devices:read',
           'devices:bulk-actions',
           'devices:export',
         ])
-          await grant(district, action, {
-            kind: 'district',
-            customerId: customer,
-          });
+          await grant(platformActor, action, platform);
         const stored = (
           await sql('SELECT envelope FROM cc.google_credentials WHERE id=$1', [
             connection.credential_id,
@@ -1459,9 +1442,12 @@ export async function qualifyExportScope({
           envelope: stored,
         });
         assert.deepEqual(
-          await read(district, (await versionOf(district)).permission_version),
+          await read(
+            platformActor,
+            (await versionOf(platformActor)).permission_version,
+          ),
           claim,
-          'District grants pass as at the base.',
+          'Platform grants pass as at the base.',
         );
         for (const [actor, version] of [
           [noExport, (await versionOf(noExport)).permission_version],

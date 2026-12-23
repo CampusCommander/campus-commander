@@ -688,7 +688,7 @@ class DevicePollStep extends DeviceStep implements JobPollStep {
   }
 }
 
-/** The district permission of one device action, from the shared action map (S2-B3). */
+/** The permission of one device action, from the shared action map (S2-B3). */
 export function deviceActionPermission(action: unknown): string {
   if (
     typeof action === 'string' &&

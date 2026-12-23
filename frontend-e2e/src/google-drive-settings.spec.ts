@@ -126,13 +126,13 @@ async function fixture(page: Page, overrides: Partial<State> = {}) {
     navigationCollapsed: false,
   });
   const grants = [
-    ...[
-      'devices:read',
-      'jobs:read',
-      'schools:read',
-      'connection:read',
-      'connection:diagnose',
-    ].map((action) => ({ action, scope: { kind: 'district', customerId } })),
+    ...['devices:read', 'jobs:read'].map((action) => ({
+      action,
+      scope: { kind: 'platform' },
+    })),
+    ...['schools:read', 'connection:read', 'connection:diagnose'].map(
+      (action) => ({ action, scope: { kind: 'district', customerId } }),
+    ),
     ...[
       'connection:read',
       'connection:manage',

@@ -36,9 +36,9 @@ const session = (grants = []) => ({
   expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
   csrfToken: 'a'.repeat(64),
 });
-const district = (action, customerId = CUSTOMER) => ({
+const platformGrant = (action) => ({
   action,
-  scope: { kind: 'district', customerId },
+  scope: { kind: 'platform' },
 });
 
 /**
@@ -86,7 +86,7 @@ function port({
 
 test('openFeed answers FULL_ACCESS and reads the sync state before authorize', async () => {
   const probe = port();
-  const reader = session([district('devices:read')]);
+  const reader = session([platformGrant('devices:read')]);
 
   const opened = await openFeed(
     deviceDescriptor,
@@ -110,8 +110,8 @@ test('openFeed answers FULL_ACCESS and reads the sync state before authorize', a
 });
 
 test('each descriptor asks the read action of its own entity', async () => {
-  const devices = session([district('devices:read')]);
-  const users = session([district('users:read')]);
+  const devices = session([platformGrant('devices:read')]);
+  const users = session([platformGrant('users:read')]);
 
   const deviceProbe = port();
   const device = await openFeed(
@@ -157,7 +157,7 @@ test('openFeed answers null on a ForbiddenException of either read', async () =>
     await openFeed(
       deviceDescriptor,
       deniedSync.port,
-      session([district('jobs:read')]),
+      session([platformGrant('jobs:read')]),
       CUSTOMER,
       CORRELATION,
     ),
@@ -170,7 +170,7 @@ test('openFeed answers null on a ForbiddenException of either read', async () =>
     await openFeed(
       userDescriptor,
       deniedAuthorize.port,
-      session([district('devices:read')]),
+      session([platformGrant('devices:read')]),
       CUSTOMER,
       CORRELATION,
     ),
@@ -188,7 +188,7 @@ test('openFeed refuses a store failure of either read', async () => {
       openFeed(
         deviceDescriptor,
         syncFailure.port,
-        session([district('devices:read')]),
+        session([platformGrant('devices:read')]),
         CUSTOMER,
         CORRELATION,
       ),
@@ -203,7 +203,7 @@ test('openFeed refuses a store failure of either read', async () => {
       openFeed(
         deviceDescriptor,
         authorizeFailure.port,
-        session([district('devices:read')]),
+        session([platformGrant('devices:read')]),
         CUSTOMER,
         CORRELATION,
       ),
@@ -217,7 +217,7 @@ test('openFeed answers null without authorize for the sync of another customer',
     await openFeed(
       deviceDescriptor,
       probe.port,
-      session([district('devices:read')]),
+      session([platformGrant('devices:read')]),
       CUSTOMER,
       CORRELATION,
     ),
@@ -230,7 +230,7 @@ test('openFeed answers null without authorize for the sync of another customer',
     await openFeed(
       userDescriptor,
       missing.port,
-      session([district('users:read')]),
+      session([platformGrant('users:read')]),
       CUSTOMER,
       CORRELATION,
     ),
@@ -240,8 +240,8 @@ test('openFeed answers null without authorize for the sync of another customer',
 });
 
 test('feedReadable asks the read action of its descriptor without an audit row', () => {
-  const devices = session([district('devices:read')]);
-  const users = session([district('users:read')]);
+  const devices = session([platformGrant('devices:read')]);
+  const users = session([platformGrant('users:read')]);
   assert.equal(feedReadable(deviceDescriptor, 3, devices, CUSTOMER), true);
   assert.equal(feedReadable(userDescriptor, 3, users, CUSTOMER), true);
   // A session with only the other action reads false.
@@ -264,7 +264,7 @@ test('feedReadable asks the read action of its descriptor without an audit row',
     feedReadable(
       deviceDescriptor,
       3,
-      session([district('jobs:read')]),
+      session([platformGrant('jobs:read')]),
       CUSTOMER,
     ),
     false,
@@ -273,7 +273,7 @@ test('feedReadable asks the read action of its descriptor without an audit row',
     feedReadable(
       userDescriptor,
       3,
-      session([district('jobs:manage')]),
+      session([platformGrant('jobs:manage')]),
       CUSTOMER,
     ),
     false,

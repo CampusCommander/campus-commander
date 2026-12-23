@@ -169,7 +169,7 @@ const session = (actions) => ({
     permissionVersion: 1,
     grants: actions.map((action) => ({
       action,
-      scope: { kind: 'district', customerId: CUSTOMER },
+      scope: { kind: 'platform' },
     })),
     // Each asset grant of the case holds the equal coverage entry (S1 design EC2).
     assetCoverage: actions

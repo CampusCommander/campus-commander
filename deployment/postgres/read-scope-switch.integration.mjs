@@ -1030,7 +1030,7 @@ export async function qualifyReadScopeSwitch({
     );
 
     await check(
-      'P6 read_google_drive_access admits scoped devices:read and the pre-connection district grant',
+      'P6 read_google_drive_access admits scoped devices:read, reads setup for a platform administrator and an Asset Super Admin, and refuses a person without coverage before the first connection',
       async () => {
         const answerValue = await answer(
           runtime,
@@ -1048,28 +1048,67 @@ export async function qualifyReadScopeSwitch({
         );
         const scratch = await openScratch();
         try {
-          const actor = randomUUID();
+          const admin = randomUUID();
           await scratch.migrator.query(
             'INSERT INTO cc.application_principals(id,issuer,subject,display_name) VALUES($1,$2,$3,$4)',
-            [actor, issuer, `s1b7-scratch-${actor}`, 'S1B7 scratch'],
+            [admin, issuer, `s1b7-scratch-${admin}`, 'S1B7 platform admin'],
           );
           await scratch.migrator.query(
-            'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
-            [
-              actor,
-              'devices:read',
-              JSON.stringify({ kind: 'district', customerId: 'CEXAMPLE01' }),
-            ],
+            `INSERT INTO cc.application_grants(principal_id,action,scope)
+             SELECT $1,action,'{"kind":"platform"}'::jsonb FROM cc.application_actions`,
+            [admin],
           );
-          const setup = await answer(
+          const adminSetup = await answer(
             scratch.runtime,
             'SELECT cc.read_google_drive_access($1,$2) AS result',
-            [actor, 1],
+            [admin, 1],
           );
           assert.equal(
-            setup,
+            adminSetup,
             null,
-            'A district grant passes before the first connection.',
+            'A platform administrator reads setup before the first connection.',
+          );
+          const superAdmin = randomUUID();
+          await scratch.migrator.query(
+            'INSERT INTO cc.application_principals(id,issuer,subject,display_name) VALUES($1,$2,$3,$4)',
+            [
+              superAdmin,
+              issuer,
+              `s1b7-scratch-${superAdmin}`,
+              'S1B7 Asset Super Admin',
+            ],
+          );
+          const superRole = (
+            await scratch.migrator.query(
+              "SELECT role_id FROM cc.access_roles WHERE builtin='asset-super-admin'",
+            )
+          ).rows[0].role_id;
+          await scratch.migrator.query(
+            'INSERT INTO cc.access_assignments(assignment_id,principal_id,role_id,collection_id) VALUES($1,$2,$3,NULL)',
+            [randomUUID(), superAdmin, superRole],
+          );
+          const superSetup = await answer(
+            scratch.runtime,
+            'SELECT cc.read_google_drive_access($1,$2) AS result',
+            [superAdmin, 1],
+          );
+          assert.equal(
+            superSetup,
+            null,
+            'An Asset Super Admin reads setup before the first connection.',
+          );
+          const uncovered = randomUUID();
+          await scratch.migrator.query(
+            'INSERT INTO cc.application_principals(id,issuer,subject,display_name) VALUES($1,$2,$3,$4)',
+            [uncovered, issuer, `s1b7-scratch-${uncovered}`, 'S1B7 uncovered'],
+          );
+          await rejects(
+            answer(
+              scratch.runtime,
+              'SELECT cc.read_google_drive_access($1,$2) AS result',
+              [uncovered, 1],
+            ),
+            { code: '42501', message: 'Device read authority is required.' },
           );
         } finally {
           await closeScratch(scratch);

@@ -678,6 +678,11 @@ async function signIn(
                 'jobs:manage',
                 'devices:read',
                 'devices:write',
+              ].map((action) => ({
+                action,
+                scope: { kind: 'platform' as const },
+              })),
+              ...[
                 'customer:read',
                 'connection:read',
                 'schools:read',

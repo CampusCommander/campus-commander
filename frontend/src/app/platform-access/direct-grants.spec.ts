@@ -260,16 +260,12 @@ it('sends the full set after a sign-in change alone', async () => {
   );
 });
 
-it('sends no asset grant of a district or school scope', async () => {
+it('keeps a district grant of customer:read in the review', async () => {
   const { requests, click, open } = await openEditor(
     [
       { action: 'customer:read', scope: { kind: 'platform' } },
       {
         action: 'customer:read',
-        scope: { kind: 'district', customerId: 'C0123456' },
-      },
-      {
-        action: 'devices:read',
         scope: { kind: 'district', customerId: 'C0123456' },
       },
     ],
@@ -290,17 +286,14 @@ it('sends no asset grant of a district or school scope', async () => {
   await open();
   await click('Review access changes');
   const review = requests.find((entry) => entry.path.endsWith('/review'));
-  const grants = (review?.body as { grants: { action: string }[] }).grants;
-  expect(grants).not.toContainEqual(
-    expect.objectContaining({
-      action: 'devices:read',
+  const grants = (review?.body as { grants: unknown[] }).grants;
+  expect(grants).toEqual([
+    {
+      action: 'customer:read',
       scope: { kind: 'district', customerId: 'C0123456' },
-    }),
-  );
-  expect(grants).toContainEqual({
-    action: 'customer:read',
-    scope: { kind: 'district', customerId: 'C0123456' },
-  });
+    },
+    { action: 'customer:read', scope: { kind: 'platform' } },
+  ]);
 });
 
 it('lists no asset action in the Actions for this resource group', async () => {

@@ -266,7 +266,7 @@ export class EventsController {
       deviceDescriptor,
       {
         sync: (seen) => this.devices.sync(seen),
-        // The coverage of the read action replaces the district grant check (S1 design 3.4).
+        // The coverage of the read action alone admits the feed (S1 design 3.4).
         authorize: (seen, action, customer, id) =>
           this.auth.authorizeCoverage(seen, action, id),
         scope: (seen) => this.devices.readScope(seen),
@@ -312,7 +312,7 @@ export class EventsController {
       userDescriptor,
       {
         sync: (seen) => this.users.sync(seen),
-        // The coverage of the read action replaces the district grant check (S1 design 3.4).
+        // The coverage of the read action alone admits the feed (S1 design 3.4).
         authorize: (seen, action, customer, id) =>
           this.auth.authorizeCoverage(seen, action, id),
         scope: (seen) => this.users.readScope(seen),

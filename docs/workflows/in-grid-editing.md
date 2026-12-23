@@ -56,7 +56,7 @@ The receipt offers "Back to device" (`116:299`).
 
 All scopes use the `https://www.googleapis.com/auth/` prefix.
 
-Every device update route requires `devices:read`, `devices:write`, and `devices:bulk-actions` at district scope (`api/src/app/devices/device-updates-actions.ts:9-14`).
+Every device update route requires `devices:read`, `devices:write`, and `devices:bulk-actions`. These permissions come from an access assignment or from Platform Admin (`api/src/app/devices/device-updates-actions.ts:9-14`).
 Without them the cells stay read-only (`108:303`).
 
 Asset tag has three names. The app field is `assetTag`, the Google field is `annotatedAssetId`, and the inventory column is `asset_tag`.

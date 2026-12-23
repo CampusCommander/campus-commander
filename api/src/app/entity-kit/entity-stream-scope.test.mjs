@@ -100,7 +100,7 @@ const session = (assetCoverage = []) => ({
     permissionVersion: 1,
     grants: assetCoverage.map((entry) => ({
       action: entry.action,
-      scope: { kind: 'district', customerId: CUSTOMER },
+      scope: { kind: 'platform' },
     })),
     assetCoverage,
     preferences: { theme: 'system', navigationCollapsed: false },
@@ -544,13 +544,10 @@ test('U9 the no-audit rule reads the identity coverage alone', () => {
   const granted = session([entry]);
   assert.equal(feedReadable(deviceDescriptor, 3, granted, CUSTOMER), true);
 
-  // A district grant without the coverage entry opens nothing.
+  // An asset grant without the coverage entry opens nothing.
   const withoutEntry = session([]);
   withoutEntry.identity.grants = [
-    {
-      action: 'devices:read',
-      scope: { kind: 'district', customerId: CUSTOMER },
-    },
+    { action: 'devices:read', scope: { kind: 'platform' } },
   ];
   assert.equal(
     feedReadable(deviceDescriptor, 3, withoutEntry, CUSTOMER),

@@ -144,11 +144,7 @@ export async function qualifyFullSyncJobs({
   async function grant(principalId, action) {
     await admin(
       'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
-      [
-        principalId,
-        action,
-        JSON.stringify({ kind: 'district', customerId: customer }),
-      ],
+      [principalId, action, JSON.stringify({ kind: 'platform' })],
     );
   }
   async function device(id) {

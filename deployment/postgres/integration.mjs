@@ -47,6 +47,7 @@ import { qualifyJobExecutions } from './job-executions.integration.mjs';
 import { qualifyBatchScopeScreen } from './batch-scope-screen.integration.mjs';
 import { qualifyJobPaths } from './job-paths.integration.mjs';
 import { qualifyWriteScope } from './write-scope.integration.mjs';
+import { qualifyAssetScopeKinds } from './asset-scope-kinds.integration.mjs';
 import { qualifyJobVisibility } from './job-visibility.integration.mjs';
 import { qualifyDeviceJobSteps } from './device-job-steps.integration.mjs';
 import { qualifyJobSyncById } from './job-sync-by-id.integration.mjs';
@@ -509,9 +510,9 @@ try {
     [
       {
         action: 'devices:deprovision',
-        scope_kinds: ['platform', 'district'],
+        scope_kinds: ['platform'],
       },
-      { action: 'devices:wipe', scope_kinds: ['platform', 'district'] },
+      { action: 'devices:wipe', scope_kinds: ['platform'] },
     ],
   );
   for (const action of ['devices:wipe', 'devices:deprovision'])
@@ -991,6 +992,15 @@ try {
       migrator: migrators[0],
       second: migrators[1],
       issuer,
+    })),
+  );
+  // OU access S3-B6: asset actions lose the district grant kind (design section 3.12 step 4).
+  results.push(
+    ...(await qualifyAssetScopeKinds({
+      runtime,
+      migrator: migrators[0],
+      issuer,
+      password,
     })),
   );
   // OU access S3-B3: the job visibility rule, the schedule managers, the cancel rule, and the

@@ -50,16 +50,16 @@ const scopedCoverage = [
   ...scopedActions.map((action) => ({ action, coverage: 'scoped' as const })),
 ];
 
-/** The built administrator of B3: district grants and whole-domain coverage. */
+/** The built administrator of B3: platform grants and whole-domain coverage. */
 const fullGrants: Grant[] = [
-  { action: 'devices:read', scope: { kind: 'district', customerId } },
-  { action: 'devices:write', scope: { kind: 'district', customerId } },
-  { action: 'devices:bulk-actions', scope: { kind: 'district', customerId } },
-  { action: 'devices:commands', scope: { kind: 'district', customerId } },
-  { action: 'devices:status', scope: { kind: 'district', customerId } },
-  { action: 'devices:export', scope: { kind: 'district', customerId } },
-  { action: 'users:read', scope: { kind: 'district', customerId } },
-  { action: 'jobs:read', scope: { kind: 'district', customerId } },
+  { action: 'devices:read', scope: { kind: 'platform' } },
+  { action: 'devices:write', scope: { kind: 'platform' } },
+  { action: 'devices:bulk-actions', scope: { kind: 'platform' } },
+  { action: 'devices:commands', scope: { kind: 'platform' } },
+  { action: 'devices:status', scope: { kind: 'platform' } },
+  { action: 'devices:export', scope: { kind: 'platform' } },
+  { action: 'users:read', scope: { kind: 'platform' } },
+  { action: 'jobs:read', scope: { kind: 'platform' } },
 ];
 
 const fullCoverage = fullGrants.map((grant) => ({
@@ -554,7 +554,7 @@ test.describe('the export omitted line', () => {
   });
 
   test('B3 keeps the administrator unchanged', async ({ page }) => {
-    // Preconditions: coverage all of the three actions and the built district grants.
+    // Preconditions: coverage all of the three actions and the built platform grants.
     await world(page, { scoped: false, omittedCount: 0 });
     await openDevices(page, false);
     await page.getByRole('button', { name: 'Bulk Actions' }).click();

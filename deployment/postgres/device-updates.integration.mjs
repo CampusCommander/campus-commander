@@ -261,15 +261,15 @@ export async function qualifyDeviceUpdates({
   const grants = () => [
     {
       action: 'devices:read',
-      scope: { kind: 'district', customerId: customer },
+      scope: { kind: 'platform' },
     },
     {
       action: 'devices:write',
-      scope: { kind: 'district', customerId: customer },
+      scope: { kind: 'platform' },
     },
     {
       action: 'devices:bulk-actions',
-      scope: { kind: 'district', customerId: customer },
+      scope: { kind: 'platform' },
     },
   ];
   const session = {
@@ -348,11 +348,7 @@ export async function qualifyDeviceUpdates({
     for (const action of actions)
       await migrator.query(
         'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
-        [
-          id,
-          action,
-          JSON.stringify({ kind: 'district', customerId: customer }),
-        ],
+        [id, action, JSON.stringify({ kind: 'platform' })],
       );
     return id;
   };
@@ -884,11 +880,7 @@ export async function qualifyDeviceUpdates({
       );
       await migrator.query(
         'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
-        [
-          actor,
-          'devices:bulk-actions',
-          JSON.stringify({ kind: 'district', customerId: customer }),
-        ],
+        [actor, 'devices:bulk-actions', JSON.stringify({ kind: 'platform' })],
       );
     });
 
@@ -1251,12 +1243,12 @@ export async function qualifyDeviceUpdates({
         const limitedGrants = ['devices:read', 'devices:write'].map(
           (action) => ({
             action,
-            scope: { kind: 'district', customerId: customer },
+            scope: { kind: 'platform' },
           }),
         );
         const limitedCoverage = limitedGrants.map((grant) => ({
           action: grant.action,
-          coverage: 'district',
+          coverage: 'all',
         }));
         const correlationId = randomUUID();
         const audit = async (event, id, actorId, detail) => {
@@ -1327,12 +1319,12 @@ export async function qualifyDeviceUpdates({
         const limitedGrants = ['devices:read', 'devices:write'].map(
           (action) => ({
             action,
-            scope: { kind: 'district', customerId: customer },
+            scope: { kind: 'platform' },
           }),
         );
         const limitedCoverage = limitedGrants.map((grant) => ({
           action: grant.action,
-          coverage: 'district',
+          coverage: 'all',
         }));
         const controllerKey = {
           gridId: 'devices',
@@ -1453,7 +1445,7 @@ export async function qualifyDeviceUpdates({
             [
               actor,
               'devices:bulk-actions',
-              JSON.stringify({ kind: 'district', customerId: customer }),
+              JSON.stringify({ kind: 'platform' }),
             ],
           );
         }
@@ -1511,7 +1503,7 @@ export async function qualifyDeviceUpdates({
             [
               actor,
               'devices:bulk-actions',
-              JSON.stringify({ kind: 'district', customerId: customer }),
+              JSON.stringify({ kind: 'platform' }),
             ],
           );
         }
@@ -2448,7 +2440,7 @@ export async function qualifyDeviceUpdates({
       tag: 'S2B4-DUP-OUTSIDE',
       serial: 'SN-s2b4-dup-outside-secret',
     });
-    // The writerSmith person has district write grants and a Smith Device Read assignment.
+    // The writerSmith person has platform write grants and a Smith Device Read assignment.
     const writerSmith = await addScopedPrincipal('writer-smith', [
       'devices:bulk-actions',
       'devices:write',
@@ -2822,7 +2814,7 @@ export async function qualifyDeviceUpdates({
           '/Schools/Jones',
           '/Schools/Jones/Students',
         ];
-        // writerSmith reads Smith only; its district write grants make every unit writable.
+        // writerSmith reads Smith only; its platform write grants make every unit writable.
         const reader = await readOrgUnitTreeScope(
           runtime,
           writerSmithSession,
@@ -2889,8 +2881,8 @@ export async function qualifyDeviceUpdates({
       },
     );
 
-    // The baseline Building Technician has scoped coverage only and no district or platform
-    // grant. The whole chain runs against the real database, with no database double.
+    // The baseline Building Technician has scoped coverage only and no direct platform grant.
+    // The whole chain runs against the real database, with no database double.
     const techLee = await addScopedPrincipal('tech-lee', []);
     const techLeeRole = await addRole('S2B5 Building Technician', [
       'devices:read',

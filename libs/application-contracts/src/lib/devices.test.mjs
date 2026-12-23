@@ -28,6 +28,7 @@ import {
 import {
   actionSchema,
   actionScopeKinds,
+  grantSchema,
   isAuthorized,
 } from './authorization.ts';
 
@@ -521,29 +522,23 @@ test('sync failures include orchestration and interruption codes', () => {
   );
 });
 
-test('devices:read applies to platform and district scopes', () => {
+test('devices:read applies to the platform scope only', () => {
   assert.ok(actionSchema.options.includes('devices:read'));
-  assert.deepEqual(actionScopeKinds['devices:read'], ['platform', 'district']);
-  const grants = [
-    {
-      action: 'devices:read',
-      scope: { kind: 'district', customerId: 'C0123456' },
-    },
-  ];
+  assert.deepEqual(actionScopeKinds['devices:read'], ['platform']);
   assert.equal(
-    isAuthorized(grants, 'devices:read', {
-      kind: 'district',
-      customerId: 'C0123456',
-    }),
+    grantSchema.safeParse({
+      action: 'devices:read',
+      scope: { kind: 'platform' },
+    }).success,
     true,
   );
+  const grants = [{ action: 'devices:read', scope: { kind: 'platform' } }];
   assert.equal(
-    isAuthorized(grants, 'devices:read', {
-      kind: 'district',
-      customerId: 'C9999999',
-    }),
-    false,
+    isAuthorized(grants, 'devices:read', { kind: 'platform' }),
+    true,
   );
+  const awayScope = { kind: 'district', customerId: 'C0123456' };
+  assert.equal(isAuthorized(grants, 'devices:read', awayScope), false);
 });
 
 test('organization unit lists carry a path and a device count', () => {

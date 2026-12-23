@@ -89,11 +89,7 @@ export async function qualifyDevicePreviewConfirm({
     for (const action of grants)
       await migrator.query(
         'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
-        [
-          id,
-          action,
-          JSON.stringify({ kind: 'district', customerId: customer }),
-        ],
+        [id, action, JSON.stringify({ kind: 'platform' })],
       );
     principals.push(id);
     return id;
@@ -388,11 +384,7 @@ export async function qualifyDevicePreviewConfirm({
         });
         await migrator.query(
           'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
-          [
-            writer,
-            'devices:write',
-            JSON.stringify({ kind: 'district', customerId: customer }),
-          ],
+          [writer, 'devices:write', JSON.stringify({ kind: 'platform' })],
         );
         await migrator.query(
           'UPDATE cc.application_principals SET permission_version=2 WHERE id=$1',
@@ -648,7 +640,7 @@ export async function qualifyDevicePreviewConfirm({
             [
               revokedActor,
               'devices:write',
-              JSON.stringify({ kind: 'district', customerId: customer }),
+              JSON.stringify({ kind: 'platform' }),
             ],
           );
           await revoked.query('COMMIT');
@@ -999,10 +991,7 @@ export async function qualifyDevicePreviewConfirm({
         } finally {
           await migrator.query(
             "INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,'devices:write',$2)",
-            [
-              scoped,
-              JSON.stringify({ kind: 'district', customerId: customer }),
-            ],
+            [scoped, JSON.stringify({ kind: 'platform' })],
           );
         }
         // begin when only the permission version moved.
@@ -1136,10 +1125,7 @@ export async function qualifyDevicePreviewConfirm({
             await closeClient(client);
             await migrator.query(
               "INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,'devices:write',$2)",
-              [
-                scoped,
-                JSON.stringify({ kind: 'district', customerId: customer }),
-              ],
+              [scoped, JSON.stringify({ kind: 'platform' })],
             );
           }
         }

@@ -103,11 +103,7 @@ export async function qualifyUserWriteJobs({
     for (const action of grants)
       await admin(
         'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
-        [
-          id,
-          action,
-          JSON.stringify({ kind: 'district', customerId: customer }),
-        ],
+        [id, action, JSON.stringify({ kind: 'platform' })],
       );
     return id;
   };
@@ -992,7 +988,7 @@ export async function qualifyUserWriteJobs({
             `INSERT INTO cc.application_grants(principal_id,action,scope)
              VALUES($1,'users:schema-manage',$2)
              ON CONFLICT DO NOTHING`,
-            [actor, JSON.stringify({ kind: 'district', customerId: customer })],
+            [actor, JSON.stringify({ kind: 'platform' })],
           );
           throw error;
         }
@@ -1005,7 +1001,7 @@ export async function qualifyUserWriteJobs({
           `INSERT INTO cc.application_grants(principal_id,action,scope)
            VALUES($1,'users:schema-manage',$2)
            ON CONFLICT DO NOTHING`,
-          [actor, JSON.stringify({ kind: 'district', customerId: customer })],
+          [actor, JSON.stringify({ kind: 'platform' })],
         );
       },
     );
@@ -1887,10 +1883,7 @@ export async function qualifyUserWriteJobs({
           await admin(
             `INSERT INTO cc.application_grants(principal_id,action,scope)
              VALUES($1,'users:write',$2) ON CONFLICT DO NOTHING`,
-            [
-              valueActor,
-              JSON.stringify({ kind: 'district', customerId: customer }),
-            ],
+            [valueActor, JSON.stringify({ kind: 'platform' })],
           );
           throw error;
         }
@@ -1906,10 +1899,7 @@ export async function qualifyUserWriteJobs({
         await admin(
           `INSERT INTO cc.application_grants(principal_id,action,scope)
            VALUES($1,'users:write',$2) ON CONFLICT DO NOTHING`,
-          [
-            valueActor,
-            JSON.stringify({ kind: 'district', customerId: customer }),
-          ],
+          [valueActor, JSON.stringify({ kind: 'platform' })],
         );
         const refusedBulkId = randomUUID();
         await runtime.query('BEGIN');
@@ -1933,10 +1923,7 @@ export async function qualifyUserWriteJobs({
           await admin(
             `INSERT INTO cc.application_grants(principal_id,action,scope)
              VALUES($1,'users:bulk-actions',$2) ON CONFLICT DO NOTHING`,
-            [
-              valueActor,
-              JSON.stringify({ kind: 'district', customerId: customer }),
-            ],
+            [valueActor, JSON.stringify({ kind: 'platform' })],
           );
           throw error;
         }
@@ -1952,10 +1939,7 @@ export async function qualifyUserWriteJobs({
         await admin(
           `INSERT INTO cc.application_grants(principal_id,action,scope)
            VALUES($1,'users:bulk-actions',$2) ON CONFLICT DO NOTHING`,
-          [
-            valueActor,
-            JSON.stringify({ kind: 'district', customerId: customer }),
-          ],
+          [valueActor, JSON.stringify({ kind: 'platform' })],
         );
       },
     );

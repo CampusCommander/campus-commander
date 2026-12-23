@@ -67,10 +67,7 @@ export async function qualifyUserInventory({
     principals.push(id);
     return id;
   };
-  const district = (action) => [
-    action,
-    { kind: 'district', customerId: customer },
-  ];
+  const platformGrant = (action) => [action, { kind: 'platform' }];
   const targetsFor = (actor, type, ids) =>
     result('SELECT cc.sync_job_targets($1,1,$2,$3,$4) AS result', [
       actor,
@@ -111,21 +108,21 @@ export async function qualifyUserInventory({
     );
   try {
     const devicesOnly = await createPrincipal('devices-only', [
-      district('devices:read'),
+      platformGrant('devices:read'),
     ]);
     const usersOnly = await createPrincipal('users-only', [
-      district('users:read'),
+      platformGrant('users:read'),
     ]);
 
     await check(
-      'a fresh database runs every migration through 085',
+      'a fresh database runs every migration through 086',
       async () => {
         const ids = (
           await migrator.query(
             'SELECT id FROM cc.schema_migrations ORDER BY id',
           )
         ).rows.map((row) => row.id);
-        assert.deepEqual(ids.slice(-45), [
+        assert.deepEqual(ids.slice(-46), [
           '043-sync-by-id-jobs',
           '044-device-job-steps',
           '045-device-command-jobs',
@@ -171,8 +168,9 @@ export async function qualifyUserInventory({
           '083-job-target-paths',
           '084-job-visibility',
           '085-job-visible-drop',
+          '086-asset-scope-kinds',
         ]);
-        assert.equal(ids.length, 89);
+        assert.equal(ids.length, 90);
       },
     );
 
@@ -468,13 +466,13 @@ export async function qualifyUserInventory({
     );
 
     await check(
-      'the users:read action takes the platform and district scopes only',
+      'the users:read action takes the platform scope only',
       async () => {
         const action = await adminRow(
           'SELECT scope_kinds FROM cc.application_actions WHERE action=$1',
           ['users:read'],
         );
-        assert.deepEqual(action.scope_kinds, ['platform', 'district']);
+        assert.deepEqual(action.scope_kinds, ['platform']);
         await migrator.query(
           'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
           [devicesOnly, 'users:read', JSON.stringify({ kind: 'platform' })],

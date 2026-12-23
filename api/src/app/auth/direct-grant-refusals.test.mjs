@@ -1,8 +1,10 @@
+import 'reflect-metadata';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { registerHooks } from 'node:module';
+import { createRequire, registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { ASSET_ACTIONS } from '@campus/application-contracts';
 import esbuild from 'esbuild';
 
 /**
@@ -36,6 +38,18 @@ registerHooks({
 
 const { PlatformAccessService } = await import('./platform-access.service.ts');
 const { InvitationService } = await import('./invitation.service.ts');
+const { PlatformAccessController } = await import(
+  './platform-access.controller.ts'
+);
+const { ApplicationExceptionFilter } = await import('../security.ts');
+const { AuthGuard } = await import('./auth.guard.ts');
+const { AuthService } = await import('./auth.service.ts');
+const { Test } = createRequire(import.meta.url)('@nestjs/testing');
+Reflect.defineMetadata(
+  'design:paramtypes',
+  [PlatformAccessService, AuthService],
+  PlatformAccessController,
+);
 
 /**
  * A database double raises the SQLSTATE that the production function raises. The service
@@ -128,6 +142,85 @@ test('the 42501 and P0001 answers stay', async () => {
     assert.deepEqual(error.getResponse(), { reason: 'conflict' });
     return true;
   });
+});
+
+test('POST /api/platform-users/:id/review answers 400 for a district asset grant, calls no review function, and passes a district connection:read grant', async () => {
+  const reviewCalls = [];
+  const moduleRef = await Test.createTestingModule({
+    controllers: [PlatformAccessController],
+    providers: [
+      {
+        provide: PlatformAccessService,
+        useValue: {
+          review: async (...args) => {
+            reviewCalls.push(args);
+            return { reviewed: true };
+          },
+        },
+      },
+      { provide: AuthService, useValue: { authorize: async () => undefined } },
+    ],
+  })
+    .overrideGuard(AuthGuard)
+    .useValue({ canActivate: () => true })
+    .compile();
+  const app = moduleRef.createNestApplication({ logger: false });
+  app.use((request, _response, next) => {
+    request.correlationId = '33333333-3333-4333-8333-333333333333';
+    request.session = session;
+    next();
+  });
+  app.useGlobalFilters(
+    new ApplicationExceptionFilter({
+      error: () => undefined,
+      warn: () => undefined,
+    }),
+  );
+  await app.listen(0, '127.0.0.1');
+  try {
+    const address = app.getHttpServer().address();
+    const origin = `http://127.0.0.1:${address.port}`;
+    const post = (grants) =>
+      fetch(`${origin}/api/platform-users/${targetId}/review`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ expectedVersion: 1, enabled: true, grants }),
+      });
+    for (const action of ASSET_ACTIONS) {
+      const refused = await post([
+        { action, scope: { kind: 'district', customerId: 'C0123456' } },
+      ]);
+      assert.equal(
+        refused.status,
+        400,
+        `${action}: ${JSON.stringify(await refused.clone().json())}`,
+      );
+      assert.equal((await refused.json()).code, 'invalid-request');
+    }
+    assert.equal(reviewCalls.length, 0);
+
+    const passed = await post([
+      {
+        action: 'connection:read',
+        scope: { kind: 'district', customerId: 'C0123456' },
+      },
+    ]);
+    assert.equal(passed.status, 201);
+    assert.deepEqual(await passed.json(), { reviewed: true });
+    assert.equal(reviewCalls.length, 1);
+    assert.deepEqual(reviewCalls[0][2], {
+      expectedVersion: 1,
+      enabled: true,
+      grants: [
+        {
+          action: 'connection:read',
+          scope: { kind: 'district', customerId: 'C0123456' },
+        },
+      ],
+    });
+  } finally {
+    await app.close();
+  }
 });
 
 test('the invitation create and confirm answer 403 for SQLSTATE 42501', async () => {

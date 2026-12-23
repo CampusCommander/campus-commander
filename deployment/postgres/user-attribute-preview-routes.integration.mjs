@@ -224,15 +224,13 @@ export async function qualifyUserAttributePreviewRoutes({
   const readerOnly = await makePrincipal('reader-only');
   await assign(readerOnly, readRoleId, smithCollection);
   const noRead = await makePrincipal('no-read', ['users:write'], {
-    kind: 'district',
-    customerId: customer,
+    kind: 'platform',
   });
   const schemaOnly = await makePrincipal(
     'schema-only',
     ['users:schema-manage'],
     {
-      kind: 'district',
-      customerId: customer,
+      kind: 'platform',
     },
   );
   const accessAdmin = await makePrincipal('access-admin', [

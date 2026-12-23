@@ -106,7 +106,7 @@ One import job runs the changes (IMP-2). Its job page shows each result.
 All scopes use the `https://www.googleapis.com/auth/` prefix.
 The `drive.file` scope joins the DWD install scopes, the delegation link, and the Diagnostics check.
 
-| Action                        | Permissions at district scope                                      |
+| Action                        | Permissions from an access assignment or from Platform Admin       |
 | ----------------------------- | ------------------------------------------------------------------ |
 | Export                        | `devices:read`, `devices:bulk-actions`, and a new `devices:export` |
 | Import, review, Execute       | `devices:read`, `devices:write`, and `devices:bulk-actions`        |

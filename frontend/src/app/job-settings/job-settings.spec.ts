@@ -964,15 +964,12 @@ class FakeSyncStream {
 
 const jobsReadGrants: Grant[] = [
   { action: 'job-settings:read', scope: { kind: 'platform' } },
-  { action: 'jobs:read', scope: { kind: 'district', customerId: 'C0123456' } },
+  { action: 'jobs:read', scope: { kind: 'platform' } },
 ];
 
 const jobsManageGrants: Grant[] = [
   { action: 'job-settings:read', scope: { kind: 'platform' } },
-  {
-    action: 'jobs:manage',
-    scope: { kind: 'district', customerId: 'C0123456' },
-  },
+  { action: 'jobs:manage', scope: { kind: 'platform' } },
 ];
 
 const jobsReadCoverage = [{ action: 'jobs:read', coverage: 'all' as const }];

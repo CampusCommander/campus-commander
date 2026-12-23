@@ -259,12 +259,7 @@ const session = (grants = []) => ({
 
 /** The ping of one Devices stream with the session, the sync, and the visibility of the caller. */
 function ping({
-  next = session([
-    {
-      action: 'devices:read',
-      scope: { kind: 'district', customerId: CUSTOMER },
-    },
-  ]),
+  next = session([{ action: 'devices:read', scope: { kind: 'platform' } }]),
   sync_ = { customerId: CUSTOMER },
   visibility = false,
   failure = null,

@@ -175,12 +175,6 @@ const scopedCoverage = [
   { action: 'users:write', coverage: 'scoped' as const },
 ];
 
-/** The write grant lets the grid stage a draft edit on a visible data cell. */
-const grants = scopedCoverage.map((entry) => ({
-  action: entry.action,
-  scope: { kind: 'district' as const, customerId },
-}));
-
 const deviceSync = {
   customerId,
   generation: 1,
@@ -238,7 +232,7 @@ async function world(page: Page, theme: Theme): Promise<void> {
             displayName: 'Lee Tran',
             permissionVersion: 1,
             permissions: [],
-            grants,
+            grants: [],
             assetCoverage: scopedCoverage,
             preferences: { theme, navigationCollapsed: false },
           },
