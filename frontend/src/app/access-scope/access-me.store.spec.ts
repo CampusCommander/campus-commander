@@ -109,12 +109,28 @@ describe('the me read', () => {
   it('sends no read without scoped coverage of a caption action', () => {
     const { store, request } = setup({
       session: person({
-        assetCoverage: [{ action: 'jobs:read', coverage: 'scoped' }],
+        assetCoverage: [{ action: 'devices:export', coverage: 'scoped' }],
       }),
     });
     store.ensure();
     expect(request).not.toHaveBeenCalled();
   });
+
+  it.each(['jobs:read', 'jobs:manage'] as const)(
+    'reads names for a person with only scoped %s coverage',
+    async (action) => {
+      const { store, request } = setup({
+        session: person({
+          assetCoverage: [{ action, coverage: 'scoped' }],
+        }),
+      });
+      store.ensure();
+      expect(request).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() =>
+        expect(store.names()).toEqual(['Smith Elementary']),
+      );
+    },
+  );
 
   it('sends no read outside phase 3', () => {
     const { store, request } = setup({ phase: 1 });

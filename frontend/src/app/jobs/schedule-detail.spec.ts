@@ -54,7 +54,7 @@ const schedule = (overrides: Partial<JobSchedule> = {}): JobSchedule => ({
     entityType: 'device',
     targetCount: 42,
   },
-  canManage: false,
+  canManage: true,
   lastRun: {
     number: 2,
     status: 'completed-with-errors',
@@ -287,8 +287,11 @@ describe('ScheduleDetailPage', () => {
     expect(store.leave).not.toHaveBeenCalled();
   });
 
-  it('shows the manage note and no controls to another viewer', () => {
-    const { element } = setup({ viewer: session(priya.id) });
+  it('shows the manage note and no controls when canManage is false', () => {
+    const { element } = setup({
+      schedule: schedule({ canManage: false }),
+      viewer: session(dana.id),
+    });
     const host = element();
     expect(host.textContent).toContain(
       'Only the creator, a platform administrator, or a person with Manage jobs can change this schedule.',
@@ -298,20 +301,40 @@ describe('ScheduleDetailPage', () => {
     expect(button(host, 'Delete schedule')).toBeNull();
   });
 
-  it('shows the controls to a platform administrator and a Manage jobs holder', () => {
+  it('shows every control from canManage true without a grant and hides them from grants when false', () => {
+    TestBed.resetTestingModule();
+    const allowed = setup({
+      viewer: session(priya.id, []),
+      schedule: schedule({ canManage: true }),
+    });
+    for (const name of ['Pause schedule', 'Edit schedule', 'Delete schedule']) {
+      expect(button(allowed.element(), name)).not.toBeNull();
+    }
+    expect(allowed.element().textContent).not.toContain(
+      'Only the creator, a platform administrator, or a person with Manage jobs can change this schedule.',
+    );
+    TestBed.resetTestingModule();
+
     for (const grants of [
       [{ action: 'platform-users:manage', scope: { kind: 'platform' } }],
       [{ action: 'jobs:manage', scope: { kind: 'district' } }],
     ]) {
-      TestBed.resetTestingModule();
-      const { element } = setup({ viewer: session(priya.id, grants) });
-      const host = element();
-      expect(button(host, 'Pause schedule')).not.toBeNull();
-      expect(button(host, 'Edit schedule')).not.toBeNull();
-      expect(button(host, 'Delete schedule')).not.toBeNull();
-      expect(host.textContent).not.toContain(
+      const denied = setup({
+        viewer: session(priya.id, grants),
+        schedule: schedule({ canManage: false }),
+      });
+      for (const name of [
+        'Pause schedule',
+        'Resume schedule',
+        'Edit schedule',
+        'Delete schedule',
+      ]) {
+        expect(button(denied.element(), name)).toBeNull();
+      }
+      expect(denied.element().textContent).toContain(
         'Only the creator, a platform administrator, or a person with Manage jobs can change this schedule.',
       );
+      TestBed.resetTestingModule();
     }
   });
 
@@ -326,9 +349,7 @@ describe('ScheduleDetailPage', () => {
           targetCount: null,
         },
       }),
-      viewer: session(priya.id, [
-        { action: 'platform-users:manage', scope: { kind: 'platform' } },
-      ]),
+      viewer: session(priya.id, []),
       targets: [],
       targetsMatching: 0,
       targetsHasNext: false,
@@ -348,7 +369,6 @@ describe('ScheduleDetailPage', () => {
         enabled: false,
         nextRunAt: null,
         endDate: '2026-11-30',
-        canManage: false,
         lastRun: null,
       }),
     });
@@ -862,6 +882,228 @@ describe('ScheduleDetailPage', () => {
     settle(fixture);
     expect(navigate).not.toHaveBeenCalled();
     expect(element().querySelector('[role="alertdialog"]')).not.toBeNull();
+  });
+
+  it('keeps the controls and focus on the toggle when a 403 read still answers canManage true', async () => {
+    const { fixture, store, element } = setup();
+    store.toggle.mockImplementationOnce(async () => {
+      store.schedule.set(schedule({ canManage: true }));
+      return {
+        status: 'error',
+        message: 'You can no longer change this schedule.',
+      };
+    });
+    const toggle =
+      element().querySelector<HTMLButtonElement>('#schedule-toggle')!;
+    toggle.focus();
+    toggle.click();
+    await fixture.whenStable();
+    settle(fixture);
+    await fixture.whenStable();
+    settle(fixture);
+    expect(
+      element().querySelector('#schedule-action-error')?.textContent?.trim(),
+    ).toBe('You can no longer change this schedule.');
+    expect(element().querySelector('#schedule-toggle')).not.toBeNull();
+    expect(document.activeElement).toBe(
+      element().querySelector('#schedule-toggle'),
+    );
+  });
+
+  it('removes the controls and focuses the error line when a 403 toggle read answers canManage false', async () => {
+    const { fixture, store, element } = setup();
+    store.toggle.mockImplementationOnce(async () => {
+      store.schedule.set(schedule({ canManage: false }));
+      return {
+        status: 'error',
+        message: 'You can no longer change this schedule.',
+      };
+    });
+    const toggle =
+      element().querySelector<HTMLButtonElement>('#schedule-toggle')!;
+    toggle.focus();
+    toggle.click();
+    await fixture.whenStable();
+    settle(fixture);
+    await fixture.whenStable();
+    settle(fixture);
+    expect(element().querySelector('#schedule-toggle')).toBeNull();
+    expect(element().querySelector('#schedule-edit')).toBeNull();
+    expect(element().querySelector('#schedule-delete')).toBeNull();
+    const error = element().querySelector('#schedule-action-error');
+    expect(error?.textContent?.trim()).toBe(
+      'You can no longer change this schedule.',
+    );
+    expect(document.activeElement).toBe(error);
+  });
+
+  it('closes the edit sheet with the sentence when a 403 change read answers canManage false', async () => {
+    const { fixture, store, element } = setup();
+    button(element(), 'Edit schedule')?.click();
+    settle(fixture);
+    store.change.mockImplementationOnce(async () => {
+      store.schedule.set(schedule({ canManage: false }));
+      return {
+        status: 'error',
+        message: 'You can no longer change this schedule.',
+      };
+    });
+    button(element(), 'Save schedule')?.click();
+    await fixture.whenStable();
+    settle(fixture);
+    await fixture.whenStable();
+    settle(fixture);
+    expect(element().querySelector('.bulk-sheet')).toBeNull();
+    expect(
+      element().querySelector('#schedule-action-error')?.textContent?.trim(),
+    ).toBe('You can no longer change this schedule.');
+    expect(document.activeElement).toBe(
+      element().querySelector('#schedule-back'),
+    );
+    expect(element().querySelector('#schedule-edit')).toBeNull();
+  });
+
+  it('keeps the edit sheet and the sentence when a 403 change read answers canManage true', async () => {
+    const { fixture, store, element } = setup();
+    button(element(), 'Edit schedule')?.click();
+    settle(fixture);
+    store.change.mockImplementationOnce(async () => {
+      store.schedule.set(schedule({ canManage: true }));
+      return {
+        status: 'error',
+        message: 'You can no longer change this schedule.',
+      };
+    });
+    button(element(), 'Save schedule')?.click();
+    await fixture.whenStable();
+    settle(fixture);
+    await fixture.whenStable();
+    settle(fixture);
+    const sheet = element().querySelector('.bulk-sheet');
+    expect(sheet).not.toBeNull();
+    expect(sheet?.querySelector('.edit-error')?.textContent?.trim()).toBe(
+      'You can no longer change this schedule.',
+    );
+    expect(element().querySelector('#schedule-edit')).not.toBeNull();
+  });
+
+  it('closes the delete dialog with the sentence when a 403 delete read answers canManage false', async () => {
+    const { fixture, store, element } = setup();
+    button(element(), 'Delete schedule')?.click();
+    settle(fixture);
+    store.remove.mockImplementationOnce(async () => {
+      store.schedule.set(schedule({ canManage: false }));
+      return {
+        status: 'error',
+        message: 'You can no longer change this schedule.',
+      };
+    });
+    const dialog = element().querySelector<HTMLElement>(
+      '[role="alertdialog"]',
+    )!;
+    button(dialog, 'Delete schedule')?.click();
+    await fixture.whenStable();
+    settle(fixture);
+    await fixture.whenStable();
+    settle(fixture);
+    expect(element().querySelector('[role="alertdialog"]')).toBeNull();
+    expect(
+      element().querySelector('#schedule-action-error')?.textContent?.trim(),
+    ).toBe('You can no longer change this schedule.');
+    expect(document.activeElement).toBe(
+      element().querySelector('#schedule-back'),
+    );
+    expect(element().querySelector('#schedule-delete')).toBeNull();
+  });
+
+  it('keeps the delete dialog and the sentence when a 403 delete read answers canManage true', async () => {
+    const { fixture, store, element } = setup();
+    button(element(), 'Delete schedule')?.click();
+    settle(fixture);
+    store.remove.mockImplementationOnce(async () => {
+      store.schedule.set(schedule({ canManage: true }));
+      return {
+        status: 'error',
+        message: 'You can no longer change this schedule.',
+      };
+    });
+    const dialog = element().querySelector<HTMLElement>(
+      '[role="alertdialog"]',
+    )!;
+    button(dialog, 'Delete schedule')?.click();
+    await fixture.whenStable();
+    settle(fixture);
+    await fixture.whenStable();
+    settle(fixture);
+    const stillOpen = element().querySelector('[role="alertdialog"]');
+    expect(stillOpen).not.toBeNull();
+    expect(stillOpen?.textContent).toContain(
+      'You can no longer change this schedule.',
+    );
+    expect(element().querySelector('#schedule-delete')).not.toBeNull();
+  });
+
+  it('replaces the page with Schedule not found and focuses Back when a 404 write reread is missing', async () => {
+    const { fixture, store, element } = setup();
+    button(element(), 'Edit schedule')?.click();
+    settle(fixture);
+    store.change.mockImplementationOnce(async () => {
+      store.schedule.set(null);
+      store.missing.set(true);
+      return {
+        status: 'error',
+        message: 'This schedule no longer exists.',
+      };
+    });
+    button(element(), 'Save schedule')?.click();
+    await fixture.whenStable();
+    settle(fixture);
+    await fixture.whenStable();
+    settle(fixture);
+    expect(element().querySelector('.bulk-sheet')).toBeNull();
+    expect(
+      element().querySelector('#schedule-missing-title')?.textContent?.trim(),
+    ).toBe('Schedule not found');
+    expect(element().textContent).not.toContain('Reboot devices · 42 devices');
+    expect(element().textContent).not.toContain('FX2A7KQ1');
+    expect(element().querySelector('.toolbar')).toBeNull();
+    expect(document.activeElement).toBe(
+      element().querySelector('#schedule-missing-back'),
+    );
+  });
+
+  it('closes the edit sheet and delete dialog and clears old data when the schedule becomes missing', async () => {
+    const edit = setup();
+    button(edit.element(), 'Edit schedule')?.click();
+    settle(edit.fixture);
+    edit.store.schedule.set(null);
+    edit.store.missing.set(true);
+    settle(edit.fixture);
+    await edit.fixture.whenStable();
+    settle(edit.fixture);
+    expect(edit.element().querySelector('.bulk-sheet')).toBeNull();
+    expect(edit.element().querySelector('#schedule-action-error')).toBeNull();
+    expect(
+      edit.element().querySelector('#schedule-missing-title'),
+    ).not.toBeNull();
+    expect(document.activeElement).toBe(
+      edit.element().querySelector('#schedule-missing-back'),
+    );
+    TestBed.resetTestingModule();
+
+    const remove = setup();
+    button(remove.element(), 'Delete schedule')?.click();
+    settle(remove.fixture);
+    remove.store.schedule.set(null);
+    remove.store.missing.set(true);
+    settle(remove.fixture);
+    await remove.fixture.whenStable();
+    settle(remove.fixture);
+    expect(remove.element().querySelector('[role="alertdialog"]')).toBeNull();
+    expect(remove.element().querySelector('#schedule-action-error')).toBeNull();
+    expect(document.activeElement).toBe(
+      remove.element().querySelector('#schedule-missing-back'),
+    );
   });
 
   it('recomputes next runs from a newer observation and opens editors with the current time', () => {

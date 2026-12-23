@@ -392,7 +392,6 @@
               <col class="col-current" />
               <col class="col-new" />
               <col class="col-outcome" />
-              <col class="col-actions" />
             </colgroup>
             <thead>
               <tr>
@@ -401,15 +400,12 @@
                 <th scope="col">Current value</th>
                 <th scope="col">New value</th>
                 <th scope="col">Outcome</th>
-                <th scope="col">
-                  <span class="visually-hidden">Actions</span>
-                </th>
               </tr>
             </thead>
             <tbody>
               @if (store.reading() && store.attributeRows().length === 0) {
               <tr class="message-row">
-                <td colspan="6">
+                <td colspan="5">
                   <div class="grid-message" role="status">
                     <p>Loading results…</p>
                   </div>
@@ -417,7 +413,7 @@
               </tr>
               } @else if (store.attributeRows().length === 0) {
               <tr class="message-row">
-                <td colspan="6">
+                <td colspan="5">
                   <div class="grid-message" role="status">
                     <p>{{ valueEmpty() }}</p>
                   </div>
@@ -467,19 +463,10 @@
                     {{ row.label }}
                   </span>
                   @if (row.failureText) {
-                  <span class="outcome-reason">{{ row.failureText }}</span>
-                  }
-                </td>
-                <td class="row-actions">
-                  @if (row.row.outcome === 'unknown' && canReconcile() &&
-                  !row.reconciling) {
-                  <button
-                    mat-button
-                    type="button"
-                    (click)="reconcileValue(row.row)"
+                  <span
+                    [class]="row.skipped ? 'outcome-note' : 'outcome-reason'"
+                    >{{ row.failureText }}</span
                   >
-                    Reconcile
-                  </button>
                   }
                 </td>
               </tr>
@@ -607,7 +594,14 @@
                   }}</span
                 >
                 @if (rowFailureText(job, operation); as failureText) {
-                <span class="outcome-reason">{{ failureText }}</span>
+                <span
+                  [class]="
+                    operation.outcome === 'skipped'
+                      ? 'outcome-note'
+                      : 'outcome-reason'
+                  "
+                  >{{ failureText }}</span
+                >
                 } @for (note of outcomeNotes(operation); track note) {
                 <span class="outcome-note">{{ note }}</span>
                 } }

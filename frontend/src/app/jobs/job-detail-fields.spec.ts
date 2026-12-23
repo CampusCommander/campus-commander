@@ -9,7 +9,6 @@ import { formatTimestamp } from './job-fields';
 import {
   attentionCount,
   beforeText,
-  canCancel,
   canReconcile,
   cancelActivitySentence,
   cancelBanner,
@@ -121,6 +120,25 @@ const operation = (overrides: Partial<JobOperation> = {}): JobOperation => ({
   updatedAt: '2026-10-19T10:36:00.000Z',
   ...overrides,
 });
+
+const assetAuth = (
+  coverage: readonly string[] = [],
+  options: { grants?: readonly string[]; phase?: number } = {},
+) =>
+  ({
+    metadata: () => ({ phase: options.phase ?? 3 }),
+    session: () => ({
+      identity: {
+        id: person.id,
+        grants: (options.grants ?? []).map((action) => ({
+          action,
+          scope: { kind: 'district', customerId: 'C0123456' },
+        })),
+        assetCoverage: coverage.map((action) => ({ action, coverage: 'all' })),
+      },
+    }),
+    can: () => false,
+  }) as unknown as Parameters<typeof canReconcile>[0];
 
 const sampleJob = () =>
   job({
@@ -1299,6 +1317,63 @@ describe('job detail fields', () => {
     ).toBe('The device status does not match.');
   });
 
+  it('shows the drafted permission sentence for each skipped job action', () => {
+    const skipped = operation({
+      outcome: 'skipped',
+      outcomeReason: 'permission-changed',
+    });
+    for (const action of [
+      'update-device-annotations',
+      'refresh-inventory',
+      'reboot-devices',
+      'wipe-user-data',
+      'powerwash-devices',
+      'disable-devices',
+      'reenable-devices',
+      'deprovision-devices',
+      'export-devices',
+      'validate-device-import',
+      'create-category',
+      'edit-category',
+      'delete-category',
+      'set-attributes',
+      'apply-device-import',
+      'report-changes',
+    ] as const)
+      expect(rowFailureText({ action }, skipped)).toBe(
+        'The permission for this device changed before the request was sent.',
+      );
+    // Another reason or no reason shows no text.
+    expect(
+      rowFailureText(
+        job(),
+        operation({
+          outcome: 'skipped',
+          outcomeReason: 'permission-denied',
+          googleReason: 'Forbidden',
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      rowFailureText(
+        job(),
+        operation({ outcome: 'skipped', outcomeReason: null }),
+      ),
+    ).toBeNull();
+    // A failed row keeps its existing sentence.
+    expect(
+      rowFailureText(
+        job(),
+        operation({
+          outcome: 'failed',
+          outcomeReason: 'value-differs',
+          googleStatus: 200,
+          googleReason: 'Google text',
+        }),
+      ),
+    ).toBe('C0A1-7F84 does not hold the requested value.');
+  });
+
   it('labels a command row and hides its baseline', () => {
     const reboot = operation({
       field: null,
@@ -1542,19 +1617,7 @@ describe('job detail fields', () => {
     expect(operationNumber('XPD-006-1')).toBeNull();
   });
 
-  it('requires jobs:read and the permission of the job kind for Reconcile', () => {
-    const auth = (actions: string[]) =>
-      ({
-        metadata: () => ({ phase: 3 }),
-        session: () => ({
-          identity: {
-            grants: actions.map((action) => ({
-              action,
-              scope: { kind: 'district', customerId: 'C0123456' },
-            })),
-          },
-        }),
-      }) as unknown as Parameters<typeof canReconcile>[0];
+  it('requires coverage of a job action and the action of the job kind for Reconcile', () => {
     const update = {
       action: 'update-device-annotations' as const,
       statusAction: null,
@@ -1565,40 +1628,61 @@ describe('job detail fields', () => {
     };
 
     // An update operation keeps the step 4 rule (2026-10-16 design, OQ6).
-    expect(canReconcile(auth(['jobs:read', 'devices:write']), update)).toBe(
-      true,
-    );
-    expect(canReconcile(auth(['jobs:read', 'devices:status']), update)).toBe(
-      false,
-    );
+    expect(
+      canReconcile(assetAuth(['jobs:read', 'devices:write']), update),
+    ).toBe(true);
+    expect(
+      canReconcile(assetAuth(['jobs:manage', 'devices:write']), update),
+    ).toBe(true);
+    expect(
+      canReconcile(
+        assetAuth([], { grants: ['jobs:read', 'devices:write'] }),
+        update,
+      ),
+    ).toBe(false);
+    expect(
+      canReconcile(assetAuth(['jobs:read', 'devices:status']), update),
+    ).toBe(false);
     // A status operation follows section 6 of the 2026-10-21 design.
-    expect(canReconcile(auth(['jobs:read', 'devices:status']), status)).toBe(
-      true,
-    );
-    expect(canReconcile(auth(['jobs:read', 'devices:write']), status)).toBe(
-      false,
-    );
-    // Both kinds need jobs:read.
-    expect(canReconcile(auth(['jobs:read']), update)).toBe(false);
-    expect(canReconcile(auth(['devices:write']), update)).toBe(false);
-    expect(canReconcile(auth(['devices:status']), status)).toBe(false);
+    expect(
+      canReconcile(assetAuth(['jobs:read', 'devices:status']), status),
+    ).toBe(true);
+    expect(
+      canReconcile(assetAuth(['jobs:manage', 'devices:status']), status),
+    ).toBe(true);
+    expect(
+      canReconcile(assetAuth(['jobs:read', 'devices:write']), status),
+    ).toBe(false);
+    // Both kinds need coverage of a job read action.
+    expect(canReconcile(assetAuth(['jobs:read']), update)).toBe(false);
+    expect(canReconcile(assetAuth(['devices:write']), update)).toBe(false);
+    expect(canReconcile(assetAuth(['devices:status']), status)).toBe(false);
+    expect(
+      canReconcile(
+        assetAuth(['jobs:read', 'devices:write'], { phase: 2 }),
+        update,
+      ),
+    ).toBe(false);
 
-    // A Deprovision operation names its own permission (record ruling 1).
+    // A Deprovision operation names its own action (record ruling 1).
     const deprovision = {
       action: 'deprovision-devices' as const,
       statusAction: 'deprovision' as const,
     };
     expect(
-      canReconcile(auth(['jobs:read', 'devices:deprovision']), deprovision),
+      canReconcile(
+        assetAuth(['jobs:read', 'devices:deprovision']),
+        deprovision,
+      ),
     ).toBe(true);
     expect(
-      canReconcile(auth(['jobs:read', 'devices:status']), deprovision),
+      canReconcile(assetAuth(['jobs:read', 'devices:status']), deprovision),
     ).toBe(false);
     expect(
-      canReconcile(auth(['jobs:read', 'devices:deprovision']), status),
+      canReconcile(assetAuth(['jobs:read', 'devices:deprovision']), status),
     ).toBe(false);
 
-    // No command job offers Reconcile, even with every write grant (D13).
+    // No command job offers Reconcile, even with every write coverage (D13).
     for (const action of [
       'reboot-devices',
       'wipe-user-data',
@@ -1606,8 +1690,8 @@ describe('job detail fields', () => {
     ] as const)
       expect(
         canReconcile(
-          auth([
-            'jobs:read',
+          assetAuth([
+            'jobs:manage',
             'devices:write',
             'devices:status',
             'devices:wipe',
@@ -1617,33 +1701,28 @@ describe('job detail fields', () => {
       ).toBe(false);
   });
 
-  it('requires users:write for Reconcile of a Set attributes row', () => {
-    const auth = (actions: string[]) =>
-      ({
-        metadata: () => ({ phase: 3 }),
-        session: () => ({
-          identity: {
-            grants: actions.map((action) => ({
-              action,
-              scope: { kind: 'district', customerId: 'C0123456' },
-            })),
-          },
-        }),
-      }) as unknown as Parameters<typeof canReconcile>[0];
+  it('offers no Reconcile for a Set attributes row or a category job', () => {
     const value = { action: 'set-attributes' as const, statusAction: null };
-    expect(canReconcile(auth(['jobs:read', 'users:write']), value)).toBe(true);
-    expect(canReconcile(auth(['jobs:manage', 'users:write']), value)).toBe(
-      true,
-    );
-    expect(canReconcile(auth(['jobs:read', 'devices:write']), value)).toBe(
+    expect(canReconcile(assetAuth(['jobs:read', 'users:write']), value)).toBe(
       false,
     );
-    expect(canReconcile(auth(['jobs:read', 'users:read']), value)).toBe(false);
-    expect(canReconcile(auth(['users:write']), value)).toBe(false);
+    expect(canReconcile(assetAuth(['jobs:manage', 'users:write']), value)).toBe(
+      false,
+    );
+    expect(
+      canReconcile(
+        assetAuth([], { grants: ['jobs:read', 'users:write'] }),
+        value,
+      ),
+    ).toBe(false);
     // A category job writes a schema, so it offers no row Reconcile.
-    for (const action of ['create-category', 'delete-category'] as const)
+    for (const action of [
+      'create-category',
+      'edit-category',
+      'delete-category',
+    ] as const)
       expect(
-        canReconcile(auth(['jobs:read', 'users:write']), {
+        canReconcile(assetAuth(['jobs:read', 'devices:write', 'users:write']), {
           action,
           statusAction: null,
         }),
@@ -1816,27 +1895,10 @@ describe('job detail fields', () => {
 });
 
 describe('cancel', () => {
-  const auth = (
-    actions: string[],
-    requesterId = person.id,
-    phase = 3,
-  ): Parameters<typeof canCancel>[0] =>
-    ({
-      metadata: () => ({ phase }),
-      session: () => ({
-        identity: {
-          id: requesterId,
-          grants: actions.map((action) => ({
-            action,
-            scope: { kind: 'district', customerId: 'C0123456' },
-          })),
-        },
-      }),
-    }) as unknown as Parameters<typeof canCancel>[0];
-
   const running = (overrides: Partial<JobDetail> = {}) =>
     job({
       status: 'running',
+      canCancel: true,
       progress: progress({
         total: 48,
         succeeded: 36,
@@ -1848,53 +1910,36 @@ describe('cancel', () => {
       ...overrides,
     });
 
-  it('lets the requester or a jobs:manage holder cancel', () => {
-    expect(canCancel(auth(['jobs:read']), running())).toBe(true);
-    expect(
-      canCancel(
-        auth(['jobs:manage'], 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'),
-        running(),
-      ),
-    ).toBe(true);
-    expect(
-      canCancel(
-        auth(['jobs:read'], 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'),
-        running(),
-      ),
-    ).toBe(false);
-    expect(canCancel(auth(['jobs:read'], person.id, 2), running())).toBe(false);
+  it('reads canCancel from the server answer and no requester or grant', () => {
+    expect(cancelState(running())).toBe('request');
+    expect(cancelState(running({ canCancel: false }))).toBe('none');
+    // The answer is the only permission test; no grant or requester id takes part.
+    expect(cancelState({ ...running(), requestedBy: person })).toBe('request');
+    expect(cancelState(running({ canCancel: false }))).toBe('none');
   });
 
   it('shows the control only while work remains that can stop', () => {
-    expect(cancelState(auth(['jobs:read']), running())).toBe('request');
-    expect(
-      cancelState(auth(['jobs:read']), running({ status: 'queued' })),
-    ).toBe('request');
-    expect(
-      cancelState(auth(['jobs:read']), running({ status: 'awaiting-devices' })),
-    ).toBe('none');
+    expect(cancelState(running())).toBe('request');
+    expect(cancelState(running({ status: 'queued' }))).toBe('request');
+    expect(cancelState(running({ status: 'awaiting-devices' }))).toBe('none');
     expect(
       cancelState(
-        auth(['jobs:read']),
         running({
           status: 'completed',
           progress: progress({ pending: 0 }),
         }),
       ),
     ).toBe('none');
-    expect(
-      cancelState(
-        auth(['jobs:read']),
-        running({ progress: progress({ pending: 0 }) }),
-      ),
-    ).toBe('none');
+    expect(cancelState(running({ progress: progress({ pending: 0 }) }))).toBe(
+      'none',
+    );
     // A refresh has no operations and no waiting status (O1 ruling).
     expect(
       cancelState(
-        auth(['jobs:read']),
         job({
           action: 'refresh-inventory',
           status: 'running',
+          canCancel: true,
           scope: { kind: 'all-devices', deviceCount: null },
           progress: progress({
             total: null,
@@ -1908,11 +1953,41 @@ describe('cancel', () => {
     ).toBe('request');
   });
 
+  it('hides every state when canCancel is false', () => {
+    const request = {
+      at: '2026-10-26T14:42:00.000Z',
+      by: person,
+    };
+    const states: Partial<JobDetail>[] = [
+      {},
+      { status: 'queued' },
+      { status: 'awaiting-devices' },
+      { status: 'completed', progress: progress({ pending: 0 }) },
+      { progress: progress({ pending: 0 }) },
+      { cancelRequest: request },
+      { status: 'cancelled', cancelRequest: request },
+      {
+        action: 'refresh-inventory',
+        scope: { kind: 'all-devices', deviceCount: null },
+        progress: progress({ total: null, pending: null }),
+      },
+      {
+        action: 'export-devices',
+        phase: { name: 'create-sheet', done: 0, total: null },
+      },
+      {
+        action: 'export-devices',
+        phase: { name: 'write-rows', done: 12, total: 48 },
+      },
+    ];
+    for (const state of states)
+      expect(cancelState(running({ ...state, canCancel: false }))).toBe('none');
+  });
+
   it('offers no cancel once a Sheet export writes its Sheet', () => {
     // The Sheet write holds the row lock, and a partial Sheet stays in My Drive (section 6).
     expect(
       cancelState(
-        auth(['jobs:read']),
         running({
           action: 'export-devices',
           phase: { name: 'create-sheet', done: 0, total: null },
@@ -1922,7 +1997,6 @@ describe('cancel', () => {
     // The row write still stops, so the control stays before the Sheet write starts.
     expect(
       cancelState(
-        auth(['jobs:read']),
         running({
           action: 'export-devices',
           phase: { name: 'write-rows', done: 12, total: 48 },
@@ -1936,21 +2010,13 @@ describe('cancel', () => {
       at: '2026-10-26T14:42:00.000Z',
       by: person,
     };
+    expect(cancelState(running({ cancelRequest: request }))).toBe('requested');
     expect(
-      cancelState(auth(['jobs:read']), running({ cancelRequest: request })),
-    ).toBe('requested');
-    expect(
-      cancelState(
-        auth(['jobs:read']),
-        running({ status: 'cancelled', cancelRequest: request }),
-      ),
+      cancelState(running({ status: 'cancelled', cancelRequest: request })),
     ).toBe('none');
     // A person without the right sees no control at all.
     expect(
-      cancelState(
-        auth(['jobs:read'], 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'),
-        running({ cancelRequest: request }),
-      ),
+      cancelState(running({ cancelRequest: request, canCancel: false })),
     ).toBe('none');
   });
 
@@ -2700,14 +2766,20 @@ describe('cancel', () => {
     );
   });
 
-  it('accepts jobs:manage as the read check of Reconcile', () => {
-    const manage = auth(['jobs:manage', 'devices:write']);
+  it('accepts coverage of jobs:manage as the read check of Reconcile', () => {
+    const manage = assetAuth(['jobs:manage', 'devices:write']);
     expect(
       canReconcile(manage, {
         action: 'update-device-annotations',
         statusAction: null,
       }),
     ).toBe(true);
+    expect(
+      canReconcile(
+        assetAuth([], { grants: ['jobs:manage', 'devices:write'] }),
+        { action: 'update-device-annotations', statusAction: null },
+      ),
+    ).toBe(false);
   });
 });
 
@@ -2957,19 +3029,7 @@ describe('the import job and the quota wait limit', () => {
     ).toBe('0 matching operations');
   });
 
-  it('checks the grant of each import row type for Reconcile', () => {
-    const reader = (actions: string[]) =>
-      ({
-        metadata: () => ({ phase: 3 }),
-        session: () => ({
-          identity: {
-            grants: actions.map((action) => ({
-              action,
-              scope: { kind: 'district', customerId: 'C0123456' },
-            })),
-          },
-        }),
-      }) as unknown as Parameters<typeof canReconcile>[0];
+  it('checks the coverage of each import row type for Reconcile', () => {
     const current = {
       action: 'apply-device-import' as const,
       statusAction: null,
@@ -2980,49 +3040,68 @@ describe('the import job and the quota wait limit', () => {
     const deprovisionRow = { operation: 'deprovision' as const };
 
     expect(
-      canReconcile(reader(['jobs:read', 'devices:write']), current, fieldRow),
+      canReconcile(
+        assetAuth(['jobs:read', 'devices:write']),
+        current,
+        fieldRow,
+      ),
     ).toBe(true);
     expect(
-      canReconcile(reader(['jobs:read', 'devices:status']), current, fieldRow),
+      canReconcile(
+        assetAuth(['jobs:read', 'devices:status']),
+        current,
+        fieldRow,
+      ),
     ).toBe(false);
     expect(
       canReconcile(
-        reader(['jobs:read', 'devices:status']),
+        assetAuth(['jobs:read', 'devices:status']),
         current,
         disableRow,
       ),
     ).toBe(true);
     expect(
       canReconcile(
-        reader(['jobs:read', 'devices:status']),
+        assetAuth(['jobs:read', 'devices:status']),
         current,
         reenableRow,
       ),
     ).toBe(true);
     expect(
-      canReconcile(reader(['jobs:read', 'devices:write']), current, disableRow),
+      canReconcile(
+        assetAuth(['jobs:read', 'devices:write']),
+        current,
+        disableRow,
+      ),
     ).toBe(false);
     expect(
       canReconcile(
-        reader(['jobs:read', 'devices:deprovision']),
+        assetAuth(['jobs:read', 'devices:deprovision']),
         current,
         deprovisionRow,
       ),
     ).toBe(true);
     expect(
       canReconcile(
-        reader(['jobs:read', 'devices:status']),
+        assetAuth(['jobs:read', 'devices:status']),
         current,
         deprovisionRow,
       ),
     ).toBe(false);
-    // Both row types need jobs:read.
-    expect(canReconcile(reader(['devices:write']), current, fieldRow)).toBe(
+    // Both row types need coverage of a job action; a grant alone is not enough.
+    expect(canReconcile(assetAuth(['devices:write']), current, fieldRow)).toBe(
       false,
     );
-    expect(canReconcile(reader(['devices:status']), current, disableRow)).toBe(
-      false,
-    );
+    expect(
+      canReconcile(assetAuth(['devices:status']), current, disableRow),
+    ).toBe(false);
+    expect(
+      canReconcile(
+        assetAuth([], { grants: ['jobs:read', 'devices:write'] }),
+        current,
+        fieldRow,
+      ),
+    ).toBe(false);
   });
 });
 

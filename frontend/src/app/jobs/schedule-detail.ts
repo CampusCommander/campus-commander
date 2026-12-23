@@ -19,7 +19,6 @@ import type {
   JobScheduleBody,
   JobScheduleStatus,
 } from '@campus/application-contracts';
-import { AuthStore } from '../auth.store';
 import {
   SCHEDULE_STATUS_LABELS,
   canDeleteSchedule,
@@ -64,7 +63,6 @@ const MANAGE_NOTE =
 export class ScheduleDetailPage implements OnChanges, OnDestroy {
   readonly scheduleDisplayId = input.required<string>();
   protected readonly store = inject(ScheduleDetailStore);
-  private readonly auth = inject(AuthStore);
   private readonly router = inject(Router);
   private readonly injector = inject(Injector);
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
@@ -102,11 +100,11 @@ export class ScheduleDetailPage implements OnChanges, OnDestroy {
   });
   protected readonly manageable = computed(() => {
     const schedule = this.store.schedule();
-    return schedule ? canManageSchedule(this.auth, schedule) : false;
+    return schedule ? canManageSchedule(schedule) : false;
   });
   protected readonly deletable = computed(() => {
     const schedule = this.store.schedule();
-    return schedule ? canDeleteSchedule(this.auth, schedule) : false;
+    return schedule ? canDeleteSchedule(schedule) : false;
   });
   protected readonly canToggle = computed(() => {
     const schedule = this.store.schedule();
@@ -171,8 +169,32 @@ export class ScheduleDetailPage implements OnChanges, OnDestroy {
     effect(() => {
       if (!this.store.missing()) return;
       untracked(() => {
+        this.editSession++;
+        this.deleteSession++;
         this.editOpen.set(false);
         this.deleteOpen.set(false);
+        this.actionError.set('');
+        this.editError.set('');
+        this.deleteError.set('');
+        this.focusAfter('#schedule-missing-back', '#schedule-back');
+      });
+    });
+    // A read that removes manage or delete closes the open sheet or dialog with the built refusal.
+    effect(() => {
+      const schedule = this.store.schedule();
+      if (!schedule || this.manageable()) return;
+      const editOpen = this.editOpen();
+      const deleteOpen = this.deleteOpen();
+      if (!editOpen && !deleteOpen) return;
+      untracked(() => {
+        this.editSession++;
+        this.deleteSession++;
+        this.editOpen.set(false);
+        this.deleteOpen.set(false);
+        this.editError.set('');
+        this.deleteError.set('');
+        this.actionError.set('You can no longer change this schedule.');
+        this.focusAfter('#schedule-back', '#schedule-missing-back');
       });
     });
   }
@@ -210,10 +232,15 @@ export class ScheduleDetailPage implements OnChanges, OnDestroy {
     void (async () => {
       const result = await this.store.toggle(pause);
       if (this.destroyed || page !== this.pageGeneration) return;
+      if (this.store.missing()) return;
       if (result.status === 'error' || result.status === 'unconfirmed')
         this.actionError.set(result.message);
       // UI-09: a disabled toggle loses focus to the body; return it without stealing it.
-      this.focusAfter('#schedule-toggle', '#schedule-edit', '#schedule-toggle');
+      this.focusAfter(
+        '#schedule-toggle',
+        '#schedule-action-error',
+        '#schedule-toggle',
+      );
     })();
   }
 
@@ -246,6 +273,7 @@ export class ScheduleDetailPage implements OnChanges, OnDestroy {
         session !== this.editSession
       )
         return;
+      if (this.store.missing()) return;
       if (result.status === 'confirmed') {
         this.editSession++;
         this.editOpen.set(false);
@@ -285,6 +313,7 @@ export class ScheduleDetailPage implements OnChanges, OnDestroy {
         session !== this.deleteSession
       )
         return;
+      if (this.store.missing()) return;
       if (result.status === 'confirmed') {
         this.deleteSession++;
         this.deleteOpen.set(false);

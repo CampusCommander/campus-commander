@@ -73,6 +73,10 @@
       <ng-container [ngTemplateOutlet]="connectFirst" />
       } @else { @if (sync.error()) {
       <p class="error" role="alert">{{ sync.error() }}</p>
+      } @if (editError() && !editOpen()) {
+      <p id="sync-edit-error" class="error" role="alert" tabindex="-1">
+        {{ editError() }}
+      </p>
       }
       <div class="grid-region sync-grid">
         <div class="table-scroll" [attr.aria-busy]="sync.reading()">
@@ -161,7 +165,7 @@
                   }
                 </td>
                 <td class="sync-action">
-                  @if (canEditSync()) {
+                  @if (row.schedule.canManage) {
                   <button
                     [id]="'edit-schedule-' + row.schedule.displayId"
                     mat-button

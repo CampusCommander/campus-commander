@@ -598,7 +598,6 @@ function setup(options: SetupOptions = {}) {
     next: vi.fn(),
     previous: vi.fn(),
     reconcile: vi.fn().mockResolvedValue(undefined),
-    reconcileValue: vi.fn().mockResolvedValue(undefined),
     cancel: vi.fn().mockResolvedValue(true),
   };
   const grants = (
@@ -1749,6 +1748,7 @@ const runningJob = (overrides: Partial<JobDetail> = {}): JobDetail =>
       cancelled: 0,
       pending: 12,
     },
+    canCancel: true,
     finishedAt: null,
     ...overrides,
   });
@@ -1766,39 +1766,26 @@ it('offers Cancel pending work to the requester while work remains', () => {
   expect(cancel?.disabled).toBe(false);
 });
 
-it('hides Cancel pending work without the right or without work to stop', () => {
-  const { element, fixture, session, store } = setup({ job: runningJob() });
+it('offers Cancel pending work from canCancel true without a grant', () => {
+  const { element } = setup({ job: runningJob(), grants: [] });
+  const cancel = cancelButton(element);
+  expect(cancel).not.toBeNull();
+  expect(cancel?.textContent?.trim()).toBe('Cancel pending work');
+  expect(cancel?.disabled).toBe(false);
+});
+
+it('hides Cancel pending work when canCancel is false even with a jobs:manage grant', () => {
+  const { element } = setup({
+    job: runningJob({ canCancel: false }),
+    grants: ['jobs:read', 'jobs:manage', 'devices:read', 'devices:write'],
+  });
+  expect(cancelButton(element)).toBeNull();
+});
+
+it('hides Cancel pending work without work to stop even when canCancel is true', () => {
+  const { element, fixture, store } = setup({ job: runningJob() });
   expect(cancelButton(element)).not.toBeNull();
 
-  // Another person holds jobs:read but did not request the job.
-  session.set({
-    identity: {
-      id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
-      grants: [
-        {
-          action: 'jobs:read',
-          scope: { kind: 'district', customerId: 'C0123456' },
-        },
-      ],
-      assetCoverage: [{ action: 'jobs:read', coverage: 'all' as const }],
-    },
-  });
-  fixture.detectChanges();
-  expect(cancelButton(element)).toBeNull();
-
-  // The requester sees no control once the job awaits devices or has no pending work.
-  session.set({
-    identity: {
-      id: person.id,
-      grants: [
-        {
-          action: 'jobs:read',
-          scope: { kind: 'district', customerId: 'C0123456' },
-        },
-      ],
-      assetCoverage: [{ action: 'jobs:read', coverage: 'all' as const }],
-    },
-  });
   store.job.set(runningJob({ status: 'awaiting-devices' }));
   fixture.detectChanges();
   expect(cancelButton(element)).toBeNull();
@@ -1822,18 +1809,16 @@ it('hides Cancel pending work without the right or without work to stop', () => 
   expect(cancelButton(element)).toBeNull();
 });
 
-it('shows the cancel to a jobs:manage holder who did not request the job', () => {
-  const { element, fixture, session } = setup({ job: runningJob() });
+it('shows the cancel with canCancel true to another person without a grant', () => {
+  const { element, fixture, session } = setup({
+    job: runningJob(),
+    grants: [],
+  });
   session.set({
     identity: {
       id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
-      grants: [
-        {
-          action: 'jobs:manage',
-          scope: { kind: 'district', customerId: 'C0123456' },
-        },
-      ],
-      assetCoverage: [{ action: 'jobs:manage', coverage: 'all' as const }],
+      grants: [],
+      assetCoverage: [],
     },
   });
   fixture.detectChanges();
@@ -2006,6 +1991,180 @@ it('closes a held question with Keep job running and keeps focus', async () => {
 
   release(false);
   await fixture.whenStable();
+});
+
+it('shows a skipped device row with the drafted reason in the neutral style and no text otherwise', () => {
+  const { element } = setup({
+    operations: [
+      operation({
+        operationId: 'UPD-006-1',
+        serialNumber: 'C0A1-7F2D',
+        outcome: 'skipped',
+        outcomeReason: 'permission-changed',
+      }),
+      operation({
+        operationId: 'UPD-006-2',
+        serialNumber: 'C0A1-7F31',
+        outcome: 'skipped',
+        outcomeReason: 'permission-denied',
+      }),
+      operation({
+        operationId: 'UPD-006-3',
+        serialNumber: 'C0A1-7F84',
+        outcome: 'failed',
+        outcomeReason: 'value-differs',
+        googleStatus: 200,
+        googleReason: 'Google text',
+      }),
+    ],
+  });
+  const rows = [
+    ...element.querySelectorAll<HTMLElement>(
+      '.operations-table:not(.value-table) tbody tr',
+    ),
+  ];
+  expect(rows).toHaveLength(3);
+  expect(rows[0].querySelector('.outcome-note')?.textContent?.trim()).toBe(
+    'The permission for this device changed before the request was sent.',
+  );
+  expect(rows[0].querySelector('.outcome-reason')).toBeNull();
+  expect(rows[1].querySelector('.outcome-note')).toBeNull();
+  expect(rows[1].querySelector('.outcome-reason')).toBeNull();
+  expect(rows[1].textContent).not.toContain('permission-denied');
+  expect(rows[2].querySelector('.outcome-reason')?.textContent?.trim()).toBe(
+    'C0A1-7F84 does not hold the requested value.',
+  );
+  expect(rows[2].querySelector('.outcome-note')).toBeNull();
+});
+
+it('closes the question with the 403 sentence, removes the control, and focuses Refresh after a reread with canCancel false', async () => {
+  const { element, fixture, store } = setup({ job: runningJob() });
+  store.cancel.mockImplementation(async () => {
+    store.cancelError.set('You do not have permission to cancel this job.');
+    store.job.set(runningJob({ canCancel: false }));
+    return false;
+  });
+  cancelButton(element)?.click();
+  fixture.detectChanges();
+  await fixture.whenStable();
+  const dialog = element.querySelector('[role="alertdialog"]') as HTMLElement;
+  button(dialog, 'Cancel pending work')?.click();
+  fixture.detectChanges();
+  await Promise.resolve();
+  fixture.detectChanges();
+  await fixture.whenStable();
+  fixture.detectChanges();
+  await fixture.whenStable();
+  expect(element.querySelector('[role="alertdialog"]')).toBeNull();
+  expect(element.textContent).toContain(
+    'You do not have permission to cancel this job.',
+  );
+  expect(cancelButton(element)).toBeNull();
+  expect(document.activeElement).toBe(element.querySelector('#job-refresh'));
+});
+
+it('keeps the control and the sentence when a 403 reread still answers canCancel true', async () => {
+  const { element, fixture, store } = setup({ job: runningJob() });
+  store.cancel.mockImplementation(async () => {
+    store.cancelError.set('You do not have permission to cancel this job.');
+    store.job.set(runningJob({ canCancel: true }));
+    return false;
+  });
+  cancelButton(element)?.click();
+  fixture.detectChanges();
+  await fixture.whenStable();
+  const dialog = element.querySelector('[role="alertdialog"]') as HTMLElement;
+  button(dialog, 'Cancel pending work')?.click();
+  fixture.detectChanges();
+  await Promise.resolve();
+  fixture.detectChanges();
+  await fixture.whenStable();
+  fixture.detectChanges();
+  await fixture.whenStable();
+  expect(element.querySelector('[role="alertdialog"]')).toBeNull();
+  expect(element.textContent).toContain(
+    'You do not have permission to cancel this job.',
+  );
+  expect(cancelButton(element)).not.toBeNull();
+  expect(document.activeElement).toBe(cancelButton(element));
+});
+
+it('closes the open question with the 403 sentence and focuses Refresh when a read answers canCancel false', async () => {
+  const { element, fixture, store } = setup({ job: runningJob() });
+  cancelButton(element)?.click();
+  fixture.detectChanges();
+  await fixture.whenStable();
+  expect(element.querySelector('[role="alertdialog"]')).not.toBeNull();
+  store.job.set(runningJob({ canCancel: false }));
+  fixture.detectChanges();
+  await fixture.whenStable();
+  fixture.detectChanges();
+  await fixture.whenStable();
+  expect(element.querySelector('[role="alertdialog"]')).toBeNull();
+  expect(element.textContent).toContain(
+    'You do not have permission to cancel this job.',
+  );
+  expect(cancelButton(element)).toBeNull();
+  expect(document.activeElement).toBe(element.querySelector('#job-refresh'));
+});
+
+it('replaces the page with Job not found and no old data after a 404 cancel write', async () => {
+  const { element, fixture, store } = setup({ job: runningJob() });
+  store.cancel.mockImplementation(async () => {
+    store.job.set(null);
+    store.missing.set(true);
+    store.cancelError.set('This job no longer exists.');
+    return false;
+  });
+  cancelButton(element)?.click();
+  fixture.detectChanges();
+  await fixture.whenStable();
+  const dialog = element.querySelector('[role="alertdialog"]') as HTMLElement;
+  button(dialog, 'Cancel pending work')?.click();
+  fixture.detectChanges();
+  await Promise.resolve();
+  fixture.detectChanges();
+  await fixture.whenStable();
+  fixture.detectChanges();
+  await fixture.whenStable();
+  expect(element.querySelector('[role="alertdialog"]')).toBeNull();
+  expect(element.querySelector('#job-missing-title')?.textContent?.trim()).toBe(
+    'Job not found',
+  );
+  expect(element.textContent).not.toContain('UPD-001');
+  expect(element.textContent).not.toContain('This job no longer exists.');
+  expect(element.querySelector('.operations-table')).toBeNull();
+  expect(document.activeElement).toBe(
+    element.querySelector('#job-missing-back'),
+  );
+});
+
+it('closes the question on a lost read and does not reopen it when the job returns', async () => {
+  const { element, fixture, store } = setup({ job: runningJob() });
+  cancelButton(element)?.click();
+  fixture.detectChanges();
+  await fixture.whenStable();
+  expect(element.querySelector('[role="alertdialog"]')).not.toBeNull();
+  store.job.set(null);
+  store.missing.set(true);
+  fixture.detectChanges();
+  await fixture.whenStable();
+  fixture.detectChanges();
+  await fixture.whenStable();
+  expect(element.querySelector('[role="alertdialog"]')).toBeNull();
+  expect(element.querySelector('#job-missing-title')).not.toBeNull();
+  expect(document.activeElement).toBe(
+    element.querySelector('#job-missing-back'),
+  );
+
+  store.job.set(runningJob({ canCancel: true }));
+  store.missing.set(false);
+  fixture.detectChanges();
+  await fixture.whenStable();
+  fixture.detectChanges();
+  await fixture.whenStable();
+  expect(element.querySelector('[role="alertdialog"]')).toBeNull();
+  expect(cancelButton(element)).not.toBeNull();
 });
 
 it('focuses Back to jobs when the job disappears after the answer', async () => {
@@ -2270,7 +2429,6 @@ it('shows a value job with its title, its user count, and the results table', ()
     'Current value',
     'New value',
     'Outcome',
-    'Actions',
   ]);
   expect(text(element)).toEqual(expect.stringContaining('All'));
   expect(text(element)).toEqual(expect.stringContaining('18'));
@@ -2283,13 +2441,59 @@ it('shows a value job with its title, its user count, and the results table', ()
   expect(text(element)).toContain('The value must be a whole number.');
   expect(text(element)).toContain('casey@example.org');
   expect(text(element)).toContain('1–3 of 18 changes');
-  // The unknown row keeps the Reconcile action of the device table.
-  expect(button(element, 'Reconcile')).toBeDefined();
+  // Value rows have no Reconcile action; only device operation rows do.
+  expect(button(element, 'Reconcile')).toBeUndefined();
   const failedTab = [...element.querySelectorAll('button')].find((candidate) =>
     candidate.textContent?.includes('Failed'),
   );
   failedTab?.click();
   expect(store.setAttributeView).toHaveBeenCalledWith('failed');
+});
+
+it('shows the skipped user row reason in the neutral style and keeps the failed style', () => {
+  const { element } = setup({
+    job: valueJob(),
+    grants: ['jobs:read', 'users:read'],
+    attributeRows: [
+      attributeRow({
+        operation: 7,
+        outcome: 'skipped',
+        failureText:
+          'The permission to set attributes changed before this user was written.',
+      }),
+      attributeRow({
+        operation: 8,
+        outcome: 'skipped',
+        failureText: null,
+      }),
+      attributeRow({
+        operation: 9,
+        outcome: 'failed',
+        failureText: 'The value must be a whole number.',
+      }),
+    ],
+    attributeTotals: { all: 3, failed: 1 },
+  });
+  const rows = [
+    ...element.querySelectorAll<HTMLElement>('.value-table tbody tr'),
+  ];
+  expect(rows).toHaveLength(3);
+  expect(rows[0].querySelector('.status-chip')?.textContent?.trim()).toBe(
+    'Skipped',
+  );
+  expect(rows[0].querySelector('.status-chip')?.className).toContain(
+    'tone-neutral',
+  );
+  expect(rows[0].querySelector('.outcome-note')?.textContent?.trim()).toBe(
+    'The permission to set attributes changed before this user was written.',
+  );
+  expect(rows[0].querySelector('.outcome-reason')).toBeNull();
+  expect(rows[1].querySelector('.outcome-note')).toBeNull();
+  expect(rows[1].querySelector('.outcome-reason')).toBeNull();
+  expect(rows[2].querySelector('.outcome-reason')?.textContent?.trim()).toBe(
+    'The value must be a whole number.',
+  );
+  expect(rows[2].querySelector('.outcome-note')).toBeNull();
 });
 
 it('shows the Failed view of a value job with its own total', () => {
@@ -2446,7 +2650,6 @@ it('keeps the state 10 user cell without an attribute line for a one-attribute j
     'Current value',
     'New value',
     'Outcome',
-    'Actions',
   ]);
 });
 

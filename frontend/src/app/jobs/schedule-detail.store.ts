@@ -256,7 +256,8 @@ export class ScheduleDetailStore {
       }
       const reason = refusalReason(await response.json().catch(() => null));
       if (!current()) return { status: 'ignored' };
-      if (response.status === 404) void this.reader.request();
+      if (response.status === 403 || response.status === 404)
+        await this.reader.request();
       return {
         status: 'error',
         message: scheduleWriteMessage(response.status, reason, kind),
@@ -401,8 +402,9 @@ export class ScheduleDetailStore {
         this.targetRequestedIndex.set(0);
         this.targetCursors.set([null]);
       }
-      await this.readRuns(schedule, current);
+      const runs = await this.readRuns(schedule, current);
       if (!current()) return [];
+      if (runs === 'lost') return [];
       if (isFullSyncSchedule(schedule.job)) {
         this.targets.set([]);
         this.targetsMatching.set(0);
@@ -410,11 +412,13 @@ export class ScheduleDetailStore {
         this.targetsLoading.set(false);
         this.targetsError.set('');
       } else {
-        await this.readTargets(
+        const targets = await this.readTargets(
           schedule,
           current,
           jobChanged ? 0 : this.targetRequestedIndex(),
         );
+        if (!current()) return [];
+        if (targets === 'lost') return [];
       }
       if (!current()) return [];
       return [
@@ -431,7 +435,7 @@ export class ScheduleDetailStore {
   private async readRuns(
     schedule: JobSchedule,
     current: () => boolean,
-  ): Promise<void> {
+  ): Promise<'loaded' | 'failed' | 'lost'> {
     this.runsLoading.set(true);
     this.runsError.set('');
     try {
@@ -440,23 +444,29 @@ export class ScheduleDetailStore {
           schedule.job.displayId,
         )}/executions?limit=${RUNS_PAGE_SIZE}`,
       );
-      if (!current()) return;
+      if (!current()) return 'failed';
+      if (response.status === 404) {
+        this.missingState();
+        return 'lost';
+      }
       if (!response.ok) {
         this.runsError.set('Runs are unavailable.');
-        return;
+        return 'failed';
       }
       const parsed = jobExecutionsPageSchema.safeParse(
         await response.json().catch(() => null),
       );
-      if (!current()) return;
+      if (!current()) return 'failed';
       if (!parsed.success) {
         this.runsError.set('Runs are unavailable.');
-        return;
+        return 'failed';
       }
       this.runs.set(parsed.data.executions);
       this.runsMatching.set(parsed.data.matching);
+      return 'loaded';
     } catch {
       if (current()) this.runsError.set('Runs are unavailable.');
+      return 'failed';
     } finally {
       if (current()) this.runsLoading.set(false);
     }
@@ -477,7 +487,7 @@ export class ScheduleDetailStore {
     schedule: JobSchedule,
     current: () => boolean,
     index: number,
-  ): Promise<void> {
+  ): Promise<'loaded' | 'failed' | 'lost'> {
     this.targetsLoading.set(true);
     this.targetsError.set('');
     const params = new URLSearchParams();
@@ -490,26 +500,32 @@ export class ScheduleDetailStore {
           schedule.job.displayId,
         )}/targets?${params.toString()}`,
       );
-      if (!current()) return;
+      if (!current()) return 'failed';
+      if (response.status === 404) {
+        this.missingState();
+        return 'lost';
+      }
       if (!response.ok) {
         this.targetsError.set('Devices are unavailable.');
-        return;
+        return 'failed';
       }
       const parsed = jobTargetsPageSchema.safeParse(
         await response.json().catch(() => null),
       );
-      if (!current()) return;
+      if (!current()) return 'failed';
       if (!parsed.success) {
         this.targetsError.set('Devices are unavailable.');
-        return;
+        return 'failed';
       }
       this.targets.set(parsed.data.targets);
       this.targetsMatching.set(parsed.data.matching);
       this.targetsNextCursor.set(parsed.data.nextCursor);
       this.targetShownIndex.set(index);
       this.targetRequestedIndex.set(index);
+      return 'loaded';
     } catch {
       if (current()) this.targetsError.set('Devices are unavailable.');
+      return 'failed';
     } finally {
       if (current()) this.targetsLoading.set(false);
     }
@@ -531,16 +547,27 @@ export class ScheduleDetailStore {
     this.missing.set(true);
     this.loading.set(false);
     this.loaded.set(false);
+    this.reading.set(false);
+    this.refreshing.set(false);
     this.schedule.set(null);
     this.runs.set([]);
     this.runsMatching.set(0);
+    this.runsLoading.set(false);
     this.runsError.set('');
     this.targets.set([]);
     this.targetsMatching.set(0);
+    this.targetsLoading.set(false);
     this.targetsError.set('');
+    this.targetsNextCursor.set(null);
+    this.targetShownIndex.set(0);
+    this.targetRequestedIndex.set(0);
+    this.targetCursors.set([null]);
+    this.targetsJobId = null;
     this.error.set('');
     this.stale.set(false);
     this.offline.set(false);
+    this.writeToken = null;
+    this.busy.set(false);
   }
 
   private onEvent(data: string): void {

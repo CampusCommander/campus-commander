@@ -23,7 +23,6 @@ import {
   CATEGORY_PAGE_SIZE,
   VALUE_PAGE_SIZE,
   jobResultKind,
-  valueReconcileKey,
   type JobResultKind,
 } from './job-result-fields';
 import { JobReader, type JobRevisions } from './job-reader';
@@ -267,18 +266,6 @@ export class JobDetailStore {
     );
   }
 
-  /**
-   * Reconcile one unknown user row of a value job (B section 7.3). The route names
-   * the operation number that the row carries.
-   */
-  async reconcileValue(row: JobAttributeRow): Promise<void> {
-    await this.reconcileNumber(
-      String(row.operation),
-      valueReconcileKey(row.operation),
-      row.userName ?? row.primaryEmail,
-    );
-  }
-
   /** One fenced Reconcile request. The key marks one row; the label names one person. */
   private async reconcileNumber(
     number: string,
@@ -390,6 +377,7 @@ export class JobDetailStore {
       const reason = (body as { reason?: unknown } | null)?.reason;
       if (response.status === 403) {
         this.cancelError.set('You do not have permission to cancel this job.');
+        await this.reader.request();
         return false;
       }
       if (response.status === 404) {
@@ -596,7 +584,8 @@ export class JobDetailStore {
           current,
         );
         if (!current()) return [];
-        if (!loaded) return null;
+        if (loaded === 'lost') return [];
+        if (loaded === 'failed') return null;
         return [{ jobId: detail.data.jobId, revision: detail.data.revision }];
       }
 
@@ -615,6 +604,10 @@ export class JobDetailStore {
         return null;
       }
       if (!current()) return [];
+      if (page.status === 404) {
+        this.missingJob();
+        return [];
+      }
       if (!page.ok) {
         this.operationsFailed(false);
         return null;
@@ -646,7 +639,7 @@ export class JobDetailStore {
     cursor: string | null,
     generation: number,
     current: () => boolean,
-  ): Promise<boolean> {
+  ): Promise<'loaded' | 'failed' | 'lost'> {
     const params = new URLSearchParams();
     params.set('view', this.attributeView());
     if (cursor) params.set('cursor', cursor);
@@ -657,22 +650,26 @@ export class JobDetailStore {
         `${path}/attribute-rows?${params.toString()}`,
       );
     } catch {
-      if (!current()) return false;
+      if (!current()) return 'failed';
       this.operationsFailed(true);
-      return false;
+      return 'failed';
     }
-    if (!current()) return false;
+    if (!current()) return 'failed';
+    if (page.status === 404) {
+      this.missingJob();
+      return 'lost';
+    }
     if (!page.ok) {
       this.operationsFailed(false);
-      return false;
+      return 'failed';
     }
     const parsed = jobAttributeRowsPageSchema.safeParse(
       await page.json().catch(() => null),
     );
-    if (!current()) return false;
+    if (!current()) return 'failed';
     if (!parsed.success) {
       this.operationsFailed(false);
-      return false;
+      return 'failed';
     }
     this.attributeRows.set(parsed.data.rows);
     this.attributeTotals.set(parsed.data.totals);
@@ -681,7 +678,7 @@ export class JobDetailStore {
     this.nextCursor.set(parsed.data.nextCursor);
     this.shownIndex.set(this.pageIndex());
     this.settled(generation);
-    return true;
+    return 'loaded';
   }
 
   /** A complete read of the job and its rows. */
@@ -703,12 +700,14 @@ export class JobDetailStore {
     }
   }
 
+  /** The job read answered 404, or its rows did: no data of the job stays. */
   private missingJob(): void {
     this.job.set(null);
     this.operations.set([]);
     this.categoryRows.set([]);
     this.categoryTotal.set(0);
     this.attributeRows.set([]);
+    this.attributeTotals.set({ all: 0, failed: 0 });
     this.nextCursor.set(null);
     this.loading.set(false);
     this.loaded.set(false);
@@ -718,6 +717,10 @@ export class JobDetailStore {
     this.stale.set(false);
     this.operationsError.set('');
     this.navigating.set(false);
+    this.cancelToken = null;
+    this.cancelling.set(false);
+    this.cancelError.set('');
+    this.clearReconcileState();
   }
 
   private failed(offline: boolean): void {

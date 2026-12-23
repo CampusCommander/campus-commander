@@ -127,6 +127,7 @@ function setup(options: {
               })),
             },
           }),
+          can: vi.fn(() => false),
         },
       },
     ],

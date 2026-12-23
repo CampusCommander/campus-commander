@@ -432,7 +432,8 @@
     <p class="empty" role="status">
       No frozen targets were returned for this preview.
     </p>
-    } @if (activePreview.eligible === 0 && source() === 'selection') {
+    } @if (activePreview.eligible === 0 && activePreview.excluded === 0 &&
+    source() === 'selection') {
     <p class="note">
       No device needs this change. Edit the draft to choose a different value.
     </p>

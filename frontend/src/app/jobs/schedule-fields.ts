@@ -8,6 +8,7 @@ import type {
   JobStatus,
 } from '@campus/application-contracts';
 import type { AuthStore } from '../auth.store';
+import { covered } from '../access-scope/asset-coverage';
 import {
   JOB_STATUS_LABELS,
   actionLabel,
@@ -102,66 +103,32 @@ export function sameScheduleFilters(
 }
 
 type Auth = InstanceType<typeof AuthStore>;
-type Grant = { action: string; scope?: { kind?: string } };
-
-function currentGrants(auth: Auth): Grant[] {
-  if (auth.metadata()?.phase !== 3) return [];
-  return (auth.session()?.identity.grants ?? []) as Grant[];
-}
-
-/** Platform and district grants cover the whole customer; a missing scope in a fixture counts. */
-function coversCustomer(grant: Grant): boolean {
-  const kind = grant.scope?.kind;
-  return kind === undefined || kind === 'platform' || kind === 'district';
-}
-
-function isPlatformAdmin(auth: Auth): boolean {
-  return currentGrants(auth).some(
-    (grant) =>
-      grant.action === 'platform-users:manage' &&
-      grant.scope?.kind === 'platform',
-  );
-}
 
 /**
- * Build ruling 3: the full view needs jobs:read or jobs:manage at platform or district
- * scope, as `cc.job_visible` reads it. Every other viewer reads the own view; the server
- * filters the rows.
+ * Build ruling 3: the full view needs coverage of `jobs:read` or `jobs:manage`, or
+ * `audit:read` at platform scope, as `cc.job_visible` reads it. Every other viewer reads the own
+ * view; the server filters the rows.
  */
 export function scheduleFullView(auth: Auth): boolean {
-  return currentGrants(auth).some(
-    (grant) =>
-      (grant.action === 'jobs:read' || grant.action === 'jobs:manage') &&
-      coversCustomer(grant),
+  return (
+    covered(auth, 'jobs:read') ||
+    covered(auth, 'jobs:manage') ||
+    auth.can('audit:read', { kind: 'platform' })
   );
 }
 
-function managesJobs(auth: Auth): boolean {
-  return currentGrants(auth).some(
-    (grant) => grant.action === 'jobs:manage' && coversCustomer(grant),
-  );
-}
-
-/**
- * Build ruling 4: the creator, a platform administrator, and a jobs:manage holder at
- * platform or district scope manage a schedule. A system schedule admits only the last two.
- */
+/** The schedule answer carries the manager permission; the client keeps no path test. */
 export function canManageSchedule(
-  auth: Auth,
-  schedule: Pick<JobSchedule, 'system' | 'createdBy'>,
+  schedule: Pick<JobSchedule, 'canManage'>,
 ): boolean {
-  if (auth.metadata()?.phase !== 3) return false;
-  if (isPlatformAdmin(auth) || managesJobs(auth)) return true;
-  if (schedule.system) return false;
-  return auth.session()?.identity.id === schedule.createdBy.id;
+  return schedule.canManage;
 }
 
 /** A system schedule never shows Delete. */
 export function canDeleteSchedule(
-  auth: Auth,
-  schedule: Pick<JobSchedule, 'system' | 'createdBy'>,
+  schedule: Pick<JobSchedule, 'system' | 'canManage'>,
 ): boolean {
-  return !schedule.system && canManageSchedule(auth, schedule);
+  return !schedule.system && canManageSchedule(schedule);
 }
 
 export function scheduleRuleOf(

@@ -192,7 +192,7 @@ const updBase = {
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: null,
-  canCancel: false,
+  canCancel: true,
   correlationId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
   latestActivity: {
     at: '2026-10-26T14:42:00.000Z',
@@ -333,7 +333,7 @@ const stsBase = {
   statusAction: 'disable',
   deprovisionReason: null,
   targetOrgUnitPaths: null,
-  canCancel: false,
+  canCancel: true,
   correlationId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
   latestActivity: {
     at: '2026-10-26T14:41:00.000Z',
@@ -435,7 +435,7 @@ const refreshAll = {
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: null,
-  canCancel: false,
+  canCancel: true,
   correlationId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
   latestActivity: {
     at: '2026-10-26T14:42:00.000Z',
@@ -693,7 +693,7 @@ async function signIn(
               },
             ],
             preferences: { theme, navigationCollapsed: false },
-            assetCoverage: ['jobs:read', 'jobs:manage', 'devices:read'].map(
+            assetCoverage: ['jobs:read', 'devices:read', 'devices:write'].map(
               (action) => ({ action, coverage: 'all' as const }),
             ),
           },

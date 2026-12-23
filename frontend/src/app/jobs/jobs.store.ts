@@ -45,8 +45,8 @@ export function jobsActivityReadable(
  * The Jobs entry and both routes open for that coverage, for `users:read` (owner ruling
  * 2026-12-13: a Users reader sees its own jobs), and for the Audit reader gate (design
  * section 11 card 15: the client job gate admits `audit:read` at platform scope). Every read
- * applies `cc.job_visible`, so the caller sees no job of another requester. A scoped person
- * reads the jobs inside the scope; no gate reads `grants`.
+ * applies `cc.job_visible`, so the caller sees its own jobs and the jobs of other people
+ * inside its access. No gate reads `grants`.
  */
 export function jobsReadable(auth: InstanceType<typeof AuthStore>): boolean {
   return (

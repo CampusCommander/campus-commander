@@ -17,8 +17,11 @@ import { MatTabsModule } from '@angular/material/tabs';
 import type { Subscription } from 'rxjs';
 import type { JobStatus } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
+import type { AssetAction } from '@campus/application-contracts';
 import { devicesReadable } from '../devices/devices.store';
+import { ScopeCaption } from '../access-scope/scope-caption';
 import { JobFilterEditor } from './job-filter';
+import { coverageOf, wholeDomain } from '../access-scope/asset-coverage';
 import {
   actionLabel,
   durationLine,
@@ -57,6 +60,7 @@ type JobsTab = 'jobs' | 'schedules';
     MatTabsModule,
     JobFilterEditor,
     ScheduleFilterEditor,
+    ScopeCaption,
   ],
   templateUrl: './jobs.html',
   styleUrl: './jobs.css',
@@ -91,6 +95,19 @@ export class JobsPage implements OnInit, OnDestroy {
     scheduleFullView(this.auth)
       ? 'District activity · Updates, commands, imports and exports'
       : 'Your activity · Jobs and schedules that you started',
+  );
+  protected readonly captionActions: readonly AssetAction[] = [
+    'jobs:read',
+    'jobs:manage',
+  ];
+  /** A person who sees every job gets no caption, even when the other action is scoped. */
+  protected readonly captionVisible = computed(
+    () =>
+      !wholeDomain(this.auth, 'jobs:read') &&
+      !wholeDomain(this.auth, 'jobs:manage') &&
+      !this.auth.can('audit:read', { kind: 'platform' }) &&
+      (coverageOf(this.auth, 'jobs:read') === 'scoped' ||
+        coverageOf(this.auth, 'jobs:manage') === 'scoped'),
   );
   protected readonly noJobs = computed(
     () =>

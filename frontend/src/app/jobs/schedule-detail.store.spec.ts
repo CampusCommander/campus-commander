@@ -738,4 +738,161 @@ describe('ScheduleDetailStore', () => {
     await store.refresh();
     expect(store.observedAt().toISOString()).toBe('2026-12-26T12:00:00.000Z');
   });
+
+  it.each([
+    {
+      name: 'pause',
+      suffix: '/schedule/pause',
+      call: (store: ScheduleDetailStore) => store.toggle(true),
+    },
+    {
+      name: 'resume',
+      suffix: '/schedule/resume',
+      call: (store: ScheduleDetailStore) => store.toggle(false),
+    },
+    {
+      name: 'change',
+      suffix: '/schedule/change',
+      call: (store: ScheduleDetailStore) =>
+        store.change({
+          frequency: 'weekly',
+          weekdays: [5],
+          weekInterval: 2,
+          runTime: '07:15',
+          timeZone: 'America/New_York',
+          startDate: '2026-11-27',
+        }),
+    },
+    {
+      name: 'delete',
+      suffix: '/schedule/delete',
+      call: (store: ScheduleDetailStore) => store.remove(),
+    },
+  ])(
+    'rereads after a 403 on $name and keeps the server canManage answer',
+    async ({ suffix, call }) => {
+      for (const canManage of [false, true]) {
+        TestBed.resetTestingModule();
+        const { store, requestMock } = setup(async (path, body) => {
+          if (path.startsWith('/api/jobs/CMD-118/executions'))
+            return runsAnswer();
+          if (path.startsWith('/api/jobs/CMD-118/targets'))
+            return targetsAnswer();
+          if (path === '/api/job-schedules/SCH-004')
+            return Response.json({ schedule: schedule({ canManage }) });
+          if (path.endsWith(suffix))
+            return Response.json({ reason: 'forbidden' }, { status: 403 });
+          return defaultHandler()(path, body);
+        });
+        await store.init('SCH-004');
+        requestMock.mockClear();
+        expect(await call(store)).toEqual({
+          status: 'error',
+          message: 'You can no longer change this schedule.',
+        });
+        // The refused write, then the schedule read with its two row reads.
+        expect(requestMock).toHaveBeenCalledTimes(4);
+        expect(store.schedule()?.canManage).toBe(canManage);
+        expect(store.missing()).toBe(false);
+        expect(store.busy()).toBe(false);
+      }
+    },
+  );
+
+  it('shows the 404 sentence after a refused write and replaces the page when the reread is 404', async () => {
+    let lost = false;
+    const { store, requestMock } = setup(async (path, body) => {
+      if (path === '/api/job-schedules/SCH-004')
+        return lost
+          ? Response.json({ reason: 'schedule-not-found' }, { status: 404 })
+          : Response.json({ schedule: schedule() });
+      if (path.endsWith('/schedule/pause')) {
+        lost = true;
+        return Response.json({ reason: 'schedule-not-found' }, { status: 404 });
+      }
+      return defaultHandler()(path, body);
+    });
+    await store.init('SCH-004');
+    requestMock.mockClear();
+    expect(await store.toggle(true)).toEqual({
+      status: 'error',
+      message: 'This schedule no longer exists.',
+    });
+    // The refused write and the schedule read; no row read follows the lost page.
+    expect(requestMock).toHaveBeenCalledTimes(2);
+    expect(store.missing()).toBe(true);
+    expect(store.schedule()).toBeNull();
+    expect(store.runs()).toEqual([]);
+    expect(store.runsError()).toBe('');
+    expect(store.targets()).toEqual([]);
+    expect(store.targetsError()).toBe('');
+  });
+
+  it('treats a 404 of /executions as a lost view with no rows or retry', async () => {
+    const { store, requestMock } = setup(async (path, body) => {
+      if (path === '/api/job-schedules/SCH-004')
+        return Response.json({ schedule: schedule() });
+      if (path.startsWith('/api/jobs/CMD-118/executions'))
+        return Response.json({ reason: 'job-not-found' }, { status: 404 });
+      if (path.startsWith('/api/jobs/CMD-118/targets')) return targetsAnswer();
+      return defaultHandler()(path, body);
+    });
+    await store.init('SCH-004');
+    expect(store.missing()).toBe(true);
+    expect(store.schedule()).toBeNull();
+    expect(store.runs()).toEqual([]);
+    expect(store.runsError()).toBe('');
+    expect(store.targets()).toEqual([]);
+    expect(store.targetsError()).toBe('');
+    expect(store.error()).toBe('');
+    // The schedule read and the executions read; the targets read never starts.
+    expect(requestMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('treats a 404 of /targets as a lost view and clears the loaded runs', async () => {
+    const { store, requestMock } = setup(async (path, body) => {
+      if (path === '/api/job-schedules/SCH-004')
+        return Response.json({ schedule: schedule() });
+      if (path.startsWith('/api/jobs/CMD-118/executions')) return runsAnswer();
+      if (path.startsWith('/api/jobs/CMD-118/targets'))
+        return Response.json({ reason: 'job-not-found' }, { status: 404 });
+      return defaultHandler()(path, body);
+    });
+    await store.init('SCH-004');
+    expect(store.missing()).toBe(true);
+    expect(store.schedule()).toBeNull();
+    expect(store.runs()).toEqual([]);
+    expect(store.runsError()).toBe('');
+    expect(store.targets()).toEqual([]);
+    expect(store.targetsError()).toBe('');
+    expect(requestMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('clears every field of the schedule when the page read answers 404', async () => {
+    let lost = false;
+    const { store, requestMock } = setup(async (path, body) => {
+      if (path === '/api/job-schedules/SCH-004')
+        return lost
+          ? Response.json({ reason: 'schedule-not-found' }, { status: 404 })
+          : Response.json({ schedule: schedule() });
+      return defaultHandler()(path, body);
+    });
+    await store.init('SCH-004');
+    expect(store.schedule()?.displayId).toBe('SCH-004');
+    expect(store.runs()).toHaveLength(2);
+    lost = true;
+    requestMock.mockClear();
+    await store.refresh();
+    expect(store.missing()).toBe(true);
+    expect(store.schedule()).toBeNull();
+    expect(store.runs()).toEqual([]);
+    expect(store.runsMatching()).toBe(0);
+    expect(store.runsError()).toBe('');
+    expect(store.targets()).toEqual([]);
+    expect(store.targetsMatching()).toBe(0);
+    expect(store.targetsNextCursor()).toBeNull();
+    expect(store.targetsError()).toBe('');
+    expect(store.error()).toBe('');
+    expect(requestMock).toHaveBeenCalledTimes(1);
+  });
 });

@@ -3,7 +3,6 @@ import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
 import {
-  grantsForPreset,
   type Grant,
   type JobSchedule,
   type JobScheduleList,
@@ -78,6 +77,7 @@ interface MountOptions {
   request?: RequestHandler;
   refresh?: () => Promise<void>;
   grants?: readonly unknown[];
+  assetCoverage?: { action: string; coverage: 'all' | 'scoped' }[];
   phase?: number;
   timeZone?: boolean;
 }
@@ -104,6 +104,7 @@ async function mount(options: MountOptions = {}) {
             identity: {
               ...identity,
               grants: options.grants ?? identity.grants,
+              assetCoverage: options.assetCoverage ?? [],
             },
             csrfToken: 'session',
           }),
@@ -907,7 +908,7 @@ const syncSchedule = (overrides: Partial<JobSchedule> = {}): JobSchedule => ({
     entityType: 'device',
     targetCount: null,
   },
-  canManage: false,
+  canManage: true,
   lastRun: {
     number: 1,
     status: 'completed',
@@ -974,6 +975,11 @@ const jobsManageGrants: Grant[] = [
   },
 ];
 
+const jobsReadCoverage = [{ action: 'jobs:read', coverage: 'all' as const }];
+const jobsManageCoverage = [
+  { action: 'jobs:manage', coverage: 'all' as const },
+];
+
 function syncRequest(
   state: {
     device?: JobSchedule;
@@ -1035,14 +1041,21 @@ describe('Job settings Sync schedules tab', () => {
           },
         },
       ],
+      assetCoverage: [{ action: 'jobs:read', coverage: 'scoped' }],
     });
     expect(page.element.querySelector('mat-tab-nav-bar')).toBeNull();
+    expect(page.element.querySelector('#sync-schedules-tab')).toBeNull();
+  });
+
+  it('hides the tab bar from a jobs:read grant without scoped coverage', async () => {
+    const page = await mount({ grants: jobsReadGrants });
     expect(page.element.querySelector('#sync-schedules-tab')).toBeNull();
   });
 
   it('shows both tabs and puts view=sync in the query when Sync schedules opens', async () => {
     const page = await mount({
       grants: jobsReadGrants,
+      assetCoverage: jobsReadCoverage,
       request: syncRequest(),
     });
     const router = TestBed.inject(Router);
@@ -1076,6 +1089,7 @@ describe('Job settings Sync schedules tab', () => {
   it('reads system=true, shows two rows with no Delete, and opens the sync sheet without End date (G6)', async () => {
     const page = await mount({
       grants: jobsManageGrants,
+      assetCoverage: jobsManageCoverage,
       request: syncRequest(),
       timeZone: true,
     });
@@ -1124,46 +1138,64 @@ describe('Job settings Sync schedules tab', () => {
     expect(sheet!.textContent).not.toContain('Delete');
   });
 
-  it('shows Edit schedule to a platform administrator (G7)', async () => {
+  it('shows Edit schedule per row from canManage, without any jobs grant', async () => {
     const page = await mount({
-      grants: grantsForPreset('platform-administrator', { kind: 'platform' }),
+      grants: [{ action: 'job-settings:read', scope: { kind: 'platform' } }],
+      assetCoverage: jobsReadCoverage,
       request: syncRequest(),
     });
     await openSyncTab(page);
     expect(
-      page.element.querySelectorAll('button[id^="edit-schedule-"]'),
-    ).toHaveLength(2);
+      [
+        ...page.element.querySelectorAll<HTMLElement>(
+          'button[id^="edit-schedule-"]',
+        ),
+      ].map((button) => button.id),
+    ).toEqual(['edit-schedule-SCH-001']);
+    page.element
+      .querySelector<HTMLButtonElement>('#edit-schedule-SCH-001')!
+      .click();
+    await page.flush();
+    expect(
+      page.element.querySelector('app-schedule-edit-sheet'),
+    ).not.toBeNull();
   });
 
-  it('shows Edit schedule to a jobs:manage holder (G7)', async () => {
+  it('hides Edit schedule from a jobs:manage holder when canManage is false', async () => {
     const page = await mount({
       grants: jobsManageGrants,
-      request: syncRequest(),
+      assetCoverage: jobsManageCoverage,
+      request: syncRequest({
+        device: syncSchedule({ canManage: false }),
+      }),
     });
     await openSyncTab(page);
-    expect(
-      page.element.querySelectorAll('button[id^="edit-schedule-"]'),
-    ).toHaveLength(2);
-  });
-
-  it('hides Edit schedule from a jobs:read holder (G7)', async () => {
-    const page = await mount({
-      grants: jobsReadGrants,
-      request: syncRequest(),
-    });
-    await openSyncTab(page);
-    expect(page.element.querySelectorAll('.sync-table tbody tr')).toHaveLength(
-      2,
-    );
     expect(
       page.element.querySelectorAll('button[id^="edit-schedule-"]'),
     ).toHaveLength(0);
+  });
+
+  it('shows Edit on the row whose canManage is true for a jobs:read holder', async () => {
+    const page = await mount({
+      grants: jobsReadGrants,
+      assetCoverage: jobsReadCoverage,
+      request: syncRequest(),
+    });
+    await openSyncTab(page);
+    expect(
+      [
+        ...page.element.querySelectorAll<HTMLElement>(
+          'button[id^="edit-schedule-"]',
+        ),
+      ].map((button) => button.id),
+    ).toEqual(['edit-schedule-SCH-001']);
   });
 
   it('saves the timing body, rereads the rows, and returns focus to Edit schedule', async () => {
     const changeBodies: unknown[] = [];
     const page = await mount({
       grants: jobsManageGrants,
+      assetCoverage: jobsManageCoverage,
       timeZone: true,
       request: syncRequest({
         change: (body) => {
@@ -1226,6 +1258,7 @@ describe('Job settings Sync schedules tab', () => {
     };
     const page = await mount({
       grants: jobsReadGrants,
+      assetCoverage: jobsReadCoverage,
       request: syncRequest(state),
     });
     await openSyncTab(page);
@@ -1247,6 +1280,7 @@ describe('Job settings Sync schedules tab', () => {
     };
     const page = await mount({
       grants: jobsReadGrants,
+      assetCoverage: jobsReadCoverage,
       request: syncRequest(state),
     });
     await openSyncTab(page);
@@ -1281,6 +1315,7 @@ describe('Job settings Sync schedules tab', () => {
   it('shows the unavailable sync count after an initial network failure (R2)', async () => {
     const page = await mount({
       grants: jobsReadGrants,
+      assetCoverage: jobsReadCoverage,
       request: syncRequest({ failList: 'network' }),
     });
     await openSyncTab(page);
@@ -1302,6 +1337,7 @@ describe('Job settings Sync schedules tab', () => {
     ];
     const page = await mount({
       grants: readWithConnection,
+      assetCoverage: jobsReadCoverage,
       request: syncRequest({ failList: 'connection-required' }),
     });
     await openSyncTab(page);
@@ -1321,6 +1357,7 @@ describe('Job settings Sync schedules tab', () => {
 
     const reader = await mount({
       grants: jobsReadGrants,
+      assetCoverage: jobsReadCoverage,
       request: syncRequest({ failList: 'connection-required' }),
     });
     await openSyncTab(reader);
@@ -1330,5 +1367,117 @@ describe('Job settings Sync schedules tab', () => {
     expect(
       reader.element.querySelector('a[href="/google-connection"]'),
     ).toBeNull();
+  });
+
+  it('closes the sheet and focuses the error line after a 403 when the row loses canManage', async () => {
+    let rows = [syncSchedule({ canManage: true }), syncUserSchedule];
+    let listReads = 0;
+    const page = await mount({
+      grants: jobsManageGrants,
+      assetCoverage: jobsManageCoverage,
+      timeZone: true,
+      request: async (path, body) => {
+        if (path === SYNC_LIST_PATH) {
+          listReads += 1;
+          return Response.json(syncList(rows, rows.length));
+        }
+        if (path === '/api/jobs/REF-231/schedule/change' && body) {
+          rows = [syncSchedule({ canManage: false }), syncUserSchedule];
+          return Response.json({ reason: 'forbidden' }, { status: 403 });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    await openSyncTab(page);
+    page.element
+      .querySelector<HTMLButtonElement>('#edit-schedule-SCH-001')!
+      .click();
+    await page.flush();
+    page.button('Save schedule').click();
+    await page.flush();
+    await page.flush();
+    await page.flush();
+    expect(listReads).toBe(2);
+    expect(page.element.querySelector('app-schedule-edit-sheet')).toBeNull();
+    const error = page.element.querySelector('#sync-edit-error');
+    expect(error?.textContent?.trim()).toBe(
+      'You can no longer change this schedule.',
+    );
+    expect(document.activeElement?.id).toBe('sync-edit-error');
+    expect(
+      page.element.querySelectorAll('button[id^="edit-schedule-"]'),
+    ).toHaveLength(0);
+  });
+
+  it('keeps the sheet open with the 403 sentence when the row keeps canManage', async () => {
+    const page = await mount({
+      grants: jobsManageGrants,
+      assetCoverage: jobsManageCoverage,
+      timeZone: true,
+      request: async (path, body) => {
+        if (path === SYNC_LIST_PATH)
+          return Response.json(syncList([syncSchedule(), syncUserSchedule], 2));
+        if (path === '/api/jobs/REF-231/schedule/change' && body)
+          return Response.json({ reason: 'forbidden' }, { status: 403 });
+        return new Response(null, { status: 404 });
+      },
+    });
+    await openSyncTab(page);
+    page.element
+      .querySelector<HTMLButtonElement>('#edit-schedule-SCH-001')!
+      .click();
+    await page.flush();
+    page.button('Save schedule').click();
+    await page.flush();
+    await page.flush();
+    await page.flush();
+    const sheet = page.element.querySelector('app-schedule-edit-sheet');
+    expect(sheet).not.toBeNull();
+    expect(sheet!.textContent).toContain(
+      'You can no longer change this schedule.',
+    );
+    expect(page.element.querySelector('#sync-edit-error')).toBeNull();
+  });
+
+  it('closes the sheet with the 404 sentence when the row leaves the list', async () => {
+    let rows = [syncSchedule(), syncUserSchedule];
+    let listReads = 0;
+    const page = await mount({
+      grants: jobsManageGrants,
+      assetCoverage: jobsManageCoverage,
+      timeZone: true,
+      request: async (path, body) => {
+        if (path === SYNC_LIST_PATH) {
+          listReads += 1;
+          return Response.json(syncList(rows, rows.length));
+        }
+        if (path === '/api/jobs/REF-231/schedule/change' && body) {
+          rows = [syncUserSchedule];
+          return Response.json(
+            { reason: 'schedule-not-found' },
+            { status: 404 },
+          );
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    await openSyncTab(page);
+    page.element
+      .querySelector<HTMLButtonElement>('#edit-schedule-SCH-001')!
+      .click();
+    await page.flush();
+    page.button('Save schedule').click();
+    await page.flush();
+    await page.flush();
+    await page.flush();
+    expect(listReads).toBe(2);
+    expect(page.element.querySelector('app-schedule-edit-sheet')).toBeNull();
+    expect(
+      page.element.querySelector('#sync-edit-error')?.textContent?.trim(),
+    ).toBe('This schedule no longer exists.');
+    expect(document.activeElement?.id).toBe('sync-edit-error');
+    expect(page.element.querySelectorAll('.sync-table tbody tr')).toHaveLength(
+      1,
+    );
   });
 });
