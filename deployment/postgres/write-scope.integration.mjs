@@ -2395,10 +2395,25 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
           targetPaths: ['/Schools/Smith/Students'],
         });
         await makeExecution(otherJob.jobId, { runSubject: leadDiaz });
+        // S3-B3: allCoverage holds jobs:manage over Smith, so it manages this job of another
+        // person and the cancel is requested.
+        const otherValue = await value(
+          'SELECT cc.request_job_execution_cancel($1,$2,$3,$4,$5) AS result',
+          [allCoverage, 1, customer, otherJob.displayId, randomUUID()],
+        );
+        assert.equal(otherValue.outcome, 'requested');
+        // A Jones job lies outside the Smith collection, so the same person cannot see it.
+        const jonesJob = await makeJob({
+          type: 'deviceUpdate',
+          action: 'annotated-location',
+          requestedBy: leadDiaz,
+          targetPaths: ['/Schools/Jones/Students'],
+        });
+        await makeExecution(jonesJob.jobId, { runSubject: leadDiaz });
         await rejects(
           runtime.query(
             'SELECT cc.request_job_execution_cancel($1,$2,$3,$4,$5)',
-            [allCoverage, 1, customer, otherJob.displayId, randomUUID()],
+            [allCoverage, 1, customer, jonesJob.displayId, randomUUID()],
           ),
           { detail: 'job-not-found' },
         );

@@ -18,9 +18,9 @@
 //
 // Every read runs under two rules:
 //   today        cc.job_visible(p_actor,p_version,p_customer,p_requested_by) as at the base
-//   candidate    the S3 rule of design section 3.8: cc.job_viewer once for each statement,
-//                then cc.job_in_view for each row. The two candidate functions are temporary
-//                functions of this session only (pg_temp) and vanish on disconnect.
+//   candidate    the S3 rule of design section 3.8 with the real functions: cc.job_viewer once
+//                for each list or count statement, then cc.job_in_view for each row, and the
+//                five-argument cc.job_visible for the job read and the item page.
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import pg from 'pg';
@@ -102,84 +102,6 @@ const client = new pg.Client({
 });
 await client.connect();
 
-const database = (await client.query('SELECT current_database() AS name'))
-  .rows[0].name;
-const temp = await client.query(
-  "SELECT has_database_privilege(current_user,current_database(),'TEMP') AS temp",
-);
-assert.ok(
-  temp.rows[0].temp,
-  `The application role needs TEMP on ${database} to create the temporary candidate functions. Run as the migration role: GRANT TEMP ON DATABASE "${database}" TO "<application role>";`,
-);
-
-// The candidate rule of design section 3.8. pg_temp holds both functions for this session only.
-await client.query(`
-  CREATE TYPE pg_temp.job_viewer_state AS (
-    actor uuid,
-    enabled boolean,
-    sees_every boolean,
-    actions text[],
-    assignments uuid[]
-  )`);
-// The Audit admission counts for a job read action list only, so a cancel call that passes
-// only jobs:manage does not treat audit:read as the manage permission (design 3.10).
-await client.query(`
-  CREATE FUNCTION pg_temp.job_viewer(p_actor uuid,p_version integer,p_actions text[])
-  RETURNS pg_temp.job_viewer_state LANGUAGE plpgsql STABLE AS $$
-  DECLARE
-    state pg_temp.job_viewer_state;
-    actor_enabled boolean;
-  BEGIN
-    SELECT p.enabled AND p.permission_version=p_version INTO actor_enabled
-    FROM cc.application_principals p WHERE p.id=p_actor;
-    state.actor:=p_actor;
-    state.enabled:=COALESCE(actor_enabled,false);
-    state.actions:=p_actions;
-    state.sees_every:=state.enabled AND COALESCE((
-      ('jobs:read'=ANY(p_actions) AND EXISTS(
-        SELECT 1 FROM cc.application_grants g
-        WHERE g.principal_id=p_actor AND g.action='audit:read'
-          AND g.scope='{"kind":"platform"}'::jsonb))
-      OR EXISTS(
-        SELECT 1 FROM unnest(p_actions) AS a(action)
-        WHERE cc.asset_covers_domain(p_actor,p_version,a.action))),false);
-    IF state.enabled THEN
-      SELECT array_agg(DISTINCT a.assignment_id) INTO state.assignments
-      FROM cc.access_assignments a
-      JOIN cc.access_role_actions ra ON ra.role_id=a.role_id
-      JOIN cc.asset_actions aa ON aa.action=ra.action
-      WHERE a.principal_id=p_actor AND a.deleted_at IS NULL
-        AND (ra.action=ANY(p_actions) OR aa.includes && p_actions);
-    END IF;
-    RETURN state;
-  END;
-  $$`);
-// One assignment must hold a scope row for every path. Two assignments that cover the
-// paths only together do not count (design 3.8).
-await client.query(`
-  CREATE FUNCTION pg_temp.job_in_view(p_viewer pg_temp.job_viewer_state,
-    p_requested_by uuid,p_paths text[]) RETURNS boolean LANGUAGE plpgsql STABLE AS $$
-  BEGIN
-    IF NOT p_viewer.enabled THEN RETURN false; END IF;
-    IF p_requested_by IS NOT NULL AND p_requested_by=p_viewer.actor THEN RETURN true; END IF;
-    IF p_viewer.sees_every THEN RETURN true; END IF;
-    IF p_paths IS NULL OR cardinality(p_paths)=0 THEN RETURN false; END IF;
-    IF p_viewer.assignments IS NULL OR cardinality(p_viewer.assignments)=0 THEN
-      RETURN false;
-    END IF;
-    RETURN EXISTS (
-      SELECT 1 FROM unnest(p_viewer.assignments) AS a(assignment_id)
-      WHERE NOT EXISTS (
-        SELECT 1 FROM unnest(p_paths) AS p(path)
-        WHERE NOT EXISTS (
-          SELECT 1 FROM cc.access_scope_paths s
-          WHERE s.principal_id=p_viewer.actor
-            AND s.action=ANY(p_viewer.actions)
-            AND s.org_unit_path=p.path
-            AND s.assignment_id=a.assignment_id)));
-  END;
-  $$`);
-
 const personRows = (
   await client.query(
     `SELECT subject,id,permission_version
@@ -213,7 +135,7 @@ const DISPLAY_ID = detailJob.display_id;
 const ruleCheck = async (person, actions = JOB_READ_ACTIONS) =>
   (
     await client.query(
-      `SELECT v.enabled,v.sees_every FROM pg_temp.job_viewer($1::uuid,$2::integer,$3::text[]) v`,
+      `SELECT enabled,sees_every FROM cc.job_viewer($1::uuid,$2::integer,$3::text[])`,
       [person.id, person.permission_version, actions],
     )
   ).rows[0];
@@ -270,8 +192,8 @@ const inView = async (person, jobId, paths, actions = JOB_READ_ACTIONS) => {
   ).rows[0];
   return (
     await client.query(
-      `SELECT pg_temp.job_in_view(
-        pg_temp.job_viewer($1::uuid,$2::integer,$3::text[]),
+      `SELECT cc.job_in_view(
+        cc.job_viewer($1::uuid,$2::integer,$3::text[]),
         $4::uuid,
         $5::text[]) AS visible`,
       [
@@ -363,12 +285,12 @@ const candidateWhere = (paged) =>
   [
     'j.customer_id=$3',
     'j.deleted_at IS NULL',
-    'pg_temp.job_in_view(v.state,j.requested_by,j.target_org_unit_paths)',
+    'cc.job_in_view(v.state,j.requested_by,j.target_org_unit_paths)',
     'NOT EXISTS(SELECT 1 FROM cc.job_schedules s0 WHERE s0.job_id=j.job_id AND s0.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM cc.job_executions e0 WHERE e0.job_id=j.job_id))',
     ...(paged ? ['(j.created_at,j.display_id)<($4::timestamptz,$5)'] : []),
   ].join(' AND ');
 const VIEWER_CTE = `WITH viewer AS MATERIALIZED (
-  SELECT pg_temp.job_viewer($1,$2,ARRAY['jobs:read','jobs:manage']) AS state
+  SELECT cc.job_viewer($1,$2,ARRAY['jobs:read','jobs:manage']) AS state
 )`;
 
 const countSql = (rule) =>
@@ -433,16 +355,15 @@ const jobReadSql = (rule) =>
         LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
         WHERE j.customer_id=$3 AND j.display_id=$4 AND j.deleted_at IS NULL
           AND cc.job_visible($1,$2,$3,j.requested_by)`
-    : `${VIEWER_CTE}
-      SELECT j.*, x.*, p.display_name AS requested_by_name,
+    : `SELECT j.*, x.*, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name,
         xcb.display_name AS execution_cancel_requested_by_name
-        FROM cc.jobs j CROSS JOIN viewer v ${EXECUTION_JOIN_SQL}
+        FROM cc.jobs j ${EXECUTION_JOIN_SQL}
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
         LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
         WHERE j.customer_id=$3 AND j.display_id=$4 AND j.deleted_at IS NULL
-          AND pg_temp.job_in_view(v.state,j.requested_by,j.target_org_unit_paths)`;
+          AND cc.job_visible($1,$2,$3,j.requested_by,j.target_org_unit_paths)`;
 
 // api/src/app/jobs/job-execution-item-reads.ts:112-128.
 const itemPageSql = (rule) =>
@@ -464,8 +385,7 @@ const itemPageSql = (rule) =>
           AND ($7::int IS NULL
             OR (d.operation_number,d.field_position)>($7::int,$8::int))
         ORDER BY d.operation_number,d.field_position LIMIT $9`
-    : `${VIEWER_CTE}
-      SELECT d.operation_number,d.field_position,d.entity_id AS device_id,
+    : `SELECT d.operation_number,d.field_position,d.entity_id AS device_id,
         d.serial_number,d.org_unit_path,
         d.field,d.baseline_value,d.baseline_value AS field_baseline_value,
         d.requested_value,d.requested_value AS field_requested_value,
@@ -475,9 +395,8 @@ const itemPageSql = (rule) =>
         d.updated_at,j.action
         FROM cc.job_detail_items d
         JOIN cc.jobs j ON j.job_id=d.job_id
-        CROSS JOIN viewer v
         WHERE j.customer_id=$3 AND j.display_id=$4
-          AND pg_temp.job_in_view(v.state,j.requested_by,j.target_org_unit_paths)
+          AND cc.job_visible($1,$2,$3,j.requested_by,j.target_org_unit_paths)
           AND ($5::boolean IS NOT TRUE OR d.outcome IN ('failed','unknown','expired'))
           AND ($6::int[] IS NULL OR d.operation_number=ANY($6::int[]))
           AND ($7::int IS NULL

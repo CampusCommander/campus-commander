@@ -184,6 +184,7 @@ export async function loadMigrations() {
       '081-import-scope',
       '082-user-write-scope',
       '083-job-target-paths',
+      '084-job-visibility',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -697,6 +698,18 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
       // fixed search path, and PUBLIC holds nothing (the migration revokes it).
       await client.query(
         `GRANT EXECUTE ON FUNCTION cc.screen_job_batch_scope(text,uuid,jsonb) TO ${role}`,
+      );
+    }
+    if (migrations.some(({ id }) => id === '084-job-visibility')) {
+      // OU access S3-B3. The runtime role holds EXECUTE on the three job visibility functions
+      // and nothing else new. Each is SECURITY DEFINER with the fixed search path, and PUBLIC
+      // holds nothing (the migration revokes it). The four-argument cc.job_visible keeps its
+      // grant from migration 039.
+      await client.query(
+        `GRANT EXECUTE ON FUNCTION
+          cc.job_viewer(uuid,integer,text[]),
+          cc.job_in_view(cc.job_viewer_state,uuid,text[]),
+          cc.job_visible(uuid,integer,text,uuid,text[]) TO ${role}`,
       );
     }
   } finally {

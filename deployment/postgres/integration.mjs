@@ -47,6 +47,7 @@ import { qualifyJobExecutions } from './job-executions.integration.mjs';
 import { qualifyBatchScopeScreen } from './batch-scope-screen.integration.mjs';
 import { qualifyJobPaths } from './job-paths.integration.mjs';
 import { qualifyWriteScope } from './write-scope.integration.mjs';
+import { qualifyJobVisibility } from './job-visibility.integration.mjs';
 import { qualifyDeviceJobSteps } from './device-job-steps.integration.mjs';
 import { qualifyJobSyncById } from './job-sync-by-id.integration.mjs';
 import { qualifyJobSyncStream } from './job-sync-stream.integration.mjs';
@@ -986,6 +987,16 @@ try {
   // path fence (design sections 3.2, 3.7, 3.12 step 1, and 3.15 row 3.2).
   results.push(
     ...(await qualifyWriteScope({
+      runtime,
+      migrator: migrators[0],
+      second: migrators[1],
+      issuer,
+    })),
+  );
+  // OU access S3-B3: the job visibility rule, the schedule managers, the cancel rule, and the
+  // paths of the 13 SQL callers (design sections 3.7 to 3.10, 3.12 step 2, 3.14, and 3.15).
+  results.push(
+    ...(await qualifyJobVisibility({
       runtime,
       migrator: migrators[0],
       second: migrators[1],
