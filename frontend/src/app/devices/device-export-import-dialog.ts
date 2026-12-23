@@ -795,6 +795,8 @@ export class DeviceExportImportDialog {
   /* ---------- State 16: the Execute confirmation (design section 7) ---------- */
 
   protected readonly executeError = this.store.executeError;
+  /** An Execute answered scope-changed: the review offers Validate again and disabled Execute. */
+  protected readonly executeScopeChanged = this.store.executeScopeChanged;
   protected readonly executeBusy = this.store.executeBusy;
   protected readonly thousands = thousands;
   protected readonly typedPhrase = this.store.typedPhrase;

@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
-import { executeJobsLine, formatBytes } from './device-import-messages';
+import {
+  VALIDATE_AGAIN_LABEL,
+  executeFailureText,
+  executeJobsLine,
+  formatBytes,
+} from './device-import-messages';
 
 /**
  * A byte count reads beside its noun. One byte takes the singular, and a count below one
@@ -54,5 +59,24 @@ describe('executeJobsLine', () => {
     // G3 A approves a sentence for each plan shape that has a change. A plan with no change has
     // no job, so it has no approved line.
     expect(executeJobsLine(false, false)).toBe('');
+  });
+});
+
+/** State 19 and the execute failure texts of an import (S2-F2). */
+describe('executeFailureText', () => {
+  it('gives text 4 for scope-changed at the execute', () => {
+    expect(executeFailureText(409, 'scope-changed')).toBe(
+      'Your access changed after this check. Check the file again.',
+    );
+  });
+
+  it('keeps the plan-conflict text for a 409 without a scope change', () => {
+    expect(executeFailureText(409, null)).toBe(
+      'The plan changed since you opened it. Reload the review, then execute again.',
+    );
+  });
+
+  it('names the state 19 validation button Validate again', () => {
+    expect(VALIDATE_AGAIN_LABEL).toBe('Validate again');
   });
 });

@@ -53,7 +53,10 @@ import {
   ATTRIBUTE_CONFIRM_UNCERTAIN_HINT,
   ATTRIBUTE_CONFLICT_TITLE,
   ATTRIBUTE_CREATING_JOB_TEXT,
+  ATTRIBUTE_EXCLUDED_LINE,
   ATTRIBUTE_NO_CHANGE_TEXT,
+  ATTRIBUTE_NOT_UPDATED_TEXT,
+  ATTRIBUTE_PERMISSION_CHANGED_TEXT,
   ATTRIBUTE_PREPARING_TEXT,
   ATTRIBUTE_RETRY_ROWS_LABEL,
   ATTRIBUTE_REVIEW_TITLE,
@@ -63,6 +66,7 @@ import {
   ATTRIBUTE_STATUS_NO_CHANGE,
   ATTRIBUTE_STATUS_READY,
   attributeConflictText,
+  attributeExcludedCountText,
 } from './user-attribute-edit-messages';
 import {
   attributeDraftResult,
@@ -157,6 +161,8 @@ export class UserAttributeEditor implements OnInit {
     saving: ATTRIBUTE_SAVING_TEXT,
     reviewTitle: ATTRIBUTE_REVIEW_TITLE,
     noChange: ATTRIBUTE_NO_CHANGE_TEXT,
+    excludedLine: ATTRIBUTE_EXCLUDED_LINE,
+    notUpdated: ATTRIBUTE_NOT_UPDATED_TEXT,
     conflictTitle: ATTRIBUTE_CONFLICT_TITLE,
     retryRows: ATTRIBUTE_RETRY_ROWS_LABEL,
     backToForm: ATTRIBUTE_BACK_TO_FORM_LABEL,
@@ -284,8 +290,23 @@ export class UserAttributeEditor implements OnInit {
       preview !== null &&
       preview.eligible === 0 &&
       preview.conflicts === 0 &&
+      preview.excluded === 0 &&
       this.reviewError() === ''
     );
+  });
+
+  /**
+   * The excluded count that holds no row of its own (rule M2, S2-F2). An edit list whose
+   * user lies outside the read scope answers one count and no target row.
+   */
+  protected readonly excludedCount = computed(() => {
+    const preview = this.preview();
+    if (!preview || preview.excluded === 0) return '';
+    const rows = this.targets().filter(
+      (target) => target.disposition === 'excluded',
+    ).length;
+    const count = Math.max(0, preview.excluded - rows);
+    return count > 0 ? attributeExcludedCountText(count) : '';
   });
 
   protected draftOf(key: string): AttributeDraft | null {
@@ -381,6 +402,10 @@ export class UserAttributeEditor implements OnInit {
     const targets = await this.flow.readTargets(preview.previewId);
     if (this.destroyed) return;
     if (!targets.ok) {
+      if (targets.reason === 'scope-changed') {
+        this.scopeChangedRead(targets.message);
+        return;
+      }
       this.reviewError.set(targets.message);
       this.step.set('review');
       this.focusReview();
@@ -435,10 +460,42 @@ export class UserAttributeEditor implements OnInit {
     const targets = await this.flow.readTargets(preview.previewId);
     if (this.destroyed) return;
     if (!targets.ok) {
+      if (targets.reason === 'scope-changed') {
+        this.scopeChangedRead(targets.message);
+        return;
+      }
       this.reviewError.set(targets.message);
       return;
     }
     this.targets.set(targets.value);
+  }
+
+  /**
+   * A stored read answered 409 scope-changed. A kept confirmation keeps its record and
+   * shows the built kept sentence; a dead preview returns to the fields with text 2
+   * (S2-F2).
+   */
+  private scopeChangedRead(message: string): void {
+    const preview = this.preview();
+    const entry = this.confirmations.pending(this.subjectUserId);
+    if (preview && entry && entry.preview.previewId === preview.previewId) {
+      this.pendingNames.set(entry.attributeNames);
+      this.targets.set([]);
+      this.reviewError.set('');
+      this.message.set(ATTRIBUTE_PERMISSION_CHANGED_TEXT);
+      this.step.set('unconfirmed');
+      this.focusUncertain();
+      return;
+    }
+    if (preview) {
+      this.confirmations.resolve(preview.previewId);
+      this.preview.set(null);
+    }
+    this.targets.set([]);
+    this.reviewError.set('');
+    this.step.set('edit');
+    this.message.set(message);
+    this.focusFirstField();
   }
 
   private async submit(attributeNames: string[]): Promise<void> {
@@ -463,23 +520,29 @@ export class UserAttributeEditor implements OnInit {
     );
     if (!receipt.ok && (receipt.uncertain || unresolved)) {
       // The answer may have created the job. Keep the preview, its digest, and the submitted
-      // names until a receipt answers this same confirmation (R2-B).
+      // names until a receipt answers this same confirmation (R2-B). A repeated confirm
+      // that answers scope-changed keeps the record and shows the built sentence (S2-F2).
+      const message =
+        receipt.reason === 'scope-changed'
+          ? ATTRIBUTE_PERMISSION_CHANGED_TEXT
+          : receipt.message;
       this.confirmations.uncertain(
         submittedBy,
         this.subjectUserId,
         preview,
         attributeNames,
-        receipt.message,
+        message,
       );
       if (this.destroyed) return;
-      this.message.set(receipt.message);
+      this.message.set(message);
       this.step.set('unconfirmed');
       this.focusUncertain();
       return;
     }
     if (!receipt.ok) {
       // A definite refusal releases the preview identity. A form that reopens after this
-      // answer shows the sentence and its editors again (R3-A).
+      // answer shows the sentence and its editors again (R3-A). A first confirm that
+      // answers scope-changed returns to the fields with text 2 (S2-F2).
       this.confirmations.refuse(
         submittedBy,
         this.subjectUserId,
@@ -490,8 +553,11 @@ export class UserAttributeEditor implements OnInit {
       if (this.destroyed) return;
       this.confirmations.resolve(preview.previewId);
       this.preview.set(null);
+      this.targets.set([]);
+      this.reviewError.set('');
       this.step.set('edit');
       this.message.set(receipt.message);
+      this.focusFirstField();
       return;
     }
     // Hand the accepted receipt and its submission context to the store before any state

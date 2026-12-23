@@ -249,19 +249,27 @@
       <tr [attr.data-disposition]="target.disposition">
         <th scope="row">{{ labelOf(target.attribute) }}</th>
         <td class="review-value">{{ valueText(target.currentValue) }}</td>
-        <td class="review-value">{{ valueText(target.newValue) }}</td>
+        <td class="review-value">
+          @if (target.disposition === 'excluded') {
+          <span class="not-updated">{{ labels.notUpdated }}</span>
+          } @else { {{ valueText(target.newValue) }} }
+        </td>
         <td
           class="review-status"
           [class.is-conflict]="target.disposition === 'conflict'"
           [class.is-unchanged]="target.disposition === 'unchanged'"
+          [class.is-excluded]="target.disposition === 'excluded'"
         >
-          {{ statusText(target.disposition) }}
+          @if (target.disposition === 'excluded') { {{ labels.excludedLine }} }
+          @else { {{ statusText(target.disposition) }} }
         </td>
       </tr>
       }
     </tbody>
   </table>
-  @if (noChange()) {
+  @if (excludedCount(); as excludedLine) {
+  <p class="flow-note" role="status">{{ excludedLine }}</p>
+  } @if (noChange()) {
   <p class="flow-note" role="status">{{ labels.noChange }}</p>
   } }
 

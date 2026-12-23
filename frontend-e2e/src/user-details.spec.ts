@@ -630,6 +630,7 @@ async function signIn(page: Page) {
                 [
                   'devices:read',
                   'users:read',
+                  'users:write',
                   'jobs:read',
                   'jobs:manage',
                 ].includes(grant.action),

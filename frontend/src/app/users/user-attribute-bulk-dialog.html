@@ -276,6 +276,12 @@
                 <dd>{{ preview()?.conflicts }}</dd>
                 <dt>{{ ATTRIBUTE_STATUS_CONFLICT }}</dt>
               </div>
+              } @if (preview()?.excluded) {
+              <span class="count-sign" aria-hidden="true">+</span>
+              <div class="count-term">
+                <dd>{{ preview()?.excluded }}</dd>
+                <dt>{{ ATTRIBUTE_STATUS_EXCLUDED }}</dt>
+              </div>
               }
             </dl>
             @if (changeLine(); as line) {
@@ -374,7 +380,7 @@
                     } @for (row of reviewRows(); track row.userId +
                     row.attribute) {
                     <tr>
-                      <td>
+                      <td [attr.data-label]="BULK_USER_COLUMN">
                         <span class="user-cell">
                           <a
                             class="user-link"
@@ -393,16 +399,20 @@
                             <span class="row-attribute"
                               >{{ attributeLabel(row.attribute) }}</span
                             >
+                            } @if (row.disposition === 'excluded') {
+                            <span class="row-excluded"
+                              >{{ ATTRIBUTE_EXCLUDED_LINE }}</span
+                            >
                             }
                           </span>
                         </span>
                       </td>
-                      <td>
+                      <td [attr.data-label]="BULK_EMAIL_COLUMN">
                         <span class="cut" [title]="row.primaryEmail"
                           >{{ row.primaryEmail }}</span
                         >
                       </td>
-                      <td>
+                      <td [attr.data-label]="ATTRIBUTE_COLUMN_CURRENT">
                         <span
                           class="cut current-value"
                           [class.not-set]="row.currentValue === null"
@@ -410,7 +420,12 @@
                           >{{ valueText(row.currentValue) }}</span
                         >
                       </td>
-                      <td>
+                      <td [attr.data-label]="ATTRIBUTE_COLUMN_NEW">
+                        @if (row.disposition === 'excluded') {
+                        <span class="not-updated"
+                          >{{ ATTRIBUTE_NOT_UPDATED_TEXT }}</span
+                        >
+                        } @else {
                         <span class="val-new">
                           <span
                             class="material-symbols-outlined"
@@ -423,6 +438,7 @@
                             >{{ valueText(row.newValue) }}</span
                           >
                         </span>
+                        }
                       </td>
                     </tr>
                     }
@@ -616,7 +632,7 @@
                     </tr>
                     } @for (row of resultRows(); track resultRowKey(row)) {
                     <tr>
-                      <td>
+                      <td [attr.data-label]="BULK_USER_COLUMN">
                         <span class="user-cell">
                           <a
                             class="user-link"
@@ -639,12 +655,12 @@
                           </span>
                         </span>
                       </td>
-                      <td>
+                      <td [attr.data-label]="BULK_EMAIL_COLUMN">
                         <span class="cut" [title]="row.primaryEmail"
                           >{{ row.primaryEmail }}</span
                         >
                       </td>
-                      <td>
+                      <td [attr.data-label]="ATTRIBUTE_COLUMN_CURRENT">
                         <span
                           class="cut current-value"
                           [class.not-set]="row.currentValue === null"
@@ -652,7 +668,7 @@
                           >{{ valueText(row.currentValue) }}</span
                         >
                       </td>
-                      <td>
+                      <td [attr.data-label]="ATTRIBUTE_COLUMN_NEW">
                         <span class="val-new">
                           <span
                             class="material-symbols-outlined"
@@ -666,7 +682,7 @@
                           >
                         </span>
                       </td>
-                      <td>
+                      <td [attr.data-label]="BULK_OUTCOME_COLUMN">
                         <span [class]="outcomeChipClass(row)">
                           <span class="dot" aria-hidden="true"></span>
                           {{ outcomeLabel(row) }}

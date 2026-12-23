@@ -13,6 +13,7 @@ import type {
   UserSyncState,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
+import { AccessMeStore } from '../access-scope/access-me.store';
 import { UsersPage } from './users';
 import { UsersStore } from './users.store';
 import { UserGrid } from './user-grid';
@@ -39,6 +40,7 @@ class BulkDialogStub {
   readonly confirmationScope = input<string | null>(null);
   readonly closed = output<void>();
   readonly accepted = output<string>();
+  readonly scopeChanged = output<string>();
   readonly categoriesRetry = output<void>();
 }
 
@@ -102,6 +104,10 @@ function setup(options: {
   offline?: boolean;
   freshness?: { stale: number; refreshing: boolean } | null;
   actions?: string[];
+  /** The coverage list of the asset actions. The default follows `actions`. */
+  coverage?: string[];
+  /** The grant list that `auth.can` answers. The default follows `actions`. */
+  grants?: string[];
   selectedCount?: number;
   categories?: UserAttributeCategory[] | null;
   request?: ReturnType<typeof vi.fn>;
@@ -114,15 +120,28 @@ function setup(options: {
   const sync = signal(options.sync);
   const predicates = signal<UserPredicate[]>(options.predicates ?? []);
   const emptyFilter = signal(options.emptyFilter ?? false);
-  const actions = new Set(options.actions ?? ['users:read']);
+  const grants = new Set(options.grants ?? options.actions ?? ['users:read']);
+  const coverage = new Set(
+    options.coverage ?? options.actions ?? ['users:read'],
+  );
+  const assetCoverage = [...coverage].map((action) => ({
+    action,
+    coverage: 'scoped' as const,
+  }));
   /** The signed-in person. A spec may change it to model a sign-in. */
   const authSession = signal<{
-    identity: { id: string; permissionVersion: number };
-  } | null>(
-    options.principal
-      ? { identity: { id: options.principal, permissionVersion: 1 } }
-      : null,
-  );
+    identity: {
+      id: string;
+      permissionVersion: number;
+      assetCoverage: { action: string; coverage: 'scoped' }[];
+    };
+  } | null>({
+    identity: {
+      id: options.principal ?? 'local-test-principal',
+      permissionVersion: 1,
+      assetCoverage,
+    },
+  });
   const store = {
     session: authSession,
     sync,
@@ -212,11 +231,15 @@ function setup(options: {
       { provide: UsersStore, useValue: store },
       { provide: UserGrid, useClass: GridStub },
       {
+        provide: AccessMeStore,
+        useValue: { ensure: vi.fn(), names: signal<string[]>([]) },
+      },
+      {
         provide: AuthStore,
         useValue: {
           session: authSession,
           metadata: signal({ phase: 3 }),
-          can: (action: string) => actions.has(action),
+          can: (action: string) => grants.has(action),
           request: options.request ?? vi.fn(),
           interrupted: () => false,
         },
@@ -667,6 +690,38 @@ describe('the Users page', () => {
     expect(button(fixture, 'Bulk Actions')).toBeUndefined();
     expect(text(fixture)).not.toContain('Set attributes');
   });
+
+  it('shows Bulk Actions with coverage of users:write and users:bulk-actions and no grant (S2-F2)', () => {
+    setup({
+      sync: ready(),
+      page: { matching: 25, total: 25, observedAt: null },
+      grants: ['connection:diagnose'],
+      coverage: ['users:write', 'users:bulk-actions'],
+      selectedCount: 25,
+    });
+    const fixture = render();
+    const bulk = button(fixture, 'Bulk Actions') as HTMLButtonElement;
+    expect(bulk).toBeTruthy();
+    expect(bulk.disabled).toBe(false);
+  });
+
+  it.each(['users:write', 'users:bulk-actions'] as const)(
+    'hides Bulk Actions without coverage of %s with both grants (S2-F2)',
+    (missing) => {
+      setup({
+        sync: ready(),
+        page: { matching: 25, total: 25, observedAt: null },
+        grants: ['users:write', 'users:bulk-actions'],
+        coverage: ['users:write', 'users:bulk-actions'].filter(
+          (action) => action !== missing,
+        ),
+        selectedCount: 25,
+      });
+      const fixture = render();
+      expect(button(fixture, 'Bulk Actions')).toBeUndefined();
+      expect(text(fixture)).not.toContain('Set attributes');
+    },
+  );
 });
 
 const previewId = '11111111-1111-4111-8111-111111111111';
@@ -906,6 +961,53 @@ describe('the in-grid attribute draft (design K26)', () => {
     const save = button(fixture, 'Save changes') as HTMLButtonElement;
     expect(save.disabled).toBe(true);
     expect(store).toBeDefined();
+  });
+
+  it('enables cell editing with coverage of users:write and no grant (S2-F2)', () => {
+    setup({
+      sync: ready(),
+      grants: ['connection:diagnose'],
+      coverage: ['users:write'],
+      page: { matching: 20, total: 20, observedAt: null },
+    });
+    const fixture = render();
+    const page = fixture.componentInstance as unknown as {
+      editable: () => boolean;
+    };
+    expect(page.editable()).toBe(true);
+  });
+
+  it('keeps cell editing read-only without coverage of users:write with its grant, and when offline (S2-F2)', () => {
+    setup({
+      sync: ready(),
+      grants: ['users:write'],
+      coverage: [],
+      page: { matching: 20, total: 20, observedAt: null },
+    });
+    const offline = render();
+    expect(
+      (
+        offline.componentInstance as unknown as {
+          editable: () => boolean;
+        }
+      ).editable(),
+    ).toBe(false);
+    TestBed.resetTestingModule();
+    setup({
+      sync: ready(),
+      grants: ['connection:diagnose'],
+      coverage: ['users:write'],
+      offline: true,
+      page: { matching: 20, total: 20, observedAt: null },
+    });
+    const fixture = render();
+    expect(
+      (
+        fixture.componentInstance as unknown as {
+          editable: () => boolean;
+        }
+      ).editable(),
+    ).toBe(false);
   });
 
   it('saves one pending change in one step', async () => {
@@ -1165,7 +1267,9 @@ describe('the in-grid attribute draft (design K26)', () => {
     );
     // The page navigates away before the answer arrives, and another person signs in.
     fixture.destroy();
-    session.set({ identity: { id: second, permissionVersion: 1 } });
+    session.set({
+      identity: { id: second, permissionVersion: 1, assetCoverage: [] },
+    });
     const confirmations = TestBed.inject(UserAttributeConfirmationStore);
     confirmations.restore();
     return { release, confirmations, scope };
@@ -1628,7 +1732,31 @@ describe('the in-grid attribute draft (design K26)', () => {
           }),
         ),
       [`/api/users/attribute-previews/${previewId}/targets`]: () =>
-        Response.json({ targets: [], nextCursor: null }),
+        Response.json({
+          targets: [
+            {
+              userId: '1100000000000000001',
+              userName: 'Amara Okafor',
+              primaryEmail: 'amara.okafor@example.org',
+              attribute: 'attr:Student.grade_level',
+              currentValue: 9,
+              newValue: [11],
+              disposition: 'eligible',
+              observedAt: '2026-11-16T12:00:00.000Z',
+            },
+            {
+              userId: '1100000000000000002',
+              userName: 'Aaron Whitfield',
+              primaryEmail: 'aaron.whitfield@example.org',
+              attribute: 'attr:Student.grade_level',
+              currentValue: 7,
+              newValue: [10],
+              disposition: 'eligible',
+              observedAt: '2026-11-16T12:00:00.000Z',
+            },
+          ],
+          nextCursor: null,
+        }),
     });
     const { draft, store } = page({ sync: ready(), request });
     stageTwo(draft);
@@ -1686,6 +1814,518 @@ describe('the in-grid attribute draft (design K26)', () => {
     expect(
       TestBed.inject(UserAttributeConfirmationStore).editsFor(previewId),
     ).toEqual([]);
+  });
+
+  it('opens Review for one excluded edit (S2-F2)', async () => {
+    const request = routes({
+      '/api/users/attribute-previews': () =>
+        Response.json(
+          previewAnswer({
+            attributeChanges: 0,
+            selected: 1,
+            eligible: 0,
+            unchanged: 0,
+            conflicts: 0,
+            excluded: 1,
+          }),
+        ),
+      [`/api/users/attribute-previews/${previewId}/targets`]: () =>
+        Response.json({
+          targets: [
+            {
+              userId: '1100000000000000001',
+              userName: 'Amara Okafor',
+              primaryEmail: 'amara.okafor@example.org',
+              attribute: 'attr:Student.grade_level',
+              currentValue: 9,
+              newValue: null,
+              disposition: 'excluded',
+              observedAt: '2026-11-16T12:00:00.000Z',
+            },
+          ],
+          nextCursor: null,
+        }),
+    });
+    const { draft } = page({ sync: ready(), request });
+    draft.stageText(userRow(), attributeColumn(), '11');
+    const fixture = render();
+    button(fixture, 'Save changes')!.click();
+    await settle(fixture);
+    const dialog = fixture.nativeElement.querySelector('.dialog-stub');
+    expect(dialog).not.toBeNull();
+    expect(dialog!.textContent).toContain(previewId);
+    // The excluded edit stays in the draft while Review shows it.
+    expect(draft.counts().changes).toBe(1);
+    expect(
+      TestBed.inject(UserAttributeConfirmationStore).editsFor(previewId),
+    ).toEqual([]);
+  });
+
+  /** The two target rows of a save of two edits: the first eligible, the second excluded. */
+  const mixedTargets = {
+    targets: [
+      {
+        userId: '1100000000000000001',
+        userName: 'Amara Okafor',
+        primaryEmail: 'amara.okafor@example.org',
+        attribute: 'attr:Student.grade_level',
+        currentValue: 9,
+        newValue: [11],
+        disposition: 'eligible',
+        observedAt: '2026-11-16T12:00:00.000Z',
+      },
+      {
+        userId: '1100000000000000002',
+        userName: 'Aaron Whitfield',
+        primaryEmail: 'aaron.whitfield@example.org',
+        attribute: 'attr:Student.grade_level',
+        currentValue: 7,
+        newValue: null,
+        disposition: 'excluded',
+        observedAt: '2026-11-16T12:00:00.000Z',
+      },
+    ],
+    nextCursor: null,
+  };
+
+  it('settles only the eligible edit of a mixed save and keeps the excluded edit (S2-F2)', async () => {
+    const principal = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const mixed = previewAnswer({
+      attributeChanges: 1,
+      selected: 2,
+      eligible: 1,
+      unchanged: 0,
+      conflicts: 0,
+      excluded: 1,
+    });
+    const request = routes({
+      '/api/users/attribute-previews': () => Response.json(mixed),
+      [`/api/users/attribute-previews/${previewId}/targets`]: () =>
+        Response.json(mixedTargets),
+    });
+    const { draft, store } = page({ sync: ready(), request, principal });
+    stageTwo(draft);
+    const fixture = render();
+    button(fixture, 'Save changes')!.click();
+    await settle(fixture);
+    const confirmations = TestBed.inject(UserAttributeConfirmationStore);
+    // Only the eligible edit is retained for the confirmation and its recovery.
+    const retained = confirmations.editsFor(previewId);
+    expect(retained).toHaveLength(1);
+    expect(retained[0]?.userId).toBe('1100000000000000001');
+    const scope = `grid:${store.selectionTab}`;
+    expect(confirmations.begin(scope, mixed as never, ['Grade level'])).toBe(
+      principal,
+    );
+    confirmations.accept(
+      principal,
+      scope,
+      mixed as never,
+      ['Grade level'],
+      'UAT-014',
+    );
+    const dialog = fixture.debugElement.query(By.directive(BulkDialogStub));
+    dialog.componentInstance.accepted.emit('UAT-014');
+    jobSettles();
+    fixture.detectChanges();
+    await settle(fixture);
+    expect(draft.entries().map((entry) => entry.userId)).toEqual([
+      '1100000000000000002',
+    ]);
+    expect(draft.settledUserIds()).toEqual(['1100000000000000001']);
+  });
+
+  it('keeps the excluded edit when a reload recovers the accepted receipt (S2-F2)', async () => {
+    const principal = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const mixed = previewAnswer({
+      attributeChanges: 1,
+      selected: 2,
+      eligible: 1,
+      unchanged: 0,
+      conflicts: 0,
+      excluded: 1,
+    });
+    const request = routes({
+      '/api/users/attribute-previews': () => Response.json(mixed),
+      [`/api/users/attribute-previews/${previewId}/targets`]: () =>
+        Response.json(mixedTargets),
+    });
+    const first = page({ sync: ready(), request, principal });
+    stageTwo(first.draft);
+    const firstFixture = render();
+    button(firstFixture, 'Save changes')!.click();
+    await settle(firstFixture);
+    const confirmations = TestBed.inject(UserAttributeConfirmationStore);
+    const retained = confirmations.editsFor(previewId);
+    expect(retained).toHaveLength(1);
+    const scope = `grid:${first.store.selectionTab}`;
+    // The dialog accepted the job, and the page reloaded before its job answered.
+    sessionStorage.setItem(
+      `${USER_ATTRIBUTE_CONFIRMATION_PREFIX}${principal}.${scope}`,
+      JSON.stringify({
+        userId: scope,
+        submittedBy: principal,
+        preview: mixed,
+        attributeNames: ['Grade level'],
+        edits: retained,
+        message: '',
+        phase: 'accepted',
+        displayId: 'UAT-014',
+      }),
+    );
+    firstFixture.destroy();
+    TestBed.resetTestingModule();
+    const second = page({ sync: ready(), request: routes({}), principal });
+    const job = jobSettles();
+    const secondFixture = render();
+    await settle(secondFixture);
+    expect(job).toHaveBeenCalled();
+    expect(second.draft.entries().map((entry) => entry.userId)).toEqual([
+      '1100000000000000002',
+    ]);
+    expect(second.draft.settledUserIds()).toEqual(['1100000000000000001']);
+    expect(
+      second.draft.valueFor(
+        userRow({ userId: '1100000000000000002' }),
+        attributeColumn(),
+      ),
+    ).toBe('10');
+  });
+
+  /** The one target row of a count-only mixed save: the excluded user has no row (rule M2). */
+  const countOnlyTargets = {
+    targets: [mixedTargets.targets[0]],
+    nextCursor: null,
+  };
+
+  it('keeps a count-only excluded edit out of the confirmation and in the draft (S2-F2)', async () => {
+    const principal = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const mixed = previewAnswer({
+      attributeChanges: 1,
+      selected: 2,
+      eligible: 1,
+      unchanged: 0,
+      conflicts: 0,
+      excluded: 1,
+    });
+    const request = routes({
+      '/api/users/attribute-previews': () => Response.json(mixed),
+      [`/api/users/attribute-previews/${previewId}/targets`]: () =>
+        Response.json(countOnlyTargets),
+    });
+    const { draft, store } = page({ sync: ready(), request, principal });
+    stageTwo(draft);
+    const fixture = render();
+    button(fixture, 'Save changes')!.click();
+    await settle(fixture);
+    const confirmations = TestBed.inject(UserAttributeConfirmationStore);
+    // The excluded edit has no target row, so the confirmation holds the eligible edit only.
+    const retained = confirmations.editsFor(previewId);
+    expect(retained).toHaveLength(1);
+    expect(retained[0]?.userId).toBe('1100000000000000001');
+    const scope = `grid:${store.selectionTab}`;
+    expect(confirmations.begin(scope, mixed as never, ['Grade level'])).toBe(
+      principal,
+    );
+    confirmations.accept(
+      principal,
+      scope,
+      mixed as never,
+      ['Grade level'],
+      'UAT-014',
+    );
+    const dialog = fixture.debugElement.query(By.directive(BulkDialogStub));
+    dialog.componentInstance.accepted.emit('UAT-014');
+    jobSettles();
+    fixture.detectChanges();
+    await settle(fixture);
+    // The excluded edit stays pending in the draft and shows its staged value.
+    expect(draft.entries().map((entry) => entry.userId)).toEqual([
+      '1100000000000000002',
+    ]);
+    expect(draft.entries()[0]?.state).toBe('pending');
+    expect(draft.settledUserIds()).toEqual(['1100000000000000001']);
+    expect(
+      draft.settledFor('1100000000000000002', attributeColumn().id),
+    ).toBeNull();
+    expect(
+      draft.valueFor(
+        userRow({ userId: '1100000000000000002' }),
+        attributeColumn(),
+      ),
+    ).toBe('10');
+  });
+
+  it('keeps a count-only excluded edit when a reload recovers the accepted receipt (S2-F2)', async () => {
+    const principal = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const mixed = previewAnswer({
+      attributeChanges: 1,
+      selected: 2,
+      eligible: 1,
+      unchanged: 0,
+      conflicts: 0,
+      excluded: 1,
+    });
+    const request = routes({
+      '/api/users/attribute-previews': () => Response.json(mixed),
+      [`/api/users/attribute-previews/${previewId}/targets`]: () =>
+        Response.json(countOnlyTargets),
+    });
+    const first = page({ sync: ready(), request, principal });
+    stageTwo(first.draft);
+    const firstFixture = render();
+    button(firstFixture, 'Save changes')!.click();
+    await settle(firstFixture);
+    const confirmations = TestBed.inject(UserAttributeConfirmationStore);
+    const retained = confirmations.editsFor(previewId);
+    expect(retained).toHaveLength(1);
+    const scope = `grid:${first.store.selectionTab}`;
+    // The dialog accepted the job, and the page reloaded before its job answered.
+    sessionStorage.setItem(
+      `${USER_ATTRIBUTE_CONFIRMATION_PREFIX}${principal}.${scope}`,
+      JSON.stringify({
+        userId: scope,
+        submittedBy: principal,
+        preview: mixed,
+        attributeNames: ['Grade level'],
+        edits: retained,
+        message: '',
+        phase: 'accepted',
+        displayId: 'UAT-014',
+      }),
+    );
+    firstFixture.destroy();
+    TestBed.resetTestingModule();
+    const second = page({ sync: ready(), request: routes({}), principal });
+    const job = jobSettles();
+    const secondFixture = render();
+    await settle(secondFixture);
+    expect(job).toHaveBeenCalled();
+    expect(second.draft.entries().map((entry) => entry.userId)).toEqual([
+      '1100000000000000002',
+    ]);
+    expect(second.draft.entries()[0]?.state).toBe('pending');
+    expect(second.draft.settledUserIds()).toEqual(['1100000000000000001']);
+    expect(
+      second.draft.settledFor('1100000000000000002', attributeColumn().id),
+    ).toBeNull();
+    expect(
+      second.draft.valueFor(
+        userRow({ userId: '1100000000000000002' }),
+        attributeColumn(),
+      ),
+    ).toBe('10');
+  });
+
+  const SCOPE_CHANGED_TEXT =
+    'Your access changed after this preview was prepared. Prepare a new preview.';
+  const KEPT_SCOPE_TEXT = 'Your access changed. Your changes are still here.';
+
+  it('releases the dead preview and shows text 2 when the first confirm answers scope-changed (S2-F2)', async () => {
+    const request = routes({
+      '/api/users/attribute-previews': () => Response.json(previewAnswer()),
+      [`/api/users/attribute-previews/${previewId}/confirm`]: () =>
+        Response.json({ reason: 'scope-changed' }, { status: 409 }),
+    });
+    const { draft, store } = page({ sync: ready(), request });
+    draft.stageText(userRow(), attributeColumn(), '11');
+    const fixture = render();
+    button(fixture, 'Save changes')!.click();
+    await settle(fixture);
+    expect(draft.line()).toEqual({
+      text: SCOPE_CHANGED_TEXT,
+      tone: 'error',
+    });
+    expect(draft.entries()).toHaveLength(1);
+    expect(fixture.nativeElement.querySelector('.dialog-stub')).toBeNull();
+    expect(
+      TestBed.inject(UserAttributeConfirmationStore).pending(
+        `grid:${store.selectionTab}`,
+      ),
+    ).toBeNull();
+    expect(
+      request.mock.calls.filter(
+        ([path]) => path === '/api/users/attribute-previews',
+      ),
+    ).toHaveLength(1);
+    expect(
+      request.mock.calls.filter(([path]) => String(path).endsWith('/targets')),
+    ).toHaveLength(0);
+  });
+
+  it('releases the dead preview and shows text 2 when the grid row read answers scope-changed (S2-F2)', async () => {
+    const preview = previewAnswer({
+      attributeChanges: 2,
+      selected: 2,
+      eligible: 2,
+    });
+    let targetsReads = 0;
+    const request = routes({
+      '/api/users/attribute-previews': () => Response.json(preview),
+      [`/api/users/attribute-previews/${previewId}/targets`]: () => {
+        targetsReads += 1;
+        return Response.json({ reason: 'scope-changed' }, { status: 409 });
+      },
+    });
+    const { draft, store } = page({ sync: ready(), request });
+    stageTwo(draft);
+    const fixture = render();
+    button(fixture, 'Save changes')!.click();
+    await settle(fixture);
+    expect(draft.line()).toEqual({
+      text: SCOPE_CHANGED_TEXT,
+      tone: 'error',
+    });
+    expect(draft.entries()).toHaveLength(2);
+    expect(targetsReads).toBe(1);
+    expect(button(fixture, 'Retry')).toBeUndefined();
+    expect(fixture.nativeElement.querySelector('.dialog-stub')).toBeNull();
+    expect(
+      TestBed.inject(UserAttributeConfirmationStore).pending(
+        `grid:${store.selectionTab}`,
+      ),
+    ).toBeNull();
+    expect(
+      request.mock.calls.filter(
+        ([path]) => path === '/api/users/attribute-previews',
+      ),
+    ).toHaveLength(1);
+  });
+
+  it('closes the grid Review dialog and shows text 2 in the draft bar (S2-F2)', async () => {
+    const preview = previewAnswer({
+      attributeChanges: 2,
+      selected: 2,
+      eligible: 2,
+    });
+    const request = routes({
+      '/api/users/attribute-previews': () => Response.json(preview),
+      [`/api/users/attribute-previews/${previewId}/targets`]: () =>
+        Response.json({
+          targets: [
+            {
+              userId: '1100000000000000001',
+              userName: 'Amara Okafor',
+              primaryEmail: 'amara.okafor@example.org',
+              attribute: 'attr:Student.grade_level',
+              currentValue: 9,
+              newValue: [11],
+              disposition: 'eligible',
+              observedAt: '2026-11-16T12:00:00.000Z',
+            },
+            {
+              userId: '1100000000000000002',
+              userName: 'Aaron Whitfield',
+              primaryEmail: 'aaron.whitfield@example.org',
+              attribute: 'attr:Student.grade_level',
+              currentValue: 7,
+              newValue: [10],
+              disposition: 'eligible',
+              observedAt: '2026-11-16T12:00:00.000Z',
+            },
+          ],
+          nextCursor: null,
+        }),
+    });
+    const { draft, store } = page({ sync: ready(), request });
+    stageTwo(draft);
+    const fixture = render();
+    button(fixture, 'Save changes')!.click();
+    await settle(fixture);
+    const dialog = fixture.debugElement.query(By.directive(BulkDialogStub));
+    expect(dialog).not.toBeNull();
+    dialog.componentInstance.scopeChanged.emit(SCOPE_CHANGED_TEXT);
+    dialog.componentInstance.closed.emit();
+    fixture.detectChanges();
+    await settle(fixture);
+    expect(fixture.nativeElement.querySelector('.dialog-stub')).toBeNull();
+    expect(draft.line()).toEqual({
+      text: SCOPE_CHANGED_TEXT,
+      tone: 'error',
+    });
+    expect(draft.entries()).toHaveLength(2);
+    expect(
+      TestBed.inject(UserAttributeConfirmationStore).pending(
+        `grid:${store.selectionTab}`,
+      ),
+    ).toBeNull();
+  });
+
+  it('keeps the record and shows the built text when the grid replay answers scope-changed (S2-F2)', async () => {
+    let confirms = 0;
+    const request = routes({
+      '/api/users/attribute-previews': () => Response.json(previewAnswer()),
+      [`/api/users/attribute-previews/${previewId}/confirm`]: () => {
+        confirms += 1;
+        return confirms === 1
+          ? Response.json({ reason: 'unavailable' }, { status: 503 })
+          : Response.json({ reason: 'scope-changed' }, { status: 409 });
+      },
+    });
+    const { draft, store } = page({ sync: ready(), request });
+    draft.stageText(userRow(), attributeColumn(), '11');
+    const fixture = render();
+    button(fixture, 'Save changes')!.click();
+    await settle(fixture);
+    const scope = `grid:${store.selectionTab}`;
+    const confirmations = TestBed.inject(UserAttributeConfirmationStore);
+    expect(confirmations.pending(scope)?.phase).toBe('uncertain');
+    button(fixture, 'Save changes')!.click();
+    await settle(fixture);
+    expect(draft.line()).toEqual({
+      text: KEPT_SCOPE_TEXT,
+      tone: 'error',
+    });
+    expect(confirmations.pending(scope)?.phase).toBe('uncertain');
+    expect(confirmations.pending(scope)?.message).toBe(KEPT_SCOPE_TEXT);
+    expect(draft.entries()).toHaveLength(1);
+    expect(
+      request.mock.calls.filter(
+        ([path]) => path === '/api/users/attribute-previews',
+      ),
+    ).toHaveLength(1);
+    expect(confirms).toBe(2);
+  });
+
+  it('keeps the record and shows the built text when a reload replay of the grid save answers scope-changed (S2-F2)', async () => {
+    const principal = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const request = routes({
+      [`/api/users/attribute-previews/${previewId}/confirm`]: () =>
+        Response.json({ reason: 'scope-changed' }, { status: 409 }),
+    });
+    const { draft, store } = page({ sync: ready(), request, principal });
+    draft.stageText(userRow(), attributeColumn(), '11');
+    const scope = `grid:${store.selectionTab}`;
+    sessionStorage.setItem(
+      `${USER_ATTRIBUTE_CONFIRMATION_PREFIX}${principal}.${scope}`,
+      JSON.stringify({
+        userId: scope,
+        submittedBy: principal,
+        preview: previewAnswer(),
+        attributeNames: ['Grade level'],
+        edits: draft.edits(),
+        message: '',
+        phase: 'confirming',
+        displayId: null,
+      }),
+    );
+    const fixture = render();
+    button(fixture, 'Save changes')!.click();
+    await settle(fixture);
+    expect(draft.line()).toEqual({
+      text: KEPT_SCOPE_TEXT,
+      tone: 'error',
+    });
+    const confirmations = TestBed.inject(UserAttributeConfirmationStore);
+    expect(confirmations.pending(scope)?.phase).toBe('uncertain');
+    expect(confirmations.pending(scope)?.message).toBe(KEPT_SCOPE_TEXT);
+    expect(draft.entries()).toHaveLength(1);
+    // The replay after the reload prepared no second preview.
+    expect(
+      request.mock.calls.filter(
+        ([path]) => path === '/api/users/attribute-previews',
+      ),
+    ).toHaveLength(0);
   });
 });
 

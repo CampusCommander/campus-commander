@@ -259,6 +259,10 @@ async function setup(options: {
   neighbor?: () => Promise<UserRow | null>;
   /** The `users:write` answer of the mocked AuthStore. */
   canWrite?: boolean;
+  /** The coverage list of the asset actions. The default follows `canWrite`. */
+  coverage?: string[];
+  /** The grant list that `auth.can` answers. The default follows `canWrite`. */
+  grants?: string[];
   /** The `audit:read` answer of the mocked AuthStore (card 16). */
   audit?: boolean;
   /** The mocked preview flow of the card form. */
@@ -332,16 +336,27 @@ async function setup(options: {
         provide: AuthStore,
         useValue: {
           session: signal({
-            identity: { id: 'synthetic-user-detail', grants: [] },
+            identity: {
+              id: 'synthetic-user-detail',
+              grants: [],
+              assetCoverage: (
+                options.coverage ?? (options.canWrite ? ['users:write'] : [])
+              ).map((action) => ({ action, coverage: 'scoped' as const })),
+            },
             expiresAt: '2026-11-20T12:00:00.000Z',
             csrfToken: 'a'.repeat(64),
           }),
           metadata: signal({ phase: 3 }),
-          can: vi.fn((action: string) =>
-            action === 'audit:read'
-              ? (options.audit ?? false)
-              : (options.canWrite ?? false),
-          ),
+          can: vi.fn((action: string) => {
+            if (action === 'audit:read') return options.audit ?? false;
+            if (action === 'users:write')
+              return (
+                options.grants?.includes('users:write') ??
+                options.canWrite ??
+                false
+              );
+            return false;
+          }),
           request,
         },
       },
@@ -632,6 +647,22 @@ describe('the user details page', () => {
 
   it('shows no Edit button without users:write', async () => {
     const { button } = await setup({});
+    expect(button('Edit')).toBeUndefined();
+  });
+
+  it('shows Edit with coverage of users:write and no grant (S2-F2)', async () => {
+    const { button } = await setup({
+      coverage: ['users:write'],
+      grants: [],
+    });
+    expect(button('Edit')).toBeDefined();
+  });
+
+  it('hides Edit without coverage of users:write with its grant (S2-F2)', async () => {
+    const { button } = await setup({
+      coverage: [],
+      grants: ['users:write'],
+    });
     expect(button('Edit')).toBeUndefined();
   });
 
