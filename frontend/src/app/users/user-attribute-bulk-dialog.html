@@ -668,7 +668,7 @@
                           >{{ valueText(row.currentValue) }}</span
                         >
                       </td>
-                      <td>
+                      <td [attr.data-label]="ATTRIBUTE_COLUMN_NEW">
                         <span class="val-new">
                           <span
                             class="material-symbols-outlined"
@@ -682,7 +682,7 @@
                           >
                         </span>
                       </td>
-                      <td>
+                      <td [attr.data-label]="BULK_OUTCOME_COLUMN">
                         <span [class]="outcomeChipClass(row)">
                           <span class="dot" aria-hidden="true"></span>
                           {{ outcomeLabel(row) }}

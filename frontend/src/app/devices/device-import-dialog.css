@@ -591,6 +591,8 @@
   .report-panel {
     min-height: 400px;
   }
+  /* The user review table (.report-table.bulk) takes a stacked row layout in the Users
+     dialog stylesheet; its cells skip this compact rule. */
   .report-table:not(.rs) col {
     width: auto !important;
   }
@@ -600,8 +602,8 @@
   .report-table.rv col:nth-child(3) {
     width: 28% !important;
   }
-  .report-table:not(.rs) th,
-  .report-table:not(.rs) td {
+  .report-table:not(.rs):not(.bulk) th,
+  .report-table:not(.rs):not(.bulk) td {
     height: auto;
     padding: 4px 2px;
     white-space: normal;

@@ -160,6 +160,7 @@ type PreviewKind =
   | 'selection-excluded'
   | 'selection-mixed'
   | 'grid-mixed'
+  | 'grid-mixed-count-only'
   | 'details-eligible'
   | 'details-excluded'
   | 'details-count-only';
@@ -218,7 +219,7 @@ function previewFor(kind: PreviewKind, id: string) {
       conflicts: 0,
       excluded: kind === 'selection-mixed' ? 1 : 2,
     };
-  if (kind === 'grid-mixed')
+  if (kind === 'grid-mixed' || kind === 'grid-mixed-count-only')
     return {
       ...base,
       source: 'edit-list' as const,
@@ -287,6 +288,9 @@ function targetsFor(kind: PreviewKind, disposition: string | null) {
       target(0, 'attr:Student.grade_level', 10, [12], 'eligible'),
       target(1, 'attr:Student.grade_level', 11, [10], 'excluded'),
     ];
+  } else if (kind === 'grid-mixed-count-only') {
+    // The excluded count is above the rows: Aaron has no target row (rule M2).
+    rows = [target(0, 'attr:Student.grade_level', 10, [12], 'eligible')];
   } else if (kind === 'details-eligible') {
     rows = [target(0, 'attr:Student.grade_level', 10, [11], 'eligible')];
   } else if (kind === 'details-excluded') {
@@ -558,6 +562,80 @@ async function axe(page: Page): Promise<void> {
   expect(result.violations).toEqual([]);
 }
 
+/**
+ * The clipped, zero-width, or overflowing cells of the report table in a dialog. At 320 px
+ * a stacked row must keep every text node visible inside its row (S2-F2 review fix).
+ */
+async function narrowTableProblems(root: Locator): Promise<string[]> {
+  return root.evaluate((dialog) => {
+    const problems: string[] = [];
+    for (const wrap of dialog.querySelectorAll<HTMLElement>(
+      '.report-table-wrap',
+    )) {
+      if (wrap.scrollWidth > wrap.clientWidth + 1)
+        problems.push(
+          `table scrolls sideways: ${wrap.scrollWidth} > ${wrap.clientWidth}`,
+        );
+    }
+    for (const row of dialog.querySelectorAll<HTMLElement>(
+      '.report-table tbody tr:not(.message-row)',
+    )) {
+      const rowRect = row.getBoundingClientRect();
+      if (rowRect.width < 1 || rowRect.height < 1) continue;
+      let previousBottom = -Infinity;
+      for (const td of [...row.querySelectorAll<HTMLElement>('td')]) {
+        const cellRect = td.getBoundingClientRect();
+        if (cellRect.width < 1 || cellRect.height < 1)
+          problems.push(`zero-width cell: ${td.textContent?.trim()}`);
+        if (cellRect.top < previousBottom - 1)
+          problems.push(`cells overlap: ${td.textContent?.trim()}`);
+        previousBottom = Math.max(previousBottom, cellRect.bottom);
+        if (
+          cellRect.right > rowRect.right + 1 ||
+          cellRect.left < rowRect.left - 1
+        )
+          problems.push(`cell outside row: ${td.textContent?.trim()}`);
+        for (const node of [
+          ...td.querySelectorAll<HTMLElement>(
+            '.user-cell, .nw, .cut, .row-excluded, .row-attribute, .not-updated, .new-value, .current-value, .outcome-reason, .status-chip',
+          ),
+        ]) {
+          const text = (node.textContent ?? '').trim();
+          if (!text) continue;
+          const rect = node.getBoundingClientRect();
+          if (rect.width < 1 || rect.height < 1) {
+            problems.push(`clipped: ${text}`);
+            continue;
+          }
+          const style = getComputedStyle(node);
+          if (
+            (style.overflow !== 'visible' || style.overflowX !== 'visible') &&
+            (node.scrollWidth > node.clientWidth + 1 ||
+              node.scrollHeight > node.clientHeight + 1)
+          )
+            problems.push(`clipped: ${text}`);
+          if (
+            rect.top < cellRect.top - 1 ||
+            rect.bottom > cellRect.bottom + 1 ||
+            rect.left < cellRect.left - 1 ||
+            rect.right > cellRect.right + 1
+          )
+            problems.push(`outside its cell: ${text}`);
+          if (rect.right > rowRect.right + 1 || rect.left < rowRect.left - 1)
+            problems.push(`outside row: ${text}`);
+          if (rect.height > 4 * parseFloat(style.lineHeight || '18') + 8)
+            problems.push(
+              `wrapped too tall (${Math.round(rect.height)}px): ${text}`,
+            );
+        }
+      }
+      if (previousBottom > rowRect.bottom + 1)
+        problems.push('row clips its cells');
+    }
+    return problems;
+  });
+}
+
 test.use({
   viewport: { width: 1440, height: 900 },
   deviceScaleFactor: 1,
@@ -715,6 +793,110 @@ test('a grid save with an exclusion opens Review and marks the excluded row (S2-
   await expect(
     dialog.getByRole('button', { name: 'Set attributes on 1 user' }),
   ).toBeEnabled();
+  expect(scenario.previewPosts).toBe(1);
+});
+
+test('a grid save with a count-only excluded edit keeps it pending after an accepted save (S2-F2)', async ({
+  page,
+}) => {
+  const scenario = await world(page, {
+    previewKind: 'grid-mixed-count-only',
+    confirmKind: 'ok',
+  });
+  await openUsers(page, scenario);
+  await showAttributes(page);
+  await editText(page, 'Amara Okafor', 'attr:Student.grade_level', '12');
+  await editText(page, 'Aaron Whitfield', 'attr:Student.grade_level', '10');
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByRole('heading', { name: 'Review' })).toBeVisible();
+  await dialog.getByRole('tab', { name: /^Excluded/ }).click();
+  await expect(dialog.locator('tbody tr.message-row')).toContainText(
+    'No rows in this view.',
+  );
+  await expect(dialog.locator('.report-pager')).toContainText(
+    '0 rows · 1 excluded',
+  );
+  await expect(dialog.locator('table')).not.toContainText('Aaron Whitfield');
+  await expect(dialog.locator('table')).not.toContainText(
+    'aaron.whitfield@example.org',
+  );
+  await expect(dialog.locator('table')).not.toContainText(userIdOf(1));
+  await dialog
+    .getByRole('button', { name: 'Set attributes on 1 user' })
+    .click();
+  await expect.poll(() => scenario.confirmCalls, { timeout: 5000 }).toBe(1);
+  const close = dialog
+    .locator('.export-actions')
+    .getByRole('button', { name: 'Close', exact: true });
+  await expect(close).toBeVisible();
+  await close.click();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  // The accepted save settles the eligible edit only. The count-only excluded edit stays
+  // pending in the draft and its cell shows its staged value, not a saved value.
+  await expect(page.locator('#draft-count')).toHaveText(
+    '1 pending change · 1 user',
+  );
+  const excludedCell = cell(
+    page,
+    'Aaron Whitfield',
+    'attr:Student.grade_level',
+  );
+  await expect(excludedCell).toHaveClass(/user-attribute-draft-pending/);
+  await expect(excludedCell.locator('.attribute-cell-value')).toHaveText('10');
+  const eligibleCell = cell(page, 'Amara Okafor', 'attr:Student.grade_level');
+  await expect(eligibleCell).not.toHaveClass(/user-attribute-draft-pending/);
+  await expect(eligibleCell.locator('.attribute-cell-value')).toHaveText('12');
+  expect(scenario.previewPosts).toBe(1);
+  expect(scenario.confirmCalls).toBe(1);
+});
+
+test('a count-only excluded edit stays pending when a reload recovers the accepted receipt (S2-F2)', async ({
+  page,
+}) => {
+  const scenario = await world(page, {
+    previewKind: 'grid-mixed-count-only',
+    confirmKind: 'ok',
+  });
+  await openUsers(page, scenario);
+  await showAttributes(page);
+  await editText(page, 'Amara Okafor', 'attr:Student.grade_level', '12');
+  await editText(page, 'Aaron Whitfield', 'attr:Student.grade_level', '10');
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByRole('heading', { name: 'Review' })).toBeVisible();
+  await dialog
+    .getByRole('button', { name: 'Set attributes on 1 user' })
+    .click();
+  await expect.poll(() => scenario.confirmCalls, { timeout: 5000 }).toBe(1);
+  const close = dialog
+    .locator('.export-actions')
+    .getByRole('button', { name: 'Close', exact: true });
+  await expect(close).toBeVisible();
+  await close.click();
+  await expect(page.locator('#draft-count')).toHaveText(
+    '1 pending change · 1 user',
+  );
+  // The same tab reloads before the job answers. The accepted receipt recovers the
+  // eligible edit only, so the excluded edit stays in the draft.
+  await page.reload();
+  await expect(
+    page.getByRole('heading', { name: 'Users', exact: true }),
+  ).toBeVisible();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(page.locator('#draft-count')).toHaveText(
+    '1 pending change · 1 user',
+  );
+  await showAttributes(page);
+  const excludedCell = cell(
+    page,
+    'Aaron Whitfield',
+    'attr:Student.grade_level',
+  );
+  await expect(excludedCell).toHaveClass(/user-attribute-draft-pending/);
+  await expect(excludedCell.locator('.attribute-cell-value')).toHaveText('10');
+  const eligibleCell = cell(page, 'Amara Okafor', 'attr:Student.grade_level');
+  await expect(eligibleCell).not.toHaveClass(/user-attribute-draft-pending/);
   expect(scenario.previewPosts).toBe(1);
 });
 
@@ -971,11 +1153,23 @@ test('captures the user states in the light and dark themes at both widths (S2-F
     const dialog = page.getByRole('dialog');
     await pickPrograms(page, dialog);
     await dialog.getByRole('button', { name: 'Review', exact: true }).click();
-    await dialog.getByRole('tab', { name: /^Excluded/ }).click();
-    await expect(dialog).toContainText(NOT_UPDATED);
+    await expect(dialog.getByRole('heading', { name: 'Review' })).toBeVisible();
     for (const width of [1440, 320] as const) {
       await page.setViewportSize({ width, height: width === 320 ? 800 : 900 });
       await page.evaluate(() => document.fonts.ready);
+      for (const [tab, text] of [
+        [/^Proposed/, 'No rows in this view.'],
+        [/^No change needed/, 'No rows in this view.'],
+        [/^Excluded/, NOT_UPDATED],
+      ] as const) {
+        await dialog.getByRole('tab', { name: tab }).click();
+        await expect(dialog).toContainText(text);
+        if (width === 320) {
+          // No cell clips or wraps one character per line at 320 px (S2-F2 review fix).
+          expect(await narrowTableProblems(dialog)).toEqual([]);
+        }
+      }
+      await expect(dialog).toContainText(NOT_UPDATED);
       expect(
         await page.evaluate(
           () =>
@@ -1029,6 +1223,58 @@ test('captures the user states in the light and dark themes at both widths (S2-F
       await shot(page, `details-excluded-${theme}-${width}.png`);
     }
     expect(excluded.previewPosts).toBe(1);
+
+    // The prepared grid-save review on the Proposed and Excluded tabs.
+    await page.unroute('**/api/**');
+
+    const gridReview = await world(page, { previewKind: 'grid-mixed', theme });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/users');
+    await expect(
+      page.getByRole('gridcell', { name: 'Amara Okafor', exact: true }),
+    ).toBeVisible();
+    await showAttributes(page);
+    await editText(page, 'Amara Okafor', 'attr:Student.grade_level', '12');
+    await editText(page, 'Aaron Whitfield', 'attr:Student.grade_level', '10');
+    await page.getByRole('button', { name: 'Save changes' }).click();
+    const gridDialog = page.getByRole('dialog');
+    await expect(
+      gridDialog.getByRole('heading', { name: 'Review' }),
+    ).toBeVisible();
+    for (const width of [1440, 320] as const) {
+      await page.setViewportSize({ width, height: width === 320 ? 800 : 900 });
+      await page.evaluate(() => document.fonts.ready);
+      await gridDialog.getByRole('tab', { name: /^Proposed/ }).click();
+      await expect(gridDialog.locator('tbody tr')).toContainText(
+        'Amara Okafor',
+      );
+      if (width === 320)
+        expect(await narrowTableProblems(gridDialog)).toEqual([]);
+      expect(
+        await page.evaluate(
+          () =>
+            document.documentElement.scrollWidth <=
+            document.documentElement.clientWidth,
+        ),
+      ).toBe(true);
+      await shot(page, `review-grid-proposed-${theme}-${width}.png`);
+      await gridDialog.getByRole('tab', { name: /^Excluded/ }).click();
+      await expect(gridDialog.locator('tbody tr')).toContainText(
+        'Aaron Whitfield',
+      );
+      await expect(gridDialog.locator('tbody tr')).toContainText(EXCLUDED_LINE);
+      if (width === 320)
+        expect(await narrowTableProblems(gridDialog)).toEqual([]);
+      expect(
+        await page.evaluate(
+          () =>
+            document.documentElement.scrollWidth <=
+            document.documentElement.clientWidth,
+        ),
+      ).toBe(true);
+      await shot(page, `review-grid-excluded-${theme}-${width}.png`);
+    }
+    expect(gridReview.previewPosts).toBe(1);
 
     // The draft bar with text 2.
     await page.unroute('**/api/**');
