@@ -44,6 +44,12 @@ const device = (extra: Partial<DeviceDetail> = {}): DeviceDetail => ({
   ...extra,
 });
 
+const UPDATE_COVERAGE = [
+  'devices:read',
+  'devices:write',
+  'devices:bulk-actions',
+] as const;
+
 /** The typed read that the details page consumes (I1). */
 type DeviceRead = Awaited<ReturnType<DevicesStore['device']>>;
 
@@ -63,15 +69,15 @@ async function setup(options: {
   offline?: boolean;
   /** The three Update device permissions (docs/ui/rules.md:73). */
   allowed?: boolean;
+  /** The asset coverage of the person. The default follows `allowed`. */
+  coverage?: readonly string[];
   /** The `audit:read` answer of the mocked AuthStore (card 16). */
   audit?: boolean;
   /** False leaves the customer scope unread, as a slow sync answer does. */
   sync?: boolean;
 }) {
-  const can = vi.fn((action: string) =>
-    action === 'audit:read'
-      ? (options.audit ?? false)
-      : (options.allowed ?? false),
+  const can = vi.fn(
+    (action: string) => action === 'audit:read' && (options.audit ?? false),
   );
   const store = {
     device: options.nextPending
@@ -129,7 +135,13 @@ async function setup(options: {
         useValue: {
           can,
           session: signal({
-            identity: { id: 'synthetic-device-detail', grants: [] },
+            identity: {
+              id: 'synthetic-device-detail',
+              grants: [],
+              assetCoverage: (
+                options.coverage ?? (options.allowed ? UPDATE_COVERAGE : [])
+              ).map((action) => ({ action, coverage: 'all' })),
+            },
             expiresAt: '2026-10-20T12:00:00.000Z',
             csrfToken: 'a'.repeat(64),
           }),
@@ -158,7 +170,7 @@ async function setup(options: {
     [...element.querySelectorAll('button')].find(
       (candidate) => candidate.textContent?.trim() === name,
     );
-  return { store, element, navigate, button, fixture, request };
+  return { store, element, navigate, button, fixture, request, can };
 }
 
 it('shows the Google battery class, capacity, and recent reports', async () => {
@@ -374,6 +386,41 @@ it('disables Update device with the permission note beside it', async () => {
     DEVICE_UPDATE_PERMISSION_MESSAGE,
   );
 });
+
+it('enables Update device with coverage of its three actions and no grant (S2-F1)', async () => {
+  const { element, button, can } = await setup({
+    read: deviceRead(),
+    allowed: true,
+  });
+  expect(button('Update device')!.disabled).toBe(false);
+  expect(element.querySelector('#update-device-note')).toBeNull();
+  expect(can.mock.calls.map(([action]) => action)).not.toContain(
+    'devices:read',
+  );
+  expect(can.mock.calls.map(([action]) => action)).not.toContain(
+    'devices:write',
+  );
+  expect(can.mock.calls.map(([action]) => action)).not.toContain(
+    'devices:bulk-actions',
+  );
+});
+
+for (const missing of [
+  'devices:read',
+  'devices:write',
+  'devices:bulk-actions',
+] as const) {
+  it(`disables Update device when coverage of ${missing} is missing (S2-F1)`, async () => {
+    const { element, button } = await setup({
+      read: deviceRead(),
+      coverage: UPDATE_COVERAGE.filter((action) => action !== missing),
+    });
+    expect(button('Update device')!.disabled).toBe(true);
+    expect(element.querySelector('#update-device-note')?.textContent).toContain(
+      DEVICE_UPDATE_PERMISSION_MESSAGE,
+    );
+  });
+}
 
 it('disables Update device while offline and names the connection', async () => {
   const { element, button } = await setup({

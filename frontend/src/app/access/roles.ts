@@ -9,11 +9,12 @@ import {
   signal,
 } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
+import type { AccessRunningJob } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
 import {
   AccessStore,
-  type AccessRoleRecord,
   type AccessRoleListItem,
+  type AccessRoleSave,
   type AccessRoleSummary,
 } from './access.store';
 import { AccessHelp } from './access-help';
@@ -38,6 +39,7 @@ import {
   TYPE_CUSTOM,
   ACCESS_UNAVAILABLE_TEXT,
   openRoleLabel,
+  savedJobLine,
   savedNoteLine,
 } from './access-messages';
 import { AccessRoleEditor } from './role-editor';
@@ -80,8 +82,10 @@ export class AccessRoles implements OnInit {
   protected readonly ROLES_HELP = ROLES_HELP;
 
   protected readonly helpOpen = signal(false);
-  /** The note of state 10. It holds one line (Scope item 5). */
+  /** The saved line of state 10 (Scope item 5). */
   protected readonly note = signal('');
+  /** The running job entries that the note shows after the fresh roles read (design 3.13). */
+  protected readonly runningJobs = signal<readonly AccessRunningJob[]>([]);
   /** The open editor: a new role, or one row of the table. */
   protected readonly editor = signal<{
     readonly mode: 'create' | 'edit';
@@ -146,17 +150,19 @@ export class AccessRoles implements OnInit {
     this.returnFocus(opener);
   }
 
-  /** A save or a create reads the roles again and shows the one-line note (Scope item 5). */
-  protected async saved(role: AccessRoleRecord): Promise<void> {
+  /** A save or a create reads the roles again and shows the note with its job lines (design 3.13). */
+  protected async saved(result: AccessRoleSave): Promise<void> {
     const opener = this.opener;
     this.opener = null;
     this.editor.set(null);
     this.note.set('');
+    this.runningJobs.set([]);
     await this.store.loadRoles();
-    const row = this.roles().find((item) => item.roleId === role.roleId);
+    const row = this.roles().find((item) => item.roleId === result.role.roleId);
     // The count comes from the fresh successful read, never from an older answer.
     if (!this.store.rolesFailed() && row) {
-      this.note.set(savedNoteLine(role.name, row.assignmentCount));
+      this.note.set(savedNoteLine(result.role.name, row.assignmentCount));
+      this.runningJobs.set(result.runningJobs);
     }
     this.returnFocus(opener);
   }
@@ -167,8 +173,13 @@ export class AccessRoles implements OnInit {
     this.opener = null;
     this.editor.set(null);
     this.note.set('');
+    this.runningJobs.set([]);
     await this.store.loadRoles();
     this.returnFocus(opener);
+  }
+
+  protected jobLine(job: AccessRunningJob): string {
+    return savedJobLine(job);
   }
 
   protected retry(): void {

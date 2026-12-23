@@ -84,6 +84,7 @@ import {
   duplicateTagEvidence,
   duplicateTagLine,
   duplicateTagNotes,
+  destinationOutsideScopeText,
   expiryLine,
   flowExpiry,
   gridReviewNote,
@@ -446,7 +447,12 @@ export class DeviceUpdateSheet {
   }
 
   /** Choose sets the destination and closes the dialog. */
-  protected chooseOrgUnit(unit: { id: string; path: string }): void {
+  protected chooseOrgUnit(unit: {
+    id: string;
+    path: string;
+    writable?: boolean;
+  }): void {
+    if (unit.writable === false) return;
     this.fieldDraft().setOrgUnit({ orgUnitId: unit.id, path: unit.path });
     this.closePicker();
   }
@@ -980,7 +986,12 @@ export class DeviceUpdateSheet {
         return;
       case 'problem':
         this.step.set('prepare');
-        this.showProblem(preparation.answer, preparation.expiresAt, null);
+        this.showProblem(
+          preparation.answer,
+          preparation.expiresAt,
+          null,
+          preparation.orgUnitPath ?? null,
+        );
         return;
     }
   }
@@ -1213,7 +1224,10 @@ export class DeviceUpdateSheet {
       this.showProblem('confirm-receipt-unavailable');
       return;
     }
-    this.showPrepareProblem(preparation.answer);
+    this.showPrepareProblem(
+      preparation.answer,
+      preparation.orgUnitPath ?? null,
+    );
   }
 
   /**
@@ -1256,13 +1270,38 @@ export class DeviceUpdateSheet {
         this.showProblem('confirm-receipt-unavailable');
         return;
       case 'problem':
-        this.showPrepareProblem(preparation.answer);
+        this.showPrepareProblem(
+          preparation.answer,
+          preparation.orgUnitPath ?? null,
+        );
         return;
     }
   }
 
+  /**
+   * A destination outside the person's access keeps the draft on Edit. The save error names
+   * the destination, and the picker reads the tree again so the new limits show at once
+   * (S2-F1, text 3).
+   */
+  private showDestinationOutsideScope(orgUnitPath: string | null): void {
+    this.problem.set(null);
+    this.problemDetail.set('');
+    this.status.set('ready');
+    this.step.set('edit');
+    const destination = this.draftValue('orgUnitPath') || orgUnitPath;
+    this.saveError.set(destinationOutsideScopeText(destination || null));
+    void this.orgUnitTree.load();
+  }
+
   /** Keep the draft page's own inline answers for a failed preview request. */
-  private showPrepareProblem(answer: FlowProblemKind): void {
+  private showPrepareProblem(
+    answer: FlowProblemKind,
+    orgUnitPath: string | null = null,
+  ): void {
+    if (answer === 'destination-outside-scope') {
+      this.showDestinationOutsideScope(orgUnitPath);
+      return;
+    }
     if (answer === 'selection-expired') {
       this.selectionExpired.set(true);
       return;
@@ -1338,8 +1377,9 @@ export class DeviceUpdateSheet {
       this.showProblem(targets.answer, targets.expiresAt, preview.displayId);
       return;
     }
-    // The summary counts every frozen target. An empty list contradicts it.
-    if (preview.selected > 0 && targets.value.length === 0) {
+    // The summary counts every frozen target. A device outside the read access leaves no
+    // target row, so an empty list is valid when selected equals excluded (rule M2).
+    if (preview.selected > preview.excluded && targets.value.length === 0) {
       this.showProblem('preview-unavailable', null, preview.displayId);
       return;
     }
@@ -1381,7 +1421,8 @@ export class DeviceUpdateSheet {
     const targets = await this.flow.readTargets(preview.previewId);
     if (generation !== this.generation || !this.canReplace(shown)) return;
     if (!targets.ok) return;
-    if (preview.selected > 0 && targets.value.length === 0) return;
+    if (preview.selected > preview.excluded && targets.value.length === 0)
+      return;
     this.replacementPreviewId = preview.previewId;
     this.preview.set(preview);
     this.targets.set(targets.value);
@@ -1765,10 +1806,16 @@ export class DeviceUpdateSheet {
           this.showProblem('confirm-receipt-unavailable');
           return;
         case 'problem':
+          if (preparation.answer === 'destination-outside-scope') {
+            // The destination remains in the draft; Edit names it and keeps the draft.
+            this.showDestinationOutsideScope(preparation.orgUnitPath ?? null);
+            return;
+          }
           this.showProblem(
             preparation.answer,
             preparation.expiresAt,
             this.preview()?.displayId,
+            preparation.orgUnitPath ?? null,
           );
           if (preparation.answer === 'offline')
             this.problemDetail.set(
@@ -1812,10 +1859,16 @@ export class DeviceUpdateSheet {
         this.showProblem('confirm-receipt-unavailable');
         return;
       case 'problem':
+        if (preparation.answer === 'destination-outside-scope') {
+          // The destination remains in the draft; Edit names it and keeps the draft.
+          this.showDestinationOutsideScope(preparation.orgUnitPath ?? null);
+          return;
+        }
         this.showProblem(
           preparation.answer,
           preparation.expiresAt,
           this.preview()?.displayId,
+          preparation.orgUnitPath ?? null,
         );
         if (preparation.answer === 'offline')
           this.problemDetail.set(
@@ -1829,9 +1882,14 @@ export class DeviceUpdateSheet {
     kind: FlowProblemKind,
     expiresAt: string | null = null,
     displayId: string | null = null,
+    orgUnitPath: string | null = null,
   ): void {
-    this.problem.set(this.flow.problem(kind, { displayId, expiresAt }));
+    this.problem.set(
+      this.flow.problem(kind, { displayId, expiresAt, orgUnitPath }),
+    );
     this.status.set('problem');
+    // A destination answer follows an access change: read the picker tree again.
+    if (kind === 'destination-outside-scope') void this.orgUnitTree.load();
   }
 
   private currentIndex(): number {

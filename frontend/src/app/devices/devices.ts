@@ -20,6 +20,7 @@ import { MatMenuModule } from '@angular/material/menu';
 import type { Subscription } from 'rxjs';
 import type {
   Action,
+  AssetAction,
   DeviceFleetStatus,
   DeviceReportFieldId,
   DevicePredicate,
@@ -291,27 +292,27 @@ export class DevicesPage implements OnInit, OnDestroy {
     this.store.gridState.set(state);
     this.store.selectedView.set(selectedView);
   };
-  protected readonly canRead = computed(() => this.authorized('devices:read'));
+  protected readonly canRead = computed(() => this.coveredHere('devices:read'));
   protected readonly canWrite = computed(() =>
-    this.authorized('devices:write'),
+    this.coveredHere('devices:write'),
   );
   protected readonly canCommand = computed(() =>
-    this.authorized('devices:commands'),
+    this.coveredHere('devices:commands'),
   );
   protected readonly canStatus = computed(() =>
-    this.authorized('devices:status'),
+    this.coveredHere('devices:status'),
   );
   /** Wipe user data and Powerwash hold one permission (record ruling 1). */
-  protected readonly canWipe = computed(() => this.authorized('devices:wipe'));
+  protected readonly canWipe = computed(() => this.coveredHere('devices:wipe'));
   protected readonly canDeprovision = computed(() =>
-    this.authorized('devices:deprovision'),
+    this.coveredHere('devices:deprovision'),
   );
   protected readonly canBulk = computed(() =>
-    this.authorized('devices:bulk-actions'),
+    this.coveredHere('devices:bulk-actions'),
   );
   /** Export and Reports hold `devices:export` (design section 5). */
   protected readonly canExportAction = computed(() =>
-    this.authorized('devices:export'),
+    this.coveredHere('devices:export'),
   );
   /**
    * The coverage that the Bulk Actions trigger and the Export and Reports entries read
@@ -325,6 +326,14 @@ export class DevicesPage implements OnInit, OnDestroy {
   );
   protected readonly exportCovered = computed(() =>
     covered(this.auth, 'devices:export'),
+  );
+  /** Import's three actions hold coverage, so its disabled entry shows no false note. */
+  protected readonly importCovered = computed(
+    () =>
+      !!this.sync()?.customerId &&
+      this.readCovered() &&
+      this.bulkCovered() &&
+      covered(this.auth, 'devices:write'),
   );
   /** The three actions of Update device. Without them every grid cell stays read-only. */
   protected readonly gridEditable = computed(
@@ -411,11 +420,20 @@ export class DevicesPage implements OnInit, OnDestroy {
         canBulk: this.bulkCovered(),
         canEntry: this.exportCovered(),
       }),
-      import: exportEntryNote({
-        ...shared,
-        entry: 'import',
-        canEntry: this.canWrite(),
-      }),
+      import: (() => {
+        // S2-F1: Import keeps its grant gate until S2-F2. A scoped person with coverage
+        // of its three actions sees the entry disabled without a permission note (state 17).
+        const note = exportEntryNote({
+          ...shared,
+          entry: 'import',
+          canRead: this.authorized('devices:read'),
+          canBulk: this.authorized('devices:bulk-actions'),
+          canEntry: this.authorized('devices:write'),
+        });
+        if (note?.text && !shared.offline && this.importCovered())
+          return { ...note, text: '' };
+        return note;
+      })(),
     };
   });
   /** One disabled state per Bulk Actions entry, with or without a note (N2 A). */
@@ -497,6 +515,11 @@ export class DevicesPage implements OnInit, OnDestroy {
     return (
       !!customerId && this.auth.can(action, { kind: 'district', customerId })
     );
+  }
+
+  /** One asset action reads its coverage for the connected customer (S2-F1). */
+  private coveredHere(action: AssetAction): boolean {
+    return !!this.sync()?.customerId && covered(this.auth, action);
   }
 
   constructor() {

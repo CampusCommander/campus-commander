@@ -22,8 +22,11 @@ type Grant = {
   scope: { kind: 'district'; customerId: string } | { kind: 'platform' };
 };
 
-/** The scoped person of notes `:106-124`: Building Technician at Smith Elementary. */
-const scopedGrants: Grant[] = [
+/** The scoped person of notes `:106-124`: Building Technician at Smith Elementary. No grants. */
+const scopedGrants: Grant[] = [];
+
+/** The whole-domain administrator of B3. */
+const fullGrants: Grant[] = [
   { action: 'devices:read', scope: { kind: 'district', customerId } },
   { action: 'devices:write', scope: { kind: 'district', customerId } },
   { action: 'devices:commands', scope: { kind: 'district', customerId } },
@@ -33,11 +36,12 @@ const scopedGrants: Grant[] = [
   { action: 'jobs:read', scope: { kind: 'district', customerId } },
 ];
 
-/** The whole-domain administrator of B3. */
-const fullGrants: Grant[] = scopedGrants;
-
+/** The actions of the scoped role, carried by coverage alone (S2-F1). */
 const scopedCoverage = [
   { action: 'devices:read', coverage: 'scoped' },
+  { action: 'devices:write', coverage: 'scoped' },
+  { action: 'devices:commands', coverage: 'scoped' },
+  { action: 'devices:status', coverage: 'scoped' },
   { action: 'devices:bulk-actions', coverage: 'scoped' },
   { action: 'users:read', coverage: 'scoped' },
   { action: 'jobs:read', coverage: 'scoped' },
@@ -45,6 +49,9 @@ const scopedCoverage = [
 
 const fullCoverage = [
   { action: 'devices:read', coverage: 'all' },
+  { action: 'devices:write', coverage: 'all' },
+  { action: 'devices:commands', coverage: 'all' },
+  { action: 'devices:status', coverage: 'all' },
   { action: 'devices:bulk-actions', coverage: 'all' },
   { action: 'users:read', coverage: 'all' },
   { action: 'jobs:read', coverage: 'all' },

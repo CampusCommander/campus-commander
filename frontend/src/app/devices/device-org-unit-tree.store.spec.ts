@@ -90,6 +90,62 @@ it('answers a fresh tree with stale false and starts no follow', async () => {
   expect(refreshes.follows).toHaveLength(0);
 });
 
+it('keeps the writable flag of every organization unit row (S2-F1)', async () => {
+  const { store } = setup(async () =>
+    Response.json(
+      granted({
+        orgUnits: [
+          {
+            orgUnitId: 'ou-root',
+            name: 'example.org',
+            orgUnitPath: '/',
+            parentOrgUnitId: null,
+            writable: true,
+          },
+          {
+            orgUnitId: 'ou-smith',
+            name: 'Smith Elementary',
+            orgUnitPath: '/Smith Elementary',
+            parentOrgUnitId: 'ou-root',
+            writable: true,
+          },
+          {
+            orgUnitId: 'ou-jones',
+            name: 'Jones Middle',
+            orgUnitPath: '/Jones Middle',
+            parentOrgUnitId: 'ou-root',
+            writable: false,
+          },
+        ],
+      }),
+    ),
+  );
+  await store.load();
+  expect(store.units()).toEqual([
+    {
+      id: 'ou-root',
+      name: 'example.org',
+      path: '/',
+      parentId: null,
+      writable: true,
+    },
+    {
+      id: 'ou-smith',
+      name: 'Smith Elementary',
+      path: '/Smith Elementary',
+      parentId: 'ou-root',
+      writable: true,
+    },
+    {
+      id: 'ou-jones',
+      name: 'Jones Middle',
+      path: '/Jones Middle',
+      parentId: 'ou-root',
+      writable: false,
+    },
+  ]);
+});
+
 it('exposes stale from the last answer and follows its refresh job', async () => {
   const { store, refreshes } = setup(async () =>
     Response.json(granted({ stale: true, refreshJobId: jobId })),

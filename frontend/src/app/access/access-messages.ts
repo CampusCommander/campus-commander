@@ -4,7 +4,11 @@
  * Every string of the approved mockup keeps its text. A refusal text of Scope item 9 is
  * marked `card`. The note, the use line, and the hint carry a count at run time.
  */
-import { ACCESS_LIMITS, type AssetAction } from '@campus/application-contracts';
+import {
+  ACCESS_LIMITS,
+  type AccessRunningJob,
+  type AssetAction,
+} from '@campus/application-contracts';
 
 /** The subtitle of the two settings pages (notes :172). */
 export const SETTINGS_SUBTITLE = 'Settings';
@@ -83,11 +87,21 @@ export function roleUseLine(count: number): string {
   return `${count} access assignments use this role`;
 }
 
-/** The one line of the saved note (Scope item 5). */
+/** The saved line of the saved note (Scope item 5). */
 export function savedNoteLine(name: string, count: number): string {
   if (count === 0) return `${name} saved · No access assignment uses it`;
   if (count === 1) return `${name} saved · 1 access assignment uses it`;
   return `${name} saved · ${count} access assignments use it`;
+}
+
+/**
+ * One running job line of the saved note (design section 3.13, state 10). The job ID and the
+ * count come from the entry, and the count has no separator, as `savedNoteLine` prints it.
+ */
+export function savedJobLine(job: AccessRunningJob): string {
+  if (job.entity === 'user')
+    return `Job ${job.displayId} skips its ${job.skippedCount} remaining ${job.skippedCount === 1 ? 'user' : 'users'}.`;
+  return `Job ${job.displayId} skips its ${job.skippedCount} remaining ${job.skippedCount === 1 ? 'device' : 'devices'}.`;
 }
 
 /** The accessible name of a custom role link (Scope item 3). */

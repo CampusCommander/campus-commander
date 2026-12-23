@@ -29,6 +29,7 @@ import {
   DEPROVISION_REASONS,
   DEVICE_ACTION_PERMISSIONS,
   jobDetailSchema,
+  type AssetAction,
   type DeprovisionReason,
   type DeviceAction,
   type DeviceActionJobReceipt,
@@ -38,6 +39,7 @@ import {
   type JobScheduleBody,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
+import { covered } from '../access-scope/asset-coverage';
 import { ConnectionStore } from '../google-connection/connection.store';
 import { formatTimestamp } from '../jobs/job-fields';
 import {
@@ -129,6 +131,7 @@ interface DisplayStep {
 const INVALID_PREVIEW_ANSWERS: ReadonlySet<FlowProblemKind> = new Set([
   'preview-expired',
   'preview-changed',
+  'scope-changed',
   'preview-not-found',
   'permission-changed',
   'connection-changed',
@@ -599,15 +602,14 @@ export class DeviceActionSheet {
     return `${this.family()}-${name}`;
   }
 
-  /** One Choose option reads its own permission at district scope (D2). */
+  /** One Choose option reads its own coverage of Device Read, Bulk Actions, and the action. */
   protected canAction(action: DeviceAction): boolean {
     const customerId = this.customerId();
     return (
       !!customerId &&
-      this.auth.can(DEVICE_ACTION_PERMISSIONS[action], {
-        kind: 'district',
-        customerId,
-      })
+      covered(this.auth, 'devices:read') &&
+      covered(this.auth, 'devices:bulk-actions') &&
+      covered(this.auth, DEVICE_ACTION_PERMISSIONS[action] as AssetAction)
     );
   }
 
@@ -1343,11 +1345,15 @@ export class DeviceActionSheet {
     const targets = options.keepTargets
       ? this.targets()
       : ([] as DeviceActionTarget[]);
+    const preview = this.preview();
     this.problem.set(
       actionProblem(kind, {
         family: this.family(),
         action: this.selected(),
         targets,
+        ...(kind === 'nothing-to-update' && preview
+          ? { selected: preview.selected, excluded: preview.excluded }
+          : {}),
         displayId: options.displayId ?? this.preview()?.displayId ?? null,
         expiresAt: options.expiresAt ?? null,
         canOpenConnection: this.connection.readable(),

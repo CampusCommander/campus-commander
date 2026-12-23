@@ -111,6 +111,10 @@ function setup(options: {
   offline?: boolean;
   freshness?: { stale: number; refreshing: boolean } | null;
   actions?: string[];
+  /** The asset coverage list. The default follows `actions`. */
+  coverage?: string[];
+  /** The grant list that `auth.can` answers. The default follows `actions`. */
+  grants?: string[];
   selectionCount?: number;
   access?: DeviceWriteAccess | null;
   accessLoading?: boolean;
@@ -153,7 +157,8 @@ function setup(options: {
     check,
   };
   const delegationHref = signal<string | null>(options.delegationHref ?? null);
-  const actions = new Set(options.actions ?? allActions);
+  const coverage = new Set(options.coverage ?? options.actions ?? allActions);
+  const grants = new Set(options.grants ?? options.actions ?? allActions);
   const store = {
     sync,
     syncLoaded: signal(true),
@@ -219,21 +224,20 @@ function setup(options: {
       {
         provide: AuthStore,
         useValue: {
-          // The session identity answers the coverage of every action of `actions`, in
-          // ASSET_ACTIONS order, so the coverage reads of the Bulk Actions trigger and the
-          // Export and Reports entries answer like the grants.
+          // The session identity answers the listed asset coverage, so a check can separate
+          // coverage from a grant (S2-F1).
           session: signal({
             identity: {
               id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
               permissionVersion: 1,
               grants: [],
               assetCoverage: ASSET_ACTIONS.filter((action) =>
-                actions.has(action),
+                coverage.has(action),
               ).map((action) => ({ action, coverage: 'all' as const })),
             },
           }),
           metadata: signal({ phase: 3 }),
-          can: (action: string) => actions.has(action),
+          can: (action: string) => grants.has(action),
           request: options.request ?? vi.fn(),
         },
       },
@@ -804,6 +808,56 @@ describe('Bulk Actions', () => {
       ),
     });
     expect(writeAccess.load).not.toHaveBeenCalled();
+  });
+
+  it('reads the write access state for coverage of a write action and no grant (S2-F1)', () => {
+    const { writeAccess } = setup({
+      sync: ready(),
+      page: counted,
+      coverage: ['devices:read', 'devices:write', 'devices:bulk-actions'],
+      grants: [],
+    });
+    expect(writeAccess.load).toHaveBeenCalled();
+  });
+
+  it('does not read the write access state for a write grant without coverage (S2-F1)', () => {
+    const { writeAccess } = setup({
+      sync: ready(),
+      page: counted,
+      coverage: ['devices:read', 'devices:bulk-actions'],
+      grants: [
+        'devices:read',
+        'devices:write',
+        'devices:commands',
+        'devices:status',
+        'devices:bulk-actions',
+      ],
+    });
+    expect(writeAccess.load).not.toHaveBeenCalled();
+  });
+
+  it('makes the grid editable with coverage of Update device and no grant (S2-F1)', () => {
+    const { fixture } = setup({
+      sync: ready(),
+      page: counted,
+      coverage: ['devices:read', 'devices:write', 'devices:bulk-actions'],
+      grants: [],
+    });
+    const grid = fixture.debugElement.query(By.directive(GridStub))
+      .componentInstance as GridStub;
+    expect(grid.editable()).toBe(true);
+  });
+
+  it('keeps the grid read-only for grants without the Update device coverage (S2-F1)', () => {
+    const { fixture } = setup({
+      sync: ready(),
+      page: counted,
+      coverage: [],
+      grants: ['devices:read', 'devices:write', 'devices:bulk-actions'],
+    });
+    const grid = fixture.debugElement.query(By.directive(GridStub))
+      .componentInstance as GridStub;
+    expect(grid.editable()).toBe(false);
   });
 
   it('offers the three built items and the three export items in order', async () => {

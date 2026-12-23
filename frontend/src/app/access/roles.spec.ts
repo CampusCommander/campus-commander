@@ -87,6 +87,33 @@ const detail = () => ({
   coverage: BT,
 });
 
+interface RunningJob {
+  displayId: string;
+  entity: 'device' | 'user';
+  skippedCount: number;
+}
+
+const SESSION_LINE =
+  'Signed-in people keep their session. Their next request uses the new permissions.';
+
+const savedRole = () => ({
+  roleId: IDS.building,
+  name: 'Building Technician',
+  builtin: null,
+  revision: 4,
+  permissions: BT.filter((action) => action !== 'devices:write'),
+});
+
+function saveResponse(runningJobs: RunningJob[]): Response {
+  return Response.json({
+    receiptId: IDS.building,
+    correlationId: IDS.building,
+    role: savedRole(),
+    affectedPrincipals: 1,
+    runningJobs,
+  });
+}
+
 function setup(options: {
   canManage?: boolean;
   rows?: () => ReturnType<typeof baseRows>;
@@ -102,23 +129,13 @@ function setup(options: {
         options.rolesAnswer?.() ??
         Response.json({ items: options.rows?.() ?? baseRows() })
       );
-    if (body !== undefined)
-      return (
-        options.save?.() ??
-        Response.json({
-          receiptId: IDS.building,
-          correlationId: IDS.building,
-          role: {
-            roleId: IDS.building,
-            name: 'Building Technician',
-            builtin: null,
-            revision: 4,
-            permissions: BT.filter((action) => action !== 'devices:write'),
-          },
-          affectedPrincipals: 1,
-          runningJobs: [],
-        })
-      );
+    if (path.endsWith('/delete') && body !== undefined)
+      return Response.json({
+        receiptId: IDS.building,
+        correlationId: IDS.building,
+        affectedPrincipals: 0,
+      });
+    if (body !== undefined) return options.save?.() ?? saveResponse([]);
     if (path === `/api/access/roles/${IDS.building}`)
       return Response.json(detail());
     return Response.json({});
@@ -227,27 +244,21 @@ function saveButton(element: HTMLElement): HTMLButtonElement {
   ) as HTMLButtonElement;
 }
 
-it('shows no empty-card button without manage when every row is built-in', async () => {
-  const { element } = await render({
-    canManage: false,
-    rows: () => baseRows().slice(0, 2),
-  });
-  expect(element.textContent).toContain('No custom roles yet');
-  expect(element.querySelector('#create-role-empty')).toBeNull();
-  expect(element.querySelector('#create-role-toolbar')).toBeNull();
-  expect(element.querySelector('[aria-label^="Open role"]')).toBeNull();
-});
+function noteLines(element: HTMLElement): string[] {
+  return [...element.querySelectorAll('.saved-note p')].map(
+    (item) => item.textContent?.replace(/\s+/g, ' ').trim() ?? '',
+  );
+}
 
-it('shows the error card and no saved note when the post-save read fails', async () => {
-  let rolesReads = 0;
-  const { fixture, element } = await render({
-    rolesAnswer: () => {
-      rolesReads += 1;
-      if (rolesReads > 1)
-        return Response.json({ reason: 'unavailable' }, { status: 503 });
-      return Response.json({ items: baseRows() });
-    },
-  });
+function savedTitle(element: HTMLElement): string {
+  const spans = element.querySelectorAll('.saved-note .saved-head span');
+  return spans[spans.length - 1]?.textContent?.trim() ?? '';
+}
+
+async function changeAndSave(
+  fixture: ReturnType<typeof TestBed.createComponent<AccessRoles>>,
+  element: HTMLElement,
+): Promise<void> {
   await openBuilding(fixture, element);
   (
     element.querySelector(
@@ -260,12 +271,41 @@ it('shows the error card and no saved note when the post-save read fails', async
     expect(saveButton(element).disabled).toBe(false);
   });
   saveButton(element).click();
+}
+
+it('shows no empty-card button without manage when every row is built-in', async () => {
+  const { element } = await render({
+    canManage: false,
+    rows: () => baseRows().slice(0, 2),
+  });
+  expect(element.textContent).toContain('No custom roles yet');
+  expect(element.querySelector('#create-role-empty')).toBeNull();
+  expect(element.querySelector('#create-role-toolbar')).toBeNull();
+  expect(element.querySelector('[aria-label^="Open role"]')).toBeNull();
+});
+
+it('shows the error card and no job line when the post-save read fails', async () => {
+  let rolesReads = 0;
+  const { fixture, element } = await render({
+    rolesAnswer: () => {
+      rolesReads += 1;
+      if (rolesReads > 1)
+        return Response.json({ reason: 'unavailable' }, { status: 503 });
+      return Response.json({ items: baseRows() });
+    },
+    save: () =>
+      saveResponse([
+        { displayId: 'UPD-041', entity: 'device', skippedCount: 48 },
+      ]),
+  });
+  await changeAndSave(fixture, element);
   await vi.waitFor(() => {
     fixture.detectChanges();
     expect(element.querySelector('.error-card')).not.toBeNull();
   });
   expect(element.querySelector('.saved-note')).toBeNull();
   expect(element.textContent).not.toContain('1 access assignment uses it');
+  expect(element.textContent).not.toContain('remaining devices');
 });
 
 it('reads the saved count from the fresh row, not the cached one', async () => {
@@ -343,7 +383,7 @@ it('retries a failed catalog read and keeps the name draft', async () => {
   expect(element.querySelector('.editor-error')).toBeNull();
 });
 
-it('shows the one-line note after a save with the count of the new read', async () => {
+it('shows the note lines after a save with the count of the new read', async () => {
   const { fixture, element, request } = await render();
   (
     element.querySelector(
@@ -392,4 +432,133 @@ it('shows the one-line note after a save with the count of the new read', async 
     'Signed-in people keep their session. Their next request uses the new permissions.',
   );
   expect(note).not.toContain('Job');
+});
+
+it('shows the three lines of state 10 in order after a save with one entry', async () => {
+  const { fixture, element } = await render({
+    save: () =>
+      saveResponse([
+        { displayId: 'UPD-041', entity: 'device', skippedCount: 48 },
+      ]),
+  });
+  await changeAndSave(fixture, element);
+  await vi.waitFor(() => {
+    fixture.detectChanges();
+    expect(noteLines(element)).toHaveLength(2);
+  });
+  const note = element.querySelector('.saved-note') as HTMLElement;
+  expect(note.getAttribute('role')).toBe('status');
+  expect(note.getAttribute('aria-labelledby')).toBe('saved-note-title');
+  expect(note.querySelector('#saved-note-title')).not.toBeNull();
+  expect(savedTitle(element)).toBe(
+    'Building Technician saved · 1 access assignment uses it',
+  );
+  expect(noteLines(element)).toEqual([
+    SESSION_LINE,
+    'Job UPD-041 skips its 48 remaining devices.',
+  ]);
+  const children = [...note.querySelectorAll('.saved-head, p')];
+  expect(children.map((child) => child.tagName)).toEqual(['DIV', 'P', 'P']);
+});
+
+it('shows one line for each entry in the order of the answer', async () => {
+  const { fixture, element } = await render({
+    save: () =>
+      saveResponse([
+        { displayId: 'UPD-041', entity: 'device', skippedCount: 48 },
+        { displayId: 'UAT-012', entity: 'user', skippedCount: 48 },
+        { displayId: 'UPD-042', entity: 'device', skippedCount: 1 },
+      ]),
+  });
+  await changeAndSave(fixture, element);
+  await vi.waitFor(() => {
+    fixture.detectChanges();
+    expect(noteLines(element)).toHaveLength(4);
+  });
+  expect(noteLines(element)).toEqual([
+    SESSION_LINE,
+    'Job UPD-041 skips its 48 remaining devices.',
+    'Job UAT-012 skips its 48 remaining users.',
+    'Job UPD-042 skips its 1 remaining device.',
+  ]);
+});
+
+it('shows only the two built lines when the list is empty', async () => {
+  const { fixture, element } = await render({ save: () => saveResponse([]) });
+  await changeAndSave(fixture, element);
+  await vi.waitFor(() => {
+    fixture.detectChanges();
+    expect(savedTitle(element)).toBe(
+      'Building Technician saved · 1 access assignment uses it',
+    );
+  });
+  expect(noteLines(element)).toEqual([SESSION_LINE]);
+  expect(element.querySelector('.saved-note')?.textContent).not.toContain(
+    'Job',
+  );
+});
+
+it('removes the job lines on a second save with an empty list', async () => {
+  let saves = 0;
+  const { fixture, element } = await render({
+    save: () => {
+      saves += 1;
+      return saveResponse(
+        saves === 1
+          ? [{ displayId: 'UPD-041', entity: 'device', skippedCount: 48 }]
+          : [],
+      );
+    },
+  });
+  await changeAndSave(fixture, element);
+  await vi.waitFor(() => {
+    fixture.detectChanges();
+    expect(noteLines(element)).toContain(
+      'Job UPD-041 skips its 48 remaining devices.',
+    );
+  });
+  await changeAndSave(fixture, element);
+  await vi.waitFor(() => {
+    fixture.detectChanges();
+    expect(saves).toBe(2);
+    expect(noteLines(element)).toEqual([SESSION_LINE]);
+  });
+  expect(element.querySelector('.saved-note')?.textContent).not.toContain(
+    'Job',
+  );
+});
+
+it('removes the job lines on a delete', async () => {
+  const { fixture, element, request } = await render({
+    rows: () =>
+      baseRows().map((item) =>
+        item.roleId === IDS.building ? { ...item, assignmentCount: 0 } : item,
+      ),
+    save: () =>
+      saveResponse([
+        { displayId: 'UPD-041', entity: 'device', skippedCount: 48 },
+      ]),
+  });
+  await changeAndSave(fixture, element);
+  await vi.waitFor(() => {
+    fixture.detectChanges();
+    expect(noteLines(element)).toContain(
+      'Job UPD-041 skips its 48 remaining devices.',
+    );
+  });
+  await openBuilding(fixture, element);
+  const remove = [...element.querySelectorAll('button')].find(
+    (item) => item.textContent?.trim() === 'Delete role',
+  ) as HTMLButtonElement;
+  expect(remove.disabled).toBe(false);
+  remove.click();
+  fixture.detectChanges();
+  await vi.waitFor(() => {
+    fixture.detectChanges();
+    expect(element.querySelector('.saved-note')).toBeNull();
+    expect(
+      request.mock.calls.some((call) => String(call[0]).endsWith('/delete')),
+    ).toBe(true);
+  });
+  expect(element.textContent).not.toContain('Job UPD-041');
 });

@@ -427,7 +427,8 @@
         }
       </table>
     </div>
-    @if (targets().length === 0) {
+    @if (targets().length === 0 && activePreview.selected >
+    activePreview.excluded) {
     <p class="empty" role="status">
       No frozen targets were returned for this preview.
     </p>
