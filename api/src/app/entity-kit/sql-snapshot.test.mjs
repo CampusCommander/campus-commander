@@ -152,6 +152,15 @@ const device = {
     ),
 };
 
+const FULL_SESSION = {
+  principalId: '11111111-1111-4111-8111-111111111111',
+  revision: 1,
+  assetCoverage: [
+    { action: 'users:write', coverage: 'all' },
+    { action: 'users:bulk-actions', coverage: 'all' },
+  ],
+};
+
 const user = {
   page: (customerId, query, selection) =>
     entityPageSql(userDescriptor, FULL_ACCESS, customerId, query, selection),
@@ -194,8 +203,14 @@ const user = {
       selection,
       limit,
     ),
-  selectionTargets: (customerId, selection, limit) =>
-    selectionTargetsSql(FULL_ACCESS, customerId, selection, limit),
+  selectionTargets: (customerId, selection, limit = 100_001) =>
+    selectionTargetsSql(
+      FULL_ACCESS,
+      customerId,
+      selection,
+      limit,
+      FULL_SESSION,
+    ),
   selectedAmong: (customerId, selection, ids) =>
     entitySelectedAmongSql(
       userDescriptor,

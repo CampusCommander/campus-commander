@@ -118,14 +118,14 @@ export async function qualifyUserInventory({
     ]);
 
     await check(
-      'a fresh database runs every migration through 081',
+      'a fresh database runs every migration through 082',
       async () => {
         const ids = (
           await migrator.query(
             'SELECT id FROM cc.schema_migrations ORDER BY id',
           )
         ).rows.map((row) => row.id);
-        assert.deepEqual(ids.slice(-41), [
+        assert.deepEqual(ids.slice(-42), [
           '043-sync-by-id-jobs',
           '044-device-job-steps',
           '045-device-command-jobs',
@@ -167,8 +167,9 @@ export async function qualifyUserInventory({
           '079-preview-scope-revision',
           '080-device-write-scope',
           '081-import-scope',
+          '082-user-write-scope',
         ]);
-        assert.equal(ids.length, 85);
+        assert.equal(ids.length, 86);
       },
     );
 

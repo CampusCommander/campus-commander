@@ -677,16 +677,13 @@ export function executionJobSummary(
   );
   // A stored request names the person from the header join of the execution cancel requester.
   const cancelAt = row['execution_cancel_requested_at'];
-  // A typed category row keeps its scope name in `target_org_unit_paths` at creation. The list
-  // reads that metadata column and opens no file (open point 1, eng-lead ruling).
-  const paths = row['target_org_unit_paths'];
+  // SC17: a typed category row keeps its scope name in `cc.jobs.scope_name`, never in the path
+  // column. The list reads that column and opens no file (open point 1, eng-lead ruling).
+  const scopeName = row['scope_name'];
   const category =
     type === 'userSchemaChange'
       ? categorySummaryOf({
-          plan_scope_name:
-            Array.isArray(paths) && typeof paths[0] === 'string'
-              ? paths[0]
-              : null,
+          plan_scope_name: typeof scopeName === 'string' ? scopeName : null,
         })
       : undefined;
   return jobSummarySchema.parse({
@@ -1939,10 +1936,7 @@ export class Jobs {
           ? await this.executionDeprovisionReason(job)
           : null
         : (job['deprovision_reason'] ?? null),
-      targetOrgUnitPaths:
-        job['type'] === 'userSchemaChange'
-          ? null
-          : (job['target_org_unit_paths'] ?? null),
+      targetOrgUnitPaths: job['target_org_unit_paths'] ?? null,
       // The file of an export job (design sections 1 and 6). A new-model export reads the outputs of
       // results.json (ruling 6). A typeless row holds no file.
       exportFile: executionJob ? await this.executionExportFile(job) : null,

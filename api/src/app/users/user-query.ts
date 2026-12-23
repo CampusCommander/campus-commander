@@ -19,9 +19,10 @@ import {
 } from '@campus/application-contracts';
 import type { Add, EntityDescriptor } from '../entity-kit/entity-descriptor';
 import { scopeClause } from '../entity-kit/entity-scope';
-import type { ReadScope } from '../entity-kit/entity-scope';
+import type { ReadScope, ScopeSession } from '../entity-kit/entity-scope';
 import {
   adder,
+  entityScopeTestSql,
   entityWhere,
   escapeLike,
   selectionRowsClause,
@@ -310,15 +311,26 @@ export function selectionTargetsSql(
   scope: ReadScope,
   customerId: string,
   selection: EntitySelectionState<UserPredicate>,
-  limit = 100_001,
+  limit: number,
+  session: ScopeSession,
 ): SqlStatement {
   const values: unknown[] = [customerId];
   const add = adder(values);
   const chosen = selectionRowsClause(userDescriptor, selection, add);
   const scoped = scopeClause(userDescriptor, scope, values);
+  // The S2-B4 write clause: a selection row needs its path in `users:write` and in
+  // `users:bulk-actions`. A whole-domain session adds no column, so the SQL snapshot stays fixed.
+  const writeTest = entityScopeTestSql(
+    userDescriptor,
+    session,
+    ['users:write', 'users:bulk-actions'],
+    values,
+  );
+  const outside =
+    writeTest === 'TRUE' ? '' : `,NOT (${writeTest}) AS outside_write_scope`;
   values.push(limit);
   return {
-    text: `SELECT u.user_id,u.primary_email,u.custom_schemas,u.last_entity_sync ${from}
+    text: `SELECT u.user_id,u.primary_email,u.custom_schemas,u.last_entity_sync${outside} ${from}
       WHERE s.customer_id=$1${scoped ? ` AND ${scoped}` : ''} AND ${chosen} AND u.removed_at IS NULL
       ORDER BY u.user_id LIMIT $${values.length}`,
     values,

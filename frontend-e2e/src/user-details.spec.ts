@@ -501,6 +501,7 @@ const cardPreview = (
   eligible: edits.length,
   unchanged: 0,
   conflicts: 0,
+  excluded: 0,
   oldestObservedAt: observedAt,
   stale: false,
   preparedAt: new Date(now).toISOString(),

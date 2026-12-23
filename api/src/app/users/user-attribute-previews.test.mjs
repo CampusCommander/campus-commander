@@ -712,17 +712,31 @@ test('G5: edit preview reads cc.users through editValues and makes no Google cal
     },
     usersByIds: async (_session, userIds) => {
       calls.push(['usersByIds', [...userIds]]);
-      return [
-        {
-          userId: 'u1',
-          primaryEmail: 'u1@example.org',
-          userName: 'Alex Rivera',
-        },
-      ];
+      return {
+        wholeDomain: true,
+        users: [
+          {
+            userId: 'u1',
+            primaryEmail: 'u1@example.org',
+            userName: 'Alex Rivera',
+          },
+        ],
+      };
     },
     editValues: async (_session, userIds, mask) => {
       calls.push(['editValues', [...userIds], [...mask]]);
-      return new Map([['u1', { StudentInfo: { Homeroom: 'B11' } }]]);
+      return {
+        wholeDomain: true,
+        values: new Map([
+          [
+            'u1',
+            {
+              customSchemas: { StudentInfo: { Homeroom: 'B11' } },
+              outsideWriteScope: false,
+            },
+          ],
+        ]),
+      };
     },
     // These two members existed on the pre-8b port. A revert to the Google read calls them.
     credential: async () => {
@@ -738,7 +752,7 @@ test('G5: edit preview reads cc.users through editValues and makes no Google cal
       const rowDispositions = store.targets.flatMap((target) =>
         target.rows.map((row) => row.disposition),
       );
-      const counts = { eligible: 0, unchanged: 0, conflict: 0 };
+      const counts = { eligible: 0, unchanged: 0, conflict: 0, excluded: 0 };
       for (const target of store.targets) counts[target.disposition] += 1;
       const eligibleTargets = store.targets.filter(
         (target) => target.disposition === 'eligible',
@@ -756,10 +770,11 @@ test('G5: edit preview reads cc.users through editValues and makes no Google cal
           attributeChanges: rowDispositions.filter(
             (value) => value === 'eligible',
           ).length,
-          selected: store.targets.length,
+          selected: store.targets.length + store.outsideCount,
           eligible: counts.eligible,
           unchanged: counts.unchanged,
           conflicts: counts.conflict,
+          excluded: counts.excluded + store.outsideCount,
           oldestObservedAt: observed[0] ?? null,
           preparedAt: new Date().toISOString(),
           expiresAt: new Date(Date.now() + 900_000).toISOString(),
@@ -800,5 +815,84 @@ test('G5: edit preview reads cc.users through editValues and makes no Google cal
   assert.equal(
     calls.some(([name]) => name === 'usersByIds'),
     true,
+  );
+});
+
+test('an excluded user wins over conflict, eligible, and unchanged and applies no mode', () => {
+  const selected = selectionPreviewTargets(
+    [
+      {
+        ...user('u1', { StudentInfo: { Homeroom: 'B12' } }),
+        outsideWriteScope: true,
+      },
+    ],
+    [change('Homeroom', 'set', ['B12'])],
+    base,
+  );
+  assert.equal(selected[0].disposition, 'excluded');
+  assert.deepEqual(
+    selected[0].rows.map((row) => [
+      row.disposition,
+      row.currentValue,
+      row.newValue,
+      row.requested,
+    ]),
+    [['excluded', 'B12', null, null]],
+  );
+  // A mode that would take an eligible list over the 150-value limit never runs for an excluded
+  // user. The same mode refuses another user.
+  const many = Array.from({ length: 150 }, (_, index) => `P${index}`);
+  const programUser = (outsideWriteScope) => ({
+    ...user('u1', { StudentInfo: { Programs: [{ value: 'ELL' }] } }),
+    outsideWriteScope,
+  });
+  const skipped = selectionPreviewTargets(
+    [programUser(true)],
+    [change('Programs', 'add', many)],
+    base,
+  );
+  assert.equal(skipped[0].disposition, 'excluded');
+  assert.equal(skipped[0].rows[0].newValue, null);
+  assert.equal(skipped[0].rows[0].requested, null);
+  const refused = refusal(() =>
+    selectionPreviewTargets(
+      [programUser(false)],
+      [change('Programs', 'add', many)],
+      base,
+    ),
+  );
+  assert.equal(refused.status, 422);
+  assert.equal(refused.body.reason, 'invalid-value');
+
+  const edited = editPreviewTargets(
+    new Map([
+      [
+        'u1',
+        {
+          ...user('u1', { StudentInfo: { Homeroom: 'B13' } }),
+          outsideWriteScope: true,
+        },
+      ],
+    ]),
+    [
+      {
+        userId: 'u1',
+        attribute: 'attr:StudentInfo.Homeroom',
+        mode: 'set',
+        values: ['B12'],
+        baselineValue: 'B11',
+      },
+    ],
+    base,
+  );
+  assert.equal(edited[0].disposition, 'excluded');
+  assert.deepEqual(
+    edited[0].rows.map((row) => [
+      row.disposition,
+      row.currentValue,
+      row.newValue,
+      row.requested,
+    ]),
+    [['excluded', 'B13', null, null]],
   );
 });

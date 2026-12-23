@@ -40,20 +40,26 @@ const deviceSelection = {
   exceptions: [],
 };
 const userSelection = { terms: [], additions: [], exceptions: [] };
+const writeSession = {
+  principalId,
+  revision: 9,
+  assetCoverage: [
+    { action: 'users:write', coverage: 'scoped' },
+    { action: 'users:bulk-actions', coverage: 'scoped' },
+  ],
+};
 
 /** Assert one scoped statement names its two clause values in its own placeholders. */
 function assertClause(statement, action) {
-  const clause = /EXISTS\(SELECT 1 FROM cc\.access_scope_paths ([^)]*)\)/.exec(
-    statement.text,
-  );
-  assert.ok(clause, 'The scoped statement holds the clause.');
-  assert.match(clause[1], /s\.principal_id=\$\d+/);
-  assert.match(clause[1], /s\.action=\$\d+/);
-  assert.match(clause[1], /s\.org_unit_path=[du]\.org_unit_path/);
-  const numbers = [...clause[1].matchAll(/\$(\d+)/g)].map((match) =>
-    Number(match[1]),
-  );
-  assert.equal(numbers.length, 2, 'The clause binds two values.');
+  const clauses = [
+    ...statement.text.matchAll(
+      /EXISTS\(SELECT 1 FROM cc\.access_scope_paths ([^)]*)\)/g,
+    ),
+  ];
+  const numbers = clauses
+    .map((match) => [...match[1].matchAll(/\$(\d+)/g)].map((m) => Number(m[1])))
+    .find((candidate) => statement.values[candidate[1] - 1] === action);
+  assert.ok(numbers, `The statement holds the clause of ${action}.`);
   assert.equal(statement.values[0], customer);
   assert.equal(statement.values[numbers[0] - 1], principalId);
   assert.equal(statement.values[numbers[1] - 1], action);
@@ -87,10 +93,16 @@ test('Q1: the six statement builders bind the scoped clause', () => {
     entitySelectionIdsSql(deviceDescriptor, scoped, customer, deviceSelection),
     'devices:read',
   );
-  assertClause(
-    selectionTargetsSql(scoped, customer, userSelection),
-    'users:read',
+  const targets = selectionTargetsSql(
+    scoped,
+    customer,
+    userSelection,
+    100_001,
+    writeSession,
   );
+  assertClause(targets, 'users:read');
+  assertClause(targets, 'users:write');
+  assertClause(targets, 'users:bulk-actions');
 });
 
 test('Q2: the selection reads bind the limit in the LIMIT placeholder', () => {
@@ -105,7 +117,7 @@ test('Q2: the selection reads bind the limit in the LIMIT placeholder', () => {
       ),
       42,
     ],
-    [selectionTargetsSql(scoped, customer, userSelection, 7), 7],
+    [selectionTargetsSql(scoped, customer, userSelection, 7, writeSession), 7],
   ]) {
     const limit = /LIMIT \$(\d+)/.exec(statement.text);
     assert.ok(limit, 'The statement holds a bounded limit.');

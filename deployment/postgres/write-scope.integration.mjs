@@ -22,6 +22,8 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
   const principals = [];
   const jobs = [];
   const devices = [];
+  const scopeUsers = [];
+  const scopeCategories = [];
   const accessIds = {
     principals: [],
     roles: [],
@@ -1872,23 +1874,27 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
     );
 
     await check(
-      'S2B6 user writer gates and user confirmations keep their grant tests for scoped coverage',
+      'S2B7 user writer gates and confirmations accept coverage of their actions',
       async () => {
         const allState = await stateOf(allCoverage);
         const version = allState.permission_version;
-        await rejects(
-          value('SELECT cc.user_attribute_writer($1,$2) AS result', [
-            allCoverage,
-            version,
-          ]),
-          { code: '42501' },
+        assert.equal(
+          (
+            await runtimeRow(
+              'SELECT w.customer_id FROM cc.user_attribute_writer($1,$2) w',
+              [allCoverage, version],
+            )
+          ).customer_id,
+          customer,
         );
-        await rejects(
-          value('SELECT cc.user_schema_manager($1,$2) AS result', [
-            allCoverage,
-            version,
-          ]),
-          { code: '42501' },
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT w.customer_id FROM cc.user_schema_manager($1,$2) w',
+              [allCoverage, version],
+            )
+          ).customer_id,
+          customer,
         );
         const expiry = new Date(Date.now() + 3_600_000).toISOString();
         const categoryPlan = {
@@ -1910,10 +1916,11 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
             true,
           ],
         );
-        assert.equal(category.outcome, 'forbidden', JSON.stringify(category));
+        assert.equal(category.outcome, 'ready', JSON.stringify(category));
         const valuePreview = {
           createdBy: allCoverage,
           permissionVersion: version,
+          scopeRevision: allState.scope_revision,
           source: 'edit-list',
           expiresAt: expiry,
           etags: [],
@@ -1934,7 +1941,7 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
         );
         assert.equal(
           valueConfirm.outcome,
-          'forbidden',
+          'ready',
           JSON.stringify(valueConfirm),
         );
         const categoryJob = await makeJob({
@@ -1945,13 +1952,20 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
           targetCount: null,
           targetPaths: null,
         });
-        await rejects(
-          value(
-            'SELECT cc.finish_user_category_confirm($1,$2,$3,$4) AS result',
-            [allCoverage, version, customer, categoryJob.jobId],
-          ),
-          { code: '42501' },
+        const categoryFinished = await value(
+          'SELECT cc.finish_user_category_confirm($1,$2,$3,$4,$5) AS result',
+          [allCoverage, version, customer, categoryJob.jobId, 'r8aEdit'],
         );
+        assert.deepEqual(categoryFinished, {
+          outcome: 'finished',
+          jobId: categoryJob.jobId,
+        });
+        const storedJob = await adminRow(
+          'SELECT scope_name,target_org_unit_paths FROM cc.jobs WHERE job_id=$1',
+          [categoryJob.jobId],
+        );
+        assert.equal(storedJob.scope_name, 'r8aEdit');
+        assert.equal(storedJob.target_org_unit_paths, null);
         const valueJob = await makeJob({
           type: 'userAttributeUpdate',
           kind: 'user-attribute-update',
@@ -1960,13 +1974,14 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
           targetCount: null,
           targetPaths: null,
         });
-        await rejects(
-          value(
-            'SELECT cc.finish_user_value_confirm($1,$2,$3,$4,$5) AS result',
-            [allCoverage, version, customer, valueJob.jobId, false],
-          ),
-          { code: '42501' },
+        const valueFinished = await value(
+          'SELECT cc.finish_user_value_confirm($1,$2,$3,$4,$5) AS result',
+          [allCoverage, version, customer, valueJob.jobId, false],
         );
+        assert.deepEqual(valueFinished, {
+          outcome: 'finished',
+          jobId: valueJob.jobId,
+        });
       },
     );
 
@@ -2001,6 +2016,337 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
         );
       },
     );
+
+    await check(
+      'S2B7 scoped schema managers create, edit, and delete categories and read whole-domain holder counts as numbers only',
+      async () => {
+        const state = await stateOf(allCoverage);
+        const version = state.permission_version;
+        const schemaId = 's2b7-holders';
+        scopeCategories.push(schemaId);
+        await admin(
+          `INSERT INTO cc.user_attribute_categories(customer_id,schema_id,schema_name,display_name,
+            etag,fields,read_at)
+           VALUES($1,$2,$3,$3,$4,$5,clock_timestamp())`,
+          [
+            customer,
+            schemaId,
+            'S2b7Holders',
+            '"v1"',
+            JSON.stringify([{ fieldName: 'Homeroom' }]),
+          ],
+        );
+        const insideUser = `s2b7-inside-${randomUUID().slice(0, 8)}`;
+        const outsideUser = `s2b7-outside-${randomUUID().slice(0, 8)}`;
+        scopeUsers.push(insideUser, outsideUser);
+        await admin(
+          `INSERT INTO cc.users(customer_id,user_id,primary_email,org_unit_path,suspended,archived,
+            two_step_enrolled,custom_schemas,last_entity_sync)
+           VALUES
+             ($1,$2,$3,$4,false,false,false,$5,clock_timestamp()),
+             ($1,$6,$7,$8,false,false,false,$5,clock_timestamp())`,
+          [
+            customer,
+            insideUser,
+            `${insideUser}@example.org`,
+            '/Schools/Smith/Students',
+            JSON.stringify({ S2b7Holders: { Homeroom: 'A' } }),
+            outsideUser,
+            `${outsideUser}@example.org`,
+            '/Schools/Jones/Students',
+          ],
+        );
+        const list = await value(
+          'SELECT cc.read_user_attribute_categories($1,$2) AS result',
+          [allCoverage, version],
+        );
+        const listed = list.categories.find(
+          (category) => category.schemaName === 'S2b7Holders',
+        );
+        assert.equal(listed.holders, 2);
+        assert.equal(listed.fields[0].holders, 2);
+        const plan = await value(
+          'SELECT cc.read_category_plan_base($1,$2) AS result',
+          [allCoverage, version],
+        );
+        const planned = plan.categories.find(
+          (category) => category.schemaName === 'S2b7Holders',
+        );
+        assert.equal(planned.holders, 2);
+        assert.equal(planned.fields[0].holders, 2);
+        const rendered = JSON.stringify(list) + JSON.stringify(plan);
+        assert.equal(rendered.includes('example.org'), false);
+        assert.equal(rendered.includes(insideUser), false);
+        assert.equal(rendered.includes(outsideUser), false);
+
+        const noSchemaRole = await makeRole(
+          'S2B7 all but schema manage',
+          allActions.filter((action) => action !== 'users:schema-manage'),
+        );
+        const noSchema = await makePrincipal('no-schema');
+        await assign(noSchema, noSchemaRole, smith);
+        await recompute([noSchema]);
+        const noSchemaVersion = (await stateOf(noSchema)).permission_version;
+        const scoped = await value(
+          'SELECT cc.read_user_attribute_categories($1,$2) AS result',
+          [noSchema, noSchemaVersion],
+        );
+        const scopedCategory = scoped.categories.find(
+          (category) => category.schemaName === 'S2b7Holders',
+        );
+        assert.equal(scopedCategory.holders, 1);
+        assert.equal(scopedCategory.fields[0].holders, 1);
+
+        const expiry = new Date(Date.now() + 3_600_000).toISOString();
+        for (const [action, schemaName] of [
+          ['edit-category', 'S2b7Holders edited'],
+          ['delete-category', 'S2b7Holders deleted'],
+        ]) {
+          const beginPlan = {
+            createdBy: allCoverage,
+            permissionVersion: version,
+            action,
+            schemaId,
+            schemaName: 'S2b7Holders',
+            baseEtag: '"v1"',
+            expiresAt: expiry,
+          };
+          const begun = await value(
+            'SELECT cc.begin_user_category_confirm($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+            [
+              allCoverage,
+              version,
+              customer,
+              generation,
+              randomUUID(),
+              JSON.stringify(beginPlan),
+              true,
+              true,
+            ],
+          );
+          assert.equal(begun.outcome, 'ready', JSON.stringify(begun));
+          const job = await makeJob({
+            type: 'userSchemaChange',
+            kind: 'user-schema-change',
+            entity: 'user',
+            action,
+            requestedBy: allCoverage,
+            targetCount: null,
+            targetPaths: null,
+          });
+          const finished = await value(
+            'SELECT cc.finish_user_category_confirm($1,$2,$3,$4,$5) AS result',
+            [allCoverage, version, customer, job.jobId, schemaName],
+          );
+          assert.deepEqual(finished, { outcome: 'finished', jobId: job.jobId });
+          const row = await adminRow(
+            'SELECT scope_name,target_org_unit_paths FROM cc.jobs WHERE job_id=$1',
+            [job.jobId],
+          );
+          assert.equal(row.scope_name, schemaName);
+          assert.equal(row.target_org_unit_paths, null);
+        }
+      },
+    );
+
+    await check(
+      'S2B7 a disabled person and an old version keep the released answer at each gate',
+      async () => {
+        const before = await stateOf(allCoverage);
+        assert.ok(before.permission_version >= 1);
+        await admin(
+          'UPDATE cc.application_principals SET permission_version=permission_version+1 WHERE id=$1',
+          [allCoverage],
+        );
+        const current = await stateOf(allCoverage);
+        assert.equal(
+          current.permission_version,
+          before.permission_version + 1,
+          'a recompute raises the permission version.',
+        );
+        const oldVersion = before.permission_version;
+        await rejects(
+          value('SELECT cc.user_attribute_writer($1,$2) AS result', [
+            allCoverage,
+            oldVersion,
+          ]),
+          { code: '42501' },
+        );
+        await rejects(
+          admin('SELECT cc.user_schema_manager($1,$2) AS result', [
+            allCoverage,
+            oldVersion,
+          ]),
+          { code: '42501' },
+        );
+        const expiry = new Date(Date.now() + 3_600_000).toISOString();
+        const categoryPlan = {
+          createdBy: allCoverage,
+          permissionVersion: oldVersion,
+          action: 'create-category',
+          expiresAt: expiry,
+        };
+        assert.deepEqual(
+          await value(
+            'SELECT cc.begin_user_category_confirm($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+            [
+              allCoverage,
+              oldVersion,
+              customer,
+              generation,
+              randomUUID(),
+              JSON.stringify(categoryPlan),
+              true,
+              true,
+            ],
+          ),
+          { outcome: 'forbidden' },
+        );
+        const valuePreview = {
+          createdBy: allCoverage,
+          permissionVersion: oldVersion,
+          scopeRevision: before.scope_revision,
+          source: 'edit-list',
+          expiresAt: expiry,
+          etags: [],
+        };
+        assert.deepEqual(
+          await value(
+            'SELECT cc.begin_user_value_confirm($1,$2,$3,$4,$5,$6,$7,$8,$9) AS result',
+            [
+              allCoverage,
+              oldVersion,
+              customer,
+              generation,
+              randomUUID(),
+              JSON.stringify(valuePreview),
+              true,
+              false,
+              true,
+            ],
+          ),
+          { outcome: 'forbidden' },
+        );
+        const oldCategoryJob = await makeJob({
+          type: 'userSchemaChange',
+          kind: 'user-schema-change',
+          entity: 'user',
+          requestedBy: allCoverage,
+          targetCount: null,
+          targetPaths: null,
+        });
+        await rejects(
+          value(
+            'SELECT cc.finish_user_category_confirm($1,$2,$3,$4,$5) AS result',
+            [
+              allCoverage,
+              oldVersion,
+              customer,
+              oldCategoryJob.jobId,
+              'r8aEdit',
+            ],
+          ),
+          { code: '42501' },
+        );
+        const oldValueJob = await makeJob({
+          type: 'userAttributeUpdate',
+          kind: 'user-attribute-update',
+          entity: 'user',
+          requestedBy: allCoverage,
+          targetCount: null,
+          targetPaths: null,
+        });
+        await rejects(
+          value(
+            'SELECT cc.finish_user_value_confirm($1,$2,$3,$4,$5) AS result',
+            [allCoverage, oldVersion, customer, oldValueJob.jobId, false],
+          ),
+          { code: '42501' },
+        );
+
+        const disabledState = await stateOf(disabled);
+        const disabledVersion = disabledState.permission_version;
+        await rejects(
+          value('SELECT cc.user_attribute_writer($1,$2) AS result', [
+            disabled,
+            disabledVersion,
+          ]),
+          { code: '42501' },
+        );
+        await rejects(
+          admin('SELECT cc.user_schema_manager($1,$2) AS result', [
+            disabled,
+            disabledVersion,
+          ]),
+          { code: '42501' },
+        );
+        assert.deepEqual(
+          await value(
+            'SELECT cc.begin_user_category_confirm($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+            [
+              disabled,
+              disabledVersion,
+              customer,
+              generation,
+              randomUUID(),
+              JSON.stringify({
+                createdBy: disabled,
+                permissionVersion: disabledVersion,
+                action: 'create-category',
+                expiresAt: expiry,
+              }),
+              true,
+              true,
+            ],
+          ),
+          { outcome: 'forbidden' },
+        );
+        assert.deepEqual(
+          await value(
+            'SELECT cc.begin_user_value_confirm($1,$2,$3,$4,$5,$6,$7,$8,$9) AS result',
+            [
+              disabled,
+              disabledVersion,
+              customer,
+              generation,
+              randomUUID(),
+              JSON.stringify({
+                createdBy: disabled,
+                permissionVersion: disabledVersion,
+                scopeRevision: disabledState.scope_revision,
+                source: 'edit-list',
+                expiresAt: expiry,
+                etags: [],
+              }),
+              true,
+              false,
+              true,
+            ],
+          ),
+          { outcome: 'forbidden' },
+        );
+        await rejects(
+          value(
+            'SELECT cc.finish_user_category_confirm($1,$2,$3,$4,$5) AS result',
+            [
+              disabled,
+              disabledVersion,
+              customer,
+              oldCategoryJob.jobId,
+              'r8aEdit',
+            ],
+          ),
+          { code: '42501' },
+        );
+        await rejects(
+          value(
+            'SELECT cc.finish_user_value_confirm($1,$2,$3,$4,$5) AS result',
+            [disabled, disabledVersion, customer, oldValueJob.jobId, false],
+          ),
+          { code: '42501' },
+        );
+      },
+    );
   } finally {
     await admin('UPDATE cc.google_connection SET active=$1 WHERE singleton', [
       wasActive,
@@ -2023,6 +2369,16 @@ export async function qualifyWriteScope({ runtime, migrator, second, issuer }) {
         [id],
       ).catch(() => undefined);
     }
+    for (const id of scopeUsers.splice(0))
+      await admin('DELETE FROM cc.users WHERE customer_id=$1 AND user_id=$2', [
+        customer,
+        id,
+      ]).catch(() => undefined);
+    for (const id of scopeCategories.splice(0))
+      await admin(
+        'DELETE FROM cc.user_attribute_categories WHERE customer_id=$1 AND schema_id=$2',
+        [customer, id],
+      ).catch(() => undefined);
     await admin('DELETE FROM cc.org_units WHERE customer_id=$1', [
       customer,
     ]).catch(() => undefined);

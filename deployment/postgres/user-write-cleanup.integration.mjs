@@ -381,8 +381,8 @@ export async function qualifyUserWriteCleanup({
           );
           assert.match(created.displayId, /^CAT-[0-9]+$/);
           const finished = await call(
-            'SELECT cc.finish_user_category_confirm($1,$2,$3,$4) AS result',
-            [actor, 1, customer, categoryId],
+            'SELECT cc.finish_user_category_confirm($1,$2,$3,$4,$5) AS result',
+            [actor, 1, customer, categoryId, '/Schools/R8a'],
           );
           assert.deepEqual(finished, {
             outcome: 'finished',
@@ -427,11 +427,20 @@ export async function qualifyUserWriteCleanup({
           'SELECT cc.finalize_job_execution($1,$2,$3,$4,$5,$6) AS result',
           [customer, categoryExecution, 'failed', 0, 1, 'request-failed'],
         );
+        const categoryJobRow = (
+          await sql.query(
+            'SELECT scope_name,target_org_unit_paths FROM cc.jobs WHERE job_id=$1',
+            [categoryId],
+          )
+        ).rows[0];
+        assert.equal(categoryJobRow.scope_name, '/Schools/R8a');
+        assert.equal(categoryJobRow.target_org_unit_paths, null);
 
         const valueId = randomUUID();
         const summary = {
           createdBy: actor,
           permissionVersion: 1,
+          scopeRevision: 1,
           expiresAt: future,
           source: 'selection',
           etags: [{ schemaName: 'r8aEdit', etag: '"e1"' }],

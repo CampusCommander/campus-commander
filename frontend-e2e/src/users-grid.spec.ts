@@ -340,6 +340,7 @@ function bulkPreview(many: boolean) {
     eligible: many ? 18 : 4,
     unchanged: many ? 7 : 2,
     conflicts: 0,
+    excluded: 0,
     oldestObservedAt: observedAt,
     stale: false,
     preparedAt: observedAt,

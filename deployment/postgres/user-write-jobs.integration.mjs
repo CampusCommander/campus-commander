@@ -296,7 +296,7 @@ export async function qualifyUserWriteJobs({
             'cc.begin_user_category_confirm',
             'uuid,integer,text,integer,uuid,jsonb,boolean,boolean',
           ],
-          ['cc.finish_user_category_confirm', 'uuid,integer,text,uuid'],
+          ['cc.finish_user_category_confirm', 'uuid,integer,text,uuid,text'],
         ];
         for (const [name, args] of functions) {
           const signature = `${name}(${args})`;
@@ -316,6 +316,12 @@ export async function qualifyUserWriteJobs({
           assert.equal(row?.open, false, `${name} PUBLIC`);
           assert.equal(row?.other, false, `${name} another role`);
         }
+        // SC17: the four-argument finish form is gone, so no caller can write a category job
+        // without its scope name.
+        const old = await adminRow(
+          `SELECT to_regprocedure('cc.finish_user_category_confirm(uuid,integer,text,uuid)') AS oid`,
+        );
+        assert.equal(old.oid, null);
       },
     );
 
@@ -821,8 +827,8 @@ export async function qualifyUserWriteJobs({
           assert.equal(created.jobId, jobId);
           assert.match(created.displayId, /^CAT-[0-9]+$/);
           const finished = await call(
-            'SELECT cc.finish_user_category_confirm($1,$2,$3,$4) AS result',
-            [actor, 1, customer, jobId],
+            'SELECT cc.finish_user_category_confirm($1,$2,$3,$4,$5) AS result',
+            [actor, 1, customer, jobId, 'r8aNew'],
           );
           assert.deepEqual(finished, { outcome: 'finished', jobId });
           await runtime.query('COMMIT');
@@ -832,7 +838,9 @@ export async function qualifyUserWriteJobs({
         }
         jobIds.push(jobId);
         const row = await adminRow(
-          'SELECT type,kind,entity_type,display_id,scope_kind,status,action FROM cc.jobs WHERE job_id=$1',
+          `SELECT type,kind,entity_type,display_id,scope_kind,status,action,scope_name,
+            target_org_unit_paths
+           FROM cc.jobs WHERE job_id=$1`,
           [jobId],
         );
         assert.equal(row.type, 'userSchemaChange');
@@ -842,13 +850,23 @@ export async function qualifyUserWriteJobs({
         assert.equal(row.scope_kind, 'devices');
         assert.equal(row.status, 'accepted');
         assert.equal(row.action, 'create-category');
+        assert.equal(row.scope_name, 'r8aNew');
+        assert.equal(row.target_org_unit_paths, null);
         await rejectCode(
           call(
-            'SELECT cc.finish_user_category_confirm($1,$2,$3,$4) AS result',
-            [actor, 1, customer, randomUUID()],
+            'SELECT cc.finish_user_category_confirm($1,$2,$3,$4,$5) AS result',
+            [actor, 1, customer, randomUUID(), 'r8aNew'],
           ),
           '22023',
         );
+        for (const scopeName of [null, '', 'x'.repeat(201)])
+          await rejectCode(
+            call(
+              'SELECT cc.finish_user_category_confirm($1,$2,$3,$4,$5) AS result',
+              [actor, 1, customer, jobId, scopeName],
+            ),
+            '22023',
+          );
       },
     );
 
@@ -880,8 +898,8 @@ export async function qualifyUserWriteJobs({
             ],
           );
           const finished = await call(
-            'SELECT cc.finish_user_category_confirm($1,$2,$3,$4) AS result',
-            [actor, 1, customer, controlId],
+            'SELECT cc.finish_user_category_confirm($1,$2,$3,$4,$5) AS result',
+            [actor, 1, customer, controlId, 'r8aNew'],
           );
           assert.deepEqual(finished, { outcome: 'finished', jobId: controlId });
           await runtime.query('COMMIT');
@@ -930,8 +948,8 @@ export async function qualifyUserWriteJobs({
           );
           await rejectCode(
             call(
-              'SELECT cc.finish_user_category_confirm($1,$2,$3,$4) AS result',
-              [actor, 1, customer, refusedId],
+              'SELECT cc.finish_user_category_confirm($1,$2,$3,$4,$5) AS result',
+              [actor, 1, customer, refusedId, 'r8aNew'],
             ),
             '42501',
           );
@@ -980,6 +998,7 @@ export async function qualifyUserWriteJobs({
     const valueSummary = async (overrides = {}) => ({
       createdBy: valueActor,
       permissionVersion: 1,
+      scopeRevision: 1,
       expiresAt: await futureAt(),
       source: 'selection',
       etags: [{ schemaName: 'r8bCat', etag: '"v1"' }],
@@ -1226,6 +1245,67 @@ export async function qualifyUserWriteJobs({
           ),
           undefined,
         );
+      },
+    );
+
+    await check(
+      'U2b: value begin checks the stored scope revision before the frozen version and the existing receipt',
+      async () => {
+        await seedCategory('schema=r8b-cat', 'r8bCat', '"v1"', [
+          'Homeroom',
+          'Room',
+        ]);
+        const base = await valueSummary();
+        const { scopeRevision: _omitted, ...withoutScope } = base;
+        await rejectCode(valueBegin(withoutScope), '22023');
+        await rejectCode(valueBegin({ ...base, scopeRevision: 1.5 }), '22023');
+        const jobId = randomUUID();
+        await valueJob(jobId);
+        const before = await adminRow(
+          `SELECT permission_version,scope_revision FROM cc.application_principals
+            WHERE id=$1`,
+          [valueActor],
+        );
+        await admin(
+          `UPDATE cc.application_principals
+              SET permission_version=permission_version+1,
+                  scope_revision=scope_revision+1
+            WHERE id=$1`,
+          [valueActor],
+        );
+        try {
+          const now = await adminRow(
+            `SELECT permission_version,scope_revision FROM cc.application_principals
+              WHERE id=$1`,
+            [valueActor],
+          );
+          const preview = {
+            ...base,
+            permissionVersion: before.permission_version,
+            scopeRevision: before.scope_revision,
+          };
+          assert.deepEqual(
+            await valueBegin(preview, randomUUID(), {
+              version: now.permission_version,
+            }),
+            { outcome: 'scope-changed' },
+          );
+          // A repeated confirm also answers scope-changed: the scope compare precedes the existing
+          // receipt check.
+          assert.deepEqual(
+            await valueBegin(preview, jobId, {
+              version: now.permission_version,
+            }),
+            { outcome: 'scope-changed' },
+          );
+        } finally {
+          await admin(
+            `UPDATE cc.application_principals
+                SET permission_version=$2, scope_revision=$3
+              WHERE id=$1`,
+            [valueActor, before.permission_version, before.scope_revision],
+          );
+        }
       },
     );
 

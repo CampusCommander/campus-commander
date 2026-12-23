@@ -466,6 +466,8 @@ export async function qualifyUserCategoryPlanHttp({
         assert.equal(row.requested_by, actor);
         assert.equal(row.customer_id, customer);
         assert.equal(row.target_count, 1);
+        assert.equal(row.target_org_unit_paths, null);
+        assert.equal(row.scope_name, 'Student info');
         assert.equal(row.workflow, 'job_execution');
         const config = await jobConfigOf(receipt.jobId);
         assert.equal(config.jobId, receipt.jobId);

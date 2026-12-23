@@ -29,6 +29,7 @@ function preview(): UserAttributePreview {
     eligible: 18,
     unchanged: 7,
     conflicts: 0,
+    excluded: 0,
     oldestObservedAt: observedAt,
     stale: false,
     preparedAt: observedAt,

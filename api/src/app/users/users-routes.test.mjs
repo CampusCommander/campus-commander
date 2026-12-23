@@ -112,6 +112,23 @@ let previewFiles;
 let previewRoot;
 let userCategoryJobId;
 let realAuthorize;
+const FULL_COVERAGE = [
+  'devices:read',
+  'devices:write',
+  'devices:deprovision',
+  'devices:bulk-actions',
+  'devices:commands',
+  'devices:wipe',
+  'devices:status',
+  'devices:export',
+  'users:read',
+  'users:schema-manage',
+  'users:write',
+  'users:bulk-actions',
+  'jobs:read',
+  'jobs:manage',
+];
+let coverageActions;
 let authorizeAudit;
 let authorizeAction;
 let authorizeCoverageAction;
@@ -371,22 +388,10 @@ before(async () => {
             permissionVersion: 1,
             grants: [],
             preferences: {},
-            assetCoverage: [
-              'devices:read',
-              'devices:write',
-              'devices:deprovision',
-              'devices:bulk-actions',
-              'devices:commands',
-              'devices:wipe',
-              'devices:status',
-              'devices:export',
-              'users:read',
-              'users:schema-manage',
-              'users:write',
-              'users:bulk-actions',
-              'jobs:read',
-              'jobs:manage',
-            ].map((action) => ({ action, coverage: 'scoped' })),
+            assetCoverage: coverageActions.map((action) => ({
+              action,
+              coverage: 'scoped',
+            })),
             scopeRevision: 1,
           },
           expiresAt: '2027-01-01T00:00:00.000Z',
@@ -415,6 +420,7 @@ beforeEach(() => {
   routeRespond = defaultRoute;
   realAuthorize = false;
   authorizeAudit = [];
+  coverageActions = [...FULL_COVERAGE];
 });
 
 async function post(path, payload) {
@@ -813,11 +819,14 @@ test('an absent users:schema-manage answers 403 from each plan route', async () 
   }
 });
 
-test('a scoped person with every asset action and no grant answers 403 from each category plan route without a stored plan or job', async () => {
+test('a scoped person without users:schema-manage coverage answers 403 from each category plan route without a stored plan or job', async () => {
   realAuthorize = true;
   allowed = new Set();
   checks = [];
   authorizeAudit = [];
+  coverageActions = FULL_COVERAGE.filter(
+    (action) => action !== 'users:schema-manage',
+  );
   const { id } = await seedPlan();
   const previewsDir = join(previewRoot, 'previews');
   const beforeFolders = (await readdir(previewsDir)).sort();
@@ -1038,6 +1047,7 @@ test('a confirm answers the CAT receipt, and a repeated confirm answers it again
       assert.equal(values[1], 1);
       assert.equal(values[2], customer);
       assert.equal(values[3], expectedJobId);
+      assert.equal(values[4], 'Student info');
       assert.ok(
         checks.some(
           (entry) => Array.isArray(entry) && entry[0] === 'createJob',
@@ -1078,7 +1088,7 @@ test('a confirm answers the CAT receipt, and a repeated confirm answers it again
   assert.equal(created.type, 'userSchemaChange');
   assert.equal(created.targetCount, 1);
   assert.equal(created.action, 'create-category');
-  assert.deepEqual(created.targetOrgUnitPaths, ['Student info']);
+  assert.equal(created.targetOrgUnitPaths, null);
   assert.equal(created.options.action, 'create-category');
   assert.equal(created.data.categories[0].StudentInfo.before, null);
   assert.equal(created.customerId, customer);
@@ -1315,7 +1325,8 @@ test('the typed category detail keeps both types of a producer same-name replace
     requested_by_name: 'Test person',
     generation: 1,
     target_count: 1,
-    target_org_unit_paths: ['J4 swap'],
+    scope_name: 'J4 swap',
+    target_org_unit_paths: null,
     succeeded: 0,
     failed: 0,
     unknown: 0,

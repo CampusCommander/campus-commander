@@ -1606,9 +1606,10 @@ test('a value preview answers its counts, its digest, and its expiry', () => {
     ],
     attributeChanges: 3,
     selected: 10,
-    eligible: 6,
+    eligible: 5,
     unchanged: 3,
     conflicts: 1,
+    excluded: 1,
     oldestObservedAt: previewAt,
     stale: false,
     preparedAt: previewAt,
@@ -1672,14 +1673,14 @@ test('a preview target names the C1 attribute, its values, and its disposition',
     observedAt: previewAt,
   };
   assert.deepEqual(userAttributeTargetSchema.parse(target), target);
-  for (const disposition of ['eligible', 'unchanged', 'conflict'])
+  for (const disposition of ['eligible', 'unchanged', 'conflict', 'excluded'])
     assert.equal(
       userAttributeTargetSchema.safeParse({ ...target, disposition }).success,
       true,
       `${disposition} parses`,
     );
   assert.equal(
-    userAttributeTargetSchema.safeParse({ ...target, disposition: 'excluded' })
+    userAttributeTargetSchema.safeParse({ ...target, disposition: 'removed' })
       .success,
     false,
   );

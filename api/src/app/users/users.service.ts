@@ -20,6 +20,7 @@ import {
   userPageSchema,
   userSelectionSpecSchema,
   userSyncStateSchema,
+  type Action,
   type SessionResponse,
   type UserAttributeCategories,
   type UserAttributeCategory,
@@ -79,8 +80,16 @@ import {
   userDescriptor,
   userFleetStatusSql,
 } from './user-query';
-import { FULL_ACCESS, scopeSync } from '../entity-kit/entity-scope';
-import type { ReadScope } from '../entity-kit/entity-scope';
+import {
+  scopeClause,
+  scopeCoversDomain,
+  scopeSync,
+} from '../entity-kit/entity-scope';
+import type { ReadScope, ScopeSession } from '../entity-kit/entity-scope';
+import {
+  entityScopeTestSql,
+  type SqlStatement,
+} from '../entity-kit/entity-sql';
 import { entityRead } from '../entity-kit/entity-read';
 import { entityScopedIdsSql } from '../entity-kit/entity-stream';
 import {
@@ -116,6 +125,7 @@ const dispositionCountsSchema = z.object({
   eligible: z.number().int().nonnegative(),
   unchanged: z.number().int().nonnegative(),
   conflict: z.number().int().nonnegative(),
+  excluded: z.number().int().nonnegative(),
 });
 
 /** One changed attribute of a frozen preview, as the summary stores it for the worker options. */
@@ -143,7 +153,7 @@ const storedPreviewRowSchema = z.object({
   fieldName: z.string().min(1).max(200),
   currentValue: z.unknown().optional(),
   newValue: z.unknown().optional(),
-  disposition: z.enum(['eligible', 'unchanged', 'conflict']),
+  disposition: z.enum(['eligible', 'unchanged', 'conflict', 'excluded']),
 });
 
 /** One frozen target as a target file stores it. */
@@ -153,7 +163,7 @@ const storedPreviewTargetSchema = z.object({
   primaryEmail: z.string(),
   userName: z.string().nullable().optional(),
   observedAt: z.string().nullable(),
-  disposition: z.enum(['eligible', 'unchanged', 'conflict']),
+  disposition: z.enum(['eligible', 'unchanged', 'conflict', 'excluded']),
   rows: z.array(storedPreviewRowSchema).min(1),
 });
 
@@ -163,6 +173,7 @@ const valuePreviewSummarySchema = z.object({
   customerId: z.string().min(1).max(128),
   createdBy: z.uuid(),
   permissionVersion: z.number().int().positive(),
+  scopeRevision: z.number().int().positive(),
   generation: z.number().int().positive(),
   source: z.enum(['selection', 'edit-list']),
   changes: z.array(z.unknown()).nullable(),
@@ -171,6 +182,7 @@ const valuePreviewSummarySchema = z.object({
   eligible: z.number().int().nonnegative(),
   unchanged: z.number().int().nonnegative(),
   conflicts: z.number().int().nonnegative(),
+  excluded: z.number().int().nonnegative(),
   changeCount: z.number().int().nonnegative(),
   oldestObservedAt: z.string().nullable(),
   preparedAt: z.string(),
@@ -328,11 +340,10 @@ export class UsersService {
     );
     this.categoryPlans = new UserCategoryPlans({
       base: (session) => this.categoryPlanBase(session),
-      authorize: (session, customerId, correlationId) =>
-        this.auth.authorize(
+      authorize: (session, _customerId, correlationId) =>
+        this.auth.authorizeCoverage(
           session,
           'users:schema-manage',
-          { kind: 'district', customerId },
           correlationId,
         ),
       create: (session, plan) => this.writeCategoryPlan(session, plan),
@@ -358,7 +369,8 @@ export class UsersService {
       editValues: (session, userIds, customFieldMask) =>
         this.previewEditValues(session, userIds, customFieldMask),
       create: (session, preview) => this.writeValuePreview(session, preview),
-      read: (session, previewId) => this.readValuePreview(session, previewId),
+      read: (session, previewId, compareScope) =>
+        this.readValuePreview(session, previewId, compareScope),
       targets: (session, previewId, disposition, cursor, limit) =>
         this.readValuePreviewTargets(
           session,
@@ -386,26 +398,29 @@ export class UsersService {
     }
   }
 
-  /** Require `users:write` and, for a selection preview, `users:bulk-actions` (B section 11). */
+  /** Require coverage of `users:write` and, for a selection preview, `users:bulk-actions`. */
   private async authorizePreview(
     session: SessionResponse,
-    customerId: string,
+    _customerId: string,
     bulk: boolean,
     correlationId: string,
   ): Promise<void> {
-    await this.auth.authorize(
-      session,
-      'users:write',
-      { kind: 'district', customerId },
-      correlationId,
-    );
+    await this.auth.authorizeCoverage(session, 'users:write', correlationId);
     if (bulk)
-      await this.auth.authorize(
+      await this.auth.authorizeCoverage(
         session,
         'users:bulk-actions',
-        { kind: 'district', customerId },
         correlationId,
       );
+  }
+
+  /** The session shape of the scope test in `entityScopeTestSql`. */
+  private sessionScope(session: SessionResponse): ScopeSession {
+    return {
+      principalId: session.identity.id,
+      revision: session.identity.scopeRevision,
+      assetCoverage: session.identity.assetCoverage,
+    };
   }
 
   /** The cached set under the write gate, with the customer and generation of a preview. */
@@ -429,6 +444,7 @@ export class UsersService {
       client: PoolClient,
       customerId: string,
       generation: number,
+      scope: ReadScope,
     ) => Promise<T>,
   ): Promise<T> {
     try {
@@ -442,11 +458,77 @@ export class UsersService {
         const customerId = writer?.['customer_id'];
         if (typeof customerId !== 'string')
           throw new ConflictException({ reason: 'connection-required' });
-        return run(client, customerId, Number(writer['generation']));
+        // The write gate stays first. The read scope of entityRead follows it, so a person
+        // without coverage of `users:read` gets 403 before any row reads.
+        let entered = false;
+        const read = await entityRead(
+          userDescriptor,
+          client,
+          this.actor(session),
+          async (readClient, readCustomerId, readGeneration, scope) => {
+            entered = true;
+            return run(readClient, readCustomerId, readGeneration, scope);
+          },
+          null,
+        );
+        if (!entered)
+          throw new ConflictException({ reason: 'connection-required' });
+        return read as T;
       });
     } catch (error) {
       translate(error);
     }
+  }
+
+  /**
+   * The edit reads of one preview: the read scope of entityRead and the write test of each row.
+   * An action without a coverage entry fails the write test in the SQL clause itself.
+   */
+  private editReadSql(
+    session: SessionResponse,
+    customerId: string,
+    scope: ReadScope,
+    userIds: readonly string[],
+    columns: string,
+    writeActions: readonly Action[],
+  ): { statement: SqlStatement; wholeDomain: boolean } {
+    const values: unknown[] = [customerId, userIds];
+    const scoped = scopeClause(userDescriptor, scope, values);
+    const writeTest = entityScopeTestSql(
+      userDescriptor,
+      this.sessionScope(session),
+      writeActions,
+      values,
+    );
+    const wholeDomain = scopeCoversDomain(scope);
+    // A scoped person counts every explicit ID that the read does not return, so a deleted
+    // user leaves the read like an unknown or an outside user. A whole-domain person keeps
+    // the today answer, including a removed row.
+    const live = wholeDomain ? '' : ' AND u.removed_at IS NULL';
+    return {
+      wholeDomain,
+      statement: {
+        text: `SELECT ${columns},NOT (${writeTest}) AS outside_write_scope
+          FROM cc.users u
+          WHERE u.customer_id=$1 AND u.user_id=ANY($2::text[])${scoped ? ` AND ${scoped}` : ''}${live}
+          ORDER BY u.user_id`,
+        values,
+      },
+    };
+  }
+
+  /** The explicit IDs of a selection that the scoped read does not return (the M2 count). */
+  private outsideSelectionCount(
+    scope: ReadScope,
+    returned: ReadonlySet<string>,
+    state: EntitySelectionState<UserPredicate>,
+  ): number {
+    if (scopeCoversDomain(scope)) return 0;
+    const exceptions = new Set(state.exceptions);
+    let count = 0;
+    for (const id of state.additions)
+      if (!exceptions.has(id) && !returned.has(id)) count += 1;
+    return count;
   }
 
   /** The selected users with the cached values that a selection preview freezes. */
@@ -456,122 +538,162 @@ export class UsersService {
   ): Promise<{
     customerId: string;
     generation: number;
+    outsideCount: number;
     users: {
       userId: string;
       primaryEmail: string;
       customSchemas: z.infer<typeof userCustomSchemasSchema>;
       observedAt: string | null;
+      outsideWriteScope: boolean;
     }[];
   }> {
-    return this.writeGate(session, async (client, customerId, generation) => {
-      // One extra row tells the route that the selection exceeds the 100,000-user bound (E17).
-      const sql = selectionTargetsSql(
-        FULL_ACCESS,
-        customerId,
-        state,
-        USER_ATTRIBUTE_PREVIEW_USERS_LIMIT + 1,
-      );
-      const rows = (await client.query(sql.text, sql.values)).rows;
-      const names = new Map<string, string | null>();
-      const ids = rows.map((row) => String(row['user_id']));
-      if (ids.length > 0) {
-        const nameRows = (
-          await client.query(
-            `SELECT user_id,full_name FROM cc.users
+    return this.writeGate(
+      session,
+      async (client, customerId, generation, scope) => {
+        // One extra row tells the route that the selection exceeds the 100,000-user bound (E17).
+        const sql = selectionTargetsSql(
+          scope,
+          customerId,
+          state,
+          USER_ATTRIBUTE_PREVIEW_USERS_LIMIT + 1,
+          this.sessionScope(session),
+        );
+        const rows = (await client.query(sql.text, sql.values)).rows;
+        const names = new Map<string, string | null>();
+        const ids = rows.map((row) => String(row['user_id']));
+        if (ids.length > 0) {
+          const nameRows = (
+            await client.query(
+              `SELECT user_id,full_name FROM cc.users
               WHERE customer_id=$1 AND user_id=ANY($2::text[])`,
-            [customerId, ids],
-          )
-        ).rows;
-        for (const row of nameRows)
-          names.set(
-            String(row['user_id']),
-            row['full_name'] == null ? null : String(row['full_name']),
-          );
-      }
-      return {
-        customerId,
-        generation,
-        users: rows.map((row) => {
-          const userId = String(row['user_id']);
-          return {
-            userId,
-            primaryEmail: String(row['primary_email']),
-            userName: names.get(userId) ?? null,
-            customSchemas: userCustomSchemasSchema.parse(
-              row['custom_schemas'] ?? {},
-            ),
-            observedAt: previewMeasuredAt(row['last_entity_sync']),
-          };
-        }),
-      };
-    });
+              [customerId, ids],
+            )
+          ).rows;
+          for (const row of nameRows)
+            names.set(
+              String(row['user_id']),
+              row['full_name'] == null ? null : String(row['full_name']),
+            );
+        }
+        return {
+          customerId,
+          generation,
+          outsideCount: this.outsideSelectionCount(scope, new Set(ids), state),
+          users: rows.map((row) => {
+            const userId = String(row['user_id']);
+            return {
+              userId,
+              primaryEmail: String(row['primary_email']),
+              userName: names.get(userId) ?? null,
+              customSchemas: userCustomSchemasSchema.parse(
+                row['custom_schemas'] ?? {},
+              ),
+              observedAt: previewMeasuredAt(row['last_entity_sync']),
+              outsideWriteScope: row['outside_write_scope'] === true,
+            };
+          }),
+        };
+      },
+    );
   }
 
-  /** The cached email and name of each named user, under the write gate. */
+  /** The cached email and name of each named user, under the write gate and read scope. */
   private async previewUsersByIds(
     session: SessionResponse,
     userIds: readonly string[],
-  ): Promise<
-    { userId: string; primaryEmail: string; userName: string | null }[]
-  > {
-    return this.writeGate(session, async (client, customerId) => {
-      const rows = (
-        await client.query(
-          `SELECT user_id,primary_email,full_name FROM cc.users
-            WHERE customer_id=$1 AND user_id=ANY($2::text[]) ORDER BY user_id`,
-          [customerId, userIds],
-        )
-      ).rows;
-      return rows.map((row) => ({
-        userId: String(row['user_id']),
-        primaryEmail: String(row['primary_email']),
-        userName: row['full_name'] == null ? null : String(row['full_name']),
-      }));
-    });
+  ): Promise<{
+    wholeDomain: boolean;
+    users: {
+      userId: string;
+      primaryEmail: string;
+      userName: string | null;
+      outsideWriteScope: boolean;
+    }[];
+  }> {
+    return this.writeGate(
+      session,
+      async (client, customerId, _generation, scope) => {
+        const { statement, wholeDomain } = this.editReadSql(
+          session,
+          customerId,
+          scope,
+          userIds,
+          'u.user_id,u.primary_email,u.full_name',
+          ['users:write'],
+        );
+        const rows = (await client.query(statement.text, statement.values))
+          .rows;
+        return {
+          wholeDomain,
+          users: rows.map((row) => ({
+            userId: String(row['user_id']),
+            primaryEmail: String(row['primary_email']),
+            userName:
+              row['full_name'] == null ? null : String(row['full_name']),
+            outsideWriteScope: row['outside_write_scope'] === true,
+          })),
+        };
+      },
+    );
   }
 
   /**
    * The edit-preview seam of owner question 1 (Ruling 6, design 7.3). It reads the stored
-   * custom schemas of `cc.users` under the write gate and makes no Google call.
+   * custom schemas of `cc.users` under the write gate and the read scope, and makes no Google
+   * call. A scoped person reads live users only. Rows that the read does not return leave the
+   * map, so the caller counts them without naming them.
    */
   private async previewEditValues(
     session: SessionResponse,
     userIds: readonly string[],
     customFieldMask: readonly string[],
-  ): Promise<Map<string, z.infer<typeof userCustomSchemasSchema> | null>> {
-    return this.writeGate(session, async (client, customerId) => {
-      const rows = (
-        await client.query(
-          `SELECT user_id,custom_schemas FROM cc.users
-            WHERE customer_id=$1 AND user_id=ANY($2::text[])`,
-          [customerId, userIds],
-        )
-      ).rows;
-      const stored = new Map(
-        rows.map((row) => [
-          String(row['user_id']),
-          row['custom_schemas'] ?? {},
-        ]),
-      );
-      const mask = new Set(customFieldMask);
-      const values = new Map<
-        string,
-        z.infer<typeof userCustomSchemasSchema> | null
-      >();
-      for (const userId of userIds) {
-        if (!stored.has(userId)) {
-          values.set(userId, null);
-          continue;
-        }
-        const parsed = userCustomSchemasSchema.parse(stored.get(userId));
-        const masked: Record<string, Record<string, unknown>> = {};
-        for (const [schemaName, schema] of Object.entries(parsed))
-          if (mask.has(schemaName))
-            masked[schemaName] = schema as Record<string, unknown>;
-        values.set(userId, userCustomSchemasSchema.parse(masked));
+  ): Promise<{
+    wholeDomain: boolean;
+    values: Map<
+      string,
+      {
+        customSchemas: z.infer<typeof userCustomSchemasSchema>;
+        outsideWriteScope: boolean;
       }
-      return values;
-    });
+    >;
+  }> {
+    return this.writeGate(
+      session,
+      async (client, customerId, _generation, scope) => {
+        const { statement, wholeDomain } = this.editReadSql(
+          session,
+          customerId,
+          scope,
+          userIds,
+          'u.user_id,u.custom_schemas',
+          ['users:write'],
+        );
+        const rows = (await client.query(statement.text, statement.values))
+          .rows;
+        const mask = new Set(customFieldMask);
+        const values = new Map<
+          string,
+          {
+            customSchemas: z.infer<typeof userCustomSchemasSchema>;
+            outsideWriteScope: boolean;
+          }
+        >();
+        for (const row of rows) {
+          const parsed = userCustomSchemasSchema.parse(
+            row['custom_schemas'] ?? {},
+          );
+          const masked: Record<string, Record<string, unknown>> = {};
+          for (const [schemaName, schema] of Object.entries(parsed))
+            if (mask.has(schemaName))
+              masked[schemaName] = schema as Record<string, unknown>;
+          values.set(String(row['user_id']), {
+            customSchemas: userCustomSchemasSchema.parse(masked),
+            outsideWriteScope: row['outside_write_scope'] === true,
+          });
+        }
+        return { wholeDomain, values };
+      },
+    );
   }
 
   /** The preview file store, built lazily by the API module (Ruling 3, B6). */
@@ -620,6 +742,7 @@ export class UsersService {
       eligible: summary.eligible,
       unchanged: summary.unchanged,
       conflicts: summary.conflicts,
+      excluded: summary.excluded,
       oldestObservedAt: summary.oldestObservedAt,
       preparedAt: summary.preparedAt,
       expiresAt: summary.expiresAt,
@@ -756,8 +879,8 @@ export class UsersService {
       Date.parse(preparedAt) + preview.expiresMinutes * 60_000,
     ).toISOString();
     const targets = preview.targets;
-    const counts = { eligible: 0, unchanged: 0, conflict: 0 };
-    const rowCounts = { eligible: 0, unchanged: 0, conflict: 0 };
+    const counts = { eligible: 0, unchanged: 0, conflict: 0, excluded: 0 };
+    const rowCounts = { eligible: 0, unchanged: 0, conflict: 0, excluded: 0 };
     const changes = new Set<string>();
     let oldestObservedAt: string | null = null;
     let oldestTime: number | null = null;
@@ -786,8 +909,18 @@ export class UsersService {
       index += USER_ATTRIBUTE_TARGETS_LIMIT
     ) {
       const chunk = targets.slice(index, index + USER_ATTRIBUTE_TARGETS_LIMIT);
-      const fileCounts = { eligible: 0, unchanged: 0, conflict: 0 };
-      const fileRowCounts = { eligible: 0, unchanged: 0, conflict: 0 };
+      const fileCounts = {
+        eligible: 0,
+        unchanged: 0,
+        conflict: 0,
+        excluded: 0,
+      };
+      const fileRowCounts = {
+        eligible: 0,
+        unchanged: 0,
+        conflict: 0,
+        excluded: 0,
+      };
       let rows = 0;
       for (const target of chunk) {
         fileCounts[target.disposition] += 1;
@@ -811,14 +944,16 @@ export class UsersService {
       customerId: preview.customerId,
       createdBy: session.identity.id,
       permissionVersion: session.identity.permissionVersion,
+      scopeRevision: session.identity.scopeRevision,
       generation: preview.generation,
       source: preview.source,
       changes: preview.source === 'selection' ? preview.changes : null,
       attributeChanges,
-      selected: targets.length,
+      selected: targets.length + preview.outsideCount,
       eligible: counts.eligible,
       unchanged: counts.unchanged,
       conflicts: counts.conflict,
+      excluded: counts.excluded + preview.outsideCount,
       changeCount: changes.size,
       oldestObservedAt,
       preparedAt,
@@ -845,10 +980,11 @@ export class UsersService {
     return { outcome: 'created', preview: this.previewProjection(summary) };
   }
 
-  /** The preview route read: creator only, unconfirmed expiry, and today's projection (B section 10). */
+  /** The preview route read: creator only, scope revision, unconfirmed expiry (B section 10). */
   private async readValuePreview(
     session: SessionResponse,
     previewId: string,
+    compareScope: boolean,
   ): Promise<unknown> {
     const base = await this.previewBase(session);
     if (!base) return { outcome: 'not-found' };
@@ -859,6 +995,13 @@ export class UsersService {
       summary.customerId !== base.customerId
     )
       return { outcome: 'not-found' };
+    // SC20: the scope revision compares after the gate and the owner check, and before the expiry.
+    // The confirm route skips this compare, because the SQL function owns that answer.
+    if (
+      compareScope &&
+      summary.scopeRevision !== session.identity.scopeRevision
+    )
+      return { outcome: 'scope-changed' };
     if (await this.valuePreviewExpired(summary))
       return { outcome: 'preview-expired', expiresAt: summary.expiresAt };
     return {
@@ -901,6 +1044,10 @@ export class UsersService {
       summary.customerId !== base.customerId
     )
       return { outcome: 'not-found' };
+    // SC20: the scope revision compares after the gate and the owner check, and before the expiry
+    // and before any target file is read.
+    if (summary.scopeRevision !== session.identity.scopeRevision)
+      return { outcome: 'scope-changed' };
     if (await this.valuePreviewExpired(summary))
       return { outcome: 'preview-expired', expiresAt: summary.expiresAt };
     const matched: Record<string, unknown>[] = [];
@@ -1118,6 +1265,7 @@ export class UsersService {
     const previewForSql = {
       createdBy: summary.createdBy,
       permissionVersion: summary.permissionVersion,
+      scopeRevision: summary.scopeRevision,
       expiresAt: summary.expiresAt,
       source: summary.source,
       etags: summary.etags,
@@ -2088,7 +2236,7 @@ export class UsersService {
       data: { categories: [{ [key]: { before: summary.before } }] },
       targetCount: 1,
       action: summary.kind,
-      targetOrgUnitPaths: [summary.scopeName],
+      targetOrgUnitPaths: null,
       correlationId,
     };
     let result: Record<string, unknown>;
@@ -2118,8 +2266,8 @@ export class UsersService {
           (
             await client.query(
               `SELECT cc.finish_user_category_confirm($1::uuid,$2::integer,
-                $3::text,$4::uuid) AS result`,
-              [actor, version, summary.customerId, jobId],
+                $3::text,$4::uuid,$5::text) AS result`,
+              [actor, version, summary.customerId, jobId, summary.scopeName],
             )
           ).rows[0]?.['result'],
         );

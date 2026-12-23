@@ -80,7 +80,22 @@ export async function qualifyUserAttributePreviewRoutes({ migrator }) {
           exceptions: [],
           changedAt: new Date().toISOString(),
         };
-        const sql = selectionTargetsSql(FULL_ACCESS, customer, state);
+        const session = {
+          principalId: '33333333-3333-4333-8333-333333333333',
+          revision: 1,
+          assetCoverage: [
+            { action: 'users:read', coverage: 'all' },
+            { action: 'users:write', coverage: 'all' },
+            { action: 'users:bulk-actions', coverage: 'all' },
+          ],
+        };
+        const sql = selectionTargetsSql(
+          FULL_ACCESS,
+          customer,
+          state,
+          100_001,
+          session,
+        );
         const rows = (await migrator.query(sql.text, sql.values)).rows;
         assert.deepEqual(
           rows.map((row) => row.user_id),
@@ -90,9 +105,59 @@ export async function qualifyUserAttributePreviewRoutes({ migrator }) {
           StudentInfo: { Homeroom: 'B11' },
         });
         assert.ok(rows[0].last_entity_sync instanceof Date);
-        const bounded = selectionTargetsSql(FULL_ACCESS, customer, state, 1);
+        assert.equal('outside_write_scope' in rows[0], false);
+        const bounded = selectionTargetsSql(
+          FULL_ACCESS,
+          customer,
+          state,
+          1,
+          session,
+        );
         const one = (await migrator.query(bounded.text, bounded.values)).rows;
         assert.equal(one.length, 1);
+        // An action without a coverage entry fails the write test for every row.
+        const missingBulk = selectionTargetsSql(
+          FULL_ACCESS,
+          customer,
+          state,
+          100_001,
+          {
+            ...session,
+            assetCoverage: session.assetCoverage.filter(
+              (entry) => entry.action !== 'users:bulk-actions',
+            ),
+          },
+        );
+        const noBulk = (
+          await migrator.query(missingBulk.text, missingBulk.values)
+        ).rows;
+        assert.deepEqual(
+          noBulk.map((row) => row.user_id),
+          ['k23-sel-1', 'k23-sel-2'],
+        );
+        assert.equal(
+          noBulk.every((row) => row.outside_write_scope === true),
+          true,
+        );
+        const missingWrite = selectionTargetsSql(
+          FULL_ACCESS,
+          customer,
+          state,
+          100_001,
+          {
+            ...session,
+            assetCoverage: session.assetCoverage.filter(
+              (entry) => entry.action !== 'users:write',
+            ),
+          },
+        );
+        const noWrite = (
+          await migrator.query(missingWrite.text, missingWrite.values)
+        ).rows;
+        assert.equal(
+          noWrite.every((row) => row.outside_write_scope === true),
+          true,
+        );
         await migrator.query(
           'DELETE FROM cc.users WHERE customer_id=$1 AND user_id=ANY($2::text[])',
           [customer, ids],
