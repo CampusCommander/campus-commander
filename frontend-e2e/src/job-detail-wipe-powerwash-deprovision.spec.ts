@@ -511,14 +511,7 @@ async function signIn(page: Page, grants: readonly string[] = DEFAULT_GRANTS) {
               scope: { kind: 'district', customerId },
             })),
             assetCoverage: grants
-              .filter((action) =>
-                [
-                  'devices:read',
-                  'users:read',
-                  'jobs:read',
-                  'jobs:manage',
-                ].includes(action),
-              )
+              .filter((action) => action !== 'jobs:manage')
               .map((action) => ({ action, coverage: 'all' as const })),
             preferences: { theme: 'light', navigationCollapsed: false },
           },

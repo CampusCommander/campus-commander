@@ -4869,6 +4869,63 @@ it('shows Review with only the M2 count when every selected device is outside th
   );
   expect(element.querySelectorAll('.targets tbody tr')).toHaveLength(0);
   expect(button('Continue to confirmation')?.disabled).toBe(true);
+  expect(element.textContent).not.toContain(
+    'No device needs this change. Edit the draft to choose a different value.',
+  );
+});
+
+it('shows the no-change sentence for unchanged devices and hides it when any device is excluded', async () => {
+  const unchanged = {
+    ...preview,
+    fieldChanges: 0,
+    selected: 6,
+    eligible: 0,
+    unchanged: 6,
+    excluded: 0,
+    conflicts: 0,
+  };
+  const onlyUnchanged = await setup({
+    request: (path) => {
+      if (path === '/api/devices/updates/org-units')
+        return Response.json(orgUnitTree);
+      if (path === '/api/devices/updates/previews')
+        return Response.json(unchanged, { status: 201 });
+      if (path.includes('/targets'))
+        return Response.json({ targets, nextCursor: null });
+      return Response.json({}, { status: 404 });
+    },
+  });
+  await onlyUnchanged.type('North lab');
+  await onlyUnchanged.save();
+  await onlyUnchanged.settle();
+  expect(onlyUnchanged.element.textContent).toContain(
+    'No device needs this change. Edit the draft to choose a different value.',
+  );
+  expect(onlyUnchanged.element.querySelector('.targets tbody')).not.toBeNull();
+  TestBed.resetTestingModule();
+
+  const partial = {
+    ...unchanged,
+    unchanged: 4,
+    excluded: 2,
+  };
+  const someExcluded = await setup({
+    request: (path) => {
+      if (path === '/api/devices/updates/org-units')
+        return Response.json(orgUnitTree);
+      if (path === '/api/devices/updates/previews')
+        return Response.json(partial, { status: 201 });
+      if (path.includes('/targets'))
+        return Response.json({ targets, nextCursor: null });
+      return Response.json({}, { status: 404 });
+    },
+  });
+  await someExcluded.type('North lab');
+  await someExcluded.save();
+  await someExcluded.settle();
+  expect(someExcluded.element.textContent).not.toContain(
+    'No device needs this change. Edit the draft to choose a different value.',
+  );
 });
 
 it('returns to Edit on destination-outside-scope at a selection save, keeps the draft, and names the destination (S2-F1)', async () => {

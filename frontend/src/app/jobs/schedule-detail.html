@@ -59,7 +59,9 @@
   @if (!manageable()) {
   <p class="manage-note">{{ MANAGE_NOTE }}</p>
   } @if (actionError()) {
-  <p class="error" role="alert">{{ actionError() }}</p>
+  <p id="schedule-action-error" class="error" role="alert" tabindex="-1">
+    {{ actionError() }}
+  </p>
   } @if (store.offline()) {
   <section class="banner" aria-labelledby="schedule-offline-title">
     <h2 id="schedule-offline-title">

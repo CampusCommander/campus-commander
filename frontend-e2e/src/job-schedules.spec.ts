@@ -66,7 +66,7 @@ const activeSchedule = {
     entityType: 'device',
     targetCount: 42,
   },
-  canManage: false,
+  canManage: true,
   lastRun: {
     number: 2,
     status: 'completed-with-errors',
@@ -293,6 +293,7 @@ interface MockOptions {
   grants?: Grant[];
   own?: boolean;
   schedules?: typeof allSchedules;
+  canManage?: boolean;
   writes?: 'ok' | 'pause-forbidden' | 'delete-protected';
   delay?: number;
 }
@@ -317,6 +318,9 @@ async function mockApi(page: Page, options: MockOptions = {}) {
   const state = {
     schedules: (options.schedules ?? allSchedules).map((schedule) => ({
       ...schedule,
+      ...(options.canManage === undefined
+        ? {}
+        : { canManage: options.canManage }),
     })),
     writes: [] as ScheduleWrite[],
     scheduleQueries: [] as string[],
@@ -1073,6 +1077,7 @@ test.describe('Jobs Schedules', () => {
     await mockApi(page, {
       viewer: priya,
       grants: grants(['jobs:read', 'devices:read']),
+      canManage: false,
     });
     await page.goto('/jobs/schedules/SCH-004');
     await expect(
@@ -1089,6 +1094,7 @@ test.describe('Jobs Schedules', () => {
 
     await mockApi(page, {
       viewer: priya,
+      canManage: true,
       grants: [
         { action: 'jobs:read', scope: { kind: 'district', customerId } },
         {
@@ -1535,7 +1541,7 @@ const approvedSchedule = (overrides: Record<string, unknown> = {}) => ({
     entityType: 'device',
     targetCount: 42 as number | null,
   },
-  canManage: false,
+  canManage: true,
   lastRun: {
     number: 2,
     status: 'completed-with-errors',

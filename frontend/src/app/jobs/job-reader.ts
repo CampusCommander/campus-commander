@@ -27,6 +27,8 @@ export class JobReader {
   private queued = false;
   private reading = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  /** Continuations of `requestSettled` calls that wait for the queued read. */
+  private readonly idleWaiters: Array<() => void> = [];
   /** Increments on stop. A continuation from an earlier run schedules no work. */
   private generation = 0;
 
@@ -74,6 +76,19 @@ export class JobReader {
     return this.run();
   }
 
+  /**
+   * Reads now, and resolves after the read in flight and the read queued behind it finish.
+   * A decision that depends on the new state, such as focus after a refused write, waits on it.
+   */
+  async requestSettled(): Promise<void> {
+    if (this.reading) {
+      this.queued = true;
+      await new Promise<void>((resolve) => this.idleWaiters.push(resolve));
+      return;
+    }
+    await this.run();
+  }
+
   /** Stops scheduled reads. Held revisions stay, so a return to the page keeps its baseline. */
   stop(): void {
     this.generation++;
@@ -101,7 +116,18 @@ export class JobReader {
     this.timer = undefined;
   }
 
-  private async run(): Promise<boolean> {
+  private run(): Promise<boolean> {
+    return this.runRead().finally(() => this.settleIdle());
+  }
+
+  /** Resolves `requestSettled` continuations once no read runs and none waits behind it. */
+  private settleIdle(): void {
+    if (this.reading || this.queued) return;
+    const waiters = this.idleWaiters.splice(0);
+    for (const resolve of waiters) resolve();
+  }
+
+  private async runRead(): Promise<boolean> {
     if (this.reading) {
       this.queued = true;
       return false;

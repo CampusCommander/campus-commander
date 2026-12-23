@@ -9,6 +9,7 @@ import type {
 } from '@campus/application-contracts';
 import { describe, expect, it, vi } from 'vitest';
 import { AuthStore } from '../auth.store';
+import { AccessMeStore } from '../access-scope/access-me.store';
 import { JobsPage } from './jobs';
 import { JobsStore } from './jobs.store';
 import { SchedulesStore } from './schedules.store';
@@ -128,6 +129,9 @@ async function setup(
     navigationState?: Record<string, unknown>;
     viewerId?: string;
     grants?: { action: string; scope?: { kind: string } }[];
+    assetCoverage?: { action: string; coverage: 'all' | 'scoped' }[];
+    auditPlatform?: boolean;
+    names?: string[];
   } = {},
 ) {
   const jobList = signal<JobList | null>(
@@ -199,20 +203,33 @@ async function setup(
       grants: options.grants ?? [
         { action: 'jobs:read', scope: { kind: 'district' } },
       ],
-      assetCoverage: [],
+      assetCoverage: options.assetCoverage ?? [
+        { action: 'jobs:read', coverage: 'all' as const },
+      ],
     },
   });
+  const accessMe = {
+    names: signal<readonly string[]>(options.names ?? ['Smith Elementary']),
+    ensure: vi.fn(),
+  };
   TestBed.resetTestingModule();
   TestBed.configureTestingModule({
     providers: [
       provideRouter([{ path: '', children: [] }]),
       { provide: JobsStore, useValue: jobsStore },
       { provide: SchedulesStore, useValue: schedulesStore },
+      { provide: AccessMeStore, useValue: accessMe },
       {
         provide: AuthStore,
         useValue: {
           metadata: signal({ phase: 3 }),
           session,
+          can: vi.fn(
+            (action: string, scope?: { kind?: string }) =>
+              !!options.auditPlatform &&
+              action === 'audit:read' &&
+              scope?.kind === 'platform',
+          ),
         },
       },
     ],
@@ -278,10 +295,72 @@ describe('JobsPage tabs', () => {
   it('reads the own-view subtitle from the viewer scope', async () => {
     const { element } = await setup({
       grants: [{ action: 'jobs:read', scope: { kind: 'school' } }],
+      assetCoverage: [],
     });
     expect(element().querySelector('.subtitle')?.textContent?.trim()).toBe(
       'Your activity · Jobs and schedules that you started',
     );
+  });
+
+  it.each(['jobs:read', 'jobs:manage'] as const)(
+    'shows the caption under the subtitle on both tabs for scoped %s',
+    async (action) => {
+      const { fixture, element } = await setup({
+        assetCoverage: [{ action, coverage: 'scoped' }],
+        names: ['North Cluster'],
+      });
+      const host = element();
+      const header = host.querySelector('.page-header') as HTMLElement;
+      expect([...header.children].map((child) => child.tagName)).toEqual([
+        'H1',
+        'P',
+        'APP-SCOPE-CAPTION',
+      ]);
+      expect(
+        host
+          .querySelector('.page-header .scope-line strong')
+          ?.textContent?.trim(),
+      ).toBe('North Cluster');
+      expect(host.querySelector('.scope-line')?.textContent).toContain(
+        'Your access:',
+      );
+      expect(header.querySelector('.subtitle')?.textContent?.trim()).toBe(
+        'District activity · Updates, commands, imports and exports',
+      );
+      const tabs = host.querySelector('nav.tabs') as HTMLElement;
+      expect(header.compareDocumentPosition(tabs)).toBeTruthy();
+      await switchToSchedules(fixture, element);
+      expect(
+        element().querySelector('.scope-line strong')?.textContent?.trim(),
+      ).toBe('North Cluster');
+    },
+  );
+
+  it('hides the caption for a person who sees every job', async () => {
+    const cases: Parameters<typeof setup>[0][] = [
+      {
+        assetCoverage: [
+          { action: 'jobs:read', coverage: 'all' },
+          { action: 'jobs:manage', coverage: 'scoped' },
+        ],
+      },
+      {
+        assetCoverage: [
+          { action: 'jobs:manage', coverage: 'all' },
+          { action: 'jobs:read', coverage: 'scoped' },
+        ],
+      },
+      {
+        assetCoverage: [{ action: 'jobs:read', coverage: 'scoped' }],
+        auditPlatform: true,
+      },
+      { assetCoverage: [] },
+    ];
+    for (const options of cases) {
+      const { element } = await setup(options);
+      expect(element().querySelector('app-scope-caption')).toBeNull();
+      expect(element().querySelector('.scope-line')).toBeNull();
+    }
   });
 
   it('adds the Schedule link line in Requested by only on scheduled rows', async () => {

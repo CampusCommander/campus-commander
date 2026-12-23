@@ -3,13 +3,9 @@ import type {
   JobScheduleJob,
 } from '@campus/application-contracts';
 import type { AuthStore } from '../auth.store';
+import { wholeDomain } from '../access-scope/asset-coverage';
 import { actionLabel } from '../jobs/job-fields';
-import {
-  scheduleFullView,
-  scheduleGridRow,
-  type ScheduleGridRow,
-} from '../jobs/schedule-fields';
-import { isPlatformAdministrator } from '../platform-administrator';
+import { scheduleGridRow, type ScheduleGridRow } from '../jobs/schedule-fields';
 
 type Auth = InstanceType<typeof AuthStore>;
 
@@ -50,26 +46,7 @@ export function syncScheduleGridRow(
   };
 }
 
-/** Build ruling 4: the tab belongs to a `cc.job_visible` holder, as slice 12b reads it. */
+/** Build ruling 4: the tab belongs to a whole-domain holder of `jobs:read` or `jobs:manage`. */
 export function syncSchedulesVisible(auth: Auth): boolean {
-  return scheduleFullView(auth);
-}
-
-/**
- * Build ruling 6: Edit schedule shows for a platform administrator or a `jobs:manage` holder at
- * platform or district scope. The server stays the authority on the write.
- */
-export function canEditSyncSchedules(auth: Auth): boolean {
-  const grants = currentGrants(auth);
-  if (isPlatformAdministrator(grants)) return true;
-  return grants.some(
-    (grant) =>
-      grant.action === 'jobs:manage' &&
-      (grant.scope.kind === 'platform' || grant.scope.kind === 'district'),
-  );
-}
-
-function currentGrants(auth: Auth) {
-  if (auth.metadata()?.phase !== 3) return [];
-  return auth.session()?.identity.grants ?? [];
+  return wholeDomain(auth, 'jobs:read') || wholeDomain(auth, 'jobs:manage');
 }

@@ -39,7 +39,6 @@ import {
   scheduleWriteMessage,
 } from '../jobs/schedule-fields';
 import {
-  canEditSyncSchedules,
   syncScheduleGridRow,
   syncSchedulesFooter,
   syncSchedulesVisible,
@@ -133,9 +132,6 @@ export class JobSettingsPage implements OnDestroy, OnInit {
   );
   protected readonly showSync = computed(
     () => this.syncVisible() && this.tab() === 'sync',
-  );
-  protected readonly canEditSync = computed(() =>
-    canEditSyncSchedules(this.auth),
   );
   protected readonly syncRows = computed(() =>
     (this.sync.page()?.schedules ?? []).map((schedule) =>
@@ -300,6 +296,26 @@ export class JobSettingsPage implements OnDestroy, OnInit {
     });
     effect(() => {
       if (!this.syncVisible()) untracked(() => this.openTab('limits'));
+    });
+    // A list read that removes the row or its manage permission closes the sheet with the built
+    // refusal above the grid.
+    effect(() => {
+      if (!this.editOpen()) return;
+      const editing = this.editing();
+      const rows = this.syncRows();
+      const page = this.sync.page();
+      if (!editing || !page) return;
+      const row = rows.find(
+        (item) => item.schedule.scheduleId === editing.scheduleId,
+      );
+      if (row?.schedule.canManage) return;
+      untracked(() => {
+        this.editSession++;
+        this.editOpen.set(false);
+        if (row && !this.editError())
+          this.editError.set('You can no longer change this schedule.');
+        this.focusEditButton(editing.displayId);
+      });
     });
   }
 
@@ -746,7 +762,7 @@ export class JobSettingsPage implements OnDestroy, OnInit {
   }
 
   protected openEdit(schedule: JobSchedule) {
-    if (!this.canEditSync() || this.editSaving()) return;
+    if (!schedule.canManage || this.editSaving()) return;
     this.editError.set('');
     this.editNow.set(new Date());
     this.editing.set(schedule);
@@ -808,10 +824,11 @@ export class JobSettingsPage implements OnDestroy, OnInit {
         }
         const refusal = refusalReason(await response.json().catch(() => null));
         if (!current()) return;
-        if (response.status === 404) void this.sync.refresh();
         this.editError.set(
           scheduleWriteMessage(response.status, refusal, 'change'),
         );
+        if (response.status === 403 || response.status === 404)
+          await this.sync.refresh();
       } catch {
         if (current())
           this.editError.set(
@@ -827,9 +844,13 @@ export class JobSettingsPage implements OnDestroy, OnInit {
     afterNextRender(
       () => {
         if (this.destroyed) return;
-        this.element.nativeElement
-          .querySelector<HTMLElement>(`#edit-schedule-${displayId}`)
-          ?.focus();
+        const element = this.element.nativeElement;
+        const target =
+          element.querySelector<HTMLElement>(`#edit-schedule-${displayId}`) ??
+          element.querySelector<HTMLElement>('#sync-edit-error') ??
+          element.querySelector<HTMLElement>('#sync-schedules-tab') ??
+          element.querySelector<HTMLElement>('#job-limits-tab');
+        target?.focus();
       },
       { injector: this.injector },
     );

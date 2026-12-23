@@ -6,7 +6,6 @@ import {
 import { describe, expect, it } from 'vitest';
 import type { AuthStore } from '../auth.store';
 import {
-  canEditSyncSchedules,
   syncScheduleGridRow,
   syncScheduleLine,
   syncScheduleName,
@@ -83,15 +82,21 @@ const userSync = syncSchedule({
   },
 });
 
-const auth = (grants: Grant[], phase = 3) =>
+const auth = (
+  coverage: { action: string; coverage: 'all' | 'scoped' }[] = [],
+  phase = 3,
+  grants: Grant[] = [],
+) =>
   ({
     metadata: () => ({ phase }),
     session: () => ({
-      identity: { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', grants },
+      identity: {
+        id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+        grants,
+        assetCoverage: coverage,
+      },
     }),
   }) as unknown as InstanceType<typeof AuthStore>;
-
-const district = { kind: 'district', customerId: 'C0123456' } as const;
 
 describe('sync schedule rows (Build ruling 5)', () => {
   it('names the two system schedules and keeps the schedule ID line', () => {
@@ -131,63 +136,39 @@ describe('sync schedule rows (Build ruling 5)', () => {
   });
 });
 
-describe('sync schedules access (Build rulings 4 and 6)', () => {
-  it('shows the tab to a jobs:read or jobs:manage holder at district or platform scope', () => {
+describe('sync schedules access (Build ruling 4)', () => {
+  it('shows the tab to whole-domain coverage of jobs:read or jobs:manage', () => {
     expect(
-      syncSchedulesVisible(auth([{ action: 'jobs:read', scope: district }])),
+      syncSchedulesVisible(auth([{ action: 'jobs:read', coverage: 'all' }])),
     ).toBe(true);
+    expect(
+      syncSchedulesVisible(auth([{ action: 'jobs:manage', coverage: 'all' }])),
+    ).toBe(true);
+    expect(
+      syncSchedulesVisible(auth([{ action: 'jobs:read', coverage: 'scoped' }])),
+    ).toBe(false);
     expect(
       syncSchedulesVisible(
-        auth([{ action: 'jobs:manage', scope: { kind: 'platform' } }]),
+        auth([{ action: 'jobs:manage', coverage: 'scoped' }]),
       ),
-    ).toBe(true);
+    ).toBe(false);
     expect(
       syncSchedulesVisible(
-        auth(grantsForPreset('platform-administrator', { kind: 'platform' })),
-      ),
-    ).toBe(true);
-    expect(
-      syncSchedulesVisible(
-        auth([{ action: 'job-settings:read', scope: { kind: 'platform' } }]),
-      ),
-    ).toBe(false);
-    expect(
-      syncSchedulesVisible(auth([{ action: 'jobs:read', scope: district }], 2)),
-    ).toBe(false);
-  });
-
-  it('shows Edit schedule to a platform administrator and a jobs:manage holder only', () => {
-    const platformAdmin = auth(
-      grantsForPreset('platform-administrator', { kind: 'platform' }),
-    );
-    expect(canEditSyncSchedules(platformAdmin)).toBe(true);
-    expect(
-      canEditSyncSchedules(auth([{ action: 'jobs:manage', scope: district }])),
-    ).toBe(true);
-    expect(
-      canEditSyncSchedules(
-        auth([{ action: 'jobs:manage', scope: { kind: 'platform' } }]),
-      ),
-    ).toBe(true);
-    expect(
-      canEditSyncSchedules(auth([{ action: 'jobs:read', scope: district }])),
-    ).toBe(false);
-    expect(
-      canEditSyncSchedules(
-        auth([{ action: 'jobs:read', scope: { kind: 'platform' } }]),
-      ),
-    ).toBe(false);
-    expect(
-      canEditSyncSchedules(
-        auth([{ action: 'job-settings:manage', scope: { kind: 'platform' } }]),
-      ),
-    ).toBe(false);
-    expect(
-      canEditSyncSchedules(
         auth(
+          [],
+          3,
           grantsForPreset('platform-administrator', { kind: 'platform' }),
-          2,
         ),
+      ),
+    ).toBe(false);
+    expect(
+      syncSchedulesVisible(
+        auth([{ action: 'jobs:manage', coverage: 'all' }], 2),
+      ),
+    ).toBe(false);
+    expect(
+      syncSchedulesVisible(
+        auth([{ action: 'job-settings:read', coverage: 'all' }]),
       ),
     ).toBe(false);
   });
