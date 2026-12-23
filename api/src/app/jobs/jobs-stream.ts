@@ -1,5 +1,5 @@
 import type { SessionResponse } from '@campus/application-contracts';
-import { seesEveryJob } from './jobs';
+import { seesEveryJob } from './job-visibility';
 
 /** The session check of the jobs stream ping. */
 export interface JobStreamAuth {
@@ -30,8 +30,8 @@ export interface JobStreamRecheck {
 
 /**
  * One ping of the jobs stream (section 3.3). The session and both read actions must still hold for the
- * customer that opened the stream. A removed `jobs:read`, `jobs:manage`, or `audit:read` closes the
- * stream of a holder of every job.
+ * customer that opened the stream. A session whose every-job answer changed (coverage all of
+ * jobs:read or jobs:manage, or audit:read at platform scope) closes the stream.
  *
  * The opening `permissionVersion` and `scopeRevision` decide first (S1 design 3.4 item 5): a changed
  * counter answers `accessChanged` before `jobs.customer` runs and before every visibility test.
@@ -62,7 +62,7 @@ export async function recheckJobStream(input: {
     return {
       allowed:
         customerId === input.customerId &&
-        seesEveryJob(session, input.customerId) === input.everyJob,
+        seesEveryJob(session) === input.everyJob,
       session,
       accessChanged: false,
     };

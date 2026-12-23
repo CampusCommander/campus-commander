@@ -102,6 +102,7 @@ const joinedRow = (overrides = {}) => ({
   last_run_created_at: null,
   last_run_started_at: null,
   last_run_finished_at: null,
+  can_manage: false,
   ...overrides,
 });
 
@@ -206,12 +207,18 @@ test('the answer carries the Ruling 1 fields, the newest run, and one observed c
       startedAt: '2026-12-12T14:00:02.000Z',
       finishedAt: '2026-12-12T14:05:00.000Z',
     },
+    canManage: false,
   });
   assert.deepEqual(db.calls[0][1], [ACTOR, 3, CUSTOMER, 7]);
   assert.match(
     db.calls[0][0],
-    /cc\.job_visible\(\$1,\$2,\$3,j\.requested_by\)/,
+    /cc\.job_visible\(\$1,\$2,\$3,j\.requested_by,j\.target_org_unit_paths\)/,
   );
+  assert.match(
+    db.calls[0][0],
+    /cc\.job_in_view\(cc\.job_viewer\(\$1,\$2,ARRAY\['jobs:manage'\]\),NULL::uuid,j\.target_org_unit_paths\)/,
+  );
+  assert.match(db.calls[0][0], /s\.created_by=\$1 OR/);
 });
 
 test('the job block reads target_count for a new-model import apply row', async () => {
@@ -482,7 +489,7 @@ test('read by job answers null for a job without a schedule and 404 for an invis
   );
   assert.match(
     empty.calls[0][0],
-    /cc\.job_visible\(\$1,\$2,\$3,j\.requested_by\)/,
+    /cc\.job_visible\(\$1,\$2,\$3,j\.requested_by,j\.target_org_unit_paths\)/,
   );
   const invisible = database([['j.display_id=$4', []]]);
   await assert.rejects(

@@ -87,6 +87,7 @@ const importDetail = (overrides: Partial<JobDetail> = {}): JobDetail => ({
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: null,
+  canCancel: false,
   importSource: {
     name: 'devices.csv',
     sourceType: 'csv',

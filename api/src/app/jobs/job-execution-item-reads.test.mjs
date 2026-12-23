@@ -192,6 +192,7 @@ function baseDetail(overrides = {}) {
     statusAction: null,
     deprovisionReason: null,
     targetOrgUnitPaths: null,
+    canCancel: false,
     exportFile: null,
     importSource: null,
     plan: null,
@@ -281,7 +282,10 @@ test('the detail counts one row per operation and repeats the pending formula', 
   );
   for (const call of samples) {
     assert.match(call.text, /JOIN cc\.jobs j ON j\.job_id=i\.job_id/);
-    assert.match(call.text, /cc\.job_visible\(\$1,\$2,\$3,j\.requested_by\)/);
+    assert.match(
+      call.text,
+      /cc\.job_visible\(\$1,\$2,\$3,j\.requested_by,j\.target_org_unit_paths\)/,
+    );
     assert.match(call.text, /j\.customer_id=\$3 AND j\.display_id=\$4/);
   }
 });

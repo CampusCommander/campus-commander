@@ -534,10 +534,13 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         const first = await jobs.seen(jobReaderSession);
         assert.ok(first.seenAt);
         assert.equal(
-          await jobs.visible(jobReaderSession, customer, owner),
+          await jobs.visible(jobReaderSession, customer, job.job_id),
           true,
         );
-        assert.equal(await jobs.visible(ownerSession, customer, reader), false);
+        assert.equal(
+          await jobs.visible(ownerSession, customer, job.job_id),
+          false,
+        );
         await sleep(10);
         const second = await jobs.seen(jobReaderSession);
         assert.ok(
@@ -2659,7 +2662,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         ]);
         const job = await header({ requestedBy: owner, status: 'queued' });
         const visible = await statement(
-          'SELECT cc.job_visible($1,$2,$3,$4) AS visible',
+          'SELECT cc.job_visible($1,$2,$3,$4,NULL::text[]) AS visible',
           [manager, 1, customer, owner],
         );
         assert.equal(visible[0].visible, true);
@@ -2673,12 +2676,10 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         ]);
         assert.equal(
           (
-            await statement('SELECT cc.job_visible($1,$2,$3,$4) AS visible', [
-              foreign,
-              1,
-              customer,
-              owner,
-            ])
+            await statement(
+              'SELECT cc.job_visible($1,$2,$3,$4,NULL::text[]) AS visible',
+              [foreign, 1, customer, owner],
+            )
           )[0].visible,
           false,
         );
@@ -2702,7 +2703,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           );
           assert.deepEqual(catalog[0]?.scope_kinds, ['platform']);
           const visible = await statement(
-            'SELECT cc.job_visible($1,$2,$3,$4) AS visible',
+            'SELECT cc.job_visible($1,$2,$3,$4,NULL::text[]) AS visible',
             [auditor, 1, customer, owner],
           );
           assert.equal(visible[0].visible, true);
@@ -2748,12 +2749,10 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           );
           assert.equal(
             (
-              await statement('SELECT cc.job_visible($1,$2,$3,$4) AS visible', [
-                auditor,
-                1,
-                customer,
-                owner,
-              ])
+              await statement(
+                'SELECT cc.job_visible($1,$2,$3,$4,NULL::text[]) AS visible',
+                [auditor, 1, customer, owner],
+              )
             )[0].visible,
             false,
           );
@@ -2767,12 +2766,10 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           // The same principal at its current version sees the job.
           assert.equal(
             (
-              await statement('SELECT cc.job_visible($1,$2,$3,$4) AS visible', [
-                auditor,
-                2,
-                customer,
-                owner,
-              ])
+              await statement(
+                'SELECT cc.job_visible($1,$2,$3,$4,NULL::text[]) AS visible',
+                [auditor, 2, customer, owner],
+              )
             )[0].visible,
             true,
           );
@@ -2783,12 +2780,10 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           );
           assert.equal(
             (
-              await statement('SELECT cc.job_visible($1,$2,$3,$4) AS visible', [
-                auditor,
-                2,
-                customer,
-                owner,
-              ])
+              await statement(
+                'SELECT cc.job_visible($1,$2,$3,$4,NULL::text[]) AS visible',
+                [auditor, 2, customer, owner],
+              )
             )[0].visible,
             false,
           );
@@ -2819,12 +2814,10 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         try {
           assert.equal(
             (
-              await statement('SELECT cc.job_visible($1,$2,$3,$4) AS visible', [
-                other,
-                1,
-                customer,
-                owner,
-              ])
+              await statement(
+                'SELECT cc.job_visible($1,$2,$3,$4,NULL::text[]) AS visible',
+                [other, 1, customer, owner],
+              )
             )[0].visible,
             false,
           );
@@ -2840,12 +2833,10 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           // The requester still sees its own job without audit:read.
           assert.equal(
             (
-              await statement('SELECT cc.job_visible($1,$2,$3,$4) AS visible', [
-                owner,
-                1,
-                customer,
-                owner,
-              ])
+              await statement(
+                'SELECT cc.job_visible($1,$2,$3,$4,NULL::text[]) AS visible',
+                [owner, 1, customer, owner],
+              )
             )[0].visible,
             true,
           );
@@ -2886,7 +2877,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
     );
 
     await check(
-      'audit:read is no asset action and an Asset Super Admin assignment does not see the job',
+      'audit:read is no asset action and an Asset Super Admin assignment sees the job',
       async () => {
         const superAdmin = await principal(`audit-super-${randomUUID()}`, []);
         const owner = await principal(`audit-owner-${randomUUID()}`, [
@@ -2919,16 +2910,16 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
             )[0].coverage,
             'all',
           );
+          // The Asset Super Admin assignment covers jobs:read for the whole domain, and S3-B4
+          // gives every person with whole-domain coverage every job (card acceptance 8).
           assert.equal(
             (
-              await statement('SELECT cc.job_visible($1,$2,$3,$4) AS visible', [
-                superAdmin,
-                1,
-                customer,
-                owner,
-              ])
+              await statement(
+                'SELECT cc.job_visible($1,$2,$3,$4,NULL::text[]) AS visible',
+                [superAdmin, 1, customer, owner],
+              )
             )[0].visible,
-            false,
+            true,
           );
         } finally {
           await clearJobs(admin, 'job_id=$1', [job.jobId]);

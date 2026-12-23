@@ -132,7 +132,7 @@ export class JobsController {
   @Get()
   async list(@Req() request: AuthenticatedRequest, @Query() query: unknown) {
     const input = listQuerySchema.parse(query);
-    // The reads open for a Users reader (owner ruling 2026-12-13) and keep `cc.job_visible`, so
+    // The reads open for a Users reader (owner ruling 2026-12-13) and keep the job visibility rule, so
     // the caller lists its own jobs alone. The writes keep the Jobs gate of `customer`.
     const customerId = await this.jobs.readCustomer(request.session);
     return this.jobs.list(

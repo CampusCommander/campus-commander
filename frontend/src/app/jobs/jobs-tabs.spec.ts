@@ -79,6 +79,7 @@ const schedule = (overrides: Partial<JobSchedule> = {}): JobSchedule => ({
     entityType: 'device',
     targetCount: 42,
   },
+  canManage: false,
   lastRun: {
     number: 2,
     status: 'completed-with-errors',
@@ -375,6 +376,7 @@ describe('JobsPage tabs', () => {
               entityType: 'device',
               targetCount: null,
             },
+            canManage: false,
             lastRun: {
               number: 1,
               status: 'completed',

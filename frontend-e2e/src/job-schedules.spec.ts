@@ -66,6 +66,7 @@ const activeSchedule = {
     entityType: 'device',
     targetCount: 42,
   },
+  canManage: false,
   lastRun: {
     number: 2,
     status: 'completed-with-errors',
@@ -94,6 +95,7 @@ const pausedSchedule = {
     entityType: 'device',
     targetCount: 18,
   },
+  canManage: false,
   lastRun: {
     number: 1,
     status: 'completed',
@@ -117,6 +119,7 @@ const endedSchedule = {
     entityType: 'device',
     targetCount: 12,
   },
+  canManage: false,
   lastRun: null,
 };
 
@@ -151,6 +154,7 @@ const systemSchedule = {
     entityType: 'device',
     targetCount: null,
   },
+  canManage: false,
   lastRun: {
     number: 17,
     status: 'completed',
@@ -1531,6 +1535,7 @@ const approvedSchedule = (overrides: Record<string, unknown> = {}) => ({
     entityType: 'device',
     targetCount: 42 as number | null,
   },
+  canManage: false,
   lastRun: {
     number: 2,
     status: 'completed-with-errors',
@@ -1568,6 +1573,7 @@ const approvedSchedules = [
       entityType: 'device',
       targetCount: null,
     },
+    canManage: false,
     lastRun: {
       number: 13,
       status: 'completed',
@@ -1596,6 +1602,7 @@ const approvedSchedules = [
       entityType: 'user',
       targetCount: null,
     },
+    canManage: false,
     lastRun: {
       number: 13,
       status: 'completed',
@@ -1621,6 +1628,7 @@ const approvedSchedules = [
       entityType: 'device',
       targetCount: 1208,
     },
+    canManage: false,
     lastRun: {
       number: 6,
       status: 'completed',
@@ -1652,6 +1660,7 @@ const approvedSchedules = [
       entityType: 'device',
       targetCount: 18,
     },
+    canManage: false,
     lastRun: null,
   }),
   approvedSchedule({
@@ -1678,6 +1687,7 @@ const approvedSchedules = [
       entityType: 'device',
       targetCount: 310,
     },
+    canManage: false,
     lastRun: {
       number: 2,
       status: 'completed',
@@ -1709,6 +1719,7 @@ const approvedSchedules = [
       entityType: 'device',
       targetCount: 96,
     },
+    canManage: false,
     lastRun: {
       number: 3,
       status: 'completed',
@@ -1740,6 +1751,7 @@ const approvedSchedules = [
       entityType: 'device',
       targetCount: 64,
     },
+    canManage: false,
     lastRun: {
       number: 4,
       status: 'completed',

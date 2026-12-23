@@ -38,7 +38,7 @@ import { CacheService } from '../cache/cache.service';
 import { ConfigurationService } from '../configuration/configuration.service';
 import { DatabaseService } from '../database/database.service';
 import { createJobFileStore, type JobFileStore } from '@campus/job-files';
-import { jobReadable } from '../jobs/jobs';
+import { jobVisibleSql, seesEveryJob } from '../jobs/job-visibility';
 import { JobStart } from '../jobs/job-start';
 import { OrchestrationService } from '../orchestration/orchestration.service';
 import { deviceFleetCutoffs, deviceFleetOrgUnits } from './device-fleet-status';
@@ -682,11 +682,12 @@ export class DevicesService {
   }
 
   /**
-   * True when the caller holds jobs:read or jobs:manage for this customer, or holds audit:read at
-   * platform scope (engineering default 16; docs/workflows/audit.md, Permissions and failures).
+   * True when the session sees every job: coverage all of jobs:read or jobs:manage, or audit:read
+   * at platform scope (design 3.8). The entity feeds use it for the job-failure shortcut.
    */
   jobVisibility(session: SessionResponse, customerId: string): boolean {
-    return jobReadable(session, customerId);
+    void customerId;
+    return seesEveryJob(session);
   }
 
   /**
@@ -708,7 +709,7 @@ export class DevicesService {
         await this.database.connection.query(
           `SELECT cc.job_execution_failure(j.customer_id,j.job_id) AS failure
             FROM cc.jobs j WHERE j.customer_id=$3 AND j.job_id=$4 AND j.deleted_at IS NULL
-            AND cc.job_visible($1,$2,$3,j.requested_by)`,
+            AND ${jobVisibleSql({ actor: '$1', version: '$2', customer: '$3' })}`,
           [...this.actor(session), customerId, jobId],
         )
       ).rows[0];

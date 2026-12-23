@@ -9,7 +9,6 @@ import {
 import { z } from 'zod';
 import {
   deviceImportModeSchema,
-  isAuthorized,
   jobAttributeRowsPageSchema,
   jobCancelRefusalSchema,
   jobCategoryDetailSchema,
@@ -55,6 +54,12 @@ import type { ReconcileCheck } from '../devices/device-updates-actions';
 import { importApplyExecutionCounts } from '../devices/device-imports';
 import { wireValue } from '../users/user-attribute-previews';
 import { createJobFileStore, type JobFileStore } from '@campus/job-files';
+import {
+  jobCanCancelSql,
+  jobInViewSql,
+  jobVisibleSql,
+  jobViewerCteSql,
+} from './job-visibility';
 import {
   attachExecutionExportPurposes as loadExecutionExportPurposes,
   attachExecutionImportFacts as loadExecutionImportFacts,
@@ -1331,7 +1336,7 @@ export function executionLatestActivity(
 }
 
 /**
- * The jobs reads of section 2.5. Every read applies `cc.job_visible` and resolves the display ID
+ * The jobs reads of section 2.5. Every read applies the job visibility rule and resolves the display ID
  * to the job ID (section 1.6). A new-model row joins its latest execution and reads its state
  * (design section 14 slice 10a).
  */
@@ -1378,7 +1383,7 @@ export class Jobs {
    * A caller that reads users alone opens the read of its own jobs (owner ruling 2026-12-13), so
    * the Users gate names the customer. The Audit gate then admits a caller with audit:read at
    * platform scope (docs/workflows/audit.md, Permissions and failures). Every read applies
-   * `cc.job_visible`, which keeps the job of another requester out. A write route keeps
+   * the job visibility rule, which keeps the job of another requester out. A write route keeps
    * `customer`, so no read admission widens a write.
    */
   async readCustomer(session: SessionResponse): Promise<string> {
@@ -1431,17 +1436,23 @@ export class Jobs {
     return customerId;
   }
 
-  /** True when `cc.job_visible` passes for one requested-by principal (the Jobs stream). */
+  /**
+   * True when the job row is in the caller's view (design 3.8). An absent, removed, or unknown
+   * row answers false. The Jobs feed asks by job ID.
+   */
   async visible(
     session: SessionResponse,
     customerId: string,
-    requestedBy: string,
+    jobId: string,
   ): Promise<boolean> {
+    if (!z.uuid().safeParse(jobId).success) return false;
     const rows = await this.rows(
-      'SELECT cc.job_visible($1,$2,$3,$4) AS visible',
-      [...this.actor(session), customerId, requestedBy],
+      `SELECT 1 AS visible FROM cc.jobs j
+        WHERE j.job_id=$4 AND j.customer_id=$3 AND j.deleted_at IS NULL
+          AND ${jobVisibleSql({ actor: '$1', version: '$2', customer: '$3' })}`,
+      [...this.actor(session), customerId, jobId],
     );
-    return rows[0]?.['visible'] === true;
+    return rows.length > 0;
   }
 
   async list(
@@ -1459,7 +1470,7 @@ export class Jobs {
       const where = [
         'j.customer_id=$3',
         'j.deleted_at IS NULL',
-        'cc.job_visible($1,$2,$3,j.requested_by)',
+        jobInViewSql('j'),
       ];
       const add = (value: unknown) => {
         values.push(value);
@@ -1535,15 +1546,17 @@ export class Jobs {
         : '';
     const countedRow = (
       await this.rows(
-        `SELECT count(*)::int AS matching, clock_timestamp() AS observed_at
-          FROM cc.jobs j ${countedJoin}
+        `WITH ${jobViewerCteSql('$1', '$2')}
+          SELECT count(*)::int AS matching, clock_timestamp() AS observed_at
+          FROM cc.jobs j ${countedJoin} CROSS JOIN job_viewer
           WHERE ${countedQuery.where}`,
         countedQuery.values,
       )
     )[0];
     const pageQuery = build(true);
     const rows = await this.rows(
-      `SELECT j.*, x.*, p.display_name AS requested_by_name,
+      `WITH ${jobViewerCteSql('$1', '$2')}
+        SELECT j.*, x.*, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name,
         xcb.display_name AS execution_cancel_requested_by_name,
         CASE WHEN sch.schedule_id IS NULL THEN NULL ELSE cc.job_display_id('SCH',sch.display_number) END AS schedule_display_id,
@@ -1553,6 +1566,7 @@ export class Jobs {
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
         LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
         LEFT JOIN cc.job_schedules sch ON sch.job_id=j.job_id AND sch.deleted_at IS NULL
+        CROSS JOIN job_viewer
         WHERE ${pageQuery.where}
         ORDER BY j.created_at DESC, j.display_id DESC
         LIMIT $${pageQuery.values.length + 1}`,
@@ -1595,7 +1609,7 @@ export class Jobs {
           to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS observed_at
           FROM cc.jobs j
           WHERE j.customer_id=$3 AND j.display_id=$4 AND j.deleted_at IS NULL
-            AND cc.job_visible($1,$2,$3,j.requested_by)`,
+            AND ${jobVisibleSql({ actor: '$1', version: '$2', customer: '$3' })}`,
         [...actor, customerId, displayId],
       )
     )[0];
@@ -1616,7 +1630,7 @@ export class Jobs {
           FROM cc.job_executions e
           JOIN cc.jobs j ON j.job_id=e.job_id
           WHERE e.job_id=$4 AND j.customer_id=$3
-            AND cc.job_visible($1,$2,$3,j.requested_by)`,
+            AND ${jobVisibleSql({ actor: '$1', version: '$2', customer: '$3' })}`,
         [...actor, customerId, jobId],
       )
     )[0];
@@ -1637,7 +1651,7 @@ export class Jobs {
         FROM cc.job_executions e
         JOIN cc.jobs j ON j.job_id=e.job_id
         WHERE e.job_id=$4 AND j.customer_id=$3
-          AND cc.job_visible($1,$2,$3,j.requested_by)${afterSql}
+          AND ${jobVisibleSql({ actor: '$1', version: '$2', customer: '$3' })}${afterSql}
         ORDER BY e.number DESC
         LIMIT $${pageValues.length}`,
       pageValues,
@@ -1719,7 +1733,7 @@ export class Jobs {
         `SELECT j.job_id, j.type
           FROM cc.jobs j
           WHERE j.customer_id=$3 AND j.display_id=$4 AND j.deleted_at IS NULL
-            AND cc.job_visible($1,$2,$3,j.requested_by)`,
+            AND ${jobVisibleSql({ actor: '$1', version: '$2', customer: '$3' })}`,
         [...actor, customerId, displayId],
       )
     )[0];
@@ -1758,7 +1772,7 @@ export class Jobs {
 
   /**
    * The step states of the latest executions of one answer, in one query (ruling 3). The shared
-   * read joins `cc.jobs` and applies `cc.job_visible`, as every execution read does (ruling 8).
+   * read joins `cc.jobs` and applies the job visibility rule, as every execution read does (ruling 8).
    */
   private attachExecutionSteps(
     actor: [string, number],
@@ -1783,13 +1797,14 @@ export class Jobs {
       await this.rows(
         `SELECT j.*, x.*, p.display_name AS requested_by_name,
           cb.display_name AS cancel_requested_by_name,
-          xcb.display_name AS execution_cancel_requested_by_name
+          xcb.display_name AS execution_cancel_requested_by_name,
+          ${jobCanCancelSql('$1', '$2')} AS can_cancel
         FROM cc.jobs j ${EXECUTION_JOIN_SQL}
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
         LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
         WHERE j.customer_id=$3 AND j.display_id=$4 AND j.deleted_at IS NULL
-          AND cc.job_visible($1,$2,$3,j.requested_by)`,
+          AND ${jobVisibleSql({ actor: '$1', version: '$2', customer: '$3' })}`,
         [...this.actor(session), customerId, displayId],
       )
     )[0];
@@ -1808,6 +1823,7 @@ export class Jobs {
   private async planJobs(
     applyJobId: unknown,
     customerId: string,
+    actor: [string, number],
     newModel = false,
   ): Promise<Record<string, unknown>[]> {
     if (!newModel || typeof applyJobId !== 'string') return [];
@@ -1821,8 +1837,9 @@ export class Jobs {
       LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
       LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
       WHERE j.job_id=$1 AND j.customer_id=$2 AND j.type='deviceImportApply'
-        AND j.deleted_at IS NULL`,
-      [applyJobId, customerId],
+        AND j.deleted_at IS NULL
+        AND ${jobVisibleSql({ actor: '$3', version: '$4', customer: '$2' })}`,
+      [applyJobId, customerId, actor[0], actor[1]],
     );
   }
 
@@ -1887,7 +1904,12 @@ export class Jobs {
     const applyJob = importApplyJobOf({ applyJob: job['import_apply_job'] });
     const [planJobs, counts] = await Promise.all([
       executed
-        ? this.planJobs(applyJob?.jobId, customerId, newImport)
+        ? this.planJobs(
+            applyJob?.jobId,
+            customerId,
+            this.actor(session),
+            newImport,
+          )
         : Promise.resolve(null),
       executed ? this.newImportCounts(job, applyJob) : Promise.resolve(null),
     ]);
@@ -1937,6 +1959,7 @@ export class Jobs {
           : null
         : (job['deprovision_reason'] ?? null),
       targetOrgUnitPaths: job['target_org_unit_paths'] ?? null,
+      canCancel: job['can_cancel'] === true,
       // The file of an export job (design sections 1 and 6). A new-model export reads the outputs of
       // results.json (ruling 6). A typeless row holds no file.
       exportFile: executionJob ? await this.executionExportFile(job) : null,
@@ -2387,9 +2410,10 @@ export class Jobs {
   ): Promise<JobRequesters> {
     const pageSize = Math.min(Math.max(limit ?? 20, 1), 20);
     const rows = await this.rows(
-      `SELECT p.id, p.display_name FROM cc.application_principals p
-        WHERE p.id IN (SELECT j.requested_by FROM cc.jobs j
-          WHERE j.customer_id=$3 AND j.deleted_at IS NULL AND cc.job_visible($1,$2,$3,j.requested_by)
+      `WITH ${jobViewerCteSql('$1', '$2')}
+        SELECT p.id, p.display_name FROM cc.application_principals p
+        WHERE p.id IN (SELECT j.requested_by FROM cc.jobs j CROSS JOIN job_viewer
+          WHERE j.customer_id=$3 AND j.deleted_at IS NULL AND ${jobInViewSql('j')}
             AND ($4::text='' OR p.display_name ILIKE $4||'%'))
         ORDER BY p.display_name, p.id LIMIT $5`,
       [...this.actor(session), customerId, query, pageSize],
@@ -2404,23 +2428,5 @@ export class Jobs {
 }
 
 /**
- * True when the caller holds jobs:read or jobs:manage at platform scope, or at district scope of
- * this customer, or holds audit:read at platform scope (docs/workflows/audit.md, Permissions and
- * failures). jobs:manage holds the job visibility of jobs:read (engineering default 16).
+ * The job visibility TypeScript rule and the SQL text live in `job-visibility.ts` (S3-B4).
  */
-export const jobReadable = (
-  session: SessionResponse,
-  customerId: string,
-): boolean => {
-  const scope = { kind: 'district' as const, customerId };
-  return (
-    isAuthorized(session.identity.grants, 'jobs:read', scope) ||
-    isAuthorized(session.identity.grants, 'jobs:manage', scope) ||
-    isAuthorized(session.identity.grants, 'audit:read', {
-      kind: 'platform',
-    })
-  );
-};
-
-/** The Jobs stream and the Jobs list ask the rule of `jobReadable` for every job of a customer. */
-export const seesEveryJob = jobReadable;

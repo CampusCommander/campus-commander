@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { connectionOptions, loadMigrations } from './index.mjs';
+import { connectionOptions, loadMigrations, migrate } from './index.mjs';
 import { normalizePostgresSecret } from './secrets.mjs';
 
 test('PostgreSQL secrets accept one UTF-8 line and preserve password spaces', () => {
@@ -185,6 +185,7 @@ test('the release identifies its SQL migration by content checksum', async () =>
       '082-user-write-scope',
       '083-job-target-paths',
       '084-job-visibility',
+      '085-job-visible-drop',
     ],
   );
   for (const migration of migrations)
@@ -270,6 +271,85 @@ test('the three 017 migration files hold no statement in common', async () => {
           !files[right].statements.has(statement),
           `${files[left].id} and ${files[right].id} share a statement: ${statement.slice(0, 80)}`,
         );
+});
+
+test('migration 085 drops only the four-argument cc.job_visible', async () => {
+  const migrations = await loadMigrations();
+  const drop = migrations.find(({ id }) => id === '085-job-visible-drop');
+  assert.ok(drop, 'migration 085 is loaded');
+  const statements = splitStatements(drop.sql)
+    .map((statement) => statement.trim().replace(/\s+/g, ' '))
+    .filter(Boolean);
+  assert.deepEqual(statements, [
+    'DROP FUNCTION cc.job_visible(uuid,integer,text,uuid);',
+  ]);
+});
+
+test('the 017 and 084 grants work with and without migration 085', async () => {
+  const migrations = await loadMigrations();
+  const ids = ['017-jobs', '084-job-visibility', '085-job-visible-drop'];
+  const subset = ids.map((id) => {
+    const migration = migrations.find((candidate) => candidate.id === id);
+    assert.ok(migration, `${id} is a migration`);
+    return { ...migration, sql: 'SELECT 1' };
+  });
+  const grantSqlFor = async (list) => {
+    const calls = [];
+    const client = {
+      async query(text) {
+        calls.push(String(text));
+        if (text.includes("current_setting('server_version_num')"))
+          return {
+            rows: [
+              {
+                version: '180006',
+                encoding: 'UTF8',
+                rolsuper: false,
+                rolcreatedb: false,
+                rolcreaterole: false,
+                rolreplication: false,
+                rolbypassrls: false,
+              },
+            ],
+          };
+        return { rows: [] };
+      },
+    };
+    await migrate(client, { runtimeRole: 'cc-app', migrations: list });
+    return calls.filter((text) => text.includes('GRANT EXECUTE'));
+  };
+  const withDrop = await grantSqlFor(subset);
+  const withoutDrop = await grantSqlFor(subset.slice(0, 2));
+  assert.ok(
+    withDrop.some((text) =>
+      text.includes('cc.job_viewer(uuid,integer,text[])'),
+    ),
+    '084 grants cc.job_viewer',
+  );
+  assert.ok(
+    withDrop.some((text) =>
+      text.includes('cc.job_in_view(cc.job_viewer_state,uuid,text[])'),
+    ),
+    '084 grants cc.job_in_view',
+  );
+  assert.ok(
+    withDrop.some((text) =>
+      text.includes('cc.job_visible(uuid,integer,text,uuid,text[])'),
+    ),
+    '084 grants the five-argument cc.job_visible',
+  );
+  assert.ok(
+    !withDrop.some((text) =>
+      text.includes('cc.job_visible(uuid,integer,text,uuid),'),
+    ),
+    'the list with 085 grants no dropped form',
+  );
+  assert.ok(
+    withoutDrop.some((text) =>
+      text.includes('cc.job_visible(uuid,integer,text,uuid),'),
+    ),
+    'the list without 085 keeps its four-argument grant',
+  );
 });
 
 test('a fresh migration leaves application_principals empty for administrator enrollment', async () => {

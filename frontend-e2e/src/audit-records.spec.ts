@@ -263,6 +263,7 @@ const upd001Detail = {
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: null,
+  canCancel: false,
   correlationId: uuid(7777),
   latestActivity: {
     at: '2026-12-19T15:43:00.000Z',

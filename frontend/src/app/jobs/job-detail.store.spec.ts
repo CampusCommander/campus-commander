@@ -51,6 +51,7 @@ const detail = (overrides: Partial<JobDetail> = {}): JobDetail => ({
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: ['/School A'],
+  canCancel: false,
   correlationId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
   latestActivity: {
     at: '2026-10-19T10:36:00.000Z',

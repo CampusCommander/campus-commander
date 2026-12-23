@@ -4235,12 +4235,10 @@ export async function qualifyJobSchedules({
         await create(requester, job);
         assert.equal(
           (
-            await adminRow('SELECT cc.job_visible($1,$2,$3,$4) AS visible', [
-              auditor,
-              1,
-              customerId,
-              requester,
-            ])
+            await adminRow(
+              'SELECT cc.job_visible($1,$2,$3,$4,NULL::text[]) AS visible',
+              [auditor, 1, customerId, requester],
+            )
           ).visible,
           true,
           'The audit grant sees the job of another person.',

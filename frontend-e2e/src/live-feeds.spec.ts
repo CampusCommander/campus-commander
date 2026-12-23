@@ -61,6 +61,7 @@ const jobDetail = {
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: ['/School A'],
+  canCancel: false,
   correlationId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
   latestActivity: {
     at: new Date(now - 10_000).toISOString(),

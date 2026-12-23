@@ -58,6 +58,7 @@ const detail = jobDetailSchema.parse({
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: null,
+  canCancel: true,
   exportFile: null,
   importSource: null,
   plan: null,

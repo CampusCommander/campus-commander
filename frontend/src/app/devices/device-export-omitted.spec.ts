@@ -60,6 +60,7 @@ const exportDetail = (overrides: Partial<JobDetail> = {}): JobDetail => ({
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: null,
+  canCancel: false,
   importSource: null,
   plan: null,
   importDisplayId: null,

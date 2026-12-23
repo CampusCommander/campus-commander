@@ -102,6 +102,7 @@ const categoryDetail = {
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: null,
+  canCancel: false,
   correlationId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
   latestActivity: {
     at: '2026-11-25T14:40:09.000Z',
@@ -132,6 +133,7 @@ const valueDetail = {
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: null,
+  canCancel: false,
   correlationId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
   latestActivity: {
     at: '2026-11-25T14:43:20.000Z',

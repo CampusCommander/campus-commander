@@ -333,6 +333,7 @@ export async function qualifyJobExecutionDetail({
       statusAction: null,
       deprovisionReason: null,
       targetOrgUnitPaths: null,
+      canCancel: false,
       exportFile: null,
       importSource: null,
       plan: null,

@@ -425,8 +425,8 @@ export class JobSchedulesService implements OnApplicationBootstrap {
 
   /**
    * The connected customer of a schedule request. The lookup checks the session principal only:
-   * the read and every writer decide the job authority of Ruling 4, so a job requester without
-   * jobs:read still reaches the visibility predicate.
+   * the read and every writer decide the job authority of Ruling 4 through the job visibility
+   * rule, so the requester of a job reaches the predicate without a Jobs permission.
    */
   async customer(session: SessionResponse): Promise<string> {
     const customerId = await this.query(

@@ -668,6 +668,11 @@ test('a jobs:manage-only caller receives the job feed alone', async () => {
     data: otherJob,
   });
   assert.equal(stream.ended, false, 'The job-only stream stays open.');
+  assert.equal(
+    db.calls.some(([text]) => text.includes('cc.job_visible')),
+    false,
+    'A coverage-all jobs:manage holder forwards every job event without a read.',
+  );
 });
 
 test('an audit:read caller opens the job feed and receives every job-changed event', async () => {
@@ -892,7 +897,7 @@ test('a caller with users:read receives the users feed and no device event', asy
     ['cc.read_user_sync', [{ result: userSyncState }]],
     ['FROM cc.jobs j WHERE j.customer_id', [{ failure: 'quota' }]],
   ]);
-  // The caller reads users and no jobs or devices, so cc.job_visible decides the failure.
+  // The caller reads users and no jobs or devices, so the job visibility rule decides the failure.
   arrange(db, ['users:read']);
 
   const stream = await open('/api/events');
@@ -959,6 +964,7 @@ test('a users:read-only caller receives the job-changed event of its own job alo
   const ownJob = { ...jobChanged, requestedBy: ACTOR };
   const otherJob = {
     ...jobChanged,
+    jobId: '55555555-5555-4555-8555-555555555555',
     displayId: 'UPD-007',
     requestedBy: REQUESTER,
   };
@@ -966,8 +972,11 @@ test('a users:read-only caller receives the job-changed event of its own job alo
     ['cc.job_reader', jobReader()],
     ['cc.read_device_sync', deviceDenied],
     ['cc.read_user_sync', [{ result: userSyncState }]],
-    // cc.job_visible answers true for the job that the caller requested (017-jobs.sql:120-133).
-    ['cc.job_visible', (values) => [{ visible: values[3] === ACTOR }]],
+    // The job feed asks by job ID: the job of the caller's own event passes, another job does not.
+    [
+      'cc.job_visible',
+      (values) => (values[3] === JOB_ID ? [{ visible: true }] : []),
+    ],
   ]);
   arrange(db, ['users:read']);
 
@@ -988,6 +997,77 @@ test('a users:read-only caller receives the job-changed event of its own job alo
     data: ownJob,
   });
   assert.equal(stream.ended, false, 'The job feed stays open.');
+});
+
+test('a scoped job feed sends one frame for another person job in view and none for a hidden job', async () => {
+  const otherInView = {
+    ...jobChanged,
+    jobId: '66666666-6666-4666-8666-666666666666',
+    displayId: 'UPD-008',
+    requestedBy: REQUESTER,
+  };
+  const hidden = {
+    ...jobChanged,
+    jobId: '77777777-7777-4777-8777-777777777777',
+    displayId: 'UPD-009',
+    requestedBy: REQUESTER,
+  };
+  const asked = [];
+  const db = database([
+    ['cc.job_reader', jobReader()],
+    [
+      'cc.job_visible',
+      (values) => {
+        asked.push(values[3]);
+        return values[3] === otherInView.jobId ? [{ visible: true }] : [];
+      },
+    ],
+    ['cc.read_device_sync', deviceDenied],
+    ['cc.read_user_sync', userDenied],
+  ]);
+  arrange(db, ['jobs:read']);
+  currentSession = session(['jobs:read']);
+  currentSession.identity.assetCoverage = [
+    { action: 'jobs:read', coverage: 'scoped' },
+  ];
+
+  const stream = await open('/api/events');
+
+  assert.equal(stream.status, 200);
+  fanout.publish(jobEventsChannel(CUSTOMER), hidden);
+  fanout.publish(jobEventsChannel(CUSTOMER), otherInView);
+  assert.deepEqual(await stream.next(), {
+    type: 'job-changed',
+    data: otherInView,
+  });
+  assert.deepEqual(asked, [hidden.jobId, otherInView.jobId]);
+  assert.equal(stream.ended, false, 'The hidden event leaves the stream open.');
+});
+
+test('a failed job visibility read for a scoped feed sends no frame and ends the stream', async () => {
+  const db = database([
+    ['cc.job_reader', jobReader()],
+    [
+      'cc.job_visible',
+      () => {
+        throw new Error('store down');
+      },
+    ],
+    ['cc.read_device_sync', deviceDenied],
+    ['cc.read_user_sync', userDenied],
+  ]);
+  arrange(db, ['jobs:read']);
+  currentSession = session(['jobs:read']);
+  currentSession.identity.assetCoverage = [
+    { action: 'jobs:read', coverage: 'scoped' },
+  ];
+
+  const stream = await open('/api/events');
+  assert.equal(stream.status, 200);
+  fanout.publish(jobEventsChannel(CUSTOMER), jobChanged);
+
+  assert.equal(await stream.end(), true, 'The failed read ends the stream.');
+  assert.deepEqual(stream.frames, [], 'The failure sends no job frame.');
 });
 
 test('one stream carries both feeds and each forwards its own entity type', async () => {

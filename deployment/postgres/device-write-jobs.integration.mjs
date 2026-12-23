@@ -1026,7 +1026,7 @@ export async function qualifyDeviceWriteJobs({
       'cc.job_visible passes the requester and the jobs:read holders and fails the others',
       async () => {
         const visible = (actor, version, requestedBy) =>
-          result('SELECT cc.job_visible($1,$2,$3,$4) AS result', [
+          result('SELECT cc.job_visible($1,$2,$3,$4,NULL::text[]) AS result', [
             actor,
             version,
             customer,

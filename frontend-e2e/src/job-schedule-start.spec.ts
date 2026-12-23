@@ -229,6 +229,7 @@ function jobDetail(options: {
     statusAction: null,
     deprovisionReason: null,
     targetOrgUnitPaths: ['/School A'],
+    canCancel: false,
     correlationId: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
     latestActivity: {
       at: '2026-12-13T14:56:00.000Z',
@@ -316,6 +317,7 @@ function scheduleAnswer(
     changedBy: null,
     pausedBy: null,
     pausedAt: null,
+    canManage: false,
     lastRun: null,
   };
 }

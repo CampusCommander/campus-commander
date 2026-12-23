@@ -57,6 +57,7 @@ const summary = {
   securityEventsPreexisting: before.events,
   jobs: await count('SELECT count(*) FROM cc.jobs'),
   jobExecutions: await count('SELECT count(*) FROM cc.job_executions'),
+  jobSchedules: await count('SELECT count(*) FROM cc.job_schedules'),
   jobsByType: Object.fromEntries(
     (
       await client.query(
@@ -145,6 +146,7 @@ assert.equal(
 assert.equal(summary.securityEventsSeeded, 150000, 'seeded security_events');
 assert.equal(summary.jobs, 7840, 'job rows');
 assert.equal(summary.jobExecutions, 7840, 'job_execution rows');
+assert.equal(summary.jobSchedules, 200, 'job_schedule rows');
 assert.equal(summary.devices, 7000, 'device rows');
 assert.equal(summary.users, 30000, 'user rows');
 assert.equal(summary.jobOwners, 20, 'job owner principals');

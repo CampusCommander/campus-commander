@@ -196,6 +196,7 @@ const exportJob = (
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: null,
+  canCancel: false,
   importSource: null,
   plan: null,
   importDisplayId: null,
@@ -604,6 +605,7 @@ const importDetail = (run: ImportRun) => ({
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: null,
+  canCancel: false,
   exportFile: null,
   cancelRequest: null,
   importSummary: {
@@ -870,6 +872,7 @@ const changeJobDetail = () => {
     statusAction: null,
     deprovisionReason: null,
     targetOrgUnitPaths: null,
+    canCancel: false,
     importSource: null,
     plan: null,
     importDisplayId: 'IMP-001',

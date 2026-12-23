@@ -907,6 +907,7 @@ const syncSchedule = (overrides: Partial<JobSchedule> = {}): JobSchedule => ({
     entityType: 'device',
     targetCount: null,
   },
+  canManage: false,
   lastRun: {
     number: 1,
     status: 'completed',
@@ -928,6 +929,7 @@ const syncUserSchedule = syncSchedule({
     entityType: 'user',
     targetCount: null,
   },
+  canManage: false,
   lastRun: {
     number: 1,
     status: 'completed',

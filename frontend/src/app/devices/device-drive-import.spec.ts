@@ -103,6 +103,7 @@ const runningImport = (): JobDetail => ({
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: null,
+  canCancel: false,
   importSource: {
     name: sheetDocument.name,
     sourceType: 'drive-sheet',

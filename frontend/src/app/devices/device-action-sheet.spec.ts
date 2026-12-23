@@ -185,6 +185,7 @@ function jobOf(
     statusAction,
     deprovisionReason: null,
     targetOrgUnitPaths: ['/School A'],
+    canCancel: false,
     correlationId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
     latestActivity: {
       at: '2026-10-20T19:03:00.000Z',
@@ -1610,6 +1611,7 @@ const actionRefreshJob = (
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: null,
+  canCancel: false,
   ...overrides,
 });
 
@@ -2257,6 +2259,7 @@ function scheduleAnswer(
     changedBy: null,
     pausedBy: null,
     pausedAt: null,
+    canManage: false,
     lastRun: null,
   };
 }

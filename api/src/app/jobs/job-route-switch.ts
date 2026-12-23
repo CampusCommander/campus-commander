@@ -17,7 +17,7 @@ import {
 
 /**
  * The route switch of the device write jobs (fan-out addendum section 10.3, card B9b). Each route
- * reads the job header through `Jobs.header`, which applies `cc.job_visible` after `Jobs.customer`,
+ * reads the job header through `Jobs.header`, which applies the job visibility rule after `Jobs.customer`,
  * and chooses the new-model read for a job with a type and an item map entry. A job without a type
  * reads through `Jobs`, and its cancel answers `job-not-found` (removal C Ruling 4).
  */

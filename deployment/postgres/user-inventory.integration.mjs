@@ -118,14 +118,14 @@ export async function qualifyUserInventory({
     ]);
 
     await check(
-      'a fresh database runs every migration through 084',
+      'a fresh database runs every migration through 085',
       async () => {
         const ids = (
           await migrator.query(
             'SELECT id FROM cc.schema_migrations ORDER BY id',
           )
         ).rows.map((row) => row.id);
-        assert.deepEqual(ids.slice(-44), [
+        assert.deepEqual(ids.slice(-45), [
           '043-sync-by-id-jobs',
           '044-device-job-steps',
           '045-device-command-jobs',
@@ -170,8 +170,9 @@ export async function qualifyUserInventory({
           '082-user-write-scope',
           '083-job-target-paths',
           '084-job-visibility',
+          '085-job-visible-drop',
         ]);
-        assert.equal(ids.length, 88);
+        assert.equal(ids.length, 89);
       },
     );
 
@@ -341,11 +342,10 @@ export async function qualifyUserInventory({
         assert.equal(await countEntityJobs('user'), userJobsBefore + 1);
         // The jobs list applies cc.job_visible, so a devices:read-only principal lists no user job.
         const visible = (actor, requester) =>
-          adminRow('SELECT cc.job_visible($1,1,$2,$3) AS visible', [
-            actor,
-            customer,
-            requester,
-          ]).then((row) => row.visible);
+          adminRow(
+            'SELECT cc.job_visible($1,1,$2,$3,NULL::text[]) AS visible',
+            [actor, customer, requester],
+          ).then((row) => row.visible);
         assert.equal(await visible(devicesOnly, usersOnly), false);
         assert.equal(await visible(usersOnly, usersOnly), true);
       },

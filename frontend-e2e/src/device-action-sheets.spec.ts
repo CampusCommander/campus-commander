@@ -243,6 +243,7 @@ const job = (options: {
   statusAction: options.statusAction,
   deprovisionReason: options.deprovisionReason ?? null,
   targetOrgUnitPaths: ['/School A'],
+  canCancel: false,
   correlationId: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
   latestActivity: {
     at: '2026-10-21T12:01:00.000Z',
@@ -430,6 +431,7 @@ async function mockApi(page: Page, options: ApiOptions = {}) {
         commandType: null,
         statusAction: null,
         targetOrgUnitPaths: null,
+        canCancel: false,
       }
     : null;
   const jobs: Record<string, unknown> = {

@@ -92,6 +92,7 @@ const schedule = (overrides: Partial<JobSchedule> = {}): JobSchedule => ({
     entityType: 'device',
     targetCount: 42,
   },
+  canManage: false,
   lastRun: {
     number: 2,
     status: 'completed-with-errors',
@@ -168,6 +169,7 @@ describe('schedule text and fields', () => {
           entityType: 'device',
           targetCount: null,
         },
+        canManage: false,
         lastRun: {
           number: 1,
           status: 'completed',
@@ -199,6 +201,7 @@ describe('schedule text and fields', () => {
         timeZone: 'America/Chicago',
         startDate: '2026-12-07',
         nextRunAt: '2027-01-31T11:00:00.000Z',
+        canManage: false,
         lastRun: null,
       }),
       now,
@@ -283,6 +286,7 @@ describe('schedule text and fields', () => {
     expect(
       scheduleDeleteLines(
         schedule({
+          canManage: false,
           lastRun: null,
           job: {
             displayId: 'EXP-044',
@@ -296,6 +300,7 @@ describe('schedule text and fields', () => {
     expect(
       scheduleDeleteLines(
         schedule({
+          canManage: false,
           lastRun: null,
           job: {
             displayId: 'EXP-044',
@@ -309,6 +314,7 @@ describe('schedule text and fields', () => {
     expect(
       scheduleDeleteLines(
         schedule({
+          canManage: false,
           lastRun: {
             number: 1,
             status: 'completed',

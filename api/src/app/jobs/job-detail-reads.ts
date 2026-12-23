@@ -20,6 +20,7 @@ import {
   type JobActivity,
   type SessionResponse,
 } from '@campus/application-contracts';
+import { jobInViewSql, jobViewerCteSql } from './job-visibility';
 
 /**
  * The activity panel of the list page (fan-out addendum section 10.3, card B6a).
@@ -59,10 +60,14 @@ export class JobDetailReads {
     customerId: string,
   ): Promise<JobActivity> {
     const actor = this.actor(session);
-    // Ruling 11: a scheduled job without an execution stays out of the panel.
-    const visible = `j.customer_id=$3 AND cc.job_visible($1,$2,$3,j.requested_by)
-      AND j.deleted_at IS NULL
+    const viewer = jobViewerCteSql('$1', '$2');
+    // Ruling 11: a scheduled job without an execution stays out of the panel. The status and
+    // window rules run before the visibility test, so a noncandidate job costs no visibility
+    // call; every candidate job still passes the one test of the rule.
+    const scheduleRule = `j.deleted_at IS NULL
       AND NOT EXISTS(SELECT 1 FROM cc.job_schedules s0 WHERE s0.job_id=j.job_id AND s0.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM cc.job_executions e0 WHERE e0.job_id=j.job_id))`;
+    const visible = `j.customer_id=$3 AND ${jobInViewSql('j')} AND ${scheduleRule}`;
+    const candidate = `j.customer_id=$3 AND ${scheduleRule}`;
     // The running rule of both models: an old job reads its stored status, and a new-model job
     // reads the status of its latest execution.
     const runningRule = `((j.status IN ('running','awaiting-devices'))
@@ -72,7 +77,8 @@ export class JobDetailReads {
     // it would join Waiting whatever its execution does (ruling 3).
     const waitingRule = `((j.type IS NULL AND j.status IN ('accepted','queued','held'))
       OR (j.type IS NOT NULL AND ${SHOWN_STATUS_SQL} IN ('accepted','queued','held')))`;
-    const finished = 'COALESCE(x.execution_finished_at, j.finished_at)';
+    const finishedIn = 'COALESCE(x.execution_finished_at, j.finished_at)';
+    const finished = 'COALESCE(j.execution_finished_at, j.finished_at)';
     const nowRow = (await this.rows('SELECT clock_timestamp() AS now'))[0];
     const observedAt = measuredAt(nowRow?.['now']);
     const seenRow = (
@@ -84,76 +90,113 @@ export class JobDetailReads {
     const seenAt = measuredAtOrNull(seenRow?.['seen_at']);
     const runningCount = (
       await this.rows(
-        `SELECT count(*)::int AS count FROM cc.jobs j ${EXECUTION_JOIN_SQL}
-          WHERE ${visible} AND ${runningRule}`,
+        `WITH ${viewer},
+          candidates AS MATERIALIZED (
+            SELECT j.*, x.* FROM cc.jobs j ${EXECUTION_JOIN_SQL}
+            WHERE ${candidate} AND ${runningRule}
+          )
+          SELECT count(*)::int AS count FROM candidates j
+          CROSS JOIN job_viewer
+          WHERE ${jobInViewSql('j')}`,
         [...actor, customerId],
       )
     )[0];
     const running = await this.rows(
-      `SELECT j.*, x.*, p.display_name AS requested_by_name,
+      `WITH ${viewer},
+        candidates AS MATERIALIZED (
+          SELECT j.*, x.* FROM cc.jobs j ${EXECUTION_JOIN_SQL}
+          WHERE ${candidate} AND ${runningRule}
+        )
+        SELECT j.*, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name,
         xcb.display_name AS execution_cancel_requested_by_name
-        FROM cc.jobs j ${EXECUTION_JOIN_SQL}
+        FROM candidates j
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
-        LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
-        WHERE ${visible} AND ${runningRule}
+        LEFT JOIN cc.application_principals xcb ON xcb.id=j.execution_cancel_requested_by
+        CROSS JOIN job_viewer
+        WHERE ${jobInViewSql('j')}
         ORDER BY j.created_at DESC, j.display_id DESC LIMIT ${ACTIVITY_RUNNING_ROWS}`,
       [...actor, customerId],
     );
     const waitingCount = (
       await this.rows(
-        `SELECT count(*)::int AS count FROM cc.jobs j ${EXECUTION_JOIN_SQL}
-          WHERE ${visible} AND ${waitingRule}`,
+        `WITH ${viewer},
+          candidates AS MATERIALIZED (
+            SELECT j.*, x.* FROM cc.jobs j ${EXECUTION_JOIN_SQL}
+            WHERE ${candidate} AND ${waitingRule}
+          )
+          SELECT count(*)::int AS count FROM candidates j
+          CROSS JOIN job_viewer
+          WHERE ${jobInViewSql('j')}`,
         [...actor, customerId],
       )
     )[0];
     const waiting = await this.rows(
-      `SELECT j.*, x.*, p.display_name AS requested_by_name,
+      `WITH ${viewer},
+        candidates AS MATERIALIZED (
+          SELECT j.*, x.* FROM cc.jobs j ${EXECUTION_JOIN_SQL}
+          WHERE ${candidate} AND ${waitingRule}
+        )
+        SELECT j.*, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name,
         xcb.display_name AS execution_cancel_requested_by_name
-        FROM cc.jobs j ${EXECUTION_JOIN_SQL}
+        FROM candidates j
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
-        LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
-        WHERE ${visible} AND ${waitingRule}
+        LEFT JOIN cc.application_principals xcb ON xcb.id=j.execution_cancel_requested_by
+        CROSS JOIN job_viewer
+        WHERE ${jobInViewSql('j')}
         ORDER BY j.created_at ASC, j.display_id ASC
         LIMIT ${ACTIVITY_WAITING_ROWS}`,
       [...actor, customerId],
     );
     const recentCount = (
       await this.rows(
-        `SELECT count(*)::int AS count,
+        `WITH ${viewer},
+          candidates AS MATERIALIZED (
+            SELECT j.*, x.* FROM cc.jobs j ${EXECUTION_JOIN_SQL}
+            WHERE ${candidate} AND ${finishedIn} IS NOT NULL
+              AND ${finishedIn} >= clock_timestamp() - interval '${ACTIVITY_WINDOW}'
+          )
+          SELECT count(*)::int AS count,
           min(${finished}) + interval '${ACTIVITY_WINDOW}' AS next_expiry_at
-        FROM cc.jobs j ${EXECUTION_JOIN_SQL}
-        WHERE ${visible} AND ${finished} IS NOT NULL
-          AND ${finished} >= clock_timestamp() - interval '${ACTIVITY_WINDOW}'`,
+        FROM candidates j
+        CROSS JOIN job_viewer
+        WHERE ${jobInViewSql('j')}`,
         [...actor, customerId],
       )
     )[0];
     const recent = await this.rows(
-      `SELECT j.*, x.*, p.display_name AS requested_by_name,
+      `WITH ${viewer},
+        candidates AS MATERIALIZED (
+          SELECT j.*, x.* FROM cc.jobs j ${EXECUTION_JOIN_SQL}
+          WHERE ${candidate} AND ${finishedIn} IS NOT NULL
+            AND ${finishedIn} >= clock_timestamp() - interval '${ACTIVITY_WINDOW}'
+        )
+        SELECT j.*, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name,
         xcb.display_name AS execution_cancel_requested_by_name
-        FROM cc.jobs j ${EXECUTION_JOIN_SQL}
+        FROM candidates j
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
-        LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
-        WHERE ${visible} AND ${finished} IS NOT NULL
-          AND ${finished} >= clock_timestamp() - interval '${ACTIVITY_WINDOW}'
+        LEFT JOIN cc.application_principals xcb ON xcb.id=j.execution_cancel_requested_by
+        CROSS JOIN job_viewer
+        WHERE ${jobInViewSql('j')}
         ORDER BY ${finished} DESC LIMIT ${ACTIVITY_RECENT_ROWS}`,
       [...actor, customerId],
     );
     // The stored seen time is compared in SQL, so database microseconds decide the answer.
     const attention = (
       await this.rows(
-        `SELECT EXISTS(SELECT 1 FROM cc.jobs j ${EXECUTION_JOIN_SQL} WHERE ${visible}
-          AND ${finished} IS NOT NULL
+        `WITH ${viewer}
+          SELECT EXISTS(SELECT 1 FROM cc.jobs j ${EXECUTION_JOIN_SQL} CROSS JOIN job_viewer WHERE ${visible}
+          AND ${finishedIn} IS NOT NULL
           AND (${SHOWN_STATUS_SQL} IN ('needs-review','completed-with-errors','failed')
             OR (${SHOWN_STATUS_SQL}='cancelled'
               AND (CASE WHEN j.type IS NOT NULL THEN x.execution_failure_count
                 ELSE j.failed+j.unknown END)>0))
-          AND ${finished} > COALESCE((SELECT s.seen_at FROM cc.job_activity_seen s
+          AND ${finishedIn} > COALESCE((SELECT s.seen_at FROM cc.job_activity_seen s
             WHERE s.principal_id=$4),'-infinity'::timestamptz)) AS attention`,
         [...actor, customerId, actor[0]],
       )

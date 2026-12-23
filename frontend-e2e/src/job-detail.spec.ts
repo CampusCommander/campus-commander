@@ -177,6 +177,7 @@ const reviewJob = {
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: ['/School A'],
+  canCancel: false,
   correlationId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
   latestActivity: {
     at: '2026-10-19T10:36:00.000Z',
@@ -288,6 +289,7 @@ const refreshJob = {
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: null,
+  canCancel: false,
   correlationId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
   latestActivity: {
     at: '2026-10-19T10:21:42.000Z',
@@ -403,6 +405,7 @@ const png09Job = {
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: [lowell, hughes],
+  canCancel: false,
   correlationId: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
   latestActivity: {
     at: '2026-10-21T23:06:00.000Z',

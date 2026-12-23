@@ -84,13 +84,16 @@ const KEPT_FUNCTIONS = [
   'cc.read_device_records(text,jsonb)',
   'cc.page_device_records(text,text,integer)',
   // 017-jobs.
-  'cc.job_visible(uuid,integer,text,uuid)',
   'cc.record_job_change(uuid,boolean,jsonb,jsonb,integer)',
   'cc.read_job_publications(text,integer)',
   'cc.complete_job_publications(text,jsonb)',
   'cc.job_reader(uuid,integer)',
   'cc.read_google_drive_access(uuid,integer)',
   'cc.record_job_activity_seen(uuid,integer)',
+  // 084-job-visibility. The four-argument form is gone after 085.
+  'cc.job_viewer(uuid,integer,text[])',
+  'cc.job_in_view(cc.job_viewer_state,uuid,text[])',
+  'cc.job_visible(uuid,integer,text,uuid,text[])',
   // 020-user-sync.
   'cc.user_sync_projection(text)',
   'cc.upsert_users(text,jsonb,timestamptz)',

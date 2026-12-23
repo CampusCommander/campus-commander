@@ -19,15 +19,25 @@ import {
   type SessionResponse,
 } from '@campus/application-contracts';
 import { actionOf, deviceCountOf, measuredAt, measuredAtOrNull } from './jobs';
+import {
+  jobInViewSql,
+  jobScheduleCanManageFromViewerSql,
+  jobScheduleCanManageSql,
+  jobVisibleSql,
+  jobViewerCteSql,
+} from './job-visibility';
 
 /**
  * The schedule reads of design section 14 slice 11c1 (Rulings 1, 4, 5, 6, 8). Each read uses a
  * plain join over `cc.job_schedules` and `cc.job_schedule_skips`, held by the runtime role through
- * a SELECT grant, and applies `cc.job_visible` in the query (10a Ruling 1). The reads answer the
+ * a SELECT grant, and applies the job visibility rule in the query (10a Ruling 1). Every
+ * statement resolves the one viewer in a `MATERIALIZED` CTE. The reads answer the
  * one schedule schema of Ruling 1 and compute the next runs with the shared rule module.
  */
 
-const scheduleFields = `s.schedule_id, s.frequency, s.weekdays, s.week_interval,
+const scheduleFields = (
+  canManageSql: string,
+) => `s.schedule_id, s.frequency, s.weekdays, s.week_interval,
   s.month_edge, s.month_weekday, s.month_weekday_position,
   to_char(s.run_time,'HH24:MI') AS run_time, s.timezone,
   to_char(s.start_date,'YYYY-MM-DD') AS start_date,
@@ -47,7 +57,8 @@ const scheduleFields = `s.schedule_id, s.frequency, s.weekdays, s.week_interval,
   e.number AS last_run_number, e.status AS last_run_status,
   to_char(e.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS last_run_created_at,
   to_char(e.started_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS last_run_started_at,
-  to_char(e.finished_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS last_run_finished_at`;
+  to_char(e.finished_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS last_run_finished_at,
+  ${canManageSql} AS can_manage`;
 
 const scheduleJoins = `LEFT JOIN cc.application_principals c ON c.id=s.created_by
   LEFT JOIN cc.application_principals cb ON cb.id=s.changed_by
@@ -245,6 +256,7 @@ export class JobScheduleReads {
       pausedBy: personOf(row['paused_by_id'], row['paused_by_name']),
       pausedAt: measuredAtOrNull(row['paused_at']),
       lastRun,
+      canManage: row['can_manage'] === true,
     });
   }
 
@@ -259,11 +271,11 @@ export class JobScheduleReads {
     if (!match || !Number.isSafeInteger(number))
       throw new NotFoundException({ error: 'schedule-not-found' });
     const rows = await this.rows(
-      `SELECT ${scheduleFields}
+      `SELECT ${scheduleFields(jobScheduleCanManageSql('$1', '$2'))}
         FROM cc.job_schedules s
         JOIN cc.jobs j ON j.job_id=s.job_id
         ${scheduleJoins}
-        WHERE j.customer_id=$3 AND cc.job_visible($1,$2,$3,j.requested_by)
+        WHERE j.customer_id=$3 AND ${jobVisibleSql({ actor: '$1', version: '$2', customer: '$3' })}
           AND j.deleted_at IS NULL AND s.display_number=$4 AND s.deleted_at IS NULL`,
       [
         session.identity.id,
@@ -285,11 +297,11 @@ export class JobScheduleReads {
     scheduleId: string,
   ): Promise<JobSchedule> {
     const rows = await this.rows(
-      `SELECT ${scheduleFields}
+      `SELECT ${scheduleFields(jobScheduleCanManageSql('$1', '$2'))}
         FROM cc.job_schedules s
         JOIN cc.jobs j ON j.job_id=s.job_id
         ${scheduleJoins}
-        WHERE j.customer_id=$3 AND cc.job_visible($1,$2,$3,j.requested_by)
+        WHERE j.customer_id=$3 AND ${jobVisibleSql({ actor: '$1', version: '$2', customer: '$3' })}
           AND j.deleted_at IS NULL AND s.schedule_id=$4 AND s.deleted_at IS NULL`,
       [
         session.identity.id,
@@ -311,12 +323,12 @@ export class JobScheduleReads {
     jobDisplayId: string,
   ): Promise<JobSchedule | null> {
     const rows = await this.rows(
-      `SELECT ${scheduleFields}
+      `SELECT ${scheduleFields(jobScheduleCanManageSql('$1', '$2'))}
         FROM cc.jobs j
         LEFT JOIN cc.job_schedules s ON s.job_id=j.job_id AND s.deleted_at IS NULL
         ${scheduleJoins}
         WHERE j.customer_id=$3 AND j.display_id=$4 AND j.deleted_at IS NULL
-          AND cc.job_visible($1,$2,$3,j.requested_by)`,
+          AND ${jobVisibleSql({ actor: '$1', version: '$2', customer: '$3' })}`,
       [
         session.identity.id,
         session.identity.permissionVersion,
@@ -345,7 +357,7 @@ export class JobScheduleReads {
     const where = [
       'j.customer_id=$3',
       'j.deleted_at IS NULL',
-      'cc.job_visible($1,$2,$3,j.requested_by)',
+      jobInViewSql('j'),
     ];
     if (query.system !== undefined) {
       values.push(query.system);
@@ -356,10 +368,12 @@ export class JobScheduleReads {
       where.push(`s.created_by=ANY($${values.length}::uuid[])`);
     }
     const rows = await this.rows(
-      `SELECT ${scheduleFields}
+      `WITH ${jobViewerCteSql('$1', '$2')}
+        SELECT ${scheduleFields(jobScheduleCanManageFromViewerSql('$2'))}
         FROM cc.job_schedules s
         JOIN cc.jobs j ON j.job_id=s.job_id
         ${scheduleJoins}
+        CROSS JOIN job_viewer
         WHERE ${where.join(' AND ')} AND s.deleted_at IS NULL`,
       values,
     );

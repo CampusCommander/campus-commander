@@ -32,7 +32,7 @@ import {
   openFeed,
   type EntityOpenFeed,
 } from '../entity-kit/entity-stream';
-import { seesEveryJob } from '../jobs/jobs';
+import { seesEveryJob } from '../jobs/job-visibility';
 import { jobListener } from '../jobs/jobs.controller';
 import { JobsService } from '../jobs/jobs.service';
 import { userDescriptor } from '../users/user-query';
@@ -70,14 +70,14 @@ export class EventsController {
     // and for a caller with audit:read at platform scope (docs/workflows/audit.md). The refusal of
     // that read is this route's.
     const customerId = await this.streamCustomer(request.session);
-    const everyJob = seesEveryJob(request.session, customerId);
+    const everyJob = seesEveryJob(request.session);
     const device = await this.deviceFeed(
       request.session,
       customerId,
       request.correlationId,
     );
-    // A holder of jobs:read or jobs:manage at platform or district scope, or of audit:read at
-    // platform scope, receives every failure.
+    // A session that sees every job (coverage all of jobs:read or jobs:manage, or audit:read at
+    // platform scope) receives every failure.
     const deviceEveryJob = device
       ? this.devices.jobVisibility(request.session, customerId)
       : false;
@@ -86,20 +86,19 @@ export class EventsController {
       customerId,
       request.correlationId,
     );
-    const userEveryJob = user
-      ? seesEveryJob(request.session, customerId)
-      : false;
+    const userEveryJob = user ? seesEveryJob(request.session) : false;
     const feeds: StreamFeed<StreamEvent>[] = [
       {
         listener: jobListener,
         forward: async (event, failed) => {
           if (failed || event.type !== 'job-changed') return null;
           if (everyJob) return { event };
-          // The same predicate as every job read decides the event of another person's job.
+          // The same predicate as every job read decides the event of another person's job,
+          // asked by its job ID (design 3.8).
           const visible = await this.jobs.visible(
             request.session,
             customerId,
-            event.requestedBy,
+            event.jobId,
           );
           return visible ? { event } : null;
         },
@@ -198,7 +197,7 @@ export class EventsController {
                       request.correlationId,
                     )
                   )?.sync ?? null,
-                jobVisibility: (session, id) => seesEveryJob(session, id),
+                jobVisibility: (session) => seesEveryJob(session),
               }
             : null,
           canOpenDevice: (session) => this.canOpenDevice(session, customerId),

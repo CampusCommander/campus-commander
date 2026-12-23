@@ -468,6 +468,7 @@ function jobDetail(count: number) {
     statusAction: null,
     deprovisionReason: null,
     targetOrgUnitPaths: [],
+    canCancel: false,
     correlationId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
     latestActivity: {
       at: observedAt,

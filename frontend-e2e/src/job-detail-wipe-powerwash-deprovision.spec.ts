@@ -152,6 +152,7 @@ const powerwashJob = {
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: ['/Schools/Example'],
+  canCancel: false,
   correlationId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
   latestActivity: {
     at: '2026-10-22T18:40:00.000Z',
@@ -343,6 +344,7 @@ const deprovisionJob = {
   statusAction: 'deprovision',
   deprovisionReason: 'DEPROVISION_REASON_RETIRING_DEVICE',
   targetOrgUnitPaths: ['/Schools/Example'],
+  canCancel: false,
   correlationId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
   latestActivity: {
     at: '2026-10-22T18:16:00.000Z',
