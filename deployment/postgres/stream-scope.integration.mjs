@@ -19,11 +19,15 @@ import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { resolve } from 'node:path';
+import { mock } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { transformSync } from 'esbuild';
 import 'reflect-metadata';
 import { createClient } from 'redis';
-import { entityEventsChannel } from '@campus/application-contracts';
+import {
+  entityEventsChannel,
+  jobEventsChannel,
+} from '@campus/application-contracts';
 import { redisImage } from '../redis/runtime.mjs';
 import { clearAccessRows } from './access-cleanup.mjs';
 import { clearJobs } from './job-cleanup.mjs';
@@ -61,13 +65,15 @@ registerHooks({
 const load = async () => {
   const module = (path) =>
     import(pathToFileURL(resolve(process.cwd(), path)).href);
-  const [streams, devices, users, controller, authorize] = await Promise.all([
-    module('api/src/app/devices/device-events.ts'),
-    module('api/src/app/devices/devices.service.ts'),
-    module('api/src/app/users/users.service.ts'),
-    module('api/src/app/events/events.controller.ts'),
-    module('api/src/app/auth/authorize-action.ts'),
-  ]);
+  const [streams, devices, users, controller, authorize, jobs] =
+    await Promise.all([
+      module('api/src/app/devices/device-events.ts'),
+      module('api/src/app/devices/devices.service.ts'),
+      module('api/src/app/users/users.service.ts'),
+      module('api/src/app/events/events.controller.ts'),
+      module('api/src/app/auth/authorize-action.ts'),
+      module('api/src/app/jobs/jobs.ts'),
+    ]);
   return {
     EventFanout: streams.EventFanout,
     redisSubscriber: streams.redisSubscriber,
@@ -75,6 +81,7 @@ const load = async () => {
     UsersService: users.UsersService,
     EventsController: controller.EventsController,
     authorizeCoverage: authorize.authorizeCoverage,
+    Jobs: jobs.Jobs,
   };
 };
 
@@ -130,6 +137,7 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
     UsersService,
     EventsController,
     authorizeCoverage,
+    Jobs,
   } = await load();
   let connection = (await migrator.query('SELECT * FROM cc.google_connection'))
     .rows[0];
@@ -279,7 +287,7 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
   const sessionOf = async (principalId) => {
     const row = (
       await sql(
-        `SELECT p.id,p.display_name,p.permissions,p.permission_version,p.preferences,
+        `SELECT p.id,p.display_name,p.permissions,p.permission_version,p.scope_revision,p.preferences,
           COALESCE((SELECT jsonb_agg(jsonb_build_object('action',g.action,'scope',g.scope) ORDER BY g.action,g.scope)
             FROM cc.application_grants g WHERE g.principal_id=p.id),'[]'::jsonb) AS grants,
           COALESCE((SELECT jsonb_agg(jsonb_build_object('action',c.action,'coverage',c.coverage))
@@ -297,6 +305,7 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
         permissionVersion: row.permission_version,
         grants: row.grants,
         assetCoverage: row.asset_coverage,
+        scopeRevision: row.scope_revision,
         preferences: row.preferences,
       },
       expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
@@ -363,12 +372,8 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
   });
   const devices = new DevicesService(store(), {}, {});
   const users = new UsersService(store(), {}, {}, auth, {});
-  // The job feed takes its open rule from the Jobs service of the controller. The fixture holds
-  // no job, and no check of this suite reads a job frame.
-  const jobs = {
-    customer: async () => customer,
-    visible: async () => true,
-  };
+  // The job feed reads jobs through the production Jobs class over the runtime role.
+  const jobs = new Jobs(store());
   const configuration = { deployment: { phase: 3 } };
   /** One SSE response stand-in. The production controller writes its frames here. */
   const sinkOf = () => {
@@ -403,7 +408,8 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
         (chunk) =>
           chunk.startsWith('event: entity-') ||
           chunk.startsWith('event: full-sync') ||
-          chunk.startsWith('event: job-finished'),
+          chunk.startsWith('event: job-finished') ||
+          chunk.startsWith('event: job-changed'),
       )
       .map((chunk) => {
         const [head, data] = chunk.split('\n');
@@ -442,6 +448,17 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
       JSON.stringify(event),
     );
   };
+  const publishJobChanged = (jobId, displayId, requestedBy) =>
+    publisher.publish(
+      jobEventsChannel(customer),
+      JSON.stringify({
+        type: 'job-changed',
+        jobId,
+        displayId,
+        revision: 1,
+        requestedBy,
+      }),
+    );
   const batchEvent = (entityType, ids, removedIds) => ({
     type: 'entity-batch',
     jobId: randomUUID(),
@@ -485,6 +502,8 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
       'run',
       '-d',
       '--rm',
+      '--label',
+      `cc.card=${process.env.HERMES_KANBAN_TASK ?? 'cc-card-unset'}`,
       '--name',
       redisContainer,
       '-p',
@@ -1349,6 +1368,311 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
             scoped.sink.disconnect();
             every.sink.disconnect();
             await clearJobs(sql, 'job_id=ANY($1::uuid[])', [jobs]);
+          }
+        },
+      );
+
+      // S3-B4: the open job stream on the scoped visibility rule, the old version, a hierarchy
+      // save that raises only the scope revision, and a failed read.
+      await check(
+        'P12 the open job stream sends a visible job frame, hides an outside job, hides jobs after a permission save, follows a new scope path, and ends on a failed read',
+        async () => {
+          const p12Jobs = [];
+          const opened = [];
+          let timersOn = false;
+          const originalVisible = jobs.visible;
+          const createStreamJob = async (paths) => {
+            const jobId = randomUUID();
+            const answer = await saveCall('create_job', [
+              admin,
+              await versionOf(admin),
+              customer,
+              jobId,
+              'deviceUpdate',
+              'job_execution',
+              1,
+              paths,
+              correlation(),
+              null,
+              'annotated-location',
+            ]);
+            p12Jobs.push(answer.jobId ?? jobId);
+            return answer;
+          };
+          try {
+            // A child of Jones exists before the open streams, so the collection covers it.
+            const withChild = [
+              ...UNITS,
+              {
+                orgUnitId: 's1b9-jchild',
+                name: 'Child',
+                orgUnitPath: '/Schools/Jones/Child',
+                parentOrgUnitId: 's1b9-jones',
+              },
+            ];
+            await answer(
+              migrator,
+              'SELECT cc.publish_org_units($1,$2,$3::jsonb,$4) AS result',
+              [customer, generation, JSON.stringify(withChild), admin],
+            );
+            const roleCreated = await saveCall('create_access_role', [
+              admin,
+              await versionOf(admin),
+              'S1B9 S3B4 Job Reader',
+              ['jobs:read'],
+              correlation(),
+            ]);
+            const jobRole = roleCreated.role;
+            buckets.roles.push(jobRole.roleId);
+            const jobReader = await principal('job-reader');
+            const jobAssignment = await saveCall('create_access_assignment', [
+              admin,
+              await versionOf(admin),
+              jobReader,
+              jobRole.roleId,
+              collection,
+              correlation(),
+            ]);
+            buckets.assignments.push(jobAssignment.assignment.assignmentId);
+            const visibleJob = await createStreamJob(['/Schools/Jones']);
+            const hiddenJob = await createStreamJob(['/Schools/Smith']);
+            const leavingJob = await createStreamJob(['/Schools/Jones/Child']);
+            const opening = await sessionOf(jobReader);
+            assert.equal(
+              opening.identity.assetCoverage.find(
+                (entry) => entry.action === 'jobs:read',
+              )?.coverage,
+              'scoped',
+              'The job reader opens the feed at scoped coverage.',
+            );
+            assert.equal(typeof opening.identity.scopeRevision, 'number');
+
+            mock.timers.enable({ apis: ['setInterval'] });
+            timersOn = true;
+            const stream = await openStream(opening);
+            opened.push(stream);
+            // Another person's job in the unit sends one frame; an outside job sends none.
+            await publishJobChanged(
+              visibleJob.jobId,
+              visibleJob.displayId,
+              admin,
+            );
+            await until(() => frames(stream.sink).length >= 1);
+            assert.deepEqual(frames(stream.sink)[0], {
+              name: 'job-changed',
+              data: {
+                type: 'job-changed',
+                jobId: visibleJob.jobId,
+                displayId: visibleJob.displayId,
+                revision: 1,
+                requestedBy: admin,
+              },
+            });
+            await publishJobChanged(
+              hiddenJob.jobId,
+              hiddenJob.displayId,
+              admin,
+            );
+            await sleep(200);
+            assert.equal(
+              frames(stream.sink).length,
+              1,
+              'The outside job sends no frame.',
+            );
+            await publishJobChanged(
+              visibleJob.jobId,
+              visibleJob.displayId,
+              admin,
+            );
+            await until(() => frames(stream.sink).length >= 2);
+            assert.equal(frames(stream.sink)[1].data.jobId, visibleJob.jobId);
+            assert.equal(
+              stream.sink.ended,
+              false,
+              'The job stream stays open.',
+            );
+
+            // An access save raises the permission version. The old session sees no job, and
+            // the ping writes access-changed and ends the stream.
+            await saveCall('save_access_role', [
+              admin,
+              await versionOf(admin),
+              jobRole.roleId,
+              jobRole.revision,
+              'S1B9 S3B4 Job Reader',
+              ['jobs:read'],
+              correlation(),
+            ]);
+            const raised = await sessionOf(jobReader);
+            assert.ok(
+              raised.identity.permissionVersion >
+                opening.identity.permissionVersion,
+              'The access save raised the permission version.',
+            );
+            liveSessions.set(stream.cookie, raised);
+            await publishJobChanged(
+              visibleJob.jobId,
+              visibleJob.displayId,
+              admin,
+            );
+            await sleep(200);
+            assert.equal(
+              frames(stream.sink).length,
+              2,
+              'The old version receives no job frame after the access save.',
+            );
+            mock.timers.tick(25_000);
+            await until(() => stream.sink.ended);
+            assert.equal(
+              stream.sink.ended,
+              true,
+              'The ping ends the old stream.',
+            );
+            assert.equal(
+              stream.sink.chunks.some((chunk) =>
+                chunk.startsWith('event: access-changed'),
+              ),
+              true,
+              'The ping writes access-changed.',
+            );
+
+            // A hierarchy publish raises only the scope revision. The next event uses the new
+            // path, the old path is hidden, and the ping ends the stream with access-changed.
+            const beforeScope = await sessionOf(jobReader);
+            const scopeStream = await openStream(beforeScope);
+            opened.push(scopeStream);
+            await publishJobChanged(
+              leavingJob.jobId,
+              leavingJob.displayId,
+              admin,
+            );
+            await until(() => frames(scopeStream.sink).length >= 1);
+            assert.equal(
+              frames(scopeStream.sink)[0].data.jobId,
+              leavingJob.jobId,
+            );
+            await publishJobChanged(
+              hiddenJob.jobId,
+              hiddenJob.displayId,
+              admin,
+            );
+            await sleep(200);
+            assert.equal(
+              frames(scopeStream.sink).length,
+              1,
+              'The outside job is hidden before the hierarchy publish.',
+            );
+            const changedTree = [
+              ...UNITS.map((unit) => {
+                if (unit.orgUnitId === 's1b9-smith')
+                  return {
+                    ...unit,
+                    orgUnitPath: '/Schools/Jones/Smith',
+                    parentOrgUnitId: 's1b9-jones',
+                  };
+                if (unit.orgUnitId === 's1b9-students')
+                  return {
+                    ...unit,
+                    orgUnitPath: '/Schools/Jones/Smith/Students',
+                    parentOrgUnitId: 's1b9-smith',
+                  };
+                return unit;
+              }),
+              {
+                orgUnitId: 's1b9-jchild',
+                name: 'Child',
+                orgUnitPath: '/Schools/Elsewhere/Child',
+                parentOrgUnitId: 's1b9-schools',
+              },
+            ];
+            const published = await answer(
+              migrator,
+              'SELECT cc.publish_org_units($1,$2,$3::jsonb,$4) AS result',
+              [customer, generation, JSON.stringify(changedTree), admin],
+            );
+            assert.ok(published.revision > 0);
+            const afterScope = await sessionOf(jobReader);
+            assert.equal(
+              afterScope.identity.permissionVersion,
+              beforeScope.identity.permissionVersion,
+              'The hierarchy publish changes no permission version.',
+            );
+            assert.ok(
+              afterScope.identity.scopeRevision >
+                beforeScope.identity.scopeRevision,
+              'The hierarchy publish raised the scope revision.',
+            );
+            liveSessions.set(scopeStream.cookie, afterScope);
+            await publishJobChanged(
+              hiddenJob.jobId,
+              hiddenJob.displayId,
+              admin,
+            );
+            await until(() => frames(scopeStream.sink).length >= 2);
+            assert.deepEqual(frames(scopeStream.sink)[1], {
+              name: 'job-changed',
+              data: {
+                type: 'job-changed',
+                jobId: hiddenJob.jobId,
+                displayId: hiddenJob.displayId,
+                revision: 1,
+                requestedBy: admin,
+              },
+            });
+            await publishJobChanged(
+              leavingJob.jobId,
+              leavingJob.displayId,
+              admin,
+            );
+            await sleep(200);
+            assert.equal(
+              frames(scopeStream.sink).length,
+              2,
+              'The old path is hidden after the hierarchy publish.',
+            );
+            await publishJobChanged(
+              hiddenJob.jobId,
+              hiddenJob.displayId,
+              admin,
+            );
+            await until(() => frames(scopeStream.sink).length >= 3);
+            mock.timers.tick(25_000);
+            await until(() => scopeStream.sink.ended);
+            assert.equal(
+              scopeStream.sink.chunks.some((chunk) =>
+                chunk.startsWith('event: access-changed'),
+              ),
+              true,
+              'The scope-only change answers access-changed at the ping.',
+            );
+
+            // A failed job visibility read sends no frame and ends the stream.
+            jobs.visible = async () => {
+              throw new Error('store down');
+            };
+            const failed = await openStream(afterScope);
+            opened.push(failed);
+            await publishJobChanged(
+              hiddenJob.jobId,
+              hiddenJob.displayId,
+              admin,
+            );
+            await until(() => failed.sink.ended);
+            assert.equal(
+              failed.sink.ended,
+              true,
+              'The failed read ends the stream.',
+            );
+            assert.deepEqual(
+              frames(failed.sink),
+              [],
+              'The failed read sends no job frame.',
+            );
+          } finally {
+            jobs.visible = originalVisible;
+            for (const stream of opened) stream.sink.disconnect();
+            if (timersOn) mock.timers.reset();
+            await clearJobs(sql, 'job_id=ANY($1::uuid[])', [p12Jobs]);
           }
         },
       );

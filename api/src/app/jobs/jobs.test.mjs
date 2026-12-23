@@ -28,7 +28,6 @@ import {
   executionJobSummary,
   executionLatestActivity,
   jobOperation,
-  jobReadable,
   jobSummary,
   latestActivity,
   Jobs,
@@ -36,9 +35,9 @@ import {
   operationCursorSchema,
   progressOf,
   SHOWN_STATUS_SQL,
-  seesEveryJob,
   shownStatus,
 } from './jobs.ts';
+import { seesEveryJob } from './job-visibility.ts';
 import { JOB_TYPE_READS } from './job-execution-reads.ts';
 import { JobDetailReads } from './job-detail-reads.ts';
 
@@ -80,13 +79,14 @@ const jobRow = (overrides = {}) => ({
   ...overrides,
 });
 
-const session = (grants = []) => ({
+const session = (grants = [], assetCoverage = []) => ({
   identity: {
     id: ACTOR,
     displayName: 'Grace Hopper',
     permissions: ['identity:read'],
     permissionVersion: 1,
     grants,
+    assetCoverage,
     preferences: { theme: 'system', navigationCollapsed: false },
   },
   expiresAt: '2026-10-06T13:00:00.000Z',
@@ -740,7 +740,17 @@ test('the list applies every filter, the keyset, and the page limit', async () =
     ['REF-002', 'REF-001'],
   );
   const [counted] = db.calls;
-  assert.ok(counted[0].includes('cc.job_visible($1,$2,$3,j.requested_by)'));
+  assert.ok(
+    counted[0].includes(
+      'cc.job_in_view(job_viewer.state,j.requested_by,j.target_org_unit_paths)',
+    ),
+  );
+  assert.ok(
+    counted[0].includes(
+      "job_viewer AS MATERIALIZED (SELECT cc.job_viewer($1,$2,ARRAY['jobs:read','jobs:manage']) AS state)",
+    ),
+  );
+  assert.ok(counted[0].includes('CROSS JOIN job_viewer'));
   // The status filter compares the shown status of both models: a typeless row compares its
   // stored status, and a new-model row reads its latest execution (slice 10a).
   assert.ok(counted[0].includes(`${SHOWN_STATUS_SQL}=ANY($4::text[])`));
@@ -1497,18 +1507,45 @@ test('an unauthorized caller answers 403 and a missing connection answers 503', 
   await assert.rejects(empty.customer(session()));
 });
 
-test('the visibility check reads cc.job_visible for the requested requester', async () => {
-  let values;
-  const jobs = new Jobs({
-    connection: {
-      async query(_text, supplied) {
-        values = supplied;
-        return { rows: [{ visible: false }] };
+test('the visibility check reads cc.job_visible by job ID with the requester and paths', async () => {
+  const JOB = '11111111-1111-4111-8111-111111111111';
+  const texts = [];
+  const answer = async (rows) => {
+    const db = {
+      connection: {
+        async query(text, values) {
+          texts.push([text, values]);
+          return { rows };
+        },
       },
-    },
-  });
-  assert.equal(await jobs.visible(session(), 'C0123456', REQUESTER), false);
-  assert.deepEqual(values, [ACTOR, 1, 'C0123456', REQUESTER]);
+    };
+    return new Jobs(db).visible(session(), 'C0123456', JOB);
+  };
+  assert.equal(await answer([]), false);
+  assert.equal(await answer([{ visible: 1 }]), true);
+  assert.equal(texts.length, 2);
+  for (const [text, values] of texts) {
+    assert.deepEqual(values, [ACTOR, 1, 'C0123456', JOB]);
+    assert.match(
+      text,
+      /cc\.job_visible\(\$1,\$2,\$3,j\.requested_by,j\.target_org_unit_paths\)/,
+    );
+    assert.match(text, /j\.job_id=\$4/);
+    assert.match(text, /j\.deleted_at IS NULL/);
+  }
+  // An unknown or malformed job ID answers false without a read.
+  assert.equal(
+    await answer([]).then(() =>
+      new Jobs({
+        connection: {
+          async query() {
+            throw new Error('read');
+          },
+        },
+      }).visible(session(), 'C0123456', 'not-a-uuid'),
+    ),
+    false,
+  );
 });
 
 test('a dispatched operation reads pending on the page', () => {
@@ -1867,32 +1904,55 @@ test('the detail carries the cancel request of its header', async () => {
   );
 });
 
-test('seesEveryJob accepts jobs:read or jobs:manage at the customer scope', () => {
-  const district = (action, customerId = 'C0123456') =>
-    session([{ action, scope: { kind: 'district', customerId } }]);
-  assert.equal(seesEveryJob(district('jobs:read'), 'C0123456'), true);
-  assert.equal(seesEveryJob(district('jobs:manage'), 'C0123456'), true);
+test('seesEveryJob answers true for coverage all of jobs:read or jobs:manage alone', () => {
+  const reader = (...assetCoverage) => session([], assetCoverage);
+  for (const action of ['jobs:read', 'jobs:manage']) {
+    assert.equal(
+      seesEveryJob(reader({ action, coverage: 'all' })),
+      true,
+      `${action} coverage all sees every job.`,
+    );
+    assert.equal(
+      seesEveryJob(reader({ action, coverage: 'scoped' })),
+      false,
+      `${action} coverage scoped sees only its jobs.`,
+    );
+  }
+  // Another action with coverage all, or no coverage, does not see every job.
+  assert.equal(
+    seesEveryJob(reader({ action: 'devices:read', coverage: 'all' })),
+    false,
+  );
+  assert.equal(seesEveryJob(session()), false);
+  // A district or platform grant without coverage all is not the rule in TypeScript.
+  // The SQL rule reads the grant scope and gives a root collection every job.
   assert.equal(
     seesEveryJob(
       session([{ action: 'jobs:manage', scope: { kind: 'platform' } }]),
-      'C0123456',
     ),
-    true,
-  );
-  // Another customer's manage grant sees nothing here, and so does a caller with no grant.
-  assert.equal(
-    seesEveryJob(district('jobs:manage', 'C-other'), 'C0123456'),
     false,
   );
-  assert.equal(seesEveryJob(session(), 'C0123456'), false);
 });
 
-test('jobReadable names the platform scope for audit:read', () => {
+test('seesEveryJob answers true for audit:read at platform scope alone', () => {
   const platform = { kind: 'platform' };
-  const audit = session([{ action: 'audit:read', scope: platform }]);
-  assert.equal(jobReadable(audit, 'C0123456'), true);
-  assert.equal(seesEveryJob(audit, 'C0123456'), true);
-  assert.equal(jobReadable(session(), 'C0123456'), false);
+  const audit = session(
+    [{ action: 'audit:read', scope: platform }],
+    [{ action: 'devices:read', coverage: 'all' }],
+  );
+  assert.equal(seesEveryJob(audit), true);
+  // A district audit:read grant is not platform scope, and no coverage entry is audit:read.
+  assert.equal(
+    seesEveryJob(
+      session([
+        {
+          action: 'audit:read',
+          scope: { kind: 'district', customerId: 'C0123456' },
+        },
+      ]),
+    ),
+    false,
+  );
   // A district resource check refuses a platform-only action.
   assert.equal(
     isAuthorized(audit.identity.grants, 'audit:read', {
@@ -2905,15 +2965,15 @@ test('the executions page is newest first, keyset paged, and maps the 10a progre
   ]);
   assert.match(
     db.calls[0][0],
-    /cc\.job_visible\(\$1,\$2,\$3,j\.requested_by\)/,
+    /cc\.job_visible\(\$1,\$2,\$3,j\.requested_by,j\.target_org_unit_paths\)/,
   );
   assert.match(
     db.calls[2][0],
-    /cc\.job_visible\(\$1,\$2,\$3,j\.requested_by\)/,
+    /cc\.job_visible\(\$1,\$2,\$3,j\.requested_by,j\.target_org_unit_paths\)/,
   );
   assert.match(
     db.calls[3][0],
-    /cc\.job_visible\(\$1,\$2,\$3,j\.requested_by\)/,
+    /cc\.job_visible\(\$1,\$2,\$3,j\.requested_by,j\.target_org_unit_paths\)/,
   );
   // A terminal execution counts its own two counters and its failure text.
   const terminal = await new Jobs(
@@ -3006,10 +3066,10 @@ test('FX-3: a running command job counts the pollCommands batch row in the list,
         text.includes('count(*)::int AS count') ? [{ count: 0 }] : [],
     ],
     [
-      'min(COALESCE(x.execution_finished_at, j.finished_at))',
+      'min(COALESCE(j.execution_finished_at, j.finished_at))',
       [{ count: 0, next_expiry_at: null }],
     ],
-    ['ORDER BY COALESCE(x.execution_finished_at, j.finished_at) DESC', []],
+    ['ORDER BY COALESCE(j.execution_finished_at, j.finished_at) DESC', []],
     ['SELECT EXISTS(SELECT 1 FROM cc.jobs j', [{ attention: false }]],
     ['FROM cc.job_execution_steps s', steps],
   ]);
@@ -3181,7 +3241,7 @@ test('the Jobs list, job page, and executions page show the same running counts 
   assert.deepEqual(executions.executions[0].progress, expected);
 });
 
-test('no source file under api/src/app/jobs names cc.devices or cc.users', async () => {
+test('no source file under api/src names cc.devices or cc.users', async () => {
   const directory = fileURLToPath(new URL('.', import.meta.url));
   const offenders = [];
   const walk = async (path) => {
@@ -3198,6 +3258,48 @@ test('no source file under api/src/app/jobs names cc.devices or cc.users', async
   };
   await walk(directory);
   assert.deepEqual(offenders, []);
+});
+
+test('no source file under api/src repeats the job visibility SQL, writes its own path test, or keeps jobReadable', async () => {
+  const sourceRoot = fileURLToPath(new URL('../../', import.meta.url));
+  const visibilityFile = fileURLToPath(
+    new URL('./job-visibility.ts', import.meta.url),
+  );
+  const named = [];
+  const pathTests = [];
+  const legacyRule = [];
+  const walk = async (path) => {
+    for (const entry of await readdir(path, { withFileTypes: true })) {
+      const full = join(path, entry.name);
+      if (entry.isDirectory()) {
+        await walk(full);
+        continue;
+      }
+      if (entry.name.includes('.test.') || !entry.name.endsWith('.ts'))
+        continue;
+      const text = await readFile(full, 'utf8');
+      if (
+        full !== visibilityFile &&
+        /cc\.(job_visible|job_viewer|job_in_view)\b/.test(text)
+      )
+        named.push(full);
+      if (
+        full !== visibilityFile &&
+        text.includes('access_scope_paths') &&
+        text.includes('target_org_unit_paths')
+      )
+        pathTests.push(full);
+      if (/\bjobReadable\b/.test(text)) legacyRule.push(full);
+    }
+  };
+  await walk(sourceRoot);
+  assert.deepEqual(
+    named,
+    [],
+    'job-visibility.ts holds every visibility SQL text',
+  );
+  assert.deepEqual(pathTests, [], 'no API file writes its own job path test');
+  assert.deepEqual(legacyRule, [], 'jobReadable is gone');
 });
 
 test('an invisible or missing job answers 404 job-not-found and a job without type an empty page', async () => {

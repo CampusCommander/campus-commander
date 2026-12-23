@@ -59,6 +59,7 @@ const schedule = (overrides: Partial<JobSchedule> = {}): JobSchedule => ({
     entityType: 'device',
     targetCount: 42,
   },
+  canManage: false,
   lastRun: null,
   ...overrides,
 });

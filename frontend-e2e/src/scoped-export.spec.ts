@@ -220,6 +220,7 @@ const runningDetail = {
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: null,
+  canCancel: false,
   importSource: null,
   plan: null,
   importDisplayId: null,

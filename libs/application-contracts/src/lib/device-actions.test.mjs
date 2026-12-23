@@ -326,6 +326,7 @@ const scheduleAnswer = {
   pausedBy: null,
   pausedAt: null,
   lastRun: null,
+  canManage: false,
 };
 
 test('the confirm body takes an optional schedule and the shared receipt carries its answer', () => {

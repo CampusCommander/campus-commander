@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import 'reflect-metadata';
 import { DeviceExports } from '../../api/src/app/devices/device-exports.ts';
+import { DevicesService } from '../../api/src/app/devices/devices.service.ts';
+import { Jobs } from '../../api/src/app/jobs/jobs.ts';
+import { JobDetailReads } from '../../api/src/app/jobs/job-detail-reads.ts';
+import { JobExecutionCancel } from '../../api/src/app/jobs/job-execution-cancel.ts';
+import { JobRouteSwitch } from '../../api/src/app/jobs/job-route-switch.ts';
+import { JobScheduleReads } from '../../api/src/app/jobs/job-schedule-reads.ts';
+import { JobSchedulesService } from '../../api/src/app/jobs/job-schedules.ts';
 import { clearAccessRows } from './access-cleanup.mjs';
 import { clearJobs } from './job-cleanup.mjs';
 
@@ -297,6 +305,27 @@ export async function qualifyJobVisibility({
       [platformAdmin, 1, roleId, revision, name, permissions, randomUUID()],
     );
 
+  const sessionOfReader = (
+    actorId,
+    coverage = [['jobs:read', 'scoped']],
+    version = 1,
+  ) => ({
+    identity: {
+      id: actorId,
+      displayName: 'S3B4 Reader',
+      permissions: ['identity:read'],
+      permissionVersion: version,
+      grants: [],
+      assetCoverage: coverage.map(([action, value]) => ({
+        action,
+        coverage: value,
+      })),
+      scopeRevision: 1,
+      preferences: { theme: 'light', navigationCollapsed: false },
+    },
+    expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+    csrfToken: 'a'.repeat(64),
+  });
   const lookups = await adminRow(
     "SELECT COALESCE(max(substring(display_id from '^REF-([0-9]+)$')::int),90000) AS value FROM cc.jobs",
   );
@@ -598,7 +627,7 @@ export async function qualifyJobVisibility({
     // The migration catalog, the grants, and the one rule.
     // ---------------------------------------------------------------------------------------
     await check(
-      'S3B3 the migration catalog: three new functions, one type, the old overload, and no four-argument caller',
+      'S3B4 the migration catalog: three functions, one type, one job_visible form, and no four-argument caller',
       async () => {
         const functions = await admin(
           `SELECT p.oid::regprocedure::text AS signature,p.provolatile,p.prosecdef,
@@ -609,14 +638,22 @@ export async function qualifyJobVisibility({
            WHERE n.nspname='cc' AND p.proname IN ('job_viewer','job_in_view','job_visible')
            ORDER BY p.oid::regprocedure::text`,
         );
-        assert.equal(functions.length, 4);
+        assert.equal(functions.length, 3);
         const signatures = functions.map((row) => row.signature);
         assert.deepEqual(signatures, [
           'cc.job_in_view(cc.job_viewer_state,uuid,text[])',
           'cc.job_viewer(uuid,integer,text[])',
-          'cc.job_visible(uuid,integer,text,uuid)',
           'cc.job_visible(uuid,integer,text,uuid,text[])',
         ]);
+        assert.equal(
+          (
+            await adminRow(
+              "SELECT to_regprocedure('cc.job_visible(uuid,integer,text,uuid)') AS oid",
+            )
+          ).oid,
+          null,
+          'migration 085 drops the four-argument form',
+        );
         for (const row of functions) {
           assert.equal(row.provolatile, 's', `${row.signature} is STABLE`);
           assert.equal(
@@ -640,10 +677,6 @@ export async function qualifyJobVisibility({
             true,
             `${row.signature} runtime execute`,
           );
-        }
-        for (const row of functions.filter(
-          (item) => !item.signature.includes('(uuid,integer,text,uuid)'),
-        )) {
           const grantees = (row.acl ?? [])
             .map((item) => item.split('=')[0].replace(/^"|"$/g, ''))
             .filter((name) => name !== 'cc-migrator');
@@ -738,13 +771,6 @@ export async function qualifyJobVisibility({
           kinds.filter((row) => row.cancel_permission !== 'jobs:manage'),
           [],
         );
-        const oldBody = await adminRow(
-          "SELECT prosrc FROM pg_proc WHERE oid='cc.job_visible(uuid,integer,text,uuid)'::regprocedure",
-        );
-        assert.ok(
-          oldBody.prosrc.includes("g.action IN ('jobs:read','jobs:manage')"),
-        );
-        assert.equal(oldBody.prosrc.includes('job_viewer'), false);
       },
     );
 
@@ -1337,6 +1363,11 @@ export async function qualifyJobVisibility({
             null,
           ],
         );
+        await insertExecution(job.jobId, {
+          status: 'queued',
+          trigger: 'schedule',
+          runSubject: requester,
+        });
         assert.equal(
           await visible(smithViewer.id, 1, requester, [
             '/Schools/Smith/Students',
@@ -1392,6 +1423,54 @@ export async function qualifyJobVisibility({
           true,
         );
         assert.ok(fresh.jobId);
+        // The production API classes keep the older job of the renamed unit visible to its
+        // scoped viewer: header, list, visible, and the schedule read.
+        const publishedJobs = new Jobs({
+          connection: { query: (text, values) => runtime.query(text, values) },
+        });
+        const publishedSchedules = new JobScheduleReads({
+          connection: { query: (text, values) => runtime.query(text, values) },
+        });
+        const smithReaderSession = sessionOfReader(smithViewer.id);
+        const renamedHeader = await publishedJobs.header(
+          smithReaderSession,
+          customerId,
+          job.displayId,
+        );
+        assert.equal(renamedHeader?.display_id, job.displayId);
+        assert.equal(renamedHeader?.can_cancel, false);
+        const renamedList = await publishedJobs.list(
+          smithReaderSession,
+          customerId,
+          { jobId: job.displayId },
+          undefined,
+          50,
+        );
+        assert.equal(renamedList.matching, 1);
+        assert.equal(renamedList.jobs[0]?.displayId, job.displayId);
+        assert.equal(
+          await publishedJobs.visible(
+            smithReaderSession,
+            customerId,
+            job.jobId,
+          ),
+          true,
+        );
+        assert.equal(
+          await publishedJobs.visible(
+            smithReaderSession,
+            customerId,
+            fresh.jobId,
+          ),
+          true,
+        );
+        const renamedSchedule = await publishedSchedules.readByJob(
+          smithReaderSession,
+          customerId,
+          job.displayId,
+        );
+        assert.ok(renamedSchedule?.scheduleId);
+        assert.equal(renamedSchedule.canManage, false);
         await publishUnits(baseUnits);
       },
     );
@@ -1567,6 +1646,94 @@ export async function qualifyJobVisibility({
           ]),
           { code: '22023', detail: 'job-not-found' },
         );
+        // The production API classes hide the job after the finish added an outside path.
+        const finishedJobs = new Jobs({
+          connection: { query: (text, values) => runtime.query(text, values) },
+        });
+        const finishedSchedules = new JobScheduleReads({
+          connection: { query: (text, values) => runtime.query(text, values) },
+        });
+        const smithAfterFinish = sessionOfReader(smithViewer.id);
+        assert.equal(
+          await finishedJobs.visible(
+            smithAfterFinish,
+            customerId,
+            exportJob.jobId,
+          ),
+          false,
+        );
+        await assert.rejects(
+          finishedJobs.detail(
+            smithAfterFinish,
+            customerId,
+            exportJob.displayId,
+          ),
+          (error) => {
+            assert.equal(error.getStatus?.() ?? error.status, 404);
+            const response = error.getResponse?.() ?? error.response;
+            assert.equal(response?.reason ?? error.message, 'job-not-found');
+            return true;
+          },
+        );
+        assert.equal(
+          (
+            await finishedJobs.list(
+              smithAfterFinish,
+              customerId,
+              { jobId: exportJob.displayId },
+              undefined,
+              50,
+            )
+          ).matching,
+          0,
+        );
+        await assert.rejects(
+          finishedSchedules.readByJob(
+            smithAfterFinish,
+            customerId,
+            exportJob.displayId,
+          ),
+          (error) => {
+            assert.equal(error.getStatus?.() ?? error.status, 404);
+            const response = error.getResponse?.() ?? error.response;
+            assert.equal(
+              response?.error ?? response?.reason ?? error.message,
+              'job-not-found',
+            );
+            return true;
+          },
+        );
+        for (const [label, readerSession] of [
+          [
+            'whole-domain',
+            sessionOfReader(everySchool.id, [['jobs:read', 'all']]),
+          ],
+          ['lead', sessionOfReader(leadDiaz.id)],
+          ['requester', sessionOfReader(requester, [])],
+        ]) {
+          assert.equal(
+            await finishedJobs.visible(
+              readerSession,
+              customerId,
+              exportJob.jobId,
+            ),
+            true,
+            `${label} sees the job after the finish`,
+          );
+          assert.equal(
+            (
+              await finishedJobs.list(
+                readerSession,
+                customerId,
+                { jobId: exportJob.displayId },
+                undefined,
+                50,
+              )
+            ).jobs[0]?.displayId,
+            exportJob.displayId,
+            `${label} lists the job after the finish`,
+          );
+        }
         // Another job outside the view through DeviceExports.file, and Audit sees a file of
         // the job it sees.
         assert.equal(
@@ -2594,7 +2761,7 @@ export async function qualifyJobVisibility({
     );
 
     await check(
-      'S3B3 each person that the four-argument form admits passes the five-argument form for a job of each kind',
+      'S3B4 each person that a NULL path list admits passes the five-argument form for a job of each kind',
       async () => {
         const people = [
           ['requester', requester],
@@ -2654,8 +2821,8 @@ export async function qualifyJobVisibility({
               });
           const requestedBy = actor;
           for (const [label, person] of people) {
-            const old = await value(
-              'SELECT cc.job_visible($1::uuid,$2::integer,$3::text,$4::uuid) AS result',
+            const nullPaths = await value(
+              'SELECT cc.job_visible($1::uuid,$2::integer,$3::text,$4::uuid,NULL::text[]) AS result',
               [person, 1, customerId, requestedBy],
             );
             const modern = await visible(person, 1, requestedBy, paths);
@@ -2663,14 +2830,1628 @@ export async function qualifyJobVisibility({
               typeof modern === 'boolean',
               `${label} answers a boolean for ${type}`,
             );
-            if (old === true)
+            if (nullPaths === true)
               assert.equal(
                 modern,
                 true,
-                `${label} admitted by the four-argument form for ${type} passes the five-argument form`,
+                `${label} admitted with NULL paths for ${type} passes the recorded paths`,
               );
           }
         }
+      },
+    );
+
+    // ---------------------------------------------------------------------------------------
+    // S3-B4: the production API classes read through the one visibility rule.
+    // ---------------------------------------------------------------------------------------
+    await check(
+      'S3B4 the production read classes, canCancel, and canManage use the job view for every row',
+      async () => {
+        const sessionOf = (
+          actorId,
+          coverage = [],
+          grants = [],
+          version = 1,
+        ) => ({
+          identity: {
+            id: actorId,
+            displayName: 'S3B4 Person',
+            permissions: ['identity:read'],
+            permissionVersion: version,
+            grants,
+            assetCoverage: coverage.map(([action, value]) => ({
+              action,
+              coverage: value,
+            })),
+            scopeRevision: 1,
+            preferences: { theme: 'light', navigationCollapsed: false },
+          },
+          expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+          csrfToken: 'a'.repeat(64),
+        });
+        const platformAudit = [
+          { action: 'audit:read', scope: { kind: 'platform' } },
+        ];
+        const requesterSession = sessionOf(requester, [
+          ['devices:read', 'all'],
+          ['devices:export', 'all'],
+        ]);
+        const smithManagerSession = sessionOf(smithManager.id, [
+          ['jobs:read', 'scoped'],
+          ['jobs:manage', 'scoped'],
+        ]);
+        const smithReaderSession = sessionOf(smithReader.id, [
+          ['jobs:read', 'scoped'],
+        ]);
+        const smithSession = sessionOf(smithViewer.id, [
+          ['jobs:read', 'scoped'],
+        ]);
+        const leadSession = sessionOf(leadDiaz.id, [['jobs:read', 'scoped']]);
+        const jonesSession = sessionOf(jonesViewer.id, [
+          ['jobs:read', 'scoped'],
+        ]);
+        const rootReaderSession = sessionOf(rootReader.id, [
+          ['jobs:read', 'scoped'],
+        ]);
+        const rootManagerSession = sessionOf(rootManager.id, [
+          ['jobs:read', 'scoped'],
+          ['jobs:manage', 'scoped'],
+        ]);
+        const districtReaderSession = sessionOf(districtReader, [
+          ['jobs:read', 'all'],
+        ]);
+        const districtManagerSession = sessionOf(districtManager, [
+          ['jobs:read', 'all'],
+          ['jobs:manage', 'all'],
+        ]);
+        const platformReaderSession = sessionOf(platformReader, [
+          ['jobs:read', 'all'],
+        ]);
+        const platformAdminSession = sessionOf(platformAdmin, [
+          ['jobs:read', 'all'],
+          ['jobs:manage', 'all'],
+        ]);
+        const superAdminSession = sessionOf(superAdmin, [
+          ['jobs:read', 'all'],
+          ['jobs:manage', 'all'],
+        ]);
+        const auditorSession = sessionOf(auditor, [], platformAudit);
+        const disabledSession = sessionOf(disabledViewer.id, [
+          ['jobs:read', 'scoped'],
+        ]);
+        const staleSession = sessionOf(staleViewer.id, [
+          ['jobs:read', 'scoped'],
+        ]);
+
+        const statements = [];
+        const connection = {
+          query: (text, values) => {
+            statements.push(String(text));
+            return runtime.query(text, values);
+          },
+        };
+        const database = {
+          connection,
+          transaction: async (run) => {
+            await connection.query('BEGIN');
+            try {
+              const answer = await run(connection);
+              await connection.query('COMMIT');
+              return answer;
+            } catch (error) {
+              await connection.query('ROLLBACK');
+              throw error;
+            }
+          },
+        };
+        const storeReads = [];
+        const store = async () => ({
+          async readJson(path) {
+            storeReads.push(String(path));
+            return {
+              data: {
+                devices: [{ 'device-1': {} }],
+                recorded: {
+                  'device-1': {
+                    orgUnitPath: '/Schools/Smith/Students',
+                    serialNumber: 'SN-1',
+                  },
+                },
+              },
+            };
+          },
+          async exists() {
+            return true;
+          },
+          async size() {
+            return 5;
+          },
+          async openRead() {
+            return (async function* stream() {
+              yield Buffer.from('hello');
+            })();
+          },
+        });
+        const jobsApi = new Jobs(database, { location: '/s3b4', store });
+        const panel = new JobDetailReads({
+          database,
+          location: '/s3b4',
+          store,
+        });
+        const scheduleReads = new JobScheduleReads(database, () => new Date());
+        const scheduling = new JobSchedulesService(
+          {
+            deployment: {
+              phase: 3,
+              services: { kestra: true },
+              artifacts: { location: '/s3b4' },
+            },
+          },
+          database,
+          () => new Date(),
+          {
+            deleteScheduleFlow: async () => undefined,
+            putScheduleFlow: async () => undefined,
+            deployJobFlows: async () => undefined,
+            deployDetailExpiryFlow: async () => undefined,
+            scheduleFlowMatches: async () => false,
+          },
+          store,
+        );
+        const cancel = new JobExecutionCancel({ database, jobs: jobsApi });
+        const route = new JobRouteSwitch({
+          jobs: jobsApi,
+          reads: { activity: (s, c) => panel.activity(s, c) },
+          executionCancel: cancel,
+        });
+        const devicesService = new DevicesService({ connection }, {}, {}, {});
+        const failureOf = async (body) => {
+          try {
+            await body();
+            assert.fail('expected an HTTP error');
+          } catch (error) {
+            if (error instanceof assert.AssertionError) throw error;
+            return {
+              status:
+                typeof error?.getStatus === 'function'
+                  ? error.getStatus()
+                  : null,
+              body:
+                typeof error?.getResponse === 'function'
+                  ? error.getResponse()
+                  : null,
+            };
+          }
+        };
+
+        // Fixtures: a visible Smith job, a hidden Jones job, an unseen-path job, a NULL-path
+        // job, an empty-path job, a removed job, and the validation plan target.
+        const smithJob = await createJob(
+          requester,
+          1,
+          'deviceUpdate',
+          ['/Schools/Smith/Students'],
+          { targetCount: 2, action: 'annotated-location' },
+        );
+        const jonesJob = await createJob(
+          districtManager,
+          1,
+          'deviceUpdate',
+          ['/Schools/Jones/Students'],
+          { targetCount: 2, action: 'annotated-location' },
+        );
+        const outsideJob = await createJob(
+          requester,
+          1,
+          'deviceUpdate',
+          ['/Schools/Smith/Students', '/Schools/Jones/Students'],
+          { targetCount: 2, action: 'annotated-location' },
+        );
+        const nullPathsJob = await createJob(
+          requester,
+          1,
+          'deviceUpdate',
+          null,
+          { targetCount: 2, action: 'annotated-location' },
+        );
+        const emptyPathsJob = await createJob(
+          requester,
+          1,
+          'deviceUpdate',
+          ['/Schools/Smith/Students'],
+          { targetCount: 2, action: 'annotated-location' },
+        );
+        await admin(
+          'UPDATE cc.jobs SET target_org_unit_paths=ARRAY[]::text[] WHERE job_id=$1',
+          [emptyPathsJob.jobId],
+        );
+        const removedJob = await createJob(
+          requester,
+          1,
+          'deviceUpdate',
+          ['/Schools/Smith/Students'],
+          { targetCount: 2, action: 'annotated-location' },
+        );
+        await admin(
+          'UPDATE cc.jobs SET deleted_at=clock_timestamp(),deleted_by=$2 WHERE job_id=$1',
+          [removedJob.jobId, platformAdmin],
+        );
+        await insertExecution(smithJob.jobId, {
+          status: 'running',
+          runSubject: requester,
+        });
+        await insertExecution(jonesJob.jobId, {
+          status: 'running',
+          runSubject: districtManager,
+        });
+        const applyJob = await createJob(
+          requester,
+          1,
+          'deviceImportApply',
+          ['/Schools/Smith/Students'],
+          { targetCount: 1 },
+        );
+
+        // The list, its count, the requesters, the activity panel, and the schedule list resolve
+        // the viewer once in a MATERIALIZED CTE for every statement that tests job rows.
+        statements.length = 0;
+        const smithList = await jobsApi.list(
+          smithSession,
+          customerId,
+          {},
+          undefined,
+          50,
+        );
+        const listStatements = statements.filter((text) =>
+          text.includes('FROM cc.jobs j'),
+        );
+        assert.equal(
+          listStatements.length,
+          2,
+          'list count and page statements',
+        );
+        for (const text of listStatements) {
+          assert.equal((text.match(/cc\.job_viewer\(/g) ?? []).length, 1);
+          assert.match(text, /job_viewer AS MATERIALIZED/);
+          assert.match(text, /CROSS JOIN job_viewer/);
+        }
+        assert.equal(
+          smithList.jobs.some((job) => job.displayId === smithJob.displayId),
+          true,
+        );
+        for (const hidden of [
+          jonesJob,
+          outsideJob,
+          nullPathsJob,
+          emptyPathsJob,
+          removedJob,
+        ]) {
+          assert.equal(
+            smithList.jobs.some((job) => job.displayId === hidden.displayId),
+            false,
+            `list hides ${hidden.displayId}`,
+          );
+        }
+        for (const hidden of [
+          jonesJob,
+          outsideJob,
+          nullPathsJob,
+          emptyPathsJob,
+          removedJob,
+        ]) {
+          const filtered = await jobsApi.list(
+            smithSession,
+            customerId,
+            { jobId: hidden.displayId },
+            undefined,
+            50,
+          );
+          assert.equal(filtered.jobs.length, 0);
+          assert.equal(filtered.matching, 0);
+        }
+        const unknownFiltered = await jobsApi.list(
+          smithSession,
+          customerId,
+          { jobId: 'UPD-999999' },
+          undefined,
+          50,
+        );
+        assert.equal(unknownFiltered.jobs.length, 0);
+        assert.equal(
+          unknownFiltered.matching,
+          0,
+          'an unknown job ID filter matches no job',
+        );
+        const smithFiltered = await jobsApi.list(
+          smithSession,
+          customerId,
+          { jobId: smithJob.displayId },
+          undefined,
+          50,
+        );
+        assert.equal(smithFiltered.matching, 1);
+        const twoHalvesSession = sessionOf(twoHalves, [
+          ['jobs:read', 'scoped'],
+        ]);
+        assert.equal(
+          await jobsApi.visible(twoHalvesSession, customerId, outsideJob.jobId),
+          false,
+          'two assignments that cover the paths only together do not pass the API visible read',
+        );
+        assert.equal(
+          await jobsApi.visible(twoHalvesSession, customerId, smithJob.jobId),
+          true,
+          'one Smith assignment covers the Smith job',
+        );
+        assert.equal(
+          await jobsApi.visible(twoHalvesSession, customerId, jonesJob.jobId),
+          true,
+          'one Jones assignment covers the Jones job',
+        );
+        assert.equal(
+          await jobsApi.header(
+            twoHalvesSession,
+            customerId,
+            outsideJob.displayId,
+          ),
+          undefined,
+          'the mixed-path job header is hidden from two half assignments',
+        );
+        const twoHalvesList = await jobsApi.list(
+          twoHalvesSession,
+          customerId,
+          { jobId: outsideJob.jobId },
+          undefined,
+          50,
+        );
+        assert.equal(
+          twoHalvesList.matching,
+          0,
+          'the mixed-path job is hidden from the list for two half assignments',
+        );
+        assert.equal(twoHalvesList.jobs.length, 0);
+        assert.equal(smithFiltered.jobs[0]?.displayId, smithJob.displayId);
+        const leadList = await jobsApi.list(
+          leadSession,
+          customerId,
+          {},
+          undefined,
+          50,
+        );
+        assert.ok(leadList.matching >= 4, 'lead sees both schools');
+        assert.equal(
+          leadList.jobs.some((job) => job.displayId === jonesJob.displayId),
+          true,
+        );
+
+        statements.length = 0;
+        const smithRequesters = await jobsApi.requesters(
+          smithSession,
+          customerId,
+          '',
+          20,
+        );
+        const requesterStatements = statements.filter((text) =>
+          text.includes('FROM cc.jobs j'),
+        );
+        assert.equal(requesterStatements.length, 1);
+        assert.equal(
+          (requesterStatements[0].match(/cc\.job_viewer\(/g) ?? []).length,
+          1,
+        );
+        assert.match(requesterStatements[0], /job_viewer AS MATERIALIZED/);
+        assert.deepEqual(
+          smithRequesters.requesters.map((person) => person.id),
+          [requester],
+        );
+        const leadRequesters = await jobsApi.requesters(
+          leadSession,
+          customerId,
+          '',
+          20,
+        );
+        assert.deepEqual(
+          new Set(leadRequesters.requesters.map((person) => person.id)),
+          new Set([requester, districtManager]),
+        );
+
+        statements.length = 0;
+        const smithActivity = await panel.activity(smithSession, customerId);
+        const activityStatements = statements.filter((text) =>
+          text.includes('FROM cc.jobs j'),
+        );
+        assert.equal(activityStatements.length, 7);
+        for (const text of activityStatements) {
+          assert.equal((text.match(/cc\.job_viewer\(/g) ?? []).length, 1);
+          assert.match(text, /job_viewer AS MATERIALIZED/);
+          assert.match(text, /CROSS JOIN job_viewer/);
+        }
+        assert.equal(smithActivity.running.count, 1);
+        assert.equal(
+          smithActivity.running.jobs[0]?.displayId,
+          smithJob.displayId,
+        );
+        assert.equal(
+          JSON.stringify(smithActivity).includes(jonesJob.displayId),
+          false,
+        );
+        const leadActivity = await panel.activity(leadSession, customerId);
+        assert.equal(leadActivity.running.count, 2);
+        assert.equal(
+          leadActivity.running.jobs.some(
+            (job) => job.displayId === jonesJob.displayId,
+          ),
+          true,
+        );
+        const jonesActivity = await panel.activity(jonesSession, customerId);
+        assert.equal(jonesActivity.running.count, 1);
+        assert.equal(
+          jonesActivity.running.jobs[0]?.displayId,
+          jonesJob.displayId,
+        );
+
+        // Detail, executions, targets, header, planJobs, and operations give visible rows and
+        // the same job-not-found for a hidden, removed, and unknown ID.
+        const smithDetail = await jobsApi.detail(
+          smithSession,
+          customerId,
+          smithJob.displayId,
+        );
+        assert.equal(smithDetail.displayId, smithJob.displayId);
+        assert.equal(smithDetail.canCancel, false);
+        assert.equal(
+          (
+            await jobsApi.detail(
+              requesterSession,
+              customerId,
+              smithJob.displayId,
+            )
+          ).canCancel,
+          true,
+        );
+        assert.equal(
+          (
+            await jobsApi.detail(
+              smithManagerSession,
+              customerId,
+              smithJob.displayId,
+            )
+          ).canCancel,
+          true,
+        );
+        for (const [label, session] of [
+          ['smith reader', smithReaderSession],
+          ['Audit', auditorSession],
+          ['root reader', rootReaderSession],
+          ['district reader', districtReaderSession],
+          ['platform reader', platformReaderSession],
+          ['lead', leadSession],
+        ]) {
+          assert.equal(
+            (await jobsApi.detail(session, customerId, smithJob.displayId))
+              .canCancel,
+            false,
+            `${label} cannot cancel`,
+          );
+        }
+        assert.equal(
+          (
+            await jobsApi.detail(
+              superAdminSession,
+              customerId,
+              smithJob.displayId,
+            )
+          ).canCancel,
+          true,
+        );
+        const hiddenDetail = await failureOf(() =>
+          jobsApi.detail(smithSession, customerId, jonesJob.displayId),
+        );
+        const removedDetail = await failureOf(() =>
+          jobsApi.detail(smithSession, customerId, removedJob.displayId),
+        );
+        const unknownDetail = await failureOf(() =>
+          jobsApi.detail(smithSession, customerId, 'UPD-999999'),
+        );
+        assert.deepEqual(hiddenDetail, unknownDetail);
+        assert.deepEqual(removedDetail, unknownDetail);
+        assert.deepEqual(unknownDetail, {
+          status: 404,
+          body: { reason: 'job-not-found' },
+        });
+        const hiddenOperations = await failureOf(() =>
+          route.operations(
+            smithSession,
+            customerId,
+            jonesJob.displayId,
+            false,
+            undefined,
+            undefined,
+            undefined,
+          ),
+        );
+        const removedOperations = await failureOf(() =>
+          route.operations(
+            smithSession,
+            customerId,
+            removedJob.displayId,
+            false,
+            undefined,
+            undefined,
+            undefined,
+          ),
+        );
+        const unknownOperations = await failureOf(() =>
+          route.operations(
+            smithSession,
+            customerId,
+            'UPD-999999',
+            false,
+            undefined,
+            undefined,
+            undefined,
+          ),
+        );
+        assert.deepEqual(hiddenOperations, unknownOperations);
+        assert.deepEqual(removedOperations, unknownOperations);
+        assert.equal(
+          (
+            await route.operations(
+              smithSession,
+              customerId,
+              smithJob.displayId,
+              false,
+              undefined,
+              undefined,
+              undefined,
+            )
+          ).operations.length,
+          0,
+        );
+        const visibleExecutions = await jobsApi.executions(
+          smithSession,
+          customerId,
+          smithJob.displayId,
+          undefined,
+          50,
+        );
+        assert.equal(visibleExecutions.matching, 1);
+        assert.equal(visibleExecutions.executions[0]?.number, 1);
+        for (const [label, displayId] of [
+          ['hidden', jonesJob.displayId],
+          ['removed', removedJob.displayId],
+        ]) {
+          const badCursor = await failureOf(() =>
+            jobsApi.executions(
+              smithSession,
+              customerId,
+              displayId,
+              'bad!!!',
+              50,
+            ),
+          );
+          const unknownBadCursor = await failureOf(() =>
+            jobsApi.executions(
+              smithSession,
+              customerId,
+              'UPD-999999',
+              'bad!!!',
+              50,
+            ),
+          );
+          assert.deepEqual(badCursor, unknownBadCursor, `${label} bad cursor`);
+          const missing = await failureOf(() =>
+            jobsApi.executions(
+              smithSession,
+              customerId,
+              displayId,
+              undefined,
+              50,
+            ),
+          );
+          const unknownMissing = await failureOf(() =>
+            jobsApi.executions(
+              smithSession,
+              customerId,
+              'UPD-999999',
+              undefined,
+              50,
+            ),
+          );
+          assert.deepEqual(missing, unknownMissing, `${label} executions`);
+        }
+
+        storeReads.length = 0;
+        const visibleTargets = await jobsApi.targets(
+          smithSession,
+          customerId,
+          smithJob.displayId,
+          undefined,
+          50,
+        );
+        assert.equal(visibleTargets.matching, 1);
+        assert.equal(visibleTargets.targets[0]?.deviceId, 'device-1');
+        assert.equal(storeReads.length, 1);
+        for (const [label, displayId] of [
+          ['hidden', jonesJob.displayId],
+          ['removed', removedJob.displayId],
+          ['unknown', 'UPD-999999'],
+        ]) {
+          const answer = await failureOf(() =>
+            jobsApi.targets(smithSession, customerId, displayId, undefined, 50),
+          );
+          assert.deepEqual(answer, {
+            status: 404,
+            body: { reason: 'job-not-found' },
+          });
+          assert.equal(storeReads.length, 1, `${label} opens no file`);
+        }
+
+        const smithHeader = await jobsApi.header(
+          smithSession,
+          customerId,
+          smithJob.displayId,
+        );
+        assert.equal(smithHeader?.can_cancel, false);
+        assert.equal(
+          await jobsApi.header(smithSession, customerId, jonesJob.displayId),
+          undefined,
+        );
+        assert.equal(
+          await jobsApi.header(smithSession, customerId, removedJob.displayId),
+          undefined,
+        );
+        assert.equal(
+          await jobsApi.header(smithSession, customerId, 'UPD-999999'),
+          undefined,
+        );
+        // Attribute rows, reconcile, and cancel hide an unseen, a removed, and an unknown ID
+        // with the same answer as an unknown ID.
+        const visibleAttributeRows = await jobsApi.attributeRows(
+          smithSession,
+          customerId,
+          smithJob.displayId,
+          'all',
+          undefined,
+          50,
+        );
+        assert.deepEqual(visibleAttributeRows, {
+          rows: [],
+          totals: { all: 0, failed: 0 },
+          nextCursor: null,
+        });
+        const hiddenAttributeRows = await failureOf(() =>
+          jobsApi.attributeRows(
+            smithSession,
+            customerId,
+            jonesJob.displayId,
+            'all',
+            undefined,
+            50,
+          ),
+        );
+        const removedAttributeRows = await failureOf(() =>
+          jobsApi.attributeRows(
+            smithSession,
+            customerId,
+            removedJob.displayId,
+            'all',
+            undefined,
+            50,
+          ),
+        );
+        const unknownAttributeRows = await failureOf(() =>
+          jobsApi.attributeRows(
+            smithSession,
+            customerId,
+            'UPD-999999',
+            'all',
+            undefined,
+            50,
+          ),
+        );
+        assert.deepEqual(hiddenAttributeRows, unknownAttributeRows);
+        assert.deepEqual(removedAttributeRows, unknownAttributeRows);
+        assert.deepEqual(unknownAttributeRows, {
+          status: 404,
+          body: { reason: 'job-not-found' },
+        });
+        const visibleReconcile = await failureOf(() =>
+          jobsApi.reconcile(
+            smithSession,
+            customerId,
+            smithJob.displayId,
+            1,
+            randomUUID(),
+            async () => undefined,
+          ),
+        );
+        assert.deepEqual(visibleReconcile, {
+          status: 404,
+          body: { reason: 'operation-not-found' },
+        });
+        for (const [label, displayId] of [
+          ['hidden', jonesJob.displayId],
+          ['removed', removedJob.displayId],
+          ['unknown', 'UPD-999999'],
+        ]) {
+          const reconciled = await failureOf(() =>
+            jobsApi.reconcile(
+              smithSession,
+              customerId,
+              displayId,
+              1,
+              randomUUID(),
+              async () => undefined,
+            ),
+          );
+          assert.deepEqual(
+            reconciled,
+            {
+              status: 404,
+              body: { reason: 'job-not-found' },
+            },
+            `${label} reconcile`,
+          );
+          const cancelled = await failureOf(() =>
+            route.cancel(smithSession, customerId, displayId, randomUUID()),
+          );
+          assert.deepEqual(
+            cancelled,
+            {
+              status: 404,
+              body: { reason: 'job-not-found' },
+            },
+            `${label} cancel route`,
+          );
+        }
+        // No file is opened for an unseen, removed, or unknown job.
+        storeReads.length = 0;
+        for (const displayId of [
+          jonesJob.displayId,
+          removedJob.displayId,
+          'UPD-999999',
+        ]) {
+          await failureOf(() =>
+            jobsApi.detail(smithSession, customerId, displayId),
+          );
+          await failureOf(() =>
+            jobsApi.executions(
+              smithSession,
+              customerId,
+              displayId,
+              undefined,
+              50,
+            ),
+          );
+          await failureOf(() =>
+            jobsApi.targets(smithSession, customerId, displayId, undefined, 50),
+          );
+          await failureOf(() =>
+            route.operations(
+              smithSession,
+              customerId,
+              displayId,
+              false,
+              undefined,
+              undefined,
+              undefined,
+            ),
+          );
+        }
+        assert.equal(
+          storeReads.length,
+          0,
+          'no file is opened for a hidden job',
+        );
+        const smithPlan = await jobsApi.planJobs(
+          applyJob.jobId,
+          customerId,
+          [smithViewer.id, 1],
+          true,
+        );
+        assert.equal(smithPlan.length, 1);
+        assert.equal(smithPlan[0].job_id, applyJob.jobId);
+        assert.deepEqual(
+          await jobsApi.planJobs(
+            applyJob.jobId,
+            customerId,
+            [jonesViewer.id, 1],
+            true,
+          ),
+          [],
+        );
+        assert.deepEqual(
+          await jobsApi.planJobs(
+            applyJob.jobId,
+            customerId,
+            [unknownViewer, 1],
+            true,
+          ),
+          [],
+        );
+
+        // visible() and the device feed predicate read the job row by its ID.
+        assert.equal(
+          await jobsApi.visible(smithSession, customerId, smithJob.jobId),
+          true,
+        );
+        assert.equal(
+          await jobsApi.visible(smithSession, customerId, jonesJob.jobId),
+          false,
+        );
+        assert.equal(
+          await jobsApi.visible(smithSession, customerId, removedJob.jobId),
+          false,
+        );
+        assert.equal(
+          await jobsApi.visible(smithSession, customerId, unknownViewer),
+          false,
+        );
+        assert.equal(
+          await jobsApi.visible(smithSession, customerId, 'not-a-uuid'),
+          false,
+        );
+        for (const [label, session] of [
+          ['disabled', disabledSession],
+          ['stale', staleSession],
+        ]) {
+          assert.equal(
+            await jobsApi.visible(session, customerId, smithJob.jobId),
+            false,
+            `${label} sees no job`,
+          );
+        }
+        for (const [label, session] of [
+          ['requester', requesterSession],
+          ['root reader', rootReaderSession],
+          ['district reader', districtReaderSession],
+          ['platform reader', platformReaderSession],
+          ['Audit', auditorSession],
+          ['Asset Super Admin', superAdminSession],
+        ]) {
+          assert.equal(
+            await jobsApi.visible(session, customerId, smithJob.jobId),
+            true,
+            `${label} sees the job through SQL`,
+          );
+        }
+        for (const [label, session, expected] of [
+          ['requester', requesterSession, false],
+          ['smith reader', smithReaderSession, false],
+          ['smith manager', smithManagerSession, false],
+          ['lead', leadSession, false],
+          ['root reader', rootReaderSession, false],
+          ['district reader', districtReaderSession, true],
+          ['platform reader', platformReaderSession, true],
+          ['platform admin', platformAdminSession, true],
+          ['Asset Super Admin', superAdminSession, true],
+          ['Audit', auditorSession, true],
+        ]) {
+          assert.equal(
+            devicesService.jobVisibility(session, customerId),
+            expected,
+            `${label} seesEveryJob`,
+          );
+        }
+        assert.deepEqual(
+          await devicesService.visibleJob(
+            smithSession,
+            customerId,
+            smithJob.jobId,
+          ),
+          { failure: null },
+        );
+        for (const jobId of [jonesJob.jobId, removedJob.jobId, unknownViewer]) {
+          assert.equal(
+            await devicesService.visibleJob(smithSession, customerId, jobId),
+            null,
+          );
+        }
+
+        // Schedules and their canManage column: own, foreign, and system.
+        const scheduleOf = (displayId) => async (actor) =>
+          value(
+            'SELECT cc.create_job_schedule($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AS result',
+            [
+              actor,
+              1,
+              customerId,
+              displayId,
+              randomUUID(),
+              'daily',
+              null,
+              null,
+              null,
+              null,
+              null,
+              '09:30',
+              'America/New_York',
+              '2026-12-01',
+              null,
+            ],
+          );
+        const smithScheduleJob = await createJob(
+          requester,
+          1,
+          'deviceUpdate',
+          ['/Schools/Smith/Students'],
+          { targetCount: 2, action: 'annotated-location' },
+        );
+        const jonesScheduleJob = await createJob(
+          districtManager,
+          1,
+          'deviceUpdate',
+          ['/Schools/Jones/Students'],
+          { targetCount: 2, action: 'annotated-location' },
+        );
+        const smithScheduleAnswer = (
+          await scheduleOf(smithScheduleJob.displayId)(requester)
+        ).schedule;
+        const jonesScheduleAnswer = (
+          await scheduleOf(jonesScheduleJob.displayId)(districtManager)
+        ).schedule;
+        const foreignJob = await createJob(
+          requester,
+          1,
+          'deviceUpdate',
+          ['/Schools/Smith/Students'],
+          { targetCount: 2, action: 'annotated-location' },
+        );
+        const foreignScheduleAnswer = (
+          await scheduleOf(foreignJob.displayId)(districtManager)
+        ).schedule;
+        const removedScheduleJob = await createJob(
+          requester,
+          1,
+          'deviceUpdate',
+          ['/Schools/Smith/Students'],
+          { targetCount: 2, action: 'annotated-location' },
+        );
+        const removedScheduleAnswer = (
+          await scheduleOf(removedScheduleJob.displayId)(requester)
+        ).schedule;
+        await admin(
+          'UPDATE cc.jobs SET deleted_at=clock_timestamp(),deleted_by=$2 WHERE job_id=$1',
+          [removedScheduleJob.jobId, platformAdmin],
+        );
+        // A system schedule on a NULL-path job, created by the platform administrator.
+        causalSequence += 1;
+        const systemJobId = randomUUID();
+        const systemDisplayId = `REF-${causalSequence}`;
+        const systemScheduleId = randomUUID();
+        await admin(
+          `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,entity_type,status,
+             requested_by,generation,correlation_id,type,workflow,config_path)
+           VALUES($1,$2,$3,'inventory-refresh','all-devices','device','accepted',$4,$5,$6,
+             'deviceFullSync','job_execution',$7)`,
+          [
+            systemJobId,
+            systemDisplayId,
+            customerId,
+            platformAdmin,
+            generation,
+            randomUUID(),
+            `${systemJobId}/jobConfig.json`,
+          ],
+        );
+        await admin(
+          `INSERT INTO cc.job_schedules(schedule_id,job_id,frequency,run_time,timezone,
+             start_date,enabled,kestra_flow_id,created_by,system)
+           VALUES($1,$2,'daily','02:00','America/New_York',(clock_timestamp() AT TIME ZONE 'America/New_York')::date,
+             true,$3,$4,true)`,
+          [
+            systemScheduleId,
+            systemJobId,
+            `s3b4-system-${randomUUID().slice(0, 8)}`,
+            platformAdmin,
+          ],
+        );
+        jobs.push(systemJobId);
+        const smithSchedule = await scheduleReads.readByJob(
+          smithSession,
+          customerId,
+          smithScheduleJob.displayId,
+        );
+        assert.equal(smithSchedule?.scheduleId, smithScheduleAnswer.scheduleId);
+        assert.equal(smithSchedule?.canManage, false);
+        const requesterForeign = await scheduleReads.readByJob(
+          requesterSession,
+          customerId,
+          foreignJob.displayId,
+        );
+        assert.ok(requesterForeign, 'requester reads the schedule of its job');
+        assert.equal(requesterForeign.canManage, false);
+        const managerForeign = await scheduleReads.readByJob(
+          smithManagerSession,
+          customerId,
+          foreignJob.displayId,
+        );
+        assert.equal(managerForeign?.canManage, true);
+        assert.equal(
+          (
+            await scheduleReads.readByJob(
+              auditorSession,
+              customerId,
+              foreignJob.displayId,
+            )
+          ).canManage,
+          false,
+        );
+        assert.equal(
+          (
+            await scheduleReads.readByJob(
+              superAdminSession,
+              customerId,
+              foreignJob.displayId,
+            )
+          ).canManage,
+          true,
+        );
+        const systemForManager = await scheduleReads.readByJob(
+          districtManagerSession,
+          customerId,
+          systemDisplayId,
+        );
+        assert.equal(systemForManager?.canManage, true);
+        const systemForReader = await scheduleReads.readByJob(
+          districtReaderSession,
+          customerId,
+          systemDisplayId,
+        );
+        assert.ok(
+          systemForReader,
+          'whole-domain reader sees the system schedule',
+        );
+        assert.equal(systemForReader.canManage, false);
+
+        statements.length = 0;
+        const smithSchedules = await scheduleReads.list(
+          smithSession,
+          customerId,
+          {},
+        );
+        const scheduleListStatements = statements.filter((text) =>
+          text.includes('FROM cc.job_schedules s'),
+        );
+        assert.equal(scheduleListStatements.length, 1);
+        assert.equal(
+          (scheduleListStatements[0].match(/cc\.job_viewer\(/g) ?? []).length,
+          1,
+        );
+        assert.match(scheduleListStatements[0], /job_viewer AS MATERIALIZED/);
+        assert.equal(
+          smithSchedules.schedules.some(
+            (schedule) =>
+              schedule.scheduleId === jonesScheduleAnswer.scheduleId,
+          ),
+          false,
+        );
+        assert.equal(
+          smithSchedules.schedules.some(
+            (schedule) =>
+              schedule.scheduleId === smithScheduleAnswer.scheduleId &&
+              schedule.canManage === false,
+          ),
+          true,
+        );
+
+        // Schedule reads hide a job, a removed job, and an unknown ID with the same answers.
+        const hiddenScheduleJob = await failureOf(() =>
+          scheduleReads.readByJob(
+            smithSession,
+            customerId,
+            jonesScheduleJob.displayId,
+          ),
+        );
+        const removedScheduleRead = await failureOf(() =>
+          scheduleReads.readByJob(
+            smithSession,
+            customerId,
+            removedScheduleJob.displayId,
+          ),
+        );
+        const unknownScheduleRead = await failureOf(() =>
+          scheduleReads.readByJob(smithSession, customerId, 'UPD-999999'),
+        );
+        assert.deepEqual(hiddenScheduleJob, unknownScheduleRead);
+        assert.deepEqual(removedScheduleRead, unknownScheduleRead);
+        assert.deepEqual(unknownScheduleRead, {
+          status: 404,
+          body: { error: 'job-not-found' },
+        });
+        const hiddenScheduleByService = await failureOf(() =>
+          scheduling.read(smithSession, customerId, jonesScheduleJob.displayId),
+        );
+        assert.deepEqual(hiddenScheduleByService, unknownScheduleRead);
+        const hiddenSchedule = await failureOf(() =>
+          scheduleReads.readById(
+            smithSession,
+            customerId,
+            jonesScheduleAnswer.scheduleId,
+          ),
+        );
+        const removedSchedule = await failureOf(() =>
+          scheduleReads.readById(
+            smithSession,
+            customerId,
+            removedScheduleAnswer.scheduleId,
+          ),
+        );
+        const unknownSchedule = await failureOf(() =>
+          scheduleReads.readById(smithSession, customerId, randomUUID()),
+        );
+        assert.deepEqual(hiddenSchedule, unknownSchedule);
+        assert.deepEqual(removedSchedule, unknownSchedule);
+        assert.deepEqual(unknownSchedule, {
+          status: 404,
+          body: { error: 'schedule-not-found' },
+        });
+        const scheduleDisplay = async (scheduleId) =>
+          `SCH-${String(
+            (
+              await adminRow(
+                'SELECT display_number FROM cc.job_schedules WHERE schedule_id=$1',
+                [scheduleId],
+              )
+            ).display_number,
+          ).padStart(3, '0')}`;
+        const jonesScheduleDisplay = await scheduleDisplay(
+          jonesScheduleAnswer.scheduleId,
+        );
+        const removedScheduleDisplay = await scheduleDisplay(
+          removedScheduleAnswer.scheduleId,
+        );
+        const hiddenByDisplay = await failureOf(() =>
+          scheduleReads.readByScheduleId(
+            smithSession,
+            customerId,
+            jonesScheduleDisplay,
+          ),
+        );
+        const removedByDisplay = await failureOf(() =>
+          scheduleReads.readByScheduleId(
+            smithSession,
+            customerId,
+            removedScheduleDisplay,
+          ),
+        );
+        const unknownByDisplay = await failureOf(() =>
+          scheduleReads.readByScheduleId(
+            smithSession,
+            customerId,
+            'SCH-999999',
+          ),
+        );
+        assert.deepEqual(hiddenByDisplay, unknownByDisplay);
+        assert.deepEqual(removedByDisplay, unknownByDisplay);
+        assert.equal(
+          (
+            await scheduleReads.readById(
+              smithSession,
+              customerId,
+              smithScheduleAnswer.scheduleId,
+            )
+          ).canManage,
+          false,
+        );
+
+        // canCancel equals the cancel route for every person and every job type.
+        const jobTypes = (
+          await admin('SELECT type FROM cc.job_type_kinds ORDER BY type')
+        ).map((row) => row.type);
+        const people = [
+          ['requester', requesterSession],
+          ['smith manager', smithManagerSession],
+          ['smith reader', smithReaderSession],
+          ['smith viewer', smithSession],
+          ['lead', leadSession],
+          ['root reader', rootReaderSession],
+          ['root manager', rootManagerSession],
+          ['district reader', districtReaderSession],
+          ['district manager', districtManagerSession],
+          ['platform reader', platformReaderSession],
+          ['platform admin', platformAdminSession],
+          ['Asset Super Admin', superAdminSession],
+          ['Audit', auditorSession],
+        ];
+        const insertReportWithPaths = async (type) => {
+          causalSequence += 1;
+          const jobId = randomUUID();
+          const displayId = `RPT-${causalSequence}`;
+          await admin(
+            `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,entity_type,
+               status,requested_by,generation,target_count,target_org_unit_paths,correlation_id,
+               type,workflow,config_path)
+             VALUES($1,$2,$3,'change-report','all-devices',
+               (SELECT entity_type FROM cc.job_type_kinds WHERE type=$4),'accepted',$5,$6,NULL,
+               ARRAY['/Schools/Smith/Students'],$7,$4,'job_execution',$8)`,
+            [
+              jobId,
+              displayId,
+              customerId,
+              type,
+              requester,
+              generation,
+              randomUUID(),
+              `${jobId}/jobConfig.json`,
+            ],
+          );
+          jobs.push(jobId);
+          return { jobId, displayId };
+        };
+        for (const type of jobTypes) {
+          const reportType = [
+            'deviceChangeReport',
+            'userChangeReport',
+          ].includes(type);
+          const job = reportType
+            ? await insertReportWithPaths(type)
+            : await createJob(requester, 1, type, ['/Schools/Smith/Students'], {
+                targetCount: [
+                  'deviceExport',
+                  'deviceCommand',
+                  'deviceStatus',
+                  'deviceUpdate',
+                ].includes(type)
+                  ? 1
+                  : null,
+                action:
+                  type === 'deviceImportValidate'
+                    ? 'sync-changes'
+                    : type === 'deviceCommand'
+                      ? 'reboot'
+                      : ['deviceUpdate', 'deviceStatus'].includes(type)
+                        ? 'annotated-location'
+                        : null,
+              });
+          await insertExecution(job.jobId, {
+            status: 'queued',
+            runSubject: requester,
+          });
+          for (const [label, session, fixed] of people.map((entry) => [
+            ...entry,
+            [
+              requester,
+              smithManager.id,
+              rootManager.id,
+              districtManager,
+              platformAdmin,
+              superAdmin,
+            ].includes(entry[1].identity.id)
+              ? true
+              : entry[1].identity.id === auditor ||
+                  entry[1].identity.id === smithReader.id
+                ? false
+                : undefined,
+          ])) {
+            const header = await jobsApi.header(
+              session,
+              customerId,
+              job.displayId,
+            );
+            assert.ok(header, `${label} sees ${type}`);
+            const expected = await value(
+              "SELECT cc.job_in_view(cc.job_viewer($1::uuid,1,ARRAY['jobs:manage']),$2::uuid,$3::text[]) AS result",
+              [session.identity.id, requester, ['/Schools/Smith/Students']],
+            );
+            assert.equal(
+              header.can_cancel,
+              expected,
+              `${label} canCancel for ${type}`,
+            );
+            if (fixed !== undefined)
+              assert.equal(
+                header.can_cancel,
+                fixed,
+                `${label} fixed canCancel for ${type}`,
+              );
+            let answer;
+            try {
+              answer = await route.cancel(
+                session,
+                customerId,
+                job.displayId,
+                randomUUID(),
+              );
+              answer = { ok: true, answer };
+            } catch (error) {
+              answer = {
+                ok: false,
+                status: error?.getStatus?.(),
+                body: error?.getResponse?.(),
+              };
+            }
+            if (expected) {
+              assert.equal(
+                answer.ok,
+                true,
+                `${label} cancel route permits ${type}: ${JSON.stringify(answer)}`,
+              );
+              assert.equal(answer.answer.displayId, job.displayId);
+            } else {
+              assert.deepEqual(
+                { ok: answer.ok, status: answer.status, body: answer.body },
+                {
+                  ok: false,
+                  status: 403,
+                  body: { reason: 'cancel-not-permitted' },
+                },
+                `${label} cancel route refuses ${type}: ${JSON.stringify(answer)}`,
+              );
+            }
+          }
+        }
+        // A finished job keeps canCancel true for the requester, and the state refusal is not
+        // the permission refusal.
+        const finishedJob = await createJob(
+          requester,
+          1,
+          'deviceUpdate',
+          ['/Schools/Smith/Students'],
+          { targetCount: 1, action: 'annotated-location' },
+        );
+        await insertExecution(finishedJob.jobId, {
+          status: 'completed',
+          finished: true,
+          runSubject: requester,
+        });
+        assert.equal(
+          (
+            await jobsApi.header(
+              requesterSession,
+              customerId,
+              finishedJob.displayId,
+            )
+          ).can_cancel,
+          true,
+        );
+        assert.equal(
+          (
+            await jobsApi.detail(
+              requesterSession,
+              customerId,
+              finishedJob.displayId,
+            )
+          ).canCancel,
+          true,
+        );
+        const finishedRefusal = await failureOf(() =>
+          route.cancel(
+            requesterSession,
+            customerId,
+            finishedJob.displayId,
+            randomUUID(),
+          ),
+        );
+        assert.equal(finishedRefusal.status, 409);
+        assert.equal(finishedRefusal.body?.reason, 'job-finished');
+
+        // canManage equals the pause route for own, foreign, and system schedules. The pause
+        // route succeeds after S3-B3 for a visible scoped manager.
+        const pauseRoute = async (session, displayId) => {
+          try {
+            return {
+              ok: true,
+              answer: await scheduling.setEnabled(
+                session,
+                customerId,
+                displayId,
+                false,
+                randomUUID(),
+              ),
+            };
+          } catch (error) {
+            return {
+              ok: false,
+              status: error?.getStatus?.(),
+              body: error?.getResponse?.(),
+            };
+          }
+        };
+        for (const [label, scheduleRead, displayId, session] of [
+          ['own', requesterForeign, foreignJob.displayId, requesterSession],
+          [
+            'foreign',
+            managerForeign,
+            foreignJob.displayId,
+            smithManagerSession,
+          ],
+          ['system', systemForReader, systemDisplayId, districtReaderSession],
+          [
+            'system manager',
+            systemForManager,
+            systemDisplayId,
+            districtManagerSession,
+          ],
+          [
+            'system super',
+            await scheduleReads.readByJob(
+              superAdminSession,
+              customerId,
+              systemDisplayId,
+            ),
+            systemDisplayId,
+            superAdminSession,
+          ],
+          [
+            'system audit',
+            await scheduleReads.readByJob(
+              auditorSession,
+              customerId,
+              systemDisplayId,
+            ),
+            systemDisplayId,
+            auditorSession,
+          ],
+        ]) {
+          assert.ok(scheduleRead, `${label} schedule visible`);
+          const routeAnswer = await pauseRoute(session, displayId);
+          assert.equal(
+            routeAnswer.ok,
+            scheduleRead.canManage,
+            `${label} canManage equals pause route`,
+          );
+          if (scheduleRead.canManage)
+            assert.equal(routeAnswer.answer.canManage, true);
+          else
+            assert.deepEqual(
+              { status: routeAnswer.status, body: routeAnswer.body },
+              { status: 403, body: { error: 'forbidden' } },
+            );
+        }
+        // The requester of a job does not manage a schedule another person created.
+        assert.equal(requesterForeign.canManage, false);
+        assert.equal(
+          (await pauseRoute(requesterSession, foreignJob.displayId)).ok,
+          false,
+        );
+        // A scoped manager writes the schedule after S3-B3 and now reads it back.
+        assert.equal(managerForeign.canManage, true);
+        const managerPause = await pauseRoute(
+          smithManagerSession,
+          foreignJob.displayId,
+        );
+        assert.equal(managerPause.ok, true);
+        assert.equal(managerPause.answer.canManage, true);
+        assert.equal(
+          (
+            await scheduleReads.readById(
+              smithManagerSession,
+              customerId,
+              foreignScheduleAnswer.scheduleId,
+            )
+          ).canManage,
+          true,
+        );
+
+        // Paging: hidden jobs between visible jobs keep each page full, in server order, with
+        // no repeat and no gap, and the status, person, and date filters keep the view.
+        const pagerRequester = await principal('pager.requester', {
+          district: [
+            'devices:read',
+            'devices:write',
+            'devices:bulk-actions',
+            'devices:export',
+          ],
+        });
+        await publishUnits([
+          ...baseUnits,
+          {
+            orgUnitId: '03ph8a2z1pager',
+            name: 'Pager',
+            orgUnitPath: '/Schools/PagerOnly',
+            parentOrgUnitId: '03ph8a2z1schools',
+          },
+        ]);
+        const pagerCollection = await addCollection('S3B4 Pager', [
+          ['03ph8a2z1pager', true],
+        ]);
+        const pagerViewer = await assignee(
+          'pager.viewer',
+          jobsReadRole,
+          pagerCollection,
+        );
+        const pagerSession = sessionOf(pagerViewer.id, [
+          ['jobs:read', 'scoped'],
+        ]);
+        const pagerJobs = [];
+        const pagerHidden = [];
+        const now = Date.now();
+        for (let index = 0; index < 6; index += 1) {
+          const visibleJob = await createJob(
+            pagerRequester,
+            1,
+            'deviceUpdate',
+            ['/Schools/PagerOnly'],
+            { targetCount: 1, action: 'annotated-location' },
+          );
+          pagerJobs.push(visibleJob);
+          if (index < 5) {
+            const hiddenJob = await createJob(
+              pagerRequester,
+              1,
+              'deviceUpdate',
+              ['/Schools/Jones/Students'],
+              { targetCount: 1, action: 'annotated-location' },
+            );
+            pagerHidden.push(hiddenJob);
+          }
+        }
+        await insertExecution(pagerJobs[0].jobId, {
+          status: 'running',
+          runSubject: pagerRequester,
+        });
+        const pageAll = async (filters, expectedMatching) => {
+          const collected = [];
+          let cursor;
+          let pages = 0;
+          for (;;) {
+            const page = await jobsApi.list(
+              pagerSession,
+              customerId,
+              filters,
+              cursor,
+              2,
+            );
+            pages += 1;
+            assert.equal(
+              page.matching,
+              expectedMatching,
+              `matching stays ${expectedMatching} on page ${pages}`,
+            );
+            if (page.nextCursor)
+              assert.equal(page.jobs.length, 2, 'each non-final page is full');
+            collected.push(...page.jobs.map((job) => job.displayId));
+            cursor = page.nextCursor ?? undefined;
+            if (!cursor) break;
+            assert.ok(pages < 10, 'the cursor terminates');
+          }
+          assert.equal(
+            new Set(collected).size,
+            collected.length,
+            'no job repeats',
+          );
+          assert.equal(
+            collected.length,
+            expectedMatching,
+            'the pages hold the matching total',
+          );
+          for (const hidden of pagerHidden) {
+            assert.equal(
+              collected.includes(hidden.displayId),
+              false,
+              'a hidden job stays out of every page',
+            );
+          }
+          return collected;
+        };
+        const allPages = await pageAll({}, 6);
+        assert.deepEqual(
+          allPages,
+          [...pagerJobs].reverse().map((job) => job.displayId),
+          'the pages follow the newest-first server order without a gap',
+        );
+        assert.deepEqual(
+          await pageAll({ status: ['accepted'] }, 5),
+          [
+            ...allPages.filter(
+              (displayId) => displayId !== pagerJobs[0].displayId,
+            ),
+          ],
+          'the status filter pages the same visible set',
+        );
+        assert.deepEqual(await pageAll({ status: ['running'] }, 1), [
+          pagerJobs[0].displayId,
+        ]);
+        await pageAll({ requestedBy: [pagerRequester] }, 6);
+        await pageAll(
+          {
+            createdFrom: new Date(now - 3_600_000).toISOString(),
+            createdTo: new Date(now + 3_600_000).toISOString(),
+          },
+          6,
+        );
       },
     );
   } finally {

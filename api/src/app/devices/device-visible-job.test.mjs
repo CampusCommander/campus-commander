@@ -1,8 +1,8 @@
 /**
  * The visible job read of the Devices service (S1 design 3.1 and 3.4; OU design 10.4).
  *
- * The statement asks `cc.job_visible` for the job's requester, so a hidden job and a missing
- * header row both answer no row. The feed then sends no frame for that job.
+ * The statement asks `cc.job_visible` with the job's requester and recorded paths, so a hidden
+ * job and a missing header row both answer no row. The feed then sends no frame for that job.
  */
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -74,7 +74,7 @@ function serviceWith(answer) {
   return { calls, service };
 }
 
-test('S1 the read asks the predicate with the four values and answers the row (S1 design 3.4)', async () => {
+test('S1 the read asks the predicate with the four values and the recorded paths (S1 design 3.4)', async () => {
   const { calls, service } = serviceWith(() => ({
     rows: [{ failure: 'quota' }],
   }));
@@ -84,7 +84,10 @@ test('S1 the read asks the predicate with the four values and answers the row (S
   const [text, values] = calls[0];
   assert.deepEqual(values, [ACTOR, VERSION, CUSTOMER, JOB]);
   // The predicate stays in the text, and no value enters it.
-  assert.match(text, /cc\.job_visible\(\$1,\$2,\$3,j\.requested_by\)/);
+  assert.match(
+    text,
+    /cc\.job_visible\(\$1,\$2,\$3,j\.requested_by,j\.target_org_unit_paths\)/,
+  );
   for (const value of [ACTOR, String(VERSION), CUSTOMER, JOB])
     assert.equal(text.includes(value), false, 'No value enters the SQL text.');
   // A row answers its failure.
@@ -110,7 +113,10 @@ test('R7: a new-model job answers the failure of its latest execution', async ()
     text,
     /cc\.job_execution_failure\(j\.customer_id,j\.job_id\) AS failure/,
   );
-  assert.match(text, /cc\.job_visible\(\$1,\$2,\$3,j\.requested_by\)/);
+  assert.match(
+    text,
+    /cc\.job_visible\(\$1,\$2,\$3,j\.requested_by,j\.target_org_unit_paths\)/,
+  );
   assert.deepEqual(values, [ACTOR, VERSION, CUSTOMER, JOB]);
 });
 

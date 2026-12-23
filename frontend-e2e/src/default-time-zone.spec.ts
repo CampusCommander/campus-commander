@@ -103,6 +103,7 @@ const syncDeviceSchedule = (): JobSchedule => ({
     entityType: 'device',
     targetCount: null,
   },
+  canManage: false,
   lastRun: {
     number: 17,
     status: 'completed',
@@ -124,6 +125,7 @@ const syncUserSchedule = (): JobSchedule => ({
     entityType: 'user',
     targetCount: null,
   },
+  canManage: false,
   lastRun: {
     number: 12,
     status: 'completed',

@@ -613,6 +613,9 @@ export const jobDetailSchema = jobSummarySchema
     /** The frozen reason of a Deprovision job. It stays null for another job. */
     deprovisionReason: deprovisionReasonSchema.nullable(),
     targetOrgUnitPaths: z.array(orgUnitPath).max(10000).nullable(),
+    /** True when the person requested the job or manages it by scope or whole domain (S3 design
+     * 3.10 item 3). The job state does not matter; the client keeps its state rules in `cancelState`. */
+    canCancel: z.boolean(),
     /** The file of an export job (design sections 1 and 5). It stays null for another job. A Sheet
      * file carries a null size and expiry, because it never expires (Drive slice design section 1). */
     exportFile: z

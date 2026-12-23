@@ -862,6 +862,7 @@ const scheduleAnswer = {
   pausedBy: null,
   pausedAt: null,
   lastRun: null,
+  canManage: false,
 };
 
 test('the confirmation body takes an optional schedule and the receipt carries its answer', () => {

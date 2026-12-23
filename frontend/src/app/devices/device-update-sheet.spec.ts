@@ -312,6 +312,7 @@ const job: JobDetail = {
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: ['/School A'],
+  canCancel: false,
   correlationId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
   latestActivity: {
     at: '2026-10-19T12:01:00.000Z',
@@ -3986,6 +3987,7 @@ const refreshJob = (
   previewDisplayId: null,
   changes: null,
   targetOrgUnitPaths: null,
+  canCancel: false,
   ...overrides,
 });
 
@@ -4618,6 +4620,7 @@ function updateScheduleAnswer(
     changedBy: null,
     pausedBy: null,
     pausedAt: null,
+    canManage: false,
     lastRun: null,
   };
 }

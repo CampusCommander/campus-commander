@@ -40,6 +40,7 @@ const schedule = (): JobSchedule => ({
     entityType: 'device',
     targetCount: 42,
   },
+  canManage: false,
   lastRun: {
     number: 2,
     status: 'completed',

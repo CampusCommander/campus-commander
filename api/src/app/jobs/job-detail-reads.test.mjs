@@ -212,11 +212,11 @@ test('a running pipeline job without a claim waits, and every waiting job shares
           : [headerRow(text, old), headerRow(text, unclaimed)],
     ],
     [
-      'min(COALESCE(x.execution_finished_at, j.finished_at))',
+      'min(COALESCE(j.execution_finished_at, j.finished_at))',
       [{ count: 1, next_expiry_at: new Date('2026-12-02T12:00:00.000Z') }],
     ],
     [
-      'ORDER BY COALESCE(x.execution_finished_at, j.finished_at) DESC',
+      'ORDER BY COALESCE(j.execution_finished_at, j.finished_at) DESC',
       (values, text) => [
         headerRow(text, {
           ...old,
@@ -257,7 +257,7 @@ test('a running pipeline job without a claim waits, and every waiting job shares
   for (const text of lists) {
     assert.match(
       text,
-      /LEFT JOIN cc\.application_principals xcb ON xcb\.id=x\.execution_cancel_requested_by\s+WHERE/,
+      /LEFT JOIN cc\.application_principals xcb ON xcb\.id=j\.execution_cancel_requested_by\s+CROSS JOIN job_viewer\s+WHERE/,
     );
     assert.ok(!text.includes('catp'));
     assert.ok(!text.includes('plan_action'));
@@ -360,11 +360,11 @@ test('the activity panel attaches the export purpose in every bucket', async (t)
           : [headerRow(text, waiting)],
     ],
     [
-      'min(COALESCE(x.execution_finished_at, j.finished_at))',
+      'min(COALESCE(j.execution_finished_at, j.finished_at))',
       [{ count: 1, next_expiry_at: new Date('2026-12-02T12:04:00.000Z') }],
     ],
     [
-      'ORDER BY COALESCE(x.execution_finished_at, j.finished_at) DESC',
+      'ORDER BY COALESCE(j.execution_finished_at, j.finished_at) DESC',
       (values, text) => [headerRow(text, recent)],
     ],
     ['SELECT EXISTS(SELECT 1 FROM cc.jobs j', [{ attention: false }]],
@@ -480,11 +480,11 @@ test('the activity panel counts and times a new-model row from its latest execut
         text.includes('count(*)::int AS count') ? [{ count: 0 }] : [],
     ],
     [
-      'min(COALESCE(x.execution_finished_at, j.finished_at))',
+      'min(COALESCE(j.execution_finished_at, j.finished_at))',
       [{ count: 1, next_expiry_at: new Date('2026-12-02T12:03:00.000Z') }],
     ],
     [
-      'ORDER BY COALESCE(x.execution_finished_at, j.finished_at) DESC',
+      'ORDER BY COALESCE(j.execution_finished_at, j.finished_at) DESC',
       [finished],
     ],
     ['SELECT EXISTS(SELECT 1 FROM cc.jobs j', [{ attention: false }]],
@@ -630,10 +630,10 @@ test('a new-model row without an execution shows accepted and counts nothing', a
         text.includes('count(*)::int AS count') ? [{ count: 1 }] : [created],
     ],
     [
-      'min(COALESCE(x.execution_finished_at, j.finished_at))',
+      'min(COALESCE(j.execution_finished_at, j.finished_at))',
       [{ count: 0, next_expiry_at: null }],
     ],
-    ['ORDER BY COALESCE(x.execution_finished_at, j.finished_at) DESC', []],
+    ['ORDER BY COALESCE(j.execution_finished_at, j.finished_at) DESC', []],
     ['SELECT EXISTS(SELECT 1 FROM cc.jobs j', [{ attention: false }]],
   ]);
   const reads = new JobDetailReads({ database: db });
@@ -729,11 +729,11 @@ test('the activity panel hydrates a new-model validation row from its job files'
         text.includes('count(*)::int AS count') ? [{ count: 0 }] : [],
     ],
     [
-      'min(COALESCE(x.execution_finished_at, j.finished_at))',
+      'min(COALESCE(j.execution_finished_at, j.finished_at))',
       [{ count: 1, next_expiry_at: new Date('2026-12-02T12:03:00.000Z') }],
     ],
     [
-      'ORDER BY COALESCE(x.execution_finished_at, j.finished_at) DESC',
+      'ORDER BY COALESCE(j.execution_finished_at, j.finished_at) DESC',
       (values, text) => [headerRow(text, recent)],
     ],
     ['SELECT EXISTS(SELECT 1 FROM cc.jobs j', [{ attention: false }]],
@@ -773,10 +773,10 @@ test('the activity panel applies the scheduled-without-execution rule to every q
         text.includes('count(*)::int AS count') ? [{ count: 0 }] : [],
     ],
     [
-      'min(COALESCE(x.execution_finished_at, j.finished_at))',
+      'min(COALESCE(j.execution_finished_at, j.finished_at))',
       [{ count: 0, next_expiry_at: null }],
     ],
-    ['ORDER BY COALESCE(x.execution_finished_at, j.finished_at) DESC', []],
+    ['ORDER BY COALESCE(j.execution_finished_at, j.finished_at) DESC', []],
     ['SELECT EXISTS(SELECT 1 FROM cc.jobs j', [{ attention: false }]],
   ]);
   const readsService = new JobDetailReads({
@@ -793,14 +793,25 @@ test('the activity panel applies the scheduled-without-execution rule to every q
   assert.equal(activity.recent.count, 0);
   assert.equal(reads, 0, 'the activity panel reads no file');
   const visibility = db.calls.filter(([text]) =>
-    text.includes('cc.job_visible($1,$2,$3,j.requested_by)'),
+    text.includes(
+      'cc.job_in_view(job_viewer.state,j.requested_by,j.target_org_unit_paths)',
+    ),
   );
-  assert.ok(visibility.length >= 7);
-  for (const [text] of visibility)
+  assert.equal(visibility.length, 7);
+  for (const [text] of visibility) {
+    assert.ok(
+      text.includes(
+        "job_viewer AS MATERIALIZED (SELECT cc.job_viewer($1,$2,ARRAY['jobs:read','jobs:manage']) AS state)",
+      ),
+      text,
+    );
+    assert.ok(text.includes('CROSS JOIN job_viewer'), text);
+    assert.ok(!text.includes('cc.job_visible('), text);
     assert.ok(
       text.includes(
         'NOT EXISTS(SELECT 1 FROM cc.job_schedules s0 WHERE s0.job_id=j.job_id AND s0.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM cc.job_executions e0 WHERE e0.job_id=j.job_id))',
       ),
       text,
     );
+  }
 });

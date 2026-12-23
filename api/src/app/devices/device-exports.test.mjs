@@ -1299,6 +1299,7 @@ const scheduleAnswerForTest = (displayId) => ({
   pausedBy: null,
   pausedAt: null,
   lastRun: null,
+  canManage: false,
 });
 
 /** One direct service harness for a scheduled export without the HTTP fixture. */

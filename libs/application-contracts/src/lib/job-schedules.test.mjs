@@ -48,6 +48,7 @@ const schedule = {
   pausedBy: null,
   pausedAt: null,
   lastRun: null,
+  canManage: false,
 };
 
 test('the schedule body takes one rule and refuses an unknown field', () => {
@@ -170,6 +171,7 @@ test('the row schema keeps the 11a fields and the extended answer alone takes th
     pausedBy: _pausedBy,
     pausedAt: _pausedAt,
     lastRun: _lastRun,
+    canManage: _canManage,
     ...row
   } = schedule;
   assert.equal(jobScheduleRowSchema.safeParse(row).success, true);

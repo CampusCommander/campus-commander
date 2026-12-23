@@ -1,29 +1,26 @@
 // Measure the Jobs reads of docs/research/ou-scoped-access-s2-s3-technical-design.md
-// section 3.16 as the application role on the seeded audit volume.
+// section 3.16 as the application role on the seeded audit volume, through the production
+// API classes (S3-B4).
 //
 // Connection: AUDIT_PERF_APP_URL (for example postgresql://cc-app@127.0.0.1:5432/cc-app)
-// with PGPASSWORD in the environment. Optional: --out <path> writes the JSON result.
+// with PGPASSWORD in the environment. The seed of deployment/postgres/perf/audit/seed.sql must
+// be loaded into a fresh database first. Optional: --out <path> writes the JSON result.
 //
-// Each read runs 3 warm-up calls, then 20 measured calls. p50 is the median of the 20
-// samples, p95 is the nearest-rank 19th sample, and max is the largest sample. A read
-// passes when p95 is under 1,000 ms.
+// Run with the contracts test register so the API imports resolve, from the repository root:
+//   node --import ./libs/application-contracts/test-register.mjs \
+//     --import ./deployment/postgres/api-types.mjs \
+//     deployment/postgres/perf/audit/measure-jobs.mjs --out job-results.json
 //
-// The SQL is copied from the base commits:
-//   Jobs count and Jobs list page 1 and page 20   api/src/app/jobs/jobs.ts:1458-1528,
-//                                                  1537-1544, 1546-1561, and EXECUTION_JOIN_SQL
-//                                                  at jobs.ts:560-570
-//   Job header                                    api/src/app/jobs/jobs.ts:1805-1815
-//   Job item page                                 api/src/app/jobs/job-execution-item-reads.ts:112-128
-//   OU picker                                     api/src/app/jobs/directory-sync.ts:198-211
-//
-// Every read runs under two rules:
-//   today        cc.job_visible(p_actor,p_version,p_customer,p_requested_by) as at the base
-//   candidate    the S3 rule of design section 3.8 with the real functions: cc.job_viewer once
-//                for each list or count statement, then cc.job_in_view for each row, and the
-//                five-argument cc.job_visible for the job read and the item page.
+// Each read runs 3 warm-up calls, then 20 measured calls. p50 is the median of the 20 samples,
+// p95 is the nearest-rank 19th sample, and max is the largest sample. Each read passes when p95
+// is under 1,000 ms. The script holds no copied SQL: every read calls the production classes.
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import pg from 'pg';
+import { Jobs } from '../../../../api/src/app/jobs/jobs.ts';
+import { JobDetailReads } from '../../../../api/src/app/jobs/job-detail-reads.ts';
+import { JobExecutionItemReads } from '../../../../api/src/app/jobs/job-execution-item-reads.ts';
+import { JobScheduleReads } from '../../../../api/src/app/jobs/job-schedule-reads.ts';
 
 const connectionString = process.env.AUDIT_PERF_APP_URL;
 assert.ok(
@@ -38,63 +35,11 @@ const SAMPLES = 20;
 const P95_TARGET_MS = 1000;
 const PAGE_SIZE = 50;
 const CUSTOMER_ID = 'C0auditperf01';
-const SCOPED_PATHS = [
-  '/Schools/School-1',
-  '/Schools/School-1/Students',
-  '/Schools/School-1/Staff',
-  '/Schools/School-7',
-  '/Schools/School-7/Students',
-  '/Schools/School-7/Staff',
+const PEOPLE = [
+  { key: 'scoped', subject: 'scoped', matching: 1086 },
+  { key: 'root-collection', subject: 'root', matching: 7840 },
+  { key: 'whole-domain', subject: 'domain', matching: 7840 },
 ];
-const JOB_READ_ACTIONS = ['jobs:read', 'jobs:manage'];
-const HIERARCHY_FAILURE_CODES = [
-  'credential-rejected',
-  'delegation-not-authorized',
-  'api-not-enabled',
-  'policy-restricted',
-  'network-failure',
-  'scope-mismatch',
-  'permission-denied',
-  'quota',
-  'provider-unavailable',
-  'invalid-response',
-  'wrong-customer',
-  'request-failed',
-];
-const FAILED_EXECUTION_STATUSES = [
-  'completed-with-errors',
-  'failed',
-  'needs-review',
-  'cancelled',
-];
-
-// api/src/app/jobs/jobs.ts:560-570.
-const EXECUTION_JOIN_SQL = `LEFT JOIN LATERAL (
-  SELECT e.execution_id AS execution_id, e.number AS execution_number,
-    e.status AS execution_status, e.current_step AS execution_current_step,
-    e.success_count AS execution_success_count, e.failure_count AS execution_failure_count,
-    e.failure AS execution_failure, e.started_at AS execution_started_at,
-    e.finished_at AS execution_finished_at, e.cancel_requested_at AS execution_cancel_requested_at,
-    e.cancel_requested_by AS execution_cancel_requested_by
-  FROM cc.job_executions e
-  WHERE j.type IS NOT NULL AND e.job_id=j.job_id
-  ORDER BY e.number DESC LIMIT 1) x ON true`;
-
-// api/src/app/jobs/directory-sync.ts:198-211.
-const ORG_UNIT_TREE_SQL = `SELECT
-  jsonb_build_object('revision',h.revision,'refreshedAt',h.refreshed_at,
-    'unitCount',h.unit_count,'failure',(
-      SELECT CASE WHEN e.failure=ANY($2::text[]) THEN e.failure ELSE 'request-failed' END
-      FROM cc.job_executions e JOIN cc.jobs j ON j.job_id=e.job_id
-      WHERE j.customer_id=$1 AND j.type='orgUnitSync'
-        AND e.status=ANY($3::text[])
-        AND (h.refreshed_at IS NULL OR e.finished_at>h.refreshed_at)
-      ORDER BY e.finished_at DESC,e.number DESC LIMIT 1)) AS hierarchy,
-  (SELECT COALESCE(jsonb_agg(jsonb_build_object(
-      'orgUnitId',u.org_unit_id,'orgUnitPath',u.org_unit_path,'name',u.name,
-      'parentOrgUnitId',u.parent_org_unit_id) ORDER BY u.org_unit_path),'[]'::jsonb)
-    FROM cc.org_units u WHERE u.customer_id=$1 AND u.removed_at IS NULL) AS units
-  FROM cc.org_unit_hierarchy h WHERE h.customer_id=$1`;
 
 const client = new pg.Client({
   connectionString,
@@ -102,22 +47,46 @@ const client = new pg.Client({
 });
 await client.connect();
 
-const personRows = (
-  await client.query(
-    `SELECT subject,id,permission_version
-      FROM cc.application_principals
-      WHERE issuer='https://perf.example.org' AND subject IN ('scoped','root','domain')
-      ORDER BY subject`,
-  )
-).rows;
-assert.equal(personRows.length, 3, 'the three seeded people exist');
-const people = {
-  'root-collection': personRows.find((row) => row.subject === 'root'),
-  scoped: personRows.find((row) => row.subject === 'scoped'),
-  'whole-domain': personRows.find((row) => row.subject === 'domain'),
+const database = {
+  connection: {
+    query: (text, values) => client.query(text, values),
+  },
 };
-for (const person of Object.values(people))
-  assert.ok(person?.id, 'the seeded person exists');
+
+const sessionFor = async (subject) => {
+  const row = (
+    await client.query(
+      `SELECT id,display_name,permission_version,scope_revision
+         FROM cc.application_principals
+        WHERE issuer='https://perf.example.org' AND subject=$1`,
+      [subject],
+    )
+  ).rows[0];
+  assert.ok(row, `The seed holds the ${subject} person.`);
+  const assetCoverage = (
+    await client.query(
+      `SELECT a.action,cc.asset_coverage($1::uuid,$2::integer,a.action) AS coverage
+         FROM cc.asset_actions a
+        WHERE cc.asset_coverage($1::uuid,$2::integer,a.action) IN ('all','scoped')
+        ORDER BY a.action`,
+      [row.id, row.permission_version],
+    )
+  ).rows.map((entry) => ({ action: entry.action, coverage: entry.coverage }));
+  return {
+    identity: {
+      id: row.id,
+      displayName: row.display_name,
+      permissions: [],
+      permissionVersion: row.permission_version,
+      grants: [],
+      preferences: {},
+      assetCoverage,
+      scopeRevision: row.scope_revision,
+    },
+    expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+    csrfToken: 'a'.repeat(64),
+  };
+};
 
 const detailJob = (
   await client.query(
@@ -131,279 +100,23 @@ const detailJob = (
 assert.ok(detailJob?.display_id, 'the seeded job with detail items exists');
 const DISPLAY_ID = detailJob.display_id;
 
-// Rule checks on the seeded people before timing.
-const ruleCheck = async (person, actions = JOB_READ_ACTIONS) =>
-  (
-    await client.query(
-      `SELECT enabled,sees_every FROM cc.job_viewer($1::uuid,$2::integer,$3::text[])`,
-      [person.id, person.permission_version, actions],
-    )
-  ).rows[0];
-assert.deepEqual(await ruleCheck(people.scoped), {
-  enabled: true,
-  sees_every: false,
+const jobs = new Jobs(database);
+const detailReads = new JobDetailReads({ database });
+const scheduleReads = new JobScheduleReads(database);
+const itemReads = new JobExecutionItemReads({
+  database,
+  jobs,
+  // The seed holds no job file. A warm item read answers no execution, so the read keeps
+  // the execution of the latest-execution statement.
+  loader: { load: async () => ({ executionId: null }) },
+  refresh: {
+    request: async () => {
+      throw new Error('A read requests no refresh.');
+    },
+  },
 });
-assert.deepEqual(await ruleCheck(people['root-collection']), {
-  enabled: true,
-  sees_every: true,
-});
-assert.deepEqual(await ruleCheck(people['whole-domain']), {
-  enabled: true,
-  sees_every: true,
-});
-const auditor = (
-  await client.query(
-    `SELECT id,permission_version FROM cc.application_principals
-      WHERE issuer='https://perf.example.org' AND subject='auditor'`,
-  )
-).rows[0];
-assert.equal(
-  (await ruleCheck(auditor)).sees_every,
-  true,
-  'Audit sees every job',
-);
-assert.equal(
-  (await ruleCheck(auditor, ['jobs:manage'])).sees_every,
-  false,
-  'Audit alone does not manage every job (design 3.10)',
-);
-const owner = (
-  await client.query(
-    `SELECT id,permission_version FROM cc.application_principals
-      WHERE issuer='https://perf.example.org' AND subject='owner-01'`,
-  )
-).rows[0];
-const ownerJob = (
-  await client.query(
-    `SELECT job_id FROM cc.jobs
-      WHERE customer_id=$1 AND requested_by=$2
-        AND NOT (target_org_unit_paths && $3::text[]) LIMIT 1`,
-    [CUSTOMER_ID, owner.id, SCOPED_PATHS],
-  )
-).rows[0];
-assert.ok(ownerJob, 'owner-01 requested a seeded job');
 
-const inView = async (person, jobId, paths, actions = JOB_READ_ACTIONS) => {
-  const job = (
-    await client.query(
-      'SELECT requested_by,target_org_unit_paths FROM cc.jobs WHERE job_id=$1',
-      [jobId],
-    )
-  ).rows[0];
-  return (
-    await client.query(
-      `SELECT cc.job_in_view(
-        cc.job_viewer($1::uuid,$2::integer,$3::text[]),
-        $4::uuid,
-        $5::text[]) AS visible`,
-      [
-        person.id,
-        person.permission_version,
-        actions,
-        job.requested_by,
-        paths === undefined ? job.target_org_unit_paths : paths,
-      ],
-    )
-  ).rows[0].visible;
-};
-const pickJob = async (whereClause, values = []) =>
-  (
-    await client.query(
-      `SELECT job_id,target_org_unit_paths FROM cc.jobs
-        WHERE customer_id=$1 AND ${whereClause} LIMIT 1`,
-      [CUSTOMER_ID, ...values],
-    )
-  ).rows[0];
-const insideJob = await pickJob(
-  'job_id <> $2 AND target_org_unit_paths <@ $3::text[]',
-  [ownerJob.job_id, SCOPED_PATHS],
-);
-assert.ok(insideJob, 'an inside job exists');
-const outsideJob = await pickJob('NOT (target_org_unit_paths && $2::text[])', [
-  SCOPED_PATHS,
-]);
-assert.ok(outsideJob, 'an outside job exists');
-const nullPathJob = await pickJob('target_org_unit_paths IS NULL');
-assert.ok(nullPathJob, 'a NULL-path job exists');
-assert.equal(await inView(people.scoped, insideJob.job_id), true);
-assert.equal(await inView(people.scoped, ownerJob.job_id), false);
-assert.equal(await inView(people.scoped, outsideJob.job_id), false);
-assert.equal(await inView(people.scoped, nullPathJob.job_id), false);
-assert.equal(await inView(people.scoped, insideJob.job_id, []), false);
-assert.equal(await inView(people.scoped, insideJob.job_id, null), false);
-const staleScoped = {
-  ...people.scoped,
-  permission_version: people.scoped.permission_version + 1,
-};
-assert.deepEqual(await ruleCheck(staleScoped), {
-  enabled: false,
-  sees_every: false,
-});
-assert.equal(await inView(staleScoped, insideJob.job_id), false);
-assert.equal(
-  await inView(people['root-collection'], nullPathJob.job_id, null),
-  true,
-);
-assert.equal(
-  await inView(people['whole-domain'], nullPathJob.job_id, null),
-  true,
-);
-assert.equal(await inView(auditor, nullPathJob.job_id, null), true);
-assert.equal(
-  await inView(auditor, nullPathJob.job_id, [], ['jobs:manage']),
-  false,
-);
-assert.equal(
-  await inView(
-    { ...owner, permission_version: owner.permission_version },
-    ownerJob.job_id,
-    null,
-  ),
-  true,
-  'the requester sees the job (case 1)',
-);
-assert.equal(
-  await inView(
-    { ...owner, permission_version: owner.permission_version + 1 },
-    ownerJob.job_id,
-    null,
-  ),
-  false,
-  'a stale permission version sees no job (case 1 gate)',
-);
-
-// The Jobs SQL of api/src/app/jobs/jobs.ts:1458-1528 with no filters.
-const baseWhere = (paged) =>
-  [
-    'j.customer_id=$3',
-    'j.deleted_at IS NULL',
-    'cc.job_visible($1,$2,$3,j.requested_by)',
-    'NOT EXISTS(SELECT 1 FROM cc.job_schedules s0 WHERE s0.job_id=j.job_id AND s0.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM cc.job_executions e0 WHERE e0.job_id=j.job_id))',
-    ...(paged ? ['(j.created_at,j.display_id)<($4::timestamptz,$5)'] : []),
-  ].join(' AND ');
-const candidateWhere = (paged) =>
-  [
-    'j.customer_id=$3',
-    'j.deleted_at IS NULL',
-    'cc.job_in_view(v.state,j.requested_by,j.target_org_unit_paths)',
-    'NOT EXISTS(SELECT 1 FROM cc.job_schedules s0 WHERE s0.job_id=j.job_id AND s0.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM cc.job_executions e0 WHERE e0.job_id=j.job_id))',
-    ...(paged ? ['(j.created_at,j.display_id)<($4::timestamptz,$5)'] : []),
-  ].join(' AND ');
-const VIEWER_CTE = `WITH viewer AS MATERIALIZED (
-  SELECT cc.job_viewer($1,$2,ARRAY['jobs:read','jobs:manage']) AS state
-)`;
-
-const countSql = (rule) =>
-  rule === 'today'
-    ? `SELECT count(*)::int AS matching, clock_timestamp() AS observed_at
-        FROM cc.jobs j
-        WHERE ${baseWhere(false)}`
-    : `${VIEWER_CTE}
-      SELECT count(*)::int AS matching, clock_timestamp() AS observed_at
-        FROM cc.jobs j CROSS JOIN viewer v
-        WHERE ${candidateWhere(false)}`;
-const listSql = (rule, paged) =>
-  rule === 'today'
-    ? `SELECT j.*, x.*, p.display_name AS requested_by_name,
-        cb.display_name AS cancel_requested_by_name,
-        xcb.display_name AS execution_cancel_requested_by_name,
-        CASE WHEN sch.schedule_id IS NULL THEN NULL ELSE cc.job_display_id('SCH',sch.display_number) END AS schedule_display_id,
-        to_char(j.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at_cursor
-        FROM cc.jobs j ${EXECUTION_JOIN_SQL}
-        JOIN cc.application_principals p ON p.id=j.requested_by
-        LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
-        LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
-        LEFT JOIN cc.job_schedules sch ON sch.job_id=j.job_id AND sch.deleted_at IS NULL
-        WHERE ${baseWhere(paged)}
-        ORDER BY j.created_at DESC, j.display_id DESC
-        LIMIT $${paged ? 6 : 4}`
-    : `${VIEWER_CTE}
-      SELECT j.*, x.*, p.display_name AS requested_by_name,
-        cb.display_name AS cancel_requested_by_name,
-        xcb.display_name AS execution_cancel_requested_by_name,
-        CASE WHEN sch.schedule_id IS NULL THEN NULL ELSE cc.job_display_id('SCH',sch.display_number) END AS schedule_display_id,
-        to_char(j.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at_cursor
-        FROM cc.jobs j CROSS JOIN viewer v ${EXECUTION_JOIN_SQL}
-        JOIN cc.application_principals p ON p.id=j.requested_by
-        LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
-        LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
-        LEFT JOIN cc.job_schedules sch ON sch.job_id=j.job_id AND sch.deleted_at IS NULL
-        WHERE ${candidateWhere(paged)}
-        ORDER BY j.created_at DESC, j.display_id DESC
-        LIMIT $${paged ? 6 : 4}`;
-const listValues = (person, cursor) =>
-  cursor === null
-    ? [person.id, person.permission_version, CUSTOMER_ID, PAGE_SIZE + 1]
-    : [
-        person.id,
-        person.permission_version,
-        CUSTOMER_ID,
-        cursor.createdAt,
-        cursor.displayId,
-        PAGE_SIZE + 1,
-      ];
-
-// api/src/app/jobs/jobs.ts:1805-1815.
-const jobReadSql = (rule) =>
-  rule === 'today'
-    ? `SELECT j.*, x.*, p.display_name AS requested_by_name,
-        cb.display_name AS cancel_requested_by_name,
-        xcb.display_name AS execution_cancel_requested_by_name
-        FROM cc.jobs j ${EXECUTION_JOIN_SQL}
-        JOIN cc.application_principals p ON p.id=j.requested_by
-        LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
-        LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
-        WHERE j.customer_id=$3 AND j.display_id=$4 AND j.deleted_at IS NULL
-          AND cc.job_visible($1,$2,$3,j.requested_by)`
-    : `SELECT j.*, x.*, p.display_name AS requested_by_name,
-        cb.display_name AS cancel_requested_by_name,
-        xcb.display_name AS execution_cancel_requested_by_name
-        FROM cc.jobs j ${EXECUTION_JOIN_SQL}
-        JOIN cc.application_principals p ON p.id=j.requested_by
-        LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
-        LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
-        WHERE j.customer_id=$3 AND j.display_id=$4 AND j.deleted_at IS NULL
-          AND cc.job_visible($1,$2,$3,j.requested_by,j.target_org_unit_paths)`;
-
-// api/src/app/jobs/job-execution-item-reads.ts:112-128.
-const itemPageSql = (rule) =>
-  rule === 'today'
-    ? `SELECT d.operation_number,d.field_position,d.entity_id AS device_id,
-        d.serial_number,d.org_unit_path,
-        d.field,d.baseline_value,d.baseline_value AS field_baseline_value,
-        d.requested_value,d.requested_value AS field_requested_value,
-        d.observed_value,d.observed_value AS field_observed_value,
-        d.outcome AS status,d.reason AS outcome_reason,d.google_status,d.google_reason,
-        d.verified_by,d.command_id,d.command_state,d.command_expires_at,d.command_executed_at,
-        d.updated_at,j.action
-        FROM cc.job_detail_items d
-        JOIN cc.jobs j ON j.job_id=d.job_id
-        WHERE j.customer_id=$3 AND j.display_id=$4
-          AND cc.job_visible($1,$2,$3,j.requested_by)
-          AND ($5::boolean IS NOT TRUE OR d.outcome IN ('failed','unknown','expired'))
-          AND ($6::int[] IS NULL OR d.operation_number=ANY($6::int[]))
-          AND ($7::int IS NULL
-            OR (d.operation_number,d.field_position)>($7::int,$8::int))
-        ORDER BY d.operation_number,d.field_position LIMIT $9`
-    : `SELECT d.operation_number,d.field_position,d.entity_id AS device_id,
-        d.serial_number,d.org_unit_path,
-        d.field,d.baseline_value,d.baseline_value AS field_baseline_value,
-        d.requested_value,d.requested_value AS field_requested_value,
-        d.observed_value,d.observed_value AS field_observed_value,
-        d.outcome AS status,d.reason AS outcome_reason,d.google_status,d.google_reason,
-        d.verified_by,d.command_id,d.command_state,d.command_expires_at,d.command_executed_at,
-        d.updated_at,j.action
-        FROM cc.job_detail_items d
-        JOIN cc.jobs j ON j.job_id=d.job_id
-        WHERE j.customer_id=$3 AND j.display_id=$4
-          AND cc.job_visible($1,$2,$3,j.requested_by,j.target_org_unit_paths)
-          AND ($5::boolean IS NOT TRUE OR d.outcome IN ('failed','unknown','expired'))
-          AND ($6::int[] IS NULL OR d.operation_number=ANY($6::int[]))
-          AND ($7::int IS NULL
-            OR (d.operation_number,d.field_position)>($7::int,$8::int))
-        ORDER BY d.operation_number,d.field_position LIMIT $9`;
-
-function summarize(samples) {
+const summarize = (samples) => {
   const sorted = [...samples].sort((left, right) => left - right);
   const lower = Math.floor((sorted.length - 1) / 2);
   const upper = Math.ceil((sorted.length - 1) / 2);
@@ -413,177 +126,147 @@ function summarize(samples) {
     maxMs: Number(sorted.at(-1).toFixed(2)),
     minMs: Number(sorted[0].toFixed(2)),
   };
-}
+};
 
-async function measure({
-  read,
-  rule,
-  person,
-  sql,
-  values,
-  rowCount = (result) => result.rowCount,
-}) {
-  for (let warm = 0; warm < WARMUPS; warm++) await client.query(sql, values);
+const results = [];
+const failures = [];
+const measure = async (name, person, rowsOf, body) => {
+  for (let index = 0; index < WARMUPS; index += 1) await body();
   const samples = [];
-  let last;
-  for (let sample = 0; sample < SAMPLES; sample++) {
+  let last = null;
+  for (let index = 0; index < SAMPLES; index += 1) {
     const started = performance.now();
-    last = await client.query(sql, values);
+    last = await body();
     samples.push(performance.now() - started);
   }
   const stats = summarize(samples);
-  return {
-    read,
-    rule,
+  const passed = stats.p95Ms < P95_TARGET_MS;
+  if (!passed) failures.push(`${person} ${name}: p95 ${stats.p95Ms} ms`);
+  const result = {
+    read: name,
     person,
     ...stats,
-    rows: rowCount(last),
-    pass: stats.p95Ms < P95_TARGET_MS,
+    targetMs: P95_TARGET_MS,
+    rows: rowsOf(last),
+    pass: passed,
   };
-}
-
-// Page 20 follows page 19 of the S3 candidate list for the same person. The rule of today
-// has no visible rows for the three people, so its page-20 statement uses that cursor too.
-async function candidateCursorForPage20(person) {
-  let cursor = null;
-  for (let page = 1; page <= 19; page++) {
-    const result = await client.query(
-      listSql('candidate', cursor !== null),
-      listValues(person, cursor),
-    );
-    if (result.rowCount === 0) return null;
-    const pageRows = result.rows.slice(0, PAGE_SIZE);
-    const last = pageRows.at(-1);
-    cursor = { createdAt: last.created_at_cursor, displayId: last.display_id };
-    if (result.rowCount <= PAGE_SIZE) return null;
-  }
-  return cursor;
-}
-
-const peopleOrder = ['scoped', 'root-collection', 'whole-domain'];
-const results = [];
-const cursors = {};
-for (const key of peopleOrder) {
-  const person = people[key];
-  cursors[key] = await candidateCursorForPage20(person);
-  assert.ok(cursors[key], `${key} reaches page 20 under the S3 candidate rule`);
-  for (const rule of ['today', 'candidate']) {
-    const pageOne = await measure({
-      read: 'Jobs list page 1',
-      rule,
-      person: key,
-      sql: listSql(rule, false),
-      values: listValues(person, null),
-    });
-    const pageTwenty = await measure({
-      read: 'Jobs list page 20',
-      rule,
-      person: key,
-      sql: listSql(rule, true),
-      values: listValues(person, cursors[key]),
-    });
-    const count = await measure({
-      read: 'Jobs count',
-      rule,
-      person: key,
-      sql: countSql(rule),
-      values: [person.id, person.permission_version, CUSTOMER_ID],
-      rowCount: (result) => result.rows[0].matching,
-    });
-    results.push(pageOne, pageTwenty, count);
-    process.stderr.write(
-      `${key} ${rule}: list1 p95=${pageOne.p95Ms}ms rows=${pageOne.rows}, list20 p95=${pageTwenty.p95Ms}ms rows=${pageTwenty.rows}, count p95=${count.p95Ms}ms rows=${count.rows}\n`,
-    );
-  }
-}
-
-const scoped = people.scoped;
-for (const rule of ['today', 'candidate']) {
-  const jobRead = await measure({
-    read: 'Job read',
-    rule,
-    person: 'scoped',
-    sql: jobReadSql(rule),
-    values: [scoped.id, scoped.permission_version, CUSTOMER_ID, DISPLAY_ID],
-  });
-  const itemPage = await measure({
-    read: 'Job item page',
-    rule,
-    person: 'scoped',
-    sql: itemPageSql(rule),
-    values: [
-      scoped.id,
-      scoped.permission_version,
-      CUSTOMER_ID,
-      DISPLAY_ID,
-      false,
-      null,
-      null,
-      null,
-      101,
-    ],
-  });
-  results.push(jobRead, itemPage);
+  results.push(result);
   process.stderr.write(
-    `scoped ${rule}: job read p95=${jobRead.p95Ms}ms rows=${jobRead.rows}, item page p95=${itemPage.p95Ms}ms rows=${itemPage.rows}\n`,
+    `${person} ${name}: p50=${result.p50Ms}ms p95=${result.p95Ms}ms max=${result.maxMs}ms rows=${result.rows} ${passed ? 'pass' : 'FAIL'}\n`,
   );
+  return last;
+};
+
+const COUNTS = {};
+for (const person of PEOPLE) {
+  const session = await sessionFor(person.subject);
+
+  let cursor = undefined;
+  for (let page = 1; page <= 19; page += 1) {
+    const answer = await jobs.list(session, CUSTOMER_ID, {}, cursor, PAGE_SIZE);
+    assert.equal(
+      answer.jobs.length,
+      PAGE_SIZE,
+      `${person.key} page ${page} full`,
+    );
+    cursor = answer.nextCursor ?? undefined;
+    assert.ok(cursor, `${person.key} reaches page 20`);
+  }
+  const pageTwentyCursor = cursor;
+
+  const pageOne = await measure(
+    'Jobs list page 1',
+    person.key,
+    (answer) => answer.jobs.length,
+    () => jobs.list(session, CUSTOMER_ID, {}, undefined, PAGE_SIZE),
+  );
+  const pageTwenty = await measure(
+    'Jobs list page 20',
+    person.key,
+    (answer) => answer.jobs.length,
+    () => jobs.list(session, CUSTOMER_ID, {}, pageTwentyCursor, PAGE_SIZE),
+  );
+  const countAnswer = await measure(
+    'Jobs count',
+    person.key,
+    (answer) => answer.matching,
+    () => jobs.list(session, CUSTOMER_ID, {}, undefined, 1),
+  );
+
+  await measure(
+    'Activity',
+    person.key,
+    (answer) =>
+      answer.running.jobs.length +
+      answer.waiting.jobs.length +
+      answer.recent.jobs.length,
+    () => detailReads.activity(session, CUSTOMER_ID),
+  );
+  await measure(
+    'Requesters',
+    person.key,
+    (answer) => answer.requesters.length,
+    () => jobs.requesters(session, CUSTOMER_ID, '', 20),
+  );
+  await measure(
+    'Schedule list',
+    person.key,
+    (answer) => answer.schedules.length,
+    () => scheduleReads.list(session, CUSTOMER_ID, {}),
+  );
+  await measure(
+    'Job page',
+    person.key,
+    () => 1,
+    () => itemReads.detail(session, CUSTOMER_ID, DISPLAY_ID),
+  );
+  await measure(
+    'Job item page',
+    person.key,
+    (answer) => answer.operations.length,
+    () =>
+      itemReads.operations(
+        session,
+        CUSTOMER_ID,
+        DISPLAY_ID,
+        false,
+        undefined,
+        100,
+      ),
+  );
+  await measure(
+    'Job executions',
+    person.key,
+    (answer) => answer.executions.length,
+    () =>
+      jobs.executions(session, CUSTOMER_ID, DISPLAY_ID, undefined, PAGE_SIZE),
+  );
+
+  assert.equal(pageOne.jobs.length, PAGE_SIZE);
+  assert.equal(pageTwenty.jobs.length, PAGE_SIZE);
+  COUNTS[person.key] = countAnswer.matching;
 }
 
-const picker = await measure({
-  read: 'OU picker',
-  rule: 'today',
-  person: 'scoped',
-  sql: ORG_UNIT_TREE_SQL,
-  values: [CUSTOMER_ID, HIERARCHY_FAILURE_CODES, FAILED_EXECUTION_STATUSES],
-});
-const pickerUnits = (
-  await client.query(ORG_UNIT_TREE_SQL, [
-    CUSTOMER_ID,
-    HIERARCHY_FAILURE_CODES,
-    FAILED_EXECUTION_STATUSES,
-  ])
-).rows[0].units.length;
-assert.equal(pickerUnits, 38, 'the OU picker returns the 38 OrgUnits');
-picker.units = pickerUnits;
-results.push(picker);
-process.stderr.write(
-  `OU picker: p95=${picker.p95Ms}ms rows=${picker.rows} units=${pickerUnits}\n`,
-);
-
-const resultOf = (read, rule, person) =>
-  results.find(
-    (row) => row.read === read && row.rule === rule && row.person === person,
-  );
-for (const key of peopleOrder) {
+for (const person of PEOPLE) {
   assert.equal(
-    resultOf('Jobs count', 'today', key).rows,
-    0,
-    `${key} sees no job today`,
+    COUNTS[person.key],
+    person.matching,
+    `${person.key} matching count`,
   );
-  assert.equal(
-    resultOf('Jobs count', 'candidate', key).rows,
-    key === 'scoped' ? 1086 : 7840,
-    `${key} S3 visible jobs`,
-  );
-  assert.equal(resultOf('Jobs list page 1', 'candidate', key).rows, 51);
-  assert.equal(resultOf('Jobs list page 20', 'candidate', key).rows, 51);
-  assert.equal(resultOf('Jobs list page 20', 'today', key).rows, 0);
 }
-assert.equal(resultOf('Job read', 'today', 'scoped').rows, 0);
-assert.equal(resultOf('Job read', 'candidate', 'scoped').rows, 1);
-assert.equal(resultOf('Job item page', 'today', 'scoped').rows, 0);
-assert.equal(resultOf('Job item page', 'candidate', 'scoped').rows, 101);
 
 await client.end();
 const report = {
-  measuredAt: new Date().toISOString(),
+  seed: 'deployment/postgres/perf/audit/seed.sql',
   displayId: DISPLAY_ID,
   warmups: WARMUPS,
   samples: SAMPLES,
   p95TargetMs: P95_TARGET_MS,
-  cursors,
+  counts: COUNTS,
   results,
+  failures,
 };
 const text = `${JSON.stringify(report, null, 2)}\n`;
 if (outPath) await writeFile(outPath, text);
 process.stdout.write(text);
+assert.deepEqual(failures, [], `p95 above target: ${failures.join(' | ')}`);

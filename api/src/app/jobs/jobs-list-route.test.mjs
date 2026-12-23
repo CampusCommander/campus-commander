@@ -169,8 +169,8 @@ const jobDenied = () => {
 };
 
 /**
- * `cc.job_visible` for the arranged caller: true for a job of the caller, and true for every job
- * of a caller that reads jobs or devices (017-jobs.sql:120-133).
+ * The job visibility test of the arranged caller: true for a job of the caller, and true for
+ * every job of a caller that reads jobs (design 3.8).
  */
 const visible = (row) =>
   row['requested_by'] === currentSession.identity.id ||
@@ -179,11 +179,18 @@ const visible = (row) =>
   );
 
 /**
- * The answer of one read that carries `cc.job_visible`. The double filters only when the
+ * The answer of one read that carries the job visibility rule. The double filters only when the
  * statement holds the predicate, as PostgreSQL does.
  */
 const visibleRows = (rows) => (values, text) =>
-  text.includes('cc.job_visible') ? rows.filter(visible) : rows;
+  text.includes(
+    'cc.job_in_view(job_viewer.state,j.requested_by,j.target_org_unit_paths)',
+  ) ||
+  text.includes(
+    'cc.job_visible($1,$2,$3,j.requested_by,j.target_org_unit_paths)',
+  )
+    ? rows.filter(visible)
+    : rows;
 
 /** A database for one list or one detail read, with the two stored rows of the fixture. */
 const readDatabase = (rows, { matching = rows.length, steps = [] } = {}) =>
@@ -604,9 +611,42 @@ test('the list keeps its keyset, its page size, and its cursor for a page of new
   );
 });
 
+test('each list statement resolves cc.job_viewer once in a MATERIALIZED CTE with the filters kept', async () => {
+  const db = arrange(
+    [
+      newModelRow({ display_id: 'UPD-010' }),
+      jobRow({ display_id: 'REF-010', status: 'queued' }),
+    ],
+    { matching: 2 },
+  );
+
+  const answer = await get(
+    '/api/jobs?status=queued&requestedBy=11111111-1111-4111-8111-111111111111&createdFrom=2026-11-01T00:00:00.000Z',
+  );
+
+  assert.equal(answer.status, 200);
+  const listStatements = statements(db, 'FROM cc.jobs j');
+  assert.equal(listStatements.length, 2, 'the count and the page');
+  for (const [text] of listStatements) {
+    assert.equal(
+      (text.match(/cc\.job_viewer\(/g) ?? []).length,
+      1,
+      'one cc.job_viewer call in each statement that tests many job rows',
+    );
+    assert.match(text, /job_viewer AS MATERIALIZED/);
+    assert.match(text, /CROSS JOIN job_viewer/);
+    assert.match(
+      text,
+      /cc\.job_in_view\(job_viewer\.state,j\.requested_by,j\.target_org_unit_paths\)/,
+    );
+    assert.match(text, /j\.requested_by=ANY\(/);
+    assert.match(text, /j\.created_at>=/);
+  }
+});
+
 test('a users:read-only caller lists its own job alone', async () => {
-  // The Jobs gate refuses the caller, and the Users gate names the customer. `cc.job_visible`
-  // keeps the job of another requester out of the page (owner ruling 2026-12-13).
+  // The Jobs gate refuses the caller, and the Users gate names the customer. The job visibility
+  // rule keeps the job of another requester out of the page (owner ruling 2026-12-13).
   const db = arrange(
     [
       jobRow({ display_id: 'REF-001', requested_by: ACTOR }),

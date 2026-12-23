@@ -172,6 +172,7 @@ const importDetail = (overrides: Partial<JobDetail> = {}): JobDetail => ({
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: null,
+  canCancel: false,
   correlationId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
   latestActivity: {
     at: at(60),

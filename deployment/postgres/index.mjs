@@ -185,6 +185,7 @@ export async function loadMigrations() {
       '082-user-write-scope',
       '083-job-target-paths',
       '084-job-visibility',
+      '085-job-visible-drop',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -334,9 +335,14 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.page_device_records(text,text,integer) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '017-jobs')) {
+      // The four-argument job_visible form stays until 085 drops it (S3 design SC12).
+      const jobVisible = migrations.some(
+        ({ id }) => id === '085-job-visible-drop',
+      )
+        ? ''
+        : 'cc.job_visible(uuid,integer,text,uuid),\n        ';
       await client.query(`GRANT SELECT ON cc.jobs, cc.job_activity_seen, cc.job_publications TO ${role};
-        GRANT EXECUTE ON FUNCTION cc.job_visible(uuid,integer,text,uuid),
-        cc.record_job_change(uuid,boolean,jsonb,jsonb,integer),
+        GRANT EXECUTE ON FUNCTION ${jobVisible}cc.record_job_change(uuid,boolean,jsonb,jsonb,integer),
         cc.read_job_publications(text,integer),
         cc.complete_job_publications(text,jsonb),
         cc.job_reader(uuid,integer),
@@ -703,8 +709,8 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
     if (migrations.some(({ id }) => id === '084-job-visibility')) {
       // OU access S3-B3. The runtime role holds EXECUTE on the three job visibility functions
       // and nothing else new. Each is SECURITY DEFINER with the fixed search path, and PUBLIC
-      // holds nothing (the migration revokes it). The four-argument cc.job_visible keeps its
-      // grant from migration 039.
+      // holds nothing (the migration revokes it). Migration 017 grants the four-argument
+      // cc.job_visible only when the migration list lacks 085.
       await client.query(
         `GRANT EXECUTE ON FUNCTION
           cc.job_viewer(uuid,integer,text[]),

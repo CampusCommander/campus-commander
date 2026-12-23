@@ -194,6 +194,7 @@ const importJob = (job: JobCase, name = defaultJobName, tab = defaultJobTab) =>
         statusAction: null,
         deprovisionReason: null,
         targetOrgUnitPaths: null,
+        canCancel: false,
         importSource: {
           name,
           sourceType: 'drive-sheet',
@@ -255,6 +256,7 @@ const importJob = (job: JobCase, name = defaultJobName, tab = defaultJobTab) =>
         statusAction: null,
         deprovisionReason: null,
         targetOrgUnitPaths: null,
+        canCancel: false,
         importSource: {
           name,
           sourceType: 'drive-csv',

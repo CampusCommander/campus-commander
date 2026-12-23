@@ -96,6 +96,7 @@ const scheduleAnswer = (displayId) => ({
   pausedBy: null,
   pausedAt: null,
   lastRun: null,
+  canManage: false,
 });
 
 const receiptOf = (overrides = {}) => ({

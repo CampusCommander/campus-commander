@@ -90,10 +90,12 @@ const session = (
           },
         ]
       : [],
-    assetCoverage:
-      deviceCoverage === null
+    assetCoverage: [
+      ...(deviceCoverage === null
         ? []
-        : [{ action: 'devices:read', coverage: deviceCoverage }],
+        : [{ action: 'devices:read', coverage: deviceCoverage }]),
+      ...(everyJob ? [{ action: 'jobs:read', coverage: 'all' }] : []),
+    ],
     scopeRevision,
     preferences: { theme: 'system', navigationCollapsed: false },
   },
@@ -117,6 +119,35 @@ const auditReader = (permissionVersion, scopeRevision) => {
   return reader;
 };
 
+/** A scoped Jobs reader: jobs:read at district scope with scoped coverage. */
+const scopedJobsReader = (permissionVersion, scopeRevision) => {
+  const reader = session(permissionVersion, scopeRevision, false, null);
+  reader.identity.grants = [
+    {
+      action: 'jobs:read',
+      scope: { kind: 'district', customerId: CUSTOMER },
+    },
+  ];
+  reader.identity.assetCoverage = [{ action: 'jobs:read', coverage: 'scoped' }];
+  return reader;
+};
+
+const scopedJobEvent = {
+  type: 'job-changed',
+  jobId: '55555555-5555-4555-8555-555555555555',
+  displayId: 'UPD-006',
+  revision: 3,
+  requestedBy: ACTOR,
+};
+
+/** Publish one job-changed event into every captured listener, as the fanout does. */
+const publishJobEvent = () => {
+  for (const listener of [...feeds]) {
+    const parsed = listener.parse(JSON.stringify(scopedJobEvent));
+    if (parsed !== null) listener.event(parsed);
+  }
+};
+
 /** The answers of the production services, named by the next test. */
 const state = {
   /** The session of the opening request, which the guard sets. */
@@ -130,6 +161,8 @@ const state = {
   users: false,
   /** True when a revoke removes users:read, so the fallback read refuses. */
   usersRefused: false,
+  /** The job visibility answer of the scoped job feed, when a case supplies one. */
+  jobVisible: null,
 };
 
 const calls = {
@@ -137,6 +170,7 @@ const calls = {
   readScope: 0,
   authenticate: 0,
   customer: 0,
+  visible: 0,
 };
 
 const devices = {
@@ -210,8 +244,9 @@ const jobs = {
       throw new ForbiddenException({ reason: 'forbidden' });
     return CUSTOMER;
   },
-  async visible() {
-    return true;
+  async visible(seen, _customerId, jobId) {
+    calls.visible += 1;
+    return state.jobVisible ? state.jobVisible(seen, jobId) : true;
   },
 };
 
@@ -232,6 +267,8 @@ const auth = {
 let app;
 let origin;
 const openStreams = [];
+/** The fanout listeners of the open streams, as the production controller registers them. */
+const feeds = [];
 
 before(async () => {
   const controllerModule = await import('./events.controller.ts');
@@ -260,7 +297,17 @@ before(async () => {
       { provide: AuthService, useValue: auth },
       {
         provide: DeviceEventsService,
-        useValue: { fanout: { listen: async () => async () => undefined } },
+        useValue: {
+          fanout: {
+            listen: async (_customerId, listener) => {
+              feeds.push(listener);
+              return async () => {
+                const index = feeds.indexOf(listener);
+                if (index >= 0) feeds.splice(index, 1);
+              };
+            },
+          },
+        },
       },
       { provide: TestConfiguration, useValue: { deployment: { phase: 3 } } },
     ],
@@ -374,6 +421,8 @@ function reset(overrides = {}) {
   state.device = true;
   state.users = false;
   state.usersRefused = false;
+  state.jobVisible = null;
+  feeds.splice(0);
   Object.assign(state, overrides);
   for (const name of Object.keys(calls)) calls[name] = 0;
 }
@@ -510,6 +559,76 @@ test('S6: a job visibility change still ends the stream with no frame', async (c
   context.mock.timers.tick(PING_MS);
   assert.equal(await stream.endedAfter(), true);
   assert.deepEqual(stream.frames, []);
+});
+
+test('S6a: an access save raises the permission version; the old stream hides a job and the ping answers access-changed', async (context) => {
+  context.mock.timers.enable({ apis: ['setInterval'] });
+  reset({
+    device: false,
+    users: false,
+    opening: scopedJobsReader(5, 1),
+    next: scopedJobsReader(6, 1),
+    jobVisible: (seen) => seen.identity.permissionVersion !== 5,
+  });
+  const stream = await open();
+  publishJobEvent();
+  await wait(50);
+  assert.equal(
+    calls.visible,
+    1,
+    'The scoped job feed asks the visibility read.',
+  );
+  assert.deepEqual(stream.frames, [], 'The old session receives no job frame.');
+  context.mock.timers.tick(PING_MS);
+  assert.deepEqual(await stream.next(), {
+    type: 'access-changed',
+    data: { type: 'access-changed' },
+  });
+  assert.equal(
+    await stream.endedAfter(),
+    true,
+    'The stream ends after the frame.',
+  );
+});
+
+test('S6b: a hierarchy publish raises only the scope revision; the next event uses the new paths and the ping answers access-changed', async (context) => {
+  context.mock.timers.enable({ apis: ['setInterval'] });
+  let scopePaths = ['/Schools/Smith'];
+  reset({
+    device: false,
+    users: false,
+    opening: scopedJobsReader(5, 1),
+    next: scopedJobsReader(5, 2),
+    jobVisible: (seen) =>
+      seen.identity.permissionVersion === 5 &&
+      scopePaths.includes('/Schools/Jones'),
+  });
+  const stream = await open();
+  // Before the publish the event path is outside the unit: no frame.
+  publishJobEvent();
+  await wait(50);
+  assert.deepEqual(
+    stream.frames,
+    [],
+    'The event outside the old paths sends no frame.',
+  );
+  // The hierarchy publish replaces the path of the unit; the same open stream uses it.
+  scopePaths = ['/Schools/Jones'];
+  publishJobEvent();
+  assert.deepEqual(await stream.next(), {
+    type: 'job-changed',
+    data: scopedJobEvent,
+  });
+  context.mock.timers.tick(PING_MS);
+  assert.deepEqual(await stream.next(), {
+    type: 'access-changed',
+    data: { type: 'access-changed' },
+  });
+  assert.equal(
+    await stream.endedAfter(),
+    true,
+    'The stream ends after the frame.',
+  );
 });
 
 test('S7: a Users reader stays open across two pings and closes when users.sync refuses', async (context) => {

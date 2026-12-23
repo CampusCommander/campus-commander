@@ -159,6 +159,7 @@ const commandJob = {
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: ['/Schools/Example'],
+  canCancel: false,
   correlationId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
   latestActivity: {
     at: secondsAgo(100),
@@ -274,6 +275,7 @@ const statusJob = {
   statusAction: 'disable',
   deprovisionReason: null,
   targetOrgUnitPaths: ['/Schools/Example'],
+  canCancel: false,
   correlationId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
   latestActivity: {
     at: '2026-10-20T22:07:00.000Z',

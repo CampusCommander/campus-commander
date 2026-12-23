@@ -6,7 +6,7 @@
 --   1,040,000 cc.entity_job_index rows over 7,840 jobs and executions
 --   150,000 cc.security_events platform actions
 --   7,000 devices, 30,000 users, 20 job owners, 1 auditor
---   38 OrgUnits, 3 scoped people, 250 cc.job_detail_items rows for one job
+--   38 OrgUnits, 3 scoped people, 250 cc.job_detail_items rows for one job, 200 schedules
 --
 -- Every insert is a plain INSERT. The append-only triggers stay enabled, and no
 -- table is truncated, updated, or deleted. All times are relative to the seed
@@ -319,6 +319,14 @@ INSERT INTO cc.job_detail_items(job_id,operation_number,field_position,batch,ent
     CASE WHEN n<=d.failed_count THEN NULL ELSE 'read-back' END
   FROM perf_detail_job d
   CROSS JOIN LATERAL generate_series(1,250) AS n;
+
+-- 200 schedules on seeded jobs for the schedule list read.
+INSERT INTO cc.job_schedules(schedule_id,job_id,frequency,run_time,timezone,start_date,enabled,
+  kestra_flow_id,created_by,created_at,changed_at)
+  SELECT pg_temp.perf_uuid('cc-audit-perf-schedule:'||j.s),j.job_id,'daily','02:00'::time,'UTC',
+    (j.begun_at-interval '30 days')::date,true,'perf-schedule-'||lpad(j.s::text,4,'0'),
+    j.owner_id,j.begun_at,j.begun_at
+  FROM perf_jobs j WHERE j.s<=200;
 
 -- 700,000 device index rows. DEV-000002 sits in all 2,800 device jobs (the Entity ID
 -- case reaches page 20). DEV-000001 sits in 500 device jobs (the device history case).

@@ -301,6 +301,7 @@ const importJob = (name: ImportCase) => ({
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: null,
+  canCancel: false,
   importSource: {
     name: 'devices.csv',
     sourceType: 'csv',
@@ -395,6 +396,7 @@ const exportJob = {
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: null,
+  canCancel: false,
   importSource: null,
   plan: null,
   importDisplayId: null,

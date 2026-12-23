@@ -28,6 +28,7 @@ import type {
   JobExecutionItemLoader,
   JobExecutionItemQueryClient,
 } from './job-execution-items';
+import { jobVisibleSql } from './job-visibility';
 
 /** The detail, operations page, and Reconcile of a new-model job with an item map entry (slice 10b). */
 
@@ -92,7 +93,7 @@ const latestExecutionSql = `SELECT e.execution_id
   FROM cc.job_executions e
   JOIN cc.jobs j ON j.job_id=e.job_id
   WHERE j.customer_id=$3 AND j.display_id=$4
-    AND cc.job_visible($1,$2,$3,j.requested_by)
+    AND ${jobVisibleSql({ actor: '$1', version: '$2', customer: '$3' })}
   ORDER BY e.number DESC LIMIT 1`;
 
 /** The one count statement of the detail: one operation counts once (ruling 8). */
@@ -106,7 +107,7 @@ const countsSql = `SELECT
   FROM cc.job_detail_items d
   JOIN cc.jobs j ON j.job_id=d.job_id
   WHERE j.customer_id=$3 AND j.display_id=$4
-    AND cc.job_visible($1,$2,$3,j.requested_by)`;
+    AND ${jobVisibleSql({ actor: '$1', version: '$2', customer: '$3' })}`;
 
 /** One page of the operations (ruling 10). `j.action` replaces the pipeline join. */
 const operationsSql = `SELECT d.operation_number,d.field_position,d.entity_id AS device_id,
@@ -120,7 +121,7 @@ const operationsSql = `SELECT d.operation_number,d.field_position,d.entity_id AS
   FROM cc.job_detail_items d
   JOIN cc.jobs j ON j.job_id=d.job_id
   WHERE j.customer_id=$3 AND j.display_id=$4
-    AND cc.job_visible($1,$2,$3,j.requested_by)
+    AND ${jobVisibleSql({ actor: '$1', version: '$2', customer: '$3' })}
     AND ($5::boolean IS NOT TRUE OR d.outcome IN ('failed','unknown','expired'))
     AND ($6::int[] IS NULL OR d.operation_number=ANY($6::int[]))
     AND ($7::int IS NULL
@@ -136,7 +137,7 @@ const samplesSql = `SELECT s.operation_number,s.device_id,s.serial_number,s.outc
     FROM cc.job_detail_items i
     JOIN cc.jobs j ON j.job_id=i.job_id
     WHERE j.customer_id=$3 AND j.display_id=$4
-      AND cc.job_visible($1,$2,$3,j.requested_by)
+      AND ${jobVisibleSql({ actor: '$1', version: '$2', customer: '$3' })}
       AND i.outcome=$5
     ORDER BY i.operation_number,i.field_position) s
   ORDER BY s.updated_at DESC, s.operation_number ASC LIMIT 3`;
@@ -152,7 +153,7 @@ const reconcileSql = `SELECT d.operation_number,d.field_position,d.entity_id AS 
   FROM cc.job_detail_items d
   JOIN cc.jobs j ON j.job_id=d.job_id
   WHERE j.customer_id=$3 AND j.display_id=$4
-    AND cc.job_visible($1,$2,$3,j.requested_by) AND d.operation_number=$5
+    AND ${jobVisibleSql({ actor: '$1', version: '$2', customer: '$3' })} AND d.operation_number=$5
   ORDER BY d.field_position LIMIT 1`;
 
 /**
@@ -559,7 +560,7 @@ export class JobExecutionItemReads {
           j.customer_id,j.requested_by,j.changed_at
           FROM cc.jobs j
           WHERE j.customer_id=$3 AND j.display_id=$4 AND j.deleted_at IS NULL
-            AND cc.job_visible($1,$2,$3,j.requested_by)`,
+            AND ${jobVisibleSql({ actor: '$1', version: '$2', customer: '$3' })}`,
         [...this.actor(session), customerId, displayId],
       )
     )[0];

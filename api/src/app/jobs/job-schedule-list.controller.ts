@@ -18,8 +18,8 @@ import { JobSchedulesService } from './job-schedules';
 
 /**
  * The schedule list and the read by schedule ID of slice 11c1 (Rulings 1, 2, 6). The customer
- * lookup checks the session principal only, and every query applies `cc.job_visible`, so a person
- * without a Jobs permission lists its own schedules alone.
+ * lookup checks the session principal only, and every query applies the job visibility rule, so
+ * a person without a Jobs permission lists its own schedules alone.
  */
 @Controller('api/job-schedules')
 @UseGuards(AuthGuard)

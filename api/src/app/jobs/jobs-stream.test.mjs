@@ -5,14 +5,14 @@ import { recheckJobStream } from './jobs-stream.ts';
 const CUSTOMER = 'C0123456';
 const ACTOR = '44444444-4444-4444-8444-444444444444';
 
-const session = (grants = []) => ({
+const session = (assetCoverage = []) => ({
   identity: {
     id: ACTOR,
     displayName: 'Grace Hopper',
     permissions: ['identity:read'],
     permissionVersion: 1,
-    grants,
-    assetCoverage: [],
+    grants: [],
+    assetCoverage,
     scopeRevision: 1,
     preferences: { theme: 'system', navigationCollapsed: false },
   },
@@ -20,11 +20,11 @@ const session = (grants = []) => ({
   csrfToken: 'a'.repeat(64),
 });
 
-const district = (customerId = CUSTOMER) => ({ kind: 'district', customerId });
+const everyJob = [{ action: 'jobs:read', coverage: 'all' }];
 
 /** The session check, the read of the customer, and the arguments each call received. */
 function ping({
-  next = session([{ action: 'jobs:read', scope: district() }]),
+  next = session(everyJob),
   customer = CUSTOMER,
   failure = null,
 } = {}) {
@@ -80,14 +80,14 @@ test('a ping closes the stream when the caller may no longer read the customer',
 
 test('a ping closes the stream when jobs:read is removed from a holder of every job', async () => {
   const checked = await ping({
-    next: session([{ action: 'devices:read', scope: district() }]),
+    next: session([{ action: 'devices:read', coverage: 'all' }]),
   }).run(true);
   assert.equal(checked.allowed, false);
 });
 
 test('a ping keeps the stream of a caller that reads only its own jobs', async () => {
   const checked = await ping({
-    next: session([{ action: 'devices:read', scope: district() }]),
+    next: session([{ action: 'jobs:read', coverage: 'scoped' }]),
   }).run(false);
   assert.equal(checked.allowed, true);
 });

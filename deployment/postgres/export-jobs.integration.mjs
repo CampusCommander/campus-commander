@@ -721,12 +721,10 @@ export async function qualifyExportJobs({
       // The Audit grant sees the job, so the refusal comes from the cancel write check.
       assert.equal(
         (
-          await statement('SELECT cc.job_visible($1,$2,$3,$4) AS visible', [
-            auditor,
-            auditorVersion,
-            customer,
-            owner.id,
-          ])
+          await statement(
+            'SELECT cc.job_visible($1,$2,$3,$4,NULL::text[]) AS visible',
+            [auditor, auditorVersion, customer, owner.id],
+          )
         )[0].visible,
         true,
       );

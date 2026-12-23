@@ -160,6 +160,7 @@ const userRefreshDetail = {
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: null,
+  canCancel: false,
   correlationId: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
   latestActivity: {
     at: '2026-10-19T11:31:12.000Z',

@@ -314,6 +314,7 @@ const completedJob = (displayId: string, id: string): JobDetail => ({
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: null,
+  canCancel: false,
   correlationId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
   latestActivity: {
     at: '2026-10-19T12:01:00.000Z',

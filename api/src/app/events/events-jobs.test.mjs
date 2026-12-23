@@ -40,7 +40,7 @@ registerHooks({
 const { EventsController } = await import('./events.controller.ts');
 const { authorizeCoverage } = await import('../auth/authorize-action.ts');
 const { FULL_ACCESS } = await import('../entity-kit/entity-scope.ts');
-const { seesEveryJob } = await import('../jobs/jobs.ts');
+const { seesEveryJob } = await import('../jobs/job-visibility.ts');
 
 const CUSTOMER = 'C0123456';
 const ACTOR = '44444444-4444-4444-8444-444444444444';
@@ -146,8 +146,9 @@ async function open({ reader, answer = async () => null } = {}) {
   const calls = { visibleJob: [], authorize: [] };
   const listeners = [];
   const devices = {
-    // The production rule of the controller: a district or platform job grant sees every job.
-    jobVisibility: (seen, customerId) => seesEveryJob(seen, customerId),
+    // The production rule of the controller: coverage all of a job read or platform audit:read
+    // sees every job.
+    jobVisibility: (seen) => seesEveryJob(seen),
     visibleJob: async (seen, customerId, jobId) => {
       calls.visibleJob.push([seen, customerId, jobId]);
       return answer(jobId);
@@ -205,15 +206,10 @@ const jobReaderOnly = session({
     { action: 'users:read', coverage: 'all' },
   ],
 });
-/** The same reader with the district job read of the fixture. */
+/** The same reader with coverage all of jobs:read (the only every-job rule, design 3.8). */
 const everyJobReader = session({
-  grants: [
-    {
-      action: 'jobs:read',
-      scope: { kind: 'district', customerId: CUSTOMER },
-    },
-  ],
   assetCoverage: [
+    { action: 'jobs:read', coverage: 'all' },
     { action: 'devices:read', coverage: 'all' },
     { action: 'users:read', coverage: 'all' },
   ],

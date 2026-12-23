@@ -116,6 +116,7 @@ const joinedRow = (overrides = {}) => {
     last_run_created_at: overrides.lastRun?.createdAt ?? null,
     last_run_started_at: overrides.lastRun?.startedAt ?? null,
     last_run_finished_at: overrides.lastRun?.finishedAt ?? null,
+    can_manage: overrides.canManage ?? false,
   };
 };
 

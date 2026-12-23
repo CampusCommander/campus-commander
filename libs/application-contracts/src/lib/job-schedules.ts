@@ -115,6 +115,9 @@ export const jobScheduleSchema = jobScheduleRowSchema.extend({
   pausedBy: jobPersonSchema.nullable(),
   pausedAt: z.iso.datetime({ offset: true }).nullable(),
   lastRun: jobScheduleLastRunSchema.nullable(),
+  /** True when the person created the schedule or manages the job by scope or whole domain
+   * (S3 design 3.7 item 8 and 3.10 item 3). */
+  canManage: z.boolean(),
 });
 export const jobScheduleResponseSchema = z.strictObject({
   schedule: jobScheduleSchema.nullable(),

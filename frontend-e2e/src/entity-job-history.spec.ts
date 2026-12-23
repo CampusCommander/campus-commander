@@ -411,6 +411,7 @@ const reportJobDetail = {
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: null,
+  canCancel: false,
   correlationId: uuid(7001),
   latestActivity: {
     at: '2026-12-19T15:45:00.000Z',

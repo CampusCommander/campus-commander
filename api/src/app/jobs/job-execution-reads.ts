@@ -27,6 +27,7 @@ import {
   type JobStatus,
 } from '@campus/application-contracts';
 import { z } from 'zod';
+import { jobVisibleSql } from './job-visibility';
 
 /**
  * The execution reads of the job list and the job detail (design sections 4.3, 5.6, 5.7, and 14
@@ -754,7 +755,7 @@ export async function readExecutionDeprovisionReason(
 
 /**
  * Attach the step states of the latest executions of one answer, in one query (ruling 3). The
- * read joins `cc.jobs` and applies `cc.job_visible`, as every execution read does (ruling 8).
+ * read joins `cc.jobs` and applies the job visibility rule, as every execution read does (ruling 8).
  * Each row carries the item total, the finished items, and both batch sums of its step. The
  * caller passes the rows method of its own database handle.
  */
@@ -791,7 +792,7 @@ export async function attachExecutionSteps(
         FROM cc.job_execution_batches b
         WHERE b.execution_id=s.execution_id AND b.step_name=s.step_name) b ON true
       WHERE s.execution_id=ANY($4::uuid[]) AND j.customer_id=$3
-        AND cc.job_visible($1,$2,$3,j.requested_by)
+        AND ${jobVisibleSql({ actor: '$1', version: '$2', customer: '$3' })}
       ORDER BY s.execution_id, s.position, s.step_name`,
     [actor[0], actor[1], customerId, ids],
   );

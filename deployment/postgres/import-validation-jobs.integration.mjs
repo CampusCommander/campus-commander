@@ -1182,12 +1182,10 @@ export async function qualifyImportValidationJobs({
       ).permission_version;
       assert.equal(
         (
-          await adminRow('SELECT cc.job_visible($1,$2,$3,$4) AS visible', [
-            auditor.id,
-            auditor.version,
-            customer,
-            actor.id,
-          ])
+          await adminRow(
+            'SELECT cc.job_visible($1,$2,$3,$4,NULL::text[]) AS visible',
+            [auditor.id, auditor.version, customer, actor.id],
+          )
         ).visible,
         true,
         'The audit grant sees the job of another person.',

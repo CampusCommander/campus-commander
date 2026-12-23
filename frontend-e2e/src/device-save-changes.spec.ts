@@ -290,6 +290,7 @@ class SaveChangesSimulator {
       statusAction: null,
       deprovisionReason: null,
       targetOrgUnitPaths: [],
+      canCancel: false,
       correlationId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
       latestActivity: {
         at: '2026-10-21T18:03:00.000Z',

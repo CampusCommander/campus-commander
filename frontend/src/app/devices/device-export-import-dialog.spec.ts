@@ -57,6 +57,7 @@ const exportDetail = (overrides: Partial<JobDetail> = {}): JobDetail => ({
   statusAction: null,
   deprovisionReason: null,
   targetOrgUnitPaths: null,
+  canCancel: false,
   importSource: null,
   plan: null,
   importDisplayId: null,
@@ -1647,6 +1648,7 @@ function exportScheduleAnswer(
     changedBy: null,
     pausedBy: null,
     pausedAt: null,
+    canManage: false,
     lastRun: null,
   };
 }
