@@ -502,6 +502,8 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
       'run',
       '-d',
       '--rm',
+      '--label',
+      `cc.card=${process.env.HERMES_KANBAN_TASK ?? 'cc-card-unset'}`,
       '--name',
       redisContainer,
       '-p',
