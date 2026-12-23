@@ -14,7 +14,7 @@
 
 /* The stopping phase of a stopped validation reads with the stop glyph (state 24). */
 .phase.is-stopped .phase-dot {
-  background: var(--cc-text-secondary);
+  background: var(--tx2);
 }
 
 .phase-dot .material-symbols-outlined {
@@ -40,10 +40,10 @@
   z-index: 2;
   inset: 0 0 0 auto;
   width: 520px;
-  border-block-start: 1px solid var(--cc-border);
-  border-inline-start: 1px solid var(--cc-border);
-  border-end-start-radius: var(--cc-radius-control);
-  background: var(--cc-surface-card);
+  border-block-start: 1px solid var(--bd);
+  border-inline-start: 1px solid var(--bd);
+  border-end-start-radius: var(--rad);
+  background: var(--surf);
   box-shadow: -8px 0 24px rgb(32 33 36 / 8%);
 }
 
@@ -56,67 +56,67 @@
 .file-block {
   display: flex;
   flex-direction: column;
-  gap: var(--cc-space-sm);
-  margin-block-start: var(--cc-space-sm);
+  gap: var(--sp-s);
+  margin-block-start: var(--sp-s);
 }
 
 .drop-zone {
   display: flex;
   align-items: center;
-  gap: var(--cc-space-md);
+  gap: var(--sp-m);
   min-height: 64px;
-  padding: var(--cc-space-sm) var(--cc-space-lg);
+  padding: var(--sp-s) var(--sp-l);
   border: 1px dashed var(--cc-border-control);
-  border-radius: var(--cc-radius-control);
+  border-radius: var(--rad);
   background: var(--cc-surface-app);
 }
 
 .drop-zone > .material-symbols-outlined {
-  color: var(--cc-text-secondary);
+  color: var(--tx2);
 }
 
 /* The Drive zone of states 05, 07, and 08: the shape of the drop zone with one outlined
    action, one compact row (composition choice 5). */
 .drop-zone.drive-zone {
   min-height: 48px;
-  padding-block: var(--cc-space-xs);
+  padding-block: var(--sp-x);
 }
 
 .drive-zone > .material-symbols-outlined {
-  color: var(--cc-text-secondary);
+  color: var(--tx2);
 }
 
 /* The Tab select of state 07 sits in the file's text column, under its facts. */
 .tab-field {
   width: 100%;
-  margin-block-start: var(--cc-space-sm);
+  margin-block-start: var(--sp-s);
 }
 
 /* The Drive header check runs: the line names the wait, in the secondary text color. */
 .check-line.checking {
-  color: var(--cc-text-secondary);
+  color: var(--tx2);
 }
 
 .drop-text {
   flex: 1;
   min-width: 0;
-  color: var(--cc-text-secondary);
+  color: var(--tx2);
 }
 
 /* The chosen file of states 09 and 10: the name, the facts, and the header check line. */
 .file-item {
   display: grid;
   grid-template-columns: 40px minmax(0, 1fr);
-  column-gap: var(--cc-space-md);
+  column-gap: var(--sp-m);
   align-items: start;
-  padding: var(--cc-space-md) var(--cc-space-lg);
-  border: 1px solid var(--cc-border);
-  border-radius: var(--cc-radius-control);
-  background: var(--cc-surface-card);
+  padding: var(--sp-m) var(--sp-l);
+  border: 1px solid var(--bd);
+  border-radius: var(--rad);
+  background: var(--surf);
 }
 
 .file-item.is-error {
-  border-color: var(--cc-status-error-text);
+  border-color: var(--etx);
 }
 
 .file-item .file-glyph {
@@ -124,9 +124,9 @@
   place-items: center;
   width: 40px;
   height: 40px;
-  border-radius: var(--cc-radius-control);
-  background: var(--cc-surface-hover);
-  color: var(--cc-text-secondary);
+  border-radius: var(--rad);
+  background: var(--hov);
+  color: var(--tx2);
 }
 
 .file-text {
@@ -141,9 +141,9 @@
 
 .check-line {
   display: flex;
-  gap: var(--cc-space-xs);
+  gap: var(--sp-x);
   align-items: flex-start;
-  margin: var(--cc-space-sm) 0 0;
+  margin: var(--sp-s) 0 0;
   font-size: 12px;
   line-height: 16px;
 }
@@ -158,14 +158,14 @@
 }
 
 .file-check.bad {
-  color: var(--cc-status-error-text);
+  color: var(--etx);
 }
 
 /* The counters of states 12 and 24: a value over its label, in plain columns (mockup). */
 .counters {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: var(--cc-space-md);
+  gap: var(--sp-m);
   margin: 0;
 }
 
@@ -176,7 +176,7 @@
 }
 
 .counter dt {
-  color: var(--cc-text-secondary);
+  color: var(--tx2);
   font-size: 14px;
   line-height: 20px;
 }
@@ -190,14 +190,14 @@
 
 /* The stopped note of state 24: a one-way statement, not an error. */
 .action-note.stopped {
-  border-color: var(--cc-border);
+  border-color: var(--bd);
 }
 
 /* The report of states 13 to 15 and 18 to 22: the counts, then one bordered panel. */
 .step.report {
   flex: 1;
   min-height: 0;
-  gap: var(--cc-space-lg);
+  gap: var(--sp-l);
 }
 
 .report-counts {
@@ -209,14 +209,14 @@
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: var(--cc-space-md);
+  gap: var(--sp-m);
   margin: 0;
 }
 
 .count-term {
   display: inline-flex;
   align-items: baseline;
-  gap: var(--cc-space-xs);
+  gap: var(--sp-x);
 }
 
 .count-term dd {
@@ -227,7 +227,7 @@
 }
 
 .count-term dt {
-  color: var(--cc-text-secondary);
+  color: var(--tx2);
   font-size: 14px;
   line-height: 20px;
 }
@@ -237,22 +237,22 @@
 }
 
 .count-term.tone-warning dd {
-  color: var(--cc-status-warning-text);
+  color: var(--wtx);
 }
 
 .count-term.tone-error dd {
-  color: var(--cc-status-error-text);
+  color: var(--etx);
 }
 
 .count-sign {
-  color: var(--cc-text-secondary);
+  color: var(--tx2);
   font-size: 20px;
   line-height: 28px;
 }
 
 .change-line {
   max-width: none;
-  margin: var(--cc-space-xs) 0 0;
+  margin: var(--sp-x) 0 0;
   font-weight: 500;
 }
 
@@ -260,8 +260,8 @@
 .meta-line {
   /* The global prose measure is narrower than the dialog body. */
   max-width: none;
-  margin: var(--cc-space-xs) 0 0;
-  color: var(--cc-text-secondary);
+  margin: var(--sp-x) 0 0;
+  color: var(--tx2);
   font-size: 12px;
   line-height: 16px;
 }
@@ -273,9 +273,9 @@
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  border: 1px solid var(--cc-border);
-  border-radius: var(--cc-radius-control);
-  background: var(--cc-surface-card);
+  border: 1px solid var(--bd);
+  border-radius: var(--rad);
+  background: var(--surf);
 }
 
 .report-views {
@@ -283,9 +283,9 @@
   flex: none;
   align-items: center;
   justify-content: space-between;
-  gap: var(--cc-space-sm);
-  padding-inline-end: var(--cc-space-sm);
-  border-block-end: 1px solid var(--cc-border);
+  gap: var(--sp-s);
+  padding-inline-end: var(--sp-s);
+  border-block-end: 1px solid var(--bd);
 }
 
 .report-panel > mat-tab-nav-panel {
@@ -316,7 +316,7 @@
   flex-grow: 0;
   flex-shrink: 0;
   min-width: 0;
-  padding-inline: var(--cc-space-lg);
+  padding-inline: var(--sp-l);
 }
 
 /* The count of a tab: the surface chip of the approved mockup (states 13 to 15). */
@@ -326,11 +326,11 @@
   justify-content: center;
   min-width: 24px;
   height: 20px;
-  margin-inline-start: var(--cc-space-sm);
+  margin-inline-start: var(--sp-s);
   padding: 0 6px;
-  border-radius: var(--cc-radius-chip);
-  background: var(--cc-surface-hover);
-  color: var(--cc-text-secondary);
+  border-radius: var(--chip);
+  background: var(--hov);
+  color: var(--tx2);
   font-size: 12px;
   line-height: 16px;
   font-weight: 500;
@@ -338,11 +338,11 @@
 }
 
 .tab-count.tone-error {
-  color: var(--cc-status-error-text);
+  color: var(--etx);
 }
 
 .tab-count.tone-warning {
-  color: var(--cc-status-warning-text);
+  color: var(--wtx);
 }
 
 .report-table-wrap {
@@ -363,10 +363,10 @@
   top: 0;
   z-index: 1;
   height: 36px;
-  padding: 0 var(--cc-space-md);
-  border-block-end: 1px solid var(--cc-border);
-  background: var(--cc-surface-card);
-  color: var(--cc-text-secondary);
+  padding: 0 var(--sp-m);
+  border-block-end: 1px solid var(--bd);
+  background: var(--surf);
+  color: var(--tx2);
   font-size: 12px;
   line-height: 16px;
   font-weight: 500;
@@ -375,8 +375,8 @@
 
 .report-table td {
   height: 34px;
-  padding: 7px var(--cc-space-md);
-  border-block-start: 1px solid var(--cc-border);
+  padding: 7px var(--sp-m);
+  border-block-start: 1px solid var(--bd);
   vertical-align: top;
 }
 
@@ -416,16 +416,16 @@
 /* An empty view: the message in the middle of the bounded table (states 14 and 15). */
 .report-table .message-row td {
   height: auto;
-  padding: var(--cc-space-xxxl) var(--cc-space-md);
+  padding: var(--sp-xxl) var(--sp-m);
   border-block-start: 0;
-  color: var(--cc-text-secondary);
+  color: var(--tx2);
   text-align: center;
 }
 
 .device-cell {
   display: flex;
   align-items: center;
-  gap: var(--cc-space-xs);
+  gap: var(--sp-x);
   min-width: 0;
   /* The 24 px glyph keeps the compact row height of the approved table. */
   margin-block: -4px;
@@ -444,7 +444,7 @@
   width: 24px;
   height: 24px;
   border-radius: 50%;
-  color: var(--cc-text-link);
+  color: var(--lnk);
   vertical-align: middle;
 }
 
@@ -453,7 +453,7 @@
 }
 
 .muted {
-  color: var(--cc-text-secondary);
+  color: var(--tx2);
 }
 
 /* A long path or value takes one line and a start cut, and its tooltip holds the whole text
@@ -466,14 +466,14 @@
 }
 
 .cut.clear {
-  color: var(--cc-text-secondary);
+  color: var(--tx2);
   font-style: italic;
 }
 
 .value-note,
 .value-length {
   display: block;
-  color: var(--cc-text-secondary);
+  color: var(--tx2);
   font-size: 12px;
   line-height: 16px;
 }
@@ -481,7 +481,7 @@
 /* A value cell keeps its cut on one line, with the arrow of the New value before it. */
 .value-cell {
   display: flex;
-  gap: var(--cc-space-xs);
+  gap: var(--sp-x);
   min-width: 0;
 }
 
@@ -492,19 +492,19 @@
 
 .arrow {
   flex: none;
-  color: var(--cc-text-secondary);
+  color: var(--tx2);
 }
 
 .change-chip {
   display: inline-flex;
   align-items: center;
-  gap: var(--cc-space-sm);
+  gap: var(--sp-s);
   min-height: 24px;
   /* The chip keeps the compact 34 px row of the approved table. */
   margin-block: -2px;
-  padding-inline: var(--cc-space-md);
-  border: 1px solid var(--cc-border);
-  border-radius: var(--cc-radius-chip);
+  padding-inline: var(--sp-m);
+  border: 1px solid var(--bd);
+  border-radius: var(--chip);
   font-size: 12px;
   line-height: 16px;
   white-space: nowrap;
@@ -515,23 +515,23 @@
 }
 
 .change-chip.tone-warning .dot {
-  background: var(--cc-status-warning);
+  background: var(--wrn);
 }
 
 .change-chip.tone-error .dot {
-  background: var(--cc-status-error);
+  background: var(--err);
 }
 
 .warn-icon {
-  margin-inline-end: var(--cc-space-xs);
-  color: var(--cc-status-warning-text);
+  margin-inline-end: var(--sp-x);
+  color: var(--wtx);
   font-family: 'Material Symbols Outlined';
   font-size: 16px;
   vertical-align: middle;
 }
 
 .col-reason .warn-icon {
-  color: var(--cc-status-error-text);
+  color: var(--etx);
 }
 
 /* The pager of the report: 10 lines a page, with the page text at the start (UI-03). */
@@ -541,16 +541,15 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--cc-space-sm);
+  gap: var(--sp-s);
   min-height: 48px;
-  padding: var(--cc-space-xs) var(--cc-space-md) var(--cc-space-xs)
-    var(--cc-space-lg);
-  border-block-start: 1px solid var(--cc-border);
+  padding: var(--sp-x) var(--sp-m) var(--sp-x) var(--sp-l);
+  border-block-start: 1px solid var(--bd);
 }
 
 .pager-text {
   flex: 1;
-  color: var(--cc-text-secondary);
+  color: var(--tx2);
   font-size: 14px;
   line-height: 20px;
   font-variant-numeric: tabular-nums;
@@ -560,4 +559,65 @@
   display: flex;
   flex: none;
   align-items: center;
+}
+
+/* Narrow reports (320 px screenshots, S2-F2). The desktop layout stays unchanged. */
+@media (max-width: 599px) {
+  .report-views {
+    flex-wrap: wrap;
+    gap: var(--sp-x);
+    padding: 0 0 var(--sp-x);
+  }
+  .report-tabs {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+  .report-tabs ::ng-deep .mat-mdc-tab-header {
+    height: auto;
+  }
+  .report-tabs ::ng-deep .mat-mdc-tab-label-container,
+  .report-tabs ::ng-deep .mat-mdc-tab-list,
+  .report-tabs ::ng-deep .mat-mdc-tab-links {
+    overflow: visible;
+    height: auto;
+    flex-wrap: wrap;
+  }
+  .report-tabs ::ng-deep .mat-mdc-tab-link {
+    padding-inline: var(--sp-s);
+  }
+  .report-tabs ::ng-deep .mat-mdc-tab-header-pagination {
+    display: none;
+  }
+  .report-panel {
+    min-height: 400px;
+  }
+  .report-table:not(.rs) col {
+    width: auto !important;
+  }
+  .report-table:not(.rs) col:nth-child(1) {
+    width: 10% !important;
+  }
+  .report-table.rv col:nth-child(3) {
+    width: 28% !important;
+  }
+  .report-table:not(.rs) th,
+  .report-table:not(.rs) td {
+    height: auto;
+    padding: 4px 2px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    font-size: 11px;
+    line-height: 14px;
+  }
+  .report-table:not(.rs) .cut {
+    overflow: visible;
+    text-overflow: clip;
+    white-space: normal;
+  }
+  .report-table:not(.rs) .device-cell .nw {
+    white-space: normal;
+  }
+  .report-table:not(.rs) .device-link {
+    display: none;
+  }
 }
