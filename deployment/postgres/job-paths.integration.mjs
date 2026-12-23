@@ -703,6 +703,51 @@ export async function qualifyJobPaths({
         const caseJob = await createJob(['/Schools/Smith']);
         await publish(treeOf({ smith: '/Schools/smith' }));
         assert.deepEqual(await jobPaths(caseJob.jobId), ['/Schools/smith']);
+
+        // A removed unit whose path a new unit takes in a LATER publish: the old list stays
+        // NULL, while a job confirmed for the new unit maps with it.
+        await publish(treeOf());
+        const removedEarlier = await createJob(['/Schools/Jones/Students']);
+        await publish(treeOf({ jones: null }));
+        assert.equal(await jobPaths(removedEarlier.jobId), null);
+        const laterJones = [
+          {
+            orgUnitId: 's3b2-later-jones',
+            name: 'Later Jones',
+            orgUnitPath: '/Schools/Jones',
+            parentOrgUnitId: SCHOOLS,
+          },
+          {
+            orgUnitId: 's3b2-later-jones-students',
+            name: 'Later Jones Students',
+            orgUnitPath: '/Schools/Jones/Students',
+            parentOrgUnitId: 's3b2-later-jones',
+          },
+        ];
+        await publish(treeOf({ jones: null, extra: laterJones }));
+        assert.equal(await jobPaths(removedEarlier.jobId), null);
+        const freshJob = await createJob(['/Schools/Jones']);
+        await publish(
+          treeOf({
+            jones: null,
+            extra: [
+              {
+                ...laterJones[0],
+                name: 'Later Jones Academy',
+                orgUnitPath: '/Schools/Jones Academy',
+              },
+              {
+                ...laterJones[1],
+                name: 'Later Jones Academy Students',
+                orgUnitPath: '/Schools/Jones Academy/Students',
+              },
+            ],
+          }),
+        );
+        assert.equal(await jobPaths(removedEarlier.jobId), null);
+        assert.deepEqual(await jobPaths(freshJob.jobId), [
+          '/Schools/Jones Academy',
+        ]);
       },
     );
 
@@ -710,12 +755,15 @@ export async function qualifyJobPaths({
       'S3B2-4: name-only and unchanged publishes touch nothing, and apply_org_unit_sync and refresh_org_units both rewrite paths',
       async () => {
         await publish(treeOf());
+        // "A job of another list": a job whose list holds a different live unit path.
         const needle = await createJob(['/Schools/Smith/Students']);
         const nullJob = await createJob(null);
         const noUnit = await createJob(['/No Live Unit/Path']);
+        const otherList = await createJob(['/District Office']);
         const before = await jobSnapshot(needle.jobId);
         const beforeNull = await jobSnapshot(nullJob.jobId);
         const beforeNoUnit = await jobSnapshot(noUnit.jobId);
+        const beforeOther = await jobSnapshot(otherList.jobId);
 
         await publish(treeOf({ smithName: 'Smith Renamed Only' }));
         await publish(treeOf());
@@ -724,10 +772,12 @@ export async function qualifyJobPaths({
         ]);
         assert.deepEqual(await jobPaths(nullJob.jobId), null);
         assert.deepEqual(await jobPaths(noUnit.jobId), ['/No Live Unit/Path']);
+        assert.deepEqual(await jobPaths(otherList.jobId), ['/District Office']);
         for (const [jobId, snapshot] of [
           [needle.jobId, before],
           [nullJob.jobId, beforeNull],
           [noUnit.jobId, beforeNoUnit],
+          [otherList.jobId, beforeOther],
         ]) {
           const after = await jobSnapshot(jobId);
           assert.equal(after.revision, snapshot.revision);
@@ -758,9 +808,17 @@ export async function qualifyJobPaths({
         ]);
         assert.deepEqual(await jobPaths(nullJob.jobId), null);
         assert.deepEqual(await jobPaths(noUnit.jobId), ['/No Live Unit/Path']);
+        assert.deepEqual(await jobPaths(otherList.jobId), ['/District Office']);
         const afterRefresh = await jobSnapshot(needle.jobId);
         assert.equal(afterRefresh.revision, before.revision);
         assert.equal(afterRefresh.publications, before.publications);
+        const afterRefreshOther = await jobSnapshot(otherList.jobId);
+        assert.equal(afterRefreshOther.revision, beforeOther.revision);
+        assert.equal(
+          afterRefreshOther.changed_at.getTime(),
+          beforeOther.changed_at.getTime(),
+        );
+        assert.equal(afterRefreshOther.publications, beforeOther.publications);
 
         // apply_org_unit_sync.
         await publish(treeOf());
@@ -796,6 +854,7 @@ export async function qualifyJobPaths({
         assert.deepEqual(await jobPaths(needle.jobId), [
           '/Schools/Applied Smith/Students',
         ]);
+        assert.deepEqual(await jobPaths(otherList.jobId), ['/District Office']);
       },
     );
 
