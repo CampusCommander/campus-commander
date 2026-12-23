@@ -340,12 +340,13 @@ export class UsersService {
     );
     this.categoryPlans = new UserCategoryPlans({
       base: (session) => this.categoryPlanBase(session),
-      authorize: (session, _customerId, correlationId) =>
-        this.auth.authorizeCoverage(
+      authorize: async (session, _customerId, correlationId) => {
+        await this.auth.authorizeCoverage(
           session,
           'users:schema-manage',
           correlationId,
-        ),
+        );
+      },
       create: (session, plan) => this.writeCategoryPlan(session, plan),
       read: (session, planId) => this.readCategoryPlan(session, planId),
       confirm: (session, planId, digest, phrase, correlationId) =>
