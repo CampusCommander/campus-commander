@@ -799,6 +799,56 @@ describe('ScheduleDetailStore', () => {
     },
   );
 
+  it('waits for a queued reread after a 403 before the write returns', async () => {
+    let releaseRuns: (response: Response) => void = () => undefined;
+    let holdRuns = true;
+    let runsRequested = false;
+    let pausePosted = false;
+    let allowed = true;
+    const { store } = setup(async (path) => {
+      if (path === '/api/job-schedules/SCH-004')
+        return Response.json({ schedule: schedule({ canManage: allowed }) });
+      if (path.startsWith('/api/jobs/CMD-118/executions')) {
+        if (holdRuns) {
+          runsRequested = true;
+          return new Promise<Response>((resolve) => {
+            releaseRuns = resolve;
+          });
+        }
+        return runsAnswer();
+      }
+      if (path.startsWith('/api/jobs/CMD-118/targets')) return targetsAnswer();
+      if (path.endsWith('/schedule/pause')) {
+        pausePosted = true;
+        return Response.json({ reason: 'forbidden' }, { status: 403 });
+      }
+      return defaultHandler()(path, undefined);
+    });
+    const init = store.init('SCH-004');
+    await vi.waitFor(() => expect(runsRequested).toBe(true));
+    expect(store.schedule()?.canManage).toBe(true);
+    allowed = false;
+
+    const toggle = store.toggle(true);
+    await vi.waitFor(() => expect(pausePosted).toBe(true));
+    let finished = false;
+    void toggle.then(() => {
+      finished = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    // The reread is queued behind the held runs read; the write has not returned yet.
+    expect(finished).toBe(false);
+    holdRuns = false;
+    releaseRuns(runsAnswer());
+    expect(await toggle).toEqual({
+      status: 'error',
+      message: 'You can no longer change this schedule.',
+    });
+    expect(finished).toBe(true);
+    expect(store.schedule()?.canManage).toBe(false);
+    await init;
+  });
+
   it('shows the 404 sentence after a refused write and replaces the page when the reread is 404', async () => {
     let lost = false;
     const { store, requestMock } = setup(async (path, body) => {

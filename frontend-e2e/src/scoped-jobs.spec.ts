@@ -1112,6 +1112,96 @@ test.describe('scoped jobs', () => {
     expect(pauseState.scheduleReads).toBeGreaterThan(pauseReads);
   });
 
+  test('a refused cancel and a refused pause keep focus when a page read is in flight', async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewports[0]);
+    const state = await world(page, priyaManager);
+    state.cancelRefusal = 'false';
+
+    // Hold the operations read so the 403 arrives while a page read is still in flight.
+    let releaseOperations: () => void = () => undefined;
+    const heldOperations = new Promise<void>((resolve) => {
+      releaseOperations = resolve;
+    });
+    await page.route('**/api/jobs/UPD-041/operations*', async (route) => {
+      await heldOperations;
+      await route.fallback();
+    });
+    const operationsRequest = page.waitForRequest(
+      '**/api/jobs/UPD-041/operations*',
+    );
+    await page.goto('/jobs/UPD-041');
+    await operationsRequest;
+    await expect(page.locator('#cancel-job')).toBeVisible();
+    const readsBefore = state.jobReads;
+    await page.locator('#cancel-job').click();
+    const dialog = page.getByRole('alertdialog');
+    await expect(dialog).toBeVisible();
+    const cancelAnswer = page.waitForResponse(
+      (response) =>
+        response.request().method() === 'POST' &&
+        new URL(response.url()).pathname === '/api/jobs/UPD-041/cancel',
+    );
+    await dialog.getByRole('button', { name: 'Cancel pending work' }).click();
+    await cancelAnswer;
+    // Let the page take the 403 while the operations read still holds.
+    await page.waitForTimeout(100);
+    expect(state.jobReads).toBe(readsBefore);
+    releaseOperations();
+    await expect(page.locator('p.error[role="alert"]').first()).toHaveText(
+      'You do not have permission to cancel this job.',
+    );
+    await expect(dialog).toBeHidden();
+    await expect(page.locator('#cancel-job')).toHaveCount(0);
+    await expect(page.locator('#job-refresh')).toBeFocused();
+    expect(state.jobReads).toBeGreaterThan(readsBefore);
+    expect(state.cancelPosts).toBe(1);
+
+    await page.unroute('**/api/jobs/UPD-041/operations*');
+    await page.unroute('**/api/**');
+    const pauseState = await world(page, priyaManager);
+    pauseState.pauseRefusal = 'false';
+
+    // Hold the runs read so the 403 arrives while a page read is still in flight.
+    let releaseExecutions: () => void = () => undefined;
+    const heldExecutions = new Promise<void>((resolve) => {
+      releaseExecutions = resolve;
+    });
+    await page.route('**/api/jobs/CMD-118/executions*', async (route) => {
+      await heldExecutions;
+      await route.fallback();
+    });
+    const executionsRequest = page.waitForRequest(
+      '**/api/jobs/CMD-118/executions*',
+    );
+    await page.goto('/jobs/schedules/SCH-004');
+    await executionsRequest;
+    await expect(page.locator('#schedule-toggle')).toBeVisible();
+    const pauseReads = pauseState.scheduleReads;
+    const pauseAnswer = page.waitForResponse(
+      (response) =>
+        response.request().method() === 'POST' &&
+        new URL(response.url()).pathname === '/api/jobs/CMD-118/schedule/pause',
+    );
+    await page.locator('#schedule-toggle').click();
+    await pauseAnswer;
+    // Let the page take the 403 while the executions read still holds.
+    await page.waitForTimeout(100);
+    expect(pauseState.scheduleReads).toBe(pauseReads);
+    releaseExecutions();
+    await expect(page.locator('#schedule-action-error')).toHaveText(
+      'You can no longer change this schedule.',
+    );
+    await expect(page.locator('#schedule-toggle')).toHaveCount(0);
+    await expect(page.locator('#schedule-edit')).toHaveCount(0);
+    await expect(page.locator('#schedule-delete')).toHaveCount(0);
+    await expect(page.locator('.manage-note')).toBeVisible();
+    await expect(page.locator('#schedule-action-error')).toBeFocused();
+    expect(pauseState.scheduleReads).toBeGreaterThan(pauseReads);
+    await page.unroute('**/api/jobs/CMD-118/executions*');
+  });
+
   test('an access-changed frame turns an open job page into Job not found', async ({
     page,
   }) => {

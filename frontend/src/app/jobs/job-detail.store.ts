@@ -314,7 +314,7 @@ export class JobDetailStore {
             ? 'The operation settled. Reading the job again.'
             : 'The operation is no longer unknown. Reading the job again.',
         );
-        await this.reader.request();
+        await this.reader.requestSettled();
         return;
       }
       if (response.status === 403) {
@@ -325,7 +325,7 @@ export class JobDetailStore {
       }
       if (response.status === 404) {
         this.reconcileError.set('This job or operation no longer exists.');
-        await this.reader.request();
+        await this.reader.requestSettled();
         return;
       }
       this.reconcileError.set('Reconcile could not start. Try again.');
@@ -369,7 +369,7 @@ export class JobDetailStore {
       );
       if (!current()) return false;
       if (response.ok) {
-        await this.reader.request();
+        await this.reader.requestSettled();
         return current();
       }
       const body: unknown = await response.json().catch(() => null);
@@ -377,22 +377,23 @@ export class JobDetailStore {
       const reason = (body as { reason?: unknown } | null)?.reason;
       if (response.status === 403) {
         this.cancelError.set('You do not have permission to cancel this job.');
-        await this.reader.request();
+        // The dialog closes and focus moves after this call, so the reread must settle first.
+        await this.reader.requestSettled();
         return false;
       }
       if (response.status === 404) {
         this.cancelError.set('This job no longer exists.');
-        await this.reader.request();
+        await this.reader.requestSettled();
         return false;
       }
       if (response.status === 409 && reason === 'job-finished') {
         this.cancelError.set('The job finished before the cancel arrived.');
-        await this.reader.request();
+        await this.reader.requestSettled();
         return false;
       }
       if (response.status === 409 && reason === 'nothing-to-stop') {
         this.cancelError.set('The job holds no pending work to stop.');
-        await this.reader.request();
+        await this.reader.requestSettled();
         return false;
       }
       this.cancelError.set('Cancel could not start. Try again.');

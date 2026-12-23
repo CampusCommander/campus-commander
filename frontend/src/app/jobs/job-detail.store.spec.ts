@@ -1089,6 +1089,53 @@ describe('Cancel', () => {
     );
   });
 
+  it('waits for a queued reread after a 403 before cancel returns', async () => {
+    let releaseOperations: (response: Response) => void = () => undefined;
+    let holdOperations = true;
+    let operationsRequested = false;
+    let allowed = true;
+    const { store } = setup((path) => {
+      if (path.endsWith('/cancel'))
+        return Promise.resolve(
+          Response.json({ reason: 'cancel-not-permitted' }, { status: 403 }),
+        );
+      if (path.includes('/operations')) {
+        if (holdOperations) {
+          operationsRequested = true;
+          return new Promise<Response>((resolve) => {
+            releaseOperations = resolve;
+          });
+        }
+        return Promise.resolve(Response.json(operationsPage()));
+      }
+      return Promise.resolve(Response.json(detail({ canCancel: allowed })));
+    });
+    const init = store.init('UPD-006');
+    await vi.waitFor(() => expect(operationsRequested).toBe(true));
+    expect(store.job()?.canCancel).toBe(true);
+    allowed = false;
+
+    const cancel = store.cancel();
+    await vi.waitFor(() =>
+      expect(store.cancelError()).toBe(
+        'You do not have permission to cancel this job.',
+      ),
+    );
+    let finished = false;
+    void cancel.then(() => {
+      finished = true;
+    });
+    await flush();
+    // The reread is queued behind the held operations read; cancel has not returned yet.
+    expect(finished).toBe(false);
+    holdOperations = false;
+    releaseOperations(Response.json(operationsPage()));
+    expect(await cancel).toBe(false);
+    expect(finished).toBe(true);
+    expect(store.job()?.canCancel).toBe(false);
+    await init;
+  });
+
   it('reads again when the job finished before the request', async () => {
     const { store, requestMock } = setup(async (path) =>
       path.endsWith('/cancel')

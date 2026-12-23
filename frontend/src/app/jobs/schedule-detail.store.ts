@@ -256,8 +256,10 @@ export class ScheduleDetailStore {
       }
       const reason = refusalReason(await response.json().catch(() => null));
       if (!current()) return { status: 'ignored' };
-      if (response.status === 403 || response.status === 404)
-        await this.reader.request();
+      if (response.status === 403 || response.status === 404) {
+        // Focus and open editors follow this answer, so the reread must settle first.
+        await this.reader.requestSettled();
+      }
       return {
         status: 'error',
         message: scheduleWriteMessage(response.status, reason, kind),
