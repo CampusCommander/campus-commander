@@ -909,7 +909,9 @@ test('G6: clears the previous person rows after another person signs in', async 
   await expect(page.getByRole('cell', { name: /UPD-001/ })).toBeVisible();
   state.identity = 'lee';
   state.delay = 600;
-  await page.getByRole('button', { name: 'Open user menu' }).click();
+  await page
+    .getByRole('button', { name: 'Review administrator', exact: true })
+    .click();
   await page.getByRole('menuitem', { name: 'Sign out' }).click();
   await expect(
     page.getByRole('heading', { name: 'Sign in', exact: true }),

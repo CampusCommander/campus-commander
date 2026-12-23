@@ -741,7 +741,9 @@ test('clears the previous person jobs after another person signs in', async ({
 
   state.identity = 'alex';
   state.fail = 'http';
-  await page.getByRole('button', { name: 'Open user menu' }).click();
+  await page
+    .getByRole('button', { name: 'District operator', exact: true })
+    .click();
   await page.getByRole('menuitem', { name: 'Sign out' }).click();
   await expect(
     page.getByRole('heading', { name: 'Sign in', exact: true }),
@@ -754,7 +756,7 @@ test('clears the previous person jobs after another person signs in', async ({
     ),
   ).toBe('kept');
   await expect(
-    page.getByRole('button', { name: 'Open user menu' }),
+    page.getByRole('button', { name: 'Alex Rivera', exact: true }),
   ).toContainText('Alex Rivera');
   await expect(page.getByRole('alert')).toHaveText(
     'Job status is unavailable.',

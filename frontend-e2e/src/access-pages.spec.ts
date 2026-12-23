@@ -1050,8 +1050,8 @@ test('B4: states 01, 02, 06, and 12 keep the approved geometry', async ({
     'User Bulk Actions',
     'User Schema Manage',
   ]);
-  approx((await boxOf(page, '.name-row')).y, 168, 'name row y');
-  approx((await boxOf(page, '.perm-groups')).y, 278, 'panels y');
+  approx((await boxOf(page, '.name-row')).y, 172, 'name row y');
+  approx((await boxOf(page, '.perm-groups')).y, 282, 'panels y');
   approx((await boxOf(page, '.dlg-actions')).y, 811, 'actions y');
   const save = await boxOf(page, '.dlg-actions button:last-of-type');
   approx(save.x + save.width, 1256, 'save right');
@@ -1067,7 +1067,7 @@ test('B4: states 01, 02, 06, and 12 keep the approved geometry', async ({
   const small = await boxOf(page, '[role="dialog"]');
   approx(small.width, 480, 'assignment dialog width');
   const stack = await boxOf(page, '.stack');
-  approx(stack.y - small.y, 68, 'stack offset');
+  approx(stack.y - small.y, 72, 'stack offset');
   approx(
     (await boxOf(page, '.stack .mat-mdc-form-field')).y - stack.y,
     6,
@@ -1216,3 +1216,73 @@ test('B3: each write sends one request with its body', async ({ page }) => {
   });
   expect(writes[4].body).toEqual({});
 });
+
+/** The box of a floating form label and the visible scrollport of its dialog body. */
+async function floatingLabelInBody(page: Page, label: string) {
+  return page.evaluate((text) => {
+    const root = document.querySelector('[role="dialog"]') as HTMLElement;
+    const body = root.querySelector('.dlg-body') as HTMLElement;
+    const target = [...body.querySelectorAll('mat-label')].find(
+      (element) => element.textContent?.trim() === text,
+    ) as HTMLElement | undefined;
+    if (!target) throw new Error(`The dialog has no label ${text}.`);
+    const labelBox = target.getBoundingClientRect();
+    const bodyBox = body.getBoundingClientRect();
+    return {
+      label: {
+        x: labelBox.x,
+        y: labelBox.y,
+        width: labelBox.width,
+        height: labelBox.height,
+      },
+      body: {
+        x: bodyBox.x,
+        y: bodyBox.y,
+        width: bodyBox.width,
+        height: bodyBox.height,
+      },
+      scrollHeight: body.scrollHeight,
+      clientHeight: body.clientHeight,
+    };
+  }, label);
+}
+
+function expectLabelInsideBody(
+  geometry: Awaited<ReturnType<typeof floatingLabelInBody>>,
+) {
+  expect(geometry.label.y).toBeGreaterThanOrEqual(geometry.body.y);
+  expect(geometry.label.y + geometry.label.height).toBeLessThanOrEqual(
+    geometry.body.y + geometry.body.height,
+  );
+  expect(geometry.label.x).toBeGreaterThanOrEqual(geometry.body.x);
+  expect(geometry.label.x + geometry.label.width).toBeLessThanOrEqual(
+    geometry.body.x + geometry.body.width,
+  );
+  expect(geometry.scrollHeight).toBeLessThanOrEqual(geometry.clientHeight);
+}
+
+for (const theme of ['light', 'dark'] as const) {
+  test(`shows the floating role name label inside the dialog body in the ${theme} theme`, async ({
+    page,
+  }) => {
+    await openRoles(page, { theme });
+    await openBuildingTechnician(page);
+    expectLabelInsideBody(await floatingLabelInBody(page, 'Role name'));
+    await shot(page, `role-name-label-${theme}`);
+    await page.keyboard.press('Escape');
+    await expect(dialog(page)).toHaveCount(0);
+
+    await page.goto('/access/assignments');
+    await expect(
+      page.getByRole('table', { name: 'Access assignments', exact: true }),
+    ).toBeVisible();
+    await page
+      .getByRole('button', { name: 'Create access assignment' })
+      .click();
+    await expect(dialog(page)).toBeVisible();
+    await dialog(page).getByRole('combobox', { name: 'Platform user' }).click();
+    await page.getByRole('option', { name: 'it.park@example.org' }).click();
+    expectLabelInsideBody(await floatingLabelInBody(page, 'Platform user'));
+    await shot(page, `assignment-label-${theme}`);
+  });
+}

@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { userPageSchema } from '@campus/application-contracts';
 import { installLiveStreams, liveStreams } from './live-streams';
+import { effectiveOpacity, menuTextContrast } from './ui-contrast';
 
 const customerId = 'C0123456';
 // The hand-off screenshots land here. The default keeps the file inside the test output.
@@ -472,6 +473,12 @@ interface SignInOptions {
   staleRefresh?: boolean;
   /** The session carries no users:bulk-actions grant (K27 acceptance 3). */
   omitBulk?: boolean;
+  /** The session omits connection:diagnose, so Refresh Domain is unavailable. */
+  omitDiagnose?: boolean;
+  /** The session preference theme. */
+  theme?: 'light' | 'dark';
+  /** The session preference for the collapsed navigation. */
+  collapsed?: boolean;
   /** The preview request answers 413 (K27 acceptance 6). */
   previewFails?: boolean;
   /** The preview holds 18 proposed rows, so the review has a second page. */
@@ -541,9 +548,11 @@ async function signIn(page: Page, options: SignInOptions = {}) {
         },
       });
     if (path === '/api/auth/session') {
-      const sessionGrants = options.omitBulk
-        ? grants.filter((grant) => grant.action !== 'users:bulk-actions')
-        : grants;
+      const sessionGrants = grants.filter(
+        (grant) =>
+          !(options.omitBulk && grant.action === 'users:bulk-actions') &&
+          !(options.omitDiagnose && grant.action === 'connection:diagnose'),
+      );
       return route.fulfill({
         json: {
           identity: {
@@ -567,7 +576,10 @@ async function signIn(page: Page, options: SignInOptions = {}) {
                 action: grant.action,
                 coverage: 'all' as const,
               })),
-            preferences: { theme: 'light', navigationCollapsed: false },
+            preferences: {
+              theme: options.theme ?? 'light',
+              navigationCollapsed: options.collapsed ?? false,
+            },
           },
           csrfToken: 'a'.repeat(64),
           expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
@@ -2275,3 +2287,316 @@ test('asks the second review page at the server cursor (K27 acceptance 4)', asyn
     { disposition: 'eligible', cursor: 'p2' },
   ]);
 });
+
+/** A layout box of the shell geometry measurement. */
+interface Box {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+function overlap(first: Box, second: Box): boolean {
+  return (
+    first.x < second.x + second.width &&
+    second.x < first.x + first.width &&
+    first.y < second.y + second.height &&
+    second.y < first.y + first.height
+  );
+}
+
+/** The header and navigation boxes of the shell at the current viewport. */
+async function shellGeometry(page: Page) {
+  return page.evaluate(() => {
+    const measure = (element: Element) => {
+      const rect = element.getBoundingClientRect();
+      return {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+      };
+    };
+    const header = document.querySelector('header') as HTMLElement;
+    const title = document.querySelector('.header-title') as HTMLElement;
+    const controls = [
+      ...document.querySelectorAll('.header-actions > *'),
+    ].filter((element) => element.getBoundingClientRect().width > 0);
+    const nav = document.querySelector('nav') as HTMLElement;
+    return {
+      header: measure(header),
+      title: {
+        ...measure(title),
+        text: title.textContent?.trim() ?? '',
+        attr: title.getAttribute('title'),
+        scrollWidth: title.scrollWidth,
+        clientWidth: title.clientWidth,
+        textOverflow: getComputedStyle(title).textOverflow,
+        whiteSpace: getComputedStyle(title).whiteSpace,
+      },
+      controls: controls.map((element) => ({
+        box: measure(element),
+        label: element.getAttribute('aria-label') ?? '',
+      })),
+      nav: {
+        box: measure(nav),
+        links: [...nav.querySelectorAll('a')].map((link) => ({
+          label: link.getAttribute('aria-label') ?? '',
+          box: measure(link),
+          icon: measure(link.querySelector('mat-icon') as Element),
+        })),
+      },
+    };
+  });
+}
+
+/** The row and pager geometry of the Set attributes report tables. */
+async function reportGeometry(dialog: Locator) {
+  return dialog.evaluate((element) => {
+    const measure = (node: Element) => {
+      const rect = node.getBoundingClientRect();
+      return {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+        centerX: rect.x + rect.width / 2,
+        centerY: rect.y + rect.height / 2,
+      };
+    };
+    const maybe = (node: Element | null) => (node ? measure(node) : null);
+    const rows = [
+      ...element.querySelectorAll('.report-table tbody tr:not(.message-row)'),
+    ].map((row) => {
+      const cells = [...row.querySelectorAll('td')];
+      return {
+        height: row.getBoundingClientRect().height,
+        userCell: maybe(row.querySelector('.user-cell')),
+        name: maybe(row.querySelector('.user-cell .nw')),
+        email: maybe(cells[1]?.querySelector('.cut') ?? null),
+        current: maybe(row.querySelector('.current-value')),
+        next: maybe(
+          row.querySelector('.new-value') ?? row.querySelector('.not-updated'),
+        ),
+      };
+    });
+    const pager = [
+      ...element.querySelectorAll('.report-pager .pager-buttons button'),
+    ].map((button) => ({
+      button: measure(button),
+      icon: measure(
+        button.querySelector('.material-symbols-outlined') as Element,
+      ),
+    }));
+    return { rows, pager };
+  });
+}
+
+/** The distance between the highest and lowest vertical centers of the boxes. */
+function centerSpread(boxes: Array<{ centerY: number } | null>): number {
+  const centers = boxes
+    .filter((box): box is { centerY: number } => box !== null)
+    .map((box) => box.centerY);
+  return Math.max(...centers) - Math.min(...centers);
+}
+
+function expectPagerCenters(
+  pager: Array<{
+    button: { width: number; height: number; centerX: number; centerY: number };
+    icon: { width: number; height: number; centerX: number; centerY: number };
+  }>,
+) {
+  expect(pager.length).toBeGreaterThan(0);
+  for (const control of pager) {
+    expect(control.button.width).toBe(32);
+    expect(control.button.height).toBe(32);
+    expect(control.icon.width).toBe(20);
+    expect(control.icon.height).toBe(20);
+    expect(
+      Math.abs(control.icon.centerX - control.button.centerX),
+    ).toBeLessThanOrEqual(0.5);
+    expect(
+      Math.abs(control.icon.centerY - control.button.centerY),
+    ).toBeLessThanOrEqual(0.5);
+  }
+}
+
+for (const theme of ['light', 'dark'] as const) {
+  test(`keeps the Users refresh menu 4 px below its button and the disabled reason readable in the ${theme} theme`, async ({
+    page,
+  }) => {
+    await openUsers(page, { omitDiagnose: true, theme });
+    const refresh = page.getByRole('button', { name: 'Refresh', exact: true });
+    await expect(refresh).toBeVisible();
+    await refresh.click();
+    const menu = page.getByRole('menu');
+    await expect(menu).toBeVisible();
+    await expect(menu).toHaveCSS('opacity', '1');
+    const trigger = measured(await refresh.boundingBox());
+    const panel = measured(await menu.boundingBox());
+    expect(Math.round(panel.y - (trigger.y + trigger.height))).toBe(4);
+    expect(
+      Math.round(trigger.x + trigger.width - (panel.x + panel.width)),
+    ).toBe(0);
+    const items = menu.getByRole('menuitem');
+    await expect(items).toHaveCount(3);
+    await expect(items.nth(1)).toBeEnabled();
+    for (const [index, label, reason] of [
+      [0, 'Refresh Selected', 'Select users to refresh.'],
+      [2, 'Refresh Domain', 'Requires the Check Google connection permission.'],
+    ] as const) {
+      const item = items.nth(index);
+      await expect(item).toBeDisabled();
+      const labelText = item.locator('.refresh-menu-label');
+      const reasonText = item.locator('.refresh-menu-support');
+      await expect(labelText).toHaveText(label);
+      await expect(reasonText).toHaveText(reason);
+      const labelBox = measured(await labelText.boundingBox());
+      const reasonBox = measured(await reasonText.boundingBox());
+      expect(labelBox.y + labelBox.height).toBeLessThanOrEqual(
+        reasonBox.y + 0.5,
+      );
+      await expect(item).toHaveCSS('opacity', '1');
+      expect(await effectiveOpacity(labelText)).toBeCloseTo(0.38, 2);
+      expect(await effectiveOpacity(reasonText)).toBeCloseTo(1, 2);
+      expect(await menuTextContrast(reasonText)).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  test(`keeps the Users header at 64 px with 40 x 40 px controls in the ${theme} theme at 320 px`, async ({
+    page,
+  }) => {
+    await openUsers(page, { theme });
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.evaluate(() => document.fonts.ready);
+    const geometry = await shellGeometry(page);
+    expect(geometry.header.height).toBe(64);
+    expect(geometry.header.x).toBe(56);
+    expect(geometry.header.width).toBe(264);
+    expect(geometry.title.text).toBe('Users');
+    expect(geometry.title.attr).toBe('Users');
+    expect(geometry.controls).toHaveLength(4);
+    for (const control of geometry.controls) {
+      expect(control.box.width).toBe(40);
+      expect(control.box.height).toBe(40);
+      expect(control.box.x).toBeGreaterThanOrEqual(0);
+      expect(control.box.y).toBeGreaterThanOrEqual(0);
+      expect(control.box.x + control.box.width).toBeLessThanOrEqual(320);
+      expect(control.box.y + control.box.height).toBeLessThanOrEqual(64);
+    }
+    for (let first = 0; first < geometry.controls.length; first += 1) {
+      for (
+        let second = first + 1;
+        second < geometry.controls.length;
+        second += 1
+      ) {
+        expect(
+          overlap(geometry.controls[first].box, geometry.controls[second].box),
+        ).toBe(false);
+      }
+    }
+    expect(geometry.title.y).toBeGreaterThanOrEqual(geometry.header.y);
+    expect(geometry.title.y + geometry.title.height).toBeLessThanOrEqual(
+      geometry.header.y + geometry.header.height,
+    );
+    for (const control of geometry.controls) {
+      expect(overlap(geometry.title, control.box)).toBe(false);
+    }
+    await expect(page.locator('.account-label')).toBeHidden();
+    await expect(
+      page.getByRole('button', { name: 'District operator', exact: true }),
+    ).toHaveCount(1);
+  });
+
+  test(`shows each 24 px navigation icon inside its link in the ${theme} theme`, async ({
+    page,
+  }) => {
+    await openUsers(page, { theme });
+    for (const width of [760, 320] as const) {
+      await page.setViewportSize({ width, height: 800 });
+      await page.evaluate(() => document.fonts.ready);
+      const geometry = await shellGeometry(page);
+      expect(geometry.nav.box.width).toBe(56);
+      expect(geometry.nav.links.length).toBeGreaterThan(0);
+      for (const link of geometry.nav.links) {
+        expect(link.box.width).toBe(47);
+        expect(link.icon.width).toBe(24);
+        expect(link.icon.height).toBe(24);
+        expect(link.icon.x).toBeGreaterThanOrEqual(link.box.x);
+        expect(link.icon.y).toBeGreaterThanOrEqual(link.box.y);
+        expect(link.icon.x + link.icon.width).toBeLessThanOrEqual(
+          link.box.x + link.box.width,
+        );
+        expect(link.icon.y + link.icon.height).toBeLessThanOrEqual(
+          link.box.y + link.box.height,
+        );
+      }
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.getByRole('button', { name: 'Toggle navigation' }).click();
+    await expect(page.locator('.shell')).toHaveClass(/collapsed/);
+    await page.evaluate(() => document.fonts.ready);
+    const collapsed = await shellGeometry(page);
+    expect(collapsed.nav.box.width).toBe(56);
+    for (const link of collapsed.nav.links) {
+      expect(link.box.width).toBe(47);
+      expect(link.icon.width).toBe(24);
+      expect(link.icon.height).toBe(24);
+      expect(link.icon.x).toBeGreaterThanOrEqual(link.box.x);
+      expect(link.icon.x + link.icon.width).toBeLessThanOrEqual(
+        link.box.x + link.box.width,
+      );
+    }
+  });
+
+  test(`centers the Set attributes cells and the pager icons in the ${theme} theme`, async ({
+    page,
+  }) => {
+    await openUsers(page, { manyTargets: true, theme });
+    const dialog = await openSetAttributes(page);
+    await choosePrograms(page, dialog);
+    await dialog.getByRole('button', { name: 'Review', exact: true }).click();
+    await expect(dialog.locator('tbody tr')).toHaveCount(10);
+    await page.evaluate(() => document.fonts.ready);
+    const review = await reportGeometry(dialog);
+    expect(review.rows).toHaveLength(10);
+    for (const row of review.rows) {
+      expect(row.height).toBe(35);
+      expect(
+        centerSpread([
+          row.userCell,
+          row.name,
+          row.email,
+          row.current,
+          row.next,
+        ]),
+      ).toBeLessThanOrEqual(0.5);
+    }
+    expectPagerCenters(review.pager);
+
+    await dialog
+      .getByRole('button', { name: 'Set attributes on 18 users' })
+      .click();
+    await expect(
+      dialog.getByText('Job UAT-014 · Completed with errors'),
+    ).toBeVisible();
+    await expect(dialog.locator('tbody tr')).toHaveCount(10);
+    await page.evaluate(() => document.fonts.ready);
+    const results = await reportGeometry(dialog);
+    expect(results.rows).toHaveLength(10);
+    expect(results.rows.filter((row) => row.height === 58)).toHaveLength(1);
+    for (const row of results.rows) {
+      expect([36, 58]).toContain(row.height);
+      expect(
+        centerSpread([
+          row.userCell,
+          row.name,
+          row.email,
+          row.current,
+          row.next,
+        ]),
+      ).toBeLessThanOrEqual(0.5);
+    }
+    expectPagerCenters(results.pager);
+  });
+}

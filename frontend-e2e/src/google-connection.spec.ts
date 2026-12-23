@@ -522,3 +522,103 @@ test('customer import and review meet automated accessibility and overflow check
     });
   }
 });
+
+for (const theme of ['light', 'dark'] as const) {
+  test(`keeps the Google customer connection header at 64 px in the ${theme} theme at 320 px`, async ({
+    page,
+  }) => {
+    await fixture(page);
+    await page.evaluate((value) => {
+      document.documentElement.dataset['theme'] = value;
+    }, theme);
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.evaluate(() => document.fonts.ready);
+    const geometry = await page.evaluate(() => {
+      const measure = (element: Element) => {
+        const rect = element.getBoundingClientRect();
+        return {
+          x: rect.x,
+          y: rect.y,
+          width: rect.width,
+          height: rect.height,
+        };
+      };
+      const header = document.querySelector('header') as HTMLElement;
+      const title = document.querySelector('.header-title') as HTMLElement;
+      const controls = [
+        ...document.querySelectorAll('.header-actions > *'),
+      ].filter((element) => element.getBoundingClientRect().width > 0);
+      return {
+        header: measure(header),
+        title: {
+          ...measure(title),
+          text: title.textContent?.trim() ?? '',
+          attr: title.getAttribute('title'),
+          scrollWidth: title.scrollWidth,
+          clientWidth: title.clientWidth,
+          textOverflow: getComputedStyle(title).textOverflow,
+          whiteSpace: getComputedStyle(title).whiteSpace,
+        },
+        controls: controls.map((element) => measure(element)),
+      };
+    });
+    expect(geometry.header.height).toBe(64);
+    expect(geometry.header.x).toBe(56);
+    expect(geometry.header.width).toBe(264);
+    expect(geometry.title.text).toBe('Google customer connection');
+    expect(geometry.title.attr).toBe('Google customer connection');
+    expect(geometry.title.scrollWidth).toBeGreaterThan(
+      geometry.title.clientWidth,
+    );
+    expect(geometry.title.textOverflow).toBe('ellipsis');
+    expect(geometry.title.whiteSpace).toBe('nowrap');
+    expect(geometry.title.y).toBeGreaterThanOrEqual(geometry.header.y);
+    expect(geometry.title.y + geometry.title.height).toBeLessThanOrEqual(
+      geometry.header.y + geometry.header.height,
+    );
+    expect(geometry.title.x).toBeGreaterThanOrEqual(geometry.header.x);
+    expect(geometry.title.x + geometry.title.width).toBeLessThanOrEqual(
+      geometry.header.x + geometry.header.width,
+    );
+    expect(geometry.controls).toHaveLength(3);
+    for (const control of geometry.controls) {
+      expect(control.width).toBe(40);
+      expect(control.height).toBe(40);
+      expect(control.x).toBeGreaterThanOrEqual(0);
+      expect(control.y).toBeGreaterThanOrEqual(0);
+      expect(control.x + control.width).toBeLessThanOrEqual(320);
+      expect(control.y + control.height).toBeLessThanOrEqual(64);
+    }
+    for (let first = 0; first < geometry.controls.length; first += 1) {
+      for (
+        let second = first + 1;
+        second < geometry.controls.length;
+        second += 1
+      ) {
+        const left = geometry.controls[first];
+        const right = geometry.controls[second];
+        expect(
+          left.x < right.x + right.width &&
+            right.x < left.x + left.width &&
+            left.y < right.y + right.height &&
+            right.y < left.y + left.height,
+        ).toBe(false);
+      }
+    }
+    for (const control of geometry.controls) {
+      expect(
+        geometry.title.x < control.x + control.width &&
+          control.x < geometry.title.x + geometry.title.width &&
+          geometry.title.y < control.y + control.height &&
+          control.y < geometry.title.y + geometry.title.height,
+      ).toBe(false);
+    }
+    await expect(page.locator('.account-label')).toBeHidden();
+    await expect(
+      page.getByRole('button', {
+        name: 'Synthetic administrator',
+        exact: true,
+      }),
+    ).toHaveCount(1);
+  });
+}

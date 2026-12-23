@@ -7,6 +7,7 @@ import {
   type TestInfo,
 } from '@playwright/test';
 import { installLiveStreams } from './live-streams';
+import { effectiveOpacity, menuTextContrast } from './ui-contrast';
 import { devicePageSchema } from '@campus/application-contracts';
 
 const customerId = 'C0123456';
@@ -379,6 +380,37 @@ for (const theme of ['light', 'dark'] as const) {
     await expect(domain).toContainText(
       'Requires the Check Google connection permission.',
     );
+
+    // The menu opens 4 px below its button (GRID-01). Each unavailable entry stacks
+    // its label above its reason. The label alone is dimmed; the reason keeps the
+    // full secondary color at 4.5:1 or more (UI-09).
+    await expectMenuPlacement(page, refresh);
+    for (const [item, label, reason] of [
+      [selected, 'Refresh Selected', 'Select devices to refresh.'],
+      [
+        domain,
+        'Refresh Domain',
+        'Requires the Check Google connection permission.',
+      ],
+    ] as const) {
+      const labelText = item.locator('.refresh-menu-label');
+      const reasonText = item.locator('.refresh-menu-support');
+      await expect(labelText).toHaveText(label);
+      await expect(reasonText).toHaveText(reason);
+      const labelBox = await labelText.boundingBox();
+      const reasonBox = await reasonText.boundingBox();
+      expect(labelBox).not.toBeNull();
+      expect(reasonBox).not.toBeNull();
+      expect(labelBox!.y + labelBox!.height).toBeLessThanOrEqual(
+        reasonBox!.y + 0.5,
+      );
+      expect(
+        await item.evaluate((element) => getComputedStyle(element).opacity),
+      ).toBe('1');
+      expect(await effectiveOpacity(labelText)).toBeCloseTo(0.38, 2);
+      expect(await effectiveOpacity(reasonText)).toBeCloseTo(1, 2);
+      expect(await menuTextContrast(reasonText)).toBeGreaterThanOrEqual(4.5);
+    }
 
     await expectNoAxeViolations(page);
     await screenshotTarget(
