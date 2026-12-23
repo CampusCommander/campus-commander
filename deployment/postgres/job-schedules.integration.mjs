@@ -3270,9 +3270,15 @@ export async function qualifyJobSchedules({
           });
           await previews.write(previewId, [target], summary);
           const orchestration = {
-            async deployJobFlows() {},
-            async putScheduleFlow() {},
-            async deleteScheduleFlow() {},
+            async deployJobFlows() {
+              return undefined;
+            },
+            async putScheduleFlow() {
+              return undefined;
+            },
+            async deleteScheduleFlow() {
+              return undefined;
+            },
             async scheduleFlowMatches() {
               return true;
             },
