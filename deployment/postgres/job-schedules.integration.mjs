@@ -2499,19 +2499,22 @@ export async function qualifyJobSchedules({
         );
         for (const entry of entries) jobs.push(entry.jobId);
         const rows = await admin(
-          `SELECT j.type,s.system,s.end_date,to_char(s.run_time,'HH24:MI') AS run_time,
+          `SELECT j.type,j.target_org_unit_paths,s.system,s.end_date,
+            to_char(s.run_time,'HH24:MI') AS run_time,
             s.timezone,s.enabled,s.start_date
            FROM cc.job_schedules s JOIN cc.jobs j ON j.job_id=s.job_id
            WHERE s.system ORDER BY j.type`,
         );
         assert.equal(rows.length, 2);
         assert.equal(rows[0].type, 'deviceFullSync');
+        assert.equal(rows[0].target_org_unit_paths, null);
         assert.equal(rows[0].system, true);
         assert.equal(rows[0].end_date, null);
         assert.equal(rows[0].run_time, '02:00');
         assert.equal(rows[0].timezone, 'America/New_York');
         assert.equal(rows[0].enabled, true);
         assert.equal(rows[1].type, 'userFullSync');
+        assert.equal(rows[1].target_org_unit_paths, null);
         assert.equal(rows[1].system, true);
         assert.equal(rows[1].end_date, null);
         assert.equal(rows[1].run_time, '03:00');
