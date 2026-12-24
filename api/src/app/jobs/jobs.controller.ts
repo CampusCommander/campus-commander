@@ -12,6 +12,7 @@ import {
 import { z } from 'zod';
 import {
   entityTypeSchema,
+  jobAccountRowViewSchema,
   jobActionSchema,
   jobAttributeRowViewSchema,
   jobDisplayIdSchema,
@@ -25,7 +26,11 @@ import { AuthService } from '../auth/auth.service';
 import { requireReconcileActions } from '../devices/device-updates-actions';
 import { JobRouteSwitch } from './job-route-switch';
 import { JobsService } from './jobs.service';
-import { attributeRowCursorSchema, operationCursorSchema } from './jobs';
+import {
+  attributeRowCursorSchema,
+  decodeAccountRowCursor,
+  operationCursorSchema,
+} from './jobs';
 
 /** A repeated query key or a comma-separated value. */
 const many = <Schema extends z.ZodTypeAny>(schema: Schema, max = 100) =>
@@ -101,6 +106,14 @@ const targetsQuerySchema = z.strictObject({
 const attributeRowsQuerySchema = z.strictObject({
   view: jobAttributeRowViewSchema.optional(),
   cursor: attributeRowCursorSchema.optional(),
+  limit: z.coerce.number().int().min(1).max(1000).optional(),
+});
+
+/** The result rows of one account job (S4 design section 2). `decodeAccountRowCursor` tests the
+ * cursor, so each bad cursor answers `invalid-cursor`. */
+const accountRowsQuerySchema = z.strictObject({
+  view: jobAccountRowViewSchema.optional(),
+  cursor: z.unknown().optional(),
   limit: z.coerce.number().int().min(1).max(1000).optional(),
 });
 
@@ -259,6 +272,27 @@ export class JobsController {
       id,
       input.view ?? 'all',
       input.cursor,
+      input.limit,
+    );
+  }
+
+  /** The result rows of one account job (S4 design section 2, state 05 of the approved screens). */
+  @Get(':displayId/account-rows')
+  async accountRows(
+    @Req() request: AuthenticatedRequest,
+    @Param('displayId') displayId: string,
+    @Query() query: unknown,
+  ) {
+    const input = accountRowsQuerySchema.parse(query);
+    const after = decodeAccountRowCursor(input.cursor);
+    const id = jobDisplayIdSchema.parse(displayId);
+    const customerId = await this.jobs.readCustomer(request.session);
+    return this.jobs.accountRows(
+      request.session,
+      customerId,
+      id,
+      input.view,
+      after,
       input.limit,
     );
   }
