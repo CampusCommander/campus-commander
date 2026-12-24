@@ -39,7 +39,7 @@ import {
   type JobScheduleBody,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
-import { covered } from '../access-scope/asset-coverage';
+import { covered, wholeDomain } from '../access-scope/asset-coverage';
 import { ConnectionStore } from '../google-connection/connection.store';
 import { formatTimestamp } from '../jobs/job-fields';
 import {
@@ -294,6 +294,7 @@ export class DeviceActionSheet {
                 action,
                 prepared.preview.eligible,
                 prepared.preview.selected,
+                this.scoped(action),
               )
             : '',
         enabled,
@@ -610,6 +611,14 @@ export class DeviceActionSheet {
       covered(this.auth, 'devices:read') &&
       covered(this.auth, 'devices:bulk-actions') &&
       covered(this.auth, DEVICE_ACTION_PERMISSIONS[action] as AssetAction)
+    );
+  }
+
+  /** True when a selected device can be outside the access. The API tests both permissions. */
+  private scoped(action: DeviceAction): boolean {
+    return !(
+      wholeDomain(this.auth, 'devices:bulk-actions') &&
+      wholeDomain(this.auth, DEVICE_ACTION_PERMISSIONS[action] as AssetAction)
     );
   }
 

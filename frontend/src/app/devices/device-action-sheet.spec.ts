@@ -322,6 +322,8 @@ interface SetupOptions {
   actions?: readonly string[];
   /** The asset coverage of the person. The default follows `actions`. */
   coverage?: readonly string[];
+  /** The covered actions that leave out some of the domain. */
+  scoped?: readonly string[];
 }
 
 const DISTRICT_CUSTOMER = 'C0123456';
@@ -383,7 +385,7 @@ async function setup(options: SetupOptions = {}) {
               grants: [],
               assetCoverage: coveredActions.map((action) => ({
                 action,
-                coverage: 'all',
+                coverage: options.scoped?.includes(action) ? 'scoped' : 'all',
               })),
             },
             expiresAt: '2026-10-21T12:00:00.000Z',
@@ -507,6 +509,23 @@ it('opens at Choose with the command and its target summary', async () => {
     'The review lists each excluded device with its reason.',
   );
   expect(button('Review Reboot')?.disabled).toBe(false);
+});
+
+// The API excludes a device outside the scope of either permission.
+it.each(['devices:bulk-actions', 'devices:commands'])(
+  'counts the devices that can take the command when %s leaves out some devices',
+  async (action) => {
+    const { element } = await setup({ scoped: [action] });
+    expect(element.textContent).toContain(
+      '6 of 8 selected devices can take this action.',
+    );
+    expect(element.textContent).not.toContain('selected devices are active.');
+  },
+);
+
+it('keeps the status count when another permission leaves out some devices', async () => {
+  const { element } = await setup({ scoped: ['devices:status'] });
+  expect(element.textContent).toContain('6 of 8 selected devices are active.');
 });
 
 it('starts Change status with no option and the target summaries', async () => {

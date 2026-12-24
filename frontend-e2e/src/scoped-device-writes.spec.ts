@@ -627,6 +627,12 @@ test.describe('the device screens of a scoped person', () => {
     );
     await expect(sheet).toHaveClass(/is-open/);
     await expect(sheet).toHaveCSS('transform', 'matrix(1, 0, 0, 1, 0, 0)');
+    // Both devices are active. The first step states no status count (rehearsal fault 3).
+    await expect(
+      sheet.getByText('1 of 2 selected devices can take this action.', {
+        exact: true,
+      }),
+    ).toBeVisible();
     await sheet.getByRole('button', { name: 'Review Reboot' }).click();
     await expect(
       sheet.getByRole('heading', { name: 'Review 1 Reboot command' }),

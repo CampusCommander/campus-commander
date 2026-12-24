@@ -175,22 +175,30 @@ function isCommand(action: DeviceAction): boolean {
   );
 }
 
-/** "6 of 8 selected devices are active." The eligible status names the target. */
+/**
+ * "6 of 8 selected devices are active." The eligible status names the target.
+ *
+ * A preview does not say why it excludes a device. When the access of the person is `scoped`,
+ * an excluded device can hold the eligible status, so the sentence then claims no status.
+ */
 export function targetSummaryText(
   action: DeviceAction,
   eligible: number,
   selected: number,
+  scoped = false,
 ): string {
+  const devices = selected === 1 ? 'device' : 'devices';
+  const counts = `${eligible.toLocaleString('en-US')} of ${selected.toLocaleString(
+    'en-US',
+  )} selected ${devices}`;
+  if (scoped && eligible < selected) return `${counts} can take this action.`;
   const status =
     action === 'reenable'
       ? 'disabled'
       : action === 'deprovision'
         ? 'active or disabled'
         : 'active';
-  const devices = selected === 1 ? 'device' : 'devices';
-  return `${eligible.toLocaleString('en-US')} of ${selected.toLocaleString(
-    'en-US',
-  )} selected ${devices} ${eligible === 1 ? 'is' : 'are'} ${status}.`;
+  return `${counts} ${eligible === 1 ? 'is' : 'are'} ${status}.`;
 }
 
 /** The Review and receipt noun of one action (mockup choice 6). */
