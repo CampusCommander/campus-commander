@@ -166,6 +166,16 @@ function rowsOf(text, values, pending) {
         live: world.units.includes(values[1]),
       },
     ];
+  // The user of the action list: active, in the scope, and with both rights over the path.
+  if (text.includes('cc.full_platform_administrator'))
+    return [
+      {
+        suspended: false,
+        writable: true,
+        resettable: true,
+        full_administrator: false,
+      },
+    ];
   if (text.includes(' AS writable')) {
     const where = text.slice(text.indexOf('WHERE u.customer_id'));
     const ids = (pattern) => values[pattern.exec(where)?.[1] - 1] ?? [];
@@ -1324,6 +1334,27 @@ test('the action list without users:read answers 403, records the denial, and re
   assert.equal(response.status, 403);
   assert.deepEqual(world.denials, ['users:read']);
   assert.deepEqual(world.statements, []);
+});
+
+test('the action list gives 404 for a protection answer without the user, and 503 for an error', async () => {
+  person('u1');
+  const read = async () => {
+    const response = await fetch(`${origin}/api/users/u1/account-actions`);
+    return { status: response.status, body: await response.json() };
+  };
+  const { status, body } = await read();
+  assert.equal(status, 200);
+  assert.equal(body.actions.length, 5);
+  const stranger = { ...world.users.get('u1').facts, user_id: 'stranger' };
+  for (const answer of [[], [stranger]]) {
+    world.protection = () => answer;
+    assert.deepEqual(await read(), {
+      status: 404,
+      body: { reason: 'user-not-found' },
+    });
+  }
+  world.forced = { 'cc.user_protection': sqlError('42501') };
+  assert.deepEqual(refused(await read()), [503, 'user-preview-unavailable']);
 });
 
 test('a failed start answers 503, keeps the job, and never abandons it', async () => {

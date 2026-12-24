@@ -2278,6 +2278,69 @@ async function checkAccountActions({
     );
 
     await check(
+      'S4B4 confirm: a replaced credential stops a preview that proposes its account',
+      async () => {
+        await setUsers({ 'b4-ada': {} });
+        const session = await sessionOf('onlyA');
+        const source = { userId: 'b4-ada' };
+        const summary = await prepared(session, 'suspend', source);
+        const [{ credential_id: first }] = await admin(
+          'SELECT credential_id FROM cc.google_connection WHERE singleton',
+        );
+        const next = randomUUID();
+        const point = (id) =>
+          admin(
+            `UPDATE cc.google_connection c SET credential_id=g.id,generation=g.generation
+              FROM cc.google_credentials g WHERE g.id=$1 AND c.singleton`,
+            [id],
+          );
+        try {
+          await admin(
+            `INSERT INTO cc.google_credentials(id,generation,customer_id,envelope,client_id,delegated_subject)
+              SELECT $1,(SELECT max(generation)+1 FROM cc.google_credentials),g.customer_id,g.envelope,
+                g.client_id,'b4-ada@example.org' FROM cc.google_credentials g WHERE g.id=$2`,
+            [next, first],
+          );
+          await point(next);
+          await refused(session, summary, null, 409, {
+            reason: 'connection-changed',
+          });
+          // The user is the connection account now, so a new preview excludes the user.
+          const later = await prepared(session, 'suspend', source);
+          assert.deepEqual(await reasonsOf(session, later), [
+            ['b4-ada', 'connection-account'],
+          ]);
+        } finally {
+          await point(first);
+          await admin('DELETE FROM cc.google_credentials WHERE id=$1', [next]);
+        }
+        // Nothing else stopped the confirm: it succeeds with the first credential.
+        await confirmed(session, summary);
+      },
+    );
+
+    await check(
+      'S4B4 confirm: a raised permission version stops an earlier preview, although each right stays',
+      async () => {
+        await setUsers({ 'b4-ada': {} });
+        const source = { userId: 'b4-ada' };
+        const summary = await prepared(
+          await sessionOf('onlyA'),
+          'suspend',
+          source,
+        );
+        await admin(
+          'UPDATE cc.application_principals SET permission_version=permission_version+1 WHERE id=$1',
+          [person.onlyA],
+        );
+        const session = await sessionOf('onlyA');
+        await refused(session, summary, null, 403, { reason: 'forbidden' });
+        // The rights stay, so a new preview and its confirm succeed in the same session.
+        await confirmed(session, await prepared(session, 'suspend', source));
+      },
+    );
+
+    await check(
       'S4B4 confirm: a fault of the finish call rolls the job back, and the next confirm creates it',
       async () => {
         await setUsers({ 'b4-ada': {} });
