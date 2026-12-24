@@ -1309,3 +1309,72 @@ test('captures the user states in the light and dark themes at both widths (S2-F
     await page.unroute('**/api/**');
   }
 });
+
+for (const theme of ['light', 'dark'] as const) {
+  test(`keeps the two-line review row centers aligned in the ${theme} theme`, async ({
+    page,
+  }) => {
+    const scenario = await world(page, {
+      previewKind: 'selection-excluded',
+      selectionCount: 2,
+      theme,
+    });
+    await openUsers(page, scenario);
+    await page.getByRole('button', { name: 'Bulk Actions' }).click();
+    await page.getByRole('menuitem', { name: 'Set attributes' }).click();
+    const dialog = page.getByRole('dialog');
+    await pickPrograms(page, dialog);
+    await dialog.getByRole('button', { name: 'Review', exact: true }).click();
+    await expect(dialog.getByRole('heading', { name: 'Review' })).toBeVisible();
+    await dialog.getByRole('tab', { name: /^Excluded/ }).click();
+    await expect(dialog.locator('.row-excluded')).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    const row = await dialog.evaluate((root) => {
+      const element = [
+        ...root.querySelectorAll('.report-table tbody tr:not(.message-row)'),
+      ].find((candidate) => candidate.getBoundingClientRect().height > 0);
+      if (!element) throw new Error('The review has no visible row.');
+      const measure = (node: Element | null) => {
+        if (!node) return null;
+        const rect = node.getBoundingClientRect();
+        return {
+          y: rect.y,
+          height: rect.height,
+          centerY: rect.y + rect.height / 2,
+        };
+      };
+      const cells = [...element.querySelectorAll('td')];
+      return {
+        height: element.getBoundingClientRect().height,
+        userCell: measure(element.querySelector('.user-cell')),
+        userText: measure(element.querySelector('.user-text')),
+        name: measure(element.querySelector('.user-cell .nw')),
+        excluded: measure(element.querySelector('.row-excluded')),
+        email: measure(cells[1]?.querySelector('.cut') ?? null),
+        current: measure(element.querySelector('.current-value')),
+        next: measure(element.querySelector('.not-updated')),
+      };
+    });
+    expect(row.height).toBe(42);
+    expect(row.name).not.toBeNull();
+    expect(row.excluded).not.toBeNull();
+    expect(row.name!.y + row.name!.height).toBeLessThanOrEqual(
+      row.excluded!.y + 0.5,
+    );
+    const centers = [
+      row.userCell,
+      row.userText,
+      row.email,
+      row.current,
+      row.next,
+    ]
+      .filter(
+        (box): box is { y: number; height: number; centerY: number } =>
+          box !== null,
+      )
+      .map((box) => box.centerY);
+    expect(Math.max(...centers) - Math.min(...centers)).toBeLessThanOrEqual(
+      0.5,
+    );
+  });
+}

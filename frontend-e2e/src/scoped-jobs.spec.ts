@@ -766,9 +766,9 @@ async function expectNoAxeViolations(page: Page) {
   expect(results.violations).toEqual([]);
 }
 
-/** No clipped text, no overlap of header, tabs, toolbar, or error lines, no sideways page. */
-async function expectCleanLayout(page: Page, label: string) {
-  const report = await page.evaluate(() => {
+/** The layout report of the current page: clipped text, title text, overlaps, and tables. */
+async function cleanLayoutReport(page: Page) {
+  return page.evaluate(() => {
     const visible = (el: Element) => {
       const style = getComputedStyle(el);
       const box = el.getBoundingClientRect();
@@ -780,7 +780,9 @@ async function expectCleanLayout(page: Page, label: string) {
         box.height > 0
       );
     };
+    const narrow = window.innerWidth <= 760;
     const clipped: string[] = [];
+    const titleMismatches: string[] = [];
     for (const el of Array.from(document.querySelectorAll('body *'))) {
       if (
         el.closest('.visually-hidden') ||
@@ -799,6 +801,22 @@ async function expectCleanLayout(page: Page, label: string) {
       const hiddenY =
         el.scrollHeight > el.clientHeight + 1 &&
         ['hidden', 'clip'].includes(style.overflowY);
+      const headerTitle = el.matches('.header-title');
+      if (headerTitle && el.getAttribute('title') !== text)
+        titleMismatches.push(
+          `${el.tagName.toLowerCase()}.${el.className || ''} "${text.slice(0, 60)}" title="${el.getAttribute('title') ?? ''}"`,
+        );
+      // The shell shortens the page title with a horizontal ellipsis at 760 px and less.
+      // A wide-window ellipsis, a vertical clip, or a missing full title stays a defect.
+      const allowedHeaderEllipsis =
+        narrow &&
+        headerTitle &&
+        ['hidden', 'clip'].includes(style.overflowX) &&
+        style.textOverflow === 'ellipsis' &&
+        style.whiteSpace === 'nowrap' &&
+        el.getAttribute('title') === text &&
+        !hiddenY;
+      if (allowedHeaderEllipsis) continue;
       if (
         hiddenX ||
         hiddenY ||
@@ -874,9 +892,16 @@ async function expectCleanLayout(page: Page, label: string) {
           `${table.className} is wider than its ${overflow} .table-scroll`,
         );
     }
-    return { clipped, overlaps, pageOverflow, tableIssues };
+    return { clipped, titleMismatches, overlaps, pageOverflow, tableIssues };
   });
+}
+
+function expectCleanReport(
+  report: Awaited<ReturnType<typeof cleanLayoutReport>>,
+  label: string,
+) {
   expect(report.clipped, `${label}: clipped text`).toEqual([]);
+  expect(report.titleMismatches, `${label}: header title text`).toEqual([]);
   expect(
     report.overlaps,
     `${label}: overlapping header, tabs, toolbar, or error lines`,
@@ -886,6 +911,10 @@ async function expectCleanLayout(page: Page, label: string) {
     `${label}: page scrolls sideways`,
   ).toBeLessThanOrEqual(1);
   expect(report.tableIssues, `${label}: table scroll region`).toEqual([]);
+}
+
+async function expectCleanLayout(page: Page, label: string) {
+  expectCleanReport(await cleanLayoutReport(page), label);
 }
 
 const viewports = [
@@ -1349,5 +1378,70 @@ test.describe('scoped jobs', () => {
       await expect(page.locator('#edit-schedule-SCH-002')).toBeVisible();
       await captureLightAndDark(page, 'sync-schedules-tab', viewport.label);
     }
+  });
+
+  test('the layout guard allows only the narrow header title ellipsis', async ({
+    page,
+  }) => {
+    await world(page, wholeDomain);
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.goto('/job-settings?view=sync');
+    await expect(
+      page.getByRole('heading', { name: 'Job settings', exact: true }),
+    ).toBeVisible();
+    const title = page.locator('.header-title');
+    await expect(title).toHaveText('Job settings');
+    await expect(title).toHaveAttribute('title', 'Job settings');
+    await expect
+      .poll(() =>
+        title.evaluate((element) => element.scrollWidth > element.clientWidth),
+      )
+      .toBe(true);
+
+    const clean = await cleanLayoutReport(page);
+    expect(clean.clipped).toEqual([]);
+    expect(clean.titleMismatches).toEqual([]);
+
+    // A vertical clip below 760 px is still a defect.
+    await page.evaluate(() => {
+      const element = document.querySelector('.header-title') as HTMLElement;
+      element.style.setProperty('height', '1px', 'important');
+      element.style.setProperty('overflow', 'hidden', 'important');
+      element.style.setProperty('text-overflow', 'clip', 'important');
+    });
+    const vertical = await cleanLayoutReport(page);
+    expect(vertical.clipped.join('\n')).toContain(
+      'span.header-title "Job settings"',
+    );
+
+    // The same horizontal ellipsis on a wide window is still a defect.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.evaluate(() => {
+      const element = document.querySelector('.header-title') as HTMLElement;
+      element.removeAttribute('style');
+      element.style.setProperty('width', '20px', 'important');
+      element.style.setProperty('overflow', 'hidden', 'important');
+      element.style.setProperty('text-overflow', 'ellipsis', 'important');
+      element.style.setProperty('white-space', 'nowrap', 'important');
+    });
+    const desktop = await cleanLayoutReport(page);
+    expect(desktop.clipped.join('\n')).toContain(
+      'span.header-title "Job settings"',
+    );
+
+    // A title attribute that does not hold the full DOM text is still a defect.
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.evaluate(() => {
+      const element = document.querySelector('.header-title') as HTMLElement;
+      element.removeAttribute('style');
+      element.setAttribute('title', 'Job');
+    });
+    const mismatch = await cleanLayoutReport(page);
+    expect(mismatch.titleMismatches.join('\n')).toContain(
+      'span.header-title "Job settings"',
+    );
+    expect(mismatch.clipped.join('\n')).toContain(
+      'span.header-title "Job settings"',
+    );
   });
 });

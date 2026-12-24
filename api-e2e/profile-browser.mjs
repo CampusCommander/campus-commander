@@ -126,7 +126,11 @@ export async function applicationBrowser(
     };
     await checks();
     const lifecycle = await run({ page, context, checks });
-    await activate(page.getByRole('button', { name: 'Open user menu' }));
+    await activate(
+      page.getByRole('button', {
+        name: /^(Synthetic administrator|Review administrator)$/,
+      }),
+    );
     await activate(page.getByRole('menuitem', { name: 'Sign out' }));
     await expect(
       page.getByRole('heading', { name: 'Sign in', exact: true }),

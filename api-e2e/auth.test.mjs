@@ -3014,7 +3014,11 @@ test(
           },
         });
       }
-      await page.getByRole('button', { name: 'Open user menu' }).click();
+      await page
+        .getByRole('button', {
+          name: /^(Synthetic administrator|Review administrator)$/,
+        })
+        .click();
       await page.getByRole('menuitem', { name: 'Sign out' }).click();
       await expect(
         page.getByRole('heading', { name: 'Sign in', exact: true }),

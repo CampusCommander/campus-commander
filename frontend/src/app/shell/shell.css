@@ -35,6 +35,9 @@ nav a {
 nav a:hover {
   background: var(--cc-surface-hover);
 }
+nav a mat-icon {
+  flex: none;
+}
 nav a.active {
   border-left-color: var(--cc-accent);
   background: var(--cc-surface-selected);
@@ -42,6 +45,9 @@ nav a.active {
 }
 .collapsed .nav-label {
   display: none;
+}
+.collapsed nav a {
+  padding-inline: var(--cc-space-sm);
 }
 header {
   display: flex;
@@ -92,9 +98,39 @@ footer {
   .nav-label {
     display: none;
   }
-  header,
+  header {
+    flex-wrap: nowrap;
+    padding: var(--cc-space-sm) var(--cc-space-md);
+  }
   main {
     padding: var(--cc-space-md);
+  }
+  .header-title {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .header-actions {
+    flex: none;
+    flex-wrap: nowrap;
+  }
+  /* The user button shows the account icon alone in the 40 x 40 px control. */
+  .header-actions .account-button {
+    width: 40px;
+    min-width: 0;
+    padding: 0;
+    justify-content: center;
+  }
+  .header-actions .account-button .account-label {
+    display: none;
+  }
+  .header-actions .account-button mat-icon {
+    margin: 0;
+  }
+  nav a {
+    padding-inline: var(--cc-space-sm);
   }
 }
 
