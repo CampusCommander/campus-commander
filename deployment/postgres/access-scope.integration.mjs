@@ -328,7 +328,7 @@ export async function qualifyAccessScope({
 
     // V4: the Asset Super Admin role (B20).
     await check(
-      'V4: an Asset Super Admin assignment answers all for each of the 14 actions',
+      'V4: an Asset Super Admin assignment answers all for each of the 15 actions',
       async () => {
         // Preconditions: principal V4 with one Asset Super Admin assignment and a null collection; no hierarchy; 0 expected rows.
         const actor = await principal('v4');
@@ -1716,7 +1716,7 @@ export async function qualifyAccessScope({
     await check(
       'K2: the rows of cc.asset_actions equal ASSET_ACTIONS and the includes of the contracts module',
       async () => {
-        // Preconditions: no principal; 14 expected catalog rows.
+        // Preconditions: no principal; 15 expected catalog rows.
         const rows = (
           await sql(
             'SELECT action,includes,whole_domain FROM cc.asset_actions ORDER BY action',

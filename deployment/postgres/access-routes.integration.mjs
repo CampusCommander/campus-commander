@@ -88,6 +88,7 @@ const CATALOG = [
   'users:schema-manage',
   'users:write',
   'users:bulk-actions',
+  'users:reset-password',
   'jobs:read',
   'jobs:manage',
 ];
@@ -658,11 +659,24 @@ export async function qualifyAccessRoutes({
         {
           expectedRevision: 1,
           name: 'S1B5 Saved Role',
-          permissions: ['devices:read', 'devices:write'],
+          permissions: [
+            'jobs:read',
+            'users:reset-password',
+            'users:bulk-actions',
+            'devices:write',
+            'devices:read',
+          ],
         },
         correlation(),
       );
       assert.equal(savedRole.role.revision, 2);
+      assert.deepEqual(savedRole.role.permissions, [
+        'devices:read',
+        'devices:write',
+        'users:bulk-actions',
+        'users:reset-password',
+        'jobs:read',
+      ]);
       // Collection: create, save, and delete.
       const unitId = (
         await sql(
