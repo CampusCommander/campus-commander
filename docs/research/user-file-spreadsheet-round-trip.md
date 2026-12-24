@@ -1,6 +1,6 @@
 # What Excel and LibreOffice do to the user file
 
-Status: measured record, 2026-12-24. Card S5-P1. Card S5-B1 added the section "A planted line".
+Status: measured record, 2026-12-24. Card S5-P1. Card S5-B1 added the sections "A planted line" and "A sign in every line".
 Source: [Users S5 design](../superpowers/specs/2026-12-24-user-export-import-design.md), section 2 and row S5-P1 of section 16.
 
 This record answers the four open facts of that section. It changes no product code. Card S5-B1 fixes the cell forms from it.
@@ -13,7 +13,7 @@ Three points of the design do not hold:
 
 - **Long numbers.** The design guards a number above 15 digits. Excel damages a number from 12 characters. It saved `123456789012` as `1.23457E+11`.
 - **"Open the file as text".** The text import of Excel breaks each list cell into more rows.
-- **A guard tab in the header line.** LibreOffice finds the separators from the content. When each line holds one guard tab, the header line too, LibreOffice splits the cells at the tabs. It then saved `004521` as `4521`. One space in each line does the same: it split `Ana Lee` into two cells.
+- **A guard tab in the header line.** LibreOffice finds the separators from the content. When each line holds one guard tab, the header line too, LibreOffice splits the cells at the tabs. It then saved `004521` as `4521`. One space in each line does the same: it split `Ana Lee` into two cells. Five other signs do the same, for example the `/` of a unit path. See "A sign in every line".
 
 ## How the test ran
 
@@ -110,14 +110,21 @@ The values come from `every-form/source.csv`, `every-form/excel-utf8.csv`, and `
 | `space-in-every-line/`                                                         | Each line holds one space and no tab. LibreOffice resolved the separators to comma and space, `44/32`. It split the header `Full name` and both names.                                                                            |
 | `libreoffice-separated-by.csv` in the two folders with this file               | The options of the dialog choice "Separated by", which starts with comma, semicolon, and tab. A guard in quotes stayed. A guard without quotes split.                                                                             |
 | `planted-lines/`                                                               | Later lines of a cell became rows that name another user. See "A planted line".                                                                                                                                                   |
+| `signs-in-every-line/`                                                         | Each line holds `/`, `:`, `;`, `\|`, and `\` once. LibreOffice split each line at each of them. See "A sign in every line".                                                                                                       |
+| `signs-below-header/`                                                          | The same users, and no such sign in the header line. Nothing changed in the first and the second save of both programs.                                                                                                           |
+| `line-feed-at-end/`                                                            | LibreOffice removed one line feed from the end of each cell that ends with one. Excel kept it. A line feed at the start or in the middle of a cell stayed in both programs.                                                       |
+| `lost-letters/`                                                                | Excel saved the source as `CSV (Comma delimited)`. Each letter outside Windows-1252 became `?`, and the emoji became `??`. The saved file holds ASCII only.                                                                       |
 
 A plain Save of the edited file in Excel gives the bytes of `excel-utf8-edited.csv`. The older import Data > From Text (Legacy) gives the bytes of `excel-text-import.csv`.
 
 ## Answers
 
 1. **Does the guard tab keep a text, a date, and a long number? Yes**, in both programs. **No** in LibreOffice for a file with one guard tab outside quotes in each line, the header line too.
-2. **Does a list cell keep its line breaks and its order? Yes** for an opened file in both programs, also with 50 values. **No** for the text import of Excel.
-3. **Does a saved file stay UTF-8, with line ends and a byte order mark that the reader accepts? Yes** for `CSV UTF-8` of Excel and for LibreOffice. Both write the mark, `CRLF` after each record, `LF` in a cell, and a comma as separator. **No** for `CSV (Comma delimited)` of Excel when a cell holds a character outside ASCII. The import refuses that file. It accepts `tab-below-header/excel-comma.csv`, which holds ASCII only.
+2. **Does a list cell keep its line breaks and its order? Yes** for an opened file in both programs, also with 50 values. **No** for the text import of Excel. LibreOffice removes a line feed at the end of a cell, one in each save. Excel keeps it.
+3. **Does a saved file stay UTF-8, with line ends and a byte order mark that the reader accepts? Yes** for `CSV UTF-8` of Excel and for LibreOffice. Both write the mark, `CRLF` after each record, `LF` in a cell, and a comma as separator. **No** for `CSV (Comma delimited)` of Excel when a cell holds a character outside ASCII:
+   - Excel writes a character of Windows-1252, for example `é`, as one byte. The import refuses that file.
+   - Excel writes each other character as `?`. A file with only such characters is then plain ASCII, and the reader accepts it. `lost-letters/excel-comma.csv` shows it.
+   - `CSV (MS-DOS)` wrote the same `?`. `CSV (Macintosh)` wrote `ı` as one byte and each other letter of that source as `?`. These two files are not in the repository.
 4. **Do `ID-`, the checksum, `Yes`, `No`, `[clear]`, and `[read only]` stay the same? Yes**, in both programs and in each run, plain and guarded.
 5. **Which plain texts does each program convert?** The table marks the texts of the card, and `more-texts/` gives the classes:
    - Both programs convert a text that is a number: `007`, `1.50`, `.5`, `+5`, `1e5`, `␣004521`. LibreOffice converted nothing else in this test.
@@ -135,6 +142,7 @@ A plain Save of the edited file in Excel gives the bytes of `excel-utf8-edited.c
 | A plain text, date, or number that a program converts | The guard tab                                                                                                     |
 | A plain user ID of 21 digits                          | `ID-` before the ID, and also the guard tab                                                                       |
 | A guard tab in each line, the header line too         | No guard tab in the header line passed two saves. Quotes around each guarded cell passed one save in LibreOffice. |
+| `;`, `:`, `\|`, `\`, or `/` in each line              | No such sign in the header line passed two saves.                                                                 |
 | A list cell in the text import of Excel               | A list on one line, `Chess \| Robotics` or `["Chess","Robotics"]`                                                 |
 | An accent or an emoji in `CSV (Comma delimited)`      | `CSV UTF-8`                                                                                                       |
 | A cell of 32,767 characters                           | A cell of 16,384 characters                                                                                       |
@@ -172,16 +180,34 @@ The text import of Excel starts a new row at each line end of a cell. A person w
 
 An export of 3,000 rows with hostile values and this rule named no other user in 17 files of both programs. The same rows without the rule named 242 in one file. These files are not in the repository.
 
+The security review of card S5-B1 also ran Data > From Text/CSV (Power Query) in Excel. With `QuoteStyle.Csv`, each cell stayed the same. With `QuoteStyle.None`, a row split as in the text import, and no planted line named another user. These files are not in the repository.
+
 **The rule needs User ID as the first column, as in an export.** Excel split two files with another column order. These files are not in the repository.
 
 - The User ID column stood behind the Name column. The one-line value `ID-5` of a column after a list became the User ID of a new row.
 - A list stood before the User ID column. The new row held the user, the Checksum, and only the last value of the list.
 
+## A sign in every line
+
+Card S5-B1 measured this case with the same program versions and the same regional setting.
+
+LibreOffice finds the separators from the content. Its source code (`SfxObjectShell::DetectCsvSeparators` in version 26.8.1.1) counts eight signs outside quotes: comma, tab, `;`, `:`, `|`, space, `\`, and `/`. It takes each sign that stands equally often in every line, the header line too. The file then splits at each of them.
+
+Both folders hold the same two users, in the units `/Students` and `/Staff`. Each row holds each of the five signs once.
+
+| Folder                 | Header line                                                                                                              | Separators that LibreOffice took | After the save                                                                                                                       |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------ | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `signs-in-every-line/` | With the labels `Parent/Guardian`, `Pickup: gate`, `Shirt\|Jacket`, `Shoes; boots`, and `Share\Folder` before their keys | `44/59/58/124/92/47`             | Five of six attributes of each user hold another value. `Homeroom` holds `Students`. No header is blank, so no row shows the damage. |
+| `signs-below-header/`  | With the keys alone, for example `[School.Guardian]`                                                                     | `44`                             | The same bytes, also after the second save.                                                                                          |
+
+- **One rule covers each sign.** A label with a tab, `;`, `:`, `|`, `\`, or `/` stays out of its header. Quotes around a header do not help, because LibreOffice removes them in the first save.
+- A split at the spaces breaks fixed headers, for example `User ID`. The header match then refuses the file.
+- **A person can bring the sign back.** The own column `Notes/Remarks` behind Checksum split the file at the next open in LibreOffice. Each value behind the unit moved by one column, and no header was blank. The Checksum cell of each row then held the value of an attribute. This file is not in the repository.
+
 ## Not proven
 
 - Another regional setting, for example a semicolon as list separator, a decimal comma, or month names of another language.
-- A Mac, Google Sheets, Excel for the web, Data > From Text/CSV (Power Query) in Excel, and each other version of both programs.
+- A Mac, Google Sheets, Excel for the web, and each other version of both programs.
 - A person who types in the window. The test set the edited cell through the automation interface.
 - The notice that Excel shows before it converts a CSV file. Microsoft says that it [shows by default](https://support.microsoft.com/en-us/excel/data-import-and-analysis-options-in-excel). A hidden run shows no notice.
-- Another sign that stands equally often in each line outside quotes, the header line too. The source code of LibreOffice 26.8.1.1 also counts `;`, `:`, `|`, `\`, and `/`. An OU path holds `/`.
 - The window of the LibreOffice import dialog, and a choice that a person saved there before.

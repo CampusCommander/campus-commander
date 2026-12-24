@@ -1139,6 +1139,8 @@ const userFiles = [
   'line-feed-at-end/source.csv',
   'line-feed-at-end/excel-utf8.csv',
   'line-feed-at-end/libreoffice.csv',
+  'lost-letters/source.csv',
+  'lost-letters/excel-comma.csv',
   'signs-below-header/source.csv',
   'signs-below-header/excel-utf8.csv',
   'signs-below-header/libreoffice.csv',
@@ -1336,6 +1338,38 @@ test('LibreOffice drops a line feed at the end of a cell, so such a text leaves 
   assert.deepEqual(
     notes.map((note) => write(text, note)),
     ['[read only]', '[read only]', '[read only]', 'Blue\nRed', '\nBlue'],
+  );
+});
+
+test('CSV (Comma delimited) of Excel writes ? for a letter, and the reader accepts the file', () => {
+  const columns = userEditColumns([
+    category(
+      'School',
+      field('Guardian', 'STRING'),
+      field('Clubs', 'STRING', { multiValued: true }),
+    ),
+  ]);
+  const stored = [
+    {
+      Guardian: 'Nguy\u1ec5n Th\u1ecb Lan',
+      Clubs: ['Chess', 'Robotics \u{1F916}'],
+    },
+    { Guardian: 'Wa\u0142\u0119sa', Clubs: ['Art'] },
+    { Guardian: 'Y\u0131ld\u0131z', Clubs: ['Chess'] },
+    { Guardian: 'Kim Lee', Clubs: ['Chess'] },
+  ];
+  assert.deepEqual(
+    savedAnswers('lost-letters/source.csv', columns, stored),
+    stored.map(() => [keep, keep]),
+  );
+  assert.deepEqual(
+    savedAnswers('lost-letters/excel-comma.csv', columns, stored),
+    [
+      [assign('Nguy?n Th? Lan'), assign('Chess', 'Robotics ??')],
+      [assign('Wa??sa'), keep],
+      [assign('Y?ld?z'), keep],
+      [keep, keep],
+    ],
   );
 });
 
