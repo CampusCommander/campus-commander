@@ -125,6 +125,7 @@ const FULL_COVERAGE = [
   'users:schema-manage',
   'users:write',
   'users:bulk-actions',
+  'users:reset-password',
   'jobs:read',
   'jobs:manage',
 ];

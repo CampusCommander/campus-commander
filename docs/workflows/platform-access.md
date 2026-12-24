@@ -716,6 +716,40 @@ Google custom schemas apply to the whole domain. OrgUnit collections do not limi
 A role with User Schema Manage grants domain-wide schema control in any assignment that uses it.
 The presentation of this domain-wide permission within scoped assignments remains open.
 
+### User Password Reset — 2026-12-23
+
+D1 gives Reset password its own permission, User Password Reset.
+User Write does not grant it.
+The permission includes User Read and follows OrgUnit scope.
+Only the all-actions roles hold it at first.
+A person without User Password Reset sees no Reset password entry.
+
+The owner accepted option 1 of S4-Q1 and option 1 of S4-Q2 on 2026-12-23.
+Owner, in the main chat: "I accept all recommendations".
+Only a full platform administrator resets the password of a person who signs in to Campus Commander.
+The Google admin roles are read right before each reset.
+The reset stops when the Google admin role read fails.
+
+Migration 087 adds User Password Reset to the catalog.
+It adds no grant, no role action, and no access assignment.
+Who holds `users:reset-password`:
+
+- Platform Admin holds `all` when it has a platform grant for each catalog row.
+  The first administrator of a fresh installation holds `all` after `initialize` and `confirm-platform-administrator`.
+  `cc.full_platform_administrator` requires each catalog row.
+- Asset Super Admin holds `all` without grants.
+- A custom role with `users:reset-password` in one collection holds `scoped` in that collection.
+  User Read is `scoped` there too.
+  User Write is not granted.
+- A Platform Admin of a database from before 087 holds no coverage of `users:reset-password`.
+  `cc.full_platform_administrator` is false for that person.
+  A fresh installation is the remedy. No conversion runs.
+- A custom role from before migration 087 holds no coverage of `users:reset-password`.
+  Each seeded role holds no coverage of `users:reset-password`.
+- A person with User Write alone holds no coverage of `users:reset-password`.
+  A person with User Write, User Bulk Actions, User Schema Manage, and Audit holds no coverage of `users:reset-password`.
+- The presets `district-administrator`, `school-administrator`, and `viewer` hold no coverage of `users:reset-password`.
+
 ### Group access deferred — 2026-10-05
 
 The owner answered "Decide with groups work" to the question:

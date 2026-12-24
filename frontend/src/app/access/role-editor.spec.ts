@@ -16,8 +16,8 @@ const REVISION = 7;
 
 const AREA_ACTIONS: Readonly<Record<string, readonly AssetAction[]>> = {
   devices: ASSET_ACTIONS.slice(0, 8),
-  users: ASSET_ACTIONS.slice(8, 12),
-  jobs: ASSET_ACTIONS.slice(12),
+  users: ASSET_ACTIONS.slice(8, 13),
+  jobs: ASSET_ACTIONS.slice(13),
 };
 
 const catalog: AccessPermissionCatalog = {
@@ -413,11 +413,12 @@ it('renders the approved permission order and saves in catalog order', async () 
     'Device Deprovision',
     'Device Export',
   ]);
-  expect(labels.slice(8, 12)).toEqual([
+  expect(labels.slice(8, 13)).toEqual([
     'User Read',
     'User Write',
     'User Bulk Actions',
     'User Schema Manage',
+    'User Password Reset',
   ]);
   checkbox(element, 'Device Deprovision').click();
   checkbox(element, 'User Schema Manage').click();

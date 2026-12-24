@@ -48,6 +48,7 @@ import { qualifyBatchScopeScreen } from './batch-scope-screen.integration.mjs';
 import { qualifyJobPaths } from './job-paths.integration.mjs';
 import { qualifyWriteScope } from './write-scope.integration.mjs';
 import { qualifyAssetScopeKinds } from './asset-scope-kinds.integration.mjs';
+import { qualifyUserProtection } from './user-protection.integration.mjs';
 import { qualifyJobVisibility } from './job-visibility.integration.mjs';
 import { qualifyDeviceJobSteps } from './device-job-steps.integration.mjs';
 import { qualifyJobSyncById } from './job-sync-by-id.integration.mjs';
@@ -515,7 +516,11 @@ try {
       { action: 'devices:wipe', scope_kinds: ['platform'] },
     ],
   );
-  for (const action of ['devices:wipe', 'devices:deprovision'])
+  for (const action of [
+    'devices:wipe',
+    'devices:deprovision',
+    'users:reset-password',
+  ])
     assert.ok(
       grants.some(
         (grant) => grant.action === action && grant.scope.kind === 'platform',
@@ -999,6 +1004,17 @@ try {
     ...(await qualifyAssetScopeKinds({
       runtime,
       migrator: migrators[0],
+      issuer,
+      password,
+    })),
+  );
+  // Users S4-B1: User Password Reset and the protected-account facts (design sections 5 and 6).
+  results.push(
+    ...(await qualifyUserProtection({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
       issuer,
       password,
     })),

@@ -244,12 +244,12 @@ export async function qualifyAssetScopeKinds({
 
   try {
     await check(
-      'catalog: cc.application_actions equals actionScopeKinds for all 28 actions and cc.asset_actions holds the 14',
+      'catalog: cc.application_actions equals actionScopeKinds for all 29 actions and cc.asset_actions holds the 15',
       async () => {
         const rows = await admin(
           'SELECT action,scope_kinds FROM cc.application_actions ORDER BY action',
         );
-        assert.equal(rows.length, 28);
+        assert.equal(rows.length, 29);
         const expected = Object.keys(actionScopeKinds).sort();
         assert.deepEqual(
           rows.map((row) => row.action),
@@ -272,7 +272,7 @@ export async function qualifyAssetScopeKinds({
           ).map((row) => row.action),
           [...ASSET_ACTIONS].sort(),
         );
-        assert.equal(ASSET_ACTIONS.length, 14);
+        assert.equal(ASSET_ACTIONS.length, 15);
         assert.equal(NON_ASSET_DISTRICT.length, 9);
       },
     );
@@ -471,7 +471,13 @@ export async function qualifyAssetScopeKinds({
             'INSERT INTO cc.application_principals(id,issuer,subject,display_name) VALUES($1,$2,$3,$4)',
             [legacy, issuer, `s3b6-stored-${legacy}`, 'S3B6 stored grant'],
           );
-          for (const action of ASSET_ACTIONS)
+          const storedActions = (
+            await scratch.migrator.query(
+              'SELECT action FROM cc.asset_actions ORDER BY action',
+            )
+          ).rows.map((row) => row.action);
+          assert.equal(storedActions.length, 14);
+          for (const action of storedActions)
             await scratch.migrator.query(
               'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
               [legacy, action, JSON.stringify(district)],
@@ -490,6 +496,49 @@ export async function qualifyAssetScopeKinds({
             runtimeRole: 'cc-app',
             migrations,
           });
+          assert.equal(
+            (
+              await scratch.migrator.query(
+                'SELECT count(*)::int AS count FROM cc.application_grants WHERE principal_id=ANY($1::uuid[])',
+                [[legacy, actor]],
+              )
+            ).rows[0].count,
+            42,
+          );
+          assert.equal(
+            (
+              await scratch.migrator.query(
+                'SELECT count(*)::int AS count FROM cc.access_role_actions',
+              )
+            ).rows[0].count,
+            0,
+          );
+          assert.equal(
+            (
+              await scratch.migrator.query(
+                'SELECT count(*)::int AS count FROM cc.access_assignments',
+              )
+            ).rows[0].count,
+            0,
+          );
+          assert.equal(
+            (
+              await scratch.migrator.query(
+                'SELECT cc.full_platform_administrator($1) AS result',
+                [actor],
+              )
+            ).rows[0].result,
+            false,
+          );
+          assert.equal(
+            (
+              await scratch.runtime.query(
+                'SELECT cc.asset_coverage($1,$2,$3) AS result',
+                [actor, 1, 'users:reset-password'],
+              )
+            ).rows[0].result,
+            null,
+          );
           const stored = await scratch.migrator.query(
             'SELECT action,scope FROM cc.application_grants WHERE principal_id=$1 ORDER BY action',
             [legacy],
@@ -568,7 +617,7 @@ export async function qualifyAssetScopeKinds({
     );
 
     await check(
-      'lockout: Platform Admin, Asset Super Admin, and root-collection holder keep the 14 asset coverages without a district asset grant',
+      'lockout: Platform Admin, Asset Super Admin, and root-collection holder keep the 15 asset coverages without a district asset grant',
       async () => {
         await admin('DELETE FROM cc.org_units WHERE customer_id=$1', [
           customer,
@@ -595,7 +644,7 @@ export async function qualifyAssetScopeKinds({
             [adminPrincipal],
           )
         ).map((row) => ({ action: row.action, scope: row.scope }));
-        assert.equal(adminGrants.length, 28);
+        assert.equal(adminGrants.length, 29);
         assert.equal(
           (
             await adminRow(

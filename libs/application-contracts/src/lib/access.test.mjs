@@ -40,7 +40,7 @@ import {
   wholeDomainActions,
 } from './access.ts';
 
-/** OU design 7.2: the 14 asset actions with their Includes column. */
+/** OU design 7.2: the 15 asset actions with their Includes column. */
 const CATALOG = {
   'devices:read': [],
   'devices:write': ['devices:read'],
@@ -54,6 +54,7 @@ const CATALOG = {
   'users:schema-manage': [],
   'users:write': ['users:read'],
   'users:bulk-actions': ['users:read'],
+  'users:reset-password': ['users:read'],
   'jobs:read': [],
   'jobs:manage': ['jobs:read'],
 };
@@ -74,7 +75,7 @@ const NON_ASSET_ACTIONS = [
   'job-settings:manage',
 ];
 
-test('the asset catalog is the 14 actions of OU design 7.2', () => {
+test('the asset catalog is the 15 actions of OU design 7.2', () => {
   assert.deepEqual([...ASSET_ACTIONS].sort(), Object.keys(CATALOG).sort());
   assert.equal(new Set(ASSET_ACTIONS).size, ASSET_ACTIONS.length);
   for (const action of ASSET_ACTIONS)
