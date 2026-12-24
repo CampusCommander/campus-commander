@@ -61,11 +61,12 @@ export class JobDetailReads {
   ): Promise<JobActivity> {
     const actor = this.actor(session);
     const viewer = jobViewerCteSql('$1', '$2');
-    // Ruling 11: a scheduled job without an execution stays out of the panel. The status and
-    // window rules run before the visibility test, so a noncandidate job costs no visibility
-    // call; every candidate job still passes the one test of the rule.
+    // Ruling 11: a scheduled job without an execution stays out of the panel. A deleted schedule
+    // counts too, because nothing starts its job. The list tests the live schedule alone, so it
+    // keeps that job. The status and window rules run before the visibility test, so a noncandidate
+    // job costs no visibility call; every candidate job still passes the one test of the rule.
     const scheduleRule = `j.deleted_at IS NULL
-      AND NOT EXISTS(SELECT 1 FROM cc.job_schedules s0 WHERE s0.job_id=j.job_id AND s0.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM cc.job_executions e0 WHERE e0.job_id=j.job_id))`;
+      AND NOT EXISTS(SELECT 1 FROM cc.job_schedules s0 WHERE s0.job_id=j.job_id AND NOT EXISTS(SELECT 1 FROM cc.job_executions e0 WHERE e0.job_id=j.job_id))`;
     const visible = `j.customer_id=$3 AND ${jobInViewSql('j')} AND ${scheduleRule}`;
     const candidate = `j.customer_id=$3 AND ${scheduleRule}`;
     // The running rule of both models: an old job reads its stored status, and a new-model job

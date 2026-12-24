@@ -1783,6 +1783,36 @@ test('a job summary carries an optional schedule link and refuses another shape'
   );
 });
 
+test('a refresh job names what it reads when that is not its entity type', async () => {
+  const { jobRefreshOfSchema } = await import('./jobs.ts');
+  const refresh = {
+    ...summary,
+    displayId: 'REF-005',
+    action: 'refresh-inventory',
+  };
+  assert.deepEqual(jobRefreshOfSchema.options, [
+    'organization-units',
+    'custom-attribute-categories',
+  ]);
+  for (const refreshOf of jobRefreshOfSchema.options)
+    assert.equal(
+      jobSummarySchema.parse({ ...refresh, refreshOf }).refreshOf,
+      refreshOf,
+    );
+  // A refresh of devices or users keeps its entity type alone.
+  assert.equal('refreshOf' in jobSummarySchema.parse(refresh), false);
+  assert.equal(
+    jobSummarySchema.safeParse({ ...refresh, refreshOf: 'devices' }).success,
+    false,
+  );
+  assert.equal(
+    jobSummarySchema.safeParse({ ...summary, refreshOf: 'organization-units' })
+      .success,
+    false,
+    'only a refresh job names what it reads',
+  );
+});
+
 test('the execution page and the target page parse their Rulings 9 and 10 shapes', async () => {
   const {
     jobExecutionSchema,

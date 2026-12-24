@@ -2381,6 +2381,41 @@ test('a row without a type answers the summary of the old pipeline unchanged', (
   assert.deepEqual(jobSummary(jobRow({ type: null })), summary);
 });
 
+test('a refresh of organization units or custom attribute categories names what it reads', () => {
+  const refresh = (type, entityType, succeeded) =>
+    jobSummary(
+      executionJobRow({
+        display_id: 'REF-005',
+        kind: 'inventory-refresh',
+        type,
+        entity_type: entityType,
+        action: null,
+        scope_kind: 'all-devices',
+        target_count: null,
+        execution_status: 'completed',
+        execution_success_count: succeeded,
+        execution_finished_at: new Date('2026-10-06T12:05:00.000Z'),
+      }),
+    );
+  for (const succeeded of [0, 1, 8]) {
+    const units = refresh('orgUnitSync', 'device', succeeded);
+    assert.equal(units.refreshOf, 'organization-units');
+    // The entity type stays, because the Entity type filter reads the same column.
+    assert.equal(units.entityType, 'device');
+    const categories = refresh('userSchemaSync', 'user', succeeded);
+    assert.equal(categories.refreshOf, 'custom-attribute-categories');
+    assert.equal(categories.entityType, 'user');
+  }
+  // A refresh of devices or users is named by its entity type alone.
+  for (const [type, entityType] of [
+    ['deviceFullSync', 'device'],
+    ['deviceSync', 'device'],
+    ['userFullSync', 'user'],
+    ['userSync', 'user'],
+  ])
+    assert.equal('refreshOf' in refresh(type, entityType, 8), false, type);
+});
+
 test('a typed row names its stored action and every category row reads the stored column', () => {
   // A typed category row reads the stored `cc.jobs.action`; its plan row is absent (review R1).
   assert.equal(

@@ -5,6 +5,7 @@ import {
   jobFailureSchema,
   queryGenerationKey,
   userAttributeFailureText,
+  type JobFailure,
 } from '@campus/application-contracts';
 import type {
   BatchFailure,
@@ -21,6 +22,7 @@ import { warnSwallowedError } from './error-log';
 import type { EntityCache } from './entity-cache';
 import {
   JobSendGateFault,
+  finishedFailure,
   sendCancelled,
   type JobCacheStep,
   type JobExternalStep,
@@ -169,10 +171,15 @@ export interface UserWriteDependencies<
   readonly readTimeoutMilliseconds?: number;
 }
 
+/** One user that a family refuses right before the send. The user never leaves the worker. */
+export type UserWriteRefusal =
+  | { readonly outcome: 'failed'; readonly failure: JobFailure }
+  | { readonly outcome: 'skipped'; readonly reason: string };
+
 /**
  * The three inputs of one user write family: the request of one user, the comparison of an answer
  * or a read-back with the wanted value, and the cache write. `options` parses the family job
- * options.
+ * options. A family can also refuse users before the send and name the code of a failed part.
  */
 export interface UserWriteOperation<
   Request extends UserWriteUser,
@@ -184,6 +191,17 @@ export interface UserWriteOperation<
   options(raw: Readonly<Record<string, unknown>>): Options;
   /** The request of one user. */
   request(item: JobItem, ordinal: number, options: Options): Request;
+  /**
+   * Refuse users right before the send (S4 design section 6). It gets only the users that this
+   * call sends, and it runs before the gate records a user in the journal. A throw sends nothing,
+   * and the frame repeats the step. A family without it refuses nobody.
+   */
+  refuse?(
+    requests: readonly Request[],
+    context: JobStepContext,
+  ): Promise<ReadonlyMap<string, UserWriteRefusal>>;
+  /** The failure code of one failed part. A family without it keeps `partFailureCode`. */
+  readonly partFailure?: (failed: BatchFailure) => string;
   /** Compare an answer or a read-back with the wanted value of one request. */
   compare(
     request: Request,
@@ -363,7 +381,7 @@ class UserWriteSendStep<
             answers: new Map<string, JobItemValue>(),
           }
         : await journal.read();
-    const toSend: Request[] = [];
+    const unsent: Request[] = [];
     for (const request of requests) {
       const answered = snapshot.answers.get(request.userId);
       if (answered !== undefined) {
@@ -381,14 +399,13 @@ class UserWriteSendStep<
         );
         continue;
       }
-      toSend.push(request);
+      unsent.push(request);
     }
-    if (toSend.length === 0) return arraysOf(group, values);
-    const byId = new Map(toSend.map((request) => [request.userId, request]));
+    if (unsent.length === 0) return arraysOf(group, values);
     // The gate reads the cancel request at the last point before the envelope (t_d9c51c96).
     if (context.cancelRequested === true || context.stop !== undefined) {
       const stamp = this.now();
-      for (const request of toSend)
+      for (const request of unsent)
         values.set(
           request.userId,
           context.stop === undefined
@@ -401,10 +418,22 @@ class UserWriteSendStep<
     // Each Google call reads the connection first. A changed connection sends nothing.
     const first = await this.readyCredential(context);
     if ('refusal' in first) {
-      for (const request of toSend) values.set(request.userId, first.refusal);
+      for (const request of unsent) values.set(request.userId, first.refusal);
       return arraysOf(group, values);
     }
     const credential = first.credential;
+
+    // The family refuses users here, before the gate records a user in the journal. A refused user
+    // gets no journal record and no request.
+    const refused = await this.operation.refuse?.(unsent, context);
+    const toSend = unsent.filter((request) => {
+      const refusal = refused?.get(request.userId);
+      if (refusal === undefined) return true;
+      values.set(request.userId, refusedValue(refusal, this.now()));
+      return false;
+    });
+    if (toSend.length === 0) return arraysOf(group, values);
+    const byId = new Map(toSend.map((request) => [request.userId, request]));
 
     // Settle and journal one part answer as soon as its answer arrives (review round 1, R2). A
     // later gate refusal or read fault then keeps the answers that already settled.
@@ -768,7 +797,12 @@ class UserWriteVerifyStep<
           const result = read.missing.includes(key)
             ? notFound(request, 'read-back')
             : failed !== undefined
-              ? classifyFailure(request, failed, 'read-back')
+              ? classifyFailure(
+                  request,
+                  failed,
+                  'read-back',
+                  this.operation.partFailure,
+                )
               : observed === undefined
                 ? unknownOf(
                     request,
@@ -977,6 +1011,67 @@ function cancelledValue(stamp: Date): JobItemValue {
   };
 }
 
+/** The entry of a user that its family refused before its request left the worker. */
+function refusedValue(refusal: UserWriteRefusal, stamp: Date): JobItemValue {
+  if (refusal.outcome === 'skipped')
+    return { error: 'skipped', reason: refusal.reason };
+  return {
+    error: refusal.failure,
+    outcome: 'failed',
+    observedAt: stamp.toISOString(),
+  };
+}
+
+/** The changed user IDs of one cache call that applied exactly `count` users. */
+export function changedUsers(
+  answer: { readonly rows: readonly Record<string, unknown>[] },
+  count: number,
+): readonly string[] {
+  const result = answer.rows[0]?.['result'];
+  if (result === null || typeof result !== 'object' || Array.isArray(result))
+    throw new Error('The user write cache call answered no result.');
+  const { applied, changed } = result as Record<string, unknown>;
+  if (Number(applied) !== count)
+    throw new Error('The user write cache call applied another item count.');
+  if (!Array.isArray(changed) || changed.some((id) => typeof id !== 'string'))
+    throw new Error(
+      'The user write cache call answered an invalid change list.',
+    );
+  return changed as string[];
+}
+
+/**
+ * The execution failure code of a user write family. One code that every failure entry holds is the
+ * code of the job. An Unknown entry holds its code in `fallback`.
+ */
+export function userWriteFailure(
+  status: string,
+  failure: readonly JobItem[],
+): string | null {
+  if (status === 'completed') return null;
+  if (status === 'cancelled') return 'interrupted';
+  const codes = failure.map((item) => {
+    const value: JobItemValue | undefined = Object.values(item)[0];
+    const error = value?.error;
+    if (typeof error !== 'string') return null;
+    if (error === 'unknown') {
+      const fallback = value['fallback'];
+      return typeof fallback === 'string' &&
+        jobFailureSchema.safeParse(fallback).success
+        ? fallback
+        : null;
+    }
+    return jobFailureSchema.safeParse(error).success ? error : null;
+  });
+  if (
+    codes.length > 0 &&
+    codes[0] !== null &&
+    codes.every((code) => code === codes[0])
+  )
+    return codes[0];
+  return finishedFailure(status, failure);
+}
+
 /** Convert one user settlement to the result entry of the job model. */
 function resultValue(result: UserWriteResult, stamp: Date): JobItemValue {
   const value: Record<string, unknown> = {
@@ -1067,6 +1162,7 @@ function classifyFailure(
   user: UserWriteUser,
   failed: BatchFailure,
   verifiedBy: 'write-response' | 'read-back',
+  partFailure: (failed: BatchFailure) => string = partFailureCode,
 ): UserWriteResult {
   const reason = verifiedBy === 'read-back' ? 'verification-failed' : null;
   const ambiguous =
@@ -1079,7 +1175,7 @@ function classifyFailure(
     return {
       ordinal: user.ordinal,
       outcome: 'unknown',
-      failure: jobFailure(partFailureCode(failed)),
+      failure: jobFailure(partFailure(failed)),
       reason,
       googleStatus: failed.status === 0 ? null : failed.status,
       googleReason: failed.reason,
@@ -1090,7 +1186,7 @@ function classifyFailure(
   return {
     ordinal: user.ordinal,
     outcome: 'failed',
-    failure: jobFailure(partFailureCode(failed)),
+    failure: jobFailure(partFailure(failed)),
     reason: failed.reason,
     googleStatus: failed.status === 0 ? null : failed.status,
     googleReason: failed.reason,
@@ -1115,7 +1211,12 @@ function classifyPart<
     return unknownOf(user, 'invalid-response', null, null, null);
   const failed = part.failed;
   if (failed !== undefined)
-    return classifyFailure(user, failed, 'write-response');
+    return classifyFailure(
+      user,
+      failed,
+      'write-response',
+      operation.partFailure,
+    );
   const observation = part.observation;
   // A 2xx answer that carries no user resource proves no value (C11).
   if (observation === undefined)

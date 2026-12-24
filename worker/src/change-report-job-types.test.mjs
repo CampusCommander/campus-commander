@@ -22,8 +22,13 @@ import {
   reportPath,
   resultsPath,
 } from '@campus/job-files';
+import * as batchDouble from '../../libs/google-connection/src/lib/batch-fake.mjs';
 import { changeReportJobTypes } from './change-report-job-types.ts';
 import { JOB_TYPES, defineJobTypes } from './job-types.ts';
+import {
+  accountDirectory,
+  startAccountRun,
+} from './user-account-job.fixture.mjs';
 
 const customerId = 'C0changeReport';
 const base = Date.now();
@@ -808,6 +813,59 @@ test('a report of one user with all six account actions completes with the value
       after: { [field]: values[1] },
     })),
   );
+});
+
+test('a report reads the files of a real account run', async () => {
+  const cases = [
+    ['suspend', 'suspended', [value(false), value(true)]],
+    ['reactivate', 'suspended', [value(true), value(false)]],
+    [
+      'move-org-unit',
+      'orgUnitPath',
+      [value('/Schools/A'), value('/Schools/B')],
+    ],
+    [
+      'require-password-change',
+      'changePasswordAtNextLogin',
+      [notApplicable, notApplicable],
+    ],
+  ];
+  for (const [action, field, [beforeValue, afterValue]] of cases) {
+    const userIds = ['user-1', 'user-2'];
+    const directory = accountDirectory(batchDouble, userIds);
+    // Google removed the second user after the preview.
+    directory.users.delete('user-2');
+    const run = await startAccountRun(location, { action, userIds, directory });
+    await run.complete();
+    // The frame writes one index row for each user, and the report reads the files of that row.
+    const [[, , recorded]] = run.database.valuesOf('record_entity_jobs');
+    const reports = {};
+    for (const { itemKey, batch, outcome } of JSON.parse(recorded)) {
+      const row = indexRow({
+        jobId: run.jobId,
+        executionId: run.executionId,
+        type: 'userAccountAction',
+        itemKey,
+        batch,
+        outcome,
+      });
+      const report = await readOne(row);
+      reports[itemKey] = [report.before.values, report.after];
+    }
+    assert.deepEqual(
+      reports,
+      {
+        'user-1': [{ [field]: beforeValue }, { [field]: afterValue }],
+        'user-2': [
+          { [field]: beforeValue },
+          {
+            [field]: afterValue === notApplicable ? notApplicable : unavailable,
+          },
+        ],
+      },
+      action,
+    );
+  }
 });
 
 test('an account row without a success entry holds its before value alone', async () => {

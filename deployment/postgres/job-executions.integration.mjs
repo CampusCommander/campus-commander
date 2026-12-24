@@ -5398,6 +5398,65 @@ export async function qualifyJobExecutions({
     );
 
     await check(
+      'a job whose only schedule is deleted leaves the panel and its count, and a job that waits for its start stays',
+      async () => {
+        const manager = await principal('deleted-schedule-manager');
+        await grantAt(manager, 'jobs:manage', platformScope);
+        const readers = {
+          requester: readerOf(requester),
+          manager: readerOf(manager, [
+            { action: 'jobs:manage', scope: platformScope },
+          ]),
+        };
+        const waitingCount = async (session) =>
+          (await panel.activity(session, customerId)).waiting.count;
+        // Another suite can leave a waiting job, so the manager count is a difference.
+        const before = await waitingCount(readers.manager);
+        assert.equal(await waitingCount(readers.requester), 0);
+
+        // The rehearsal case: the schedule is deleted before its first run.
+        const unstarted = await newJob();
+        // The two neighbors: a second schedule starts one job, and the other ran already.
+        const rescheduled = await newJob();
+        const ran = await newJob();
+        for (const job of [unstarted, rescheduled, ran])
+          await scheduleInsert(job.jobId);
+        const run = await createExecution(ran.jobId, { trigger: 'schedule' });
+        await startStep(run.executionId, 'split');
+        for (const job of [unstarted, rescheduled, ran]) {
+          const removed = await call(
+            'SELECT cc.delete_job_schedule($1,$2,$3,$4,$5) AS result',
+            [requester, 1, customerId, job.displayId, randomUUID()],
+          );
+          assert.equal(removed.schedule, null);
+        }
+        await scheduleInsert(rescheduled.jobId);
+        // This job holds no schedule. Its start is on the way.
+        const waits = await newJob();
+
+        const shown = (section) => section.jobs.map((job) => job.displayId);
+        const own = await panel.activity(readers.requester, customerId);
+        assert.deepEqual(shown(own.waiting), [waits.displayId]);
+        assert.equal(own.waiting.count, 1);
+        assert.deepEqual(shown(own.running), [ran.displayId]);
+        assert.equal(own.running.count, 1);
+        const managed = await panel.activity(readers.manager, customerId);
+        assert.equal(managed.waiting.count, before + 1);
+        assert.ok(!shown(managed.waiting).includes(unstarted.displayId));
+        assert.ok(shown(managed.running).includes(ran.displayId));
+
+        // The Jobs list keeps the job (audit design, card 7).
+        for (const session of Object.values(readers)) {
+          const page = await reads.list(session, customerId, {}, undefined, 50);
+          const listed = shown(page);
+          assert.ok(listed.includes(unstarted.displayId), 'the list keeps it');
+          assert.ok(listed.includes(waits.displayId));
+          assert.ok(!listed.includes(rescheduled.displayId));
+        }
+      },
+    );
+
+    await check(
       '11c1 G10: the runtime executions page is newest first, keyset paged, and job-scoped',
       async () => {
         const a = await typedJob({
