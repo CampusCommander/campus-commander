@@ -1,9 +1,11 @@
 import AxeBuilder from '@axe-core/playwright';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import { devicePageSchema } from '@campus/application-contracts';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { installLiveStreams } from './live-streams';
+import { textContrast } from './ui-contrast';
+import { textBox } from './ui-geometry';
 
 /**
  * OU access S2-F1: the device screens of a scoped person.
@@ -821,13 +823,132 @@ test.describe('the device screens of a scoped person', () => {
     ).toBeVisible();
   });
 
+  const shotsDir =
+    process.env['SCOPED_WRITES_SHOTS'] ??
+    path.join(process.cwd(), 'dist', 'scoped-writes-shots');
+
+  /** Opens the Review step of one sheet. */
+  const openReview = async (
+    page: Page,
+    name: 'Send command' | 'Update device',
+    theme: 'light' | 'dark',
+  ) => {
+    const update = name === 'Update device';
+    await world(page, {
+      mode: update ? 'update-outside' : 'command-outside',
+      theme,
+    });
+    await openDevices(page);
+    await page
+      .getByRole('button', { name: 'Bulk Actions', exact: true })
+      .click();
+    await page.getByRole('menuitem', { name }).click();
+    const sheet = page.locator('.bulk-sheet.is-open');
+    await expect(sheet).toHaveCSS('transform', 'matrix(1, 0, 0, 1, 0, 0)');
+    if (update) await fillLocation(page);
+    await sheet
+      .getByRole('button', { name: /^(Save and preview|Review Reboot)$/ })
+      .click();
+    await expect(sheet.locator('.targets')).toBeVisible();
+    return sheet;
+  };
+
+  /** The step row of a sheet: its overflow, and the space around each connector line. */
+  const stepRow = (sheet: Locator) =>
+    sheet.evaluate((element) => {
+      const boxes = (selector: string) =>
+        [...element.querySelectorAll(selector)].map((node) =>
+          node.getBoundingClientRect(),
+        );
+      const labels = boxes('.step .label');
+      const dots = boxes('.step .dot');
+      return {
+        overflow: element.scrollWidth - element.clientWidth,
+        room: element.getBoundingClientRect().right - labels[2].right,
+        lines: boxes('.connector').map((line, index) => ({
+          before: Math.round(line.left - labels[index].right),
+          width: line.width,
+          after: Math.round(dots[index + 1].left - line.right),
+        })),
+      };
+    });
+
+  for (const theme of ['light', 'dark'] as const) {
+    for (const [name, first] of [
+      ['Send command', 'Choose'],
+      ['Update device', 'Edit'],
+    ] as const)
+      test(`the step row of ${name} fits 320 px with readable numbers in the ${theme} theme (S2-V1 F3, F6)`, async ({
+        page,
+      }) => {
+        const sheet = await openReview(page, name, theme);
+        await expect(sheet.locator('.step .label')).toHaveText([
+          first,
+          'Review',
+          'Confirm',
+        ]);
+        // The sheet is 400 px wide in the first two windows, and its row does not change there.
+        for (const [width, gap] of [
+          [1440, 16],
+          [400, 16],
+          [320, 4],
+        ]) {
+          await page.setViewportSize({ width, height: 900 });
+          const file = `F3-F6-${name.replace(' ', '-')}-${theme}-${width}.png`;
+          await page.screenshot({ path: path.join(shotsDir, file) });
+          const row = await stepRow(sheet);
+          expect.soft(row.overflow, `${width} overflow`).toBe(0);
+          expect.soft(row.room, `${width} room`).toBeGreaterThanOrEqual(16);
+          for (const line of row.lines) {
+            expect.soft(line).toMatchObject({ before: gap, after: gap });
+            expect.soft(line.width).toBeGreaterThanOrEqual(8);
+          }
+        }
+        expect(
+          await textContrast(sheet.locator('.step .num').last()),
+        ).toBeGreaterThanOrEqual(4.5);
+        // The active step and the done step keep their colors.
+        for (const state of ['active', 'done']) {
+          const dot = sheet.locator(`.step.is-${state} .dot`);
+          await expect(dot).toHaveCSS('color', 'rgb(255, 255, 255)');
+          await expect(dot).toHaveCSS('background-color', 'rgb(26, 115, 232)');
+        }
+      });
+
+    test(`the arrow of the Update device preview is centered on a one-line value in the ${theme} theme (S2-V1 F9)`, async ({
+      page,
+    }) => {
+      const sheet = await openReview(page, 'Update device', theme);
+      // The row keeps the height that it had before the arrow moved.
+      for (const [width, rowHeight] of [
+        [1440, 40],
+        [320, 48],
+      ]) {
+        await page.setViewportSize({ width, height: 900 });
+        const row = sheet
+          .locator('.targets tbody', { hasText: 'SM-2001' })
+          .locator('tr:not(.device-row)');
+        await row.scrollIntoViewIfNeeded();
+        await page.screenshot({
+          path: path.join(shotsDir, `F9-arrow-${theme}-${width}.png`),
+        });
+        const arrow = await row.locator('.arrow-cell span').boundingBox();
+        const value = await textBox(row.locator('td.approved'));
+        expect.soft(value.height, 'one line').toBeLessThan(16);
+        expect
+          .soft(
+            Math.abs((arrow?.y ?? 0) + (arrow?.height ?? 0) / 2 - value.center),
+          )
+          .toBeLessThanOrEqual(0.5);
+        expect.soft((await row.boundingBox())?.height).toBe(rowHeight);
+      }
+    });
+  }
+
   test('evidence: layout checks and screenshots across states, themes, and viewports', async ({
     browser,
   }) => {
     test.setTimeout(240_000);
-    const shotsDir =
-      process.env['SCOPED_WRITES_SHOTS'] ??
-      path.join(process.cwd(), 'dist', 'scoped-writes-shots');
     mkdirSync(shotsDir, { recursive: true });
     const states = [
       'review',

@@ -58,17 +58,19 @@
   margin: 0;
 }
 
-/* The table sits in the grid look of the built client: one bordered surface. */
+/* The table sits in the grid look of the built client: one bordered surface. A window that is
+   narrower than the table scrolls it sideways inside this surface. */
 .list-region {
   min-width: 0;
   border: 1px solid var(--cc-border);
   border-radius: var(--cc-radius-control);
   background: var(--cc-surface-card);
-  overflow: hidden;
+  overflow: auto;
 }
 
 .cat-grid {
   width: 100%;
+  min-width: 900px;
   border-collapse: collapse;
   table-layout: fixed;
   font-size: 14px;

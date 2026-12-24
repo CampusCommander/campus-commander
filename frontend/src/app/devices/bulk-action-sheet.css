@@ -146,6 +146,13 @@
   background: var(--cc-border);
 }
 
+/* Under 400 px the line reaches into the padding of its two steps, so the row fits 320 px. */
+@media (max-width: 399px) {
+  .connector {
+    margin-inline: calc(-1 * var(--cc-space-xs));
+  }
+}
+
 .dot {
   width: 24px;
   height: 24px;
@@ -154,7 +161,7 @@
   place-items: center;
   border-radius: 50%;
   background: var(--cc-text-secondary);
-  color: var(--cc-text-on-accent);
+  color: var(--cc-surface-card);
   font-size: 12px;
   font-weight: 500;
   line-height: 16px;
@@ -167,6 +174,7 @@
 .step.is-active .dot,
 .step.is-done .dot {
   background: var(--cc-accent);
+  color: var(--cc-text-on-accent);
 }
 
 .step.is-active .label {
@@ -452,7 +460,11 @@ mat-form-field {
   color: var(--cc-text-secondary);
 }
 
+/* The 20 px icon moves up by 2 px, to the center of the 16 px first line. The row keeps its
+   height. */
 .arrow-cell .material-symbols-outlined {
+  position: relative;
+  inset-block-start: -2px;
   font-size: 20px;
 }
 

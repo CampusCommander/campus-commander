@@ -5,6 +5,11 @@ import {
   type GoogleHealthCapability,
 } from '@campus/application-contracts';
 import { installLiveStreams } from './live-streams';
+import {
+  expectSidewaysTable,
+  expectStickyHeader,
+  overflowOf,
+} from './ui-geometry';
 
 /**
  * Card S1-F1: the Roles and Access assignments pages.
@@ -934,6 +939,50 @@ test('B2 dark states 01 and 02', async ({ page }) => {
   await openBuildingTechnician(page);
   await shot(page, '02-role-editor-dark');
 });
+
+for (const theme of ['light', 'dark'] as const) {
+  test(`S2-V1 F4: the roles table scrolls sideways at 320 px in the ${theme} theme`, async ({
+    page,
+  }) => {
+    await openRoles(page, { theme });
+    const region = page.locator('.list-region');
+    await shot(page, `F4-roles-${theme}-1440`);
+    expect(await overflowOf(region)).toEqual({ x: 0, y: 0 });
+    await expectSidewaysTable(
+      page,
+      'Roles',
+      page.getByRole('columnheader', { name: 'Access assignments' }),
+      (step) => shot(page, `F4-roles-${theme}-320-${step}`),
+    );
+  });
+
+  test(`S2-V1 F4: the assignments table scrolls sideways at 320 px in the ${theme} theme`, async ({
+    page,
+  }) => {
+    const state = await signIn(page, { theme });
+    const [, admin, lead] = state.assignments;
+    state.assignments = [
+      admin,
+      ...Array.from({ length: 40 }, (_, index) => ({
+        ...lead,
+        assignmentId: uuid(100 + index),
+        principal: { ...lead.principal, id: uuid(200 + index) },
+      })),
+    ];
+    await page.goto('/access/assignments');
+    const region = page.locator('.list-region');
+    await expect(region.getByRole('row')).toHaveCount(42);
+    await shot(page, `F4-assignments-${theme}-1440`);
+    expect((await overflowOf(region)).x).toBe(0);
+    await expectSidewaysTable(
+      page,
+      'Access assignments',
+      region.getByRole('button').first(),
+      (step) => shot(page, `F4-assignments-${theme}-320-${step}`),
+    );
+    await expectStickyHeader(region);
+  });
+}
 
 test('B1: focus returns to the opener and stays inside the dialog', async ({
   page,

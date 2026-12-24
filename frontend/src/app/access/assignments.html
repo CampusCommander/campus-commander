@@ -65,7 +65,13 @@
   </section>
   }
 
-  <div class="list-region scroll-region" (scroll)="onScroll($event)">
+  <div
+    class="list-region scroll-region"
+    tabindex="0"
+    role="region"
+    [attr.aria-label]="TABLE_ASSIGNMENTS"
+    (scroll)="onScroll($event)"
+  >
     <table class="cat-grid" [attr.aria-label]="TABLE_ASSIGNMENTS">
       <colgroup>
         <col style="width: 320px" />
