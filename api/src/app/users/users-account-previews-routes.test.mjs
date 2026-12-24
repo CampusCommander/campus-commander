@@ -1208,6 +1208,8 @@ test('the digest covers the source, the action, the destination, the reason, and
     503,
     'user-preview-unavailable',
   ]);
+  // Begin takes the access lock, so the API reads and tests each target file before it.
+  assert.deepEqual(world.begins, []);
   const moved = await prepared('move-org-unit');
   await rewrite(moved, 'summary.json', (stored) => {
     stored.preview.destination = '/C';
