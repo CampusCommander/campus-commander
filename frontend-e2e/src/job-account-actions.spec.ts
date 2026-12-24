@@ -350,6 +350,8 @@ async function capture(page: Page, name: string, measured = false) {
     ]) {
       await page.setViewportSize({ width, height });
       await page.evaluate(() => document.fonts.ready);
+      // A scrolled page shows the skip link, which waits above the window, in a full-page shot.
+      await page.evaluate(() => window.scrollTo(0, 0));
       const shot = (step = '') =>
         page.screenshot({
           path: join(shots, `${name}${step}-${colorScheme}-${width}.png`),
@@ -746,41 +748,47 @@ test('refreshes a running job after a job-changed event and keeps the page', asy
   expect(job.requests.at(-1)).toBe('account-rows?view=all&cursor=10&limit=10');
 });
 
-test('asks before it cancels, and names no device and no reconcile action', async ({
-  page,
-}) => {
+/** Opens the cancel question. No text of the page or the question names a device or a reconcile. */
+async function askToCancel(page: Page, job: AccountJob, texts: string[]) {
+  await openJob(page, job);
+  await page
+    .getByRole('button', { name: 'Cancel pending work', exact: true })
+    .click();
+  const question = page.getByRole('alertdialog');
+  await expect(question.locator('p')).toHaveText(texts);
+  for (const scope of [page.locator('app-job-detail'), question])
+    await expect(scope).not.toContainText(/device|reconcil/i);
+  return question;
+}
+
+test('asks before it cancels a waiting job', async ({ page }) => {
   const job = jobOf(
     'suspend-users',
     mixed.map(() => 'pending'),
   );
   job.status = 'queued';
-  await openJob(page, job);
-  const question = page.getByRole('alertdialog');
-  const ask = () =>
-    page
-      .getByRole('button', { name: 'Cancel pending work', exact: true })
-      .click();
-  await ask();
-  await expect(question.locator('p')).toHaveText([
+  const question = await askToCancel(page, job, [
     'No operation has started. All 20 operations end Cancelled.',
     'No request reaches Google. No user changes.',
   ]);
   await capture(page, 'job-cancel-queued');
   await question.getByRole('button', { name: 'Keep job waiting' }).click();
+  await expect(question).toHaveCount(0);
+  expect(job.requests).not.toContain('cancel');
+});
 
-  job.status = 'running';
-  job.outcomes = mixed.map((_, index) => (index < 8 ? 'succeeded' : 'pending'));
-  await page.getByRole('button', { name: 'Refresh', exact: true }).click();
-  await expect(activity(page)).toHaveText(
-    /· 8 changes confirmed\. Twelve operations remain pending\.$/,
+test('asks before it cancels a running job', async ({ page }) => {
+  const job = jobOf(
+    'suspend-users',
+    mixed.map((_, index) => (index < 8 ? 'succeeded' : 'pending')),
   );
-  await ask();
-  await expect(question.locator('p')).toHaveText([
+  job.status = 'running';
+  const question = await askToCancel(page, job, [
     '12 of 20 operations are pending. Those that have not reached Google end Cancelled and never run.',
     'Requests already sent to Google finish and keep their results. The 8 confirmed changes stay. Nothing rolls back.',
   ]);
-  await expect(page.locator('app-job-detail')).not.toContainText(
-    /device|reconcil/i,
+  await expect(activity(page)).toHaveText(
+    /· 8 changes confirmed\. Twelve operations remain pending\.$/,
   );
   await capture(page, 'job-cancel-running');
   await question.getByRole('button', { name: 'Cancel pending work' }).click();
@@ -788,24 +796,24 @@ test('asks before it cancels, and names no device and no reconcile action', asyn
   expect(job.requests).toContain('cancel');
 });
 
-test('shows an empty job, one user, and a person without user access', async ({
-  page,
-}) => {
+test('shows an empty job', async ({ page }) => {
   // Until S4-R2 the API answers an empty page for a password reset.
-  const empty = jobOf('reset-password', []);
-  await openJob(page, empty);
+  await openJob(page, jobOf('reset-password', []));
   await expect(rowsOf(page)).toHaveText('No results recorded for this job.');
   await expect(footer(page)).toHaveText('0 changes');
   await capture(page, 'job-empty');
   await page.getByRole('tab', { name: /^Failed/ }).click();
   await expect(rowsOf(page)).toHaveText('No failed changes.');
+});
 
-  const one = jobOf('require-password-change', ['succeeded']);
-  one.displayId = 'UAC-007';
-  one.status = 'completed';
-  one.grants = ['jobs:read'];
-  await page.unroute('**/api/**');
-  await openJob(page, one);
+test('shows one user without a link to a person who cannot read users', async ({
+  page,
+}) => {
+  const job = jobOf('require-password-change', ['succeeded']);
+  job.displayId = 'UAC-007';
+  job.status = 'completed';
+  job.grants = ['jobs:read'];
+  await openJob(page, job);
   await expect(footer(page)).toHaveText('1–1 of 1 change');
   await expect(activity(page)).toHaveText(
     /· 1 change confirmed\. No operations remain pending\.$/,
