@@ -1730,6 +1730,16 @@ test('an account job page carries its rows, the seven totals, and a cursor', () 
       accepted,
       label,
     );
+  for (const [label, change, accepted] of [
+    ['an unknown key', { displayId: 'UAC-001' }, false],
+    ['1,000 rows', { rows: Array(1000).fill(row) }, true],
+    ['1,001 rows', { rows: Array(1001).fill(row) }, false],
+  ])
+    assert.equal(
+      jobAccountRowsPageSchema.safeParse({ ...page, ...change }).success,
+      accepted,
+      label,
+    );
   // The six outcomes are the other six totals, and they add up to all.
   const { all, ...outcomes } = page.totals;
   assert.deepEqual(

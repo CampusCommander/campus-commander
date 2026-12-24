@@ -2027,6 +2027,7 @@ test('an account preview answer keeps its counts consistent', () => {
       true,
     ],
     ['Move without one', { ...preview, action: 'move-org-unit' }, false],
+    ['an unknown key', { ...preview, scopeCounts: [] }, false],
   ]);
 });
 
@@ -2079,6 +2080,17 @@ test('an account target row carries the warning, both values, and one of five re
     ],
     ['a number', pageOf({ ...target, newValue: 1 }), false],
     ['another field', pageOf({ ...target, attribute: 'Grade' }), false],
+    ['an unknown key', { ...pageOf(target), total: 1 }, false],
+    [
+      '1,000 rows',
+      { ...pageOf(target), targets: Array(1000).fill(target) },
+      true,
+    ],
+    [
+      '1,001 rows',
+      { ...pageOf(target), targets: Array(1001).fill(target) },
+      false,
+    ],
   ]);
 });
 
@@ -2089,10 +2101,15 @@ test('an account confirm carries the digest and the phrase, and its receipt name
     ['a phrase', { digest, typedPhrase: 'SIGN OUT' }, true],
     ['no phrase key', { digest }, false],
     ['a short digest', { digest: 'b', typedPhrase: null }, false],
+    ['64 characters', { digest, typedPhrase: 'S'.repeat(64) }, true],
+    ['65 characters', { digest, typedPhrase: 'S'.repeat(65) }, false],
+    ['an unknown key', { digest, typedPhrase: null, schedule: null }, false],
   ]);
+  const receipt = { jobId: accountTab, displayId: 'UAC-001' };
   accountCases(userAccountJobReceiptSchema, [
-    ['an account job', { jobId: accountTab, displayId: 'UAC-001' }, true],
-    ['a value job', { jobId: accountTab, displayId: 'UAT-001' }, false],
+    ['an account job', receipt, true],
+    ['a value job', { ...receipt, displayId: 'UAT-001' }, false],
+    ['an unknown key', { ...receipt, status: 'accepted' }, false],
   ]);
 });
 
@@ -2130,6 +2147,12 @@ test('the account action list holds zero to five entries, each action once, and 
       false,
     ],
     ['no refusal key', { actions: [{ action: 'suspend' }] }, false],
+    [
+      'an unknown key of an entry',
+      { actions: [{ action: 'suspend', refusal: null, reason: null }] },
+      false,
+    ],
+    ['an unknown key', { ...actions('suspend'), userId: 'user-1' }, false],
   ]);
 });
 
@@ -2165,6 +2188,9 @@ test('an account job item names one user, and the action decides the type of bot
       ),
     );
   const suspend = item('suspend', false, true);
+  const entryOf = (change) => ({
+    'user-1': { ...suspend['user-1'], ...change },
+  });
   accountCases(userAccountJobItemSchema, [
     ['the reset', item('reset-password', null, null), false],
     ['no user', {}, false],
@@ -2174,6 +2200,8 @@ test('an account job item names one user, and the action decides the type of bot
       { 'user-1': { action: 'suspend', before: false, after: true } },
       false,
     ],
+    ['a wrong email', entryOf({ primaryEmail: 'alex' }), false],
+    ['an unknown key', entryOf({ userName: 'Alex Rivera' }), false],
   ]);
 });
 
