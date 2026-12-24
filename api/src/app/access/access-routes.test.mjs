@@ -232,7 +232,7 @@ const readAnswers = [
             roleId: PLATFORM_ADMIN,
             name: 'Platform Admin',
             builtin: 'platform-admin',
-            permissionCount: 14,
+            permissionCount: 15,
             assignmentCount: 1,
             revision: 1,
           },
@@ -861,6 +861,34 @@ test('the catalog route answers the areas of OU design 7.2 in catalog order (S1)
     'devices:read',
   ]);
   assert.equal(answer.body.areas[1].permissions[1].wholeDomain, true);
+  assert.deepEqual(
+    answer.body.areas.flatMap((area) =>
+      area.permissions.map((permission) => permission.action),
+    ),
+    [
+      'devices:read',
+      'devices:write',
+      'devices:deprovision',
+      'devices:bulk-actions',
+      'devices:commands',
+      'devices:wipe',
+      'devices:status',
+      'devices:export',
+      'users:read',
+      'users:schema-manage',
+      'users:write',
+      'users:bulk-actions',
+      'users:reset-password',
+      'jobs:read',
+      'jobs:manage',
+    ],
+  );
+  assert.deepEqual(answer.body.areas[1].permissions.at(-1), {
+    action: 'users:reset-password',
+    label: 'User Password Reset',
+    includes: ['users:read'],
+    wholeDomain: false,
+  });
   // The catalog route reads nothing.
   assert.equal(db.calls.length, 0);
 });
@@ -1592,7 +1620,7 @@ test('the role detail lists the selected and included actions for a built-in rol
   arrange(db, [READ]);
   const answer = await call('GET', `/api/access/roles/${PLATFORM_ADMIN}`);
   assert.equal(answer.status, 200);
-  assert.equal(answer.body.permissions.length, 14);
+  assert.equal(answer.body.permissions.length, 15);
   assert.deepEqual(answer.body.permissions, answer.body.coverage);
 });
 
