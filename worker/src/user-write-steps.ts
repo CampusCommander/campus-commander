@@ -454,6 +454,8 @@ class UserWriteSendStep<
     let result: BatchResult<Answer>;
     const sent = new Set<string>();
     const recorded = new Set<string>();
+    // The last HTTP status of each user that waits for a repeat. Status 0 means no answer.
+    const lastStatus = new Map<string, number>();
     try {
       const writeSignal = this.deadline(
         context.signal,
@@ -491,6 +493,8 @@ class UserWriteSendStep<
         try {
           if (event.outcome.kind === 'success')
             await settle(event.id, { observation: event.outcome.page });
+          else if (event.outcome.kind === 'retry')
+            lastStatus.set(event.id, event.status);
           else if (
             event.outcome.kind === 'failed' &&
             event.outcome.failure.kind !== 'aborted'
@@ -515,12 +519,21 @@ class UserWriteSendStep<
       if (error instanceof ValueSendRefused) {
         // The gate refused the envelope before it left: every unsent item becomes cancelled. A
         // refusal after an earlier send keeps the answers that settled and marks only the
-        // unresolved sent items uncertain (review round 1, R2).
+        // unresolved sent items uncertain (review round 1, R2). As in `classifyFailure`, a user
+        // without an HTTP answer never reads a refusal of Google (Users S4-W3).
         for (const request of toSend) {
           if (values.has(request.userId)) continue;
           const value = sent.has(request.userId)
             ? resultValue(
-                unknownOf(request, 'request-failed', null, null, null),
+                unknownOf(
+                  request,
+                  lastStatus.get(request.userId)
+                    ? 'request-failed'
+                    : 'network-failure',
+                  null,
+                  null,
+                  null,
+                ),
                 stamp,
               )
             : context.stop === undefined

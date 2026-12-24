@@ -11012,6 +11012,38 @@ for (const family of ['account', 'value']) {
     }
   });
 
+  test(`S4-W3 ${family}: a cancel request before a repeat leaves network-failure for a user without an answer`, async () => {
+    const userIds = ['lost', 'busy'];
+    let run;
+    const directory = accountDirectory({ fakeGoogle, testClock }, userIds, {
+      answer: (part, serve) => {
+        // The cancel request lands while the only request of each user is on its way.
+        run.database.execution.cancelRequested = true;
+        if (part.key === 'busy') return googleError(429, 'rateLimitExceeded');
+        serve();
+        return null;
+      },
+    });
+    run = await startAccountRun(location, {
+      family,
+      action: 'suspend',
+      userIds,
+      directory,
+    });
+    await run.step('updateApiData');
+    await run.finalize({ failed: true });
+    assert.equal(directory.patches().length, 2, 'no repeat left');
+    const { lost, busy } = await mergedOf(run);
+    assert.deepEqual(
+      [lost, busy].map(({ error, fallback }) => [error, fallback]),
+      [
+        ['unknown', 'network-failure'],
+        // Google answered this user, and it refused the request.
+        ['unknown', 'request-failed'],
+      ],
+    );
+  });
+
   test(`S4-W3 ${family}: a journal answer without its round file gives its outcome, and Unknown without a proof`, async () => {
     const run = await stoppedWrite(family);
     const recorded = {};
