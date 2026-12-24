@@ -189,6 +189,7 @@ export async function loadMigrations() {
       '086-asset-scope-kinds',
       '087-user-protection',
       '088-user-account-jobs',
+      '089-user-password-reset',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -740,6 +741,21 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
           cc.begin_user_account_confirm(uuid,integer,text,integer,uuid,jsonb,boolean,boolean,text),
           cc.finish_user_account_confirm(uuid,integer,text,uuid,boolean),
           cc.full_platform_administrator(uuid) TO ${role}`,
+      );
+    }
+    if (migrations.some(({ id }) => id === '089-user-password-reset')) {
+      // Users S4-R1. The runtime role alone executes the six reset functions. It holds no right on
+      // cc.user_password_resets and none on the helper cc.close_user_password_reset. Each function
+      // is SECURITY DEFINER with the fixed search path, and PUBLIC holds nothing (the migration
+      // revokes it).
+      await client.query(
+        `GRANT EXECUTE ON FUNCTION
+          cc.begin_user_password_reset(uuid,integer,uuid,text,boolean,uuid),
+          cc.admit_user_password_send(uuid,integer,uuid,jsonb),
+          cc.settle_user_password_reset(uuid,text,text),
+          cc.settle_lost_password_resets(),
+          cc.read_user_password_reset(uuid,integer,uuid),
+          cc.read_user_password_reset_job(uuid,integer,text,text) TO ${role}`,
       );
     }
   } finally {
