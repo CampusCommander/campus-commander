@@ -34,13 +34,14 @@ const deniedCodes = ['delegation-not-authorized', 'scope-mismatch'];
  */
 export interface OrgUnitTreePort {
   /**
-   * Resolve the connected customer through cc.device_writer. The function requires
-   * devices:write and raises 42501 for every other caller. Null means no connection.
+   * Resolve the connected customer through the write gate of the picker: cc.device_writer for
+   * devices and cc.user_attribute_writer for users. The gate raises 42501 for a caller without
+   * its write action. Null means no connection.
    */
   connection(
     session: SessionResponse,
   ): Promise<DeviceWriteAccessContext | null>;
-  /** Run the coverage check of DEVICE_UPDATE_ACTIONS for the connected customer. */
+  /** Run the coverage check of the write action for the connected customer. */
   authorize(
     session: SessionResponse,
     customerId: string,
@@ -61,7 +62,7 @@ export interface OrgUnitTreePort {
     customerId: string,
     correlationId: string,
   ): Promise<string | null>;
-  /** Read the read scope and the Device Write scope of the unit paths (S2 design 3.4). */
+  /** Read the read scope and the write scope of the unit paths (S2 design 3.4). */
   scope(
     session: SessionResponse,
     paths: readonly string[],
@@ -229,7 +230,7 @@ export class DeviceOrgUnitTreeRoute {
     session: SessionResponse,
     correlationId: string,
   ): Promise<DeviceOrgUnitTree> {
-    // cc.device_writer names the connected customer and refuses every caller without a write action.
+    // The write gate names the connected customer and refuses every caller without a write action.
     const context = await this.port.connection(session);
     if (!context)
       throw new ConflictException({ reason: 'connection-required' });

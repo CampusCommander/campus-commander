@@ -71,7 +71,7 @@ import { userDescriptor } from './user-query';
  */
 
 /** The actions that a preview accepts. S4-G1 adds Sign out. */
-export const USER_ACCOUNT_OPEN_ACTIONS: ReadonlySet<UserAccountPreviewAction> =
+const USER_ACCOUNT_OPEN_ACTIONS: ReadonlySet<UserAccountPreviewAction> =
   new Set([
     'suspend',
     'reactivate',
