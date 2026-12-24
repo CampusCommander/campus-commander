@@ -370,6 +370,19 @@ async function setup(options: SetupOptions = {}) {
     },
   );
   const coveredActions = options.coverage ?? options.actions ?? DEFAULT_ACTIONS;
+  const sessionOf = (scoped: readonly string[] = []) => ({
+    identity: {
+      id: principal,
+      grants: [],
+      assetCoverage: coveredActions.map((action) => ({
+        action,
+        coverage: scoped.includes(action) ? 'scoped' : 'all',
+      })),
+    },
+    expiresAt: '2026-10-21T12:00:00.000Z',
+    csrfToken: 'a'.repeat(64),
+  });
+  const session = signal(sessionOf(options.scoped));
   TestBed.configureTestingModule({
     imports: [DeviceActionSheet],
     providers: [
@@ -379,18 +392,7 @@ async function setup(options: SetupOptions = {}) {
       {
         provide: AuthStore,
         useValue: {
-          session: signal({
-            identity: {
-              id: principal,
-              grants: [],
-              assetCoverage: coveredActions.map((action) => ({
-                action,
-                coverage: options.scoped?.includes(action) ? 'scoped' : 'all',
-              })),
-            },
-            expiresAt: '2026-10-21T12:00:00.000Z',
-            csrfToken: 'a'.repeat(64),
-          }),
+          session,
           metadata: signal({
             phase: 3,
             authenticationConfigured: true,
@@ -430,6 +432,11 @@ async function setup(options: SetupOptions = {}) {
     fixture.detectChanges();
   };
   await settle();
+  /** Restore the session with another access, as an `access-changed` frame does. */
+  const restoreAccess = async (scoped: readonly string[]) => {
+    session.set(sessionOf(scoped));
+    await settle();
+  };
   /** Send one `job-changed` frame to every fake stream that the sheet opened. */
   const emitRefreshJob = async (
     jobId: string,
@@ -482,6 +489,7 @@ async function setup(options: SetupOptions = {}) {
     acknowledge,
     rows,
     settle,
+    restoreAccess,
     emitRefreshJob,
     refreshSources,
   };
@@ -563,6 +571,29 @@ it.each([
       await settle();
     }
     expect(countLines(element)).toEqual(lines);
+  },
+);
+
+// An administrator can change the access of the person while the sheet is open. The counts of
+// the prepared preview stay, so the sentence claims no status under either access.
+it.each([
+  ['wider', ['devices:read'], actionLine(6), []],
+  ['narrower', [], ACTIVE_LINE, ['devices:read']],
+] as const)(
+  'claims no status when a %s access replaces the access of the preview',
+  async (_change, before, line, after) => {
+    const { element, button, restoreAccess, settle } = await setup({
+      scoped: before,
+    });
+    expect(countLines(element)).toEqual([line]);
+    await restoreAccess(after);
+    expect(countLines(element)).toEqual([actionLine(6)]);
+    // Review reads the same preview again.
+    button('Review Reboot')?.click();
+    await settle();
+    button('Back to command')?.click();
+    await settle();
+    expect(countLines(element)).toEqual([actionLine(6)]);
   },
 );
 

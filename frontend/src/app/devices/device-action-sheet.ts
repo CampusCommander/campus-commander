@@ -108,10 +108,12 @@ import { DEVICE_GRID_ID } from './device-descriptor';
 
 export type ActionSheetStep = 'choose' | 'review' | 'confirm' | 'done';
 
-/** One prepared preview and the selection signature it was prepared from. */
+/** One prepared preview, with the selection signature and the access that it was prepared from. */
 interface PreparedPreview {
   preview: DeviceActionPreview;
   selection: string | null;
+  /** The access left out some devices when the API counted this preview. */
+  scoped: boolean;
 }
 
 const STEP_LABELS: readonly { id: ActionSheetStep; label: string }[] = [
@@ -294,7 +296,8 @@ export class DeviceActionSheet {
                 action,
                 prepared.preview.eligible,
                 prepared.preview.selected,
-                this.scoped(action),
+                // A later access change does not change the counts of the preview.
+                prepared.scoped || this.scoped(action),
               )
             : '',
         enabled,
@@ -1329,7 +1332,12 @@ export class DeviceActionSheet {
   ): void {
     this.previews.update((current) => ({
       ...current,
-      [preview.action]: { preview, selection },
+      [preview.action]: {
+        preview,
+        selection,
+        // A second read returns the same counts, so it keeps the access of the first one.
+        scoped: current[preview.action]?.scoped || this.scoped(preview.action),
+      },
     }));
   }
 
