@@ -1938,15 +1938,19 @@ export async function qualifyAccessRoutes({
           [customer, rootUser, `${rootUser}@example.org`, ROOT.orgUnitPath],
         );
         users.push(rootUser);
+        const doneUser = `s4b3-done-${randomUUID().slice(0, 8)}`;
         const moveTo = async (destination) => {
           const job = await addJob('userAccountAction');
-          await addExecution(job.jobId, { runSubject: moveTech });
+          const { executionId } = await addExecution(job.jobId, {
+            runSubject: moveTech,
+          });
           await writeJobConfig(
             job.jobId,
             'userAccountAction',
             [
               [s2b8User, AB.orgUnitPath],
               [rootUser, ROOT.orgUnitPath],
+              [doneUser, ROOT.orgUnitPath],
             ].map(([id, path]) => ({
               id,
               path,
@@ -1961,6 +1965,12 @@ export async function qualifyAccessRoutes({
               dataKey: 'users',
               options: { source: 'selection', action: 'move-org-unit' },
             },
+          );
+          // The write step already answered this user, so no next round skips it.
+          await s2b8Store.writeJson(
+            batchResultsPath(job.jobId, executionId, 'updateApiData', 0),
+            { success: [{ [doneUser]: {} }], failure: [] },
+            JOB_RESULTS_MAX_BYTES,
           );
           return job;
         };

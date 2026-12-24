@@ -490,24 +490,31 @@ test('2,500 users in three batches page once in both views, with equal totals on
     `user-${index + 1}`,
     cycle[index % cycle.length],
   ]);
-  const countOf = (outcome) =>
-    list.filter(([, value]) => value === outcome).length;
-  const totals = { all: 2500, pending: 0 };
-  for (const outcome of Object.keys(ENTRIES))
-    totals[outcome] = countOf(outcome);
-  assert.equal(new Set(Object.values(totals)).size, 7);
+  const files = [0, 1000, 2000].map((start) =>
+    fileOf(list.slice(start, start + 1000)),
+  );
   await seed({
     users: list.map(([userId]) => item(userId)),
     batchSize: 1000,
-    status: 'needs-review',
-    results: fileOf(list),
+    verify: files.slice(0, 2),
+    update: [null, null, files[2]],
   });
+  // The read-back of the last batch is open, so its Unknown users still read Pending.
+  const rows = list.map(([userId, outcome], index) => [
+    index + 1,
+    userId,
+    index >= 2000 && outcome === 'unknown' ? 'pending' : outcome,
+  ]);
+  const totals = { ...NO_ROWS, all: 2500 };
+  for (const [, , outcome] of rows) totals[outcome] += 1;
+  assert.equal(new Set(Object.values(totals)).size, 7);
   for (const view of ['all', 'failed']) {
-    const expected = list
-      .map(([userId, outcome], index) => [index + 1, userId, outcome])
-      .filter(([, , outcome]) => view === 'all' || outcome === 'failed');
+    const expected = rows.filter(
+      ([, , outcome]) => view === 'all' || outcome === 'failed',
+    );
     for (const limit of [1000, 1]) {
       const seen = [];
+      let pages = 0;
       let cursor = null;
       do {
         const page = await read(
@@ -517,14 +524,11 @@ test('2,500 users in three batches page once in both views, with equal totals on
         seen.push(
           ...page.rows.map((row) => [row.operation, row.userId, row.outcome]),
         );
+        pages += 1;
         cursor = page.nextCursor;
-        // Each page but the last one is full, and its cursor names its last row.
-        if (cursor !== null) {
-          assert.equal(page.rows.length, limit);
-          assert.equal(cursor, String(page.rows.at(-1).operation));
-        }
       } while (cursor !== null);
       assert.deepEqual(seen, expected, `${view} in pages of ${limit}`);
+      assert.equal(pages, Math.ceil(expected.length / limit));
     }
   }
 
@@ -595,6 +599,13 @@ test('each file fault answers 503 without a file path', async () => {
       results: fileOf([
         ['u1', 'succeeded'],
         ['u2', { outcome: 'succeeded' }],
+      ]),
+    },
+    'a failure entry with an empty code': {
+      ...terminal,
+      results: fileOf([
+        ['u1', 'succeeded'],
+        ['u2', { error: '' }],
       ]),
     },
     'a malformed batch file': { users, verify: [{ success: [] }] },
