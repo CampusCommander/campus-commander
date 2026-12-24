@@ -311,7 +311,7 @@ Coalesce background announcements and keep safe work available during synchroniz
 - State the shown row range alone when one device holds several field rows. A header that counts devices cannot count rows.
 - Show the observed value under Requested when it differs from the requested value. A read-back can hold a third value.
 - Do not claim that a failed device keeps its old value. A value-differs failure can hold a third value.
-- Place Inspect failure beside a failed operation and Reconcile beside an unknown outcome.
+- Place Inspect failure beside a failed operation and Reconcile beside an unknown outcome. The requester of the job needs no job permission for Reconcile.
 - Show the next valid recovery action after inspecting evidence. Gate retries through the existing preview and capability rules.
 - Show command acceptance and verified command execution separately. An accepted request does not prove the command completed.
 - Offer Cancel pending work only when supported and authorized. Confirm the pending count and explain work already dispatched.
