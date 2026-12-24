@@ -3,6 +3,7 @@ import { expect, test, type Page, type Route } from '@playwright/test';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { installLiveStreams, liveStreams } from './live-streams';
+import { headerGaps } from './ui-geometry';
 
 /**
  * OU access S3-F1: the Jobs caption and the job and schedule controls of a scoped
@@ -1001,6 +1002,42 @@ test.describe('scoped jobs', () => {
       await captureLightAndDark(page, 'jobs-schedules-tab', viewport.label);
     }
   });
+
+  for (const { title, name, persona, captions, gaps } of [
+    {
+      title: 'sets the caption 4 px under the subtitle',
+      name: 'caption',
+      persona: anaViewer,
+      captions: 1,
+      gaps: { caption: 4, body: 12 },
+    },
+    {
+      title: 'keeps the tabs in place without a caption',
+      name: 'no-caption',
+      persona: wholeDomain,
+      captions: 0,
+      gaps: { caption: null, body: 26 },
+    },
+  ])
+    test(`${title} on both tabs (S2-V1 F1)`, async ({ page }) => {
+      await world(page, persona);
+      await page.goto('/jobs');
+      await expect(page.locator('.tabs')).toBeVisible();
+      await expect(page.locator('.scope-line')).toHaveCount(captions);
+      for (const tab of ['jobs', 'schedules']) {
+        await page.locator(`#${tab}-tab`).click();
+        for (const theme of ['light', 'dark'] as const) {
+          await setTheme(page, theme);
+          for (const viewport of viewports) {
+            await page.setViewportSize(viewport);
+            await shot(page, `F1-${tab}-${name}`, theme, viewport.label);
+            expect
+              .soft(await headerGaps(page), `${tab} ${viewport.label}`)
+              .toEqual(gaps);
+          }
+        }
+      }
+    });
 
   test('a scoped manager cancels a job and pauses, edits, and deletes a schedule of another person', async ({
     page,

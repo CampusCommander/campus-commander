@@ -309,11 +309,11 @@ test('A2 an existing identity refuses before any save call', async () => {
   assert.equal(texts(client).at(-1), 'ROLLBACK');
 });
 
-test('W1 a missing baseline unit refuses with the sync text', async () => {
+test('W1 a missing baseline unit refuses with the refresh text', async () => {
   const client = fakeClient({ units: UNITS.slice(0, 5) });
   await assert.rejects(seedAccess(client, options()), (error) => {
     assert.equal(error.message, SEED_REFUSALS.units);
-    assert.match(error.message, /Run both full syncs first/);
+    assert.match(error.message, /Refresh the OrgUnit hierarchy first/);
     return true;
   });
   assert.equal(sent(client, /INSERT INTO cc\.application_principals/), false);

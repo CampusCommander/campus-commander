@@ -1,6 +1,11 @@
 import { mkdirSync } from 'node:fs';
 import { expect, test, type Page } from '@playwright/test';
 import { installLiveStreams } from './live-streams';
+import {
+  expectSidewaysTable,
+  expectStickyHeader,
+  overflowOf,
+} from './ui-geometry';
 
 /**
  * Card S1-F2: the OrgUnit collections page and the collection editor.
@@ -609,6 +614,30 @@ test('B2 dark theme: the collections list and the editor', async ({ page }) => {
   await openNorthCluster(page);
   await shot(page, '04-collection-editor-dark');
 });
+
+for (const theme of ['light', 'dark'] as const)
+  test(`S2-V1 F4: the collections table scrolls sideways at 320 px in the ${theme} theme`, async ({
+    page,
+  }) => {
+    const state = await signIn(page, { theme });
+    const [first] = state.lists;
+    state.lists = Array.from({ length: 40 }, (_, index) => ({
+      ...first,
+      collectionId: uuid(100 + index),
+    }));
+    await page.goto('/access/collections');
+    const region = page.locator('.list-region');
+    await expect(region.getByRole('row')).toHaveCount(41);
+    await shot(page, `F4-collections-${theme}-1440`);
+    expect((await overflowOf(region)).x).toBe(0);
+    await expectSidewaysTable(
+      page,
+      'OrgUnit collections',
+      region.getByRole('columnheader', { name: 'Access assignments' }),
+      (step) => shot(page, `F4-collections-${theme}-320-${step}`),
+    );
+    await expectStickyHeader(region);
+  });
 
 test('B1 the dialog closes on Cancel, Escape, the scrim, and the close button', async ({
   page,

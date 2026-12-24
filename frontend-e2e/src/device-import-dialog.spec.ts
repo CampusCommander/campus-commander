@@ -7,6 +7,8 @@ import {
   devicePageSchema,
 } from '@campus/application-contracts';
 import { installLiveStreams, liveStreams } from './live-streams';
+import { textContrast } from './ui-contrast';
+import { iconGap } from './ui-geometry';
 
 /**
  * States 09 to 15 and 18 to 24 of the Import steps
@@ -1369,6 +1371,35 @@ test.describe('S2-F2 import screens for a scoped person', () => {
       'The device is not in the inventory of this customer.',
     );
   });
+
+  for (const [theme, primary] of [
+    ['light', 'rgb(32, 33, 36)'],
+    ['dark', 'rgb(232, 234, 237)'],
+  ] as const)
+    test(`the download link keeps its icon gap, and the info tone is readable in the ${theme} theme (S2-V1 F2, F7, F8)`, async ({
+      page,
+    }) => {
+      await openReview(page, theme);
+      const link = dialog(page).locator('a.download-rejected');
+      const count = dialog(page).locator('.count-term.tone-info dd');
+      const chip = dialog(page).locator('.status-chip.tone-info');
+      await expect(count).toHaveText('12');
+      await expect(chip).toHaveText('Open');
+      for (const width of [1440, 320]) {
+        await page.setViewportSize({ width, height: 900 });
+        await s2f2Shot(page, `F2-F7-F8-import-review-${theme}-${width}.png`);
+        expect.soft(await iconGap(link), `${width}`).toBeCloseTo(4, 1);
+        // The approved mockup: the primary text color, and a dot in the info color.
+        for (const info of [count, chip]) {
+          await expect.soft(info).toHaveCSS('color', primary);
+          expect.soft(await textContrast(info)).toBeGreaterThanOrEqual(4.5);
+        }
+        await expect(chip.locator('.dot')).toHaveCSS(
+          'background-color',
+          'rgb(26, 115, 232)',
+        );
+      }
+    });
 
   test('Execute scope-changed returns to the review with text 4 and Validate again (S2-F2)', async ({
     page,

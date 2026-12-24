@@ -74,7 +74,12 @@
   </section>
   }
 
-  <div class="list-region">
+  <div
+    class="list-region"
+    tabindex="0"
+    role="region"
+    [attr.aria-label]="TABLE_ROLES"
+  >
     <table class="cat-grid" [attr.aria-label]="TABLE_ROLES">
       <colgroup>
         <col style="width: 300px" />
