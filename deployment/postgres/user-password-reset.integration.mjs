@@ -5,6 +5,7 @@ import { clearJobs } from './job-cleanup.mjs';
 
 const MARKER = 'MARKER-089';
 const RIGHT = 'users:reset-password';
+const ACCESS_LOCK = 'SELECT pg_advisory_xact_lock(7240173008)';
 /** The runtime role executes each function except the last one, the helper. */
 const FUNCTIONS = [
   'admit_user_password_send(p_actor uuid, p_version integer, p_request uuid, p_live jsonb) jsonb v',
@@ -138,8 +139,7 @@ export async function qualifyUserPasswordReset({
     }
     throw new Error('The call does not wait for the other session.');
   };
-  const lockAccess = (session) =>
-    session.query('SELECT pg_advisory_xact_lock(7240173008)');
+  const lockAccess = (session) => session.query(ACCESS_LOCK);
   /** Run a body on a session while another session holds the access lock. */
   const behindLock = (body) =>
     sessions(['cc-migrator', 'cc-app'], async (holder, session) => {
@@ -173,6 +173,19 @@ export async function qualifyUserPasswordReset({
       value,
     ]);
     await admin('UPDATE cc.google_connection SET active=$1', [active]);
+  };
+  /** Add a credential with an envelope. The connection does not use it. */
+  const addCredential = () =>
+    adminRow(
+      `INSERT INTO cc.google_credentials(id,generation,customer_id,envelope,client_id,delegated_subject)
+         SELECT gen_random_uuid(),(SELECT max(generation)+1 FROM cc.google_credentials),customer_id,$2,
+           client_id,delegated_subject FROM cc.google_credentials WHERE id=$1 RETURNING id,generation`,
+      [credential, JSON.stringify(envelope)],
+    );
+  /** Take the envelope of the current credential away. Another credential keeps one. */
+  const unseal = async () => {
+    await addCredential();
+    await setConnection(true, null);
   };
   const deactivate = () =>
     admin('UPDATE cc.google_connection SET active=false');
@@ -333,8 +346,8 @@ export async function qualifyUserPasswordReset({
   };
   /** Begin a reset that every check admits, and answer its request ID. */
   const start = async (actor, user, options = {}, session = migrator) => {
-    const request = randomUUID();
-    const answer = await begin(actor, user, { request, ...options }, session);
+    const { request = randomUUID() } = options;
+    const answer = await begin(actor, user, { ...options, request }, session);
     assert.equal(answer.outcome, 'started');
     return request;
   };
@@ -786,7 +799,7 @@ export async function qualifyUserPasswordReset({
              'person',jsonb_build_array(j.requested_by,e.run_subject),
              'request',jsonb_build_array(j.generation,j.correlation_id),
              'runner',jsonb_build_array(j.workflow,e.kestra_execution_id=('api:'||j.job_id),e.trigger),
-             'batches',(SELECT count(*) FROM cc.job_execution_batches b WHERE b.execution_id=e.execution_id)) AS row
+             'batches',(SELECT s.batch_count FROM cc.job_execution_steps s WHERE s.execution_id=e.execution_id)) AS row
            FROM cc.user_password_resets r JOIN cc.jobs j USING(job_id) JOIN cc.job_executions e USING(job_id)
            WHERE r.request_id=$1`,
           [request],
@@ -799,7 +812,8 @@ export async function qualifyUserPasswordReset({
           person: [resetter.id, resetter.id],
           request: [generation, correlation],
           runner: ['api_request', true, 'start'],
-          batches: 0,
+          // An empty batch list writes 0 here. A step without batches has no count.
+          batches: null,
         });
         await gives(state(request), open(false));
         await start(resetter, await addUser({ full_name: null }));
@@ -833,7 +847,7 @@ export async function qualifyUserPasswordReset({
           await admin('DELETE FROM cc.google_restore_gate');
           for (const [label, prepare] of [
             ['an inactive connection', deactivate],
-            ['no envelope', () => setConnection(true, null)],
+            ['no envelope', unseal],
             ['an unverified restore', () => restore(false)],
           ])
             await undone(async () => {
@@ -928,6 +942,16 @@ export async function qualifyUserPasswordReset({
       'UR begin: one open reset for each user, and a lost one settles first',
       async () => {
         const running = says('reset-running');
+        // An ended reset does not stop the next one of the same user.
+        for (const [outcome, reason] of [
+          ['done', null],
+          ['failed', 'quota'],
+          ['unknown', 'quota'],
+        ]) {
+          const earlier = await start(resetter, user);
+          await admit(resetter, earlier);
+          await settle(earlier, outcome, reason);
+        }
         const first = await start(resetter, user);
         await only(() => begin(everywhere, user), running, 'a second reset');
         await start(resetter, await addUser());
@@ -1012,6 +1036,8 @@ export async function qualifyUserPasswordReset({
       'UR admit: one admission, for the person who started the reset',
       async () => {
         const request = await start(resetter, user);
+        // Each other person has a reset too, so the person of this one job decides.
+        for (const actor of [other, full]) await start(actor, await addUser());
         const answers = (label, expected, actor, version = 1, id = request) =>
           only(() => admit(actor, id, {}, version), expected, label);
         const missing = says('not-found');
@@ -1071,18 +1097,16 @@ export async function qualifyUserPasswordReset({
     await checkTrial('UR admit: a changed connection refuses', async () => {
       await admin('DELETE FROM cc.google_restore_gate');
       await refuses('inactive', lostConnection, deactivate);
-      const unseal = () => setConnection(true, null);
       await refuses('no envelope', lostConnection, unseal);
       await refuses('a restore', lostConnection, () => restore(false));
       // A replaced credential is active and has an envelope. Its generation differs.
-      const replace = () =>
-        admin(
-          `WITH g AS (INSERT INTO cc.google_credentials(id,generation,customer_id,envelope,client_id,delegated_subject)
-             SELECT gen_random_uuid(),(SELECT max(generation)+1 FROM cc.google_credentials),customer_id,envelope,
-               client_id,delegated_subject FROM cc.google_credentials WHERE id=$1 RETURNING id,generation)
-           UPDATE cc.google_connection SET credential_id=g.id,generation=g.generation FROM g`,
-          [credential],
+      const replace = async () => {
+        const next = await addCredential();
+        await admin(
+          'UPDATE cc.google_connection SET credential_id=$1,generation=$2',
+          [next.id, next.generation],
         );
+      };
       await refuses('a new generation', lostConnection, replace);
       const request = await start(resetter, user);
       await restore(true);
@@ -1271,11 +1295,15 @@ export async function qualifyUserPasswordReset({
       'UR lost: 40 seconds end an open reset, as Failed before the send and as Unknown after it',
       async () => {
         const targets = [];
-        const requests = [];
-        for (let index = 0; index < 5; index += 1) {
+        for (let index = 0; index < 5; index += 1)
           targets.push(await addUser());
-          requests.push(await start(resetter, targets[index]));
-        }
+        // The request IDs fall while the users and the rows rise, so a lost sort key never passes
+        // by chance.
+        targets.sort();
+        const requests = targets.map(() => randomUUID());
+        requests.sort().reverse();
+        for (const [index, request] of requests.entries())
+          await start(resetter, targets[index], { request });
         const [unsent, sent, young, youngSent] = requests;
         await admit(resetter, sent);
         await admit(resetter, youngSent);
@@ -1331,6 +1359,8 @@ export async function qualifyUserPasswordReset({
       'UR read: the person who started the reset reads it, and nobody else',
       async () => {
         const request = await start(resetter, user);
+        // Each other person has a reset too, so the person of this one job decides.
+        for (const actor of [other, full]) await start(actor, await addUser());
         await gives(read(resetter, request), reset('running'));
         await gives(read(other, request), null, 'another person');
         await gives(read(full, request), null, 'a full administrator');
@@ -1349,6 +1379,15 @@ export async function qualifyUserPasswordReset({
     await checkTrial(
       'UR job read: the job visibility rule admits, with the recorded values',
       async () => {
+        // A reset of another OU and a Suspend job stand beside the reset that each person reads.
+        const away = await addUser({ org_unit_path: outside });
+        const hidden = await displayOf(await start(everywhere, away));
+        const suspend = await call(
+          migrator,
+          'create_job',
+          ...[writer.id, 1, customer, randomUUID(), 'userAccountAction'],
+          ...['job_execution', 1, [inside], randomUUID(), null, 'suspend'],
+        );
         const request = await start(everywhere, user);
         const display = await displayOf(request);
         const reader = await person([], { [inside]: ['jobs:read'] });
@@ -1372,6 +1411,10 @@ export async function qualifyUserPasswordReset({
         for (const actor of [everywhere, reader, manager, auditor, full])
           await gives(readJob(actor), row('running'));
         await gives(readJob(elsewhere), null, 'another OU');
+        await gives(readJob(reader, hidden), null, 'a reset of another OU');
+        const { userId } = await readJob(everywhere, hidden);
+        assert.equal(userId, away, 'each job shows its own reset');
+        await gives(readJob(reader, suspend.displayId), null, 'a Suspend job');
         await gives(readJob(other), null, 'no job right');
         await gives(readJob(everywhere, display, 2), null, 'another version');
         await gives(readJob(everywhere, 'UAC-000'), null, 'an unknown job');
@@ -1514,6 +1557,13 @@ export async function qualifyUserPasswordReset({
         const admitting = (session) => admit(resetter, request, {}, 1, session);
         const beginning = async (session) =>
           (await begin(resetter, user, {}, session)).outcome;
+        // The locks that each function takes, in their order.
+        const locks = [
+          ACCESS_LOCK,
+          'SELECT 1 FROM cc.google_connection FOR UPDATE',
+          `SELECT 1 FROM cc.jobs WHERE job_id=(SELECT job_id FROM cc.user_password_resets
+            WHERE request_id='${request}') FOR UPDATE`,
+        ];
         for (const [label, work, expected, prepare] of [
           ['admit', admitting, says('admitted')],
           ['settle', settling, reset('failed', 'quota')],
@@ -1537,26 +1587,29 @@ export async function qualifyUserPasswordReset({
             await stopped(first);
             await gives(settled, expected, label);
           });
-          await sessions(['cc-app', 'cc-app'], async (session, stopper) => {
+          const holds = ['cc-app', 'cc-app', 'cc-migrator'];
+          await sessions(holds, async (session, stopper, probe) => {
             await gives(work(session), expected, label);
+            // Of the four row locks, FOR KEY SHARE alone admits this one.
+            await probe.query(
+              'SELECT 1 FROM cc.google_connection FOR NO KEY UPDATE NOWAIT',
+            );
             const second = await blocked(stopper, stop, session);
             await session.query('ROLLBACK');
             await stopped(second);
           });
-          // The function waits for the connection row before it takes the job row.
+          // While the function waits for one lock, it holds no later one.
           const probes = ['cc-migrator', 'cc-app', 'cc-migrator'];
-          await sessions(probes, async (holder, session, probe) => {
-            await holder.query('SELECT 1 FROM cc.google_connection FOR UPDATE');
-            const { settled } = await blocked(session, work, holder);
-            await probe.query(
-              `SELECT 1 FROM cc.jobs WHERE job_id=(SELECT job_id FROM cc.user_password_resets
-                WHERE request_id=$1) FOR UPDATE NOWAIT`,
-              [request],
-            );
-            await probe.query('ROLLBACK');
-            await holder.query('ROLLBACK');
-            await gives(settled, expected, label);
-          });
+          for (const [index, held] of locks.slice(0, -1).entries())
+            await sessions(probes, async (holder, session, probe) => {
+              await holder.query(held);
+              const { settled } = await blocked(session, work, holder);
+              for (const later of locks.slice(index + 1))
+                await probe.query(`${later} NOWAIT`);
+              await probe.query('ROLLBACK');
+              await holder.query('ROLLBACK');
+              await gives(settled, expected, label);
+            });
         }
       },
     );
@@ -1570,11 +1623,21 @@ export async function qualifyUserPasswordReset({
         // The time of the send decides here, because the begin is an hour older.
         await admit(resetter, request, {}, 1, runtime);
         const roles = ['cc-migrator', 'cc-app', 'cc-app'];
+        // A direct write ends the reset and opens it again, so no append-only row stays.
+        const mark = (over) =>
+          admin(
+            `UPDATE cc.user_password_resets SET settled_at=CASE WHEN $2 THEN clock_timestamp() END,
+               outcome=CASE WHEN $2 THEN 'done' END WHERE request_id=$1`,
+            [request, over],
+          );
         await sessions(roles, async (holder, timer, sender) => {
           await lockAccess(holder);
           await age(request, 39);
           await gives(settleLost(timer), 0);
           await age(request, 41);
+          await mark(true);
+          await gives(settleLost(timer), 0, 'an old reset that ended');
+          await mark(false);
           const first = await blocked(timer, settleLost, holder);
           const second = await blocked(sender, settling, holder);
           await holder.query('ROLLBACK');
