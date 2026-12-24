@@ -1346,6 +1346,9 @@ export class UserGrid implements OnInit {
   /** The selection footer makes the status bar taller. Follow a later Show All Selected. */
   private selectionReady(service: SsrmSelectionService): void {
     this.selectionService = service;
+    const provider = this.selection().provider;
+    if (this.api && provider instanceof EntitySelectionProvider)
+      provider.attach(service, this.api);
     if (this.selectedView() && !service.isViewActive()) {
       service.enterViewMode();
       if (!service.isViewActive()) {

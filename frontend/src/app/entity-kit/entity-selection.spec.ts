@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
+import type { GridApi } from 'ag-grid-community';
+import type { SsrmSelectionService } from '@libregrid/server-side-selection';
 import type {
+  DeviceRow,
   DeviceSelectionSpec,
   UserSelectionSpec,
 } from '@campus/application-contracts';
@@ -288,6 +291,68 @@ describe('the selection provider of the test entity', () => {
     expect(call.mock.calls[0]![1]).toMatchObject({
       ops: [{ op: 'select', ids: ['a', 'b'] }],
     });
+  });
+});
+
+describe('the row answers that a change makes old (SELECT-01)', () => {
+  const key = { gridId: 'devices', tabId };
+  const rows = { ...key, rowIds: ['d1'], groupRoutes: [] };
+  const deselectAll = { ...key, ops: [{ op: 'deselectAll' as const }] };
+
+  it('reads the rows again when a change applies during the read', async () => {
+    const first = held<Response>();
+    const answers = [
+      first.promise,
+      Promise.resolve(Response.json({ selected: { d1: false } })),
+    ];
+    const provider = deviceProvider(async (path) =>
+      path === '/selection/resolve'
+        ? (answers.shift() ?? null)
+        : selectionOf(deviceSpec()),
+    );
+
+    const resolved = provider.resolveSelected(rows);
+    await provider.applyOps(deselectAll);
+    // The API read the rows before the change, and this answer arrives after it.
+    first.release(Response.json({ selected: { d1: true } }));
+
+    expect(await resolved).toEqual({ d1: false });
+    expect(answers).toEqual([]);
+  });
+
+  it('refreshes the rows once when they resolved while a change waited', async () => {
+    const provider = deviceProvider(async (path) =>
+      path === '/selection/resolve'
+        ? Response.json({ selected: { d1: true } })
+        : selectionOf(deviceSpec()),
+    );
+    let changed: (event: { source: string }) => void = () => undefined;
+    const refresh = vi.fn();
+    provider.attach(
+      { refresh } as unknown as SsrmSelectionService,
+      {
+        addEventListener: (name: string, listener: typeof changed) => {
+          if (name === 'selectionChanged') changed = listener;
+        },
+        getDisplayedRowAtIndex: () => undefined,
+      } as unknown as GridApi<DeviceRow>,
+    );
+
+    // An answer of the API is not a change of the person.
+    changed({ source: 'api' });
+    await provider.resolveSelected(rows);
+    await provider.applyOps(deselectAll);
+    expect(refresh).not.toHaveBeenCalled();
+
+    // The person changes a row, and the rows resolve before the change leaves the queue.
+    changed({ source: 'checkboxSelected' });
+    await provider.resolveSelected(rows);
+    await provider.applyOps(deselectAll);
+    expect(refresh).toHaveBeenCalledTimes(1);
+
+    await provider.resolveSelected(rows);
+    await provider.applyOps(deselectAll);
+    expect(refresh).toHaveBeenCalledTimes(1);
   });
 });
 

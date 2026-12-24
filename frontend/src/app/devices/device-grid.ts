@@ -112,6 +112,7 @@ import {
   type OrgUnitTreeRow,
 } from './device-org-unit-tree.store';
 import type { EntityRowRefresh } from '../entity-kit/entity-row-refresh';
+import { EntitySelectionProvider } from '../entity-kit/entity-selection';
 import { DeviceStatusPanel } from './device-status-panel';
 import { DEVICE_FIELDS, type DeviceSortField } from './device-fields';
 
@@ -1062,6 +1063,9 @@ export class DeviceGrid implements OnInit {
   /** The selection footer makes the status bar taller and the body shorter. Show the row again. */
   private selectionReady(service: SsrmSelectionService): void {
     this.selectionService = service;
+    const provider = this.selection().provider;
+    if (this.api && provider instanceof EntitySelectionProvider)
+      provider.attach(service, this.api);
     if (this.selectedView() && !service.isViewActive()) {
       service.enterViewMode();
       // An empty or expired selection cannot hold the view. Show all records instead.
