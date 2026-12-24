@@ -1,6 +1,6 @@
 # Google users and custom attributes
 
-Status: slice S1 signed off on 2026-11-18, slice S2 signed off on 2026-11-24, and slice S3 signed off on 2026-11-28. The live read-only check stays open. On 2026-12-23 the owner started the design and mockups of slice S4. The S4 screens are approved, and the S4 build started.
+Status: slice S1 signed off on 2026-11-18, slice S2 signed off on 2026-11-24, and slice S3 signed off on 2026-11-28. The live read-only check stays open. On 2026-12-23 the owner started the design and mockups of slice S4. The S4 screens are approved, and the S4 build started. The S5 screens and technical design are in progress, with no S5 build before the owner approves the screens.
 On 2026-11-16 the owner answered questions U1 to U7 and approved the screens. The [design addendum](../superpowers/specs/2026-11-16-user-management-design.md) holds the card plan.
 
 On 2026-11-01 the owner started this workflow, development order step 6 (gap G19). Owner, in the main chat:
@@ -176,7 +176,7 @@ D12. After a write, Campus Commander reads the user back. The grid and the detai
 
 ### S4 exclusions
 
-User creation and deletion, archive and unarchive, bulk password reset, sending a password by email or text, printing passwords, licenses, aliases, group membership, admin roles, Classroom, and Users export and import (S5).
+User deletion, archive and unarchive, bulk password reset, sending a password by email or text, printing passwords, licenses, aliases, group membership, admin roles, Classroom, and Users export and import (S5). User creation is intended later work ([Later: create Google users](#later-create-google-users)).
 
 ### S4 completion steps
 
@@ -188,6 +188,105 @@ Completion runs on admin-sdk-mock:
 4. Reset the password of one user. See it once, copy it, and close. It is found nowhere afterwards: not in the job, the Audit record, the database, or the logs.
 5. A person without User Password Reset cannot reset, on the screen or through the API. A Google administrator is refused.
 6. The Audit page shows each action with the person, the user, and the result.
+
+## Slice S5: export and import
+
+S5 adds Export, Reports, and Import to Bulk Actions in the Users grid. The first version uses CSV files.
+An import changes existing users only. S5 reuses the [device export and import flow](batch-update-export-import.md).
+
+### Owner answers, 2026-12-24
+
+The eng-lead asked the owner four questions about S5 and recommended answer A in each. On 2026-12-24 the owner answered. Owner, in the main chat:
+
+> A for all, BUT we WILL want to create new users, one at a time, or by import in the future. That is intended work.
+
+The owner chose answer A in all four:
+
+1. Question: "Should an import be able to create new Google users?" Answer A: "No, it only changes existing users."
+2. Question: "What can an import change?" Answer A: "Status (active or suspended), OU, and custom attributes."
+3. Question: "How should the file change someone's status?" Answer A: "Two columns: "Current status" for reference, and a blank "New status" that you fill in only to change it."
+4. Question: "Should Google Sheets and Drive be in the first version?" Answer A: "No. Start with CSV files and add Drive later."
+
+Answer 1 applies to S5 only. User creation is intended later work ([Later: create Google users](#later-create-google-users)).
+
+### S5 scope
+
+The proposed scope of 2026-12-24 has two parts.
+
+Part 1, Export and Reports, comes first. It writes nothing to Google.
+
+- Export writes one row for each selected user, with the columns of the table below.
+- Reports writes the visible grid columns, in grid order. Import does not accept a report.
+- The dialog shows the progress and then Download CSV.
+
+| Export column                        | Use                                                                              |
+| ------------------------------------ | -------------------------------------------------------------------------------- |
+| User ID                              | The key of the row, written as `ID-<digits>`. The digits are the Google user ID. |
+| Name, Primary email, Current status  | Read only. They help a person find a row.                                        |
+| New status                           | Editable. Blank in the export.                                                   |
+| Organization unit                    | Editable                                                                         |
+| One column for each custom attribute | Editable                                                                         |
+| Checksum                             | Marks the edited rows                                                            |
+
+Part 2, Import, comes second. It needs no selection in the grid.
+
+1. The person picks the mode, Sync changes or Sync all rows, and the CSV file.
+2. The validation job refreshes stale users from Google. It then compares each filled cell with the fresh value.
+3. The dialog shows the proposed changes, the rejected rows with reasons, and the warnings.
+4. The person executes or cancels. The plan ends 1 hour after validation.
+5. One job, Import changes, writes the valid rows. The dialog shows each result.
+
+Import sends one request to Google for each changed user. The request holds only the changed fields: `suspended`, `orgUnitPath`, and `customSchemas`.
+
+### S5 access rules
+
+The read, write, and export OUs are the OUs where the person holds User Read, User Write, and User Export.
+
+| Subject                                                                | Export and Reports                                        | Import                                                                                                                                           |
+| ---------------------------------------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Permissions                                                            | User Read, User Bulk Actions, and User Export             | User Read, User Write, and User Bulk Actions                                                                                                     |
+| User outside the read OUs                                              | The file never holds the user.                            | Validation rejects the row with the text for an unknown ID. The report does not reveal that the user exists.                                     |
+| Selected user outside the export OUs                                   | The file leaves the user out. The dialog shows the count. | Not relevant                                                                                                                                     |
+| User outside the write OUs                                             | Not relevant                                              | Validation rejects the row.                                                                                                                      |
+| Move to another OU                                                     | Not relevant                                              | The person needs User Write in the current OU and in the destination OU ([move rule](platform-access.md#google-user-orgunit-moves--2026-10-05)). |
+| Connection account (the account that Campus Commander uses to connect) | In the file                                               | A status or OU change rejects the row, as in S4.                                                                                                 |
+| Google administrator                                                   | In the file                                               | The row gets a warning, as in S4.                                                                                                                |
+| User who signs in to Campus Commander                                  | In the file                                               | No special rule, as in S4                                                                                                                        |
+
+Validation, Execute, and each send to Google test the access again. When a person loses access to a user before the send, the job skips that user with the reason `permission-changed`.
+A row without a User ID gets its own rejection reason, apart from an unknown ID.
+
+### S5 engineering defaults
+
+Each item is an engineering default. The owner can change each one.
+
+1. Export ships and gets its sign-off before import.
+2. Reports ships with Export.
+3. User Export is a new permission. User Write does not grant it. Only the all-actions roles hold it at first.
+4. One import makes one validation job (`IMP`) and one change job (`CHG`).
+5. A status or OU change needs no permission of its own. User Write covers it, as in S4.
+6. New status takes `ACTIVE` and `SUSPENDED`, in upper case.
+7. A plan that suspends a user needs the typed word SUSPEND, as in S4.
+8. A Google administrator gives a warning. The connection account rejects a status or OU change.
+9. A blank cell keeps the value. `[clear]` empties an attribute. `[clear]` in Organization unit or New status rejects the row.
+10. One invalid cell rejects the whole row.
+11. A list attribute holds one value on each line of its cell. An exported value with a line break inside is read only in that file.
+12. Yes or no attributes use `Yes` and `No`. Dates use `YYYY-MM-DD`.
+13. Export writes every attribute column, including hidden ones. Each header holds the attribute label and its fixed key. A file without an attribute column leaves that attribute as it is.
+14. A user is stale 24 hours after the last Google read, as in the built Users grid. Export and import each hold at most 50,000 rows.
+15. S5 adds no schedule and no removal step. All files stay, under the owner's [rule of 2026-12-11 for every job](../research/job-execution-technical-design.md#22-same-pattern-rule-2026-12-11).
+
+## Later: create Google users
+
+User creation is intended work in two forms: one user at a time, and by import.
+The owner named it on 2026-12-24 in his [S5 answer](#owner-answers-2026-12-24). It is not started. S5 builds no part of it.
+
+The creation workflow needs these open answers:
+
+- The password rule
+- The hand-over of the password
+- The license rule
+- The default organization unit
 
 ## Design
 
@@ -204,7 +303,8 @@ Slice S5 needs its own screens.
 ## Exclusions and later slices
 
 - Later slices: S4 account actions, which now includes Reset password for one user, and S5 export and import. Each gets its own design addendum and screens (baseline section 6).
-- Excluded: user creation and deletion, bulk password reset, sending or printing a password, licenses, alias editing, group membership (G21), admin roles, Classroom, and platform access.
+- Later work: user creation, one user at a time and by import ([Later: create Google users](#later-create-google-users)).
+- Excluded: user deletion, bulk password reset, sending or printing a password, licenses, alias editing, group membership (G21), admin roles, Classroom, and platform access.
 
 ## Preconditions and live checks
 

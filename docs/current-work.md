@@ -981,3 +981,8 @@ The [S4 section](workflows/user-management.md#slice-s4-account-actions) of the r
 
 On 2026-12-23 the owner approved the S4 screens, states 01 to 20. Owner, in the main chat: "I accept all recommendations".
 The S4 build started. The [notes](ui/designs/2026-12-23-user-account-actions-notes.md) hold the states and the build rulings.
+
+On 2026-12-24 the owner answered the four questions about Users S5 export and import.
+Owner, in the main chat: "A for all, BUT we WILL want to create new users, one at a time, or by import in the future. That is intended work."
+The [S5 section](workflows/user-management.md#slice-s5-export-and-import) of the record holds the questions, the answers, the scope, the access rules, and the defaults.
+[Later: create Google users](workflows/user-management.md#later-create-google-users) records user creation as intended work.
