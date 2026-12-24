@@ -178,11 +178,41 @@ function needsGuard(cell: string, kind: UserEditCellKind): boolean {
   return isConvertedStart(cell) || CONVERTED_TEXT.test(cell);
 }
 
-/** Write the guard of one cell: a leading tab that makes a spreadsheet store the cell as text. */
+/** A phone number, or a number with a sign. A program can run each other text with such a start. */
+const SIGNED_NUMBER = /^[+-](?:[\d\s().+/-]*|[\d.]+e[+-]?\d+)$/i;
+
+/**
+ * Whether a split of the row can name another user. The text import of Excel starts a new row at
+ * each line end of a cell, so a later line can stand in the User ID column (the record, "A planted
+ * line"). A person who can edit one user can plant such a line in a value or in a name.
+ *
+ * A comma starts the next cell of a line. A cell names a user with `ID-`, or with a formula: Excel
+ * turned `=2:2` into the User ID of row 2. A program can drop the spaces, tabs, and quotes before
+ * it. The first line of a cell stays in its own column.
+ */
+function canNameAnotherUser(cell: string): boolean {
+  return cell
+    .split(/[\n\r]/)
+    .slice(1)
+    .flatMap((line) => line.split(','))
+    .map((part) => part.replace(/^[\s"']+/, ''))
+    .some(
+      (part) =>
+        part.toUpperCase().startsWith(USER_ID_PREFIX) ||
+        (FORMULA_START.test(part) && !SIGNED_NUMBER.test(part)),
+    );
+}
+
+/**
+ * Write the guard of one cell: a leading tab that makes a spreadsheet store the cell as text. A
+ * cell that can name another user after a split leaves as `[read only]` instead. This covers each
+ * cell of a file, also a name and an organization unit.
+ */
 export function userEditGuardCell(
   cell: string,
   kind: UserEditCellKind = 'text',
 ): string {
+  if (canNameAnotherUser(cell)) return USER_EDIT_READ_ONLY_TOKEN;
   return needsGuard(cell, kind) ? `\t${cell}` : cell;
 }
 
@@ -357,13 +387,21 @@ export function userEditCanonicalPath(path: string): string {
   return deviceEditCanonicalFieldValue('orgUnitPath', path);
 }
 
-/** The meaning of an Organization unit cell beside the fresh path of the user. */
+/**
+ * The meaning of an Organization unit cell beside the fresh path of the user. The guard writes
+ * `[read only]` for a path that can name another user after a split. A split leaves the first line
+ * of each other path with a line end, so that line keeps the unit.
+ */
 export function userEditOrgUnitAnswer(
   cell: string,
   freshPath: string,
 ): UserEditAnswer<string> {
   const path = userEditCanonicalPath(cell);
-  if (path === '' || path === userEditCanonicalPath(freshPath))
+  if (
+    path === '' ||
+    isReadOnlyToken(cell) ||
+    `${userEditCanonicalPath(freshPath)}\n`.startsWith(`${path}\n`)
+  )
     return { answer: 'keep' };
   if (isEditClearToken(cell))
     return refused('clear-refused', DEVICE_EDIT_CLEAR_REFUSALS.orgUnitPath);
@@ -431,6 +469,7 @@ function storedCell(
   const cell = texts.join('\n');
   return readable &&
     texts.every((text) => cellHoldsText(text, field)) &&
+    !canNameAnotherUser(cell) &&
     [...userEditGuardCell(cell, attributeKind(field))].length <=
       CSV_MAX_CELL_LENGTH
     ? cell
@@ -441,7 +480,8 @@ function storedCell(
  * The export cell of one attribute. A list gives one value on each line. No value gives an empty
  * cell. `[read only]` stands for a value that a cell cannot hold: it reads blank, a line reads as a
  * token, an entry is unreadable, a line end breaks its form, or the guarded cell is above the cell
- * limit.
+ * limit. It also stands for a value with a later line that can name another user. The cost: a
+ * person cannot edit a list with such a line through the file.
  */
 export function userEditAttributeCell(
   schemas: UserCustomSchemas,
@@ -560,7 +600,8 @@ export interface UserEditRowCells {
 /**
  * The row checksum. The hash covers the version, the word `user`, and the canonical cells. Each
  * attribute stands beside its key, in the code unit order of the keys, so the column order and the
- * labels play no part. The checksum marks an edited row. It proves nothing about a permission.
+ * labels play no part. The path counts as the file holds it, so a path that the guard replaced
+ * hashes as `[read only]`. The checksum marks an edited row. It proves nothing about a permission.
  */
 export async function userEditRowChecksum(
   row: UserEditRowCells,
@@ -573,7 +614,9 @@ export async function userEditRowChecksum(
     'user',
     editCanonicalText(row.userId),
     deviceEditCanonicalStatusCell(row.newStatus),
-    userEditCanonicalPath(row.orgUnitPath),
+    userEditCanonicalPath(
+      userEditUnguardCell(userEditGuardCell(row.orgUnitPath)),
+    ),
     ...pairs,
   ]);
 }

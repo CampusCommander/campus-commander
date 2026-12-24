@@ -99,7 +99,7 @@ const writeFile = (columns, rows) => {
   ].join('');
 };
 /** The cells of one user without their guard, in column order. */
-const exportRow = async (columns, schemas) => {
+const exportRow = async (columns, schemas, user = {}) => {
   const row = {
     userId: userEditUserIdCell('100000000000000000001'),
     name: 'Ana Lee',
@@ -107,6 +107,7 @@ const exportRow = async (columns, schemas) => {
     currentStatus: 'ACTIVE',
     newStatus: '',
     orgUnitPath: '/Students/Grade 9',
+    ...user,
   };
   const attributes = columns
     .filter((column) => column.attribute !== null)
@@ -374,6 +375,8 @@ test('the reader removes exactly one tab', () => {
 
 const storedValues = {
   STRING: [
+    // A formula stands first, because a list with a formula on a later line is read only.
+    '=1+1',
     'Cafe\u0301',
     'Caf\u00e9',
     'Robotics \u{1F916}',
@@ -381,7 +384,6 @@ const storedValues = {
     'Lee, Ana',
     '\tNorth',
     '123456789012345678901',
-    '=1+1',
     'TRUE',
   ],
   INT64: [0, 12, -12, 12345678901, 123456789012, Number.MIN_SAFE_INTEGER],
@@ -495,6 +497,52 @@ test('a stored text that reads blank leaves as read only, and no value leaves an
     assert.equal(write(text, none), '');
     assert.equal(write(list, none), '');
   }
+});
+
+test('a cell with a later line that can name another user leaves as read only', () => {
+  const starts = ['', '\t', '  ', '"', "'", ' "\t', '\u00a0'];
+  const lines = [
+    ...starts.flatMap((start) => [`${start}ID-5`, `${start}id-5,,,,SUSPENDED`]),
+    // Excel runs these lines, and the result can be the User ID of another row.
+    ...['=A2', '+A2', '@CHAR(73)&"D-5"', '=2:2', '"=A2', ' =A2', '=1+1'],
+    // A comma starts the next cell of the split row.
+    ...['x,ID-5', 'x, =A2'],
+  ];
+  for (const line of lines) {
+    assert.equal(write(list, ['Chess', line]), '[read only]', line);
+    assert.equal(write(list, ['Chess', line, 'Art']), '[read only]', line);
+    assert.equal(write(text, `Chess\n${line}`), '[read only]', line);
+    // The first line stays in its own column, so a value with one line stays editable.
+    assert.equal(write(text, line), line);
+    assert.equal(write(list, [line, 'Chess']), `${line}\nChess`);
+  }
+  // A phone number, a number with a sign, and `ID-` inside a text name no user.
+  for (const line of ['+1 (555) 010-0100', '-0.5', 'COVID-19', 'Old ID-5'])
+    assert.equal(write(list, ['Chess', line]), `Chess\n${line}`);
+  const decimals = attribute('DOUBLE', { multiValued: true });
+  assert.equal(write(decimals, [0.5, -3.1, -1.5e-7]), '0.5\n-3.1\n-1.5e-7');
+});
+
+test('the guard covers a planted line in a name and in an organization unit', async () => {
+  for (const end of ['\n', '\r', '\r\n'])
+    for (const line of ['ID-5,,,,SUSPENDED', '=A2'])
+      for (const cell of [`Ana${end}${line}`, `/Students${end}${line}${end}A`])
+        assert.equal(userEditGuardCell(cell), '[read only]', cell);
+  assert.equal(userEditGuardCell('Ana\nLee'), 'Ana\nLee');
+  assert.equal(userEditGuardCell('/Students\nA 1'), '\t/Students\nA 1');
+  // The import then keeps the unit, so an unedited row still changes nothing.
+  for (const cell of ['[read only]', ' [READ ONLY] '])
+    assert.deepEqual(userEditOrgUnitAnswer(cell, '/Students\n=A2'), keep);
+  // The checksum covers the unit as the file holds it.
+  const user = { name: 'Ana\nID-5', orgUnitPath: '/Students\n=A2' };
+  const row = await exportRow(studentColumns, {}, user);
+  const [headers, record] = readFile(writeFile(studentColumns, [row]));
+  const { checksum, ...cells } = importRow(matchOf(headers), record);
+  assert.deepEqual(
+    [cells.name, cells.orgUnitPath],
+    ['[read only]', '[read only]'],
+  );
+  assert.equal(await userEditRowChecksum(cells), checksum);
 });
 
 const everyType = userAttributeFieldTypeSchema.options.flatMap((type) => [
@@ -717,6 +765,19 @@ test('an organization unit compares without letter case', () => {
   assert.deepEqual(userEditOrgUnitAnswer('/Students/Grade 10', path), {
     answer: 'assign',
     value: '/Students/Grade 10',
+  });
+});
+
+test('a split that cuts a unit path at its line end keeps the unit', () => {
+  for (const end of ['\n', '\r', '\r\n'])
+    for (const cell of ['/Students', '/STUDENTS', `/Students${end}A`])
+      assert.deepEqual(
+        userEditOrgUnitAnswer(cell, `/Students${end}A${end}B`),
+        keep,
+      );
+  assert.deepEqual(userEditOrgUnitAnswer('/Student', '/Students\nA'), {
+    answer: 'assign',
+    value: '/Student',
   });
 });
 
@@ -1048,6 +1109,18 @@ test('the guard keeps each of the 882 texts, and covers each text that a program
   }
 });
 
+/** Each planted line that a program turned into the User ID of a new row, by its case name. */
+const plantedFiles = {
+  // The column type Text runs no formula, and the column type General runs each one.
+  'planted-lines/excel-text-import.csv':
+    'line tab quote last-line name name-return unit',
+  'planted-lines/excel-text-import-general.csv':
+    'line tab quote equals plus at quote-equals cell-reference row-reference last-line name name-return unit',
+  // The text delimiter ', with "Trim spaces" and "Evaluate formulas".
+  'planted-lines/libreoffice-text-delimiter.csv':
+    'line tab space apostrophes equals space-equals cell-reference row-reference last-line name name-return unit',
+};
+
 test('each other saved file reads as the record says', () => {
   const lockers = ['004521', '2026-12-24', '123456789012345678901'];
   const damaged = [lostZeros('004521'), keep, shortened];
@@ -1120,24 +1193,54 @@ test('each other saved file reads as the record says', () => {
       'more-texts/source.csv',
       'more-texts/excel-utf8.csv',
       'more-texts/libreoffice.csv',
+      'planted-lines/source.csv',
+      ...Object.keys(plantedFiles),
     ].sort(),
   );
 });
 
+test('each planted line that named a user in a saved file leaves as read only', () => {
+  const [, ...rows] = savedFile('planted-lines/source.csv');
+  const nameOf = ([userId]) => userId.slice('ID-'.length);
+  for (const [name, expected] of Object.entries(plantedFiles)) {
+    const [, ...records] = savedFile(name);
+    const named = [];
+    let owner = 0;
+    for (const [cell] of records)
+      if (cell === rows[owner]?.[0]) owner += 1;
+      else if (
+        userEditUserIdAnswer(userEditUnguardCell(cell)).answer === 'user'
+      )
+        named.push(nameOf(rows[owner - 1]));
+    assert.equal(owner, rows.length);
+    assert.equal(named.join(' '), expected, name);
+  }
+  // The guard also closes the lines that only another program or another column order opens.
+  const open = rows.filter((cells) =>
+    cells.every(
+      (cell) => userEditGuardCell(userEditUnguardCell(cell)) !== '[read only]',
+    ),
+  );
+  assert.equal(
+    open.map(nameOf).join(' '),
+    'line-separator phone phone-hyphens one-line',
+  );
+});
+
 /**
- * The text import of Excel: each line is one row, a quote opens a cell at its start only, and each
- * row gets the full width.
+ * The text import of Excel: each line is one row, and each row gets the full width. A quote opens a
+ * cell at its start only, and the text after the closing quote joins the cell.
  */
 const textImport = (content) => {
   const rows = content
-    .split(/\r?\n/)
+    .split(/\r\n?|\n/)
     .slice(0, -1)
     .map((line) => {
       const cells = [];
       for (let index = 0; index <= line.length; index += 1) {
-        const quoted = /^"((?:[^"]|"")*)(?:"|$)/.exec(line.slice(index));
-        const [taken, cell] = quoted ?? [/^[^,]*/.exec(line.slice(index))[0]];
-        cells.push(cell === undefined ? taken : cell.replaceAll('""', '"'));
+        const [taken, quoted = '', rest] =
+          /^(?:"((?:[^"]|"")*)"?)?([^,]*)/.exec(line.slice(index));
+        cells.push(quoted.replaceAll('""', '"') + rest);
         index += taken.length;
       }
       return cells;
@@ -1150,11 +1253,11 @@ const textImport = (content) => {
 };
 
 test('a user file that the text import split never cuts a list without a refusal', async () => {
-  const plain = savedText('every-form/source.csv').slice(1);
-  assert.deepEqual(
-    textImport(plain),
-    savedFile('every-form/excel-text-import.csv'),
-  );
+  for (const folder of ['every-form', 'planted-lines'])
+    assert.deepEqual(
+      textImport(savedText(`${folder}/source.csv`).slice(1)),
+      savedFile(`${folder}/excel-text-import.csv`),
+    );
   const schemas = {
     Student_Data: { Student_ID: '004521', Clubs: ['Chess', 'Art'], Grade: 9 },
   };
@@ -1193,4 +1296,70 @@ test('a user file that the text import split never cuts a list without a refusal
       assign('Chess'),
       keep,
     ]);
+});
+
+/** A seeded generator, so each run builds the same values. */
+const seeded = (state) => () => {
+  state = (state + 0x6d2b79f5) | 0;
+  let next = Math.imul(state ^ (state >>> 15), 1 | state);
+  next = (next + Math.imul(next ^ (next >>> 7), 61 | next)) ^ next;
+  return ((next ^ (next >>> 14)) >>> 0) / 2 ** 32;
+};
+/**
+ * Whether the first cell of a row can name a user. In the column type General, Excel runs a formula,
+ * and each formula with a function or a reference can give the User ID of another row.
+ */
+const namesUser = ([cell]) =>
+  /^[=+@-].*[\p{L}:]/u.test(cell) ||
+  userEditUserIdAnswer(userEditUnguardCell(cell)).answer === 'user';
+
+test('a split of an export with hostile values never names another user', async () => {
+  const random = seeded(20261224);
+  const pick = (values) => values[Math.floor(random() * values.length)];
+  const parts = [
+    ...['ID-5', 'id-5', '=A2', '=2:2', '+A2', '@A2', '-A2', ',,,,SUSPENDED,,'],
+    ...['\n', '\n', '\n', '\r', '\t', ' ', '\u00a0', '"', "'", ',', 'Chess'],
+    ...['1.aB3-dE5_gH7-jK9_mN1pQr', '[clear]', '+1 555 0100', '004521'],
+  ];
+  const hostile = () =>
+    Array.from({ length: pick([1, 2, 3, 4, 5]) }, () => pick(parts)).join('');
+  const types = Object.entries(storedValues);
+  const columns = userEditColumns([
+    category(
+      'Data',
+      ...types.map(([type]) => field(`One_${type}`, type)),
+      ...types.map(([type]) =>
+        field(`Many_${type}`, type, { multiValued: true }),
+      ),
+    ),
+  ]);
+  let planted = 0;
+  let pieces = 0;
+  for (let round = 0; round < 1000; round += 1) {
+    const value = (values) => (random() < 0.3 ? pick(values) : hostile());
+    const Data = Object.fromEntries([
+      ...types.map(([type, values]) => [`One_${type}`, value(values)]),
+      ...types.map(([type, values]) => [
+        `Many_${type}`,
+        Array.from({ length: pick([1, 2, 3, 4]) }, () => value(values)),
+      ]),
+    ]);
+    const user = { name: hostile(), orgUnitPath: `/${hostile()}` };
+    const row = await exportRow(columns, { Data }, user);
+    // With and without the Checksum column, which stands last.
+    for (const width of [columns.length, columns.length - 1]) {
+      const file = writeFile(columns.slice(0, width), [row.slice(0, width)]);
+      const [, , ...later] = textImport(file.slice(1));
+      pieces += later.length;
+      assert.deepEqual(
+        later.filter(namesUser),
+        [],
+        JSON.stringify([user, Data]),
+      );
+    }
+    // The same values without the guard name users, so this test can fail.
+    const plain = csvRecordText(['', user.name, Data.Many_STRING.join('\n')]);
+    planted += textImport(plain).slice(1).filter(namesUser).length;
+  }
+  assert.ok(planted > 400 && pieces > 4000, `${planted} ${pieces}`);
 });
