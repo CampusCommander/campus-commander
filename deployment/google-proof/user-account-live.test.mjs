@@ -23,6 +23,7 @@ import {
   TEST_USER,
   assertRestored,
   runAgainstFake,
+  runCommand,
   target,
   thrownFault,
 } from './user-account-fixture.mjs';
@@ -33,9 +34,11 @@ const {
   ORG_UNIT_PARAMS,
   SCOPES,
   UNKNOWN_UNIT,
+  accountCheck,
   accountRefusal,
   comparePaths,
   holdsState,
+  main,
   requireRequest,
   runCheck,
   sanitize,
@@ -111,6 +114,10 @@ test('the category guard admits the category CcLiveAccount only', () => {
   for (const request of [
     named('CcOther'),
     named(undefined),
+    // The name alone admits no other place.
+    { ...named(CATEGORY), url: `${BASE_URL}/users` },
+    { ...named(CATEGORY), url: `${BASE_URL}/customer/my_customer/orgunits` },
+    { ...named(CATEGORY), url: `${schemas}/${CATEGORY}` },
     { method: 'DELETE', url: `${schemas}/CcOther` },
     { method: 'PUT', url: `${schemas}/${CATEGORY}`, data: {} },
     { method: 'DELETE', url: schemas },
@@ -349,16 +356,42 @@ test('a complete run sends the eight steps, answers each question, and restores 
   assert.equal(stepOf(evidence, 5).requested.orgUnitPath, '/first-unit');
   // The last write of steps 7 and 8 is read for 15 seconds.
   assert.equal(stepOf(evidence, 7).reads, 16);
+  assert.equal(stepOf(evidence, 7).readsWithChangedStatus, 0);
   assert.equal(evidence.accountComparison.afterLastStep.orgUnitPath, 'no');
   assert.equal(evidence.accountComparison.afterRestore.orgUnitPath, 'yes');
-  assert.deepEqual(evidence.finalRead, {
+  const state = {
     httpStatus: 200,
     active: true,
     unit: '/first-unit',
     holdsValue: false,
-    heldForSeconds: 15,
     categoryHttpStatus: 404,
+  };
+  assert.deepEqual(evidence.finalRead, {
+    ...state,
+    heldForSeconds: 65,
+    later: { ...state, afterSeconds: 180 },
   });
+  // Each second of the restore is in the record of a call or of a wait.
+  const restoreMs = evidence.durationMs - directory.writes[9].now;
+  const recorded = evidence.cleanup.reduce(
+    (sum, { seconds }) => sum + seconds,
+    0,
+  );
+  assert.equal(recorded * 1000, restoreMs);
+  assert.deepEqual(
+    evidence.cleanup.map(({ part, wait }) => part ?? wait),
+    [
+      'status',
+      'unit',
+      'values',
+      'category',
+      'final read',
+      'category read',
+      'before the later read',
+      'later read',
+      'later category read',
+    ],
+  );
 
   assert.deepEqual(written, evidence);
   const text = JSON.stringify(written);
@@ -692,7 +725,7 @@ test('a fault of the restore itself prints the line and never passes', async (t)
 });
 
 test('a status that Google keeps from a refused body is recorded and reversed', async (t) => {
-  const result = await run(t, { keepsStatus: true });
+  const result = await run(t, { keepsStatus: true, lagMs: 2000 });
   assertRestored(result, 'kept status');
   const { findings } = result.evidence;
   for (const name of ['patchUnknownUnit', 'updateUnknownUnit']) {
@@ -700,6 +733,9 @@ test('a status that Google keeps from a refused body is recorded and reversed', 
     assert.equal(findings[name].statusChanged, true);
     assert.equal(findings[name].unitChanged, false);
   }
+  // Each read lags, so the first 2 of the 16 reads still show the active user.
+  assert.equal(stepOf(result.evidence, 7).reads, 16);
+  assert.equal(stepOf(result.evidence, 7).readsWithChangedStatus, 14);
   // The user is active again before step 8.
   assert.deepEqual(
     result.directory.writes.slice(7, 10).map((call) => call.data),
@@ -729,4 +765,107 @@ test('a state that no read shows in 60 seconds ends the steps', async (t) => {
   assert.equal(evidence.findings.suspend.answer, 'yes');
   assert.equal(evidence.findings.suspend.shownAfterSeconds, null);
   assert.equal(directory.state().user.suspended, false);
+});
+
+/** Change what the reads show, from the time of one write on. */
+const viewSince = (write, change) => {
+  let since;
+  return (user, written, now) => {
+    if (written < write) return user;
+    since ??= now;
+    return { ...user, ...change(now - since) };
+  };
+};
+
+test('one field alone never shows the whole state', async (t) => {
+  // Write 6 is step 5. Its status shows at once, and its unit and its values 3 seconds later.
+  const { evidence } = await run(t, {
+    view: viewSince(6, (ms) =>
+      ms < 3000 ? { orgUnitPath: '/', customSchemas: undefined } : {},
+    ),
+  });
+  assert.equal(stepOf(evidence, 5).shownAfterSeconds, 3);
+
+  // One attribute keeps its value after the restore.
+  const left = { customSchemas: { [CATEGORY]: { Two: 'left' } } };
+  const kept = await run(t, {
+    view: viewSince(RESTORE_WRITES.at(-1), () => left),
+  });
+  assert.equal(kept.evidence.restored, false);
+  assert.equal(kept.evidence.finalRead.holdsValue, true);
+  assert.equal(kept.evidence.finalRead.heldForSeconds, 0);
+  assert.match(kept.warnings[0], /Not proven: values, final read\./);
+});
+
+test('a break of the final read starts the hold again', async (t) => {
+  const result = await run(t, {
+    view: viewSince(RESTORE_WRITES.at(-1), (ms) =>
+      ms === 30_000 ? { suspended: true } : {},
+    ),
+  });
+  assertRestored(result, 'break');
+  const { cleanup, finalRead } = result.evidence;
+  assert.equal(finalRead.heldForSeconds, 65);
+  assert.deepEqual(
+    cleanup.find((entry) => entry.wait === 'final read'),
+    { wait: 'final read', seconds: 96, reads: 97, shownAfterSeconds: 31 },
+  );
+});
+
+test('a lost write that lands minutes later never confirms the restore', async (t) => {
+  // Write 1 inserts the category. The writes 2, 5, and 6 change the status, the unit, and all.
+  for (const at of [1, 2, 5, 6])
+    for (const lateMs of [20_000, 90_000, 240_000]) {
+      const result = await run(t, {
+        lateMs,
+        fault: (number) => number === at && 'late',
+      });
+      const label = `write ${at} after ${lateMs} ms`;
+      assertRestored(result, label);
+      const rounds = result.evidence.cleanup.filter(
+        (entry) => entry.part === 'category',
+      ).length;
+      assert.equal(rounds, at === 1 ? 2 : 1, label);
+    }
+});
+
+test('the later read decides at its first answer', async (t) => {
+  // From the later read on, the first answer shows a suspended user and the next one does not.
+  let answers = 0;
+  const { evidence } = await run(t, {
+    view: viewSince(RESTORE_WRITES.at(-1), (ms) =>
+      ms > 200_000 && (answers += 1) === 1 ? { suspended: true } : {},
+    ),
+  });
+  assert.equal(evidence.restored, true);
+  assert.equal(
+    evidence.cleanup.filter((entry) => entry.part === 'status').length,
+    2,
+  );
+
+  // No answer proves nothing. Each later read leaves more than 200 seconds after a write.
+  let lastWrite;
+  const silent = await run(t, {
+    onWrite: (number, call) => (lastWrite = call.now),
+    readFault: (call, written, now) =>
+      now - lastWrite > 200_000 && call.path.includes('/users/') && 503,
+  });
+  assert.equal(silent.evidence.restored, false);
+  assert.equal(silent.evidence.finalRead.active, true);
+  assert.equal(silent.evidence.finalRead.later.active, null);
+  assert.match(silent.warnings[0], /later read/);
+});
+
+test('the command line passes the stop signal and sets the exit code', async (t) => {
+  const passed = await runCommand(t, main, accountCheck);
+  assert.equal(passed.exitCode, undefined);
+  assert.equal(passed.printed.status, 'passed');
+  // Write 4 is step 3.
+  const stopped = await runCommand(t, main, accountCheck, {
+    onWrite: (number) => number === 4 && process.kill(process.pid, 'SIGTERM'),
+  });
+  assert.equal(stopped.exitCode, 1);
+  assert.equal(stopped.printed.outcome, 'stop-SIGTERM');
+  assert.equal(stopped.directory.writes.length, 7);
+  assert.equal(stopped.directory.state().user.suspended, false);
 });

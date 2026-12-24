@@ -4,7 +4,8 @@
  * chosen write, and the tests then read the account that the check leaves behind.
  */
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { generateKeyPairSync } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -284,6 +285,53 @@ export async function runAgainstFake(t, check, options = {}) {
   const written = JSON.parse(await readFile(output, 'utf8'));
   directory.settle();
   return { evidence, written, directory, warnings };
+}
+
+/** The names of the process events that `main` listens to. */
+const STOP_EVENTS = [
+  'SIGINT',
+  'SIGTERM',
+  'SIGHUP',
+  'uncaughtException',
+  'unhandledRejection',
+];
+
+/** One run of the command line of a check in this process, with a key file of its own. */
+export async function runCommand(t, main, check, options = {}) {
+  const directory = createDirectory(options);
+  const dir = await mkdtemp(join(tmpdir(), 'cc-user-account-live-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const keyFile = join(dir, 'key.json');
+  await writeFile(
+    keyFile,
+    JSON.stringify({
+      type: 'service_account',
+      client_id: CLIENT_ID,
+      client_email: 'proof@example.iam.gserviceaccount.com',
+      private_key: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+      private_key_id: 'fixture-key',
+      token_uri: 'https://oauth2.googleapis.com/token',
+    }),
+  );
+  const log = t.mock.method(console, 'log', () => undefined);
+  const before = STOP_EVENTS.map((name) => process.listeners(name));
+  try {
+    await main(
+      check,
+      [keyFile, SUBJECT, CLIENT_ID, TEST_USER],
+      connect(directory, { output: join(dir, 'evidence.json') }),
+    );
+    const printed = JSON.parse(log.mock.calls[0].arguments[0]);
+    return { directory, printed, exitCode: process.exitCode };
+  } finally {
+    // The exit code and the listeners of `main` leave with the run.
+    process.exitCode = undefined;
+    log.mock.restore();
+    for (const [index, name] of STOP_EVENTS.entries())
+      for (const listener of process.listeners(name))
+        if (!before[index].includes(listener)) process.off(name, listener);
+  }
 }
 
 /** The user is active, in the first unit, and without a value. The category is gone. */
