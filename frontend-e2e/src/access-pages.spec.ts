@@ -1217,10 +1217,11 @@ test('B3: each write sends one request with its body', async ({ page }) => {
   expect(writes[4].body).toEqual({});
 });
 
-/** The box of a floating form label and the visible scrollport of its dialog body. */
+/** The box of a floating form label, its dialog, and the visible scrollport of the dialog body. */
 async function floatingLabelInBody(page: Page, label: string) {
   return page.evaluate((text) => {
     const root = document.querySelector('[role="dialog"]') as HTMLElement;
+    const dialogBox = root.getBoundingClientRect();
     const body = root.querySelector('.dlg-body') as HTMLElement;
     const target = [...body.querySelectorAll('mat-label')].find(
       (element) => element.textContent?.trim() === text,
@@ -1229,6 +1230,10 @@ async function floatingLabelInBody(page: Page, label: string) {
     const labelBox = target.getBoundingClientRect();
     const bodyBox = body.getBoundingClientRect();
     return {
+      dialog: {
+        width: dialogBox.width,
+        height: dialogBox.height,
+      },
       label: {
         x: labelBox.x,
         y: labelBox.y,
@@ -1261,13 +1266,24 @@ function expectLabelInsideBody(
   expect(geometry.scrollHeight).toBeLessThanOrEqual(geometry.clientHeight);
 }
 
+function expectDialogSize(
+  geometry: Awaited<ReturnType<typeof floatingLabelInBody>>,
+  width: number,
+  height: number,
+) {
+  expect(geometry.dialog.width).toBe(width);
+  expect(geometry.dialog.height).toBe(height);
+}
+
 for (const theme of ['light', 'dark'] as const) {
   test(`shows the floating role name label inside the dialog body in the ${theme} theme`, async ({
     page,
   }) => {
     await openRoles(page, { theme });
     await openBuildingTechnician(page);
-    expectLabelInsideBody(await floatingLabelInBody(page, 'Role name'));
+    const roleEditor = await floatingLabelInBody(page, 'Role name');
+    expectLabelInsideBody(roleEditor);
+    expectDialogSize(roleEditor, 1120, 804);
     await shot(page, `role-name-label-${theme}`);
     await page.keyboard.press('Escape');
     await expect(dialog(page)).toHaveCount(0);
@@ -1282,7 +1298,25 @@ for (const theme of ['light', 'dark'] as const) {
     await expect(dialog(page)).toBeVisible();
     await dialog(page).getByRole('combobox', { name: 'Platform user' }).click();
     await page.getByRole('option', { name: 'it.park@example.org' }).click();
-    expectLabelInsideBody(await floatingLabelInBody(page, 'Platform user'));
+    const twoFields = await floatingLabelInBody(page, 'Platform user');
+    expectLabelInsideBody(twoFields);
+    expectDialogSize(twoFields, 480, 291);
     await shot(page, `assignment-label-${theme}`);
+
+    await dialog(page).getByRole('combobox', { name: 'Role' }).click();
+    await page.getByRole('option', { name: 'Building Technician' }).click();
+    await expect(
+      dialog(page).getByRole('combobox', { name: 'OrgUnit collection' }),
+    ).toBeVisible();
+    await dialog(page)
+      .getByRole('combobox', { name: 'OrgUnit collection' })
+      .click();
+    await page.getByRole('option', { name: 'Jones Middle' }).click();
+    await expect(dialog(page).locator('mat-hint')).toContainText(
+      'Jones Middle',
+    );
+    const threeFields = await floatingLabelInBody(page, 'Platform user');
+    expectLabelInsideBody(threeFields);
+    expectDialogSize(threeFields, 480, 375);
   });
 }
