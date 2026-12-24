@@ -7,7 +7,10 @@ import {
   deprovisionReasonSchema,
 } from './devices.ts';
 import {
+  JOB_ACCOUNT_OUTCOMES,
+  JOB_ACCOUNT_ROW_VIEWS,
   JOB_ACTION_LABELS,
+  jobAccountRowsPageSchema,
   jobActionSchema,
   jobActivitySchema,
   jobAttributeRowsPageSchema,
@@ -117,6 +120,8 @@ test('display IDs and statuses carry the job vocabulary', () => {
     'CHG-001',
     'CHG-1000',
     'RPT-001',
+    'UAC-001',
+    'UAC-1000',
   ])
     assert.equal(jobDisplayIdSchema.safeParse(id).success, true);
   for (const id of [
@@ -135,6 +140,9 @@ test('display IDs and statuses carry the job vocabulary', () => {
     'UAT',
     'uat-001',
     'RPX-001',
+    'UAC-01',
+    'UAC',
+    'uac-001',
   ])
     assert.equal(jobDisplayIdSchema.safeParse(id).success, false);
   assert.deepEqual(jobStatusSchema.options, [
@@ -166,6 +174,12 @@ test('display IDs and statuses carry the job vocabulary', () => {
     'set-attributes',
     'apply-device-import',
     'report-changes',
+    'suspend-users',
+    'reactivate-users',
+    'move-users',
+    'sign-out-users',
+    'require-password-change',
+    'reset-password',
   ]);
   assert.deepEqual(JOB_ACTION_LABELS, {
     'update-device-annotations': 'Update device annotations',
@@ -184,6 +198,12 @@ test('display IDs and statuses carry the job vocabulary', () => {
     'set-attributes': 'Set attributes',
     'apply-device-import': 'Import changes',
     'report-changes': 'Change report',
+    'suspend-users': 'Suspend users',
+    'reactivate-users': 'Reactivate users',
+    'move-users': 'Move users',
+    'sign-out-users': 'Sign out users',
+    'require-password-change': 'Require password change',
+    'reset-password': 'Reset password',
   });
 });
 
@@ -245,6 +265,8 @@ test('the command and status vocabulary is accepted', () => {
     'CHG-001-1',
     'CHG-001-12',
     'CHG-001-1-notes',
+    'UAC-001-1',
+    'UAC-001-12',
   ])
     assert.equal(jobOperationIdSchema.safeParse(operationId).success, true);
   for (const operationId of [
@@ -256,6 +278,10 @@ test('the command and status vocabulary is accepted', () => {
     'CAT-001-1-notes',
     'UAT-01-1',
     'UAT-001-1-notes',
+    'UAC-01-1',
+    'UAC-001',
+    'UAC-001-1-notes',
+    'uac-001-1',
   ])
     assert.equal(jobOperationIdSchema.safeParse(operationId).success, false);
   // A command row names no field, and an update row names exactly one of the five.
@@ -376,6 +402,12 @@ test('job summaries are strict objects', () => {
       true,
       failure,
     );
+  // An account action refused a protected account (S4 design section 1).
+  assert.equal(
+    jobSummarySchema.safeParse({ ...summary, failure: 'account-protected' })
+      .success,
+    true,
+  );
   const missing = { ...summary };
   delete missing.displayId;
   assert.equal(jobSummarySchema.safeParse(missing).success, false);
@@ -1651,6 +1683,83 @@ test('a value job page carries its rows, both totals, and a cursor', () => {
       .success,
     false,
   );
+});
+
+test('an account job page carries its rows, the seven totals, and a cursor', () => {
+  assert.deepEqual(JOB_ACCOUNT_ROW_VIEWS, ['all', 'failed']);
+  const row = {
+    operation: 1,
+    userId: 'user-1',
+    userName: 'Alex Rivera',
+    primaryEmail: 'alex@example.org',
+    currentValue: false,
+    newValue: true,
+    outcome: 'succeeded',
+    failureText: null,
+  };
+  const page = {
+    rows: [row],
+    totals: {
+      all: 21,
+      succeeded: 6,
+      failed: 5,
+      unknown: 4,
+      skipped: 3,
+      cancelled: 2,
+      pending: 1,
+    },
+    nextCursor: '1:user-1',
+  };
+  assert.deepEqual(jobAccountRowsPageSchema.parse(page), page);
+  const rowCases = [
+    ['a move', { currentValue: '/Schools/A', newValue: '/Schools/B' }, true],
+    ['no value', { currentValue: null, newValue: null }, true],
+    ['no recorded name', { userName: null }, true],
+    ['a number', { currentValue: 5 }, false],
+    ['a path without a slash', { newValue: 'Schools' }, false],
+    ['an attribute', { attribute: 'Grade' }, false],
+    ...JOB_ACCOUNT_OUTCOMES.map((outcome) => [outcome, { outcome }, true]),
+    ['an expired outcome', { outcome: 'expired' }, false],
+  ];
+  for (const [label, change, accepted] of rowCases)
+    assert.equal(
+      jobAccountRowsPageSchema.safeParse({
+        ...page,
+        rows: [{ ...row, ...change }],
+      }).success,
+      accepted,
+      label,
+    );
+  // The six outcomes are the other six totals, and they add up to all.
+  const { all, ...outcomes } = page.totals;
+  assert.deepEqual(
+    Object.keys(outcomes).sort(),
+    [...JOB_ACCOUNT_OUTCOMES].sort(),
+  );
+  assert.equal(
+    jobAccountRowsPageSchema.safeParse({
+      ...page,
+      totals: { ...page.totals, all: all + 1 },
+    }).success,
+    false,
+    'all alone',
+  );
+  for (const name of Object.keys(outcomes)) {
+    const totals = { ...page.totals, [name]: outcomes[name] + 1 };
+    assert.equal(
+      jobAccountRowsPageSchema.safeParse({ ...page, totals }).success,
+      false,
+      `${name} alone`,
+    );
+    assert.equal(
+      jobAccountRowsPageSchema.safeParse({
+        ...page,
+        totals: { ...totals, all: all + 1 },
+      }).success,
+      true,
+      `${name} with all`,
+    );
+  }
 });
 
 test('a job summary carries an optional schedule link and refuses another shape', async () => {

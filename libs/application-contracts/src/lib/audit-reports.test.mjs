@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   AUDIT_REPORT_BEFORE_LABEL,
   AUDIT_REPORT_DATA_KEYS,
+  AUDIT_REPORT_TYPES,
   auditReportFileSchema,
   auditReportItemSchema,
   auditReportJobItemsSchema,
@@ -180,6 +181,47 @@ test('the report file holds one row per item', () => {
   );
   assert.equal(auditReportFileSchema.safeParse(rows).success, false);
   assert.equal(auditReportFileSchema.safeParse({ rows: {} }).success, false);
+});
+
+test('the report item and row admit both account action types and their UAC display IDs', () => {
+  assert.deepEqual(AUDIT_REPORT_TYPES, [
+    'deviceUpdate',
+    'deviceStatus',
+    'deviceCommand',
+    'deviceImportApply',
+    'userAttributeUpdate',
+    'userAccountAction',
+    'userPasswordReset',
+  ]);
+  for (const type of ['userAccountAction', 'userPasswordReset']) {
+    const item = reportItem({
+      displayId: 'UAC-001',
+      type,
+      itemKey: 'user-1',
+    });
+    assert.deepEqual(auditReportItemSchema.parse(item), item);
+    const row = reportRow({
+      displayId: 'UAC-001',
+      type,
+      before: {
+        label: 'Baseline at job creation',
+        values: { suspended: { state: 'value', value: false } },
+      },
+      after: { suspended: { state: 'value', value: true } },
+    });
+    assert.deepEqual(auditReportRowSchema.parse(row), row);
+  }
+  assert.equal(
+    auditReportItemSchema.safeParse(
+      reportItem({ displayId: 'UAC-01', type: 'userAccountAction' }),
+    ).success,
+    false,
+  );
+  assert.equal(
+    auditReportItemSchema.safeParse(reportItem({ type: 'userUnknownAction' }))
+      .success,
+    false,
+  );
 });
 
 test('the report start request names one device or one user with a bounded entity id', () => {

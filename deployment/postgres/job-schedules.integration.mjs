@@ -785,6 +785,16 @@ export async function qualifyJobSchedules({
           'job-type-unschedulable|deviceCommand|',
         );
         assert.equal(await scheduleCount(nullJobId), 0);
+
+        const account = await makeJob({
+          type: 'userAccountAction',
+          action: 'suspend',
+        });
+        await rejectDetail(
+          create(requester, account),
+          'job-type-unschedulable|userAccountAction|suspend',
+        );
+        assert.equal(await scheduleCount(account.jobId), 0);
       },
     );
 

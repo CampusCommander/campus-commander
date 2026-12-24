@@ -115,14 +115,14 @@ export async function qualifyUserInventory({
     ]);
 
     await check(
-      'a fresh database runs every migration through 087',
+      'a fresh database runs every migration through 088',
       async () => {
         const ids = (
           await migrator.query(
             'SELECT id FROM cc.schema_migrations ORDER BY id',
           )
         ).rows.map((row) => row.id);
-        assert.deepEqual(ids.slice(-47), [
+        assert.deepEqual(ids.slice(-48), [
           '043-sync-by-id-jobs',
           '044-device-job-steps',
           '045-device-command-jobs',
@@ -170,8 +170,9 @@ export async function qualifyUserInventory({
           '085-job-visible-drop',
           '086-asset-scope-kinds',
           '087-user-protection',
+          '088-user-account-jobs',
         ]);
-        assert.equal(ids.length, 91);
+        assert.equal(ids.length, 92);
       },
     );
 
@@ -735,10 +736,11 @@ export async function qualifyUserInventory({
     await check(
       'both user upserts write the admin flags, and an older observation never changes them',
       async () => {
-        // The two migration files hold one `cc.upsert_users` body each. Both must write both flags.
+        // Each migration file that replaces `cc.upsert_users` keeps both flags written.
         for (const file of [
           '020-user-sync.sql',
           '026-user-category-jobs.sql',
+          '088-user-account-jobs.sql',
         ]) {
           const sql = await readFile(
             new URL(`./migrations/${file}`, import.meta.url),

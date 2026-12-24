@@ -3561,7 +3561,7 @@ export async function qualifyJobExecutions({
         );
         const rows = await admin(
           `SELECT count(*)::int AS n FROM cc.jobs
-            WHERE type IS NOT NULL AND type NOT IN ('deviceUpdate','deviceStatus','deviceCommand','deviceExport','deviceImportApply','userSchemaChange','userAttributeUpdate','deviceImportValidate','userSchemaSync','deviceChangeReport','userChangeReport')`,
+            WHERE type IS NOT NULL AND type NOT IN ('deviceUpdate','deviceStatus','deviceCommand','deviceExport','deviceImportApply','userSchemaChange','userAttributeUpdate','deviceImportValidate','userSchemaSync','deviceChangeReport','userChangeReport','userAccountAction')`,
         );
         assert.equal(rows[0].n, 0, 'no other type reaches a job row');
         // The rows are those that the API registers: the device write and command types of slice
@@ -3674,7 +3674,21 @@ export async function qualifyJobExecutions({
             kind: 'inventory-refresh',
             entity_type: 'device',
             display_prefix: 'REF',
-            start_permissions: ['platform-users:manage', 'devices:read'],
+            start_permissions: [
+              'platform-users:manage',
+              'devices:read',
+              'users:write',
+            ],
+            cancel_permission: 'jobs:manage',
+            coverage_action: null,
+          },
+          {
+            // S4-B2 registers the account action type (migration 088).
+            type: 'userAccountAction',
+            kind: 'user-account-action',
+            entity_type: 'user',
+            display_prefix: 'UAC',
+            start_permissions: ['users:write'],
             cancel_permission: 'jobs:manage',
             coverage_action: null,
           },

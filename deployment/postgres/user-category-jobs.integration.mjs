@@ -167,6 +167,7 @@ export async function qualifyUserCategoryJobs({ runtime, migrator, issuer }) {
           'name-in-use',
           'category-changed',
           'not-found',
+          'account-protected',
         ]) {
           await migrator.query(
             'UPDATE cc.jobs SET failure=$2 WHERE job_id=$1',
@@ -179,6 +180,25 @@ export async function qualifyUserCategoryJobs({ runtime, migrator, issuer }) {
             [job.jobId],
           ),
           (error) => error.code === '23514',
+        );
+        // The closed predicate of the failure check reads the same list, account-protected included.
+        const known = await migrator.query(
+          'SELECT cc.job_failure_known($1) AS known',
+          ['account-protected'],
+        );
+        assert.equal(
+          known.rows[0].known,
+          true,
+          'account-protected is a known code',
+        );
+        const unknown = await migrator.query(
+          'SELECT cc.job_failure_known($1) AS known',
+          ['not-a-code'],
+        );
+        assert.equal(
+          unknown.rows[0].known,
+          false,
+          'an unknown code stays unknown',
         );
         await endJob(job.jobId, 'cancelled');
       },

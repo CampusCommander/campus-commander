@@ -261,6 +261,22 @@ const actionKinds: Readonly<Record<JobAction, string>> = {
   'apply-device-import': 'device-import-apply',
   // The change report jobs (audit design section 8, ruling 2026-12-20).
   'report-changes': 'change-report',
+  // The account action jobs (S4 design section 1).
+  'suspend-users': 'user-account-action',
+  'reactivate-users': 'user-account-action',
+  'move-users': 'user-account-action',
+  'sign-out-users': 'user-account-action',
+  'require-password-change': 'user-account-action',
+  'reset-password': 'user-password-reset',
+};
+
+/** The job action of each stored account action. All five share the `user-account-action` kind. */
+const accountActions: Readonly<Record<string, JobAction>> = {
+  suspend: 'suspend-users',
+  reactivate: 'reactivate-users',
+  'move-org-unit': 'move-users',
+  'sign-out': 'sign-out-users',
+  'require-password-change': 'require-password-change',
 };
 
 /**
@@ -296,6 +312,13 @@ const storedActions: Readonly<Partial<Record<JobAction, string>>> = {
   'disable-devices': 'disable',
   'reenable-devices': 'reenable',
   'deprovision-devices': 'deprovision',
+  // The five account actions share the `user-account-action` kind (S4 design section 1).
+  'suspend-users': 'suspend',
+  'reactivate-users': 'reactivate',
+  'move-users': 'move-org-unit',
+  'sign-out-users': 'sign-out',
+  'require-password-change': 'require-password-change',
+  'reset-password': 'reset-password',
 };
 
 /** The operation word of each command or status job action. */
@@ -355,6 +378,10 @@ export function actionOf(row: Record<string, unknown>): JobAction {
       categoryActions[String(categoryAction)] ?? 'update-device-annotations'
     );
   }
+  // The confirm stores one of the five actions. A row without one still reads as an account job.
+  if (kind === 'user-account-action')
+    return accountActions[String(storedActionOf(row))] ?? 'suspend-users';
+  if (kind === 'user-password-reset') return 'reset-password';
   return (
     writeActions[String(storedActionOf(row))] ?? 'update-device-annotations'
   );
@@ -1495,15 +1522,16 @@ export class Jobs {
           ...new Set(filters.action.map((action) => actionKinds[action])),
         ];
         where.push(`j.kind=ANY(${add(kinds)}::text[])`);
-        // Both commands share one kind, and so do the three status changes. The stored action
-        // narrows each single action, and a mix keeps one predicate that admits every chosen one.
+        // Both commands share one kind, and so do the three status changes and the five account
+        // actions. The stored action narrows each single action, and a mix keeps one predicate that
+        // admits every chosen one.
         const stored = filters.action
           .map((action) => storedActions[action])
           .filter((action): action is string => action !== undefined);
         if (stored.length > 0)
           // Both models read the stored action of `cc.jobs.action`.
           where.push(
-            `(j.kind NOT IN ('device-command','device-status') OR ` +
+            `(j.kind NOT IN ('device-command','device-status','user-account-action') OR ` +
               `j.action=ANY(${add(stored)}::text[]))`,
           );
         // The three category actions share one kind. The stored action narrows each single action.

@@ -1,0 +1,1953 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import {
+  USER_ACCOUNT_CONFIRM_PHRASES,
+  USER_ACCOUNT_PREVIEW_ACTIONS,
+} from '@campus/application-contracts';
+import { clearAccessRows } from './access-cleanup.mjs';
+import { clearJobs } from './job-cleanup.mjs';
+
+/**
+ * Users S4-B2: migration 088 (docs/superpowers/specs/2026-12-23-user-account-actions-design.md
+ * sections 1, 2, 8, 9, and 11).
+ *
+ * The suite covers the type row, the grants, the freshness stamp, the account cache function, and
+ * the confirm pair. The scope screen of a move is in batch-scope-screen.integration.mjs. A trial
+ * that changes a shared row runs in a transaction that rolls back. The two checks that commit such
+ * a change copy the rows first and write them back.
+ */
+export async function qualifyUserAccountJobs({
+  runtime,
+  migrator,
+  connect,
+  close,
+  issuer,
+  password,
+}) {
+  const results = [];
+  const failures = [];
+  const made = {
+    principals: [],
+    roles: [],
+    collections: [],
+    assignments: [],
+    users: [],
+    units: [],
+    jobs: [],
+  };
+
+  const admin = async (text, values = []) =>
+    (await migrator.query(text, values)).rows;
+  const adminRow = async (text, values = []) => (await admin(text, values))[0];
+  /** Call one `cc` function on one session and answer its result. */
+  const call = async (session, name, ...values) =>
+    (
+      await session.query(
+        `SELECT cc.${name}(${values.map((_, index) => `$${index + 1}`).join(',')}) AS result`,
+        values,
+      )
+    ).rows[0].result;
+
+  const check = async (name, body) => {
+    try {
+      await body();
+      results.push(`${name}: pass`);
+    } catch (error) {
+      failures.push(name);
+      results.push(`${name}: FAIL ${error.code ?? ''} ${error.message}`);
+    }
+    process.stderr.write(`check ${results.at(-1)}\n`);
+  };
+  const refuses = (promise, code, message, label = '') =>
+    assert.rejects(
+      promise,
+      (error) => {
+        assert.equal(error.code, code, `${label} ${error.message}`);
+        if (message !== undefined) assert.equal(error.message, message, label);
+        return true;
+      },
+      label,
+    );
+
+  /** Run a body on the migrator session and roll every change back. */
+  const trial = async (body) => {
+    await migrator.query('BEGIN');
+    try {
+      return await body();
+    } finally {
+      await migrator.query('ROLLBACK');
+    }
+  };
+  /** Run a body on new sessions. Each one holds an open transaction, and none outlives the body. */
+  const sessions = async (roles, body) => {
+    const open = [];
+    try {
+      for (const role of roles) {
+        const session = await connect(role, 'cc-app');
+        open.push(session);
+        await session.query('BEGIN');
+        await session.query("SET LOCAL statement_timeout='20s'");
+      }
+      return await body(...open);
+    } finally {
+      // A blocked session ends its call when the rollback of its holder releases the lock.
+      await Promise.allSettled(open.map((one) => one.query('ROLLBACK')));
+      await Promise.allSettled(open.map(close));
+    }
+  };
+  const pidOf = async (session) =>
+    (await session.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+  /** Run a call, end its transaction, and answer its result or its error. It never rejects. */
+  const settle = async (session, work) => {
+    try {
+      const result = await work(session);
+      await session.query('COMMIT');
+      return { result };
+    } catch (error) {
+      await session.query('ROLLBACK').catch(() => undefined);
+      return { code: error.code, message: error.message };
+    }
+  };
+  /** Start a call that another session must block. The answer holds the settled call. */
+  const blocked = async (session, work, holder) => {
+    const pid = await pidOf(session);
+    const by = holder === undefined ? null : await pidOf(holder);
+    const settled = settle(session, work);
+    for (let round = 0; round < 250; round += 1) {
+      const { waits } = await adminRow(
+        `SELECT CASE WHEN $2::int IS NULL THEN cardinality(pg_blocking_pids($1::int))>0
+           ELSE $2::int=ANY(pg_blocking_pids($1::int)) END AS waits`,
+        [pid, by],
+      );
+      if (waits) return { settled };
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error('The call does not wait for the other session.');
+  };
+
+  /** One time on the database clock, in the text form of `to_jsonb`. It keeps the microseconds. */
+  const at = async (offset, from = null) =>
+    (
+      await adminRow(
+        'SELECT to_jsonb(COALESCE($2::timestamptz,clock_timestamp())+$1::interval) AS at',
+        [offset, from],
+      )
+    ).at;
+
+  /** Copy the rows of one table, and answer the call that writes them back. */
+  const keep = async (table, where, values = []) => {
+    const { rows } = await adminRow(
+      `SELECT COALESCE(jsonb_agg(to_jsonb(t)),'[]'::jsonb)::text AS rows FROM ${table} t WHERE ${where}`,
+      values,
+    );
+    return async () => {
+      await admin(`DELETE FROM ${table} t WHERE ${where}`, values);
+      await admin(
+        `INSERT INTO ${table} SELECT * FROM jsonb_populate_recordset(NULL::${table},$1::jsonb)`,
+        [rows],
+      );
+    };
+  };
+  /** Copy one column of each row, and answer the call that writes it back. */
+  const keepColumn = async (table, key, column) => {
+    const { rows } = await adminRow(
+      `SELECT COALESCE(jsonb_agg(jsonb_build_object('${key}',t.${key},'${column}',t.${column})),'[]'::jsonb)::text AS rows FROM ${table} t`,
+    );
+    return () =>
+      admin(
+        `UPDATE ${table} t SET ${column}=s.${column} FROM jsonb_populate_recordset(NULL::${table},$1::jsonb) s
+          WHERE s.${key}=t.${key} AND s.${column} IS DISTINCT FROM t.${column}`,
+        [rows],
+      );
+  };
+  const restoreAll = async (restores) => {
+    const errors = [];
+    for (const restore of restores)
+      await restore().catch((error) => errors.push(error.message));
+    if (errors.length)
+      throw new Error(`The restore failed: ${errors.join(' | ')}`);
+  };
+
+  const connection = await adminRow(
+    'SELECT customer_id,generation,active FROM cc.google_connection WHERE singleton',
+  );
+  assert.ok(connection, 'The account jobs suite needs a Google connection.');
+  const { customer_id: customer, generation } = connection;
+  const setActive = (active) =>
+    admin('UPDATE cc.google_connection SET active=$1 WHERE singleton', [
+      active,
+    ]);
+
+  const root = `/UA-${randomUUID().slice(0, 8)}`;
+  const inside = `${root}/In`;
+  const outside = `${root}/Out`;
+  const unit = async (path) => {
+    const id = `ua-${randomUUID().slice(0, 12)}`;
+    made.units.push(id);
+    await admin(
+      `INSERT INTO cc.org_units(customer_id,org_unit_id,org_unit_path,name) VALUES($1,$2,$3,'UA')`,
+      [customer, id, path],
+    );
+    return id;
+  };
+
+  /** One person with platform grants, or with one role over `inside` and one over `outside`. */
+  const person = async (
+    label,
+    grants,
+    { scoped = [], elsewhere = [] } = {},
+  ) => {
+    const id = randomUUID();
+    await admin(
+      `INSERT INTO cc.application_principals(id,issuer,subject,display_name) VALUES($1,$2,$3,$4)`,
+      [id, issuer, `ua-${id}`, `UA ${label}`],
+    );
+    made.principals.push(id);
+    for (const action of grants)
+      await admin(
+        `INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,'{"kind":"platform"}')`,
+        [id, action],
+      );
+    for (const [actions, unitId, path] of [
+      [scoped, insideUnit, inside],
+      [elsewhere, outsideUnit, outside],
+    ]) {
+      if (!actions.length) continue;
+      const [role, collection, assignment] = [1, 2, 3].map(() => randomUUID());
+      await admin('INSERT INTO cc.access_roles(role_id,name) VALUES($1,$2)', [
+        role,
+        `UA ${role}`,
+      ]);
+      made.roles.push(role);
+      for (const action of actions)
+        await admin(
+          'INSERT INTO cc.access_role_actions(role_id,action) VALUES($1,$2)',
+          [role, action],
+        );
+      await admin(
+        'INSERT INTO cc.org_unit_collections(collection_id,customer_id,name) VALUES($1,$2,$3)',
+        [collection, customer, `UA ${collection}`],
+      );
+      made.collections.push(collection);
+      await admin(
+        `INSERT INTO cc.org_unit_collection_entries(collection_id,org_unit_id,include_descendants,last_known_path)
+         VALUES($1,$2,false,$3)`,
+        [collection, unitId, path],
+      );
+      await admin(
+        'INSERT INTO cc.access_assignments(assignment_id,principal_id,role_id,collection_id) VALUES($1,$2,$3,$4)',
+        [assignment, id, role, collection],
+      );
+      made.assignments.push(assignment);
+    }
+    if (scoped.length || elsewhere.length)
+      await admin('SELECT cc.recompute_access_scope(ARRAY[$1::uuid])', [id]);
+    return id;
+  };
+
+  const createJob = async (
+    session,
+    actor,
+    type,
+    action,
+    job = randomUUID(),
+  ) => {
+    made.jobs.push(job);
+    return call(
+      session,
+      'create_job',
+      actor,
+      1,
+      customer,
+      job,
+      type,
+      'job_execution',
+      1,
+      [inside],
+      randomUUID(),
+      null,
+      action,
+    );
+  };
+  /** Abandon an accepted job, as an export does after a definite start refusal. */
+  const abandon = async (session, actor, job) =>
+    assert.deepEqual(
+      await call(session, 'abandon_job', actor, 1, customer, job),
+      { outcome: 'abandoned' },
+    );
+  /** One running job of a type, and its execution ID. */
+  const execution = async (actor, type, action) => {
+    const { jobId } = await createJob(runtime, actor, type, action);
+    const begun = await call(
+      runtime,
+      'begin_job_execution',
+      customer,
+      jobId,
+      'start',
+      `ua-${randomUUID()}`,
+      ['updateEntityCache'],
+    );
+    assert.equal(begun.failure ?? null, null);
+    return begun.executionId;
+  };
+
+  const addUser = async (columns = {}) => {
+    const row = {
+      user_id: `ua-${randomUUID()}`,
+      org_unit_path: inside,
+      suspended: false,
+      suspension_reason: null,
+      given_name: 'Given',
+      custom_schemas: { UaSeed: { One: 'a' } },
+      custom_schemas_changed_at: null,
+      last_entity_sync: await at('-1 day'),
+      account_changed_at: null,
+      removed_at: null,
+      ...columns,
+    };
+    made.users.push(row.user_id);
+    await admin(
+      `INSERT INTO cc.users(customer_id,primary_email,archived,two_step_enrolled,${Object.keys(row).join(',')})
+       SELECT $1,$2||'@example.org',false,false,${Object.keys(row)
+         .map((name) => `r.${name}`)
+         .join(',')} FROM jsonb_populate_record(NULL::cc.users,$3::jsonb) r`,
+      [customer, row.user_id, JSON.stringify(row)],
+    );
+    return row.user_id;
+  };
+  const userRow = async (id) =>
+    (
+      await adminRow(
+        'SELECT to_jsonb(u) AS row FROM cc.users u WHERE u.customer_id=$1 AND u.user_id=$2',
+        [customer, id],
+      )
+    )?.row;
+  /** One observation of a user, as the worker sends it to the cache function. */
+  const observation = (userId, observedAt, change = {}) => ({
+    userId,
+    observedAt,
+    suspended: true,
+    suspensionReason: 'ADMIN',
+    orgUnitPath: outside,
+    ...change,
+  });
+  const applyAccount = (session, executionId, entities, target = customer) =>
+    call(
+      session,
+      'apply_user_account_job_values',
+      target,
+      executionId,
+      0,
+      JSON.stringify(entities),
+    );
+  /** One user of a sync page. It changes every column that the page holds. */
+  const pageUser = (userId) => ({
+    userId,
+    primaryEmail: `${userId}@example.org`,
+    orgUnitPath: `${root}/Page`,
+    givenName: 'Page',
+    familyName: 'Page',
+    fullName: 'Page Page',
+    suspended: true,
+    suspensionReason: 'PAGE',
+    archived: true,
+    lastLoginTime: '2026-01-01T00:00:00Z',
+    creationTime: '2026-01-02T00:00:00Z',
+    twoStepEnrolled: true,
+    isAdmin: true,
+    isDelegatedAdmin: true,
+    department: 'Page',
+    title: 'Page',
+    aliases: ['page@example.org'],
+    customSchemas: { UaPage: { One: 'p' } },
+  });
+  const upsert = (session, userIds, syncedAt) =>
+    call(
+      session,
+      'upsert_users',
+      customer,
+      JSON.stringify(userIds.map(pageUser)),
+      syncedAt,
+    );
+
+  const insideUnit = await unit(inside);
+  const outsideUnit = await unit(outside);
+  /** Every asset action that the jobs of this suite need, over all users. */
+  const everyone = await person('everyone', [
+    'users:read',
+    'users:write',
+    'users:bulk-actions',
+    'users:schema-manage',
+  ]);
+  /** A person whose two confirm rights cover the unit `inside` alone. */
+  const mover = await person('mover', [], {
+    scoped: ['users:write', 'users:bulk-actions'],
+  });
+
+  /** The input of one confirm: a selection move of `mover` that passes every check. */
+  const confirmInput = async (preview = {}, change = {}) => ({
+    actor: mover,
+    version: 1,
+    customer,
+    generation,
+    job: randomUUID(),
+    digest: true,
+    proposed: true,
+    phrase: null,
+    ...change,
+    preview: {
+      createdBy: change.actor ?? mover,
+      permissionVersion: 1,
+      scopeRevision: (
+        await adminRow(
+          'SELECT scope_revision AS n FROM cc.application_principals WHERE id=$1',
+          [change.actor ?? mover],
+        )
+      ).n,
+      source: 'selection',
+      action: 'move-org-unit',
+      destination: inside,
+      expiresAt: await at('10 minutes'),
+      ...preview,
+    },
+  });
+  const begin = (session, input) =>
+    call(
+      session,
+      'begin_user_account_confirm',
+      input.actor,
+      input.version,
+      input.customer,
+      input.generation,
+      input.job,
+      JSON.stringify(input.preview),
+      input.digest,
+      input.proposed,
+      input.phrase,
+    );
+  const finish = (session, input, bulk) =>
+    call(
+      session,
+      'finish_user_account_confirm',
+      input.actor,
+      input.version,
+      input.customer,
+      input.job,
+      bulk,
+    );
+  /** The three calls of one confirm, as the API runs them in one transaction. */
+  const confirm = async (session, input) => {
+    const answer = await begin(session, input);
+    if (answer.outcome !== 'ready') return answer;
+    await createJob(
+      session,
+      input.actor,
+      'userAccountAction',
+      input.preview.action,
+      input.job,
+    );
+    return finish(session, input, input.preview.source === 'selection');
+  };
+  const jobRow = (job) =>
+    adminRow(
+      `SELECT type,kind,entity_type,display_id,status,action,requested_by,target_org_unit_paths,generation
+        FROM cc.jobs WHERE job_id=$1`,
+      [job],
+    );
+  const confirmError = 'The account preview confirmation is invalid.';
+
+  try {
+    if (!connection.active) await setActive(true);
+
+    await check(
+      'UA types: the account type has one row, the reset type has none, and the closed lists hold both',
+      async () => {
+        const rows = await admin(
+          `SELECT to_jsonb(k)||jsonb_build_object('number_sequence',k.number_sequence::text) AS row
+            FROM cc.job_type_kinds k WHERE k.type IN ('userAccountAction','userPasswordReset')`,
+        );
+        assert.deepEqual(
+          rows.map(({ row }) => row),
+          [
+            {
+              type: 'userAccountAction',
+              kind: 'user-account-action',
+              entity_type: 'user',
+              audit_entity_type: 'user',
+              display_prefix: 'UAC',
+              number_sequence: 'cc.job_number_uac',
+              start_permissions: ['users:write'],
+              cancel_permission: 'jobs:manage',
+              requires_write_capable: false,
+              coverage_action: null,
+              coverage_any_actions: null,
+              coverage_all_actions: null,
+            },
+          ],
+        );
+        const { jobId } = await createJob(
+          runtime,
+          everyone,
+          'userAccountAction',
+          'suspend',
+        );
+        // The columns are write-once, so each case inserts a changed copy of the account job.
+        const insert = (change) =>
+          trial(() => {
+            const copy = randomUUID();
+            return admin(
+              `INSERT INTO cc.jobs SELECT r.* FROM cc.jobs j,
+                 jsonb_populate_record(NULL::cc.jobs,to_jsonb(j)||$2::jsonb) r WHERE j.job_id=$1`,
+              [
+                jobId,
+                JSON.stringify({
+                  job_id: copy,
+                  config_path: `${copy}/jobConfig.json`,
+                  display_id: 'UAC-000',
+                  ...change,
+                }),
+              ],
+            );
+          });
+        await insert({});
+        await insert({ type: 'userPasswordReset' });
+        await insert({ kind: 'user-password-reset' });
+        await insert({ failure: 'account-protected' });
+        for (const change of [
+          { type: 'userOther' },
+          { kind: 'user-other' },
+          { display_id: 'UAX-001' },
+          { failure: 'other' },
+        ])
+          await refuses(
+            insert(change),
+            '23514',
+            undefined,
+            JSON.stringify(change),
+          );
+      },
+    );
+
+    await check(
+      'UA types: an account job needs User Write, and a stray one stays accepted with nothing to stop',
+      async () => {
+        const reader = await person('reader', ['users:read']);
+        await refuses(
+          createJob(runtime, reader, 'userAccountAction', 'suspend'),
+          '22023',
+          'The principal cannot create a job.',
+        );
+        const { jobId, displayId } = await createJob(
+          runtime,
+          everyone,
+          'userAccountAction',
+          'suspend',
+        );
+        assert.match(displayId, /^UAC-\d{3,}$/);
+        await assert.rejects(
+          call(
+            runtime,
+            'request_job_execution_cancel',
+            everyone,
+            1,
+            customer,
+            displayId,
+            randomUUID(),
+          ),
+          { detail: 'nothing-to-stop' },
+        );
+        assert.equal((await jobRow(jobId)).status, 'accepted');
+      },
+    );
+
+    await check(
+      'UA grants: the runtime role alone executes the new functions, and no replaced function changed its rights',
+      async () => {
+        const cache =
+          'cc.apply_user_account_job_values(text,uuid,integer,jsonb)';
+        const beginConfirm =
+          'cc.begin_user_account_confirm(uuid,integer,text,integer,uuid,jsonb,boolean,boolean,text)';
+        const finishConfirm =
+          'cc.finish_user_account_confirm(uuid,integer,text,uuid,boolean)';
+        const administrator = 'cc.full_platform_administrator(uuid)';
+        for (const [signature, volatility, granted] of [
+          [cache, 'v', true],
+          [beginConfirm, 'v', true],
+          [finishConfirm, 'v', true],
+          [administrator, 's', true],
+          ['cc.upsert_users(text,jsonb,timestamptz)', 'v', true],
+          ['cc.screen_job_batch_scope(text,uuid,jsonb)', 's', true],
+          ['cc.job_failure_known(text)', 'i', false],
+        ])
+          assert.deepEqual(
+            await adminRow(
+              `SELECT p.prosecdef,p.provolatile,p.proconfig,ARRAY(
+                  SELECT a.grantee::regrole::text FROM aclexplode(
+                    COALESCE(p.proacl,acldefault('f',p.proowner))) a
+                    WHERE a.privilege_type='EXECUTE' AND a.grantee<>p.proowner
+                    ORDER BY 1) AS grantees
+                FROM pg_proc p WHERE p.oid=$1::regprocedure`,
+              [signature],
+            ),
+            {
+              prosecdef: true,
+              provolatile: volatility,
+              proconfig: ['search_path=pg_catalog, cc'],
+              grantees: granted ? ['"cc-app"'] : [],
+            },
+            signature,
+          );
+        const outsider = `cc-ua-${randomUUID().slice(0, 8)}`;
+        const superuser = await connect('postgres', 'cc-app');
+        let session;
+        try {
+          await superuser.query(
+            `CREATE ROLE "${outsider}" LOGIN PASSWORD '${password}'`,
+          );
+          await superuser.query(
+            `GRANT CONNECT ON DATABASE "cc-app" TO "${outsider}"`,
+          );
+          await superuser.query(`GRANT USAGE ON SCHEMA cc TO "${outsider}"`);
+          session = await connect(outsider, 'cc-app');
+          for (const signature of [
+            cache,
+            beginConfirm,
+            finishConfirm,
+            administrator,
+          ])
+            await refuses(
+              session.query(
+                `SELECT ${signature.replace(/\((.*)\)/, (_, types) => `(${types.replace(/\w+/g, 'NULL')})`)}`,
+              ),
+              '42501',
+            );
+        } finally {
+          if (session !== undefined) await close(session);
+          await superuser.query(`DROP OWNED BY "${outsider}"`);
+          await superuser.query(`DROP ROLE "${outsider}"`);
+          await close(superuser);
+        }
+        // The action list of S4-B4 asks the runtime role who is a full platform administrator.
+        const full = await person(
+          'administrator',
+          (await admin('SELECT action FROM cc.application_actions')).map(
+            ({ action }) => action,
+          ),
+        );
+        assert.equal(
+          await call(runtime, 'full_platform_administrator', full),
+          true,
+        );
+        assert.equal(
+          await call(runtime, 'full_platform_administrator', everyone),
+          false,
+        );
+      },
+    );
+
+    await check(
+      'UA OrgUnit refresh: a person with User Write alone starts and begins it',
+      async () => {
+        const { row } = await adminRow(
+          `SELECT to_jsonb(k)||jsonb_build_object('number_sequence',k.number_sequence::text) AS row
+            FROM cc.job_type_kinds k WHERE k.type='orgUnitSync'`,
+        );
+        const actions = ['platform-users:manage', 'devices:read'];
+        assert.deepEqual(row, {
+          type: 'orgUnitSync',
+          kind: 'inventory-refresh',
+          entity_type: 'device',
+          audit_entity_type: null,
+          display_prefix: 'REF',
+          number_sequence: 'cc.job_number_ref',
+          start_permissions: [...actions, 'users:write'],
+          cancel_permission: 'jobs:manage',
+          requires_write_capable: false,
+          coverage_action: null,
+          coverage_any_actions: [...actions, 'users:write'],
+          coverage_all_actions: null,
+        });
+        const writer = await person('writer', ['users:write']);
+        assert.ok(await execution(writer, 'orgUnitSync', null));
+        const reader = await person('reader', ['users:read']);
+        await refuses(createJob(runtime, reader, 'orgUnitSync', null), '22023');
+      },
+    );
+
+    await check(
+      'UA cache: one answer writes the three columns and the stamp, and no other column',
+      async () => {
+        const executionId = await execution(
+          everyone,
+          'userAccountAction',
+          'suspend',
+        );
+        const userId = await addUser({
+          custom_schemas_changed_at: await at('-1 hour'),
+        });
+        const before = await userRow(userId);
+        const observedAt = await at('0 seconds');
+        assert.deepEqual(
+          await applyAccount(runtime, executionId, [
+            observation(userId, observedAt),
+          ]),
+          { applied: 1, changed: [userId] },
+        );
+        const written = {
+          ...before,
+          suspended: true,
+          suspension_reason: 'ADMIN',
+          org_unit_path: outside,
+          account_changed_at: observedAt,
+          record_version: before.record_version + 1,
+        };
+        assert.deepEqual(await userRow(userId), written);
+        // The same state read later changes no value. It moves the stamp alone.
+        const later = await at('1 second', observedAt);
+        assert.deepEqual(
+          await applyAccount(runtime, executionId, [
+            observation(userId, later),
+          ]),
+          { applied: 1, changed: [] },
+        );
+        assert.deepEqual(await userRow(userId), {
+          ...written,
+          account_changed_at: later,
+          record_version: written.record_version + 1,
+        });
+        const { record } = await adminRow(
+          'SELECT cc.user_record(u) AS record FROM cc.users u WHERE u.customer_id=$1 AND u.user_id=$2',
+          [customer, userId],
+        );
+        assert.equal(record.suspended, true);
+        assert.doesNotMatch(
+          JSON.stringify(record),
+          /accountChanged|changed_at/,
+        );
+      },
+    );
+
+    await check(
+      'UA cache: one changed column alone is a change, and each call publishes the job once',
+      async () => {
+        const executionId = await execution(
+          everyone,
+          'userAccountAction',
+          'suspend',
+        );
+        const published = () =>
+          adminRow(
+            `SELECT j.revision::int AS revision,(SELECT count(*)::int
+                FROM cc.job_publications p WHERE p.job_id=j.job_id) AS publications
+              FROM cc.jobs j JOIN cc.job_executions e ON e.job_id=j.job_id
+              WHERE e.execution_id=$1`,
+            [executionId],
+          );
+        for (const [key, column, value] of [
+          ['suspended', 'suspended', true],
+          ['suspensionReason', 'suspension_reason', 'ADMIN'],
+          ['orgUnitPath', 'org_unit_path', outside],
+        ]) {
+          const userId = await addUser();
+          const before = await userRow(userId);
+          const job = await published();
+          const observedAt = await at('0 seconds');
+          assert.deepEqual(
+            await applyAccount(runtime, executionId, [
+              observation(userId, observedAt, {
+                suspended: before.suspended,
+                suspensionReason: before.suspension_reason,
+                orgUnitPath: before.org_unit_path,
+                [key]: value,
+              }),
+            ]),
+            { applied: 1, changed: [userId] },
+            column,
+          );
+          assert.deepEqual(
+            await userRow(userId),
+            {
+              ...before,
+              [column]: value,
+              account_changed_at: observedAt,
+              record_version: before.record_version + 1,
+            },
+            column,
+          );
+          assert.deepEqual(
+            await published(),
+            {
+              revision: job.revision + 1,
+              publications: job.publications + 1,
+            },
+            column,
+          );
+        }
+      },
+    );
+
+    await check(
+      'UA cache: an observation older than the last sync or the stamp writes nothing',
+      async () => {
+        const executionId = await execution(
+          everyone,
+          'userAccountAction',
+          'suspend',
+        );
+        const observedAt = await at('0 seconds');
+        const old = await at('-1 hour');
+        const next = await at('1 microsecond', observedAt);
+        for (const [label, lastSync, stamp, writes] of [
+          ['a newer sync', next, null, false],
+          ['a newer sync and an older stamp', next, old, false],
+          ['a newer stamp', old, next, false],
+          ['a sync at the same time', observedAt, null, true],
+          ['a stamp at the same time', old, observedAt, true],
+          ['an older sync and an older stamp', old, old, true],
+        ]) {
+          const userId = await addUser({
+            last_entity_sync: lastSync,
+            account_changed_at: stamp,
+          });
+          const before = await userRow(userId);
+          const answer = await applyAccount(runtime, executionId, [
+            observation(userId, observedAt),
+          ]);
+          assert.deepEqual(
+            answer,
+            { applied: 1, changed: writes ? [userId] : [] },
+            label,
+          );
+          const after = await userRow(userId);
+          if (writes) assert.equal(after.account_changed_at, observedAt, label);
+          else assert.deepEqual(after, before, label);
+        }
+      },
+    );
+
+    await check(
+      'UA cache: it inserts no user, clears no removal, and takes an empty batch and a full one',
+      async () => {
+        const executionId = await execution(
+          everyone,
+          'userAccountAction',
+          'suspend',
+        );
+        const observedAt = await at('0 seconds');
+        const removed = await addUser({ removed_at: await at('-1 hour') });
+        const { removed_at: removedAt } = await userRow(removed);
+        const batch = Array.from({ length: 999 }, (_, index) =>
+          observation(`ua-absent-${index}`, observedAt),
+        );
+        assert.deepEqual(
+          await applyAccount(runtime, executionId, [
+            observation(removed, observedAt),
+            ...batch,
+          ]),
+          { applied: 1000, changed: [removed] },
+        );
+        const row = await userRow(removed);
+        assert.equal(row.removed_at, removedAt);
+        assert.equal(row.org_unit_path, outside);
+        const { count } = await adminRow(
+          "SELECT count(*)::int AS count FROM cc.users WHERE user_id LIKE 'ua-absent-%'",
+        );
+        assert.equal(count, 0);
+        assert.deepEqual(await applyAccount(runtime, executionId, []), {
+          applied: 0,
+          changed: [],
+        });
+      },
+    );
+
+    await check(
+      'UA cache: another customer, another type, and an ended execution are refused before a write',
+      async () => {
+        const executionId = await execution(
+          everyone,
+          'userAccountAction',
+          'suspend',
+        );
+        const valueExecution = await execution(
+          everyone,
+          'userAttributeUpdate',
+          null,
+        );
+        const userId = await addUser();
+        const before = await userRow(userId);
+        const batch = [observation(userId, await at('0 seconds'))];
+        const missing = 'The execution does not exist.';
+        await refuses(
+          applyAccount(runtime, executionId, batch, 'C0other'),
+          '22023',
+          missing,
+        );
+        await refuses(
+          applyAccount(runtime, valueExecution, batch),
+          '22023',
+          missing,
+        );
+        await refuses(
+          applyAccount(runtime, randomUUID(), batch),
+          '22023',
+          missing,
+        );
+        for (const status of [
+          'completed',
+          'completed-with-errors',
+          'failed',
+          'needs-review',
+          'cancelled',
+        ])
+          await trial(async () => {
+            await admin(
+              "UPDATE cc.job_executions SET status='running',started_at=clock_timestamp() WHERE execution_id=$1",
+              [executionId],
+            );
+            await admin(
+              `UPDATE cc.job_executions SET status=$2,success_count=1,
+                  failure_count=CASE WHEN $2='completed' THEN 0 ELSE 1 END,
+                  finished_at=clock_timestamp(),cancel_requested_at=clock_timestamp(),
+                  cancel_requested_by=$3 WHERE execution_id=$1`,
+              [executionId, status, everyone],
+            );
+            await refuses(
+              applyAccount(migrator, executionId, batch),
+              '22023',
+              'The job execution has ended.',
+              status,
+            );
+          });
+        assert.deepEqual(await userRow(userId), before);
+      },
+    );
+
+    await check(
+      'UA cache: another shape is refused before a lock',
+      async () => {
+        const executionId = await execution(
+          everyone,
+          'userAccountAction',
+          'suspend',
+        );
+        const valid = observation('ua-shape', await at('0 seconds'));
+        const without = (key) =>
+          Object.fromEntries(
+            Object.entries(valid).filter(([name]) => name !== key),
+          );
+        const lists = [
+          ...Object.keys(valid).map((key) => [without(key)]),
+          ...Object.entries({
+            extra: [true],
+            userId: [null, 7, '', 'a b', 'x'.repeat(129)],
+            observedAt: [null, 7, '', 'soon'],
+            suspended: [null, 'true', 1],
+            suspensionReason: [7, false, 'x'.repeat(4097)],
+            orgUnitPath: [null, 7, '', 'Out', `/${'x'.repeat(4096)}`],
+          }).flatMap(([key, values]) =>
+            values.map((value) => [{ ...valid, [key]: value }]),
+          ),
+          [valid, valid],
+          ['ua-shape'],
+          [null],
+          [[]],
+          Array.from({ length: 1001 }, (_, index) => ({
+            ...valid,
+            userId: `ua-${index}`,
+          })),
+          { ...valid },
+          null,
+        ];
+        const calls = [
+          ...lists.map((list) => [customer, executionId, 0, list]),
+          [null, executionId, 0, [valid]],
+          [customer, null, 0, [valid]],
+          [customer, executionId, null, [valid]],
+          [customer, executionId, -1, [valid]],
+        ];
+        // The job row is the first lock of the function. A call that reaches it waits and times out.
+        await sessions(['cc-migrator', 'cc-app'], async (holder, caller) => {
+          await holder.query(
+            'SELECT 1 FROM cc.jobs WHERE job_id=(SELECT job_id FROM cc.job_executions WHERE execution_id=$1) FOR UPDATE',
+            [executionId],
+          );
+          await caller.query("SET LOCAL statement_timeout='1s'");
+          for (const [target, id, batch, list] of calls) {
+            await caller.query('SAVEPOINT shape');
+            await refuses(
+              call(
+                caller,
+                'apply_user_account_job_values',
+                target,
+                id,
+                batch,
+                JSON.stringify(list),
+              ),
+              '22023',
+              'The account job values are invalid.',
+              JSON.stringify([target, id, batch, list])?.slice(0, 300),
+            );
+            await caller.query('ROLLBACK TO SAVEPOINT shape');
+          }
+          await refuses(applyAccount(caller, executionId, [valid]), '57014');
+        });
+      },
+    );
+
+    await check(
+      'UA stamp: an older sync page keeps the status, the reason, and the OU, and it writes every other column',
+      async () => {
+        const stamp = await at('-1 hour');
+        for (const [label, syncedAt, replaces] of [
+          ['before the write', await at('-1 microsecond', stamp), false],
+          ['at the time of the write', stamp, true],
+          ['after the write', await at('1 microsecond', stamp), true],
+        ]) {
+          // The control user never had an account write, so the page replaces all its columns.
+          const [stamped, control] = [
+            await addUser({ account_changed_at: stamp }),
+            await addUser(),
+          ];
+          const stored = await userRow(stamped);
+          assert.equal(await upsert(runtime, [stamped, control], syncedAt), 2);
+          const page = await userRow(control);
+          assert.equal(page.suspended, true);
+          assert.equal(page.given_name, 'Page');
+          assert.deepEqual(
+            await userRow(stamped),
+            {
+              ...page,
+              user_id: stored.user_id,
+              primary_email: stored.primary_email,
+              account_changed_at: stamp,
+              ...(replaces
+                ? {}
+                : {
+                    suspended: stored.suspended,
+                    suspension_reason: stored.suspension_reason,
+                    org_unit_path: stored.org_unit_path,
+                  }),
+            },
+            label,
+          );
+        }
+      },
+    );
+
+    await check(
+      'UA stamp: an account write and a value write each keep the columns and the stamp of the other',
+      async () => {
+        const account = await execution(
+          everyone,
+          'userAccountAction',
+          'suspend',
+        );
+        const values = await execution(everyone, 'userAttributeUpdate', null);
+        const userId = await addUser();
+        const before = await userRow(userId);
+        const [first, second, third] = [
+          await at('-3 hours'),
+          await at('-2 hours'),
+          await at('-1 hour'),
+        ];
+        await applyAccount(runtime, account, [observation(userId, first)]);
+        assert.deepEqual(
+          await call(
+            runtime,
+            'apply_user_attribute_job_values',
+            customer,
+            values,
+            0,
+            JSON.stringify([
+              {
+                userId,
+                observed: { UaSeed: { One: 'b' } },
+                observedAt: third,
+                covered: ['UaSeed'],
+              },
+            ]),
+          ),
+          { applied: 1, changed: [userId] },
+        );
+        const written = await userRow(userId);
+        assert.deepEqual(written, {
+          ...before,
+          suspended: true,
+          suspension_reason: 'ADMIN',
+          org_unit_path: outside,
+          account_changed_at: first,
+          custom_schemas: { UaSeed: { One: 'b' } },
+          custom_schemas_changed_at: third,
+          record_version: before.record_version + 2,
+        });
+        // A page between the two writes replaces the account columns alone.
+        await upsert(runtime, [userId], second);
+        const row = await userRow(userId);
+        assert.equal(row.org_unit_path, `${root}/Page`);
+        assert.equal(row.suspension_reason, 'PAGE');
+        assert.deepEqual(row.custom_schemas, written.custom_schemas);
+        assert.equal(row.account_changed_at, first);
+        assert.equal(row.custom_schemas_changed_at, third);
+      },
+    );
+
+    await check(
+      'UA confirm: each check of the outcome table answers before every later check',
+      async () => {
+        const past = await at('-1 second');
+        const answers = (outcome) => () => ({ outcome });
+        // One cause for each check. Check 11 needs a second session and has its own check below.
+        const causes = [
+          [2, answers('not-found'), { preview: { createdBy: randomUUID() } }],
+          [
+            3,
+            answers('forbidden'),
+            {
+              run: () =>
+                admin(
+                  "DELETE FROM cc.access_scope_paths WHERE principal_id=$1 AND action='users:bulk-actions'",
+                  [mover],
+                ),
+            },
+          ],
+          [4, answers('scope-changed'), { preview: { scopeRevision: 0 } }],
+          [5, answers('forbidden'), { preview: { permissionVersion: 2 } }],
+          [
+            6,
+            (job) => ({
+              outcome: 'existing',
+              jobId: job.jobId,
+              displayId: job.displayId,
+            }),
+            {
+              run: (input) =>
+                createJob(
+                  migrator,
+                  mover,
+                  'userAccountAction',
+                  'move-org-unit',
+                  input.job,
+                ),
+            },
+          ],
+          [
+            7,
+            () => ({ outcome: 'preview-expired', expiresAt: past }),
+            { preview: { expiresAt: past } },
+          ],
+          [8, answers('preview-changed'), { input: { digest: false } }],
+          [9, answers('phrase-mismatch'), { input: { phrase: 'SUSPEND' } }],
+          [10, answers('nothing-to-update'), { input: { proposed: false } }],
+          [
+            12,
+            answers('connection-changed'),
+            { input: { generation: generation + 1 } },
+          ],
+          [
+            13,
+            answers('destination-outside-scope'),
+            { preview: { destination: outside } },
+          ],
+          [
+            14,
+            answers('destination-not-found'),
+            {
+              run: () =>
+                admin(
+                  'UPDATE cc.org_units SET removed_at=clock_timestamp() WHERE customer_id=$1 AND org_unit_path=ANY($2)',
+                  [customer, [inside, outside]],
+                ),
+            },
+          ],
+        ];
+        const answerOf = (picked) =>
+          trial(async () => {
+            const input = await confirmInput(
+              Object.assign({}, ...picked.map(([, , cause]) => cause.preview)),
+              Object.assign({}, ...picked.map(([, , cause]) => cause.input)),
+            );
+            // The later cause runs first, because check 6 creates its job before check 3 takes the
+            // right of its creator.
+            let job;
+            for (const [number, , cause] of [...picked].reverse()) {
+              const made = await cause.run?.(input);
+              if (number === 6) job = made;
+            }
+            return { answer: await begin(migrator, input), job };
+          });
+        const ready = (await answerOf([])).answer;
+        assert.match(
+          ready.checkedAt,
+          /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/,
+        );
+        assert.deepEqual(ready, {
+          outcome: 'ready',
+          generation,
+          checkedAt: ready.checkedAt,
+        });
+        for (const [index, first] of causes.entries())
+          for (const later of [null, ...causes.slice(index + 1)]) {
+            const picked = later === null ? [first] : [first, later];
+            const { answer, job } = await answerOf(picked);
+            assert.deepEqual(
+              answer,
+              first[1](job),
+              `check ${picked.map(([number]) => number).join(' and check ')}`,
+            );
+          }
+      },
+    );
+
+    await check(
+      'UA confirm: every right of check 3, every cause of check 12, and a job of another type or an abandoned one',
+      async () => {
+        const lose = (action) =>
+          `DELETE FROM cc.access_scope_paths WHERE principal_id='${mover}' AND action='${action}'`;
+        const set = (columns) =>
+          `UPDATE cc.application_principals SET ${columns} WHERE id='${mover}'`;
+        const selection = await confirmInput();
+        const one = await confirmInput({ source: 'one-user' });
+        for (const [label, sql, input, outcome] of [
+          ['disabled', set('enabled=false'), one, 'forbidden'],
+          ['a new version', set('permission_version=2'), one, 'forbidden'],
+          [
+            'one user without User Write',
+            lose('users:write'),
+            one,
+            'forbidden',
+          ],
+          [
+            'a selection without User Write',
+            lose('users:write'),
+            selection,
+            'forbidden',
+          ],
+          [
+            'a selection without User Bulk Actions',
+            lose('users:bulk-actions'),
+            selection,
+            'forbidden',
+          ],
+          [
+            'one user without User Bulk Actions',
+            lose('users:bulk-actions'),
+            one,
+            'ready',
+          ],
+          [
+            'an inactive connection',
+            'UPDATE cc.google_connection SET active=false',
+            one,
+            'connection-changed',
+          ],
+          [
+            'another customer',
+            'SELECT 1',
+            { ...one, customer: 'C0other' },
+            'connection-changed',
+          ],
+        ])
+          await trial(async () => {
+            await admin(sql);
+            assert.equal(
+              (await begin(migrator, input)).outcome,
+              outcome,
+              label,
+            );
+          });
+        await trial(async () => {
+          await createJob(
+            migrator,
+            everyone,
+            'userAttributeUpdate',
+            null,
+            one.job,
+          );
+          assert.equal((await begin(migrator, one)).outcome, 'ready');
+        });
+        // An abandoned job is gone for every read, so check 6 never names it.
+        await trial(async () => {
+          await createJob(
+            migrator,
+            mover,
+            'userAccountAction',
+            'move-org-unit',
+            one.job,
+          );
+          await abandon(migrator, mover, one.job);
+          assert.equal((await begin(migrator, one)).outcome, 'ready');
+        });
+      },
+    );
+
+    await check(
+      'UA confirm: a scoped person never learns whether a path outside the scope exists',
+      async () => {
+        const gone = `${root}/Gone`;
+        await unit(gone);
+        await admin(
+          'UPDATE cc.org_units SET removed_at=clock_timestamp() WHERE customer_id=$1 AND org_unit_path=$2',
+          [customer, gone],
+        );
+        const unknown = `${root}/Unknown`;
+        const refused = 'destination-outside-scope';
+        const missing = 'destination-not-found';
+        // Three persons hold User Write in `inside` alone. No other right opens the destination,
+        // in that OU or everywhere, and neither does the User Write of another person there.
+        const writers = {
+          mover,
+          'other rights in the OU': await person('other rights outside', [], {
+            scoped: ['users:write', 'users:bulk-actions'],
+            elsewhere: ['users:read', 'users:bulk-actions', 'devices:write'],
+          }),
+          'other rights everywhere': await person(
+            'other rights everywhere',
+            ['users:read', 'users:bulk-actions', 'devices:write'],
+            { scoped: ['users:write'] },
+          ),
+        };
+        await person('writer outside', [], { elsewhere: ['users:write'] });
+        for (const source of ['selection', 'one-user'])
+          for (const [destination, forWriter, forEveryone] of [
+            [inside, 'ready', 'ready'],
+            [outside, refused, 'ready'],
+            [gone, refused, missing],
+            [unknown, refused, missing],
+            [inside.toLowerCase(), refused, missing],
+          ])
+            for (const [label, actor, outcome] of [
+              ...Object.entries(writers).map((entry) => [...entry, forWriter]),
+              ['everyone', everyone, forEveryone],
+            ])
+              await trial(async () => {
+                const input = await confirmInput(
+                  { source, destination },
+                  { actor },
+                );
+                assert.equal(
+                  (await begin(migrator, input)).outcome,
+                  outcome,
+                  `${source} ${destination}: ${label}`,
+                );
+              });
+      },
+    );
+
+    await check(
+      'UA confirm: a selection types SUSPEND or SIGN OUT exactly, and every other confirm holds no phrase',
+      async () => {
+        const phrases = [
+          null,
+          '',
+          'SUSPEND',
+          'suspend',
+          'SUSPEND ',
+          ' SUSPEND',
+          'SIGN OUT',
+          'sign out',
+          'SIGN OUT ',
+          'SIGNOUT',
+          'MOVE',
+        ];
+        for (const source of ['selection', 'one-user'])
+          for (const action of USER_ACCOUNT_PREVIEW_ACTIONS) {
+            const needed =
+              (source === 'selection' &&
+                USER_ACCOUNT_CONFIRM_PHRASES[action]) ||
+              null;
+            for (const phrase of phrases)
+              await trial(async () => {
+                // Check 10 answers next, so the case needs no connection and no destination.
+                const input = await confirmInput(
+                  {
+                    source,
+                    action,
+                    destination: action === 'move-org-unit' ? inside : null,
+                  },
+                  { phrase, proposed: false },
+                );
+                assert.deepEqual(
+                  await begin(migrator, input),
+                  {
+                    outcome:
+                      phrase === needed
+                        ? 'nothing-to-update'
+                        : 'phrase-mismatch',
+                  },
+                  `${source} ${action} ${JSON.stringify(phrase)}`,
+                );
+              });
+          }
+      },
+    );
+
+    await check(
+      'UA confirm: another shape is refused before the access lock',
+      async () => {
+        const base = await confirmInput();
+        const move = base.preview;
+        const suspend = { ...move, action: 'suspend', destination: null };
+        const previews = [
+          ...Object.keys(move).map((key) =>
+            Object.fromEntries(
+              Object.entries(move).filter(([name]) => name !== key),
+            ),
+          ),
+          ...Object.entries({
+            extra: [true],
+            createdBy: [null, 'a', 7],
+            permissionVersion: [null, 0, -1, 1.5, '1', 1e12],
+            scopeRevision: [null, -1, 1.5, '1', 1e12],
+            source: [null, 'edit-list', 'Selection'],
+            destination: [null, '', 'In', 7, `/${'x'.repeat(4096)}`],
+            expiresAt: [null, 7, '', 'soon'],
+          }).flatMap(([key, values]) =>
+            values.map((value) => ({ ...move, [key]: value })),
+          ),
+          // Another action holds no destination here, so the action list alone refuses it.
+          ...[null, 'reset-password', 'archive', 'Suspend'].map((action) => ({
+            ...suspend,
+            action,
+          })),
+          ...USER_ACCOUNT_PREVIEW_ACTIONS.filter(
+            (action) => action !== 'move-org-unit',
+          ).map((action) => ({ ...suspend, action, destination: inside })),
+          [],
+          'preview',
+          null,
+        ];
+        const inputs = [
+          ...previews.map((preview) => ({ ...base, preview })),
+          ...[
+            'actor',
+            'version',
+            'customer',
+            'generation',
+            'job',
+            'digest',
+            'proposed',
+          ].map((name) => ({ ...base, [name]: null })),
+          { ...base, version: 0 },
+          { ...base, generation: 0 },
+        ];
+        // The access lock is the first lock. A call that reaches it waits and times out.
+        await sessions(['cc-migrator', 'cc-app'], async (holder, caller) => {
+          await holder.query('SELECT pg_advisory_xact_lock(7240173008)');
+          await caller.query("SET LOCAL statement_timeout='1s'");
+          for (const input of inputs) {
+            await caller.query('SAVEPOINT shape');
+            await refuses(
+              begin(caller, input),
+              '22023',
+              confirmError,
+              JSON.stringify(input).slice(0, 500),
+            );
+            await caller.query('ROLLBACK TO SAVEPOINT shape');
+          }
+          await refuses(begin(caller, base), '57014');
+        });
+      },
+    );
+
+    await check(
+      'UA confirm: an expiry during the wait for the connection row answers before checks 12 to 14, and check 10 never waits',
+      async () => {
+        await sessions(['cc-migrator', 'cc-app'], async (holder, caller) => {
+          await holder.query(
+            'SELECT 1 FROM cc.google_connection WHERE singleton FOR UPDATE',
+          );
+          const change = { generation: generation + 1 };
+          const destination = `${root}/Unknown`;
+          assert.deepEqual(
+            await begin(
+              caller,
+              await confirmInput(
+                { destination },
+                { ...change, proposed: false },
+              ),
+            ),
+            { outcome: 'nothing-to-update' },
+          );
+          const expiresAt = await at('2 seconds');
+          const input = await confirmInput({ destination, expiresAt }, change);
+          const { settled } = await blocked(
+            caller,
+            (session) => begin(session, input),
+            holder,
+          );
+          await holder.query(
+            "SELECT pg_sleep_until($1::timestamptz+interval '5 milliseconds')",
+            [expiresAt],
+          );
+          await holder.query('ROLLBACK');
+          assert.deepEqual(await settled, {
+            result: { outcome: 'preview-expired', expiresAt },
+          });
+        });
+      },
+    );
+
+    await check(
+      'UA confirm: one transaction creates one job, and a right that is lost before the finish leaves none',
+      async () => {
+        for (const [preview, actor, target] of [
+          [{}, mover, 'move-org-unit'],
+          [
+            { source: 'one-user', action: 'suspend', destination: null },
+            await person('one user', ['users:write']),
+            'suspend',
+          ],
+        ]) {
+          const input = await confirmInput(preview, { actor });
+          await sessions(['cc-app'], async (session) => {
+            assert.deepEqual(
+              await settle(session, () => confirm(session, input)),
+              {
+                result: { outcome: 'finished', jobId: input.job },
+              },
+            );
+          });
+          const { display_id: displayId, ...row } = await jobRow(input.job);
+          assert.match(displayId, /^UAC-\d{3,}$/);
+          assert.deepEqual(row, {
+            type: 'userAccountAction',
+            kind: 'user-account-action',
+            entity_type: 'user',
+            status: 'accepted',
+            action: target,
+            requested_by: actor,
+            target_org_unit_paths: [inside],
+            generation,
+          });
+        }
+        const lose = (action) =>
+          `DELETE FROM cc.access_scope_paths WHERE principal_id='${mover}' AND action='${action}'`;
+        const set = (columns) =>
+          `UPDATE cc.application_principals SET ${columns} WHERE id='${mover}'`;
+        const authority = 'User write authority is required.';
+        for (const sql of [
+          set('enabled=false'),
+          set('permission_version=2'),
+          lose('users:write'),
+          lose('users:bulk-actions'),
+        ]) {
+          const input = await confirmInput();
+          await sessions(['cc-migrator'], async (session) => {
+            assert.equal((await begin(session, input)).outcome, 'ready');
+            await createJob(
+              session,
+              mover,
+              'userAccountAction',
+              'move-org-unit',
+              input.job,
+            );
+            await session.query(sql);
+            assert.deepEqual(
+              await settle(session, () => finish(session, input, true)),
+              { code: '42501', message: authority },
+              sql,
+            );
+          });
+          assert.equal(await jobRow(input.job), undefined, sql);
+        }
+        // One user needs no User Bulk Actions. The finish needs an account job of this customer.
+        const input = await confirmInput();
+        await createJob(
+          runtime,
+          mover,
+          'userAccountAction',
+          'suspend',
+          input.job,
+        );
+        await trial(async () => {
+          await admin(lose('users:bulk-actions'));
+          assert.equal(
+            (await finish(migrator, input, false)).outcome,
+            'finished',
+          );
+        });
+        const value = await createJob(
+          runtime,
+          everyone,
+          'userAttributeUpdate',
+          null,
+        );
+        const abandoned = await createJob(
+          runtime,
+          mover,
+          'userAccountAction',
+          'suspend',
+        );
+        await abandon(runtime, mover, abandoned.jobId);
+        for (const change of [
+          { job: randomUUID() },
+          { job: value.jobId },
+          { job: abandoned.jobId },
+          { customer: 'C0other' },
+        ])
+          await refuses(
+            finish(runtime, { ...input, ...change }, true),
+            '22023',
+            'The account job does not exist.',
+          );
+        for (const change of [
+          { actor: null },
+          { version: null },
+          { version: 0 },
+          { customer: null },
+          { job: null },
+        ])
+          await refuses(
+            finish(runtime, { ...input, ...change }, true),
+            '22023',
+            confirmError,
+          );
+        await refuses(finish(runtime, input, null), '22023', confirmError);
+      },
+    );
+
+    await check(
+      'UA sessions: two confirms of one preview give one job',
+      async () => {
+        const input = await confirmInput();
+        await sessions(['cc-app', 'cc-app'], async (first, second) => {
+          assert.equal((await confirm(first, input)).outcome, 'finished');
+          const { settled } = await blocked(
+            second,
+            (session) => confirm(session, input),
+            first,
+          );
+          await first.query('COMMIT');
+          const { display_id: displayId } = await jobRow(input.job);
+          assert.deepEqual(await settled, {
+            result: { outcome: 'existing', jobId: input.job, displayId },
+          });
+        });
+      },
+    );
+
+    await check(
+      'UA sessions: a confirm and a publish that removes its destination run one after the other, in both orders',
+      async () => {
+        const restores = [
+          await keep('cc.org_units', 't.customer_id=$1', [customer]),
+          await keep('cc.org_unit_hierarchy', 't.customer_id=$1', [customer]),
+          await keep('cc.org_unit_collection_entries', 'true'),
+          await keep('cc.access_scope_paths', 'true'),
+          await keepColumn('cc.jobs', 'job_id', 'target_org_unit_paths'),
+          await keepColumn('cc.application_principals', 'id', 'scope_revision'),
+        ];
+        const tree = [
+          ['ua-tree-root', '/', null],
+          ['ua-tree-destination', `${root}-Destination`, 'ua-tree-root'],
+        ].map(([orgUnitId, orgUnitPath, parentOrgUnitId]) => ({
+          orgUnitId,
+          name: 'UA',
+          orgUnitPath,
+          parentOrgUnitId,
+        }));
+        const publish = (session, units) =>
+          call(
+            session,
+            'publish_org_units',
+            customer,
+            generation,
+            JSON.stringify(units),
+            everyone,
+          );
+        const input = () =>
+          confirmInput(
+            { destination: tree[1].orgUnitPath },
+            { actor: everyone },
+          );
+        try {
+          await publish(migrator, tree);
+          const first = await input();
+          await sessions(['cc-app', 'cc-migrator'], async (person, sync) => {
+            assert.equal((await confirm(person, first)).outcome, 'finished');
+            const { settled } = await blocked(
+              sync,
+              (session) => publish(session, tree.slice(0, 1)),
+              person,
+            );
+            await person.query('COMMIT');
+            assert.equal((await settled).code, undefined);
+          });
+          assert.equal((await jobRow(first.job)).status, 'accepted');
+
+          await publish(migrator, tree);
+          const second = await input();
+          await sessions(['cc-migrator', 'cc-app'], async (sync, person) => {
+            await publish(sync, tree.slice(0, 1));
+            const { settled } = await blocked(
+              person,
+              (session) => confirm(session, second),
+              sync,
+            );
+            await sync.query('COMMIT');
+            assert.deepEqual(await settled, {
+              result: { outcome: 'destination-not-found' },
+            });
+          });
+          assert.equal(await jobRow(second.job), undefined);
+        } finally {
+          await restoreAll(restores);
+        }
+      },
+    );
+
+    /**
+     * Two users whose heap order is the reverse of their ID order. Without index scans, a lock that
+     * names no order takes the higher ID first.
+     */
+    const reversedPair = async () => {
+      for (let round = 0; round < 10; round += 1) {
+        const id = `ua-${randomUUID()}`;
+        const [low, high] = [`${id}-a`, `${id}-b`];
+        await addUser({ user_id: high });
+        await addUser({ user_id: low });
+        const heap = await admin(
+          'SELECT user_id FROM cc.users WHERE user_id=ANY($1) ORDER BY ctid',
+          [[low, high]],
+        );
+        if (heap[0].user_id === high) return { low, high };
+      }
+      throw new Error('The heap order of the two users did not reverse.');
+    };
+    const readHeap = (session) =>
+      session.query(
+        'SET LOCAL enable_indexscan=off; SET LOCAL enable_indexonlyscan=off; SET LOCAL enable_bitmapscan=off',
+      );
+    const lockJob =
+      'SELECT 1 FROM cc.jobs WHERE job_id=(SELECT job_id FROM cc.job_executions WHERE execution_id=$1) FOR UPDATE';
+    const lockExecution =
+      'SELECT 1 FROM cc.job_executions WHERE execution_id=$1 FOR UPDATE';
+    const lockCategories =
+      "SELECT pg_advisory_xact_lock(hashtext('cc:user_attribute_categories'),hashtext($1))";
+    const lockUser = 'SELECT 1 FROM cc.users WHERE user_id=$1 FOR UPDATE';
+    const isFree = async (session, lock, value) => {
+      await session.query('SAVEPOINT probe');
+      const free = await session.query(`${lock} NOWAIT`, [value]).then(
+        () => true,
+        (error) => error.code,
+      );
+      await session.query('ROLLBACK TO SAVEPOINT probe');
+      return free;
+    };
+
+    await check(
+      'UA sessions: the account cache takes the job row, the execution row, the category set lock, and the users in ID order',
+      async () => {
+        const executionId = await execution(
+          everyone,
+          'userAccountAction',
+          'suspend',
+        );
+        const { low, high } = await reversedPair();
+        const observedAt = await at('0 seconds');
+        const batch = [high, low].map((id) => observation(id, observedAt));
+        // The call waits for the held lock. It holds each earlier lock then, and no later one.
+        const taken = '55P03';
+        for (const [holds, value, ...probes] of [
+          [lockJob, executionId, [lockExecution, executionId, true]],
+          [
+            lockExecution,
+            executionId,
+            [lockJob, executionId, taken],
+            [lockUser, low, true],
+          ],
+          [
+            lockCategories,
+            customer,
+            [lockExecution, executionId, taken],
+            [lockUser, low, true],
+          ],
+          [lockUser, high, [lockUser, low, taken]],
+        ])
+          await sessions(
+            ['cc-migrator', 'cc-app', 'cc-migrator'],
+            async (holder, caller, probe) => {
+              await holder.query(holds, [value]);
+              await readHeap(caller);
+              const { settled } = await blocked(
+                caller,
+                (session) => applyAccount(session, executionId, batch),
+                holder,
+              );
+              for (const [lock, id, free] of probes)
+                assert.equal(
+                  await isFree(probe, lock, id),
+                  free,
+                  `${holds}: ${lock}`,
+                );
+              await holder.query('ROLLBACK');
+              assert.equal((await settled).code, undefined);
+            },
+          );
+      },
+    );
+
+    await check(
+      'UA sessions: the account cache never deadlocks with a sync page, a value write, or a category delete',
+      async () => {
+        const category = `Ua${randomUUID().slice(0, 8)}`;
+        const [account, values, removal] = [
+          await execution(everyone, 'userAccountAction', 'suspend'),
+          await execution(everyone, 'userAttributeUpdate', null),
+          await execution(everyone, 'userSchemaChange', 'delete-category'),
+        ];
+        const observedAt = await at('-1 minute');
+        const older = await at('-2 minutes');
+        // Each other writer names the two users in the reverse order of the account batch.
+        const writers = {
+          'a sync page': {
+            run: (session, { low, high }) =>
+              upsert(session, [low, high], older),
+            columns: {
+              given_name: 'Page',
+              custom_schemas: { UaPage: { One: 'p' } },
+            },
+          },
+          'a value write': {
+            run: (session, { low, high }) =>
+              call(
+                session,
+                'apply_user_attribute_job_values',
+                customer,
+                values,
+                0,
+                JSON.stringify(
+                  [low, high].map((userId) => ({
+                    userId,
+                    observed: { [category]: { One: 'b' } },
+                    observedAt,
+                    covered: [category],
+                  })),
+                ),
+              ),
+            columns: { custom_schemas: { [category]: { One: 'b' } } },
+          },
+          'a category delete': {
+            run: (session) =>
+              call(
+                session,
+                'apply_user_category_job',
+                customer,
+                removal,
+                0,
+                JSON.stringify({
+                  key: `schema:${category}`,
+                  outcome: 'succeeded',
+                  schemaName: category,
+                  schema: null,
+                  categories: null,
+                  observedAt,
+                  removedFields: [],
+                  widenedFields: [],
+                }),
+              ),
+            columns: { custom_schemas: {} },
+          },
+        };
+        const restore = await keep(
+          'cc.user_attribute_category_state',
+          't.customer_id=$1',
+          [customer],
+        );
+        try {
+          for (const [label, writer] of Object.entries(writers))
+            for (const accountFirst of [true, false])
+              for (const heldRow of ['low', 'high']) {
+                const pair = await reversedPair();
+                await admin(
+                  'UPDATE cc.users SET custom_schemas=$2 WHERE user_id=ANY($1)',
+                  [Object.values(pair), { [category]: { One: 'a' } }],
+                );
+                const calls = [
+                  (session) =>
+                    applyAccount(
+                      session,
+                      account,
+                      [pair.high, pair.low].map((id) =>
+                        observation(id, observedAt),
+                      ),
+                    ),
+                  (session) => writer.run(session, pair),
+                ];
+                if (!accountFirst) calls.reverse();
+                const name = `${label}, ${accountFirst ? 'second' : 'first'}, held at ${heldRow}`;
+                // Both calls wait in line before the held row opens. A pair without one order for
+                // the two users then ends with 40P01.
+                await sessions(
+                  ['cc-migrator', 'cc-app', 'cc-app'],
+                  async (holder, ...pairSessions) => {
+                    await holder.query(lockUser, [pair[heldRow]]);
+                    const settled = [];
+                    for (const [index, session] of pairSessions.entries()) {
+                      await readHeap(session);
+                      settled.push(
+                        (await blocked(session, calls[index])).settled,
+                      );
+                    }
+                    await holder.query('ROLLBACK');
+                    for (const answer of await Promise.all(settled))
+                      assert.equal(
+                        answer.code,
+                        undefined,
+                        `${name}: ${answer.message}`,
+                      );
+                  },
+                );
+                for (const userId of Object.values(pair)) {
+                  const row = await userRow(userId);
+                  const expected = {
+                    suspended: true,
+                    suspension_reason: 'ADMIN',
+                    org_unit_path: outside,
+                    account_changed_at: observedAt,
+                    ...writer.columns,
+                  };
+                  for (const [column, value] of Object.entries(expected))
+                    assert.deepEqual(row[column], value, `${name}: ${column}`);
+                }
+              }
+        } finally {
+          await restoreAll([restore]);
+        }
+      },
+    );
+  } finally {
+    await restoreAll([
+      () =>
+        admin('DELETE FROM cc.job_publications WHERE job_id=ANY($1::uuid[])', [
+          made.jobs,
+        ]),
+      () => clearJobs(admin, 'j.job_id=ANY($1::uuid[])', [made.jobs]),
+      () =>
+        admin('DELETE FROM cc.users WHERE customer_id=$1 AND user_id=ANY($2)', [
+          customer,
+          made.users,
+        ]),
+      () => clearAccessRows(admin, made),
+      () =>
+        admin(
+          'DELETE FROM cc.org_units WHERE customer_id=$1 AND org_unit_id=ANY($2)',
+          [customer, made.units],
+        ),
+      () =>
+        admin(
+          'DELETE FROM cc.application_grants WHERE principal_id=ANY($1::uuid[])',
+          [made.principals],
+        ),
+      () =>
+        admin(
+          'DELETE FROM cc.application_principals WHERE id=ANY($1::uuid[])',
+          [made.principals],
+        ),
+      () => setActive(connection.active),
+    ]);
+  }
+  if (failures.length)
+    throw new Error(`User account job checks failed: ${failures.join(' | ')}`);
+  return results;
+}

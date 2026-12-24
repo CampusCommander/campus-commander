@@ -83,11 +83,19 @@ export async function qualifyPlatformAccess({
     'SELECT * FROM cc.application_access_changes',
     'DELETE FROM cc.application_access_changes',
     'SELECT cc.platform_principal(NULL)',
-    'SELECT cc.full_platform_administrator(NULL)',
     `SELECT cc.application_scope_verified('{"kind":"platform"}')`,
     `SELECT cc.access_grants_allowed(NULL,'[]')`,
   ])
     await assert.rejects(runtime.query(sql), /permission denied/);
+  // S4-B2 grants the runtime role `cc.full_platform_administrator(uuid)` for the action list.
+  assert.equal(
+    (
+      await runtime.query(
+        'SELECT cc.full_platform_administrator(NULL) AS allowed',
+      )
+    ).rows[0].allowed,
+    false,
+  );
   await assert.rejects(call({ version: null }), /Current platform authority/);
   await assert.rejects(call({ version: 1 }), /Current platform authority/);
   await assert.rejects(call({ targetVersion: 2 }), /principal changed/);
