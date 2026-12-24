@@ -9,6 +9,7 @@ import {
 import { z } from 'zod';
 import {
   deviceImportModeSchema,
+  jobAccountRowsPageSchema,
   jobAttributeRowsPageSchema,
   jobCancelRefusalSchema,
   jobCategoryDetailSchema,
@@ -23,6 +24,8 @@ import {
   userAttributeFailureText,
   type EntityType,
   type DeprovisionReason,
+  type JobAccountRowView,
+  type JobAccountRowsPage,
   type JobAction,
   type JobAttributeRow,
   type JobAttributeRowView,
@@ -81,6 +84,7 @@ import {
 } from './job-execution-reads';
 import {
   hasUserAttributeBatch,
+  readUserAccountRows,
   readUserAttributeBatchRows,
   readUserAttributeJobConfig,
   readUserAttributeJobOutcomes,
@@ -231,13 +235,14 @@ function decodeExecutionNumberCursor(
   throw new BadRequestException({ reason: 'invalid-cursor' });
 }
 
-/** The index cursor of one target devices page: the index of the next item. */
-function decodeTargetCursor(cursor: string | undefined): number {
-  if (!cursor) return 0;
-  if (/^\d{1,9}$/.test(cursor)) {
-    const index = Number(cursor);
-    if (Number.isSafeInteger(index)) return index;
-  }
+/**
+ * The digit cursor of one targets page (the index of the next item) and of one account rows page
+ * (the operation number of the last row).
+ */
+export function decodeIndexCursor(cursor: unknown): number {
+  if (cursor === undefined) return 0;
+  if (typeof cursor === 'string' && /^\d{1,9}$/.test(cursor))
+    return Number(cursor);
   throw new BadRequestException({ reason: 'invalid-cursor' });
 }
 
@@ -1764,7 +1769,7 @@ export class Jobs {
   ): Promise<JobTargetsPage> {
     const actor = this.actor(session);
     const pageSize = Math.min(Math.max(limit ?? 50, 1), 100);
-    const start = decodeTargetCursor(cursor);
+    const start = decodeIndexCursor(cursor);
     const job = (
       await this.rows(
         `SELECT j.job_id, j.type
@@ -2407,6 +2412,65 @@ export class Jobs {
       totals: { all: 0, failed: 0 },
       nextCursor: null,
     });
+  }
+
+  /**
+   * The result rows of an account job (S4 design section 2): one row for each user, with the totals
+   * of the whole job on every page. `after` is the operation number of the last row that the caller
+   * holds. The header read comes first and applies the job visibility, so a caller outside it learns
+   * nothing and opens no file. A job of another type answers the empty page.
+   */
+  async accountRows(
+    session: SessionResponse,
+    customerId: string,
+    displayId: string,
+    view: JobAccountRowView = 'all',
+    after = 0,
+    limit = 100,
+  ): Promise<JobAccountRowsPage> {
+    const job = await this.header(session, customerId, displayId);
+    if (!job) throw new NotFoundException({ reason: 'job-not-found' });
+    try {
+      const rows =
+        job['type'] === 'userAccountAction'
+          ? await readUserAccountRows(
+              await this.store(this.location),
+              String(job['job_id']),
+              job['execution_id'] == null
+                ? null
+                : {
+                    id: String(job['execution_id']),
+                    terminal: TERMINAL_EXECUTION_STATUSES.has(
+                      String(job['execution_status']),
+                    ),
+                  },
+            )
+          : [];
+      const totals = {
+        all: rows.length,
+        succeeded: 0,
+        failed: 0,
+        unknown: 0,
+        skipped: 0,
+        cancelled: 0,
+        pending: 0,
+      };
+      for (const { outcome } of rows) totals[outcome] += 1;
+      const rest = rows.filter(
+        (row) =>
+          row.operation > after && (view === 'all' || row.outcome === 'failed'),
+      );
+      const page = rest.slice(0, limit);
+      // The parse stays in this block, because a value outside the contract is a file fault too.
+      return jobAccountRowsPageSchema.parse({
+        rows: page,
+        totals,
+        nextCursor:
+          rest.length > limit ? String(page[page.length - 1]!.operation) : null,
+      });
+    } catch (error) {
+      return translate(error);
+    }
   }
 
   /**

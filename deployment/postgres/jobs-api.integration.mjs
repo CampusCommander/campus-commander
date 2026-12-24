@@ -15,6 +15,7 @@ import {
   jobEventsChannel,
 } from '@campus/application-contracts';
 import { redisImage } from '../redis/runtime.mjs';
+import { clearAccessRows } from './access-cleanup.mjs';
 import { clearJobs } from './job-cleanup.mjs';
 
 // The B4 checks of design section 8.3: the jobs reads of section 2.5, the two eng-lead functions,
@@ -1887,6 +1888,191 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           );
         } finally {
           await routes.close();
+        }
+      },
+    );
+
+    await check(
+      'S4-B3: the rows of a move need Job Read over both OUs, and a hidden move answers the 404 of an unknown ID',
+      async () => {
+        await reset();
+        const tag = randomUUID().slice(0, 8);
+        const [present, destination] = ['Present', 'New'].map((name) => ({
+          id: `s4b3-${name}-${tag}`,
+          path: `/S4B3 ${tag} ${name}`,
+        }));
+        const made = { roles: [], collections: [], assignments: [] };
+        const jobId = randomUUID();
+        const users = ['s4b3-user-1', 's4b3-user-2'];
+        const files = {
+          [jobConfigPath(jobId)]: {
+            type: 'userAccountAction',
+            jobId,
+            batchSize: 500,
+            data: {
+              users: users.map((userId) => ({
+                [userId]: {
+                  primaryEmail: `${userId}@example.org`,
+                  action: 'move-org-unit',
+                  before: present.path,
+                  after: destination.path,
+                },
+              })),
+              recorded: Object.fromEntries(
+                users.map((userId) => [
+                  userId,
+                  { name: `Example ${userId}`, orgUnitPath: present.path },
+                ]),
+              ),
+            },
+          },
+        };
+        /** One person whose single assignment gives Job Read over the named units. */
+        const scopedReader = async (label, units) => {
+          const id = await principal(`s4b3-${label}-${tag}`);
+          const [role, collection, assignment] = [1, 2, 3].map(() =>
+            randomUUID(),
+          );
+          made.roles.push(role);
+          made.collections.push(collection);
+          made.assignments.push(assignment);
+          await admin(
+            'INSERT INTO cc.access_roles(role_id,name) VALUES($1,$2)',
+            [role, `S4B3 ${role}`],
+          );
+          await admin(
+            "INSERT INTO cc.access_role_actions(role_id,action) VALUES($1,'jobs:read')",
+            [role],
+          );
+          await admin(
+            'INSERT INTO cc.org_unit_collections(collection_id,customer_id,name) VALUES($1,$2,$3)',
+            [collection, customer, `S4B3 ${collection}`],
+          );
+          for (const unit of units)
+            await admin(
+              `INSERT INTO cc.org_unit_collection_entries(collection_id,org_unit_id,include_descendants,last_known_path)
+               VALUES($1,$2,false,$3)`,
+              [collection, unit.id, unit.path],
+            );
+          await admin(
+            'INSERT INTO cc.access_assignments(assignment_id,principal_id,role_id,collection_id) VALUES($1,$2,$3,$4)',
+            [assignment, id, role, collection],
+          );
+          await admin('SELECT cc.recompute_access_scope(ARRAY[$1::uuid])', [
+            id,
+          ]);
+          return session(id, []);
+        };
+        try {
+          for (const unit of [present, destination])
+            await admin(
+              `INSERT INTO cc.org_units(customer_id,org_unit_id,org_unit_path,name) VALUES($1,$2,$3,'S4B3')`,
+              [customer, unit.id, unit.path],
+            );
+          const mover = await principal(`s4b3-mover-${tag}`, [
+            ['users:read', platformScope()],
+            ['users:write', platformScope()],
+          ]);
+          const auditReader = await principal(`s4b3-audit-${tag}`, [
+            ['audit:read', { kind: 'platform' }],
+          ]);
+          // The confirmation records the present path of each user and the destination.
+          const [{ result: job }] = await statement(
+            'SELECT cc.create_job($1,1,$2,$3,$4,$5,$6,$7::text[],$8,NULL,$9) AS result',
+            [
+              mover,
+              customer,
+              jobId,
+              'userAccountAction',
+              'job_execution',
+              users.length,
+              [present.path, destination.path],
+              randomUUID(),
+              'move-org-unit',
+            ],
+          );
+          assert.match(job.displayId, /^UAC-\d{3,}$/);
+
+          let opened = 0;
+          const service = new JobsService(
+            {
+              connection: {
+                query: (text, values) => runtime.query(text, values),
+              },
+            },
+            {
+              store: async () => {
+                opened += 1;
+                return memoryJobStore(files);
+              },
+            },
+          );
+          /** The two calls of the route, in its order. */
+          const readAs = async (reader, displayId) =>
+            service.accountRows(
+              reader,
+              await service.readCustomer(reader),
+              displayId,
+            );
+          const readers = {
+            'the requester': session(mover, []),
+            'Job Read over both OUs': await scopedReader('both', [
+              present,
+              destination,
+            ]),
+            Audit: session(auditReader, []),
+          };
+          for (const [label, reader] of Object.entries(readers)) {
+            const page = await readAs(reader, job.displayId);
+            assert.deepEqual(
+              page.rows.map((row) => [
+                row.userId,
+                row.userName,
+                row.currentValue,
+                row.newValue,
+                row.outcome,
+              ]),
+              users.map((userId) => [
+                userId,
+                `Example ${userId}`,
+                present.path,
+                destination.path,
+                'pending',
+              ]),
+              label,
+            );
+            assert.equal(page.totals.all, 2, label);
+          }
+          assert.equal(opened, 3);
+
+          for (const [label, units] of [
+            ['the present OU alone', [present]],
+            ['the destination alone', [destination]],
+          ]) {
+            const reader = await scopedReader(label, units);
+            const refusalOf = (displayId) =>
+              readAs(reader, displayId).then(
+                () => assert.fail(`${label} reads ${displayId}`),
+                (error) => ({
+                  status: error.getStatus(),
+                  body: error.getResponse(),
+                }),
+              );
+            const unknown = await refusalOf('UAC-999999');
+            assert.deepEqual(unknown, {
+              status: 404,
+              body: { reason: 'job-not-found' },
+            });
+            assert.deepEqual(await refusalOf(job.displayId), unknown, label);
+          }
+          assert.equal(opened, 3, 'a hidden move opens no file');
+        } finally {
+          await clearJobs(migrator, 'job_id=$1', [jobId]);
+          await clearAccessRows(migrator, made);
+          await admin(
+            'DELETE FROM cc.org_units WHERE org_unit_id=ANY($1::text[])',
+            [[present.id, destination.id]],
+          );
         }
       },
     );

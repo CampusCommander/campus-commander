@@ -198,6 +198,13 @@ test('application routes require Phase 3 and exact methods and paths', async () 
       ['GET', `/api/users/attribute-previews/${id}`, 'api'],
       ['GET', `/api/users/attribute-previews/${id}/targets`, 'api'],
       ['POST', `/api/users/attribute-previews/${id}/confirm`, 'api'],
+      // Users S4-B3: the destination picker, one account preview, and the actions of one user.
+      ['GET', '/api/users/account-org-units', 'api'],
+      ['POST', '/api/users/account-previews', 'api'],
+      ['GET', `/api/users/account-previews/${id}`, 'api'],
+      ['GET', `/api/users/account-previews/${id}/targets?view=all`, 'api'],
+      ['POST', `/api/users/account-previews/${id}/confirm`, 'api'],
+      ['GET', '/api/users/synthetic-user-1/account-actions', 'api'],
       // A single device segment still reads as a device route, and only a POST to it streams.
       ['GET', '/api/devices/imports', 'api'],
       ['GET', '/devices', 'frontend'],
@@ -293,6 +300,12 @@ test('application routes require Phase 3 and exact methods and paths', async () 
       ['POST', '/api/jobs/UAT-001/operations/1/reconcile', 'api'],
       ['POST', '/api/jobs/UAT-001/cancel', 'api'],
       ['GET', '/jobs/UAT-001', 'frontend'],
+      // An account job of the S4 design carries a UAC ID and reads its own result rows.
+      ['GET', '/api/jobs/UAC-001', 'api'],
+      ['GET', '/api/jobs/UAC-001/account-rows?view=failed&limit=100', 'api'],
+      ['GET', '/api/jobs/UAC-001/executions', 'api'],
+      ['POST', '/api/jobs/UAC-001/cancel', 'api'],
+      ['GET', '/jobs/UAC-001', 'frontend'],
       // The three Drive routes of design section 1 and the Drive import submission. A file ID
       // holds 1 to 128 letters, digits, hyphens, or underscores.
       ['GET', '/api/google/drive', 'api'],
@@ -402,6 +415,27 @@ test('application routes require Phase 3 and exact methods and paths', async () 
       ['GET', `/api/users/attribute-previews/${id}/targets/extra`, 404],
       ['POST', '/api/users/attribute-previews/not-a-uuid/confirm', 404],
       ['POST', `/api/users/attribute-previews/${id}/confirm/extra`, 404],
+      // The account paths of S4-B3 follow the same rules. The preview words and the picker word
+      // are never a user ID.
+      ['GET', '/api/users/account-previews', 405],
+      ['GET', `/api/users/account-previews/${id}/confirm`, 405],
+      ['POST', `/api/users/account-previews/${id}`, 405],
+      ['POST', `/api/users/account-previews/${id}/targets`, 405],
+      ['POST', '/api/users/account-org-units', 405],
+      ['POST', '/api/users/synthetic-user-1/account-actions', 405],
+      ['GET', '/api/users/account-previews/not-a-uuid', 404],
+      ['GET', '/api/users/account-previews/not-a-uuid/targets', 404],
+      ['POST', '/api/users/account-previews/not-a-uuid/confirm', 404],
+      ['GET', `/api/users/account-previews/${id}/extra`, 404],
+      ['GET', `/api/users/account-previews/${id}/targets/extra`, 404],
+      ['POST', `/api/users/account-previews/${id}/confirm/extra`, 404],
+      ['POST', '/api/users/account-previews/extra', 404],
+      ['GET', '/api/users/account-org-units/extra', 404],
+      ['GET', '/api/users/synthetic-user-1/account-actions/extra', 404],
+      ['GET', `/api/users/${'x'.repeat(129)}/account-actions`, 404],
+      ['GET', '/api/users/account-previews/account-actions', 404],
+      ['GET', '/api/users/attribute-previews/account-actions', 404],
+      ['GET', '/api/users/account-org-units/account-actions', 404],
       ['POST', '/api/devices/selection/other', 404],
       ['POST', '/api/devices/by-ids/extra', 404],
       ['GET', '/api/devices/selection/ops', 405],
@@ -524,6 +558,12 @@ test('application routes require Phase 3 and exact methods and paths', async () 
       ['POST', '/api/jobs/UAT-01/cancel', 404],
       ['POST', '/api/jobs/UAT-01/operations/1/reconcile', 404],
       ['GET', '/jobs/UAT-01', 404],
+      // An account display ID keeps three digits, and its rows are one read.
+      ['GET', '/api/jobs/UAC-01', 404],
+      ['GET', '/api/jobs/UAC-01/account-rows', 404],
+      ['GET', '/jobs/UAC-01', 404],
+      ['POST', '/api/jobs/UAC-001/account-rows', 405],
+      ['GET', '/api/jobs/UAC-001/account-rows/extra', 404],
       // A bad Drive file ID answers 404, and each Drive path keeps one method.
       ['GET', `/api/google/drive/files/${'x'.repeat(129)}/tabs`, 404],
       ['GET', '/api/google/drive/files/not.a.file/tabs', 404],
@@ -653,8 +693,13 @@ test('application routes require Phase 3 and exact methods and paths', async () 
         `by-ids ${size} bytes`,
       );
     // The Users grid refreshes up to 500 held rows in one by-ids request, and a query body
-    // carries the same ID batches and set filters.
-    for (const path of ['/api/users/by-ids', '/api/users/query'])
+    // carries the same ID batches and set filters. Both account writes keep the same cap.
+    for (const path of [
+      '/api/users/by-ids',
+      '/api/users/query',
+      '/api/users/account-previews',
+      `/api/users/account-previews/${id}/confirm`,
+    ])
       for (const [size, status] of [
         [65536, 200],
         [98305, 413],

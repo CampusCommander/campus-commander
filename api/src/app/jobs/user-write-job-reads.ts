@@ -1,14 +1,19 @@
 import { z } from 'zod';
 import {
   JOB_BATCH_INPUT_MAX_BYTES,
+  jobAccountOutcomeSchema,
   jobBatchOutcomeSchema,
   jsonDictionarySchema,
+  userAccountFailureText,
+  userAccountJobItemSchema,
+  type JobAccountRow,
   type JobBatchOutcome,
 } from '@campus/application-contracts';
 import {
   batchPath,
   batchResultsPath,
   jobConfigPath,
+  resultsPath,
   type JobFileStore,
 } from '@campus/job-files';
 import {
@@ -84,7 +89,7 @@ export interface UserAttributeOutcome {
 }
 const outcomeSchema = z.object({
   outcome: jobBatchOutcomeSchema.optional(),
-  error: z.string().optional(),
+  error: z.string().min(1).optional(),
   reason: z.string().optional(),
   fallback: z.string().optional(),
   failure: z.string().optional(),
@@ -102,33 +107,27 @@ function singleEntry<T = unknown>(value: unknown, what: string): [string, T] {
     throw new Error(`The ${what} does not hold one key.`);
   return entries[0]! as [string, T];
 }
-function outcomeOf(value: unknown): UserAttributeOutcome {
-  const entry = outcomeSchema.parse(value);
+/**
+ * The outcome of one result entry of both user write types. The `error` code decides before the
+ * `outcome` field, because the worker writes a cancelled user as `error` `cancelled` with
+ * `outcome` `failed`.
+ */
+function outcomeOf(entry: z.infer<typeof outcomeSchema>): UserAttributeOutcome {
   const googleReason = entry.googleReason ?? null;
-  if (entry.outcome === undefined) {
-    const code = entry.error;
-    if (code === undefined || code.length === 0)
-      throw new Error('The value result entry holds no error code.');
-    if (code === 'skipped')
-      return {
-        outcome: 'skipped',
-        failure: entry.reason ?? null,
-        googleReason,
-      };
-    if (code === 'cancelled' || code === 'unknown')
-      return {
-        outcome: code,
-        failure: code === 'unknown' ? code : null,
-        googleReason,
-      };
+  const code = entry.error;
+  if (code === 'skipped')
+    return { outcome: code, failure: entry.reason ?? null, googleReason };
+  if (code === 'cancelled')
+    return { outcome: code, failure: null, googleReason };
+  if (code === 'unknown')
+    return { outcome: code, failure: entry.fallback ?? code, googleReason };
+  if (code !== undefined)
     return { outcome: 'failed', failure: code, googleReason };
-  }
+  if (entry.outcome === undefined)
+    throw new Error('The value result entry holds no error code.');
   let failure: string | null = null;
   if (entry.outcome === 'failed' || entry.outcome === 'unknown') {
-    failure =
-      entry.error !== undefined && entry.error !== 'unknown'
-        ? entry.error
-        : (entry.fallback ?? entry.error ?? entry.failure ?? null);
+    failure = entry.fallback ?? entry.failure ?? null;
     if (failure === null || failure.length === 0)
       throw new Error('The failed value result holds no failure code.');
   } else if (entry.outcome === 'skipped') {
@@ -140,6 +139,20 @@ function outcomeOf(value: unknown): UserAttributeOutcome {
     googleReason,
   };
 }
+/** Add the outcome of each result item to a map by user. A repeated user is a fault. */
+function addOutcomes(
+  outcomes: Map<string, UserAttributeOutcome>,
+  items: readonly unknown[],
+  read: (value: unknown) => UserAttributeOutcome,
+): Map<string, UserAttributeOutcome> {
+  for (const item of items) {
+    const [userId, value] = singleEntry(item, 'result item');
+    if (outcomes.has(userId))
+      throw new Error('The result file repeats a user.');
+    outcomes.set(userId, read(value));
+  }
+  return outcomes;
+}
 async function readOutcomes(
   store: JobFileStore,
   path: string,
@@ -147,14 +160,11 @@ async function readOutcomes(
   const document = resultFileSchema.parse(
     await store.readJson(path, maximumResultsFileBytes),
   );
-  const outcomes = new Map<string, UserAttributeOutcome>();
-  for (const item of [...document.success, ...document.failure]) {
-    const [userId, value] = singleEntry(item, 'result item');
-    if (outcomes.has(userId))
-      throw new Error('The batch result file repeats a user.');
-    outcomes.set(userId, outcomeOf(value));
-  }
-  return outcomes;
+  return addOutcomes(
+    new Map(),
+    [...document.success, ...document.failure],
+    (value) => outcomeOf(outcomeSchema.parse(value)),
+  );
 }
 const batchRowSchema = z.object({
   schemaName: attributeName,
@@ -312,15 +322,124 @@ export async function readUserAttributeBatchRows(
   }
   return rows;
 }
+const PENDING: UserAttributeOutcome = {
+  outcome: 'pending',
+  failure: null,
+  googleReason: null,
+};
+const SUCCEEDED: UserAttributeOutcome = { ...PENDING, outcome: 'succeeded' };
 export function userAttributeOutcome(
   outcomes: ReadonlyMap<string, UserAttributeOutcome> | null,
   userId: string,
 ): UserAttributeOutcome {
-  return (
-    outcomes?.get(userId) ?? {
-      outcome: 'pending',
-      failure: null,
-      googleReason: null,
-    }
+  return outcomes?.get(userId) ?? PENDING;
+}
+
+const accountJobConfigSchema = z.object({
+  batchSize: z.number().int().min(1).max(1000),
+  data: z.object({
+    users: z.array(userAccountJobItemSchema),
+    recorded: z.unknown().optional(),
+  }),
+});
+/** The worker writes a code on each failure entry, so an entry without one is a fault. */
+const accountFailureSchema = outcomeSchema.required({ error: true });
+
+/** The outcomes of one account result file. Its `success` list alone makes a user Succeeded. */
+async function readAccountOutcomes(
+  store: JobFileStore,
+  path: string,
+  schema: typeof resultFileSchema = resultFileSchema,
+): Promise<Map<string, UserAttributeOutcome>> {
+  const document = schema.parse(
+    await store.readJson(path, maximumResultsFileBytes),
   );
+  return addOutcomes(
+    addOutcomes(new Map(), document.success, () => SUCCEEDED),
+    document.failure,
+    (value) => outcomeOf(accountFailureSchema.parse(value)),
+  );
+}
+
+/** The newest outcomes of one batch of a running execution, or null before its first result. */
+async function readOpenAccountOutcomes(
+  store: JobFileStore,
+  jobId: string,
+  executionId: string,
+  batch: number,
+): Promise<ReadonlyMap<string, UserAttributeOutcome> | null> {
+  const pathOf = (
+    step: typeof VALUE_RESULT_STEP | typeof VALUE_RECORDED_STEP,
+  ) => batchResultsPath(jobId, executionId, step, batch);
+  if (await store.exists(pathOf(VALUE_RESULT_STEP)))
+    return readAccountOutcomes(store, pathOf(VALUE_RESULT_STEP));
+  if (!(await store.exists(pathOf(VALUE_RECORDED_STEP)))) return null;
+  const outcomes = await readAccountOutcomes(
+    store,
+    pathOf(VALUE_RECORDED_STEP),
+  );
+  // The read-back of an Unknown user is still open, so this file does not settle the user.
+  for (const [userId, { outcome }] of outcomes)
+    if (outcome === 'unknown') outcomes.set(userId, PENDING);
+  return outcomes;
+}
+
+/**
+ * The result rows of one account job (S4 design section 2), in the item order of its job file. A
+ * run that was refused at its start holds no batch file, so no row comes from one.
+ *
+ * A terminal execution reads its `results.json` alone. Every fault of a file throws, and so does a
+ * user without an entry, so the caller answers 503 and never a guessed outcome.
+ */
+export async function readUserAccountRows(
+  store: JobFileStore,
+  jobId: string,
+  execution: { readonly id: string; readonly terminal: boolean } | null,
+): Promise<JobAccountRow[]> {
+  const { batchSize, data } = accountJobConfigSchema.parse(
+    await store.readJson(jobConfigPath(jobId), maximumJobConfigBytes),
+  );
+  const recorded = recordedValuesOf(data.recorded, recordedUserSchema);
+  let outcomes: ReadonlyMap<string, UserAttributeOutcome> | null = null;
+  if (execution?.terminal)
+    outcomes = await readAccountOutcomes(
+      store,
+      resultsPath(jobId, execution.id),
+      resultFileSchema.extend({
+        jobId: z.literal(jobId),
+        executionId: z.literal(execution.id),
+      }),
+    );
+  const rows: JobAccountRow[] = [];
+  for (const [index, item] of data.users.entries()) {
+    if (execution?.terminal === false && index % batchSize === 0)
+      outcomes = await readOpenAccountOutcomes(
+        store,
+        jobId,
+        execution.id,
+        index / batchSize,
+      );
+    const [userId, entry] = Object.entries(item)[0]!;
+    const result = outcomes === null ? PENDING : outcomes.get(userId);
+    if (result === undefined)
+      throw new Error('The result file holds no entry of a user.');
+    const { outcome, failure, googleReason } = result;
+    rows.push({
+      operation: index + 1,
+      userId,
+      userName: recorded?.get(userId)?.name ?? null,
+      primaryEmail: entry.primaryEmail,
+      currentValue: entry.before,
+      newValue: entry.after,
+      outcome: jobAccountOutcomeSchema.parse(outcome),
+      failureText:
+        failure === null
+          ? null
+          : userAccountFailureText(
+              failure,
+              outcome === 'failed' ? googleReason : null,
+            ),
+    });
+  }
+  return rows;
 }

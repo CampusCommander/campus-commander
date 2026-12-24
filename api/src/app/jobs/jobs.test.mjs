@@ -3411,6 +3411,116 @@ test('the Jobs list, job page, and executions page show the same running counts 
   assert.deepEqual(executions.executions[0].progress, expected);
 });
 
+test('a running account job and a running value job show the counts of an ended verifyApiData batch', async () => {
+  // Batch 0 of two batches ended its read-back. The send step already ended for all 20 users.
+  const stepOf = (name, position, counts) => ({
+    execution_id: EXECUTION_ID,
+    step_name: name,
+    position,
+    batch_count: 2,
+    started_at: new Date('2026-10-06T12:00:06.000Z'),
+    item_total: 20,
+    ...counts,
+  });
+  const steps = [
+    stepOf('updateApiData', 0, {
+      status: 'succeeded',
+      items_finished: 20,
+      success_sum: 15,
+      failure_sum: 5,
+      skipped_sum: 2,
+    }),
+    stepOf('verifyApiData', 1, {
+      status: 'running',
+      items_finished: 10,
+      success_sum: 6,
+      failure_sum: 4,
+      skipped_sum: 1,
+    }),
+  ];
+  for (const [type, kind, action, displayId] of [
+    ['userAccountAction', 'user-account-action', 'suspend', 'UAC-001'],
+    ['userAttributeUpdate', 'user-attribute-update', null, 'UAT-001'],
+  ]) {
+    const row = executionJobRow({
+      display_id: displayId,
+      kind,
+      action,
+      type,
+      entity_type: 'user',
+      target_count: 20,
+      execution_current_step: 'verifyApiData',
+      execution_steps: steps,
+    });
+    const expected = {
+      total: 20,
+      succeeded: 6,
+      failed: 3,
+      unknown: 0,
+      skipped: 1,
+      expired: 0,
+      cancelled: 0,
+      pending: 10,
+    };
+    const now = new Date('2026-10-06T12:10:00.000Z');
+    const db = database([
+      ['AS matching', [{ matching: 1, observed_at: now }]],
+      ['ORDER BY j.created_at DESC', [row]],
+      ['FROM cc.job_execution_steps s', steps],
+      [
+        'p.display_name AS requested_by_name',
+        (values, text) => [headerRow(text, row)],
+      ],
+    ]);
+    const jobs = new Jobs(db);
+    const list = await jobs.list(session(), 'C0123456', {}, undefined, 50);
+    assert.deepEqual(list.jobs[0].progress, expected, type);
+    const detail = await jobs.detail(session(), 'C0123456', displayId);
+    assert.deepEqual(detail.progress, expected, type);
+
+    const activityDb = database([
+      ['SELECT clock_timestamp() AS now', [{ now }]],
+      ['SELECT seen_at FROM cc.job_activity_seen', []],
+      [
+        "j.status IN ('running','awaiting-devices')",
+        (values, text) =>
+          text.includes('count(*)::int AS count') ? [{ count: 1 }] : [row],
+      ],
+      [
+        "j.status IN ('accepted','queued','held')",
+        (values, text) =>
+          text.includes('count(*)::int AS count') ? [{ count: 0 }] : [],
+      ],
+      [
+        'min(COALESCE(j.execution_finished_at, j.finished_at))',
+        [{ count: 0, next_expiry_at: null }],
+      ],
+      ['ORDER BY COALESCE(j.execution_finished_at, j.finished_at) DESC', []],
+      ['SELECT EXISTS(SELECT 1 FROM cc.jobs j', [{ attention: false }]],
+      ['FROM cc.job_execution_steps s', steps],
+    ]);
+    const activity = await new JobDetailReads({
+      database: activityDb,
+    }).activity(session(), 'C0123456');
+    assert.deepEqual(activity.running.jobs[0].progress, expected, type);
+
+    // A terminal job keeps its own counters.
+    const ended = jobSummary({
+      ...row,
+      execution_status: 'completed-with-errors',
+      execution_success_count: 13,
+      execution_failure_count: 7,
+      execution_skipped_count: 2,
+      execution_finished_at: now,
+    }).progress;
+    assert.deepEqual(
+      [ended.succeeded, ended.failed, ended.skipped],
+      [13, 5, 2],
+      type,
+    );
+  }
+});
+
 test('no source file under api/src names cc.devices or cc.users', async () => {
   const directory = fileURLToPath(new URL('.', import.meta.url));
   const offenders = [];
@@ -3679,6 +3789,39 @@ test('a full sync job, a job without devices, and a broken store answer their re
     'job-not-found',
   );
   assert.equal(reads, 2, 'an invisible job reads no file');
+});
+
+test('the targets of a user job with recorded names answer 409, and a malformed device record keeps 503', async (t) => {
+  const location = await mkdtemp(join(tmpdir(), 'jobs-targets-user-'));
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const store = await createJobFileStore({ location });
+  const recorded = {
+    'user-1': { name: 'Example User', orgUnitPath: '/Schools/A' },
+  };
+  for (const [index, [type, dataKey, status, reason]] of [
+    ['userAccountAction', 'users', 409, 'job-targets-unavailable'],
+    ['userAttributeUpdate', 'users', 409, 'job-targets-unavailable'],
+    // A name is no part of a device record.
+    ['deviceUpdate', 'devices', 503, 'job-store-unavailable'],
+  ].entries()) {
+    const jobId = `${index + 1}1111111-1111-4111-8111-111111111111`;
+    await store.writeJson(
+      jobConfigPath(jobId),
+      { data: { [dataKey]: [{ 'user-1': {} }], recorded } },
+      1024 * 1024,
+    );
+    await assert.rejects(
+      new Jobs(targetsDatabase({ job_id: jobId, type }), {
+        location,
+        store: async () => store,
+      }).targets(session(), 'C0123456', 'UAC-001', undefined, 50),
+      (error) => {
+        assert.equal(error.getStatus(), status, type);
+        assert.deepEqual(error.getResponse(), { reason }, type);
+        return true;
+      },
+    );
+  }
 });
 
 test('the Jobs list reads no job file (G11)', async () => {
