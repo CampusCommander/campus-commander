@@ -85,6 +85,9 @@ export function operationChip(operation: JobOperation): {
   };
 }
 
+/** The note of an operation that never left the worker (choice 12). */
+export const NOT_SENT_NOTE = 'Not sent to Google';
+
 /**
  * The notes under an outcome chip (mockup state 09, DEVICE-02).
  * A cancelled operation never left the worker, so it says so (choice 12).
@@ -97,7 +100,7 @@ export function outcomeNotes(
   operation: JobOperation,
   now = new Date(),
 ): readonly string[] {
-  if (operation.outcome === 'cancelled') return ['Not sent to Google'];
+  if (operation.outcome === 'cancelled') return [NOT_SENT_NOTE];
   if (!isCommandOperation(operation)) return [];
   const notes: string[] = [];
   if (
