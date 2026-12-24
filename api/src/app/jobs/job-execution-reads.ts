@@ -167,6 +167,9 @@ export const JOB_TYPE_READS: Readonly<Record<string, JobTypeRead>> =
     // Audit card 14: both change report types read their counts from the readEntityChanges step.
     deviceChangeReport: Object.freeze({ resultStep: 'readEntityChanges' }),
     userChangeReport: Object.freeze({ resultStep: 'readEntityChanges' }),
+    // Users S4-B3: both user write types read back with verifyApiData.
+    userAccountAction: Object.freeze({ resultStep: 'verifyApiData' }),
+    userAttributeUpdate: Object.freeze({ resultStep: 'verifyApiData' }),
   });
 
 /** The five execution statuses that end an execution (design 4.2). */
@@ -495,7 +498,8 @@ export async function readExecutionExportFile(
  * job without a map answers null for both. A missing file, an unreadable file, an absent `data`
  * object, or a malformed `devices` or `recorded` block answers 503 `job-store-unavailable`. A
  * document whose `data` holds no `devices` key answers null, so the route answers 409
- * `job-targets-unavailable`.
+ * `job-targets-unavailable`. That test comes before the recorded values, because a user job records
+ * names there.
  */
 export async function readExecutionTargets(
   store: JobFileStore,
@@ -515,11 +519,11 @@ export async function readExecutionTargets(
     const data = (document as Record<string, unknown>)['data'];
     if (typeof data !== 'object' || data === null || Array.isArray(data))
       throw new Error('The job config holds no data object.');
+    if (!('devices' in data)) return null;
     const recorded = recordedValuesOf(
       (data as Record<string, unknown>)['recorded'],
       recordedDeviceSchema,
     );
-    if (!('devices' in data)) return null;
     const devices = (data as Record<string, unknown>)['devices'];
     if (!Array.isArray(devices))
       throw new Error('The job config devices block is not a list.');
