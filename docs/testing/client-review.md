@@ -122,6 +122,8 @@ The fixture domain holds 847 devices and no Google user beside the mock administ
 
 The harness connects the mock credential as the review administrator.
 It runs the full device sync and the full user sync, then waits for each sync to end `ready`.
+It then refreshes the OrgUnit hierarchy with `POST /api/access/org-units/refresh` and requires state `granted`.
+The refresh runs the `orgUnitSync` job and writes the hierarchy that the seed reads.
 It then runs `deployment/operations/seed-access.mjs` on the review network.
 The seed creates two platform users and the access rows of baseline section 8:
 
