@@ -1306,10 +1306,10 @@ const seeded = (state) => () => {
   return ((next ^ (next >>> 14)) >>> 0) / 2 ** 32;
 };
 /**
- * Whether the first cell of a row can name a user. In the column type General, Excel runs a formula,
- * and each formula with a function or a reference can give the User ID of another row.
+ * Whether a cell can name a user. In the column type General, Excel runs a formula, and each
+ * formula with a function or a reference can give the User ID of another row.
  */
-const namesUser = ([cell]) =>
+const namesUser = (cell) =>
   /^[=+@-].*[\p{L}:]/u.test(cell) ||
   userEditUserIdAnswer(userEditUnguardCell(cell)).answer === 'user';
 
@@ -1336,30 +1336,41 @@ test('a split of an export with hostile values never names another user', async 
   let planted = 0;
   let pieces = 0;
   for (let round = 0; round < 1000; round += 1) {
+    // A one-line value stays editable, and a split can move it to another column. So each second
+    // round gives each cell a harmless first line, and then no column may name a user.
+    const harmless = round % 2 === 1;
+    const below = (value) => (harmless ? `Art\n${value}` : value);
     const value = (values) => (random() < 0.3 ? pick(values) : hostile());
     const Data = Object.fromEntries([
-      ...types.map(([type, values]) => [`One_${type}`, value(values)]),
+      ...types.map(([type, values]) => [`One_${type}`, below(value(values))]),
       ...types.map(([type, values]) => [
         `Many_${type}`,
-        Array.from({ length: pick([1, 2, 3, 4]) }, () => value(values)),
+        [
+          ...(harmless ? ['Art'] : []),
+          ...Array.from({ length: pick([1, 2, 3, 4]) }, () => value(values)),
+        ],
       ]),
     ]);
-    const user = { name: hostile(), orgUnitPath: `/${hostile()}` };
+    const user = {
+      name: below(hostile()),
+      orgUnitPath: `/${below(hostile())}`,
+    };
     const row = await exportRow(columns, { Data }, user);
     // With and without the Checksum column, which stands last.
     for (const width of [columns.length, columns.length - 1]) {
       const file = writeFile(columns.slice(0, width), [row.slice(0, width)]);
       const [, , ...later] = textImport(file.slice(1));
       pieces += later.length;
-      assert.deepEqual(
-        later.filter(namesUser),
-        [],
-        JSON.stringify([user, Data]),
-      );
+      const named = later
+        .flatMap((cells) => (harmless ? cells : cells.slice(0, 1)))
+        .filter(namesUser);
+      assert.deepEqual(named, [], JSON.stringify([user, Data]));
     }
     // The same values without the guard name users, so this test can fail.
     const plain = csvRecordText(['', user.name, Data.Many_STRING.join('\n')]);
-    planted += textImport(plain).slice(1).filter(namesUser).length;
+    planted += textImport(plain)
+      .slice(1)
+      .filter(([cell]) => namesUser(cell)).length;
   }
   assert.ok(planted > 400 && pieces > 4000, `${planted} ${pieces}`);
 });
