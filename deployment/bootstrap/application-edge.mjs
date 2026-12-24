@@ -102,10 +102,12 @@ const deviceRead = /^\/api\/devices\/[A-Za-z0-9_-]{1,128}$/;
 // The users read of design card K8: the sync state, the organization unit list, the attribute
 // category cache, and one user. Card K15 adds the plan read, the plan create, and the plan
 // confirm write. Card K23 adds the value preview read, its rows, its create, and its confirm.
+// Users S4-B3 adds the same four routes for an account preview, the destination picker, and the
+// actions of one user. A route word is never a user ID, also not before `/account-actions`.
 const userRead =
-  /^\/api\/users\/(?:sync|org-units|attribute-categories|attribute-categories\/plans\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}|attribute-previews\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}(?:\/targets)?|(?!(?:attribute-previews)$)[A-Za-z0-9_-]{1,128})$/;
+  /^\/api\/users\/(?:sync|org-units|account-org-units|attribute-categories|attribute-categories\/plans\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}|(?:attribute|account)-previews\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}(?:\/targets)?|(?!(?:attribute-previews|account-previews|account-org-units)(?:\/|$))[A-Za-z0-9_-]{1,128}(?:\/account-actions)?)$/;
 const userWrite =
-  /^\/api\/users\/(?:sync|query|by-ids|freshness|selection(?:\/(?:ops|refresh|resolve))?|domain\/refresh|attribute-categories\/refresh|attribute-categories\/plans(?:\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\/confirm)?|attribute-previews|attribute-previews\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\/confirm)$/;
+  /^\/api\/users\/(?:sync|query|by-ids|freshness|selection(?:\/(?:ops|refresh|resolve))?|domain\/refresh|attribute-categories\/refresh|attribute-categories\/plans(?:\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\/confirm)?|(?:attribute|account)-previews(?:\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\/confirm)?)$/;
 // A selection preview carries up to 100 changes, and an edit list carries up to 2,500 edits on 500
 // users (E17), each with a requested list and a baseline list (B section 3). The preview POST
 // alone takes its own cap. The API computes the same bound in user-attribute-previews.ts.
@@ -120,7 +122,8 @@ const devicePage = /^\/devices\/(?!update$)[A-Za-z0-9_-]{1,128}$/;
 const userPage = /^\/users\/[A-Za-z0-9_-]{1,128}$/;
 const deviceWrite =
   /^\/api\/devices\/(?:sync|query|groups|by-ids|freshness|selection(?:\/(?:ops|refresh|resolve))?|domain\/refresh)$/;
-const jobDisplayIdPath = '(?:UPD|REF|CMD|STS|EXP|IMP|CAT|UAT|CHG|RPT)-\\d{3,}';
+const jobDisplayIdPath =
+  '(?:UPD|REF|CMD|STS|EXP|IMP|CAT|UAT|CHG|RPT|UAC)-\\d{3,}';
 const previewIdPath =
   '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
 // The routes of design section 1. A file route names the job kind of its own display ID, so an
@@ -151,7 +154,7 @@ export const importUploadLimit = 1073741824;
  */
 export const requestDeadlines = { request: 10000, importUpload: 1800000 };
 const jobRead = new RegExp(
-  `^/api/jobs(?:/(?:activity|requesters|${jobDisplayIdPath}(?:/operations|/attribute-rows|/schedule|/executions|/targets)?))?$`,
+  `^/api/jobs(?:/(?:activity|requesters|${jobDisplayIdPath}(?:/operations|/attribute-rows|/account-rows|/schedule|/executions|/targets)?))?$`,
 );
 // The schedule list and the read by schedule ID of slice 11c1 (Ruling 6 and Ruling 2).
 const scheduleRead = /^\/api\/job-schedules(?:\/SCH-\d{3,})?$/;
