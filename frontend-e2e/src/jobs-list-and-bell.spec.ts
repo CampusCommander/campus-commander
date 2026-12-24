@@ -10,7 +10,13 @@ import { installLiveStreams } from './live-streams';
  * `deployment/postgres/job-executions.integration.mjs` proves it, and this page shows both answers.
  */
 
-const observedAt = '2026-12-24T12:00:00.000Z';
+/** Every time is relative to the run, because the bell reads again at its next expiry. */
+const now = Date.now();
+const at = (offset: number) => new Date(now + offset).toISOString();
+const observedAt = at(0);
+const started = -20 * 60_000;
+const finished = started + 4_000;
+const day = 24 * 60 * 60_000;
 const person = {
   id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
   displayName: 'Maya Chen',
@@ -26,7 +32,7 @@ const job = (overrides: Partial<JobSummary>): JobSummary => ({
   entityType: 'device',
   scope: { kind: 'devices', deviceCount: 3 },
   requestedBy: person,
-  createdAt: '2026-12-24T11:40:00.000Z',
+  createdAt: at(started),
   startedAt: null,
   finishedAt: null,
   progress: {
@@ -52,8 +58,8 @@ const refresh = (overrides: Partial<JobSummary>, changed: number) =>
     action: 'refresh-inventory',
     status: 'completed',
     scope: { kind: 'all-devices', deviceCount: null },
-    startedAt: '2026-12-24T11:40:00.000Z',
-    finishedAt: '2026-12-24T11:40:04.000Z',
+    startedAt: at(started),
+    finishedAt: at(finished),
     progress: {
       total: null,
       succeeded: changed,
@@ -85,7 +91,13 @@ const unstarted = job({ displayId: 'UPD-021' });
 const waits = job({ displayId: 'UPD-022' });
 /** A Waiting row of the bell shows the scope. A Recent row shows a time in its place. */
 const waiting = (summary: JobSummary, displayId: string) =>
-  job({ ...summary, displayId, status: 'accepted', finishedAt: null });
+  job({
+    ...summary,
+    displayId,
+    status: 'accepted',
+    startedAt: null,
+    finishedAt: null,
+  });
 
 const activity = (waitingJobs: JobSummary[]): JobActivity => ({
   running: { count: 0, jobs: [] },
@@ -93,7 +105,7 @@ const activity = (waitingJobs: JobSummary[]): JobActivity => ({
   recent: {
     count: 2,
     jobs: [units, categories],
-    nextExpiryAt: '2026-12-25T11:40:04.000Z',
+    nextExpiryAt: at(finished + day),
   },
   attention: false,
   seenAt: observedAt,
