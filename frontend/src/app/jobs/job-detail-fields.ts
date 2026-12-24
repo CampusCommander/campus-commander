@@ -401,7 +401,8 @@ export function operationNumber(operationId: string): string | null {
 
 /**
  * Reconcile of an update operation needs `covered` for `jobs:read` or `jobs:manage`, and coverage
- * of `devices:write`. Reconcile of a status operation needs coverage of `devices:status`. A
+ * of `devices:write`. The requester of the job needs no job permission (owner, 2026-12-24).
+ * Reconcile of a status operation needs coverage of `devices:status`. A
  * Deprovision operation needs coverage of `devices:deprovision`. A value row and an account row
  * offer none, because `Jobs.reconcile` refuses every such job with 404. A command row offers none,
  * because the operations grid excludes it (record default 4, D13). An import job holds both row
@@ -411,7 +412,7 @@ export function operationNumber(operationId: string): string | null {
  */
 export function canReconcile(
   auth: InstanceType<typeof AuthStore>,
-  job: Pick<JobDetail, 'action' | 'statusAction'>,
+  job: Pick<JobDetail, 'action' | 'statusAction' | 'requestedBy'>,
   operation: Pick<JobOperation, 'operation'> | null = null,
 ): boolean {
   if (auth.metadata()?.phase !== 3) return false;
@@ -425,7 +426,8 @@ export function canReconcile(
     job.action === 'delete-category'
   )
     return false;
-  if (!covered(auth, 'jobs:read') && !covered(auth, 'jobs:manage'))
+  const own = job.requestedBy.id === auth.session()?.identity.id;
+  if (!own && !covered(auth, 'jobs:read') && !covered(auth, 'jobs:manage'))
     return false;
   return covered(auth, reconcileGrant(job, operation));
 }
