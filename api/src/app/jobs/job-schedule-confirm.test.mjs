@@ -460,6 +460,9 @@ test('assertScheduleAdmitted admits update, reboot, and export and refuses statu
     ['deviceStatus', 'deprovision', 'deprovision'],
     ['deviceCommand', 'wipe-users', 'wipe-users'],
     ['deviceCommand', 'powerwash', 'powerwash'],
+    ['userAccountAction', 'suspend', 'suspend'],
+    ['userAccountAction', 'move-org-unit', 'move-org-unit'],
+    ['userPasswordReset', 'reset-password', 'reset-password'],
   ]) {
     assert.throws(
       () => assertScheduleAdmitted(type, action),

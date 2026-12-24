@@ -286,6 +286,8 @@ Coalesce background announcements and keep safe work available during synchroniz
 - Include job ID, action, status, progress, approved scope, requested-by actor, created time, and duration.
 - Sort by created time descending. Use stable job identity to break ties.
 - Show exception counts directly in progress cells. Distinguish failed operations from unknown outcomes.
+- Name what a refresh reads: devices, users, organization units, or custom attribute categories.
+- Show no count for a refresh of organization units or categories. Its stored count is the count of the changed items.
 - Reuse GRID-04 filter chips, in-row autocomplete, matched-field ordering, and datatype-specific editors.
 - Support job ID, status, action, entity type, actor, created time, and finished time through qualified query capabilities.
 - Place filters on the left and Refresh on the right. Do not add a separate search box.
@@ -365,6 +367,7 @@ Require explicit preview and confirmation for every mutation path.
 - List schedules on the Schedules tab of the Jobs page in a read-only grid (JOB-03).
 - Manage a schedule on its own page (JOB-04). Edit changes the timing only.
 - Pause and Resume need no confirmation. Delete uses the outlined, then the filled destructive button (UI-05).
+- A job without a run leaves the activity panel and its count when its only schedule is deleted. The Jobs tab keeps it.
 - A run keeps the job status labels (JOB-01). The Requested by cell adds a link line "Schedule SCH-NNN".
 
 ## Audit records

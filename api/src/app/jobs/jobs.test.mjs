@@ -19,6 +19,7 @@ import {
   stepIndexPath,
 } from '@campus/job-files';
 import {
+  JOB_ACTION_LABELS,
   deviceImportRefusalText,
   isAuthorized,
 } from '@campus/application-contracts';
@@ -1689,6 +1690,41 @@ test('each command and status action filter narrows its stored action in both qu
       stored: ['reboot'],
       kinds: ['inventory-refresh', 'device-command'],
     },
+    {
+      action: ['suspend-users'],
+      stored: ['suspend'],
+      kinds: ['user-account-action'],
+    },
+    {
+      action: ['reactivate-users'],
+      stored: ['reactivate'],
+      kinds: ['user-account-action'],
+    },
+    {
+      action: ['move-users'],
+      stored: ['move-org-unit'],
+      kinds: ['user-account-action'],
+    },
+    {
+      action: ['sign-out-users'],
+      stored: ['sign-out'],
+      kinds: ['user-account-action'],
+    },
+    {
+      action: ['require-password-change'],
+      stored: ['require-password-change'],
+      kinds: ['user-account-action'],
+    },
+    {
+      action: ['reset-password'],
+      stored: ['reset-password'],
+      kinds: ['user-password-reset'],
+    },
+    {
+      action: ['suspend-users', 'reset-password'],
+      stored: ['suspend', 'reset-password'],
+      kinds: ['user-account-action', 'user-password-reset'],
+    },
   ];
   for (const selection of selections) {
     const db = database([
@@ -1716,7 +1752,7 @@ test('each command and status action filter narrows its stored action in both qu
       } else {
         assert.ok(
           text.includes(
-            "(j.kind NOT IN ('device-command','device-status') OR j.action=ANY($5::text[]))",
+            "(j.kind NOT IN ('device-command','device-status','user-account-action') OR j.action=ANY($5::text[]))",
           ),
         );
         assert.deepEqual(values[4], selection.stored);
@@ -1754,6 +1790,85 @@ test('the filter reboot-devices excludes a Powerwash job', async () => {
   assert.ok(db.calls[0][0].includes('j.action=ANY($5::text[])'));
   assert.deepEqual(db.calls[0][1][4], ['reboot']);
   assert.deepEqual(db.calls[1][1][4], ['reboot']);
+});
+
+/** The six account actions of S4 design section 1: the stored action, the public one, its label. */
+const accountActions = [
+  ['suspend', 'suspend-users', 'Suspend users'],
+  ['reactivate', 'reactivate-users', 'Reactivate users'],
+  ['move-org-unit', 'move-users', 'Move users'],
+  ['sign-out', 'sign-out-users', 'Sign out users'],
+  [
+    'require-password-change',
+    'require-password-change',
+    'Require password change',
+  ],
+  ['reset-password', 'reset-password', 'Reset password'],
+];
+const accountRows = accountActions.map(([stored], index) =>
+  jobRow({
+    display_id: `UAC-00${index + 1}`,
+    kind:
+      stored === 'reset-password'
+        ? 'user-password-reset'
+        : 'user-account-action',
+    entity_type: 'user',
+    action: stored,
+  }),
+);
+
+test('a list with one job of each account action shows six labels', async () => {
+  const db = database([
+    ['AS matching', [{ matching: 6, observed_at: new Date() }]],
+    ['ORDER BY j.created_at DESC', accountRows],
+  ]);
+  const page = await new Jobs(db).list(
+    session(),
+    'C0123456',
+    {},
+    undefined,
+    100,
+  );
+  assert.deepEqual(
+    page.jobs.map((job) => [job.action, JOB_ACTION_LABELS[job.action]]),
+    accountActions.map(([, action, label]) => [action, label]),
+  );
+});
+
+test('each account action filter sends its stored action and admits its own job alone', async () => {
+  for (const [index, [stored, action]] of accountActions.entries()) {
+    const db = database([
+      ['AS matching', [{ matching: 1, observed_at: new Date() }]],
+      ['ORDER BY j.created_at DESC', []],
+    ]);
+    await new Jobs(db).list(
+      session(),
+      'C0123456',
+      { action: [action] },
+      undefined,
+      100,
+    );
+    assert.equal(db.calls.length, 2);
+    // Read the predicate of each query and apply it to the six rows. Without the kind of the five
+    // actions in its list, the filter Suspend users also admits a Reactivate job.
+    for (const [text, values] of db.calls) {
+      const [, list] =
+        /\(j\.kind NOT IN \(([^)]*)\) OR j\.action=ANY\(\$5::text\[\]\)\)/.exec(
+          text,
+        );
+      const narrowed = list.split(',').map((kind) => kind.replaceAll("'", ''));
+      assert.deepEqual(values[4], [stored]);
+      assert.deepEqual(
+        accountRows.filter(
+          (row) =>
+            values[3].includes(row.kind) &&
+            (!narrowed.includes(row.kind) || values[4].includes(row.action)),
+        ),
+        [accountRows[index]],
+        action,
+      );
+    }
+  }
 });
 
 test('Latest activity keeps the counters from the header, not from the samples', () => {
@@ -2266,6 +2381,41 @@ test('a row without a type answers the summary of the old pipeline unchanged', (
   assert.deepEqual(jobSummary(jobRow({ type: null })), summary);
 });
 
+test('a refresh of organization units or custom attribute categories names what it reads', () => {
+  const refresh = (type, entityType, succeeded) =>
+    jobSummary(
+      executionJobRow({
+        display_id: 'REF-005',
+        kind: 'inventory-refresh',
+        type,
+        entity_type: entityType,
+        action: null,
+        scope_kind: 'all-devices',
+        target_count: null,
+        execution_status: 'completed',
+        execution_success_count: succeeded,
+        execution_finished_at: new Date('2026-10-06T12:05:00.000Z'),
+      }),
+    );
+  for (const succeeded of [0, 1, 8]) {
+    const units = refresh('orgUnitSync', 'device', succeeded);
+    assert.equal(units.refreshOf, 'organization-units');
+    // The entity type stays, because the Entity type filter reads the same column.
+    assert.equal(units.entityType, 'device');
+    const categories = refresh('userSchemaSync', 'user', succeeded);
+    assert.equal(categories.refreshOf, 'custom-attribute-categories');
+    assert.equal(categories.entityType, 'user');
+  }
+  // A refresh of devices or users is named by its entity type alone.
+  for (const [type, entityType] of [
+    ['deviceFullSync', 'device'],
+    ['deviceSync', 'device'],
+    ['userFullSync', 'user'],
+    ['userSync', 'user'],
+  ])
+    assert.equal('refreshOf' in refresh(type, entityType, 8), false, type);
+});
+
 test('a typed row names its stored action and every category row reads the stored column', () => {
   // A typed category row reads the stored `cc.jobs.action`; its plan row is absent (review R1).
   assert.equal(
@@ -2329,6 +2479,26 @@ test('a typed row names its stored action and every category row reads the store
     ).action,
     'deprovision-devices',
   );
+});
+
+test('no job of the two account kinds reads as a device update', () => {
+  for (const [index, [, action]] of accountActions.entries()) {
+    const { kind, action: stored } = accountRows[index];
+    assert.equal(jobSummary(accountRows[index]).action, action);
+    assert.equal(
+      executionJobSummary(executionJobRow({ kind, action: stored })).action,
+      action,
+    );
+    // A direct `cc.create_job` call can store another action or none.
+    for (const other of ['annotated-location', null])
+      assert.ok(
+        accountActions.some(
+          ([, known]) =>
+            known === jobSummary(jobRow({ kind, action: other })).action,
+        ),
+        `${kind} ${other}`,
+      );
+  }
 });
 
 test('Latest activity of a new-model job reads the mapped counts before finalization', () => {

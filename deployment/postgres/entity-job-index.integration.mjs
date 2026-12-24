@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
  *
  * The checks cover a repeated page, the terminal fence, the write-type refusal, input refusals,
  * the type, job, and run-subject columns, the category null identity rule, append-only writes for
- * the migration and runtime roles, the runtime table denial, the six `audit_entity_type` rows, the
+ * the migration and runtime roles, the runtime table denial, the seven `audit_entity_type` rows, the
  * catalog shape, and a concurrent finalize behind an open writer page.
  */
 export async function qualifyEntityJobIndex({
@@ -689,7 +689,7 @@ export async function qualifyEntityJobIndex({
   );
 
   await check(
-    'the six rows of cc.job_type_kinds hold their audit_entity_type and every other row holds null',
+    'the seven rows of cc.job_type_kinds hold their audit_entity_type and every other row holds null',
     async () => {
       const rows = await admin(
         'SELECT type,audit_entity_type FROM cc.job_type_kinds ORDER BY type',
@@ -701,6 +701,7 @@ export async function qualifyEntityJobIndex({
           { type: 'deviceImportApply', audit_entity_type: 'device' },
           { type: 'deviceStatus', audit_entity_type: 'device' },
           { type: 'deviceUpdate', audit_entity_type: 'device' },
+          { type: 'userAccountAction', audit_entity_type: 'user' },
           { type: 'userAttributeUpdate', audit_entity_type: 'user' },
           { type: 'userSchemaChange', audit_entity_type: 'userCategory' },
         ],
@@ -710,6 +711,7 @@ export async function qualifyEntityJobIndex({
         'deviceImportApply',
         'deviceStatus',
         'deviceUpdate',
+        'userAccountAction',
         'userAttributeUpdate',
         'userSchemaChange',
       ]);

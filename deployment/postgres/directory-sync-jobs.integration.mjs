@@ -589,7 +589,7 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
   };
 
   await check(
-    'D1: the orgUnitSync row admits platform-users:manage and devices:read in the four cases',
+    'D1: the orgUnitSync row admits platform-users:manage, devices:read, and users:write in the four cases',
     async () => {
       const row = await adminRow(
         `SELECT type,kind,entity_type,display_prefix,start_permissions,cancel_permission,
@@ -600,10 +600,18 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
         kind: 'inventory-refresh',
         entity_type: 'device',
         display_prefix: 'REF',
-        start_permissions: ['platform-users:manage', 'devices:read'],
+        start_permissions: [
+          'platform-users:manage',
+          'devices:read',
+          'users:write',
+        ],
         cancel_permission: 'jobs:manage',
         coverage_action: null,
-        coverage_any_actions: ['platform-users:manage', 'devices:read'],
+        coverage_any_actions: [
+          'platform-users:manage',
+          'devices:read',
+          'users:write',
+        ],
       });
       // A principal with only platform-users:manage starts the job.
       const manager = await principal('manager');
@@ -623,6 +631,11 @@ export async function qualifyDirectorySyncJobs({ runtime, migrator, issuer }) {
       const scoped = await scopedReader(`${rootPath}/Scope`);
       const scopedJob = await start(scoped);
       assert.equal(scopedJob.answer.displayId.startsWith('REF-'), true);
+      // S4-B2 adds users:write so a person with User Write alone can refresh the picker.
+      const userWriter = await principal('user-writer');
+      await grant(userWriter, 'users:write');
+      const userJob = await start(userWriter);
+      assert.equal(userJob.answer.displayId.startsWith('REF-'), true);
       // A principal with neither action is refused with the existing refusal code.
       const neither = await principal('neither');
       await grant(neither, 'jobs:read');
