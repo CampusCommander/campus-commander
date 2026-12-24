@@ -237,7 +237,7 @@ function decodeExecutionNumberCursor(
 
 /**
  * The digit cursor of one targets page (the index of the next item) and of one account rows page
- * (the operation number of the last row). Both count the items before the page.
+ * (the operation number of the last row).
  */
 export function decodeIndexCursor(cursor: unknown): number {
   if (cursor === undefined) return 0;

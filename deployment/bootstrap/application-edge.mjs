@@ -103,9 +103,9 @@ const deviceRead = /^\/api\/devices\/[A-Za-z0-9_-]{1,128}$/;
 // category cache, and one user. Card K15 adds the plan read, the plan create, and the plan
 // confirm write. Card K23 adds the value preview read, its rows, its create, and its confirm.
 // Users S4-B3 adds the same four routes for an account preview, the destination picker, and the
-// actions of one user. A route word is never a user ID, also not before `/account-actions`.
+// actions of one user. The two preview words are never a user ID.
 const userRead =
-  /^\/api\/users\/(?:sync|org-units|account-org-units|attribute-categories|attribute-categories\/plans\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}|(?:attribute|account)-previews\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}(?:\/targets)?|(?!(?:attribute-previews|account-previews|account-org-units)(?:\/|$))[A-Za-z0-9_-]{1,128}(?:\/account-actions)?)$/;
+  /^\/api\/users\/(?:sync|org-units|account-org-units|attribute-categories|attribute-categories\/plans\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}|(?:attribute|account)-previews\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}(?:\/targets)?|(?!(?:attribute|account)-previews(?:\/|$))[A-Za-z0-9_-]{1,128}(?:\/account-actions)?)$/;
 const userWrite =
   /^\/api\/users\/(?:sync|query|by-ids|freshness|selection(?:\/(?:ops|refresh|resolve))?|domain\/refresh|attribute-categories\/refresh|attribute-categories\/plans(?:\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\/confirm)?|(?:attribute|account)-previews(?:\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\/confirm)?)$/;
 // A selection preview carries up to 100 changes, and an edit list carries up to 2,500 edits on 500
