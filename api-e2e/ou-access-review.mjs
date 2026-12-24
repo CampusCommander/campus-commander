@@ -4,8 +4,8 @@
  * The scenario serves the fixture domain of
  * `docs/research/ou-scoped-access-planning-baseline.md` section 8 on the
  * Admin SDK mock. The harness then runs both full syncs as the review
- * administrator and seeds the two scoped people through the access save
- * functions.
+ * administrator, refreshes the OrgUnit hierarchy, and seeds the two scoped
+ * people through the access save functions.
  */
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -103,13 +103,48 @@ export function reviewScenario(env = process.env) {
 }
 
 /**
+ * Refresh the OrgUnit hierarchy as the review administrator.
+ *
+ * The full device and user syncs no longer write `cc.org_units`; the
+ * `orgUnitSync` job writes it. The preparation calls this route after both
+ * syncs are `ready` and before the seed. The route must answer status 200 and
+ * state `granted`.
+ */
+export async function refreshOrgUnitHierarchy(call) {
+  const refreshed = await call('/api/access/org-units/refresh', {
+    method: 'POST',
+    body: {},
+  });
+  assert.equal(
+    refreshed.status,
+    200,
+    `The OrgUnit hierarchy refresh answered ${refreshed.status}: ${refreshed.text}`,
+  );
+  let answer;
+  try {
+    answer = JSON.parse(refreshed.text);
+  } catch {
+    assert.fail(
+      `The OrgUnit hierarchy refresh returned no JSON: ${refreshed.text}`,
+    );
+  }
+  assert.equal(
+    answer?.state,
+    'granted',
+    `The OrgUnit hierarchy refresh did not answer granted: ${refreshed.text}`,
+  );
+}
+
+/**
  * Prepare the scenario on a running review stack.
  *
- * The function follows `api-e2e/entity-kit-timing.mjs:324-418`: it signs in as
- * the review administrator, connects the mock credential, and waits for both
- * full syncs. It then runs the seed in a container on the review network, in
- * the form of `api-e2e/auth.test.mjs:829-858`, and signs in as each seeded
- * person. It answers the seed answer and both session reads.
+ * The function follows the setup of `measureEntityKitTiming` in
+ * `api-e2e/entity-kit-timing.mjs`: it signs in as the review administrator,
+ * connects the mock credential, and waits for both full syncs. It then
+ * refreshes the OrgUnit hierarchy and requires state `granted`. It then runs
+ * the seed in a container on the review network, in the form of the timing
+ * seed in `api-e2e/auth.test.mjs`, and signs in as each seeded person. It
+ * answers the seed answer and both session reads.
  */
 export async function prepareOuAccessReview({
   request,
@@ -214,6 +249,8 @@ export async function prepareOuAccessReview({
       await delay(2000);
     }
   }
+
+  await refreshOrgUnitHierarchy(call);
 
   const seed = JSON.parse(
     docker(

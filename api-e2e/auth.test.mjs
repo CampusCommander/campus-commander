@@ -98,6 +98,7 @@ import {
 import { qualificationHeldSignIn } from './qualification-sign-in.mjs';
 import {
   prepareOuAccessReview,
+  refreshOrgUnitHierarchy,
   reviewScenario as selectedReviewScenario,
 } from './ou-access-review.mjs';
 
@@ -1097,7 +1098,8 @@ test(
           }),
         );
         // The scenario of S1 design section 3.12 runs after the review
-        // administrator exists: both full syncs, the seed, and two sign-ins.
+        // administrator exists: both full syncs, the OrgUnit hierarchy refresh,
+        // the seed, and two sign-ins.
         const scenarioRun =
           scenario === 'ou-access'
             ? await startup(() =>
@@ -1353,6 +1355,9 @@ test(
             // Choose one generated subtree: the most devices within a quarter of the
             // domain, ties by path. The seed scopes `tech-lee` to it.
             await timingSignIn('administrator');
+            // The full device and user syncs no longer write cc.org_units. The
+            // orgUnitSync job writes it, so refresh the hierarchy before the seed.
+            await refreshOrgUnitHierarchy(timingCall);
             const unitsAnswer = await timingCall('/api/devices/org-units');
             assert.equal(unitsAnswer.status, 200, unitsAnswer.text);
             const units = JSON.parse(unitsAnswer.text).orgUnits;
