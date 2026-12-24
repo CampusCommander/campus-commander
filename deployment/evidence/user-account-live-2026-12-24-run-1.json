@@ -1,0 +1,564 @@
+{
+  "schemaVersion": 1,
+  "check": "user-account",
+  "status": "passed",
+  "outcome": "completed",
+  "recordedAt": "2026-12-24T19:32:24.126Z",
+  "sourceRevision": "da4586de1638fd0db556d3f647f145db74ba9e98",
+  "nodeVersion": "v24.19.0",
+  "customerId": "C0123456",
+  "subject": "admin@example.org",
+  "testUser": "test-user@example.org",
+  "clientId": "123456789012345678901",
+  "category": "CcLiveAccount",
+  "scopes": [
+    "https://www.googleapis.com/auth/admin.directory.orgunit.readonly",
+    "https://www.googleapis.com/auth/admin.directory.user.readonly",
+    "https://www.googleapis.com/auth/admin.directory.userschema",
+    "https://www.googleapis.com/auth/admin.directory.user"
+  ],
+  "command": "node --import ./libs/application-contracts/test-register.mjs deployment/google-proof/user-account-live.mjs <key-file> <subject> <client-id> <test-user>",
+  "correction": "One constant of this file was corrected by hand after the run. No observed value changed.",
+  "findings": {
+    "orgUnitType": {
+      "question": "What does orgunits.list answer to the type of the built reader, and how many entries have no parent?",
+      "answer": "HTTP 200",
+      "entriesWithoutParent": 1,
+      "rootWithoutParent": true
+    },
+    "userPathsWithoutUnit": {
+      "question": "How many unit paths of the users does no unit hold in the same letter case?",
+      "answer": 0,
+      "distinctPaths": 1,
+      "users": 2,
+      "pages": 1
+    },
+    "userPathsOnlyWithoutLetterCase": {
+      "question": "How many of these paths does a unit hold in another letter case?",
+      "answer": 0
+    },
+    "suspend": {
+      "question": "Does the answer to PATCH suspended=true hold the new state?",
+      "answer": "yes",
+      "suspensionReason": {
+        "answer": "ADMIN",
+        "read": "ADMIN"
+      },
+      "shownAfterSeconds": 1.5
+    },
+    "suspendAgain": {
+      "question": "What does Google answer to the same PATCH again?",
+      "answer": "HTTP 200",
+      "suspensionReason": {
+        "answer": "ADMIN",
+        "read": "ADMIN"
+      },
+      "shownAfterSeconds": 0.3
+    },
+    "reactivate": {
+      "question": "Does the answer to PATCH suspended=false hold the new state?",
+      "answer": "yes",
+      "suspensionReason": {
+        "answer": null,
+        "read": null
+      },
+      "shownAfterSeconds": 1.6
+    },
+    "move": {
+      "question": "Does the answer to PATCH orgUnitPath hold the new path?",
+      "answer": "yes",
+      "suspensionReason": {
+        "answer": null,
+        "read": null
+      },
+      "shownAfterSeconds": 1.6
+    },
+    "patchThreeKinds": {
+      "question": "Does one PATCH body carry the status, the unit, and the values?",
+      "answer": "yes",
+      "answerHoldsNewState": "yes",
+      "shownAfterSeconds": 2.8
+    },
+    "updateThreeKinds": {
+      "question": "Does one PUT body carry the status, the unit, and the values?",
+      "answer": "yes",
+      "answerHoldsNewState": "yes",
+      "shownAfterSeconds": 1.6
+    },
+    "updateNull": {
+      "question": "Does null in that PUT body clear an attribute?",
+      "answer": "cleared"
+    },
+    "patchUnknownUnit": {
+      "question": "What does Google answer to PATCH suspended=true with an unknown unit, and does the status change?",
+      "answer": "HTTP 400 invalid",
+      "statusChanged": false,
+      "unitChanged": false
+    },
+    "updateUnknownUnit": {
+      "question": "What does Google answer to PUT suspended=true with an unknown unit, and does the status change?",
+      "answer": "HTTP 400 invalid",
+      "statusChanged": false,
+      "unitChanged": false
+    },
+    "accountFields": {
+      "question": "Which account fields differ between the first read and the read after the restore?",
+      "answer": "differ: etag",
+      "canDiffer": ["suspensionReason", "lastLoginTime", "etag"],
+      "unexpected": []
+    }
+  },
+  "orgUnits": {
+    "type": "all_including_parent",
+    "httpStatus": 200,
+    "errorReason": null,
+    "entries": 3,
+    "entriesWithoutParent": 1,
+    "rootWithoutParent": true
+  },
+  "userPaths": {
+    "pages": 1,
+    "users": 2,
+    "distinctPaths": 1,
+    "withoutUnit": 0,
+    "onlyWithoutLetterCase": 0
+  },
+  "steps": [
+    {
+      "step": 1,
+      "action": "users.patch",
+      "requested": {
+        "suspended": true
+      },
+      "httpStatus": 200,
+      "errorReason": null,
+      "answerKeys": [
+        "agreedToTerms",
+        "archived",
+        "changePasswordAtNextLogin",
+        "creationTime",
+        "customerId",
+        "emails",
+        "etag",
+        "id",
+        "includeInGlobalAddressList",
+        "ipWhitelisted",
+        "isAdmin",
+        "isDelegatedAdmin",
+        "isGuestUser",
+        "isMailboxSetup",
+        "kind",
+        "languages",
+        "lastLoginTime",
+        "name",
+        "orgUnitPath",
+        "primaryEmail",
+        "recoveryEmail",
+        "suspended",
+        "suspensionReason",
+        "thumbnailPhotoEtag",
+        "thumbnailPhotoUrl"
+      ],
+      "answerHolds": {
+        "suspended": true
+      },
+      "answerSuspensionReason": "ADMIN",
+      "reads": 2,
+      "shown": true,
+      "shownAfterSeconds": 1.5,
+      "readHolds": {
+        "suspended": true
+      },
+      "readSuspensionReason": "ADMIN",
+      "valuesBefore": []
+    },
+    {
+      "step": 2,
+      "action": "users.patch",
+      "requested": {
+        "suspended": true
+      },
+      "httpStatus": 200,
+      "errorReason": null,
+      "answerKeys": [
+        "agreedToTerms",
+        "archived",
+        "changePasswordAtNextLogin",
+        "creationTime",
+        "customerId",
+        "emails",
+        "etag",
+        "id",
+        "includeInGlobalAddressList",
+        "ipWhitelisted",
+        "isAdmin",
+        "isDelegatedAdmin",
+        "isGuestUser",
+        "isMailboxSetup",
+        "kind",
+        "languages",
+        "lastLoginTime",
+        "name",
+        "orgUnitPath",
+        "primaryEmail",
+        "recoveryEmail",
+        "suspended",
+        "suspensionReason",
+        "thumbnailPhotoEtag",
+        "thumbnailPhotoUrl"
+      ],
+      "answerHolds": {
+        "suspended": true
+      },
+      "answerSuspensionReason": "ADMIN",
+      "reads": 1,
+      "shown": true,
+      "shownAfterSeconds": 0.3,
+      "readHolds": {
+        "suspended": true
+      },
+      "readSuspensionReason": "ADMIN",
+      "valuesBefore": []
+    },
+    {
+      "step": 3,
+      "action": "users.patch",
+      "requested": {
+        "suspended": false
+      },
+      "httpStatus": 200,
+      "errorReason": null,
+      "answerKeys": [
+        "agreedToTerms",
+        "archived",
+        "changePasswordAtNextLogin",
+        "creationTime",
+        "customerId",
+        "emails",
+        "etag",
+        "id",
+        "includeInGlobalAddressList",
+        "ipWhitelisted",
+        "isAdmin",
+        "isDelegatedAdmin",
+        "isGuestUser",
+        "isMailboxSetup",
+        "kind",
+        "languages",
+        "lastLoginTime",
+        "name",
+        "orgUnitPath",
+        "primaryEmail",
+        "recoveryEmail",
+        "suspended",
+        "thumbnailPhotoEtag",
+        "thumbnailPhotoUrl"
+      ],
+      "answerHolds": {
+        "suspended": true
+      },
+      "answerSuspensionReason": null,
+      "reads": 2,
+      "shown": true,
+      "shownAfterSeconds": 1.6,
+      "readHolds": {
+        "suspended": true
+      },
+      "readSuspensionReason": null,
+      "valuesBefore": []
+    },
+    {
+      "step": 4,
+      "action": "users.patch",
+      "requested": {
+        "orgUnitPath": "/other-unit"
+      },
+      "httpStatus": 200,
+      "errorReason": null,
+      "answerKeys": [
+        "agreedToTerms",
+        "archived",
+        "changePasswordAtNextLogin",
+        "creationTime",
+        "customerId",
+        "emails",
+        "etag",
+        "id",
+        "includeInGlobalAddressList",
+        "ipWhitelisted",
+        "isAdmin",
+        "isDelegatedAdmin",
+        "isGuestUser",
+        "isMailboxSetup",
+        "kind",
+        "languages",
+        "lastLoginTime",
+        "name",
+        "orgUnitPath",
+        "primaryEmail",
+        "recoveryEmail",
+        "suspended",
+        "thumbnailPhotoEtag",
+        "thumbnailPhotoUrl"
+      ],
+      "answerHolds": {
+        "orgUnitPath": true
+      },
+      "answerSuspensionReason": null,
+      "reads": 2,
+      "shown": true,
+      "shownAfterSeconds": 1.6,
+      "readHolds": {
+        "orgUnitPath": true
+      },
+      "readSuspensionReason": null,
+      "valuesBefore": []
+    },
+    {
+      "step": 5,
+      "action": "users.patch",
+      "requested": {
+        "suspended": true,
+        "orgUnitPath": "/first-unit",
+        "customSchemas": {
+          "CcLiveAccount": {
+            "One": "first value",
+            "Two": "second value"
+          }
+        }
+      },
+      "httpStatus": 200,
+      "errorReason": null,
+      "answerKeys": [
+        "agreedToTerms",
+        "archived",
+        "changePasswordAtNextLogin",
+        "creationTime",
+        "customSchemas",
+        "customerId",
+        "emails",
+        "etag",
+        "id",
+        "includeInGlobalAddressList",
+        "ipWhitelisted",
+        "isAdmin",
+        "isDelegatedAdmin",
+        "isGuestUser",
+        "isMailboxSetup",
+        "kind",
+        "languages",
+        "lastLoginTime",
+        "name",
+        "orgUnitPath",
+        "primaryEmail",
+        "recoveryEmail",
+        "suspended",
+        "suspensionReason",
+        "thumbnailPhotoEtag",
+        "thumbnailPhotoUrl"
+      ],
+      "answerHolds": {
+        "suspended": true,
+        "orgUnitPath": true,
+        "One": true,
+        "Two": true
+      },
+      "answerSuspensionReason": "ADMIN",
+      "reads": 3,
+      "shown": true,
+      "shownAfterSeconds": 2.8,
+      "readHolds": {
+        "suspended": true,
+        "orgUnitPath": true,
+        "One": true,
+        "Two": true
+      },
+      "readSuspensionReason": "ADMIN",
+      "valuesBefore": []
+    },
+    {
+      "step": 6,
+      "action": "users.update",
+      "requested": {
+        "suspended": false,
+        "orgUnitPath": "/other-unit",
+        "customSchemas": {
+          "CcLiveAccount": {
+            "One": "changed value",
+            "Two": null
+          }
+        }
+      },
+      "httpStatus": 200,
+      "errorReason": null,
+      "answerKeys": [
+        "agreedToTerms",
+        "archived",
+        "changePasswordAtNextLogin",
+        "creationTime",
+        "customSchemas",
+        "customerId",
+        "emails",
+        "etag",
+        "id",
+        "includeInGlobalAddressList",
+        "ipWhitelisted",
+        "isAdmin",
+        "isDelegatedAdmin",
+        "isMailboxSetup",
+        "kind",
+        "languages",
+        "lastLoginTime",
+        "name",
+        "orgUnitPath",
+        "primaryEmail",
+        "recoveryEmail",
+        "suspended",
+        "thumbnailPhotoEtag",
+        "thumbnailPhotoUrl"
+      ],
+      "answerHolds": {
+        "suspended": true,
+        "orgUnitPath": true,
+        "One": true,
+        "Two": true
+      },
+      "answerSuspensionReason": null,
+      "reads": 2,
+      "shown": true,
+      "shownAfterSeconds": 1.6,
+      "readHolds": {
+        "suspended": true,
+        "orgUnitPath": true,
+        "One": true,
+        "Two": true
+      },
+      "readSuspensionReason": null,
+      "valuesBefore": ["One", "Two"]
+    },
+    {
+      "step": 7,
+      "action": "users.patch",
+      "requested": {
+        "suspended": true,
+        "orgUnitPath": "/cc-live-account-unknown-unit"
+      },
+      "httpStatus": 400,
+      "errorReason": "invalid",
+      "reads": 13,
+      "statusChanged": false,
+      "unitChanged": false,
+      "readsWithChangedStatus": 0
+    },
+    {
+      "step": 8,
+      "action": "users.update",
+      "requested": {
+        "suspended": true,
+        "orgUnitPath": "/cc-live-account-unknown-unit"
+      },
+      "httpStatus": 400,
+      "errorReason": "invalid",
+      "reads": 13,
+      "statusChanged": false,
+      "unitChanged": false,
+      "readsWithChangedStatus": 0
+    }
+  ],
+  "accountComparison": {
+    "afterLastStep": {
+      "agreedToTerms": "yes",
+      "archived": "yes",
+      "changePasswordAtNextLogin": "yes",
+      "creationTime": "yes",
+      "customSchemas": "no",
+      "customerId": "yes",
+      "emails": "yes",
+      "etag": "no",
+      "id": "yes",
+      "includeInGlobalAddressList": "yes",
+      "ipWhitelisted": "yes",
+      "isAdmin": "yes",
+      "isDelegatedAdmin": "yes",
+      "isEnforcedIn2Sv": "yes",
+      "isEnrolledIn2Sv": "yes",
+      "isGuestUser": "yes",
+      "isMailboxSetup": "yes",
+      "kind": "yes",
+      "languages": "yes",
+      "lastLoginTime": "yes",
+      "name": "yes",
+      "orgUnitPath": "no",
+      "primaryEmail": "yes",
+      "suspended": "yes"
+    },
+    "afterRestore": {
+      "agreedToTerms": "yes",
+      "archived": "yes",
+      "changePasswordAtNextLogin": "yes",
+      "creationTime": "yes",
+      "customerId": "yes",
+      "emails": "yes",
+      "etag": "no",
+      "id": "yes",
+      "includeInGlobalAddressList": "yes",
+      "ipWhitelisted": "yes",
+      "isAdmin": "yes",
+      "isDelegatedAdmin": "yes",
+      "isEnforcedIn2Sv": "yes",
+      "isEnrolledIn2Sv": "yes",
+      "isGuestUser": "yes",
+      "isMailboxSetup": "yes",
+      "kind": "yes",
+      "languages": "yes",
+      "lastLoginTime": "yes",
+      "name": "yes",
+      "orgUnitPath": "yes",
+      "primaryEmail": "yes",
+      "suspended": "yes"
+    }
+  },
+  "cleanup": [
+    {
+      "part": "status",
+      "method": "PATCH",
+      "httpStatus": 200,
+      "errorReason": null
+    },
+    {
+      "part": "unit",
+      "method": "PATCH",
+      "httpStatus": 200,
+      "errorReason": null
+    },
+    {
+      "part": "values",
+      "method": "PUT",
+      "httpStatus": 200,
+      "errorReason": null
+    },
+    {
+      "part": "category",
+      "method": "DELETE",
+      "httpStatus": 204,
+      "errorReason": null
+    }
+  ],
+  "finalRead": {
+    "httpStatus": 200,
+    "active": true,
+    "unit": "/first-unit",
+    "holdsValue": false,
+    "heldForSeconds": 15,
+    "categoryHttpStatus": 404
+  },
+  "restored": true,
+  "limitations": [
+    "The answers settle one test user of one domain on the day of the run.",
+    "The check writes only the status, the unit, and the CcLiveAccount values of that user. No body holds a password field.",
+    "Each time starts at the answer of a write and ends at the first read that shows the new state, with one read each second.",
+    "The domain has no ChromeOS device, so the device half of the checks L2 and L3 of the OU design stays open.",
+    "A unit reads /first-unit or /other-unit. The evidence holds the values that the check writes. Of the other account fields it holds only suspensionReason."
+  ],
+  "durationMs": 92589
+}
