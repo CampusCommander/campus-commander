@@ -529,28 +529,6 @@ function damagedNumber(
     : null;
 }
 
-/** One line of a cell, as the value checks take it. */
-function enteredValue(
-  text: string,
-  field: UserAttributeField,
-): UserAttributeValue {
-  if (field.fieldType !== 'BOOL') return text;
-  const word = text.toLowerCase();
-  return word === 'yes' ? true : word === 'no' ? false : text;
-}
-
-export type UserEditAttributeAnswer =
-  | UserEditAnswer<UserAttributeScalar[]>
-  | { answer: 'clear' };
-
-/**
- * The meaning of an attribute cell beside the fresh values of the user. The first match decides,
- * so a cell that nobody edited stays, also when its value breaks a rule of the value editor.
- *
- * `blankChecksum` is true when the file has a Checksum column and the cell of this row is blank.
- * The text import of Excel splits a row at each line end. The cell then holds its first line only,
- * and each later column of the row is blank. An export writes Checksum last, so its blank cell is
- * the sign. There is no such sign in a file without that column, with that column before the list,
 /**
  * Whether a text is a stored one that lost letters: `?` stands for one or more characters outside
  * ASCII, and the rest is equal. A program writes `?` when its format does not hold a character.
@@ -573,6 +551,28 @@ function lostLetters(text: string, stored: string): boolean {
   });
 }
 
+/** One line of a cell, as the value checks take it. */
+function enteredValue(
+  text: string,
+  field: UserAttributeField,
+): UserAttributeValue {
+  if (field.fieldType !== 'BOOL') return text;
+  const word = text.toLowerCase();
+  return word === 'yes' ? true : word === 'no' ? false : text;
+}
+
+export type UserEditAttributeAnswer =
+  | UserEditAnswer<UserAttributeScalar[]>
+  | { answer: 'clear' };
+
+/**
+ * The meaning of an attribute cell beside the fresh values of the user. The first match decides,
+ * so a cell that nobody edited stays, also when its value breaks a rule of the value editor.
+ *
+ * `blankChecksum` is true when the file has a Checksum column and the cell of this row is blank.
+ * The text import of Excel splits a row at each line end. The cell then holds its first line only,
+ * and each later column of the row is blank. An export writes Checksum last, so its blank cell is
+ * the sign. There is no such sign in a file without that column, with that column before the list,
  * or with the list before the User ID. Its split list cell reads as a shorter list.
  */
 export function userEditAttributeAnswer(
@@ -595,6 +595,13 @@ export function userEditAttributeAnswer(
   const damage =
     lines.length === 1 ? damagedNumber(lines[0], field, stored) : null;
   if (damage !== null) return refused('value-damaged', damage);
+  if (
+    lines.some((line) => stored.texts.some((entry) => lostLetters(line, entry)))
+  )
+    return refused(
+      'value-damaged',
+      'The spreadsheet replaced letters with question marks. Save the file as CSV UTF-8.',
+    );
   let value: UserAttributeScalar[];
   try {
     value = checkUserAttributeValues(
@@ -616,13 +623,6 @@ export function userEditAttributeAnswer(
     return refused(
       'value-damaged',
       'The spreadsheet split this row. Open the CSV file itself and save it as CSV UTF-8.',
-    );
-  if (
-    lines.some((line) => stored.texts.some((entry) => lostLetters(line, entry)))
-  )
-    return refused(
-      'value-damaged',
-      'The spreadsheet replaced letters with question marks. Save the file as CSV UTF-8.',
     );
   return { answer: 'assign', value };
 }
