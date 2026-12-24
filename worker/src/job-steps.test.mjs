@@ -11014,7 +11014,6 @@ for (const family of ['account', 'value']) {
 
   test(`S4-W3 ${family}: a cancel request before a repeat leaves network-failure for a user without an answer`, async () => {
     const userIds = ['lost', 'busy'];
-    let run;
     const directory = accountDirectory({ fakeGoogle, testClock }, userIds, {
       answer: (part, serve) => {
         // The cancel request lands while the only request of each user is on its way.
@@ -11024,7 +11023,7 @@ for (const family of ['account', 'value']) {
         return null;
       },
     });
-    run = await startAccountRun(location, {
+    const run = await startAccountRun(location, {
       family,
       action: 'suspend',
       userIds,
