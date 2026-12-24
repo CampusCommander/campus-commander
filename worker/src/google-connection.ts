@@ -36,6 +36,7 @@ import {
 import { createSyncJobTypes } from './sync-job-types';
 import { createDirectorySyncJobTypes } from './directory-sync-job-types';
 import { userSchemaJobTypes } from './user-schema-job-types';
+import { userAccountJobTypes } from './user-account-job-types';
 import { userAttributeJobTypes } from './user-attribute-job-types';
 import {
   exportJobTypes,
@@ -212,16 +213,20 @@ export class GoogleWorker {
         }),
       );
       // The value write type registers here too (slice 8b scope item B3). The writer serves both
-      // the value write and the masked read-back.
-      const valueWriter = new GoogleUserWriter();
+      // the value write and the masked read-back. The account type shares that writer (Users S4).
+      const userWriter = new GoogleUserWriter();
+      const userWrites = {
+        database: {
+          query: (sql: string, values?: unknown[]) => pool.query(sql, values),
+        },
+        credential: cipher,
+        writer: userWriter,
+        reader: userWriter,
+        cache: deferredEntityCache(() => this.cache()),
+      };
       defineJobTypes(
-        ...userAttributeJobTypes({
-          database: { query: (sql, values) => pool.query(sql, values) },
-          credential: cipher,
-          writer: valueWriter,
-          reader: valueWriter,
-          cache: deferredEntityCache(() => this.cache()),
-        }),
+        ...userAttributeJobTypes(userWrites),
+        ...userAccountJobTypes(userWrites),
       );
       // The sync types of this family register at frame construction, so the production registry
       // holds no test type (slice 4 ruling 2, eng-lead family ruling 2). The credential cipher opens

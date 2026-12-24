@@ -1,9 +1,18 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   USER_ACCOUNT_CONFIRM_PHRASES,
   USER_ACCOUNT_PREVIEW_ACTIONS,
 } from '@campus/application-contracts';
+import * as batchDouble from '../../libs/google-connection/src/lib/batch-fake.mjs';
+import {
+  accountDirectory,
+  accountItem,
+  startAccountRun,
+} from '../../worker/src/user-account-job.fixture.mjs';
 import { clearAccessRows } from './access-cleanup.mjs';
 import { clearJobs } from './job-cleanup.mjs';
 
@@ -15,6 +24,9 @@ import { clearJobs } from './job-cleanup.mjs';
  * the confirm pair. The scope screen of a move is in batch-scope-screen.integration.mjs. A trial
  * that changes a shared row runs in a transaction that rolls back. The two checks that commit such
  * a change copy the rows first and write them back.
+ *
+ * Users S4-W2 adds the checks "UA run". Each one runs the production frame on the runtime role
+ * against a Google double, so no request leaves the process.
  */
 export async function qualifyUserAccountJobs({
   runtime,
@@ -177,6 +189,17 @@ export async function qualifyUserAccountJobs({
     admin('UPDATE cc.google_connection SET active=$1 WHERE singleton', [
       active,
     ]);
+  const { credential, envelope, subject } = await adminRow(
+    `SELECT g.id AS credential,g.envelope,g.delegated_subject AS subject
+      FROM cc.google_connection c JOIN cc.google_credentials g ON g.id=c.credential_id WHERE c.singleton`,
+  );
+  const setEnvelope = (value) =>
+    admin('UPDATE cc.google_credentials SET envelope=$2::jsonb WHERE id=$1', [
+      credential,
+      value,
+    ]);
+  /** The job files of the runs. */
+  const folder = await mkdtemp(join(tmpdir(), 'cc-ua-'));
 
   const root = `/UA-${randomUUID().slice(0, 8)}`;
   const inside = `${root}/In`;
@@ -458,6 +481,16 @@ export async function qualifyUserAccountJobs({
 
   try {
     if (!connection.active) await setActive(true);
+    // An earlier suite can leave the credential without its envelope. A run needs the form of one,
+    // and no test opens it.
+    if (envelope === null)
+      await setEnvelope({
+        format: 1,
+        keyId: 'fixture-key',
+        iv: '0123456789abcdef',
+        tag: '0123456789abcdefghijkl',
+        ciphertext: 'Zml4dHVyZQ',
+      });
 
     await check(
       'UA types: the account type has one row, the reset type has none, and the closed lists hold both',
@@ -685,14 +718,31 @@ export async function qualifyUserAccountJobs({
         const userId = await addUser({
           custom_schemas_changed_at: await at('-1 hour'),
         });
+        // One user that no call names, and one that holds the answer of Google without a stamp.
+        const other = await userRow(await addUser());
+        const holder = await userRow(
+          await addUser({
+            suspended: true,
+            suspension_reason: 'ADMIN',
+            org_unit_path: outside,
+          }),
+        );
         const before = await userRow(userId);
         const observedAt = await at('0 seconds');
         assert.deepEqual(
-          await applyAccount(runtime, executionId, [
-            observation(userId, observedAt),
-          ]),
-          { applied: 1, changed: [userId] },
+          await applyAccount(
+            runtime,
+            executionId,
+            [userId, holder.user_id].map((id) => observation(id, observedAt)),
+          ),
+          { applied: 2, changed: [userId] },
         );
+        assert.deepEqual(await userRow(other.user_id), other);
+        assert.deepEqual(await userRow(holder.user_id), {
+          ...holder,
+          account_changed_at: observedAt,
+          record_version: holder.record_version + 1,
+        });
         const written = {
           ...before,
           suspended: true,
@@ -1916,8 +1966,361 @@ export async function qualifyUserAccountJobs({
         }
       },
     );
+
+    /** The runtime role as the database of one run. `calls` holds each statement in order. */
+    const runDatabase = () => {
+      const calls = [];
+      const database = {
+        calls,
+        async query(text, values = []) {
+          calls.push({ text, values });
+          return await runtime.query(text, values);
+        },
+        async transaction(work) {
+          await runtime.query('BEGIN');
+          try {
+            const result = await work(database);
+            await runtime.query('COMMIT');
+            return result;
+          } catch (error) {
+            await runtime.query('ROLLBACK');
+            throw error;
+          }
+        },
+      };
+      return database;
+    };
+    /**
+     * Start one job of `cc.create_job` through the production frame, job type, and Google user
+     * writer. `between` runs once, after the first round has its answer and before the next round.
+     */
+    const accountRun = async (
+      actor,
+      action,
+      userIds,
+      {
+        destination = inside,
+        directory = accountDirectory(batchDouble, userIds, {
+          orgUnitPath: inside,
+        }),
+        recorded = {},
+        roundSize = 250,
+        between,
+      } = {},
+    ) => {
+      const write = directory.writer.writeAccounts.bind(directory.writer);
+      let change = between;
+      directory.writer.writeAccounts = async (...values) => {
+        const result = await write(...values);
+        await change?.();
+        change = undefined;
+        return result;
+      };
+      const move =
+        action === 'move-org-unit'
+          ? { before: inside, after: destination }
+          : undefined;
+      const job = await createJob(runtime, actor, 'userAccountAction', action);
+      const run = await startAccountRun(folder, {
+        action,
+        items: userIds.map((userId) => accountItem(userId, action, move)),
+        directory,
+        recorded: Object.fromEntries(
+          userIds.map((userId) => [userId, recorded[userId] ?? inside]),
+        ),
+        options: { roundSize },
+        job: { ...job, customerId: customer },
+        database: runDatabase(),
+      });
+      const protection = () =>
+        run.database.calls.filter(({ text }) =>
+          text.includes('cc.user_protection('),
+        );
+      return Object.assign(run, {
+        protection,
+        /** The users that each protection read, the journal, and Google received. */
+        named: async () => ({
+          protection: protection().map(({ values }) =>
+            JSON.parse(values[2]).map(({ userId }) => userId),
+          ),
+          journal: (await run.journal(Math.ceil(userIds.length / roundSize)))
+            .sent,
+          google: directory.patches().map((part) => part.key),
+        }),
+      });
+    };
+    const skipped = { error: 'skipped', reason: 'permission-changed' };
+
+    await check(
+      'UA run: a user inside the scope succeeds, and no call names a user outside it',
+      async () => {
+        const [stays, recordedOutside, nowOutside] = [
+          await addUser(),
+          await addUser(),
+          await addUser({ org_unit_path: outside }),
+        ];
+        const userIds = [stays, recordedOutside, nowOutside];
+        const run = await accountRun(mover, 'suspend', userIds, {
+          recorded: { [recordedOutside]: outside },
+        });
+        assert.deepEqual(await run.complete(), {
+          status: 'completed-with-errors',
+          successCount: 1,
+          failureCount: 2,
+        });
+        const entries = await run.entries();
+        assert.equal(entries[stays].outcome, 'succeeded');
+        assert.deepEqual(entries[recordedOutside], skipped);
+        assert.deepEqual(entries[nowOutside], skipped);
+        assert.deepEqual(await run.named(), {
+          protection: [[stays]],
+          journal: [stays],
+          google: [stays],
+        });
+        assert.deepEqual(
+          await admin(
+            `SELECT entity_id,outcome,actor_id FROM cc.entity_job_index
+              WHERE execution_id=$1 ORDER BY array_position($2::text[],entity_id)`,
+            [run.executionId, userIds],
+          ),
+          userIds.map((userId) => ({
+            entity_id: userId,
+            outcome: userId === stays ? 'succeeded' : 'failed',
+            actor_id: mover,
+          })),
+        );
+      },
+    );
+
+    await check(
+      'UA run: a right that the person loses between two rounds stops the second round',
+      async () => {
+        const lose = (where) =>
+          `DELETE FROM cc.access_scope_paths WHERE principal_id=$1 AND ${where}`;
+        for (const [label, sql] of Object.entries({
+          'the OU of the users': lose(`org_unit_path='${inside}'`),
+          'the destination': lose(`org_unit_path='${outside}'`),
+          'User Write': lose("action='users:write'"),
+          'User Bulk Actions': lose("action='users:bulk-actions'"),
+          'the account':
+            'UPDATE cc.application_principals SET enabled=false WHERE id=$1',
+        })) {
+          const rights = ['users:write', 'users:bulk-actions'];
+          const actor = await person(label, [], {
+            scoped: rights,
+            elsewhere: rights,
+          });
+          const [first, second] = [await addUser(), await addUser()];
+          const run = await accountRun(
+            actor,
+            'move-org-unit',
+            [first, second],
+            {
+              destination: outside,
+              roundSize: 1,
+              between: () => admin(sql, [actor]),
+            },
+          );
+          await run.step('updateApiData');
+          const entries = await run.entries('updateApiData');
+          assert.equal(entries[first].outcome, 'succeeded', label);
+          assert.deepEqual(entries[second], skipped, label);
+          assert.deepEqual(
+            await run.named(),
+            { protection: [[first]], journal: [first], google: [first] },
+            label,
+          );
+        }
+      },
+    );
+
+    await check(
+      'UA run: the connection address that arrives in the cache after the start protects its user',
+      async () => {
+        for (const [label, column] of [
+          ['an alias', 'aliases=jsonb_build_array($2::text)'],
+          ['the primary email', 'primary_email=$2'],
+        ])
+          for (const actor of [everyone, mover])
+            for (const action of USER_ACCOUNT_PREVIEW_ACTIONS) {
+              const name = `${label}, ${actor === mover ? 'scoped' : 'all'}, ${action}`;
+              const [free, owner] = [await addUser(), await addUser()];
+              const run = await accountRun(actor, action, [free, owner]);
+              await admin(`UPDATE cc.users SET ${column} WHERE user_id=$1`, [
+                owner,
+                subject.toUpperCase(),
+              ]);
+              const before = await userRow(owner);
+              await run.complete();
+              const entry = (await run.entries())[owner];
+              assert.deepEqual(
+                [entry.outcome, entry.error],
+                ['failed', 'account-protected'],
+                name,
+              );
+              // Sign out has no request yet.
+              const sent = action === 'sign-out' ? [] : [free];
+              assert.deepEqual(
+                await run.named(),
+                { protection: [[free, owner]], journal: sent, google: sent },
+                name,
+              );
+              assert.deepEqual(await userRow(owner), before, name);
+            }
+      },
+    );
+
+    await check(
+      'UA run: a replaced connection stops the next round with connection-changed',
+      async () => {
+        const [first, second] = [await addUser(), await addUser()];
+        const replacement = randomUUID();
+        const point = (id) =>
+          admin(
+            `UPDATE cc.google_connection c SET credential_id=g.id,generation=g.generation
+              FROM cc.google_credentials g WHERE g.id=$1 AND c.singleton`,
+            [id],
+          );
+        try {
+          const run = await accountRun(everyone, 'suspend', [first, second], {
+            roundSize: 1,
+            between: async () => {
+              await admin(
+                `INSERT INTO cc.google_credentials(id,generation,customer_id,envelope,client_id,delegated_subject)
+                 SELECT $1,(SELECT max(generation)+1 FROM cc.google_credentials),g.customer_id,g.envelope,
+                   g.client_id,g.delegated_subject FROM cc.google_credentials g WHERE g.id=$2`,
+                [replacement, credential],
+              );
+              await point(replacement);
+            },
+          });
+          await run.step('updateApiData');
+          const entries = await run.entries('updateApiData');
+          assert.equal(entries[first].outcome, 'succeeded');
+          assert.deepEqual(
+            [entries[second].outcome, entries[second].error],
+            ['failed', 'connection-changed'],
+          );
+          assert.deepEqual(await run.named(), {
+            protection: [[first]],
+            journal: [first],
+            google: [first],
+          });
+        } finally {
+          await point(credential);
+          await admin('DELETE FROM cc.google_credentials WHERE id=$1', [
+            replacement,
+          ]);
+        }
+      },
+    );
+
+    await check(
+      'UA run: the protection read takes the permission version of this moment and the customer of the job',
+      async () => {
+        const userId = await addUser();
+        const actor = await person('new version', [
+          'users:read',
+          'users:write',
+          'users:bulk-actions',
+        ]);
+        const run = await accountRun(actor, 'suspend', [userId]);
+        // Another change moves the version of the person. The rights stay.
+        await admin(
+          'UPDATE cc.application_principals SET permission_version=permission_version+1 WHERE id=$1',
+          [actor],
+        );
+        await run.step('updateApiData');
+        const entries = await run.entries('updateApiData');
+        assert.equal(entries[userId].outcome, 'succeeded');
+        const [{ text, values }] = run.protection();
+        const rowsOf = async (target) =>
+          (await runtime.query(text, [target, ...values.slice(1)])).rows;
+        assert.deepEqual(await rowsOf(customer), [
+          { userId, connectionAccount: false },
+        ]);
+        assert.deepEqual(await rowsOf('C0other'), []);
+      },
+    );
+
+    await check(
+      'UA run: Suspend and Move change the three columns, and an older sync page brings no old value back',
+      async () => {
+        const userId = await addUser();
+        const old = await userRow(userId);
+        const directory = accountDirectory(batchDouble, [userId], {
+          orgUnitPath: inside,
+        });
+        const columns = ({ suspended, suspension_reason, org_unit_path }) => ({
+          suspended,
+          suspension_reason,
+          org_unit_path,
+        });
+        for (const [action, path] of [
+          ['suspend', inside],
+          ['move-org-unit', outside],
+        ]) {
+          const run = await accountRun(everyone, action, [userId], {
+            destination: outside,
+            directory,
+          });
+          assert.equal((await run.complete()).status, 'completed', action);
+          const expected = {
+            suspended: true,
+            suspension_reason: 'ADMIN',
+            org_unit_path: path,
+          };
+          const written = await userRow(userId);
+          assert.deepEqual(columns(written), expected, action);
+          // Google answered this page before the write, so it holds the old values.
+          await call(
+            runtime,
+            'upsert_users',
+            customer,
+            JSON.stringify([
+              {
+                ...pageUser(userId),
+                suspended: old.suspended,
+                suspensionReason: old.suspension_reason,
+                orgUnitPath: old.org_unit_path,
+              },
+            ]),
+            await at('-1 second', written.account_changed_at),
+          );
+          const synced = await userRow(userId);
+          assert.equal(synced.given_name, 'Page', 'the page arrived');
+          assert.deepEqual(columns(synced), expected, action);
+        }
+        const before = await userRow(userId);
+        const run = await accountRun(
+          everyone,
+          'require-password-change',
+          [userId],
+          { directory },
+        );
+        assert.equal((await run.complete()).status, 'completed');
+        assert.deepEqual(await userRow(userId), before);
+      },
+    );
   } finally {
     await restoreAll([
+      () => rm(folder, { recursive: true, force: true }),
+      async () => {
+        // The audit index refuses every delete, so a replica session removes the rows of this suite.
+        const superuser = await connect('postgres', 'cc-app');
+        try {
+          await superuser.query('BEGIN');
+          await superuser.query('SET LOCAL session_replication_role=replica');
+          await superuser.query(
+            'DELETE FROM cc.entity_job_index WHERE job_id=ANY($1::uuid[])',
+            [made.jobs],
+          );
+          await superuser.query('COMMIT');
+        } finally {
+          await close(superuser);
+        }
+      },
+      () => setEnvelope(envelope),
       () =>
         admin('DELETE FROM cc.job_publications WHERE job_id=ANY($1::uuid[])', [
           made.jobs,

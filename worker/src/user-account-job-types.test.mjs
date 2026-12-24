@@ -1,0 +1,752 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+import * as batchDouble from '../../libs/google-connection/src/lib/batch-fake.mjs';
+import {
+  accountDirectory,
+  accountItem,
+  protectionRow,
+  startAccountRun,
+} from './user-account-job.fixture.mjs';
+
+/**
+ * The account job type (Users S4). Each test runs the production frame, job type, and Google user
+ * writer against the directory double, so a request counts on the Google side.
+ */
+
+const customerId = 'C0123456';
+const statusMask = 'suspended,suspensionReason,orgUnitPath';
+/** The four actions that send a request, with the body and the state that Google stores. */
+const sentActions = {
+  suspend: {
+    body: { suspended: true },
+    observed: { suspended: true, suspensionReason: 'ABUSE' },
+  },
+  reactivate: {
+    body: { suspended: false },
+    observed: { suspended: false, suspensionReason: null },
+  },
+  'move-org-unit': {
+    body: { orgUnitPath: '/Schools/B' },
+    observed: {
+      suspended: false,
+      suspensionReason: null,
+      orgUnitPath: '/Schools/B',
+    },
+  },
+  'require-password-change': {
+    body: { changePasswordAtNextLogin: true },
+    observed: { changePasswordAtNextLogin: true },
+    mask: 'changePasswordAtNextLogin',
+  },
+};
+/** The three actions that change a cached column. */
+const cachedActions = Object.keys(sentActions).slice(0, 3);
+
+let location;
+before(async () => {
+  location = await mkdtemp(join(tmpdir(), 'cc-user-account-job-types-'));
+});
+after(async () => {
+  if (location) await rm(location, { recursive: true, force: true });
+});
+
+/** A directory whose users do not hold the new state of the action yet. */
+function directoryFor(action, userIds = ['u1'], hooks = {}) {
+  const directory = accountDirectory(batchDouble, userIds, hooks);
+  if (action === 'reactivate')
+    for (const user of directory.users.values())
+      Object.assign(user, { suspended: true, suspensionReason: 'ADMIN' });
+  return directory;
+}
+const start = ({
+  action = 'suspend',
+  userIds = ['u1'],
+  directory = directoryFor(action, userIds),
+  ...options
+} = {}) =>
+  startAccountRun(location, { action, userIds, directory, ...options });
+const keysOf = (parts) => parts.map((part) => part.key);
+/** The user IDs that each protection read asked for. */
+const protectionReads = (run) =>
+  run.database
+    .valuesOf('user_protection')
+    .map((values) => JSON.parse(values[2]).map(({ userId }) => userId));
+const cacheCalls = (run) =>
+  run.database
+    .valuesOf('apply_user_account_job_values')
+    .map((values) => JSON.parse(values[3]));
+const unavailable = { message: 'job-step-unavailable' };
+/** One result entry without its time. */
+function untimed(entry) {
+  const rest = { ...entry };
+  delete rest.observedAt;
+  return rest;
+}
+
+test('each action sends its one field and takes the new state from the write answer', async () => {
+  for (const [action, { body, observed }] of Object.entries(sentActions)) {
+    const directory = directoryFor(action, ['u1', 'u2']);
+    // Another administrator changed both users after the preview. The answer of Google decides.
+    for (const user of directory.users.values()) {
+      user.orgUnitPath = '/Schools/Other';
+      if (action === 'suspend') user.suspensionReason = 'ABUSE';
+    }
+    const run = await start({ action, userIds: ['u1', 'u2'], directory });
+    // The cache already holds the new state of the second user.
+    run.state.cacheAnswer = () => ({ applied: 2, changed: ['u1'] });
+    assert.deepEqual(
+      await run.complete(),
+      { status: 'completed', successCount: 2, failureCount: 0 },
+      action,
+    );
+    assert.deepEqual(
+      directory
+        .patches()
+        .map(({ path, query, body }) => ({ path, query, body })),
+      ['u1', 'u2'].map((userId) => ({
+        path: `/admin/directory/v1/users/${userId}`,
+        query: {},
+        body,
+      })),
+      action,
+    );
+    assert.deepEqual(directory.reads(), [], 'a proven user needs no read-back');
+    const expected =
+      action === 'require-password-change'
+        ? observed
+        : { orgUnitPath: '/Schools/Other', ...observed };
+    const { u1 } = await run.entries();
+    const { observedAt, ...entry } = u1;
+    assert.ok(Number.isFinite(Date.parse(observedAt)));
+    assert.deepEqual(
+      entry,
+      {
+        outcome: 'succeeded',
+        googleStatus: 200,
+        verifiedBy: 'write-response',
+        observed: expected,
+      },
+      action,
+    );
+    if (!cachedActions.includes(action)) {
+      assert.deepEqual(cacheCalls(run), [], 'no cached column changes');
+      assert.deepEqual(run.events, [], 'no event names an unchanged user');
+      continue;
+    }
+    assert.deepEqual(cacheCalls(run), [
+      ['u1', 'u2'].map((userId) => ({ userId, observedAt, ...expected })),
+    ]);
+    assert.deepEqual(run.events, [
+      { key: `cc:query-gen:user:${customerId}` },
+      {
+        channel: `cc:entity-events:${customerId}`,
+        event: {
+          type: 'entity-batch',
+          jobId: run.jobId,
+          entityType: 'user',
+          batch: 0,
+          batchCount: 1,
+          ids: ['u1'],
+          removedIds: [],
+        },
+      },
+    ]);
+  }
+});
+
+test('each action settles a lost write answer from its masked read-back', async () => {
+  for (const [action, { body, observed, mask }] of Object.entries(
+    sentActions,
+  )) {
+    // Google stores the change, and its answer never arrives.
+    const directory = directoryFor(action, ['u1'], {
+      answer: (part, serve) => {
+        const reply = serve();
+        return part.method === 'PATCH' ? null : reply;
+      },
+    });
+    const run = await start({ action, directory });
+    if (action === 'suspend')
+      directory.users.get('u1').suspensionReason = 'ABUSE';
+    await run.step('updateApiData');
+    assert.equal((await run.entries('updateApiData')).u1.error, 'unknown');
+    await run.step('verifyApiData');
+    assert.deepEqual(run.sleeps, [30_000], action);
+    assert.deepEqual(
+      directory.patches().map((part) => part.body),
+      [body],
+    );
+    assert.deepEqual(
+      directory.reads().map(({ path, query }) => ({ path, query })),
+      [
+        {
+          path: '/admin/directory/v1/users/u1',
+          query: { fields: mask ?? statusMask },
+        },
+      ],
+      action,
+    );
+    const { u1 } = await run.entries();
+    assert.equal(u1.outcome, 'succeeded', action);
+    assert.equal(u1.verifiedBy, 'read-back');
+    const state = mask ? observed : { orgUnitPath: '/Schools/A', ...observed };
+    assert.deepEqual(u1.observed, state);
+    await run.step('updateEntityCache');
+    assert.deepEqual(
+      cacheCalls(run),
+      mask ? [] : [[{ userId: 'u1', observedAt: u1.observedAt, ...state }]],
+    );
+    assert.equal((await run.finalize()).status, 'completed');
+  }
+});
+
+test('a read-back that differs is Failed, and Unknown for Require password change', async () => {
+  for (const action of Object.keys(sentActions)) {
+    // Neither the request nor its answer arrives, so Google keeps the old state.
+    const directory = directoryFor(action, ['u1'], {
+      answer: (part, serve) => (part.method === 'PATCH' ? null : serve()),
+    });
+    const run = await start({ action, directory });
+    const { status } = await run.complete();
+    const entry = untimed((await run.entries()).u1);
+    const failed = cachedActions.includes(action);
+    assert.deepEqual(
+      entry,
+      {
+        ...(failed
+          ? { outcome: 'failed', error: 'invalid-response' }
+          : {
+              outcome: 'unknown',
+              error: 'unknown',
+              fallback: 'invalid-response',
+            }),
+        reason: 'value-differs',
+        googleStatus: 200,
+        verifiedBy: 'read-back',
+      },
+      action,
+    );
+    assert.equal(status, failed ? 'failed' : 'needs-review', action);
+    assert.equal(run.database.execution.failure, 'invalid-response');
+    assert.deepEqual(run.sleeps, Array(failed ? 1 : 3).fill(30_000), action);
+    assert.equal(directory.reads().length, failed ? 1 : 3);
+    assert.equal(directory.patches().length, 1);
+    assert.deepEqual(cacheCalls(run), []);
+    assert.deepEqual(run.events, []);
+  }
+});
+
+test('a write answer that proves nothing is Unknown and never Failed', async () => {
+  const cases = [
+    ['the ID of another user', 'suspend', { id: 'u2' }],
+    ['the old suspended flag', 'suspend', { suspended: false }],
+    ['the old suspended flag', 'reactivate', { suspended: true }],
+    ['the old path', 'move-org-unit', { orgUnitPath: '/Schools/A' }],
+    ['other letter case', 'move-org-unit', { orgUnitPath: '/schools/b' }],
+    [
+      'the old password flag',
+      'require-password-change',
+      { changePasswordAtNextLogin: false },
+    ],
+    [
+      'no password flag',
+      'require-password-change',
+      { changePasswordAtNextLogin: undefined },
+    ],
+    ['no ID', 'suspend', { id: undefined }],
+    ['no suspended flag', 'reactivate', { suspended: undefined }],
+    ['no path', 'suspend', { orgUnitPath: undefined }],
+  ];
+  for (const [name, action, change] of cases) {
+    const directory = directoryFor(action, ['u1'], {
+      answer: (_part, serve) => {
+        const reply = serve();
+        return { ...reply, body: { ...reply.body, ...change } };
+      },
+    });
+    const run = await start({ action, directory });
+    await run.step('updateApiData');
+    const { u1 } = await run.entries('updateApiData');
+    assert.equal(u1.outcome, 'unknown', `${action}: ${name}`);
+    assert.equal(u1.error, 'unknown', `${action}: ${name}`);
+    assert.equal(u1.fallback, 'invalid-response', `${action}: ${name}`);
+    assert.equal(Object.hasOwn(u1, 'observed'), false);
+    assert.equal(directory.patches().length, 1);
+  }
+  // A body that is not a user.
+  const directory = directoryFor('suspend', ['u1'], {
+    answer: () => ({ status: 200, raw: 'not a user' }),
+  });
+  const run = await start({ directory });
+  await run.step('updateApiData');
+  const { u1 } = await run.entries('updateApiData');
+  assert.deepEqual([u1.error, u1.fallback], ['unknown', 'invalid-response']);
+  assert.equal(JSON.stringify(u1).includes('not a user'), false);
+});
+
+test('a user that no read-back proves stays Unknown after three passes', async () => {
+  const directory = directoryFor('suspend', ['u1'], {
+    answer: (part, serve) => {
+      serve();
+      // The write answer is lost, and each read-back omits the masked fields.
+      return part.method === 'PATCH' ? null : { status: 200, body: {} };
+    },
+  });
+  const run = await start({ directory });
+  assert.deepEqual(await run.complete(), {
+    status: 'needs-review',
+    successCount: 0,
+    failureCount: 1,
+  });
+  const { u1 } = await run.entries();
+  assert.deepEqual(
+    [u1.error, u1.reason, u1.fallback],
+    ['unknown', 'verification-failed', 'invalid-response'],
+  );
+  assert.deepEqual(run.sleeps, [30_000, 30_000, 30_000]);
+  assert.equal(directory.reads().length, 3);
+  assert.equal(directory.patches().length, 1);
+  assert.deepEqual(cacheCalls(run), []);
+});
+
+test('a repeated step never sends a request again that left without an answer', async () => {
+  const userIds = ['u1', 'u2', 'owner'];
+  const directory = directoryFor('suspend', userIds);
+  const run = await start({ userIds, directory });
+  const protect = (protectedIds) => {
+    run.state.protection = (ids) =>
+      ids.map((userId) => protectionRow(userId, protectedIds.includes(userId)));
+  };
+  protect(['owner']);
+  // The journal takes the answer of `u2`. The worker loses the answer of `u1` after its request
+  // left, and Kestra repeats the same attempt.
+  const writeJson = run.store.writeJson.bind(run.store);
+  run.store.writeJson = async (path, value, maximum) => {
+    if (value.answer?.deviceId === 'u1') {
+      run.store.writeJson = writeJson;
+      throw new Error('the job volume is not available');
+    }
+    return await writeJson(path, value, maximum);
+  };
+  await assert.rejects(run.step('updateApiData'), unavailable);
+  assert.deepEqual(keysOf(directory.patches()), ['u1', 'u2']);
+  // The repeat reads the protection of the user who never left, and it keeps the outcome of each
+  // user who left.
+  protect(userIds);
+  await run.step('updateApiData');
+  assert.deepEqual(protectionReads(run), [userIds, ['owner']]);
+  assert.equal(directory.patches().length, 2, 'no second request');
+  const { u1, u2, owner } = await run.entries('updateApiData');
+  assert.deepEqual([u1.error, u1.fallback], ['unknown', 'network-failure']);
+  assert.deepEqual(
+    [u2.outcome, u2.verifiedBy],
+    ['succeeded', 'write-response'],
+  );
+  assert.equal(owner.error, 'account-protected');
+  await run.step('verifyApiData');
+  const verified = (await run.entries()).u1;
+  assert.deepEqual(
+    [verified.outcome, verified.verifiedBy],
+    ['succeeded', 'read-back'],
+  );
+  assert.equal(directory.patches().length, 2);
+  assert.deepEqual(keysOf(directory.reads()), ['u1']);
+});
+
+test('a new worker never sends a request again that an older one recorded', async () => {
+  const directory = directoryFor('suspend');
+  const write = directory.writer.writeAccounts.bind(directory.writer);
+  let recorded;
+  const journal = new Promise((resolve) => (recorded = resolve));
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  // The first worker stops right after its journal record. No later call waits here.
+  let holds = true;
+  directory.writer.writeAccounts = (credential, writes, signal, gate, answer) =>
+    write(
+      credential,
+      writes,
+      signal,
+      async (ids) => {
+        const open = await gate(ids);
+        if (!holds) return open;
+        holds = false;
+        recorded();
+        await held;
+        return open;
+      },
+      answer,
+    );
+  const run = await start({ directory });
+  const first = run.step('updateApiData').catch(() => undefined);
+  await journal;
+  assert.deepEqual(await run.step('updateApiData', { attempt: 1 }), {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 1,
+  });
+  assert.equal(directory.patches().length, 0, 'the new worker sends nothing');
+  assert.equal((await run.entries('updateApiData')).u1.error, 'unknown');
+  release();
+  await first;
+  assert.equal(directory.patches().length, 1, 'the one recorded request');
+  assert.equal((await run.entries('updateApiData')).u1.error, 'unknown');
+});
+
+test('one mixed round gives each user its own outcome', async () => {
+  const userIds = ['done', 'gone', 'lost', 'outside', 'connection'];
+  const directory = directoryFor('suspend', userIds, {
+    answer: (part, serve) => {
+      const reply = serve();
+      return part.method === 'PATCH' && part.key === 'lost' ? null : reply;
+    },
+  });
+  directory.users.delete('gone');
+  const run = await start({ userIds, directory });
+  run.state.outside.add('outside');
+  run.state.protection = (ids) =>
+    ids.map((userId) => protectionRow(userId, userId === 'connection'));
+  await run.step('updateApiData');
+  const entries = await run.entries('updateApiData');
+  assert.equal(entries.done.outcome, 'succeeded');
+  assert.equal(entries.gone.error, 'not-found');
+  assert.equal(entries.gone.googleStatus, 404);
+  assert.equal(entries.lost.error, 'unknown');
+  assert.deepEqual(entries.outside, {
+    error: 'skipped',
+    reason: 'permission-changed',
+  });
+  assert.deepEqual(untimed(entries.connection), {
+    error: 'account-protected',
+    outcome: 'failed',
+  });
+
+  const left = ['done', 'gone', 'lost'];
+  assert.deepEqual(protectionReads(run), [[...left, 'connection']]);
+  assert.deepEqual(keysOf(directory.patches()), left);
+  const journal = await run.journal();
+  assert.deepEqual(journal.sent, left);
+  assert.deepEqual(journal.answered.toSorted(), left);
+  // The finish call counts one skip, and it names the paths of the sent users alone.
+  assert.deepEqual(
+    run.database.valuesOf('finish_job_execution_batch')[0].slice(6),
+    [1, 4, 1, left.map((userId) => `/Schools/${userId}`)],
+  );
+
+  await run.step('verifyApiData');
+  assert.deepEqual(keysOf(directory.reads()), ['lost']);
+  await run.step('updateEntityCache');
+  assert.deepEqual(
+    cacheCalls(run).map((rows) => rows.map((row) => row.userId).toSorted()),
+    [['done', 'lost']],
+  );
+  assert.deepEqual(await run.finalize(), {
+    status: 'completed-with-errors',
+    successCount: 2,
+    failureCount: 3,
+  });
+  // The audit index holds one row for each user.
+  const [[, , rows]] = run.database.valuesOf('record_entity_jobs');
+  assert.deepEqual(
+    Object.fromEntries(
+      JSON.parse(rows).map((row) => [row.entityId, row.outcome]),
+    ),
+    {
+      done: 'succeeded',
+      gone: 'failed',
+      lost: 'succeeded',
+      outside: 'failed',
+      connection: 'failed',
+    },
+  );
+});
+
+test('the protection read runs after the connection read and before the gate', async () => {
+  const run = await start();
+  await run.step('updateApiData');
+  const names = run.database.calls.map((call) => call.name);
+  const at = names.indexOf('user_protection');
+  assert.equal(names[at - 1], 'read_job_step_connection');
+  assert.deepEqual(names.slice(at + 1, at + 3), [
+    'claim_job_execution_batch',
+    'begin_job_execution_send',
+  ]);
+  assert.deepEqual(run.database.valuesOf('user_protection'), [
+    [customerId, run.executionId, '[{"userId":"u1"}]'],
+  ]);
+});
+
+test('a changed connection stops the next round before its protection read', async () => {
+  const directory = directoryFor('suspend', ['u1', 'u2'], {
+    answer: (_part, serve) => {
+      run.state.connection = () => ({ outcome: 'connection-changed' });
+      return serve();
+    },
+  });
+  const run = await start({
+    userIds: ['u1', 'u2'],
+    directory,
+    options: { roundSize: 1 },
+  });
+  await run.step('updateApiData');
+  const { u1, u2 } = await run.entries('updateApiData');
+  assert.equal(u1.outcome, 'succeeded');
+  assert.equal(u2.error, 'connection-changed');
+  assert.deepEqual(keysOf(directory.patches()), ['u1']);
+  assert.deepEqual(protectionReads(run), [['u1']]);
+});
+
+test('a refused user gets no token, no request, and no journal record', async () => {
+  const skipped = { error: 'skipped', reason: 'permission-changed' };
+  const failed = { error: 'account-protected', outcome: 'failed' };
+  const cases = [
+    ['the connection account', () => [protectionRow('u1', true)], failed],
+    ['an unreadable fact', () => [protectionRow('u1', null)], failed],
+    [
+      'two rows that disagree',
+      () => [protectionRow('u1', true), protectionRow('u1', false)],
+      failed,
+    ],
+    ['no row', () => [], skipped],
+    ['the row of another user', () => [protectionRow('u2')], skipped],
+    ['another letter case', () => [protectionRow('U1')], skipped],
+  ];
+  for (const action of [...Object.keys(sentActions), 'sign-out'])
+    for (const [name, rows, expected] of cases) {
+      const run = await start({ action });
+      run.state.protection = rows;
+      const summary = await run.complete();
+      assert.equal(summary.status, 'failed', `${action}: ${name}`);
+      assert.equal(
+        run.database.execution.failure,
+        expected === failed ? 'account-protected' : 'permission-changed',
+      );
+      const entry = untimed((await run.entries()).u1);
+      assert.deepEqual(entry, expected, `${action}: ${name}`);
+      assert.equal(run.directory.tokens(), 0, `${action}: ${name}`);
+      assert.deepEqual(run.directory.patches(), []);
+      assert.deepEqual(run.directory.reads(), []);
+      assert.deepEqual(await run.journal(), { sent: [], answered: [] });
+      assert.deepEqual(cacheCalls(run), []);
+    }
+});
+
+test('an error of the protection read sends nothing, and the repeated step sends once', async () => {
+  const run = await start({ userIds: ['u1', 'u2'] });
+  const { protection } = run.state;
+  run.state.protection = () => {
+    throw Object.assign(new Error('denied'), { code: '42501' });
+  };
+  await assert.rejects(run.step('updateApiData'), unavailable);
+  assert.equal(run.directory.tokens(), 0);
+  assert.deepEqual(run.directory.patches(), []);
+  assert.deepEqual(await run.journal(), { sent: [], answered: [] });
+  run.state.protection = protection;
+  assert.equal((await run.step('updateApiData')).successCount, 2);
+  assert.deepEqual(keysOf(run.directory.patches()), ['u1', 'u2']);
+});
+
+test('a cancel request before the gate sends nothing', async () => {
+  const run = await start({ userIds: ['u1', 'u2'] });
+  const { protection } = run.state;
+  run.state.protection = (ids) => {
+    run.database.execution.cancelRequested = true;
+    return protection(ids);
+  };
+  await run.step('updateApiData');
+  const { u1, u2 } = await run.entries('updateApiData');
+  assert.deepEqual([u1.error, u2.error], ['cancelled', 'cancelled']);
+  assert.deepEqual(run.directory.patches(), []);
+  assert.deepEqual((await run.journal()).sent, []);
+});
+
+test('a cache call that does not apply each success user fails the step and publishes nothing', async () => {
+  for (const answer of [
+    null,
+    { applied: 1, changed: ['u1'] },
+    { applied: 2, changed: null },
+    { applied: 2, changed: [7] },
+  ]) {
+    const run = await start({ userIds: ['u1', 'u2'] });
+    run.state.cacheAnswer = () => answer;
+    await run.step('updateApiData');
+    await run.step('verifyApiData');
+    await assert.rejects(
+      run.step('updateEntityCache'),
+      unavailable,
+      JSON.stringify(answer),
+    );
+    assert.deepEqual(run.events, []);
+  }
+});
+
+test('Sign out ends Failed and requests nothing', async () => {
+  const run = await start({ action: 'sign-out', userIds: ['u1', 'u2'] });
+  const calls = [];
+  for (const name of ['writeAccounts', 'accountReads'])
+    run.directory.writer[name] = async () => void calls.push(name);
+  assert.deepEqual(await run.complete(), {
+    status: 'failed',
+    successCount: 0,
+    failureCount: 2,
+  });
+  assert.equal(run.database.execution.failure, 'delegation-not-authorized');
+  const { u1, u2 } = await run.entries();
+  assert.deepEqual(
+    [u1, u2].map(({ outcome, error }) => [outcome, error]),
+    Array(2).fill(['failed', 'delegation-not-authorized']),
+  );
+  assert.deepEqual(calls, [], 'the writer and the reader have no call');
+  assert.equal(run.directory.tokens(), 0);
+  assert.deepEqual((await run.journal()).sent, []);
+  assert.equal(run.database.valuesOf('begin_job_execution_send').length, 0);
+  assert.deepEqual(run.sleeps, []);
+  assert.deepEqual(cacheCalls(run), []);
+  assert.deepEqual(run.events, []);
+});
+
+test('an item that does not fit its job throws before a request', async () => {
+  const cases = {
+    'another action': ['reactivate', accountItem('u1', 'suspend')],
+    'Suspend to active': [
+      'suspend',
+      accountItem('u1', 'suspend', { after: false }),
+    ],
+    'Suspend to a path': [
+      'suspend',
+      accountItem('u1', 'suspend', { after: '/Schools/B' }),
+    ],
+    'Reactivate to suspended': [
+      'reactivate',
+      accountItem('u1', 'reactivate', { after: true }),
+    ],
+    'Move to nothing': [
+      'move-org-unit',
+      accountItem('u1', 'move-org-unit', { after: null }),
+    ],
+    'Move to an empty path': [
+      'move-org-unit',
+      accountItem('u1', 'move-org-unit', { after: '' }),
+    ],
+    'a password change with a value': [
+      'require-password-change',
+      accountItem('u1', 'require-password-change', { after: true }),
+    ],
+    'an extra field': [
+      'suspend',
+      accountItem('u1', 'suspend', { recoveryEmail: 'other@example.org' }),
+    ],
+    'reset-password': [
+      'reset-password',
+      {
+        u1: {
+          primaryEmail: 'u1@example.org',
+          action: 'reset-password',
+          before: null,
+          after: null,
+        },
+      },
+    ],
+  };
+  for (const [name, [action, item]] of Object.entries(cases)) {
+    const run = await start({ action, items: [item] });
+    await assert.rejects(run.step('updateApiData'), unavailable, name);
+    assert.equal(run.directory.tokens(), 0, name);
+    assert.deepEqual(run.directory.patches(), [], name);
+    assert.deepEqual(await run.journal(), { sent: [], answered: [] }, name);
+  }
+});
+
+test('the job options admit the five stored actions, two sources, and 1 to 250 users a round', async () => {
+  const { definition } = await start();
+  const parse = (over) =>
+    definition.handlers.updateApiData.rounds([], {
+      source: 'selection',
+      action: 'suspend',
+      roundSize: 250,
+      ...over,
+    });
+  for (const over of [
+    ...[...Object.keys(sentActions), 'sign-out'].map((action) => ({ action })),
+    { source: 'one-user' },
+    { roundSize: 1 },
+  ])
+    assert.deepEqual(parse(over), []);
+  for (const over of [
+    { action: 'reset-password' },
+    { action: 'archive' },
+    { source: 'edit-list' },
+    { roundSize: 0 },
+    { roundSize: 251 },
+    { roundSize: 1.5 },
+    { destination: '/Schools/B' },
+  ])
+    assert.throws(() => parse(over), { name: 'ZodError' });
+});
+
+test('the scope screen gets the actions, the recorded path, and the destination of a move', async () => {
+  for (const [source, actions] of [
+    ['selection', ['users:write', 'users:bulk-actions']],
+    ['one-user', ['users:write']],
+  ])
+    for (const action of [...Object.keys(sentActions), 'sign-out']) {
+      const run = await start({ action, source });
+      await run.step('updateApiData');
+      const [[, , items]] = run.database.valuesOf('screen_job_batch_scope');
+      assert.deepEqual(
+        JSON.parse(items),
+        [
+          {
+            id: 'u1',
+            entity: 'user',
+            actions,
+            path: '/Schools/A',
+            ...(action === 'move-org-unit'
+              ? { destination: '/Schools/B' }
+              : {}),
+          },
+        ],
+        `${source}: ${action}`,
+      );
+      // The screened destination is the path that the request holds.
+      if (action === 'move-org-unit')
+        assert.deepEqual(run.directory.patches()[0].body, {
+          orgUnitPath: '/Schools/B',
+        });
+    }
+});
+
+test('the type names its steps, its result step, and its audit index', async () => {
+  const { definition } = await start();
+  const { handlers, itemActions, executionFailure, ...fields } = definition;
+  assert.deepEqual(fields, {
+    type: 'userAccountAction',
+    entityIndex: {},
+    dataKey: 'users',
+    steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
+    resultStep: 'verifyApiData',
+    recordedOutcomeStep: 'updateApiData',
+  });
+  assert.deepEqual(Object.keys(handlers), fields.steps);
+  assert.equal(typeof itemActions, 'function');
+  assert.equal(typeof executionFailure, 'function');
+});
+
+test('the worker registers the account type beside the value type, and no reset type', async () => {
+  const source = await readFile(
+    new URL('./google-connection.ts', import.meta.url),
+    'utf8',
+  );
+  const frame = source.slice(
+    source.indexOf('private stepFrame()'),
+    source.indexOf('async runJobStep('),
+  );
+  assert.match(
+    frame,
+    /defineJobTypes\(\s*\.\.\.userAttributeJobTypes\(userWrites\),\s*\.\.\.userAccountJobTypes\(userWrites\),\s*\);/,
+  );
+  assert.equal(source.includes('userPasswordReset'), false);
+});

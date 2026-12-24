@@ -10,6 +10,7 @@ import {
   GoogleUserReader,
   GoogleUserWriter,
   USER_VALUES_PART_ID,
+  userAccountWriteBodySchema,
   userObservation,
   userValueWriteBodySchema,
 } from './users.ts';
@@ -1021,6 +1022,387 @@ test('the value write body schema admits a null value and refuses another key', 
 
 test('a user value read keeps its part ID', () => {
   assert.equal(USER_VALUES_PART_ID, 'values');
+});
+
+/** The four bodies of an account write (S4 design sections 1 and 9). */
+const accountBodies = [
+  { suspended: true },
+  { suspended: false },
+  { orgUnitPath: '/Schools/B' },
+  { changePasswordAtNextLogin: true },
+];
+const statusMask = ['suspended', 'suspensionReason', 'orgUnitPath'];
+
+/** Write one account body for each user and answer the batch result. */
+const writeAccounts = (writes, ...gate) =>
+  new GoogleUserWriter({ batch: fastBatch() }).writeAccounts(
+    credential,
+    writes,
+    signal(),
+    ...gate,
+  );
+/** Read the masked account fields of each user. */
+const accountReads = (userIds, fields) =>
+  new GoogleUserWriter({ batch: fastBatch() }).accountReads(
+    credential,
+    userIds,
+    fields,
+    signal(),
+  );
+
+test('each account body leaves as one PATCH part with the write scope and no query', async (t) => {
+  const { google, scopes } = stubBatch(t, (part) => ({
+    status: 200,
+    body: resource(part.key),
+  }));
+  for (const body of accountBodies)
+    await writeAccounts([{ userId: 'u1', body }]);
+  assert.deepEqual(
+    google.sent.map((parts) =>
+      parts.map(({ method, path, query, body }) => ({
+        method,
+        path,
+        query,
+        body,
+      })),
+    ),
+    accountBodies.map((body) => [
+      {
+        method: 'PATCH',
+        path: '/admin/directory/v1/users/u1',
+        query: {},
+        body,
+      },
+    ]),
+  );
+  assert.deepEqual(
+    scopes,
+    accountBodies.map(() => userWriteScope),
+  );
+});
+
+test('one account write sends one part for each user behind one gate call', async (t) => {
+  const { google } = stubBatch(t, (part) => ({
+    status: 200,
+    body: resource(part.key, { suspended: true }),
+  }));
+  const gates = [];
+  const events = [];
+  const result = await writeAccounts(
+    ['u1', 'u2'].map((userId) => ({ userId, body: { suspended: true } })),
+    async (ids) => {
+      gates.push([[...ids], google.sent.length]);
+      return true;
+    },
+    (event) => {
+      events.push([event.id, event.outcome.kind]);
+    },
+  );
+  assert.deepEqual(gates, [[['u1', 'u2'], 0]], 'the gate precedes the request');
+  assert.deepEqual(google.keys(), [['u1', 'u2']]);
+  assert.deepEqual([...result.succeeded.keys()].sort(), ['u1', 'u2']);
+  assert.deepEqual(events.sort(), [
+    ['u1', 'success'],
+    ['u2', 'success'],
+  ]);
+  // A refused gate sends no part.
+  await assert.rejects(
+    writeAccounts([{ userId: 'u1', body: { suspended: true } }], async () => {
+      return false;
+    }),
+    { name: 'ValueSendRefused' },
+  );
+  assert.equal(google.sent.length, 1);
+});
+
+test('an account write refuses each other body before a request', async (t) => {
+  const { google, scopes } = stubBatch(t, () => ({
+    status: 200,
+    body: resource('u1'),
+  }));
+  const refused = [
+    {},
+    null,
+    { suspended: true, orgUnitPath: '/Schools/B' },
+    { suspended: false, changePasswordAtNextLogin: true },
+    // Each other property of a user, alone and beside each admitted field.
+    ...[
+      ['password', 'example-only'],
+      ['primaryEmail', 'other@example.org'],
+      ['customSchemas', {}],
+      ['archived', true],
+    ].flatMap(([key, value]) =>
+      [
+        {},
+        { suspended: true },
+        { orgUnitPath: '/Schools/B' },
+        { changePasswordAtNextLogin: true },
+      ].map((admitted) => ({ ...admitted, [key]: value })),
+    ),
+    { suspended: 'true' },
+    { suspended: null },
+    { orgUnitPath: '' },
+    { orgUnitPath: 'Schools/B' },
+    { orgUnitPath: null },
+    { changePasswordAtNextLogin: false },
+  ];
+  for (const body of refused) {
+    assert.equal(
+      userAccountWriteBodySchema.safeParse(body).success,
+      false,
+      JSON.stringify(body),
+    );
+    await assert.rejects(
+      writeAccounts([{ userId: 'u1', body }]),
+      { name: 'ZodError' },
+      JSON.stringify(body),
+    );
+  }
+  for (const write of [
+    { userId: '', body: { suspended: true } },
+    { userId: 'u1', body: { suspended: true }, primaryEmail: 'u1@example.org' },
+  ])
+    await assert.rejects(writeAccounts([write]), { name: 'ZodError' });
+  // One write for each user: a second body for one user never drops the first one.
+  await assert.rejects(
+    writeAccounts([
+      { userId: 'u1', body: { suspended: true } },
+      { userId: 'u1', body: { suspended: false } },
+    ]),
+    { name: 'GoogleConnectionError', code: 'invalid-response' },
+  );
+  assert.equal(google.sent.length, 0, 'a refused write sends no batch');
+  assert.deepEqual(scopes, [], 'a refused write takes no token');
+});
+
+test('an account answer holds the ID and the account state, and a missing reason is null', async (t) => {
+  const answers = {
+    u1: { suspended: true, suspensionReason: 'ADMIN' },
+    u2: { suspended: false, changePasswordAtNextLogin: true },
+  };
+  stubBatch(t, (part) => ({
+    status: 200,
+    body: resource(part.key, answers[part.key]),
+  }));
+  const result = await writeAccounts(
+    ['u1', 'u2'].map((userId) => ({ userId, body: { suspended: true } })),
+  );
+  assert.deepEqual(result.succeeded.get('u1'), [
+    {
+      userId: 'u1',
+      suspended: true,
+      suspensionReason: 'ADMIN',
+      orgUnitPath: '/Students',
+      changePasswordAtNextLogin: null,
+    },
+  ]);
+  assert.deepEqual(result.succeeded.get('u2'), [
+    {
+      userId: 'u2',
+      suspended: false,
+      suspensionReason: null,
+      orgUnitPath: '/Students',
+      changePasswordAtNextLogin: true,
+    },
+  ]);
+});
+
+test('an account answer without the ID, suspended, or orgUnitPath is an invalid response', async (t) => {
+  const whole = { id: 'u1', suspended: false, orgUnitPath: '/Students' };
+  const bodies = [
+    ...Object.keys(whole).map((field) => ({ ...whole, [field]: undefined })),
+    // A body that is not a user, and a body that is not JSON.
+    { kind: 'admin#directory#other' },
+    'not a user',
+  ];
+  let body;
+  const { google } = stubBatch(t, () => ({ status: 200, body }));
+  for (body of bodies) {
+    const before = google.sent.length;
+    const result = await writeAccounts([
+      { userId: 'u1', body: { suspended: false } },
+    ]);
+    assert.deepEqual([...result.succeeded.keys()], [], JSON.stringify(body));
+    assert.equal(result.failed.get('u1').kind, 'invalid-response');
+    assert.equal(google.sent.length, before + 1, 'one request');
+  }
+});
+
+test('an account write without an answer never goes out twice, and a quota answer repeats', async (t) => {
+  const lost = () => Object.assign(new Error('lost'), { code: 'ECONNRESET' });
+  const quota = {
+    status: 429,
+    body: { error: { code: 429, errors: [{ reason: 'rateLimitExceeded' }] } },
+  };
+  const fault = {
+    status: 503,
+    body: { error: { code: 503, errors: [{ reason: 'backendError' }] } },
+  };
+  const done = { status: 200, body: resource('u1', { suspended: true }) };
+  /** Each case names the answer of every request, in order. A later request would succeed. */
+  const cases = {
+    'a lost answer': { outer: [lost()], status: 0 },
+    'a missing part': { parts: [null], status: 0 },
+    'a 503 of the part': { parts: [fault], status: 503 },
+    'a 503 of the batch': { outer: [{ status: 503 }], status: 503 },
+    // The quota answer refused the first request, so only the second one can have landed.
+    'a lost answer after a quota answer': {
+      parts: [quota],
+      outer: [undefined, lost()],
+      status: 0,
+      sends: 2,
+      quota: 1,
+    },
+  };
+  for (const [name, one] of Object.entries(cases)) {
+    const { google } = stubBatch(
+      t,
+      (_part, round) =>
+        round < (one.parts?.length ?? 0) ? one.parts[round] : done,
+      { outer: (round) => one.outer?.[round] },
+    );
+    const result = await writeAccounts([
+      { userId: 'u1', body: { suspended: true } },
+    ]);
+    assert.equal(google.sent.length, one.sends ?? 1, name);
+    assert.deepEqual([...result.succeeded.keys()], [], name);
+    const failed = result.failed.get('u1');
+    assert.equal(failed.kind, 'transient', name);
+    assert.equal(failed.status, one.status, name);
+    assert.deepEqual(
+      failed.attempts,
+      { quota: one.quota ?? 0, transient: 0 },
+      name,
+    );
+    t.mock.restoreAll();
+  }
+  // Google refused the request of a quota answer, so the present repeats stay.
+  const { google } = stubBatch(t, (_part, round) => (round < 2 ? quota : done));
+  const result = await writeAccounts([
+    { userId: 'u1', body: { suspended: true } },
+  ]);
+  assert.equal(google.sent.length, 3);
+  assert.equal(result.succeeded.get('u1')[0].suspended, true);
+});
+
+test('a value write keeps its repeats after a 503', async (t) => {
+  const { google } = stubBatch(t, (part, round) =>
+    round < 2
+      ? { status: 503, body: { error: { code: 503 } } }
+      : {
+          status: 200,
+          body: resource(part.key, { customSchemas: part.body.customSchemas }),
+        },
+  );
+  const result = await new GoogleUserWriter({
+    batch: fastBatch(),
+  }).writeValues(
+    credential,
+    [valueWrite('u1', { StudentInfo: { Homeroom: 'B12' } })],
+    signal(),
+  );
+  assert.equal(google.sent.length, 3);
+  assert.deepEqual([...result.succeeded.keys()], ['u1']);
+});
+
+test('a masked account read leaves as one GET part for each user with the read scope', async (t) => {
+  const { google, scopes } = stubBatch(t, (part) => {
+    if (part.key === 'missing')
+      return {
+        status: 404,
+        body: { error: { code: 404, errors: [{ reason: 'notFound' }] } },
+      };
+    // Google answers the masked fields alone.
+    return {
+      status: 200,
+      body: Object.fromEntries(
+        part.query.fields
+          .split(',')
+          .filter((field) => field !== 'suspensionReason' || part.key === 'u1')
+          .map((field) => [
+            field,
+            {
+              suspended: part.key === 'u1',
+              suspensionReason: 'ADMIN',
+              orgUnitPath: '/Schools/B',
+              changePasswordAtNextLogin: true,
+            }[field],
+          ]),
+      ),
+    };
+  });
+  const read = await accountReads(['u1', 'u2', 'missing'], statusMask);
+  assert.deepEqual(scopes, [userScope]);
+  assert.deepEqual(
+    google.sent.map((parts) =>
+      parts.map(({ method, path, query, body }) => ({
+        method,
+        path,
+        query,
+        body,
+      })),
+    ),
+    [
+      ['u1', 'u2', 'missing'].map((userId) => ({
+        method: 'GET',
+        path: `/admin/directory/v1/users/${userId}`,
+        query: { fields: 'suspended,suspensionReason,orgUnitPath' },
+        body: undefined,
+      })),
+    ],
+  );
+  assert.deepEqual(read.values.get('u1'), {
+    suspended: true,
+    suspensionReason: 'ADMIN',
+    orgUnitPath: '/Schools/B',
+  });
+  // Google omits the reason of an active user.
+  assert.deepEqual(read.values.get('u2'), {
+    suspended: false,
+    suspensionReason: null,
+    orgUnitPath: '/Schools/B',
+  });
+  assert.deepEqual(read.missing, ['missing']);
+  assert.deepEqual([...read.failed.keys()], []);
+
+  const flag = await accountReads(['u1'], ['changePasswordAtNextLogin']);
+  assert.deepEqual(google.sent[1][0].query, {
+    fields: 'changePasswordAtNextLogin',
+  });
+  assert.deepEqual(flag.values.get('u1'), { changePasswordAtNextLogin: true });
+});
+
+test('a masked account field that the answer omits proves nothing', async (t) => {
+  const cases = [
+    [statusMask, { suspensionReason: 'ADMIN', orgUnitPath: '/Schools/B' }],
+    [statusMask, { suspended: true }],
+    [['changePasswordAtNextLogin'], {}],
+  ];
+  let body;
+  stubBatch(t, () => ({ status: 200, body }));
+  for (const [fields, answer] of cases) {
+    body = answer;
+    const read = await accountReads(['u1'], fields);
+    assert.deepEqual([...read.values.keys()], [], JSON.stringify(answer));
+    assert.deepEqual(read.missing, []);
+    assert.equal(read.failed.get('u1').kind, 'invalid-response');
+  }
+});
+
+test('an account read refuses another mask and a repeated user before a request', async (t) => {
+  const { google } = stubBatch(t, () => ({ status: 200, body: {} }));
+  for (const fields of [[], ['password'], ['suspended', 'primaryEmail']])
+    await assert.rejects(accountReads(['u1'], fields), { name: 'ZodError' });
+  await assert.rejects(accountReads(['u1', 'u1'], statusMask), {
+    name: 'GoogleConnectionError',
+    code: 'invalid-response',
+  });
+  assert.deepEqual(await accountReads([], statusMask), {
+    values: new Map(),
+    missing: [],
+    failed: new Map(),
+  });
+  assert.equal(google.sent.length, 0);
 });
 
 /** A quota answer that carries a Retry-After header as gaxios 7 answers it. */

@@ -4498,12 +4498,13 @@ const UNSENT_PART_CODES = new Set([
   'skipped',
   'cancelled',
   'connection-changed',
+  'account-protected',
 ]);
 
 /**
  * True when a result entry shows that its item left the worker, or does not show whether it
- * left. A skipped, cancelled, or `connection-changed` item without a sent part did not leave.
- * One sent part of an import item is enough (OU access S2-B3, scope item 7).
+ * left. A skipped, cancelled, `connection-changed`, or `account-protected` item without a sent
+ * part did not leave. One sent part of an import item is enough (OU access S2-B3, scope item 7).
  */
 function entryPossiblySent(entry: JobItem): boolean {
   const value = entry[entityId(entry)];
