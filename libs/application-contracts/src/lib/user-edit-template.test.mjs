@@ -216,7 +216,11 @@ test('another column order, another label, and no label give the same row and ch
     headers.map((header) => header.replace(/^.* (?=\[)/, label));
   for (const [file, cells] of [
     [headers, record],
-    [[...headers].reverse(), [...record].reverse()],
+    // User ID stays first, and each other column can move.
+    [
+      [headers[0], ...headers.slice(1).reverse()],
+      [record[0], ...record.slice(1).reverse()],
+    ],
     [relabel('Another label '), record],
     [relabel(''), record],
     [headers.map((header) => `\t ${header.replace('User', 'USER')} `), record],
@@ -303,6 +307,23 @@ test('a missing fixed column refuses the file, and a missing attribute column do
     false,
   );
   assert.deepEqual(matchOf(fixedHeaders).attributes, []);
+});
+
+test('a file whose first column is not User ID is refused', () => {
+  const [userId, ...others] = studentHeaders;
+  for (const mode of ['sync-changes', 'sync-all-rows'])
+    for (const headers of [
+      [others[0], userId, ...others.slice(1)],
+      ['Notes', userId, ...others],
+      ['', userId, ...others],
+      [...others, userId],
+    ])
+      assert.equal(
+        refusalOf(headers, mode),
+        'The User ID column must be the first column of the file.',
+        headers.join(),
+      );
+  assert.equal(matchOf(['\t user id ', ...others]).columns[0].index, 0);
 });
 
 test('a removed attribute and an unknown column give one warning each', () => {

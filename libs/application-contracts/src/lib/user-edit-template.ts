@@ -197,9 +197,8 @@ const SIGNED_NUMBER = /^[+-](?:[\d\s().+/-]*|[\d.]+e[+-]?\d+)$/i;
  * turned `=2:2` into the User ID of row 2. A program can drop the spaces, tabs, and quotes before
  * it.
  *
- * The first line of a cell stays editable, because it never starts a row. The limit: this holds
- * while User ID is the first column, as in an export. When a person moves that column and a program
- * then splits the file, a one-line value `ID-5` can stand in it.
+ * The first line of a cell stays editable, because it never starts a row. A split puts it into the
+ * User ID column only when a person moved that column, and the header match refuses such a file.
  */
 function canNameAnotherUser(cell: string): boolean {
   return cell
@@ -273,6 +272,10 @@ function headerKey(header: string): string | null {
  * Match the headers of a file to the columns of `userEditColumns`. A fixed header matches as on
  * Devices. An attribute header matches by the key in its last bracket alone, in the exact letter
  * case. Two columns with one key refuse the file. A missing attribute column is no fault.
+ *
+ * User ID stands first, as in an export, and each other column can move. When it stands behind
+ * another column, a split can put a planted value with one line into it (the record, "A planted
+ * line").
  */
 export function matchUserEditHeaders(
   headers: readonly string[],
@@ -289,6 +292,12 @@ export function matchUserEditHeaders(
     },
   );
   if (!result.ok) return result;
+  // The fixed columns stand in template order, so the first one is User ID.
+  if (result.match.columns[0].index !== 0)
+    return {
+      ok: false,
+      reason: 'The User ID column must be the first column of the file.',
+    };
   const cached = new Map(columns.map(({ key, attribute }) => [key, attribute]));
   const attributes: UserEditAttributeMapping[] = [];
   const unknown: EditUnknownHeader[] = [];
@@ -572,8 +581,8 @@ export type UserEditAttributeAnswer =
  * `blankChecksum` is true when the file has a Checksum column and the cell of this row is blank.
  * The text import of Excel splits a row at each line end. The cell then holds its first line only,
  * and each later column of the row is blank. An export writes Checksum last, so its blank cell is
- * the sign. There is no such sign in a file without that column, with that column before the list,
- * or with the list before the User ID. Its split list cell reads as a shorter list.
+ * the sign. There is no such sign in a file without that column, or with that column before the
+ * list. Its split list cell reads as a shorter list.
  */
 export function userEditAttributeAnswer(
   cell: string,

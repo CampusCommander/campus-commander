@@ -185,7 +185,7 @@ An export of 3,000 rows with hostile values and this rule named no other user in
 
 The security review of card S5-B1 also ran Data > From Text/CSV (Power Query) in Excel. With `QuoteStyle.Csv`, each cell stayed the same. With `QuoteStyle.None`, a row split as in the text import, and no planted line named another user. These files are not in the repository.
 
-**The rule needs User ID as the first column, as in an export.** Excel split two files with another column order. These files are not in the repository.
+**The rule needs User ID as the first column, as in an export.** Excel split two files with another column order. The header match refuses such a file. These files are not in the repository.
 
 - The User ID column stood behind the Name column. The one-line value `ID-5` of a column after a list became the User ID of a new row.
 - A list stood before the User ID column. The new row held the user, the Checksum, and only the last value of the list.
