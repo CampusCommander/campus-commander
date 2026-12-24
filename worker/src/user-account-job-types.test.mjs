@@ -825,6 +825,7 @@ test('the type names its steps, its result step, and its audit index', async () 
     steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
     resultStep: 'verifyApiData',
     recordedOutcomeStep: 'updateApiData',
+    userWrite: true,
   });
   assert.deepEqual(Object.keys(handlers), fields.steps);
   assert.equal(typeof itemActions, 'function');

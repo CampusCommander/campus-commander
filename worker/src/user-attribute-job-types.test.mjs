@@ -1567,6 +1567,7 @@ test('the type definition names its steps, result step, and recorded outcome ste
   ]);
   assert.equal(definition.resultStep, 'verifyApiData');
   assert.equal(definition.recordedOutcomeStep, 'updateApiData');
+  assert.equal(definition.userWrite, true);
   assert.equal(definition.executionFailure('completed', []), null);
   assert.equal(definition.executionFailure('cancelled', []), 'interrupted');
   assert.equal(

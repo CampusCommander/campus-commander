@@ -34,7 +34,15 @@
  */
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { readdir, readFile, rm, mkdtemp, stat } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -66,6 +74,12 @@ import { userAttributeJobTypes } from './user-attribute-job-types.ts';
 import { userSchemaJobTypes } from './user-schema-job-types.ts';
 import { JOB_TYPES, JobListFailure } from './job-types.ts';
 import { deviceJobTypes } from './device-job-types.ts';
+import { changeReportJobTypes } from './change-report-job-types.ts';
+import {
+  accountDirectory,
+  googleError,
+  startAccountRun,
+} from './user-account-job.fixture.mjs';
 import {
   BatchServiceError,
   GoogleBatchService,
@@ -10762,5 +10776,540 @@ test('OU scope: a round loop test spreads the echo type with its own item action
       destination: '/Schools/North',
     },
     { id: 'echo-0002', entity: 'device', actions: ['devices:read'] },
+  ]);
+});
+
+/*
+ * Users S4-W3: a sent user change never reads Failed without proof. `updateApiData` of one user
+ * write batch fails in each repeat, and the errors branch merges the records that the batch left.
+ * Each test runs the production job type and Google writer of both user write families.
+ */
+
+/**
+ * Nine users in rounds of four. Round 1 completes. The requests of round 2 leave, and its file
+ * never lands. Round 3 never starts. The double answers the parts in reverse, so the refused
+ * journal record of `silent` comes after the other answers of its round.
+ */
+const stoppedUsers = [
+  ...['done', 'refused', 'lost', 'outside'],
+  ...['silent', 'answered', 'denied', 'bare'],
+  'waiting',
+];
+/** The outcome of each stopped user: `succeeded`, or the code of its failure entry. */
+const stoppedOutcomes = {
+  done: 'succeeded',
+  refused: 'permission-denied',
+  lost: 'unknown',
+  outside: 'skipped',
+  silent: 'unknown',
+  answered: 'succeeded',
+  denied: 'permission-denied',
+  bare: 'succeeded',
+  waiting: 'interrupted',
+};
+
+/** Start one user write job. Google stores the change of `lost`, and its answer never arrives. */
+async function userWrite(family, userIds, options) {
+  const directory = accountDirectory({ fakeGoogle, testClock }, userIds, {
+    answer: (part, serve) => {
+      if (['refused', 'denied'].includes(part.key))
+        return googleError(403, 'forbidden');
+      const reply = serve();
+      return part.key === 'lost' ? null : reply;
+    },
+  });
+  const run = await startAccountRun(location, {
+    family,
+    action: 'suspend',
+    userIds,
+    directory,
+    options,
+  });
+  run.state.outside.add('outside');
+  return run;
+}
+
+/** Run `updateApiData` as Kestra does: three times, and each call fails after its requests left. */
+async function stoppedWrite(family, userIds = stoppedUsers, roundSize = 4) {
+  const run = await userWrite(family, userIds, { roundSize });
+  run.refuseWrites(
+    (path, value) =>
+      path.endsWith('/batchResults0.round2.json') ||
+      value.answer?.deviceId === 'silent',
+  );
+  for (let repeat = 0; repeat < 3; repeat += 1)
+    await assert.rejects(run.step('updateApiData'), {
+      message: 'job-step-unavailable',
+    });
+  return run;
+}
+
+/** One round file or journal record of the batch. The journal follows the three round slots. */
+const slotPath = (run, slot) =>
+  batchResultsRoundPath(run.jobId, run.executionId, 'updateApiData', 0, slot);
+const slotOf = (run, slot) => run.store.readJson(slotPath(run, slot), 1e6);
+/** The journal slot that holds the answer of one user. */
+async function answerSlot(run, userId) {
+  for (let slot = 4; ; slot += 1)
+    if ((await slotOf(run, slot)).answer?.deviceId === userId) return slot;
+}
+/** Replace one job file. A job file is read-only, so the old one goes first. */
+async function replaceFile(path, value) {
+  const target = join(location, 'jobs', path);
+  await rm(target, { force: true });
+  await writeFile(
+    target,
+    typeof value === 'string' ? value : JSON.stringify(value),
+  );
+}
+/** The entry of each user in results.json. */
+async function mergedOf(run) {
+  const { success, failure } = await run.results();
+  return Object.assign({}, ...success, ...failure);
+}
+/** The outcome of each user in results.json, in the form of `stoppedOutcomes`. */
+async function outcomesOf(run) {
+  const { success, failure } = await run.results();
+  return Object.fromEntries([
+    ...success.map((entry) => [Object.keys(entry)[0], 'succeeded']),
+    ...failure.map((entry) => [
+      Object.keys(entry)[0],
+      Object.values(entry)[0].error,
+    ]),
+  ]);
+}
+const lostAnswer = {
+  error: 'unknown',
+  outcome: 'unknown',
+  fallback: 'network-failure',
+};
+
+for (const family of ['account', 'value']) {
+  test(`S4-W3 ${family}: a success of a completed round is Succeeded with its observed state`, async () => {
+    const run = await stoppedWrite(family);
+    const { success } = await slotOf(run, 1);
+    assert.deepEqual(
+      success.map((entry) => Object.keys(entry)[0]),
+      ['done'],
+    );
+    await run.finalize({ failed: true });
+    const { done } = await mergedOf(run);
+    assert.deepEqual(done, success[0].done);
+    assert.deepEqual(
+      done.observed,
+      family === 'account'
+        ? {
+            suspended: true,
+            suspensionReason: 'ADMIN',
+            orgUnitPath: '/Schools/A',
+          }
+        : { StudentInfo: { Homeroom: 'B12' } },
+    );
+  });
+
+  test(`S4-W3 ${family}: a definite failure and a skip of a completed round keep their entries`, async () => {
+    const run = await stoppedWrite(family);
+    const round = Object.assign({}, ...(await slotOf(run, 1)).failure);
+    await run.finalize({ failed: true });
+    const { refused, outside } = await mergedOf(run);
+    assert.deepEqual(refused, round.refused);
+    assert.equal(refused.error, 'permission-denied');
+    assert.deepEqual(outside, {
+      error: 'skipped',
+      reason: 'permission-changed',
+    });
+  });
+
+  test(`S4-W3 ${family}: an unknown of a completed round and a send without an answer are Unknown`, async () => {
+    const run = await stoppedWrite(family);
+    const round = Object.assign({}, ...(await slotOf(run, 1)).failure);
+    assert.equal(round.lost.error, 'unknown');
+    const summary = await run.finalize({ failed: true });
+    assert.equal(summary.status, 'needs-review');
+    const { lost, silent } = await mergedOf(run);
+    assert.deepEqual(lost, round.lost, 'the recorded evidence stays');
+    assert.deepEqual(silent, lostAnswer);
+  });
+
+  test(`S4-W3 ${family}: a journal answer without its round file gives its outcome, and Unknown without a proof`, async () => {
+    const run = await stoppedWrite(family);
+    const recorded = {};
+    for (const userId of ['answered', 'denied', 'bare'])
+      recorded[userId] = await slotOf(run, await answerSlot(run, userId));
+    // The record of `bare` names a success and holds no observed state.
+    const { round, answer } = recorded.bare;
+    await replaceFile(slotPath(run, await answerSlot(run, 'bare')), {
+      round,
+      answer: { ...answer, value: { ...answer.value, observed: undefined } },
+    });
+    await run.finalize({ failed: true });
+    const { answered, denied, bare } = await mergedOf(run);
+    assert.deepEqual(answered, recorded.answered.answer.value);
+    assert.equal(answered.outcome, 'succeeded');
+    assert.deepEqual(denied, recorded.denied.answer.value);
+    assert.equal(denied.error, 'permission-denied');
+    assert.deepEqual(bare, lostAnswer);
+  });
+
+  test(`S4-W3 ${family}: a user without a send is interrupted, and cancelled under a cancel request`, async () => {
+    for (const [cancelRequested, error] of [
+      [false, 'interrupted'],
+      [true, 'cancelled'],
+    ]) {
+      // Only the first of two rounds completed.
+      const first = await userWrite(family, ['done', 'waiting'], {
+        roundSize: 1,
+      });
+      // The second round stops before its gate.
+      first.state.connection = () => {
+        if (first.directory.patches().length === 0)
+          return {
+            outcome: 'ready',
+            generation: 7,
+            credentialId: randomUUID(),
+            envelope: {},
+          };
+        throw new Error('the database is not available');
+      };
+      await assert.rejects(first.step('updateApiData'));
+      // The same user in a batch that also holds an Unknown user.
+      const mixed = await stoppedWrite(family);
+      for (const run of [first, mixed]) {
+        run.database.execution.cancelRequested = cancelRequested;
+        const { status } = await run.finalize({ failed: true });
+        assert.equal(status, run === mixed ? 'needs-review' : 'failed');
+        const { done, waiting } = await mergedOf(run);
+        assert.equal(done.outcome, 'succeeded');
+        assert.deepEqual(waiting, { error });
+        assert.equal(
+          run.directory.patches().some((part) => part.key === 'waiting'),
+          false,
+        );
+      }
+    }
+  });
+
+  test(`S4-W3 ${family}: the audit index, the counts, the change report, and the status follow the merged entries`, async () => {
+    const run = await stoppedWrite(family);
+    assert.deepEqual(await run.finalize({ failed: true }), {
+      status: 'needs-review',
+      successCount: 3,
+      failureCount: 6,
+    });
+    assert.deepEqual(await outcomesOf(run), stoppedOutcomes);
+    assert.equal((await run.results()).status, 'needs-review');
+    const [, , ...summary] = run.database.valuesOf('finalize_job_execution')[0];
+    assert.deepEqual(summary, ['needs-review', 3, 6, 'request-failed', 1]);
+    const [[, , rows]] = run.database.valuesOf('record_entity_jobs');
+    const index = JSON.parse(rows);
+    assert.deepEqual(
+      Object.fromEntries(index.map((row) => [row.entityId, row.outcome])),
+      Object.fromEntries(
+        Object.entries(stoppedOutcomes).map(([userId, outcome]) => [
+          userId,
+          outcome === 'succeeded' ? outcome : 'failed',
+        ]),
+      ),
+    );
+    // The change report reads the merged entry of each index row.
+    const time = new Date().toISOString();
+    const report = await changeReportJobTypes()[1].handlers[
+      'readEntityChanges'
+    ].sendRound(
+      index.map(({ itemKey, outcome, batch }, row) => ({
+        [row]: {
+          jobId: run.jobId,
+          executionId: run.executionId,
+          displayId: 'UAC-001',
+          type: run.definition.type,
+          itemKey,
+          batch,
+          outcome,
+          recordedAt: time,
+          begunAt: time,
+          actorId: null,
+        },
+      })),
+      { store: run.store },
+    );
+    assert.deepEqual(
+      report.success.map((entry, row) => [
+        entry[row].outcome,
+        Object.values(entry[row].after).some(
+          ({ state }) => state === 'unavailable',
+        ),
+      ]),
+      index.map(({ outcome }) => [outcome, outcome === 'failed']),
+    );
+  });
+
+  test(`S4-W3 ${family}: a batch without an Unknown user stays Failed`, async () => {
+    const run = await stoppedWrite(
+      family,
+      ['done', 'refused', 'answered', 'denied', 'waiting'],
+      2,
+    );
+    assert.deepEqual(await run.finalize({ failed: true }), {
+      status: 'failed',
+      successCount: 2,
+      failureCount: 3,
+    });
+  });
+
+  test(`S4-W3 ${family}: a batch with its final write file takes the entries of that file`, async () => {
+    const run = await userWrite(family, stoppedUsers.slice(0, 4));
+    await run.step('updateApiData');
+    const entries = await run.entries('updateApiData');
+    assert.deepEqual(await run.finalize({ failed: true }), {
+      status: 'needs-review',
+      successCount: 1,
+      failureCount: 3,
+    });
+    assert.deepEqual(await mergedOf(run), entries);
+  });
+
+  test(`S4-W3 ${family}: a repeated finalize gives the same file and reaches neither Google nor the cache`, async () => {
+    const run = await stoppedWrite(family);
+    const requests = () => [
+      run.directory.tokens(),
+      run.directory.patches().length,
+      run.directory.reads().length,
+    ];
+    const before = requests();
+    const first = await run.finalize({ failed: true });
+    const path = join(
+      location,
+      'jobs',
+      resultsPath(run.jobId, run.executionId),
+    );
+    const bytes = await readFile(path, 'utf8');
+    assert.deepEqual(await run.finalize({ failed: true }), first);
+    assert.equal(await readFile(path, 'utf8'), bytes);
+    assert.deepEqual(requests(), before);
+    assert.deepEqual(run.events, []);
+    assert.equal(
+      run.database.calls.some(({ name }) => name.startsWith('apply_')),
+      false,
+    );
+  });
+
+  test(`S4-W3 ${family}: an unreadable or a foreign record is Unknown, never Succeeded or Failed`, async () => {
+    /** Change the round 1 entry of `outside`, the one user without a journal record. */
+    const roundEntry = (kind, entry) => async (run) => {
+      const { success, failure } = await slotOf(run, 1);
+      const arrays = {
+        success,
+        failure: failure.filter((item) => item.outside === undefined),
+      };
+      arrays[kind].push({ outside: entry });
+      await replaceFile(slotPath(run, 1), arrays);
+    };
+    /** Replace the journal record of `answered`. */
+    const answerRecord = (change) => async (run) => {
+      const slot = await answerSlot(run, 'answered');
+      await replaceFile(
+        slotPath(run, slot),
+        typeof change === 'function' ? change(await slotOf(run, slot)) : change,
+      );
+    };
+    const answerValue = (value) =>
+      answerRecord(({ round, answer }) => ({
+        round,
+        answer: { ...answer, value },
+      }));
+    const cases = [
+      [
+        'a round file that is no JSON',
+        (run) => replaceFile(slotPath(run, 1), '{'),
+        ['outside'],
+      ],
+      [
+        'a round file of other users',
+        async (run) => {
+          const [{ done }] = (await slotOf(run, 1)).success;
+          await replaceFile(slotPath(run, 1), {
+            success: [{ stranger: done }, { waiting: done }],
+            failure: [],
+          });
+        },
+        ['outside'],
+      ],
+      [
+        'a round success without a proof',
+        roundEntry('success', { outcome: 'succeeded' }),
+        ['outside'],
+      ],
+      [
+        'a round failure with a foreign code',
+        roundEntry('failure', { outcome: 'failed', error: 'no-such-code' }),
+        ['outside'],
+      ],
+      // A record without a readable name can name each user of the batch.
+      [
+        'a journal record that is no JSON',
+        answerRecord('{'),
+        ['answered', 'waiting'],
+      ],
+      [
+        'a journal record of another shape',
+        answerRecord({ round: 1 }),
+        ['answered', 'waiting'],
+      ],
+      [
+        'a journal answer with a foreign code',
+        answerValue({ outcome: 'failed', error: 'no-such-code' }),
+        ['answered'],
+      ],
+      [
+        'a journal answer of a user that never left',
+        answerValue({ error: 'skipped', reason: 'permission-changed' }),
+        ['answered'],
+      ],
+      [
+        'a journal answer in the round of other users',
+        answerRecord(({ answer }) => ({
+          round: 0,
+          answer: { ...answer, deviceId: 'waiting' },
+        })),
+        ['answered', 'waiting'],
+      ],
+      [
+        'an answer that is older than the last send',
+        async (run) => {
+          let slot = 4;
+          while (await run.store.exists(slotPath(run, slot))) slot += 1;
+          await replaceFile(slotPath(run, slot), {
+            round: 1,
+            attempt: 1,
+            sent: ['answered'],
+          });
+        },
+        ['answered'],
+      ],
+      [
+        'a folder in the place of a journal record',
+        async (run) => {
+          const path = join(
+            location,
+            'jobs',
+            slotPath(run, await answerSlot(run, 'answered')),
+          );
+          await rm(path);
+          await mkdir(path);
+        },
+        ['answered', 'waiting'],
+      ],
+      [
+        'a final file that is no JSON',
+        (run) =>
+          replaceFile(
+            batchResultsPath(run.jobId, run.executionId, 'updateApiData', 0),
+            '{',
+          ),
+        ['waiting'],
+      ],
+    ];
+    for (const [name, damage, unknown] of cases) {
+      const run = await stoppedWrite(family);
+      await damage(run);
+      const { status } = await run.finalize({ failed: true });
+      assert.equal(status, 'needs-review', name);
+      assert.deepEqual(
+        await outcomesOf(run),
+        {
+          ...stoppedOutcomes,
+          ...Object.fromEntries(unknown.map((userId) => [userId, 'unknown'])),
+        },
+        name,
+      );
+    }
+  });
+
+  test(`S4-W3 ${family}: a read fault that can pass ends no job, and the repeat reads the record`, async () => {
+    const run = await stoppedWrite(family);
+    const { readJson } = run.store;
+    run.store.readJson = async (path, maximum) => {
+      if (path !== slotPath(run, 1)) return await readJson(path, maximum);
+      run.store.readJson = readJson;
+      throw Object.assign(new Error('too many open files'), { code: 'EMFILE' });
+    };
+    await assert.rejects(run.finalize({ failed: true }), {
+      message: 'job-step-unavailable',
+    });
+    await run.finalize({ failed: true });
+    assert.deepEqual(await outcomesOf(run), stoppedOutcomes);
+  });
+
+  test(`S4-W3 ${family}: a batch call that still runs sends nothing after finalize reads its records`, async () => {
+    const run = await userWrite(family, ['first', 'second'], { roundSize: 1 });
+    let arrive;
+    const arrived = new Promise((resolve) => (arrive = resolve));
+    let release;
+    const released = new Promise((resolve) => (release = resolve));
+    // The errors branch waits for no sibling batch. This call stops before its second round.
+    const { query } = run.database;
+    let screens = 0;
+    run.database.query = async (text, values) => {
+      if (text.includes('screen_job_batch_scope') && (screens += 1) === 2) {
+        arrive();
+        await released;
+      }
+      return await query(text, values);
+    };
+    const call = run.step('updateApiData').catch(({ message }) => message);
+    await arrived;
+    // It goes on after finalize read its records and before results.json lands.
+    const { writeJson } = run.store;
+    run.store.writeJson = async (path, value, maximum) => {
+      if (path === resultsPath(run.jobId, run.executionId)) {
+        release();
+        await call;
+      }
+      return await writeJson(path, value, maximum);
+    };
+    await run.finalize({ failed: true });
+    assert.deepEqual(await outcomesOf(run), {
+      first: 'succeeded',
+      second: 'interrupted',
+    });
+    assert.deepEqual(
+      run.directory.patches().map((part) => part.key),
+      ['first'],
+      'a user that reads interrupted got no request',
+    );
+    assert.equal(await call, 'step-busy');
+  });
+
+  test(`S4-W3 ${family}: a job whose options its type refuses still ends`, async () => {
+    const run = await userWrite(family, ['done'], { roundSize: 0 });
+    await assert.rejects(run.step('updateApiData'));
+    assert.equal((await run.finalize({ failed: true })).status, 'failed');
+    assert.deepEqual(await outcomesOf(run), { done: 'interrupted' });
+  });
+}
+
+test('S4-W3: a device update without its final file keeps `interrupted`, and the job ends Failed', async () => {
+  const run = await deviceScenario({ type: 'deviceUpdate' });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  const slot = (number) =>
+    batchResultsRoundPath(run.jobId, executionId, 'updateApiData', 0, number);
+  await run.store.writeJson(
+    slot(1),
+    {
+      success: [{ 'dev-1': { notes: 'New note' } }],
+      failure: [{ 'dev-2': { error: 'unknown' } }],
+    },
+    1e6,
+  );
+  await run.store.writeJson(slot(2), { round: 0, sent: ['dev-1'] }, 1e6);
+  assert.deepEqual(await finalizeRun(run, executionId, true), {
+    status: 'failed',
+    successCount: 0,
+    failureCount: 2,
+  });
+  assert.deepEqual((await resultsOf(run, executionId)).failure, [
+    { 'dev-1': { error: 'interrupted' } },
+    { 'dev-2': { error: 'interrupted' } },
   ]);
 });
