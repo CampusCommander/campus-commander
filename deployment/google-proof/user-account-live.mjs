@@ -136,7 +136,7 @@ export async function send(client, request, target, timeoutMs) {
 }
 
 /** The reason that forbids every write on the test user, or null. A missing field admits nobody. */
-export function accountRefusal(result, subject) {
+export function accountRefusal(result, { subject, testUser }) {
   if (result.httpStatus === 404) return 'user-not-found';
   if (!isOk(result)) return 'account-read-failed';
   const user = result.body ?? {};
@@ -155,6 +155,9 @@ export function accountRefusal(result, subject) {
   ].map((address) => String(address).toLowerCase());
   if (addresses.includes(subject.toLowerCase()))
     return 'user-is-delegated-subject';
+  // Google also finds a user by an alias, so the address can name another user.
+  if (addresses[0] !== testUser.toLowerCase())
+    return 'user-has-another-address';
   if (user.isAdmin || user.isDelegatedAdmin) return 'user-is-administrator';
   if (user.suspended) return 'user-is-suspended';
   return user.archived ? 'user-is-archived' : null;
@@ -205,7 +208,9 @@ export function comparePaths(userPaths, unitPaths) {
 
 /**
  * Replace each tenant value of the run, in the keys and in the values. The four identifiers take
- * the placeholders of check L4. The unit paths, the user ID, and the domains follow.
+ * the placeholders of check L4. The user ID, the domains, and the unit paths follow. A unit path
+ * can be a part of a constant, such as the command. A changed constant is wrong, and it shows the
+ * name of the unit. So a unit path is replaced only where it is the whole value.
  */
 export function sanitize(evidence, identifiers) {
   const { subject, testUser, clientId, user, unitPaths } = identifiers;
@@ -216,29 +221,24 @@ export function sanitize(evidence, identifiers) {
     clientId,
   });
   const pairs = [
-    ...unitPaths
-      .filter((path) => path !== '/')
-      .sort((left, right) => right.length - left.length)
-      .map((path) => [path, '/unit']),
     ...(user?.id ? [[user.id, 'user-id']] : []),
     ...[subject, testUser].map((address) => [
       address.split('@')[1],
       'example.org',
     ]),
+    ...unitPaths
+      .filter((path) => path !== '/')
+      .map((path) => [JSON.stringify(path), '"/unit"']),
   ];
   return JSON.parse(
-    pairs.reduce(
-      (json, [from, to]) =>
-        json.split(JSON.stringify(from).slice(1, -1)).join(to),
-      text,
-    ),
+    pairs.reduce((json, [from, to]) => json.split(from).join(to), text),
   );
 }
 
 const limitations = [
   'The answers settle one test user of one domain on the day of the run.',
   'The check writes only the status, the unit, and the CcLiveAccount values of that user. No body holds a password field.',
-  'Each time starts at the answer of a write and ends at the first read that shows the new state, with one read each second.',
+  'Each time starts at the answer of a write and ends at the first read that shows the new state. The check waits one second between two reads.',
   'The domain has no ChromeOS device, so the device half of the checks L2 and L3 of the OU design stays open.',
   'A unit reads /first-unit or /other-unit. The evidence holds the values that the check writes. Of the other account fields it holds only suspensionReason.',
 ];
@@ -525,7 +525,7 @@ export async function runCheck(credential, options = {}) {
 
     // Part B. Each stop comes before the first write.
     const first = await ask('user', readAccount);
-    const refusal = accountRefusal(first, subject);
+    const refusal = accountRefusal(first, target);
     if (refusal !== null) throw halt(refusal);
     state.first = first.body;
     state.now = first.body;

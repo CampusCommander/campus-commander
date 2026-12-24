@@ -28,6 +28,7 @@ const {
   sanitize,
   send,
   stopOnSignals,
+  usage,
 } = await import('./user-account-live.mjs');
 
 const BASE_URL = 'https://directory.fixture.invalid/admin/directory/v1';
@@ -367,6 +368,11 @@ const REFUSED_ACCOUNTS = [
   ['user-is-delegated-subject', { primaryEmail: SUBJECT.toUpperCase() }],
   ['user-is-delegated-subject', { aliases: [SUBJECT] }],
   ['user-is-delegated-subject', { nonEditableAliases: [SUBJECT] }],
+  // Google also finds a user by an alias. The address of the argument then names another user.
+  [
+    'user-has-another-address',
+    { primaryEmail: 'other@real-tenant.test', aliases: [TEST_USER] },
+  ],
   ['user-is-administrator', { isAdmin: true }],
   ['user-is-administrator', { isDelegatedAdmin: true }],
   ['user-is-suspended', { suspended: true }],
@@ -385,22 +391,21 @@ const REFUSED_ACCOUNTS = [
 
 test('each protected or incomplete account forbids every write', () => {
   const read = (body) => ({ httpStatus: 200, body });
-  assert.equal(accountRefusal(read(ACCOUNT), SUBJECT), null);
+  assert.equal(accountRefusal(read(ACCOUNT), target), null);
+  const upper = { ...ACCOUNT, primaryEmail: TEST_USER.toUpperCase() };
+  assert.equal(accountRefusal(read(upper), target), null);
   for (const [reason, change] of REFUSED_ACCOUNTS)
     assert.equal(
-      accountRefusal(read({ ...ACCOUNT, ...change }), SUBJECT),
+      accountRefusal(read({ ...ACCOUNT, ...change }), target),
       reason,
       JSON.stringify(change),
     );
   assert.equal(
-    accountRefusal({ httpStatus: 404, errorReason: 'notFound' }, SUBJECT),
+    accountRefusal({ httpStatus: 404, errorReason: 'notFound' }, target),
     'user-not-found',
   );
   for (const httpStatus of [null, 403, 500])
-    assert.equal(
-      accountRefusal({ httpStatus }, SUBJECT),
-      'account-read-failed',
-    );
+    assert.equal(accountRefusal({ httpStatus }, target), 'account-read-failed');
 });
 
 test('a user resource holds the new state only when each requested field shows it', () => {
@@ -450,7 +455,7 @@ test('the path comparison counts absent paths and letter case differences', () =
 });
 
 test('the sanitizer leaves no tenant value', () => {
-  const values = [
+  const identifiers = [
     TEST_USER,
     encodeURIComponent(TEST_USER),
     SUBJECT,
@@ -458,14 +463,14 @@ test('the sanitizer leaves no tenant value', () => {
     ACCOUNT.id,
     ACCOUNT.customerId,
     'other@real-tenant.test',
-    FIRST_UNIT,
-    OTHER_UNIT,
-    '/Real "Quoted" Unit',
   ];
+  const paths = [FIRST_UNIT, OTHER_UNIT, '/Real "Quoted" Unit'];
   const evidence = {
-    list: values,
-    text: `before ${values.join(' ')} after`,
+    list: identifiers,
+    text: `before ${identifiers.join(' ')} after`,
     [TEST_USER]: 1,
+    units: paths,
+    [FIRST_UNIT]: 2,
     count: 3,
     root: '/',
   };
@@ -474,10 +479,10 @@ test('the sanitizer leaves no tenant value', () => {
     testUser: TEST_USER,
     clientId: CLIENT_ID,
     user: ACCOUNT,
-    unitPaths: ['/', FIRST_UNIT, OTHER_UNIT, '/Real "Quoted" Unit'],
+    unitPaths: ['/', ...paths],
   });
   const text = JSON.stringify(safe);
-  for (const value of [...values, 'real-tenant', 'Real'])
+  for (const value of [...identifiers, ...paths, 'real-tenant', 'Real'])
     assert.ok(!text.includes(value), `the evidence holds no ${value}`);
   assert.equal(safe.list[0], 'test-user@example.org');
   assert.equal(safe.list[2], 'admin@example.org');
@@ -634,6 +639,20 @@ test('a domain with one unit leaves the unit out and records step 4 as not possi
   assert.deepEqual(bodies[5], {
     suspended: false,
     ...values('changed value', null),
+  });
+});
+
+test('a unit path inside a constant of the script leaves the constant as it is', async (t) => {
+  // A changed constant is wrong. It also tells the reader the name of the unit.
+  const units = ['/', FIRST_UNIT, '/libs', '/auth', '/other', '/google-proof'];
+  const result = await run(t, { units });
+  const { evidence } = result;
+  assert.equal(evidence.status, 'passed');
+  assertRestored(result, 'unit names inside the constants');
+  assert.equal(evidence.command, usage.replace('Usage: ', ''));
+  assert.deepEqual(evidence.scopes, Object.values(SCOPES));
+  assert.deepEqual(stepOf(evidence, 4).requested, {
+    orgUnitPath: '/other-unit',
   });
 });
 
