@@ -1,5 +1,4 @@
 import {
-  jobFailureSchema,
   userCustomSchemasSchema,
   type UserCustomSchemas,
   type UserObservation,
@@ -9,14 +8,11 @@ import type {
   GoogleUserWriter,
 } from '@campus/google-connection';
 import type { EntityCache } from './entity-cache';
+import type { JobItem, JobTypeDefinition } from './job-types';
 import {
-  finishedFailure,
-  type JobItem,
-  type JobItemValue,
-  type JobTypeDefinition,
-} from './job-types';
-import {
+  changedUsers,
   entityIdOf,
+  userWriteFailure,
   userWriteSteps,
   type UserWriteDatabase,
   type UserWriteOperation,
@@ -175,7 +171,7 @@ export function userAttributeJobTypes(
           covered,
         };
       });
-      const rows = await dependencies.database.query(
+      const answer = await dependencies.database.query(
         'SELECT cc.apply_user_attribute_job_values($1,$2,$3,$4::jsonb) AS result',
         [
           context.customerId,
@@ -184,25 +180,7 @@ export function userAttributeJobTypes(
           JSON.stringify(entities),
         ],
       );
-      const answer = rows.rows[0]?.['result'];
-      if (
-        answer === null ||
-        typeof answer !== 'object' ||
-        Array.isArray(answer)
-      )
-        throw new Error('The value job cache call answered no result.');
-      const applied = Number((answer as Record<string, unknown>)['applied']);
-      if (!Number.isInteger(applied) || applied !== entities.length)
-        throw new Error('The value job cache call applied another item count.');
-      const changed = (answer as Record<string, unknown>)['changed'];
-      if (
-        !Array.isArray(changed) ||
-        changed.some((id) => typeof id !== 'string')
-      )
-        throw new Error(
-          'The value job cache call answered an invalid change list.',
-        );
-      return changed as string[];
+      return changedUsers(answer, entities.length);
     },
   };
   const steps = userWriteSteps(
@@ -254,30 +232,7 @@ export function userAttributeJobTypes(
         verifyApiData: verify,
         updateEntityCache: cache,
       },
-      executionFailure(status, failure) {
-        if (status === 'completed') return null;
-        if (status === 'cancelled') return 'interrupted';
-        const codes = failure.map((item) => {
-          const value: JobItemValue | undefined = Object.values(item)[0];
-          const error = value?.error;
-          if (typeof error !== 'string') return null;
-          if (error === 'unknown') {
-            const fallback = value['fallback'];
-            return typeof fallback === 'string' &&
-              jobFailureSchema.safeParse(fallback).success
-              ? fallback
-              : null;
-          }
-          return jobFailureSchema.safeParse(error).success ? error : null;
-        });
-        if (
-          codes.length > 0 &&
-          codes[0] !== null &&
-          codes.every((code) => code === codes[0])
-        )
-          return codes[0];
-        return finishedFailure(status, failure);
-      },
+      executionFailure: userWriteFailure,
     },
   ];
 }
