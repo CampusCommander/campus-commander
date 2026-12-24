@@ -113,7 +113,7 @@ The values come from `every-form/source.csv`, `every-form/excel-utf8.csv`, and `
 | `signs-in-every-line/`                                                         | Each line holds `/`, `:`, `;`, `\|`, and `\` once. LibreOffice split each line at each of them. See "A sign in every line".                                                                                                       |
 | `signs-below-header/`                                                          | The same users, and no such sign in the header line. Nothing changed in the first and the second save of both programs.                                                                                                           |
 | `line-feed-at-end/`                                                            | LibreOffice removed one line feed from the end of each cell that ends with one. Excel kept it. A line feed at the start or in the middle of a cell stayed in both programs.                                                       |
-| `lost-letters/`                                                                | Excel saved the source as `CSV (Comma delimited)`. Each letter outside Windows-1252 became `?`, and the emoji became `??`. The saved file holds ASCII only.                                                                       |
+| `lost-letters/`                                                                | Excel saved the source as `CSV (Comma delimited)`, and LibreOffice saved it as Windows-1252. Each letter outside that set became `?`. The emoji became `??` in Excel and `?` in LibreOffice. See answer 3.                        |
 
 A plain Save of the edited file in Excel gives the bytes of `excel-utf8-edited.csv`. The older import Data > From Text (Legacy) gives the bytes of `excel-text-import.csv`.
 
@@ -123,9 +123,11 @@ A plain Save of the edited file in Excel gives the bytes of `excel-utf8-edited.c
 2. **Does a list cell keep its line breaks and its order? Yes** for an opened file in both programs, also with 50 values. **No** for the text import of Excel. LibreOffice removes a line feed at the end of a cell, one in each save. Excel keeps it.
 3. **Does a saved file stay UTF-8, with line ends and a byte order mark that the reader accepts? Yes** for `CSV UTF-8` of Excel and for LibreOffice. Both write the mark, `CRLF` after each record, `LF` in a cell, and a comma as separator. **No** for `CSV (Comma delimited)` of Excel when a cell holds a character outside ASCII:
    - Excel writes a character of Windows-1252, for example `é`, as one byte. The import refuses that file.
-   - Excel writes each other character as `?`. A file with only such characters is then plain ASCII, and the reader accepts it. `lost-letters/excel-comma.csv` shows it.
+   - Excel writes each other character as `?`, and an emoji as `??`. A file with only such characters is then plain ASCII, and the reader accepts it. `lost-letters/excel-comma.csv` shows it.
    - A later save as `CSV UTF-8` keeps each `?`. Excel opened the refused file with the value `Zoë Wa??sa` and saved it as `CSV UTF-8`. The reader accepts the new file, which is not in the repository.
    - `CSV (MS-DOS)` wrote the same `?`. `CSV (Macintosh)` wrote `ı` as one byte and each other letter of that source as `?`. These two files are not in the repository.
+   - LibreOffice does the same when a person saves with the character set Windows-1252 or US-ASCII. It writes one `?` for an emoji. `lost-letters/libreoffice-windows-1252.csv` shows it.
+   - **One rule finds each lost letter of these files.** The cell equals the stored text with `?` in place of one or more characters outside ASCII. The import refuses such a cell of an attribute.
 4. **Do `ID-`, the checksum, `Yes`, `No`, `[clear]`, and `[read only]` stay the same? Yes**, in both programs and in each run, plain and guarded.
 5. **Which plain texts does each program convert?** The table marks the texts of the card, and `more-texts/` gives the classes:
    - Both programs convert a text that is a number: `007`, `1.50`, `.5`, `+5`, `1e5`, `␣004521`. LibreOffice converted nothing else in this test.

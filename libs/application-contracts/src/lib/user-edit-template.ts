@@ -551,6 +551,28 @@ export type UserEditAttributeAnswer =
  * The text import of Excel splits a row at each line end. The cell then holds its first line only,
  * and each later column of the row is blank. An export writes Checksum last, so its blank cell is
  * the sign. There is no such sign in a file without that column, with that column before the list,
+/**
+ * Whether a text is a stored one that lost letters: `?` stands for one or more characters outside
+ * ASCII, and the rest is equal. A program writes `?` when its format does not hold a character.
+ * Excel writes two for an emoji, and LibreOffice writes one (the record, answer 3).
+ */
+function lostLetters(text: string, stored: string): boolean {
+  return ['?', '??'].some((emoji) => {
+    let index = 0;
+    let lost = false;
+    for (const character of stored) {
+      let written = character;
+      if (character > '\x7f' && !text.startsWith(character, index)) {
+        written = character.length === 1 ? '?' : emoji;
+        lost = true;
+      }
+      if (!text.startsWith(written, index)) return false;
+      index += written.length;
+    }
+    return lost && index === text.length;
+  });
+}
+
  * or with the list before the User ID. Its split list cell reads as a shorter list.
  */
 export function userEditAttributeAnswer(
@@ -594,6 +616,13 @@ export function userEditAttributeAnswer(
     return refused(
       'value-damaged',
       'The spreadsheet split this row. Open the CSV file itself and save it as CSV UTF-8.',
+    );
+  if (
+    lines.some((line) => stored.texts.some((entry) => lostLetters(line, entry)))
+  )
+    return refused(
+      'value-damaged',
+      'The spreadsheet replaced letters with question marks. Save the file as CSV UTF-8.',
     );
   return { answer: 'assign', value };
 }

@@ -78,6 +78,10 @@ const shortened = refused(
   'value-damaged',
   'The spreadsheet shortened this number. Write all its digits.',
 );
+const questionMarks = refused(
+  'value-damaged',
+  'The spreadsheet replaced letters with question marks. Save the file as CSV UTF-8.',
+);
 const splitRow = refused(
   'value-damaged',
   'The spreadsheet split this row. Open the CSV file itself and save it as CSV UTF-8.',
@@ -694,6 +698,37 @@ test('row 7: a checked value that equals the stored value stays', () => {
   // The stored list holds one more entry that nobody can read, so this cell is an edit.
   assert.deepEqual(read(list, ['Chess', null], 'Chess'), assign('Chess'));
 });
+test('a cell that holds ? for a letter of the stored value is refused', () => {
+  const name = 'Zo\u00eb Wa\u0142\u0119sa \u{1F916}\u{1F916}';
+  for (const cell of [
+    // Excel writes two signs for an emoji, and LibreOffice writes one.
+    'Zo? Wa??sa ????',
+    'Zo? Wa??sa ??',
+    // A later save as CSV UTF-8 keeps each letter that the first format held.
+    'Zo\u00eb Wa??sa ????',
+    'Zo\u00eb Wa\u0142?sa \u{1F916}\u{1F916}',
+  ]) {
+    // An email attribute has a check that refuses each of these cells, and this rule comes first.
+    for (const type of ['STRING', 'PHONE', 'EMAIL'])
+      assert.deepEqual(read(attribute(type), name, cell), questionMarks, cell);
+    assert.deepEqual(
+      read(list, ['Art', name], `Chess\n${cell}`),
+      questionMarks,
+      cell,
+    );
+  }
+  // A question mark that replaced no letter is a text of its own.
+  assert.deepEqual(read(text, 'Who?', 'Who?'), keep);
+  for (const [stored, cell] of [
+    ['Whom', 'Who?'],
+    ['O\u00f9?', 'O\u00fb?'],
+    [name, 'Zo? Wa??sa'],
+    [name, 'Zo? Wa??sa ?????'],
+    [undefined, 'Wa??sa'],
+  ])
+    assert.deepEqual(read(text, stored, cell), assign(cell), cell);
+});
+
 
 test('row 8: each other checked value is assigned', () => {
   assert.deepEqual(read(text, 'Blue', ' Red '), assign(' Red '));
@@ -1188,6 +1223,7 @@ test('each other saved file reads as the record says', () => {
       cells.map((cell, index) =>
         read(text, lockers[index], userEditUnguardCell(cell)),
       ),
+  'lost-letters/libreoffice-windows-1252.csv',
       expected,
       name,
     );
@@ -1343,7 +1379,7 @@ test('LibreOffice drops a line feed at the end of a cell, so such a text leaves 
   );
 });
 
-test('CSV (Comma delimited) of Excel writes ? for a letter, and the reader accepts the file', () => {
+test('Excel and LibreOffice write ? for a letter, and the import refuses each such cell', () => {
   const columns = userEditColumns([
     category(
       'School',
@@ -1364,15 +1400,18 @@ test('CSV (Comma delimited) of Excel writes ? for a letter, and the reader accep
     savedAnswers('lost-letters/source.csv', columns, stored),
     stored.map(() => [keep, keep]),
   );
-  assert.deepEqual(
-    savedAnswers('lost-letters/excel-comma.csv', columns, stored),
-    [
-      [assign('Nguy?n Th? Lan'), assign('Chess', 'Robotics ??')],
-      [assign('Wa??sa'), keep],
-      [assign('Y?ld?z'), keep],
-      [keep, keep],
-    ],
-  );
+  // Both files are plain ASCII, so the reader accepts them.
+  for (const name of ['excel-comma', 'libreoffice-windows-1252'])
+    assert.deepEqual(
+      savedAnswers(`lost-letters/${name}.csv`, columns, stored),
+      [
+        [questionMarks, questionMarks],
+        [questionMarks, keep],
+        [questionMarks, keep],
+        [keep, keep],
+      ],
+      name,
+    );
 });
 
 test('each planted line that named a user in a saved file leaves as read only', () => {
