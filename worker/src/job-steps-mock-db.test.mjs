@@ -541,6 +541,18 @@ async function executionRow(executionId) {
   ]);
 }
 
+/** The six stored counts of one execution row or batch row. */
+function resultCounts(row) {
+  return {
+    success: row.success_count,
+    failure: row.failure_count,
+    skipped: row.skipped_count,
+    cancelled: row.cancelled_count,
+    unknown: row.unknown_count,
+    expired: row.expired_count,
+  };
+}
+
 async function stepRows(executionId) {
   return (
     await migrator.query(
@@ -1237,14 +1249,89 @@ test(
     assert.equal(batch.status, 'cancelled');
     assert.equal(batch.success_count, 1);
     assert.equal(batch.failure_count, 2);
+    assert.equal(batch.cancelled_count, 2, 'the two unsent items');
     await batchOf(job, executionId, 'updateEntityCache', 0);
-    assert.deepEqual(await finalizeJob(job, executionId), {
+    const final = {
       status: 200,
       body: { status: 'cancelled', successCount: 1, failureCount: 2 },
-    });
+    };
+    assert.deepEqual(await finalizeJob(job, executionId), final);
     const execution = await executionRow(executionId);
     assert.equal(execution.status, 'cancelled');
     assert.ok(execution.cancel_requested_at);
+    assert.deepEqual(resultCounts(execution), {
+      success: 1,
+      failure: 2,
+      skipped: 0,
+      cancelled: 2,
+      unknown: 0,
+      expired: 0,
+    });
+    // A replay sends the same counts, so the function answers done and the row stays.
+    assert.deepEqual(await finalizeJob(job, executionId), final);
+    assert.deepEqual(await executionRow(executionId), execution);
+  },
+);
+
+test(
+  'a skipped, an unknown, and an expired item keep their outcome in the counts and the index',
+  { timeout: 120_000 },
+  async () => {
+    // Each outcome has its own number of items, so no count can stand in for another one.
+    const codes = [
+      ...Array(4).fill(null),
+      ...Array(4).fill('quota'),
+      'skipped',
+      ...Array(2).fill('unknown'),
+      ...Array(3).fill('expired'),
+    ];
+    const job = await createJob({
+      items: codes.map((fail, index) =>
+        echoItem(index + 1, fail === null ? {} : { fail }),
+      ),
+      batchSize: codes.length,
+      roundSize: codes.length,
+      definition: (base) => ({ ...base, entityIndex: {} }),
+    });
+    const { executionId } = await beginJob(job);
+    const split = await splitJob(job, executionId);
+    await runBatches(job, executionId, split.body.batches);
+    const counts = {
+      success: 4,
+      failure: 10,
+      skipped: 1,
+      cancelled: 0,
+      unknown: 2,
+      expired: 3,
+    };
+    const batches = (
+      await migrator.query(
+        'SELECT * FROM cc.job_execution_batches WHERE execution_id=$1',
+        [executionId],
+      )
+    ).rows;
+    assert.deepEqual(batches.map(resultCounts), Array(2).fill(counts));
+    assert.deepEqual((await finalizeJob(job, executionId)).body, {
+      status: 'needs-review',
+      successCount: 4,
+      failureCount: 10,
+    });
+    assert.deepEqual(resultCounts(await executionRow(executionId)), counts);
+    const index = (
+      await migrator.query(
+        'SELECT item_key,outcome FROM cc.entity_job_index WHERE execution_id=$1',
+        [executionId],
+      )
+    ).rows;
+    assert.deepEqual(
+      Object.fromEntries(index.map((row) => [row.item_key, row.outcome])),
+      Object.fromEntries(
+        codes.map((code, position) => [
+          job.ids[position],
+          code === null ? 'succeeded' : code === 'quota' ? 'failed' : code,
+        ]),
+      ),
+    );
   },
 );
 
@@ -2275,22 +2362,26 @@ test('R3: a completed waiting poll replays at the same round and attempt', async
  */
 test('FX-3 R1: a round replay repairs counts after its count statement is refused', async () => {
   const items = Array.from({ length: 20 }, (_, index) => `dev-${index + 1}`);
-  const settleTwo = (state) => {
+  // The round settles two commands, skips one device, and finds two expired commands.
+  const settleFive = (state) => {
     const waiting = state.issued ?? [];
     if (waiting.length !== 20) return settleCommands(state);
+    const ids = waiting.map((entry) => Object.keys(entry)[0]);
     return {
-      success: waiting.slice(0, 2).map((entry) => ({
-        [Object.keys(entry)[0]]: { commandState: 'executed' },
+      success: ids
+        .slice(0, 2)
+        .map((id) => ({ [id]: { commandState: 'executed' } })),
+      failure: ['skipped', 'expired', 'expired'].map((error, index) => ({
+        [ids[index + 2]]: { error },
       })),
-      failure: [],
-      issued: waiting.slice(2),
+      issued: waiting.slice(5),
     };
   };
   const job = await createCommandJob({
     items,
     batchSize: 20,
     failRound: null,
-    poll: settleTwo,
+    poll: settleFive,
     database: refuseFirstRecordDatabase(runtime),
   });
   const began = await beginJob(job);
@@ -2305,12 +2396,18 @@ test('FX-3 R1: a round replay repairs counts after its count statement is refuse
     1_000_000,
   );
   assert.equal(roundFile.success.length, 2);
-  assert.equal(roundFile.issued.length, 18);
+  assert.equal(roundFile.issued.length, 15);
   const lost = await pollRow(began.executionId);
   assert.equal(lost.status, 'running');
   assert.equal(lost.attempt, 0);
-  assert.equal(lost.success_count, 0);
-  assert.equal(lost.failure_count, 0);
+  assert.deepEqual(resultCounts(lost), {
+    success: 0,
+    failure: 0,
+    skipped: 0,
+    cancelled: 0,
+    unknown: 0,
+    expired: 0,
+  });
   const calls = job.spy.pollCalls.length;
   // The identical retry reads the round file, repairs the row, and runs no second provider poll.
   const replay = await pollOf(job, began.executionId, 0, 0);
@@ -2322,8 +2419,14 @@ test('FX-3 R1: a round replay repairs counts after its count statement is refuse
   assert.equal(repaired.attempt, 0);
   assert.equal(repaired.success_count, roundFile.success.length);
   assert.equal(repaired.failure_count, roundFile.failure.length);
-  assert.equal(repaired.success_count, 2);
-  assert.equal(repaired.failure_count, 0);
+  assert.deepEqual(resultCounts(repaired), {
+    success: 2,
+    failure: 3,
+    skipped: 1,
+    cancelled: 0,
+    unknown: 0,
+    expired: 2,
+  });
 });
 
 test('R3: a later-batch failure leaves the same-round retry able to finish', async () => {
@@ -3292,6 +3395,9 @@ test(
       1,
       1,
       [insidePath],
+      0,
+      0,
+      0,
     ]);
     const finalCall = recorded.find((entry) =>
       String(entry.text).includes('cc.finalize_job_execution'),
@@ -3304,6 +3410,9 @@ test(
       1,
       'permission-changed',
       1,
+      0,
+      0,
+      0,
     ]);
   },
 );
