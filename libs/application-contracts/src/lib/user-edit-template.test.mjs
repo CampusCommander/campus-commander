@@ -698,6 +698,8 @@ test('row 7: a checked value that equals the stored value stays', () => {
 test('row 8: each other checked value is assigned', () => {
   assert.deepEqual(read(text, 'Blue', ' Red '), assign(' Red '));
   assert.deepEqual(read(text, 'Blue', 'Red\nGreen'), assign('Red\nGreen'));
+  // The word is a value of its own type in a yes or no attribute only.
+  assert.deepEqual(read(text, 'Blue', 'Yes'), assign('Yes'));
   assert.deepEqual(read(text, 'Blue', 'Cafe\u0301'), assign('Cafe\u0301'));
   assert.deepEqual(read(attribute('INT64'), 8, '9'), assign(9));
   assert.deepEqual(read(attribute('DATE'), null, '2026-01-02'), {
