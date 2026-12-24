@@ -36,6 +36,7 @@ export * from './lib/device-import';
 export * from './lib/google-drive';
 export * from './lib/users';
 export * from './lib/user-attribute-values';
+export * from './lib/user-edit-template';
 export * from './lib/job-settings';
 export * from './lib/job-schedules';
 export * from './lib/audit-records';
