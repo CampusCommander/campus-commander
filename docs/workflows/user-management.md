@@ -1,6 +1,6 @@
 # Google users and custom attributes
 
-Status: slice S1 signed off on 2026-11-18, slice S2 signed off on 2026-11-24, and slice S3 signed off on 2026-11-28. The live read-only check stays open. On 2026-12-23 the owner started the design and mockups of slice S4. The S4 screens are approved, and the S4 build started. The S5 screens and technical design are in progress, with no S5 build before the owner approves the screens.
+Status: slice S1 signed off on 2026-11-18, slice S2 signed off on 2026-11-24, and slice S3 signed off on 2026-11-28. The live read-only check stays open. On 2026-12-23 the owner started the design and mockups of slice S4. The S4 screens are approved, and the S4 build started. On 2026-12-24 the owner approved the S5 screens, and the S5 build started ([S5](#slice-s5-export-and-import)).
 On 2026-11-16 the owner answered questions U1 to U7 and approved the screens. The [design addendum](../superpowers/specs/2026-11-16-user-management-design.md) holds the card plan.
 
 On 2026-11-01 the owner started this workflow, development order step 6 (gap G19). Owner, in the main chat:
@@ -194,6 +194,8 @@ Completion runs on admin-sdk-mock:
 S5 adds Export, Reports, and Import to Bulk Actions in the Users grid. The first version uses CSV files.
 An import changes existing users only. S5 reuses the [device export and import flow](batch-update-export-import.md).
 
+On 2026-12-24 the owner approved the S5 screens, states 01 to 30 ([answers](#owner-answers-2026-12-24)). The [notes](../ui/designs/2026-12-24-user-export-import-notes.md) hold the states and the build rulings. The [technical design](../superpowers/specs/2026-12-24-user-export-import-design.md) holds the contracts and the card plan.
+
 ### Owner answers, 2026-12-24
 
 The eng-lead asked the owner four questions about S5 and recommended answer A in each. On 2026-12-24 the owner answered. Owner, in the main chat:
@@ -209,6 +211,21 @@ The owner chose answer A in all four:
 
 Answer 1 applies to S5 only. User creation is intended later work ([Later: create Google users](#later-create-google-users)).
 
+Later on 2026-12-24 the eng-lead asked four other questions in the main chat. The owner gave one answer to all. Two questions concern S5:
+
+- "Do you approve the export and import screens? That build can't start until you do."
+- "Can a test open Excel and LibreOffice in the background on your PC, using only made-up files? I recommend yes."
+
+Owner, in the main chat: "yes to all".
+
+The answer approves the states 01 to 30 and two behaviors that the eng-lead named with the question ([notes](../ui/designs/2026-12-24-user-export-import-notes.md#approval-and-build-rulings)):
+
+- A person without User Export sees Export and Reports disabled with a reason, as on Devices.
+- An import rejects a row when a value lost its leading zeros. The check works only when Google already holds a value to compare with.
+
+The answer also allows a test with made-up files only. The test opens Excel and LibreOffice in the background on the owner's PC.
+The answer covers no live Google call and no new live scope.
+
 ### S5 scope
 
 The proposed scope of 2026-12-24 has two parts.
@@ -221,7 +238,7 @@ Part 1, Export and Reports, comes first. It writes nothing to Google.
 
 | Export column                        | Use                                                                              |
 | ------------------------------------ | -------------------------------------------------------------------------------- |
-| User ID                              | The key of the row, written as `ID-<digits>`. The digits are the Google user ID. |
+| User ID                              | The key of the row, written as `ID-` and each user ID that the database accepts. |
 | Name, Primary email, Current status  | Read only. They help a person find a row.                                        |
 | New status                           | Editable. Blank in the export.                                                   |
 | Organization unit                    | Editable                                                                         |
@@ -231,7 +248,7 @@ Part 1, Export and Reports, comes first. It writes nothing to Google.
 Part 2, Import, comes second. It needs no selection in the grid.
 
 1. The person picks the mode, Sync changes or Sync all rows, and the CSV file.
-2. The validation job refreshes stale users from Google. It then compares each filled cell with the fresh value.
+2. The validation job tests the read access of each row first. It then refreshes the stale users inside that access from Google. It compares each filled cell with the fresh value.
 3. The dialog shows the proposed changes, the rejected rows with reasons, and the warnings.
 4. The person executes or cancels. The plan ends 1 hour after validation.
 5. One job, Import changes, writes the valid rows. The dialog shows each result.
@@ -265,16 +282,17 @@ Each item is an engineering default. The owner can change each one.
 3. User Export is a new permission. User Write does not grant it. Only the all-actions roles hold it at first.
 4. One import makes one validation job (`IMP`) and one change job (`CHG`).
 5. A status or OU change needs no permission of its own. User Write covers it, as in S4.
-6. New status takes `ACTIVE` and `SUSPENDED`, in upper case.
+6. New status takes `ACTIVE` and `SUSPENDED`, in upper case. An archived user rejects both.
 7. A plan that suspends a user needs the typed word SUSPEND, as in S4.
 8. A Google administrator gives a warning. The connection account rejects a status or OU change.
 9. A blank cell keeps the value. `[clear]` empties an attribute. `[clear]` in Organization unit or New status rejects the row.
 10. One invalid cell rejects the whole row.
-11. A list attribute holds one value on each line of its cell. An exported value with a line break inside is read only in that file.
+11. A list attribute holds one value on each line of its cell. An exported value with a line break inside is read only in that file. A cell above 16,384 characters and a stored `[clear]` or `[read only]` are read only too.
 12. Yes or no attributes use `Yes` and `No`. Dates use `YYYY-MM-DD`.
 13. Export writes every attribute column, including hidden ones. Each header holds the attribute label and its fixed key. A file without an attribute column leaves that attribute as it is.
 14. A user is stale 24 hours after the last Google read, as in the built Users grid. Export and import each hold at most 50,000 rows.
 15. S5 adds no schedule and no removal step. All files stay, under the owner's [rule of 2026-12-11 for every job](../research/job-execution-technical-design.md#22-same-pattern-rule-2026-12-11).
+16. The person who started a job downloads its file with User Read. Each other person needs access to the job and User Read for each target OU of the job. This also holds for a person with Audit.
 
 ## Later: create Google users
 
@@ -298,7 +316,7 @@ The creation workflow needs these open answers:
 
 Each Figma frame name carries the state number of its stored PNG.
 States 13 to 15 close the design gap of default 3, the number range inputs. The owner approved them on 2026-11-18.
-Slice S5 needs its own screens.
+The notes of [S4](../ui/designs/2026-12-23-user-account-actions-notes.md) and [S5](../ui/designs/2026-12-24-user-export-import-notes.md) hold the screens of these two slices.
 
 ## Exclusions and later slices
 

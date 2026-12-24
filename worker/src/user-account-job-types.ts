@@ -276,6 +276,7 @@ export function userAccountJobTypes(
       steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
       resultStep: 'verifyApiData',
       recordedOutcomeStep: 'updateApiData',
+      userWrite: true,
       handlers: {
         ...userWriteSteps(
           {
