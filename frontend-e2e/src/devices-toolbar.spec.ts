@@ -14,9 +14,9 @@ import { devicePageSchema } from '@campus/application-contracts';
 const customerId = 'C0123456';
 const observedAt = '2026-10-19T12:00:00.000Z';
 const grants = [
-  { action: 'devices:read', scope: { kind: 'district', customerId } },
-  { action: 'devices:write', scope: { kind: 'district', customerId } },
-  { action: 'devices:bulk-actions', scope: { kind: 'district', customerId } },
+  { action: 'devices:read', scope: { kind: 'platform' } },
+  { action: 'devices:write', scope: { kind: 'platform' } },
+  { action: 'devices:bulk-actions', scope: { kind: 'platform' } },
   { action: 'connection:diagnose', scope: { kind: 'district', customerId } },
 ];
 const rows = Array.from({ length: 6 }, (_, index) => ({
@@ -427,9 +427,9 @@ for (const theme of ['light', 'dark'] as const) {
 /** Every device action grant, so only the empty selection disables an entry. */
 const allDeviceGrants = [
   ...grants,
-  { action: 'devices:commands', scope: { kind: 'district', customerId } },
-  { action: 'devices:status', scope: { kind: 'district', customerId } },
-  { action: 'devices:export', scope: { kind: 'district', customerId } },
+  { action: 'devices:commands', scope: { kind: 'platform' } },
+  { action: 'devices:status', scope: { kind: 'platform' } },
+  { action: 'devices:export', scope: { kind: 'platform' } },
 ];
 
 test('disables the selection entries without a note when nothing is selected', async ({
@@ -477,7 +477,7 @@ const readOnlyGrants = grants.filter(
 /** The FS-B control: one of the six permissions keeps the note box. */
 const exportOnlyGrants = [
   ...readOnlyGrants,
-  { action: 'devices:export', scope: { kind: 'district', customerId } },
+  { action: 'devices:export', scope: { kind: 'platform' } },
 ];
 
 test('shows no permission note box to a person who holds only devices:read', async ({

@@ -29,9 +29,9 @@ type Grant = {
 
 /** The Platform Admin persona of frames 01 to 04: every shell entry and both job settings grants. */
 const grants: Grant[] = [
-  { action: 'devices:read', scope: { kind: 'district', customerId } },
-  { action: 'users:read', scope: { kind: 'district', customerId } },
-  { action: 'jobs:read', scope: { kind: 'district', customerId } },
+  { action: 'devices:read', scope: { kind: 'platform' } },
+  { action: 'users:read', scope: { kind: 'platform' } },
+  { action: 'jobs:read', scope: { kind: 'platform' } },
   { action: 'connection:read', scope: { kind: 'platform' } },
   { action: 'connection:diagnose', scope: { kind: 'district', customerId } },
   { action: 'customer:read', scope: { kind: 'platform' } },

@@ -437,12 +437,12 @@ const auditReader: GrantOption = {
 
 const allGrants: GrantOption[] = [
   auditReader,
-  { action: 'devices:read', scope: { kind: 'district', customerId } },
-  { action: 'devices:write', scope: { kind: 'district', customerId } },
-  { action: 'devices:bulk-actions', scope: { kind: 'district', customerId } },
-  { action: 'users:read', scope: { kind: 'district', customerId } },
-  { action: 'users:write', scope: { kind: 'district', customerId } },
-  { action: 'jobs:read', scope: { kind: 'district', customerId } },
+  { action: 'devices:read', scope: { kind: 'platform' } },
+  { action: 'devices:write', scope: { kind: 'platform' } },
+  { action: 'devices:bulk-actions', scope: { kind: 'platform' } },
+  { action: 'users:read', scope: { kind: 'platform' } },
+  { action: 'users:write', scope: { kind: 'platform' } },
+  { action: 'jobs:read', scope: { kind: 'platform' } },
 ];
 
 /** One held Audit records answer; the fixture selects the answer when the request arrives. */
@@ -1544,9 +1544,9 @@ test('G1: without audit:read the device page and the user page show no section a
 }) => {
   const state = await signIn(page, {
     grants: [
-      { action: 'devices:read', scope: { kind: 'district', customerId } },
-      { action: 'users:read', scope: { kind: 'district', customerId } },
-      { action: 'jobs:read', scope: { kind: 'district', customerId } },
+      { action: 'devices:read', scope: { kind: 'platform' } },
+      { action: 'users:read', scope: { kind: 'platform' } },
+      { action: 'jobs:read', scope: { kind: 'platform' } },
     ],
   });
   await openDevice(page);

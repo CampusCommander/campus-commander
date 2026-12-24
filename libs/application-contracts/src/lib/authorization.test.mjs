@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { sessionResponseSchema } from './application-contracts.ts';
+import { ASSET_ACTIONS } from './access.ts';
 import {
   actionSchema,
   actionScopeKinds,
@@ -79,82 +80,67 @@ test('school grants require the exact school and customer without path inference
   assert.equal(isAuthorized(grants, 'schools:manage', school), false);
 });
 
-test('the device write actions take platform and district scopes', () => {
-  for (const action of [
-    'devices:write',
-    'devices:commands',
-    'devices:status',
-    'devices:bulk-actions',
-    'devices:export',
-    'jobs:read',
-  ]) {
+test('asset actions take only the platform scope and refuse the district resource', () => {
+  for (const action of ASSET_ACTIONS) {
     assert.ok(
       actionSchema.options.includes(action),
       `${action} is a declared action`,
     );
-    for (const scope of [platform, district])
-      assert.equal(grantSchema.safeParse({ action, scope }).success, true);
+    assert.deepEqual(actionScopeKinds[action], ['platform']);
+    assert.equal(
+      grantSchema.safeParse({ action, scope: platform }).success,
+      true,
+    );
+    assert.equal(
+      grantSchema.safeParse({ action, scope: district }).success,
+      false,
+      `${action} refuses the district grant`,
+    );
     assert.equal(
       grantSchema.safeParse({ action, scope: school }).success,
       false,
     );
+    assert.equal(
+      isAuthorized([{ action, scope: platform }], action, platform),
+      true,
+    );
+    assert.equal(
+      isAuthorized([{ action, scope: platform }], action, district),
+      false,
+    );
+    assert.equal(
+      isAuthorized(
+        grantsForPreset('platform-administrator', platform),
+        action,
+        district,
+      ),
+      false,
+      `The platform administrator preset refuses ${action} at a district resource.`,
+    );
+    assert.equal(
+      isAuthorized(
+        grantsForPreset('district-administrator', district),
+        action,
+        district,
+      ),
+      false,
+      `The district preset holds no ${action}.`,
+    );
+    assert.equal(isAuthorized([], action, platform), false);
   }
 });
 
-test('jobs:manage takes the scopes of jobs:read', () => {
-  // None of the actions above, so it must parse at the platform and district scopes.
-  for (const scope of [platform, district])
-    assert.equal(
-      grantSchema.safeParse({ action: 'jobs:manage', scope }).success,
-      true,
-    );
-  assert.equal(
-    grantSchema.safeParse({ action: 'jobs:manage', scope: school }).success,
-    false,
-  );
-  const districtManage = [{ action: 'jobs:manage', scope: district }];
-  assert.equal(isAuthorized(districtManage, 'jobs:manage', district), true);
-  assert.equal(
-    isAuthorized(districtManage, 'jobs:manage', {
-      ...district,
-      customerId: 'Cother',
-    }),
-    false,
-  );
-  assert.equal(isAuthorized(districtManage, 'jobs:read', district), false);
-  // The platform administrator preset holds every action (design section 1).
-  assert.equal(
-    isAuthorized(
-      grantsForPreset('platform-administrator', platform),
-      'jobs:manage',
-      district,
-    ),
-    true,
-  );
-  assert.equal(
-    isAuthorized(
-      grantsForPreset('district-administrator', district),
-      'jobs:manage',
-      district,
-    ),
-    false,
-  );
-});
-
-test('users:schema-manage takes platform and district scopes, and the platform administrator holds it', () => {
+test('users:schema-manage takes only the platform scope, and the platform administrator holds it', () => {
   assert.ok(
     actionSchema.options.includes('users:schema-manage'),
     'users:schema-manage is a declared action',
   );
-  assert.deepEqual(actionScopeKinds['users:schema-manage'], [
-    'platform',
-    'district',
-  ]);
-  for (const scope of [platform, district])
-    assert.equal(
-      grantSchema.safeParse({ action: 'users:schema-manage', scope }).success,
-      true,
-    );
+  assert.deepEqual(actionScopeKinds['users:schema-manage'], ['platform']);
+  assert.equal(
+    grantSchema.safeParse({ action: 'users:schema-manage', scope: platform })
+      .success,
+    true,
+  );
   assert.equal(
     grantSchema.safeParse({ action: 'users:schema-manage', scope: school })
       .success,
@@ -164,7 +150,7 @@ test('users:schema-manage takes platform and district scopes, and the platform a
     isAuthorized(
       grantsForPreset('platform-administrator', platform),
       'users:schema-manage',
-      district,
+      platform,
     ),
     true,
     'The platform administrator preset holds User Schema Manage.',
@@ -179,28 +165,30 @@ test('users:schema-manage takes platform and district scopes, and the platform a
     'The district preset holds no users:schema-manage.',
   );
   // User Schema Manage opens no user read, and User Read opens no category write.
-  const schemaManager = [{ action: 'users:schema-manage', scope: district }];
-  assert.equal(isAuthorized(schemaManager, 'users:read', district), false);
+  const schemaManager = [{ action: 'users:schema-manage', scope: platform }];
+  assert.equal(isAuthorized(schemaManager, 'users:read', platform), false);
   assert.equal(
     isAuthorized(
-      [{ action: 'users:read', scope: district }],
+      [{ action: 'users:read', scope: platform }],
       'users:schema-manage',
-      district,
+      platform,
     ),
     false,
   );
 });
 
-test('the user write actions take platform and district scopes, and the platform administrator holds both', () => {
-  // B section 11 and E14: users:write and users:bulk-actions take the two writable scopes.
+test('the user write actions take only the platform scope, and the platform administrator holds both', () => {
+  // B section 11 and E14: users:write and users:bulk-actions take the platform scope.
   for (const action of ['users:write', 'users:bulk-actions']) {
     assert.ok(
       actionSchema.options.includes(action),
       `${action} is a declared action`,
     );
-    assert.deepEqual(actionScopeKinds[action], ['platform', 'district']);
-    for (const scope of [platform, district])
-      assert.equal(grantSchema.safeParse({ action, scope }).success, true);
+    assert.deepEqual(actionScopeKinds[action], ['platform']);
+    assert.equal(
+      grantSchema.safeParse({ action, scope: platform }).success,
+      true,
+    );
     assert.equal(
       grantSchema.safeParse({ action, scope: school }).success,
       false,
@@ -209,7 +197,7 @@ test('the user write actions take platform and district scopes, and the platform
       isAuthorized(
         grantsForPreset('platform-administrator', platform),
         action,
-        district,
+        platform,
       ),
       true,
       `The platform administrator preset holds ${action}.`,
@@ -223,13 +211,13 @@ test('the user write actions take platform and district scopes, and the platform
       false,
       `The district preset holds no ${action}.`,
     );
-    assert.equal(isAuthorized([], action, district), false);
+    assert.equal(isAuthorized([], action, platform), false);
   }
   // Bulk Set attributes needs both actions, and neither action implies the other (B section 11).
-  const bulk = [{ action: 'users:bulk-actions', scope: district }];
-  const writer = [{ action: 'users:write', scope: district }];
-  assert.equal(isAuthorized(bulk, 'users:write', district), false);
-  assert.equal(isAuthorized(writer, 'users:bulk-actions', district), false);
+  const bulk = [{ action: 'users:bulk-actions', scope: platform }];
+  const writer = [{ action: 'users:write', scope: platform }];
+  assert.equal(isAuthorized(bulk, 'users:write', platform), false);
+  assert.equal(isAuthorized(writer, 'users:bulk-actions', platform), false);
 });
 
 test('a session with a jobs:manage grant parses', () => {
@@ -239,14 +227,14 @@ test('a session with a jobs:manage grant parses', () => {
       displayName: 'Alex Rivera',
       permissions: ['identity:read'],
       permissionVersion: 1,
-      grants: [{ action: 'jobs:manage', scope: district }],
+      grants: [{ action: 'jobs:manage', scope: platform }],
       preferences: { theme: 'system', navigationCollapsed: false },
     },
     expiresAt: '2026-10-17T12:00:00.000Z',
     csrfToken: 'a'.repeat(64),
   });
   assert.deepEqual(session.identity.grants, [
-    { action: 'jobs:manage', scope: district },
+    { action: 'jobs:manage', scope: platform },
   ]);
 });
 
@@ -257,59 +245,31 @@ test('a session with a devices:export grant parses', () => {
       displayName: 'Alex Rivera',
       permissions: ['identity:read'],
       permissionVersion: 1,
-      grants: [{ action: 'devices:export', scope: district }],
+      grants: [{ action: 'devices:export', scope: platform }],
       preferences: { theme: 'system', navigationCollapsed: false },
     },
     expiresAt: '2026-10-17T12:00:00.000Z',
     csrfToken: 'a'.repeat(64),
   });
   assert.deepEqual(session.identity.grants, [
-    { action: 'devices:export', scope: district },
+    { action: 'devices:export', scope: platform },
   ]);
-  // Reports need devices:export, so a district grant authorizes the district.
   assert.equal(
-    isAuthorized(session.identity.grants, 'devices:export', district),
+    isAuthorized(session.identity.grants, 'devices:export', platform),
     true,
-  );
-  assert.equal(
-    isAuthorized(session.identity.grants, 'devices:export', {
-      ...district,
-      customerId: 'Cother',
-    }),
-    false,
-  );
-  // A platform grant reaches every customer, and a school scope never carries it.
-  assert.equal(
-    isAuthorized(
-      [{ action: 'devices:export', scope: platform }],
-      'devices:export',
-      district,
-    ),
-    true,
-  );
-  assert.equal(
-    grantSchema.safeParse({ action: 'devices:export', scope: school }).success,
-    false,
-  );
-  assert.equal(
-    isAuthorized(
-      grantsForPreset('district-administrator', district),
-      'devices:export',
-      district,
-    ),
-    false,
-    'The district preset holds no devices:export.',
   );
 });
 
-test('wipe and deprovision take platform and district scopes but not the district preset', () => {
+test('wipe and deprovision take the platform scope only and not the district preset', () => {
   for (const action of ['devices:wipe', 'devices:deprovision']) {
     assert.ok(
       actionSchema.options.includes(action),
       `${action} is a declared action`,
     );
-    for (const scope of [platform, district])
-      assert.equal(grantSchema.safeParse({ action, scope }).success, true);
+    assert.equal(
+      grantSchema.safeParse({ action, scope: platform }).success,
+      true,
+    );
     assert.equal(
       grantSchema.safeParse({ action, scope: school }).success,
       false,
@@ -353,17 +313,24 @@ test('viewers have only explicit read grants and presets reject broader scopes',
   assert.throws(() => grantsForPreset('school-administrator', district));
 });
 
-test('users:read takes platform and district scopes, and the platform administrator holds it', () => {
+test('users:read takes only the platform scope, and the platform administrator holds it', () => {
   assert.ok(
     actionSchema.options.includes('users:read'),
     'users:read is a declared action',
   );
-  assert.deepEqual(actionScopeKinds['users:read'], ['platform', 'district']);
-  for (const scope of [platform, district])
-    assert.equal(
-      grantSchema.safeParse({ action: 'users:read', scope }).success,
-      true,
-    );
+  assert.deepEqual(actionScopeKinds['users:read'], ['platform']);
+  assert.equal(
+    grantSchema.safeParse({ action: 'users:read', scope: platform }).success,
+    true,
+  );
+  assert.equal(
+    grantSchema.safeParse({
+      action: 'users:read',
+      scope: district,
+    }).success,
+    false,
+    'User Read refuses the district grant.',
+  );
   assert.equal(
     grantSchema.safeParse({ action: 'users:read', scope: school }).success,
     false,
@@ -372,10 +339,19 @@ test('users:read takes platform and district scopes, and the platform administra
     isAuthorized(
       grantsForPreset('platform-administrator', platform),
       'users:read',
-      district,
+      platform,
     ),
     true,
     'The platform administrator preset holds User Read.',
+  );
+  assert.equal(
+    isAuthorized(
+      grantsForPreset('platform-administrator', platform),
+      'users:read',
+      district,
+    ),
+    false,
+    'The platform administrator preset refuses User Read at a district resource.',
   );
   assert.equal(
     isAuthorized(
@@ -387,13 +363,13 @@ test('users:read takes platform and district scopes, and the platform administra
     'The district preset holds no users:read.',
   );
   // User Read opens no device route, and Device Read opens no user route.
-  const userReader = [{ action: 'users:read', scope: district }];
-  assert.equal(isAuthorized(userReader, 'devices:read', district), false);
+  const userReader = [{ action: 'users:read', scope: platform }];
+  assert.equal(isAuthorized(userReader, 'devices:read', platform), false);
   assert.equal(
     isAuthorized(
-      [{ action: 'devices:read', scope: district }],
+      [{ action: 'devices:read', scope: platform }],
       'users:read',
-      district,
+      platform,
     ),
     false,
   );
@@ -442,7 +418,7 @@ test('job settings actions take platform and district scopes, and only the platf
   }
   // Job settings read opens no other job route.
   const reader = [{ action: 'job-settings:read', scope: district }];
-  assert.equal(isAuthorized(reader, 'jobs:read', district), false);
+  assert.equal(isAuthorized(reader, 'jobs:read', platform), false);
   assert.equal(isAuthorized(reader, 'job-settings:manage', district), false);
 });
 

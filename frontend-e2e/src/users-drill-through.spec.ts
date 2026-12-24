@@ -26,11 +26,11 @@ test.use({ timezoneId: 'America/New_York' });
 
 /** The Platform Admin persona of the stored frames 01 to 08. */
 const grants = [
-  { action: 'devices:read', scope: { kind: 'district', customerId } },
-  { action: 'users:read', scope: { kind: 'district', customerId } },
-  { action: 'users:write', scope: { kind: 'district', customerId } },
-  { action: 'users:bulk-actions', scope: { kind: 'district', customerId } },
-  { action: 'jobs:read', scope: { kind: 'district', customerId } },
+  { action: 'devices:read', scope: { kind: 'platform' } },
+  { action: 'users:read', scope: { kind: 'platform' } },
+  { action: 'users:write', scope: { kind: 'platform' } },
+  { action: 'users:bulk-actions', scope: { kind: 'platform' } },
+  { action: 'jobs:read', scope: { kind: 'platform' } },
   { action: 'connection:diagnose', scope: { kind: 'district', customerId } },
   { action: 'connection:read', scope: { kind: 'platform' } },
   { action: 'customer:read', scope: { kind: 'platform' } },

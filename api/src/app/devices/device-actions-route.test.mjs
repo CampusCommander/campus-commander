@@ -744,15 +744,15 @@ test('each missing action refuses the route family before any service read with 
       directGrants = [
         {
           action: 'devices:read',
-          scope: { kind: 'district', customerId: connected.customerId },
+          scope: { kind: 'platform' },
         },
         {
           action: 'devices:bulk-actions',
-          scope: { kind: 'district', customerId: connected.customerId },
+          scope: { kind: 'platform' },
         },
         {
           action: 'devices:commands',
-          scope: { kind: 'district', customerId: connected.customerId },
+          scope: { kind: 'platform' },
         },
       ];
       auditRows = [];

@@ -2,7 +2,7 @@
 
 Technical design addendum · Campus Commander · 2026-12-23
 
-Status: a design for review. It changes no code. The mockup of the screens waits for the owner.
+Status: the owner approved the screens and accepted option 1 of S4-Q1 and S4-Q2 on 2026-12-23. It changes no code.
 
 Repository base: `601f822a2e596bc7a09f9ff76ae1703b5eb28e57`. Every `path:line` citation names this commit.
 
@@ -407,7 +407,7 @@ The reset stays out of the held rows and the running counts. Both read `jobConfi
 
 ## 15. Owner questions
 
-The plan is written for option 1 of each question. The named cards wait for the answer (`docs/README.md:103`). Both questions fit into the review of the mockup.
+The plan uses option 1 of each question. On 2026-12-23 the owner accepted option 1 of S4-Q1 and option 1 of S4-Q2 (`docs/README.md:103`).
 
 | No    | Question                                                                               | Options                                                                                                                                                                                                                                            | Why now                                                                                                  | Cards                      |
 | ----- | -------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- | -------------------------- |
@@ -416,7 +416,7 @@ The plan is written for option 1 of each question. The named cards wait for the 
 
 ## 16. Card plan
 
-- No card starts before the owner approves the mockup (the brief, section 1). Three more approvals stay open: the mock release, the new scopes in the delegation, and each live write. S3-B6 merges first.
+- On 2026-12-23 the owner approved the screens and the mock release. The new scopes in the live delegation and each live write stay open. S3-B6 merges first.
 - The main branch works after each merge. S4-B4 opens four actions, S4-G1 opens Sign out, and S4-R2 opens the reset. The SQL checks and the per-item checks merge before each opening.
 - Security reviews each card that starts with "Security". Chain 1 is `deployment/postgres/index.mjs` with its migrations. One card at a time holds it.
 - With option 2 of S4-Q2, S4-R2 needs S4-R1 and S4-B4 only.

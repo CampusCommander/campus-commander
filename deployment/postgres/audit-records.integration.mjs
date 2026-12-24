@@ -135,7 +135,7 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
   };
   const makeJobsReader = async (label) => {
     const id = await makePrincipal(label);
-    await grant(id, 'jobs:read', { kind: 'district', customerId: customer });
+    await grant(id, 'jobs:read', { kind: 'platform' });
     return id;
   };
 
@@ -286,10 +286,7 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
   const plainCaller = await makePrincipal('plain-caller');
   const jobsReader = await makeJobsReader('jobs-reader');
   const auditor = await makeAuditor('auditor');
-  await grant(mainOwner, 'jobs:read', {
-    kind: 'district',
-    customerId: customer,
-  });
+  await grant(mainOwner, 'jobs:read', { kind: 'platform' });
 
   const mainWindow = windowOf(30);
   const atUpdate = clockAt(30, '12:00:00.123456');
@@ -1032,10 +1029,7 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
     async () => {
       const scheduleRequester = await makePrincipal('schedule-requester');
       const scheduleCreator = await makeAuditor('schedule-creator');
-      await grant(scheduleCreator, 'jobs:manage', {
-        kind: 'district',
-        customerId: customer,
-      });
+      await grant(scheduleCreator, 'jobs:manage', { kind: 'platform' });
       const dayWindow = windowOf(32);
       const atRun = clockAt(32, '10:00:00.000000');
       const atSystem = clockAt(32, '10:05:00.000000');

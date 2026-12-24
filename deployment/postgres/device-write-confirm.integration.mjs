@@ -133,7 +133,7 @@ export async function qualifyDeviceWriteConfirm({
     'devices:deprovision',
   ].map((action) => ({
     action,
-    scope: { kind: 'district', customerId: customer },
+    scope: { kind: 'platform' },
   }));
   const session = {
     identity: {

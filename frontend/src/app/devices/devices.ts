@@ -494,8 +494,8 @@ export class DevicesPage implements OnInit, OnDestroy {
     return '';
   });
 
-  /** The actions authorize at the connected customer's district scope (design 2.1). */
-  private authorized(action: Action): boolean {
+  /** The non-asset actions authorize at the connected customer's district scope (design 2.1). */
+  private authorized(action: Exclude<Action, AssetAction>): boolean {
     const customerId = this.sync()?.customerId;
     return (
       !!customerId && this.auth.can(action, { kind: 'district', customerId })

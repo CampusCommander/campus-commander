@@ -30,7 +30,7 @@ const grants = [
   'users:read',
   'jobs:read',
   'jobs:manage',
-].map((action) => ({ action, scope: { kind: 'district', customerId } }));
+].map((action) => ({ action, scope: { kind: 'platform' } }));
 
 const rows = Array.from({ length: 6 }, (_, index) => ({
   deviceId: `synthetic-device-${index + 1}`,

@@ -123,7 +123,6 @@ export async function qualifyEntityReadScope({
     return id;
   };
   const platform = { kind: 'platform' };
-  const district = (customerId) => ({ kind: 'district', customerId });
   const grant = async (principalId, action, scope) => {
     await sql(
       'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
@@ -230,28 +229,6 @@ export async function qualifyEntityReadScope({
             scope_revision: 5,
             covers_domain: true,
           });
-        }
-      },
-    );
-
-    await check(
-      'D1 the district grant of the connection answers the same row',
-      async () => {
-        const actor = await principal('district-reader');
-        await grant(actor, 'devices:read', district(customer));
-        await grant(actor, 'users:read', district(customer));
-        const stored = await versionOf(actor);
-        for (const type of ['device', 'user']) {
-          assert.deepEqual(
-            await readScope(actor, stored.permission_version, type),
-            {
-              customer_id: customer,
-              generation,
-              coverage: 'all',
-              scope_revision: stored.scope_revision,
-              covers_domain: true,
-            },
-          );
         }
       },
     );

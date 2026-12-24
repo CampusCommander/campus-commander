@@ -81,7 +81,7 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
       );
     return id;
   };
-  const district = { kind: 'district', customerId: customer };
+  const platform = { kind: 'platform' };
   const session = (id, grants) => ({
     identity: {
       id,
@@ -95,18 +95,18 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
     csrfToken: 'a'.repeat(64),
   });
   const owner = await principal(`b10a-owner-${randomUUID()}`, [
-    ['devices:read', district],
-    ['devices:write', district],
-    ['jobs:read', district],
-    ['users:write', district],
-    ['users:schema-manage', district],
+    ['devices:read', platform],
+    ['devices:write', platform],
+    ['jobs:read', platform],
+    ['users:write', platform],
+    ['users:schema-manage', platform],
   ]);
   const ownerSession = session(owner, [
-    { action: 'devices:read', scope: district },
-    { action: 'devices:write', scope: district },
-    { action: 'jobs:read', scope: district },
-    { action: 'users:write', scope: district },
-    { action: 'users:schema-manage', scope: district },
+    { action: 'devices:read', scope: platform },
+    { action: 'devices:write', scope: platform },
+    { action: 'jobs:read', scope: platform },
+    { action: 'users:write', scope: platform },
+    { action: 'users:schema-manage', scope: platform },
   ]);
 
   // The real Redis of this check, with the application user's commands.

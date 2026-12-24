@@ -94,7 +94,7 @@ const target = (index: number): JobTarget => ({
 function session(
   id: string,
   grants: { action: string; scope?: { kind: string } }[] = [
-    { action: 'jobs:read', scope: { kind: 'district' } },
+    { action: 'jobs:read', scope: { kind: 'platform' } },
   ],
 ) {
   return {
@@ -317,7 +317,7 @@ describe('ScheduleDetailPage', () => {
 
     for (const grants of [
       [{ action: 'platform-users:manage', scope: { kind: 'platform' } }],
-      [{ action: 'jobs:manage', scope: { kind: 'district' } }],
+      [{ action: 'jobs:manage', scope: { kind: 'platform' } }],
     ]) {
       const denied = setup({
         viewer: session(priya.id, grants),

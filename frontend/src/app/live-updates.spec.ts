@@ -20,7 +20,7 @@ const sessionFor = (actions: string[], id = actor) => ({
     permissionVersion: 1,
     grants: actions.map((action) => ({
       action,
-      scope: { kind: 'district', customerId },
+      scope: { kind: 'platform' },
     })),
     assetCoverage: actions.map((action) => ({
       action,

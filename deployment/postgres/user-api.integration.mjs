@@ -79,22 +79,20 @@ export async function qualifyUserApi({
     principals.push(id);
     return id;
   };
-  const district = (action) => [
-    action,
-    { kind: 'district', customerId: customer },
-  ];
-
-  const reader = await createPrincipal('reader', [district('users:read')]);
+  const reader = await createPrincipal('reader', [
+    ['users:read', { kind: 'platform' }],
+  ]);
   const deviceOnly = await createPrincipal('device-only', [
-    district('devices:read'),
+    ['devices:read', { kind: 'platform' }],
   ]);
-  const disabled = await createPrincipal('disabled', [district('users:read')], {
-    enabled: false,
-  });
+  const disabled = await createPrincipal(
+    'disabled',
+    [['users:read', { kind: 'platform' }]],
+    {
+      enabled: false,
+    },
+  );
   const staleVersion = await createPrincipal('stale-version', [
-    district('users:read'),
-  ]);
-  const platform = await createPrincipal('platform', [
     ['users:read', { kind: 'platform' }],
   ]);
   await migrator.query(
@@ -119,7 +117,7 @@ export async function qualifyUserApi({
   };
   try {
     await check(
-      'K8 the read gate accepts users:read for the district',
+      'K8 the read gate accepts users:read at platform scope',
       async () => {
         const row = await adminRow(
           "SELECT * FROM cc.entity_job_reader($1,$2,'user')",
@@ -127,11 +125,6 @@ export async function qualifyUserApi({
         );
         assert.equal(row.customer_id, customer);
         assert.equal(row.generation, generation);
-        const platformRow = await adminRow(
-          "SELECT * FROM cc.entity_job_reader($1,$2,'user')",
-          [platform, 1],
-        );
-        assert.equal(platformRow.customer_id, customer);
       },
     );
 

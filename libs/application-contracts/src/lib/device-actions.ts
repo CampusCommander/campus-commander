@@ -46,7 +46,7 @@ export const deviceStatusActionSchema = z.enum([
 ]);
 export type DeviceStatusAction = z.infer<typeof deviceStatusActionSchema>;
 
-/** The permission that each action requires at district scope (section 1). */
+/** The permission that each action requires (section 1). */
 export const DEVICE_ACTION_PERMISSIONS: Readonly<Record<DeviceAction, Action>> =
   Object.freeze({
     reboot: 'devices:commands',

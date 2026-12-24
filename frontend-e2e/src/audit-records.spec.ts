@@ -872,8 +872,8 @@ test('G1: hides the navigation item and redirects without audit:read', async ({
 }) => {
   await signIn(page, {
     grants: [
-      { action: 'jobs:read', scope: { kind: 'district', customerId } },
-      { action: 'devices:read', scope: { kind: 'district', customerId } },
+      { action: 'jobs:read', scope: { kind: 'platform' } },
+      { action: 'devices:read', scope: { kind: 'platform' } },
     ],
   });
   await page.goto('/jobs');

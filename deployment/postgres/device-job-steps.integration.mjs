@@ -181,12 +181,12 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
     );
     return id;
   }
-  /** The district grants of one admin, which carry no read coverage of their own. */
-  async function districtGrants(id, actions) {
+  /** The platform grants of one admin, which carry no read coverage of their own. */
+  async function assetGrants(id, actions) {
     for (const action of actions)
       await admin(
         'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
-        [id, action, JSON.stringify({ kind: 'district', customerId })],
+        [id, action, JSON.stringify({ kind: 'platform' })],
       );
   }
   /** One device write start through `cc.create_job`, with the arguments of the API. */
@@ -426,10 +426,7 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
     'a status start without device read coverage is refused',
     async () => {
       const stranger = await principal('stranger');
-      await districtGrants(stranger, [
-        'devices:bulk-actions',
-        'devices:status',
-      ]);
+      await assetGrants(stranger, ['devices:bulk-actions', 'devices:status']);
       await rejectCode(
         call(
           `SELECT cc.create_job($1,$2,$3,$4,'deviceStatus','job_execution',1,NULL,$5,NULL,
@@ -513,7 +510,7 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
       // The write grants of the old admission carry no coverage: the device read action is the
       // admission gate of both types now.
       const writer = await principal('writer without read coverage');
-      await districtGrants(writer, [
+      await assetGrants(writer, [
         'devices:bulk-actions',
         'devices:write',
         'devices:status',

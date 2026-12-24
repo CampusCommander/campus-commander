@@ -11,7 +11,6 @@ import { FormsModule } from '@angular/forms';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCheckboxModule } from '@angular/material/checkbox';
 import {
-  ASSET_ACTIONS,
   actionSchema,
   grantsForPreset,
   grantsSchema,
@@ -30,10 +29,6 @@ import {
 import { AuthStore } from '../auth.store';
 import { actionLabels, grantEditorActions } from '../action-labels';
 import { ScopedGrants } from './scoped-grants';
-
-/** An action of the asset catalog comes from an access assignment (S1 design 3.7). */
-const isAssetAction = (action: Action) =>
-  (ASSET_ACTIONS as readonly Action[]).includes(action);
 
 @Component({
   selector: 'app-platform-access',
@@ -181,8 +176,7 @@ export class PlatformAccess implements OnInit, OnDestroy {
       this.enabled = principal.enabled;
       this.scopedGrants.set(
         principal.grants.filter(
-          (grant: Grant) =>
-            grant.scope.kind !== 'platform' && !isAssetAction(grant.action),
+          (grant: Grant) => grant.scope.kind !== 'platform',
         ),
       );
       this.chosen = Object.fromEntries(
@@ -366,8 +360,7 @@ export class PlatformAccess implements OnInit, OnDestroy {
       this.selected.set(result.principal);
       this.scopedGrants.set(
         result.principal.grants.filter(
-          (grant: Grant) =>
-            grant.scope.kind !== 'platform' && !isAssetAction(grant.action),
+          (grant: Grant) => grant.scope.kind !== 'platform',
         ),
       );
       this.principals.update((items) =>

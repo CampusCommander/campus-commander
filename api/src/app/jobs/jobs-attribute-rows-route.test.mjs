@@ -141,12 +141,7 @@ const session = () => ({
     displayName: 'Grace Hopper',
     permissions: ['identity:read'],
     permissionVersion: 1,
-    grants: [
-      {
-        action: 'jobs:read',
-        scope: { kind: 'district', customerId: CUSTOMER },
-      },
-    ],
+    grants: [{ action: 'jobs:read', scope: { kind: 'platform' } }],
     preferences: { theme: 'system', navigationCollapsed: false },
   },
   expiresAt: '2026-11-19T13:00:00.000Z',

@@ -442,7 +442,7 @@ describe('schedule viewer rules', () => {
     expect(
       scheduleFullView(
         auth([], {
-          grants: [{ action: 'jobs:read', scope: { kind: 'district' } }],
+          grants: [{ action: 'jobs:read', scope: { kind: 'platform' } }],
         }),
       ),
     ).toBe(false);

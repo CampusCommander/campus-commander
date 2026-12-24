@@ -176,15 +176,15 @@ const personOf = (persona: Persona) =>
           }),
           {
             action: 'devices:read' as const,
-            scope: { kind: 'district' as const, customerId },
+            scope: { kind: 'platform' as const },
           },
           {
             action: 'users:read' as const,
-            scope: { kind: 'district' as const, customerId },
+            scope: { kind: 'platform' as const },
           },
           {
             action: 'jobs:read' as const,
-            scope: { kind: 'district' as const, customerId },
+            scope: { kind: 'platform' as const },
           },
           {
             action: 'job-settings:read' as const,

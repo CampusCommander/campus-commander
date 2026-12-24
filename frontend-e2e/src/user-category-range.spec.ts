@@ -26,8 +26,8 @@ const planId = '11111111-1111-4111-8111-111111111111';
 const jobId = '22222222-2222-4222-8222-222222222222';
 
 const grants = [
-  { action: 'users:read', scope: { kind: 'district', customerId } },
-  { action: 'users:schema-manage', scope: { kind: 'district', customerId } },
+  { action: 'users:read', scope: { kind: 'platform' } },
+  { action: 'users:schema-manage', scope: { kind: 'platform' } },
 ];
 
 const person = {

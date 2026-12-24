@@ -395,7 +395,7 @@ async function setup(options: SetupOptions = {}) {
             version: 'test',
             build: 'client-review',
           }),
-          // The district scope grants of this person, read by each Choose option.
+          // The coverage of this person, read by each Choose option.
           can: (action: string) =>
             (options.actions ?? DEFAULT_ACTIONS).includes(action),
           request,

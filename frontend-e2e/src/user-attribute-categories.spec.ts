@@ -20,7 +20,7 @@ const at = (hoursAgo: number) =>
 const observedAt = at(2);
 
 const grants = [
-  { action: 'users:read', scope: { kind: 'district', customerId } },
+  { action: 'users:read', scope: { kind: 'platform' } },
   { action: 'connection:diagnose', scope: { kind: 'district', customerId } },
 ];
 

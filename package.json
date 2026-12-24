@@ -87,7 +87,7 @@
     "@ngrx/signals": "22.0.0",
     "ag-grid-angular": "36.2.0",
     "ag-grid-community": "36.2.0",
-    "axios": "1.21.0",
+    "axios": "1.22.0",
     "google-auth-library": "11.1.0",
     "openid-client": "6.8.8",
     "pg": "8.16.3",

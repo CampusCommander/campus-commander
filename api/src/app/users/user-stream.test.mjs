@@ -73,9 +73,9 @@ const session = (grants = []) => ({
   expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
   csrfToken: 'a'.repeat(64),
 });
-const district = (action, customerId = CUSTOMER) => ({
+const platformGrant = (action) => ({
   action,
-  scope: { kind: 'district', customerId },
+  scope: { kind: 'platform' },
 });
 
 /** The forward of one users feed: the kit with the descriptor and FULL_ACCESS. */
@@ -238,7 +238,7 @@ test('a full-sync event carries the sync state of the caller', async () => {
 
 /** One ping of the users feed. Each answer is a value or a function of the session. */
 function ping({
-  next = session([district('users:read')]),
+  next = session([platformGrant('users:read')]),
   currentCustomer = { customerId: CUSTOMER },
   visibility = false,
   seesEveryJob = false,

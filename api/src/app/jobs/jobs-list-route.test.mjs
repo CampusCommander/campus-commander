@@ -233,7 +233,7 @@ const session = (actions) => ({
     permissionVersion: 1,
     grants: actions.map((action) => ({
       action,
-      scope: { kind: 'district', customerId: CUSTOMER },
+      scope: { kind: 'platform' },
     })),
     preferences: { theme: 'system', navigationCollapsed: false },
   },

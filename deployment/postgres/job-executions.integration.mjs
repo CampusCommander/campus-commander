@@ -3395,7 +3395,7 @@ export async function qualifyJobExecutions({
     const grant = (principalId, action) =>
       admin(
         'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3::jsonb) ON CONFLICT DO NOTHING',
-        [principalId, action, JSON.stringify({ kind: 'district', customerId })],
+        [principalId, action, JSON.stringify({ kind: 'platform' })],
       );
     const createJob = (over = {}) =>
       call(
@@ -3535,17 +3535,8 @@ export async function qualifyJobExecutions({
         const other = await principal('half-two');
         await grant(other, 'devices:write');
         await rejectCode(createJob({ actor: other }), '22023');
-        // A grant of another customer does not open this customer.
+        // A person without a grant does not open this customer.
         const elsewhere = await principal('elsewhere');
-        await admin(
-          'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3::jsonb),($1,$4,$3::jsonb)',
-          [
-            elsewhere,
-            'devices:bulk-actions',
-            JSON.stringify({ kind: 'district', customerId: otherCustomer }),
-            'devices:write',
-          ],
-        );
         await rejectCode(createJob({ actor: elsewhere }), '22023');
         assert.equal(await jobCount(), before, 'a refusal writes no job row');
       },
@@ -4250,10 +4241,6 @@ export async function qualifyJobExecutions({
         'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3::jsonb)',
         [principalId, action, JSON.stringify(scope)],
       );
-    const districtScope = (customer = customerId) => ({
-      kind: 'district',
-      customerId: customer,
-    });
     const platformScope = { kind: 'platform' };
     const readerOf = (id, grants = []) => reader(id, grants);
     const rejection = (promise, status, reason) =>
@@ -4466,7 +4453,7 @@ export async function qualifyJobExecutions({
     );
 
     await check(
-      'G2: a full holder sees every job, another customer grant sees own jobs, and a disabled person sees none',
+      'G2: a full holder sees every job, a person without a grant sees own jobs, and a disabled person sees none',
       async () => {
         const owner = await principal('reads-g2-owner');
         const author = await principal('reads-g2-author');
@@ -4476,8 +4463,7 @@ export async function qualifyJobExecutions({
         await startRunningJob(foreign);
         for (const [label, action, scope] of [
           ['platform jobs:read', 'jobs:read', platformScope],
-          ['district jobs:read', 'jobs:read', districtScope()],
-          ['district jobs:manage', 'jobs:manage', districtScope()],
+          ['platform jobs:manage', 'jobs:manage', platformScope],
         ]) {
           const holder = await principal(`reads-g2-${action}-${label.length}`);
           await grantAt(holder, action, scope);
@@ -4507,14 +4493,11 @@ export async function qualifyJobExecutions({
             `${label} reads every detail`,
           );
         }
-        // A district grant of another customer sees own jobs only.
+        // A person without a grant sees own jobs only.
         const elsewhere = await principal('reads-g2-elsewhere');
-        await grantAt(elsewhere, 'jobs:read', districtScope('C0othercustomer'));
         const alone = await newJob({ requestedBy: elsewhere });
         const scoped = await reads.list(
-          readerOf(elsewhere, [
-            { action: 'jobs:read', scope: districtScope('C0othercustomer') },
-          ]),
+          readerOf(elsewhere),
           customerId,
           {},
           undefined,
@@ -4526,14 +4509,14 @@ export async function qualifyJobExecutions({
         );
         // A disabled person sees none of the jobs, own job included.
         const disabled = await principal('reads-g2-disabled');
-        await grantAt(disabled, 'jobs:read', districtScope());
+        await grantAt(disabled, 'jobs:read', platformScope);
         const hidden = await newJob({ requestedBy: disabled });
         await admin(
           'UPDATE cc.application_principals SET enabled=false WHERE id=$1',
           [disabled],
         );
         const none = await reads.list(
-          readerOf(disabled, [{ action: 'jobs:read', scope: districtScope() }]),
+          readerOf(disabled, [{ action: 'jobs:read', scope: platformScope }]),
           customerId,
           {},
           undefined,
@@ -5141,10 +5124,10 @@ export async function qualifyJobExecutions({
           location: artifactsRoot,
           store: jobStore,
         });
-        // `cc.job_reader` requires a jobs or devices grant, so the controller read uses a district
-        // reader. The job was requested by `requester`, and a district reader sees it.
+        // `cc.job_reader` requires a jobs or devices grant, so the controller read uses a platform
+        // reader. The job was requested by `requester`, and a platform reader sees it.
         const controllerReader = await principal('reads-controller');
-        await grantAt(controllerReader, 'jobs:read', districtScope());
+        await grantAt(controllerReader, 'jobs:read', platformScope);
         const routeSwitch = new JobRouteSwitch({
           jobs: service,
           reads: panel,
@@ -5626,9 +5609,9 @@ export async function qualifyJobExecutions({
         assert.equal(pausedRow.paused_by, requester);
         assert.ok(pausedRow.paused_at instanceof Date);
         const fullHolder = await principal('11c1-schedules-full');
-        await grantAt(fullHolder, 'jobs:read', districtScope());
+        await grantAt(fullHolder, 'jobs:read', platformScope);
         const fullSession = readerOf(fullHolder, [
-          { action: 'jobs:read', scope: districtScope() },
+          { action: 'jobs:read', scope: platformScope },
         ]);
         const seededAnswer = await call(
           'SELECT cc.ensure_system_schedules(NULL) AS result',

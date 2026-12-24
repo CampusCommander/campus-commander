@@ -56,10 +56,7 @@ export async function qualifyUserAttributeCategories({ migrator, issuer }) {
     principals.push(id);
     return id;
   };
-  const district = (action) => [
-    action,
-    { kind: 'district', customerId: customer },
-  ];
+  const platformGrant = (action) => [action, { kind: 'platform' }];
   /** One category job header of the kind that 024 adds. */
   const createCategoryJob = async (actor, displayId, status = 'accepted') => {
     const jobId = randomUUID();
@@ -77,22 +74,17 @@ export async function qualifyUserAttributeCategories({ migrator, issuer }) {
      WHERE cc.full_platform_administrator(p.id) ORDER BY p.created_at,p.id LIMIT 1`,
   );
   const manager = await createPrincipal('schema-manager', [
-    district('users:schema-manage'),
+    platformGrant('users:schema-manage'),
   ]);
 
   try {
     await check(
-      'K14 users:schema-manage takes the platform and district scopes',
+      'K14 users:schema-manage takes the platform scope only',
       async () => {
         const row = await adminRow(
           "SELECT scope_kinds FROM cc.application_actions WHERE action='users:schema-manage'",
         );
-        assert.deepEqual(row.scope_kinds, ['platform', 'district']);
-        await migrator.query(
-          `INSERT INTO cc.application_grants(principal_id,action,scope)
-           VALUES($1,'users:schema-manage',$2)`,
-          [manager, JSON.stringify({ kind: 'platform' })],
-        );
+        assert.deepEqual(row.scope_kinds, ['platform']);
         await rejects(
           migrator.query(
             `INSERT INTO cc.application_grants(principal_id,action,scope)

@@ -295,7 +295,7 @@ export class UserGrid implements OnInit {
   }>();
   /** Refresh signals update the rows this grid holds. */
   readonly rowRefresh = input<EntityRowRefresh<UserRow> | null>(null);
-  /** The cells are editable: users:write at the district, and the page is online (B section 12). */
+  /** The cells are editable: users:write from an access assignment or Platform Admin, and online (B section 12). */
   readonly editable = input(false);
   /** The draft's user IDs while Show pending changes is on (DRAFT-02). */
   readonly pendingIds = input<readonly string[] | null>(null);

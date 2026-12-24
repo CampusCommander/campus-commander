@@ -12,7 +12,6 @@ import {
 } from './jobs.store';
 import type { JobEventSource } from './jobs.store';
 
-const customerId = 'C0123456';
 const maya = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const alex = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 
@@ -22,7 +21,7 @@ const sessionFor = (id: string) => ({
     displayName: id === alex ? 'Alex Rivera' : 'Maya Chen',
     permissionVersion: 1,
     permissions: [],
-    grants: [{ action: 'jobs:read', scope: { kind: 'district', customerId } }],
+    grants: [{ action: 'jobs:read', scope: { kind: 'platform' } }],
     assetCoverage: [{ action: 'jobs:read', coverage: 'all' as const }],
     preferences: { theme: 'light', navigationCollapsed: false },
   },

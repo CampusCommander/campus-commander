@@ -870,21 +870,12 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
       ).assignment.assignmentId;
       buckets.assignments.push(assignment);
 
-      const district = await principal('district');
-      await grant(district, 'devices:read', {
-        kind: 'district',
-        customerId: customer,
-      });
-      await grant(district, 'users:read', {
-        kind: 'district',
-        customerId: customer,
-      });
+      const platformActor = await principal('platform');
+      await grant(platformActor, 'devices:read', { kind: 'platform' });
+      await grant(platformActor, 'users:read', { kind: 'platform' });
       // The platform actions of the save functions, and no asset read.
       const reader = await principal('reader');
-      await grant(reader, 'jobs:read', {
-        kind: 'district',
-        customerId: customer,
-      });
+      await grant(reader, 'jobs:read', { kind: 'platform' });
 
       await device('s1b9-dev-inside', SMITH);
       await device('s1b9-dev-descendant', STUDENTS);
@@ -933,7 +924,7 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
 
       await startStreams();
       const supportSession = await sessionOf(support);
-      const districtSession = await sessionOf(district);
+      const platformActorSession = await sessionOf(platformActor);
       // The scoped person holds the two scoped entries, and the administrator holds `all`.
       assert.equal(
         supportSession.identity.assetCoverage.find(
@@ -942,7 +933,7 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
         'scoped',
       );
       assert.equal(
-        districtSession.identity.assetCoverage.find(
+        platformActorSession.identity.assetCoverage.find(
           (entry) => entry.action === 'devices:read',
         )?.coverage,
         'all',
@@ -973,7 +964,7 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
         'P1 a scoped stream receives the in-scope IDs of both entities and the administrator receives every ID',
         async () => {
           const scoped = await openStream(supportSession);
-          const every = await openStream(districtSession);
+          const every = await openStream(platformActorSession);
           try {
             await publish(
               batchEvent(
@@ -1030,7 +1021,7 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
         'P2 a removed row inside the unit reaches the scoped stream, and a removed row outside the unit does not',
         async () => {
           const scoped = await openStream(supportSession);
-          const every = await openStream(districtSession);
+          const every = await openStream(platformActorSession);
           try {
             await publish(
               batchEvent(
@@ -1081,7 +1072,7 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
         'P3 a row that moves out of the unit sends no ID, and a row that moves in sends its ID',
         async () => {
           const scoped = await openStream(supportSession);
-          const every = await openStream(districtSession);
+          const every = await openStream(platformActorSession);
           try {
             // Both rows move through an update of the stored path.
             await sql(
@@ -1121,7 +1112,7 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
         'P4 a batch of outside IDs sends no frame to the scoped stream, and a later inside batch is the next frame',
         async () => {
           const scoped = await openStream(supportSession);
-          const every = await openStream(districtSession);
+          const every = await openStream(platformActorSession);
           try {
             await publish(batchEvent('device', ['s1b9-dev-outside'], []));
             // The administrator frame proves that the channel delivered the batch.
@@ -1148,7 +1139,7 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
         'P5 a full sync event reaches the scoped stream with the live in-scope count of each entity',
         async () => {
           const scoped = await openStream(supportSession);
-          const every = await openStream(districtSession);
+          const every = await openStream(platformActorSession);
           try {
             // The channel names 42 devices and 42 users. The scoped read answers the live rows.
             await publish(fullSyncEvent('device', deviceSync(42)));
@@ -1183,7 +1174,7 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
         'P6 a collection save replaces the unit, and the next batch follows the new scope paths without a reconnect',
         async () => {
           const scoped = await openStream(supportSession);
-          const every = await openStream(districtSession);
+          const every = await openStream(platformActorSession);
           try {
             const saved = await saveCall('save_org_unit_collection', [
               admin,

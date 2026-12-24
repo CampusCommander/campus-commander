@@ -70,7 +70,7 @@ export async function qualifyJobScheduleFlows({
   await migrator.query(
     `INSERT INTO cc.application_grants(principal_id,action,scope)
      SELECT $1,action,$2 FROM unnest(ARRAY['devices:read','devices:bulk-actions','devices:write']) AS action`,
-    [actor, JSON.stringify({ kind: 'district', customerId: customer })],
+    [actor, JSON.stringify({ kind: 'platform' })],
   );
   const credential = randomUUID();
   await migrator.query(

@@ -125,7 +125,6 @@ export async function qualifyAccessScope({
     return id;
   };
   const platform = { kind: 'platform' };
-  const district = (customerId) => ({ kind: 'district', customerId });
   const grant = async (principalId, action, scope = platform) => {
     const id = randomUUID();
     await sql(
@@ -312,17 +311,13 @@ export async function qualifyAccessScope({
 
     // V3: the grant sources (EC2).
     await check(
-      'V3: a platform grant and a district grant of the connection customer answer all',
+      'V3: a platform grant of an asset action answers all',
       async () => {
-        // Preconditions: principals V3 platform, district, other, and action; a platform grant, a district grant of C0123456, a district grant of C9999999, and a users:read grant; no hierarchy; 0 expected rows.
+        // Preconditions: principals V3 platform, other, and action; a platform grant and a users:read grant; no hierarchy; 0 expected rows.
         const platformActor = await principal('v3-platform');
         await grant(platformActor, 'devices:read');
         assert.equal(await coverage(platformActor, 'devices:read'), 'all');
-        const districtActor = await principal('v3-district');
-        await grant(districtActor, 'devices:read', district(customer));
-        assert.equal(await coverage(districtActor, 'devices:read'), 'all');
         const otherActor = await principal('v3-other');
-        await grant(otherActor, 'devices:read', district('C9999999'));
         assert.equal(await coverage(otherActor, 'devices:read'), null);
         const otherAction = await principal('v3-action');
         await grant(otherAction, 'users:read');

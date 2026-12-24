@@ -47,7 +47,7 @@ export async function qualifyUserCategoryJobs({ runtime, migrator, issuer }) {
     principals.push(id);
     return id;
   };
-  const district = { kind: 'district', customerId: customer };
+  const platform = { kind: 'platform' };
   const storeUser = async (userId, customSchemas, lastEntitySync = null) => {
     userIds.push(userId);
     await migrator.query(
@@ -143,9 +143,9 @@ export async function qualifyUserCategoryJobs({ runtime, migrator, issuer }) {
 
   // A manager holds users:schema-manage and jobs:manage at the customer.
   const manager = await principal('manager', [
-    ['users:schema-manage', district],
-    ['users:read', district],
-    ['jobs:manage', district],
+    ['users:schema-manage', platform],
+    ['users:read', platform],
+    ['jobs:manage', platform],
   ]);
 
   try {

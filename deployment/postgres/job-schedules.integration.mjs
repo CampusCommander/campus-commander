@@ -4,7 +4,10 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { securityEventSchema } from '@campus/application-contracts';
+import {
+  ASSET_ACTIONS,
+  securityEventSchema,
+} from '@campus/application-contracts';
 import { nextRunOfSchedule } from '../../libs/application-contracts/src/lib/job-schedule-rule.ts';
 import { clearAccessRows } from './access-cleanup.mjs';
 import { clearJobs } from './job-cleanup.mjs';
@@ -116,12 +119,17 @@ export async function qualifyJobSchedules({
   );
   if (connectionState?.active !== true)
     await admin('UPDATE cc.google_connection SET active=true WHERE singleton');
-  const district = (action) => JSON.stringify({ kind: 'district', customerId });
+  const grantScope = (action) =>
+    JSON.stringify(
+      ASSET_ACTIONS.includes(action)
+        ? { kind: 'platform' }
+        : { kind: 'district', customerId },
+    );
   async function grant(id, actions) {
     for (const action of actions)
       await admin(
         'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
-        [id, action, district(action)],
+        [id, action, grantScope(action)],
       );
   }
   async function principal(label, actions = []) {
@@ -5180,7 +5188,7 @@ export async function qualifyJobSchedules({
           },
         );
         await check(
-          'S3B3 a root collection, an Asset Super Admin, and a district grant manage another person schedule',
+          'S3B3 a root collection, an Asset Super Admin, and a platform grant manage another person schedule',
           async () => {
             const roleId = await addRole('S3B3 Requester Role', [
               'devices:read',
@@ -5222,7 +5230,7 @@ export async function qualifyJobSchedules({
             );
             access.assignments.push(superAssignment);
             managers.push({ label: 'super', id: superId });
-            const grantId = await principal('s3b3 district manager', [
+            const grantId = await principal('s3b3 platform manager', [
               'jobs:manage',
               'devices:read',
               'devices:bulk-actions',
