@@ -133,6 +133,18 @@ const maximumIndexRows = 1_000;
  * send or one answered item, so it stays far under this bound.
  */
 const maximumJournalBytes = 1_048_576;
+/**
+ * The claim attempt of `finalize` on the errors branch (Users S4-W3): the largest `integer` of
+ * PostgreSQL, so no batch call holds a higher one.
+ */
+const closingAttempt = 2_147_483_647;
+/** The read faults of a job file that a repeated `finalize` can clear. */
+const passingReadFaults: ReadonlySet<string> = new Set([
+  'EMFILE',
+  'ENFILE',
+  'ENOMEM',
+  'EAGAIN',
+]);
 
 export interface JobStepIdentity {
   readonly customerId: string;
@@ -2707,7 +2719,14 @@ export class JobStepFrame implements JobStepRunner {
         extras.success,
         definition.appliedStep !== undefined,
       );
-      status = 'failed';
+      // `cc.finalize_job_execution` refuses a completed status while a step is open, so this branch
+      // ends `failed`. One Unknown user of a user write family ends the job `needs-review`, also
+      // beside a cancelled user (Users S4-W3).
+      status =
+        definition.userWrite === true &&
+        arrays.failure.some((entry) => failureCode(entry) === 'unknown')
+          ? 'needs-review'
+          : 'failed';
       stepResults.set(definition.resultStep, arrays);
       outputs = this.outputsOf(
         definition,
@@ -3428,6 +3447,21 @@ export class JobStepFrame implements JobStepRunner {
     // item whose cache write never ran is a failure and not a successful change. A batch with an
     // applied result file keeps its changed-field entries.
     for (let batch = 0; batch < resultCount; batch += 1) {
+      if (definition.userWrite === true) {
+        const merged = await this.userWriteOutcomes(
+          request,
+          config,
+          definition,
+          batch,
+          items,
+          cancelRequested,
+        );
+        completedBatches += 1;
+        arrays.success.push(...merged.success);
+        arrays.failure.push(...merged.failure);
+        if (merged.failure.length > 0) failedBatches += 1;
+        continue;
+      }
       const resultsFile = batchResultsPath(
         request.jobId,
         request.executionId,
@@ -3637,6 +3671,181 @@ export class JobStepFrame implements JobStepRunner {
     }
     if (!recorded) return null;
     return { arrays: evidenceArrays(batchItems, outcomes), sent };
+  }
+
+  /**
+   * The outcome of each user of one user write batch on the errors branch (Users S4-W3), from the
+   * records that the batch left: its final files, its round files, and its send/answer journal. A
+   * user takes the first record that proves an outcome. A user that a record names without a proof
+   * is Unknown, because its request can have left. A user that no record names never left.
+   */
+  private async userWriteOutcomes(
+    request: JobStepFinalizeRequest,
+    config: JobConfig,
+    definition: JobTypeDefinition,
+    batch: number,
+    items: readonly JobItem[],
+    cancelRequested: boolean,
+  ): Promise<JobStepArrays> {
+    const { jobId, executionId } = request;
+    const step = definition.recordedOutcomeStep as JobStepName;
+    const users = await this.batchItemsAt(
+      request,
+      config,
+      definition,
+      batch,
+      items,
+    );
+    const proven = new Map<string, RecordedOutcome>();
+    const named = new Set<string>();
+    const name = (group: readonly JobItem[]): void => {
+      for (const item of group) named.add(entityId(item));
+    };
+    // A file settles exactly the users of its group. A file of other users is foreign.
+    const take = async (
+      path: string,
+      group: readonly JobItem[],
+    ): Promise<void> => {
+      const file = await this.recordAt(request, path, () =>
+        this.readArrays(path),
+      );
+      if (file === undefined) return;
+      name(group);
+      if (
+        file !== null &&
+        sameEntityIds({ success: [...group], failure: [] }, file)
+      )
+        recordArrays(proven, provenArrays(file));
+    };
+    await take(
+      batchResultsPath(jobId, executionId, definition.resultStep, batch),
+      users,
+    );
+    if (proven.size < users.length) {
+      await this.closeSends(request, step, batch);
+      await take(batchResultsPath(jobId, executionId, step, batch), users);
+    }
+    if (proven.size < users.length) {
+      const rounds = roundsOf(definition, step, users, config.options);
+      const slotPath = (slot: number): string =>
+        batchResultsRoundPath(jobId, executionId, step, batch, slot);
+      for (const [index, group] of rounds.entries())
+        await take(slotPath(index + 1), group);
+      const own = rounds.map((group) => new Set(group.map(entityId)));
+      // The last journal record of a user decides, and an older attempt never replaces a newer
+      // one. So an answer proves nothing about a request that left after it.
+      const last = new Map<string, { attempt: number; entry?: JobItem }>();
+      const note = (id: string, attempt: number, entry?: JobItem): void => {
+        named.add(id);
+        if (attempt >= (last.get(id)?.attempt ?? 0))
+          last.set(id, { attempt, entry });
+      };
+      for (let slot = rounds.length + 1; ; slot += 1) {
+        const path = slotPath(slot);
+        const record = await this.recordAt(request, path, async () => {
+          const found = journalRecord(
+            await this.options.store.readJson(path, maximumJournalBytes),
+          );
+          // The frame names users of the own round only. Each other record is foreign.
+          const ids = [...(found.sent ?? [])];
+          if (found.answer !== undefined) ids.push(found.answer.deviceId);
+          if (ids.length === 0 || !ids.every((id) => own[found.round]?.has(id)))
+            throw new Error('The job round journal entry is foreign.');
+          return found;
+        });
+        if (record === undefined) break;
+        if (record === null) {
+          // An unreadable or a foreign record can stand in the place of the record of each user of
+          // the batch. The scan ends at a slot that holds no regular file.
+          name(users);
+          if (await this.options.store.exists(path).catch(() => false))
+            continue;
+          break;
+        }
+        const { attempt = 0, sent = [], answer } = record;
+        for (const id of sent) note(id, attempt);
+        if (answer === undefined) continue;
+        const entry: JobItem = { [answer.deviceId]: answer.value };
+        note(
+          answer.deviceId,
+          attempt,
+          entryPossiblySent(entry) ? entry : undefined,
+        );
+      }
+      for (const { entry } of last.values())
+        if (entry !== undefined)
+          recordArrays(
+            proven,
+            provenArrays({ success: [entry], failure: [entry] }),
+          );
+    }
+    const arrays: JobStepArrays = { success: [], failure: [] };
+    for (const item of users) {
+      const id = entityId(item);
+      const outcome = proven.get(id);
+      if (outcome !== undefined)
+        arrays[outcome.ok ? 'success' : 'failure'].push(outcome.item);
+      else if (named.has(id))
+        arrays.failure.push({
+          [id]: {
+            error: 'unknown',
+            outcome: 'unknown',
+            fallback: 'network-failure',
+          },
+        });
+      else
+        arrays.failure.push({
+          [id]: { error: cancelRequested ? 'cancelled' : 'interrupted' },
+        });
+    }
+    return arrays;
+  }
+
+  /**
+   * End the right of a running call of one batch to send (Users S4-W3). The errors branch waits
+   * for no sibling batch, so that call can send while `finalize` reads its records. This claim
+   * supersedes it, and its send gate refuses the next request. The gate writes the journal record
+   * of a request under the locks of the claim, so each request that left has its record.
+   */
+  private async closeSends(
+    request: JobStepFinalizeRequest,
+    step: JobStepName,
+    batch: number,
+  ): Promise<void> {
+    try {
+      await this.state('cc.claim_job_execution_batch', [
+        request.customerId,
+        request.executionId,
+        step,
+        batch,
+        closingAttempt,
+      ]);
+    } catch (error) {
+      // The gate makes the same claim, so a step that refuses it here admits no request. `split`
+      // starts the step before the first batch call.
+      if (systemCode(error) !== '22023') throw error;
+    }
+  }
+
+  /**
+   * One record of a user write batch (Users S4-W3): undefined without a file, and null for a file
+   * without a readable record. A fault that can pass throws, because results.json is written once.
+   */
+  private async recordAt<T>(
+    request: JobStepFinalizeRequest,
+    path: string,
+    read: () => Promise<T>,
+  ): Promise<T | null | undefined> {
+    try {
+      return await read();
+    } catch (error) {
+      if (error instanceof JobFileNotFoundError) return undefined;
+      const cause =
+        systemCode(error) ?? (error instanceof Error ? error.name : 'unknown');
+      if (passingReadFaults.has(cause)) throw error;
+      this.log(request, `record unreadable path=${path} cause=${cause}`);
+      return null;
+    }
   }
 
   /** The batch row of one step, for the newest-round lookup of the errors branch (review R2). */
@@ -4748,6 +4957,53 @@ interface RecordedOutcome {
   readonly ok: boolean;
   readonly item: JobItem;
   readonly issued?: boolean;
+}
+
+/**
+ * The entries of one record that prove an outcome of a user write (Users S4-W3). A success holds
+ * its observed state, and a failure holds a code that the family writes. No other entry proves one.
+ */
+function provenArrays(arrays: JobStepArrays): JobStepArrays {
+  return {
+    success: arrays.success.filter((entry) => {
+      const value: unknown = entry[entityId(entry)];
+      return (
+        isRecord(value) &&
+        value['error'] === undefined &&
+        value['outcome'] === 'succeeded' &&
+        isRecord(value['observed'])
+      );
+    }),
+    failure: arrays.failure.filter((entry) => {
+      const code = failureCode(entry);
+      return (
+        code === 'unknown' ||
+        code === 'cancelled' ||
+        code === 'skipped' ||
+        (entry[entityId(entry)]?.['outcome'] === 'failed' &&
+          jobFailureSchema.safeParse(code).success)
+      );
+    }),
+  };
+}
+
+/**
+ * The rounds of one batch of an external step. Options that the type refuses give no round: the
+ * step reads its rounds before each request, so no request of that batch left.
+ */
+function roundsOf(
+  definition: JobTypeDefinition,
+  step: JobStepName,
+  items: readonly JobItem[],
+  options: Readonly<Record<string, unknown>>,
+): readonly (readonly JobItem[])[] {
+  const handler = definition.handlers[step];
+  if (!handler || !('rounds' in handler)) return [];
+  try {
+    return handler.rounds(items, options);
+  } catch {
+    return [];
+  }
 }
 
 function recordArrays(

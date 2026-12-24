@@ -454,6 +454,8 @@ class UserWriteSendStep<
     let result: BatchResult<Answer>;
     const sent = new Set<string>();
     const recorded = new Set<string>();
+    // The last HTTP status of each user that waits for a repeat. Status 0 means no answer.
+    const lastStatus = new Map<string, number>();
     try {
       const writeSignal = this.deadline(
         context.signal,
@@ -491,6 +493,8 @@ class UserWriteSendStep<
         try {
           if (event.outcome.kind === 'success')
             await settle(event.id, { observation: event.outcome.page });
+          else if (event.outcome.kind === 'retry')
+            lastStatus.set(event.id, event.status);
           else if (
             event.outcome.kind === 'failed' &&
             event.outcome.failure.kind !== 'aborted'
@@ -515,12 +519,21 @@ class UserWriteSendStep<
       if (error instanceof ValueSendRefused) {
         // The gate refused the envelope before it left: every unsent item becomes cancelled. A
         // refusal after an earlier send keeps the answers that settled and marks only the
-        // unresolved sent items uncertain (review round 1, R2).
+        // unresolved sent items uncertain (review round 1, R2). As in `classifyFailure`, a user
+        // without an HTTP answer never reads a refusal of Google (Users S4-W3).
         for (const request of toSend) {
           if (values.has(request.userId)) continue;
           const value = sent.has(request.userId)
             ? resultValue(
-                unknownOf(request, 'request-failed', null, null, null),
+                unknownOf(
+                  request,
+                  lastStatus.get(request.userId)
+                    ? 'request-failed'
+                    : 'network-failure',
+                  null,
+                  null,
+                  null,
+                ),
                 stamp,
               )
             : context.stop === undefined
@@ -749,10 +762,10 @@ class UserWriteVerifyStep<
         const chunk = keys.slice(index, index + READ_BACK_CHUNK);
         const connection = await this.readyCredential(context);
         if ('refusal' in connection) {
-          for (const key of chunk) {
-            latest.set(key, connection.refusal);
-            pending.delete(key);
-          }
+          // The request of each of these users left, so a changed connection proves nothing about
+          // them (Users S4-W3). Each user keeps its recorded Unknown entry, and no later pass
+          // reads it through the new connection.
+          for (const key of chunk) pending.delete(key);
           continue;
         }
         let read: UserWriteReadAnswer<ReadObservation>;
@@ -1156,7 +1169,9 @@ function unknownOf(
  * retry may follow an applied request, and an unreadable or aborted answer proves nothing, so those
  * outcomes stay Unknown for the read-back. A first-attempt refusal is definitive: 404 names a
  * missing user, `quota` names the exhausted budget, and every other status carries its Google
- * reason. A read-back failure always proves nothing (C10).
+ * reason. A read-back failure always proves nothing (C10). An Unknown part with status 0 got no
+ * HTTP answer, so it reads `network-failure` and never a refusal of Google (Users S4-W3). A token
+ * failure has status 0 too, and it keeps its own code.
  */
 function classifyFailure(
   user: UserWriteUser,
@@ -1175,7 +1190,10 @@ function classifyFailure(
     return {
       ordinal: user.ordinal,
       outcome: 'unknown',
-      failure: jobFailure(partFailure(failed)),
+      failure:
+        failed.status === 0 && failed.kind !== 'auth'
+          ? 'network-failure'
+          : jobFailure(partFailure(failed)),
       reason,
       googleStatus: failed.status === 0 ? null : failed.status,
       googleReason: failed.reason,
