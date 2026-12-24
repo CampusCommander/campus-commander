@@ -188,15 +188,16 @@ test('the current status follows the precedence of the grid', () => {
     assert.equal(userEditCurrentStatusCell({ archived, suspended }), status);
 });
 
-test('no header holds a tab, because a label that a program converts stays out of it', () => {
+test('no header holds a separator, because a label that a program converts or splits stays out of it', () => {
   const header = (displayName) =>
     userEditColumns([
       category('Data', field('Value', 'STRING', { displayName })),
     ])[6].header;
   for (const start of ['=', '+', '-', '@', '#', '\t', '\r', '\n'])
     assert.equal(header(`${start}Total`), '[Data.Value]', start);
-  for (const label of ['a\tb', 'a\nb', 'a\rb'])
-    assert.equal(header(label), '[Data.Value]', label);
+  for (const sign of ['\t', ';', ':', '|', '\\', '/', '\n', '\r'])
+    for (const label of [`a${sign}b`, `a, b${sign}`])
+      assert.equal(header(label), '[Data.Value]', label);
   for (const label of ['1st locker', 'MAR1', 'TRUE', 'a=b', 'x]', '[A.B]'])
     assert.equal(header(label), `${label} [Data.Value]`);
 });
@@ -1121,6 +1122,16 @@ const plantedFiles = {
     'line tab space apostrophes equals space-equals cell-reference row-reference last-line name name-return unit',
 };
 
+/** The saved user files. Each one has its own test below. */
+const userFiles = [
+  'signs-below-header/source.csv',
+  'signs-below-header/excel-utf8.csv',
+  'signs-below-header/libreoffice.csv',
+  'signs-below-header/libreoffice-second-save.csv',
+  'signs-in-every-line/source.csv',
+  'signs-in-every-line/libreoffice.csv',
+];
+
 test('each other saved file reads as the record says', () => {
   const lockers = ['004521', '2026-12-24', '123456789012345678901'];
   const damaged = [lostZeros('004521'), keep, shortened];
@@ -1195,8 +1206,101 @@ test('each other saved file reads as the record says', () => {
       'more-texts/libreoffice.csv',
       'planted-lines/source.csv',
       ...Object.keys(plantedFiles),
+      ...userFiles,
     ].sort(),
   );
+});
+
+/** The answers of each row of a saved user file, beside the stored values of its users. */
+const savedAnswers = (name, columns, stored) => {
+  const [headers, ...records] = savedFile(name);
+  const { attributes } = matchOf(headers, 'sync-changes', columns);
+  return records.map((record, row) =>
+    attributes.map(({ attribute, index }) =>
+      userEditAttributeAnswer(
+        userEditUnguardCell(record[index]),
+        attribute,
+        { School: stored[row] },
+        false,
+      ),
+    ),
+  );
+};
+
+test('LibreOffice splits a file at a sign in every line, so no header of an export holds one', async () => {
+  const label = (name, displayName) => field(name, 'STRING', { displayName });
+  const columns = userEditColumns([
+    category(
+      'School',
+      label('Homeroom', 'Homeroom'),
+      label('Guardian', 'Parent/Guardian'),
+      label('Pickup', 'Pickup: gate'),
+      label('Shirt', 'Shirt|Jacket'),
+      label('Shoes', 'Shoes; boots'),
+      label('Share', 'Share\\Folder'),
+    ),
+  ]);
+  // Each row holds each of the five signs once, as the labels do.
+  const ana = {
+    Homeroom: 'Rivera',
+    Guardian: 'Kim Lee',
+    Pickup: 'Gate: north',
+    Shirt: 'Small|Large',
+    Shoes: 'Red; blue',
+    Share: 'Home\\Ana',
+  };
+  const leo = {
+    Homeroom: 'Patel',
+    Guardian: 'Eva Diaz',
+    Pickup: 'Gate: south',
+    Shirt: 'Medium|Medium',
+    Shoes: 'Black; grey',
+    Share: 'Home\\Leo',
+  };
+  const answersOf = (name) => savedAnswers(name, columns, [ana, leo]);
+  // The labels stand in the header of this source. The split damaged each row without a sign of it.
+  assert.deepEqual(answersOf('signs-in-every-line/libreoffice.csv'), [
+    [
+      assign('Students'),
+      keep,
+      assign(' north'),
+      assign('Large'),
+      assign(' blue'),
+      assign('Ana'),
+    ],
+    [
+      assign('Staff'),
+      keep,
+      assign(' south'),
+      assign('Medium'),
+      assign(' grey'),
+      assign('Leo'),
+    ],
+  ]);
+  const rows = [
+    await exportRow(
+      columns,
+      { School: ana },
+      { userId: 'ID-1001', orgUnitPath: '/Students' },
+    ),
+    await exportRow(
+      columns,
+      { School: leo },
+      {
+        userId: 'ID-1002',
+        name: 'Leo Diaz',
+        primaryEmail: 'leo.diaz@example.org',
+        orgUnitPath: '/Staff',
+      },
+    ),
+  ];
+  assert.equal(
+    writeFile(columns, rows),
+    savedText('signs-below-header/source.csv'),
+  );
+  const kept = Array(6).fill(keep);
+  for (const name of userFiles.filter((file) => file.startsWith('signs-below')))
+    assert.deepEqual(answersOf(name), [kept, kept], name);
 });
 
 test('each planted line that named a user in a saved file leaves as read only', () => {

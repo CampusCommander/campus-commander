@@ -70,7 +70,7 @@ export interface UserEditAttribute {
 export interface UserEditColumn {
   /** The key of a fixed column, or the key of the attribute. */
   key: string;
-  /** The header text. It holds no tab, because LibreOffice splits a file with a tab in each line. */
+  /** The header text. It holds no tab and no other sign at which LibreOffice splits a line. */
   header: string;
   kind: UserEditCellKind;
   /** The attribute of an attribute column, or null for a fixed column. */
@@ -138,11 +138,18 @@ export function userEditColumns(
 }
 
 /**
- * The header of an attribute. A label that starts a formula, or that holds a tab or a line end,
- * stays out of it. A header takes no guard, so such a label has no safe form.
+ * A sign at which LibreOffice splits a line, or a line end. LibreOffice splits a file at each sign
+ * that stands equally often in every line, the header line too (the record, "A sign in every
+ * line"). A unit path holds `/`, so one label with `/` can move each later value by one column.
+ */
+const HEADER_SPLIT = /[\t;:|\\/\n\r]/;
+
+/**
+ * The header of an attribute. A label that starts a formula, or that holds a sign at which a line
+ * splits, stays out of it. A header takes no guard, so such a label has no safe form.
  */
 function attributeHeader(label: string, key: string): string {
-  return isConvertedStart(label) || /[\t\n\r]/.test(label)
+  return isConvertedStart(label) || HEADER_SPLIT.test(label)
     ? `[${key}]`
     : `${label} [${key}]`;
 }
