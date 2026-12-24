@@ -637,7 +637,7 @@ test('an item that does not fit its job throws before a request', async () => {
     ],
     'an extra field': [
       'suspend',
-      accountItem('u1', 'suspend', { password: 'example-only' }),
+      accountItem('u1', 'suspend', { recoveryEmail: 'other@example.org' }),
     ],
     'reset-password': [
       'reset-password',

@@ -1125,13 +1125,20 @@ test('an account write refuses each other body before a request', async (t) => {
     null,
     { suspended: true, orgUnitPath: '/Schools/B' },
     { suspended: false, changePasswordAtNextLogin: true },
-    { password: 'example-only' },
-    { suspended: true, password: 'example-only' },
-    { changePasswordAtNextLogin: true, password: 'example-only' },
-    { primaryEmail: 'other@example.org' },
-    { suspended: true, primaryEmail: 'other@example.org' },
-    { customSchemas: {} },
-    { archived: true },
+    // Each other property of a user, alone and beside each admitted field.
+    ...[
+      ['password', 'example-only'],
+      ['primaryEmail', 'other@example.org'],
+      ['customSchemas', {}],
+      ['archived', true],
+    ].flatMap(([key, value]) =>
+      [
+        {},
+        { suspended: true },
+        { orgUnitPath: '/Schools/B' },
+        { changePasswordAtNextLogin: true },
+      ].map((admitted) => ({ ...admitted, [key]: value })),
+    ),
     { suspended: 'true' },
     { suspended: null },
     { orgUnitPath: '' },
