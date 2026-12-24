@@ -191,8 +191,12 @@ export async function qualifyUserAccountJobs({
     return id;
   };
 
-  /** One person with platform grants, or with a role over the unit `inside`. */
-  const person = async (label, grants, { scoped = [] } = {}) => {
+  /** One person with platform grants, or with one role over `inside` and one over `outside`. */
+  const person = async (
+    label,
+    grants,
+    { scoped = [], elsewhere = [] } = {},
+  ) => {
     const id = randomUUID();
     await admin(
       `INSERT INTO cc.application_principals(id,issuer,subject,display_name) VALUES($1,$2,$3,$4)`,
@@ -204,14 +208,18 @@ export async function qualifyUserAccountJobs({
         `INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,'{"kind":"platform"}')`,
         [id, action],
       );
-    if (scoped.length) {
+    for (const [actions, unitId, path] of [
+      [scoped, insideUnit, inside],
+      [elsewhere, outsideUnit, outside],
+    ]) {
+      if (!actions.length) continue;
       const [role, collection, assignment] = [1, 2, 3].map(() => randomUUID());
       await admin('INSERT INTO cc.access_roles(role_id,name) VALUES($1,$2)', [
         role,
         `UA ${role}`,
       ]);
       made.roles.push(role);
-      for (const action of scoped)
+      for (const action of actions)
         await admin(
           'INSERT INTO cc.access_role_actions(role_id,action) VALUES($1,$2)',
           [role, action],
@@ -224,15 +232,16 @@ export async function qualifyUserAccountJobs({
       await admin(
         `INSERT INTO cc.org_unit_collection_entries(collection_id,org_unit_id,include_descendants,last_known_path)
          VALUES($1,$2,false,$3)`,
-        [collection, insideUnit, inside],
+        [collection, unitId, path],
       );
       await admin(
         'INSERT INTO cc.access_assignments(assignment_id,principal_id,role_id,collection_id) VALUES($1,$2,$3,$4)',
         [assignment, id, role, collection],
       );
       made.assignments.push(assignment);
-      await admin('SELECT cc.recompute_access_scope(ARRAY[$1::uuid])', [id]);
     }
+    if (scoped.length || elsewhere.length)
+      await admin('SELECT cc.recompute_access_scope(ARRAY[$1::uuid])', [id]);
     return id;
   };
 
@@ -260,6 +269,12 @@ export async function qualifyUserAccountJobs({
       action,
     );
   };
+  /** Abandon an accepted job, as an export does after a definite start refusal. */
+  const abandon = async (session, actor, job) =>
+    assert.deepEqual(
+      await call(session, 'abandon_job', actor, 1, customer, job),
+      { outcome: 'abandoned' },
+    );
   /** One running job of a type, and its execution ID. */
   const execution = async (actor, type, action) => {
     const { jobId } = await createJob(runtime, actor, type, action);
@@ -356,7 +371,7 @@ export async function qualifyUserAccountJobs({
     );
 
   const insideUnit = await unit(inside);
-  await unit(outside);
+  const outsideUnit = await unit(outside);
   /** Every asset action that the jobs of this suite need, over all users. */
   const everyone = await person('everyone', [
     'users:read',
@@ -709,6 +724,65 @@ export async function qualifyUserAccountJobs({
           JSON.stringify(record),
           /accountChanged|changed_at/,
         );
+      },
+    );
+
+    await check(
+      'UA cache: one changed column alone is a change, and each call publishes the job once',
+      async () => {
+        const executionId = await execution(
+          everyone,
+          'userAccountAction',
+          'suspend',
+        );
+        const published = () =>
+          adminRow(
+            `SELECT j.revision::int AS revision,(SELECT count(*)::int
+                FROM cc.job_publications p WHERE p.job_id=j.job_id) AS publications
+              FROM cc.jobs j JOIN cc.job_executions e ON e.job_id=j.job_id
+              WHERE e.execution_id=$1`,
+            [executionId],
+          );
+        for (const [key, column, value] of [
+          ['suspended', 'suspended', true],
+          ['suspensionReason', 'suspension_reason', 'ADMIN'],
+          ['orgUnitPath', 'org_unit_path', outside],
+        ]) {
+          const userId = await addUser();
+          const before = await userRow(userId);
+          const job = await published();
+          const observedAt = await at('0 seconds');
+          assert.deepEqual(
+            await applyAccount(runtime, executionId, [
+              observation(userId, observedAt, {
+                suspended: before.suspended,
+                suspensionReason: before.suspension_reason,
+                orgUnitPath: before.org_unit_path,
+                [key]: value,
+              }),
+            ]),
+            { applied: 1, changed: [userId] },
+            column,
+          );
+          assert.deepEqual(
+            await userRow(userId),
+            {
+              ...before,
+              [column]: value,
+              account_changed_at: observedAt,
+              record_version: before.record_version + 1,
+            },
+            column,
+          );
+          assert.deepEqual(
+            await published(),
+            {
+              revision: job.revision + 1,
+              publications: job.publications + 1,
+            },
+            column,
+          );
+        }
       },
     );
 
@@ -1125,7 +1199,7 @@ export async function qualifyUserAccountJobs({
     );
 
     await check(
-      'UA confirm: every right of check 3, every cause of check 12, and a job of another type',
+      'UA confirm: every right of check 3, every cause of check 12, and a job of another type or an abandoned one',
       async () => {
         const lose = (action) =>
           `DELETE FROM cc.access_scope_paths WHERE principal_id='${mover}' AND action='${action}'`;
@@ -1191,6 +1265,18 @@ export async function qualifyUserAccountJobs({
           );
           assert.equal((await begin(migrator, one)).outcome, 'ready');
         });
+        // An abandoned job is gone for every read, so check 6 never names it.
+        await trial(async () => {
+          await createJob(
+            migrator,
+            mover,
+            'userAccountAction',
+            'move-org-unit',
+            one.job,
+          );
+          await abandon(migrator, mover, one.job);
+          assert.equal((await begin(migrator, one)).outcome, 'ready');
+        });
       },
     );
 
@@ -1206,17 +1292,32 @@ export async function qualifyUserAccountJobs({
         const unknown = `${root}/Unknown`;
         const refused = 'destination-outside-scope';
         const missing = 'destination-not-found';
+        // Three persons hold User Write in `inside` alone. No other right opens the destination,
+        // in that OU or everywhere, and neither does the User Write of another person there.
+        const writers = {
+          mover,
+          'other rights in the OU': await person('other rights outside', [], {
+            scoped: ['users:write', 'users:bulk-actions'],
+            elsewhere: ['users:read', 'users:bulk-actions', 'devices:write'],
+          }),
+          'other rights everywhere': await person(
+            'other rights everywhere',
+            ['users:read', 'users:bulk-actions', 'devices:write'],
+            { scoped: ['users:write'] },
+          ),
+        };
+        await person('writer outside', [], { elsewhere: ['users:write'] });
         for (const source of ['selection', 'one-user'])
-          for (const [destination, forMover, forEveryone] of [
+          for (const [destination, forWriter, forEveryone] of [
             [inside, 'ready', 'ready'],
             [outside, refused, 'ready'],
             [gone, refused, missing],
             [unknown, refused, missing],
             [inside.toLowerCase(), refused, missing],
           ])
-            for (const [actor, outcome] of [
-              [mover, forMover],
-              [everyone, forEveryone],
+            for (const [label, actor, outcome] of [
+              ...Object.entries(writers).map((entry) => [...entry, forWriter]),
+              ['everyone', everyone, forEveryone],
             ])
               await trial(async () => {
                 const input = await confirmInput(
@@ -1226,7 +1327,7 @@ export async function qualifyUserAccountJobs({
                 assert.equal(
                   (await begin(migrator, input)).outcome,
                   outcome,
-                  `${source} ${destination}`,
+                  `${source} ${destination}: ${label}`,
                 );
               });
       },
@@ -1298,12 +1399,16 @@ export async function qualifyUserAccountJobs({
             permissionVersion: [null, 0, -1, 1.5, '1', 1e12],
             scopeRevision: [null, -1, 1.5, '1', 1e12],
             source: [null, 'edit-list', 'Selection'],
-            action: [null, 'reset-password', 'archive', 'Suspend'],
             destination: [null, '', 'In', 7, `/${'x'.repeat(4096)}`],
             expiresAt: [null, 7, '', 'soon'],
           }).flatMap(([key, values]) =>
             values.map((value) => ({ ...move, [key]: value })),
           ),
+          // Another action holds no destination here, so the action list alone refuses it.
+          ...[null, 'reset-password', 'archive', 'Suspend'].map((action) => ({
+            ...suspend,
+            action,
+          })),
           ...USER_ACCOUNT_PREVIEW_ACTIONS.filter(
             (action) => action !== 'move-org-unit',
           ).map((action) => ({ ...suspend, action, destination: inside })),
@@ -1467,9 +1572,17 @@ export async function qualifyUserAccountJobs({
           'userAttributeUpdate',
           null,
         );
+        const abandoned = await createJob(
+          runtime,
+          mover,
+          'userAccountAction',
+          'suspend',
+        );
+        await abandon(runtime, mover, abandoned.jobId);
         for (const change of [
           { job: randomUUID() },
           { job: value.jobId },
+          { job: abandoned.jobId },
           { customer: 'C0other' },
         ])
           await refuses(
@@ -1605,10 +1718,16 @@ export async function qualifyUserAccountJobs({
       session.query(
         'SET LOCAL enable_indexscan=off; SET LOCAL enable_indexonlyscan=off; SET LOCAL enable_bitmapscan=off',
       );
+    const lockJob =
+      'SELECT 1 FROM cc.jobs WHERE job_id=(SELECT job_id FROM cc.job_executions WHERE execution_id=$1) FOR UPDATE';
+    const lockExecution =
+      'SELECT 1 FROM cc.job_executions WHERE execution_id=$1 FOR UPDATE';
+    const lockCategories =
+      "SELECT pg_advisory_xact_lock(hashtext('cc:user_attribute_categories'),hashtext($1))";
     const lockUser = 'SELECT 1 FROM cc.users WHERE user_id=$1 FOR UPDATE';
-    const isFree = async (session, userId) => {
+    const isFree = async (session, lock, value) => {
       await session.query('SAVEPOINT probe');
-      const free = await session.query(`${lockUser} NOWAIT`, [userId]).then(
+      const free = await session.query(`${lock} NOWAIT`, [value]).then(
         () => true,
         (error) => error.code,
       );
@@ -1617,7 +1736,7 @@ export async function qualifyUserAccountJobs({
     };
 
     await check(
-      'UA sessions: the account cache takes the category set lock, and then the users in ID order',
+      'UA sessions: the account cache takes the job row, the execution row, the category set lock, and the users in ID order',
       async () => {
         const executionId = await execution(
           everyone,
@@ -1627,25 +1746,40 @@ export async function qualifyUserAccountJobs({
         const { low, high } = await reversedPair();
         const observedAt = await at('0 seconds');
         const batch = [high, low].map((id) => observation(id, observedAt));
-        for (const [holds, values, lowIsFree] of [
+        // The call waits for the held lock. It holds each earlier lock then, and no later one.
+        const taken = '55P03';
+        for (const [holds, value, ...probes] of [
+          [lockJob, executionId, [lockExecution, executionId, true]],
           [
-            "SELECT pg_advisory_xact_lock(hashtext('cc:user_attribute_categories'),hashtext($1))",
-            [customer],
-            true,
+            lockExecution,
+            executionId,
+            [lockJob, executionId, taken],
+            [lockUser, low, true],
           ],
-          [lockUser, [high], '55P03'],
+          [
+            lockCategories,
+            customer,
+            [lockExecution, executionId, taken],
+            [lockUser, low, true],
+          ],
+          [lockUser, high, [lockUser, low, taken]],
         ])
           await sessions(
             ['cc-migrator', 'cc-app', 'cc-migrator'],
             async (holder, caller, probe) => {
-              await holder.query(holds, values);
+              await holder.query(holds, [value]);
               await readHeap(caller);
               const { settled } = await blocked(
                 caller,
                 (session) => applyAccount(session, executionId, batch),
                 holder,
               );
-              assert.equal(await isFree(probe, low), lowIsFree, holds);
+              for (const [lock, id, free] of probes)
+                assert.equal(
+                  await isFree(probe, lock, id),
+                  free,
+                  `${holds}: ${lock}`,
+                );
               await holder.query('ROLLBACK');
               assert.equal((await settled).code, undefined);
             },

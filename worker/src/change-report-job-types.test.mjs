@@ -748,6 +748,7 @@ async function accountRow(
         },
       },
     ]);
+  // A failed entry holds the state that Google answered. The report shows none of it.
   if (resultFile && entry !== undefined)
     await writeBatch(row.jobId, row.executionId, 'verifyApiData', 0, {
       success:
@@ -755,7 +756,9 @@ async function accountRow(
           ? [{ 'user-1': { ...entry, observedAt: at(500) } }]
           : [],
       failure:
-        outcome === 'failed' ? [{ 'user-1': { error: 'not-found' } }] : [],
+        outcome === 'failed'
+          ? [{ 'user-1': { ...entry, error: 'invalid-response' } }]
+          : [],
     });
   return row;
 }

@@ -1736,6 +1736,14 @@ test('an account job page carries its rows, the seven totals, and a cursor', () 
     Object.keys(outcomes).sort(),
     [...JOB_ACCOUNT_OUTCOMES].sort(),
   );
+  assert.equal(
+    jobAccountRowsPageSchema.safeParse({
+      ...page,
+      totals: { ...page.totals, all: all + 1 },
+    }).success,
+    false,
+    'all alone',
+  );
   for (const name of Object.keys(outcomes)) {
     const totals = { ...page.totals, [name]: outcomes[name] + 1 };
     assert.equal(

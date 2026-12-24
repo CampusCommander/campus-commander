@@ -200,6 +200,9 @@ export async function qualifyBatchScopeScreen({
   const northMover = await principal('user write over Smith and Jones');
   const deviceMover = await principal('user write over Smith, all devices');
   const deviceWriter = await principal('no user write, all devices');
+  // This person writes users in Smith and devices in Jones, and reads both kinds in both. The
+  // write right of the other kind at a destination opens no move.
+  const splitWriter = await principal('user write in Smith, devices in Jones');
 
   const roleOf = async (name, actions) => {
     const id = randomUUID();
@@ -284,6 +287,9 @@ export async function qualifyBatchScopeScreen({
   await assign(smithMover, moverRole, smithCollection);
   await assign(northMover, moverRole, northCollection);
   await assign(deviceMover, moverRole, smithCollection);
+  await assign(splitWriter, moverRole, smithCollection);
+  await assign(splitWriter, techLeadRole, smithCollection);
+  await assign(splitWriter, technicianRole, jonesCollection);
   for (const [person, action] of [
     [deviceMover, 'devices:write'],
     [deviceWriter, 'devices:write'],
@@ -314,12 +320,14 @@ export async function qualifyBatchScopeScreen({
     smithMover,
     northMover,
     deviceMover,
+    splitWriter,
   ]);
 
   const W_DISTRICT = '/District Office';
   const W_SMITH = '/Schools/Smith';
   const W_STUDENTS = '/Schools/Smith/Students';
   const W_STAFF = '/Schools/Smith/Staff';
+  const W_JONES = '/Schools/Jones';
   const W_JONES_STUDENTS = '/Schools/Jones/Students';
 
   const makeDevice = async (label, path, { removed = false } = {}) => {
@@ -856,6 +864,56 @@ export async function qualifyBatchScopeScreen({
           'a subject with devices:write over all devices needs no scope row',
         );
 
+        // A person with scoped devices:write needs its row at the destination. No other right counts.
+        const write = ['devices:read', 'devices:write'];
+        for (const [label, person, device, actions, from, to, outside] of [
+          [
+            'Device Write in the OU',
+            splitWriter,
+            devJones,
+            write,
+            W_JONES_STUDENTS,
+            W_JONES,
+            false,
+          ],
+          [
+            'Device Read and User Write in the OU',
+            splitWriter,
+            devJones,
+            write,
+            W_JONES_STUDENTS,
+            W_STAFF,
+            true,
+          ],
+          [
+            'an item that names devices:read alone, in scope',
+            techLee,
+            devSmith,
+            ['devices:read'],
+            W_STUDENTS,
+            W_STAFF,
+            false,
+          ],
+          [
+            'an item that names devices:read alone',
+            techLee,
+            devSmith,
+            ['devices:read'],
+            W_STUDENTS,
+            W_JONES_STUDENTS,
+            true,
+          ],
+        ])
+          for (const trigger of ['start', 'schedule'])
+            assert.equal(
+              await outsideOf(
+                await executionFor(person, trigger),
+                deviceItem(device, actions, from, to),
+              ),
+              outside,
+              `a device move, ${trigger}: ${label}`,
+            );
+
         // A user move needs users:write at both ends, whatever the person holds on devices.
         const both = ['users:read', 'users:write'];
         for (const [label, person, actions, destination, outside] of [
@@ -864,6 +922,14 @@ export async function qualifyBatchScopeScreen({
           ['both OUs', northMover, both, W_JONES_STUDENTS, false],
           ['an OU in neither', northMover, both, W_DISTRICT, true],
           ['all devices', deviceMover, both, W_JONES_STUDENTS, true],
+          ['User Write in the OU', splitWriter, both, W_STAFF, false],
+          [
+            'User Read and Device Write in the OU',
+            splitWriter,
+            both,
+            W_JONES_STUDENTS,
+            true,
+          ],
           ['no User Write', leadDiaz, ['users:read'], W_JONES_STUDENTS, true],
           [
             'no User Write, Device Write in the OU',
@@ -885,6 +951,13 @@ export async function qualifyBatchScopeScreen({
             ['users:write'],
             W_JONES_STUDENTS,
             true,
+          ],
+          [
+            'an item that names users:read alone, in scope',
+            smithMover,
+            ['users:read'],
+            W_STAFF,
+            false,
           ],
           [
             'an item that names users:read alone',

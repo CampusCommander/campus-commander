@@ -2151,18 +2151,21 @@ test('an account job item names one user, and the action decides the type of bot
     'require-password-change': 'none',
   };
   assert.deepEqual(Object.keys(kinds), USER_ACCOUNT_PREVIEW_ACTIONS);
+  // Each of the two values needs the type of the action, whatever the other one holds.
+  const pairs = Object.entries(values);
   for (const [action, kind] of Object.entries(kinds))
     accountCases(
       userAccountJobItemSchema,
-      Object.entries(values).map(([name, pair]) => [
-        `${action} with ${name} values`,
-        item(action, ...pair),
-        name === kind,
-      ]),
+      pairs.flatMap(([from, [before]]) =>
+        pairs.map(([to, [, after]]) => [
+          `${action} from ${from} to ${to}`,
+          item(action, before, after),
+          from === kind && to === kind,
+        ]),
+      ),
     );
   const suspend = item('suspend', false, true);
   accountCases(userAccountJobItemSchema, [
-    ['one value of another type', item('suspend', false, null), false],
     ['the reset', item('reset-password', null, null), false],
     ['no user', {}, false],
     ['two users', { ...suspend, 'user-2': suspend['user-1'] }, false],
