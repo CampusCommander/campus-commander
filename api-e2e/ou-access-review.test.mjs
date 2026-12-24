@@ -17,6 +17,7 @@ import {
 import {
   OU_ACCESS_SPEC,
   ouAccessFixtures,
+  prepareOuAccessReview,
   reviewScenario,
 } from './ou-access-review.mjs';
 
@@ -167,4 +168,212 @@ test('R1 the chooser holds five buttons and the two scoped names', async () => {
     ['tech-lee', 'Sign in as Lee Tran'],
     ['lead-diaz', 'Sign in as Ana Diaz'],
   ]);
+});
+
+/**
+ * The fake review stack of `prepareOuAccessReview`. It answers the sign-in
+ * flow, the connection confirm, both full syncs, the hierarchy refresh, and
+ * the seed container, and records each call in order.
+ */
+function reviewStack({
+  state = 'granted',
+  refreshStatus = 200,
+  refreshText,
+} = {}) {
+  const publicOrigin = 'https://cc.example';
+  const calls = [];
+  let pendingIdentity = null;
+  const json = (body, status = 200) => ({
+    status,
+    text: JSON.stringify(body),
+    headers: {},
+  });
+  const identities = {
+    administrator: { id: 'p-admin', displayName: 'Review administrator' },
+    'tech-lee': { id: 'p-lee', displayName: 'Lee Tran' },
+    'lead-diaz': { id: 'p-diaz', displayName: 'Ana Diaz' },
+  };
+  const request = async (url, options = {}) => {
+    const target = url instanceof URL ? url : new URL(String(url));
+    const path = target.pathname;
+    const method = options.method ?? 'GET';
+    calls.push({
+      type: 'request',
+      path,
+      method,
+      body: options.body,
+      cookie: options.cookie,
+      headers: options.headers,
+    });
+    if (path === '/api/auth/login') {
+      pendingIdentity = null;
+      return {
+        status: 303,
+        text: '',
+        headers: {
+          'set-cookie': ['cc-oidc=1; Path=/'],
+          location: 'https://provider.example/authorize?state=1',
+        },
+      };
+    }
+    if (target.origin !== publicOrigin) {
+      pendingIdentity = target.searchParams.get('review_identity');
+      return {
+        status: 303,
+        text: '',
+        headers: { location: `${publicOrigin}/api/auth/callback?state=1` },
+      };
+    }
+    if (path === '/api/auth/callback')
+      return {
+        status: 303,
+        text: '',
+        headers: {
+          'set-cookie': [
+            `__Host-cc-session=session-${pendingIdentity}; Path=/`,
+          ],
+          location: `${publicOrigin}/`,
+        },
+      };
+    if (path === '/api/auth/session') {
+      const identity = (options.cookie ?? '').replace(
+        /^__Host-cc-session=session-/,
+        '',
+      );
+      return json({
+        csrfToken: 'a'.repeat(64),
+        identity: {
+          ...identities[identity],
+          permissionVersion: 1,
+          permissions: [],
+        },
+      });
+    }
+    if (path === '/api/google-connection/candidates')
+      return json({ id: 'candidate-1' }, 201);
+    if (path === '/api/google-connection/candidates/candidate-1/confirm')
+      return json({}, 201);
+    if (path === '/api/devices/sync' || path === '/api/users/sync') {
+      if (method === 'POST') return json({ sync: { status: 'running' } }, 201);
+      return json({ sync: { status: 'ready', failure: null } });
+    }
+    if (path === '/api/access/org-units/refresh')
+      return {
+        status: refreshStatus,
+        text: refreshText ?? JSON.stringify({ state }),
+        headers: {},
+      };
+    throw new Error(`The review stack called an unexpected path: ${path}`);
+  };
+  const docker = (...args) => {
+    calls.push({ type: 'docker', args });
+    return JSON.stringify({
+      people: [
+        { subject: 'tech-lee', displayName: 'Lee Tran', principalId: 'p-lee' },
+        {
+          subject: 'lead-diaz',
+          displayName: 'Ana Diaz',
+          principalId: 'p-diaz',
+        },
+      ],
+      assignments: [],
+      counts: [
+        { principalId: 'p-lee', devices: 455 },
+        { principalId: 'p-diaz', devices: 835 },
+      ],
+    });
+  };
+  const prepare = () =>
+    prepareOuAccessReview({
+      request,
+      ca: 'ca',
+      publicOrigin,
+      issuer: 'https://issuer.example',
+      mock: {
+        key: { client_id: 'fixture-client-id', private_key: 'fixture-key' },
+        adminEmail: 'admin@example.org',
+        customerId: 'C0example',
+      },
+      network: 'cc-phase2-test',
+      directory: '/tmp/cc-ou-test',
+      configPath: '/tmp/cc-ou-test/profile.json',
+      operatorPath: '/tmp/cc-ou-test/operator.json',
+      secretRoot: '/tmp/cc-ou-test/secrets',
+      docker,
+      nodeImage: 'node:24.19.0-alpine3.23',
+      repository: '/app',
+      syncTimeoutSeconds: 5,
+    });
+  return { calls, prepare };
+}
+
+test('R2 the preparation runs both syncs, then the refresh, then the seed', async () => {
+  const stack = reviewStack();
+  const answer = await stack.prepare();
+  assert.deepEqual(
+    answer.sessions.map(({ displayName }) => displayName),
+    ['Lee Tran', 'Ana Diaz'],
+  );
+  const syncIndex = (path, method) =>
+    stack.calls.findIndex(
+      (call) =>
+        call.type === 'request' && call.path === path && call.method === method,
+    );
+  const refresh = stack.calls.findIndex(
+    (call) =>
+      call.type === 'request' && call.path === '/api/access/org-units/refresh',
+  );
+  const seed = stack.calls.findIndex((call) => call.type === 'docker');
+  assert.ok(seed >= 0, 'The preparation ran no seed.');
+  assert.ok(refresh >= 0, 'The preparation ran no hierarchy refresh.');
+  assert.ok(seed > refresh, 'The seed ran before the hierarchy refresh.');
+  for (const path of ['/api/devices/sync', '/api/users/sync']) {
+    const started = syncIndex(path, 'POST');
+    const ready = syncIndex(path, 'GET');
+    assert.ok(started >= 0 && started < ready, `${path} did not start.`);
+    assert.ok(
+      ready < refresh,
+      `The hierarchy refresh ran before ${path} was ready.`,
+    );
+  }
+  assert.equal(stack.calls[refresh].method, 'POST');
+  assert.deepEqual(stack.calls[refresh].body, {});
+  assert.equal(
+    stack.calls[refresh].cookie,
+    '__Host-cc-session=session-administrator',
+  );
+  assert.equal(stack.calls[refresh].headers.origin, 'https://cc.example');
+  assert.equal(stack.calls[refresh].headers['x-csrf-token'], 'a'.repeat(64));
+});
+
+test('R3 a refresh answer other than granted stops the preparation before the seed', async () => {
+  const cases = [
+    {
+      label: 'state denied',
+      options: { state: 'denied' },
+      message: /did not answer granted: .*"state":"denied"/,
+    },
+    {
+      label: 'state unavailable',
+      options: { state: 'unavailable' },
+      message: /did not answer granted: .*"state":"unavailable"/,
+    },
+    {
+      label: 'status 503',
+      options: {
+        refreshStatus: 503,
+        refreshText: 'The hierarchy refresh is unavailable.',
+      },
+      message: /answered 503: The hierarchy refresh is unavailable\./,
+    },
+  ];
+  for (const { label, options, message } of cases) {
+    const stack = reviewStack(options);
+    await assert.rejects(stack.prepare(), message, label);
+    assert.equal(
+      stack.calls.some((call) => call.type === 'docker'),
+      false,
+      `${label}: the seed ran after a refused refresh.`,
+    );
+  }
 });
