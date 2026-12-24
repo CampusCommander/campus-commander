@@ -159,6 +159,10 @@ p {
   font-feature-settings: 'liga';
   -webkit-font-smoothing: antialiased;
 }
+/* A plain icon span in a text button keeps 4 px to its label. */
+.mat-mdc-button span.material-symbols-outlined {
+  margin-inline-end: var(--cc-space-xs);
+}
 .skip-link {
   position: fixed;
   top: -100px;

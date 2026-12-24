@@ -306,10 +306,6 @@
   margin-inline-start: auto;
 }
 
-.download-rejected .material-symbols-outlined {
-  margin-inline-end: var(--sp-x);
-}
-
 /* The tabs sit at the start of the row, next to each other, each as wide as its label. The
    stretch class of the tab bar grows every link, so the link keeps its own width here. */
 .report-tabs ::ng-deep .mat-mdc-tab-links {

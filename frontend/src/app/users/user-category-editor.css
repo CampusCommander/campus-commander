@@ -431,10 +431,6 @@ tr.is-removed .rm-name {
   color: var(--cc-text-link);
 }
 
-.add-row .material-symbols-outlined {
-  margin-inline-end: var(--cc-space-xs);
-}
-
 .add-row .mat-mdc-button.mat-mdc-button-disabled {
   color: var(--cc-text-disabled);
 }
