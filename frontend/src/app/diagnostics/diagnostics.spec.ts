@@ -174,20 +174,20 @@ function diagnosticsPage(
   return { element, fixture, href, scopes };
 }
 
-it('shows eleven capability checks and one pre-filled delegation link', () => {
+it('shows thirteen capability checks and one pre-filled delegation link', () => {
   const { element, href, scopes } = diagnosticsPage(
     GOOGLE_CAPABILITIES.map((capability) => capability.id),
   );
   const articles = [...element.querySelectorAll('article.capability')];
-  expect(articles.length).toBe(11);
+  expect(articles.length).toBe(13);
   expect(
     articles.map((article) => article.querySelector('h3')?.textContent?.trim()),
   ).toEqual(GOOGLE_CAPABILITIES.map((capability) => capability.label));
   const text = element.textContent!.replace(/\s+/g, ' ');
-  expect(text).toContain('11 Google checks available.');
+  expect(text).toContain('13 Google checks available.');
   expect(text).not.toContain('read-only Google checks available');
   expect(text).toContain(
-    'Add these 11 scopes to allow the checks on this page.',
+    'Add these 13 scopes to allow the checks on this page.',
   );
   expect(text).toContain(
     'These checks read at most one record of each kind. They never change Google data.',
@@ -221,7 +221,7 @@ it('lists the school OU scope before Google verifies it', () => {
     'https://www.googleapis.com/auth/admin.directory.orgunit.readonly',
   );
   expect(href).toContain('orgunit');
-  expect(element.textContent).toContain('Add these 11 scopes');
+  expect(element.textContent).toContain('Add these 13 scopes');
   expect(
     element.querySelector('pre[aria-label="Required Google capability scopes"]')
       ?.textContent,
@@ -250,7 +250,7 @@ it('names two seconds with the plural noun on each age line', () => {
   expect(text).toContain('Checked 2 seconds ago');
 });
 
-it('names the four Google APIs and lists the eleven setup scopes including drive.file', () => {
+it('names the four Google APIs and lists the thirteen setup scopes including drive.file', () => {
   const { element } = diagnosticsPage(
     GOOGLE_CAPABILITIES.map((capability) => capability.id),
   );
@@ -264,7 +264,7 @@ it('names the four Google APIs and lists the eleven setup scopes including drive
   )
     .trim()
     .split(',\n');
-  expect(scopes).toHaveLength(11);
+  expect(scopes).toHaveLength(13);
   expect(scopes).toContain('https://www.googleapis.com/auth/drive.file');
   expect(scopes).toContain(
     'https://www.googleapis.com/auth/admin.directory.user.readonly',
