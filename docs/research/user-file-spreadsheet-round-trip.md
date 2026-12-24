@@ -124,6 +124,7 @@ A plain Save of the edited file in Excel gives the bytes of `excel-utf8-edited.c
 3. **Does a saved file stay UTF-8, with line ends and a byte order mark that the reader accepts? Yes** for `CSV UTF-8` of Excel and for LibreOffice. Both write the mark, `CRLF` after each record, `LF` in a cell, and a comma as separator. **No** for `CSV (Comma delimited)` of Excel when a cell holds a character outside ASCII:
    - Excel writes a character of Windows-1252, for example `é`, as one byte. The import refuses that file.
    - Excel writes each other character as `?`. A file with only such characters is then plain ASCII, and the reader accepts it. `lost-letters/excel-comma.csv` shows it.
+   - A later save as `CSV UTF-8` keeps each `?`. Excel opened the refused file with the value `Zoë Wa??sa` and saved it as `CSV UTF-8`. The reader accepts the new file, which is not in the repository.
    - `CSV (MS-DOS)` wrote the same `?`. `CSV (Macintosh)` wrote `ı` as one byte and each other letter of that source as `?`. These two files are not in the repository.
 4. **Do `ID-`, the checksum, `Yes`, `No`, `[clear]`, and `[read only]` stay the same? Yes**, in both programs and in each run, plain and guarded.
 5. **Which plain texts does each program convert?** The table marks the texts of the card, and `more-texts/` gives the classes:
@@ -202,7 +203,7 @@ Both folders hold the same two users, in the units `/Students` and `/Staff`. Eac
 
 - **One rule covers each sign.** A label with a tab, `;`, `:`, `|`, `\`, or `/` stays out of its header. Quotes around a header do not help, because LibreOffice removes them in the first save.
 - A split at the spaces breaks fixed headers, for example `User ID`. The header match then refuses the file.
-- **A person can bring the sign back.** The own column `Notes/Remarks` behind Checksum split the file at the next open in LibreOffice. Each value behind the unit moved by one column, and no header was blank. The Checksum cell of each row then held the value of an attribute. This file is not in the repository.
+- **A person can bring the sign back.** An own column `Notes/Remarks` split the file at the next open in LibreOffice. Each value behind the unit moved by one column, and no header was blank. With the own column behind Checksum, the Checksum cell of each row held the value of an attribute. With the own column before Checksum, each row looked like an edited row. These files are not in the repository.
 
 ## Not proven
 
