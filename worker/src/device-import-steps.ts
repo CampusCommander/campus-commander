@@ -209,7 +209,9 @@ export interface ImportJobDependencies
 }
 
 /** One reason of a rejected row, with the text that the report shows. */
-interface RejectionReason {
+export interface RejectionReason {
+  /** The code of the reason. The device rules set none. */
+  code?: string;
   column: string | null;
   submittedValue: string | null;
   reason: string;
@@ -224,7 +226,15 @@ interface FileRow {
   cells: string[];
 }
 
-/** The streamed records of one parsed source (review R10). */
+/** What one pass over the source reads: the header first, and then each data row. */
+type SourceItem =
+  | { header: true; warnings: readonly string[] }
+  | { header: false; row: FileRow };
+
+/**
+ * The streamed records of one parsed source (review R10). For a type other than devices, `deviceId`
+ * holds the row ID of that type and `deviceIdCell` holds the cell of that ID.
+ */
 export type SourceRecord =
   | {
       k: 'warning';
@@ -237,6 +247,7 @@ export type SourceRecord =
       row: number;
       deviceIdCell: string;
       reasons: RejectionReason[];
+      identity?: Readonly<Record<string, string>>;
     }
   | { k: 'candidate'; deviceId: string; row: number; cells: string[] };
 
@@ -581,7 +592,7 @@ async function connectionOf(
 
 /** Open the person credential of one step. The cipher stays closed until a Google call needs it. */
 function credentialOf(
-  dependencies: ImportJobDependencies,
+  dependencies: Pick<ImportJobDependencies, 'cipher'>,
   connection: JobStepConnection,
   context: JobStepContext,
 ): DelegatedCredential {
@@ -597,7 +608,10 @@ export function importJobType(
   dependencies: ImportJobDependencies,
 ): JobTypeDefinition {
   const now = (): Date => dependencies.now?.() ?? new Date();
-  const readSource = new ReadSourceStep(dependencies);
+  const readSource = new ImportSourceStep(
+    dependencies,
+    deviceSourceRules(dependencies),
+  );
   const fetch = deviceStatesFetch(dependencies, dependencies.reader);
   const cache = deviceCache(dependencies);
   return {
@@ -705,22 +719,80 @@ async function splitItems(files: JobStepFiles): Promise<readonly JobItem[]> {
   });
 }
 
+/** The header row of one file: the warnings and the reader of its records, or a refusal. */
+export type ImportHeaderMatch =
+  | {
+      ok: true;
+      warnings: readonly string[];
+      /** The cells of one record, in the column order of the type. */
+      cellsOf(record: CsvRecord): string[];
+    }
+  | { ok: false; reason: string };
+
+/** The cell of one row ID, and the ID or the reason that the cell holds none. */
+export type ImportRowId =
+  | { cell: string; id: string }
+  | { cell: string; id: null; reason: RejectionReason };
+
+/**
+ * The rules that one import type gives to the source step for one run. Each `cells` argument is an
+ * answer of `cellsOf`.
+ */
+export interface ImportSourceRules {
+  matchHeaders(headers: readonly string[]): ImportHeaderMatch;
+  rowId(cells: readonly string[]): ImportRowId;
+  /** The reason of each row whose ID another row holds too. */
+  repeatedId(cell: string): RejectionReason;
+  /** The checksum cell, the test of its form, and the checksum that the row itself gives. */
+  readonly checksum: {
+    cell(cells: readonly string[]): string;
+    isWellFormed(cell: string): boolean;
+    hash(cells: readonly string[]): Promise<string>;
+  };
+  /** The indexes of the cells that a candidate record keeps. Each other cell becomes empty. */
+  readonly keptColumns: ReadonlySet<number>;
+  /** The check of the other cells. Without it, only a Drive source causes a query. */
+  checkCells?(cells: readonly string[]): Promise<RejectionReason[]>;
+  /** The cells that name a rejected row in a report. */
+  identity?(cells: readonly string[]): Readonly<Record<string, string>>;
+}
+
+/** The rules of one run. The step asks once for each call, before it reads the source. */
+export type ImportSourceRulesOf = (
+  context: JobStepContext,
+  mode: DeviceImportMode,
+) => Promise<ImportSourceRules>;
+
+/** What the source step itself uses. Only a Drive source needs the first three. */
+export type ImportSourceDependencies = Pick<
+  ImportJobDependencies,
+  'database' | 'cipher' | 'drive' | 'maxBytes'
+>;
+
 /**
  * `readSource`: read the uploaded file, or the Drive source, and answer the parsed rows (design
  * section 6, steps 1 to 7). The upload route writes `{jobId}/upload.csv` before the start; a Drive
- * job writes the same path here. A retry that finds the file reads no Drive file.
+ * job writes the same path here. A retry that finds the file reads no Drive file. Every import type
+ * shares this step, and the type gives its rules.
  */
-class ReadSourceStep implements JobBatchSingleStep {
-  private readonly dependencies: ImportJobDependencies;
+export class ImportSourceStep implements JobBatchSingleStep {
+  private readonly dependencies: ImportSourceDependencies;
+  private readonly rulesOf: ImportSourceRulesOf;
 
-  constructor(dependencies: ImportJobDependencies) {
+  constructor(
+    dependencies: ImportSourceDependencies,
+    rulesOf: ImportSourceRulesOf,
+  ) {
     this.dependencies = dependencies;
+    this.rulesOf = rulesOf;
   }
 
   async run(
     context: JobStepContext,
     files: JobStepFiles,
   ): Promise<JobStepArrays> {
+    const mode = modeOf(context.options);
+    const rules = await this.rulesOf(context, mode);
     const source = sourceOf(context.options);
     const path = source.path ?? uploadPath(context.jobId);
     try {
@@ -732,7 +804,7 @@ class ReadSourceStep implements JobBatchSingleStep {
           );
         await this.writeDrive(context, files, source, path);
       }
-      const entry = await this.parse(context, files.store, path);
+      const entry = await this.parse(context, files.store, path, mode, rules);
       return {
         success: [{ [IMPORT_FILE_NAME]: entry as unknown as JobItemValue }],
         failure: [],
@@ -839,16 +911,9 @@ class ReadSourceStep implements JobBatchSingleStep {
     context: JobStepContext,
     store: JobFileStore,
     path: string,
-    mode: DeviceImportMode,
-  ): AsyncGenerator<
-    | {
-        header: true;
-        warnings: string[];
-        mapping: Map<DeviceEditColumnKey, number>;
-      }
-    | { header: false; row: FileRow; mapping: Map<DeviceEditColumnKey, number> }
-  > {
-    let mapping: Map<DeviceEditColumnKey, number> | null = null;
+    rules: ImportSourceRules,
+  ): AsyncGenerator<SourceItem> {
+    let header: (ImportHeaderMatch & { ok: true }) | null = null;
     let dataRows = 0;
     const sourceStream = await store.openRead(path);
     const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -865,34 +930,19 @@ class ReadSourceStep implements JobBatchSingleStep {
         );
       }
     };
-    const process = function* (records: readonly CsvRecord[]): Generator<
-      | {
-          header: true;
-          warnings: string[];
-          mapping: Map<DeviceEditColumnKey, number>;
-        }
-      | {
-          header: false;
-          row: FileRow;
-          mapping: Map<DeviceEditColumnKey, number>;
-        }
-    > {
+    const process = function* (
+      records: readonly CsvRecord[],
+    ): Generator<SourceItem> {
       for (const record of records) {
-        if (mapping === null) {
-          const match = matchDeviceEditHeaders(record.cells, mode);
+        if (header === null) {
+          const match = rules.matchHeaders(record.cells);
           if (!match.ok)
             throw new ImportRefusal(
               'header-refused',
               deviceImportRefusalText('header-refused', match.reason),
             );
-          mapping = new Map(
-            match.match.columns.map((column) => [column.key, column.index]),
-          );
-          yield {
-            header: true,
-            warnings: [...match.match.warnings],
-            mapping,
-          };
+          header = match;
+          yield { header: true, warnings: match.warnings };
           continue;
         }
         dataRows += 1;
@@ -903,8 +953,7 @@ class ReadSourceStep implements JobBatchSingleStep {
           );
         yield {
           header: false,
-          row: { sourceRow: record.row, cells: cellsOf(record, mapping) },
-          mapping,
+          row: { sourceRow: record.row, cells: header.cellsOf(record) },
         };
       }
     };
@@ -913,7 +962,7 @@ class ReadSourceStep implements JobBatchSingleStep {
       yield* process(reader.push(decode(chunk)));
     }
     yield* process([...reader.push(decode(undefined)), ...reader.end()]);
-    if (mapping === null)
+    if (header === null)
       throw new ImportRefusal(
         'header-refused',
         deviceImportRefusalText(
@@ -931,26 +980,21 @@ class ReadSourceStep implements JobBatchSingleStep {
     context: JobStepContext,
     store: JobFileStore,
     path: string,
+    mode: DeviceImportMode,
+    rules: ImportSourceRules,
   ): Promise<SourceEntry> {
-    const mode = modeOf(context.options);
-    const permissions = permissionsOf(context.options);
     const sourceRows = this.sourceRows.bind(this);
-    const rowChecksum = this.rowChecksum.bind(this);
-    const cellReasons = this.cellReasons.bind(this);
     const occurrences = new Map<string, number[]>();
     let headerSeen = false;
-    for await (const item of this.sourceRows(context, store, path, mode)) {
+    for await (const item of this.sourceRows(context, store, path, rules)) {
       if (item.header) {
         headerSeen = true;
         continue;
       }
-      const deviceIdCell = deviceEditUnescapeCell(
-        item.row.cells[DEVICE_ID_COLUMN],
-      );
-      if (deviceIdCell !== '' && PLAIN_DEVICE_ID.test(deviceIdCell)) {
-        const found = occurrences.get(deviceIdCell);
-        if (found === undefined)
-          occurrences.set(deviceIdCell, [item.row.sourceRow]);
+      const { id } = rules.rowId(item.row.cells);
+      if (id !== null) {
+        const found = occurrences.get(id);
+        if (found === undefined) occurrences.set(id, [item.row.sourceRow]);
         else found.push(item.row.sourceRow);
       }
     }
@@ -962,11 +1006,11 @@ class ReadSourceStep implements JobBatchSingleStep {
           'The file holds no header row.',
         ),
       );
-    // Every occurrence of a duplicated Device ID rejects (design section 6, step 5).
-    const duplicateOf = new Map<number, string>();
-    for (const [deviceId, sourceRows] of occurrences) {
+    // Every occurrence of a duplicated row ID rejects (design section 6, step 5).
+    const duplicates = new Set<number>();
+    for (const sourceRows of occurrences.values()) {
       if (sourceRows.length < 2) continue;
-      for (const sourceRow of sourceRows) duplicateOf.set(sourceRow, deviceId);
+      for (const sourceRow of sourceRows) duplicates.add(sourceRow);
     }
     const entry: SourceEntry = {
       rows: 0,
@@ -984,28 +1028,8 @@ class ReadSourceStep implements JobBatchSingleStep {
       0,
     );
     entry.records = recordsPath;
-    const units = new UnitTree(async () => {
-      const connection = await connectionOf(
-        this.dependencies.database,
-        context,
-      );
-      return await this.dependencies.orgUnits.readOrgUnitTree(
-        credentialOf(this.dependencies, connection, context),
-        context.customerId,
-        context.signal,
-      );
-    });
-    const neededColumns = new Set<number>([
-      STATUS_COLUMN,
-      ...FIELD_COLUMNS.map((column) => column.column),
-    ]);
-    const duplicateReason = (deviceId: string): RejectionReason => ({
-      column: DEVICE_ID_HEADER,
-      submittedValue: deviceId,
-      reason: DEVICE_IMPORT_REJECTION_TEXTS['device-id-duplicate'],
-    });
     async function* generate(): AsyncGenerator<SourceRecord> {
-      for await (const item of sourceRows(context, store, path, mode)) {
+      for await (const item of sourceRows(context, store, path, rules)) {
         if (item.header) {
           for (const warning of item.warnings) {
             entry.warnings += 1;
@@ -1017,30 +1041,26 @@ class ReadSourceStep implements JobBatchSingleStep {
         if (context.signal.aborted) throw new Error('aborted');
         const row = item.row;
         const { cells } = row;
-        const deviceIdCell = deviceEditUnescapeCell(cells[DEVICE_ID_COLUMN]);
-        const identity =
-          deviceIdCell !== '' && PLAIN_DEVICE_ID.test(deviceIdCell);
-        const duplicate = duplicateOf.has(row.sourceRow);
+        const rowId = rules.rowId(cells);
+        const duplicate = duplicates.has(row.sourceRow);
         let checksumMatch = false;
-        if (identity && mode === 'sync-changes') {
-          const checksumCell = deviceEditUnescapeCell(
-            cells[CHECKSUM_COLUMN],
-          ).trim();
+        if (rowId.id !== null && mode === 'sync-changes') {
+          const checksumCell = rules.checksum.cell(cells);
           if (
             checksumCell !== '' &&
-            !deviceEditChecksumIsWellFormed(checksumCell)
+            !rules.checksum.isWellFormed(checksumCell)
           ) {
             entry.warnings += 1;
             yield {
               k: 'warning',
               row: row.sourceRow,
-              deviceId: deviceIdCell,
+              deviceId: rowId.id,
               warning:
                 'The Checksum cell is not a well-formed checksum. The row is checked, and no change is applied from the checksum.',
             };
           } else if (
             checksumCell !== '' &&
-            (await rowChecksum(cells)) === checksumCell
+            (await rules.checksum.hash(cells)) === checksumCell
           )
             checksumMatch = true;
         }
@@ -1048,40 +1068,32 @@ class ReadSourceStep implements JobBatchSingleStep {
           entry.unchanged += 1;
           continue;
         }
-        let reasons: RejectionReason[];
-        if (checksumMatch) {
-          reasons = [duplicateReason(duplicateOf.get(row.sourceRow) as string)];
-        } else {
-          reasons = await cellReasons(
-            row,
-            deviceIdCell,
-            permissions,
-            units,
-            context.signal,
-          );
-          if (duplicate)
-            reasons.push(
-              duplicateReason(duplicateOf.get(row.sourceRow) as string),
-            );
+        const reasons: RejectionReason[] = [];
+        if (!checksumMatch) {
+          if (rowId.id === null) reasons.push(rowId.reason);
+          if (rules.checkCells !== undefined)
+            reasons.push(...(await rules.checkCells(cells)));
         }
-        if (reasons.length > 0) {
+        if (duplicate) reasons.push(rules.repeatedId(rowId.cell));
+        if (rowId.id === null || reasons.length > 0) {
           entry.rejected += 1;
           entry.rejectedReasons += reasons.length;
           yield {
             k: 'rejected',
             row: row.sourceRow,
-            deviceIdCell,
+            deviceIdCell: rowId.cell,
             reasons,
+            identity: rules.identity?.(cells),
           };
           continue;
         }
         entry.candidates += 1;
         yield {
           k: 'candidate',
-          deviceId: deviceIdCell,
+          deviceId: rowId.id,
           row: row.sourceRow,
           cells: cells.map((cell, index) =>
-            neededColumns.has(index) ? cell : '',
+            rules.keptColumns.has(index) ? cell : '',
           ),
         };
       }
@@ -1090,7 +1102,7 @@ class ReadSourceStep implements JobBatchSingleStep {
       // A retry that finds a published records file recovers the answer from that snapshot
       // instead of parsing the source again. The immutable records decide every warning, rejection,
       // and candidate; the immutable source decides the row total (review R12).
-      await this.recoverEntry(context, store, path, mode, entry);
+      await this.recoverEntry(context, store, path, rules, entry);
       return entry;
     }
     await store.write(
@@ -1111,7 +1123,7 @@ class ReadSourceStep implements JobBatchSingleStep {
     context: JobStepContext,
     store: JobFileStore,
     path: string,
-    mode: DeviceImportMode,
+    rules: ImportSourceRules,
     entry: SourceEntry,
   ): Promise<void> {
     for await (const record of readSourceRecords(store, entry.records)) {
@@ -1124,84 +1136,138 @@ class ReadSourceStep implements JobBatchSingleStep {
       }
     }
     let rows = 0;
-    for await (const item of this.sourceRows(context, store, path, mode)) {
+    for await (const item of this.sourceRows(context, store, path, rules)) {
       if (item.header) continue;
       rows += 1;
     }
     entry.rows = rows;
     entry.unchanged = rows - entry.rejected - entry.candidates;
   }
+}
 
-  /** The reasons of one row, from every check that its own cells decide. */
-  private async cellReasons(
-    row: FileRow,
-    deviceIdCell: string,
-    permissions: readonly DeviceStatusAction[],
-    units: UnitTree,
-    signal: AbortSignal,
-  ): Promise<RejectionReason[]> {
-    const { cells } = row;
-    const reasons: RejectionReason[] = [];
-    if (deviceIdCell === '')
-      reasons.push({
-        column: DEVICE_ID_HEADER,
-        submittedValue: null,
-        reason: DEVICE_IMPORT_REJECTION_TEXTS['device-id-missing'],
-      });
-    else if (!PLAIN_DEVICE_ID.test(deviceIdCell))
-      reasons.push({
-        column: DEVICE_ID_HEADER,
-        submittedValue: deviceIdCell,
-        reason: DEVICE_IMPORT_REJECTION_TEXTS['device-id-malformed'],
-      });
-    const unitReason = await units.reason(
-      deviceEditUnescapeCell(cells[ORG_UNIT_COLUMN]),
-      signal,
-    );
-    if (unitReason !== null) reasons.push(unitReason);
-    const statusCell = deviceEditUnescapeCell(cells[STATUS_COLUMN]);
-    const intent = deviceEditStatusCellIntent(statusCell);
-    if (!intent.ok)
-      reasons.push({
-        column: STATUS_HEADER,
-        submittedValue: statusCell,
-        reason: intent.reason,
-      });
-    else if (
-      intent.intent.intent !== 'none' &&
-      !permissions.includes(intent.intent.intent)
-    )
-      reasons.push({
-        column: STATUS_HEADER,
-        submittedValue: statusCell,
-        reason: deviceImportPermissionRejectionText(intent.intent.intent),
-      });
-    for (const column of FIELD_COLUMNS) {
-      const cell = deviceEditUnescapeCell(cells[column.column]);
-      const answer = deviceEditFieldChange(column.field, cell);
-      if (!answer.ok)
-        reasons.push({
-          column: column.header,
-          submittedValue: cell,
-          reason: answer.reason,
-        });
-    }
-    return reasons;
-  }
-
-  /** The checksum of one row of the file (design section 8.1). */
-  private rowChecksum(cells: readonly string[]): Promise<string> {
-    const cell = (column: number) => deviceEditUnescapeCell(cells[column]);
-    return deviceEditRowChecksum({
-      deviceId: cell(DEVICE_ID_COLUMN),
-      status: cell(STATUS_COLUMN),
-      annotatedAssetId: cell(ASSET_TAG_COLUMN),
-      annotatedLocation: cell(columnIndex('annotatedLocation')),
-      annotatedUser: cell(columnIndex('annotatedUser')),
-      notes: cell(columnIndex('notes')),
-      orgUnitPath: cell(ORG_UNIT_COLUMN),
+/** The device rules of one run: the edit template, the plain Device ID, and the cell check. */
+function deviceSourceRules(
+  dependencies: ImportJobDependencies,
+): ImportSourceRulesOf {
+  return async (context, mode) => {
+    const permissions = permissionsOf(context.options);
+    const units = new UnitTree(async () => {
+      const connection = await connectionOf(dependencies.database, context);
+      return await dependencies.orgUnits.readOrgUnitTree(
+        credentialOf(dependencies, connection, context),
+        context.customerId,
+        context.signal,
+      );
     });
+    return {
+      matchHeaders: (headers) => {
+        const answer = matchDeviceEditHeaders(headers, mode);
+        if (!answer.ok) return answer;
+        const { columns, warnings } = answer.match;
+        const mapping = new Map(
+          columns.map((column) => [column.key, column.index]),
+        );
+        return {
+          ok: true,
+          warnings,
+          cellsOf: (record) => cellsOf(record, mapping),
+        };
+      },
+      rowId: deviceRowId,
+      repeatedId: (cell) => ({
+        column: DEVICE_ID_HEADER,
+        submittedValue: cell,
+        reason: DEVICE_IMPORT_REJECTION_TEXTS['device-id-duplicate'],
+      }),
+      checksum: {
+        cell: (cells) => deviceEditUnescapeCell(cells[CHECKSUM_COLUMN]).trim(),
+        isWellFormed: deviceEditChecksumIsWellFormed,
+        hash: rowChecksum,
+      },
+      keptColumns: new Set([
+        STATUS_COLUMN,
+        ...FIELD_COLUMNS.map((column) => column.column),
+      ]),
+      checkCells: (cells) =>
+        cellReasons(cells, permissions, units, context.signal),
+    };
+  };
+}
+
+/** The Device ID of one row, or the reason that its cell holds none. */
+function deviceRowId(cells: readonly string[]): ImportRowId {
+  const cell = deviceEditUnescapeCell(cells[DEVICE_ID_COLUMN]);
+  if (PLAIN_DEVICE_ID.test(cell)) return { cell, id: cell };
+  const missing = cell === '';
+  return {
+    cell,
+    id: null,
+    reason: {
+      column: DEVICE_ID_HEADER,
+      submittedValue: missing ? null : cell,
+      reason:
+        DEVICE_IMPORT_REJECTION_TEXTS[
+          missing ? 'device-id-missing' : 'device-id-malformed'
+        ],
+    },
+  };
+}
+
+/** The reasons of one row, from every check of its unit, status, and field cells. */
+async function cellReasons(
+  cells: readonly string[],
+  permissions: readonly DeviceStatusAction[],
+  units: UnitTree,
+  signal: AbortSignal,
+): Promise<RejectionReason[]> {
+  const reasons: RejectionReason[] = [];
+  const unitReason = await units.reason(
+    deviceEditUnescapeCell(cells[ORG_UNIT_COLUMN]),
+    signal,
+  );
+  if (unitReason !== null) reasons.push(unitReason);
+  const statusCell = deviceEditUnescapeCell(cells[STATUS_COLUMN]);
+  const intent = deviceEditStatusCellIntent(statusCell);
+  if (!intent.ok)
+    reasons.push({
+      column: STATUS_HEADER,
+      submittedValue: statusCell,
+      reason: intent.reason,
+    });
+  else if (
+    intent.intent.intent !== 'none' &&
+    !permissions.includes(intent.intent.intent)
+  )
+    reasons.push({
+      column: STATUS_HEADER,
+      submittedValue: statusCell,
+      reason: deviceImportPermissionRejectionText(intent.intent.intent),
+    });
+  for (const column of FIELD_COLUMNS) {
+    const cell = deviceEditUnescapeCell(cells[column.column]);
+    const answer = deviceEditFieldChange(column.field, cell);
+    if (!answer.ok)
+      reasons.push({
+        column: column.header,
+        submittedValue: cell,
+        reason: answer.reason,
+      });
   }
+  return reasons;
+}
+
+/** The checksum of one row of the file (design section 8.1). */
+function rowChecksum(cells: readonly string[]): Promise<string> {
+  const cell = (column: number) => deviceEditUnescapeCell(cells[column]);
+  return deviceEditRowChecksum({
+    deviceId: cell(DEVICE_ID_COLUMN),
+    status: cell(STATUS_COLUMN),
+    annotatedAssetId: cell(ASSET_TAG_COLUMN),
+    annotatedLocation: cell(columnIndex('annotatedLocation')),
+    annotatedUser: cell(columnIndex('annotatedUser')),
+    notes: cell(columnIndex('notes')),
+    orgUnitPath: cell(ORG_UNIT_COLUMN),
+  });
 }
 
 /** `selectStale`: mark each candidate device stale or fresh from the EntityCache, no Google. */
