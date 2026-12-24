@@ -2008,14 +2008,17 @@ export async function qualifyUserAccountJobs({
         between,
       } = {},
     ) => {
-      const write = directory.writer.writeAccounts.bind(directory.writer);
+      const { writer } = directory;
       let change = between;
-      directory.writer.writeAccounts = async (...values) => {
-        const result = await write(...values);
-        await change?.();
-        change = undefined;
-        return result;
-      };
+      for (const method of ['writeAccounts', 'signOutUsers']) {
+        const write = writer[method].bind(writer);
+        writer[method] = async (...values) => {
+          const result = await write(...values);
+          await change?.();
+          change = undefined;
+          return result;
+        };
+      }
       const move =
         action === 'move-org-unit'
           ? { before: inside, after: destination }
@@ -2045,7 +2048,10 @@ export async function qualifyUserAccountJobs({
           ),
           journal: (await run.journal(Math.ceil(userIds.length / roundSize)))
             .sent,
-          google: directory.patches().map((part) => part.key),
+          google: [
+            ...directory.patches().map((part) => part.key),
+            ...directory.signOuts(),
+          ],
         }),
       });
     };
@@ -2093,42 +2099,95 @@ export async function qualifyUserAccountJobs({
     );
 
     await check(
+      'UA run: a sign-out names no user outside the scope, protects the connection account, and changes no user row',
+      async () => {
+        const [stays, recordedOutside, nowOutside, byAlias, byEmail] = [
+          await addUser(),
+          await addUser(),
+          await addUser({ org_unit_path: outside }),
+          await addUser({ aliases: ['a@example.org', subject.toUpperCase()] }),
+          await addUser(),
+        ];
+        await admin('UPDATE cc.users SET primary_email=$2 WHERE user_id=$1', [
+          byEmail,
+          subject.toUpperCase(),
+        ]);
+        const userIds = [stays, recordedOutside, nowOutside, byAlias, byEmail];
+        const rows = async () =>
+          await admin(
+            'SELECT to_jsonb(u) AS row FROM cc.users u WHERE user_id=ANY($1) ORDER BY user_id',
+            [userIds],
+          );
+        const before = await rows();
+        const run = await accountRun(mover, 'sign-out', userIds, {
+          recorded: { [recordedOutside]: outside },
+        });
+        assert.deepEqual(await run.complete(), {
+          status: 'completed-with-errors',
+          successCount: 1,
+          failureCount: 4,
+        });
+        const entries = await run.entries();
+        assert.deepEqual(
+          [entries[stays].outcome, entries[stays].verifiedBy],
+          ['succeeded', 'write-response'],
+        );
+        for (const userId of [recordedOutside, nowOutside])
+          assert.deepEqual(entries[userId], skipped);
+        for (const userId of [byAlias, byEmail])
+          assert.deepEqual(
+            [entries[userId].outcome, entries[userId].error],
+            ['failed', 'account-protected'],
+          );
+        assert.deepEqual(await run.named(), {
+          protection: [[stays, byAlias, byEmail]],
+          journal: [stays],
+          google: [stays],
+        });
+        assert.deepEqual(run.directory.sessionsEnded, { [stays]: 1 });
+        assert.deepEqual(run.directory.reads(), []);
+        assert.deepEqual(await rows(), before);
+      },
+    );
+
+    await check(
       'UA run: a right that the person loses between two rounds stops the second round',
       async () => {
         const lose = (where) =>
           `DELETE FROM cc.access_scope_paths WHERE principal_id=$1 AND ${where}`;
-        for (const [label, sql] of Object.entries({
+        const losses = {
           'the OU of the users': lose(`org_unit_path='${inside}'`),
           'the destination': lose(`org_unit_path='${outside}'`),
           'User Write': lose("action='users:write'"),
           'User Bulk Actions': lose("action='users:bulk-actions'"),
           'the account':
             'UPDATE cc.application_principals SET enabled=false WHERE id=$1',
-        })) {
+        };
+        const { 'the destination': _destination, ...own } = losses;
+        for (const [action, label, sql] of [
+          ...Object.entries(losses).map((loss) => ['move-org-unit', ...loss]),
+          ...Object.entries(own).map((loss) => ['sign-out', ...loss]),
+        ]) {
           const rights = ['users:write', 'users:bulk-actions'];
           const actor = await person(label, [], {
             scoped: rights,
             elsewhere: rights,
           });
           const [first, second] = [await addUser(), await addUser()];
-          const run = await accountRun(
-            actor,
-            'move-org-unit',
-            [first, second],
-            {
-              destination: outside,
-              roundSize: 1,
-              between: () => admin(sql, [actor]),
-            },
-          );
+          const run = await accountRun(actor, action, [first, second], {
+            destination: outside,
+            roundSize: 1,
+            between: () => admin(sql, [actor]),
+          });
           await run.step('updateApiData');
           const entries = await run.entries('updateApiData');
-          assert.equal(entries[first].outcome, 'succeeded', label);
-          assert.deepEqual(entries[second], skipped, label);
+          const name = `${action}: ${label}`;
+          assert.equal(entries[first].outcome, 'succeeded', name);
+          assert.deepEqual(entries[second], skipped, name);
           assert.deepEqual(
             await run.named(),
             { protection: [[first]], journal: [first], google: [first] },
-            label,
+            name,
           );
         }
       },
@@ -2158,11 +2217,13 @@ export async function qualifyUserAccountJobs({
                 ['failed', 'account-protected'],
                 name,
               );
-              // Sign out has no request yet.
-              const sent = action === 'sign-out' ? [] : [free];
               assert.deepEqual(
                 await run.named(),
-                { protection: [[free, owner]], journal: sent, google: sent },
+                {
+                  protection: [[free, owner]],
+                  journal: [free],
+                  google: [free],
+                },
                 name,
               );
               assert.deepEqual(await userRow(owner), before, name);
