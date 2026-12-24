@@ -174,11 +174,11 @@
   <section class="operations" aria-labelledby="operations-title">
     <div class="operations-head">
       <h2 id="operations-title">
-        {{ isCategory() ? 'Changes' : isValue() ? 'Results' : 'Operation
-        results' }}
+        {{ isCategory() ? 'Changes' : isValue() || isAccount() ? 'Results' :
+        'Operation results' }}
       </h2>
       <div class="operations-actions">
-        @if (!isCategory() && !isValue() && (store.attention() || attention() >
+        @if (resultKind() === 'device' && (store.attention() || attention() >
         0)) {
         <button mat-stroked-button type="button" (click)="toggleAttention()">
           {{ store.attention() ? 'Show all operations' : 'Show ' + attention() +
@@ -347,7 +347,7 @@
         </div>
       </footer>
     </div>
-    } @else if (isValue()) {
+    } @else if (isValue() || isAccount()) {
     <div class="result-region">
       <div class="result-views">
         <nav
@@ -366,15 +366,102 @@
             {{ view.label }}
             <span
               class="tab-count"
-              [class.tone-error]="view.value === 'failed' && valueTotals().failed > 0"
-              >{{ view.value === 'all' ? valueTotals().all :
-              valueTotals().failed }}</span
+              [class.tone-error]="view.value === 'failed' && (resultTotals()?.failed ?? 0) > 0"
+              >{{ resultTotals()?.[view.value] ?? '—' }}</span
             >
           </button>
           }
         </nav>
       </div>
       <mat-tab-nav-panel #resultPanel class="result-panel">
+        @if (isAccount()) {
+        <div
+          class="table-scroll"
+          tabindex="0"
+          role="region"
+          aria-label="Account results table"
+          [attr.aria-busy]="store.reading()"
+        >
+          <table
+            class="operations-table result-table value-table"
+            [class.no-values]="!accountColumns()"
+          >
+            <caption class="visually-hidden">
+              {{ actionLabel(job.action) }} results for job {{ job.displayId }}
+            </caption>
+            <thead>
+              <tr>
+                <th scope="col">User</th>
+                <th scope="col">Primary email</th>
+                @if (accountColumns(); as columns) {
+                <th scope="col">{{ columns.current }}</th>
+                <th scope="col">{{ columns.next }}</th>
+                }
+                <th scope="col">Outcome</th>
+              </tr>
+            </thead>
+            <tbody>
+              @for (row of accountRows(); track row.row.operation) {
+              <tr>
+                <td class="wrap-value">
+                  <span class="user-cell">
+                    @if (canOpenUsers()) {
+                    <a
+                      class="details"
+                      [routerLink]="['/users', row.row.userId]"
+                      [attr.aria-label]="'Open details for ' + row.user"
+                    >
+                      <span class="material-symbols-outlined" aria-hidden="true"
+                        >visibility</span
+                      >
+                    </a>
+                    }
+                    <span class="user-text">{{ row.user }}</span>
+                  </span>
+                </td>
+                <td class="wrap-value">{{ row.row.primaryEmail }}</td>
+                @if (accountColumns()) {
+                <td class="wrap-value val-current">
+                  @for (part of row.current; track $index) {{{ part }}@if
+                  (!$last) {<wbr />}}
+                </td>
+                <td class="wrap-value">
+                  <span class="val-new">
+                    <span class="material-symbols-outlined" aria-hidden="true"
+                      >arrow_forward</span
+                    >
+                    <span
+                      >@for (part of row.next; track $index) {{{ part }}@if
+                      (!$last) {<wbr />}}</span
+                    >
+                  </span>
+                </td>
+                }
+                <td class="outcome-cell">
+                  <span [class]="'status-chip small tone-' + row.tone">
+                    <span class="dot" aria-hidden="true"></span>
+                    {{ row.label }}
+                  </span>
+                  @if (row.note) {
+                  <span [class]="'outcome-note tone-' + row.tone"
+                    >{{ row.note }}</span
+                  >
+                  }
+                </td>
+              </tr>
+              } @empty {
+              <tr class="message-row">
+                <td [attr.colspan]="accountColumns() ? 5 : 3">
+                  <div class="grid-message" role="status">
+                    <p>{{ accountMessage() }}</p>
+                  </div>
+                </td>
+              </tr>
+              }
+            </tbody>
+          </table>
+        </div>
+        } @else {
         <div
           class="table-scroll"
           tabindex="0"
@@ -474,8 +561,9 @@
             </tbody>
           </table>
         </div>
+        }
         <footer class="grid-footer">
-          <span class="footer-count" role="status">{{ valueFooter() }}</span>
+          <span class="footer-count" role="status">{{ resultFooter() }}</span>
           <div class="footer-paging">
             <button
               type="button"

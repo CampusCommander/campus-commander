@@ -1,15 +1,20 @@
 import { signal, type WritableSignal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import type {
-  JobAttributeRow,
-  JobCategoryRow,
-  JobDetail,
-  JobOperation,
-  JobOperationsPage,
+import {
+  jobAccountRowsPageSchema,
+  jobDetailSchema,
+  type JobAccountRow,
+  type JobAccountRowsPage,
+  type JobAttributeRow,
+  type JobCategoryRow,
+  type JobDetail,
+  type JobOperation,
+  type JobOperationsPage,
 } from '@campus/application-contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AuthStore } from '../auth.store';
 import { JobDetailStore } from './job-detail.store';
+import { ACCOUNT_JOB_ACTIONS } from './job-fields';
 import type { JobEventSource } from './job-stream';
 
 const jobId = '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10';
@@ -1453,6 +1458,329 @@ describe('value jobs', () => {
     expect(requestMock).toHaveBeenCalledTimes(2);
     await flush();
     expect(requestMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+/** One user of a Suspend job (S4 state 05). */
+const accountRow = (overrides: Partial<JobAccountRow> = {}): JobAccountRow => ({
+  operation: 1,
+  userId: 'synthetic-user-1',
+  userName: 'Avery Chen',
+  primaryEmail: 'avery@example.org',
+  currentValue: false,
+  newValue: true,
+  outcome: 'succeeded',
+  failureText: null,
+  ...overrides,
+});
+
+const accountTotals: JobAccountRowsPage['totals'] = {
+  all: 20,
+  succeeded: 14,
+  failed: 1,
+  unknown: 1,
+  skipped: 2,
+  cancelled: 2,
+  pending: 0,
+};
+
+/** One page of account rows. The contract parses each page. */
+const accountPage = (
+  overrides: Partial<JobAccountRowsPage> = {},
+): JobAccountRowsPage =>
+  jobAccountRowsPageSchema.parse({
+    rows: [accountRow()],
+    totals: accountTotals,
+    nextCursor: null,
+    ...overrides,
+  });
+
+const accountDetail = (overrides: Partial<JobDetail> = {}): JobDetail =>
+  jobDetailSchema.parse(
+    detail({
+      displayId: 'UAC-002',
+      action: 'suspend-users',
+      entityType: 'user',
+      scope: { kind: 'devices', deviceCount: 20 },
+      changes: null,
+      ...overrides,
+    }),
+  );
+
+describe('account jobs', () => {
+  const paths = (requestMock: { mock: { calls: unknown[][] } }) =>
+    requestMock.mock.calls.map(([path]) => path);
+
+  /** Answers the job at once and holds each answer of its rows. */
+  const holdRows = (
+    session?: WritableSignal<ReturnType<typeof sessionFor> | null>,
+  ) => {
+    const rows: ((response: Response) => void)[] = [];
+    const answer = async (path: string) =>
+      path.includes('/account-rows')
+        ? new Promise<Response>((resolve) => rows.push(resolve))
+        : Response.json(accountDetail({ displayId: path.split('/')[3] }));
+    return { ...setup(answer, session), rows };
+  };
+
+  it('reads the account rows with the server totals and no other row route', async () => {
+    const { store, requestMock } = setup(async (path) =>
+      path.includes('/account-rows')
+        ? Response.json(accountPage({ nextCursor: '10' }))
+        : Response.json(accountDetail()),
+    );
+    await store.init('UAC-002');
+    expect(paths(requestMock)).toEqual([
+      '/api/jobs/UAC-002',
+      '/api/jobs/UAC-002/account-rows?view=all&limit=10',
+    ]);
+    expect(store.accountRows()).toEqual([accountRow()]);
+    expect(store.accountTotals()).toEqual(accountTotals);
+    expect(store.hasNext()).toBe(true);
+    expect(store.hasPrevious()).toBe(false);
+    expect(store.operationsError()).toBe('');
+  });
+
+  it.each(ACCOUNT_JOB_ACTIONS)('gives %s the account table', (action) => {
+    const { store } = setup();
+    store.job.set(accountDetail({ action }));
+    expect(store.resultKind()).toBe('account');
+  });
+
+  it('names the account table by the display ID before the first answer', () => {
+    const { store } = setup(() => new Promise<Response>(() => undefined));
+    void store.init('UAC-002');
+    expect(store.job()).toBeNull();
+    expect(store.resultKind()).toBe('account');
+    expect(store.accountTotals()).toBeNull();
+  });
+
+  it('pages the account rows with the server cursor and back', async () => {
+    const second = accountRow({ operation: 11, userId: 'synthetic-user-11' });
+    const { store, requestMock } = setup(async (path) => {
+      if (!path.includes('/account-rows'))
+        return Response.json(accountDetail());
+      return path.includes('cursor=10')
+        ? Response.json(accountPage({ rows: [second] }))
+        : Response.json(accountPage({ nextCursor: '10' }));
+    });
+    await store.init('UAC-002');
+    requestMock.mockClear();
+    store.next();
+    await vi.waitFor(() => expect(store.shownIndex()).toBe(1));
+    expect(paths(requestMock)).toEqual([
+      '/api/jobs/UAC-002',
+      '/api/jobs/UAC-002/account-rows?view=all&cursor=10&limit=10',
+    ]);
+    expect(store.accountRows()).toEqual([second]);
+    expect(store.hasNext()).toBe(false);
+
+    store.previous();
+    await vi.waitFor(() => expect(store.shownIndex()).toBe(0));
+    expect(store.accountRows()).toEqual([accountRow()]);
+  });
+
+  it('reads the Failed view from its first page and keeps the totals', async () => {
+    const failed = accountRow({
+      operation: 15,
+      outcome: 'failed',
+      failureText: 'Google refused the change.',
+    });
+    const { store, requestMock } = setup(async (path) => {
+      if (!path.includes('/account-rows'))
+        return Response.json(accountDetail());
+      return path.includes('view=failed')
+        ? Response.json(accountPage({ rows: [failed] }))
+        : Response.json(accountPage({ nextCursor: '10' }));
+    });
+    await store.init('UAC-002');
+    store.next();
+    await vi.waitFor(() => expect(store.shownIndex()).toBe(1));
+
+    requestMock.mockClear();
+    store.setAttributeView('failed');
+    expect(store.accountRows()).toEqual([]);
+    expect(store.accountTotals()).toEqual(accountTotals);
+    expect(store.shownIndex()).toBe(0);
+    await vi.waitFor(() => expect(store.accountRows()).toEqual([failed]));
+    expect(paths(requestMock)).toEqual([
+      '/api/jobs/UAC-002',
+      '/api/jobs/UAC-002/account-rows?view=failed&limit=10',
+    ]);
+    expect(store.hasPrevious()).toBe(false);
+  });
+
+  it('treats a 404 of the account rows as a lost job with no retry', async () => {
+    let lost = false;
+    const { store, requestMock } = setup(async (path) => {
+      if (!path.includes('/account-rows'))
+        return Response.json(accountDetail());
+      return lost
+        ? Response.json({ reason: 'job-not-found' }, { status: 404 })
+        : Response.json(accountPage());
+    });
+    await store.init('UAC-002');
+    expect(store.accountRows()).toHaveLength(1);
+
+    lost = true;
+    await store.refresh();
+    expect(store.missing()).toBe(true);
+    expect(store.job()).toBeNull();
+    expect(store.accountRows()).toEqual([]);
+    expect(store.accountTotals()).toBeNull();
+    expect(store.operationsError()).toBe('');
+    const reads = requestMock.mock.calls.length;
+    await flush();
+    expect(requestMock).toHaveBeenCalledTimes(reads);
+  });
+
+  it.each([
+    [
+      'a 503',
+      () => Response.json({ reason: 'job-store-unavailable' }, { status: 503 }),
+    ],
+    ['a body that is no JSON', () => new Response('<html></html>')],
+    [
+      'the rows of a value job',
+      () =>
+        Response.json({
+          rows: [attributeRow()],
+          totals: { all: 1, failed: 0 },
+          nextCursor: null,
+        }),
+    ],
+    [
+      'totals that do not add up',
+      () =>
+        Response.json({
+          rows: [accountRow()],
+          totals: { ...accountTotals, failed: 4 },
+          nextCursor: null,
+        }),
+    ],
+  ])('keeps the job and shows no row after %s', async (_name, answer) => {
+    const { store, requestMock } = setup(async (path) =>
+      path.includes('/account-rows')
+        ? answer()
+        : Response.json(accountDetail()),
+    );
+    await store.init('UAC-002');
+    expect(paths(requestMock)[1]).toContain('/account-rows?');
+    expect(store.job()?.displayId).toBe('UAC-002');
+    expect(store.operationsError()).toBe('Result rows are unavailable.');
+    expect(store.accountRows()).toEqual([]);
+    expect(store.accountTotals()).toBeNull();
+    expect(store.offline()).toBe(false);
+    expect(store.reading()).toBe(false);
+  });
+
+  it('marks the page offline when the row read cannot reach the server', async () => {
+    const { store } = setup(async (path) => {
+      if (path.includes('/account-rows')) throw new TypeError('network');
+      return Response.json(accountDetail());
+    });
+    await store.init('UAC-002');
+    expect(store.offline()).toBe(true);
+    expect(store.operationsError()).toBe(
+      'Cannot reach Campus Commander. Result rows may be out of date.',
+    );
+  });
+
+  it('keeps the last rows and totals when a later read fails', async () => {
+    let fail = false;
+    const { store } = setup(async (path) => {
+      if (!path.includes('/account-rows'))
+        return Response.json(accountDetail());
+      return fail
+        ? new Response(null, { status: 503 })
+        : Response.json(accountPage());
+    });
+    await store.init('UAC-002');
+    fail = true;
+    await store.refresh();
+    expect(store.operationsError()).toBe('Result rows are unavailable.');
+    expect(store.accountRows()).toEqual([accountRow()]);
+    expect(store.accountTotals()).toEqual(accountTotals);
+  });
+
+  it('drops the held answer of the earlier view', async () => {
+    const { store, rows } = holdRows();
+    void store.init('UAC-002');
+    await vi.waitFor(() => expect(rows).toHaveLength(1));
+    store.setAttributeView('failed');
+    rows[0](Response.json(accountPage({ nextCursor: '10' })));
+    await vi.waitFor(() => expect(rows).toHaveLength(2));
+    expect(store.accountRows()).toEqual([]);
+    expect(store.accountTotals()).toBeNull();
+    expect(store.nextCursor()).toBeNull();
+
+    const failed = accountRow({ operation: 15, outcome: 'failed' });
+    rows[1](Response.json(accountPage({ rows: [failed] })));
+    await vi.waitFor(() => expect(store.accountRows()).toEqual([failed]));
+  });
+
+  it('drops a held second page after a view change', async () => {
+    const { store, rows } = holdRows();
+    void store.init('UAC-002');
+    await vi.waitFor(() => expect(rows).toHaveLength(1));
+    rows[0](Response.json(accountPage({ nextCursor: '10' })));
+    await vi.waitFor(() => expect(store.hasNext()).toBe(true));
+    await vi.waitFor(() => expect(store.reading()).toBe(false));
+
+    store.next();
+    await vi.waitFor(() => expect(rows).toHaveLength(2));
+    store.setAttributeView('failed');
+    rows[1](
+      Response.json(accountPage({ rows: [accountRow({ operation: 11 })] })),
+    );
+    await vi.waitFor(() => expect(rows).toHaveLength(3));
+    expect(store.accountRows()).toEqual([]);
+    expect(store.shownIndex()).toBe(0);
+  });
+
+  it('drops the held answer of another job', async () => {
+    const { store, rows } = holdRows();
+    void store.init('UAC-002');
+    await vi.waitFor(() => expect(rows).toHaveLength(1));
+    void store.init('UAC-003');
+    rows[0](Response.json(accountPage()));
+    await vi.waitFor(() => expect(rows).toHaveLength(2));
+    expect(store.job()?.displayId).toBe('UAC-003');
+    expect(store.accountRows()).toEqual([]);
+    expect(store.accountTotals()).toBeNull();
+  });
+
+  it('drops the held answer of the previous person', async () => {
+    const session = signal<ReturnType<typeof sessionFor> | null>(
+      sessionFor(person.id),
+    );
+    const { store, rows } = holdRows(session);
+    TestBed.tick();
+    void store.init('UAC-002');
+    await vi.waitFor(() => expect(rows).toHaveLength(1));
+    session.set(sessionFor('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'));
+    TestBed.tick();
+    rows[0](Response.json(accountPage()));
+    await vi.waitFor(() => expect(rows).toHaveLength(2));
+    expect(store.accountRows()).toEqual([]);
+    expect(store.accountTotals()).toBeNull();
+  });
+
+  it('clears the rows, the totals, and the view when another job opens', async () => {
+    const { store, rows } = holdRows();
+    void store.init('UAC-002');
+    await vi.waitFor(() => expect(rows).toHaveLength(1));
+    rows[0](Response.json(accountPage()));
+    await vi.waitFor(() => expect(store.accountRows()).toHaveLength(1));
+    store.setAttributeView('failed');
+    await vi.waitFor(() => expect(rows).toHaveLength(2));
+    rows[1](Response.json(accountPage()));
+    await vi.waitFor(() => expect(store.accountRows()).toHaveLength(1));
+
+    void store.init('UAC-003');
+    expect(store.accountRows()).toEqual([]);
+    expect(store.accountTotals()).toBeNull();
+    expect(store.attributeView()).toBe('all');
   });
 });
 

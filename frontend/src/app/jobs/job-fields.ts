@@ -71,11 +71,22 @@ export const JOB_STATUSES: readonly JobStatus[] = Object.keys(
   JOB_STATUS_LABELS,
 ) as JobStatus[];
 
+/** The six account actions, in the table order of S4 design section 1. */
+export const ACCOUNT_JOB_ACTIONS: readonly JobAction[] = [
+  'suspend-users',
+  'reactivate-users',
+  'move-users',
+  'sign-out-users',
+  'require-password-change',
+  'reset-password',
+];
+
 /**
  * The Actions filter lists every job action (record D1, D3).
  * Wipe user data and Powerwash follow Reboot. Deprovision follows Re-enable.
  * Import changes follows Validate device import (G13 A).
- * The three category actions follow the two user jobs, and Set attributes closes the list.
+ * The three category actions follow the two user jobs. Set attributes and the six account
+ * actions close the list.
  */
 export const JOB_ACTIONS: readonly JobAction[] = [
   'update-device-annotations',
@@ -93,6 +104,7 @@ export const JOB_ACTIONS: readonly JobAction[] = [
   'edit-category',
   'delete-category',
   'set-attributes',
+  ...ACCOUNT_JOB_ACTIONS,
 ];
 
 /** One tone per status for the chip dot and label (UI-04). */

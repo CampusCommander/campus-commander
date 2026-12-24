@@ -83,12 +83,13 @@ export async function expectSidewaysTable(
   name: string,
   last: Locator,
   shot: (step: string) => Promise<void>,
+  /** The tab stop before the region. The help control is the last stop of a list toolbar. */
+  before: Locator = page.getByRole('button', { name: / help$/ }),
 ) {
   await page.setViewportSize({ width: 320, height: 800 });
   await expect(last).not.toBeInViewport();
   await shot('start');
-  // The help control is the last stop of the toolbar, so the next stop is the region.
-  await page.getByRole('button', { name: / help$/ }).focus();
+  await before.focus();
   await page.keyboard.press('Tab');
   const region = page.getByRole('region', { name, exact: true });
   await expect(region).toBeFocused();
