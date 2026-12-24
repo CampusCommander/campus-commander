@@ -101,6 +101,7 @@ import {
   type FlowActionId,
   type FlowProblem,
   type FlowProblemKind,
+  type FlowRead,
 } from './device-update-flow';
 import { DeviceUpdateProblem } from './device-update-problem';
 import { DevicesStore } from './devices.store';
@@ -108,12 +109,10 @@ import { DEVICE_GRID_ID } from './device-descriptor';
 
 export type ActionSheetStep = 'choose' | 'review' | 'confirm' | 'done';
 
-/** One prepared preview, with the selection signature and the access that it was prepared from. */
+/** One prepared preview and the selection signature it was prepared from. */
 interface PreparedPreview {
   preview: DeviceActionPreview;
   selection: string | null;
-  /** The access left out some devices when the API counted this preview. */
-  scoped: boolean;
 }
 
 const STEP_LABELS: readonly { id: ActionSheetStep; label: string }[] = [
@@ -214,6 +213,8 @@ export class DeviceActionSheet {
   private readonly previews = signal<
     Partial<Record<DeviceAction, PreparedPreview>>
   >({});
+  /** The IDs of the previews whose counts can leave out devices outside the access. */
+  private readonly scopedPreviews = signal<ReadonlySet<string>>(new Set());
   protected readonly targets = signal<DeviceActionTarget[]>([]);
   protected readonly receipt = signal<DeviceActionJobReceipt | null>(null);
   protected readonly job = signal<JobDetail | null>(null);
@@ -297,7 +298,8 @@ export class DeviceActionSheet {
                 prepared.preview.eligible,
                 prepared.preview.selected,
                 // A later access change does not change the counts of the preview.
-                prepared.scoped || this.scoped(action),
+                this.scopedPreviews().has(prepared.preview.previewId) ||
+                  this.scoped(action),
               )
             : '',
         enabled,
@@ -764,7 +766,7 @@ export class DeviceActionSheet {
         .filter((action) => this.canAction(action))
         .map(async (action) => {
           const selection = this.selectionSignature();
-          const prepared = await this.flow.prepare(this.family(), action);
+          const prepared = await this.prepare(action);
           if (generation !== this.generation) return;
           if (prepared.ok) this.storePreview(prepared.value, selection);
         }),
@@ -778,14 +780,32 @@ export class DeviceActionSheet {
     const selection = this.selectionSignature();
     this.beginPreview();
     this.preparing.set(true);
-    const prepared = await this.flow.prepare(
-      this.family(),
-      'deprovision',
-      this.reason(),
-    );
+    const prepared = await this.prepare('deprovision');
     if (generation !== this.generation) return;
     this.preparing.set(false);
     if (prepared.ok) this.storePreview(prepared.value, selection);
+  }
+
+  /**
+   * Prepare one preview. The answer does not name the access that the API counted with. A status
+   * claim needs one whole-domain access from before the request to after the answer. AuthStore
+   * reads each access into a new coverage list, also when it repeats the request.
+   */
+  private async prepare(
+    action: DeviceAction,
+  ): Promise<FlowRead<DeviceActionPreview>> {
+    const coverage = this.auth.session()?.identity.assetCoverage;
+    const prepared = await this.flow.prepare(
+      this.family(),
+      action,
+      this.reason(),
+    );
+    const changed = coverage !== this.auth.session()?.identity.assetCoverage;
+    if (prepared.ok && (changed || this.scoped(action)))
+      this.scopedPreviews.update((ids) =>
+        new Set(ids).add(prepared.value.previewId),
+      );
+    return prepared;
   }
 
   protected select(action: DeviceAction): void {
@@ -917,11 +937,7 @@ export class DeviceActionSheet {
       return;
     }
     const selection = this.selectionSignature();
-    const prepared = await this.flow.prepare(
-      this.family(),
-      action,
-      this.reason(),
-    );
+    const prepared = await this.prepare(action);
     if (generation !== this.generation) return;
     this.preparing.set(false);
     if (!prepared.ok) {
@@ -1270,11 +1286,7 @@ export class DeviceActionSheet {
     const action = this.selected();
     if (!action) return;
     const selection = this.frozenSelection();
-    const prepared = await this.flow.prepare(
-      this.family(),
-      action,
-      this.reason(),
-    );
+    const prepared = await this.prepare(action);
     if (generation !== this.generation || !this.canReplace(shown)) return;
     if (!prepared.ok) return;
     const preview = prepared.value;
@@ -1332,12 +1344,7 @@ export class DeviceActionSheet {
   ): void {
     this.previews.update((current) => ({
       ...current,
-      [preview.action]: {
-        preview,
-        selection,
-        // A second read returns the same counts, so it keeps the access of the first one.
-        scoped: current[preview.action]?.scoped || this.scoped(preview.action),
-      },
+      [preview.action]: { preview, selection },
     }));
   }
 

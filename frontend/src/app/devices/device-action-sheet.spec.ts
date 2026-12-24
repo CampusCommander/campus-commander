@@ -597,6 +597,61 @@ it.each([
   },
 );
 
+const WHOLE_DOMAIN: readonly string[] = [];
+const LIMITED: readonly string[] = ['devices:read'];
+
+/** Hold each preparation answer. The API has counted already, so the answer keeps its counts. */
+function heldPreparations(answer: RequestHandler) {
+  let held: Promise<void> | undefined;
+  let release: () => void = () => undefined;
+  const request: RequestHandler = async (path, body) => {
+    const response = await answer(path, body);
+    if (path.endsWith('/previews')) await held;
+    return response;
+  };
+  const hold = () => {
+    held = new Promise((resolve) => (release = resolve));
+  };
+  return { request, hold, release: () => release() };
+}
+
+const preparationsOf = ({ request }: Awaited<ReturnType<typeof setup>>) =>
+  request.mock.calls.filter(([path]) => path.endsWith('/previews')).length;
+
+// The access can also change between a request and its answer. The answer does not name the access
+// of its counts. Each row lists the access of the request, then each access before the answer and
+// each access after it.
+describe.each([
+  ['command', [actionLine(6)]],
+  ['status', [actionLine(6), actionLine(1)]],
+] as const)('a held preview of the %s sheet', (family, lines) => {
+  it.each([
+    ['wider', LIMITED, [WHOLE_DOMAIN], []],
+    ['narrower and wider', WHOLE_DOMAIN, [LIMITED, WHOLE_DOMAIN], []],
+    ['wider after the answer', WHOLE_DOMAIN, [LIMITED], [WHOLE_DOMAIN]],
+  ])(
+    'claims no status when the access gets %s',
+    async (_change, first, beforeAnswer, afterAnswer) => {
+      const preparation = heldPreparations(
+        standardRequest(reenablePreview, reenableTargets),
+      );
+      preparation.hold();
+      const ui = await setup({
+        family,
+        scoped: first,
+        request: preparation.request,
+      });
+      expect(preparationsOf(ui)).toBe(lines.length);
+      for (const access of beforeAnswer) await ui.restoreAccess(access);
+      expect(countLines(ui.element)).toEqual([]);
+      preparation.release();
+      await ui.settle();
+      for (const access of afterAnswer) await ui.restoreAccess(access);
+      expect(countLines(ui.element)).toEqual(lines);
+    },
+  );
+});
+
 it('starts Change status with no option and the target summaries', async () => {
   const { element, button, choose } = await setup({ family: 'status' });
   expect(element.querySelector('h1')?.textContent?.trim()).toBe(
@@ -2285,6 +2340,100 @@ it('drops a held replacement action preview when the sheet is destroyed (ruling 
     await new Promise((resolve) => setTimeout(resolve));
   expect(component.preview()?.previewId).toBe(commandPreviewId);
   expect(freshTargetReads).toBe(0);
+});
+
+/**
+ * Send one preparation under a limited access, answer it under the whole domain, and read the
+ * count lines of the first step.
+ */
+async function linesAcrossAccessChange(
+  ui: Awaited<ReturnType<typeof setup>>,
+  preparation: ReturnType<typeof heldPreparations>,
+  send: () => unknown,
+): Promise<string[]> {
+  const sent = preparationsOf(ui);
+  await ui.restoreAccess(LIMITED);
+  preparation.hold();
+  await send();
+  await ui.settle();
+  expect(preparationsOf(ui)).toBe(sent + 1);
+  await ui.restoreAccess(WHOLE_DOMAIN);
+  preparation.release();
+  await ui.settle();
+  ui.button('Back to command')?.click();
+  await ui.settle();
+  return countLines(ui.element);
+}
+
+/** The answers of two Reboot previews, one after the other. */
+const twoCommandPreviews = (...previews: DeviceActionPreview[]) =>
+  heldPreparations(
+    actionRefreshAnswers({
+      previews,
+      bodies: [],
+      jobReads: [],
+      job: () => actionRefreshJob('completed'),
+    }),
+  );
+
+it('claims no status for a Deprovision reason when the access gets wider before the answer', async () => {
+  const preparation = heldPreparations(
+    standardRequest(reenablePreview, reenableTargets),
+  );
+  const ui = await setup({
+    family: 'status',
+    coverage: SIX_ACTION_COVERAGE,
+    request: preparation.request,
+  });
+  await ui.choose(2);
+  const [reason] = await openReasons(ui.element, ui.settle);
+  // The API counted the first two options with the whole domain, so they keep their status.
+  expect(
+    await linesAcrossAccessChange(ui, preparation, () => reason.click()),
+  ).toEqual([ACTIVE_LINE, DISABLED_LINE, actionLine(5)]);
+});
+
+it('claims no status for a changed selection when the access gets wider before the answer', async () => {
+  const preparation = twoCommandPreviews(commandPreview, replacementPreview);
+  const ui = await setup({ request: preparation.request });
+  ui.spec.set({ ...selection(8), added: 7, excluded: 1 });
+  expect(
+    await linesAcrossAccessChange(ui, preparation, () =>
+      ui.button('Review Reboot')?.click(),
+    ),
+  ).toEqual([actionLine(4)]);
+});
+
+it('claims no status for a refreshed preview when the access gets wider before the answer', async () => {
+  const preparation = twoCommandPreviews(
+    staleCommandPreview,
+    freshCommandPreview,
+  );
+  const ui = await setup({ request: preparation.request });
+  ui.button('Review Reboot')?.click();
+  await ui.settle();
+  expect(
+    await linesAcrossAccessChange(ui, preparation, () =>
+      ui.emitRefreshJob(actionRefreshJobId, actionRefreshDisplayId),
+    ),
+  ).toEqual([actionLine(5)]);
+});
+
+it('names the status of a refreshed preview that the API counted with the whole domain', async () => {
+  const { request } = twoCommandPreviews(
+    staleCommandPreview,
+    freshCommandPreview,
+  );
+  const ui = await setup({ scoped: LIMITED, request });
+  ui.button('Review Reboot')?.click();
+  await ui.settle();
+  await ui.restoreAccess(WHOLE_DOMAIN);
+  await ui.emitRefreshJob(actionRefreshJobId, actionRefreshDisplayId);
+  ui.button('Back to command')?.click();
+  await ui.settle();
+  expect(countLines(ui.element)).toEqual([
+    '5 of 8 selected devices are active.',
+  ]);
 });
 
 /** The built-in default time zone answer of GET api/customer/time-zone. */
