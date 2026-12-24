@@ -202,7 +202,7 @@ Card S5-B1 measured this case with the same program versions and the same region
 
 - No character started a new row in a cell with one line. An `.xlsx` file on the way dropped none of the 103 characters after U+0000.
 - **What stays can have another meaning.** `I`, a NUL, and `D-9` became `ID-9`. Excel ran `=CHAR(CODE("I"))` behind a NUL. `[clear]` behind a NUL became the clear token, and behind U+0001 it did so after an `.ods` file.
-- **One rule covers each dropped character.** A text with a control character leaves as `[read only]`. A tab and a line end do not count. With this rule, an unedited export of 3,000 rows changed nothing in Excel, in LibreOffice, and with an `.ods` file on the way.
+- **One rule covers each dropped character.** A text with a control character, U+FFFE, or U+FFFF leaves as `[read only]`. A tab and a line end do not count. The rule also covers U+007F to U+009F, which stayed. With this rule, an unedited export of 3,000 rows asked for no change after a save in Excel, after a save in LibreOffice, and with an `.ods` file on the way.
 
 ## A sign in every line
 
