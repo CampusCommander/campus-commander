@@ -415,7 +415,8 @@ test('application routes require Phase 3 and exact methods and paths', async () 
       ['GET', `/api/users/attribute-previews/${id}/targets/extra`, 404],
       ['POST', '/api/users/attribute-previews/not-a-uuid/confirm', 404],
       ['POST', `/api/users/attribute-previews/${id}/confirm/extra`, 404],
-      // The account paths of S4-B3 follow the same rules, and no preview word is a user ID.
+      // The account paths of S4-B3 follow the same rules. The preview words and the picker word
+      // are never a user ID.
       ['GET', '/api/users/account-previews', 405],
       ['GET', `/api/users/account-previews/${id}/confirm`, 405],
       ['POST', `/api/users/account-previews/${id}`, 405],
@@ -434,6 +435,7 @@ test('application routes require Phase 3 and exact methods and paths', async () 
       ['GET', `/api/users/${'x'.repeat(129)}/account-actions`, 404],
       ['GET', '/api/users/account-previews/account-actions', 404],
       ['GET', '/api/users/attribute-previews/account-actions', 404],
+      ['GET', '/api/users/account-org-units/account-actions', 404],
       ['POST', '/api/devices/selection/other', 404],
       ['POST', '/api/devices/by-ids/extra', 404],
       ['GET', '/api/devices/selection/ops', 405],
