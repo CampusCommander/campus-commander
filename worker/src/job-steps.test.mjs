@@ -10809,13 +10809,13 @@ const stoppedOutcomes = {
 };
 
 /** Start one user write job. Google stores the change of `lost`, and its answer never arrives. */
-async function userWrite(family, userIds, options) {
+async function userWrite(family, userIds, options, start = {}) {
   const directory = accountDirectory({ fakeGoogle, testClock }, userIds, {
     answer: (part, serve) => {
       if (['refused', 'denied'].includes(part.key))
         return googleError(403, 'forbidden');
       const reply = serve();
-      return part.key === 'lost' ? null : reply;
+      return part.key === 'lost' && part.method === 'PATCH' ? null : reply;
     },
   });
   const run = await startAccountRun(location, {
@@ -10824,6 +10824,7 @@ async function userWrite(family, userIds, options) {
     userIds,
     directory,
     options,
+    ...start,
   });
   run.state.outside.add('outside');
   return run;
@@ -11068,6 +11069,37 @@ for (const family of ['account', 'value']) {
     assert.deepEqual(await mergedOf(run), entries);
   });
 
+  test(`S4-W3 ${family}: each batch takes its own records`, async () => {
+    // Batch 0 has its read-back file, batch 1 stops in its second round, and batch 2 never starts.
+    const run = await userWrite(
+      family,
+      ['done', 'lost', 'answered', 'silent', 'waiting'],
+      { roundSize: 1 },
+      { job: { jobId: randomUUID(), customerId: 'C0123456', batchSize: 2 } },
+    );
+    await run.step('updateApiData');
+    await run.step('verifyApiData');
+    run.refuseWrites(
+      (path, value) =>
+        path.endsWith('/batchResults1.round2.json') ||
+        value.answer?.deviceId === 'silent',
+    );
+    await assert.rejects(run.step('updateApiData', { batch: 1 }));
+    assert.deepEqual(await run.finalize({ failed: true }), {
+      status: 'needs-review',
+      successCount: 3,
+      failureCount: 2,
+    });
+    assert.deepEqual(await outcomesOf(run), {
+      done: 'succeeded',
+      lost: 'succeeded',
+      answered: 'succeeded',
+      silent: 'unknown',
+      waiting: 'interrupted',
+    });
+    assert.equal((await mergedOf(run)).lost.verifiedBy, 'read-back');
+  });
+
   test(`S4-W3 ${family}: a repeated finalize gives the same file and reaches neither Google nor the cache`, async () => {
     const run = await stoppedWrite(family);
     const requests = () => [
@@ -11076,15 +11108,30 @@ for (const family of ['account', 'value']) {
       run.directory.reads().length,
     ];
     const before = requests();
-    const first = await run.finalize({ failed: true });
     const path = join(
       location,
       'jobs',
       resultsPath(run.jobId, run.executionId),
     );
+    // The first call writes the file, and the database refuses its summary.
+    const { query } = run.database;
+    run.database.query = async (text, values) => {
+      if (!text.includes('cc.finalize_job_execution'))
+        return await query(text, values);
+      run.database.query = query;
+      throw new Error('the database is not available');
+    };
+    await assert.rejects(run.finalize({ failed: true }));
     const bytes = await readFile(path, 'utf8');
-    assert.deepEqual(await run.finalize({ failed: true }), first);
-    assert.equal(await readFile(path, 'utf8'), bytes);
+    for (let repeat = 0; repeat < 2; repeat += 1) {
+      assert.deepEqual(await run.finalize({ failed: true }), {
+        status: 'needs-review',
+        successCount: 3,
+        failureCount: 6,
+      });
+      assert.equal(await readFile(path, 'utf8'), bytes);
+    }
+    assert.equal(run.database.execution.status, 'needs-review');
     assert.deepEqual(requests(), before);
     assert.deepEqual(run.events, []);
     assert.equal(
@@ -11104,19 +11151,31 @@ for (const family of ['account', 'value']) {
       arrays[kind].push({ outside: entry });
       await replaceFile(slotPath(run, 1), arrays);
     };
-    /** Replace the journal record of `answered`. */
-    const answerRecord = (change) => async (run) => {
-      const slot = await answerSlot(run, 'answered');
-      await replaceFile(
-        slotPath(run, slot),
-        typeof change === 'function' ? change(await slotOf(run, slot)) : change,
-      );
-    };
+    /** Replace the journal record that holds the answer of one user. */
+    const answerRecord =
+      (change, userId = 'answered') =>
+      async (run) => {
+        const slot = await answerSlot(run, userId);
+        await replaceFile(
+          slotPath(run, slot),
+          typeof change === 'function'
+            ? change(await slotOf(run, slot))
+            : change,
+        );
+      };
     const answerValue = (value) =>
       answerRecord(({ round, answer }) => ({
         round,
         answer: { ...answer, value },
       }));
+    /** Write more records behind the last one of the journal. */
+    const append = async (run, ...records) => {
+      let slot = 4;
+      while (await run.store.exists(slotPath(run, slot))) slot += 1;
+      for (const [index, record] of records.entries())
+        await replaceFile(slotPath(run, slot + index), record);
+    };
+    const resend = { round: 1, attempt: 2, sent: ['answered'] };
     const cases = [
       [
         'a round file that is no JSON',
@@ -11134,21 +11193,23 @@ for (const family of ['account', 'value']) {
         },
         ['outside'],
       ],
-      [
-        'a round success without a proof',
-        roundEntry('success', { outcome: 'succeeded' }),
+      ...[
+        ['success', { outcome: 'succeeded' }],
+        ['success', { observed: {} }],
+        ['success', { outcome: 'succeeded', observed: {}, error: 'unknown' }],
+        ['failure', { outcome: 'failed', error: 'no-such-code' }],
+        ['failure', { outcome: 'unknown', error: 'request-failed' }],
+      ].map(([kind, entry]) => [
+        `a round ${kind} without a proof: ${JSON.stringify(entry)}`,
+        roundEntry(kind, entry),
         ['outside'],
-      ],
-      [
-        'a round failure with a foreign code',
-        roundEntry('failure', { outcome: 'failed', error: 'no-such-code' }),
-        ['outside'],
-      ],
-      // A record without a readable name can name each user of the batch.
+      ]),
+      // A record without a readable name can name each user of the batch. The records behind it
+      // still count.
       [
         'a journal record that is no JSON',
-        answerRecord('{'),
-        ['answered', 'waiting'],
+        answerRecord('{', 'bare'),
+        ['bare', 'waiting'],
       ],
       [
         'a journal record of another shape',
@@ -11175,15 +11236,17 @@ for (const family of ['account', 'value']) {
       ],
       [
         'an answer that is older than the last send',
-        async (run) => {
-          let slot = 4;
-          while (await run.store.exists(slotPath(run, slot))) slot += 1;
-          await replaceFile(slotPath(run, slot), {
-            round: 1,
-            attempt: 1,
-            sent: ['answered'],
-          });
-        },
+        (run) => append(run, resend),
+        ['answered'],
+      ],
+      [
+        'a late answer of an older attempt than the last send',
+        async (run) =>
+          append(
+            run,
+            resend,
+            await slotOf(run, await answerSlot(run, 'answered')),
+          ),
         ['answered'],
       ],
       [
@@ -11198,6 +11261,20 @@ for (const family of ['account', 'value']) {
           await mkdir(path);
         },
         ['answered', 'waiting'],
+      ],
+      [
+        'round and journal records that nobody can open',
+        (run) => {
+          for (const name of ['readJson', 'exists']) {
+            const call = run.store[name];
+            run.store[name] = async (path, ...rest) => {
+              if (!path.includes('/updateApiData/batchResults0.round'))
+                return await call(path, ...rest);
+              throw Object.assign(new Error('refused'), { code: 'EACCES' });
+            };
+          }
+        },
+        stoppedUsers,
       ],
       [
         'a final file that is no JSON',
@@ -11280,11 +11357,15 @@ for (const family of ['account', 'value']) {
     assert.equal(await call, 'step-busy');
   });
 
-  test(`S4-W3 ${family}: a job whose options its type refuses still ends`, async () => {
-    const run = await userWrite(family, ['done'], { roundSize: 0 });
-    await assert.rejects(run.step('updateApiData'));
-    assert.equal((await run.finalize({ failed: true })).status, 'failed');
-    assert.deepEqual(await outcomesOf(run), { done: 'interrupted' });
+  test(`S4-W3 ${family}: a job that stops before its first request still ends`, async () => {
+    const options = await userWrite(family, ['done'], { roundSize: 0 });
+    await assert.rejects(options.step('updateApiData'));
+    // The step of this job never runs, so the database refuses each claim.
+    const split = await userWrite(family, ['done'], {}, { split: false });
+    for (const run of [options, split]) {
+      assert.equal((await run.finalize({ failed: true })).status, 'failed');
+      assert.deepEqual(await outcomesOf(run), { done: 'interrupted' });
+    }
   });
 }
 

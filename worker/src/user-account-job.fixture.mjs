@@ -336,7 +336,8 @@ export const protectionRow = (userId, connectionAccount = false) => ({
  * Start one job of `family` on `directory` in the folder `location` and split it. `state` holds the
  * answers that a test changes during the run: the users outside the scope, the protection rows, the
  * connection, and the cache call. `recorded` names the recorded OU of a user. A run against
- * PostgreSQL passes its `job` of `cc.create_job` and its `database`.
+ * PostgreSQL passes its `job` of `cc.create_job` and its `database`. `split: false` leaves the job
+ * as a failed `split` does.
  */
 export async function startAccountRun(
   location,
@@ -355,6 +356,7 @@ export async function startAccountRun(
       batchSize: 500,
     },
     database,
+    split = true,
   },
 ) {
   const correlationId = randomUUID();
@@ -440,7 +442,7 @@ export async function startAccountRun(
   const { executionId } = await call('begin', {
     kestraExecutionId: `kestra-${randomUUID()}`,
   });
-  await call('split', { executionId });
+  if (split) await call('split', { executionId });
   const read = (path) => store.readJson(path, maximumBytes);
   const run = {
     jobId,

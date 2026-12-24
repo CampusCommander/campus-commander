@@ -343,6 +343,7 @@ test('a connection that changes before the read-back leaves a sent user Unknown'
     await run.step('verifyApiData');
     assert.deepEqual(await run.entries(), sent, 'the recorded entries stay');
     assert.deepEqual(directory.reads(), [], outcome);
+    assert.deepEqual(run.sleeps, [30_000], 'no later pass waits');
     assert.equal(directory.tokens(), tokens, 'no token of the new connection');
     await run.step('updateEntityCache');
     assert.deepEqual(await run.finalize(), {
