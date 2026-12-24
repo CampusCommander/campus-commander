@@ -306,8 +306,7 @@ test('a user that no read-back proves stays Unknown after three passes', async (
 });
 
 test('a repeated step never sends a request again that left without an answer', async () => {
-  // The worker loses the answer after the request left, and Kestra repeats the same attempt.
-  const userIds = ['u1', 'owner'];
+  const userIds = ['u1', 'u2', 'owner'];
   const directory = directoryFor('suspend', userIds);
   const run = await start({ userIds, directory });
   const protect = (protectedIds) => {
@@ -315,29 +314,38 @@ test('a repeated step never sends a request again that left without an answer', 
       ids.map((userId) => protectionRow(userId, protectedIds.includes(userId)));
   };
   protect(['owner']);
+  // The journal takes the answer of `u2`. The worker loses the answer of `u1` after its request
+  // left, and Kestra repeats the same attempt.
   const writeJson = run.store.writeJson.bind(run.store);
   run.store.writeJson = async (path, value, maximum) => {
-    if (value.answer !== undefined) {
+    if (value.answer?.deviceId === 'u1') {
       run.store.writeJson = writeJson;
       throw new Error('the job volume is not available');
     }
     return await writeJson(path, value, maximum);
   };
   await assert.rejects(run.step('updateApiData'), unavailable);
-  assert.deepEqual(keysOf(directory.patches()), ['u1']);
-  // The repeat reads the protection of the user who never left, and it keeps the outcome of the
+  assert.deepEqual(keysOf(directory.patches()), ['u1', 'u2']);
+  // The repeat reads the protection of the user who never left, and it keeps the outcome of each
   // user who left.
   protect(userIds);
   await run.step('updateApiData');
   assert.deepEqual(protectionReads(run), [userIds, ['owner']]);
-  assert.deepEqual(keysOf(directory.patches()), ['u1'], 'no second request');
-  const { u1, owner } = await run.entries('updateApiData');
+  assert.equal(directory.patches().length, 2, 'no second request');
+  const { u1, u2, owner } = await run.entries('updateApiData');
   assert.deepEqual([u1.error, u1.fallback], ['unknown', 'network-failure']);
+  assert.deepEqual(
+    [u2.outcome, u2.verifiedBy],
+    ['succeeded', 'write-response'],
+  );
   assert.equal(owner.error, 'account-protected');
   await run.step('verifyApiData');
-  assert.equal((await run.entries()).u1.outcome, 'succeeded');
-  assert.equal((await run.entries()).u1.verifiedBy, 'read-back');
-  assert.deepEqual(keysOf(directory.patches()), ['u1']);
+  const verified = (await run.entries()).u1;
+  assert.deepEqual(
+    [verified.outcome, verified.verifiedBy],
+    ['succeeded', 'read-back'],
+  );
+  assert.equal(directory.patches().length, 2);
   assert.deepEqual(keysOf(directory.reads()), ['u1']);
 });
 
