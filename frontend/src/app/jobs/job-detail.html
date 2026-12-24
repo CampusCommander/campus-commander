@@ -382,7 +382,10 @@
           aria-label="Account results table"
           [attr.aria-busy]="store.reading()"
         >
-          <table class="operations-table result-table value-table">
+          <table
+            class="operations-table result-table value-table"
+            [class.no-values]="!accountColumns()"
+          >
             <caption class="visually-hidden">
               {{ actionLabel(job.action) }} results for job {{ job.displayId }}
             </caption>
@@ -419,9 +422,8 @@
                 <td class="wrap-value">{{ row.row.primaryEmail }}</td>
                 @if (accountColumns()) {
                 <td class="wrap-value val-current">
-                  @for (part of row.current; track $index) {<span
-                    >{{ part }}</span
-                  >@if (!$last) {<wbr />}}
+                  @for (part of row.current; track $index) {{{ part }}@if
+                  (!$last) {<wbr />}}
                 </td>
                 <td class="wrap-value">
                   <span class="val-new">
@@ -429,9 +431,8 @@
                       >arrow_forward</span
                     >
                     <span
-                      >@for (part of row.next; track $index) {<span
-                        >{{ part }}</span
-                      >@if (!$last) {<wbr />}}</span
+                      >@for (part of row.next; track $index) {{{ part }}@if
+                      (!$last) {<wbr />}}</span
                     >
                   </span>
                 </td>

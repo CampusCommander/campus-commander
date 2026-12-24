@@ -28,6 +28,10 @@
 .result-table.value-table th:nth-child(6) {
   width: 8%;
 }
+/* Three columns without values. The Outcome column fits a 320 px window. */
+.value-table.no-values {
+  min-width: 640px;
+}
 
 /* One change chip of CA state 07. The tone colors come from the shared dot rules. */
 .change-chip {
