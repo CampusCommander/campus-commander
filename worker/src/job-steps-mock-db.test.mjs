@@ -1274,6 +1274,38 @@ test(
 );
 
 test(
+  'a cancel before the first batch counts every item as cancelled and none as failed',
+  { timeout: 120_000 },
+  async () => {
+    const job = await createJob({
+      items: [echoItem(1), echoItem(2), echoItem(3)],
+    });
+    const { executionId } = await beginJob(job);
+    await migrator.query(
+      `UPDATE cc.job_executions SET cancel_requested_at=clock_timestamp(),
+        cancel_requested_by=$2 WHERE execution_id=$1`,
+      [executionId, principal],
+    );
+    const split = await splitJob(job, executionId);
+    await runBatches(job, executionId, split.body.batches);
+    assert.deepEqual(job.spy.sent, []);
+    assert.deepEqual((await finalizeJob(job, executionId)).body, {
+      status: 'cancelled',
+      successCount: 0,
+      failureCount: 3,
+    });
+    assert.deepEqual(resultCounts(await executionRow(executionId)), {
+      success: 0,
+      failure: 3,
+      skipped: 0,
+      cancelled: 3,
+      unknown: 0,
+      expired: 0,
+    });
+  },
+);
+
+test(
   'a skipped, an unknown, and an expired item keep their outcome in the counts and the index',
   { timeout: 120_000 },
   async () => {
