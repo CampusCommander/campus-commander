@@ -5,6 +5,7 @@ import { registerHooks } from 'node:module';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import esbuild from 'esbuild';
+import { USER_ACCOUNT_PREVIEW_ACTIONS } from '@campus/application-contracts';
 import { JobFileExistsError } from '@campus/job-files';
 
 registerHooks({
@@ -38,6 +39,7 @@ const { DevicePreviewFiles, devicePreviewJobId } = await import(
 const { previewFreezeSummary } = await import('../devices/device-updates.ts');
 const { JobStart } = await import('./job-start.ts');
 const { JobSchedulesService } = await import('./job-schedules.ts');
+const { JOB_WORKFLOWS } = await import('./job-workflows.ts');
 const {
   assertScheduleAdmitted,
   confirmationAttemptJobId,
@@ -448,6 +450,8 @@ test('resolveConfirmSchedule takes the effective customer zone and refuses an in
 });
 
 test('assertScheduleAdmitted admits update, reboot, and export and refuses status and other commands', () => {
+  // The registry holds the account type (S4-B4), and a schedule of it stays refused.
+  assert.equal(JOB_WORKFLOWS.get('userAccountAction'), 'job_execution');
   for (const [type, action] of [
     ['deviceUpdate', 'annotated-location'],
     ['deviceCommand', 'reboot'],
@@ -460,8 +464,11 @@ test('assertScheduleAdmitted admits update, reboot, and export and refuses statu
     ['deviceStatus', 'deprovision', 'deprovision'],
     ['deviceCommand', 'wipe-users', 'wipe-users'],
     ['deviceCommand', 'powerwash', 'powerwash'],
-    ['userAccountAction', 'suspend', 'suspend'],
-    ['userAccountAction', 'move-org-unit', 'move-org-unit'],
+    ...USER_ACCOUNT_PREVIEW_ACTIONS.map((action) => [
+      'userAccountAction',
+      action,
+      action,
+    ]),
     ['userPasswordReset', 'reset-password', 'reset-password'],
   ]) {
     assert.throws(
