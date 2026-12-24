@@ -102,7 +102,7 @@ The setup list `GOOGLE_SETUP_SCOPES` comes from eleven capability IDs (`libs/app
 They cover customer, domain, OrgUnit, ChromeOS device read and write, and telemetry.
 They also cover `drive.file`, user read and write, and user schema read and write.
 The credential record lists the read capabilities (`docs/portfolio/phase-3-google-credentials.md:63-67`).
-The user record records the user scopes (`docs/workflows/user-management.md:212-213`).
+The user record records the user scopes (`docs/workflows/user-management.md:312-313`).
 No group scope, no `chrome.management.reports.readonly`, and no `admin.reports.audit.readonly` is configured.
 
 ### 4.2 Admin SDK mock
