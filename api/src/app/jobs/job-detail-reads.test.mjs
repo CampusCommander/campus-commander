@@ -807,9 +807,10 @@ test('the activity panel applies the scheduled-without-execution rule to every q
     );
     assert.ok(text.includes('CROSS JOIN job_viewer'), text);
     assert.ok(!text.includes('cc.job_visible('), text);
+    // The panel tests every schedule, also a deleted one. The list tests the live schedule alone.
     assert.ok(
       text.includes(
-        'NOT EXISTS(SELECT 1 FROM cc.job_schedules s0 WHERE s0.job_id=j.job_id AND s0.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM cc.job_executions e0 WHERE e0.job_id=j.job_id))',
+        'NOT EXISTS(SELECT 1 FROM cc.job_schedules s0 WHERE s0.job_id=j.job_id AND NOT EXISTS(SELECT 1 FROM cc.job_executions e0 WHERE e0.job_id=j.job_id))',
       ),
       text,
     );

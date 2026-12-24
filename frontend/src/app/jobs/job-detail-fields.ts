@@ -17,6 +17,7 @@ import { countLabel } from '../count-label';
 import { statusText } from '../devices/device-fields';
 import {
   cancelledRefreshAll,
+  capitalized,
   entityCountText,
   entityNoun,
   entityNouns,
@@ -24,6 +25,9 @@ import {
   exportRows,
   formatDuration,
   formatTimestamp,
+  jobNouns,
+  refreshReadText,
+  scopeLabel,
 } from './job-fields';
 
 /** The outcome tones of the shared status chip (UI-04). */
@@ -123,13 +127,19 @@ export interface JobCounter {
  * Cancelled reads the stored count (design section 6, choice 13).
  */
 export function jobCounters(
-  job: Pick<JobDetail, 'progress' | 'action' | 'status' | 'scope'>,
+  job: Pick<
+    JobDetail,
+    'progress' | 'action' | 'status' | 'scope' | 'refreshOf'
+  >,
 ): readonly JobCounter[] {
   const { progress } = job;
   return [
     {
       key: 'succeeded',
-      label: cancelledRefreshAll(job) ? 'Read · none saved' : 'Succeeded',
+      label:
+        cancelledRefreshAll(job) && !job.refreshOf
+          ? 'Read · none saved'
+          : 'Succeeded',
       value: progress.succeeded,
       tone: 'success',
     },
@@ -192,6 +202,7 @@ export function identityLine(job: JobDetail, now = new Date()): string {
 export function scopeHeading(job: JobDetail): string {
   const scopeName = job.category?.scopeName;
   if (scopeName) return `${job.displayId} · ${scopeName}`;
+  if (job.refreshOf) return `${job.displayId} · ${scopeLabel(job)}`;
   const count = job.scope.deviceCount;
   return count === null
     ? job.displayId
@@ -495,11 +506,6 @@ export interface CancelQuestion {
 
 const countText = (value: number) => value.toLocaleString('en-US');
 
-/** The first letter in upper case. A sentence of the copy starts with the entity noun. */
-function capitalized(value: string): string {
-  return value.charAt(0).toUpperCase() + value.slice(1);
-}
-
 /** The confirmed noun of the running question (choice 5, G12 A). */
 function confirmedNoun(job: JobDetail): { one: string; many: string } {
   if (
@@ -574,7 +580,7 @@ export function cancelQuestion(job: JobDetail): CancelQuestion {
   }
   if (job.action === 'refresh-inventory') {
     const read = countText(job.progress.succeeded);
-    const nouns = entityNouns(job.entityType);
+    const nouns = jobNouns(job);
     if (job.scope.kind === 'devices') {
       const total = job.scope.deviceCount ?? job.progress.total ?? 0;
       return {
@@ -592,7 +598,9 @@ export function cancelQuestion(job: JobDetail): CancelQuestion {
     return {
       title,
       paragraphs: [
-        `The refresh has read ${read} ${entityNoun(job.entityType, succeeded)}. It stops at its next page.`,
+        job.refreshOf
+          ? `The refresh reads all ${nouns.many}. It stops at its next step.`
+          : `The refresh has read ${read} ${entityNoun(job.entityType, succeeded)}. It stops at its next page.`,
         `It saves none of this refresh and marks no ${nouns.one} removed. The inventory keeps its earlier data.`,
       ],
       dismissLabel: 'Keep job running',
@@ -649,7 +657,7 @@ export function cancelQuestion(job: JobDetail): CancelQuestion {
  */
 export function cancelActivitySentence(job: JobDetail): string {
   if (job.action === 'refresh-inventory') {
-    const nouns = entityNouns(job.entityType);
+    const nouns = jobNouns(job);
     return job.scope.kind === 'all-devices'
       ? `Cancellation ended the refresh. It saved none of the ${nouns.many} that it read, and it marked no ${nouns.one} removed.`
       : `Cancellation ended the refresh. ${capitalized(nouns.many)} already read keep their data.`;
@@ -974,6 +982,9 @@ function commandCounterLine(job: JobDetail): string {
 
 /** The read counts of a refresh job. Its latest activity has no samples. */
 function refreshParts(job: JobDetail): string[] {
+  // A job with `refreshOf` counts no read item, so only its completed read has a sentence.
+  if (job.refreshOf)
+    return job.status === 'completed' ? [`${refreshReadText(job)}.`] : [];
   const { succeeded, failed } = job.progress;
   const parts = [
     `${succeeded.toLocaleString('en-US')} ${entityNoun(job.entityType, succeeded)} read.`,
