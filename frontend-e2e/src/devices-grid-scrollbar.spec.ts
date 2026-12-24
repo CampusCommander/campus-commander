@@ -391,8 +391,10 @@ test.use({
  * The status bar and row geometry at 165e9aba in this world. The layout token
  * `--cc-row-height-grid` is 32 px, but no bridge maps it to the AG Grid row height at that
  * commit, so the rendered row keeps the grid theme's 42 px. The fix must not move either.
+ * The status bar sits 10 px higher than at 165e9aba, because the access caption above the
+ * grid later moved up by 10 px (S2-V1 F1).
  */
-const BASE_STATUS_TOP = 738.08;
+const BASE_STATUS_TOP = 728.08;
 const BASE_STATUS_HEIGHT = 108;
 const BASE_ROW_HEIGHT = 42;
 
