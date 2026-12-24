@@ -426,6 +426,86 @@ it('labels the scope of a user job with users', () => {
   );
 });
 
+describe.each([
+  {
+    refreshOf: 'organization-units',
+    entityType: 'device',
+    noun: 'Organization units',
+    scope: 'All organization units',
+  },
+  {
+    refreshOf: 'custom-attribute-categories',
+    entityType: 'user',
+    noun: 'Custom attribute categories',
+    scope: 'All custom attribute categories',
+  },
+] as const)('a refresh of $refreshOf', (kind) => {
+  const refresh = (
+    status: JobSummary['status'],
+    counts: Partial<JobSummary['progress']> = {},
+  ): JobSummary =>
+    summary({
+      displayId: 'REF-005',
+      action: 'refresh-inventory',
+      status,
+      entityType: kind.entityType,
+      refreshOf: kind.refreshOf,
+      scope: { kind: 'all-devices', deviceCount: null },
+      progress: {
+        total: null,
+        succeeded: 0,
+        failed: 0,
+        unknown: 0,
+        skipped: 0,
+        expired: 0,
+        cancelled: 0,
+        pending: null,
+        ...counts,
+      },
+    });
+
+  // The stored count is the count of the changed items, so no surface shows it as a read count.
+  it.each([0, 1, 8])(
+    'names what it read without a count for %i changed items',
+    (succeeded) => {
+      const done = refresh('completed', { succeeded });
+      expect(progressLines(done)).toEqual([
+        `${kind.noun} read`,
+        'Refresh complete',
+      ]);
+      expect(scopeLabel(done)).toBe(kind.scope);
+      expect(recentLine(done)).toBe(`Completed · ${kind.noun} read`);
+      expect(runningLine(refresh('running', { succeeded }))).toBe(
+        `${kind.noun} · Maya Chen`,
+      );
+    },
+  );
+
+  // A run that did not complete stores one entry for the whole read, not one for each item.
+  it('claims no read and no failed item before the refresh completes', () => {
+    const one = { failed: 1 };
+    expect(progressLines(refresh('running'))).toEqual([
+      kind.noun,
+      'Refresh in progress',
+    ]);
+    expect(progressLines(refresh('failed', one))).toEqual([
+      kind.noun,
+      'Refresh failed',
+    ]);
+    expect(progressLines(refresh('needs-review', one))).toEqual([
+      kind.noun,
+      'Refresh needs review',
+    ]);
+    expect(progressLines(refresh('cancelled', one))).toEqual([
+      `${kind.noun} · none saved`,
+      'Refresh cancelled',
+    ]);
+    expect(recentLine(refresh('failed', one))).toBe(
+      `Failed · ${kind.noun} · Refresh failed`,
+    );
+  });
+});
+
 describe('a user refresh job', () => {
   const userJob = (overrides: Partial<JobSummary> = {}): JobSummary =>
     summary({

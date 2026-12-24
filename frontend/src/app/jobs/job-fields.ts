@@ -8,6 +8,7 @@ import {
   type JobPerson,
   type JobPhase,
   type JobProgress,
+  type JobRefreshOf,
   type JobStatus,
   type JobSummary,
 } from '@campus/application-contracts';
@@ -130,7 +131,7 @@ export function actionLabel(action: JobAction): string {
  * category, and the owner names the user count of a value job (UM state 10).
  */
 export function scopeLabel(
-  job: Pick<JobSummary, 'scope' | 'entityType' | 'category'>,
+  job: Pick<JobSummary, 'scope' | 'entityType' | 'category' | 'refreshOf'>,
 ): string {
   const { scope, entityType } = job;
   // A category job covers every user, and its scope line names the category.
@@ -142,11 +143,16 @@ export function scopeLabel(
           scope.deviceCount === 1 ? 'row' : 'rows'
         }`;
   if (scope.kind === 'all-devices' || scope.deviceCount === null)
-    return `All ${entityNouns(entityType).many}`;
+    return `All ${jobNouns(job).many}`;
   return entityCountText(entityType, scope.deviceCount);
 }
 
 const count = (value: number) => value.toLocaleString('en-US');
+
+/** The first letter in upper case. A sentence of the copy starts with the entity noun. */
+export function capitalized(value: string): string {
+  return value.charAt(0).toUpperCase() + value.slice(1);
+}
 
 /** The two entity types of the Entity type filter (document A section 5). */
 export const JOB_ENTITY_TYPES: readonly EntityType[] = ['device', 'user'];
@@ -168,6 +174,30 @@ export function entityNouns(entityType: EntityType): {
   return entityType === 'user'
     ? { one: 'user', many: 'users' }
     : { one: 'device', many: 'devices' };
+}
+
+/** The nouns of a refresh that reads neither devices nor users. */
+const REFRESH_NOUNS: Readonly<
+  Record<JobRefreshOf, { one: string; many: string }>
+> = {
+  'organization-units': {
+    one: 'organization unit',
+    many: 'organization units',
+  },
+  'custom-attribute-categories': {
+    one: 'custom attribute category',
+    many: 'custom attribute categories',
+  },
+};
+
+/** The nouns of what one job covers: the items that `refreshOf` names, else its entities. */
+export function jobNouns(job: Pick<JobSummary, 'entityType' | 'refreshOf'>): {
+  one: string;
+  many: string;
+} {
+  return job.refreshOf
+    ? REFRESH_NOUNS[job.refreshOf]
+    : entityNouns(job.entityType);
 }
 
 /** The noun that a count selects. */
@@ -260,10 +290,25 @@ function updateProgress(job: JobSummary): [string, string] {
   }
 }
 
+/**
+ * What a refresh read. A job with `refreshOf` counts its changed items, and a run that did not
+ * complete stores one entry for the whole read. Its line holds no count, and only a completed
+ * refresh says "read".
+ */
+export function refreshReadText(
+  job: Pick<JobSummary, 'entityType' | 'refreshOf' | 'progress' | 'status'>,
+): string {
+  if (!job.refreshOf)
+    return `${entityCountText(job.entityType, job.progress.succeeded)} read`;
+  const many = capitalized(jobNouns(job).many);
+  return job.status === 'completed' ? `${many} read` : many;
+}
+
 /** Refresh jobs hold no operations. Their progress lines follow the frame style. */
 function refreshProgress(job: JobSummary): [string, string] {
   const { status, progress } = job;
-  const read = `${entityCountText(job.entityType, progress.succeeded)} read`;
+  const read = refreshReadText(job);
+  const exceptions = job.refreshOf ? '' : counterLine(progress);
   switch (status) {
     case 'accepted':
       return ['Not started', 'Accepted'];
@@ -276,15 +321,15 @@ function refreshProgress(job: JobSummary): [string, string] {
     case 'completed':
       return [read, 'Refresh complete'];
     case 'completed-with-errors':
-      return [read, counterLine(progress) || 'Refresh completed with errors'];
+      return [read, exceptions || 'Refresh completed with errors'];
     case 'failed':
-      return [read, counterLine(progress) || 'Refresh failed'];
+      return [read, exceptions || 'Refresh failed'];
     case 'needs-review':
       return [read, 'Refresh needs review'];
     case 'cancelled':
       return [
         cancelledRefreshAll(job) ? `${read} · none saved` : read,
-        counterLine(progress) || 'Refresh cancelled',
+        exceptions || 'Refresh cancelled',
       ];
     default:
       return ['Not started', 'In progress'];

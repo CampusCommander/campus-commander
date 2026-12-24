@@ -306,6 +306,17 @@ export const jobScheduleRefSchema = z.strictObject({
 });
 export type JobScheduleRef = z.infer<typeof jobScheduleRefSchema>;
 
+/**
+ * What a refresh job reads when that is not the entities of its type: the organization units of
+ * `orgUnitSync` or the custom attribute categories of `userSchemaSync`. The progress counts of these
+ * jobs count the changed items, not the read items.
+ */
+export const jobRefreshOfSchema = z.enum([
+  'organization-units',
+  'custom-attribute-categories',
+]);
+export type JobRefreshOf = z.infer<typeof jobRefreshOfSchema>;
+
 /** One job row of the Jobs grid (section 2.5). */
 export const jobSummarySchema = z
   .strictObject({
@@ -316,6 +327,8 @@ export const jobSummarySchema = z
     status: jobStatusSchema,
     /** The entity type of the job. It names what `scope.deviceCount` counts (document A section 5). */
     entityType: entityTypeSchema,
+    /** It stays absent for a refresh of devices or users, and for another job. */
+    refreshOf: jobRefreshOfSchema.optional(),
     scope: jobScopeSchema,
     /** The category of a category job (card J4). It stays absent for another kind of job. */
     category: jobCategorySummarySchema.optional(),
@@ -354,6 +367,11 @@ export const jobSummarySchema = z
       summary.action === 'export-devices' ||
       summary.action === 'validate-device-import',
     { message: 'Only an export or a validation job carries a phase.' },
+  )
+  .refine(
+    (summary) =>
+      summary.refreshOf === undefined || summary.action === 'refresh-inventory',
+    { message: 'Only a refresh job names what it reads.' },
   );
 export type JobSummary = z.infer<typeof jobSummarySchema>;
 
