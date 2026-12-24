@@ -4,12 +4,11 @@ import {
   type UserAccountPreviewAction,
   type UserAccountValue,
 } from '@campus/application-contracts';
-import {
-  GoogleConnectionError,
-  type GoogleUserWriter,
-  type UserAccountAnswer,
-  type UserAccountRead,
-  type UserAccountWriteBody,
+import type {
+  GoogleUserWriter,
+  UserAccountAnswer,
+  UserAccountRead,
+  UserAccountWriteBody,
 } from '@campus/google-connection';
 import { z } from 'zod';
 import { partFailureCode } from './device-update';
@@ -22,17 +21,19 @@ import {
   type UserWriteDependencies,
   type UserWriteOperation,
   type UserWriteRefusal,
+  type UserWriteSteps,
   type UserWriteUser,
 } from './user-write-steps';
 
 /**
- * The account job type of the Users S4 design (sections 1, 6, 8, 9, and 13). The type
+ * The account job type of the Users S4 design (sections 1, 6, 7, 8, 9, and 13). The type
  * `userAccountAction` holds five stored actions and runs the steps of the value job:
  * `updateApiData`, `verifyApiData`, and `updateEntityCache`.
  *
- * Each request holds one fixed field for one user. A request that left without an answer never
- * goes out again. The read-back decides that user. The type refuses the connection account right
- * before each send, because one wrong request there ends the connection to Google.
+ * Four actions send one fixed field for each user, and Sign out sends no field. A request that
+ * left without an answer never goes out again. The read-back decides a user of the four actions.
+ * Sign out has no read-back, so that user stays Unknown. The type refuses the connection account
+ * right before each send, because one wrong request there ends the connection to Google.
  */
 
 /** The type key of the account job (S4 design section 1). */
@@ -49,10 +50,9 @@ const accountOptionsSchema = z.strictObject({
 });
 type AccountJobOptions = z.infer<typeof accountOptionsSchema>;
 
-/** The request of one user. */
+/** The request of one user that writes one field. */
 interface AccountUser extends UserWriteUser {
-  /** The one field to write, or null for Sign out, which has no request before S4-G1. */
-  readonly body: UserAccountWriteBody | null;
+  readonly body: UserAccountWriteBody;
 }
 
 /** The Google calls and the cache of the account family. Tests pass doubles. */
@@ -66,7 +66,7 @@ export interface UserAccountJobDependencies
     >,
     'writer' | 'reader'
   > {
-  readonly writer: Pick<GoogleUserWriter, 'writeAccounts'>;
+  readonly writer: Pick<GoogleUserWriter, 'writeAccounts' | 'signOutUsers'>;
   readonly reader: Pick<GoogleUserWriter, 'accountReads'>;
 }
 
@@ -92,39 +92,39 @@ function observedFields(
 
 /**
  * The one field that the action writes. The item schema holds the type of each value, and Suspend
- * and Reactivate each admit one value.
+ * and Reactivate each admit one value. Sign out writes no field, so it has no body.
  */
 function bodyOf(
   action: UserAccountPreviewAction,
   after: UserAccountValue,
-): UserAccountWriteBody | null {
+): UserAccountWriteBody {
   if (action === 'suspend' && after === true) return { suspended: true };
   if (action === 'reactivate' && after === false) return { suspended: false };
   if (action === 'move-org-unit' && typeof after === 'string')
     return { orgUnitPath: after };
   if (action === 'require-password-change')
     return { changePasswordAtNextLogin: true };
-  if (action === 'sign-out') return null;
   throw new Error('The account job item value does not fit its action.');
 }
 
 /** Parse one job item. An item of another action or another shape throws before a request. */
-function accountUserOf(
-  item: JobItem,
-  ordinal: number,
-  options: AccountJobOptions,
-): AccountUser {
+function accountEntryOf(item: JobItem, options: AccountJobOptions) {
   const [[userId, entry]] = Object.entries(
     userAccountJobItemSchema.parse(item),
   );
   if (entry.action !== options.action)
     throw new Error('The account job item names another action.');
-  return {
-    ordinal,
-    userId,
-    primaryEmail: entry.primaryEmail,
-    body: bodyOf(entry.action, entry.after),
-  };
+  return { userId, ...entry };
+}
+
+/** The request of one field write. */
+function accountUserOf(
+  item: JobItem,
+  ordinal: number,
+  options: AccountJobOptions,
+): AccountUser {
+  const { userId, primaryEmail, action, after } = accountEntryOf(item, options);
+  return { ordinal, userId, primaryEmail, body: bodyOf(action, after) };
 }
 
 /**
@@ -136,7 +136,8 @@ function accountItemActions(
   raw: Readonly<Record<string, unknown>>,
 ): JobItemScope {
   const options = accountOptionsSchema.parse(raw);
-  const { body } = accountUserOf(item, 0, options);
+  const { action, after } = accountEntryOf(item, options);
+  const body = action === 'sign-out' ? null : bodyOf(action, after);
   return {
     entity: 'user',
     actions:
@@ -173,6 +174,7 @@ SELECT u.user_id AS "userId",u.connection_account AS "connectionAccount"
 export function userAccountJobTypes(
   dependencies: UserAccountJobDependencies,
 ): JobTypeDefinition[] {
+  const { writer, reader, ...shared } = dependencies;
   const operation: UserWriteOperation<
     AccountUser,
     AccountJobOptions,
@@ -223,7 +225,7 @@ export function userAccountJobTypes(
       const ownAnswer =
         verifiedBy === 'read-back' ||
         ('userId' in observed && observed.userId === user.userId);
-      if (ownAnswer && user.body !== null && holds(user.body, observed))
+      if (ownAnswer && holds(user.body, observed))
         return {
           ...result,
           outcome: 'succeeded',
@@ -267,6 +269,75 @@ export function userAccountJobTypes(
       return changedUsers(answer, entities.length);
     },
   };
+  /**
+   * Sign out keeps each check of the other actions. Google answers no session state, so a 2xx
+   * answer is the whole proof, and no cached column changes (S4 design section 7).
+   */
+  const signOutOperation: UserWriteOperation<
+    UserWriteUser,
+    AccountJobOptions,
+    true,
+    never
+  > = {
+    ...operation,
+    request: (item, ordinal, options) => {
+      const { userId, primaryEmail } = accountEntryOf(item, options);
+      return { ordinal, userId, primaryEmail };
+    },
+    compare: ({ ordinal }) => ({
+      ordinal,
+      outcome: 'succeeded',
+      failure: null,
+      reason: null,
+      googleStatus: null,
+      googleReason: null,
+      verifiedBy: 'write-response',
+      observed: null,
+    }),
+    cacheWrite: async () => [],
+  };
+  const fieldSteps = userWriteSteps(
+    {
+      ...shared,
+      writer: {
+        send: (credential, users, signal, beforeSend, onResponse) =>
+          writer.writeAccounts(
+            credential,
+            users.map(({ userId, body }) => ({ userId, body })),
+            signal,
+            beforeSend,
+            onResponse,
+          ),
+      },
+      reader: {
+        mask: ({ action }) => observedFields(action),
+        read: (credential, userIds, mask, signal) =>
+          reader.accountReads(credential, userIds, mask, signal),
+      },
+    },
+    operation,
+  );
+  // No reader: no Google read shows whether a sign-out landed, so a lost answer stays Unknown.
+  const signOutSteps = userWriteSteps(
+    {
+      ...shared,
+      writer: {
+        send: (credential, users, signal, beforeSend, onResponse) =>
+          writer.signOutUsers(
+            credential,
+            users.map(({ userId }) => userId),
+            signal,
+            beforeSend,
+            onResponse,
+          ),
+      },
+    },
+    signOutOperation,
+  );
+  const stepsOf = (raw: Readonly<Record<string, unknown>>): UserWriteSteps =>
+    accountOptionsSchema.parse(raw).action === 'sign-out'
+      ? signOutSteps
+      : fieldSteps;
   return [
     {
       type: USER_ACCOUNT_ACTION_TYPE,
@@ -278,40 +349,22 @@ export function userAccountJobTypes(
       recordedOutcomeStep: 'updateApiData',
       userWrite: true,
       handlers: {
-        ...userWriteSteps(
-          {
-            ...dependencies,
-            writer: {
-              send: async (credential, users, signal, beforeSend, onResponse) =>
-                await dependencies.writer.writeAccounts(
-                  credential,
-                  users.map(({ userId, body }) => {
-                    // Sign out has no request before S4-G1. The throw comes before the token and
-                    // the gate, so nothing leaves the worker.
-                    if (body === null)
-                      throw new GoogleConnectionError(
-                        'delegation-not-authorized',
-                      );
-                    return { userId, body };
-                  }),
-                  signal,
-                  beforeSend,
-                  onResponse,
-                ),
-            },
-            reader: {
-              mask: ({ action }) => observedFields(action),
-              read: (credential, userIds, mask, signal) =>
-                dependencies.reader.accountReads(
-                  credential,
-                  userIds,
-                  mask,
-                  signal,
-                ),
-            },
-          },
-          operation,
-        ),
+        updateApiData: {
+          rounds: (items, options) =>
+            stepsOf(options).updateApiData.rounds(items, options),
+          sendRound: (group, context) =>
+            stepsOf(context.options).updateApiData.sendRound(group, context),
+        },
+        verifyApiData: {
+          input: 'updateApiData',
+          verify: (input, data, context) =>
+            stepsOf(context.options).verifyApiData.verify(input, data, context),
+        },
+        updateEntityCache: {
+          input: 'verifyApiData',
+          apply: (success, context) =>
+            stepsOf(context.options).updateEntityCache.apply(success, context),
+        },
       },
       executionFailure: userWriteFailure,
     },
