@@ -94,6 +94,43 @@ it('words the target summary in the mockup form and keeps the verb with the coun
   );
 });
 
+it.each([
+  ['reboot', 'active'],
+  ['wipe-users', 'active'],
+  ['powerwash', 'active'],
+  ['disable', 'active'],
+  ['reenable', 'disabled'],
+  ['deprovision', 'active or disabled'],
+] as const)(
+  'claims no status in the %s summary when an excluded device can be outside the access',
+  (action, status) => {
+    // Every device is inside the access, so the status explains each exclusion.
+    expect(targetSummaryText(action, 2, 3, false)).toBe(
+      `2 of 3 selected devices are ${status}.`,
+    );
+    expect(targetSummaryText(action, 1, 1, false)).toBe(
+      `1 of 1 selected device is ${status}.`,
+    );
+    // The access leaves out some devices, and the preview does not name the cause.
+    expect(targetSummaryText(action, 2, 3, true)).toBe(
+      '2 of 3 selected devices can take this action.',
+    );
+    expect(targetSummaryText(action, 1, 2, true)).toBe(
+      '1 of 2 selected devices can take this action.',
+    );
+    expect(targetSummaryText(action, 0, 1, true)).toBe(
+      '0 of 1 selected device can take this action.',
+    );
+    // No device is excluded, so no device is outside the access.
+    expect(targetSummaryText(action, 3, 3, true)).toBe(
+      `3 of 3 selected devices are ${status}.`,
+    );
+    expect(targetSummaryText(action, 1, 1, true)).toBe(
+      `1 of 1 selected device is ${status}.`,
+    );
+  },
+);
+
 it('titles each step in the approved form', () => {
   expect(reviewTitle('reboot', 6)).toBe('Review 6 Reboot commands');
   expect(reviewTitle('disable', 1)).toBe('Review 1 Disable status change');

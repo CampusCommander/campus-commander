@@ -39,7 +39,7 @@ import {
   type JobScheduleBody,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
-import { covered } from '../access-scope/asset-coverage';
+import { covered, wholeDomain } from '../access-scope/asset-coverage';
 import { ConnectionStore } from '../google-connection/connection.store';
 import { formatTimestamp } from '../jobs/job-fields';
 import {
@@ -101,6 +101,7 @@ import {
   type FlowActionId,
   type FlowProblem,
   type FlowProblemKind,
+  type FlowRead,
 } from './device-update-flow';
 import { DeviceUpdateProblem } from './device-update-problem';
 import { DevicesStore } from './devices.store';
@@ -212,6 +213,8 @@ export class DeviceActionSheet {
   private readonly previews = signal<
     Partial<Record<DeviceAction, PreparedPreview>>
   >({});
+  /** The IDs of the previews whose counts can leave out devices outside the access. */
+  private readonly scopedPreviews = signal<ReadonlySet<string>>(new Set());
   protected readonly targets = signal<DeviceActionTarget[]>([]);
   protected readonly receipt = signal<DeviceActionJobReceipt | null>(null);
   protected readonly job = signal<JobDetail | null>(null);
@@ -294,6 +297,9 @@ export class DeviceActionSheet {
                 action,
                 prepared.preview.eligible,
                 prepared.preview.selected,
+                // A later access change does not change the counts of the preview.
+                this.scopedPreviews().has(prepared.preview.previewId) ||
+                  this.scoped(action),
               )
             : '',
         enabled,
@@ -613,6 +619,15 @@ export class DeviceActionSheet {
     );
   }
 
+  /** True when a selected device can be outside the access. The API tests these permissions. */
+  private scoped(action: DeviceAction): boolean {
+    return !(
+      wholeDomain(this.auth, 'devices:read') &&
+      wholeDomain(this.auth, 'devices:bulk-actions') &&
+      wholeDomain(this.auth, DEVICE_ACTION_PERMISSIONS[action] as AssetAction)
+    );
+  }
+
   protected get titleId(): string {
     return this.id('sheet-title');
   }
@@ -751,7 +766,7 @@ export class DeviceActionSheet {
         .filter((action) => this.canAction(action))
         .map(async (action) => {
           const selection = this.selectionSignature();
-          const prepared = await this.flow.prepare(this.family(), action);
+          const prepared = await this.prepare(action);
           if (generation !== this.generation) return;
           if (prepared.ok) this.storePreview(prepared.value, selection);
         }),
@@ -765,14 +780,32 @@ export class DeviceActionSheet {
     const selection = this.selectionSignature();
     this.beginPreview();
     this.preparing.set(true);
-    const prepared = await this.flow.prepare(
-      this.family(),
-      'deprovision',
-      this.reason(),
-    );
+    const prepared = await this.prepare('deprovision');
     if (generation !== this.generation) return;
     this.preparing.set(false);
     if (prepared.ok) this.storePreview(prepared.value, selection);
+  }
+
+  /**
+   * Prepare one preview. The answer does not name the access that the API counted with. A status
+   * claim needs one whole-domain access from before the request to after the answer. AuthStore
+   * reads each access into a new coverage list, also when it repeats the request.
+   */
+  private async prepare(
+    action: DeviceAction,
+  ): Promise<FlowRead<DeviceActionPreview>> {
+    const coverage = this.auth.session()?.identity.assetCoverage;
+    const prepared = await this.flow.prepare(
+      this.family(),
+      action,
+      this.reason(),
+    );
+    const changed = coverage !== this.auth.session()?.identity.assetCoverage;
+    if (prepared.ok && (changed || this.scoped(action)))
+      this.scopedPreviews.update((ids) =>
+        new Set(ids).add(prepared.value.previewId),
+      );
+    return prepared;
   }
 
   protected select(action: DeviceAction): void {
@@ -904,11 +937,7 @@ export class DeviceActionSheet {
       return;
     }
     const selection = this.selectionSignature();
-    const prepared = await this.flow.prepare(
-      this.family(),
-      action,
-      this.reason(),
-    );
+    const prepared = await this.prepare(action);
     if (generation !== this.generation) return;
     this.preparing.set(false);
     if (!prepared.ok) {
@@ -1257,11 +1286,7 @@ export class DeviceActionSheet {
     const action = this.selected();
     if (!action) return;
     const selection = this.frozenSelection();
-    const prepared = await this.flow.prepare(
-      this.family(),
-      action,
-      this.reason(),
-    );
+    const prepared = await this.prepare(action);
     if (generation !== this.generation || !this.canReplace(shown)) return;
     if (!prepared.ok) return;
     const preview = prepared.value;
