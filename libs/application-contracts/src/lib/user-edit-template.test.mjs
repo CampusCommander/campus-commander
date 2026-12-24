@@ -337,6 +337,8 @@ test('the guard covers each formula start', () => {
 
 test('the guard covers each text with a digit', () => {
   takesGuard(['004521', 'MAR1', 'sept2', '3/4', 'Room 12', 'a\nb2', '\u0663']);
+  // A short number stays plain in a number attribute only.
+  takesGuard(['1234']);
 });
 
 test('the guard covers true, false, and #', () => {
@@ -505,7 +507,16 @@ test('a cell with a later line that can name another user leaves as read only', 
   const lines = [
     ...starts.flatMap((start) => [`${start}ID-5`, `${start}id-5,,,,SUSPENDED`]),
     // Excel runs these lines, and the result can be the User ID of another row.
-    ...['=A2', '+A2', '@CHAR(73)&"D-5"', '=2:2', '"=A2', ' =A2', '=1+1'],
+    ...[
+      '=A2',
+      '+A2',
+      '@CHAR(73)&"D-5"',
+      '=2:2',
+      '+2:2',
+      '"=A2',
+      ' =A2',
+      '=1+1',
+    ],
     // A comma starts the next cell of the split row.
     ...['x,ID-5', 'x, =A2'],
   ];
@@ -686,6 +697,7 @@ test('row 7: a checked value that equals the stored value stays', () => {
 
 test('row 8: each other checked value is assigned', () => {
   assert.deepEqual(read(text, 'Blue', ' Red '), assign(' Red '));
+  assert.deepEqual(read(text, 'Blue', 'Red\nGreen'), assign('Red\nGreen'));
   assert.deepEqual(read(text, 'Blue', 'Cafe\u0301'), assign('Cafe\u0301'));
   assert.deepEqual(read(attribute('INT64'), 8, '9'), assign(9));
   assert.deepEqual(read(attribute('DATE'), null, '2026-01-02'), {
