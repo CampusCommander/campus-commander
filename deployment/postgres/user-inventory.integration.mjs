@@ -172,8 +172,9 @@ export async function qualifyUserInventory({
           '087-user-protection',
           '088-user-account-jobs',
           '089-user-password-reset',
+          '090-result-counts',
         ]);
-        assert.equal(ids.length, 93);
+        assert.equal(ids.length, 94);
       },
     );
 

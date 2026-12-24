@@ -33,6 +33,10 @@ const jobRow = {
   status: 'completed-with-errors',
   succeeded: 2,
   failed: 1,
+  unknown: 0,
+  expired: 0,
+  skipped: 0,
+  cancelled: 0,
 };
 
 const actionRow = {
@@ -132,18 +136,47 @@ test('the job row schema accepts the row with and without the entity outcome', (
     auditRecordJobRowSchema.safeParse({ ...jobRow, type: null }).success,
     true,
   );
-  for (const entityOutcome of ['succeeded', 'failed']) {
+  for (const entityOutcome of [
+    'succeeded',
+    'failed',
+    'unknown',
+    'expired',
+    'skipped',
+    'cancelled',
+  ]) {
     const parsed = auditRecordJobRowSchema.parse({
       ...jobRow,
       entityOutcome,
     });
     assert.equal(parsed.entityOutcome, entityOutcome);
   }
+  // A pending item holds no index row.
   assert.equal(
-    auditRecordJobRowSchema.safeParse({ ...jobRow, entityOutcome: 'unknown' })
+    auditRecordJobRowSchema.safeParse({ ...jobRow, entityOutcome: 'pending' })
       .success,
     false,
   );
+});
+
+test('the job row schema needs each of the six result counts', () => {
+  assert.deepEqual(auditRecordJobRowSchema.parse(jobRow), jobRow);
+  for (const name of [
+    'succeeded',
+    'failed',
+    'unknown',
+    'expired',
+    'skipped',
+    'cancelled',
+  ]) {
+    const { [name]: value, ...missing } = jobRow;
+    assert.equal(typeof value, 'number', name);
+    assert.equal(auditRecordJobRowSchema.safeParse(missing).success, false);
+    assert.equal(
+      auditRecordJobRowSchema.safeParse({ ...jobRow, [name]: -1 }).success,
+      false,
+      name,
+    );
+  }
 });
 
 test('the action row schema accepts the row with null actor, target, and detail', () => {

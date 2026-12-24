@@ -167,6 +167,10 @@ function mapAuditRow(row: unknown): unknown {
       status: value['status'],
       succeeded: value['succeeded'],
       failed: value['failed'],
+      unknown: value['unknown'],
+      expired: value['expired'],
+      skipped: value['skipped'],
+      cancelled: value['cancelled'],
     };
     if (value['entityOutcome'] !== undefined)
       mapped['entityOutcome'] = value['entityOutcome'];
