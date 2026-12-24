@@ -3731,6 +3731,7 @@ export class JobStepFrame implements JobStepRunner {
         batchResultsRoundPath(jobId, executionId, step, batch, slot);
       for (const [index, group] of rounds.entries())
         await take(slotPath(index + 1), group);
+      const own = rounds.map((group) => new Set(group.map(entityId)));
       // The last journal record of a user decides, and an older attempt never replaces a newer
       // one. So an answer proves nothing about a request that left after it.
       const last = new Map<string, { attempt: number; entry?: JobItem }>();
@@ -3741,15 +3742,21 @@ export class JobStepFrame implements JobStepRunner {
       };
       for (let slot = rounds.length + 1; ; slot += 1) {
         const path = slotPath(slot);
-        const record = await this.recordAt(request, path, async () =>
-          journalRecord(
+        const record = await this.recordAt(request, path, async () => {
+          const found = journalRecord(
             await this.options.store.readJson(path, maximumJournalBytes),
-          ),
-        );
+          );
+          // The frame names users of the own round only. Each other record is foreign.
+          const ids = [...(found.sent ?? [])];
+          if (found.answer !== undefined) ids.push(found.answer.deviceId);
+          if (ids.length === 0 || !ids.every((id) => own[found.round]?.has(id)))
+            throw new Error('The job round journal entry is foreign.');
+          return found;
+        });
         if (record === undefined) break;
         if (record === null) {
-          // An unreadable record can name each user of the batch. The scan ends at a slot that
-          // holds no regular file.
+          // An unreadable or a foreign record can stand in the place of the record of each user of
+          // the batch. The scan ends at a slot that holds no regular file.
           name(users);
           if (await this.options.store.exists(path).catch(() => false))
             continue;
@@ -3759,13 +3766,10 @@ export class JobStepFrame implements JobStepRunner {
         for (const id of sent) note(id, attempt);
         if (answer === undefined) continue;
         const entry: JobItem = { [answer.deviceId]: answer.value };
-        const ownRound = rounds[record.round]?.some(
-          (item) => entityId(item) === answer.deviceId,
-        );
         note(
           answer.deviceId,
           attempt,
-          ownRound && entryPossiblySent(entry) ? entry : undefined,
+          entryPossiblySent(entry) ? entry : undefined,
         );
       }
       for (const { entry } of last.values())

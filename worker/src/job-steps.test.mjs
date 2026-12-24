@@ -10856,6 +10856,11 @@ async function answerSlot(run, userId) {
   for (let slot = 4; ; slot += 1)
     if ((await slotOf(run, slot)).answer?.deviceId === userId) return slot;
 }
+/** The journal slot that holds the send of one user. */
+async function sendSlot(run, userId) {
+  for (let slot = 4; ; slot += 1)
+    if ((await slotOf(run, slot)).sent?.includes(userId)) return slot;
+}
 /** Replace one job file. A job file is read-only, so the old one goes first. */
 async function replaceFile(path, value) {
   const target = join(location, 'jobs', path);
@@ -11293,6 +11298,20 @@ for (const family of ['account', 'value']) {
         answerRecord({ round: 1 }),
         ['answered', 'waiting'],
       ],
+      // A foreign record stands in the place of the send of `silent`, so that send is lost.
+      ...[
+        { round: 1, sent: ['stranger'] },
+        { round: 1, sent: ['silent', 'stranger'] },
+        { round: 1, sent: [] },
+        { round: 0, sent: ['silent'] },
+        { round: 3, sent: ['silent'] },
+        { round: 1, answer: { deviceId: 'stranger', value: {} } },
+      ].map((record) => [
+        `a foreign journal record: ${JSON.stringify(record)}`,
+        async (run) =>
+          replaceFile(slotPath(run, await sendSlot(run, 'silent')), record),
+        ['waiting'],
+      ]),
       [
         'a journal answer with a foreign code',
         answerValue({ outcome: 'failed', error: 'no-such-code' }),
