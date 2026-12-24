@@ -1,7 +1,8 @@
 /**
  * One account job run for tests (Users S4). The frame, the job type, the job files, and the Google
  * user writer are production code. Google is a small directory behind the batch transport double,
- * so a test counts the requests on the Google side. PostgreSQL is a double of the job functions.
+ * so a test counts the requests on the Google side. The test file passes that double, because only
+ * a test file may name one. PostgreSQL is a double of the job functions.
  */
 import { randomUUID } from 'node:crypto';
 import {
@@ -15,10 +16,6 @@ import {
   GoogleBatchService,
   GoogleUserWriter,
 } from '@campus/google-connection';
-import {
-  fakeGoogle,
-  testClock,
-} from '../../libs/google-connection/src/lib/batch-fake.mjs';
 import { JobStepFrame } from './job-steps.ts';
 import { userAccountJobTypes } from './user-account-job-types.ts';
 
@@ -34,9 +31,11 @@ export const googleError = (code, reason) => ({
 /**
  * A Google directory with one active user in `orgUnitPath` for each ID. A PATCH stores its fields
  * and answers the stored user, and a GET answers the masked fields. `answer(part, serve, round)`
- * replaces one part answer, and `outer(round)` replaces the answer of one whole request.
+ * replaces one part answer, and `outer(round)` replaces the answer of one whole request. The first
+ * argument is the module of the batch transport double.
  */
 export function accountDirectory(
+  { fakeGoogle, testClock },
   userIds,
   { answer, outer, orgUnitPath = '/Schools/A' } = {},
 ) {
@@ -264,19 +263,19 @@ export const protectionRow = (userId, connectionAccount = false) => ({
 });
 
 /**
- * Start one account job in the folder `location` and split it. `state` holds the answers that a
- * test changes during the run: the users outside the scope, the protection rows, the connection,
- * and the cache call. `recorded` names the recorded OU of a user. A run against PostgreSQL passes
- * its `job` of `cc.create_job` and its `database`.
+ * Start one account job on `directory` in the folder `location` and split it. `state` holds the
+ * answers that a test changes during the run: the users outside the scope, the protection rows, the
+ * connection, and the cache call. `recorded` names the recorded OU of a user. A run against
+ * PostgreSQL passes its `job` of `cc.create_job` and its `database`.
  */
 export async function startAccountRun(
   location,
   {
-    action = 'suspend',
+    action,
     source = 'selection',
-    userIds = ['u1'],
+    userIds,
     items = userIds.map((userId) => accountItem(userId, action)),
-    directory = accountDirectory(userIds),
+    directory,
     options = {},
     recorded = {},
     job: { jobId, customerId, batchSize } = {
@@ -285,7 +284,7 @@ export async function startAccountRun(
       batchSize: 500,
     },
     database,
-  } = {},
+  },
 ) {
   const correlationId = randomUUID();
   const state = {

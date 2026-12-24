@@ -7,6 +7,7 @@ import {
   USER_ACCOUNT_CONFIRM_PHRASES,
   USER_ACCOUNT_PREVIEW_ACTIONS,
 } from '@campus/application-contracts';
+import * as batchDouble from '../../libs/google-connection/src/lib/batch-fake.mjs';
 import {
   accountDirectory,
   accountItem,
@@ -1999,7 +2000,9 @@ export async function qualifyUserAccountJobs({
       userIds,
       {
         destination = inside,
-        directory = accountDirectory(userIds, { orgUnitPath: inside }),
+        directory = accountDirectory(batchDouble, userIds, {
+          orgUnitPath: inside,
+        }),
         recorded = {},
         roundSize = 250,
         between,
@@ -2245,7 +2248,9 @@ export async function qualifyUserAccountJobs({
       async () => {
         const userId = await addUser();
         const old = await userRow(userId);
-        const directory = accountDirectory([userId], { orgUnitPath: inside });
+        const directory = accountDirectory(batchDouble, [userId], {
+          orgUnitPath: inside,
+        });
         const columns = ({ suspended, suspension_reason, org_unit_path }) => ({
           suspended,
           suspension_reason,

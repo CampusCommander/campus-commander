@@ -22,6 +22,7 @@ import {
   reportPath,
   resultsPath,
 } from '@campus/job-files';
+import * as batchDouble from '../../libs/google-connection/src/lib/batch-fake.mjs';
 import { changeReportJobTypes } from './change-report-job-types.ts';
 import { JOB_TYPES, defineJobTypes } from './job-types.ts';
 import {
@@ -831,7 +832,7 @@ test('a report reads the files of a real account run', async () => {
   ];
   for (const [action, field, [beforeValue, afterValue]] of cases) {
     const userIds = ['user-1', 'user-2'];
-    const directory = accountDirectory(userIds);
+    const directory = accountDirectory(batchDouble, userIds);
     // Google removed the second user after the preview.
     directory.users.delete('user-2');
     const run = await startAccountRun(location, { action, userIds, directory });

@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
+import * as batchDouble from '../../libs/google-connection/src/lib/batch-fake.mjs';
 import {
   accountDirectory,
   accountItem,
@@ -54,13 +55,19 @@ after(async () => {
 
 /** A directory whose users do not hold the new state of the action yet. */
 function directoryFor(action, userIds = ['u1'], hooks = {}) {
-  const directory = accountDirectory(userIds, hooks);
+  const directory = accountDirectory(batchDouble, userIds, hooks);
   if (action === 'reactivate')
     for (const user of directory.users.values())
       Object.assign(user, { suspended: true, suspensionReason: 'ADMIN' });
   return directory;
 }
-const start = (options) => startAccountRun(location, options);
+const start = ({
+  action = 'suspend',
+  userIds = ['u1'],
+  directory = directoryFor(action, userIds),
+  ...options
+} = {}) =>
+  startAccountRun(location, { action, userIds, directory, ...options });
 const keysOf = (parts) => parts.map((part) => part.key);
 /** The user IDs that each protection read asked for. */
 const protectionReads = (run) =>
