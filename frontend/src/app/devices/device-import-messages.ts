@@ -21,9 +21,11 @@ import {
 } from '@campus/application-contracts';
 import { formatTimestamp, IMPORT_PHASE_LABELS } from '../jobs/job-fields';
 import {
+  DEVICE_NOUN,
   SHEET_DELEGATION_NOTE,
   SHEET_FORMAT_NOTE,
 } from './device-export-messages';
+import type { EntityNoun } from './export-import-profile';
 import { countLabel } from '../count-label';
 
 /**
@@ -156,6 +158,14 @@ export function importDriveFailureText(
   reason: string | null,
   name: string,
 ): string {
+  return importDriveFailureTextFor(DEVICE_NOUN, status, reason, name);
+}
+export function importDriveFailureTextFor(
+  noun: EntityNoun,
+  status: number,
+  reason: string | null,
+  name: string,
+): string {
   switch (reason) {
     case 'wrong-file-type':
       return IMPORT_DRIVE_WRONG_TYPE_ALERT;
@@ -172,7 +182,7 @@ export function importDriveFailureText(
         name,
       );
   }
-  return importUploadFailureText(status, reason);
+  return importUploadFailureTextFor(noun, status, reason);
 }
 
 /** The Google Drive topic of the help pane (state 09). */
@@ -195,9 +205,29 @@ export const IMPORT_DRIVE_HELP_ACCESS: readonly string[] = [
   'Campus Commander opens only its own files and the files that you choose.',
 ];
 
+/** The import routes of the Devices grid. */
+export const DEVICE_IMPORTS_PATH = '/api/devices/imports';
+
 /** The name of the upload, as the route query carries it. */
+export function importUploadPathFor(
+  imports: string,
+  mode: DeviceImportMode,
+  name: string,
+): string {
+  return `${imports}?mode=${encodeURIComponent(mode)}&name=${encodeURIComponent(name)}`;
+}
 export function importUploadPath(mode: DeviceImportMode, name: string): string {
-  return `/api/devices/imports?mode=${encodeURIComponent(mode)}&name=${encodeURIComponent(name)}`;
+  return importUploadPathFor(DEVICE_IMPORTS_PATH, mode, name);
+}
+
+/** One page of a report view (design section 1). */
+export function importReportPath(
+  imports: string,
+  displayId: string,
+  view: DeviceImportReportView,
+  page: number,
+): string {
+  return `${imports}/${encodeURIComponent(displayId)}/report?view=${view}&page=${page}`;
 }
 
 /**
@@ -219,6 +249,13 @@ export function importUploadFailureText(
   status: number,
   reason: string | null,
 ): string {
+  return importUploadFailureTextFor(DEVICE_NOUN, status, reason);
+}
+export function importUploadFailureTextFor(
+  noun: EntityNoun,
+  status: number,
+  reason: string | null,
+): string {
   switch (status) {
     case 413:
       return 'The file is larger than 1 GiB. Split it into smaller files, then import one of them.';
@@ -227,7 +264,7 @@ export function importUploadFailureText(
     case 422:
       return 'The file holds more rows than an import accepts. A file holds at most 50,000 rows.';
     case 403:
-      return 'You do not have permission to import devices.';
+      return `You do not have permission to import ${noun.many}.`;
     case 401:
       return 'Your session ended. Sign in again, then import.';
     case 409:
@@ -265,11 +302,18 @@ export const EDITED_ROWS_LABEL = 'Edited rows';
 export const ROWS_TO_COMPARE_LABEL = 'Rows to compare';
 
 /** The stored reads of a stopped validation (state 24). */
+export function importStoppedReadsLineFor(
+  noun: EntityNoun,
+  reads: number,
+): string {
+  return `The ${countLabel(
+    reads,
+    `${noun.one} read`,
+    `${noun.one} reads`,
+  )} that finished before the stop ${reads === 1 ? 'stays' : 'stay'} stored.`;
+}
 export function importStoppedReadsLine(staleDevicesRead: number): string {
-  const count = staleDevicesRead.toLocaleString('en-US');
-  return `The ${count} ${staleDevicesRead === 1 ? 'device read' : 'device reads'} that finished before the stop ${
-    staleDevicesRead === 1 ? 'stays' : 'stay'
-  } stored.`;
+  return importStoppedReadsLineFor(DEVICE_NOUN, staleDevicesRead);
 }
 
 /** One dot of the validation phase list. */
@@ -298,6 +342,13 @@ const IMPORT_PHASES = [
  * Failed or Stopped, and the phases after it untouched.
  */
 export function importPhases(
+  job: JobDetail | null,
+): readonly ImportPhaseView[] {
+  return importPhasesFor(IMPORT_PHASE_LABELS['refresh'], job);
+}
+/** The same phases, with the label that another grid gives to its refresh phase. */
+export function importPhasesFor(
+  refreshLabel: string,
   job: JobDetail | null,
 ): readonly ImportPhaseView[] {
   const phase = job?.phase ?? null;
@@ -345,7 +396,9 @@ export function importPhases(
       label:
         name === 'upload' && drive
           ? IMPORT_DRIVE_READ_LABEL
-          : IMPORT_PHASE_LABELS[name],
+          : name === 'refresh'
+            ? refreshLabel
+            : IMPORT_PHASE_LABELS[name],
       detail,
       state,
       percent,
@@ -543,14 +596,20 @@ export function reportCountTerms(
 
 /** The line under the count equation (state 13). */
 export function reportChangeLine(summary: DeviceImportChangeSummary): string {
+  return reportChangeLineFor(DEVICE_NOUN, summary);
+}
+export function reportChangeLineFor(
+  noun: EntityNoun,
+  summary: DeviceImportChangeSummary,
+): string {
+  const actionTerm = (label: string, count: number) =>
+    `${label} ${countTextFor(noun, count)}`;
   const terms: string[] = [];
   if (summary.fieldChanges > 0)
     terms.push(
       `${summary.fieldChanges.toLocaleString('en-US')} field ${
         summary.fieldChanges === 1 ? 'change' : 'changes'
-      } on ${summary.fieldChangeDevices.toLocaleString('en-US')} ${
-        summary.fieldChangeDevices === 1 ? 'device' : 'devices'
-      }`,
+      } on ${countTextFor(noun, summary.fieldChangeDevices)}`,
     );
   if (summary.disable > 0) terms.push(actionTerm('Disable', summary.disable));
   if (summary.reenable > 0)
@@ -568,27 +627,30 @@ export function reportChangeLine(summary: DeviceImportChangeSummary): string {
   return terms.join(' · ');
 }
 
-function actionTerm(label: string, devices: number): string {
-  return `${label} ${devices.toLocaleString('en-US')} ${
-    devices === 1 ? 'device' : 'devices'
-  }`;
-}
-
 /** The meta line of the report (states 13, 18, 20, and 22). */
-export function reportRefreshLine(refresh: DeviceImportRefresh): string {
-  const count = refresh.staleDevicesRead.toLocaleString('en-US');
-  return `Validation refreshed ${count} stale ${
-    refresh.staleDevicesRead === 1 ? 'device' : 'devices'
+export function reportRefreshLineFor(noun: EntityNoun, reads: number): string {
+  return `Validation refreshed ${reads.toLocaleString('en-US')} stale ${
+    reads === 1 ? noun.one : noun.many
   } from Google before the comparison.`;
 }
+export function reportRefreshLine(refresh: DeviceImportRefresh): string {
+  return reportRefreshLineFor(DEVICE_NOUN, refresh.staleDevicesRead);
+}
 
-export function reportOldestLine(
+export function reportOldestLineFor(
+  noun: EntityNoun,
   oldestObservedAt: string | null,
   now = new Date(),
 ): string {
   return oldestObservedAt
     ? `Oldest observation ${formatTimestamp(oldestObservedAt, now)}`
-    : 'No device needed a refresh.';
+    : `No ${noun.one} needed a refresh.`;
+}
+export function reportOldestLine(
+  oldestObservedAt: string | null,
+  now = new Date(),
+): string {
+  return reportOldestLineFor(DEVICE_NOUN, oldestObservedAt, now);
 }
 
 export const REPORT_SYNC_ALL_ROWS_LINE =
@@ -651,8 +713,11 @@ export function nothingCanRunText(rejected: number): string {
 }
 
 /** `1 device`, `6 devices` (state 16). */
+export function countTextFor(noun: EntityNoun, count: number): string {
+  return countLabel(count, noun.one, noun.many);
+}
 export function deviceCountText(count: number): string {
-  return `${count.toLocaleString('en-US')} ${count === 1 ? 'device' : 'devices'}`;
+  return countTextFor(DEVICE_NOUN, count);
 }
 
 /** The primary action of a report: the change count, or the bare word (state 21). */
@@ -669,14 +734,17 @@ export function executeActionLabel(changes: number): string {
  * The question of the confirmation (state 16). The report answer counts the changes and the
  * field-change devices, so the question names the changes that Execute runs.
  */
+export function executeConfirmTitleFor(
+  noun: EntityNoun,
+  changes: number,
+  records: number,
+): string {
+  const changeText = countLabel(changes, 'change', 'changes');
+  if (records <= 0) return `Execute ${changeText}?`;
+  return `Execute ${changeText} on ${countTextFor(noun, records)}?`;
+}
 export function executeConfirmTitle(changes: number, devices: number): string {
-  const changeText = `${changes.toLocaleString('en-US')} ${
-    changes === 1 ? 'change' : 'changes'
-  }`;
-  if (devices <= 0) return `Execute ${changeText}?`;
-  return `Execute ${changeText} on ${devices.toLocaleString('en-US')} ${
-    devices === 1 ? 'device' : 'devices'
-  }?`;
+  return executeConfirmTitleFor(DEVICE_NOUN, changes, devices);
 }
 
 /**
@@ -715,9 +783,17 @@ export function executeFailureText(
   status: number,
   reason: string | null,
 ): string {
+  return executeFailureTextFor(DEPROVISION_PHRASE_LABEL, status, reason);
+}
+/** The same refusal, with the typed word of another grid. */
+export function executeFailureTextFor(
+  word: string,
+  status: number,
+  reason: string | null,
+): string {
   switch (reason) {
     case 'phrase-mismatch':
-      return `The typed word does not match. Type ${DEPROVISION_PHRASE_LABEL}, then execute again.`;
+      return `The typed word does not match. Type ${word}, then execute again.`;
     case 'plan-conflict':
       return 'The plan changed since you opened it. Reload the review, then execute again.';
     case 'scope-changed':
@@ -850,6 +926,12 @@ export const NOT_IN_INVENTORY_LABEL = 'Not in inventory';
  * its code. A stored failure states its own sentence, so a fault never reads as a refusal.
  */
 export function importFailureText(job: JobDetail | null): string {
+  return importFailureTextFor(DEVICE_NOUN, job);
+}
+export function importFailureTextFor(
+  noun: EntityNoun,
+  job: JobDetail | null,
+): string {
   const refusal = job?.importSummary?.refusal ?? null;
   const headerReason = job?.importSource?.refusalText ?? null;
   const known = refusal ? DEVICE_IMPORT_REFUSALS_BY_CODE[refusal] : undefined;
@@ -872,9 +954,9 @@ export function importFailureText(job: JobDetail | null): string {
     case 'storage-unavailable':
       return 'Campus Commander could not store the validation report. Import the file again.';
     case 'inventory-unavailable':
-      return 'Campus Commander could not read the device inventory. Import the file again.';
+      return `Campus Commander could not read the ${noun.one} inventory. Import the file again.`;
     case 'permission-changed':
-      return 'Your permission to import devices changed. Import the file again when it is restored.';
+      return `Your permission to import ${noun.many} changed. Import the file again when it is restored.`;
     case 'connection-changed':
       return 'The Google connection changed. Reconnect Google, then import the file again.';
     default:
@@ -893,10 +975,16 @@ export interface ImportFailureView {
  * after the header check reports the rows that it read, so it never reads as an initial refusal.
  */
 export function importFailureView(job: JobDetail | null): ImportFailureView {
+  return importFailureViewFor(DEVICE_NOUN, job);
+}
+export function importFailureViewFor(
+  noun: EntityNoun,
+  job: JobDetail | null,
+): ImportFailureView {
   const rows = job?.importSource?.rowsRead ?? 0;
   const reason = job?.importSource?.refusalText
     ? job.importSource.refusalText
-    : importFailureText(job);
+    : importFailureTextFor(noun, job);
   return {
     // The file name stays whole through the sentence split (B5).
     paragraphs: importRefusalParagraphs(reason, job?.importSource?.name ?? ''),

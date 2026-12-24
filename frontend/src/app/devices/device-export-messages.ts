@@ -6,6 +6,7 @@ import type {
 import { countLabel } from '../count-label';
 import { formatTimestamp } from '../jobs/job-fields';
 import type { UpdateDeviceNote } from './device-update-messages';
+import type { EntityNoun } from './export-import-profile';
 
 /**
  * The copy of the Export, Reports, and Import dialog (`docs/superpowers/specs/
@@ -17,6 +18,12 @@ import type { UpdateDeviceNote } from './device-update-messages';
 
 /** The export row limit of design section 5 and notes question 19. */
 export const EXPORT_ROW_LIMIT = 50_000;
+
+/**
+ * The noun of the Devices grid. A text function with the suffix `For` takes the noun of any
+ * grid, and the function without the suffix gives it this noun.
+ */
+export const DEVICE_NOUN: EntityNoun = { one: 'device', many: 'devices' };
 
 /** One entry of the Bulk Actions menu below its divider (state 01). */
 export type DeviceExportEntry = 'export' | 'report' | 'import';
@@ -64,25 +71,34 @@ export const SHEET_OPEN_LABEL = 'Open in Google Sheets';
 export const REPORT_COLUMNS_LABEL = 'Visible grid columns';
 
 /** The over-limit note of state 03. */
+export function exportLimitTextFor(noun: EntityNoun, count: number): string {
+  return `An edit export holds at most ${EXPORT_ROW_LIMIT.toLocaleString('en-US')} ${noun.many}. This selection holds ${count.toLocaleString('en-US')}. Filter the grid to ${EXPORT_ROW_LIMIT.toLocaleString('en-US')} ${noun.many} or fewer, then select them again.`;
+}
 export function exportLimitText(count: number): string {
-  return `An edit export holds at most ${EXPORT_ROW_LIMIT.toLocaleString('en-US')} devices. This selection holds ${count.toLocaleString('en-US')}. Filter the grid to ${EXPORT_ROW_LIMIT.toLocaleString('en-US')} devices or fewer, then select them again.`;
+  return exportLimitTextFor(DEVICE_NOUN, count);
 }
 
 /** The primary action names its count, as states 02 and 03 do. */
+export function exportActionLabelFor(noun: EntityNoun, count: number): string {
+  return `Export ${countLabel(count, noun.one, noun.many)}`;
+}
 export function exportActionLabel(count: number): string {
-  return `Export ${count.toLocaleString('en-US')} ${count === 1 ? 'device' : 'devices'}`;
+  return exportActionLabelFor(DEVICE_NOUN, count);
 }
 
 /**
  * The omitted line of the export dialog (S1-Q4 A, choice 26). The export receipt answers how
  * many selected devices its scope left out, so the line needs no read. Zero shows no line.
  */
-export function exportOmittedText(count: number): string {
+export function exportOmittedTextFor(noun: EntityNoun, count: number): string {
   if (count === 0) return '';
-  const devices = count.toLocaleString('en-US');
+  const omitted = count.toLocaleString('en-US');
   return count === 1
-    ? `${devices} selected device is outside your access and is left out of the export.`
-    : `${devices} selected devices are outside your access and are left out of the export.`;
+    ? `${omitted} selected ${noun.one} is outside your access and is left out of the export.`
+    : `${omitted} selected ${noun.many} are outside your access and are left out of the export.`;
+}
+export function exportOmittedText(count: number): string {
+  return exportOmittedTextFor(DEVICE_NOUN, count);
 }
 
 export const CREATE_REPORT_LABEL = 'Create report';
@@ -90,11 +106,18 @@ export const DOWNLOAD_CSV_LABEL = 'Download CSV';
 export const START_VALIDATION_LABEL = 'Start validation';
 
 export const EXPORT_DOWNLOAD_DAYS = 30;
+export function exportScheduleRunNoteFor(
+  noun: EntityNoun,
+  count: number,
+): string {
+  return `Each run exports these ${countLabel(
+    count,
+    noun.one,
+    noun.many,
+  )} again. The download expires ${EXPORT_DOWNLOAD_DAYS} days after the export.`;
+}
 export function exportScheduleRunNote(count: number): string {
-  const devices = count.toLocaleString('en-US');
-  return `Each run exports these ${devices} ${
-    count === 1 ? 'device' : 'devices'
-  } again. The download expires ${EXPORT_DOWNLOAD_DAYS} days after the export.`;
+  return exportScheduleRunNoteFor(DEVICE_NOUN, count);
 }
 /** The phases of an export (design section 2, state 04). A Sheet export writes its Sheet last,
  * after the rows are staged (Drive slice design section 6). */
@@ -117,18 +140,48 @@ export const EXPORT_CANCELLED_LINE =
 export const HELP_LABEL = 'Export and import help';
 export const HELP_TITLE = 'Export and import help';
 
+/** The refusal of the export route (design sections 1 and 5). */
+export function exportRefusalTextFor(
+  noun: EntityNoun,
+  status: number,
+  reason: unknown,
+): string {
+  switch (status) {
+    case 409:
+      return `The selection expired. Select the ${noun.many} again, then export.`;
+    case 413:
+      return `The selection holds too many ${noun.many} for one export.`;
+    case 422:
+      return `An edit export holds at most ${EXPORT_ROW_LIMIT.toLocaleString('en-US')} ${noun.many}. Filter the grid to fewer ${noun.many}, then select them again.`;
+    case 403:
+      return `You do not have permission to export these ${noun.many}.`;
+    case 401:
+      return 'Your session ended. Sign in again, then export.';
+    default:
+      return reason === 'nothing-selected'
+        ? `The selection holds no ${noun.many}. Select the ${noun.many} again.`
+        : 'Campus Commander could not start the export. Try again.';
+  }
+}
+
 /**
  * The failure of an export job (design section 5). `export-too-large` is the drafted code of
  * section 1: an edit file past the 1 GiB cap.
  */
 export function exportFailureText(failure: JobFailure | null): string {
+  return exportFailureTextFor(DEVICE_NOUN, failure);
+}
+export function exportFailureTextFor(
+  noun: EntityNoun,
+  failure: JobFailure | null,
+): string {
   switch (failure) {
     case 'export-too-large':
-      return 'The file passed the 1 GiB limit. Filter the grid to fewer devices, then export again.';
+      return `The file passed the 1 GiB limit. Filter the grid to fewer ${noun.many}, then export again.`;
     case 'storage-unavailable':
       return 'Campus Commander could not store the file. Export again.';
     case 'inventory-unavailable':
-      return 'Campus Commander could not read the devices. Export again.';
+      return `Campus Commander could not read the ${noun.many}. Export again.`;
     case 'interrupted':
       return 'The export stopped before it finished. Export again.';
     case 'permission-changed':
