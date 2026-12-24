@@ -14,6 +14,7 @@ import {
   userAttributeFieldTypeSchema,
   userAttributeKeySchema,
   userAttributeRowValueSchema,
+  userAccountValueSchema,
 } from './users';
 import {
   jobDisplayIdSchema,
@@ -42,11 +43,12 @@ const productCode = z.string().min(1).max(64);
 /** One operation ID. Its prefix and number repeat the display ID of its job (section 1.4). An
  * update row adds the field ID, because an update job answers one row per device and field. A
  * category job answers one row, and it names no field. A value job answers one row for each user,
- * so its operation ID repeats the `UAT` display ID and names no field either. */
+ * so its operation ID repeats the `UAT` display ID and names no field either. An account job
+ * repeats the `UAC` display ID and names no field. */
 export const jobOperationIdSchema = z
   .string()
   .regex(
-    /^(?:(?:UPD|CMD|STS|CAT|UAT|CHG)-\d{3,}-\d+|(?:UPD|CHG)-\d{3,}-\d+-(annotatedLocation|annotatedAssetId|annotatedUser|notes|orgUnitPath))$/,
+    /^(?:(?:UPD|CMD|STS|CAT|UAT|CHG|UAC)-\d{3,}-\d+|(?:UPD|CHG)-\d{3,}-\d+-(annotatedLocation|annotatedAssetId|annotatedUser|notes|orgUnitPath))$/,
   );
 
 /** The five writable field IDs of an update operation, in contract order (addendum section 1). */
@@ -78,8 +80,9 @@ export type JobStatus = z.infer<typeof jobStatusSchema>;
  * disable, re-enable, or deprovision. An export job holds `export-devices`, and a validation job
  * holds `validate-device-import`. A category job holds one of the three category actions (document B
  * section 7.1), and a value job holds `set-attributes` (document B section 7.2). The one import job
- * of Execute holds `apply-device-import` (IMP-2 addendum G1), and a change report job holds
- * `report-changes` (audit design section 8). */
+ * of Execute holds `apply-device-import` (IMP-2 addendum G1), a change report job holds
+ * `report-changes` (audit design section 8), and an account job holds one of the six account
+ * actions (S4 design section 1). */
 export const jobActionSchema = z.enum([
   'update-device-annotations',
   'refresh-inventory',
@@ -97,6 +100,12 @@ export const jobActionSchema = z.enum([
   'set-attributes',
   'apply-device-import',
   'report-changes',
+  'suspend-users',
+  'reactivate-users',
+  'move-users',
+  'sign-out-users',
+  'require-password-change',
+  'reset-password',
 ]);
 export type JobAction = z.infer<typeof jobActionSchema>;
 export const JOB_ACTION_LABELS: Readonly<Record<JobAction, string>> = {
@@ -120,6 +129,13 @@ export const JOB_ACTION_LABELS: Readonly<Record<JobAction, string>> = {
   'apply-device-import': 'Import changes',
   // The drafted action name of the change report job (audit design section 8, ruling 2026-12-20).
   'report-changes': 'Change report',
+  // The six account actions of S4 design section 1, in the table order.
+  'suspend-users': 'Suspend users',
+  'reactivate-users': 'Reactivate users',
+  'move-users': 'Move users',
+  'sign-out-users': 'Sign out users',
+  'require-password-change': 'Require password change',
+  'reset-password': 'Reset password',
 };
 
 /** A running full sync knows no total. Its pending count stays unknown. */
@@ -161,6 +177,8 @@ export const jobFailureSchema = z.union([
     'name-in-use',
     'category-changed',
     'not-found',
+    // An account action or reset refused a protected account (S4 design section 1).
+    'account-protected',
   ]),
 ]);
 export type JobFailure = z.infer<typeof jobFailureSchema>;
@@ -793,6 +811,72 @@ export const jobAttributeRowsPageSchema = z.strictObject({
   nextCursor: z.string().min(1).max(1024).nullable(),
 });
 export type JobAttributeRowsPage = z.infer<typeof jobAttributeRowsPageSchema>;
+
+/** The two views of the account result table (S4 design section 2): every row, or the failed
+ * rows. */
+export const JOB_ACCOUNT_ROW_VIEWS = ['all', 'failed'] as const;
+export const jobAccountRowViewSchema = z.enum(JOB_ACCOUNT_ROW_VIEWS);
+export type JobAccountRowView = z.infer<typeof jobAccountRowViewSchema>;
+
+/** The six outcomes of one account operation. Unknown stays apart from Failed (S4 design
+ * section 10). */
+export const JOB_ACCOUNT_OUTCOMES = [
+  'pending',
+  'succeeded',
+  'failed',
+  'unknown',
+  'skipped',
+  'cancelled',
+] as const;
+export const jobAccountOutcomeSchema = z.enum(JOB_ACCOUNT_OUTCOMES);
+export type JobAccountOutcome = z.infer<typeof jobAccountOutcomeSchema>;
+
+/** One row of the account job results (S4 design section 2): the user, the current and the new
+ * value, and the outcome. An action without a value holds null on both sides. */
+export const jobAccountRowSchema = z.strictObject({
+  /** The operation number of the user. */
+  operation: z.number().int().min(1),
+  userId,
+  /** The user name recorded at confirmation, or null when the job holds no recorded entry. */
+  userName: z.string().max(4096).nullable(),
+  primaryEmail: z.email().max(254),
+  /** The value that the preview read. */
+  currentValue: userAccountValueSchema,
+  /** The value that the job writes. */
+  newValue: userAccountValueSchema,
+  outcome: jobAccountOutcomeSchema,
+  /** The drafted failure text, or the Google reason when no draft exists, or null. */
+  failureText: z.string().min(1).max(1024).nullable(),
+});
+export type JobAccountRow = z.infer<typeof jobAccountRowSchema>;
+
+/** One page of the account job results. The six outcomes add up to `all`. */
+export const jobAccountRowsPageSchema = z.strictObject({
+  rows: z.array(jobAccountRowSchema).max(1000),
+  totals: z
+    .strictObject({
+      all: count,
+      succeeded: count,
+      failed: count,
+      unknown: count,
+      skipped: count,
+      cancelled: count,
+      pending: count,
+    })
+    .refine(
+      (totals) =>
+        totals.all ===
+        totals.succeeded +
+          totals.failed +
+          totals.unknown +
+          totals.skipped +
+          totals.cancelled +
+          totals.pending,
+      { message: 'The six outcomes add up to all.' },
+    ),
+  nextCursor: z.string().min(1).max(1024).nullable(),
+});
+export type JobAccountRowsPage = z.infer<typeof jobAccountRowsPageSchema>;
 
 /** The requesters answer of section 2.5. */
 export const jobRequestersSchema = z.strictObject({

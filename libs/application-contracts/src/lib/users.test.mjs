@@ -33,6 +33,20 @@ import {
   userAttributeJobReceiptSchema,
   userAttributeTargetSchema,
   userAttributeTargetsPageSchema,
+  USER_ACCOUNT_ACTIONS,
+  USER_ACCOUNT_CONFIRM_PHRASES,
+  USER_ACCOUNT_EXCLUSION_REASONS,
+  USER_ACCOUNT_PREVIEW_ACTIONS,
+  USER_ACCOUNT_REFUSALS,
+  USER_ACCOUNT_TARGET_VIEWS,
+  userAccountActionsSchema,
+  userAccountFailureText,
+  userAccountJobItemSchema,
+  userAccountJobReceiptSchema,
+  userAccountPreviewConfirmRequestSchema,
+  userAccountPreviewRequestSchema,
+  userAccountPreviewSchema,
+  userAccountTargetsPageSchema,
   userByIdsSchema,
   userDetailSchema,
   userDomainRefreshSchema,
@@ -1909,6 +1923,293 @@ test('the edit request shape carries 2,500 edits on 500 users and the list bound
     userAttributeEditPreviewRequestShapeSchema.safeParse({ edits: [] }).success,
     false,
   );
+});
+
+/** Assert each case of one account schema. A case is a label, a value, and the expected answer. */
+function accountCases(schema, cases) {
+  for (const [label, value, accepted] of cases)
+    assert.equal(schema.safeParse(value).success, accepted, label);
+}
+const accountTab = '1a2b3c4d-5e6f-4081-92a3-b4c5d6e7f809';
+
+test('an account preview request names one tab or one user, one of five actions, and a destination for a move alone', () => {
+  assert.deepEqual(USER_ACCOUNT_PREVIEW_ACTIONS, [
+    'suspend',
+    'reactivate',
+    'move-org-unit',
+    'sign-out',
+    'require-password-change',
+  ]);
+  assert.deepEqual(USER_ACCOUNT_ACTIONS, [
+    ...USER_ACCOUNT_PREVIEW_ACTIONS,
+    'reset-password',
+  ]);
+  assert.deepEqual(USER_ACCOUNT_CONFIRM_PHRASES, {
+    suspend: 'SUSPEND',
+    'sign-out': 'SIGN OUT',
+  });
+  const target = { gridId: 'users', tabId: accountTab };
+  for (const subject of [target, { userId: 'user-1' }])
+    for (const action of USER_ACCOUNT_PREVIEW_ACTIONS) {
+      const move = action === 'move-org-unit';
+      accountCases(userAccountPreviewRequestSchema, [
+        [action, { ...subject, action, destination: null }, !move],
+        [`${action} to /B`, { ...subject, action, destination: '/B' }, move],
+      ]);
+    }
+  const move = { action: 'move-org-unit', destination: '/B' };
+  const suspend = { action: 'suspend', destination: null };
+  accountCases(userAccountPreviewRequestSchema, [
+    [
+      'the reset has its own route',
+      { userId: 'user-1', action: 'reset-password', destination: null },
+      false,
+    ],
+    ['both subjects', { ...target, userId: 'user-1', ...suspend }, false],
+    ['no subject', suspend, false],
+    ['a tab without its grid', { tabId: accountTab, ...suspend }, false],
+    ['another grid', { ...target, gridId: 'devices', ...suspend }, false],
+    ['no destination key', { userId: 'user-1', action: 'suspend' }, false],
+    ['a user list', { userIds: ['user-1'], ...suspend }, false],
+    [
+      'an empty destination',
+      { userId: 'user-1', ...move, destination: '' },
+      false,
+    ],
+    [
+      'a destination without a slash',
+      { userId: 'user-1', ...move, destination: 'B' },
+      false,
+    ],
+  ]);
+});
+
+test('an account preview answer keeps its counts consistent', () => {
+  const preview = {
+    previewId: accountTab,
+    source: 'selection',
+    action: 'suspend',
+    destination: null,
+    preparedAt: at,
+    expiresAt: at,
+    digest: 'a'.repeat(64),
+    selected: 5,
+    proposed: 3,
+    excluded: 2,
+    outside: 2,
+    googleAdministrators: 3,
+  };
+  assert.deepEqual(userAccountPreviewSchema.parse(preview), preview);
+  accountCases(userAccountPreviewSchema, [
+    ['one user', { ...preview, source: 'one-user' }, true],
+    ['an edit list', { ...preview, source: 'edit-list' }, false],
+    ['selected is the sum', { ...preview, selected: 6 }, false],
+    ['outside is excluded', { ...preview, outside: 3 }, false],
+    [
+      'administrators are proposed',
+      { ...preview, googleAdministrators: 4 },
+      false,
+    ],
+    [
+      'Reactivate counts no administrator',
+      { ...preview, action: 'reactivate' },
+      false,
+    ],
+    [
+      'Reactivate without one',
+      { ...preview, action: 'reactivate', googleAdministrators: 0 },
+      true,
+    ],
+    ['Suspend has no destination', { ...preview, destination: '/B' }, false],
+    [
+      'Move has a destination',
+      { ...preview, action: 'move-org-unit', destination: '/B' },
+      true,
+    ],
+    ['Move without one', { ...preview, action: 'move-org-unit' }, false],
+  ]);
+});
+
+test('an account target row carries the warning, both values, and one of five reasons', () => {
+  assert.deepEqual(USER_ACCOUNT_EXCLUSION_REASONS, [
+    'outside-write-scope',
+    'connection-account',
+    'already-suspended',
+    'already-active',
+    'already-in-org-unit',
+  ]);
+  assert.deepEqual(USER_ACCOUNT_TARGET_VIEWS, ['all', 'proposed', 'excluded']);
+  const target = {
+    userId: 'user-1',
+    userName: 'Alex Rivera',
+    primaryEmail: 'alex@example.org',
+    orgUnitPath: '/Schools/A',
+    googleRole: null,
+    currentValue: false,
+    newValue: true,
+    reason: null,
+  };
+  const pageOf = (row) => ({ targets: [row], nextCursor: null });
+  assert.deepEqual(
+    userAccountTargetsPageSchema.parse(pageOf(target)),
+    pageOf(target),
+  );
+  const { reason, ...withoutReason } = target;
+  assert.equal(reason, null);
+  accountCases(userAccountTargetsPageSchema, [
+    ...USER_ACCOUNT_EXCLUSION_REASONS.map((code) => [
+      code,
+      pageOf({ ...target, reason: code }),
+      true,
+    ]),
+    ['another reason', pageOf({ ...target, reason: 'archived' }), false],
+    ['no reason key', pageOf(withoutReason), false],
+    ['super', pageOf({ ...target, googleRole: 'super' }), true],
+    ['delegated', pageOf({ ...target, googleRole: 'delegated' }), true],
+    ['another role', pageOf({ ...target, googleRole: 'none' }), false],
+    [
+      'two paths',
+      pageOf({ ...target, currentValue: '/A', newValue: '/B' }),
+      true,
+    ],
+    [
+      'no value',
+      pageOf({ ...target, currentValue: null, newValue: null }),
+      true,
+    ],
+    ['a number', pageOf({ ...target, newValue: 1 }), false],
+    ['another field', pageOf({ ...target, attribute: 'Grade' }), false],
+  ]);
+});
+
+test('an account confirm carries the digest and the phrase, and its receipt names a UAC job', () => {
+  const digest = 'b'.repeat(64);
+  accountCases(userAccountPreviewConfirmRequestSchema, [
+    ['no phrase', { digest, typedPhrase: null }, true],
+    ['a phrase', { digest, typedPhrase: 'SIGN OUT' }, true],
+    ['no phrase key', { digest }, false],
+    ['a short digest', { digest: 'b', typedPhrase: null }, false],
+  ]);
+  accountCases(userAccountJobReceiptSchema, [
+    ['an account job', { jobId: accountTab, displayId: 'UAC-001' }, true],
+    ['a value job', { jobId: accountTab, displayId: 'UAT-001' }, false],
+  ]);
+});
+
+test('the account action list holds zero to five entries, each action once, and one status action', () => {
+  assert.deepEqual(USER_ACCOUNT_REFUSALS, [
+    'connection-account',
+    'google-administrator',
+    'campus-commander-account',
+  ]);
+  const actions = (...names) => ({
+    actions: names.map((action) => ({ action, refusal: null })),
+  });
+  const rest = [
+    'move-org-unit',
+    'sign-out',
+    'require-password-change',
+    'reset-password',
+  ];
+  accountCases(userAccountActionsSchema, [
+    ['no entry', actions(), true],
+    ['an active user', actions('suspend', ...rest), true],
+    ['a suspended user', actions('reactivate', ...rest), true],
+    ['both status actions', actions('suspend', 'reactivate'), false],
+    ['an action twice', actions('sign-out', 'sign-out'), false],
+    ['six entries', actions('suspend', 'reactivate', ...rest), false],
+    ['another action', actions('archive'), false],
+    ...USER_ACCOUNT_REFUSALS.map((refusal) => [
+      refusal,
+      { actions: [{ action: 'reset-password', refusal }] },
+      true,
+    ]),
+    [
+      'another refusal',
+      { actions: [{ action: 'suspend', refusal: 'archived' }] },
+      false,
+    ],
+    ['no refusal key', { actions: [{ action: 'suspend' }] }, false],
+  ]);
+});
+
+test('an account job item names one user, and the action decides the type of both values', () => {
+  const primaryEmail = 'alex@example.org';
+  const item = (action, before, after) => ({
+    'user-1': { primaryEmail, action, before, after },
+  });
+  const values = {
+    status: [false, true],
+    path: ['/A', '/B'],
+    none: [null, null],
+  };
+  const kinds = {
+    suspend: 'status',
+    reactivate: 'status',
+    'move-org-unit': 'path',
+    'sign-out': 'none',
+    'require-password-change': 'none',
+  };
+  assert.deepEqual(Object.keys(kinds), USER_ACCOUNT_PREVIEW_ACTIONS);
+  // Each of the two values needs the type of the action, whatever the other one holds.
+  const pairs = Object.entries(values);
+  for (const [action, kind] of Object.entries(kinds))
+    accountCases(
+      userAccountJobItemSchema,
+      pairs.flatMap(([from, [before]]) =>
+        pairs.map(([to, [, after]]) => [
+          `${action} from ${from} to ${to}`,
+          item(action, before, after),
+          from === kind && to === kind,
+        ]),
+      ),
+    );
+  const suspend = item('suspend', false, true);
+  accountCases(userAccountJobItemSchema, [
+    ['the reset', item('reset-password', null, null), false],
+    ['no user', {}, false],
+    ['two users', { ...suspend, 'user-2': suspend['user-1'] }, false],
+    [
+      'no email',
+      { 'user-1': { action: 'suspend', before: false, after: true } },
+      false,
+    ],
+  ]);
+});
+
+test('an account failure takes the text of the value job, except for three codes', () => {
+  const own = {
+    'invalid-response': 'Google answered without the new state.',
+    'permission-changed':
+      'The permission for this action changed before this user was changed.',
+    'account-protected': 'This account is protected.',
+  };
+  for (const [code, text] of Object.entries(own)) {
+    assert.equal(userAccountFailureText(code), text);
+    assert.notEqual(userAttributeFailureText(code), text);
+  }
+  for (const code of [
+    'not-found',
+    'credential-rejected',
+    'delegation-not-authorized',
+    'api-not-enabled',
+    'policy-restricted',
+    'scope-mismatch',
+    'permission-denied',
+    'quota',
+    'provider-unavailable',
+    'network-failure',
+    'wrong-customer',
+    'request-failed',
+    'key-unavailable',
+    'interrupted',
+    'connection-changed',
+  ]) {
+    assert.equal(typeof userAccountFailureText(code), 'string', code);
+    assert.equal(userAccountFailureText(code), userAttributeFailureText(code));
+  }
+  assert.equal(userAccountFailureText('other-code', 'reason'), 'reason');
+  assert.equal(userAccountFailureText('other-code'), null);
 });
 
 test('every value failure code has a drafted text, and a Google reason fills a gap', () => {

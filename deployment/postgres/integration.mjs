@@ -48,6 +48,7 @@ import { qualifyBatchScopeScreen } from './batch-scope-screen.integration.mjs';
 import { qualifyJobPaths } from './job-paths.integration.mjs';
 import { qualifyWriteScope } from './write-scope.integration.mjs';
 import { qualifyAssetScopeKinds } from './asset-scope-kinds.integration.mjs';
+import { qualifyUserAccountJobs } from './user-account-jobs.integration.mjs';
 import { qualifyUserProtection } from './user-protection.integration.mjs';
 import { qualifyJobVisibility } from './job-visibility.integration.mjs';
 import { qualifyDeviceJobSteps } from './device-job-steps.integration.mjs';
@@ -723,6 +724,18 @@ try {
       migrator: migrators[0],
       second: migrators[1],
       issuer,
+    })),
+  );
+  // Users S4-B2: the account action job schema, cache function, and confirmation pair
+  // (design sections 1, 2, 8, 9, 10, and 11).
+  results.push(
+    ...(await qualifyUserAccountJobs({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+      issuer,
+      password,
     })),
   );
   results.push(

@@ -45,6 +45,8 @@ const prefixes = {
   deviceCommand: 'CMD',
   deviceImportApply: 'CHG',
   userAttributeUpdate: 'UAT',
+  userAccountAction: 'UAC',
+  userPasswordReset: 'UAC',
 };
 let ordinal = 0;
 
@@ -669,6 +671,197 @@ test('a scheduled-run row keeps the job-creation baseline label and baseline val
   });
   assert.equal(report.actorId, null);
   assert.equal(report.time, row.begunAt);
+});
+
+/** The six account actions of one user: the job item, the success entry, and the report values. */
+const status = (suspended, orgUnitPath = '/Schools/A') => ({
+  observed: { suspended, suspensionReason: null, orgUnitPath },
+});
+const value = (content) => ({ state: 'value', value: content });
+const unavailable = { state: 'unavailable' };
+const notApplicable = { state: 'notApplicable' };
+const accountActions = [
+  {
+    action: 'suspend',
+    item: [false, true],
+    entry: status(true),
+    field: 'suspended',
+    values: [value(false), value(true)],
+  },
+  {
+    action: 'reactivate',
+    item: [true, false],
+    entry: status(false),
+    field: 'suspended',
+    values: [value(true), value(false)],
+  },
+  {
+    action: 'move-org-unit',
+    item: ['/Schools/A', '/Schools/B'],
+    entry: status(false, '/Schools/B'),
+    field: 'orgUnitPath',
+    values: [value('/Schools/A'), value('/Schools/B')],
+  },
+  {
+    action: 'sign-out',
+    item: [null, null],
+    entry: { observed: null },
+    field: 'signOut',
+    values: [notApplicable, notApplicable],
+  },
+  {
+    action: 'require-password-change',
+    item: [null, null],
+    entry: { observed: { changePasswordAtNextLogin: true } },
+    field: 'changePasswordAtNextLogin',
+    values: [notApplicable, notApplicable],
+  },
+  // The reset leaves no job file and no result file (S4 design section 3.4).
+  {
+    action: 'reset-password',
+    type: 'userPasswordReset',
+    field: 'password',
+    values: [notApplicable, notApplicable],
+  },
+];
+
+/** Write the files that one account job leaves and answer its frozen index row. */
+async function accountRow(
+  { action, type = 'userAccountAction', item, entry },
+  { outcome = 'succeeded', jobFile = true, resultFile = true, begunAt } = {},
+) {
+  const row = indexRow({
+    type,
+    itemKey: 'user-1',
+    batch: 0,
+    outcome,
+    ...(begunAt === undefined ? {} : { begunAt }),
+  });
+  if (jobFile && item !== undefined)
+    await writeConfig(row.jobId, type, 'users', [
+      {
+        'user-1': {
+          primaryEmail: 'alex@example.org',
+          action,
+          before: item[0],
+          after: item[1],
+        },
+      },
+    ]);
+  // A failed entry holds the state that Google answered. The report shows none of it.
+  if (resultFile && entry !== undefined)
+    await writeBatch(row.jobId, row.executionId, 'verifyApiData', 0, {
+      success:
+        outcome === 'succeeded'
+          ? [{ 'user-1': { ...entry, observedAt: at(500) } }]
+          : [],
+      failure:
+        outcome === 'failed'
+          ? [{ 'user-1': { ...entry, error: 'invalid-response' } }]
+          : [],
+    });
+  return row;
+}
+
+/** The report row of one account job, as its one field on both sides. */
+async function accountReport(entry, options) {
+  const report = await readOne(await accountRow(entry, options));
+  return { before: report.before.values, after: report.after };
+}
+
+test('a report of one user with all six account actions completes with the values of each action', async () => {
+  const items = [];
+  for (const [index, entry] of accountActions.entries())
+    items.push({
+      [index]: await accountRow(entry, { begunAt: at(1_000 - index) }),
+    });
+  const context = readerContext();
+  const read = await reader.sendRound(items, context);
+  assert.deepEqual(read.failure, []);
+  assert.equal(read.success.length, 6);
+  const answer = await aggregate.run(
+    { ...context, step: 'aggregateDataset' },
+    {
+      store,
+      own: async () => null,
+      result: async () => read,
+      batches: () => 1,
+    },
+  );
+  assert.deepEqual(answer.failure, []);
+  assert.equal(answer.success[0]['report.json'].rows, 6);
+  const report = auditReportFileSchema.parse(
+    await store.readJson(
+      reportPath(context.jobId, context.executionId),
+      10_000_000,
+    ),
+  );
+  assert.deepEqual(
+    report.rows.map(({ type, before, after: afterValues }) => ({
+      type,
+      before: before.values,
+      after: afterValues,
+    })),
+    accountActions.map(({ type = 'userAccountAction', field, values }) => ({
+      type,
+      before: { [field]: values[0] },
+      after: { [field]: values[1] },
+    })),
+  );
+});
+
+test('an account row without a success entry holds its before value alone', async () => {
+  for (const entry of accountActions)
+    for (const options of [{ outcome: 'failed' }, { resultFile: false }])
+      assert.deepEqual(
+        await accountReport(entry, options),
+        {
+          before: { [entry.field]: entry.values[0] },
+          after: {
+            [entry.field]:
+              entry.values[1].state === 'value' ? unavailable : notApplicable,
+          },
+        },
+        `${entry.action} ${JSON.stringify(options)}`,
+      );
+});
+
+test('an account row without its job file breaks no report and invents no value', async () => {
+  for (const entry of accountActions) {
+    const written =
+      entry.values[1].state === 'value'
+        ? {
+            suspended: value(entry.entry.observed.suspended),
+            orgUnitPath: value(entry.entry.observed.orgUnitPath),
+          }
+        : null;
+    // The success entry names the two actions without a value. For the three others it holds both
+    // written columns, and no file names the one that the job changed.
+    assert.deepEqual(
+      await accountReport(entry, { jobFile: false }),
+      written === null
+        ? {
+            before: { [entry.field]: notApplicable },
+            after: { [entry.field]: notApplicable },
+          }
+        : {
+            before: { suspended: unavailable, orgUnitPath: unavailable },
+            after: written,
+          },
+      entry.action,
+    );
+    // Without both files, only the type is known. The reset has one action.
+    assert.deepEqual(
+      await accountReport(entry, { jobFile: false, resultFile: false }),
+      entry.action === 'reset-password'
+        ? {
+            before: { [entry.field]: notApplicable },
+            after: { [entry.field]: notApplicable },
+          }
+        : { before: {}, after: {} },
+      entry.action,
+    );
+  }
 });
 
 test('aggregateDataset joins the batch rows newest first and a retry writes no second file', async () => {

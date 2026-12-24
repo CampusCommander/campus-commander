@@ -1244,3 +1244,270 @@ export function userAttributeFailureText(
 ): string | null {
   return USER_ATTRIBUTE_FAILURE_TEXT[failure] ?? googleReason;
 }
+
+/** The five stored actions of an account job, which the preview routes accept (S4 design section 1).
+ * The password reset has its own job type and its own route. */
+export const USER_ACCOUNT_PREVIEW_ACTIONS = [
+  'suspend',
+  'reactivate',
+  'move-org-unit',
+  'sign-out',
+  'require-password-change',
+] as const;
+export const userAccountPreviewActionSchema = z.enum(
+  USER_ACCOUNT_PREVIEW_ACTIONS,
+);
+export type UserAccountPreviewAction = z.infer<
+  typeof userAccountPreviewActionSchema
+>;
+
+/** The six stored account actions of S4 design section 1, in table order. */
+export const USER_ACCOUNT_ACTIONS = [
+  ...USER_ACCOUNT_PREVIEW_ACTIONS,
+  'reset-password',
+] as const;
+export const userAccountActionSchema = z.enum(USER_ACCOUNT_ACTIONS);
+export type UserAccountAction = z.infer<typeof userAccountActionSchema>;
+
+/** The phrases that a selection types to confirm, by stored action (D8). Every other confirm takes
+ * no phrase. `cc.begin_user_account_confirm` compares the same two texts. */
+export const USER_ACCOUNT_CONFIRM_PHRASES = {
+  suspend: 'SUSPEND',
+  'sign-out': 'SIGN OUT',
+} as const;
+
+const accountRequest = {
+  action: userAccountPreviewActionSchema,
+  /** The destination path of Move, or null for each other action. */
+  destination: orgUnitPath.nullable(),
+};
+const destinationFollowsAction = (value: {
+  readonly action: UserAccountPreviewAction;
+  readonly destination: string | null;
+}): boolean =>
+  (value.action === 'move-org-unit') === (value.destination !== null);
+const destinationRule = { message: 'Only a move carries a destination.' };
+
+/** The body of `POST /api/users/account-previews`: the server-side selection of one tab, or one
+ * user. The browser sends no user list. */
+export const userAccountPreviewRequestSchema = z
+  .union([
+    z.strictObject({ ...userSelectionKeySchema.shape, ...accountRequest }),
+    z.strictObject({ userId, ...accountRequest }),
+  ])
+  .refine(destinationFollowsAction, destinationRule);
+export type UserAccountPreviewRequest = z.infer<
+  typeof userAccountPreviewRequestSchema
+>;
+
+/** The answer of `POST /api/users/account-previews`: the counts, the digest, and the expiry. */
+export const userAccountPreviewSchema = z
+  .strictObject({
+    previewId: z.uuid(),
+    source: z.enum(['selection', 'one-user']),
+    action: userAccountPreviewActionSchema,
+    destination: orgUnitPath.nullable(),
+    preparedAt: timestamp,
+    expiresAt: timestamp,
+    digest: manifestDigest,
+    selected: count,
+    proposed: count,
+    excluded: count,
+    outside: count,
+    googleAdministrators: count,
+  })
+  .refine(
+    (preview) => preview.selected === preview.proposed + preview.excluded,
+    { message: 'The selected count sums proposed and excluded.' },
+  )
+  .refine((preview) => preview.outside <= preview.excluded, {
+    message: 'The outside count is at most the excluded count.',
+  })
+  .refine((preview) => preview.googleAdministrators <= preview.proposed, {
+    message: 'Google administrators count proposed users only.',
+  })
+  .refine(
+    (preview) =>
+      preview.action !== 'reactivate' || preview.googleAdministrators === 0,
+    { message: 'Reactivate counts no Google administrator.' },
+  )
+  .refine(destinationFollowsAction, destinationRule);
+export type UserAccountPreview = z.infer<typeof userAccountPreviewSchema>;
+
+/** The five exclusion reasons of design section 2, in table order. */
+export const USER_ACCOUNT_EXCLUSION_REASONS = [
+  'outside-write-scope',
+  'connection-account',
+  'already-suspended',
+  'already-active',
+  'already-in-org-unit',
+] as const;
+export const userAccountExclusionReasonSchema = z.enum(
+  USER_ACCOUNT_EXCLUSION_REASONS,
+);
+export type UserAccountExclusionReason = z.infer<
+  typeof userAccountExclusionReasonSchema
+>;
+
+/** The three target views of `GET /api/users/account-previews/{previewId}/targets`. */
+export const USER_ACCOUNT_TARGET_VIEWS = [
+  'all',
+  'proposed',
+  'excluded',
+] as const;
+export const userAccountTargetViewSchema = z.enum(USER_ACCOUNT_TARGET_VIEWS);
+export type UserAccountTargetView = z.infer<typeof userAccountTargetViewSchema>;
+
+/** The Google administrator warning of a target row. It excludes nobody. */
+export const userAccountGoogleRoleSchema = z.enum(['super', 'delegated']);
+export type UserAccountGoogleRole = z.infer<typeof userAccountGoogleRoleSchema>;
+
+/** One account value: the `suspended` flag for Suspend and Reactivate, a path for Move, or null for
+ * the two actions without a value. */
+export const userAccountValueSchema = z.union([
+  z.boolean(),
+  orgUnitPath,
+  z.null(),
+]);
+export type UserAccountValue = z.infer<typeof userAccountValueSchema>;
+
+/** One frozen row of an account preview (S4 design section 2). A row holds a reason exactly when the
+ * preview excludes the user, so a null reason marks a proposed user. */
+export const userAccountTargetSchema = z.strictObject({
+  userId,
+  /** The user name of the cache, or null when the user left the cache. */
+  userName: z.string().max(4096).nullable(),
+  primaryEmail: z.email().max(254),
+  orgUnitPath,
+  /** The warning of D7, or null for Reactivate and a user without an admin role. */
+  googleRole: userAccountGoogleRoleSchema.nullable(),
+  /** The value that the preview read. */
+  currentValue: userAccountValueSchema,
+  /** The value that the job writes. */
+  newValue: userAccountValueSchema,
+  /** The reason that excludes the user, or null when the action proposes it. */
+  reason: userAccountExclusionReasonSchema.nullable(),
+});
+export type UserAccountTarget = z.infer<typeof userAccountTargetSchema>;
+
+/** The answer of `GET /api/users/account-previews/{previewId}/targets`. */
+export const userAccountTargetsPageSchema = z.strictObject({
+  targets: z.array(userAccountTargetSchema).max(1000),
+  nextCursor: z.string().min(1).max(1024).nullable(),
+});
+export type UserAccountTargetsPage = z.infer<
+  typeof userAccountTargetsPageSchema
+>;
+
+/** The confirm body of an account preview: `{ digest, typedPhrase }`. The caller trims the
+ * phrase. */
+export const userAccountPreviewConfirmRequestSchema = z.strictObject({
+  digest: manifestDigest,
+  typedPhrase: z.string().max(64).nullable(),
+});
+export type UserAccountPreviewConfirmRequest = z.infer<
+  typeof userAccountPreviewConfirmRequestSchema
+>;
+
+/** The receipt of an account preview confirm. It names the `UAC-` job. */
+export const userAccountJobReceiptSchema = z
+  .strictObject({
+    jobId: z.uuid(),
+    displayId: jobDisplayIdSchema,
+  })
+  .refine((receipt) => receipt.displayId.startsWith('UAC-'), {
+    message: 'An account job carries a UAC display ID.',
+  });
+export type UserAccountJobReceipt = z.infer<typeof userAccountJobReceiptSchema>;
+
+/** The refusal names of the account action list (design section 2). */
+export const USER_ACCOUNT_REFUSALS = [
+  'connection-account',
+  'google-administrator',
+  'campus-commander-account',
+] as const;
+export const userAccountRefusalSchema = z.enum(USER_ACCOUNT_REFUSALS);
+export type UserAccountRefusal = z.infer<typeof userAccountRefusalSchema>;
+
+/** One entry of the account action list: the action and its refusal, or null. */
+export const userAccountActionEntrySchema = z.strictObject({
+  action: userAccountActionSchema,
+  refusal: userAccountRefusalSchema.nullable(),
+});
+export type UserAccountActionEntry = z.infer<
+  typeof userAccountActionEntrySchema
+>;
+
+/** The answer of `GET /api/users/:userId/account-actions`: zero to five entries. Each action
+ * occurs at most once, and Suspend and Reactivate never occur together. */
+export const userAccountActionsSchema = z.strictObject({
+  actions: z
+    .array(userAccountActionEntrySchema)
+    .max(5)
+    .refine(
+      (entries) =>
+        new Set(entries.map((entry) => entry.action)).size === entries.length,
+      { message: 'Each action occurs at most once.' },
+    )
+    .refine(
+      (entries) =>
+        !(
+          entries.some((entry) => entry.action === 'suspend') &&
+          entries.some((entry) => entry.action === 'reactivate')
+        ),
+      { message: 'Suspend and Reactivate never occur together.' },
+    ),
+});
+export type UserAccountActions = z.infer<typeof userAccountActionsSchema>;
+
+/** One entry of the account job item. The email is the cached address at the preview. Both values
+ * are booleans for Suspend and Reactivate, paths for Move, and null for the two other actions. */
+export const userAccountJobEntrySchema = z
+  .strictObject({
+    primaryEmail: z.email().max(254),
+    action: userAccountPreviewActionSchema,
+    before: userAccountValueSchema,
+    after: userAccountValueSchema,
+  })
+  .refine(
+    (entry) => {
+      if (entry.action === 'suspend' || entry.action === 'reactivate')
+        return (
+          typeof entry.before === 'boolean' && typeof entry.after === 'boolean'
+        );
+      if (entry.action === 'move-org-unit')
+        return (
+          typeof entry.before === 'string' && typeof entry.after === 'string'
+        );
+      return entry.before === null && entry.after === null;
+    },
+    { message: 'The action decides the item values.' },
+  );
+export type UserAccountJobEntry = z.infer<typeof userAccountJobEntrySchema>;
+
+/** One jobConfig item of the account job at data key `users`: `{ "<userId>": entry }`. */
+export const userAccountJobItemSchema = z
+  .record(userId, userAccountJobEntrySchema)
+  .refine((item) => Object.keys(item).length === 1, {
+    message: 'An account job item names one user.',
+  });
+export type UserAccountJobItem = z.infer<typeof userAccountJobItemSchema>;
+
+/** The drafted text of a failed account operation. It takes the text of the value job for each code
+ * except three. Two of those texts name attributes or values, and the value job has no
+ * `account-protected`. */
+const USER_ACCOUNT_FAILURE_TEXT: Readonly<Record<string, string>> = {
+  ...USER_ATTRIBUTE_FAILURE_TEXT,
+  'invalid-response': 'Google answered without the new state.',
+  'permission-changed':
+    'The permission for this action changed before this user was changed.',
+  'account-protected': 'This account is protected.',
+};
+
+/** The text of one account failure code, or the Google reason when the code has no draft. */
+export function userAccountFailureText(
+  failure: string,
+  googleReason: string | null = null,
+): string | null {
+  return USER_ACCOUNT_FAILURE_TEXT[failure] ?? googleReason;
+}

@@ -2773,7 +2773,9 @@ export async function qualifyJobVisibility({
               ? 'reboot'
               : ['deviceUpdate', 'deviceStatus'].includes(type)
                 ? 'annotated-location'
-                : null;
+                : type === 'userAccountAction'
+                  ? 'suspend'
+                  : null;
           const actor = ['deviceChangeReport', 'userChangeReport'].includes(
             type,
           )
@@ -4073,7 +4075,9 @@ export async function qualifyJobVisibility({
                       ? 'reboot'
                       : ['deviceUpdate', 'deviceStatus'].includes(type)
                         ? 'annotated-location'
-                        : null,
+                        : type === 'userAccountAction'
+                          ? 'suspend'
+                          : null,
               });
           await insertExecution(job.jobId, {
             status: 'queued',

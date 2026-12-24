@@ -63,13 +63,15 @@ interface SourceLayout {
   readonly resultStep: JobStepName;
 }
 
-/** The five source types of the report table, with the files that each one leaves. */
+/** The seven source types of the report table, with the files that each one leaves. */
 const SOURCE_LAYOUTS: Readonly<Record<AuditReportType, SourceLayout>> = {
   deviceUpdate: { dataKey: 'devices', resultStep: 'verifyApiData' },
   deviceStatus: { dataKey: 'devices', resultStep: 'verifyApiData' },
   deviceCommand: { dataKey: 'devices', resultStep: 'pollCommands' },
   deviceImportApply: { dataKey: 'devices', resultStep: 'verifyApiData' },
   userAttributeUpdate: { dataKey: 'users', resultStep: 'verifyApiData' },
+  userAccountAction: { dataKey: 'users', resultStep: 'verifyApiData' },
+  userPasswordReset: { dataKey: 'users', resultStep: 'verifyApiData' },
 };
 
 /** One source entry read from a batchResults file or from `results.json`. */
@@ -274,6 +276,10 @@ function valuesOf(
       return importValues(beforeItem, entry);
     case 'userAttributeUpdate':
       return attributeValues(beforeItem, entry);
+    case 'userAccountAction':
+      return accountValues(beforeItem, entry);
+    case 'userPasswordReset':
+      return notApplicableValues('password');
   }
 }
 
@@ -442,6 +448,92 @@ function observedAttributes(
 /** A present JSON value. Null is an actual empty value, never an unavailable one. */
 function present(value: unknown): AuditReportValue {
   return { state: 'value', value: value as AuditReportJson };
+}
+
+/**
+ * The account row of S4 design section 10. Suspend and Reactivate show `suspended`, and Move shows
+ * `orgUnitPath`. Before comes from the job item, and after comes from a success entry. The two
+ * actions without a value are notApplicable on both sides.
+ */
+function accountValues(
+  beforeItem: unknown,
+  entry: SourceEntry | undefined,
+): RowValues {
+  const observed = succeededObservation(entry);
+  switch (accountActionOf(beforeItem, entry, observed)) {
+    case 'suspend':
+    case 'reactivate':
+      return accountColumns(['suspended'], beforeItem, observed);
+    case 'move-org-unit':
+      return accountColumns(['orgUnitPath'], beforeItem, observed);
+    case 'sign-out':
+      return notApplicableValues('signOut');
+    case 'require-password-change':
+      return notApplicableValues('changePasswordAtNextLogin');
+    default:
+      // No file names the action, so the row shows each written column that Google answered.
+      return accountColumns(
+        observed === undefined ? [] : ['suspended', 'orgUnitPath'],
+        beforeItem,
+        observed,
+      );
+  }
+}
+
+/**
+ * The stored action of one account item. The job item names it. Without the job file, a success
+ * entry still tells the two actions without a value: Sign out holds no observed state, and Require
+ * password change holds `changePasswordAtNextLogin`.
+ */
+function accountActionOf(
+  beforeItem: unknown,
+  entry: SourceEntry | undefined,
+  observed: Record<string, unknown> | undefined,
+): unknown {
+  if (isRecord(beforeItem)) return beforeItem['action'];
+  if (entry?.outcome !== 'succeeded') return undefined;
+  if (observed === undefined) return 'sign-out';
+  return Object.hasOwn(observed, 'changePasswordAtNextLogin')
+    ? 'require-password-change'
+    : undefined;
+}
+
+/** The `observed` object of a success entry, or undefined when the entry holds none. */
+function succeededObservation(
+  entry: SourceEntry | undefined,
+): Record<string, unknown> | undefined {
+  if (entry?.outcome !== 'succeeded' || !isRecord(entry.value))
+    return undefined;
+  const observed = entry.value['observed'];
+  return isRecord(observed) ? observed : undefined;
+}
+
+/** The named columns of an account row. A value that its file does not hold is unavailable. */
+function accountColumns(
+  columns: readonly string[],
+  beforeItem: unknown,
+  observed: Record<string, unknown> | undefined,
+): RowValues {
+  const values: RowValues = { before: {}, after: {} };
+  for (const column of columns) {
+    values.before[column] =
+      isRecord(beforeItem) && Object.hasOwn(beforeItem, 'before')
+        ? present(beforeItem['before'])
+        : UNAVAILABLE;
+    values.after[column] =
+      observed !== undefined && Object.hasOwn(observed, column)
+        ? present(observed[column])
+        : UNAVAILABLE;
+  }
+  return values;
+}
+
+/** One field without a value on either side. The row of the password reset reads no file. */
+function notApplicableValues(field: string): RowValues {
+  return {
+    before: { [field]: NOT_APPLICABLE },
+    after: { [field]: NOT_APPLICABLE },
+  };
 }
 
 /** Read one own map value. An absent key answers undefined. */

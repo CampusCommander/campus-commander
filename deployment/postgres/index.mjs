@@ -188,6 +188,7 @@ export async function loadMigrations() {
       '085-job-visible-drop',
       '086-asset-scope-kinds',
       '087-user-protection',
+      '088-user-account-jobs',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -726,6 +727,19 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
       // revokes it).
       await client.query(
         `GRANT EXECUTE ON FUNCTION cc.user_protection(uuid,integer,jsonb) TO ${role}`,
+      );
+    }
+    if (migrations.some(({ id }) => id === '088-user-account-jobs')) {
+      // Users S4-B2. The runtime role alone executes the account cache write and the account
+      // confirmation pair, and it executes `cc.full_platform_administrator` for the action list
+      // of S4-B4. Each function is SECURITY DEFINER with the fixed search path, and PUBLIC holds
+      // nothing (the migration revokes it).
+      await client.query(
+        `GRANT EXECUTE ON FUNCTION
+          cc.apply_user_account_job_values(text,uuid,integer,jsonb),
+          cc.begin_user_account_confirm(uuid,integer,text,integer,uuid,jsonb,boolean,boolean,text),
+          cc.finish_user_account_confirm(uuid,integer,text,uuid,boolean),
+          cc.full_platform_administrator(uuid) TO ${role}`,
       );
     }
   } finally {
