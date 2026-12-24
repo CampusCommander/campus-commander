@@ -689,7 +689,7 @@ export async function qualifyEntityJobIndex({
   );
 
   await check(
-    'the seven rows of cc.job_type_kinds hold their audit_entity_type and every other row holds null',
+    'the eight rows of cc.job_type_kinds hold their audit_entity_type and every other row holds null',
     async () => {
       const rows = await admin(
         'SELECT type,audit_entity_type FROM cc.job_type_kinds ORDER BY type',
@@ -703,6 +703,7 @@ export async function qualifyEntityJobIndex({
           { type: 'deviceUpdate', audit_entity_type: 'device' },
           { type: 'userAccountAction', audit_entity_type: 'user' },
           { type: 'userAttributeUpdate', audit_entity_type: 'user' },
+          { type: 'userPasswordReset', audit_entity_type: 'user' },
           { type: 'userSchemaChange', audit_entity_type: 'userCategory' },
         ],
       );
@@ -713,6 +714,7 @@ export async function qualifyEntityJobIndex({
         'deviceUpdate',
         'userAccountAction',
         'userAttributeUpdate',
+        'userPasswordReset',
         'userSchemaChange',
       ]);
       for (const row of rows) {

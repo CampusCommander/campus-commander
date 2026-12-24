@@ -3561,7 +3561,7 @@ export async function qualifyJobExecutions({
         );
         const rows = await admin(
           `SELECT count(*)::int AS n FROM cc.jobs
-            WHERE type IS NOT NULL AND type NOT IN ('deviceUpdate','deviceStatus','deviceCommand','deviceExport','deviceImportApply','userSchemaChange','userAttributeUpdate','deviceImportValidate','userSchemaSync','deviceChangeReport','userChangeReport','userAccountAction')`,
+            WHERE type IS NOT NULL AND type NOT IN ('deviceUpdate','deviceStatus','deviceCommand','deviceExport','deviceImportApply','userSchemaChange','userAttributeUpdate','deviceImportValidate','userSchemaSync','deviceChangeReport','userChangeReport','userAccountAction','userPasswordReset')`,
         );
         assert.equal(rows[0].n, 0, 'no other type reaches a job row');
         // The rows are those that the API registers: the device write and command types of slice
@@ -3720,6 +3720,16 @@ export async function qualifyJobExecutions({
             start_permissions: ['users:read'],
             cancel_permission: 'jobs:manage',
             coverage_action: 'users:read',
+          },
+          {
+            // S4-R1 registers the password reset type (migration 089).
+            type: 'userPasswordReset',
+            kind: 'user-password-reset',
+            entity_type: 'user',
+            display_prefix: 'UAC',
+            start_permissions: ['users:reset-password'],
+            cancel_permission: 'jobs:manage',
+            coverage_action: null,
           },
           {
             type: 'userSchemaChange',

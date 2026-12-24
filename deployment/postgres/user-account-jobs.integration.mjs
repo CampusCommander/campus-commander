@@ -460,11 +460,11 @@ export async function qualifyUserAccountJobs({
     if (!connection.active) await setActive(true);
 
     await check(
-      'UA types: the account type has one row, the reset type has none, and the closed lists hold both',
+      'UA types: the account type has one row, and the closed lists hold both types',
       async () => {
         const rows = await admin(
           `SELECT to_jsonb(k)||jsonb_build_object('number_sequence',k.number_sequence::text) AS row
-            FROM cc.job_type_kinds k WHERE k.type IN ('userAccountAction','userPasswordReset')`,
+            FROM cc.job_type_kinds k WHERE k.type='userAccountAction'`,
         );
         assert.deepEqual(
           rows.map(({ row }) => row),
