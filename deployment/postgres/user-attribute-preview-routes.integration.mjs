@@ -2524,13 +2524,18 @@ async function checkAccountActions({
   } finally {
     await setUsers({});
     // The audit index refuses every delete, so a replica session removes the rows of the chain.
-    const { host, port, database: name } = migrator.connectionParameters;
+    const {
+      host,
+      port,
+      database: name,
+      password,
+    } = migrator.connectionParameters;
     const superuser = new Client({
       host,
       port,
       user: 'postgres',
       database: name,
-      password: migrator.connectionParameters.password,
+      password,
     });
     await superuser.connect();
     try {
