@@ -235,21 +235,11 @@ function decodeExecutionNumberCursor(
   throw new BadRequestException({ reason: 'invalid-cursor' });
 }
 
-/** The index cursor of one target devices page: the index of the next item. */
-function decodeTargetCursor(cursor: string | undefined): number {
-  if (!cursor) return 0;
-  if (/^\d{1,9}$/.test(cursor)) {
-    const index = Number(cursor);
-    if (Number.isSafeInteger(index)) return index;
-  }
-  throw new BadRequestException({ reason: 'invalid-cursor' });
-}
-
 /**
- * The cursor of one account rows page: the operation number of the last row of the previous page.
- * The controller decodes it, so a bad cursor answers 400 before the first read.
+ * The digit cursor of one targets page (the index of the next item) and of one account rows page
+ * (the operation number of the last row). Both count the items before the page.
  */
-export function decodeAccountRowCursor(cursor: unknown): number {
+export function decodeIndexCursor(cursor: unknown): number {
   if (cursor === undefined) return 0;
   if (typeof cursor === 'string' && /^\d{1,9}$/.test(cursor))
     return Number(cursor);
@@ -1779,7 +1769,7 @@ export class Jobs {
   ): Promise<JobTargetsPage> {
     const actor = this.actor(session);
     const pageSize = Math.min(Math.max(limit ?? 50, 1), 100);
-    const start = decodeTargetCursor(cursor);
+    const start = decodeIndexCursor(cursor);
     const job = (
       await this.rows(
         `SELECT j.job_id, j.type

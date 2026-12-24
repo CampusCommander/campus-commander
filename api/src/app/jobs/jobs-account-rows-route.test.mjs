@@ -359,6 +359,8 @@ test('a Failed user shows the text of its code, else the Google reason, and an U
       'no-fallback-text',
       { error: 'unknown', fallback: 'other-code', googleReason: 'Not shown' },
     ],
+    // The worker writes this entry for a user that no round answered.
+    ['no-fallback', { error: 'unknown' }],
   ];
   await seed({
     users: cases.map(([userId]) => item(userId)),
@@ -372,6 +374,7 @@ test('a Failed user shows the text of its code, else the Google reason, and an U
       ['failed', 'Example reason'],
       ['failed', null],
       ['unknown', 'Google answered without the new state.'],
+      ['unknown', null],
       ['unknown', null],
     ],
   );

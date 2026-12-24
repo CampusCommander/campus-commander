@@ -28,7 +28,7 @@ import { JobRouteSwitch } from './job-route-switch';
 import { JobsService } from './jobs.service';
 import {
   attributeRowCursorSchema,
-  decodeAccountRowCursor,
+  decodeIndexCursor,
   operationCursorSchema,
 } from './jobs';
 
@@ -109,8 +109,10 @@ const attributeRowsQuerySchema = z.strictObject({
   limit: z.coerce.number().int().min(1).max(1000).optional(),
 });
 
-/** The result rows of one account job (S4 design section 2). `decodeAccountRowCursor` tests the
- * cursor, so each bad cursor answers `invalid-cursor`. */
+/**
+ * The result rows of one account job (S4 design section 2). `decodeIndexCursor` tests the cursor,
+ * so each bad cursor answers `invalid-cursor`.
+ */
 const accountRowsQuerySchema = z.strictObject({
   view: jobAccountRowViewSchema.optional(),
   cursor: z.unknown().optional(),
@@ -284,7 +286,7 @@ export class JobsController {
     @Query() query: unknown,
   ) {
     const input = accountRowsQuerySchema.parse(query);
-    const after = decodeAccountRowCursor(input.cursor);
+    const after = decodeIndexCursor(input.cursor);
     const id = jobDisplayIdSchema.parse(displayId);
     const customerId = await this.jobs.readCustomer(request.session);
     return this.jobs.accountRows(
