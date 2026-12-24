@@ -2263,14 +2263,15 @@ export async function qualifyUserAccountJobs({
             [done, answered],
           );
           assert.deepEqual(
-            file.failure.map((entry) => [
-              Object.keys(entry)[0],
-              Object.values(entry)[0].error,
-            ]),
+            file.failure.map((entry) => {
+              const [[userId, { error, fallback }]] = Object.entries(entry);
+              return [userId, error, fallback];
+            }),
             [
-              [lost, 'unknown'],
-              [silent, 'unknown'],
-              [waiting, cancelled ? 'cancelled' : 'interrupted'],
+              // Both users got no answer of Google, so both read the same code.
+              [lost, 'unknown', 'network-failure'],
+              [silent, 'unknown', 'network-failure'],
+              [waiting, cancelled ? 'cancelled' : 'interrupted', undefined],
             ],
           );
           assert.deepEqual(
