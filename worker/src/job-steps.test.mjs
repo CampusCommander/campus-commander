@@ -61,6 +61,7 @@ import { JobStepError, JobStepFrame } from './job-steps.ts';
 import { EntityCacheError } from './entity-cache.ts';
 import { importJobType } from './device-import-steps.ts';
 import { importApplyJobType } from './device-import-apply-steps.ts';
+import { userAccountJobTypes } from './user-account-job-types.ts';
 import { userAttributeJobTypes } from './user-attribute-job-types.ts';
 import { userSchemaJobTypes } from './user-schema-job-types.ts';
 import { JOB_TYPES, JobListFailure } from './job-types.ts';
@@ -9614,7 +9615,7 @@ async function categoryCreateScenario(resultEntry) {
   return { run, executionId, schemaName, schemaId };
 }
 
-test('entity index: the six write types mark the index and CAT derives its identity', () => {
+test('entity index: the seven write types mark the index and CAT derives its identity', () => {
   const dependencies = {
     database: { query: async () => ({ rows: [] }) },
     credential: {
@@ -9630,6 +9631,7 @@ test('entity index: the six write types mark the index and CAT derives its ident
   const indexed = [
     ...deviceJobTypes(dependencies),
     importApplyJobType(dependencies),
+    ...userAccountJobTypes(dependencies),
     ...userAttributeJobTypes(dependencies),
     ...userSchemaJobTypes(dependencies),
   ];
@@ -9638,6 +9640,7 @@ test('entity index: the six write types mark the index and CAT derives its ident
     'deviceImportApply',
     'deviceStatus',
     'deviceUpdate',
+    'userAccountAction',
     'userAttributeUpdate',
     'userSchemaChange',
   ]);
@@ -10627,17 +10630,19 @@ test('OU scope: a resume from a round file and a resume from a final file read t
       ['dev-1', 'dev-2'],
     );
   }
-  // Resume from a final file: the sent item is dev-1 and the skipped dev-2 adds no path.
+  // Resume from a final file: the sent item is dev-1. The skipped dev-2 and the protected dev-3 add
+  // no path, because neither one left the worker.
   {
     const run = await scopedDeviceScenario({
-      items: deviceItemsOf(['dev-1', 'dev-2']),
-      batchSize: 2,
+      items: deviceItemsOf(['dev-1', 'dev-2', 'dev-3']),
+      batchSize: 3,
     });
     run.database.onScreen(
       screenOf({
         paths: {
           'dev-1': '/Schools/North',
           'dev-2': '/Schools/South',
+          'dev-3': '/Schools/East',
         },
       }),
     );
@@ -10660,13 +10665,14 @@ test('OU scope: a resume from a round file and a resume from a final file read t
         ],
         failure: [
           { 'dev-2': { error: 'skipped', reason: 'permission-changed' } },
+          { 'dev-3': { error: 'account-protected', outcome: 'failed' } },
         ],
       },
       1_000_000,
     );
     const answer = await batchCall(run, executionId, 'updateApiData', 0, 1);
     assert.equal(answer.successCount, 1);
-    assert.equal(answer.failureCount, 1);
+    assert.equal(answer.failureCount, 2);
     assert.deepEqual(run.reader.sent, []);
     assert.deepEqual(finishValuesOf(run).at(-1)[9], ['/Schools/North']);
     assert.deepEqual(
