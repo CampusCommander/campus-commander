@@ -88,7 +88,8 @@ test('each action sends its one field and takes the new state from the write ans
       if (action === 'suspend') user.suspensionReason = 'ABUSE';
     }
     const run = await start({ action, userIds: ['u1', 'u2'], directory });
-    run.state.unchanged.add('u2');
+    // The cache already holds the new state of the second user.
+    run.state.cacheAnswer = () => ({ applied: 2, changed: ['u1'] });
     assert.deepEqual(
       await run.complete(),
       { status: 'completed', successCount: 2, failureCount: 0 },
@@ -306,8 +307,14 @@ test('a user that no read-back proves stays Unknown after three passes', async (
 
 test('a repeated step never sends a request again that left without an answer', async () => {
   // The worker loses the answer after the request left, and Kestra repeats the same attempt.
-  const directory = directoryFor('suspend');
-  const run = await start({ directory });
+  const userIds = ['u1', 'owner'];
+  const directory = directoryFor('suspend', userIds);
+  const run = await start({ userIds, directory });
+  const protect = (protectedIds) => {
+    run.state.protection = (ids) =>
+      ids.map((userId) => protectionRow(userId, protectedIds.includes(userId)));
+  };
+  protect(['owner']);
   const writeJson = run.store.writeJson.bind(run.store);
   run.store.writeJson = async (path, value, maximum) => {
     if (value.answer !== undefined) {
@@ -317,16 +324,21 @@ test('a repeated step never sends a request again that left without an answer', 
     return await writeJson(path, value, maximum);
   };
   await assert.rejects(run.step('updateApiData'), unavailable);
-  assert.equal(directory.patches().length, 1);
+  assert.deepEqual(keysOf(directory.patches()), ['u1']);
+  // The repeat reads the protection of the user who never left, and it keeps the outcome of the
+  // user who left.
+  protect(userIds);
   await run.step('updateApiData');
-  assert.equal(directory.patches().length, 1, 'the repeat sends nothing');
-  const { u1 } = await run.entries('updateApiData');
+  assert.deepEqual(protectionReads(run), [userIds, ['owner']]);
+  assert.deepEqual(keysOf(directory.patches()), ['u1'], 'no second request');
+  const { u1, owner } = await run.entries('updateApiData');
   assert.deepEqual([u1.error, u1.fallback], ['unknown', 'network-failure']);
-  assert.equal(protectionReads(run).length, 1, 'no user is left to send');
+  assert.equal(owner.error, 'account-protected');
   await run.step('verifyApiData');
   assert.equal((await run.entries()).u1.outcome, 'succeeded');
   assert.equal((await run.entries()).u1.verifiedBy, 'read-back');
-  assert.equal(directory.patches().length, 1);
+  assert.deepEqual(keysOf(directory.patches()), ['u1']);
+  assert.deepEqual(keysOf(directory.reads()), ['u1']);
 });
 
 test('a new worker never sends a request again that an older one recorded', async () => {
@@ -336,7 +348,8 @@ test('a new worker never sends a request again that an older one recorded', asyn
   const journal = new Promise((resolve) => (recorded = resolve));
   let release;
   const held = new Promise((resolve) => (release = resolve));
-  // The first worker stops right after its journal record.
+  // The first worker stops right after its journal record. No later call waits here.
+  let holds = true;
   directory.writer.writeAccounts = (credential, writes, signal, gate, answer) =>
     write(
       credential,
@@ -344,6 +357,8 @@ test('a new worker never sends a request again that an older one recorded', asyn
       signal,
       async (ids) => {
         const open = await gate(ids);
+        if (!holds) return open;
+        holds = false;
         recorded();
         await held;
         return open;
@@ -531,6 +546,26 @@ test('a cancel request before the gate sends nothing', async () => {
   assert.deepEqual([u1.error, u2.error], ['cancelled', 'cancelled']);
   assert.deepEqual(run.directory.patches(), []);
   assert.deepEqual((await run.journal()).sent, []);
+});
+
+test('a cache call that does not apply each success user fails the step and publishes nothing', async () => {
+  for (const answer of [
+    null,
+    { applied: 1, changed: ['u1'] },
+    { applied: 2, changed: null },
+    { applied: 2, changed: [7] },
+  ]) {
+    const run = await start({ userIds: ['u1', 'u2'] });
+    run.state.cacheAnswer = () => answer;
+    await run.step('updateApiData');
+    await run.step('verifyApiData');
+    await assert.rejects(
+      run.step('updateEntityCache'),
+      unavailable,
+      JSON.stringify(answer),
+    );
+    assert.deepEqual(run.events, []);
+  }
 });
 
 test('Sign out ends Failed and requests nothing', async () => {

@@ -90,7 +90,10 @@ function observedFields(
     : ['changePasswordAtNextLogin'];
 }
 
-/** The one field that the action writes. The new value of the item must fit the action. */
+/**
+ * The one field that the action writes. The item schema holds the type of each value, and Suspend
+ * and Reactivate each admit one value.
+ */
 function bodyOf(
   action: UserAccountPreviewAction,
   after: UserAccountValue,
@@ -99,9 +102,9 @@ function bodyOf(
   if (action === 'reactivate' && after === false) return { suspended: false };
   if (action === 'move-org-unit' && typeof after === 'string')
     return { orgUnitPath: after };
-  if (action === 'require-password-change' && after === null)
+  if (action === 'require-password-change')
     return { changePasswordAtNextLogin: true };
-  if (action === 'sign-out' && after === null) return null;
+  if (action === 'sign-out') return null;
   throw new Error('The account job item value does not fit its action.');
 }
 

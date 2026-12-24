@@ -22,7 +22,6 @@ import {
 import { JobStepFrame } from './job-steps.ts';
 import { userAccountJobTypes } from './user-account-job-types.ts';
 
-const customerId = 'C0123456';
 const maximumBytes = 1_000_000;
 const finished = ['succeeded', 'failed', 'cancelled', 'skipped'];
 
@@ -33,18 +32,21 @@ export const googleError = (code, reason) => ({
 });
 
 /**
- * A Google directory with one active user in `/Schools/A` for each ID. A PATCH stores its fields
+ * A Google directory with one active user in `orgUnitPath` for each ID. A PATCH stores its fields
  * and answers the stored user, and a GET answers the masked fields. `answer(part, serve, round)`
  * replaces one part answer, and `outer(round)` replaces the answer of one whole request.
  */
-export function accountDirectory(userIds, { answer, outer } = {}) {
+export function accountDirectory(
+  userIds,
+  { answer, outer, orgUnitPath = '/Schools/A' } = {},
+) {
   const users = new Map(
     userIds.map((id) => [
       id,
       {
         id,
         primaryEmail: `${id}@example.org`,
-        orgUnitPath: '/Schools/A',
+        orgUnitPath,
         suspended: false,
         changePasswordAtNextLogin: false,
       },
@@ -92,7 +94,7 @@ export function accountDirectory(userIds, { answer, outer } = {}) {
 }
 
 /** The job functions that the frame calls, for one job. `calls` holds each call in order. */
-function jobDatabase({ jobId, batchSize, state }) {
+function jobDatabase({ jobId, customerId, batchSize, state }) {
   const calls = [];
   const execution = {
     executionId: randomUUID(),
@@ -188,13 +190,8 @@ function jobDatabase({ jobId, batchSize, state }) {
     },
     record_entity_jobs: ([, , rows]) => JSON.parse(rows).length,
     read_job_step_connection: () => state.connection(),
-    apply_user_account_job_values([, , , rows]) {
-      const userIds = JSON.parse(rows).map((entry) => entry.userId);
-      return {
-        applied: userIds.length,
-        changed: userIds.filter((userId) => !state.unchanged.has(userId)),
-      };
-    },
+    apply_user_account_job_values: ([, , , rows]) =>
+      state.cacheAnswer(JSON.parse(rows).map((entry) => entry.userId)),
   };
   const database = {
     calls,
@@ -268,8 +265,9 @@ export const protectionRow = (userId, connectionAccount = false) => ({
 
 /**
  * Start one account job in the folder `location` and split it. `state` holds the answers that a
- * test changes during the run: the users outside the scope, the protection rows, the connection
- * answer, and the users that the cache call leaves unchanged.
+ * test changes during the run: the users outside the scope, the protection rows, the connection,
+ * and the cache call. `recorded` names the recorded OU of a user. A run against PostgreSQL passes
+ * its `job` of `cc.create_job` and its `database`.
  */
 export async function startAccountRun(
   location,
@@ -280,15 +278,20 @@ export async function startAccountRun(
     items = userIds.map((userId) => accountItem(userId, action)),
     directory = accountDirectory(userIds),
     options = {},
-    batchSize = 500,
+    recorded = {},
+    job: { jobId, customerId, batchSize } = {
+      jobId: randomUUID(),
+      customerId: 'C0123456',
+      batchSize: 500,
+    },
+    database,
   } = {},
 ) {
-  const jobId = randomUUID();
   const correlationId = randomUUID();
   const state = {
     outside: new Set(),
-    unchanged: new Set(),
     protection: (ids) => ids.map((userId) => protectionRow(userId)),
+    cacheAnswer: (ids) => ({ applied: ids.length, changed: ids }),
     connection: () => ({
       outcome: 'ready',
       generation: 7,
@@ -297,7 +300,7 @@ export async function startAccountRun(
       delegatedSubject: 'connection@example.org',
     }),
   };
-  const database = jobDatabase({ jobId, batchSize, state });
+  database ??= jobDatabase({ jobId, customerId, batchSize, state });
   const store = await createJobFileStore({ location });
   const clock = { time: Date.now() };
   const sleeps = [];
@@ -335,10 +338,15 @@ export async function startAccountRun(
       data: {
         users: items,
         recorded: Object.fromEntries(
-          items.map((item) => [
-            Object.keys(item)[0],
-            { orgUnitPath: '/Schools/A', name: 'Example User' },
-          ]),
+          items
+            .map((item) => Object.keys(item)[0])
+            .map((userId) => [
+              userId,
+              {
+                orgUnitPath: recorded[userId] ?? '/Schools/A',
+                name: 'Example User',
+              },
+            ]),
         ),
       },
       jobId,
