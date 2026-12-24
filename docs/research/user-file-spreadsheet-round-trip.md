@@ -1,6 +1,6 @@
 # What Excel and LibreOffice do to the user file
 
-Status: measured record, 2026-12-24. Card S5-P1. Card S5-B1 added the sections "A planted line" and "A sign in every line".
+Status: measured record, 2026-12-24. Card S5-P1. Card S5-B1 added the sections "A planted line", "A dropped character", and "A sign in every line".
 Source: [Users S5 design](../superpowers/specs/2026-12-24-user-export-import-design.md), section 2 and row S5-P1 of section 16.
 
 This record answers the four open facts of that section. It changes no product code. Card S5-B1 fixes the cell forms from it.
@@ -189,6 +189,20 @@ The security review of card S5-B1 also ran Data > From Text/CSV (Power Query) in
 
 - The User ID column stood behind the Name column. The one-line value `ID-5` of a column after a list became the User ID of a new row.
 - A list stood before the User ID column. The new row held the user, the Checksum, and only the last value of the list.
+
+## A dropped character
+
+Card S5-B1 measured this case with the same program versions and the same regional setting. The test put 104 control characters and invisible characters into a later line of a cell: before `ID-9`, inside `ID-9`, and before a formula. It also put each of them into a cell with one line. These files are not in the repository.
+
+| Character                                                               | Excel and LibreOffice | An `.ods` file on the way |
+| ----------------------------------------------------------------------- | --------------------- | ------------------------- |
+| U+0000 (NUL)                                                            | Dropped at each place | Dropped at each place     |
+| U+0001 to U+0008, U+000B, U+000C, U+000E to U+001F, U+FFFE, and U+FFFF  | Stayed                | Dropped at each place     |
+| Each of the other 73 characters, for example U+0085, U+200B, and U+FEFF | Stayed                | Stayed                    |
+
+- No character started a new row in a cell with one line. An `.xlsx` file on the way dropped none of the 103 characters after U+0000.
+- **What stays can have another meaning.** `I`, a NUL, and `D-9` became `ID-9`. Excel ran `=CHAR(CODE("I"))` behind a NUL. `[clear]` behind a NUL became the clear token, and behind U+0001 it did so after an `.ods` file.
+- **One rule covers each dropped character.** A text with a control character leaves as `[read only]`. A tab and a line end do not count. With this rule, an unedited export of 3,000 rows changed nothing in Excel, in LibreOffice, and with an `.ods` file on the way.
 
 ## A sign in every line
 

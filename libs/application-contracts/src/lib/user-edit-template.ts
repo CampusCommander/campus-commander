@@ -145,11 +145,22 @@ export function userEditColumns(
 const HEADER_SPLIT = /[\t;:|\\/\n\r]/;
 
 /**
+ * A character that a program drops: a control character other than a tab and a line end, or one of
+ * two codes that XML cannot hold. Excel and LibreOffice drop a NUL at each place of a cell, and an
+ * `.ods` file drops the others (the record, "A dropped character"). The rest of the text can then
+ * run as a formula, read as `[clear]`, or name another user.
+ */
+const DROPPED_CHARACTER = /(?![\t\n\r])[\p{Cc}\ufffe\uffff]/u;
+
+/**
  * The header of an attribute. A label that starts a formula, or that holds a sign at which a line
- * splits, stays out of it. A header takes no guard, so such a label has no safe form.
+ * splits or a character that a program drops, stays out of it. A header takes no guard, so such a
+ * label has no safe form.
  */
 function attributeHeader(label: string, key: string): string {
-  return isConvertedStart(label) || HEADER_SPLIT.test(label)
+  return isConvertedStart(label) ||
+    HEADER_SPLIT.test(label) ||
+    DROPPED_CHARACTER.test(label)
     ? `[${key}]`
     : `${label} [${key}]`;
 }
@@ -215,14 +226,16 @@ function canNameAnotherUser(cell: string): boolean {
 
 /**
  * Write the guard of one cell: a leading tab that makes a spreadsheet store the cell as text. A
- * cell that can name another user after a split leaves as `[read only]` instead. This covers each
- * cell of a file, also a name and an organization unit.
+ * cell leaves as `[read only]` instead when a program drops one of its characters, or when it can
+ * name another user after a split. This covers each cell of a file, also a name and an
+ * organization unit.
  */
 export function userEditGuardCell(
   cell: string,
   kind: UserEditCellKind = 'text',
 ): string {
-  if (canNameAnotherUser(cell)) return USER_EDIT_READ_ONLY_TOKEN;
+  if (DROPPED_CHARACTER.test(cell) || canNameAnotherUser(cell))
+    return USER_EDIT_READ_ONLY_TOKEN;
   return needsGuard(cell, kind) ? `\t${cell}` : cell;
 }
 
@@ -487,11 +500,11 @@ function storedCell(
   field: UserAttributeField,
 ): string {
   const cell = texts.join('\n');
+  const guarded = userEditGuardCell(cell, attributeKind(field));
   return readable &&
     texts.every((text) => cellHoldsText(text, field)) &&
-    !canNameAnotherUser(cell) &&
-    [...userEditGuardCell(cell, attributeKind(field))].length <=
-      CSV_MAX_CELL_LENGTH
+    guarded !== USER_EDIT_READ_ONLY_TOKEN &&
+    [...guarded].length <= CSV_MAX_CELL_LENGTH
     ? cell
     : USER_EDIT_READ_ONLY_TOKEN;
 }
@@ -499,9 +512,9 @@ function storedCell(
 /**
  * The export cell of one attribute. A list gives one value on each line. No value gives an empty
  * cell. `[read only]` stands for a value that a cell cannot hold: it reads blank, a line reads as a
- * token, an entry is unreadable, a line end breaks its form, or the guarded cell is above the cell
- * limit. It also stands for a value with a later line that can name another user. The cost: a
- * person cannot edit a list with such a line through the file.
+ * token, an entry is unreadable, a line end breaks its form, a program drops one of its characters,
+ * or the guarded cell is above the cell limit. It also stands for a value with a later line that
+ * can name another user. The cost: a person cannot edit a list with such a line through the file.
  */
 export function userEditAttributeCell(
   schemas: UserCustomSchemas,

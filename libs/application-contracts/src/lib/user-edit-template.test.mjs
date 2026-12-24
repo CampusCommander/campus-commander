@@ -202,6 +202,9 @@ test('no header holds a separator, because a label that a program converts or sp
   for (const sign of ['\t', ';', ':', '|', '\\', '/', '\n', '\r'])
     for (const label of [`a${sign}b`, `a, b${sign}`])
       assert.equal(header(label), '[Data.Value]', label);
+  // A program drops the first character of these labels.
+  for (const label of ['\0=Total', '\u0001=Total'])
+    assert.equal(header(label), '[Data.Value]', JSON.stringify(label));
   for (const label of ['1st locker', 'MAR1', 'TRUE', 'a=b', 'x]', '[A.B]'])
     assert.equal(header(label), `${label} [Data.Value]`);
 });
@@ -558,6 +561,27 @@ test('a cell with a later line that can name another user leaves as read only', 
     assert.equal(write(list, ['Chess', line]), `Chess\n${line}`);
   const decimals = attribute('DOUBLE', { multiValued: true });
   assert.equal(write(decimals, [0.5, -3.1, -1.5e-7]), '0.5\n-3.1\n-1.5e-7');
+});
+
+test('a text with a character that a program drops leaves as read only', () => {
+  // Excel and LibreOffice drop a NUL, and an .ods file drops the others too.
+  for (const dropped of ['\0', '\u0001', '\u001f', '\ufffe', '\uffff'])
+    for (const value of [
+      // The rest names another user after a split.
+      ...[`${dropped}ID-5`, `I${dropped}D-5`, `ID${dropped}-5`].map(
+        (line) => `Chess\n${line}`,
+      ),
+      // The rest runs as a formula, clears the value, or is another text.
+      ...[`${dropped}=A`, `${dropped}[clear]`, `Blue${dropped}`],
+    ]) {
+      const name = JSON.stringify(value);
+      assert.equal(write(text, value), '[read only]', name);
+      assert.equal(write(list, value.split('\n')), '[read only]', name);
+      assert.equal(userEditGuardCell(value), '[read only]', name);
+    }
+  // No program dropped a tab, or the joiner of an emoji.
+  for (const value of ['Blue\tRed', '\u{1F469}\u200d\u{1F4BB}'])
+    assert.equal(write(text, value), value);
 });
 
 test('the guard covers a planted line in a name and in an organization unit', async () => {
@@ -1543,17 +1567,23 @@ const seeded = (state) => () => {
 };
 /**
  * Whether a cell can name a user. In the column type General, Excel runs a formula, and each
- * formula with a function or a reference can give the User ID of another row.
+ * formula with a function or a reference can give the User ID of another row. Both programs drop a
+ * NUL.
  */
-const namesUser = (cell) =>
-  /^[=+@-].*[\p{L}:]/u.test(cell) ||
-  userEditUserIdAnswer(userEditUnguardCell(cell)).answer === 'user';
+const namesUser = (cell) => {
+  const read = cell.replaceAll('\0', '');
+  return (
+    /^[=+@-].*[\p{L}:]/u.test(read) ||
+    userEditUserIdAnswer(userEditUnguardCell(read)).answer === 'user'
+  );
+};
 
 test('a split of an export with hostile values never names another user', async () => {
   const random = seeded(20261224);
   const pick = (values) => values[Math.floor(random() * values.length)];
   const parts = [
     ...['ID-5', 'id-5', '=A2', '=2:2', '+A2', '@A2', '-A2', ',,,,SUSPENDED,,'],
+    ...['\0', 'I\0D-5'],
     ...['\n', '\n', '\n', '\r', '\t', ' ', '\u00a0', '"', "'", ',', 'Chess'],
     ...['1.aB3-dE5_gH7-jK9_mN1pQr', '[clear]', '+1 555 0100', '004521'],
   ];
