@@ -8,6 +8,8 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   MOCK_GOOGLE_HOSTS,
+  MOCK_GROUP_ROLE_USER_IDS,
+  MOCK_PRIMARY_DOMAIN,
   MOCK_SCHEMA_READ_SCOPE,
   mockGoogle,
   mockReviewSettings,
@@ -273,6 +275,56 @@ test('the mock network serves the Sheets host beside the other Google hosts', as
       'sheets.googleapis.com',
     );
     assert.match(address, /^\d+\.\d+\.\d+\.\d+$/);
+  } finally {
+    mock.watch.stop();
+  }
+});
+
+test('the group role option gives each of its two users a role through a group alone', async (t) => {
+  const start = await mockProbe(t);
+  const mock = await start({ groupRoles: true });
+  try {
+    const google = async (path, scope) => {
+      const response = await mockGoogle({
+        mock,
+        host: 'admin.googleapis.com',
+        path: `/admin/directory/v1${path}`,
+        token: await mockToken(
+          mock,
+          `https://www.googleapis.com/auth/admin.directory.${scope}`,
+        ),
+      });
+      assert.equal(response.status, 200, `${path}: ${response.text}`);
+      return JSON.parse(response.text);
+    };
+    const roles = (userKey, page = {}) =>
+      google(
+        `/customer/${mock.customerId}/roleassignments?${new URLSearchParams({
+          userKey,
+          includeIndirectRoleAssignments: 'true',
+          ...page,
+        })}`,
+        'rolemanagement.readonly',
+      );
+    const [first, second] = MOCK_GROUP_ROLE_USER_IDS;
+    const page = await roles(first);
+    assert.deepEqual(
+      page.items.map((item) => item.assigneeType),
+      ['group'],
+    );
+    const empty = await roles(second);
+    assert.equal('items' in empty, false);
+    assert.ok(empty.nextPageToken, 'The empty first page names a second page.');
+    const late = await roles(second, { pageToken: empty.nextPageToken });
+    assert.deepEqual(
+      late.items.map((item) => item.assigneeType),
+      ['group'],
+    );
+    for (const userId of MOCK_GROUP_ROLE_USER_IDS) {
+      const user = await google(`/users/${userId}`, 'user.readonly');
+      assert.deepEqual([user.isAdmin, user.isDelegatedAdmin], [false, false]);
+      assert.ok(user.primaryEmail.endsWith(`@${MOCK_PRIMARY_DOMAIN}`));
+    }
   } finally {
     mock.watch.stop();
   }
