@@ -249,10 +249,15 @@ export function accountResultRow(row: JobAccountRow): AccountResultRow {
   };
 }
 
-/** The empty line of one value view. */
+/** The empty line of one value or account view. */
 export function valueEmptyText(view: JobAttributeRowView): string {
   return view === 'failed' ? NO_FAILED_CHANGES : NO_VALUE_RESULTS;
 }
+
+/** The wait of an account page for its first rows. */
+export const LOADING_RESULTS = 'Loading results…';
+/** The row read of an account page failed, so the page claims no count and no empty view. */
+export const RESULT_ROWS_UNAVAILABLE = 'Result rows are unavailable.';
 
 const count = (value: number) => value.toLocaleString('en-US');
 
@@ -281,7 +286,7 @@ export function categoryRowsFooter(page: ResultPage): string {
   return `${count(start)}–${count(end)} of ${total} ${changeNoun(page.total)}`;
 }
 
-/** The footer of the value table, in the line of UM state 10: "1–10 of 18 changes". */
+/** The footer of the value and account tables, in the line of UM state 10: "1–10 of 18 changes". */
 export function valueRowsFooter(page: ResultPage): string {
   const total = count(page.total);
   if (!page.shown)
