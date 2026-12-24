@@ -15,13 +15,15 @@ import { jobDisplayIdSchema } from './job-identifiers';
 const timestamp = z.iso.datetime({ offset: true });
 const jobOutcome = z.enum(['succeeded', 'failed']);
 
-/** The five write job types whose executions reach a change report. */
+/** The seven write job types whose executions reach a change report. */
 export const AUDIT_REPORT_TYPES = [
   'deviceUpdate',
   'deviceStatus',
   'deviceCommand',
   'deviceImportApply',
   'userAttributeUpdate',
+  'userAccountAction',
+  'userPasswordReset',
 ] as const;
 export const auditReportTypeSchema = z.enum(AUDIT_REPORT_TYPES);
 export type AuditReportType = z.infer<typeof auditReportTypeSchema>;
