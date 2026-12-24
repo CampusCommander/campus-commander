@@ -2342,7 +2342,10 @@ export async function qualifyUserAccountJobs({
         };
         await run.finalize({ failed: true });
         const { success, failure } = await run.results();
-        assert.equal(success[0][first].outcome, 'succeeded');
+        assert.deepEqual(
+          success.map((entry) => Object.keys(entry)[0]),
+          [first],
+        );
         assert.deepEqual(failure, [{ [second]: { error: 'interrupted' } }]);
         assert.deepEqual(
           run.directory.patches().map((part) => part.key),
