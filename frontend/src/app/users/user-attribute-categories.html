@@ -90,7 +90,12 @@
     }
   </section>
   } @else {
-  <div class="grid-region">
+  <div
+    class="grid-region"
+    tabindex="0"
+    role="region"
+    [attr.aria-label]="CATEGORIES_TABLE_LABEL"
+  >
     <table class="category-table" [attr.aria-label]="CATEGORIES_TABLE_LABEL">
       <colgroup>
         <col class="c1" />

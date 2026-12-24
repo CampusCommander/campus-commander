@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { expect, test, type Page } from '@playwright/test';
 import { installLiveStreams } from './live-streams';
+import { expectSidewaysTable, iconGap, overflowOf } from './ui-geometry';
 
 /**
  * Card K17: the Custom attributes tab and the read-only category dialog.
@@ -434,6 +435,36 @@ test('CA state 01 in the dark theme keeps the same surfaces (UI-10)', async ({
     fullPage: false,
   });
 });
+
+for (const theme of ['light', 'dark'] as const)
+  test(`the category table scrolls sideways at 320 px, and Add attribute keeps its icon gap in the ${theme} theme (S2-V1 F2, F4)`, async ({
+    page,
+  }) => {
+    await openAttributes(page, { theme });
+    const shot = async (name: string) => {
+      await settle(page);
+      await page.screenshot({ path: `${scratch}/${name}-${theme}.png` });
+    };
+    await expect(table(page)).toBeVisible();
+    await shot('F4-categories-1440');
+    expect(await overflowOf(page.locator('.grid-region'))).toEqual({
+      x: 0,
+      y: 0,
+    });
+    await page
+      .getByRole('button', { name: 'Open category Student information' })
+      .click();
+    const add = page.getByRole('button', { name: 'Add attribute' });
+    await shot('F2-category-dialog');
+    expect.soft(await iconGap(add)).toBeCloseTo(4, 1);
+    await page.keyboard.press('Escape');
+    await expectSidewaysTable(
+      page,
+      'Categories',
+      table(page).getByRole('columnheader', { name: 'Users with values' }),
+      (step) => shot(`F4-categories-320-${step}`),
+    );
+  });
 
 for (const status of ['never', 'running', 'failed'] as const) {
   test(`the tabs stay available while the directory is unpublished (${status}, R1)`, async ({

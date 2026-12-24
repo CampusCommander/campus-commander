@@ -60,7 +60,12 @@
   </section>
   } @else {
 
-  <div class="list-region scroll-region">
+  <div
+    class="list-region scroll-region"
+    tabindex="0"
+    role="region"
+    [attr.aria-label]="TABLE_COLLECTIONS"
+  >
     <table class="cat-grid" [attr.aria-label]="TABLE_COLLECTIONS">
       <colgroup>
         <col style="width: 280px" />
