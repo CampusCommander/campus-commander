@@ -1,0 +1,298 @@
+/**
+ * The fake Directory of the live account checks, and one run of a check against it.
+ * It answers every request without network. It applies a write, loses an answer, or throws at a
+ * chosen write, and the tests then read the account that the check leaves behind.
+ */
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import '../../libs/application-contracts/test-register.mjs';
+
+const { CATEGORY } = await import('./user-account-live.mjs');
+
+export const BASE_URL = 'https://directory.fixture.invalid/admin/directory/v1';
+export const TEST_USER = 'sandbox-user@real-tenant.test';
+/** The local part differs from the placeholder, so a sanitizer that forgets the subject shows. */
+export const SUBJECT = 'real-owner@real-tenant.test';
+export const CLIENT_ID = '987654321098765432109';
+export const FIRST_UNIT = '/Real Staff';
+export const OTHER_UNIT = '/Real Staff/Real Library';
+export const ACCOUNT = Object.freeze({
+  id: 'real-user-id',
+  customerId: 'C0REALTENANT',
+  etag: 'etag-0',
+  primaryEmail: TEST_USER,
+  aliases: ['sandbox-alias@real-tenant.test'],
+  name: { givenName: 'Realname', familyName: 'Realperson' },
+  isAdmin: false,
+  isDelegatedAdmin: false,
+  suspended: false,
+  archived: false,
+  orgUnitPath: FIRST_UNIT,
+});
+export const target = {
+  baseUrl: BASE_URL,
+  testUser: TEST_USER,
+  subject: SUBJECT,
+};
+
+/** The body fields that no check sends. */
+export const FORBIDDEN_FIELDS = [
+  'password',
+  'hashFunction',
+  'changePasswordAtNextLogin',
+  'recoveryEmail',
+  'recoveryPhone',
+];
+
+/** Each account that forbids every write, with the reason of the stop. */
+export const REFUSED_ACCOUNTS = [
+  ['user-is-delegated-subject', { primaryEmail: SUBJECT.toUpperCase() }],
+  ['user-is-delegated-subject', { aliases: [SUBJECT] }],
+  ['user-is-delegated-subject', { nonEditableAliases: [SUBJECT] }],
+  // Google also finds a user by an alias. The address of the argument then names another user.
+  [
+    'user-has-another-address',
+    { primaryEmail: 'other@real-tenant.test', aliases: [TEST_USER] },
+  ],
+  ['user-is-administrator', { isAdmin: true }],
+  ['user-is-administrator', { isDelegatedAdmin: true }],
+  ['user-is-suspended', { suspended: true }],
+  ['user-is-archived', { archived: true }],
+  // A missing field proves nothing, so it never admits the user.
+  ...[
+    'id',
+    'primaryEmail',
+    'orgUnitPath',
+    'isAdmin',
+    'isDelegatedAdmin',
+    'suspended',
+    'archived',
+  ].map((name) => ['account-read-incomplete', { [name]: undefined }]),
+];
+
+const clone = (value) =>
+  value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+const httpError = (status, reason) =>
+  Object.assign(new Error(`HTTP ${status}`), {
+    response: { status, data: { error: { errors: [{ reason }] } } },
+  });
+const lostAnswer = () =>
+  Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+/** A fault that escapes the request helper of check L4, because its `response` getter throws. */
+export const thrownFault = () =>
+  Object.defineProperty(new Error('broken'), 'response', {
+    get() {
+      throw lostAnswer();
+    },
+  });
+
+/**
+ * A fake Directory with its own clock. `fault(number, call)` names the fault of a write:
+ * `lost` and `thrown` apply the write and lose its answer, `late` applies it `lateMs` after the
+ * answer is lost, `dropped` loses the request, `ignored` confirms a change that it never stores,
+ * `hang` never answers, and a number refuses the write with that status.
+ * `readFault(call, written, now)` fails a read, `lagMs` delays each read, `delayMs(number, call)`
+ * delays the reads of one write, `view(user, written, now)` changes what a read shows, and
+ * `staleUser` always reads the account before the run.
+ */
+export function createDirectory(options = {}) {
+  const units = options.units ?? ['/', FIRST_UNIT, OTHER_UNIT];
+  const pages = options.pages ?? [[FIRST_UNIT, '/'], [], [OTHER_UNIT]];
+  const calls = [];
+  const writes = [];
+  const late = [];
+  let sleeps = 0;
+  let now = 0;
+  let state = {
+    user: { ...clone(ACCOUNT), ...options.account },
+    category: options.category === true,
+  };
+  const history = [{ at: -Infinity, state }];
+  const commit = (change, delay = 0) => {
+    state = { ...state, ...change };
+    history.push({ at: now + delay, state });
+  };
+  const visible = () =>
+    history.findLast((entry) => entry.at <= now - (options.lagMs ?? 0)).state;
+
+  const applyUser = ({ method, data }, fault, delay) => {
+    const user = clone(state.user);
+    if ('suspended' in data) {
+      user.suspended = data.suspended;
+      user.suspensionReason = data.suspended ? 'ADMIN' : undefined;
+    }
+    if ('orgUnitPath' in data && !units.includes(data.orgUnitPath)) {
+      if (options.keepsStatus) commit({ user });
+      throw httpError(400, 'invalid');
+    }
+    user.orgUnitPath = data.orgUnitPath ?? user.orgUnitPath;
+    if ('customSchemas' in data) {
+      if (!state.category) throw httpError(400, 'invalid');
+      const values = { ...user.customSchemas?.[CATEGORY] };
+      for (const [name, value] of Object.entries(data.customSchemas[CATEGORY]))
+        if (value !== null) values[name] = value;
+        // A PATCH keeps a value that the body names with null (L3). A PUT clears it (L4).
+        else if (method === 'PUT') delete values[name];
+      user.customSchemas = Object.keys(values).length
+        ? { [CATEGORY]: values }
+        : undefined;
+    }
+    // A write that repeats the stored state keeps the etag.
+    if (!isDeepStrictEqual(clone(user), clone(state.user)))
+      user.etag = `etag-${writes.length}`;
+    if (fault !== 'ignored') commit({ user }, delay);
+    return { status: 200, data: clone(user) };
+  };
+
+  const apply = (call, fault, delay) => {
+    const { method, data } = call;
+    if (method === 'PATCH' || method === 'PUT')
+      return applyUser(call, fault, delay);
+    const present = method === 'POST';
+    if (state.category === present)
+      throw present
+        ? httpError(412, 'conditionNotMet')
+        : httpError(404, 'notFound');
+    // Google drops the values of a deleted category (check L4).
+    commit({
+      category: present,
+      user: { ...state.user, customSchemas: undefined },
+    });
+    return present ? { status: 200, data } : { status: 204, data: undefined };
+  };
+  /** Apply a write whose answer is lost. The check does not see a refusal of it. */
+  const applyUnseen = (call) => {
+    try {
+      apply(call);
+    } catch {
+      // The refusal changes nothing.
+    }
+  };
+
+  const read = ({ path, params }) => {
+    const seen = visible();
+    if (path.endsWith('/orgunits')) {
+      if (params.type !== 'all_including_parent')
+        throw httpError(400, 'invalid');
+      return {
+        organizationUnits: units.map((orgUnitPath) => ({
+          orgUnitId: `id:${orgUnitPath}`,
+          orgUnitPath,
+          ...(orgUnitPath === '/' ? {} : { parentOrgUnitId: 'id:/' }),
+        })),
+      };
+    }
+    if (path.endsWith('/users')) {
+      const page = Number(params.pageToken ?? 0);
+      return {
+        users: pages[page].length
+          ? pages[page].map((orgUnitPath) => ({ orgUnitPath }))
+          : undefined,
+        nextPageToken: pages[page + 1] ? String(page + 1) : undefined,
+      };
+    }
+    if (path.includes('/schemas/')) {
+      if (!seen.category) throw httpError(404, 'notFound');
+      return { schemaName: CATEGORY };
+    }
+    const stored = options.staleUser ? history[0].state.user : seen.user;
+    const seenUser = options.view?.(stored, writes.length, now) ?? stored;
+    const masked = params.fields?.split(',') ?? Object.keys(seenUser);
+    return Object.fromEntries(masked.map((name) => [name, seenUser[name]]));
+  };
+
+  const request = async (scope, { method, url, data, params = {} }) => {
+    // One turn of the event loop, so a signal of the process can arrive in a request.
+    await new Promise((resolve) => setImmediate(resolve));
+    const path = new URL(url).pathname;
+    const call = { scope, method, url, path, data: clone(data), params, now };
+    calls.push(call);
+    if (method === 'GET') {
+      const status = options.readFault?.(call, writes.length, now);
+      if (status) throw httpError(status, 'readFault');
+      return { status: 200, data: clone(read(call)) };
+    }
+    const number = writes.push(call);
+    options.onWrite?.(number, call);
+    const fault = options.fault?.(number, call);
+    if (fault === 'hang') return new Promise(() => undefined);
+    if (fault === 'late')
+      late.push({ at: now + (options.lateMs ?? 5000), call });
+    if (fault === 'late' || fault === 'dropped') throw lostAnswer();
+    if (Number.isInteger(fault)) throw httpError(fault, 'writeFault');
+    const lose = { lost: lostAnswer, thrown: thrownFault }[fault];
+    if (lose === undefined)
+      return apply(call, fault, options.delayMs?.(number, call));
+    applyUnseen(call);
+    throw lose();
+  };
+
+  return {
+    request,
+    calls,
+    writes,
+    clock: () => now,
+    sleep: async (ms) => {
+      now += ms;
+      sleeps += 1;
+      options.onSleep?.(sleeps, now);
+      while (late[0]?.at <= now) applyUnseen(late.shift().call);
+    },
+    /** A write that is still on its way lands after the run. */
+    settle: () => {
+      while (late.length) applyUnseen(late.shift().call);
+    },
+    state: () => clone(state),
+  };
+}
+
+/** The options that connect a check to the fake. */
+export function connect(directory, options = {}) {
+  return {
+    testUser: TEST_USER,
+    baseUrl: BASE_URL,
+    clientFor: async (scope) => ({
+      request: (request) => directory.request(scope, request),
+    }),
+    clock: directory.clock,
+    sleep: directory.sleep,
+    // The request limits use a real timer. A slow machine never reaches these values.
+    stepTimeoutMs: 600_000,
+    cleanupTimeoutMs: 600_000,
+    ...options,
+  };
+}
+
+/** One run of a check. `check` is the `runCheck` or the `runRepeat` of a script. */
+export async function runAgainstFake(t, check, options = {}) {
+  const directory = createDirectory(options);
+  const dir = await mkdtemp(join(tmpdir(), 'cc-user-account-live-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const output = join(dir, 'evidence.json');
+  const warnings = [];
+  const evidence = await check(
+    { subject: SUBJECT, serviceAccount: { client_id: CLIENT_ID } },
+    connect(directory, {
+      output,
+      warn: (line) => warnings.push(line),
+      ...options.run,
+    }),
+  );
+  const written = JSON.parse(await readFile(output, 'utf8'));
+  directory.settle();
+  return { evidence, written, directory, warnings };
+}
+
+/** The user is active, in the first unit, and without a value. The category is gone. */
+export function assertRestored({ evidence, directory, warnings }, label) {
+  const { user, category } = directory.state();
+  assert.equal(user.suspended, false, `${label}: active`);
+  assert.equal(user.orgUnitPath, FIRST_UNIT, `${label}: the first unit`);
+  assert.equal(user.customSchemas, undefined, `${label}: no value`);
+  assert.equal(category, false, `${label}: no category`);
+  assert.equal(evidence.restored, true, `${label}: proven`);
+  assert.deepEqual(warnings, [], label);
+}
