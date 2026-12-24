@@ -195,6 +195,11 @@ export async function qualifyBatchScopeScreen({
   });
   const noneHolder = await principal('no coverage');
   const wholeDomain = await principal('whole domain');
+  // S4-B2: the persons of a user move. The first two hold no Device Write.
+  const smithMover = await principal('user write over Smith');
+  const northMover = await principal('user write over Smith and Jones');
+  const deviceMover = await principal('user write over Smith, all devices');
+  const deviceWriter = await principal('no user write, all devices');
 
   const roleOf = async (name, actions) => {
     const id = randomUUID();
@@ -266,6 +271,7 @@ export async function qualifyBatchScopeScreen({
   ]);
   const writerRole = await roleOf('Writers', ['devices:write', 'users:write']);
   const schemaRole = await roleOf('Schema Manager', ['users:schema-manage']);
+  const moverRole = await roleOf('User Movers', ['users:read', 'users:write']);
 
   await assign(techLee, technicianRole, smithCollection);
   await assign(leadDiaz, techLeadRole, northCollection);
@@ -275,6 +281,18 @@ export async function qualifyBatchScopeScreen({
   await assign(schemaHolder, writerRole, jonesCollection);
   await assign(disabledSchema, schemaRole, smithCollection);
   await assign(disabledTech, technicianRole, smithCollection);
+  await assign(smithMover, moverRole, smithCollection);
+  await assign(northMover, moverRole, northCollection);
+  await assign(deviceMover, moverRole, smithCollection);
+  for (const [person, action] of [
+    [deviceMover, 'devices:write'],
+    [deviceWriter, 'devices:write'],
+    [deviceWriter, 'users:read'],
+  ])
+    await admin(
+      'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3::jsonb)',
+      [person, action, JSON.stringify({ kind: 'platform' })],
+    );
   for (const action of [
     'devices:read',
     'devices:write',
@@ -293,6 +311,9 @@ export async function qualifyBatchScopeScreen({
     schemaHolder,
     disabledSchema,
     disabledTech,
+    smithMover,
+    northMover,
+    deviceMover,
   ]);
 
   const W_DISTRICT = '/District Office';
@@ -765,7 +786,7 @@ export async function qualifyBatchScopeScreen({
     );
 
     await check(
-      'S2B1-6: case 4 answers outside when a move destination has no scope row on a device item and a user item',
+      'S2B1-6: case 4 answers outside when a move destination has no scope row of devices:write on a device item, and of users:write on a user item',
       async () => {
         const technician = await executionFor(techLee, 'start');
         assert.equal(
@@ -807,22 +828,6 @@ export async function qualifyBatchScopeScreen({
           true,
           'an empty destination has no scope row',
         );
-        assert.equal(
-          await outsideOf(
-            technician,
-            userItem(userSmith, ['users:read'], W_STUDENTS, W_JONES_STUDENTS),
-          ),
-          true,
-          'the user item with a destination outside the devices:write scope',
-        );
-        assert.equal(
-          await outsideOf(
-            technician,
-            userItem(userSmith, ['users:read'], W_STUDENTS, W_STAFF),
-          ),
-          false,
-          'the user item with a destination inside the devices:write scope',
-        );
         const lead = await executionFor(leadDiaz, 'start');
         assert.equal(
           await outsideOf(
@@ -837,6 +842,69 @@ export async function qualifyBatchScopeScreen({
           false,
           'a subject without devices:write coverage tests no destination',
         );
+        assert.equal(
+          await outsideOf(
+            await executionFor(wholeDomain),
+            deviceItem(
+              devSmith,
+              ['devices:read', 'devices:write'],
+              W_STUDENTS,
+              W_JONES_STUDENTS,
+            ),
+          ),
+          false,
+          'a subject with devices:write over all devices needs no scope row',
+        );
+
+        // A user move needs users:write at both ends, whatever the person holds on devices.
+        const both = ['users:read', 'users:write'];
+        for (const [label, person, actions, destination, outside] of [
+          ['a destination in scope', smithMover, both, W_STAFF, false],
+          ['another OU', smithMover, both, W_JONES_STUDENTS, true],
+          ['both OUs', northMover, both, W_JONES_STUDENTS, false],
+          ['an OU in neither', northMover, both, W_DISTRICT, true],
+          ['all devices', deviceMover, both, W_JONES_STUDENTS, true],
+          ['no User Write', leadDiaz, ['users:read'], W_JONES_STUDENTS, true],
+          [
+            'no User Write, Device Write in the OU',
+            techLee,
+            ['users:read'],
+            W_STAFF,
+            true,
+          ],
+          [
+            'no User Write, all devices',
+            deviceWriter,
+            ['users:read'],
+            W_JONES_STUDENTS,
+            true,
+          ],
+          [
+            'User Write at the destination alone',
+            bulkWriter,
+            ['users:write'],
+            W_JONES_STUDENTS,
+            true,
+          ],
+          [
+            'an item that names users:read alone',
+            smithMover,
+            ['users:read'],
+            W_JONES_STUDENTS,
+            true,
+          ],
+          ['an empty destination', smithMover, both, '', true],
+          ['all users', wholeDomain, both, W_JONES_STUDENTS, false],
+        ])
+          for (const trigger of ['start', 'schedule'])
+            assert.equal(
+              await outsideOf(
+                await executionFor(person, trigger),
+                userItem(userSmith, actions, W_STUDENTS, destination),
+              ),
+              outside,
+              `a user move, ${trigger}: ${label}`,
+            );
       },
     );
 
