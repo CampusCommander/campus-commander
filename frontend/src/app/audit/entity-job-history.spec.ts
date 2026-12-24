@@ -53,6 +53,10 @@ const jobRow = (
   status: 'completed',
   succeeded: 3,
   failed: 0,
+  unknown: 0,
+  expired: 0,
+  skipped: 0,
+  cancelled: 0,
   ...fields,
 });
 
@@ -276,6 +280,36 @@ describe('EntityJobHistory', () => {
       element.querySelector<HTMLButtonElement>('button[aria-label="Next page"]')
         ?.disabled,
     ).toBe(true);
+  });
+
+  it('shows each outcome of the entity with the label and the tone of the job page', async () => {
+    const outcomes = [
+      ['succeeded', 'Succeeded', 'success'],
+      ['failed', 'Failed', 'error'],
+      ['unknown', 'Unknown', 'warning'],
+      ['expired', 'Expired', 'warning'],
+      ['skipped', 'Skipped', 'neutral'],
+      ['cancelled', 'Cancelled', 'neutral'],
+    ] as const;
+    const { fixture, element } = setup({
+      answer: async () =>
+        Response.json(
+          page(
+            outcomes.map(([entityOutcome], index) =>
+              jobRow(`UPD-00${index + 1}`, 'update-device-annotations', {
+                entityOutcome,
+              }),
+            ),
+          ),
+        ),
+    });
+    await shows(fixture, 'UPD-006');
+    expect(
+      [...element.querySelectorAll('tbody .status-chip.small')].map((chip) => [
+        chip.textContent?.trim(),
+        ...[...chip.classList].filter((name) => name.startsWith('tone-')),
+      ]),
+    ).toEqual(outcomes.map(([, label, tone]) => [label, `tone-${tone}`]));
   });
 
   it('shows System when a job has no owner', async () => {

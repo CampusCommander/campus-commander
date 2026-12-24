@@ -47,6 +47,10 @@ const job: AuditRecordJobRow = {
   status: 'completed-with-errors',
   succeeded: 2,
   failed: 0,
+  unknown: 0,
+  expired: 0,
+  skipped: 0,
+  cancelled: 0,
 };
 
 const action: AuditRecordActionRow = {
@@ -190,6 +194,43 @@ describe('AuditRecordsPage columns and rows', () => {
     expect(
       withId.element.querySelector('.status-chip.small.tone-error'),
     ).not.toBeNull();
+  });
+
+  it.each([
+    ['succeeded', 'Succeeded', 'success'],
+    ['failed', 'Failed', 'error'],
+    ['unknown', 'Unknown', 'warning'],
+    ['expired', 'Expired', 'warning'],
+    ['skipped', 'Skipped', 'neutral'],
+    ['cancelled', 'Cancelled', 'neutral'],
+  ] as const)(
+    'shows the entity outcome %s with its label and tone',
+    (entityOutcome, label, tone) => {
+      const { element } = setup({
+        page: page([{ ...job, entityOutcome }]),
+        filters: [{ field: 'entityId', value: '5CDHZNHYAH' }],
+      });
+      const chip = element.querySelector('.status-chip.small');
+      expect(chip?.textContent?.trim()).toBe(label);
+      expect(
+        [...(chip?.classList ?? [])].filter((name) => name.startsWith('tone-')),
+      ).toEqual([`tone-${tone}`]);
+    },
+  );
+
+  it('shows each count of a job apart from its failed count', () => {
+    const { cells } = setup({
+      page: page([
+        { ...job, succeeded: 38, failed: 1, unknown: 1, cancelled: 8 },
+        { ...job, id: action.id, succeeded: 15, cancelled: 45 },
+        { ...job, id: action.correlationId, succeeded: 0, skipped: 1 },
+      ]),
+    });
+    expect(cells().map((row) => row[3])).toEqual([
+      '38 succeeded1 failed · 1 unknown · 8 cancelled',
+      '15 succeeded0 failed · 45 cancelled',
+      '0 succeeded0 failed · 1 skipped',
+    ]);
   });
 
   it('renders a job row with its details link, scope, counts, schedule line, and zero failed count', () => {

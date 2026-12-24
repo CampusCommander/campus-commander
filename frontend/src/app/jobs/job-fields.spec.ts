@@ -11,6 +11,7 @@ import {
   progressLines,
   progressPercent,
   recentLine,
+  recentTone,
   runningLine,
   scopeLabel,
   statusTone,
@@ -968,6 +969,88 @@ describe('activity lines', () => {
   });
 });
 
+describe('a Recent row of a job with an error status', () => {
+  const ended = (
+    status: JobSummary['status'],
+    counts: Partial<JobSummary['progress']>,
+  ) =>
+    summary({
+      status,
+      finishedAt: '2026-09-05T14:42:00Z',
+      progress: {
+        total: 48,
+        succeeded: 0,
+        failed: 0,
+        unknown: 0,
+        skipped: 0,
+        expired: 0,
+        cancelled: 0,
+        pending: 0,
+        ...counts,
+      },
+    });
+
+  it.each([
+    ['failed', { skipped: 3 }, '0 succeeded · 3 skipped'],
+    ['failed', { cancelled: 2 }, '0 succeeded · 2 cancelled'],
+    [
+      'completed-with-errors',
+      { skipped: 1200, cancelled: 1 },
+      '0 succeeded · 1,200 skipped · 1 cancelled',
+    ],
+  ] as const)(
+    'is neutral and drops the status word: %s %o',
+    (status, counts, line) => {
+      const job = ended(status, counts);
+      expect(recentLine(job)).toBe(line);
+      expect(recentTone(job)).toBe('neutral');
+      // The status chip of the Jobs list and the job page stays.
+      expect(statusTone(job.status)).toBe('error');
+    },
+  );
+
+  it.each([
+    ['failed', {}, 'Failed · 0 succeeded · Job failed'],
+    [
+      'failed',
+      { failed: 1, skipped: 2 },
+      'Failed · 0 succeeded · 1 failed · 2 skipped',
+    ],
+    [
+      'failed',
+      { unknown: 1, cancelled: 2 },
+      'Failed · 0 succeeded · 1 unknown · 2 cancelled',
+    ],
+    [
+      'failed',
+      { expired: 1, skipped: 2 },
+      'Failed · 0 succeeded · 2 skipped · 1 expired',
+    ],
+    [
+      'completed-with-errors',
+      { succeeded: 1, skipped: 2 },
+      'Completed with errors · 1 succeeded · 2 skipped',
+    ],
+  ] as const)(
+    'keeps the error tone and the status word: %s %o',
+    (status, counts, line) => {
+      const job = ended(status, counts);
+      expect(recentLine(job)).toBe(line);
+      expect(recentTone(job)).toBe('error');
+    },
+  );
+
+  it('keeps the word and the tone of every other status', () => {
+    const cancelled = ended('cancelled', { cancelled: 18 });
+    expect(recentLine(cancelled)).toBe(
+      'Cancelled · 0 succeeded · 18 cancelled',
+    );
+    expect(recentTone(cancelled)).toBe('neutral');
+    expect(recentTone(ended('needs-review', { unknown: 1 }))).toBe('warning');
+    expect(recentTone(ended('completed', { succeeded: 48 }))).toBe('success');
+  });
+});
+
 describe('cancelled jobs', () => {
   it('renders the cancelled progress cells of state 07', () => {
     expect(
@@ -1032,6 +1115,7 @@ describe('cancelled jobs', () => {
   });
 
   it('renders a cancelled refresh row', () => {
+    // The one entry of the whole read is a cancelled entry (090).
     expect(
       progressLines(
         summary({
@@ -1046,12 +1130,39 @@ describe('cancelled jobs', () => {
             unknown: 0,
             skipped: 0,
             expired: 0,
-            cancelled: 0,
+            cancelled: 1,
             pending: null,
           },
         }),
       ),
     ).toEqual(['600 devices read · none saved', 'Refresh cancelled']);
+  });
+
+  it('names a cancelled refresh of all users without the count of its one entry', () => {
+    const refresh = summary({
+      displayId: 'REF-003',
+      action: 'refresh-inventory',
+      entityType: 'user',
+      status: 'cancelled',
+      scope: { kind: 'all-devices', deviceCount: null },
+      progress: {
+        total: null,
+        succeeded: 0,
+        failed: 0,
+        unknown: 0,
+        skipped: 0,
+        expired: 0,
+        cancelled: 1,
+        pending: null,
+      },
+    });
+    expect(progressLines(refresh)).toEqual([
+      '0 users read · none saved',
+      'Refresh cancelled',
+    ]);
+    expect(recentLine(refresh)).toBe(
+      'Cancelled · 0 users read · none saved · Refresh cancelled',
+    );
   });
 
   it('keeps the built refresh row when the refresh saved its devices', () => {
