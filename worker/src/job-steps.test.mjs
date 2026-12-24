@@ -11061,6 +11061,8 @@ for (const family of ['account', 'value']) {
     const run = await userWrite(family, stoppedUsers.slice(0, 4));
     await run.step('updateApiData');
     const entries = await run.entries('updateApiData');
+    // The round file holds the same entries, so only the final file can answer here.
+    await replaceFile(slotPath(run, 1), '{');
     assert.deepEqual(await run.finalize({ failed: true }), {
       status: 'needs-review',
       successCount: 1,
