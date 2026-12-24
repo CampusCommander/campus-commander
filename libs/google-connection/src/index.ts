@@ -54,6 +54,7 @@ export {
   categoryObservation,
   categoryWriteBodySchema,
   lastLoginTime,
+  userAccountWriteBodySchema,
   userObservation,
   userValueWriteBodySchema,
 } from './lib/users';
@@ -64,6 +65,11 @@ export type {
   GoogleCategoryWriterOptions,
   GoogleUserReaderOptions,
   GoogleUserWriterOptions,
+  UserAccountAnswer,
+  UserAccountRead,
+  UserAccountWrite,
+  UserAccountWriteBody,
+  UserReads,
   UserValueWrite,
   ValueSendGate,
 } from './lib/users';

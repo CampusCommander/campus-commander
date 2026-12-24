@@ -22,6 +22,7 @@ import {
   BatchServiceError,
   GoogleBatchService,
   type BatchFailure,
+  type BatchOptions,
   type BatchRequest,
   type BatchResponseEvent,
   type BatchResult,
@@ -139,6 +140,85 @@ const userValuesResource = z.object({
 /** The values that a masked `users.get` answer holds (B section 8.4). */
 function userValuesAnswer(body: unknown): UserCustomSchemas {
   return userValuesResource.parse(body).customSchemas ?? {};
+}
+
+/** The masked answers of one read-back, one part for each user. */
+export interface UserReads<T> {
+  values: Map<string, T>;
+  missing: string[];
+  failed: Map<string, BatchFailure>;
+}
+
+/** The account state of one Google user (S4 design section 9). */
+const userAccountResource = z.object({
+  id: z.string().min(1).max(128),
+  suspended: z.boolean(),
+  suspensionReason: z.string().max(4096).optional(),
+  orgUnitPath: z.string().min(1).max(4096).startsWith('/'),
+  changePasswordAtNextLogin: z.boolean().optional(),
+});
+
+/** The account state that one write answer holds. */
+export interface UserAccountAnswer {
+  userId: string;
+  suspended: boolean;
+  suspensionReason: string | null;
+  orgUnitPath: string;
+  /** Null when Google answers without the flag. */
+  changePasswordAtNextLogin: boolean | null;
+}
+
+/** The masked account state of one read-back. A field outside the mask is absent. */
+export type UserAccountRead = Partial<Omit<UserAccountAnswer, 'userId'>>;
+
+/**
+ * Read the account state of one write answer. An answer without the ID, `suspended`, or
+ * `orgUnitPath` fails its part. A missing `suspended` never reads as false here, as it does in
+ * `userObservation`.
+ */
+function accountAnswer(body: unknown): UserAccountAnswer {
+  const user = userAccountResource.parse(body);
+  return {
+    userId: user.id,
+    suspended: user.suspended,
+    suspensionReason: blank(user.suspensionReason),
+    orgUnitPath: user.orgUnitPath,
+    changePasswordAtNextLogin: user.changePasswordAtNextLogin ?? null,
+  };
+}
+
+/** The account fields that a read-back can mask. */
+const userAccountMaskSchema = z
+  .array(
+    z.enum([
+      'suspended',
+      'suspensionReason',
+      'orgUnitPath',
+      'changePasswordAtNextLogin',
+    ]),
+  )
+  .min(1);
+
+/**
+ * Read the masked fields of one user. A masked field that the answer omits proves nothing, so the
+ * part fails. Google omits the reason of a user that holds none, so a missing reason is null.
+ */
+function accountReadAnswer(
+  body: unknown,
+  mask: z.infer<typeof userAccountMaskSchema>,
+): UserAccountRead {
+  const user = userAccountResource.partial().parse(body);
+  return Object.fromEntries(
+    mask.map((field) => {
+      const value =
+        field === 'suspensionReason'
+          ? blank(user.suspensionReason)
+          : user[field];
+      if (value === undefined)
+        throw new GoogleConnectionError('invalid-response');
+      return [field, value];
+    }),
+  );
 }
 
 /** The `customFieldMask` of one read. The mask repeats no name, so one category reads once. */
@@ -610,11 +690,47 @@ export class GoogleUserReader {
     userIds: readonly string[],
     customFieldMask: readonly string[],
     signal: AbortSignal,
-  ): Promise<{
-    values: Map<string, UserCustomSchemas>;
-    missing: string[];
-    failed: Map<string, BatchFailure>;
-  }> {
+  ): Promise<UserReads<UserCustomSchemas>> {
+    return await this.maskedReads(
+      credential,
+      userIds,
+      () => ({
+        projection: 'custom',
+        customFieldMask: maskOf(customFieldMask),
+      }),
+      userValuesAnswer,
+      signal,
+    );
+  }
+
+  /**
+   * One `users.get` part with a `fields` mask for each user of an account read-back (S4 design
+   * section 9). A part whose answer omits a masked field fails, because it proves nothing.
+   */
+  async accountReads(
+    credential: DelegatedCredential,
+    userIds: readonly string[],
+    fields: readonly string[],
+    signal: AbortSignal,
+  ): Promise<UserReads<UserAccountRead>> {
+    const mask = userAccountMaskSchema.parse(fields);
+    return await this.maskedReads(
+      credential,
+      userIds,
+      () => ({ fields: mask.join(',') }),
+      (body) => accountReadAnswer(body, mask),
+      signal,
+    );
+  }
+
+  /** One `users.get` part for each user of a read-back, with the read-only user scope. */
+  private async maskedReads<T>(
+    credential: DelegatedCredential,
+    userIds: readonly string[],
+    query: () => NonNullable<BatchRequest['query']>,
+    parse: (body: unknown) => T,
+    signal: AbortSignal,
+  ): Promise<UserReads<T>> {
     if (userIds.length === 0)
       return { values: new Map(), missing: [], failed: new Map() };
     if (userIds.length > batchLimit)
@@ -629,19 +745,16 @@ export class GoogleUserReader {
         id,
         method: 'GET' as const,
         path: `${directoryPath}/users/${encodeURIComponent(id)}`,
-        query: {
-          projection: 'custom',
-          customFieldMask: maskOf(customFieldMask),
-        },
+        query: query(),
       };
     });
     const mint: { failure?: GoogleConnectionError } = {};
-    let result: BatchResult<UserCustomSchemas>;
+    let result: BatchResult<T>;
     try {
-      result = await this.batch.execute<UserCustomSchemas>({
+      result = await this.batch.execute<T>({
         batchUrl: batchEndpoint,
         requests,
-        parse: userValuesAnswer,
+        parse,
         getClient: async (runSignal) => {
           try {
             return await scopedClient(
@@ -667,7 +780,7 @@ export class GoogleUserReader {
       throw error;
     }
     if (mint.failure && !signal.aborted) throw mint.failure;
-    const values = new Map<string, UserCustomSchemas>();
+    const values = new Map<string, T>();
     const missing: string[] = [];
     const failed = new Map<string, BatchFailure>();
     for (const id of userIds) {
@@ -1057,6 +1170,50 @@ function clearsValue(customSchemas: UserCustomSchemas): boolean {
 }
 
 /**
+ * The four bodies of an account write (S4 design sections 1 and 9). Each body holds one fixed
+ * field. No other property leaves the process, also no `password` and no `primaryEmail`.
+ */
+export const userAccountWriteBodySchema = z.union([
+  z.strictObject({ suspended: z.boolean() }),
+  z.strictObject({ orgUnitPath: z.string().min(1).max(4096).startsWith('/') }),
+  z.strictObject({ changePasswordAtNextLogin: z.literal(true) }),
+]);
+export type UserAccountWriteBody = z.infer<typeof userAccountWriteBodySchema>;
+
+/** One account write part (S4 design section 1). */
+export interface UserAccountWrite {
+  /** The immutable Google user ID. It is the part ID and one encoded path segment. */
+  userId: string;
+  body: UserAccountWriteBody;
+}
+
+/** One account write, with the user ID that the part names. */
+const userAccountWriteSchema = z.strictObject({
+  userId: z.string().min(1).max(128),
+  body: userAccountWriteBodySchema,
+});
+
+/**
+ * One write part for each user. Two bodies for one user would need two parts with one part ID, so
+ * the writer refuses the second.
+ */
+function writeParts<Write>(
+  writes: readonly Write[],
+  part: (write: Write) => BatchRequest,
+): BatchRequest[] {
+  if (writes.length > batchLimit)
+    throw new GoogleConnectionError('invalid-response');
+  const seen = new Set<string>();
+  return writes.map((write) => {
+    const request = part(write);
+    if (seen.has(request.id))
+      throw new GoogleConnectionError('invalid-response');
+    seen.add(request.id);
+    return request;
+  });
+}
+
+/**
  * The send gate of one value envelope. It runs after the token mint and before the request, with
  * the request IDs of the envelope. It runs for every multipart send, including retries.
  */
@@ -1078,19 +1235,29 @@ export class ValueSendRefused extends Error {
 export interface GoogleUserWriterOptions {
   batch?: GoogleBatchService;
   /** A reader that serves the masked `users.get` part. */
-  reader?: Pick<GoogleUserReader, 'userValues' | 'valueReads'>;
+  reader?: Pick<GoogleUserReader, 'userValues' | 'valueReads' | 'accountReads'>;
+}
+
+/** The caller hooks of one user write. */
+interface UserWriteHooks<T> {
+  onRound?: () => Promise<void>;
+  beforeSend?: ValueSendGate;
+  onResponse?: (event: BatchResponseEvent<T>) => void | Promise<void>;
 }
 
 /**
- * Write custom attribute values on users with one exact-scope token per call.
+ * Write custom attribute values and account fields on users with one exact-scope token per call.
  * A write carries the write scope of `user-changes`; a masked read carries the
- * read-only user scope (design section 4, B section 7.2). A body that holds a
+ * read-only user scope (design section 4, B section 7.2). A value body that holds a
  * `null` leaves as a `users.update` PUT part; every other body leaves as a
  * `users.patch` PATCH part (C9).
  */
 export class GoogleUserWriter {
   private readonly batch: GoogleBatchService;
-  private readonly reader: Pick<GoogleUserReader, 'userValues' | 'valueReads'>;
+  private readonly reader: Pick<
+    GoogleUserReader,
+    'userValues' | 'valueReads' | 'accountReads'
+  >;
 
   constructor(options: GoogleUserWriterOptions = {}) {
     this.batch = options.batch ?? new GoogleBatchService();
@@ -1113,12 +1280,18 @@ export class GoogleUserWriter {
     userIds: readonly string[],
     customFieldMask: readonly string[],
     signal: AbortSignal,
-  ): Promise<{
-    values: Map<string, UserCustomSchemas>;
-    missing: string[];
-    failed: Map<string, BatchFailure>;
-  }> {
+  ): Promise<UserReads<UserCustomSchemas>> {
     return this.reader.valueReads(credential, userIds, customFieldMask, signal);
+  }
+
+  /** One `users.get` part with a `fields` mask for each user (S4 design section 9). */
+  accountReads(
+    credential: DelegatedCredential,
+    userIds: readonly string[],
+    fields: readonly string[],
+    signal: AbortSignal,
+  ): Promise<UserReads<UserAccountRead>> {
+    return this.reader.accountReads(credential, userIds, fields, signal);
   }
 
   /**
@@ -1140,21 +1313,8 @@ export class GoogleUserWriter {
       event: BatchResponseEvent<UserObservation>,
     ) => void | Promise<void>,
   ): Promise<BatchResult<UserObservation>> {
-    if (writes.length === 0)
-      return {
-        succeeded: new Map<string, UserObservation[]>(),
-        failed: new Map<string, BatchFailure>(),
-      };
-    if (writes.length > batchLimit)
-      throw new GoogleConnectionError('invalid-response');
-    const seen = new Set<string>();
-    const requests = writes.map((write) => {
+    const requests = writeParts(writes, (write) => {
       const parsed = userValueWriteSchema.parse(write);
-      // One write for each user. Two bodies for one user would need two parts with
-      // one part ID, so the writer refuses the second.
-      if (seen.has(parsed.userId))
-        throw new GoogleConnectionError('invalid-response');
-      seen.add(parsed.userId);
       return {
         id: parsed.userId,
         method: clearsValue(parsed.customSchemas)
@@ -1166,13 +1326,68 @@ export class GoogleUserWriter {
         }),
       };
     });
+    return await this.send(
+      credential,
+      requests,
+      (body) => userObservation(userResource.parse(body)),
+      signal,
+      { onRound, beforeSend, onResponse },
+    );
+  }
+
+  /**
+   * One `users.patch` part per user with one fixed account field (S4 design sections 1 and 9).
+   * A transient answer never repeats the part, because Google can already hold the change. The
+   * read-back of the caller decides that user. A quota answer keeps its repeats, because Google
+   * refused that request.
+   */
+  async writeAccounts(
+    credential: DelegatedCredential,
+    writes: readonly UserAccountWrite[],
+    signal: AbortSignal,
+    beforeSend?: ValueSendGate,
+    onResponse?: (
+      event: BatchResponseEvent<UserAccountAnswer>,
+    ) => void | Promise<void>,
+  ): Promise<BatchResult<UserAccountAnswer>> {
+    const requests = writeParts(writes, (write) => {
+      const parsed = userAccountWriteSchema.parse(write);
+      return {
+        id: parsed.userId,
+        method: 'PATCH' as const,
+        path: `${directoryPath}/users/${encodeURIComponent(parsed.userId)}`,
+        body: parsed.body,
+      };
+    });
+    return await this.send(
+      credential,
+      requests,
+      accountAnswer,
+      signal,
+      { beforeSend, onResponse },
+      { maxTransientRetries: 0 },
+    );
+  }
+
+  /** Send the write parts with one token of the write scope and keep every part answer. */
+  private async send<T>(
+    credential: DelegatedCredential,
+    requests: readonly BatchRequest[],
+    parse: (body: unknown) => T,
+    signal: AbortSignal,
+    { onRound, beforeSend, onResponse }: UserWriteHooks<T>,
+    options?: Partial<BatchOptions>,
+  ): Promise<BatchResult<T>> {
+    if (requests.length === 0)
+      return { succeeded: new Map(), failed: new Map() };
     const mint: { failure?: GoogleConnectionError } = {};
-    let result: BatchResult<UserObservation>;
+    let result: BatchResult<T>;
     try {
-      result = await this.batch.execute<UserObservation>({
+      result = await this.batch.execute<T>({
         batchUrl: batchEndpoint,
         requests,
-        parse: (body) => userObservation(userResource.parse(body)),
+        parse,
+        ...(options === undefined ? {} : { options }),
         getClient: async (runSignal) => {
           try {
             return await scopedClient(
