@@ -187,6 +187,7 @@ export async function loadMigrations() {
       '084-job-visibility',
       '085-job-visible-drop',
       '086-asset-scope-kinds',
+      '087-user-protection',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -717,6 +718,14 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
           cc.job_viewer(uuid,integer,text[]),
           cc.job_in_view(cc.job_viewer_state,uuid,text[]),
           cc.job_visible(uuid,integer,text,uuid,text[]) TO ${role}`,
+      );
+    }
+    if (migrations.some(({ id }) => id === '087-user-protection')) {
+      // Users S4-B1. The runtime role alone executes the protected-account read. The function is
+      // SECURITY DEFINER with the fixed search path, and PUBLIC holds nothing (the migration
+      // revokes it).
+      await client.query(
+        `GRANT EXECUTE ON FUNCTION cc.user_protection(uuid,integer,jsonb) TO ${role}`,
       );
     }
   } finally {

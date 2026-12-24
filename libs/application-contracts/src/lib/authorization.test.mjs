@@ -177,9 +177,13 @@ test('users:schema-manage takes only the platform scope, and the platform admini
   );
 });
 
-test('the user write actions take only the platform scope, and the platform administrator holds both', () => {
+test('the user write actions and User Password Reset take only the platform scope, and the platform administrator holds each', () => {
   // B section 11 and E14: users:write and users:bulk-actions take the platform scope.
-  for (const action of ['users:write', 'users:bulk-actions']) {
+  for (const action of [
+    'users:write',
+    'users:bulk-actions',
+    'users:reset-password',
+  ]) {
     assert.ok(
       actionSchema.options.includes(action),
       `${action} is a declared action`,
@@ -218,6 +222,42 @@ test('the user write actions take only the platform scope, and the platform admi
   const writer = [{ action: 'users:write', scope: platform }];
   assert.equal(isAuthorized(bulk, 'users:write', platform), false);
   assert.equal(isAuthorized(writer, 'users:bulk-actions', platform), false);
+});
+
+test('the presets district-administrator, school-administrator, and viewer hold no User Password Reset', () => {
+  const action = 'users:reset-password';
+  assert.equal(
+    isAuthorized(
+      grantsForPreset('district-administrator', district),
+      action,
+      district,
+    ),
+    false,
+  );
+  assert.equal(
+    isAuthorized(
+      grantsForPreset('school-administrator', school),
+      action,
+      school,
+    ),
+    false,
+  );
+  assert.equal(
+    isAuthorized(grantsForPreset('viewer', district), action, district),
+    false,
+  );
+  assert.equal(
+    isAuthorized(grantsForPreset('viewer', school), action, school),
+    false,
+  );
+  assert.equal(
+    isAuthorized(
+      grantsForPreset('platform-administrator', platform),
+      action,
+      platform,
+    ),
+    true,
+  );
 });
 
 test('a session with a jobs:manage grant parses', () => {

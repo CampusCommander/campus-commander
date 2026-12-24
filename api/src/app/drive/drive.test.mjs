@@ -147,7 +147,7 @@ const EXPORT_GRANTS = [
   { action: 'devices:export', scope: platformScope() },
 ];
 
-/** Every asset action of migration 039, for a scoped person with no direct grant. */
+/** Every asset action of migration 087, for a scoped person with no direct grant. */
 const ALL_ASSET_ACTIONS = [
   'devices:read',
   'devices:write',
@@ -161,6 +161,7 @@ const ALL_ASSET_ACTIONS = [
   'users:schema-manage',
   'users:write',
   'users:bulk-actions',
+  'users:reset-password',
   'jobs:read',
   'jobs:manage',
 ];
