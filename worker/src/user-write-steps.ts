@@ -749,10 +749,10 @@ class UserWriteVerifyStep<
         const chunk = keys.slice(index, index + READ_BACK_CHUNK);
         const connection = await this.readyCredential(context);
         if ('refusal' in connection) {
-          for (const key of chunk) {
-            latest.set(key, connection.refusal);
-            pending.delete(key);
-          }
+          // The request of each of these users left, so a changed connection proves nothing about
+          // them (Users S4-W3). Each user keeps its recorded Unknown entry, and no later pass
+          // reads it through the new connection.
+          for (const key of chunk) pending.delete(key);
           continue;
         }
         let read: UserWriteReadAnswer<ReadObservation>;

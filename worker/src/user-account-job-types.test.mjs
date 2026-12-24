@@ -7,6 +7,7 @@ import * as batchDouble from '../../libs/google-connection/src/lib/batch-fake.mj
 import {
   accountDirectory,
   accountItem,
+  googleError,
   protectionRow,
   startAccountRun,
 } from './user-account-job.fixture.mjs';
@@ -310,6 +311,101 @@ test('a user that no read-back proves stays Unknown after three passes', async (
   assert.equal(directory.reads().length, 3);
   assert.equal(directory.patches().length, 1);
   assert.deepEqual(cacheCalls(run), []);
+});
+
+/** The connection of another account. It holds a credential, so only the outcome refuses a read. */
+const otherConnection = (outcome = 'connection-changed') => ({
+  outcome,
+  generation: 8,
+  credentialId: '66666666-6666-4666-8666-666666666666',
+  envelope: { ciphertext: 'another envelope' },
+  delegatedSubject: 'other@example.org',
+});
+
+test('a connection that changes before the read-back leaves a sent user Unknown', async () => {
+  for (const outcome of ['connection-changed', 'execution-ended']) {
+    // Google stores the change of `u1`, and its answer never arrives.
+    const directory = directoryFor('suspend', ['u1', 'u2'], {
+      answer: (part, serve) => {
+        const reply = serve();
+        return part.key === 'u1' ? null : reply;
+      },
+    });
+    const run = await start({ userIds: ['u1', 'u2'], directory });
+    await run.step('updateApiData');
+    const sent = await run.entries('updateApiData');
+    assert.deepEqual(
+      [sent.u1.error, sent.u1.fallback, sent.u2.outcome],
+      ['unknown', 'request-failed', 'succeeded'],
+    );
+    const tokens = directory.tokens();
+    run.state.connection = () => otherConnection(outcome);
+    await run.step('verifyApiData');
+    assert.deepEqual(await run.entries(), sent, 'the recorded entries stay');
+    assert.deepEqual(directory.reads(), [], outcome);
+    assert.equal(directory.tokens(), tokens, 'no token of the new connection');
+    await run.step('updateEntityCache');
+    assert.deepEqual(await run.finalize(), {
+      status: 'needs-review',
+      successCount: 1,
+      failureCount: 1,
+    });
+    assert.equal(run.database.execution.failure, 'request-failed');
+    assert.deepEqual(keysOf(directory.patches()), ['u1', 'u2']);
+  }
+});
+
+test('a connection that changes between two read-back passes keeps what the first pass settled', async () => {
+  // Both write answers are lost. The first pass proves `u1`, and its read of `u2` proves nothing.
+  const directory = directoryFor('suspend', ['u1', 'u2'], {
+    answer: (part, serve) => {
+      const reply = serve();
+      if (part.method === 'PATCH') return null;
+      run.state.connection = () => otherConnection();
+      return part.key === 'u1' ? reply : { status: 200, body: {} };
+    },
+  });
+  const run = await start({ userIds: ['u1', 'u2'], directory });
+  assert.deepEqual(await run.complete(), {
+    status: 'needs-review',
+    successCount: 1,
+    failureCount: 1,
+  });
+  const { u1, u2 } = await run.entries();
+  assert.deepEqual([u1.outcome, u1.verifiedBy], ['succeeded', 'read-back']);
+  assert.deepEqual(
+    [u2.error, u2.fallback, u2.reason],
+    ['unknown', 'invalid-response', 'verification-failed'],
+  );
+  assert.deepEqual(keysOf(directory.reads()), ['u1', 'u2'], 'one pass reads');
+  assert.equal(directory.patches().length, 2);
+});
+
+test('a refusal of Google keeps its code: 403 is permission-denied, 400 and 409 are request-failed', async () => {
+  const refusals = {
+    u403: [403, 'forbidden', 'permission-denied'],
+    u400: [400, 'invalid', 'request-failed'],
+    u409: [409, 'conflict', 'request-failed'],
+  };
+  const userIds = Object.keys(refusals);
+  const directory = directoryFor('suspend', userIds, {
+    answer: (part) => googleError(...refusals[part.key]),
+  });
+  const run = await start({ userIds, directory });
+  assert.equal((await run.complete()).status, 'failed');
+  const entries = await run.entries();
+  for (const [userId, [status, reason, code]] of Object.entries(refusals))
+    assert.deepEqual(
+      [
+        entries[userId].outcome,
+        entries[userId].error,
+        entries[userId].googleStatus,
+        entries[userId].googleReason,
+      ],
+      ['failed', code, status, reason],
+    );
+  assert.deepEqual(directory.reads(), [], 'a refusal needs no read-back');
+  assert.equal(directory.patches().length, 3);
 });
 
 test('a repeated step never sends a request again that left without an answer', async () => {
