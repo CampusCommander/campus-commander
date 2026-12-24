@@ -511,22 +511,60 @@ it('opens at Choose with the command and its target summary', async () => {
   expect(button('Review Reboot')?.disabled).toBe(false);
 });
 
-// The API excludes a device outside the scope of either permission.
-it.each(['devices:bulk-actions', 'devices:commands'])(
-  'counts the devices that can take the command when %s leaves out some devices',
-  async (action) => {
-    const { element } = await setup({ scoped: [action] });
-    expect(element.textContent).toContain(
-      '6 of 8 selected devices can take this action.',
-    );
-    expect(element.textContent).not.toContain('selected devices are active.');
+/** The count line of each option in the first step. */
+const countLines = (element: HTMLElement) =>
+  [...element.querySelectorAll('.option-line')]
+    .map((line) => line.textContent?.trim() ?? '')
+    .filter((line) => line.includes(' selected device'));
+
+const ACTIVE_LINE = '6 of 8 selected devices are active.';
+const DISABLED_LINE = '1 of 8 selected devices is disabled.';
+const EITHER_LINE = '5 of 8 selected devices are active or disabled.';
+const actionLine = (count: number) =>
+  `${count} of 8 selected devices can take this action.`;
+
+// The API excludes a device outside the scope of Device Read, of Bulk Actions, or of the
+// permission of the action. Each row limits one permission and lists the lines of the sheet.
+it.each([
+  ['command', 'devices:read', [actionLine(6), actionLine(6), actionLine(6)]],
+  [
+    'command',
+    'devices:bulk-actions',
+    [actionLine(6), actionLine(6), actionLine(6)],
+  ],
+  ['command', 'devices:commands', [actionLine(6), ACTIVE_LINE, ACTIVE_LINE]],
+  ['command', 'devices:wipe', [ACTIVE_LINE, actionLine(6), actionLine(6)]],
+  ['command', 'devices:status', [ACTIVE_LINE, ACTIVE_LINE, ACTIVE_LINE]],
+  ['status', 'devices:read', [actionLine(6), actionLine(1), actionLine(5)]],
+  [
+    'status',
+    'devices:bulk-actions',
+    [actionLine(6), actionLine(1), actionLine(5)],
+  ],
+  ['status', 'devices:status', [actionLine(6), actionLine(1), EITHER_LINE]],
+  [
+    'status',
+    'devices:deprovision',
+    [ACTIVE_LINE, DISABLED_LINE, actionLine(5)],
+  ],
+  ['status', 'devices:commands', [ACTIVE_LINE, DISABLED_LINE, EITHER_LINE]],
+] as const)(
+  'counts the options of the %s sheet when %s leaves out some devices',
+  async (family, permission, lines) => {
+    const { element, choose, settle } = await setup({
+      family,
+      coverage: SIX_ACTION_COVERAGE,
+      scoped: [permission],
+    });
+    if (family === 'status') {
+      // Deprovision has no count before its reason (D12).
+      await choose(2);
+      (await openReasons(element, settle))[0].click();
+      await settle();
+    }
+    expect(countLines(element)).toEqual(lines);
   },
 );
-
-it('keeps the status count when another permission leaves out some devices', async () => {
-  const { element } = await setup({ scoped: ['devices:status'] });
-  expect(element.textContent).toContain('6 of 8 selected devices are active.');
-});
 
 it('starts Change status with no option and the target summaries', async () => {
   const { element, button, choose } = await setup({ family: 'status' });

@@ -614,9 +614,10 @@ export class DeviceActionSheet {
     );
   }
 
-  /** True when a selected device can be outside the access. The API tests both permissions. */
+  /** True when a selected device can be outside the access. The API tests these permissions. */
   private scoped(action: DeviceAction): boolean {
     return !(
+      wholeDomain(this.auth, 'devices:read') &&
       wholeDomain(this.auth, 'devices:bulk-actions') &&
       wholeDomain(this.auth, DEVICE_ACTION_PERMISSIONS[action] as AssetAction)
     );
