@@ -3,6 +3,7 @@ import {
   GOOGLE_CAPABILITIES,
   deviceOrgUnitTreePickerEntrySchema,
   deviceOrgUnitTreeSchema,
+  type AssetAction,
   type DeviceOrgUnitTree,
   type DeviceOrgUnitTreePickerEntry,
   type DeviceOrgUnitTreeState,
@@ -81,16 +82,23 @@ export interface OrgUnitTreeScopeConnection {
   ): Promise<{ rows: Record<string, unknown>[] }>;
 }
 
+/** The two actions that the picker tests: one shows a unit, and one makes it selectable. */
+export interface OrgUnitTreeActions {
+  readonly read: AssetAction;
+  readonly write: AssetAction;
+}
+
 /**
  * The read scope filter and the `writable` answer of each cached unit path (S2 design 3.4).
- * Coverage `all` of `devices:read` shows every unit; coverage `scoped` shows only the units in
- * the read scope. A unit is writable for coverage `all` of `devices:write` or for a path in that
+ * Coverage `all` of the read action shows every unit. Coverage `scoped` shows only the units in
+ * the read scope. A unit is writable for coverage `all` of the write action or for a path in that
  * scope. The path compare is exact and uses the clause of `coverageTestClause`.
  */
 export async function readOrgUnitTreeScope(
   connection: OrgUnitTreeScopeConnection,
   session: SessionResponse,
   paths: readonly string[],
+  actions: OrgUnitTreeActions,
 ): Promise<Map<string, OrgUnitTreeVisibility>> {
   const answer = new Map<string, OrgUnitTreeVisibility>();
   for (const path of paths)
@@ -105,13 +113,13 @@ export async function readOrgUnitTreeScope(
   const readable = coverageTestClause(
     { scopeColumn: 'd.org_unit_path' },
     sessionScope,
-    'devices:read',
+    actions.read,
     values,
   );
   const writable = coverageTestClause(
     { scopeColumn: 'd.org_unit_path' },
     sessionScope,
-    'devices:write',
+    actions.write,
     values,
   );
   const rows = (
