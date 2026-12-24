@@ -1,8 +1,8 @@
 /**
- * One account job run for tests (Users S4). The frame, the job type, the job files, and the Google
- * user writer are production code. Google is a small directory behind the batch transport double,
- * so a test counts the requests on the Google side. The test file passes that double, because only
- * a test file may name one. PostgreSQL is a double of the job functions.
+ * One job run of a user write family for tests (Users S4). The frame, the job type, the job files,
+ * and the Google user writer are production code. Google is a small directory behind the batch
+ * transport double, so a test counts the requests on the Google side. The test file passes that
+ * double, because only a test file may name one. PostgreSQL is a double of the job functions.
  */
 import { randomUUID } from 'node:crypto';
 import {
@@ -17,10 +17,25 @@ import {
   GoogleUserWriter,
 } from '@campus/google-connection';
 import { JobStepFrame } from './job-steps.ts';
-import { userAccountJobTypes } from './user-account-job-types.ts';
+import {
+  USER_ACCOUNT_ACTION_TYPE,
+  userAccountJobTypes,
+} from './user-account-job-types.ts';
+import {
+  USER_ATTRIBUTE_UPDATE_TYPE,
+  userAttributeJobTypes,
+} from './user-attribute-job-types.ts';
 
 const maximumBytes = 1_000_000;
 const finished = ['succeeded', 'failed', 'cancelled', 'skipped'];
+/** The states of an execution that ended. */
+const terminal = [
+  'completed',
+  'completed-with-errors',
+  'failed',
+  'needs-review',
+  'cancelled',
+];
 
 /** A Google error body. */
 export const googleError = (code, reason) => ({
@@ -30,9 +45,10 @@ export const googleError = (code, reason) => ({
 
 /**
  * A Google directory with one active user in `orgUnitPath` for each ID. A PATCH stores its fields
- * and answers the stored user, and a GET answers the masked fields. `answer(part, serve, round)`
- * replaces one part answer, and `outer(round)` replaces the answer of one whole request. The first
- * argument is the module of the batch transport double.
+ * and answers the stored user, and a GET answers the masked fields. The mask of a value job names
+ * no field, so that GET answers the attribute values. `answer(part, serve, round)` replaces one
+ * part answer, and `outer(round)` replaces the answer of one whole request. The first argument is
+ * the module of the batch transport double.
  */
 export function accountDirectory(
   { fakeGoogle, testClock },
@@ -60,7 +76,7 @@ export function accountDirectory(
       else delete user.suspensionReason;
       return { status: 200, body: { ...user } };
     }
-    const fields = part.query.fields.split(',');
+    const fields = part.query.fields?.split(',') ?? ['customSchemas'];
     return {
       status: 200,
       body: Object.fromEntries(
@@ -93,7 +109,7 @@ export function accountDirectory(
 }
 
 /** The job functions that the frame calls, for one job. `calls` holds each call in order. */
-function jobDatabase({ jobId, customerId, batchSize, state }) {
+function jobDatabase({ jobId, customerId, batchSize, type, state }) {
   const calls = [];
   const execution = {
     executionId: randomUUID(),
@@ -106,6 +122,15 @@ function jobDatabase({ jobId, customerId, batchSize, state }) {
   const batches = new Map();
   const publication = { revision: 1 };
   const stepOf = (name) => execution.steps.find((step) => step.name === name);
+  /** The batch row of one claim or send. An ended execution and a step that never ran refuse. */
+  const runningBatch = (name, number) => {
+    if (
+      terminal.includes(execution.status) ||
+      stepOf(name)?.status !== 'running'
+    )
+      throw Object.assign(new Error('refused'), { code: '22023' });
+    return batches.get(`${name}:${number}`);
+  };
   const doneAnswer = (batch) => ({
     outcome: 'done',
     successCount: batch.successCount,
@@ -139,7 +164,7 @@ function jobDatabase({ jobId, customerId, batchSize, state }) {
       return { outcome: 'running', statusChanged: true, publication };
     },
     claim_job_execution_batch([, , name, number, attempt]) {
-      const batch = batches.get(`${name}:${number}`);
+      const batch = runningBatch(name, number);
       const { cancelRequested } = execution;
       if (finished.includes(batch.status)) return doneAnswer(batch);
       if (batch.status === 'running' && attempt <= batch.attempt)
@@ -151,7 +176,7 @@ function jobDatabase({ jobId, customerId, batchSize, state }) {
       return { outcome: 'running', cancelRequested, publication };
     },
     begin_job_execution_send([, , name, number, attempt]) {
-      const batch = batches.get(`${name}:${number}`);
+      const batch = runningBatch(name, number);
       if (batch.attempt !== attempt) return { outcome: 'stale' };
       return {
         outcome: execution.cancelRequested ? 'cancelled' : 'started',
@@ -191,6 +216,8 @@ function jobDatabase({ jobId, customerId, batchSize, state }) {
     read_job_step_connection: () => state.connection(),
     apply_user_account_job_values: ([, , , rows]) =>
       state.cacheAnswer(JSON.parse(rows).map((entry) => entry.userId)),
+    apply_user_attribute_job_values: ([, , , rows]) =>
+      state.cacheAnswer(JSON.parse(rows).map((entry) => entry.userId)),
   };
   const database = {
     calls,
@@ -207,7 +234,7 @@ function jobDatabase({ jobId, customerId, batchSize, state }) {
               jobId,
               customerId,
               displayId: 'UAC-001',
-              type: 'userAccountAction',
+              type,
               batchSize,
               createdAt: new Date().toISOString(),
             },
@@ -256,6 +283,49 @@ export const accountItem = (userId, action, over = {}) => ({
   },
 });
 
+/** One job item of the value job. */
+const valueItem = (userId) => ({
+  [userId]: {
+    primaryEmail: `${userId}@example.org`,
+    rows: [
+      {
+        schemaName: 'StudentInfo',
+        fieldName: 'Homeroom',
+        before: 'B11',
+        requested: 'B12',
+      },
+    ],
+  },
+});
+
+/** The type key, the job type, the own options, and one job item of each user write family. */
+const families = {
+  account: {
+    type: USER_ACCOUNT_ACTION_TYPE,
+    jobTypes: userAccountJobTypes,
+    optionsOf: ({ action }) => ({ action }),
+    itemOf: accountItem,
+  },
+  value: {
+    type: USER_ATTRIBUTE_UPDATE_TYPE,
+    jobTypes: userAttributeJobTypes,
+    optionsOf: ({ items }) => ({
+      changes: [],
+      etags: [],
+      fields: [
+        {
+          schemaName: 'StudentInfo',
+          fieldName: 'Homeroom',
+          fieldType: 'STRING',
+          multiValued: false,
+        },
+      ],
+      rowCount: items.length,
+    }),
+    itemOf: valueItem,
+  },
+};
+
 /** The protection row of one user. */
 export const protectionRow = (userId, connectionAccount = false) => ({
   userId,
@@ -263,18 +333,20 @@ export const protectionRow = (userId, connectionAccount = false) => ({
 });
 
 /**
- * Start one account job on `directory` in the folder `location` and split it. `state` holds the
+ * Start one job of `family` on `directory` in the folder `location` and split it. `state` holds the
  * answers that a test changes during the run: the users outside the scope, the protection rows, the
  * connection, and the cache call. `recorded` names the recorded OU of a user. A run against
- * PostgreSQL passes its `job` of `cc.create_job` and its `database`.
+ * PostgreSQL passes its `job` of `cc.create_job` and its `database`. `split: false` leaves the job
+ * as a failed `split` does.
  */
 export async function startAccountRun(
   location,
   {
+    family = 'account',
     action,
     source = 'selection',
     userIds,
-    items = userIds.map((userId) => accountItem(userId, action)),
+    items = userIds.map((userId) => families[family].itemOf(userId, action)),
     directory,
     options = {},
     recorded = {},
@@ -284,9 +356,11 @@ export async function startAccountRun(
       batchSize: 500,
     },
     database,
+    split = true,
   },
 ) {
   const correlationId = randomUUID();
+  const { type, jobTypes, optionsOf } = families[family];
   const state = {
     outside: new Set(),
     protection: (ids) => ids.map((userId) => protectionRow(userId)),
@@ -299,12 +373,12 @@ export async function startAccountRun(
       delegatedSubject: 'connection@example.org',
     }),
   };
-  database ??= jobDatabase({ jobId, customerId, batchSize, state });
+  database ??= jobDatabase({ jobId, customerId, batchSize, type, state });
   const store = await createJobFileStore({ location });
   const clock = { time: Date.now() };
   const sleeps = [];
   const events = [];
-  const [definition] = userAccountJobTypes({
+  const [definition] = jobTypes({
     database,
     credential: { open: () => ({ subject: 'connection@example.org' }) },
     writer: directory.writer,
@@ -333,7 +407,12 @@ export async function startAccountRun(
       type: definition.type,
       createdBy: correlationId,
       createdOn: new Date(clock.time).toISOString(),
-      options: { source, action, roundSize: 250, ...options },
+      options: {
+        source,
+        roundSize: 250,
+        ...optionsOf({ action, items }),
+        ...options,
+      },
       data: {
         users: items,
         recorded: Object.fromEntries(
@@ -363,7 +442,7 @@ export async function startAccountRun(
   const { executionId } = await call('begin', {
     kestraExecutionId: `kestra-${randomUUID()}`,
   });
-  await call('split', { executionId });
+  if (split) await call('split', { executionId });
   const read = (path) => store.readJson(path, maximumBytes);
   const run = {
     jobId,
@@ -378,7 +457,18 @@ export async function startAccountRun(
     /** Run one batch step. */
     step: (step, { batch = 0, attempt = 0 } = {}) =>
       call(step, { executionId, batch, attempt }),
-    finalize: () => call('finalize', { executionId }),
+    finalize: (extra) => call('finalize', { executionId, ...extra }),
+    /** Refuse each job file that `refuses(path, value)` names, as a full volume does. */
+    refuseWrites(refuses) {
+      const { writeJson } = store;
+      store.writeJson = async (path, value, maximum) => {
+        if (refuses(path, value))
+          throw Object.assign(new Error('The job volume is full.'), {
+            code: 'ENOSPC',
+          });
+        return await writeJson(path, value, maximum);
+      };
+    },
     /** Run each step of a one-batch job and answer the summary of `finalize`. */
     async complete() {
       for (const step of definition.steps) await run.step(step);
