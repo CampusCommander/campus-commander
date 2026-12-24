@@ -8,8 +8,8 @@
 --
 -- This file repeats six function bodies: finish and finalize (077), the poll round (064), the index
 -- writer (069), the Audit read (074), and the reset close (089). A function with new arguments drops
--- its old signature, because a call with fewer arguments can then reach the old body. The other
--- three keep their signature, so CREATE OR REPLACE keeps their rights.
+-- its old signature. If the old one stays, a call with fewer arguments reaches the old body. The
+-- other three keep their signature, so CREATE OR REPLACE keeps their rights.
 
 ALTER TABLE cc.job_execution_batches
   ADD COLUMN cancelled_count integer NOT NULL DEFAULT 0 CHECK(cancelled_count>=0),
