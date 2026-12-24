@@ -309,7 +309,7 @@ export class JobsController {
   ) {
     cancelBodySchema.parse(body ?? {});
     const id = jobDisplayIdSchema.parse(displayId);
-    const customerId = await this.jobs.customer(request.session);
+    const customerId = await this.jobs.cancelCustomer(request.session, id);
     return this.routes.cancel(
       request.session,
       customerId,
@@ -342,6 +342,7 @@ export class JobsController {
           customerId,
           request.correlationId,
           check,
+          () => this.jobs.requested(request.session, customerId, id),
         ),
     );
   }

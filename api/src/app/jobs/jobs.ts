@@ -1425,7 +1425,7 @@ export class Jobs {
    * the Users gate names the customer. The Audit gate then admits a caller with audit:read at
    * platform scope (docs/workflows/audit.md, Permissions and failures). Every read applies
    * the job visibility rule, which keeps the job of another requester out. A write route keeps
-   * `customer`, so no read admission widens a write.
+   * `customer`, so no read admission widens a write. `cancelCustomer` holds the one exception.
    */
   async readCustomer(session: SessionResponse): Promise<string> {
     try {
@@ -1443,6 +1443,45 @@ export class Jobs {
         throw refusal;
       });
     }
+  }
+
+  /**
+   * The customer of one cancel. The requester also passes with each other right that reads the
+   * job, so the route agrees with `canCancel` (docs/workflow-gaps.md G17). Every other caller keeps
+   * the refusal of the Jobs gate, which is the same for a hidden, a removed, and an unknown job.
+   */
+  async cancelCustomer(
+    session: SessionResponse,
+    displayId: string,
+  ): Promise<string> {
+    try {
+      return await this.customer(session);
+    } catch (error) {
+      if (!(error instanceof ForbiddenException)) throw error;
+      const customerId = await this.readCustomer(session);
+      if (!(await this.requested(session, customerId, displayId))) throw error;
+      return customerId;
+    }
+  }
+
+  /**
+   * True when the caller requested the job and sees it. A job of another person, a removed job, and
+   * an unknown ID answer false alike. The visibility rule refuses a disabled person and an old
+   * permission version.
+   */
+  async requested(
+    session: SessionResponse,
+    customerId: string,
+    displayId: string,
+  ): Promise<boolean> {
+    const rows = await this.rows(
+      `SELECT 1 AS requested FROM cc.jobs j
+        WHERE j.customer_id=$3 AND j.display_id=$4 AND j.deleted_at IS NULL
+          AND j.requested_by=$1
+          AND ${jobVisibleSql({ actor: '$1', version: '$2', customer: '$3' })}`,
+      [...this.actor(session), customerId, displayId],
+    );
+    return rows.length > 0;
   }
 
   /** The Users gate answer of a Jobs read: the connection of a caller with users:read. */
