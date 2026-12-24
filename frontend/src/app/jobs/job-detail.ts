@@ -52,6 +52,7 @@ import {
   isFinishedJob,
   jobCounters,
   latestActivityLine,
+  openAccountCounters,
   operationChip,
   operationLabel,
   operationNumber,
@@ -63,6 +64,7 @@ import {
   requestedText,
   rowFailureText,
   scopeHeading,
+  withAccountTotals,
   type CancelQuestion,
   type JobCounter,
 } from './job-detail-fields';
@@ -71,15 +73,20 @@ import {
   ALL_ROWS_LABEL,
   CATEGORY_PAGE_SIZE,
   FAILED_ROWS_LABEL,
+  LOADING_RESULTS,
   NO_CATEGORY_CHANGES,
   RESULTS_VIEW_LABEL,
+  RESULT_ROWS_UNAVAILABLE,
   VALUE_PAGE_SIZE,
+  accountColumns,
+  accountResultRow,
   categoryResultRow,
   categoryRowsFooter,
   valueEmptyText,
   valueResultRow,
   valueRowsFooter,
   valueRowsShowAttribute,
+  type AccountResultRow,
   type CategoryResultRow,
   type ValueResultRow,
 } from './job-result-fields';
@@ -216,7 +223,9 @@ export class JobDetailPage implements OnChanges, OnDestroy {
   });
   protected readonly counters = computed<readonly JobCounter[]>(() => {
     const job = this.store.job();
-    return job ? jobCounters(job) : [];
+    if (!job) return [];
+    const counted = this.countedJob();
+    return counted ? jobCounters(counted) : openAccountCounters(job);
   });
   protected readonly attention = computed(() => {
     const job = this.store.job();
@@ -229,7 +238,7 @@ export class JobDetailPage implements OnChanges, OnDestroy {
   });
   /** The question of the open cancel dialog. */
   protected readonly cancelQuestion = computed<CancelQuestion | null>(() => {
-    const job = this.store.job();
+    const job = this.countedJob() ?? this.store.job();
     return job ? buildCancelQuestion(job) : null;
   });
   /** The request line of the identity card. It stays after the job ends. */
@@ -301,8 +310,9 @@ export class JobDetailPage implements OnChanges, OnDestroy {
     };
   });
   protected readonly activity = computed(() => {
-    const job = this.store.job();
-    return job ? latestActivityLine(job) : '';
+    const counted = this.countedJob();
+    if (counted) return latestActivityLine(counted);
+    return this.store.job() ? this.accountWait() : '';
   });
   protected readonly footer = computed(() => {
     const job = this.store.job();
@@ -322,7 +332,7 @@ export class JobDetailPage implements OnChanges, OnDestroy {
   protected readonly pagingNoun = computed(() =>
     this.resultKind() === 'category'
       ? 'changes'
-      : this.resultKind() === 'value'
+      : this.isValue() || this.isAccount()
         ? 'results'
         : 'operations',
   );
@@ -330,6 +340,19 @@ export class JobDetailPage implements OnChanges, OnDestroy {
     () => this.resultKind() === 'category',
   );
   protected readonly isValue = computed(() => this.resultKind() === 'value');
+  protected readonly isAccount = computed(
+    () => this.resultKind() === 'account',
+  );
+  /**
+   * The job with its true counts. An account job takes them from its row totals, so it
+   * holds none before the first totals.
+   */
+  private readonly countedJob = computed(() => {
+    const job = this.store.job();
+    if (!job || !this.isAccount()) return job;
+    const totals = this.store.accountTotals();
+    return totals && withAccountTotals(job, totals);
+  });
   /** The category result table of CA state 07, with the built change chips. */
   protected readonly categoryRows = computed<readonly CategoryResultRow[]>(() =>
     this.store
@@ -345,18 +368,36 @@ export class JobDetailPage implements OnChanges, OnDestroy {
       total: this.store.categoryTotal(),
     }),
   );
-  /** The two value views (UM state 10). */
+  /** The two views of the value results (UM state 10) and the account results (S4 state 05). */
   protected readonly views = [
     { value: 'all' as const, label: ALL_ROWS_LABEL },
     { value: 'failed' as const, label: FAILED_ROWS_LABEL },
   ];
   protected readonly resultsViewLabel = RESULTS_VIEW_LABEL;
   protected readonly attributeView = computed(() => this.store.attributeView());
+  /** The server totals of both views, or null before the first rows of an account job. */
+  protected readonly resultTotals = computed(() =>
+    this.isAccount()
+      ? this.store.accountTotals()
+      : this.store.attributeTotals(),
+  );
+  protected readonly resultFooter = computed(() => {
+    const totals = this.resultTotals();
+    if (!totals) return '';
+    const rows = this.isAccount()
+      ? this.store.accountRows()
+      : this.store.attributeRows();
+    return valueRowsFooter({
+      pageIndex: this.store.shownIndex(),
+      pageSize: VALUE_PAGE_SIZE,
+      shown: rows.length,
+      total: totals[this.store.attributeView()],
+    });
+  });
   /** The value result table of UM state 10. */
   protected readonly valueRows = computed<readonly ValueResultRow[]>(() =>
     this.store.attributeRows().map((row) => valueResultRow(row)),
   );
-  protected readonly valueTotals = computed(() => this.store.attributeTotals());
   /** A loaded page of more than one attribute names each row's attribute (K27 rule). */
   protected readonly valueShowsAttribute = computed(() =>
     valueRowsShowAttribute(this.store.attributeRows()),
@@ -364,14 +405,25 @@ export class JobDetailPage implements OnChanges, OnDestroy {
   protected readonly valueEmpty = computed(() =>
     valueEmptyText(this.store.attributeView()),
   );
-  protected readonly valueFooter = computed(() =>
-    valueRowsFooter({
-      pageIndex: this.store.shownIndex(),
-      pageSize: VALUE_PAGE_SIZE,
-      shown: this.store.attributeRows().length,
-      total: this.valueTotals()[this.store.attributeView()],
-    }),
+  /** The account result table of S4 state 05. Its action names the value columns. */
+  protected readonly accountColumns = computed(() => {
+    const job = this.store.job();
+    return job && accountColumns(job.action);
+  });
+  protected readonly accountRows = computed<readonly AccountResultRow[]>(() =>
+    this.store.accountRows().map(accountResultRow),
   );
+  /** The line in place of counts or rows that no answer has given. */
+  private readonly accountWait = computed(() =>
+    this.store.operationsError() ? RESULT_ROWS_UNAVAILABLE : LOADING_RESULTS,
+  );
+  /** The line of an account table without rows. Only a server total of 0 calls a view empty. */
+  protected readonly accountMessage = computed(() => {
+    const view = this.store.attributeView();
+    return this.store.accountTotals()?.[view] === 0
+      ? valueEmptyText(view)
+      : this.accountWait();
+  });
 
   ngOnChanges(changes: SimpleChanges): void {
     if (changes['displayId']) void this.store.init(this.displayId());

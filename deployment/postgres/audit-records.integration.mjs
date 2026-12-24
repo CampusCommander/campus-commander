@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 // transpiles the sources with esbuild, which does not, so the harness supplies the tokens itself.
 import 'reflect-metadata';
 import {
+  JOB_ACTION_LABELS,
   auditRecordPageSchema,
   auditRecordPersonSchema,
 } from '@campus/application-contracts';
@@ -1619,6 +1620,66 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
           new Set(otherPage.rows.map((row) => row.id)),
           new Set([otherExecution, signinEvent.id]),
         );
+      },
+    );
+
+    await check(
+      'S4-B3: the history of one user holds one row of an account job with its action label and its outcome',
+      async () => {
+        const { request } = await startAuditRoutes();
+        const accountOwner = await makePrincipal('account-owner');
+        const accountJob = await makeJob({
+          type: 'userAccountAction',
+          requestedBy: accountOwner,
+          action: 'suspend',
+          targetCount: 2,
+        });
+        const accountExecution = await makeExecution(accountJob.job_id, {
+          at: clockAt(35, '12:00:00.000000'),
+          status: 'needs-review',
+          success: 1,
+          failure: 1,
+          runSubject: accountOwner,
+        });
+        // The index holds two outcomes, so the finalizer records an Unknown user as `failed`.
+        const outcomes = [
+          [`audit-account-done-${tag}`, 'succeeded'],
+          [`audit-account-unknown-${tag}`, 'failed'],
+        ];
+        for (const [entityId, outcome] of outcomes)
+          await addIndexRow(accountExecution, accountJob.job_id, {
+            entityType: 'user',
+            entityId,
+            outcome,
+            actorId: accountOwner,
+          });
+        for (const [entityId, outcome] of outcomes) {
+          const params = new URLSearchParams({
+            source: 'jobs',
+            entityType: 'user',
+            entityId,
+          });
+          const answer = await request(`/api/audit/records?${params}`, auditor);
+          assert.equal(answer.status, 200);
+          const page = auditRecordPageSchema.parse(answer.body);
+          assert.equal(page.matching, 1);
+          assert.deepEqual(
+            page.rows.map((row) => [
+              row.id,
+              row.displayId,
+              JOB_ACTION_LABELS[row.action],
+              row.entityOutcome,
+            ]),
+            [
+              [
+                accountExecution,
+                accountJob.display_id,
+                'Suspend users',
+                outcome,
+              ],
+            ],
+          );
+        }
       },
     );
 

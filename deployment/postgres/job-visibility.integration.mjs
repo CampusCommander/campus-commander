@@ -582,6 +582,7 @@ export async function qualifyJobVisibility({
         'users:read',
         'users:write',
         'users:schema-manage',
+        'users:reset-password',
       ],
     });
     const scopedRequester = await assignee(
@@ -706,7 +707,8 @@ export async function qualifyJobVisibility({
           true,
         );
         // No function body calls the four-argument form, and every call passes the five
-        // arguments. The count is the 17 calls of the 13 callers.
+        // arguments. The count is the 17 calls of the 13 callers, and the one call of the reset
+        // job read (Users S4-R1).
         const bodies = await admin(
           `SELECT p.oid::regprocedure::text AS signature,p.prosrc
            FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
@@ -727,7 +729,7 @@ export async function qualifyJobVisibility({
             );
           }
         }
-        assert.equal(calls, 17, 'the 17 calls of the 13 callers');
+        assert.equal(calls, 18, 'the 18 calls of the 14 callers');
         // The four schedule writers removed the grant tests and full_platform_administrator,
         // and no body writes created_by after the create.
         for (const name of [
@@ -2775,7 +2777,9 @@ export async function qualifyJobVisibility({
                 ? 'annotated-location'
                 : type === 'userAccountAction'
                   ? 'suspend'
-                  : null;
+                  : type === 'userPasswordReset'
+                    ? 'reset-password'
+                    : null;
           const actor = ['deviceChangeReport', 'userChangeReport'].includes(
             type,
           )
@@ -4077,7 +4081,9 @@ export async function qualifyJobVisibility({
                         ? 'annotated-location'
                         : type === 'userAccountAction'
                           ? 'suspend'
-                          : null,
+                          : type === 'userPasswordReset'
+                            ? 'reset-password'
+                            : null,
               });
           await insertExecution(job.jobId, {
             status: 'queued',
@@ -4136,7 +4142,18 @@ export async function qualifyJobVisibility({
                 body: error?.getResponse?.(),
               };
             }
-            if (expected) {
+            if (expected && type === 'userPasswordReset') {
+              // No request stops a reset (Users S4 design section 1). canCancel stays until S4-R2.
+              assert.deepEqual(
+                { ok: answer.ok, status: answer.status, body: answer.body },
+                {
+                  ok: false,
+                  status: 409,
+                  body: { reason: 'nothing-to-stop' },
+                },
+                `${label} cancel route stops no ${type}: ${JSON.stringify(answer)}`,
+              );
+            } else if (expected) {
               assert.equal(
                 answer.ok,
                 true,

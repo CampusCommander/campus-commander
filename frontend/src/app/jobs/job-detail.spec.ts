@@ -1,19 +1,27 @@
 import { computed, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter, type Routes } from '@angular/router';
-import type {
-  JobAttributeRow,
-  JobCategoryRow,
-  JobDetail,
-  JobOperation,
+import {
+  jobAccountRowSchema,
+  jobAccountRowsPageSchema,
+  jobDetailSchema,
+  type JobAccountRow,
+  type JobAttributeRow,
+  type JobCategoryRow,
+  type JobDetail,
+  type JobOperation,
 } from '@campus/application-contracts';
 import { afterEach, vi } from 'vitest';
 import { routes } from '../app.routes';
 import { AuthStore } from '../auth.store';
 import { JobDetailPage } from './job-detail';
-import { latestActivityLine, formatTime } from './job-detail-fields';
+import {
+  latestActivityLine,
+  formatTime,
+  type AccountTotals,
+} from './job-detail-fields';
 import { JobDetailStore } from './job-detail.store';
-import { formatTimestamp } from './job-fields';
+import { ACCOUNT_JOB_ACTIONS, formatTimestamp } from './job-fields';
 
 const person = {
   id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
@@ -538,6 +546,9 @@ interface SetupOptions {
   attributeRows?: JobAttributeRow[];
   attributeTotals?: { all: number; failed: number };
   attributeView?: 'all' | 'failed';
+  accountRows?: JobAccountRow[];
+  accountTotals?: AccountTotals | null;
+  reading?: boolean;
 }
 
 function setup(options: SetupOptions = {}) {
@@ -560,6 +571,8 @@ function setup(options: SetupOptions = {}) {
       )
         return 'category' as const;
       if (action === 'set-attributes') return 'value' as const;
+      if (action && ACCOUNT_JOB_ACTIONS.includes(action))
+        return 'account' as const;
       return 'device' as const;
     }),
     categoryRows: signal<readonly JobCategoryRow[]>(options.categoryRows ?? []),
@@ -568,11 +581,13 @@ function setup(options: SetupOptions = {}) {
       options.attributeRows ?? [],
     ),
     attributeTotals: signal(options.attributeTotals ?? { all: 0, failed: 0 }),
+    accountRows: signal<readonly JobAccountRow[]>(options.accountRows ?? []),
+    accountTotals: signal(options.accountTotals ?? null),
     attributeView: signal<'all' | 'failed'>(options.attributeView ?? 'all'),
     nextCursor: signal(options.nextCursor ?? null),
     loading: signal(options.loading ?? false),
     loaded: signal(!options.loading),
-    reading: signal(false),
+    reading: signal(options.reading ?? false),
     refreshing: signal(false),
     offline: signal(options.offline ?? false),
     stale: signal(options.stale ?? false),
@@ -2651,6 +2666,423 @@ it('keeps the state 10 user cell without an attribute line for a one-attribute j
     'New value',
     'Outcome',
   ]);
+});
+
+describe('account jobs', () => {
+  const at = '2026-10-19T10:36:00.000Z';
+
+  /**
+   * A finished job of 20 users. Its answer counts the Unknown and the two Cancelled users in
+   * Failed, as the API does (S4 design section 10).
+   */
+  const accountJob = (overrides: Partial<JobDetail> = {}): JobDetail =>
+    jobDetailSchema.parse(
+      job({
+        displayId: 'UAC-002',
+        action: 'suspend-users',
+        entityType: 'user',
+        scope: { kind: 'devices', deviceCount: 20 },
+        changes: null,
+        progress: {
+          total: 20,
+          succeeded: 14,
+          failed: 4,
+          unknown: 0,
+          skipped: 2,
+          expired: 0,
+          cancelled: 0,
+          pending: 0,
+        },
+        latestActivity: {
+          at,
+          failed: { count: 4, operations: [] },
+          unknown: { count: 0, operations: [] },
+        },
+        ...overrides,
+      }),
+    );
+
+  const accountRow = (overrides: Partial<JobAccountRow> = {}): JobAccountRow =>
+    jobAccountRowSchema.parse({
+      operation: 1,
+      userId: 'synthetic-user-1',
+      userName: 'Avery Chen',
+      primaryEmail: 'avery@example.org',
+      currentValue: false,
+      newValue: true,
+      outcome: 'succeeded',
+      failureText: null,
+      ...overrides,
+    });
+
+  const { totals } = jobAccountRowsPageSchema.parse({
+    rows: [],
+    totals: {
+      all: 20,
+      succeeded: 14,
+      failed: 1,
+      unknown: 1,
+      skipped: 2,
+      cancelled: 2,
+      pending: 0,
+    },
+    nextCursor: null,
+  });
+
+  /** One row for each settled outcome, with the texts of the contract. */
+  const mixedRows = () => [
+    accountRow(),
+    accountRow({
+      operation: 15,
+      outcome: 'failed',
+      failureText: 'Google refused the change.',
+    }),
+    accountRow({
+      operation: 16,
+      outcome: 'unknown',
+      failureText: 'The network failed before Google answered.',
+    }),
+    accountRow({
+      operation: 17,
+      outcome: 'skipped',
+      failureText:
+        'The permission for this action changed before this user was changed.',
+    }),
+    accountRow({ operation: 19, outcome: 'cancelled' }),
+  ];
+
+  const counterTexts = (element: HTMLElement) =>
+    Object.fromEntries(
+      [...element.querySelectorAll('.counter')].map((counter) => [
+        counter.querySelector('dt')?.textContent?.trim(),
+        counter.querySelector('dd')?.textContent?.trim(),
+      ]),
+    );
+  const activityText = (element: HTMLElement) =>
+    element.querySelector('.activity p')?.textContent?.trim();
+  const tabTexts = (element: HTMLElement) =>
+    [...element.querySelectorAll('.result-tabs button')].map((tab) =>
+      tab.textContent?.trim().replace(/\s+/g, ' '),
+    );
+  const footerText = (element: HTMLElement) =>
+    element.querySelector('.footer-count')?.textContent?.trim();
+  const messageText = (element: HTMLElement) =>
+    element.querySelector('.grid-message')?.textContent?.trim();
+
+  const status = ['Current status', 'New status'];
+  const orgUnit = ['Current organization unit', 'New organization unit'];
+  it.each([
+    ['suspend-users', 'Suspend users', status, false],
+    ['reactivate-users', 'Reactivate users', status, true],
+    ['move-users', 'Move users', orgUnit, '/Students'],
+    ['sign-out-users', 'Sign out users', [], null],
+    ['require-password-change', 'Require password change', [], null],
+    ['reset-password', 'Reset password', [], null],
+  ] as const)(
+    'shows the account table of %s with its columns',
+    (action, label, columns, value) => {
+      const { element } = setup({
+        job: accountJob({ action }),
+        accountRows: [accountRow({ currentValue: value, newValue: value })],
+        accountTotals: totals,
+      });
+      expect(element.querySelector('h1')?.textContent?.trim()).toBe(label);
+      expect(
+        element.querySelector('#operations-title')?.textContent?.trim(),
+      ).toBe('Results');
+      expect(tabTexts(element)).toEqual(['All 20', 'Failed 1']);
+      const region = element.querySelector('.table-scroll');
+      expect(region?.getAttribute('aria-label')).toBe('Account results table');
+      expect(region?.getAttribute('tabindex')).toBe('0');
+      expect(element.querySelector('caption')?.textContent?.trim()).toBe(
+        `${label} results for job UAC-002`,
+      );
+      expect(headerTexts(element)).toEqual([
+        'User',
+        'Primary email',
+        ...columns,
+        'Outcome',
+      ]);
+      expect(element.querySelectorAll('tbody td')).toHaveLength(
+        3 + columns.length,
+      );
+      expect(footerText(element)).toBe('1–1 of 20 changes');
+    },
+  );
+
+  it('reads both statuses in words and marks the new one with an arrow', () => {
+    const { element } = setup({
+      job: accountJob(),
+      grants: ['jobs:read', 'users:read'],
+      accountRows: [accountRow(), accountRow({ operation: 2, userName: null })],
+      accountTotals: totals,
+    });
+    const words = (cell: Element) => {
+      const copy = cell.cloneNode(true) as Element;
+      for (const icon of copy.querySelectorAll('.material-symbols-outlined'))
+        icon.remove();
+      return copy.textContent?.trim();
+    };
+    const rows = [...element.querySelectorAll('tbody tr')];
+    expect(
+      rows.map((row) => [...row.querySelectorAll('td')].map(words)),
+    ).toEqual([
+      ['Avery Chen', 'avery@example.org', 'Active', 'Suspended', 'Succeeded'],
+      [
+        'avery@example.org',
+        'avery@example.org',
+        'Active',
+        'Suspended',
+        'Succeeded',
+      ],
+    ]);
+    expect(
+      rows.map((row) =>
+        row
+          .querySelector('.val-new .material-symbols-outlined')
+          ?.textContent?.trim(),
+      ),
+    ).toEqual(['arrow_forward', 'arrow_forward']);
+    expect(
+      link(element, 'Open details for Avery Chen')?.getAttribute('href'),
+    ).toBe('/users/synthetic-user-1');
+    expect(link(element, 'Open details for avery@example.org')).toBeDefined();
+  });
+
+  it('hides the user link of an account row without users:read', () => {
+    const { element } = setup({
+      job: accountJob(),
+      grants: ['jobs:read', 'users:write'],
+      accountRows: [accountRow()],
+      accountTotals: totals,
+    });
+    expect(element.querySelector('.user-cell a')).toBeNull();
+    expect(element.querySelector('.user-cell')?.textContent?.trim()).toBe(
+      'Avery Chen',
+    );
+  });
+
+  it('breaks both paths of a move after each slash', () => {
+    const { element } = setup({
+      job: accountJob({ action: 'move-users' }),
+      accountRows: [
+        accountRow({
+          currentValue: '/Schools/Lowell Academy/Students',
+          newValue: '/Former students',
+        }),
+      ],
+      accountTotals: totals,
+    });
+    const cells = [...element.querySelectorAll('tbody td')];
+    expect(cells[2].textContent?.trim()).toBe(
+      '/Schools/Lowell Academy/Students',
+    );
+    expect(cells[2].querySelectorAll('wbr')).toHaveLength(2);
+    expect(cells[3].textContent?.trim()).toContain('/Former students');
+    expect(cells[3].querySelectorAll('wbr')).toHaveLength(0);
+  });
+
+  it('shows every outcome of a mixed job in the counters, the tabs, and the rows', () => {
+    const { element } = setup({
+      job: accountJob(),
+      accountRows: mixedRows(),
+      accountTotals: totals,
+    });
+    expect(counterTexts(element)).toEqual({
+      Succeeded: '14',
+      Failed: '1',
+      Unknown: '1',
+      Expired: '0',
+      Pending: '0',
+      Skipped: '2',
+      Cancelled: '2',
+    });
+    expect(activityText(element)).toBe(
+      `${formatTime(at)} · 1 operation failed. 1 operation has an unknown outcome.`,
+    );
+    const outcomes = [...element.querySelectorAll('.outcome-cell')].map(
+      (cell) => ({
+        chip: cell.querySelector('.status-chip')?.textContent?.trim(),
+        note: cell.querySelector('.outcome-note')?.textContent?.trim(),
+        tone: cell.querySelector('.outcome-note')?.className,
+      }),
+    );
+    expect(outcomes).toEqual([
+      { chip: 'Succeeded', note: undefined, tone: undefined },
+      {
+        chip: 'Failed',
+        note: 'Google refused the change.',
+        tone: 'outcome-note tone-error',
+      },
+      {
+        chip: 'Unknown',
+        note: 'The network failed before Google answered.',
+        tone: 'outcome-note tone-warning',
+      },
+      {
+        chip: 'Skipped',
+        note: 'The permission for this action changed before this user was changed.',
+        tone: 'outcome-note tone-neutral',
+      },
+      {
+        chip: 'Cancelled',
+        note: 'Not sent to Google',
+        tone: 'outcome-note tone-neutral',
+      },
+    ]);
+  });
+
+  it('offers no Reconcile and no attention filter', () => {
+    const { element } = setup({
+      job: accountJob(),
+      accountRows: mixedRows(),
+      accountTotals: totals,
+    });
+    expect(button(element, 'Reconcile')).toBeUndefined();
+    expect(text(element)).not.toContain('needing attention');
+    expect(text(element)).not.toContain('reconciliation');
+  });
+
+  const openCounts = {
+    Succeeded: '14',
+    Failed: '—',
+    Unknown: '—',
+    Expired: '0',
+    Pending: '0',
+    Skipped: '2',
+    Cancelled: '—',
+  };
+
+  it('shows no count of the rows before their first totals', () => {
+    const { element } = setup({ job: accountJob(), reading: true });
+    expect(counterTexts(element)).toEqual(openCounts);
+    expect(activityText(element)).toBe('Loading results…');
+    expect(messageText(element)).toBe('Loading results…');
+    expect(tabTexts(element)).toEqual(['All —', 'Failed —']);
+    expect(footerText(element)).toBe('');
+  });
+
+  it.each([false, true])(
+    'claims no count and no empty job after a failed first read (reading: %s)',
+    (reading) => {
+      const { element } = setup({
+        job: accountJob(),
+        operationsError: 'Result rows are unavailable.',
+        reading,
+      });
+      expect(counterTexts(element)).toEqual(openCounts);
+      expect(activityText(element)).toBe('Result rows are unavailable.');
+      expect(messageText(element)).toBe('Result rows are unavailable.');
+      expect(tabTexts(element)).toEqual(['All —', 'Failed —']);
+      expect(footerText(element)).toBe('');
+    },
+  );
+
+  it('keeps the last counts while a later read fails', () => {
+    const { element } = setup({
+      job: accountJob(),
+      accountRows: mixedRows(),
+      accountTotals: totals,
+      operationsError: 'Result rows are unavailable.',
+    });
+    expect(counterTexts(element)).toMatchObject({ Failed: '1', Unknown: '1' });
+    expect(activityText(element)).toContain('1 operation failed.');
+    expect(tabTexts(element)).toEqual(['All 20', 'Failed 1']);
+  });
+
+  it('shows the built text of an empty job and of an empty Failed view', () => {
+    const none = Object.fromEntries(
+      Object.keys(totals).map((key) => [key, 0]),
+    ) as AccountTotals;
+    const all = setup({ job: accountJob(), accountTotals: none }).element;
+    expect(messageText(all)).toBe('No results recorded for this job.');
+    expect(footerText(all)).toBe('0 changes');
+
+    const failed = setup({
+      job: accountJob(),
+      accountTotals: { ...totals, failed: 0, succeeded: 15 },
+      attributeView: 'failed',
+    }).element;
+    expect(messageText(failed)).toBe('No failed changes.');
+    expect(tabTexts(failed)).toEqual(['All 20', 'Failed 0']);
+  });
+
+  it('never calls a view with failed users empty while its rows are missing', () => {
+    const { element } = setup({
+      job: accountJob(),
+      accountTotals: totals,
+      attributeView: 'failed',
+      stale: true,
+    });
+    expect(messageText(element)).toBe('Loading results…');
+    expect(footerText(element)).toBe('0 of 1 change');
+  });
+
+  it('reads the Failed view and the next page through the store', () => {
+    const { element, store } = setup({
+      job: accountJob(),
+      accountRows: mixedRows(),
+      accountTotals: totals,
+      nextCursor: '10',
+    });
+    [
+      ...element.querySelectorAll<HTMLElement>('.result-tabs button'),
+    ][1].click();
+    expect(store.setAttributeView).toHaveBeenCalledWith('failed');
+    element
+      .querySelector<HTMLElement>('[aria-label="Next results page"]')
+      ?.click();
+    expect(store.next).toHaveBeenCalled();
+  });
+
+  it('asks the running cancel question with the row totals', () => {
+    const running = accountJob({
+      status: 'running',
+      finishedAt: null,
+      canCancel: true,
+      progress: {
+        total: 20,
+        succeeded: 7,
+        failed: 0,
+        unknown: 0,
+        skipped: 0,
+        expired: 0,
+        cancelled: 0,
+        pending: 13,
+      },
+    });
+    const { element, fixture } = setup({
+      job: running,
+      accountTotals: {
+        all: 20,
+        succeeded: 8,
+        failed: 0,
+        unknown: 0,
+        skipped: 0,
+        cancelled: 0,
+        pending: 12,
+      },
+    });
+    button(element, 'Cancel pending work')?.click();
+    fixture.detectChanges();
+    const question = text(
+      element.querySelector('[role="alertdialog"]') as HTMLElement,
+    );
+    expect(question).toContain('12 of 20 operations are pending.');
+    expect(question).toContain('The 8 confirmed changes stay.');
+  });
+
+  it('keeps the cancel control on the pending count of the job answer', () => {
+    const { element } = setup({
+      job: accountJob({
+        status: 'running',
+        finishedAt: null,
+        canCancel: true,
+      }),
+      accountTotals: { ...totals, succeeded: 2, pending: 12 },
+    });
+    expect(button(element, 'Cancel pending work')).toBeUndefined();
+  });
 });
 
 const reportJob = (overrides: Partial<JobDetail> = {}): JobDetail =>

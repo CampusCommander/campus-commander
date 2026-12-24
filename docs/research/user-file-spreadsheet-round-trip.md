@@ -1,0 +1,148 @@
+# What Excel and LibreOffice do to the user file
+
+Status: measured record, 2026-12-24. Card S5-P1.
+Source: [Users S5 design](../superpowers/specs/2026-12-24-user-export-import-design.md), section 2 and row S5-P1 of section 16.
+
+This record answers the four open facts of that section. It changes no product code. Card S5-B1 fixes the cell forms from it.
+
+## Result
+
+The guard tab works in both programs, with one exception in LibreOffice below. Each guarded form of the table stayed the same. The guarded forms of a second list of 882 texts stayed the same too.
+
+Three points of the design do not hold:
+
+- **Long numbers.** The design guards a number above 15 digits. Excel damages a number from 12 characters. It saved `123456789012` as `1.23457E+11`.
+- **"Open the file as text".** The text import of Excel breaks each list cell into more rows.
+- **A guard tab in the header line.** LibreOffice finds the separators from the content. When each line holds one guard tab, the header line too, LibreOffice splits the cells at the tabs. It then saved `004521` as `4521`. One space in each line does the same: it split `Ana Lee` into two cells.
+
+## How the test ran
+
+| Point                            | Excel                                                                          | LibreOffice Calc                                                                                                                                       |
+| -------------------------------- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Version                          | 16.0.20625.20254 on Windows                                                    | 26.8.1.1 on Windows                                                                                                                                    |
+| Regional setting                 | `en-US`: list separator comma, decimal point, date `M/d/yyyy`                  | `en-US`, from Windows                                                                                                                                  |
+| Way of opening                   | `Workbooks.Open` with the regional setting of the computer and no other option | The start state of the import dialog: automatic separator and encoding, column type Standard, special numbers off, scientific numbers on, formulas off |
+| What the program proposes        | The format CSV UTF-8                                                           | The filter options `44,34,76,1,,0,false,false,true,false,false,0,false,true,true,1`                                                                    |
+| Save                             | Save As `CSV UTF-8` and `CSV (Comma delimited)`                                | Save in the same format with the same options                                                                                                          |
+| Second case, each column as text | Text Import Wizard: comma, UTF-8, type Text                                    | Column type Text, `1/2/2/2/3/2` in the options                                                                                                         |
+| Edit                             | Cell B53 from `Before` to `After`                                              | The same                                                                                                                                               |
+
+Both programs ran hidden, through their automation interface. LibreOffice showed no dialog. The script read the start state of the dialog from the program, and the program resolved it to the options above.
+
+The source has the byte order mark, the `CRLF` record ends, and the quotes of `csv.ts`. The compare decodes a file as the import does, reads it with `createCsvReader`, and compares the bytes of each cell. For a file that the import refuses, it reads the cells as Windows-1252 or with a higher cell limit.
+
+The files are in `libs/application-contracts/test-data/user-file-round-trip/`. Each folder holds one `source.csv` and the files that a program saved from it.
+
+## Each cell form before and after
+
+The values come from `every-form/source.csv`, `every-form/excel-utf8.csv`, and `every-form/libreoffice.csv`. "Same" means equal bytes. The guarded form is one tab and then the plain form. The header, the long text, and the last row hold another text after the tab. `␣` is a space at the edge of a cell, and `⏎` is a line break in a cell. The reader counts the guard tab, so the guarded long text holds 16,383 characters of the value.
+
+| Group           | Plain form in the source                   | Excel, plain      | LibreOffice, plain          | Excel, guarded | LibreOffice, guarded |
+| --------------- | ------------------------------------------ | ----------------- | --------------------------- | -------------- | -------------------- |
+| Header          | `Plain form [Round_Trip.Plain_Form]`       | same              | same                        | same           | same                 |
+| User ID         | `123456789012345678901`                    | **`1.23457E+20`** | **`1.23456789012346E+020`** | same           | same                 |
+| User ID         | `ID-123456789012345678901`                 | same              | same                        | same           | same                 |
+| User ID         | `a1b2c3d4e5f6`                             | same              | same                        | same           | same                 |
+| User ID         | `ID-a1b2c3d4e5f6`                          | same              | same                        | same           | same                 |
+| Text            | `004521`                                   | **`4521`**        | **`4521`**                  | same           | same                 |
+| Text            | `0`                                        | same              | same                        | same           | same                 |
+| Text            | `9876543210987654`                         | **`9.87654E+15`** | **`9.87654321098765E+015`** | same           | same                 |
+| Text            | `1.23E+15`                                 | same              | **`1230000000000000`**      | same           | same                 |
+| Text            | `1E5`                                      | **`1.00E+05`**    | **`100000`**                | same           | same                 |
+| Text            | `+1 555 0100`                              | same              | same                        | same           | same                 |
+| Text            | `(555) 0100`                               | same              | same                        | same           | same                 |
+| Text            | `TRUE`                                     | same              | same                        | same           | same                 |
+| Text            | `FALSE`                                    | same              | same                        | same           | same                 |
+| Text            | `MAR1`                                     | **`1-Mar`**       | same                        | same           | same                 |
+| Text            | `SEPT2`                                    | **`2-Sep`**       | same                        | same           | same                 |
+| Text            | `1-2`                                      | **`2-Jan`**       | same                        | same           | same                 |
+| Text            | `3/4`                                      | **`4-Mar`**       | same                        | same           | same                 |
+| Text            | `1:30`                                     | same              | same                        | same           | same                 |
+| Text            | `50%`                                      | same              | same                        | same           | same                 |
+| Text            | `$5`                                       | **`$5␣`**         | same                        | same           | same                 |
+| Text            | `Yes`                                      | same              | same                        | same           | same                 |
+| Text            | `No`                                       | same              | same                        | same           | same                 |
+| Text            | `Zoë Núñez`                                | same              | same                        | same           | same                 |
+| Text            | `Robotics 🤖`                              | same              | same                        | same           | same                 |
+| Text            | `␣North`                                   | same              | same                        | same           | same                 |
+| Text            | `North␣`                                   | same              | same                        | same           | same                 |
+| Text            | `6" ruler`                                 | same              | same                        | same           | same                 |
+| Text            | `Lee, Ana`                                 | same              | same                        | same           | same                 |
+| Text            | `ana.lee@example.org`                      | same              | same                        | same           | same                 |
+| Text            | `/Students/Grade 9`                        | same              | same                        | same           | same                 |
+| Date            | `2026-12-24`                               | **`12/24/2026`**  | same                        | same           | same                 |
+| Date            | `2026-01-02`                               | **`1/2/2026`**    | same                        | same           | same                 |
+| Number          | `12`                                       | same              | same                        | same           | same                 |
+| Number          | `-12`                                      | same              | same                        | same           | same                 |
+| Number          | `3.10`                                     | **`3.1`**         | **`3.1`**                   | same           | same                 |
+| Number          | `1234567890123456`                         | **`1.23457E+15`** | same                        | same           | same                 |
+| List            | `Chess⏎Robotics`                           | same              | same                        | same           | same                 |
+| List            | `004521⏎004522`                            | same              | same                        | same           | same                 |
+| List            | `Group 01` to `Group 50`, one on each line | same              | same                        | same           | same                 |
+| List            | `Lee, Ana⏎Diaz, Leo`                       | same              | same                        | same           | same                 |
+| Other list form | `Chess \| Robotics`                        | same              | same                        | same           | same                 |
+| Other list form | `["Chess","Robotics"]`                     | same              | same                        | same           | same                 |
+| Formula start   | `=1+1`                                     | **`2`**           | same                        | same           | same                 |
+| Formula start   | `+1`                                       | **`1`**           | **`1`**                     | same           | same                 |
+| Formula start   | `-1`                                       | same              | same                        | same           | same                 |
+| Formula start   | `@a`                                       | same              | same                        | same           | same                 |
+| Fixed text      | `[clear]`                                  | same              | same                        | same           | same                 |
+| Fixed text      | `[read only]`                              | same              | same                        | same           | same                 |
+| Fixed text      | empty                                      | same              | same                        | same           | same                 |
+| Fixed text      | `1.aB3-dE5_gH7-jK9_mN1pQr`                 | same              | same                        | same           | same                 |
+| Long text       | 16,384 characters                          | same              | same                        | same           | same                 |
+| Edited row      | `Before`                                   | same              | same                        | same           | same                 |
+
+## The other saved files
+
+| File                                                                           | What changed                                                                                                                                                                                                                      |
+| ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `every-form/excel-utf8-edited.csv`, `libreoffice-edited.csv`                   | The edited cell. The bold plain cells of the table changed with it, all in other rows: 15 in Excel and 7 in LibreOffice. No other cell changed, and no guarded cell.                                                              |
+| `every-form/excel-comma.csv`, `excel-comma-edited.csv`                         | The encoding is Windows-1252 without a byte order mark. The emoji became `??`, plain and guarded. Each other cell equals the CSV UTF-8 file.                                                                                      |
+| `every-form/excel-text-import.csv`, `excel-text-import-edited.csv`             | Each list cell with a line break, plain and guarded: 53 records became 157. The reader accepts this damaged file. No other cell changed, except the edited one.                                                                   |
+| `every-form/libreoffice-text-import.csv`, `libreoffice-text-import-edited.csv` | Nothing in the first file, which equals the source byte for byte. Only the edited cell in the second file.                                                                                                                        |
+| `every-form-quoted-guard/`                                                     | The source has quotes around each guarded cell. Both programs saved the same bytes as from `every-form/source.csv`. Excel writes these quotes itself, and LibreOffice removes them.                                               |
+| `long-cell/`                                                                   | Excel kept 32,759 characters of each cell of 32,767. It put the rest into a new row and lost one character at the cut. LibreOffice kept both cells. The reader refuses each file, because a cell has more than 16,384 characters. |
+| `more-texts/`                                                                  | A list of 882 texts, plain and guarded. Excel changed 375 plain texts, and LibreOffice changed 59. No guarded text changed.                                                                                                       |
+| `tab-in-every-line/`                                                           | Each line holds one guard tab without quotes. LibreOffice resolved the separators to comma and tab, `44/9`. Each guarded cell split in two and lost its guard.                                                                    |
+| `tab-in-every-line-quoted/`                                                    | The same cells with quotes around each guarded cell. Nothing changed in the first save. LibreOffice wrote the tabs without quotes, so `libreoffice-second-save.csv` has the split cells.                                          |
+| `tab-below-header/`                                                            | The header line holds no tab. Nothing changed in the first and the second save of both programs.                                                                                                                                  |
+| `space-in-every-line/`                                                         | Each line holds one space and no tab. LibreOffice resolved the separators to comma and space, `44/32`. It split the header `Full name` and both names.                                                                            |
+| `libreoffice-separated-by.csv` in the two folders with this file               | The options of the dialog choice "Separated by", which starts with comma, semicolon, and tab. A guard in quotes stayed. A guard without quotes split.                                                                             |
+
+A plain Save of the edited file in Excel gives the bytes of `excel-utf8-edited.csv`. The older import Data > From Text (Legacy) gives the bytes of `excel-text-import.csv`.
+
+## Answers
+
+1. **Does the guard tab keep a text, a date, and a long number? Yes**, in both programs. **No** in LibreOffice for a file with one guard tab outside quotes in each line, the header line too.
+2. **Does a list cell keep its line breaks and its order? Yes** for an opened file in both programs, also with 50 values. **No** for the text import of Excel.
+3. **Does a saved file stay UTF-8, with line ends and a byte order mark that the reader accepts? Yes** for `CSV UTF-8` of Excel and for LibreOffice. Both write the mark, `CRLF` after each record, `LF` in a cell, and a comma as separator. **No** for `CSV (Comma delimited)` of Excel when a cell holds a character outside ASCII. The import refuses that file. It accepts `tab-below-header/excel-comma.csv`, which holds ASCII only.
+4. **Do `ID-`, the checksum, `Yes`, `No`, `[clear]`, and `[read only]` stay the same? Yes**, in both programs and in each run, plain and guarded.
+5. **Which plain texts does each program convert?** The table marks the texts of the card, and `more-texts/` gives the classes:
+   - Both programs convert a text that is a number: `007`, `1.50`, `.5`, `+5`, `1e5`, `␣004521`. LibreOffice converted nothing else in this test.
+   - Excel converts a sum of money, a percentage, and a number in brackets: `$5.5`, `50.5%`, `(5)`.
+   - Excel converts dates and times: `6-8`, `1/2`, `9 A`, `01:30`. It converts a month name with a number: `MAR1`, `May 2026`, `1 Jan`, and also `Janu1`.
+   - Excel runs a formula start. `=5` became `5`, `+1-555-0100` became `-654`, and `- item` became `#NAME?`.
+   - Excel writes `true`, `false`, and `#n/a` in upper case.
+   - A plain number without extra zeros stayed the same up to 11 characters in both programs, the minus sign not counted. Excel damaged each number from 12 characters. LibreOffice damaged some of them.
+   - **One rule covers each changed text of both programs.** A text needs the guard when it holds a digit, when it starts with `=`, `+`, `-`, `@`, or `#`, or when it is `true` or `false` in any letter case. The rule also guards texts that no program changes. A check of 11,366 generated texts that the rule leaves out found no change. Its files are not in the repository.
+   - A header with brackets needs no guard. 14 headers such as `2026 [Round_Trip.Header]` and `=1+1 [Round_Trip.Header]` stayed the same in both programs.
+6. **When a form fails, which other form passed?**
+
+| Form that failed                                      | Form that passed in both programs                                                                                 |
+| ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| A plain text, date, or number that a program converts | The guard tab                                                                                                     |
+| A plain user ID of 21 digits                          | `ID-` before the ID, and also the guard tab                                                                       |
+| A guard tab in each line, the header line too         | No guard tab in the header line passed two saves. Quotes around each guarded cell passed one save in LibreOffice. |
+| A list cell in the text import of Excel               | A list on one line, `Chess \| Robotics` or `["Chess","Robotics"]`                                                 |
+| An accent or an emoji in `CSV (Comma delimited)`      | `CSV UTF-8`                                                                                                       |
+| A cell of 32,767 characters                           | A cell of 16,384 characters                                                                                       |
+
+## Not proven
+
+- Another regional setting, for example a semicolon as list separator, a decimal comma, or month names of another language.
+- A Mac, Google Sheets, Excel for the web, Data > From Text/CSV (Power Query) in Excel, and each other version of both programs.
+- A person who types in the window. The test set the edited cell through the automation interface.
+- The notice that Excel shows before it converts a CSV file. Microsoft says that it [shows by default](https://support.microsoft.com/en-us/excel/data-import-and-analysis-options-in-excel). A hidden run shows no notice.
+- Another sign that stands equally often in each line outside quotes, the header line too. The source code of LibreOffice 26.8.1.1 also counts `;`, `:`, `|`, `\`, and `/`. An OU path holds `/`.
+- The window of the LibreOffice import dialog, and a choice that a person saved there before.

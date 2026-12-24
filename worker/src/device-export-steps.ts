@@ -211,7 +211,10 @@ export function exportJobTypes(
 ): JobTypeDefinition[] {
   const now = (): Date => dependencies.now?.() ?? new Date();
   const build = new BuildExportStep(dependencies, now);
-  const aggregate = new AggregateDatasetStep(dependencies);
+  const aggregate = new ExportFileJoinStep(
+    headersOf,
+    dependencies.maxBytes ?? DEVICE_EXPORT_MAX_BYTES,
+  );
   const sheet = new WriteSheetStep(dependencies);
   return [
     {
@@ -326,20 +329,30 @@ class BuildExportStep implements JobExternalStep {
   }
 }
 
-/** `aggregateDataset`: join every buildExport batch file into `export.csv` (design 5.7). */
-class AggregateDatasetStep implements JobBatchSingleStep {
-  private readonly dependencies: ExportJobDependencies;
+/** The header row of one export file, from the jobConfig options. */
+type ExportHeaders = (
+  options: Readonly<Record<string, unknown>>,
+) => readonly string[];
 
-  constructor(dependencies: ExportJobDependencies) {
-    this.dependencies = dependencies;
+/**
+ * `aggregateDataset`: join every buildExport batch file into `export.csv` (design 5.7). Every
+ * export type shares this step. The type gives the header row and the byte limit.
+ */
+export class ExportFileJoinStep implements JobBatchSingleStep {
+  private readonly headersOf: ExportHeaders;
+  private readonly maxBytes: number;
+
+  constructor(headersOf: ExportHeaders, maxBytes: number) {
+    this.headersOf = headersOf;
+    this.maxBytes = maxBytes;
   }
 
   async run(
     context: JobStepContext,
     files: JobStepFiles,
   ): Promise<JobStepArrays> {
-    const headers = headersOf(context.options);
-    const maxBytes = this.dependencies.maxBytes ?? DEVICE_EXPORT_MAX_BYTES;
+    const headers = this.headersOf(context.options);
+    const maxBytes = this.maxBytes;
     const writer = createCsvWriter();
     let rows = 0;
     let columns = 0;

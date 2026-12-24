@@ -644,6 +644,21 @@ it('lists every job action in the Actions filter', () => {
     'edit-category',
     'delete-category',
     'set-attributes',
+    'suspend-users',
+    'reactivate-users',
+    'move-users',
+    'sign-out-users',
+    'require-password-change',
+    'reset-password',
+  ]);
+  // The six account actions close the list, in the table order of S4 design section 1.
+  expect(JOB_ACTIONS.slice(-6).map(actionLabel)).toEqual([
+    'Suspend users',
+    'Reactivate users',
+    'Move users',
+    'Sign out users',
+    'Require password change',
+    'Reset password',
   ]);
   expect(actionLabel('wipe-user-data')).toBe('Wipe user data');
   expect(actionLabel('powerwash-devices')).toBe('Powerwash devices');

@@ -1087,11 +1087,11 @@ test('a typed same-name replacement keeps the info type of each change', async (
   assert.equal(jobStoreCalls, 1);
 });
 
-test('a UAT page answers a bare skipped entry and a bare cancelled entry and the Failed view holds neither', async () => {
+test('a UAT page answers a skipped entry and both cancelled entries and the Failed view holds none', async () => {
   const jobId = '12121212-1212-4212-8212-121212121212';
   const executionId = '67676767-6767-4767-8767-676767676767';
   const store = await createJobFileStore({ location: artifactRoot });
-  const users = ['u1', 'u2', 'u3'].map((userId) => ({
+  const users = ['u1', 'u2', 'u3', 'u4'].map((userId) => ({
     [userId]: {
       primaryEmail: `${userId}@example.org`,
       rows: [
@@ -1110,13 +1110,14 @@ test('a UAT page answers a bare skipped entry and a bare cancelled entry and the
       type: 'userAttributeUpdate',
       jobId,
       batchSize: 500,
-      options: { rowCount: 3 },
+      options: { rowCount: 4 },
       data: {
         users,
         recorded: {
           u1: { name: 'Alex Rivera', orgUnitPath: '/Schools/Old' },
           u2: { name: 'Bo Chen', orgUnitPath: '/Schools/Old' },
           u3: { name: 'Cy Diaz', orgUnitPath: '/Schools/Old' },
+          u4: { name: 'Di Evans', orgUnitPath: '/Schools/Old' },
         },
       },
     },
@@ -1134,6 +1135,8 @@ test('a UAT page answers a bare skipped entry and a bare cancelled entry and the
       failure: [
         { u2: { error: 'skipped', reason: 'permission-changed' } },
         { u3: { error: 'cancelled' } },
+        // The send step writes the outcome `failed` for a user that a cancel stopped.
+        { u4: { error: 'cancelled', outcome: 'failed' } },
       ],
     },
     1024 * 1024,
@@ -1146,12 +1149,12 @@ test('a UAT page answers a bare skipped entry and a bare cancelled entry and the
     scope_kind: 'rows',
     type: 'userAttributeUpdate',
     action: null,
-    target_count: 3,
+    target_count: 4,
     execution_id: executionId,
     execution_number: 1,
     execution_status: 'completed-with-errors',
     execution_success_count: 1,
-    execution_failure_count: 2,
+    execution_failure_count: 3,
     execution_started_at: new Date(Date.now() - 1000),
     execution_finished_at: new Date(),
     config_path: `${jobId}/jobConfig.json`,
@@ -1166,6 +1169,7 @@ test('a UAT page answers a bare skipped entry and a bare cancelled entry and the
         { input_index: 1, display_name: 'Grade' },
         { input_index: 2, display_name: 'Grade' },
         { input_index: 3, display_name: 'Grade' },
+        { input_index: 4, display_name: 'Grade' },
       ],
     ],
   ]);
@@ -1189,15 +1193,16 @@ test('a UAT page answers a bare skipped entry and a bare cancelled entry and the
         'The permission to set attributes changed before this user was written.',
       ],
       ['u3', 'Cy Diaz', 'cancelled', null],
+      ['u4', 'Di Evans', 'cancelled', null],
     ],
   );
-  assert.deepEqual(all.body.totals, { all: 3, failed: 0 });
+  assert.deepEqual(all.body.totals, { all: 4, failed: 0 });
   assert.equal(statements(activeDb, 'cc.users').length, 0);
 
   const failed = await get('/api/jobs/UAT-012/attribute-rows?view=failed');
   assert.equal(failed.status, 200, JSON.stringify(failed.body));
   assert.deepEqual(failed.body.rows, []);
-  assert.deepEqual(failed.body.totals, { all: 3, failed: 0 });
+  assert.deepEqual(failed.body.totals, { all: 4, failed: 0 });
 });
 
 test('a typed UAT route reads its value rows from the job files and hides another caller job', async () => {
