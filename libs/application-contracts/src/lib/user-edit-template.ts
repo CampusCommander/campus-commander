@@ -415,8 +415,10 @@ function storedTexts(
 function cellHoldsText(text: string, field: UserAttributeField): boolean {
   return (
     text.trim() !== '' &&
-    !isEditClearToken(text) &&
-    !isReadOnlyToken(text) &&
+    // A split row leaves one line of a text in the cell, so no line reads as a token.
+    !text
+      .split('\n')
+      .some((line) => isEditClearToken(line) || isReadOnlyToken(line)) &&
     // The record measured a line feed in a cell, and no carriage return.
     !(field.multiValued ? /[\n\r]/ : /\r/).test(text)
   );
@@ -437,8 +439,9 @@ function storedCell(
 
 /**
  * The export cell of one attribute. A list gives one value on each line. No value gives an empty
- * cell. `[read only]` stands for a value that a cell cannot hold: it reads blank or as a token, an
- * entry is unreadable, a line end breaks its form, or the guarded cell is above the cell limit.
+ * cell. `[read only]` stands for a value that a cell cannot hold: it reads blank, a line reads as a
+ * token, an entry is unreadable, a line end breaks its form, or the guarded cell is above the cell
+ * limit.
  */
 export function userEditAttributeCell(
   schemas: UserCustomSchemas,
@@ -494,9 +497,10 @@ export type UserEditAttributeAnswer =
  * so a cell that nobody edited stays, also when its value breaks a rule of the value editor.
  *
  * `blankChecksum` is true when the file has a Checksum column and the cell of this row is blank.
- * The text import of Excel leaves that sign on each row that it splits at a line end, and the cell
- * then holds its first line only. A file without a Checksum column has no such sign, so its split
- * list cell reads as a shorter list.
+ * The text import of Excel splits a row at each line end. The cell then holds its first line only,
+ * and each later column of the row is blank. An export writes Checksum last, so its blank cell is
+ * the sign. A file without that column, or with that column before the list, has no such sign, so
+ * its split list cell reads as a shorter list.
  */
 export function userEditAttributeAnswer(
   cell: string,

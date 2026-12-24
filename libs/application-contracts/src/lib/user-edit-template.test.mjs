@@ -467,6 +467,8 @@ test('a stored clear or read only token leaves as read only', () => {
     assert.equal(write(list, ['Chess', token]), '[read only]', token);
   }
   assert.equal(write(text, '[ clear ]'), '[ clear ]');
+  // A split row leaves the first line of a text alone in its cell, and that line must not clear.
+  assert.equal(write(text, '[Clear]\nlater'), '[read only]');
 });
 
 test('a value or an entry that the attribute cannot read leaves as read only', () => {
@@ -1179,9 +1181,16 @@ test('a user file that the text import split never cuts a list without a refusal
     );
   };
   assert.deepEqual(await answersOf(studentColumns), [keep, splitRow, keep]);
-  // The named limit: a file without a Checksum column has no sign of the split.
-  assert.deepEqual(
-    await answersOf(studentColumns.slice(0, -1), 'sync-all-rows'),
-    [keep, assign('Chess'), keep],
-  );
+  // The named limit: without a Checksum column after the list, a file has no sign of the split.
+  const [userId, ...others] = studentColumns;
+  const checksum = others.pop();
+  for (const [columns, mode] of [
+    [[userId, ...others], 'sync-all-rows'],
+    [[userId, checksum, ...others], 'sync-changes'],
+  ])
+    assert.deepEqual(await answersOf(columns, mode), [
+      keep,
+      assign('Chess'),
+      keep,
+    ]);
 });
