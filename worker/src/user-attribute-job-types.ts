@@ -227,6 +227,7 @@ export function userAttributeJobTypes(
       steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
       resultStep: 'verifyApiData',
       recordedOutcomeStep: 'updateApiData',
+      userWrite: true,
       handlers: {
         updateApiData: update,
         verifyApiData: verify,

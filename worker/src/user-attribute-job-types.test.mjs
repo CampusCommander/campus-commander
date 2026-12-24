@@ -571,7 +571,12 @@ function frameDatabase(options) {
             {
               result: connection.ready
                 ? readyConnection
-                : { outcome: 'connection-changed' },
+                : // The other account holds a credential, so only the outcome refuses it.
+                  {
+                    ...readyConnection,
+                    outcome: 'connection-changed',
+                    generation: 8,
+                  },
             },
           ],
         };
@@ -1208,6 +1213,108 @@ test('real frame: a changed connection sends nothing to Google and applies no ca
   );
 });
 
+/** A write or a read whose answer never arrives. */
+const lostAnswer = {
+  kind: 'transient',
+  status: 0,
+  reason: 'ETIMEDOUT',
+  attempts: { quota: 0, transient: 1 },
+  body: null,
+};
+
+test('S4-W3: a connection that changes before the read-back leaves a sent user Unknown', async () => {
+  const scenario = await frameScenario({
+    writer: writerOf({
+      // The answer of `u1` is lost, and the answer of `u2` holds another value.
+      writeValues: ([, write]) => ({
+        succeeded: new Map([
+          [
+            'u2',
+            [
+              {
+                ...observation(write),
+                customSchemas: { StudentInfo: { Homeroom: 'B11' } },
+              },
+            ],
+          ],
+        ]),
+        failed: new Map([['u1', lostAnswer]]),
+      }),
+    }),
+  });
+  const executionId = await startFrameRun(scenario);
+  await frameStep(scenario, executionId, 'updateApiData');
+  const sent = await frameResultFile(scenario, executionId, 'updateApiData');
+  const [{ u1 }, { u2 }] = sent.failure;
+  assert.deepEqual([u1.error, u1.fallback], ['unknown', 'network-failure']);
+  assert.deepEqual(
+    [u2.error, u2.fallback, u2.observed],
+    ['unknown', 'invalid-response', { StudentInfo: { Homeroom: 'B11' } }],
+  );
+  scenario.database.connection.ready = false;
+  await frameStep(scenario, executionId, 'verifyApiData');
+  assert.deepEqual(
+    await frameResultFile(scenario, executionId, 'verifyApiData'),
+    sent,
+    'the recorded fallback and the observed values stay',
+  );
+  assert.equal(scenario.reader.calls.length, 0);
+  assert.equal(scenario.credential.opens.length, 1, 'only the first account');
+  await frameStep(scenario, executionId, 'updateEntityCache');
+  const summary = await frameStep(scenario, executionId, 'finalize');
+  assert.deepEqual(
+    [summary.status, summary.successCount, summary.failureCount],
+    ['needs-review', 0, 2],
+  );
+  assert.equal(scenario.writer.calls.length, 1);
+});
+
+test('S4-W3: a connection that changes between two read-back passes keeps what the first pass settled', async () => {
+  const scenario = await frameScenario({
+    writer: writerOf({
+      writeValues: (writes) => ({
+        succeeded: new Map(),
+        failed: new Map(writes.map(({ userId }) => [userId, lostAnswer])),
+      }),
+    }),
+    reader: readerOf({
+      // The first pass proves `u1`. Then a person connects another account.
+      valueReads: () => {
+        scenario.database.connection.ready = false;
+        return {
+          values: new Map([['u1', { StudentInfo: { Homeroom: 'B12' } }]]),
+          missing: [],
+          failed: new Map([['u2', lostAnswer]]),
+        };
+      },
+    }),
+  });
+  const executionId = await startFrameRun(scenario);
+  await frameStep(scenario, executionId, 'updateApiData');
+  await frameStep(scenario, executionId, 'verifyApiData');
+  const { success, failure } = await frameResultFile(
+    scenario,
+    executionId,
+    'verifyApiData',
+  );
+  assert.deepEqual(
+    [success[0].u1.outcome, success[0].u1.verifiedBy],
+    ['succeeded', 'read-back'],
+  );
+  assert.deepEqual(
+    [failure[0].u2.error, failure[0].u2.fallback, failure[0].u2.reason],
+    ['unknown', 'network-failure', 'verification-failed'],
+  );
+  assert.equal(scenario.reader.calls.length, 1, 'one pass reads');
+  assert.equal(scenario.credential.opens.length, 2, 'only the first account');
+  await frameStep(scenario, executionId, 'updateEntityCache');
+  const summary = await frameStep(scenario, executionId, 'finalize');
+  assert.deepEqual(
+    [summary.status, summary.successCount, summary.failureCount],
+    ['needs-review', 1, 1],
+  );
+});
+
 test('G17: a Google 404 records not-found and the cache applies only successes', async () => {
   const scenario = await frameScenario({
     writer: writerOf({
@@ -1460,6 +1567,7 @@ test('the type definition names its steps, result step, and recorded outcome ste
   ]);
   assert.equal(definition.resultStep, 'verifyApiData');
   assert.equal(definition.recordedOutcomeStep, 'updateApiData');
+  assert.equal(definition.userWrite, true);
   assert.equal(definition.executionFailure('completed', []), null);
   assert.equal(definition.executionFailure('cancelled', []), 'interrupted');
   assert.equal(

@@ -601,6 +601,12 @@ export interface JobTypeDefinition {
    */
   readonly recordedOutcomeStep?: JobStepName;
   /**
+   * True for a user write family (Users S4-W3). On the errors branch, `finalize` then merges the
+   * records that each batch of `recordedOutcomeStep` left. A request that left without a proven
+   * answer reads Unknown, and one Unknown user ends the job `needs-review`.
+   */
+  readonly userWrite?: true;
+  /**
    * The items of the type, in place of `jobConfig` `data[dataKey]` (card 9b scope item 2, F1).
    * The import validation takes its rows from `readSource`, so its jobConfig data holds no row.
    * Each item must be one keyed object, as the jobConfig `data` item is.

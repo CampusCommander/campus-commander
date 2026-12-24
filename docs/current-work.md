@@ -1,6 +1,6 @@
 # Current work
 
-**Not in production.** On 2026-12-22 the owner directed: "Again I want it recorded THIS IS NOT IN PRODUCTION ANYWHERE. We can change anything in any order. We do not have to worry about customer impact of changes yet." Updated: 2026-12-22. The active workflow is [OrgUnit-scoped access S2 and S3 (G03)](#active-workflow-orgunit-scoped-access-s2-and-s3-g03).
+**Not in production.** On 2026-12-22 the owner directed: "Again I want it recorded THIS IS NOT IN PRODUCTION ANYWHERE. We can change anything in any order. We do not have to worry about customer impact of changes yet." Updated: 2026-12-24. The active workflow is [Users S4 account actions (G19)](#active-workflow-users-s4-account-actions-g19).
 The [feature map](feature-map.md) holds the status of every feature area and the v0 scope.
 
 ## Authorized now
@@ -962,20 +962,38 @@ These follow-ups stay open:
 - Card `t_3b55b5b4` is parked. It moves the Jobs list to the AG Grid server-side row model.
 - The Audit page has no browser page cache.
 
-## Active workflow: OrgUnit-scoped access S2 and S3 (G03)
+## OrgUnit-scoped access S2 and S3 (signed off 2026-12-24)
 
-OrgUnit-scoped access S2 and S3 (G03) is the next v0 area after Audit records and entity history. The [feature map](feature-map.md#v0-order) holds the order of the later v0 areas.
-The [record](workflows/ou-scoped-access.md) defines the workflow and its [slices](workflows/ou-scoped-access.md#slices). The [technical design](research/ou-scoped-access-technical-design.md) holds the contracts.
+The [record](workflows/ou-scoped-access.md) defines the workflow and its [slices](workflows/ou-scoped-access.md#slices). The [technical design](research/ou-scoped-access-technical-design.md) and the [S2 and S3 design](research/ou-scoped-access-s2-s3-technical-design.md) hold the contracts.
+The [feature map](feature-map.md#v0-order) holds the order of the v0 areas.
+OrgUnit-scoped access S2 and S3 (G03) was the next v0 area after Audit records and entity history.
 S1 was signed off on 2026-12-11 ([S1 sign-off](workflows/ou-scoped-access.md#s1-sign-off--2026-12-11)).
 
-- S2 adds the write scope: preview exclusions, the OU picker, the move rule, import validation, and the per-item check at each batch claim. It starts after the fan-out runner (`fo` section 6.1).
-- S3 adds job visibility and cancel by scope, with Job Read and Job Manage. It starts after S2 and the fan-out job reads (`fo` section 10).
+- S2 adds the write scope: preview exclusions, the OU picker, the move rule, import validation, and the per-item check at each batch claim.
+- S3 adds job visibility and cancel by scope, with Job Read and Job Manage.
 
-`fo` is the [job fan-out and fan-in design](superpowers/specs/2026-11-29-job-fan-out-fan-in-design.md).
-A design addendum and its card plan come before the first build card of each slice.
-Each slice ends with an owner sign-off.
+### OrgUnit-scoped access S2 and S3 sign-off — 2026-12-24
 
-On 2026-12-23 the owner started the design and mockups of Users S4 account actions beside this workflow.
+On 2026-12-24 the owner signed off S2 and S3. The eng-lead asked four questions in the main chat, and the owner gave one answer to all. Two questions concern this area:
+
+1. "Do you sign off OU access? One known problem would follow separately: the Jobs list, bell and Audit show cancelled and unknown results as failed."
+2. "Should technicians be able to use Reconcile on their own jobs? I recommend yes."
+
+Owner, in the main chat: "yes to all".
+
+The [sign-off section](workflows/ou-scoped-access.md#s2-and-s3-sign-off--2026-12-24) holds the build PRs, the rehearsal, the accepted texts and defaults, and the known limits.
+The answer covers no live Google call and no new live scope. The live checks L1 to L3 of S1 stay open.
+
+These items follow separately:
+
+- Cancelled and unknown results count as failed on the Jobs list, in the bell, and in Audit.
+- Reconcile on an own job without Job Read is allowed. It is not built yet.
+
+## Active workflow: Users S4 account actions (G19)
+
+Users S4 account actions (G19) is the next v0 area after OrgUnit-scoped access S2 and S3. The [feature map](feature-map.md#v0-order) holds the order of the later v0 areas.
+
+On 2026-12-23 the owner started the design and mockups of Users S4 account actions beside OrgUnit-scoped access S2 and S3.
 Owner, in the main chat: "A, go ahead and start the design and mockups now. Though I would like to add password reset now. For now we will just add that as a single user action. Do not plan on a bulk action for that yet."
 The [S4 section](workflows/user-management.md#slice-s4-account-actions) of the record holds the actions, the defaults, and the exclusions.
 
@@ -986,3 +1004,9 @@ On 2026-12-24 the owner answered the four questions about Users S5 export and im
 Owner, in the main chat: "A for all, BUT we WILL want to create new users, one at a time, or by import in the future. That is intended work."
 The [S5 section](workflows/user-management.md#slice-s5-export-and-import) of the record holds the questions, the answers, the scope, the access rules, and the defaults.
 [Later: create Google users](workflows/user-management.md#later-create-google-users) records user creation as intended work.
+
+On 2026-12-24 the owner approved the S5 screens, states 01 to 30. The question was: "Do you approve the export and import screens? That build can't start until you do." Owner, in the main chat: "yes to all".
+The S5 build started. The [notes](ui/designs/2026-12-24-user-export-import-notes.md) hold the states and the build rulings.
+
+The same answer allows a test with made-up files only. The question was: "Can a test open Excel and LibreOffice in the background on your PC, using only made-up files? I recommend yes."
+The answer covers no live Google call and no new live scope.
