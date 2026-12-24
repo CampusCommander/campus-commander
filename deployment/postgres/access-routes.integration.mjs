@@ -21,6 +21,7 @@ import {
 import { deviceJobTypes } from '../../worker/src/device-job-types.ts';
 import { exportJobTypes } from '../../worker/src/device-export-steps.ts';
 import { importApplyJobType } from '../../worker/src/device-import-apply-steps.ts';
+import { userAccountJobTypes } from '../../worker/src/user-account-job-types.ts';
 import { userAttributeJobTypes } from '../../worker/src/user-attribute-job-types.ts';
 import { clearAccessRows } from './access-cleanup.mjs';
 import { clearJobs } from './job-cleanup.mjs';
@@ -1400,16 +1401,19 @@ export async function qualifyAccessRoutes({
       deviceUpdate: 'device-update',
       userAttributeUpdate: 'user-attribute-update',
       userSchemaChange: 'user-schema-change',
+      userAccountAction: 'user-account-action',
     };
     const JOB_PREFIX = {
       deviceUpdate: 'UPD',
       userAttributeUpdate: 'UAT',
       userSchemaChange: 'CAT',
+      userAccountAction: 'UAC',
     };
     const JOB_SEQUENCE = {
       deviceUpdate: 'cc.job_number_upd',
       userAttributeUpdate: 'cc.job_number_uat',
       userSchemaChange: 'cc.job_number_cat',
+      userAccountAction: 'cc.job_number_uac',
     };
     const addJob = async (
       type,
@@ -1512,7 +1516,7 @@ export async function qualifyAccessRoutes({
           batchSize,
           options: { roundSize, ...options },
           data: {
-            [dataKey]: items.map(({ id }) => ({ [id]: {} })),
+            [dataKey]: items.map(({ id, value = {} }) => ({ [id]: value })),
             recorded: Object.fromEntries(
               items.map(({ id, path }) => [id, { orgUnitPath: path }]),
             ),
@@ -1910,6 +1914,99 @@ export async function qualifyAccessRoutes({
     });
 
     await check(
+      'S4-B3: a role save counts each user of a running move whose present OU or destination left the scope',
+      async () => {
+        // The second role keeps User Write over A and B. The saved role alone gives C and the root.
+        const moveTech = await principal('S4B3 move tech');
+        const savedRoleId = await roleOf('S4B3 saved role', BASE_ACTIONS);
+        const keptRoleId = await roleOf('S4B3 kept role', BASE_ACTIONS);
+        await assignmentOf(
+          moveTech,
+          savedRoleId,
+          await collectionOf('S4B3 saved collection', [
+            entry(ROOT.orgUnitId),
+            entry(C.orgUnitId),
+          ]),
+        );
+        await assignmentOf(moveTech, keptRoleId, state10CollectionId);
+        await recompute([moveTech]);
+        const rootUser = `s4b3-user-${randomUUID().slice(0, 8)}`;
+        await sql(
+          `INSERT INTO cc.users(customer_id,user_id,primary_email,org_unit_path,suspended,
+            archived,two_step_enrolled,last_entity_sync)
+            VALUES($1,$2,$3,$4,false,false,false,clock_timestamp())`,
+          [customer, rootUser, `${rootUser}@example.org`, ROOT.orgUnitPath],
+        );
+        users.push(rootUser);
+        const doneUser = `s4b3-done-${randomUUID().slice(0, 8)}`;
+        const moveTo = async (destination) => {
+          const job = await addJob('userAccountAction');
+          const { executionId } = await addExecution(job.jobId, {
+            runSubject: moveTech,
+          });
+          await writeJobConfig(
+            job.jobId,
+            'userAccountAction',
+            [
+              [s2b8User, AB.orgUnitPath],
+              [rootUser, ROOT.orgUnitPath],
+              [doneUser, ROOT.orgUnitPath],
+            ].map(([id, path]) => ({
+              id,
+              path,
+              value: {
+                primaryEmail: `${id}@example.org`,
+                action: 'move-org-unit',
+                before: path,
+                after: destination,
+              },
+            })),
+            {
+              dataKey: 'users',
+              options: { source: 'selection', action: 'move-org-unit' },
+            },
+          );
+          // The write step already answered this user, so no next round skips it.
+          await s2b8Store.writeJson(
+            batchResultsPath(job.jobId, executionId, 'updateApiData', 0),
+            { success: [{ [doneUser]: {} }], failure: [] },
+            JOB_RESULTS_MAX_BYTES,
+          );
+          return job;
+        };
+        const keptMove = await moveTo(A.orgUnitPath);
+        const lostMove = await moveTo(C.orgUnitPath);
+        const before = await service.role(savedRoleId);
+        const saved = await service.saveRole(
+          await sessionOf(admin),
+          savedRoleId,
+          {
+            expectedRevision: before.revision,
+            name: 'S4B3 saved role',
+            permissions: BASE_ACTIONS.filter(
+              (action) => action !== 'users:write',
+            ),
+          },
+          correlation(),
+        );
+        assert.deepEqual(
+          Object.fromEntries(
+            saved.runningJobs.map(({ displayId, ...line }) => [
+              displayId,
+              line,
+            ]),
+          ),
+          {
+            // The user of the root lost the present OU. The other user keeps both.
+            [keptMove.displayId]: { entity: 'user', skippedCount: 1 },
+            // The user of B keeps the present OU, and the destination alone left the scope.
+            [lostMove.displayId]: { entity: 'user', skippedCount: 2 },
+          },
+        );
+      },
+    );
+
+    await check(
       'S2-B8: the API item action map equals the worker itemActions',
       async () => {
         const [update, status, command] = deviceJobTypes({});
@@ -1920,6 +2017,9 @@ export async function qualifyAccessRoutes({
         const userDefinition = userAttributeJobTypes({}).find(
           (definition) => definition.type === 'userAttributeUpdate',
         );
+        const accountDefinition = userAccountJobTypes({}).find(
+          (definition) => definition.type === 'userAccountAction',
+        );
         const worker = {
           deviceUpdate: update.itemActions,
           deviceStatus: status.itemActions,
@@ -1927,6 +2027,7 @@ export async function qualifyAccessRoutes({
           deviceExport: exportDefinition.itemActions,
           deviceImportApply: importApplyDefinition.itemActions,
           userAttributeUpdate: userDefinition.itemActions,
+          userAccountAction: accountDefinition.itemActions,
         };
         assert.deepEqual(
           Object.keys(RUNNING_JOB_ITEM_ACTIONS).sort(),
@@ -1962,6 +2063,36 @@ export async function qualifyAccessRoutes({
         compare('deviceExport', { [deviceId]: {} });
         for (const source of ['selection', 'edit-list'])
           compare('userAttributeUpdate', { 's2b8-map-user': {} }, { source });
+        const accountItem = (action, before, after) => ({
+          's2b8-map-user': {
+            primaryEmail: 's2b8-map-user@example.org',
+            action,
+            before,
+            after,
+          },
+        });
+        for (const source of ['selection', 'one-user']) {
+          for (const [action, before, after] of [
+            ['suspend', false, true],
+            ['reactivate', true, false],
+            ['move-org-unit', '/S1B5/A', '/S1B5/C'],
+            ['sign-out', null, null],
+            ['require-password-change', null, null],
+          ])
+            compare('userAccountAction', accountItem(action, before, after), {
+              source,
+              action,
+              roundSize: 250,
+            });
+          // Neither map guesses the destination of a move.
+          for (const map of [RUNNING_JOB_ITEM_ACTIONS, worker])
+            assert.throws(() =>
+              map.userAccountAction(
+                accountItem('move-org-unit', '/S1B5/A', null),
+                { source, action: 'move-org-unit', roundSize: 250 },
+              ),
+            );
+        }
         compare('deviceImportApply', {
           [deviceId]: { annotatedLocation: { before: null, requested: 'x' } },
         });

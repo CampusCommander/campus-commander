@@ -32,6 +32,7 @@ export const RUNNING_JOB_TYPES = [
   'deviceExport',
   'deviceImportApply',
   'userAttributeUpdate',
+  'userAccountAction',
 ] as const;
 export type RunningJobType = (typeof RUNNING_JOB_TYPES)[number];
 
@@ -68,6 +69,7 @@ const DATA_STEPS: Readonly<Record<RunningJobType, JobStepName>> = Object.freeze(
     deviceCommand: 'issueCommands',
     deviceExport: 'buildExport',
     userAttributeUpdate: 'updateApiData',
+    userAccountAction: 'updateApiData',
   },
 );
 
@@ -80,6 +82,7 @@ const DATA_KEYS: Readonly<Record<RunningJobType, 'devices' | 'users'>> =
     deviceExport: 'devices',
     deviceImportApply: 'devices',
     userAttributeUpdate: 'users',
+    userAccountAction: 'users',
   });
 
 /** The entity type of each counted job type. */
@@ -90,6 +93,7 @@ const ENTITIES: Readonly<Record<RunningJobType, EntityType>> = Object.freeze({
   deviceExport: 'device',
   deviceImportApply: 'device',
   userAttributeUpdate: 'user',
+  userAccountAction: 'user',
 });
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -177,6 +181,20 @@ function userAttributeItemActions(
   };
 }
 
+/** An account job takes the actions of a value job, and a move adds its destination (S4 design 8). */
+function userAccountItemActions(
+  item: Readonly<Record<string, unknown>>,
+  options: Readonly<Record<string, unknown>>,
+): RunningJobItemScope {
+  const { value } = itemEntry(item);
+  const scope = userAttributeItemActions(item, options);
+  if (value['action'] !== 'move-org-unit') return scope;
+  const destination = value['after'];
+  if (typeof destination !== 'string')
+    throw new Error('The account move item names no destination.');
+  return { ...scope, destination };
+}
+
 function importApplyItemActions(
   item: Readonly<Record<string, unknown>>,
 ): RunningJobItemScope {
@@ -220,7 +238,7 @@ function importApplyItemActions(
 }
 
 /**
- * The item actions of the six counted job types. The integration suite proves this map equal to
+ * The item actions of each counted job type. The integration suite proves this map equal to
  * the worker `itemActions` of each type (acceptance item 3).
  */
 export const RUNNING_JOB_ITEM_ACTIONS: Readonly<
@@ -232,12 +250,13 @@ export const RUNNING_JOB_ITEM_ACTIONS: Readonly<
   deviceExport: exportItemActions,
   deviceImportApply: importApplyItemActions,
   userAttributeUpdate: userAttributeItemActions,
+  userAccountAction: userAccountItemActions,
 });
 
 /**
  * One list statement: the people with a live assignment of the saved role, their running
  * executions that hold no failure and no cancel request, and the newest execution of each live
- * job of the six counted types. No session version is bound, because a save raises the version
+ * job of a counted type. No session version is bound, because a save raises the version
  * of its own actor when the actor holds the role (SC14).
  */
 const LIST_SQL = `WITH eligible AS (

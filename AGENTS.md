@@ -45,7 +45,7 @@ The protected local credential is `/mnt/c/Users/spenc/Downloads/DWD_SA_CC.json`.
 An Education domain and populated entity collections are not prerequisites for standard API plumbing checks.
 Empty collections are valid observations. Record actual results without inventing entity coverage or minimum-role qualification.
 Use currently authorized scopes. Additional scopes require their corresponding Google configuration before testing dependent APIs.
-This authorization does not permit DWD revocation, key disablement, or Google data mutations.
+This authorization does not permit DWD revocation or key disablement. Tests may change anything on demo-user except delete it. They never change spencer@easton-consulting.com.
 See [the credential record](docs/portfolio/phase-3-google-credentials.md) for the current scopes and limitations.
 
 ## Docker cleanup — owner direction, 2026-12-13

@@ -159,6 +159,37 @@ test('G4: other job types hold no row and a device job marks no user row', async
   });
 });
 
+test('a running account job holds its users until their cache batch ends, and it holds no device', async () => {
+  await withStore(async ({ store }) => {
+    const jobId = randomUUID();
+    const ids = ['u1', 'u2', 'u3'];
+    await writeConfig(store, jobId, ids, { dataKey: 'users' });
+    const heldOf = async (entity, released) => {
+      const db = reader([
+        {
+          jobId,
+          executionId: randomUUID(),
+          type: 'userAccountAction',
+          batchSize: 2,
+          targetCount: 3,
+          released,
+        },
+      ]);
+      const held = await new EntityHeld({
+        entity,
+        query: db.query,
+        store: async () => store,
+      }).heldIds(customer, ids);
+      assert.equal(db.calls[0].values[2], 'updateEntityCache');
+      return held;
+    };
+    assert.deepEqual(await heldOf('user', []), ids);
+    assert.deepEqual(await heldOf('user', [0]), ['u3']);
+    assert.deepEqual(await heldOf('user', [0, 1]), []);
+    assert.deepEqual(await heldOf('device', []), []);
+  });
+});
+
 test('the type map is a parameter', async () => {
   await withStore(async ({ store }) => {
     const jobId = randomUUID();

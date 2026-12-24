@@ -799,6 +799,35 @@ export async function qualifyJobSchedules({
     );
 
     await check(
+      'S4-R1 a password reset takes no schedule from a full platform administrator',
+      async () => {
+        const jobId = randomUUID();
+        const { displayId } = await call(
+          'SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS result',
+          [
+            platformAdmin,
+            1,
+            customerId,
+            jobId,
+            'userPasswordReset',
+            'api_request',
+            1,
+            ['/'],
+            randomUUID(),
+            null,
+            'reset-password',
+          ],
+        );
+        jobs.push(jobId);
+        await rejectDetail(
+          create(platformAdmin, { jobId, displayId }),
+          'job-type-unschedulable|userPasswordReset|reset-password',
+        );
+        assert.equal(await scheduleCount(jobId), 0);
+      },
+    );
+
+    await check(
       'a reboot command, the export and user attribute types, and both full syncs schedule (G13, G14)',
       async () => {
         for (const [type, action] of [

@@ -1,7 +1,7 @@
 # OrgUnit-scoped resource access
 
 Status: on 2026-11-30 the owner approved the screens and answered every question. Owner, in the main chat: "approve, all A for everything".
-The owner authorized the S1 build on 2026-12-06 ("A": the shared entity kit, then OrgUnit-scoped access) and on 2026-12-08 ("Go ahead with this work"). The S1 design addendum merged on 2026-12-07 (OU6). On 2026-12-08 the owner answered its five questions and approved the added states 13 to 17 ([answers](#owner-answers--2026-12-08)). The S1 build merged on 2026-12-10 and the owner signed off S1 on 2026-12-11 ([S1 sign-off](#s1-sign-off--2026-12-11)).
+The owner authorized the S1 build on 2026-12-06 ("A": the shared entity kit, then OrgUnit-scoped access) and on 2026-12-08 ("Go ahead with this work"). The S1 design addendum merged on 2026-12-07 (OU6). On 2026-12-08 the owner answered its five questions and approved the added states 13 to 17 ([answers](#owner-answers--2026-12-08)). The S1 build merged on 2026-12-10 and the owner signed off S1 on 2026-12-11 ([S1 sign-off](#s1-sign-off--2026-12-11)). The owner signed off S2 and S3 on 2026-12-24 ([S2 and S3 sign-off](#s2-and-s3-sign-off--2026-12-24)).
 
 Source: the owner's direction of 2026-11-29 and his answers of 2026-11-30 and 2026-12-08, quoted below.
 Design: the approved [OrgUnit-scoped access mockup](../ui/designs/2026-11-30-ou-access.html), states 01 to 12, and its [notes](../ui/designs/2026-11-30-ou-access-notes.md). The [version 2 mockup](../ui/designs/2026-12-08-ou-access-v2.html) adds states 13 to 17. The screens outrank this record on composition.
@@ -256,3 +256,102 @@ The owner accepted the slow admin saves. Owner, in the main chat: "That is just 
 The three writes stay outside the 1,000 ms read gate: recompute-root 1204.06 ms, publish-rename 2101.54 ms, and role-save 250.19 ms (`docs/validation/ou-access-timing/README.md:8`).
 
 The owner approved the drafted strings. Owner, in the main chat: "Drafted text is approved."
+
+## S2 and S3 sign-off — 2026-12-24
+
+The owner signed off S2 and S3 on 2026-12-24. The eng-lead asked four questions in the main chat, and the owner gave one answer to all. Two questions concern this workflow:
+
+1. "Do you sign off OU access? One known problem would follow separately: the Jobs list, bell and Audit show cancelled and unknown results as failed."
+2. "Should technicians be able to use Reconcile on their own jobs? I recommend yes."
+
+Owner, in the main chat: "yes to all".
+
+The answer to question 1 signs off S2 and S3. The count fix follows separately.
+The answer to question 2 allows Reconcile on an own job without Job Read.
+The answer covers no live Google call and no new live scope. The live checks L1 to L3 of S1 stay open.
+
+PRs #511 to #519, #522 to #527, #529, #533, #537, #539, #542, and #543 hold the S2 and S3 build.
+PR #510 holds the [S2 and S3 design](../research/ou-scoped-access-s2-s3-technical-design.md).
+
+### Rehearsal of S2 and S3
+
+One rehearsal on 2026-12-24 supports the sign-off. It ran at `1395344a` on admin-sdk-mock 0.6.0, in a fresh installation with 847 devices.
+All 31 steps and all 8 text captures passed. The steps prove items 2 and 3 of [Completion](#completion).
+The rehearsal found no hidden data in a page or an answer, and no write outside the access. No step called the real Google.
+
+The rehearsal also found five faults that no step covers. Two later PRs corrected four of them:
+
+- PR #543: `Deselect All` now also clears a selected device that is not on the loaded page.
+- PR #543: the first step of Send command and Change status no longer gives a wrong count of active devices.
+- PR #542: a job leaves the bell when a person deletes its only schedule before the first run.
+- PR #542: Jobs and the bell name the organization units or the attribute categories that a refresh reads.
+
+The fifth fault is the count of cancelled results under [Follow separately](#follow-separately).
+
+The rehearsal did not check these points:
+
+- The real Google
+- A run of a schedule
+- An OrgUnit that Google renames or removes
+- A sent command, Disable, Re-enable, or Deprovision by a scoped person
+- An export or a grid edit by a scoped person, and an import from Google Drive
+- The dark theme, a narrow window, and a browser other than Chromium
+- Speed, and an installation with more than 847 devices
+
+### Accepted texts and defaults
+
+The sign-off accepts these drafted texts as built:
+
+| Text                                                                                               | Place                                                                          |
+| -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `<serial> · A device outside your access already holds <tag>`                                      | Review of a device update, for a duplicate asset tag                           |
+| `Your access changed after this preview was prepared. Prepare a new preview.`                      | Device and user previews, after an access change                               |
+| `You cannot move devices to <OrgUnit>. Choose an organization unit in your access.`                | Update device, step Edit                                                       |
+| `Your access changed after this check. Check the file again.`                                      | Import devices, after an access change                                         |
+| `Job <ID> skips its 1 remaining device.`                                                           | Roles, after a save                                                            |
+| `Job <ID> skips its <N> remaining users.` and `Job <ID> skips its 1 remaining user.`               | Roles, after a save                                                            |
+| `The permission for this device changed before the request was sent.`                              | Job page, a skipped device                                                     |
+| `Excluded`, as a term and as a tab                                                                 | Set attributes, Review                                                         |
+| `1–2 rows · 2 excluded` and `0 rows · 1 excluded`                                                  | Set attributes, tab Excluded                                                   |
+| `1 excluded`                                                                                       | User details, Review of the custom attributes                                  |
+| `Excluded devices stay out of the job.`                                                            | Send command and Change status, first step                                     |
+| `2 of 3 selected devices can take this action.` and `0 of 1 selected device can take this action.` | Send command and Change status, first step, when the access leaves out devices |
+
+These four points stay as built:
+
+- `I reviewed all 122 devices and their final values.` includes the devices that the review does not list.
+- The Roles line `skips its 12 remaining devices` counts only the devices that the person can no longer change. More devices of the job can remain.
+- A save in the Devices grid marks no cell when a device is outside the read access.
+- The schedule note says "Manage jobs". The role label is "Job Manage".
+
+The sign-off accepts these defaults. An SC number names a choice of [design section 4](../research/ou-scoped-access-s2-s3-technical-design.md#4-engineering-choices).
+
+- A running job tests the access to each device again before each round of requests (SC1).
+- The excluded count holds deleted devices and devices outside the access alike (SC5).
+- An OrgUnit that a person sees and cannot change stays in the picker, disabled (SC7).
+- A move adds its destination to the job. A lead sees the job only when the access also holds the destination (SC8).
+- An import check, a full sync, and a change report show only to three groups (SC9):
+  - the person who started the job
+  - people with Job Read or Job Manage for the whole domain
+  - people who read Audit
+- A job shows to the same three groups after Google removes one of its OrgUnits.
+- Only Roles names the running jobs that an access change affects (SC14).
+- A scheduled run tests the OrgUnit of each device at that moment, not at the confirm (SC15).
+- After a rename of an OrgUnit, its older jobs take the new name and keep their viewers (SC16).
+- Each scheduled run adds the present OrgUnits of its devices to the job. A lead without access to one of them loses the job and its files (SC18).
+- A person who manages attribute categories sees how many users in the whole domain hold a value. A delete reaches all of these users.
+- A person with Job Manage for the whole domain can change the two system schedules.
+- The Jobs subtitle reads `District activity` for a lead, also when the access holds one school.
+- A person with a root collection sees no Sync schedules tab. That person changes a system schedule on its own page.
+- After an access change, an open page can receive news about a hidden job for at most 25 seconds.
+- An import gives a Device ID outside the access another reason than an unknown Device ID. The reason tells the person that the device exists.
+
+### Follow separately
+
+- Cancelled and unknown results count as failed on the Jobs list, in the bell, and in Audit.
+- Reconcile on an own job without Job Read is allowed. It is not built yet.
+
+### Known limits
+
+- A person can hold Job Read over several OrgUnits and Device Read in only some of them. That person can download a device export of all of them, until Users S5 closes this limit.
+- Reconcile does not exist for user changes.

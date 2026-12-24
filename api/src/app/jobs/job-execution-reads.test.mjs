@@ -65,9 +65,14 @@ test('the read map names the result step of every family', () => {
     'deviceStatus',
     'deviceSync',
     'deviceUpdate',
+    'userAccountAction',
+    'userAttributeUpdate',
     'userChangeReport',
     'userSync',
   ]);
+  // Users S4-B3: both user write types read back with verifyApiData.
+  assert.equal(JOB_TYPE_READS.userAccountAction.resultStep, 'verifyApiData');
+  assert.equal(JOB_TYPE_READS.userAttributeUpdate.resultStep, 'verifyApiData');
   // Audit card 14: both change report types read their counts from readEntityChanges.
   assert.equal(
     JOB_TYPE_READS.deviceChangeReport.resultStep,
