@@ -7,6 +7,8 @@ import {
   type TestInfo,
 } from '@playwright/test';
 import { installLiveStreams } from './live-streams';
+import { settleMenu } from './menu-settling';
+import { effectiveOpacity, menuTextContrast } from './ui-contrast';
 import { devicePageSchema } from '@campus/application-contracts';
 
 const customerId = 'C0123456';
@@ -239,6 +241,7 @@ async function openMenu(page: Page, trigger: Locator) {
   await trigger.click();
   const menu = page.getByRole('menu');
   await expect(menu).toBeVisible();
+  await settleMenu(menu);
   await expect(menu).toHaveCSS('opacity', '1');
   await expect(trigger).toHaveAttribute('aria-expanded', 'true');
   return menu;
@@ -379,6 +382,37 @@ for (const theme of ['light', 'dark'] as const) {
     await expect(domain).toContainText(
       'Requires the Check Google connection permission.',
     );
+
+    // The menu opens 4 px below its button (GRID-01). Each unavailable entry stacks
+    // its label above its reason. The label alone is dimmed; the reason keeps the
+    // full secondary color at 4.5:1 or more (UI-09).
+    await expectMenuPlacement(page, refresh);
+    for (const [item, label, reason] of [
+      [selected, 'Refresh Selected', 'Select devices to refresh.'],
+      [
+        domain,
+        'Refresh Domain',
+        'Requires the Check Google connection permission.',
+      ],
+    ] as const) {
+      const labelText = item.locator('.refresh-menu-label');
+      const reasonText = item.locator('.refresh-menu-support');
+      await expect(labelText).toHaveText(label);
+      await expect(reasonText).toHaveText(reason);
+      const labelBox = await labelText.boundingBox();
+      const reasonBox = await reasonText.boundingBox();
+      expect(labelBox).not.toBeNull();
+      expect(reasonBox).not.toBeNull();
+      expect(labelBox!.y + labelBox!.height).toBeLessThanOrEqual(
+        reasonBox!.y + 0.5,
+      );
+      expect(
+        await item.evaluate((element) => getComputedStyle(element).opacity),
+      ).toBe('1');
+      expect(await effectiveOpacity(labelText)).toBeCloseTo(0.38, 2);
+      expect(await effectiveOpacity(reasonText)).toBeCloseTo(1, 2);
+      expect(await menuTextContrast(reasonText)).toBeGreaterThanOrEqual(4.5);
+    }
 
     await expectNoAxeViolations(page);
     await screenshotTarget(
@@ -618,6 +652,104 @@ test('keeps the toolbar and both menus inside a 320 px window', async ({
   await openMenu(page, bulk);
   await expectMenuPlacement(page, bulk);
   await screenshot(page, testInfo, 'devices-toolbar-320-bulk.png');
+});
+
+/**
+ * Material mounts the menu panel with the exit class before Angular applies the open
+ * state. The exit animation then starts and is cancelled as the enter animation replaces
+ * it. Settling must tolerate the cancelled animation and wait for the enter animation
+ * to finish before measuring.
+ */
+test('settles a menu panel whose exit animation is replaced by its enter animation', async ({
+  page,
+}) => {
+  await page.setContent(`
+    <style>
+      @keyframes _mat-menu-enter {
+        from { opacity: 0; transform: scale(0.8); }
+        to { opacity: 1; transform: none; }
+      }
+      @keyframes _mat-menu-exit {
+        from { opacity: 1; }
+        to { opacity: 0; }
+      }
+      .mat-mdc-menu-panel {
+        min-width: 112px;
+        opacity: 1;
+        animation: _mat-menu-enter 120ms cubic-bezier(0, 0, 0.2, 1);
+      }
+      .mat-mdc-menu-panel.mat-menu-panel-exit-animation {
+        animation: _mat-menu-exit 1000ms 25ms linear forwards;
+      }
+    </style>
+    <div
+      id="probe"
+      class="mat-mdc-menu-panel mat-menu-panel-exit-animation mat-menu-panel-animating"
+      role="menu"
+    ></div>
+  `);
+  await page.evaluate(async () => {
+    const probe = document.getElementById('probe')!;
+    while (
+      !probe
+        .getAnimations()
+        .some(
+          (animation) =>
+            (animation as CSSAnimation).animationName === '_mat-menu-exit',
+        )
+    ) {
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => resolve()),
+      );
+    }
+    const state = { exitCancelled: false, enterFinished: false };
+    (window as unknown as { probeState: typeof state }).probeState = state;
+    probe.addEventListener('animationcancel', (event) => {
+      if (event.animationName === '_mat-menu-exit') state.exitCancelled = true;
+    });
+    probe.addEventListener('animationend', (event) => {
+      if (event.animationName === '_mat-menu-enter') {
+        state.enterFinished = true;
+        probe.classList.remove('mat-menu-panel-animating');
+      }
+    });
+    const original = probe.getAnimations.bind(probe);
+    let swapped = false;
+    probe.getAnimations = () => {
+      const animations = original();
+      if (!swapped) {
+        swapped = true;
+        queueMicrotask(() => {
+          probe.classList.remove('mat-menu-panel-exit-animation');
+        });
+      }
+      return animations;
+    };
+  });
+
+  await settleMenu(page.locator('#probe'));
+
+  const state = await page.evaluate(() => {
+    const probe = document.getElementById('probe')!;
+    return {
+      ...(
+        window as unknown as {
+          probeState: { exitCancelled: boolean; enterFinished: boolean };
+        }
+      ).probeState,
+      classes: probe.className,
+      opacity: getComputedStyle(probe).opacity,
+      pending: probe
+        .getAnimations()
+        .filter((animation) => animation.playState !== 'finished').length,
+    };
+  });
+  expect(state.exitCancelled).toBe(true);
+  expect(state.enterFinished).toBe(true);
+  expect(state.classes).not.toContain('mat-menu-panel-exit-animation');
+  expect(state.classes).not.toContain('mat-menu-panel-animating');
+  expect(state.opacity).toBe('1');
+  expect(state.pending).toBe(0);
 });
 
 /** Presses Tab until the locator holds focus. */

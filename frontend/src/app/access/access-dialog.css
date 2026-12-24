@@ -96,7 +96,10 @@
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  padding: 0 var(--cc-space-xl) var(--cc-space-xl);
+  /* 4 px keeps the floating label inside the scrollport. 20 px keeps the 24 px block
+     padding of the shell, so auto-height dialogs keep their size. */
+  padding: var(--cc-space-xs) var(--cc-space-xl)
+    calc(var(--cc-space-xl) - var(--cc-space-xs));
   overflow-y: auto;
 }
 

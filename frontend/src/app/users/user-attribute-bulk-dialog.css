@@ -143,6 +143,12 @@
   height: 58px;
 }
 
+/* The cell text shares one vertical center in every row, one-line and two-line (UI-03).
+   The device results table keeps its top alignment. */
+.report-table.bulk td {
+  vertical-align: middle;
+}
+
 .outcome-reason {
   display: block;
   margin-block-start: var(--cc-space-xs);
@@ -199,6 +205,9 @@
 }
 
 .report-pager .pager-buttons .mat-mdc-icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   width: 32px;
   height: 32px;
   padding: 0;
