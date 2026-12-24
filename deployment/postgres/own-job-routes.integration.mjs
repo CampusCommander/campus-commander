@@ -103,6 +103,11 @@ export async function qualifyOwnJobRoutes({
       FROM cc.google_connection c JOIN cc.google_credentials g ON g.id=c.credential_id WHERE c.singleton`,
   );
   const { customer } = connection;
+  // A later suite names the first number of a job type, so this suite gives its numbers back.
+  const numbers = await admin(
+    `SELECT format('%I.%I',schemaname,sequencename) AS name,last_value AS last FROM pg_sequences
+      WHERE schemaname='cc' AND sequencename LIKE 'job\\_number\\_%'`,
+  );
   const setConnection = async (active, envelope) => {
     await admin('UPDATE cc.google_connection SET active=$1 WHERE singleton', [
       active,
@@ -884,6 +889,11 @@ export async function qualifyOwnJobRoutes({
         made.jobs,
       ]);
     await clearJobs(admin, 'j.job_id=ANY($1::uuid[])', [made.jobs]);
+    for (const { name, last } of numbers)
+      await admin(
+        'SELECT setval($1::regclass,COALESCE($2::bigint,1),$2::bigint IS NOT NULL)',
+        [name, last],
+      );
     await admin('DELETE FROM cc.users WHERE user_id=ANY($1)', [made.users]);
     await admin('DELETE FROM cc.devices WHERE device_id=ANY($1)', [
       made.devices,
