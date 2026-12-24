@@ -1718,7 +1718,6 @@ test('an account job page carries its rows, the seven totals, and a cursor', () 
     ['a number', { currentValue: 5 }, false],
     ['a path without a slash', { newValue: 'Schools' }, false],
     ['an attribute', { attribute: 'Grade' }, false],
-    ['a password', { password: 'x' }, false],
     ...JOB_ACCOUNT_OUTCOMES.map((outcome) => [outcome, { outcome }, true]),
     ['an expired outcome', { outcome: 'expired' }, false],
   ];

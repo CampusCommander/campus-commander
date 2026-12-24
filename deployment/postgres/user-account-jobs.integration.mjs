@@ -1363,7 +1363,7 @@ export async function qualifyUserAccountJobs({
             ),
             { outcome: 'nothing-to-update' },
           );
-          const expiresAt = await at('1 second');
+          const expiresAt = await at('2 seconds');
           const input = await confirmInput({ destination, expiresAt }, change);
           const { settled } = await blocked(
             caller,

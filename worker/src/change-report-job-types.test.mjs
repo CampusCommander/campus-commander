@@ -852,8 +852,8 @@ test('an account row without its job file breaks no report and invents no value'
       await accountReport(entry, { jobFile: false, resultFile: false }),
       entry.action === 'reset-password'
         ? {
-            before: { password: notApplicable },
-            after: { password: notApplicable },
+            before: { [entry.field]: notApplicable },
+            after: { [entry.field]: notApplicable },
           }
         : { before: {}, after: {} },
       entry.action,

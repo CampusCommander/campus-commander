@@ -2078,7 +2078,7 @@ test('an account target row carries the warning, both values, and one of five re
       true,
     ],
     ['a number', pageOf({ ...target, newValue: 1 }), false],
-    ['another field', pageOf({ ...target, password: 'x' }), false],
+    ['another field', pageOf({ ...target, attribute: 'Grade' }), false],
   ]);
 });
 
