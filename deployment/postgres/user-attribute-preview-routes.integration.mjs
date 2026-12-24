@@ -2162,6 +2162,23 @@ async function checkAccountActions({
           reason: 'preview-expired',
           expiresAt,
         });
+        // The reads follow the same rule: the job keeps its expired preview open.
+        for (const [{ previewId }, status] of [
+          [summary, 200],
+          [late, 410],
+        ])
+          for (const path of ['', '/targets'])
+            assert.equal(
+              (
+                await request(
+                  'GET',
+                  `/account-previews/${previewId}${path}`,
+                  undefined,
+                  session,
+                )
+              ).status,
+              status,
+            );
       },
     );
 
