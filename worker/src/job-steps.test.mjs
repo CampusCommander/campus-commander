@@ -53,6 +53,8 @@ import {
   createCsvWriter,
   deviceImportRefusalText,
   jobResultsUpperBound,
+  userAccountFailureText,
+  userAttributeFailureText,
 } from '@campus/application-contracts';
 import {
   JOB_STEP_NAMES,
@@ -10930,6 +10932,79 @@ for (const family of ['account', 'value']) {
     const { lost, silent } = await mergedOf(run);
     assert.deepEqual(lost, round.lost, 'the recorded evidence stays');
     assert.deepEqual(silent, lostAnswer);
+    // Google can hold both changes, so neither user reads that Google refused.
+    const textOf =
+      family === 'account' ? userAccountFailureText : userAttributeFailureText;
+    assert.deepEqual(
+      [lost, silent].map(({ fallback }) => textOf(fallback)),
+      Array(2).fill('The network failed before Google answered.'),
+    );
+  });
+
+  test(`S4-W3 ${family}: a user without an answer reads network-failure, and each other Unknown user keeps its code`, async () => {
+    /** One part failure for each user, and the code that the user keeps. */
+    const parts = {
+      lost: ['transient', 0, 'ECONNRESET', 'network-failure'],
+      missing: ['transient', 0, 'missing-part', 'network-failure'],
+      stopped: ['aborted', 0, null, 'network-failure'],
+      fault: ['transient', 503, 'backendError', 'provider-unavailable'],
+      refused: ['rejected', 409, 'conflict', 'request-failed'],
+      // No token means that no HTTP answer exists either, and the token code names the cause.
+      token: [
+        'auth',
+        0,
+        'delegation-not-authorized',
+        'delegation-not-authorized',
+      ],
+    };
+    const failed = new Map(
+      Object.entries(parts).map(([userId, [kind, status, reason]]) => [
+        userId,
+        // After a repeat, even a refusal proves nothing about the first request.
+        {
+          kind,
+          status,
+          reason,
+          attempts: { quota: 0, transient: 1 },
+          body: null,
+        },
+      ]),
+    );
+    const write = async () => ({ succeeded: new Map(), failed });
+    const read = async () => ({ values: new Map(), missing: [], failed });
+    const run = await startAccountRun(location, {
+      family,
+      action: 'suspend',
+      userIds: Object.keys(parts),
+      directory: {
+        writer: {
+          writeAccounts: write,
+          writeValues: write,
+          accountReads: read,
+          valueReads: read,
+        },
+      },
+    });
+    // The write answer gives the first code, and each read-back gives it again.
+    for (const step of ['updateApiData', 'verifyApiData']) {
+      await run.step(step);
+      const entries = await run.entries(step);
+      assert.deepEqual(
+        Object.fromEntries(
+          Object.entries(entries).map(([userId, entry]) => [
+            userId,
+            [entry.error, entry.fallback, entry.googleStatus],
+          ]),
+        ),
+        Object.fromEntries(
+          Object.entries(parts).map(([userId, [, status, , code]]) => [
+            userId,
+            ['unknown', code, status === 0 ? undefined : status],
+          ]),
+        ),
+        step,
+      );
+    }
   });
 
   test(`S4-W3 ${family}: a journal answer without its round file gives its outcome, and Unknown without a proof`, async () => {

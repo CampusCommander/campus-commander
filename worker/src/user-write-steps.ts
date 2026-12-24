@@ -1156,7 +1156,9 @@ function unknownOf(
  * retry may follow an applied request, and an unreadable or aborted answer proves nothing, so those
  * outcomes stay Unknown for the read-back. A first-attempt refusal is definitive: 404 names a
  * missing user, `quota` names the exhausted budget, and every other status carries its Google
- * reason. A read-back failure always proves nothing (C10).
+ * reason. A read-back failure always proves nothing (C10). An Unknown part with status 0 got no
+ * HTTP answer, so it reads `network-failure` and never a refusal of Google (Users S4-W3). A token
+ * failure has status 0 too, and it keeps its own code.
  */
 function classifyFailure(
   user: UserWriteUser,
@@ -1175,7 +1177,10 @@ function classifyFailure(
     return {
       ordinal: user.ordinal,
       outcome: 'unknown',
-      failure: jobFailure(partFailure(failed)),
+      failure:
+        failed.status === 0 && failed.kind !== 'auth'
+          ? 'network-failure'
+          : jobFailure(partFailure(failed)),
       reason,
       googleStatus: failed.status === 0 ? null : failed.status,
       googleReason: failed.reason,

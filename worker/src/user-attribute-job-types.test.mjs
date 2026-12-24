@@ -1246,7 +1246,7 @@ test('S4-W3: a connection that changes before the read-back leaves a sent user U
   await frameStep(scenario, executionId, 'updateApiData');
   const sent = await frameResultFile(scenario, executionId, 'updateApiData');
   const [{ u1 }, { u2 }] = sent.failure;
-  assert.deepEqual([u1.error, u1.fallback], ['unknown', 'request-failed']);
+  assert.deepEqual([u1.error, u1.fallback], ['unknown', 'network-failure']);
   assert.deepEqual(
     [u2.error, u2.fallback, u2.observed],
     ['unknown', 'invalid-response', { StudentInfo: { Homeroom: 'B11' } }],
@@ -1303,7 +1303,7 @@ test('S4-W3: a connection that changes between two read-back passes keeps what t
   );
   assert.deepEqual(
     [failure[0].u2.error, failure[0].u2.fallback, failure[0].u2.reason],
-    ['unknown', 'request-failed', 'verification-failed'],
+    ['unknown', 'network-failure', 'verification-failed'],
   );
   assert.equal(scenario.reader.calls.length, 1, 'one pass reads');
   assert.equal(scenario.credential.opens.length, 2, 'only the first account');

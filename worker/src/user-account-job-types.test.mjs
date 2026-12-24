@@ -336,7 +336,7 @@ test('a connection that changes before the read-back leaves a sent user Unknown'
     const sent = await run.entries('updateApiData');
     assert.deepEqual(
       [sent.u1.error, sent.u1.fallback, sent.u2.outcome],
-      ['unknown', 'request-failed', 'succeeded'],
+      ['unknown', 'network-failure', 'succeeded'],
     );
     const tokens = directory.tokens();
     run.state.connection = () => otherConnection(outcome);
@@ -351,7 +351,7 @@ test('a connection that changes before the read-back leaves a sent user Unknown'
       successCount: 1,
       failureCount: 1,
     });
-    assert.equal(run.database.execution.failure, 'request-failed');
+    assert.equal(run.database.execution.failure, 'network-failure');
     assert.deepEqual(keysOf(directory.patches()), ['u1', 'u2']);
   }
 });
