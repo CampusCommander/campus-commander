@@ -428,22 +428,25 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
     const start = clock();
     const bodies = [];
     const times = [];
+    const proofs = [];
     let shownAt = null;
     for (let reads = 1; ; reads += 1) {
       const result = await read();
       const elapsed = clock() - start;
+      const proof = shown(result);
       if (isOk(result)) {
         bodies.push(result.body);
         times.push(elapsed);
+        proofs.push(proof);
       }
-      const proof = shown(result);
       if (proof !== null) shownAt = proof ? (shownAt ?? elapsed) : null;
       const heldMs = proof && shownAt !== null ? elapsed - shownAt : null;
       const done = heldMs !== null && heldMs >= holdMs;
       const ended = elapsed >= limitMs + (proof === null ? graceMs : 0);
       if (done || ended) {
         const { httpStatus } = result;
-        return { done, shownAt, heldMs, reads, bodies, times, httpStatus };
+        const good = { bodies, times, proofs };
+        return { done, shownAt, heldMs, reads, ...good, httpStatus };
       }
       await wait(pauseMs(elapsed));
     }

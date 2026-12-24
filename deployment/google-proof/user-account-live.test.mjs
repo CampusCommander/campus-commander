@@ -24,6 +24,7 @@ import {
   assertRestored,
   runAgainstFake,
   runCommand,
+  stoppedRuns,
   target,
   thrownFault,
 } from './user-account-fixture.mjs';
@@ -451,31 +452,7 @@ test('the check sends the unit type and the field mask of the built reader', asy
 });
 
 test('each stop comes before the first write', async (t) => {
-  const failing = (part, status) => ({
-    readFault: (call) => call.path.includes(part) && status,
-  });
-  const refusedClient = async () => {
-    throw new Error('scope-mismatch');
-  };
-  const stopped = () => {
-    const events = new EventEmitter();
-    const signal = stopOnSignals(events);
-    events.emit('SIGTERM');
-    return signal;
-  };
-  for (const [reason, options] of [
-    ...REFUSED_ACCOUNTS.map(([code, account]) => [code, { account }]),
-    ['user-is-delegated-subject', { run: { testUser: SUBJECT } }],
-    ['user-is-delegated-subject', { run: { testUser: SUBJECT.toUpperCase() } }],
-    ['user-not-found', failing('/users/', 404)],
-    ['account-read-failed', failing('/users/', 500)],
-    ['org-units-read-failed', failing('/orgunits', 403)],
-    ['category-exists', { category: true }],
-    ['category-read-failed', failing('/schemas/', 500)],
-    ['unknown-unit-exists', { units: ['/', UNKNOWN_UNIT.toUpperCase()] }],
-    ['client-units-refused', { run: { clientFor: refusedClient } }],
-    ['stop-SIGTERM', { run: { stopSignal: stopped() } }],
-  ]) {
+  for (const [reason, options] of stoppedRuns()) {
     const { evidence, directory, warnings } = await run(t, options);
     assert.equal(evidence.outcome, reason);
     assert.equal(evidence.status, 'stopped', reason);

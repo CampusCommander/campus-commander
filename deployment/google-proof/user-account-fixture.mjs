@@ -5,13 +5,16 @@
  */
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import '../../libs/application-contracts/test-register.mjs';
 
-const { CATEGORY } = await import('./user-account-live.mjs');
+const { CATEGORY, UNKNOWN_UNIT, stopOnSignals } = await import(
+  './user-account-live.mjs'
+);
 
 export const BASE_URL = 'https://directory.fixture.invalid/admin/directory/v1';
 export const TEST_USER = 'sandbox-user@real-tenant.test';
@@ -107,6 +110,8 @@ export function createDirectory(options = {}) {
   const late = [];
   let sleeps = 0;
   let now = 0;
+  let open = 0;
+  let mostOpen = 0;
   let state = {
     user: { ...clone(ACCOUNT), ...options.account },
     category: options.category === true,
@@ -158,16 +163,16 @@ export function createDirectory(options = {}) {
         ? httpError(412, 'conditionNotMet')
         : httpError(404, 'notFound');
     // Google drops the values of a deleted category (check L4).
-    commit({
-      category: present,
-      user: { ...state.user, customSchemas: undefined },
-    });
+    commit(
+      { category: present, user: { ...state.user, customSchemas: undefined } },
+      delay,
+    );
     return present ? { status: 200, data } : { status: 204, data: undefined };
   };
   /** Apply a write whose answer is lost. The check does not see a refusal of it. */
-  const applyUnseen = (call) => {
+  const applyUnseen = (call, delay) => {
     try {
-      apply(call);
+      apply(call, undefined, delay);
     } catch {
       // The refusal changes nothing.
     }
@@ -206,8 +211,11 @@ export function createDirectory(options = {}) {
   };
 
   const request = async (scope, { method, url, data, params = {} }) => {
+    open += 1;
+    mostOpen = Math.max(mostOpen, open);
     // One turn of the event loop, so a signal of the process can arrive in a request.
     await new Promise((resolve) => setImmediate(resolve));
+    open -= 1;
     const path = new URL(url).pathname;
     const call = { scope, method, url, path, data: clone(data), params, now };
     calls.push(call);
@@ -240,13 +248,19 @@ export function createDirectory(options = {}) {
       now += ms;
       sleeps += 1;
       options.onSleep?.(sleeps, now);
-      while (late[0]?.at <= now) applyUnseen(late.shift().call);
+      // A late write lands at its own time, also in the middle of a long wait.
+      while (late[0]?.at <= now) {
+        const { at, call } = late.shift();
+        applyUnseen(call, at - now);
+      }
     },
     /** A write that is still on its way lands after the run. */
     settle: () => {
       while (late.length) applyUnseen(late.shift().call);
     },
     state: () => clone(state),
+    /** The largest count of requests that were open at the same time. */
+    mostOpen: () => mostOpen,
   };
 }
 
@@ -272,20 +286,48 @@ export async function runAgainstFake(t, check, options = {}) {
   const directory = createDirectory(options);
   const dir = await mkdtemp(join(tmpdir(), 'cc-user-account-live-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const output = join(dir, 'evidence.json');
   const warnings = [];
+  const run = connect(directory, {
+    output: join(dir, 'evidence.json'),
+    warn: (line) => warnings.push(line),
+    ...(typeof options.run === 'function'
+      ? options.run(directory)
+      : options.run),
+  });
   const evidence = await check(
     { subject: SUBJECT, serviceAccount: { client_id: CLIENT_ID } },
-    connect(directory, {
-      output,
-      warn: (line) => warnings.push(line),
-      ...options.run,
-    }),
+    run,
   );
-  const written = JSON.parse(await readFile(output, 'utf8'));
+  const written = JSON.parse(await readFile(run.output, 'utf8'));
   directory.settle();
   return { evidence, written, directory, warnings };
 }
+
+/** Each run that stops before the first write, with its reason and its options. */
+export const stoppedRuns = () => {
+  const failing = (part, status) => ({
+    readFault: (call) => call.path.includes(part) && status,
+  });
+  const refusedClient = async () => {
+    throw new Error('scope-mismatch');
+  };
+  const events = new EventEmitter();
+  const stopSignal = stopOnSignals(events);
+  events.emit('SIGTERM');
+  return [
+    ...REFUSED_ACCOUNTS.map(([code, account]) => [code, { account }]),
+    ['user-is-delegated-subject', { run: { testUser: SUBJECT } }],
+    ['user-is-delegated-subject', { run: { testUser: SUBJECT.toUpperCase() } }],
+    ['user-not-found', failing('/users/', 404)],
+    ['account-read-failed', failing('/users/', 500)],
+    ['org-units-read-failed', failing('/orgunits', 403)],
+    ['category-exists', { category: true }],
+    ['category-read-failed', failing('/schemas/', 500)],
+    ['unknown-unit-exists', { units: ['/', UNKNOWN_UNIT.toUpperCase()] }],
+    ['client-units-refused', { run: { clientFor: refusedClient } }],
+    ['stop-SIGTERM', { run: { stopSignal } }],
+  ];
+};
 
 /** The names of the process events that `main` listens to. */
 const STOP_EVENTS = [
