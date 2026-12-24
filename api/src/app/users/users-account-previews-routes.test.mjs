@@ -304,7 +304,11 @@ before(async () => {
   const auth = {
     authorizeCoverage: (session, action, correlation) =>
       authorizeCoverage(
-        { phase: 3, audit: async () => undefined },
+        {
+          phase: 3,
+          audit: async (_event, _correlation, _actor, denied) =>
+            void world.denials.push(denied),
+        },
         session,
         action,
         correlation,
@@ -403,6 +407,7 @@ beforeEach(async () => {
     startFails: false,
     protectionCalls: [],
     statements: [],
+    denials: [],
     logs: [],
   };
 });
@@ -1310,6 +1315,15 @@ test('the job holds each proposed user once, with the path and the name of the c
     world.starts.map((start) => start.jobId),
     [body.jobId],
   );
+});
+
+test('the action list without users:read answers 403, records the denial, and reads nothing', async () => {
+  person('u1');
+  delete world.coverage['users:read'];
+  const response = await fetch(`${origin}/api/users/u1/account-actions`);
+  assert.equal(response.status, 403);
+  assert.deepEqual(world.denials, ['users:read']);
+  assert.deepEqual(world.statements, []);
 });
 
 test('a failed start answers 503, keeps the job, and never abandons it', async () => {
