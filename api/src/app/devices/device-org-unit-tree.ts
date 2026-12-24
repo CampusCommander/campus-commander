@@ -3,6 +3,7 @@ import {
   GOOGLE_CAPABILITIES,
   deviceOrgUnitTreePickerEntrySchema,
   deviceOrgUnitTreeSchema,
+  type AssetAction,
   type DeviceOrgUnitTree,
   type DeviceOrgUnitTreePickerEntry,
   type DeviceOrgUnitTreeState,
@@ -33,13 +34,14 @@ const deniedCodes = ['delegation-not-authorized', 'scope-mismatch'];
  */
 export interface OrgUnitTreePort {
   /**
-   * Resolve the connected customer through cc.device_writer. The function requires
-   * devices:write and raises 42501 for every other caller. Null means no connection.
+   * Resolve the connected customer through the write gate of the picker: cc.device_writer for
+   * devices and cc.user_attribute_writer for users. The gate raises 42501 for a caller without
+   * its write action. Null means no connection.
    */
   connection(
     session: SessionResponse,
   ): Promise<DeviceWriteAccessContext | null>;
-  /** Run the coverage check of DEVICE_UPDATE_ACTIONS for the connected customer. */
+  /** Run the coverage check of the write action for the connected customer. */
   authorize(
     session: SessionResponse,
     customerId: string,
@@ -60,7 +62,7 @@ export interface OrgUnitTreePort {
     customerId: string,
     correlationId: string,
   ): Promise<string | null>;
-  /** Read the read scope and the Device Write scope of the unit paths (S2 design 3.4). */
+  /** Read the read scope and the write scope of the unit paths (S2 design 3.4). */
   scope(
     session: SessionResponse,
     paths: readonly string[],
@@ -81,16 +83,23 @@ export interface OrgUnitTreeScopeConnection {
   ): Promise<{ rows: Record<string, unknown>[] }>;
 }
 
+/** The two actions that the picker tests: one shows a unit, and one makes it selectable. */
+export interface OrgUnitTreeActions {
+  readonly read: AssetAction;
+  readonly write: AssetAction;
+}
+
 /**
  * The read scope filter and the `writable` answer of each cached unit path (S2 design 3.4).
- * Coverage `all` of `devices:read` shows every unit; coverage `scoped` shows only the units in
- * the read scope. A unit is writable for coverage `all` of `devices:write` or for a path in that
+ * Coverage `all` of the read action shows every unit. Coverage `scoped` shows only the units in
+ * the read scope. A unit is writable for coverage `all` of the write action or for a path in that
  * scope. The path compare is exact and uses the clause of `coverageTestClause`.
  */
 export async function readOrgUnitTreeScope(
   connection: OrgUnitTreeScopeConnection,
   session: SessionResponse,
   paths: readonly string[],
+  actions: OrgUnitTreeActions,
 ): Promise<Map<string, OrgUnitTreeVisibility>> {
   const answer = new Map<string, OrgUnitTreeVisibility>();
   for (const path of paths)
@@ -105,13 +114,13 @@ export async function readOrgUnitTreeScope(
   const readable = coverageTestClause(
     { scopeColumn: 'd.org_unit_path' },
     sessionScope,
-    'devices:read',
+    actions.read,
     values,
   );
   const writable = coverageTestClause(
     { scopeColumn: 'd.org_unit_path' },
     sessionScope,
-    'devices:write',
+    actions.write,
     values,
   );
   const rows = (
@@ -221,7 +230,7 @@ export class DeviceOrgUnitTreeRoute {
     session: SessionResponse,
     correlationId: string,
   ): Promise<DeviceOrgUnitTree> {
-    // cc.device_writer names the connected customer and refuses every caller without a write action.
+    // The write gate names the connected customer and refuses every caller without a write action.
     const context = await this.port.connection(session);
     if (!context)
       throw new ConflictException({ reason: 'connection-required' });

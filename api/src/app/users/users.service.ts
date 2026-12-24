@@ -54,6 +54,11 @@ import { CacheService } from '../cache/cache.service';
 import { ConfigurationService } from '../configuration/configuration.service';
 import { DatabaseService } from '../database/database.service';
 import { createJobFileStore, type JobFileStore } from '@campus/job-files';
+import {
+  DeviceOrgUnitTreeRoute,
+  readOrgUnitTreeScope,
+} from '../devices/device-org-unit-tree';
+import { UserAccounts } from './user-account-previews';
 import { UserAttributeCategoriesRoute } from './user-attribute-categories';
 import {
   UserAttributePreviews,
@@ -103,7 +108,7 @@ import { EntityDomainRefresh } from '../entity-kit/entity-domain-refresh';
 import { EntityRefresh } from '../entity-kit/entity-refresh';
 import { JobStart } from '../jobs/job-start';
 import { jobTargetPaths } from '../jobs/job-target-paths';
-import { DirectorySync } from '../jobs/directory-sync';
+import { DirectorySync, readOrgUnitCache } from '../jobs/directory-sync';
 import { OrchestrationService } from '../orchestration/orchestration.service';
 import {
   EntitySelectionRefresh,
@@ -256,6 +261,10 @@ export class UsersService {
     UserDetail
   >;
   readonly domainRefresh: EntityDomainRefresh<UserSyncState>;
+  /** The account actions: the previews, their confirm, and the action list of one user. */
+  readonly accounts: UserAccounts;
+  /** The destination picker of Move to OU. It needs no device permission. */
+  readonly accountOrgUnits: DeviceOrgUnitTreeRoute;
   private held?: EntityHeld;
   private heldStore?: Promise<JobFileStore>;
 
@@ -383,6 +392,36 @@ export class UsersService {
         ),
       confirm: (session, previewId, digest, correlationId) =>
         this.confirmValuePreview(session, previewId, digest, correlationId),
+    });
+    this.accounts = new UserAccounts({
+      auth,
+      database,
+      jobStart,
+      selection: (session, key) => this.parsedSelection(session, key),
+      files: () => this.previewFileStore(),
+    });
+    const orgUnits = new DirectorySync({ database, cache, jobStart });
+    this.accountOrgUnits = new DeviceOrgUnitTreeRoute({
+      connection: (session) => this.accounts.connection(session),
+      authorize: async (session, _customerId, correlationId) => {
+        await auth.authorizeCoverage(session, 'users:write', correlationId);
+      },
+      tree: (customerId) =>
+        readOrgUnitCache({ connection: database.connection }, customerId),
+      refresh: (session, customerId, correlationId, deadlineMilliseconds) =>
+        orgUnits.refresh(
+          session,
+          customerId,
+          correlationId,
+          deadlineMilliseconds,
+        ),
+      startStale: (session, customerId, correlationId) =>
+        orgUnits.startStale(session, customerId, correlationId),
+      scope: (session, paths) =>
+        readOrgUnitTreeScope(database.connection, session, paths, {
+          read: 'users:read',
+          write: 'users:write',
+        }),
     });
   }
 

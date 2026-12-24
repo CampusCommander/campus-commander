@@ -14,6 +14,9 @@ import {
 import type { Response } from 'express';
 import { z } from 'zod';
 import {
+  userAccountPreviewConfirmRequestSchema,
+  userAccountPreviewRequestSchema,
+  userAccountTargetViewSchema,
   userAttributeCategoryPlanConfirmRequestSchema,
   userAttributeCategoryPlanRequestSchema,
   userAttributeDispositionSchema,
@@ -40,6 +43,10 @@ import { UsersService } from './users.service';
 const userIdSchema = z.string().min(1).max(128);
 const planIdSchema = z.uuid().transform((value) => value.toLowerCase());
 const previewIdSchema = z.uuid();
+/** The file store names an account preview by a lower-case UUID of version 4. */
+const accountPreviewIdSchema = z
+  .uuidv4()
+  .transform((value) => value.toLowerCase());
 /** The rows page of B section 10: a disposition filter, a cursor, and 1 to 1,000 rows. */
 const previewTargetsQuerySchema = z.strictObject({
   disposition: userAttributeDispositionSchema.optional(),
@@ -50,6 +57,15 @@ const previewTargetsQuerySchema = z.strictObject({
     .min(1)
     .max(USER_ATTRIBUTE_TARGETS_LIMIT)
     .optional(),
+});
+/** The rows page of an account preview. The cursor is the position of its first row. */
+const accountTargetsQuerySchema = z.strictObject({
+  view: userAccountTargetViewSchema.default('all'),
+  cursor: z
+    .string()
+    .regex(/^\d{1,5}$/)
+    .default('0'),
+  limit: z.coerce.number().int().min(1).max(1000).default(100),
 });
 /** One preview request: a selection key with changes, or an edit list. The keys do not overlap. */
 const previewRequestSchema = z.union([
@@ -387,6 +403,95 @@ export class UsersController {
     );
     if (result.existing) response.status(200);
     return result.receipt;
+  }
+
+  /** Freeze one account action for the selection of one tab or for one user (S4 design section 2). */
+  @Post('account-previews')
+  async createAccountPreview(
+    @Req() request: AuthenticatedRequest,
+    @Body() body: unknown,
+  ) {
+    const input = userAccountPreviewRequestSchema.parse(body);
+    return this.users.accounts.preview(
+      request.session,
+      input,
+      request.correlationId,
+    );
+  }
+
+  /** The counts and the digest of one account preview, to its creator only. */
+  @Get('account-previews/:previewId')
+  async accountPreview(
+    @Req() request: AuthenticatedRequest,
+    @Param('previewId') previewId: string,
+  ) {
+    return this.users.accounts.byId(
+      request.session,
+      accountPreviewIdSchema.parse(previewId),
+      request.correlationId,
+    );
+  }
+
+  /** One page of the frozen rows of an account preview, to its creator only. */
+  @Get('account-previews/:previewId/targets')
+  async accountPreviewTargets(
+    @Req() request: AuthenticatedRequest,
+    @Param('previewId') previewId: string,
+    @Query() query: unknown,
+  ) {
+    const id = accountPreviewIdSchema.parse(previewId);
+    const { view, cursor, limit } = accountTargetsQuerySchema.parse(query);
+    return this.users.accounts.targets(
+      request.session,
+      id,
+      { view, start: Number(cursor), limit },
+      request.correlationId,
+    );
+  }
+
+  /**
+   * Confirm one account preview. A first confirm answers 201 with the `UAC-` receipt, and a
+   * repeated confirm answers the same receipt with 200.
+   */
+  @Post('account-previews/:previewId/confirm')
+  async confirmAccountPreview(
+    @Req() request: AuthenticatedRequest,
+    @Param('previewId') previewId: string,
+    @Body() body: unknown,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    const id = accountPreviewIdSchema.parse(previewId);
+    const input = userAccountPreviewConfirmRequestSchema.parse(body);
+    const result = await this.users.accounts.confirm(
+      request.session,
+      id,
+      input,
+      request.correlationId,
+    );
+    if (result.existing) response.status(200);
+    return result.receipt;
+  }
+
+  /** The destination picker of Move to OU. It needs no device permission. */
+  @Get('account-org-units')
+  async accountOrgUnits(@Req() request: AuthenticatedRequest) {
+    return this.users.accountOrgUnits.read(
+      request.session,
+      request.correlationId,
+    );
+  }
+
+  /** Each account action that the person holds for one user, with its refusal. */
+  @Get(':userId/account-actions')
+  async accountActions(
+    @Req() request: AuthenticatedRequest,
+    @Param('userId') userId: string,
+  ) {
+    return this.users.accounts.actions(
+      request.session,
+      userIdSchema.parse(userId),
+      request.correlationId,
+    );
   }
 
   @Get(':userId')

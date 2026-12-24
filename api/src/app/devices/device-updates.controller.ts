@@ -83,7 +83,10 @@ export class DeviceUpdatesController {
       startStale: (session, customerId, correlationId) =>
         directory.startStale(session, customerId, correlationId),
       scope: (session, paths) =>
-        readOrgUnitTreeScope(database.connection, session, paths),
+        readOrgUnitTreeScope(database.connection, session, paths, {
+          read: 'devices:read',
+          write: 'devices:write',
+        }),
     });
   }
 
