@@ -468,8 +468,8 @@ function cellHoldsText(text: string, field: UserAttributeField): boolean {
     !text
       .split('\n')
       .some((line) => isEditClearToken(line) || isReadOnlyToken(line)) &&
-    // The record measured a line feed in a cell, and no carriage return.
-    !(field.multiValued ? /[\n\r]/ : /\r/).test(text)
+    // The record measured no carriage return. LibreOffice drops a line feed at the end of a cell.
+    !(field.multiValued ? /[\n\r]/ : /\r|\n$/).test(text)
   );
 }
 

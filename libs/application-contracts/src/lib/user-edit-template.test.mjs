@@ -1124,6 +1124,9 @@ const plantedFiles = {
 
 /** The saved user files. Each one has its own test below. */
 const userFiles = [
+  'line-feed-at-end/source.csv',
+  'line-feed-at-end/excel-utf8.csv',
+  'line-feed-at-end/libreoffice.csv',
   'signs-below-header/source.csv',
   'signs-below-header/excel-utf8.csv',
   'signs-below-header/libreoffice.csv',
@@ -1301,6 +1304,27 @@ test('LibreOffice splits a file at a sign in every line, so no header of an expo
   const kept = Array(6).fill(keep);
   for (const name of userFiles.filter((file) => file.startsWith('signs-below')))
     assert.deepEqual(answersOf(name), [kept, kept], name);
+});
+
+test('LibreOffice drops a line feed at the end of a cell, so such a text leaves as read only', () => {
+  const notes = ['Blue\n', 'Blue\n\n', 'sept2\n', 'Blue\nRed', '\nBlue'];
+  const cellsOf = (name) =>
+    savedFile(`line-feed-at-end/${name}.csv`)
+      .slice(1)
+      .map((cells) => userEditUnguardCell(cells[6]));
+  for (const name of ['source', 'excel-utf8'])
+    assert.deepEqual(cellsOf(name), notes, name);
+  assert.deepEqual(cellsOf('libreoffice'), [
+    'Blue',
+    'Blue\n',
+    'sept2',
+    'Blue\nRed',
+    '\nBlue',
+  ]);
+  assert.deepEqual(
+    notes.map((note) => write(text, note)),
+    ['[read only]', '[read only]', '[read only]', 'Blue\nRed', '\nBlue'],
+  );
 });
 
 test('each planted line that named a user in a saved file leaves as read only', () => {
