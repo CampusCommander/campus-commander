@@ -1029,13 +1029,13 @@ export function changedUsers(
 ): readonly string[] {
   const result = answer.rows[0]?.['result'];
   if (result === null || typeof result !== 'object' || Array.isArray(result))
-    throw new Error('The value job cache call answered no result.');
+    throw new Error('The user write cache call answered no result.');
   const { applied, changed } = result as Record<string, unknown>;
   if (Number(applied) !== count)
-    throw new Error('The value job cache call applied another item count.');
+    throw new Error('The user write cache call applied another item count.');
   if (!Array.isArray(changed) || changed.some((id) => typeof id !== 'string'))
     throw new Error(
-      'The value job cache call answered an invalid change list.',
+      'The user write cache call answered an invalid change list.',
     );
   return changed as string[];
 }
