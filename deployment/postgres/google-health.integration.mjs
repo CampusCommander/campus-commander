@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { loadMigrations } from './index.mjs';
 
 export async function qualifyGoogleHealth({
   runtime,
@@ -128,10 +129,33 @@ export async function qualifyGoogleHealth({
     'school-ou-references',
     'user-changes',
     'user-inventory',
+    'user-role-read',
     'user-schema-changes',
     'user-schemas',
+    'user-sign-out',
   ]);
   assert.equal(JSON.stringify(initial).includes('envelope'), false);
+  // Migration 011 replaces the state function, so only the text of migration 010 shows its list.
+  const { sql } = (await loadMigrations()).find(({ id }) =>
+    id.startsWith('010-'),
+  );
+  const first = sql.indexOf('FUNCTION cc.google_health_state()');
+  await migrator.query('BEGIN');
+  try {
+    await migrator.query(
+      `CREATE OR REPLACE ${sql.slice(first, sql.indexOf('\n$$;', first) + 4)}`,
+    );
+    const { rows } = await migrator.query(
+      'SELECT cc.google_health_state() AS result',
+    );
+    assert.deepEqual(
+      rows[0].result.capabilities.map((item) => item.capability),
+      initial.capabilities.map((item) => item.capability),
+      'migrations 010 and 011 list the same capabilities',
+    );
+  } finally {
+    await migrator.query('ROLLBACK');
+  }
   // Only the two connection capabilities inherit the setup observation. An
   // optional scope stays unchecked until its own check creates a row.
   const setupCapabilities = ['customer-identity', 'domain-observations'];
@@ -199,6 +223,8 @@ export async function qualifyGoogleHealth({
     'user-schema-changes',
     'user-schemas',
     'user-changes',
+    'user-sign-out',
+    'user-role-read',
   ];
   const allLease = await claim(all);
   const allHealth = await finish(
@@ -210,7 +236,7 @@ export async function qualifyGoogleHealth({
     })),
     connection.observation,
   );
-  assert.equal(allHealth.capabilities.length, 11);
+  assert.equal(allHealth.capabilities.length, 13);
   assert.ok(
     allHealth.capabilities.every(
       (item) => item.failure === null && item.scopeVerified,
