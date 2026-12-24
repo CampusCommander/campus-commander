@@ -82,7 +82,7 @@ BEGIN
       reason=p_reason,refusal=p_refusal WHERE r.request_id=p_request;
   EXCEPTION WHEN check_violation THEN
     -- The detail of a failed check prints the row, so a wrong argument gets a constant text.
-    RAISE EXCEPTION 'The reset settlement is invalid.' USING ERRCODE='22023';
+    RAISE EXCEPTION 'The reset outcome is invalid.' USING ERRCODE='22023';
   END;
   RETURN jsonb_build_object('outcome',p_outcome,'reason',p_reason,'refusal',p_refusal);
 END;
