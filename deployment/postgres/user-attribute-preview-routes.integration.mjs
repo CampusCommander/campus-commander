@@ -1396,29 +1396,31 @@ export async function qualifyUserAttributePreviewRoutes({
       },
     );
 
-    await checkAccountActions({
-      check,
-      migrator,
-      pool,
-      database,
-      customer,
-      generation,
-      artifactDirectory,
-      createJobFileStore,
-      engine,
-      starts,
-      jobIds,
-      makePrincipal,
-      makeRole,
-      makeCollection,
-      assign,
-      recompute,
-      identityOf,
-      exchange,
-      request,
-      select,
-      storedText,
-    });
+    await withReadyConnection(migrator, () =>
+      checkAccountActions({
+        check,
+        migrator,
+        pool,
+        database,
+        customer,
+        generation,
+        artifactDirectory,
+        createJobFileStore,
+        engine,
+        starts,
+        jobIds,
+        makePrincipal,
+        makeRole,
+        makeCollection,
+        assign,
+        recompute,
+        identityOf,
+        exchange,
+        request,
+        select,
+        storedText,
+      }),
+    );
   } finally {
     await app.close();
     await pool.end();
@@ -1494,6 +1496,44 @@ export async function qualifyUserAttributePreviewRoutes({
 }
 
 /**
+ * Run `work` with an active connection whose credential holds an envelope, and restore both. An
+ * earlier suite can leave neither. No check opens the envelope.
+ */
+async function withReadyConnection(migrator, work) {
+  const { active, credential, envelope } = (
+    await migrator.query(
+      `SELECT c.active,g.id AS credential,g.envelope FROM cc.google_connection c
+        JOIN cc.google_credentials g ON g.id=c.credential_id WHERE c.singleton`,
+    )
+  ).rows[0];
+  const set = async (state, value) => {
+    await migrator.query(
+      'UPDATE cc.google_connection SET active=$1 WHERE singleton',
+      [state],
+    );
+    await migrator.query(
+      'UPDATE cc.google_credentials SET envelope=$2::jsonb WHERE id=$1',
+      [credential, value],
+    );
+  };
+  try {
+    await set(
+      true,
+      envelope ?? {
+        format: 1,
+        keyId: 'fixture-key',
+        iv: '0123456789abcdef',
+        tag: '0123456789abcdefghijkl',
+        ciphertext: 'Zml4dHVyZQ',
+      },
+    );
+    await work();
+  } finally {
+    await set(active, envelope);
+  }
+}
+
+/**
  * Users S4-B4: the account actions through the routes, the SQL functions, and the preview and job
  * files. The chain checks run the job file of a real confirm through the production step frame
  * against a Google double, so no request leaves the process.
@@ -1530,17 +1570,10 @@ async function checkAccountActions({
     ]);
   const admin = async (text, values = []) =>
     (await migrator.query(text, values)).rows;
-  const { credential, envelope, subject } = (
-    await admin(
-      `SELECT g.id AS credential,g.envelope,g.delegated_subject AS subject
-        FROM cc.google_connection c JOIN cc.google_credentials g ON g.id=c.credential_id WHERE c.singleton`,
-    )
-  )[0];
-  const setEnvelope = (value) =>
-    admin('UPDATE cc.google_credentials SET envelope=$2::jsonb WHERE id=$1', [
-      credential,
-      value,
-    ]);
+  const [{ subject }] = await admin(
+    `SELECT g.delegated_subject AS subject FROM cc.google_connection c
+      JOIN cc.google_credentials g ON g.id=c.credential_id WHERE c.singleton`,
+  );
 
   /** Each open action: a user with an effect, a user without one, and the field that Google gets. */
   const open = {
@@ -1793,16 +1826,6 @@ async function checkAccountActions({
   };
 
   try {
-    // An earlier suite can leave the credential without its envelope. No check opens it.
-    if (envelope === null)
-      await setEnvelope({
-        format: 1,
-        keyId: 'fixture-key',
-        iv: '0123456789abcdef',
-        tag: '0123456789abcdefghijkl',
-        ciphertext: 'Zml4dHVyZQ',
-      });
-
     await check(
       'S4B4 leak: a user outside, a removed user, and an unknown ID give one 404 in the preview and in the action list',
       async () => {
@@ -2500,7 +2523,6 @@ async function checkAccountActions({
     );
   } finally {
     await setUsers({});
-    await setEnvelope(envelope);
     // The audit index refuses every delete, so a replica session removes the rows of the chain.
     const { host, port, database: name } = migrator.connectionParameters;
     const superuser = new Client({
