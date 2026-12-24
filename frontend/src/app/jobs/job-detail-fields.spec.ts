@@ -1,11 +1,13 @@
-import type {
-  JobDetail,
-  JobFailedActivityOperation,
-  JobOperation,
-  JobProgress,
+import {
+  jobAccountRowsPageSchema,
+  jobDetailSchema,
+  type JobDetail,
+  type JobFailedActivityOperation,
+  type JobOperation,
+  type JobProgress,
 } from '@campus/application-contracts';
 import { describe, expect, it } from 'vitest';
-import { formatTimestamp } from './job-fields';
+import { ACCOUNT_JOB_ACTIONS, formatTimestamp } from './job-fields';
 import {
   attentionCount,
   beforeText,
@@ -23,6 +25,7 @@ import {
   isCommandJob,
   jobCounters,
   latestActivityLine,
+  openAccountCounters,
   operationChip,
   operationLabel,
   operationNumber,
@@ -36,6 +39,7 @@ import {
   requestedText,
   rowFailureText,
   scopeHeading,
+  withAccountTotals,
 } from './job-detail-fields';
 
 const person = {
@@ -3324,5 +3328,271 @@ describe('singular count nouns', () => {
         hasNext: false,
       }),
     ).toBe('Rows 7–7 matching operation · 12 total');
+  });
+});
+
+/** The six account actions of S4 design section 1. One operation of such a job is one user. */
+describe('account jobs', () => {
+  const at = '2026-10-19T10:36:00.000Z';
+  const time = formatTime(at);
+
+  const accountJob = (overrides: Partial<JobDetail> = {}): JobDetail =>
+    jobDetailSchema.parse(
+      job({
+        displayId: 'UAC-002',
+        action: 'suspend-users',
+        entityType: 'user',
+        scope: { kind: 'devices', deviceCount: 20 },
+        changes: null,
+        previewDisplayId: null,
+        ...overrides,
+      }),
+    );
+
+  /** A finished job with its counts in the progress and in Latest activity. */
+  const settled = (succeeded: number, failed = 0, unknown = 0) => ({
+    progress: progress({
+      total: succeeded + failed + unknown,
+      succeeded,
+      failed,
+      unknown,
+    }),
+    latestActivity: {
+      at,
+      failed: { count: failed, operations: [] },
+      unknown: { count: unknown, operations: [] },
+    },
+  });
+
+  it.each(ACCOUNT_JOB_ACTIONS)(
+    'counts the confirmed changes of %s in Latest activity',
+    (action) => {
+      expect(latestActivityLine(accountJob({ action, ...settled(18) }))).toBe(
+        `${time} · 18 changes confirmed. No operations remain pending.`,
+      );
+      expect(latestActivityLine(accountJob({ action, ...settled(1) }))).toBe(
+        `${time} · 1 change confirmed. No operations remain pending.`,
+      );
+    },
+  );
+
+  it.each(ACCOUNT_JOB_ACTIONS)(
+    'promises no reconcile action for an unknown outcome of %s',
+    (action) => {
+      expect(
+        latestActivityLine(accountJob({ action, ...settled(18, 1, 1) })),
+      ).toBe(
+        `${time} · 1 operation failed. 1 operation has an unknown outcome.`,
+      );
+      expect(
+        latestActivityLine(accountJob({ action, ...settled(18, 0, 2) })),
+      ).toBe(`${time} · 2 operations have an unknown outcome.`);
+    },
+  );
+
+  it('keeps the update and reconciliation texts of a value job', () => {
+    const valueJob = (value: Partial<JobDetail>) =>
+      accountJob({ displayId: 'UAT-003', action: 'set-attributes', ...value });
+    expect(latestActivityLine(valueJob(settled(18)))).toBe(
+      `${time} · 18 updates confirmed. No operations remain pending.`,
+    );
+    expect(latestActivityLine(valueJob(settled(18, 0, 1)))).toBe(
+      `${time} · 1 operation requires reconciliation before any retry.`,
+    );
+  });
+
+  it.each(ACCOUNT_JOB_ACTIONS)(
+    'names no device in the waiting cancel question of %s',
+    (action) => {
+      const waiting = (total: number) =>
+        cancelQuestion(
+          accountJob({
+            action,
+            status: 'queued',
+            startedAt: null,
+            finishedAt: null,
+            canCancel: true,
+            progress: progress({
+              total,
+              succeeded: 0,
+              failed: 0,
+              unknown: 0,
+              pending: total,
+            }),
+          }),
+        );
+      expect(waiting(20)).toEqual({
+        title: 'Cancel pending work on UAC-002?',
+        paragraphs: [
+          'No operation has started. All 20 operations end Cancelled.',
+          'No request reaches Google. No user changes.',
+        ],
+        dismissLabel: 'Keep job waiting',
+        confirmLabel: 'Cancel pending work',
+      });
+      expect(waiting(1).paragraphs).toEqual([
+        'No operation has started. The 1 operation ends Cancelled.',
+        'No request reaches Google. No user changes.',
+      ]);
+    },
+  );
+
+  it.each(ACCOUNT_JOB_ACTIONS)(
+    'counts confirmed changes in the running cancel question of %s',
+    (action) => {
+      const running = (succeeded: number) =>
+        cancelQuestion(
+          accountJob({
+            action,
+            status: 'running',
+            finishedAt: null,
+            canCancel: true,
+            progress: progress({
+              total: 20,
+              succeeded,
+              failed: 0,
+              unknown: 0,
+              pending: 20 - succeeded,
+            }),
+          }),
+        );
+      expect(running(8)).toEqual({
+        title: 'Cancel pending work on UAC-002?',
+        paragraphs: [
+          '12 of 20 operations are pending. Those that have not reached Google end Cancelled and never run.',
+          'Requests already sent to Google finish and keep their results. The 8 confirmed changes stay. Nothing rolls back.',
+        ],
+        dismissLabel: 'Keep job running',
+        confirmLabel: 'Cancel pending work',
+      });
+      expect(running(1).paragraphs[1]).toBe(
+        'Requests already sent to Google finish and keep their results. The 1 confirmed change stays. Nothing rolls back.',
+      );
+    },
+  );
+
+  it.each(ACCOUNT_JOB_ACTIONS)('offers no Reconcile for %s', (action) => {
+    const everything = assetAuth([
+      'jobs:read',
+      'jobs:manage',
+      'users:write',
+      'devices:write',
+      'devices:status',
+      'devices:deprovision',
+    ]);
+    expect(canReconcile(everything, accountJob({ action }))).toBe(false);
+  });
+
+  /** The server totals of 20 users with every settled outcome. */
+  const { totals } = jobAccountRowsPageSchema.parse({
+    rows: [],
+    totals: {
+      all: 20,
+      succeeded: 14,
+      failed: 1,
+      unknown: 1,
+      skipped: 2,
+      cancelled: 2,
+      pending: 0,
+    },
+    nextCursor: null,
+  });
+
+  /** The answer of the same job. Its Failed count holds the Unknown and the Cancelled users. */
+  const mixedJob = (overrides: Partial<JobDetail> = {}) =>
+    accountJob({
+      ...settled(14, 4),
+      progress: progress({
+        total: 20,
+        succeeded: 14,
+        failed: 4,
+        unknown: 0,
+        skipped: 2,
+      }),
+      ...overrides,
+    });
+
+  const counterValues = (counters: ReturnType<typeof jobCounters>) =>
+    Object.fromEntries(counters.map(({ key, value }) => [key, value]));
+
+  it('takes every counter of a mixed job from the row totals', () => {
+    expect(
+      counterValues(jobCounters(withAccountTotals(mixedJob(), totals))),
+    ).toEqual({
+      succeeded: 14,
+      failed: 1,
+      unknown: 1,
+      expired: 0,
+      pending: 0,
+      skipped: 2,
+      cancelled: 2,
+    });
+  });
+
+  it('names one failed and one unknown operation of a mixed job', () => {
+    expect(latestActivityLine(withAccountTotals(mixedJob(), totals))).toBe(
+      `${time} · 1 operation failed. 1 operation has an unknown outcome.`,
+    );
+  });
+
+  it('names the stopped users of a cancelled job from the row totals', () => {
+    const cancelled = mixedJob({ status: 'cancelled' });
+    expect(latestActivityLine(withAccountTotals(cancelled, totals))).toBe(
+      `${time} · Cancellation stopped 2 operations before they reached Google. 1 operation failed. 1 operation has an unknown outcome.`,
+    );
+  });
+
+  it('asks the running cancel question with the row totals', () => {
+    const running = mixedJob({ status: 'running', finishedAt: null });
+    const question = cancelQuestion(
+      withAccountTotals(running, {
+        ...totals,
+        all: 21,
+        succeeded: 9,
+        pending: 6,
+      }),
+    );
+    expect(question.paragraphs[0]).toContain('6 of 21 operations are pending.');
+    expect(question.paragraphs[1]).toContain('The 9 confirmed changes stay.');
+  });
+
+  it('replaces the counts alone and leaves the job answer unchanged', () => {
+    const answer = mixedJob({ progress: progress({ expired: 3 }) });
+    const before = structuredClone(answer);
+    expect(withAccountTotals(answer, totals)).toEqual({
+      ...answer,
+      progress: {
+        total: 20,
+        succeeded: 14,
+        failed: 1,
+        unknown: 1,
+        skipped: 2,
+        expired: 0,
+        cancelled: 2,
+        pending: 0,
+      },
+      latestActivity: {
+        at,
+        failed: { count: 1, operations: [] },
+        unknown: { count: 1, operations: [] },
+      },
+    });
+    expect(answer).toEqual(before);
+  });
+
+  it('holds the three counts that the job answer mixes before the first totals', () => {
+    const counters = openAccountCounters(mixedJob());
+    expect(counterValues(counters)).toEqual({
+      succeeded: 14,
+      failed: null,
+      unknown: null,
+      expired: 0,
+      pending: 0,
+      skipped: 2,
+      cancelled: null,
+    });
+    expect(counters.map(({ label }) => label)).toEqual(
+      jobCounters(mixedJob()).map(({ label }) => label),
+    );
   });
 });

@@ -1,4 +1,6 @@
 import type {
+  JobAccountRow,
+  JobAction,
   JobAttributeRow,
   JobAttributeRowView,
   JobCategoryRow,
@@ -14,22 +16,27 @@ import {
   rangeText,
   typeLabel,
 } from '../users/user-category-messages';
+import { STATUS_LABELS } from '../users/user-fields';
 import {
+  NOT_SENT_NOTE,
   OUTCOME_LABELS,
   outcomeTone,
+  pathParts,
   type OutcomeTone,
 } from './job-detail-fields';
 
 /** The table that a job page shows in place of the device operation table. */
-export type JobResultKind = 'device' | 'category' | 'value';
+export type JobResultKind = 'device' | 'category' | 'value' | 'account';
 
 /**
  * The display ID names the job family before the first read (job-identifiers.ts).
- * A CAT job answers the category table, and a UAT job answers the value table.
+ * A CAT job answers the category table, a UAT job answers the value table, and a UAC job
+ * answers the account table.
  */
 export function jobResultKind(displayId: string): JobResultKind {
   if (displayId.startsWith('CAT-')) return 'category';
   if (displayId.startsWith('UAT-')) return 'value';
+  if (displayId.startsWith('UAC-')) return 'account';
   return 'device';
 }
 
@@ -188,10 +195,69 @@ export function valueResultRow(row: JobAttributeRow): ValueResultRow {
   };
 }
 
-/** The empty line of one value view. */
+/** The two value columns of an account table, or null for an action without a value. */
+export function accountColumns(
+  action: JobAction,
+): { current: string; next: string } | null {
+  switch (action) {
+    case 'suspend-users':
+    case 'reactivate-users':
+      return { current: 'Current status', next: 'New status' };
+    case 'move-users':
+      return {
+        current: 'Current organization unit',
+        next: 'New organization unit',
+      };
+    default:
+      return null;
+  }
+}
+
+/** One rendered row of the account table (S4 state 05). */
+export interface AccountResultRow {
+  /** The stored row, for the user link and the email. */
+  row: JobAccountRow;
+  user: string;
+  /** The parts of each value. A path wraps between its parts. */
+  current: readonly string[];
+  next: readonly string[];
+  label: string;
+  /** The tone of the chip and of the line under it. */
+  tone: OutcomeTone;
+  /** The server text of the outcome, or the note of a user that was never sent. */
+  note: string | null;
+}
+
+/** A status in words, or a path that breaks after each slash. */
+function accountValueParts(value: JobAccountRow['newValue']): string[] {
+  if (value === null) return [];
+  return typeof value === 'boolean'
+    ? [STATUS_LABELS[value ? 'suspended' : 'active']]
+    : pathParts(value);
+}
+
+/** One row of the account result table (S4 state 05). */
+export function accountResultRow(row: JobAccountRow): AccountResultRow {
+  return {
+    row,
+    user: row.userName ?? row.primaryEmail,
+    current: accountValueParts(row.currentValue),
+    next: accountValueParts(row.newValue),
+    label: OUTCOME_LABELS[row.outcome],
+    tone: outcomeTone(row.outcome),
+    note: row.outcome === 'cancelled' ? NOT_SENT_NOTE : row.failureText,
+  };
+}
+
+/** The empty line of one value or account view. */
 export function valueEmptyText(view: JobAttributeRowView): string {
   return view === 'failed' ? NO_FAILED_CHANGES : NO_VALUE_RESULTS;
 }
+
+/** The wait of an account page for its first rows. */
+export const LOADING_RESULTS = 'Loading results…';
+/** The row read of an account page failed, so the page claims no count and no empty view. */
+export const RESULT_ROWS_UNAVAILABLE = 'Result rows are unavailable.';
 
 const count = (value: number) => value.toLocaleString('en-US');
 
@@ -220,7 +286,7 @@ export function categoryRowsFooter(page: ResultPage): string {
   return `${count(start)}–${count(end)} of ${total} ${changeNoun(page.total)}`;
 }
 
-/** The footer of the value table, in the line of UM state 10: "1–10 of 18 changes". */
+/** The footer of the value and account tables, in the line of UM state 10: "1–10 of 18 changes". */
 export function valueRowsFooter(page: ResultPage): string {
   const total = count(page.total);
   if (!page.shown)

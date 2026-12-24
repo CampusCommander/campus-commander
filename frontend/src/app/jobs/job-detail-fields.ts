@@ -2,6 +2,7 @@ import {
   DEPROVISION_REASON_LABELS,
   DEVICE_UPDATE_FIELD_LABELS,
   jobOperationFieldSchema,
+  type JobAccountRowsPage,
   type JobCommandState,
   type JobDetail,
   type JobFailedActivityOperation,
@@ -16,6 +17,7 @@ import type { AuthStore } from '../auth.store';
 import { countLabel } from '../count-label';
 import { statusText } from '../devices/device-fields';
 import {
+  ACCOUNT_JOB_ACTIONS,
   cancelledRefreshAll,
   capitalized,
   entityCountText,
@@ -83,6 +85,9 @@ export function operationChip(operation: JobOperation): {
   };
 }
 
+/** The note of an operation that never left the worker (choice 12). */
+export const NOT_SENT_NOTE = 'Not sent to Google';
+
 /**
  * The notes under an outcome chip (mockup state 09, DEVICE-02).
  * A cancelled operation never left the worker, so it says so (choice 12).
@@ -95,7 +100,7 @@ export function outcomeNotes(
   operation: JobOperation,
   now = new Date(),
 ): readonly string[] {
-  if (operation.outcome === 'cancelled') return ['Not sent to Google'];
+  if (operation.outcome === 'cancelled') return [NOT_SENT_NOTE];
   if (!isCommandOperation(operation)) return [];
   const notes: string[] = [];
   if (
@@ -177,6 +182,43 @@ export function jobCounters(
   ];
 }
 
+/** The server totals of the account rows. They count each outcome of the whole job. */
+export type AccountTotals = JobAccountRowsPage['totals'];
+
+/**
+ * An account job with the counts of its row totals. The job answer counts an Unknown and a
+ * Cancelled user in Failed (S4 design section 10), so its own counts are not the outcomes.
+ */
+export function withAccountTotals(
+  job: JobDetail,
+  totals: AccountTotals,
+): JobDetail {
+  const { all, ...outcomes } = totals;
+  const { failed, unknown } = job.latestActivity;
+  return {
+    ...job,
+    progress: { ...outcomes, total: all, expired: 0 },
+    latestActivity: {
+      ...job.latestActivity,
+      failed: { ...failed, count: totals.failed },
+      unknown: { ...unknown, count: totals.unknown },
+    },
+  };
+}
+
+/**
+ * The counters of an account job without row totals. The three outcomes that the job answer
+ * mixes in Failed show a dash, so no wrong count shows for a moment.
+ */
+export function openAccountCounters(
+  job: Parameters<typeof jobCounters>[0],
+): readonly JobCounter[] {
+  const mixed = ['failed', 'unknown', 'cancelled'];
+  return jobCounters(job).map((counter) =>
+    mixed.includes(counter.key) ? { ...counter, value: null } : counter,
+  );
+}
+
 /** The failed, unknown, and expired operations that the attention filter reads. */
 export function attentionCount(job: JobDetail): number {
   return job.progress.failed + job.progress.unknown + job.progress.expired;
@@ -252,6 +294,11 @@ export function isCommandJob(job: Pick<JobDetail, 'action'>): boolean {
     job.action === 'wipe-user-data' ||
     job.action === 'powerwash-devices'
   );
+}
+
+/** An account job of S4 design section 1. One operation changes one user. */
+export function isAccountJob(job: Pick<JobDetail, 'action'>): boolean {
+  return ACCOUNT_JOB_ACTIONS.includes(job.action);
 }
 
 /** A before value. A command reads "—", as in Figma 99:73. */
@@ -355,11 +402,11 @@ export function operationNumber(operationId: string): string | null {
 /**
  * Reconcile of an update operation needs `covered` for `jobs:read` or `jobs:manage`, and coverage
  * of `devices:write`. Reconcile of a status operation needs coverage of `devices:status`. A
- * Deprovision operation needs coverage of `devices:deprovision`. A value row offers none, because
- * `Jobs.reconcile` refuses every value job with 404. A command row offers none, because the
- * operations grid excludes it (record default 4, D13). An import job holds both row types, so the
- * action follows the row: a status row needs the action of the row and a field row needs
- * devices:write (IMP-2 addendum section 9). The server applies this rule in
+ * Deprovision operation needs coverage of `devices:deprovision`. A value row and an account row
+ * offer none, because `Jobs.reconcile` refuses every such job with 404. A command row offers none,
+ * because the operations grid excludes it (record default 4, D13). An import job holds both row
+ * types, so the action follows the row: a status row needs the action of the row and a field row
+ * needs devices:write (IMP-2 addendum section 9). The server applies this rule in
  * `requireReconcileActions` (`api/src/app/devices/device-updates-actions.ts`).
  */
 export function canReconcile(
@@ -369,8 +416,9 @@ export function canReconcile(
 ): boolean {
   if (auth.metadata()?.phase !== 3) return false;
   if (isCommandJob(job)) return false;
-  // A value job has no item read, so Jobs.reconcile refuses it with 404.
+  // A value job and an account job have no item read, so Jobs.reconcile refuses both with 404.
   if (
+    isAccountJob(job) ||
     job.action === 'set-attributes' ||
     job.action === 'create-category' ||
     job.action === 'edit-category' ||
@@ -520,8 +568,9 @@ function confirmedNoun(job: JobDetail): { one: string; many: string } {
     job.action === 'powerwash-devices'
   )
     return { one: 'command', many: 'commands' };
-  // An import job counts changes: a field change and a status change are one each.
-  if (job.action === 'apply-device-import')
+  // An import job counts changes: a field change and a status change are one each. An account
+  // job counts one change for each user.
+  if (job.action === 'apply-device-import' || isAccountJob(job))
     return { one: 'change', many: 'changes' };
   return { one: 'update', many: 'updates' };
 }
@@ -624,9 +673,11 @@ export function cancelQuestion(job: JobDetail): CancelQuestion {
         total === 1
           ? `No operation has started. The ${countText(total)} operation ends Cancelled.`
           : `No operation has started. All ${countText(total)} operations end Cancelled.`,
-        `No request reaches Google. The ${countText(devices)} ${
-          devices === 1 ? 'device keeps its' : 'devices keep their'
-        } current status.`,
+        isAccountJob(job)
+          ? 'No request reaches Google. No user changes.'
+          : `No request reaches Google. The ${countText(devices)} ${
+              devices === 1 ? 'device keeps its' : 'devices keep their'
+            } current status.`,
       ],
       dismissLabel: 'Keep job waiting',
       confirmLabel,
@@ -855,6 +906,15 @@ export function reconciliationSentence(
   return `${operation.serialNumber || operation.deviceId} requires reconciliation before any retry.`;
 }
 
+/** The unknown count of Latest activity. An account job has no reconcile action to name. */
+function unknownCountSentence(job: JobDetail): string {
+  const { count } = job.latestActivity.unknown;
+  const operations = countLabel(count, 'operation', 'operations');
+  return isAccountJob(job)
+    ? `${operations} ${count === 1 ? 'has' : 'have'} an unknown outcome.`
+    : `${operations} ${count === 1 ? 'requires' : 'require'} reconciliation before any retry.`;
+}
+
 /** The newest sample time of a sample line. */
 function sampleTime(
   failed: readonly JobFailedActivityOperation[],
@@ -890,7 +950,7 @@ function sampleDevices<T extends { deviceId: string; operationId: string }>(
 
 /** The noun of the confirmed operations in a write job (G12 A, string 11). */
 function writeSubject(job: JobDetail): { one: string; many: string } {
-  if (job.action === 'apply-device-import')
+  if (job.action === 'apply-device-import' || isAccountJob(job))
     return { one: 'change', many: 'changes' };
   return job.action === 'disable-devices' ||
     job.action === 'reenable-devices' ||
@@ -1108,13 +1168,7 @@ export function latestActivityLine(job: JobDetail): string {
             }`,
           ]
         : []),
-      ...(unknown.count
-        ? [
-            `${unknown.count.toLocaleString('en-US')} ${
-              unknown.count === 1 ? 'operation requires' : 'operations require'
-            } reconciliation before any retry.`,
-          ]
-        : []),
+      ...(unknown.count ? [unknownCountSentence(job)] : []),
     ];
     if (cancelled) sentences.unshift(cancelActivitySentence(job));
     return `${formatTime(job.latestActivity.at)} · ${sentences.join(' ')}`;

@@ -141,7 +141,7 @@
               }
             </ol>
           </section>
-          }
+          } @if (profile.schedule) {
           <app-when-to-run
             class="when-block"
             [choice]="when()"
@@ -152,7 +152,7 @@
           />
           @if (when() === 'schedule') {
           <p class="run-note">{{ scheduleRunNote() }}</p>
-          }
+          } }
         </div>
         } @case ('schedule') {
         <div class="step">
@@ -275,6 +275,7 @@
             </mat-radio-group>
           </section>
 
+          @if (profile.drive) {
           <section class="group" aria-labelledby="source-label">
             <p id="source-label" class="list-label">{{ SOURCE_LABEL }}</p>
             <mat-radio-group
@@ -298,6 +299,7 @@
               </mat-radio-button>
             </mat-radio-group>
           </section>
+          }
 
           <div class="file-block">
             @if (importSource() === 'drive') {
@@ -655,13 +657,17 @@
                     @switch (view()) { @case ('warnings') {
                     <tr>
                       <th scope="col" class="col-row">Row</th>
-                      <th scope="col" class="col-device">Device</th>
+                      <th scope="col" class="col-device">
+                        {{ profile.identity.column }}
+                      </th>
                       <th scope="col" class="col-reason">Warning</th>
                     </tr>
                     } @case ('rejected') {
                     <tr>
                       <th scope="col" class="col-row">Row</th>
-                      <th scope="col" class="col-device">Device</th>
+                      <th scope="col" class="col-device">
+                        {{ profile.identity.column }}
+                      </th>
                       <th scope="col" class="col-change">Cell</th>
                       <th scope="col" class="col-value">Submitted value</th>
                       <th scope="col" class="col-reason">Reason</th>
@@ -669,7 +675,9 @@
                     } @default {
                     <tr>
                       <th scope="col" class="col-row">Row</th>
-                      <th scope="col" class="col-device">Device</th>
+                      <th scope="col" class="col-device">
+                        {{ profile.identity.column }}
+                      </th>
                       <th scope="col" class="col-change">Change</th>
                       <th scope="col" class="col-value">Current value</th>
                       <th scope="col" class="col-value">New value</th>
@@ -690,13 +698,16 @@
                       <td class="col-row" data-label="Row">
                         {{ line.row ?? '' }}
                       </td>
-                      <td class="col-device" data-label="Device">
-                        @if (line.deviceId) {
+                      <td
+                        class="col-device"
+                        [attr.data-label]="profile.identity.column"
+                      >
+                        @if (profile.identity.id(line); as id) {
                         <span class="device-cell">
                           <a
                             class="device-link"
-                            [routerLink]="['/devices', line.deviceId]"
-                            [attr.aria-label]="'Open device ' + line.deviceId"
+                            [routerLink]="[profile.identity.route, id]"
+                            [attr.aria-label]="profile.identity.linkLabel(line)"
                           >
                             <span
                               class="material-symbols-outlined"
@@ -705,13 +716,15 @@
                             >
                           </a>
                           <span class="nw"
-                            >{{ line.serialNumber ?? line.deviceId }}</span
+                            >{{ profile.identity.name(line) }}</span
                           >
                         </span>
                         } @else if (view() === 'warnings') {
                         <span class="muted">Header row</span>
                         } @else {
-                        <span class="muted">{{ NOT_IN_INVENTORY_LABEL }}</span>
+                        <span class="muted"
+                          >{{ profile.identity.missing(line) }}</span
+                        >
                         }
                       </td>
                       @switch (view()) { @case ('warnings') {
@@ -866,12 +879,13 @@
               <span class="material-symbols-outlined" aria-hidden="true"
                 >warning</span
               >
-              <span>Deprovision</span>
+              <span>{{ one.action }}</span>
               <span class="item nw">{{ one.scope }}</span>
               <span class="nw">{{ one.reason }}</span>
             </div>
-            <p>{{ DEPROVISION_MANAGEMENT }}</p>
-            <p>{{ DEPROVISION_LOCAL_DATA }}</p>
+            @for (paragraph of one.paragraphs; track paragraph) {
+            <p>{{ paragraph }}</p>
+            }
           </section>
           } @if (needsPhrase()) {
           <mat-form-field
@@ -1028,7 +1042,9 @@
                   <thead>
                     <tr>
                       <th scope="col" class="col-row">Row</th>
-                      <th scope="col" class="col-device">Device</th>
+                      <th scope="col" class="col-device">
+                        {{ profile.identity.column }}
+                      </th>
                       <th scope="col" class="col-change">Change</th>
                       <th scope="col" class="col-value">Current value</th>
                       <th scope="col" class="col-value">New value</th>
@@ -1049,13 +1065,16 @@
                       <td class="col-row" data-label="Row">
                         {{ line.row ?? '' }}
                       </td>
-                      <td class="col-device" data-label="Device">
-                        @if (line.deviceId) {
+                      <td
+                        class="col-device"
+                        [attr.data-label]="profile.identity.column"
+                      >
+                        @if (profile.identity.id(line); as id) {
                         <span class="device-cell">
                           <a
                             class="device-link"
-                            [routerLink]="['/devices', line.deviceId]"
-                            [attr.aria-label]="'Open device ' + line.deviceId"
+                            [routerLink]="[profile.identity.route, id]"
+                            [attr.aria-label]="profile.identity.linkLabel(line)"
                           >
                             <span
                               class="material-symbols-outlined"
@@ -1064,11 +1083,13 @@
                             >
                           </a>
                           <span class="nw"
-                            >{{ line.serialNumber ?? line.deviceId }}</span
+                            >{{ profile.identity.name(line) }}</span
                           >
                         </span>
                         } @else {
-                        <span class="muted">{{ NOT_IN_INVENTORY_LABEL }}</span>
+                        <span class="muted"
+                          >{{ profile.identity.missing(line) }}</span
+                        >
                         }
                       </td>
                       @if (line.change; as change) { @let cells =
@@ -1181,6 +1202,7 @@
       @if (helpOpen() && wide()) {
       <app-device-export-help
         id="export-help"
+        [topics]="helpTopics"
         [topic]="helpTopic()"
         (topicChange)="store.setHelpTopic($event)"
       ></app-device-export-help>
@@ -1190,6 +1212,7 @@
     @if (helpOpen() && !wide()) {
     <app-device-export-help
       id="export-help"
+      [topics]="helpTopics"
       [topic]="helpTopic()"
       (topicChange)="store.setHelpTopic($event)"
     ></app-device-export-help>

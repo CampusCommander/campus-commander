@@ -9,11 +9,6 @@ import {
 } from '@angular/core';
 import {
   createCsvReader,
-  deviceExportReceiptSchema,
-  deviceImportExecuteAnswerSchema,
-  deviceImportPlanCancelAnswerSchema,
-  deviceImportReceiptSchema,
-  deviceImportReportSchema,
   googleDriveAccessSchema,
   googleDriveCauseSchema,
   googleDriveImportReceiptSchema,
@@ -22,19 +17,11 @@ import {
   jobDetailSchema,
   jobEventSchema,
   jobOperationsPageSchema,
-  matchDeviceEditHeaders,
   DEVICE_IMPORT_MODE_DEFAULT,
   type DeviceExportFormat,
-  type DeviceExportRequest,
-  type DeviceImportChangeSummary,
   type DeviceImportCounts,
   type DeviceImportMode,
-  type DeviceImportReceipt,
-  type DeviceImportRefresh,
-  type DeviceImportReport,
-  type DeviceImportReportLine,
   type DeviceImportReportView,
-  type DeviceReportFieldId,
   type GoogleDriveAccess,
   type GoogleDriveCause,
   type GoogleDriveImportAccess,
@@ -54,6 +41,10 @@ import { LiveFeeds, type LiveFeedSubscription } from '../jobs/live-feeds';
 import type { JobEventSource } from '../jobs/job-stream';
 import { operationNumber } from '../jobs/job-detail-fields';
 import {
+  DEVICE_EXPORT_IMPORT_PROFILE,
+  type DeviceExportImportTypes,
+} from './device-export-import-profile';
+import {
   EXPORT_ROW_LIMIT,
   SHEET_ACCOUNT_ALERT,
   SHEET_UNREACHABLE_ALERT,
@@ -71,12 +62,18 @@ import {
   IMPORT_NOT_UTF8_REFUSAL,
   IMPORT_PICKER_FAILED_ALERT,
   IMPORT_READ_FAILURE,
-  executeFailureText,
-  importDriveFailureText,
+  importDriveFailureTextFor,
+  importReportPath,
   importSizeRefusal,
-  importUploadFailureText,
-  importUploadPath,
+  importUploadPathFor,
 } from './device-import-messages';
+import type {
+  ExportImportProfile,
+  ExportImportTypes,
+  ImportReceipt,
+  ImportReport,
+  ImportResults,
+} from './export-import-profile';
 import {
   GoogleDrivePicker,
   type GooglePickerDocument,
@@ -137,13 +134,13 @@ export interface ActiveExportJob {
   purpose: JobExportPurpose;
   /** The format of the job, so its phase list names the right last phase (states 02 and 03). */
   format: DeviceExportFormat;
-  /** The selected devices that the export scope left out, from the receipt (S1-B8, E12). */
+  /** The selected records that the export scope left out, from the receipt (S1-B8, E12). */
   omittedCount: number;
 }
 
 /** One read of the report: the answer, or the sentence that replaced it (R4). */
-interface ReportRead {
-  readonly report: DeviceImportReport | null;
+interface ReportRead<T extends ExportImportTypes> {
+  readonly report: ImportResults<T> | null;
   readonly error: string;
 }
 
@@ -152,13 +149,24 @@ const PLAN_STAYS_OPEN_TEXT =
   'Cannot reach Campus Commander. The plan stays open.';
 
 /**
- * The state of the Export, Reports, and Import dialog of the Devices page (design section 9).
+ * The state of the Export, Reports, and Import dialog of one grid (design section 9).
  *
  * The store lives for the browser tab, so the Bulk Actions entry returns to the person's running
  * or finished export after the dialog closes. Done releases that job.
+ *
+ * Each grid has one subclass, and each subclass is one instance with its own state. The subclass
+ * names its profile and nothing else. The wrapper of the grid provides the subclass under this
+ * class, so the shared dialog reads the store of its own grid.
  */
-@Injectable({ providedIn: 'root' })
-export class DeviceExportImportStore {
+export abstract class ExportImportStore<
+  T extends ExportImportTypes = ExportImportTypes,
+> {
+  /**
+   * The values of the grid. An accessor answers at every time. A field of the subclass would not
+   * exist yet while the field initializers of this class run (ES2022).
+   */
+  abstract get profile(): ExportImportProfile<T>;
+
   private readonly auth = inject(AuthStore);
   /** The root injector's lifetime: its destroy clears the monitor wait, reader, and feed. */
   private readonly destroyRef = inject(DestroyRef);
@@ -172,10 +180,10 @@ export class DeviceExportImportStore {
   readonly purpose = signal<JobExportPurpose>('edit');
   readonly step = signal<DeviceExportDialogStep>('configure');
   readonly scheduleReceipt = signal<JobSchedule | null>(null);
-  /** The selected device count of the configure step (states 02 and 07). */
+  /** The selected count of the configure step (states 02 and 07). */
   readonly count = signal(0);
   /** The displayed grid columns of a report, in grid order (state 07). */
-  readonly columns = signal<readonly DeviceReportFieldId[]>([]);
+  readonly columns = signal<readonly T['column'][]>([]);
   /** The help pane's topic, or null while the pane is closed (state 06). */
   readonly helpTopic = signal<ExportHelpTopic | null>(null);
   readonly displayId = signal<string | null>(null);
@@ -256,12 +264,12 @@ export class DeviceExportImportStore {
 
   /** The report step of states 13 to 15 and 18 to 22. */
   readonly reportCounts = signal<DeviceImportCounts | null>(null);
-  readonly reportRefresh = signal<DeviceImportRefresh | null>(null);
-  readonly reportChanges = signal<DeviceImportChangeSummary | null>(null);
+  readonly reportRefresh = signal<T['refresh'] | null>(null);
+  readonly reportChanges = signal<T['changes'] | null>(null);
   readonly plan = signal<JobImportPlan | null>(null);
   readonly reportView = signal<DeviceImportReportView>('proposed');
   readonly reportPage = signal(0);
-  readonly reportLines = signal<readonly DeviceImportReportLine[]>([]);
+  readonly reportLines = signal<readonly T['line'][]>([]);
   readonly reportTotals = signal<
     Readonly<Record<DeviceImportReportView, number | null>>
   >({ proposed: null, rejected: null, warnings: null, failed: null });
@@ -291,42 +299,20 @@ export class DeviceExportImportStore {
   readonly resultsLoading = signal(false);
   readonly resultsError = signal('');
 
-  /** The plan holds a Deprovision, so Execute needs the typed phrase (section 7, step 2). */
-  readonly planHasDeprovision = computed(
-    () => (this.reportChanges()?.deprovision.length ?? 0) > 0,
-  );
-  /**
-   * The complete change total of the plan: one line for each field change and each status
-   * change (state 16 and the All changes pill of section 8). A status action counts its
-   * changes, never the devices of an overlapping field change (R2).
-   */
+  /** The plan holds a one-way change, so Execute needs the typed word (section 7, step 2). */
+  readonly needsTypedWord = computed(() => {
+    const changes = this.reportChanges();
+    return changes !== null && this.profile.typedWord.needed(changes);
+  });
+  /** The complete change total of the plan (state 16 and the All changes pill of section 8). */
   readonly planChanges = computed(() => {
     const changes = this.reportChanges();
-    if (!changes) return 0;
-    return (
-      changes.fieldChanges +
-      changes.disable +
-      changes.reenable +
-      changes.deprovision.reduce((sum, entry) => sum + entry.devices, 0)
-    );
+    return changes === null ? 0 : this.profile.plan.changes(changes);
   });
-  /**
-   * The devices that the plan changes: the proposed source rows of the report, one row per
-   * device (state 16). A field change and a status change of the same device count once (R2).
-   */
-  readonly planDevices = computed(() => this.reportCounts()?.proposed ?? 0);
-  /**
-   * Whether the plan holds a status change: a Disable, a Re-enable, or any Deprovision reason
-   * group (G3 A). Execute creates one job, so this flag names a kind, not a count.
-   */
-  readonly hasStatusChanges = computed(() => {
-    const changes = this.reportChanges();
-    if (!changes) return false;
-    return (
-      changes.disable > 0 ||
-      changes.reenable > 0 ||
-      changes.deprovision.length > 0
-    );
+  /** The records that the plan changes. A record with two changes counts once (R2). */
+  readonly planRecords = computed(() => {
+    const counts = this.reportCounts();
+    return counts === null ? 0 : this.profile.plan.records(counts);
   });
   /** The views of the results table: All changes and Failed (design section 8, ruling 4). */
   readonly resultsView = computed<ResultsView>(() =>
@@ -365,6 +351,10 @@ export class DeviceExportImportStore {
   });
   /** The changes of the current report page (states 13 to 15). */
   readonly reportShown = computed(() => this.reportLines().length);
+  /** The job on screen holds a page of its shown view. A reset clears each total (R4). */
+  private readonly pageShown = computed(
+    () => this.reportTotals()[this.reportView()] !== null,
+  );
   /**
    * The current accepted plan of this tab's import (design section 9, behavior 7). Once the
    * report holds facts for this import, its plan owns the note, so a cancelled plan or an
@@ -417,7 +407,7 @@ export class DeviceExportImportStore {
    */
   private readonly cache = new Map<
     string,
-    Map<DeviceImportReportView, Map<number, DeviceImportReport>>
+    Map<DeviceImportReportView, Map<number, ImportResults<T>>>
   >();
   /** Increments on another person. A late answer is dropped. */
   private epoch = 0;
@@ -477,16 +467,13 @@ export class DeviceExportImportStore {
   }
 
   /** Export opens the configure step, or the tab's own job while it exists (behavior 6). */
-  openExport(
-    count: number,
-    columns: readonly DeviceReportFieldId[] = [],
-  ): void {
+  openExport(count: number, columns: readonly T['column'][] = []): void {
     this.purpose.set('edit');
     this.openFor('edit', count, columns);
   }
 
   /** Reports opens the configure step with the displayed grid columns (state 07). */
-  openReport(count: number, columns: readonly DeviceReportFieldId[]): void {
+  openReport(count: number, columns: readonly T['column'][]): void {
     this.purpose.set('report');
     this.openFor('report', count, columns);
   }
@@ -916,7 +903,7 @@ export class DeviceExportImportStore {
             columns: 0,
           }
         : (() => {
-            const match = matchDeviceEditHeaders(header, this.mode());
+            const match = this.profile.matchHeaders(header, this.mode());
             return match.ok
               ? { ...file, check: 'passed' as const, columns: header.length }
               : {
@@ -1081,7 +1068,7 @@ export class DeviceExportImportStore {
     this.resetImport();
     this.step.set('import');
     this.resetDriveAccess();
-    void this.readDriveAccess();
+    if (this.profile.drive) void this.readDriveAccess();
   }
 
   /** The Activity row of an export or an import opens the dialog at the job's step (behavior 5). */
@@ -1168,10 +1155,10 @@ export class DeviceExportImportStore {
   }
 
   /**
-   * Submit `POST /api/devices/exports` (design sections 1 and 5). The dialog follows the job
-   * by its display ID as soon as the receipt arrives.
+   * Submit the export route (design sections 1 and 5). The dialog follows the job by its
+   * display ID as soon as the receipt arrives.
    */
-  async submit(request: DeviceExportRequest): Promise<boolean> {
+  async submit(request: T['request']): Promise<boolean> {
     if (this.submitting()) return false;
     const requestId = ++this.nextRequest;
     this.activeRequest = requestId;
@@ -1189,7 +1176,10 @@ export class DeviceExportImportStore {
       this.step() === 'configure' &&
       this.purpose() === request.purpose;
     try {
-      const response = await this.auth.request('/api/devices/exports', request);
+      const response = await this.auth.request(
+        this.profile.routes.exports,
+        request,
+      );
       if (!owned()) return false;
       if (!response.ok) {
         const body: unknown = await response.json().catch(() => null);
@@ -1219,12 +1209,15 @@ export class DeviceExportImportStore {
           }
           return false;
         }
-        const message = submitFailureText(response.status, body);
+        const message = this.profile.texts.exportRefusal(
+          response.status,
+          reasonOf(body),
+        );
         if (!owned()) return false;
         if (sameEntry()) this.submitError.set(message);
         return false;
       }
-      const receipt = deviceExportReceiptSchema.safeParse(
+      const receipt = this.profile.answers.exportReceipt.safeParse(
         await response.json().catch(() => null),
       );
       if (!owned()) return false;
@@ -1247,7 +1240,8 @@ export class DeviceExportImportStore {
       this.retain({
         displayId: receipt.data.displayId,
         purpose: request.purpose,
-        format: request.format,
+        // A grid without Google Sheets sends no format, and its file is a CSV file.
+        format: request.format ?? 'csv',
         // Only the receipt holds the count (S1-B8, choice 26).
         omittedCount: receipt.data.omittedCount,
       });
@@ -1339,7 +1333,7 @@ export class DeviceExportImportStore {
         });
         return;
       }
-      const match = matchDeviceEditHeaders(header, this.mode());
+      const match = this.profile.matchHeaders(header, this.mode());
       this.importFile.set(
         match.ok
           ? { ...base, columns: header.length }
@@ -1401,7 +1395,11 @@ export class DeviceExportImportStore {
     this.resetReportFacts();
     try {
       const response = await this.auth.request(
-        importUploadPath(this.mode(), chosen.name),
+        importUploadPathFor(
+          this.profile.routes.imports,
+          this.mode(),
+          chosen.name,
+        ),
         undefined,
         {
           raw: chosen.file,
@@ -1416,11 +1414,13 @@ export class DeviceExportImportStore {
         this.uploadPending = false;
         // The owning upload always releases its busy state, even when another entry shows (R3).
         this.uploading.set(false);
-        this.uploadError.set(importUploadFailureText(response.status, reason));
+        this.uploadError.set(
+          this.profile.texts.uploadRefusal(response.status, reason),
+        );
         if (showing()) this.step.set('import');
         return false;
       }
-      const receipt = deviceImportReceiptSchema.safeParse(
+      const receipt = this.profile.answers.importReceipt.safeParse(
         await response.json().catch(() => null),
       );
       if (!sameUpload()) return false;
@@ -1498,11 +1498,14 @@ export class DeviceExportImportStore {
         if (showing()) this.step.set('import');
         return false;
       }
-      const response = await this.auth.request('/api/devices/imports/drive', {
-        mode: this.mode(),
-        fileId: file.fileId,
-        tabId: file.kind === 'sheet' ? file.tabId : null,
-      });
+      const response = await this.auth.request(
+        `${this.profile.routes.imports}/drive`,
+        {
+          mode: this.mode(),
+          fileId: file.fileId,
+          tabId: file.kind === 'sheet' ? file.tabId : null,
+        },
+      );
       if (!sameSubmit()) return false;
       if (!response.ok) {
         const reason = await refusalReason(response);
@@ -1510,7 +1513,12 @@ export class DeviceExportImportStore {
         this.uploadPending = false;
         this.uploading.set(false);
         this.uploadError.set(
-          importDriveFailureText(response.status, reason, file.name),
+          importDriveFailureTextFor(
+            this.profile.texts.noun,
+            response.status,
+            reason,
+            file.name,
+          ),
         );
         if (showing()) this.step.set('import');
         return false;
@@ -1660,7 +1668,7 @@ export class DeviceExportImportStore {
     this.actionError.set('');
     try {
       const response = await this.auth.request(
-        `${importBase(displayId)}/cancel`,
+        `${this.importPath(displayId)}/cancel`,
         { planId: plan.planId, planRevision: plan.revision },
       );
       if (!owned()) return false;
@@ -1669,7 +1677,7 @@ export class DeviceExportImportStore {
         if (owned()) this.actionError.set(message);
         return false;
       }
-      const answer = deviceImportPlanCancelAnswerSchema.safeParse(
+      const answer = this.profile.answers.cancel.safeParse(
         await response.json().catch(() => null),
       );
       if (!owned()) return false;
@@ -1719,7 +1727,7 @@ export class DeviceExportImportStore {
     this.actionError.set('');
     try {
       const response = await this.auth.request(
-        `${importBase(displayId)}/revalidate`,
+        `${this.importPath(displayId)}/revalidate`,
         {},
       );
       if (!owned()) return false;
@@ -1728,7 +1736,7 @@ export class DeviceExportImportStore {
         if (owned()) this.actionError.set(message);
         return false;
       }
-      const receipt = deviceImportReceiptSchema.safeParse(
+      const receipt = this.profile.answers.importReceipt.safeParse(
         await response.json().catch(() => null),
       );
       if (!owned()) return false;
@@ -1757,8 +1765,13 @@ export class DeviceExportImportStore {
   /** The rejected rows download (design section 1). */
   readonly rejectedHref = computed(() => {
     const displayId = this.displayId();
-    return displayId ? `${importBase(displayId)}/rejected` : '';
+    return displayId ? `${this.importPath(displayId)}/rejected` : '';
   });
+
+  /** The routes of one import (design section 1). */
+  private importPath(displayId: string): string {
+    return `${this.profile.routes.imports}/${encodeURIComponent(displayId)}`;
+  }
 
   /* ---------- State 16: the Execute confirmation (design section 7) ---------- */
 
@@ -1805,13 +1818,11 @@ export class DeviceExportImportStore {
     this.executeError.set('');
     try {
       const response = await this.auth.request(
-        `${importBase(displayId)}/execute`,
+        `${this.importPath(displayId)}/execute`,
         {
           planId: plan.planId,
           planRevision: plan.revision,
-          typedPhrase: this.planHasDeprovision()
-            ? this.typedPhrase().trim()
-            : null,
+          typedPhrase: this.needsTypedWord() ? this.typedPhrase().trim() : null,
         },
       );
       if (!owned()) return false;
@@ -1826,16 +1837,20 @@ export class DeviceExportImportStore {
           if (this.step() === 'results') return false;
           this.executeError.set('');
           this.executeScopeChanged.set(true);
-          this.actionError.set(executeFailureText(response.status, reason));
+          this.actionError.set(
+            this.profile.texts.executeRefusal(response.status, reason),
+          );
           this.step.set('report');
           this.helpTopic.set(null);
           return false;
         }
         if (owned())
-          this.executeError.set(executeFailureText(response.status, reason));
+          this.executeError.set(
+            this.profile.texts.executeRefusal(response.status, reason),
+          );
         return false;
       }
-      const answer = deviceImportExecuteAnswerSchema.safeParse(
+      const answer = this.profile.answers.execute.safeParse(
         await response.json().catch(() => null),
       );
       if (!owned()) return false;
@@ -2026,9 +2041,9 @@ export class DeviceExportImportStore {
     if (!displayId || displayId !== this.displayId()) return;
     const token = ++this.resultsRequest;
     this.resultsError.set('');
-    await this.showReportPage(view, page);
+    await this.showReportPage(view, page, true);
     if (token !== this.resultsRequest) return;
-    await this.readTabTotals(displayId, ['failed']);
+    await this.readTabTotals(displayId, true);
     if (token !== this.resultsRequest) return;
     await this.readPageOperations(displayId, token);
   }
@@ -2061,8 +2076,8 @@ export class DeviceExportImportStore {
 
   /**
    * The operations of the changes on one page: one call per plan job of the page (design
-   * section 8). An executed plan holds one import job, so a page needs one call. A late
-   * answer of an earlier page is dropped.
+   * section 8). An executed plan holds one import job, so a page needs one call. A grid whose
+   * lines name no operation sends none. A late answer of an earlier page is dropped.
    */
   private async readPageOperations(
     displayId: string,
@@ -2070,10 +2085,11 @@ export class DeviceExportImportStore {
   ): Promise<void> {
     const groups = new Map<string, Set<number>>();
     for (const line of this.reportLines()) {
-      if (!line.jobDisplayId || line.operationNumber === null) continue;
-      const numbers = groups.get(line.jobDisplayId) ?? new Set<number>();
-      numbers.add(line.operationNumber);
-      groups.set(line.jobDisplayId, numbers);
+      const operation = this.profile.results.operation(line);
+      if (operation === null) continue;
+      const numbers = groups.get(operation.job) ?? new Set<number>();
+      numbers.add(operation.number);
+      groups.set(operation.job, numbers);
     }
     if (groups.size === 0) {
       this.resultOps.set(new Map());
@@ -2130,10 +2146,7 @@ export class DeviceExportImportStore {
    * A receipt accepted the upload. The job belongs to the tab's Import entry even when the dialog
    * moved to another entry, but only its own entry changes step (R3).
    */
-  private accepted(
-    receipt: Pick<DeviceImportReceipt, 'displayId' | 'mode' | 'name'>,
-    apply: boolean,
-  ): void {
+  private accepted(receipt: ImportReceipt, apply: boolean): void {
     this.uploadPending = false;
     // The owning upload ends here, whether or not the dialog still shows its entry (R3).
     this.uploading.set(false);
@@ -2197,9 +2210,11 @@ export class DeviceExportImportStore {
     }
   }
 
+  /** Shows one page of the report, or one page of the results of an executed plan. */
   private async showReportPage(
     view: DeviceImportReportView,
     page: number,
+    results = false,
   ): Promise<void> {
     const displayId = this.reportJob;
     if (!displayId || displayId !== this.displayId()) return;
@@ -2223,7 +2238,7 @@ export class DeviceExportImportStore {
         this.applyReport(cached, true);
         return;
       }
-      const outcome = await this.fetchReport(displayId, view, page);
+      const outcome = await this.fetchReport(displayId, view, page, results);
       if (!current()) return;
       if (outcome.error !== '') {
         this.reportError.set(outcome.error);
@@ -2237,7 +2252,7 @@ export class DeviceExportImportStore {
       // keeps its own answer instead, so a stale pager never reads a different page.
       const last = outcome.report.pageCount - 1;
       if (this.step() === 'results' && page > last) {
-        await this.showReportPage(view, last);
+        await this.showReportPage(view, last, results);
         return;
       }
       this.reportError.set('');
@@ -2256,18 +2271,21 @@ export class DeviceExportImportStore {
    */
   private async readTabTotals(
     displayId: string,
-    views: readonly DeviceImportReportView[] = ['rejected', 'warnings'],
+    results = false,
   ): Promise<void> {
     const requestId = ++this.reportTotalsRequest;
+    const views: readonly DeviceImportReportView[] = results
+      ? ['failed']
+      : ['rejected', 'warnings'];
     for (const view of views) {
-      const outcome = await this.fetchReport(displayId, view, 0);
+      const outcome = await this.fetchReport(displayId, view, 0, results);
       if (requestId !== this.reportTotalsRequest) return;
       if (displayId !== this.reportJob || displayId !== this.displayId())
         return;
       if (outcome.error !== '') {
         // A tab total never replaces the shown page's error, and its success never clears
         // one (R4). A missing report never reads as a successful result.
-        if (this.reportCounts() === null && this.reportError() === '')
+        if (!this.pageShown() && this.reportError() === '')
           this.reportError.set(outcome.error);
         continue;
       }
@@ -2292,7 +2310,9 @@ export class DeviceExportImportStore {
     displayId: string,
     view: DeviceImportReportView,
     page: number,
-  ): Promise<ReportRead> {
+    results: boolean,
+  ): Promise<ReportRead<T>> {
+    const profile = this.profile;
     const epoch = this.epoch;
     const entry = this.importEntry;
     /** A late page of another job, entry, or principal is dropped. */
@@ -2301,19 +2321,25 @@ export class DeviceExportImportStore {
       entry === this.importEntry &&
       displayId === this.reportJob &&
       displayId === this.displayId();
-    const empty: ReportRead = { report: null, error: '' };
+    const empty: ReportRead<T> = { report: null, error: '' };
     try {
       const response = await this.auth.request(
-        `${importBase(displayId)}/report?view=${view}&page=${page}`,
+        results
+          ? profile.results.path({
+              displayId,
+              jobs: this.planJobs(),
+              view,
+              page,
+            })
+          : importReportPath(profile.routes.imports, displayId, view, page),
       );
       if (!current()) return empty;
       if (response.status === 404)
         return { report: null, error: 'This import no longer exists.' };
       if (!response.ok)
         return { report: null, error: 'The report is unavailable. Try again.' };
-      const answer = deviceImportReportSchema.safeParse(
-        await response.json().catch(() => null),
-      );
+      const reader = results ? profile.results.answer : profile.answers.report;
+      const answer = reader.safeParse(await response.json().catch(() => null));
       if (!current()) return empty;
       if (!answer.success)
         return {
@@ -2332,14 +2358,13 @@ export class DeviceExportImportStore {
     }
   }
 
-  private applyReport(answer: DeviceImportReport, show: boolean): void {
+  private applyReport(answer: ImportResults<T>, show: boolean): void {
     const displayId = this.reportJob;
     if (!displayId || displayId !== this.displayId()) return;
     const pages =
       this.cache.get(displayId) ??
-      new Map<DeviceImportReportView, Map<number, DeviceImportReport>>();
-    const views =
-      pages.get(answer.view) ?? new Map<number, DeviceImportReport>();
+      new Map<DeviceImportReportView, Map<number, ImportResults<T>>>();
+    const views = pages.get(answer.view) ?? new Map<number, ImportResults<T>>();
     views.set(answer.page, answer);
     pages.set(answer.view, views);
     this.cache.set(displayId, pages);
@@ -2353,6 +2378,22 @@ export class DeviceExportImportStore {
     }));
     if (!show) return;
     // Only the shown page names the report facts, so a tab total read never replaces them.
+    // A results page of a route apart from the report names none. Its plan is that of the job.
+    if ('counts' in answer) this.applyFacts(answer);
+    else this.plan.set(this.job()?.plan ?? this.plan());
+    this.reportView.set(answer.view);
+    this.reportPage.set(answer.page);
+    this.reportLines.set(answer.lines);
+    // The shown answer becomes the desired page, unless a newer choice is already queued (R4).
+    if (this.step() === 'results' && !this.resultsQueued) {
+      this.resultsDesired = {
+        page: answer.page,
+        view: answer.view === 'failed' ? 'failed' : 'proposed',
+      };
+    }
+  }
+
+  private applyFacts(answer: ImportReport<T>): void {
     // An answer that predates the accepted plan keeps that plan (R4).
     const incoming = answer.plan;
     const accepted = this.acceptedPlan;
@@ -2369,16 +2410,6 @@ export class DeviceExportImportStore {
       this.acceptedPlan = incoming
         ? { planId: incoming.planId, revision: incoming.revision }
         : null;
-    }
-    this.reportView.set(answer.view);
-    this.reportPage.set(answer.page);
-    this.reportLines.set(answer.lines);
-    // The shown answer becomes the desired page, unless a newer choice is already queued (R4).
-    if (this.step() === 'results' && !this.resultsQueued) {
-      this.resultsDesired = {
-        page: answer.page,
-        view: answer.view === 'failed' ? 'failed' : 'proposed',
-      };
     }
   }
 
@@ -2464,7 +2495,7 @@ export class DeviceExportImportStore {
   private openFor(
     purpose: JobExportPurpose,
     count: number,
-    columns: readonly DeviceReportFieldId[],
+    columns: readonly T['column'][],
   ): void {
     this.count.set(count);
     this.columns.set(columns);
@@ -2488,7 +2519,7 @@ export class DeviceExportImportStore {
     // A fresh configure step starts on CSV. An export reads the Sheet access (state 01); Reports
     // offers no Sheet at all (ruling 1).
     this.resetDriveAccess();
-    if (purpose === 'edit') void this.readDriveAccess();
+    if (purpose === 'edit' && this.profile.sheet) void this.readDriveAccess();
   }
 
   /** A job remains the entry's own until Done releases it (behavior 6). */
@@ -2650,7 +2681,7 @@ export class DeviceExportImportStore {
       if (detail.data.exportSummary) {
         this.purpose.set(detail.data.exportSummary.purpose);
         // An export opened from Activity stays the entry's own until Done releases it.
-        if (detail.data.action === 'export-devices') {
+        if (detail.data.action === this.profile.actions.export) {
           const purpose = detail.data.exportSummary.purpose;
           const known = this.activeJobs()[purpose];
           this.retain({
@@ -2673,7 +2704,7 @@ export class DeviceExportImportStore {
       // The job names its own step: a published file opens the file card (behavior 5). An
       // import row opens the validation or the report of that job (behavior 5).
       if (this.open()) {
-        if (detail.data.action === 'validate-device-import') {
+        if (detail.data.action === this.profile.actions.validate) {
           this.activeImport.set(detail.data.displayId);
           this.importName.set(
             detail.data.importSource?.name ?? this.importName(),
@@ -2720,7 +2751,7 @@ export class DeviceExportImportStore {
               this.reportRevision = detail.data.revision;
               this.planEventPending = false;
               this.resultsReconcile = false;
-              if (changed || this.reportCounts() === null) {
+              if (changed || !this.pageShown()) {
                 // A newer revision may change a line, so the shown page reads again (section 8).
                 // The read advances into the cycle that it owns, so it never waits on it (R4).
                 if (owned !== null) await this.runOwnedResults(owned);
@@ -2766,7 +2797,7 @@ export class DeviceExportImportStore {
               this.resetReportFacts();
             this.step.set('validation');
           }
-        } else if (detail.data.action === 'export-devices') {
+        } else if (detail.data.action === this.profile.actions.export) {
           this.step.set(detail.data.exportFile ? 'file' : 'monitor');
           // The monitor reads the job again, so a lost message cannot hold a snapshot.
           this.armMonitorRead();
@@ -2827,6 +2858,14 @@ export class DeviceExportImportStore {
   }
 }
 
+/** The Export, Reports, and Import state of the Devices grid. */
+@Injectable({ providedIn: 'root' })
+export class DeviceExportImportStore extends ExportImportStore<DeviceExportImportTypes> {
+  override get profile() {
+    return DEVICE_EXPORT_IMPORT_PROFILE;
+  }
+}
+
 function finished(job: JobDetail): boolean {
   return (
     job.status === 'completed' ||
@@ -2872,11 +2911,6 @@ const UPLOAD_TIMEOUT_MS = 30 * 60 * 1000;
  * and the 5 s that the publish relay holds a status change (finding 7).
  */
 const MONITOR_READ_MS = 5000;
-
-/** The routes of one import (design section 1). */
-function importBase(displayId: string): string {
-  return `/api/devices/imports/${encodeURIComponent(displayId)}`;
-}
 
 /**
  * The header row of the first 64 KiB of a file (design section 9, states 09 and 10). The sample
@@ -2935,27 +2969,6 @@ async function importActionFailureText(response: Response): Promise<string> {
       if (response.status === 410) return 'The plan expired. Validate again.';
       if (response.status === 409) return 'The plan changed. Reload the page.';
       return 'Campus Commander could not change this import. Try again.';
-  }
-}
-
-/** The refusal of the export route (design sections 1 and 5). */
-function submitFailureText(status: number, body: unknown): string {
-  const reason = (body as { reason?: unknown } | null)?.reason;
-  switch (status) {
-    case 409:
-      return 'The selection expired. Select the devices again, then export.';
-    case 413:
-      return 'The selection holds too many devices for one export.';
-    case 422:
-      return `An edit export holds at most ${EXPORT_ROW_LIMIT.toLocaleString('en-US')} devices. Filter the grid to fewer devices, then select them again.`;
-    case 403:
-      return 'You do not have permission to export these devices.';
-    case 401:
-      return 'Your session ended. Sign in again, then export.';
-    default:
-      return reason === 'nothing-selected'
-        ? 'The selection holds no devices. Select the devices again.'
-        : 'Campus Commander could not start the export. Try again.';
   }
 }
 
