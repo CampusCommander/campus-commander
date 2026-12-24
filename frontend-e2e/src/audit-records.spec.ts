@@ -1,5 +1,10 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
+import {
+  auditRecordPageSchema,
+  jobAccountRowsPageSchema,
+  jobDetailSchema,
+} from '@campus/application-contracts';
 import { installLiveStreams } from './live-streams';
 
 test.use({ timezoneId: 'America/New_York' });
@@ -899,6 +904,92 @@ test('G2: an audit:read holder opens a job from the list link', async ({
   await link.click();
   await expect(page).toHaveURL(/\/jobs\/UPD-001$/);
   await expect(page.getByText('UPD-001').first()).toBeVisible();
+});
+
+test('an audit:read holder opens an account job from its row', async ({
+  page,
+}) => {
+  const row = {
+    ...job('UAC-004', 'move-users', {
+      at: '2026-12-19T15:42:00.000Z',
+      scope: { kind: 'devices', deviceCount: 1 },
+      succeeded: 1,
+      failed: 0,
+      owner: lee,
+      status: 'completed',
+    }),
+    entityType: 'user',
+  };
+  const answers = {
+    '/api/audit/records': auditRecordPageSchema.parse({
+      rows: [row],
+      matching: 1,
+      nextCursor: null,
+      observedAt,
+    }),
+    '/api/jobs/UAC-004': jobDetailSchema.parse({
+      ...upd001Detail,
+      jobId: row.jobId,
+      displayId: row.displayId,
+      action: row.action,
+      status: row.status,
+      entityType: row.entityType,
+      scope: row.scope,
+      progress: { ...upd001Detail.progress, total: 1, succeeded: 1, failed: 0 },
+      latestActivity: {
+        ...upd001Detail.latestActivity,
+        failed: { count: 0, operations: [] },
+      },
+    }),
+    '/api/jobs/UAC-004/account-rows': jobAccountRowsPageSchema.parse({
+      rows: [
+        {
+          operation: 1,
+          userId: 'synthetic-user-1',
+          userName: 'Avery Chen',
+          primaryEmail: 'avery.chen@example.org',
+          currentValue: '/Students',
+          newValue: '/Former students',
+          outcome: 'succeeded',
+          failureText: null,
+        },
+      ],
+      totals: {
+        all: 1,
+        succeeded: 1,
+        failed: 0,
+        unknown: 0,
+        skipped: 0,
+        cancelled: 0,
+        pending: 0,
+      },
+      nextCursor: null,
+    }),
+  };
+  await signIn(page);
+  await page.route('**/api/**', (route) => {
+    const json = Object.entries(answers).find(
+      ([path]) => path === new URL(route.request().url()).pathname,
+    )?.[1];
+    return json ? route.fulfill({ json }) : route.fallback();
+  });
+  await page.goto('/audit-records');
+  await expect(page.getByRole('row', { name: /UAC-004/ })).toContainText(
+    'Move users',
+  );
+  await page
+    .getByRole('link', { name: 'Open details for job UAC-004' })
+    .press('Enter');
+  await expect(page).toHaveURL(/\/jobs\/UAC-004$/);
+  await expect(
+    page.getByRole('heading', { name: 'UAC-004 · 1 user', exact: true }),
+  ).toBeVisible();
+  const table = page.getByRole('region', { name: 'Account results table' });
+  await expect(table.locator('tbody tr')).toContainText([
+    'avery.chen@example.org',
+  ]);
+  // An audit:read holder without users:read sees the name and no link to the user.
+  await expect(table.getByRole('link')).toHaveCount(0);
 });
 
 test('G6: clears the previous person rows after another person signs in', async ({
