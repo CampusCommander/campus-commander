@@ -321,10 +321,11 @@ export async function qualifyUserPasswordReset({
   const guarded = (refusal) => lost('account-protected', refusal);
   const begin = async (actor, user, options = {}, session = migrator) => {
     const { request = randomUUID(), version = 1, choice = true } = options;
+    const { correlation = randomUUID() } = options;
     const answer = await call(
       session,
       'begin_user_password_reset',
-      ...[actor.id, version, request, user, choice, randomUUID()],
+      ...[actor.id, version, request, user, choice, correlation],
     );
     if (answer.outcome !== 'started')
       assert.ok(!JSON.stringify(answer).includes(envelope.ciphertext));
@@ -770,10 +771,10 @@ export async function qualifyUserPasswordReset({
     await checkTrial(
       'UR begin: a started reset writes one job, one execution, and the recorded values',
       async () => {
-        const request = randomUUID();
+        const [request, correlation] = [randomUUID(), randomUUID()];
         const credentials = { credentialId: credential, envelope };
         await gives(
-          begin(resetter, user, { request, choice: false }),
+          begin(resetter, user, { request, correlation, choice: false }),
           says('started', { customerId: customer, generation, ...credentials }),
         );
         await setUser(user, "full_name='Later',primary_email='l@example.org'");
@@ -782,7 +783,8 @@ export async function qualifyUserPasswordReset({
              'type',jsonb_build_array(j.type,j.kind,j.entity_type),
              'action',jsonb_build_array(j.action,split_part(j.display_id,'-',1)),
              'targets',jsonb_build_array(j.target_count,j.target_org_unit_paths),
-             'person',jsonb_build_array(j.requested_by,e.run_subject),'generation',j.generation,
+             'person',jsonb_build_array(j.requested_by,e.run_subject),
+             'request',jsonb_build_array(j.generation,j.correlation_id),
              'runner',jsonb_build_array(j.workflow,e.kestra_execution_id=('api:'||j.job_id),e.trigger),
              'batches',(SELECT count(*) FROM cc.job_execution_batches b WHERE b.execution_id=e.execution_id)) AS row
            FROM cc.user_password_resets r JOIN cc.jobs j USING(job_id) JOIN cc.job_executions e USING(job_id)
@@ -795,7 +797,7 @@ export async function qualifyUserPasswordReset({
           action: ['reset-password', 'UAC'],
           targets: [1, [inside]],
           person: [resetter.id, resetter.id],
-          generation,
+          request: [generation, correlation],
           runner: ['api_request', true, 'start'],
           batches: 0,
         });
@@ -808,6 +810,8 @@ export async function qualifyUserPasswordReset({
       'UR begin: a used request ID answers its reset to the same request alone',
       async () => {
         const request = await start(resetter, user);
+        // The other person has a reset too, so the person of this one job decides.
+        await start(other, await addUser());
         const again = (label, expected, actor, target, choice = true) => {
           const work = () => begin(actor, target, { request, choice });
           return only(work, expected, label);
@@ -856,18 +860,21 @@ export async function qualifyUserPasswordReset({
         const running = await addUser(away);
         await start(everywhere, running);
         const removed = await addUser({ removed_at: new Date() });
-        const below = await addUser({ org_unit_path: `${inside}/Below` });
-        for (const [label, target, actor = resetter] of [
+        // This person reads every user, so only the scope rows of the permission refuse.
+        const reader = await person(['users:read'], { [inside]: [RIGHT] });
+        for (const [label, target] of [
           ['outside', await addUser(away)],
-          ['below', below],
+          ['below', await addUser({ org_unit_path: `${inside}/Below` })],
           ['outside, admin', await addUser({ ...away, is_admin: true })],
           ['outside, with an open reset', running],
           ['removed', removed],
-          ['removed, for a person over every OU', removed, everywhere],
-          ['unknown', `ur-${randomUUID()}`],
+          ['unknown', 'x'.repeat(128)],
         ])
-          await only(() => begin(actor, target), says('not-found'), label);
-        await start(resetter, user);
+          for (const actor of [resetter, reader])
+            await only(() => begin(actor, target), says('not-found'), label);
+        const everyOu = () => begin(everywhere, removed);
+        await only(everyOu, says('not-found'), 'removed, over every OU');
+        await start(reader, user);
       },
     );
 
@@ -1053,6 +1060,12 @@ export async function qualifyUserPasswordReset({
           [everywhere.id, RIGHT],
         );
       await refuses('a platform grant', lostRight, drop, {}, everywhere);
+      // Every other user right over every OU does not replace the permission.
+      const replace = async () => {
+        await drop();
+        for (const action of writes) await grant(everywhere.id, action);
+      };
+      await refuses('User Write instead', lostRight, replace, {}, everywhere);
     });
 
     await checkTrial('UR admit: a changed connection refuses', async () => {
@@ -1071,6 +1084,9 @@ export async function qualifyUserPasswordReset({
           [credential],
         );
       await refuses('a new generation', lostConnection, replace);
+      const request = await start(resetter, user);
+      await restore(true);
+      await gives(admit(resetter, request), says('admitted'));
     });
 
     await checkTrial(
@@ -1197,7 +1213,8 @@ export async function qualifyUserPasswordReset({
           const record = ended(resetter, target, sent, outcome, reason);
           await gives(state(request), record);
           const { ordered } = await adminRow(
-            `SELECT created_at<=COALESCE(send_started_at,created_at) AND
+            `SELECT transaction_timestamp()<created_at AND
+               created_at<=COALESCE(send_started_at,created_at) AND
                COALESCE(send_started_at,created_at)<=settled_at AS ordered
               FROM cc.user_password_resets WHERE request_id=$1`,
             [request],
@@ -1255,7 +1272,7 @@ export async function qualifyUserPasswordReset({
       async () => {
         const targets = [];
         const requests = [];
-        for (let index = 0; index < 4; index += 1) {
+        for (let index = 0; index < 5; index += 1) {
           targets.push(await addUser());
           requests.push(await start(resetter, targets[index]));
         }
@@ -1268,8 +1285,8 @@ export async function qualifyUserPasswordReset({
         await gives(settleLost(), 0, 'at 39 seconds');
         await gives(state(young), open(false));
         await gives(state(youngSent), open(true));
-        for (const request of [young, youngSent]) await age(request, 10);
         for (const request of [unsent, sent]) await age(request, 40.2);
+        for (const request of [young, youngSent]) await age(request, 39);
         await gives(settleLost(), 2);
         const interrupted = (index, isSent, outcome) =>
           ended(resetter, targets[index], isSent, outcome, 'interrupted');
@@ -1289,19 +1306,24 @@ export async function qualifyUserPasswordReset({
         }
         await only(() => settleLost(), 0, 'a second round');
         // The oldest lost reset ends first, and the request ID orders one time.
-        const pair = [young, youngSent].sort();
-        await admin(
-          `UPDATE cc.user_password_resets SET send_started_at=NULL,created_at=transaction_timestamp()-interval '1 day'
-            WHERE request_id=ANY($1::uuid[])`,
-          [pair],
-        );
-        await gives(settleLost(), 2);
+        const [first, second, oldest] = requests.slice(2).sort();
+        for (const [request, days] of [
+          [second, 1],
+          [first, 1],
+          [oldest, 2],
+        ])
+          await admin(
+            `UPDATE cc.user_password_resets SET send_started_at=NULL,
+               created_at=transaction_timestamp()-make_interval(days=>$2) WHERE request_id=$1`,
+            [request, days],
+          );
+        await gives(settleLost(), 3);
         const { order } = await adminRow(
           `SELECT array_agg(request_id::text ORDER BY settled_at) AS order FROM cc.user_password_resets
             WHERE request_id=ANY($1::uuid[])`,
-          [pair],
+          [requests.slice(2)],
         );
-        assert.deepEqual(order, pair);
+        assert.deepEqual(order, [oldest, first, second]);
       },
     );
 
@@ -1545,6 +1567,8 @@ export async function qualifyUserPasswordReset({
         const request = await commit(resetter, user);
         const settling = (session) =>
           settle(request, 'failed', 'quota', session);
+        // The time of the send decides here, because the begin is an hour older.
+        await admit(resetter, request, {}, 1, runtime);
         const roles = ['cc-migrator', 'cc-app', 'cc-app'];
         await sessions(roles, async (holder, timer, sender) => {
           await lockAccess(holder);
