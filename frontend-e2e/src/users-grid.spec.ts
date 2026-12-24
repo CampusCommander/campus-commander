@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { userPageSchema } from '@campus/application-contracts';
 import { installLiveStreams, liveStreams } from './live-streams';
+import { settleMenu } from './menu-settling';
 import { effectiveOpacity, menuTextContrast } from './ui-contrast';
 
 const customerId = 'C0123456';
@@ -2431,11 +2432,7 @@ for (const theme of ['light', 'dark'] as const) {
     await refresh.click();
     const menu = page.getByRole('menu');
     await expect(menu).toBeVisible();
-    await menu.evaluate((element) =>
-      Promise.all(
-        element.getAnimations().map((animation) => animation.finished),
-      ),
-    );
+    await settleMenu(menu);
     await expect(menu).toHaveCSS('opacity', '1');
     const trigger = measured(await refresh.boundingBox());
     const panel = measured(await menu.boundingBox());
