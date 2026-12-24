@@ -5,11 +5,11 @@
  * the count equation, and the report table. Every value is a token of `theme/tokens.css`.
  */
 .tone-info {
-  color: var(--cc-accent);
+  color: var(--tx1);
 }
 
 .tone-info .dot {
-  background: var(--cc-accent);
+  background: var(--cc-status-info);
 }
 
 /* The stopping phase of a stopped validation reads with the stop glyph (state 24). */
@@ -304,6 +304,10 @@
 
 .report-tabs .download-rejected {
   margin-inline-start: auto;
+}
+
+.download-rejected .material-symbols-outlined {
+  margin-inline-end: var(--sp-x);
 }
 
 /* The tabs sit at the start of the row, next to each other, each as wide as its label. The

@@ -261,6 +261,10 @@
   color: var(--cc-text-link);
 }
 
+.add-row .material-symbols-outlined {
+  margin-inline-end: var(--cc-space-xs);
+}
+
 /* A disabled Add attribute keeps the secondary color of a permission note. */
 .add-row .mat-mdc-button.mat-mdc-button-disabled {
   color: var(--cc-text-disabled);
