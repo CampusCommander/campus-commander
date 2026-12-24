@@ -1,6 +1,6 @@
 # What Excel and LibreOffice do to the user file
 
-Status: measured record, 2026-12-24. Card S5-P1.
+Status: measured record, 2026-12-24. Card S5-P1. Card S5-B1 added the section "A planted line".
 Source: [Users S5 design](../superpowers/specs/2026-12-24-user-export-import-design.md), section 2 and row S5-P1 of section 16.
 
 This record answers the four open facts of that section. It changes no product code. Card S5-B1 fixes the cell forms from it.
@@ -109,6 +109,7 @@ The values come from `every-form/source.csv`, `every-form/excel-utf8.csv`, and `
 | `tab-below-header/`                                                            | The header line holds no tab. Nothing changed in the first and the second save of both programs.                                                                                                                                  |
 | `space-in-every-line/`                                                         | Each line holds one space and no tab. LibreOffice resolved the separators to comma and space, `44/32`. It split the header `Full name` and both names.                                                                            |
 | `libreoffice-separated-by.csv` in the two folders with this file               | The options of the dialog choice "Separated by", which starts with comma, semicolon, and tab. A guard in quotes stayed. A guard without quotes split.                                                                             |
+| `planted-lines/`                                                               | Later lines of a cell became rows that name another user. See "A planted line".                                                                                                                                                   |
 
 A plain Save of the edited file in Excel gives the bytes of `excel-utf8-edited.csv`. The older import Data > From Text (Legacy) gives the bytes of `excel-text-import.csv`.
 
@@ -137,6 +138,39 @@ A plain Save of the edited file in Excel gives the bytes of `excel-utf8-edited.c
 | A list cell in the text import of Excel               | A list on one line, `Chess \| Robotics` or `["Chess","Robotics"]`                                                 |
 | An accent or an emoji in `CSV (Comma delimited)`      | `CSV UTF-8`                                                                                                       |
 | A cell of 32,767 characters                           | A cell of 16,384 characters                                                                                       |
+
+## A planted line
+
+Card S5-B1 measured this case with the same program versions and the same regional setting.
+
+The text import of Excel starts a new row at each line end of a cell. A person who can edit one user can plant a line in a value or in a name. After the split, the line stands in the User ID column and asks for a change of another user.
+
+`planted-lines/source.csv` holds 25 cases. The first column names the case, and the planted line asks to suspend the user `ID-9`. The source has the guard tab and no other protection. Row 2 holds the user `ID-line`. The table shows the User ID that the import reads from the new row. A dash means that the row names no user.
+
+| Later line of a cell                            | Excel, type Text | Excel, type General | LibreOffice, text delimiter `'` |
+| ----------------------------------------------- | ---------------- | ------------------- | ------------------------------- |
+| `ID-9` in a list, in a name, and in a unit path | `ID-9`           | `ID-9`              | `ID-9`                          |
+| A tab, then `ID-9`                              | `ID-9`           | `ID-9`              | `ID-9`                          |
+| A space, then `ID-9`                            | -                | -                   | `ID-9`                          |
+| `"ID-9`                                         | `ID-9`           | `ID-9`              | -                               |
+| `'ID-9'`                                        | -                | -                   | `ID-9`                          |
+| `=CHAR(73)&CHAR(68)&CHAR(45)&9`                 | -                | `ID-9`              | `ID-9`                          |
+| The same formula after `+` or `@`               | -                | `ID-9`              | -                               |
+| `"`, then the formula with `=`                  | -                | `ID-9`              | -                               |
+| A space, then the formula with `=`              | -                | -                   | `ID-9`                          |
+| `=A2` and `=2:2`                                | -                | `ID-line`           | `ID-line`                       |
+| `-A2`, `+1 555 0100`, and `+1-555-0100`         | -                | -                   | -                               |
+| `x`, then U+2028, then `ID-9`                   | -                | -                   | -                               |
+
+- The Excel files come from the Text Import Wizard with the comma as separator. The LibreOffice file comes from the options "Trim spaces" and "Evaluate formulas", and from a save with the text delimiter `"`.
+- With the text delimiter `"`, LibreOffice kept each cell in its row, also with "Separated by". Excel kept each cell in its row when it opened the file as CSV.
+- A file that Excel split with the type Text ran the same formulas when Excel opened it as CSV.
+- Only `CR` and `LF` started a new row. A vertical tab, a form feed, U+0085, U+2028, and U+2029 stayed in the cell.
+- 26 lines that hold only digits and the signs of a phone number, for example `+(2..2)`, stayed the same or became a number.
+
+**One rule covers each planted line of both programs.** Take each cell of each later line, and remove its leading spaces, tabs, and quotes. The line is unsafe when the rest starts with `ID-` in any letter case, or with `=`, `+`, `-`, or `@`. A phone number and a number with a sign are safe.
+
+An export of 3,000 rows with hostile values and this rule named no other user in 17 files of both programs. The same rows without the rule named 242 in one file. These files are not in the repository.
 
 ## Not proven
 
