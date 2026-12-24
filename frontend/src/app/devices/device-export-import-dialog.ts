@@ -23,14 +23,10 @@ import {
   DEVICE_IMPORT_MODE_LABELS,
   DEVICE_IMPORT_MODES,
   DEVICE_IMPORT_REPORT_PAGE_SIZE,
-  DEPROVISION_REASON_LABELS,
-  DEVICE_REPORT_FIELD_LABELS,
   type DeviceExportFormat,
   type DeviceExportRequest,
-  type DeviceImportChange,
   type DeviceImportCounts,
   type DeviceImportMode,
-  type DeviceImportReportLine,
   type DeviceImportReportView,
   type JobPhase,
   type JobScheduleBody,
@@ -47,10 +43,13 @@ import {
 import type { ScheduleFormState } from '../jobs/schedule-text';
 import { WhenToRun, type WhenChoice } from '../jobs/when-to-run';
 import { expiryClock } from '../expiry-clock';
+import type { DeviceExportImportTypes } from './device-export-import-profile';
 import {
   DeviceExportImportStore,
+  ExportImportStore,
   type DeviceExportDialogStep,
 } from './device-export-import.store';
+import type { ExportImportTypes } from './export-import-profile';
 import { DeviceExportHelp } from './device-export-help';
 import {
   CREATE_REPORT_LABEL,
@@ -59,24 +58,18 @@ import {
   EXPORT_CANCELLED_LINE,
   EXPORT_CLOSING_LINE,
   EXPORT_PHASE_LABELS,
-  EXPORT_TITLE,
   FORMAT_LABEL,
   HELP_LABEL,
-  IMPORT_TITLE,
   REPORT_COLUMNS_LABEL,
-  REPORT_TITLE,
   SHEET_DELEGATION_NOTE,
   SHEET_FORMAT_LABEL,
   SHEET_FORMAT_NOTE,
   SHEET_OPEN_LABEL,
   SHEET_SAVED_LINE,
-  exportActionLabel,
+  exportActionLabelFor,
   exportExpiredText,
-  exportFailureText,
   exportFileFactList,
-  exportLimitText,
-  exportOmittedText,
-  exportScheduleRunNote,
+  exportScheduleRunNoteFor,
 } from './device-export-messages';
 import {
   CANCEL_IMPORT_LABEL,
@@ -85,7 +78,6 @@ import {
   IMPORT_DRIVE_CHOOSE_LABEL,
   IMPORT_DRIVE_TAB_LABEL,
   IMPORT_DRIVE_ZONE_TEXT,
-  deviceCountText,
   driveFileFactList,
   driveNamedSentence,
   type DriveNamedSentence,
@@ -103,7 +95,6 @@ import {
   IMPORT_SOURCE_LABEL,
   IMPORT_SOURCE_UPLOAD_LABEL,
   IMPORT_SUBMITTED_LINE,
-  NOT_IN_INVENTORY_LABEL,
   NO_REPORT_LABEL,
   NO_UPDATE_LINE,
   NO_UPDATE_VIEW_LINE,
@@ -122,43 +113,25 @@ import {
   VALIDATION_FAILED_LINE,
   VALIDATION_STOPPED_LINE,
   executeActionLabel,
-  executeConfirmTitle,
-  executeJobsLine,
+  executeConfirmTitleFor,
   executeStaysOutLine,
   formatBytes,
   importColumnCountText,
   importCounterRows,
-  importFailureView,
-  importPhases,
-  importStoppedReadsLine,
+  importPhasesFor,
   nothingCanRunText,
   planCancelledText,
   planExpiredText,
   planExpiresText,
-  reportChangeChip,
-  reportChangeLine,
-  reportChangeValues,
   reportCountTerms,
-  reportOldestLine,
   reportPagerText,
-  reportRefreshLine,
-  type ReportValue,
 } from './device-import-messages';
-import { cutDevicePath } from './device-path-cut';
-import {
-  DEPROVISION_LOCAL_DATA,
-  DEPROVISION_MANAGEMENT,
-  phraseError,
-  phraseLabel,
-  phraseMatches,
-} from './device-action-messages';
 import {
   NOT_RUN_LABEL,
   RESULTS_TABS,
   RESULTS_TAB_LABELS,
   isFinal,
   planExecutedLine,
-  resultCell,
   resultChangeUnit,
   resultCountSum,
   resultEndLine,
@@ -186,13 +159,16 @@ export interface ReportTabView {
 const thousands = (value: number) => value.toLocaleString('en-US');
 
 /**
- * The one dialog of Export, Reports, and Import on the Devices page (design section 9).
+ * The one dialog of Export, Reports, and Import of a grid (design section 9).
  * It reuses the built device dialog shell: the scrim, cdkTrapFocus, and the 28 px surface of
  * `device-dialog.css`. States 02 to 05, 07 to 10, 12, 23, and 24 take 480 px; the docked help of
  * states 06 and 11 makes 1000 px; states 13 to 22 take 1120 px with the help over the body.
+ *
+ * Each grid has a thin wrapper, which provides the store of the grid as `ExportImportStore`. The
+ * profile of that store names each text, route, and rule that differs between the grids.
  */
 @Component({
-  selector: 'app-device-export-import-dialog',
+  selector: 'app-export-import-dialog',
   imports: [
     CdkTrapFocus,
     RouterLink,
@@ -218,8 +194,9 @@ const thousands = (value: number) => value.toLocaleString('en-US');
   ],
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
-export class DeviceExportImportDialog {
-  protected readonly store = inject(DeviceExportImportStore);
+export class ExportImportDialog {
+  protected readonly store = inject<ExportImportStore>(ExportImportStore);
+  protected readonly profile = this.store.profile;
   private readonly router = inject(Router);
   protected readonly when = signal<WhenChoice>('now');
   protected readonly scheduleState = signal<ScheduleFormState | null>(null);
@@ -258,14 +235,8 @@ export class DeviceExportImportDialog {
     const plan = this.store.plan();
     return plan?.state === 'open' ? plan.expiresAt : null;
   });
-  /** The grid that the selection belongs to, and its tab (design section 1). */
-  readonly gridId = input<DeviceExportRequest['gridId']>('devices');
-  readonly tabId = input.required<string>();
-  /** The grid sort of the export request (design section 1). */
-  readonly sort = input<DeviceExportRequest['sort']>({
-    field: 'serialNumber',
-    direction: 'asc',
-  });
+  /** The selection key and the grid sort of the export request (design section 1). */
+  readonly source = input.required<ExportImportTypes['source']>();
   /** The dialog closed. The page returns focus to the Bulk Actions control (UI-09). */
   readonly closed = output<void>();
 
@@ -282,7 +253,7 @@ export class DeviceExportImportDialog {
   protected readonly driveAlert = this.store.driveAlert;
   /** Reports offers a CSV file only, so it hides the Sheet card (ruling 1). */
   protected readonly showSheetFormat = computed(
-    () => this.store.purpose() === 'edit',
+    () => this.profile.sheet && this.store.purpose() === 'edit',
   );
   /** The line under the Sheet label: the cause note, or the saved line (states 01 and 04). */
   protected readonly sheetNote = computed(() => {
@@ -303,7 +274,7 @@ export class DeviceExportImportDialog {
    * receipt, and the empty string renders no line.
    */
   protected readonly omittedLine = computed(() =>
-    exportOmittedText(this.store.omittedCount()),
+    this.profile.texts.leftOut(this.store.omittedCount(), this.store.purpose()),
   );
 
   protected readonly step = this.store.step;
@@ -317,15 +288,17 @@ export class DeviceExportImportDialog {
       step === 'confirm' ||
       step === 'results'
     )
-      return IMPORT_TITLE;
-    return this.store.purpose() === 'report' ? REPORT_TITLE : EXPORT_TITLE;
+      return this.profile.texts.importTitle;
+    return this.store.purpose() === 'report'
+      ? this.profile.texts.reportTitle
+      : this.profile.texts.exportTitle;
   });
   protected readonly scheduleReceiptLine = computed(() => {
     const schedule = this.store.scheduleReceipt();
     return schedule ? scheduleReceiptLine(schedule) : '';
   });
   protected readonly scheduleRunNote = computed(() =>
-    exportScheduleRunNote(this.store.count()),
+    exportScheduleRunNoteFor(this.profile.texts.noun, this.store.count()),
   );
   /** The job ID of the subtitle, which links to the job page (states 04, 05, and 12). */
   protected readonly subtitleJob = computed(() => {
@@ -347,7 +320,8 @@ export class DeviceExportImportDialog {
         ? IMPORT_DRIVE_SUBMITTED_LINE
         : IMPORT_SUBMITTED_LINE;
     const count = this.store.count();
-    return `${thousands(count)} selected ${count === 1 ? 'device' : 'devices'} · Not submitted`;
+    const noun = this.profile.texts.noun;
+    return `${thousands(count)} selected ${count === 1 ? noun.one : noun.many} · Not submitted`;
   });
   /**
    * The import line of the subtitle: the mode and the file (states 12, 19, and 23). A 480 px step
@@ -386,13 +360,13 @@ export class DeviceExportImportDialog {
   );
   protected readonly overLimit = this.store.overLimit;
   protected readonly limitText = computed(() =>
-    exportLimitText(this.store.count()),
+    this.profile.texts.limit(this.store.count()),
   );
   protected readonly actionLabel = computed(() => {
     if (this.when() === 'schedule') return 'Create schedule';
     return this.store.purpose() === 'report'
       ? CREATE_REPORT_LABEL
-      : exportActionLabel(this.store.count());
+      : exportActionLabelFor(this.profile.texts.noun, this.store.count());
   });
   protected readonly busyLabel = computed(() => {
     if (this.when() === 'schedule') return 'Creating the schedule…';
@@ -411,8 +385,12 @@ export class DeviceExportImportDialog {
   protected readonly helpTopic = computed(
     () => this.store.helpTopic() ?? 'export',
   );
+  /** The Google Drive topic explains the Sheet export and the Drive import. */
+  protected readonly helpTopics = this.profile.help.filter(
+    ({ id }) => id !== 'drive' || this.profile.sheet || this.profile.drive,
+  );
   protected readonly reportColumns = computed(() =>
-    this.store.columns().map((id) => DEVICE_REPORT_FIELD_LABELS[id]),
+    this.store.columns().map((column) => this.profile.columnLabel(column)),
   );
   protected readonly jobFailed = computed(() => {
     const job = this.store.job();
@@ -431,7 +409,7 @@ export class DeviceExportImportDialog {
     return job ? JOB_STATUS_LABELS[job.status] : '';
   });
   protected readonly failureText = computed(() =>
-    exportFailureText(this.store.job()?.failure ?? null),
+    this.profile.texts.exportFailure(this.store.job()?.failure ?? null),
   );
   protected readonly file = computed(() => {
     const file = this.store.job()?.exportFile ?? null;
@@ -455,7 +433,7 @@ export class DeviceExportImportDialog {
   protected readonly fileHref = computed(() => {
     const displayId = this.store.displayId();
     return displayId
-      ? `/api/devices/exports/${encodeURIComponent(displayId)}/file`
+      ? `${this.profile.routes.exports}/${encodeURIComponent(displayId)}/file`
       : '';
   });
   /** The export writes a Google Sheet, so its last phase is Create Google Sheet (state 02). */
@@ -597,7 +575,7 @@ export class DeviceExportImportDialog {
 
   /** The validation step of states 12, 23, and 24. */
   protected readonly importPhases = computed(() =>
-    importPhases(this.store.job()),
+    importPhasesFor(this.profile.texts.refreshPhase, this.store.job()),
   );
   protected readonly importCounters = computed(() => {
     // A run that stopped at the header check read no row, so it shows no counter (state 23).
@@ -633,7 +611,7 @@ export class DeviceExportImportDialog {
   /** The reason and the note of a failed validation (states 23 and 26). */
   protected readonly failureView = computed(() => {
     if (!this.jobFailed()) return null;
-    return importFailureView(this.store.job());
+    return this.profile.texts.validationFailure(this.store.job());
   });
   /** The cancel request of a stopped validation, and the reads that stay stored (state 24). */
   protected readonly cancelledLine = computed(() => {
@@ -649,7 +627,7 @@ export class DeviceExportImportDialog {
     if (job?.status !== 'cancelled') return '';
     const phase = job.phase;
     if (phase?.name !== 'refresh' || phase.done <= 0) return '';
-    return importStoppedReadsLine(phase.done);
+    return this.profile.texts.stoppedReads(phase.done);
   });
 
   /** The report step of states 13 to 15 and 18 to 22. */
@@ -660,14 +638,16 @@ export class DeviceExportImportDialog {
   });
   protected readonly changeLine = computed(() => {
     const changes = this.store.reportChanges();
-    return changes ? reportChangeLine(changes) : '';
+    return changes ? this.profile.plan.summary(changes) : '';
   });
   protected readonly refreshLine = computed(() => {
     const refresh = this.store.reportRefresh();
-    return refresh ? reportRefreshLine(refresh) : '';
+    return refresh ? this.profile.texts.refresh(refresh) : '';
   });
   protected readonly oldestLine = computed(() =>
-    reportOldestLine(this.store.reportRefresh()?.oldestObservedAt ?? null),
+    this.profile.texts.oldest(
+      this.store.reportRefresh()?.oldestObservedAt ?? null,
+    ),
   );
   /** The meta line of the report: the mode note, the refresh, and the oldest observation. */
   protected readonly metaLine = computed(() =>
@@ -684,7 +664,6 @@ export class DeviceExportImportDialog {
   );
   protected readonly SYNC_ALL_ROWS_LINE = REPORT_SYNC_ALL_ROWS_LINE;
   protected readonly DOWNLOAD_REJECTED_LABEL = DOWNLOAD_REJECTED_LABEL;
-  protected readonly NOT_IN_INVENTORY_LABEL = NOT_IN_INVENTORY_LABEL;
   protected readonly CANCEL_IMPORT_LABEL = CANCEL_IMPORT_LABEL;
   protected readonly VALIDATE_AGAIN_LABEL = VALIDATE_AGAIN_LABEL;
   protected readonly view = this.store.reportView;
@@ -783,8 +762,6 @@ export class DeviceExportImportDialog {
   );
   /** The complete change total of the plan (R2). */
   protected readonly executeCount = this.store.planChanges;
-  /** The devices of the plan: the proposed rows of the report, each one device (R2). */
-  protected readonly planDeviceCount = this.store.planDevices;
   protected readonly NO_UPDATE_VIEW_LINE = NO_UPDATE_VIEW_LINE;
   /** The empty line of the shown view (states 14 and 15). */
   protected readonly emptyViewLine = computed(
@@ -800,8 +777,8 @@ export class DeviceExportImportDialog {
   protected readonly executeBusy = this.store.executeBusy;
   protected readonly thousands = thousands;
   protected readonly typedPhrase = this.store.typedPhrase;
-  protected readonly needsPhrase = this.store.planHasDeprovision;
-  protected readonly PHRASE_LABEL = phraseLabel('deprovision');
+  protected readonly needsPhrase = this.store.needsTypedWord;
+  protected readonly PHRASE_LABEL = this.profile.typedWord.label;
   /** A typed phrase that is not empty and does not match shows the error of the built sheet. */
   protected readonly phraseInvalid = computed(
     () =>
@@ -809,10 +786,10 @@ export class DeviceExportImportDialog {
       this.store.typedPhrase().trim().length > 0 &&
       !this.phraseOk(),
   );
-  protected readonly phraseError = phraseError('deprovision');
+  protected readonly phraseError = this.profile.typedWord.error;
   /** The typed phrase matches the API's case-sensitive, trimmed comparison (R3). */
   protected readonly phraseOk = computed(() =>
-    phraseMatches('deprovision', this.store.typedPhrase()),
+    this.profile.typedWord.matches(this.store.typedPhrase()),
   );
   /** The question, the job that Execute creates, and the rows that stay out (state 16). */
   protected readonly confirmView = computed(() => {
@@ -820,15 +797,16 @@ export class DeviceExportImportDialog {
     const counts = this.store.reportCounts();
     const rejected = counts?.rejected ?? 0;
     return {
-      title: executeConfirmTitle(this.executeCount(), this.planDeviceCount()),
-      jobs: executeJobsLine(
-        (changes?.fieldChanges ?? 0) > 0,
-        this.store.hasStatusChanges(),
+      title: executeConfirmTitleFor(
+        this.profile.texts.noun,
+        this.executeCount(),
+        this.store.planRecords(),
       ),
+      jobs: changes ? this.profile.plan.job(changes) : '',
       staysOut: rejected > 0 ? executeStaysOutLine(rejected) : '',
     };
   });
-  /** Execute waits for the typed phrase when the plan holds a Deprovision (section 7). */
+  /** Execute waits for the typed phrase when the plan holds a one-way change (section 7). */
   protected readonly executeReady = computed(
     () =>
       !this.store.executeBusy() &&
@@ -871,8 +849,8 @@ export class DeviceExportImportDialog {
     return RESULTS_TABS.map((view) => ({
       view,
       label: RESULTS_TAB_LABELS[view],
-      // Both pills count change lines: the view total of the report route. The proposed row
-      // count of `counts` names devices, not changes (R2).
+      // Both pills count change lines: the view total of the results page. The proposed row
+      // count of `counts` names records, not changes (R2).
       // A missing count is not a count of zero (R4).
       count: totals[view] === null ? '' : thousands(totals[view]),
     }));
@@ -890,8 +868,12 @@ export class DeviceExportImportDialog {
       : NO_UPDATE_VIEW_LINE,
   );
   /** The Result cell of one change: the chip, the failure text, and the notes (section 8). */
-  protected resultCell(line: DeviceImportReportLine) {
-    return resultCell(line, this.store.planJobs(), this.store.resultOps());
+  protected resultCell(line: ExportImportTypes['line']) {
+    return this.profile.results.cell(
+      line,
+      this.store.planJobs(),
+      this.store.resultOps(),
+    );
   }
   protected readonly NOT_RUN_LABEL = NOT_RUN_LABEL;
 
@@ -914,84 +896,21 @@ export class DeviceExportImportDialog {
   }
 
   protected readonly BACK_TO_REVIEW_LABEL = 'Back to review';
-  protected readonly DEPROVISION_MANAGEMENT = DEPROVISION_MANAGEMENT;
-  protected readonly DEPROVISION_LOCAL_DATA = DEPROVISION_LOCAL_DATA;
-  /** The field change lines of the one import job (G4 A). */
-  protected readonly fieldChangeStep = computed(() => {
-    const changes = this.store.reportChanges();
-    if (!changes || changes.fieldChanges <= 0) return null;
-    return {
-      key: 'field-changes',
-      action: 'Update device annotations',
-      line: `${thousands(changes.fieldChanges)} field ${
-        changes.fieldChanges === 1 ? 'change' : 'changes'
-      }`,
-      scope: deviceCountText(changes.fieldChangeDevices),
-    };
-  });
   /**
-   * The status lines of the one import job, one for each action or reason group (G4 A).
-   */
-  protected readonly statusJobs = computed(() => {
-    const changes = this.store.reportChanges();
-    if (!changes) return [];
-    const jobs: { key: string; action: string; line: string; scope: string }[] =
-      [];
-    if (changes.disable > 0)
-      jobs.push({
-        key: 'disable',
-        action: 'Disable devices',
-        line: '',
-        scope: deviceCountText(changes.disable),
-      });
-    if (changes.reenable > 0)
-      jobs.push({
-        key: 'reenable',
-        action: 'Re-enable devices',
-        line: '',
-        scope: deviceCountText(changes.reenable),
-      });
-    for (const entry of changes.deprovision)
-      jobs.push({
-        key: `deprovision-${entry.reason}`,
-        action: 'Deprovision devices',
-        line: `(${DEPROVISION_REASON_LABELS[entry.reason]})`,
-        scope: deviceCountText(entry.devices),
-      });
-    return jobs;
-  });
-  /**
-   * The lines of the one numbered step of state 16 (G4 A): the field change line and each status
-   * line, all inside the one import job that Execute creates.
+   * The lines of the one numbered step of state 16 (G4 A). They all belong to the one import job
+   * that Execute creates.
    */
   protected readonly planJobLines = computed(() => {
-    const field = this.fieldChangeStep();
-    return [...(field ? [field] : []), ...this.statusJobs()];
+    const changes = this.store.reportChanges();
+    return changes ? this.profile.plan.lines(changes) : [];
   });
-  /** The one-way warning of each Deprovision reason (state 16). */
-  protected readonly oneWay = computed(() =>
-    (this.store.reportChanges()?.deprovision ?? []).map((entry) => {
-      // The plan names its devices when the page holds them (state 16 shows 04A9BVS).
-      const ids = this.store
-        .reportLines()
-        .filter(
-          (line) =>
-            line.change?.type === 'status' &&
-            line.change.action === 'deprovision' &&
-            line.change.reason === entry.reason,
-        )
-        .map((line) => line.serialNumber ?? line.deviceId)
-        .filter((id): id is string => id !== null);
-      return {
-        key: entry.reason,
-        scope:
-          ids.length === entry.devices && ids.length <= 3
-            ? ids.join(', ')
-            : deviceCountText(entry.devices),
-        reason: `(${DEPROVISION_REASON_LABELS[entry.reason]})`,
-      };
-    }),
-  );
+  /** The one-way warnings of the plan (state 16). */
+  protected readonly oneWay = computed(() => {
+    const changes = this.store.reportChanges();
+    return changes
+      ? this.profile.plan.oneWay(changes, this.store.reportLines())
+      : [];
+  });
 
   protected close(): void {
     this.store.close();
@@ -1015,16 +934,14 @@ export class DeviceExportImportDialog {
     if (this.primaryDisabled()) return;
     const schedule = this.when() === 'schedule' ? this.scheduleBody() : null;
     if (this.when() === 'schedule' && !schedule) return;
-    void this.store.submit({
-      gridId: this.gridId(),
-      tabId: this.tabId(),
-      purpose: this.store.purpose(),
-      format: this.store.format(),
-      sort: this.sort(),
-      columns:
-        this.store.purpose() === 'report' ? [...this.store.columns()] : [],
-      ...(schedule ? { schedule } : {}),
-    });
+    void this.store.submit(
+      this.profile.exportRequest(this.source(), {
+        purpose: this.store.purpose(),
+        format: this.store.format(),
+        columns: this.store.columns(),
+        schedule,
+      }),
+    );
   }
 
   /** The Format choice of the configure step (state 01). */
@@ -1103,23 +1020,9 @@ export class DeviceExportImportDialog {
   }
 
   /** The cells of one report line (states 13 and 18). */
-  protected values(
-    line: DeviceImportChange,
-  ): ReturnType<typeof reportChangeValues> {
-    return reportChangeValues(line);
-  }
-
-  protected chip(line: DeviceImportChange) {
-    return reportChangeChip(line);
-  }
-
-  /**
-   * The cell text of a report value. A path cuts at a `/` boundary and keeps whole trailing
-   * segments, and the tooltip of the cell holds the whole path (design section 9, ruling 3).
-   */
-  protected cellText(value: ReportValue): string {
-    return value.path ? cutDevicePath(value.text, 32) : value.text;
-  }
+  protected readonly values = this.profile.change.values;
+  protected readonly chip = this.profile.change.chip;
+  protected readonly cellText = this.profile.change.cellText;
 
   protected keydown(event: KeyboardEvent): void {
     if (event.key !== 'Escape') return;
@@ -1127,6 +1030,36 @@ export class DeviceExportImportDialog {
     event.stopPropagation();
     this.close();
   }
+}
+
+/** The dialog of the Devices grid: the shared dialog with the store of that grid. */
+@Component({
+  selector: 'app-device-export-import-dialog',
+  imports: [ExportImportDialog],
+  template: `<app-export-import-dialog
+    [source]="source()"
+    (closed)="closed.emit()"
+  />`,
+  providers: [
+    { provide: ExportImportStore, useExisting: DeviceExportImportStore },
+  ],
+  changeDetection: ChangeDetectionStrategy.OnPush,
+})
+export class DeviceExportImportDialog {
+  /** The grid that the selection belongs to, and its tab (design section 1). */
+  readonly gridId = input<DeviceExportRequest['gridId']>('devices');
+  readonly tabId = input.required<string>();
+  /** The grid sort of the export request (design section 1). */
+  readonly sort = input<DeviceExportRequest['sort']>({
+    field: 'serialNumber',
+    direction: 'asc',
+  });
+  /** The dialog closed. The page returns focus to the Bulk Actions control (UI-09). */
+  readonly closed = output<void>();
+
+  protected readonly source = computed<DeviceExportImportTypes['source']>(
+    () => ({ gridId: this.gridId(), tabId: this.tabId(), sort: this.sort() }),
+  );
 }
 
 /** The phase order of a CSV export (design section 2). */
