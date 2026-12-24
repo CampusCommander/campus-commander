@@ -1,6 +1,8 @@
 import { mkdirSync } from 'node:fs';
 import { expect, test, type Page } from '@playwright/test';
 import { installLiveStreams } from './live-streams';
+import { textContrast } from './ui-contrast';
+import { iconGap } from './ui-geometry';
 
 /**
  * Card K18: the category editor dialog (CA states 02 to 08, 10, and 12).
@@ -845,6 +847,33 @@ test('CA states 05 to 07: the review, the save, and the result', async ({
     }),
   ).toBeFocused();
 });
+
+for (const [theme, primary] of [
+  ['light', 'rgb(32, 33, 36)'],
+  ['dark', 'rgb(232, 234, 237)'],
+] as const)
+  test(`Add attribute keeps its icon gap, and the result count is readable in the ${theme} theme (S2-V1 F2, F7)`, async ({
+    page,
+  }) => {
+    await openAttributes(page, { theme });
+    await openEditor(page, 'Student information');
+    const add = dialog(page).getByRole('button', { name: 'Add attribute' });
+    await shot(page, `F2-category-editor-${theme}`);
+    expect.soft(await iconGap(add)).toBeCloseTo(4, 1);
+    await add.click();
+    const name = dialog(page).getByLabel('Display name for attribute 3');
+    await name.fill('Counselor');
+    await name.blur();
+    await dialog(page).getByRole('button', { name: 'Review changes' }).click();
+    await dialog(page).getByLabel('Type Homeroom to confirm').fill('Homeroom');
+    await dialog(page).getByRole('button', { name: 'Save 2 changes' }).click();
+    state.jobStatus = 'completed';
+    const count = dialog(page).locator('.count-term.tone-info dd');
+    await expect(count).toHaveText('2', { timeout: 8000 });
+    await shot(page, `F7-category-result-${theme}`);
+    await expect(count).toHaveCSS('color', primary);
+    expect(await textContrast(count)).toBeGreaterThanOrEqual(4.5);
+  });
 
 test('CA state 08: the delete question with its typed name', async ({
   page,

@@ -196,7 +196,7 @@
 }
 
 .count-term.tone-info dd {
-  color: var(--cc-accent);
+  color: var(--cc-text-primary);
 }
 
 .count-term.tone-success dd {

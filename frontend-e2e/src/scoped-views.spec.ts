@@ -2,6 +2,7 @@ import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
 import path from 'node:path';
 import { installLiveStreams } from './live-streams';
+import { headerGaps } from './ui-geometry';
 
 const customerId = 'C0123456';
 /** 8:21 AM Eastern, the device sync of state 16. */
@@ -859,6 +860,40 @@ test.describe('scoped views', () => {
       page.getByRole('button', { name: 'Refresh users', exact: true }),
     ).toBeVisible();
   });
+
+  for (const theme of ['light', 'dark'] as const)
+    for (const { title, name, captions, gaps } of [
+      {
+        title: 'sets the caption 4 px under the subtitle',
+        name: 'caption',
+        captions: 1,
+        gaps: { caption: 4, body: 12 },
+      },
+      {
+        title: 'keeps the page body in place without a caption',
+        name: 'no-caption',
+        captions: 0,
+        gaps: { caption: null, body: 26 },
+      },
+    ])
+      test(`${title} in the ${theme} theme (S2-V1 F1)`, async ({ page }) => {
+        // Preconditions: coverage `scoped` shows the caption, and coverage `all` shows none.
+        await world(page, { scoped: captions === 1, theme });
+        for (const route of ['devices', 'users', 'fleet-status']) {
+          await page.goto(`/${route}`);
+          await expect(
+            page.locator('.page-header + .filter-row, .page-header + .tabs'),
+          ).toBeVisible();
+          await expect(caption(page)).toHaveCount(captions);
+          for (const width of [320, 1440]) {
+            await page.setViewportSize({ width, height: 900 });
+            await shot(page, `F1-${route}-${name}-${theme}-${width}`);
+            expect
+              .soft(await headerGaps(page), `${route} at ${width} px`)
+              .toEqual(gaps);
+          }
+        }
+      });
 
   test('holds the accessibility bar on the scoped Devices and Fleet Status pages', async ({
     page,
