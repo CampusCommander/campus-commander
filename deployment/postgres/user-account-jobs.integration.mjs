@@ -2216,6 +2216,143 @@ export async function qualifyUserAccountJobs({
     );
 
     await check(
+      'UA run: a write step that fails in each repeat never reads a sent user as Failed, and the file, the index, the counts, and the status agree',
+      async () => {
+        for (const cancelled of [false, true]) {
+          const userIds = [];
+          for (let count = 0; count < 5; count += 1)
+            userIds.push(await addUser());
+          const [done, lost, silent, answered, waiting] = userIds;
+          const directory = accountDirectory(batchDouble, userIds, {
+            orgUnitPath: inside,
+            // Google stores the change of `lost`, and its answer never arrives.
+            answer: (part, serve) => {
+              const reply = serve();
+              return part.key === lost ? null : reply;
+            },
+          });
+          const run = await accountRun(everyone, 'suspend', userIds, {
+            directory,
+            roundSize: 2,
+          });
+          const before = await userRow(done);
+          // Round 1 completes. The requests of round 2 leave, and its file never lands.
+          run.refuseWrites(
+            (path, value) =>
+              path.endsWith('/batchResults0.round2.json') ||
+              value.answer?.deviceId === silent,
+          );
+          for (const attempt of [0, 0, 1])
+            await assert.rejects(run.step('updateApiData', { attempt }), {
+              message: 'job-step-unavailable',
+            });
+          if (cancelled)
+            await admin(
+              `UPDATE cc.job_executions SET cancel_requested_at=clock_timestamp(),
+                 cancel_requested_by=$2 WHERE execution_id=$1`,
+              [run.executionId, everyone],
+            );
+          assert.deepEqual(await run.finalize({ failed: true }), {
+            status: 'needs-review',
+            successCount: 2,
+            failureCount: 3,
+          });
+          const file = await run.results();
+          assert.deepEqual(
+            file.success.map((entry) => Object.keys(entry)[0]),
+            [done, answered],
+          );
+          assert.deepEqual(
+            file.failure.map((entry) => [
+              Object.keys(entry)[0],
+              Object.values(entry)[0].error,
+            ]),
+            [
+              [lost, 'unknown'],
+              [silent, 'unknown'],
+              [waiting, cancelled ? 'cancelled' : 'interrupted'],
+            ],
+          );
+          assert.deepEqual(
+            await adminRow(
+              `SELECT status,success_count,failure_count FROM cc.job_executions
+                WHERE execution_id=$1`,
+              [run.executionId],
+            ),
+            {
+              status: file.status,
+              success_count: file.success.length,
+              failure_count: file.failure.length,
+            },
+          );
+          assert.deepEqual(
+            await admin(
+              `SELECT entity_id,outcome FROM cc.entity_job_index
+                WHERE execution_id=$1 ORDER BY array_position($2::text[],entity_id)`,
+              [run.executionId, userIds],
+            ),
+            userIds.map((userId) => ({
+              entity_id: userId,
+              outcome: [done, answered].includes(userId)
+                ? 'succeeded'
+                : 'failed',
+            })),
+          );
+          assert.deepEqual(
+            directory
+              .patches()
+              .map((part) => part.key)
+              .sort(),
+            [done, lost, silent, answered].sort(),
+            'one request for each user that left',
+          );
+          assert.deepEqual(directory.reads(), []);
+          assert.deepEqual(await userRow(done), before, 'no cache write');
+        }
+      },
+    );
+
+    await check(
+      'UA run: finalize of a failed job ends the sends of a batch call that still runs',
+      async () => {
+        const [first, second] = [await addUser(), await addUser()];
+        let arrive;
+        const arrived = new Promise((resolve) => (arrive = resolve));
+        let release;
+        const released = new Promise((resolve) => (release = resolve));
+        const run = await accountRun(everyone, 'suspend', [first, second], {
+          roundSize: 1,
+          between: async () => {
+            arrive();
+            await released;
+          },
+        });
+        const call = run
+          .step('updateApiData')
+          .catch(({ message }) => ({ message }));
+        await arrived;
+        // The call goes on after finalize read its records and before the execution ends.
+        const { writeJson } = run.store;
+        run.store.writeJson = async (path, value, maximum) => {
+          if (path.endsWith('/results.json')) {
+            release();
+            await call;
+          }
+          return await writeJson(path, value, maximum);
+        };
+        await run.finalize({ failed: true });
+        const { success, failure } = await run.results();
+        assert.equal(success[0][first].outcome, 'succeeded');
+        assert.deepEqual(failure, [{ [second]: { error: 'interrupted' } }]);
+        assert.deepEqual(
+          run.directory.patches().map((part) => part.key),
+          [first],
+          'a user that reads interrupted got no request',
+        );
+      },
+    );
+
+    await check(
       'UA run: the protection read takes the permission version of this moment and the customer of the job',
       async () => {
         const userId = await addUser();
