@@ -13,7 +13,7 @@ Three points of the design do not hold:
 
 - **Long numbers.** The design guards a number above 15 digits. Excel damages a number from 12 characters. It saved `123456789012` as `1.23457E+11`.
 - **"Open the file as text".** The text import of Excel breaks each list cell into more rows.
-- **A guard tab in the header line.** LibreOffice finds the separator from the content. When each line holds one guard tab, the header line too, LibreOffice splits the cells at the tabs. It then saved `004521` as `4521`.
+- **A guard tab in the header line.** LibreOffice finds the separators from the content. When each line holds one guard tab, the header line too, LibreOffice splits the cells at the tabs. It then saved `004521` as `4521`. One space in each line does the same: it split `Ana Lee` into two cells.
 
 ## How the test ran
 
@@ -35,7 +35,7 @@ The files are in `libs/application-contracts/test-data/user-file-round-trip/`. E
 
 ## Each cell form before and after
 
-The values come from `every-form/source.csv`, `every-form/excel-utf8.csv`, and `every-form/libreoffice.csv`. "Same" means equal bytes. The guarded form is one tab and then the plain form. The header, the long text, and the last row hold another text after the tab. `␣` is a space at the edge of a cell, and `⏎` is a line break in a cell.
+The values come from `every-form/source.csv`, `every-form/excel-utf8.csv`, and `every-form/libreoffice.csv`. "Same" means equal bytes. The guarded form is one tab and then the plain form. The header, the long text, and the last row hold another text after the tab. `␣` is a space at the edge of a cell, and `⏎` is a line break in a cell. The reader counts the guard tab, so the guarded long text holds 16,383 characters of the value.
 
 | Group           | Plain form in the source                   | Excel, plain      | LibreOffice, plain          | Excel, guarded | LibreOffice, guarded |
 | --------------- | ------------------------------------------ | ----------------- | --------------------------- | -------------- | -------------------- |
@@ -93,23 +93,22 @@ The values come from `every-form/source.csv`, `every-form/excel-utf8.csv`, and `
 | Long text       | 16,384 characters                          | same              | same                        | same           | same                 |
 | Edited row      | `Before`                                   | same              | same                        | same           | same                 |
 
-The reader counts the guard tab. So the guarded cell of 16,384 characters holds 16,383 characters of the value.
-
 ## The other saved files
 
-| File                                                                           | What changed                                                                                                                                                                             |
-| ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `every-form/excel-utf8-edited.csv`, `libreoffice-edited.csv`                   | The edited cell. The bold plain cells of the table changed with it, all in other rows: 15 in Excel and 7 in LibreOffice. No other cell changed, and no guarded cell.                     |
-| `every-form/excel-comma.csv`, `excel-comma-edited.csv`                         | The encoding is Windows-1252 without a byte order mark. The emoji became `??`, plain and guarded. Each other cell equals the CSV UTF-8 file.                                             |
-| `every-form/excel-text-import.csv`, `excel-text-import-edited.csv`             | Each list cell with a line break, plain and guarded: 53 records became 157. The reader accepts this damaged file. No other cell changed, except the edited one.                          |
-| `every-form/libreoffice-text-import.csv`, `libreoffice-text-import-edited.csv` | Nothing in the first file, which equals the source byte for byte. Only the edited cell in the second file.                                                                               |
-| `every-form-quoted-guard/`                                                     | The source has quotes around each guarded cell. Both programs saved the same bytes as from `every-form/source.csv`. Excel writes these quotes itself, and LibreOffice removes them.      |
-| `long-cell/`                                                                   | Excel cut each cell of 32,767 characters and put its end into a new row. LibreOffice kept both cells. The reader refuses each file, because a cell has more than 16,384 characters.      |
-| `more-texts/`                                                                  | A list of 882 texts, plain and guarded. Excel changed 375 plain texts, and LibreOffice changed 59. No guarded text changed.                                                              |
-| `tab-in-every-line/`                                                           | Each line holds one guard tab without quotes. LibreOffice resolved the separators to comma and tab, `44/9`. Each guarded cell split in two and lost its guard.                           |
-| `tab-in-every-line-quoted/`                                                    | The same cells with quotes around each guarded cell. Nothing changed in the first save. LibreOffice wrote the tabs without quotes, so `libreoffice-second-save.csv` has the split cells. |
-| `tab-below-header/`                                                            | The header line holds no tab. Nothing changed in the first and the second save of both programs.                                                                                         |
-| `libreoffice-separated-by.csv` in the last two folders                         | The options of the dialog choice "Separated by", which starts with comma, semicolon, and tab. A guard in quotes stayed. A guard without quotes split.                                    |
+| File                                                                           | What changed                                                                                                                                                                                                                      |
+| ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `every-form/excel-utf8-edited.csv`, `libreoffice-edited.csv`                   | The edited cell. The bold plain cells of the table changed with it, all in other rows: 15 in Excel and 7 in LibreOffice. No other cell changed, and no guarded cell.                                                              |
+| `every-form/excel-comma.csv`, `excel-comma-edited.csv`                         | The encoding is Windows-1252 without a byte order mark. The emoji became `??`, plain and guarded. Each other cell equals the CSV UTF-8 file.                                                                                      |
+| `every-form/excel-text-import.csv`, `excel-text-import-edited.csv`             | Each list cell with a line break, plain and guarded: 53 records became 157. The reader accepts this damaged file. No other cell changed, except the edited one.                                                                   |
+| `every-form/libreoffice-text-import.csv`, `libreoffice-text-import-edited.csv` | Nothing in the first file, which equals the source byte for byte. Only the edited cell in the second file.                                                                                                                        |
+| `every-form-quoted-guard/`                                                     | The source has quotes around each guarded cell. Both programs saved the same bytes as from `every-form/source.csv`. Excel writes these quotes itself, and LibreOffice removes them.                                               |
+| `long-cell/`                                                                   | Excel kept 32,759 characters of each cell of 32,767. It put the rest into a new row and lost one character at the cut. LibreOffice kept both cells. The reader refuses each file, because a cell has more than 16,384 characters. |
+| `more-texts/`                                                                  | A list of 882 texts, plain and guarded. Excel changed 375 plain texts, and LibreOffice changed 59. No guarded text changed.                                                                                                       |
+| `tab-in-every-line/`                                                           | Each line holds one guard tab without quotes. LibreOffice resolved the separators to comma and tab, `44/9`. Each guarded cell split in two and lost its guard.                                                                    |
+| `tab-in-every-line-quoted/`                                                    | The same cells with quotes around each guarded cell. Nothing changed in the first save. LibreOffice wrote the tabs without quotes, so `libreoffice-second-save.csv` has the split cells.                                          |
+| `tab-below-header/`                                                            | The header line holds no tab. Nothing changed in the first and the second save of both programs.                                                                                                                                  |
+| `space-in-every-line/`                                                         | Each line holds one space and no tab. LibreOffice resolved the separators to comma and space, `44/32`. It split the header `Full name` and both names.                                                                            |
+| `libreoffice-separated-by.csv` in the two folders with this file               | The options of the dialog choice "Separated by", which starts with comma, semicolon, and tab. A guard in quotes stayed. A guard without quotes split.                                                                             |
 
 A plain Save of the edited file in Excel gives the bytes of `excel-utf8-edited.csv`. The older import Data > From Text (Legacy) gives the bytes of `excel-text-import.csv`.
 
@@ -142,8 +141,8 @@ A plain Save of the edited file in Excel gives the bytes of `excel-utf8-edited.c
 ## Not proven
 
 - Another regional setting, for example a semicolon as list separator, a decimal comma, or month names of another language.
-- A Mac, Google Sheets, Excel for the web, and each other version of both programs.
+- A Mac, Google Sheets, Excel for the web, Data > From Text/CSV (Power Query) in Excel, and each other version of both programs.
 - A person who types in the window. The test set the edited cell through the automation interface.
 - The notice that Excel shows before it converts a CSV file. Microsoft says that it [shows by default](https://support.microsoft.com/en-us/excel/data-import-and-analysis-options-in-excel). A hidden run shows no notice.
-- Data > From Text/CSV (Power Query) in Excel.
+- Another sign that stands equally often in each line outside quotes, the header line too. The source code of LibreOffice 26.8.1.1 also counts `;`, `:`, `|`, `\`, and `/`. An OU path holds `/`.
 - The window of the LibreOffice import dialog, and a choice that a person saved there before.
