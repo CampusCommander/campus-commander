@@ -172,6 +172,11 @@ The text import of Excel starts a new row at each line end of a cell. A person w
 
 An export of 3,000 rows with hostile values and this rule named no other user in 17 files of both programs. The same rows without the rule named 242 in one file. These files are not in the repository.
 
+**The rule needs User ID as the first column, as in an export.** Excel split two files with another column order. These files are not in the repository.
+
+- The User ID column stood behind the Name column. The one-line value `ID-5` of a column after a list became the User ID of a new row.
+- A list stood before the User ID column. The new row held the user, the Checksum, and only the last value of the list.
+
 ## Not proven
 
 - Another regional setting, for example a semicolon as list separator, a decimal comma, or month names of another language.

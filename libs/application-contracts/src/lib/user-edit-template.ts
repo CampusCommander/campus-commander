@@ -188,7 +188,11 @@ const SIGNED_NUMBER = /^[+-](?:[\d\s().+/-]*|[\d.]+e[+-]?\d+)$/i;
  *
  * A comma starts the next cell of a line. A cell names a user with `ID-`, or with a formula: Excel
  * turned `=2:2` into the User ID of row 2. A program can drop the spaces, tabs, and quotes before
- * it. The first line of a cell stays in its own column.
+ * it.
+ *
+ * The first line of a cell stays editable, because it never starts a row. The limit: this holds
+ * while User ID is the first column, as in an export. When a person moves that column and a program
+ * then splits the file, a one-line value `ID-5` can stand in it.
  */
 function canNameAnotherUser(cell: string): boolean {
   return cell
@@ -539,8 +543,8 @@ export type UserEditAttributeAnswer =
  * `blankChecksum` is true when the file has a Checksum column and the cell of this row is blank.
  * The text import of Excel splits a row at each line end. The cell then holds its first line only,
  * and each later column of the row is blank. An export writes Checksum last, so its blank cell is
- * the sign. A file without that column, or with that column before the list, has no such sign, so
- * its split list cell reads as a shorter list.
+ * the sign. There is no such sign in a file without that column, with that column before the list,
+ * or with the list before the User ID. Its split list cell reads as a shorter list.
  */
 export function userEditAttributeAnswer(
   cell: string,
