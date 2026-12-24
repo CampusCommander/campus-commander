@@ -1,9 +1,11 @@
 import { signal } from '@angular/core';
+import type { GridApi, IRowNode } from 'ag-grid-community';
 import { z } from 'zod';
 import type {
   SelectionOp,
   SelectionSpec,
   ServerSideSelectionProvider,
+  SsrmSelectionService,
 } from '@libregrid/server-side-selection';
 import type {
   EntityQueryDescriptor,
@@ -63,6 +65,13 @@ function sized<T>(items: readonly T[], budget: number, most: number): T[][] {
   }
   if (part.length) parts.push(part);
   return parts;
+}
+
+/** The node that holds all rows. It never shows, and no load or filter change removes it. */
+function rootNode<TRow>(api: GridApi<TRow>): IRowNode<TRow> | null {
+  let node = api.getDisplayedRowAtIndex(0) ?? null;
+  while (node?.parent) node = node.parent;
+  return node;
 }
 
 function browserSession(): Pick<Storage, 'getItem' | 'setItem'> | null {
@@ -131,11 +140,59 @@ export class EntitySelectionProvider<
   private publishedWrites = 0;
   /** Numbers the started reads. An older read never restores a count that a newer one replaced. */
   private readTicket = 0;
+  /** The LibreGrid service of the open grid. It queues the changes that the person makes. */
+  private service: SsrmSelectionService | null = null;
+  /** A change is in that queue. The next `applyOps` takes the complete queue. */
+  private changeWaits = false;
+  /** Counts the changes that wait for an answer of the API. */
+  private writing = 0;
+  /** The loaded rows resolved before such a change applied, so they show the old selection. */
+  private rowsBehind = false;
 
   constructor(
     private readonly descriptor: EntityQueryDescriptor<TRow, TEvent, TParts>,
     private readonly input: EntitySelectionInput<TParts>,
   ) {}
+
+  /**
+   * Make each press of `Select All` and `Deselect All` send one operation (SELECT-01).
+   *
+   * LibreGrid 1.3.5 queues the operation of a press when a loaded row changes. A press that
+   * changed no loaded row sent nothing, so a row off the loaded page stayed selected. The
+   * root node stands for all rows and is always loaded, so each press now changes it too.
+   * The queue keeps one operation for one press, after the row changes that still wait.
+   */
+  attach(service: SsrmSelectionService, api: GridApi<TRow>): void {
+    this.service = service;
+    this.changeWaits = false;
+    this.rowsBehind = false;
+    api.addEventListener('selectionChanged', ({ source }) => {
+      // The source `api` shows an answer of the API. Every other source is the person.
+      if (source !== 'api') this.changeWaits = true;
+    });
+    api.addEventListener('gridPreDestroyed', () => {
+      if (this.service === service) this.service = null;
+    });
+    // LibreGrid is ready after its first rows load, so a row leads to the root here.
+    let root = rootNode(api);
+    const press = (selected: boolean): void => {
+      root ??= rootNode(api);
+      // The first source queues nothing. The second one queues the operation of the press.
+      root?.setSelected(!selected, false, 'selectableChanged');
+      root?.setSelected(selected, false, 'apiSelectAllFiltered');
+    };
+    const { deselectAll, selectAllFiltered } = service;
+    service.deselectAll = () => {
+      deselectAll.call(service);
+      press(false);
+    };
+    service.selectAllFiltered = () => {
+      selectAllFiltered.call(service);
+      // Show All Selected holds selected rows only. An operation there would also select
+      // every row outside that view. Without a loaded row, the press selects nothing.
+      if (!service.isViewActive() && api.getSelectedNodes().length) press(true);
+    };
+  }
 
   /** Another person signed in. Drop the selection of the earlier person and fence its answers. */
   reset(): void {
@@ -335,6 +392,21 @@ export class EntitySelectionProvider<
     tabId: string;
     ops: SelectionOp[];
   }): Promise<void> {
+    this.changeWaits = false;
+    this.writing++;
+    try {
+      await this.write(params);
+    } finally {
+      this.writing--;
+    }
+    if (this.rowsBehind) this.service?.refresh();
+  }
+
+  private async write(params: {
+    gridId: string;
+    tabId: string;
+    ops: SelectionOp[];
+  }): Promise<void> {
     const rules = this.descriptor.selection;
     const epoch = rules.fence ? this.epoch : 0;
     const context = this.input.context();
@@ -380,6 +452,7 @@ export class EntitySelectionProvider<
     const grouping = this.descriptor.grouping;
     const epoch = rules.fence ? this.epoch : 0;
     const context = this.input.context();
+    const writes = this.publishedWrites;
     const selected: Record<string, boolean> = {};
     const rows = sized(params.rowIds, listBudget, idBatch);
     const routes = grouping
@@ -413,6 +486,10 @@ export class EntitySelectionProvider<
           .parse((body as { selected?: unknown }).selected),
       );
     }
+    // A change that the API applied during this read makes the answer old. Read again.
+    if (writes !== this.publishedWrites) return this.resolveSelected(params);
+    // A change that still waits makes the answer old later. `applyOps` then reads again.
+    this.rowsBehind = this.changeWaits || this.writing > 0;
     return selected;
   }
 }

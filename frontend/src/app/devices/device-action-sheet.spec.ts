@@ -322,6 +322,8 @@ interface SetupOptions {
   actions?: readonly string[];
   /** The asset coverage of the person. The default follows `actions`. */
   coverage?: readonly string[];
+  /** The covered actions that leave out some of the domain. */
+  scoped?: readonly string[];
 }
 
 const DISTRICT_CUSTOMER = 'C0123456';
@@ -368,6 +370,19 @@ async function setup(options: SetupOptions = {}) {
     },
   );
   const coveredActions = options.coverage ?? options.actions ?? DEFAULT_ACTIONS;
+  const sessionOf = (scoped: readonly string[] = []) => ({
+    identity: {
+      id: principal,
+      grants: [],
+      assetCoverage: coveredActions.map((action) => ({
+        action,
+        coverage: scoped.includes(action) ? 'scoped' : 'all',
+      })),
+    },
+    expiresAt: '2026-10-21T12:00:00.000Z',
+    csrfToken: 'a'.repeat(64),
+  });
+  const session = signal(sessionOf(options.scoped));
   TestBed.configureTestingModule({
     imports: [DeviceActionSheet],
     providers: [
@@ -377,18 +392,7 @@ async function setup(options: SetupOptions = {}) {
       {
         provide: AuthStore,
         useValue: {
-          session: signal({
-            identity: {
-              id: principal,
-              grants: [],
-              assetCoverage: coveredActions.map((action) => ({
-                action,
-                coverage: 'all',
-              })),
-            },
-            expiresAt: '2026-10-21T12:00:00.000Z',
-            csrfToken: 'a'.repeat(64),
-          }),
+          session,
           metadata: signal({
             phase: 3,
             authenticationConfigured: true,
@@ -428,6 +432,11 @@ async function setup(options: SetupOptions = {}) {
     fixture.detectChanges();
   };
   await settle();
+  /** Restore the session with another access, as an `access-changed` frame does. */
+  const restoreAccess = async (scoped: readonly string[]) => {
+    session.set(sessionOf(scoped));
+    await settle();
+  };
   /** Send one `job-changed` frame to every fake stream that the sheet opened. */
   const emitRefreshJob = async (
     jobId: string,
@@ -480,6 +489,7 @@ async function setup(options: SetupOptions = {}) {
     acknowledge,
     rows,
     settle,
+    restoreAccess,
     emitRefreshJob,
     refreshSources,
   };
@@ -507,6 +517,139 @@ it('opens at Choose with the command and its target summary', async () => {
     'The review lists each excluded device with its reason.',
   );
   expect(button('Review Reboot')?.disabled).toBe(false);
+});
+
+/** The count line of each option in the first step. */
+const countLines = (element: HTMLElement) =>
+  [...element.querySelectorAll('.option-line')]
+    .map((line) => line.textContent?.trim() ?? '')
+    .filter((line) => line.includes(' selected device'));
+
+const ACTIVE_LINE = '6 of 8 selected devices are active.';
+const DISABLED_LINE = '1 of 8 selected devices is disabled.';
+const EITHER_LINE = '5 of 8 selected devices are active or disabled.';
+const actionLine = (count: number) =>
+  `${count} of 8 selected devices can take this action.`;
+
+// The API excludes a device outside the scope of Device Read, of Bulk Actions, or of the
+// permission of the action. Each row limits one permission and lists the lines of the sheet.
+it.each([
+  ['command', 'devices:read', [actionLine(6), actionLine(6), actionLine(6)]],
+  [
+    'command',
+    'devices:bulk-actions',
+    [actionLine(6), actionLine(6), actionLine(6)],
+  ],
+  ['command', 'devices:commands', [actionLine(6), ACTIVE_LINE, ACTIVE_LINE]],
+  ['command', 'devices:wipe', [ACTIVE_LINE, actionLine(6), actionLine(6)]],
+  ['command', 'devices:status', [ACTIVE_LINE, ACTIVE_LINE, ACTIVE_LINE]],
+  ['status', 'devices:read', [actionLine(6), actionLine(1), actionLine(5)]],
+  [
+    'status',
+    'devices:bulk-actions',
+    [actionLine(6), actionLine(1), actionLine(5)],
+  ],
+  ['status', 'devices:status', [actionLine(6), actionLine(1), EITHER_LINE]],
+  [
+    'status',
+    'devices:deprovision',
+    [ACTIVE_LINE, DISABLED_LINE, actionLine(5)],
+  ],
+  ['status', 'devices:commands', [ACTIVE_LINE, DISABLED_LINE, EITHER_LINE]],
+] as const)(
+  'counts the options of the %s sheet when %s leaves out some devices',
+  async (family, permission, lines) => {
+    const { element, choose, settle } = await setup({
+      family,
+      coverage: SIX_ACTION_COVERAGE,
+      scoped: [permission],
+    });
+    if (family === 'status') {
+      // Deprovision has no count before its reason (D12).
+      await choose(2);
+      (await openReasons(element, settle))[0].click();
+      await settle();
+    }
+    expect(countLines(element)).toEqual(lines);
+  },
+);
+
+// An administrator can change the access of the person while the sheet is open. The counts of
+// the prepared preview stay, so the sentence claims no status under either access.
+it.each([
+  ['wider', ['devices:read'], actionLine(6), []],
+  ['narrower', [], ACTIVE_LINE, ['devices:read']],
+] as const)(
+  'claims no status when a %s access replaces the access of the preview',
+  async (_change, before, line, after) => {
+    const { element, button, restoreAccess, settle } = await setup({
+      scoped: before,
+    });
+    expect(countLines(element)).toEqual([line]);
+    await restoreAccess(after);
+    expect(countLines(element)).toEqual([actionLine(6)]);
+    // Review reads the same preview again.
+    button('Review Reboot')?.click();
+    await settle();
+    button('Back to command')?.click();
+    await settle();
+    expect(countLines(element)).toEqual([actionLine(6)]);
+  },
+);
+
+const WHOLE_DOMAIN: readonly string[] = [];
+const LIMITED: readonly string[] = ['devices:read'];
+
+/** Hold each preparation answer. The API has counted already, so the answer keeps its counts. */
+function heldPreparations(answer: RequestHandler) {
+  let held: Promise<void> | undefined;
+  let release: () => void = () => undefined;
+  const request: RequestHandler = async (path, body) => {
+    const response = await answer(path, body);
+    if (path.endsWith('/previews')) await held;
+    return response;
+  };
+  const hold = () => {
+    held = new Promise((resolve) => (release = resolve));
+  };
+  return { request, hold, release: () => release() };
+}
+
+const preparationsOf = ({ request }: Awaited<ReturnType<typeof setup>>) =>
+  request.mock.calls.filter(([path]) => path.endsWith('/previews')).length;
+
+// The access can also change between a request and its answer. The answer does not name the access
+// of its counts. Each row lists the access of the request, then each access before the answer and
+// each access after it.
+describe.each([
+  ['command', [actionLine(6)]],
+  ['status', [actionLine(6), actionLine(1)]],
+] as const)('a held preview of the %s sheet', (family, lines) => {
+  it.each([
+    ['wider', LIMITED, [WHOLE_DOMAIN], []],
+    ['narrower and wider', WHOLE_DOMAIN, [LIMITED, WHOLE_DOMAIN], []],
+    ['wider after the answer', WHOLE_DOMAIN, [LIMITED], [WHOLE_DOMAIN]],
+  ])(
+    'claims no status when the access gets %s',
+    async (_change, first, beforeAnswer, afterAnswer) => {
+      const preparation = heldPreparations(
+        standardRequest(reenablePreview, reenableTargets),
+      );
+      preparation.hold();
+      const ui = await setup({
+        family,
+        scoped: first,
+        request: preparation.request,
+      });
+      expect(preparationsOf(ui)).toBe(lines.length);
+      for (const access of beforeAnswer) await ui.restoreAccess(access);
+      expect(countLines(ui.element)).toEqual([]);
+      preparation.release();
+      await ui.settle();
+      for (const access of afterAnswer) await ui.restoreAccess(access);
+      expect(countLines(ui.element)).toEqual(lines);
+    },
+  );
 });
 
 it('starts Change status with no option and the target summaries', async () => {
@@ -2197,6 +2340,100 @@ it('drops a held replacement action preview when the sheet is destroyed (ruling 
     await new Promise((resolve) => setTimeout(resolve));
   expect(component.preview()?.previewId).toBe(commandPreviewId);
   expect(freshTargetReads).toBe(0);
+});
+
+/**
+ * Send one preparation under a limited access, answer it under the whole domain, and read the
+ * count lines of the first step.
+ */
+async function linesAcrossAccessChange(
+  ui: Awaited<ReturnType<typeof setup>>,
+  preparation: ReturnType<typeof heldPreparations>,
+  send: () => unknown,
+): Promise<string[]> {
+  const sent = preparationsOf(ui);
+  await ui.restoreAccess(LIMITED);
+  preparation.hold();
+  await send();
+  await ui.settle();
+  expect(preparationsOf(ui)).toBe(sent + 1);
+  await ui.restoreAccess(WHOLE_DOMAIN);
+  preparation.release();
+  await ui.settle();
+  ui.button('Back to command')?.click();
+  await ui.settle();
+  return countLines(ui.element);
+}
+
+/** The answers of two Reboot previews, one after the other. */
+const twoCommandPreviews = (...previews: DeviceActionPreview[]) =>
+  heldPreparations(
+    actionRefreshAnswers({
+      previews,
+      bodies: [],
+      jobReads: [],
+      job: () => actionRefreshJob('completed'),
+    }),
+  );
+
+it('claims no status for a Deprovision reason when the access gets wider before the answer', async () => {
+  const preparation = heldPreparations(
+    standardRequest(reenablePreview, reenableTargets),
+  );
+  const ui = await setup({
+    family: 'status',
+    coverage: SIX_ACTION_COVERAGE,
+    request: preparation.request,
+  });
+  await ui.choose(2);
+  const [reason] = await openReasons(ui.element, ui.settle);
+  // The API counted the first two options with the whole domain, so they keep their status.
+  expect(
+    await linesAcrossAccessChange(ui, preparation, () => reason.click()),
+  ).toEqual([ACTIVE_LINE, DISABLED_LINE, actionLine(5)]);
+});
+
+it('claims no status for a changed selection when the access gets wider before the answer', async () => {
+  const preparation = twoCommandPreviews(commandPreview, replacementPreview);
+  const ui = await setup({ request: preparation.request });
+  ui.spec.set({ ...selection(8), added: 7, excluded: 1 });
+  expect(
+    await linesAcrossAccessChange(ui, preparation, () =>
+      ui.button('Review Reboot')?.click(),
+    ),
+  ).toEqual([actionLine(4)]);
+});
+
+it('claims no status for a refreshed preview when the access gets wider before the answer', async () => {
+  const preparation = twoCommandPreviews(
+    staleCommandPreview,
+    freshCommandPreview,
+  );
+  const ui = await setup({ request: preparation.request });
+  ui.button('Review Reboot')?.click();
+  await ui.settle();
+  expect(
+    await linesAcrossAccessChange(ui, preparation, () =>
+      ui.emitRefreshJob(actionRefreshJobId, actionRefreshDisplayId),
+    ),
+  ).toEqual([actionLine(5)]);
+});
+
+it('names the status of a refreshed preview that the API counted with the whole domain', async () => {
+  const { request } = twoCommandPreviews(
+    staleCommandPreview,
+    freshCommandPreview,
+  );
+  const ui = await setup({ scoped: LIMITED, request });
+  ui.button('Review Reboot')?.click();
+  await ui.settle();
+  await ui.restoreAccess(WHOLE_DOMAIN);
+  await ui.emitRefreshJob(actionRefreshJobId, actionRefreshDisplayId);
+  ui.button('Back to command')?.click();
+  await ui.settle();
+  expect(countLines(ui.element)).toEqual([
+    '5 of 8 selected devices are active.',
+  ]);
 });
 
 /** The built-in default time zone answer of GET api/customer/time-zone. */

@@ -2783,6 +2783,83 @@ describe('cancel', () => {
   });
 });
 
+describe.each([
+  {
+    refreshOf: 'organization-units',
+    entityType: 'device',
+    noun: 'Organization units',
+    one: 'organization unit',
+    many: 'organization units',
+  },
+  {
+    refreshOf: 'custom-attribute-categories',
+    entityType: 'user',
+    noun: 'Custom attribute categories',
+    one: 'custom attribute category',
+    many: 'custom attribute categories',
+  },
+] as const)('the page of a refresh of $refreshOf', (kind) => {
+  const at = '2026-12-24T10:42:00.000Z';
+  const refresh = (
+    status: JobDetail['status'],
+    counts: Partial<JobProgress> = {},
+  ): JobDetail =>
+    job({
+      displayId: 'REF-005',
+      action: 'refresh-inventory',
+      status,
+      entityType: kind.entityType,
+      refreshOf: kind.refreshOf,
+      scope: { kind: 'all-devices', deviceCount: null },
+      changes: null,
+      progress: progress({
+        total: null,
+        succeeded: 0,
+        failed: 0,
+        unknown: 0,
+        pending: null,
+        ...counts,
+      }),
+      latestActivity: {
+        at,
+        failed: { count: 0, operations: [] },
+        unknown: { count: 0, operations: [] },
+      },
+    });
+
+  it.each([0, 1, 8])(
+    'names what it read without a count for %i changed items',
+    (succeeded) => {
+      const done = refresh('completed', { succeeded });
+      expect(scopeHeading(done)).toBe(`REF-005 · All ${kind.many}`);
+      expect(latestActivityLine(done)).toBe(
+        `${formatTime(at)} · ${kind.noun} read. The refresh completed.`,
+      );
+      expect(
+        cancelQuestion(refresh('running', { succeeded })).paragraphs,
+      ).toEqual([
+        `The refresh reads all ${kind.many}. It stops at its next step.`,
+        `It saves none of this refresh and marks no ${kind.one} removed. The inventory keeps its earlier data.`,
+      ]);
+    },
+  );
+
+  // A run that did not complete stores one entry for the whole read, not one for each item.
+  it('claims no read and no failed item before the refresh completes', () => {
+    const line = (status: JobDetail['status']) =>
+      latestActivityLine(refresh(status, { failed: 1 }));
+    const time = formatTime(at);
+    expect(line('running')).toBe(`${time} · The refresh continues.`);
+    expect(line('failed')).toBe(`${time} · The refresh failed.`);
+    expect(line('needs-review')).toBe(`${time} · The refresh needs review.`);
+    expect(line('cancelled')).toBe(
+      `${time} · Cancellation ended the refresh. It saved none of the ${kind.many} that it read, and it marked no ${kind.one} removed.`,
+    );
+    // The counter of a cancelled refresh reads "Read" only when it counts read items.
+    expect(jobCounters(refresh('cancelled'))[0]?.label).toBe('Succeeded');
+  });
+});
+
 describe('the import job and the quota wait limit', () => {
   const at = '2026-12-03T10:00:00.000Z';
 

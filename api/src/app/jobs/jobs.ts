@@ -41,6 +41,7 @@ import {
   type JobList,
   type JobOperation,
   type JobOutcome,
+  type JobRefreshOf,
   type JobRequesters,
   type JobSeen,
   type JobStatus,
@@ -678,6 +679,12 @@ function scheduleRefOf(row: Record<string, unknown>): {
     : { schedule: { displayId: String(row['schedule_display_id']) } };
 }
 
+/** What a directory refresh reads. Its stored entity type is `device` or `user`. */
+const refreshOfTypes: Readonly<Record<string, JobRefreshOf>> = {
+  orgUnitSync: 'organization-units',
+  userSchemaSync: 'custom-attribute-categories',
+};
+
 /**
  * The summary of one new-model job (ruling 3). Status, both times, both counts, the failure, and
  * the cancel request read the latest execution. The total, the action, the scope, and the job
@@ -690,6 +697,7 @@ export function executionJobSummary(
   now: number = Date.now(),
 ): JobSummary {
   const type = row['type'] == null ? null : String(row['type']);
+  const refreshOf = type === null ? undefined : refreshOfTypes[type];
   const status = String(row['execution_status'] ?? 'accepted') as JobStatus;
   const terminal = TERMINAL_EXECUTION_STATUSES.has(status);
   const total =
@@ -725,6 +733,7 @@ export function executionJobSummary(
     action,
     status,
     entityType: row['entity_type'],
+    ...(refreshOf === undefined ? {} : { refreshOf }),
     scope: { kind: row['scope_kind'], deviceCount: deviceCountOf(row) },
     ...scheduleRefOf(row),
     ...(category === undefined ? {} : { category }),
