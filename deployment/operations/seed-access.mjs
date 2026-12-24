@@ -42,7 +42,7 @@ export const SEED_REFUSALS = {
   actor: 'No enabled principal holds platform-users:manage.',
   identity: 'The identity already has an application record.',
   units:
-    'The synced hierarchy lacks a baseline OrgUnit. Run both full syncs first.',
+    'The synced hierarchy lacks a baseline OrgUnit. Refresh the OrgUnit hierarchy first.',
 };
 
 /** The fixed text of any failure that is not a refusal. It holds no secret. */
