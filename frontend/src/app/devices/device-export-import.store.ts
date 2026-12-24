@@ -2380,7 +2380,7 @@ export abstract class ExportImportStore<
     // Only the shown page names the report facts, so a tab total read never replaces them.
     // A results page of a route apart from the report names none. Its plan is that of the job.
     if ('counts' in answer) this.applyFacts(answer);
-    else this.plan.set(this.job()?.plan ?? null);
+    else this.plan.set(this.job()?.plan ?? this.plan());
     this.reportView.set(answer.view);
     this.reportPage.set(answer.page);
     this.reportLines.set(answer.lines);
