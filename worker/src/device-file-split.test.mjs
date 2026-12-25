@@ -6,6 +6,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
+import { isDeepStrictEqual } from 'node:util';
 import {
   CSV_BYTE_ORDER_MARK,
   csvRecordText,
@@ -343,10 +344,10 @@ test('a split of an export with hostile values never names another device', asyn
           quote,
         );
         assert.ok(split.length > 2500, String(split.length));
-        assert.deepEqual(
-          split.filter(names).map(([cell]) => cell),
-          owners,
-        );
+        // A diff of two long lists takes gigabytes, so a failure names the first difference only.
+        const named = split.filter(names).map(([cell]) => cell);
+        const first = named.findIndex((cell, index) => cell !== owners[index]);
+        assert.ok(isDeepStrictEqual(named, owners), named[first]);
         // A planted line can hold more cells than the header. The import refuses two blank headers,
         // so this file ends each row at the last header.
         const width = headers.findLastIndex((header) => header !== '') + 1;
@@ -362,9 +363,9 @@ test('a split of an export with hostile values never names another device', asyn
           ...answer.rejected.filter((cell) => names([cell])),
         ];
         assert.equal(answer.unchanged + read.length, 1000);
-        assert.deepEqual(
-          read.filter((id) => !owners.includes(id)),
-          [],
+        assert.equal(
+          read.find((id) => !owners.includes(id)),
+          undefined,
         );
         const planted = textImport(change(unguarded), separators, quote);
         assert.ok(planted.filter(names).length > 1400, separators + quote);

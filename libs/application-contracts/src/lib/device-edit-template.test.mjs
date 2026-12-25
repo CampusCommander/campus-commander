@@ -799,16 +799,13 @@ test('a look-alike character at any place of a planted line counts as its ASCII 
       }
   assert.ok(count > 300, String(count));
   // A look-alike line end can stand inside a formula, with another look-alike behind it.
-  for (const line of [
-    '-(1)\u2028\uff06A2',
-    '\uff0d(1)\uf10a&A2',
-    '\uf109-(1)\u2029\uf126A2',
-  ])
-    assert.equal(
-      deviceEditFileValue(`x y\n${line}`),
-      '[read only]',
-      JSON.stringify(line),
-    );
+  for (const end of '\u2028\u2029\uf10a\uf10d')
+    for (const line of [`-(1)${end}\uff06A2`, `\uf109\uff0d(1)${end}&A2`])
+      assert.equal(
+        deviceEditFileValue(`x y\n${line}`),
+        '[read only]',
+        JSON.stringify(line),
+      );
   // U+F100 becomes a NUL, and Excel drops it.
   assert.equal(deviceEditFileValue('x y\ndev\uf100ice-9'), '[read only]');
   // A value with one line stays, as it does in ASCII.
