@@ -624,7 +624,7 @@ test('a 403, a 412, and a 429 end the run at each read of the steps', async (t) 
 });
 
 test('a stop in each step sends no later reset and restores the user', async (t) => {
-  const stop = async (label, hooks) => {
+  const stop = async (label, hooks, expected = 'stop-SIGTERM') => {
     const events = new EventEmitter();
     const result = await run(
       t,
@@ -635,7 +635,7 @@ test('a stop in each step sends no later reset and restores the user', async (t)
       label,
     );
     const { outcome, restored } = result.evidence;
-    assert.equal(outcome, 'stop-SIGTERM', label);
+    assert.equal(outcome, expected, label);
     const writes = sentWrites(result.directory);
     if (restored === null) assert.deepEqual(writes, [], label);
     else {
@@ -645,11 +645,12 @@ test('a stop in each step sends no later reset and restores the user', async (t)
     return writes.length;
   };
   for (const index of WRITES.keys()) {
-    // The last reset ends the steps, so a stop during it changes nothing.
-    if (index === WRITES.length - 1) continue;
-    const count = await stop(`write ${index + 1}`, (emit) => ({
-      onWrite: (number) => number === index + 1 && emit(),
-    }));
+    const count = await stop(
+      `write ${index + 1}`,
+      (emit) => ({ onWrite: (number) => number === index + 1 && emit() }),
+      // No step follows the last reset, so a stop during it ends nothing.
+      index === WRITES.length - 1 ? 'completed' : undefined,
+    );
     assert.equal(count, index + 1 + RESTORE.length);
   }
   // The steps wait 60 seconds once, and one second ten times in each of the two holds.
