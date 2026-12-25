@@ -34,19 +34,29 @@ test('the device module exports the shared rules, so each rule stands once', () 
   }
 });
 
-test('the header match maps each column list in any order, letter case, and padding', () => {
-  assert.deepEqual(match([' checksum ', 'Grade', 'NOTE', 'row id']), {
+test('the header match maps each column list in any order behind the first column, letter case, and padding', () => {
+  assert.deepEqual(match([' row id ', 'Grade', 'CHECKSUM', 'note']), {
     ok: true,
     match: {
       columns: [
-        { key: 'id', header: 'Row ID', index: 3 },
-        { key: 'note', header: 'Note', index: 2 },
-        { key: 'checksum', header: 'Checksum', index: 0 },
+        { key: 'id', header: 'Row ID', index: 0 },
+        { key: 'note', header: 'Note', index: 3 },
+        { key: 'checksum', header: 'Checksum', index: 2 },
       ],
       unknown: [{ header: 'Grade', index: 1 }],
       warnings: ['The column "Grade" is unknown. It stays out of every write.'],
     },
   });
+  // A missing column and two equal headers come first, because the person repairs them first.
+  for (const [headers, reason] of [
+    [
+      ['Note', 'Row ID', 'Checksum'],
+      'The Row ID column must be the first column of the file.',
+    ],
+    [['Note', 'Row ID'], 'The file is missing the Checksum column.'],
+    [['Note', 'Row ID', 'Row ID'], 'The file holds two "Row ID" columns'],
+  ])
+    assert.equal(match(headers).reason.startsWith(reason), true, reason);
 });
 
 test('the header match refuses a missing column and two equal headers', () => {
