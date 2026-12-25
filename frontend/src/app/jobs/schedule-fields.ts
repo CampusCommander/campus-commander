@@ -438,13 +438,13 @@ function counterText(progress: JobProgress): string {
 export function scheduleRunProgressLines(
   status: JobStatus,
   progress: JobProgress,
-  entityType: JobScheduleJob['entityType'],
+  job: Pick<JobScheduleJob, 'action' | 'entityType'>,
 ): [string, string] {
   const total = progress.total ?? progress.succeeded;
   const done = `${progress.succeeded.toLocaleString(
     'en-US',
   )} of ${total.toLocaleString('en-US')} complete`;
-  const read = `${entityCountText(entityType, progress.succeeded)} read`;
+  const read = `${entityCountText(job.entityType, progress.succeeded)} read`;
   const first = progress.total === null ? read : done;
   switch (status) {
     case 'accepted':
@@ -466,7 +466,13 @@ export function scheduleRunProgressLines(
     case 'needs-review':
       return [first, counterText(progress) || 'Needs review'];
     case 'cancelled':
-      return [first, counterText(progress) || 'Cancelled'];
+      // A refresh without a total stores one entry for the whole read, so it shows no count.
+      return [
+        first,
+        job.action === 'refresh-inventory' && progress.total === null
+          ? 'Refresh cancelled'
+          : counterText(progress) || 'Cancelled',
+      ];
     default:
       return ['Not started', 'In progress'];
   }
@@ -519,7 +525,7 @@ export function scheduleRunRow(
     progress: scheduleRunProgressLines(
       execution.status,
       execution.progress,
-      job.entityType,
+      job,
     ),
     created: scheduleTimestamp(execution.createdAt, timeZone, now),
     duration: scheduleRunDuration(execution, now),

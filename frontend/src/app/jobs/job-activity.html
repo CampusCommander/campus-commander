@@ -138,16 +138,16 @@
               (click)="close(false)"
             >
               <mat-icon
-                [class]="'row-icon tone-' + statusTone(job.status)"
+                [class]="'row-icon tone-' + recentTone(job)"
                 fontSet="material-symbols-outlined"
                 aria-hidden="true"
-                >{{ recentIcon(job.status) }}</mat-icon
+                >{{ recentIcon(job) }}</mat-icon
               >
               <span class="row-body">
                 <span class="row-title"
                   >{{ job.displayId }} · {{ actionLabel(job.action) }}</span
                 >
-                <span [class]="'row-sub tone-' + statusTone(job.status)"
+                <span [class]="'row-sub tone-' + recentTone(job)"
                   >{{ recentLine(job) }}</span
                 >
               </span>

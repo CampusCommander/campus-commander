@@ -924,9 +924,52 @@ test('each Reconcile check runs its own coverage action', async () => {
       customer,
       correlationId,
       check,
+      neverRequested,
     );
     assert.deepEqual(calls, [[action, correlationId]]);
   }
+});
+
+/** The requester test serves the read check of a caller without a job permission alone. */
+const neverRequested = async () => {
+  throw new Error('The Reconcile check asked for the requester.');
+};
+
+test('the requester passes the read check without a denial, and no write check', async () => {
+  const requester = {
+    ...session,
+    identity: { ...session.identity, grants: [], assetCoverage: [] },
+  };
+  const calls = [];
+  const auth = {
+    authorize: async () => {
+      throw new Error('The Reconcile coverage check must not read grants.');
+    },
+    authorizeCoverage: async (_session, action) => {
+      calls.push(action);
+      throw new ForbiddenException(
+        'This action requires additional permission.',
+      );
+    },
+  };
+  const run = (check) =>
+    requireReconcileActions(
+      auth,
+      requester,
+      customer,
+      correlationId,
+      check,
+      async () => true,
+    );
+  await run('read');
+  assert.deepEqual(calls, []);
+  for (const check of ['update', 'status', 'deprovision'])
+    await assert.rejects(run(check), ForbiddenException);
+  assert.deepEqual(calls, [
+    'devices:write',
+    'devices:status',
+    'devices:deprovision',
+  ]);
 });
 
 test('a jobs:manage coverage reads and reconciles with the manage action', async () => {
@@ -951,7 +994,14 @@ test('a jobs:manage coverage reads and reconciles with the manage action', async
       return 'all';
     },
   };
-  await requireReconcileActions(auth, manager, customer, correlationId, 'read');
+  await requireReconcileActions(
+    auth,
+    manager,
+    customer,
+    correlationId,
+    'read',
+    neverRequested,
+  );
   // The manage coverage carries the job read, so the check never asks for jobs:read as well.
   assert.deepEqual(calls, [['jobs:manage', correlationId]]);
   // The device action of each Reconcile stays.
@@ -962,6 +1012,7 @@ test('a jobs:manage coverage reads and reconciles with the manage action', async
     customer,
     correlationId,
     'update',
+    neverRequested,
   );
   assert.deepEqual(calls, [['devices:write', correlationId]]);
 });
@@ -989,7 +1040,14 @@ test('a read refusal asks for jobs:read', async () => {
     },
   };
   await assert.rejects(
-    requireReconcileActions(auth, reader, customer, correlationId, 'read'),
+    requireReconcileActions(
+      auth,
+      reader,
+      customer,
+      correlationId,
+      'read',
+      async () => false,
+    ),
     ForbiddenException,
   );
   assert.deepEqual(coverageCalls, [['jobs:read', correlationId]]);

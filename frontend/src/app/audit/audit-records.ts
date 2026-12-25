@@ -13,7 +13,10 @@ import {
 } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
 import { RouterLink } from '@angular/router';
-import type { AuditRecordRow } from '@campus/application-contracts';
+import type {
+  AuditEntityOutcome,
+  AuditRecordRow,
+} from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
 import { actionLabel, formatTimestamp } from '../jobs/job-fields';
 import { AuditFilterEditor } from './audit-filter';
@@ -31,7 +34,6 @@ import {
   entityTypeLabel,
   personName,
   type AuditFilter,
-  type AuditOutcome,
 } from './audit-fields';
 import {
   AUDIT_RECORDS_PAGE_SIZE,
@@ -125,7 +127,7 @@ export class AuditRecordsPage implements OnInit, OnDestroy {
     this.store.leave();
   }
 
-  protected outcomeOf(row: AuditRecordRow): AuditOutcome | null {
+  protected outcomeOf(row: AuditRecordRow): AuditEntityOutcome | null {
     return row.kind === 'job' ? (row.entityOutcome ?? null) : null;
   }
 

@@ -3059,6 +3059,10 @@ test('G1 and R5: a failed listing plans no batch, applies no cache, and skips bo
     0,
     1,
     'quota',
+    0,
+    0,
+    0,
+    0,
   ]);
   const results = await run.store.readJson(
     resultsPath(run.jobId, executionId),
@@ -3110,11 +3114,16 @@ test('a cancel request read before a page ends the listing cancelled and skips t
   );
   const finalized = await run.finalize(executionId);
   assert.equal(finalized.status, 'cancelled');
+  // The one entry of the whole read is a cancelled entry.
   assert.deepEqual(run.database.calls.at(-1).values.slice(2), [
     'cancelled',
     0,
     1,
     'interrupted',
+    0,
+    1,
+    0,
+    0,
   ]);
   assert.deepEqual(run.fixture.spy.applied, []);
 });
@@ -3194,6 +3203,10 @@ test('R8: finalize of a file-planned type needs no jobConfig item list', async (
     0,
     1,
     'quota',
+    0,
+    0,
+    0,
+    0,
   ]);
 });
 
@@ -6811,20 +6824,20 @@ test('a poll round records its counts on the open batch row, a repeated round se
   await pollRun(run, executionId, 0, 0);
   assert.deepEqual(
     recorded().map((call) => call.values),
-    [[run.customerId, executionId, 'pollCommands', 0, 0, 2, 0]],
+    [[run.customerId, executionId, 'pollCommands', 0, 0, 2, 0, 0, 0, 0, 0]],
   );
   assert.ok(recorded()[0].inTransaction);
   assert.equal(
     run.database.batchOf(executionId, 'pollCommands', 0).successCount,
     2,
   );
-  // The next round settles no new command and sends the same two counts.
+  // The next round settles no new command and sends the same counts.
   await pollRun(run, executionId, 1, 0);
   assert.deepEqual(
     recorded().map((call) => call.values),
     [
-      [run.customerId, executionId, 'pollCommands', 0, 0, 2, 0],
-      [run.customerId, executionId, 'pollCommands', 0, 10, 2, 0],
+      [run.customerId, executionId, 'pollCommands', 0, 0, 2, 0, 0, 0, 0, 0],
+      [run.customerId, executionId, 'pollCommands', 0, 10, 2, 0, 0, 0, 0, 0],
     ],
   );
   assert.equal(
@@ -8563,6 +8576,10 @@ test('Ruling 7: a refused begin writes failed results, records the summary, and 
     0,
     run.items.length,
     'permission-changed',
+    0,
+    0,
+    0,
+    0,
   ]);
   const state = run.database.stateOf(first.executionId);
   assert.equal(state.status, 'failed');
@@ -10063,6 +10080,159 @@ test('audit index: a failed category create holds a null entityId and its schema
   ]);
 });
 
+test('audit index: an unknown category create holds a null entityId and the outcome unknown', async () => {
+  const schemaName = 'examplecategory';
+  const { run, executionId } = await categoryCreateScenario({
+    success: [],
+    failure: [{ [schemaName]: { error: 'unknown', outcome: 'unknown' } }],
+  });
+  assert.equal((await finalizeRun(run, executionId)).status, 'needs-review');
+  assert.deepEqual(indexRows(run.database), [
+    { itemKey: schemaName, entityId: null, outcome: 'unknown', batch: 0 },
+  ]);
+});
+
+/**
+ * The failure codes of twenty items, with null for a success. Each outcome has its own number of
+ * items, so no count can stand in for another one: 5 succeeded, 5 failed, 1 skipped, 2 cancelled,
+ * 3 unknown, and 4 expired.
+ */
+const countedCodes = [
+  ...Array(5).fill(null),
+  ...Array(5).fill('quota'),
+  'skipped',
+  ...Array(2).fill('cancelled'),
+  ...Array(3).fill('unknown'),
+  ...Array(4).fill('expired'),
+];
+
+test('result counts: each finish, each finalize, and a replay carry the four counts of the canonical file for a type without a scope check', async () => {
+  const run = await scenario({
+    items: countedCodes.map((fail, index) =>
+      echoItem(index + 1, fail === null ? {} : { fail }),
+    ),
+    batchSize: 20,
+    roundSize: 20,
+    add: { entityIndex: {} },
+  });
+  assert.equal(run.definition.itemActions, null, 'no scope check');
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  for (const step of ['updateApiData', 'updateEntityCache'])
+    await batchCall(run, executionId, step, 0, 0);
+  // The values: success, failure, skipped, paths, cancelled, unknown, and expired.
+  assert.deepEqual(
+    finishValuesOf(run).map((values) => values.slice(6)),
+    Array(2).fill([5, 15, 1, null, 2, 3, 4]),
+  );
+  run.database.cancel(executionId);
+  await finalizeRun(run, executionId);
+  await finalizeRun(run, executionId);
+  const [first, replay, ...others] = finalizeValuesOf(run);
+  assert.deepEqual(others, []);
+  // The values: status, success, failure, code, skipped, cancelled, unknown, and expired.
+  assert.deepEqual(first.slice(2, 5), ['cancelled', 5, 15]);
+  assert.deepEqual(first.slice(6), [1, 2, 3, 4]);
+  assert.deepEqual(replay, first, 'a replay sends the same counts');
+  // The index names the outcome of each code. Every other code is a failed item.
+  assert.deepEqual(
+    indexPages(run.database)[0].map((row) => row.outcome),
+    countedCodes.map((code) =>
+      code === null ? 'succeeded' : code === 'quota' ? 'failed' : code,
+    ),
+  );
+});
+
+test('result counts: an open poll round carries its skipped item and its expired commands, and a replayed round sends the same counts', async () => {
+  const codes = ['skipped', 'expired', 'expired', 'quota'];
+  const run = await pollScenario({
+    items: Array.from({ length: 8 }, (_, index) => ({ [`d${index + 1}`]: {} })),
+    batchSize: 8,
+    script: {
+      pollCommands: (state) => {
+        const waiting = state.issued ?? [];
+        if (waiting.length < 8) return settleAll(state);
+        const [done, ...rest] = waiting.map((entry) => Object.keys(entry)[0]);
+        return {
+          success: [{ [done]: { commandState: 'executed' } }],
+          failure: codes.map((error, index) => ({ [rest[index]]: { error } })),
+          issued: waiting.slice(5),
+        };
+      },
+    },
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'issueCommands', 0, 0);
+  assert.equal((await pollRun(run, executionId, 0, 0)).done, false);
+  assert.equal((await pollRun(run, executionId, 0, 1)).done, false);
+  // The values: success, failure, skipped, cancelled, unknown, and expired.
+  assert.deepEqual(
+    run.database.calls
+      .filter((call) => call.name === 'record_job_execution_poll_round')
+      .map((call) => call.values.slice(5)),
+    Array(2).fill([1, 4, 1, 0, 0, 2]),
+  );
+  // The last round finishes the batch with the counts of the final file.
+  assert.equal((await pollRun(run, executionId, 1, 0)).done, true);
+  assert.deepEqual(finishValuesOf(run).at(-1).slice(6), [
+    4,
+    4,
+    1,
+    null,
+    0,
+    0,
+    2,
+  ]);
+});
+
+test('result counts: a refused start carries the counts of the canonical file', async () => {
+  const run = await scenario({ items: [echoItem(1), echoItem(2)] });
+  run.database.refuseBeginPermission();
+  await beginRun(run);
+  // The values: status, success, failure, code, skipped, cancelled, unknown, and expired.
+  assert.deepEqual(finalizeValuesOf(run)[0].slice(2), [
+    'failed',
+    0,
+    2,
+    'permission-changed',
+    0,
+    0,
+    0,
+    0,
+  ]);
+  // Another writer wins the file race here, so its file supplies the counts.
+  const lost = await scenario({ items: [echoItem(1), echoItem(2)] });
+  lost.database.refuseBeginPermission();
+  const racing = Object.create(lost.store);
+  racing.writeJson = async (target, value, max) => {
+    const failure = countedCodes
+      .slice(10)
+      .map((error, index) => ({ [`item-${index}`]: { error } }));
+    await lost.store.writeJson(target, { ...value, failure }, max);
+    return await lost.store.writeJson(target, value, max);
+  };
+  const frame = new JobStepFrame({
+    database: lost.database,
+    store: racing,
+    types: lost.types,
+  });
+  await frame.run(
+    { step: 'begin', ...lost.base, kestraExecutionId: 'kestra-lost-start' },
+    signal(),
+  );
+  assert.deepEqual(finalizeValuesOf(lost)[0].slice(2), [
+    'failed',
+    0,
+    10,
+    'permission-changed',
+    1,
+    2,
+    3,
+    4,
+  ]);
+});
+
 /** One scoped device job on the frame for the OU access S2-B3 tests. */
 async function scopedDeviceScenario(over = {}) {
   const type = over.type ?? 'deviceUpdate';
@@ -10493,12 +10663,15 @@ test('OU scope: the success, failure, and skip counts are exact for a mixed batc
   await batchCall(mixed, mixedBegun.executionId, 'verifyApiData', 0, 0);
   await batchCall(mixed, mixedBegun.executionId, 'updateEntityCache', 0, 0);
   await finalizeRun(mixed, mixedBegun.executionId);
-  assert.deepEqual(finalizeValuesOf(mixed).at(-1).slice(2, 8), [
+  assert.deepEqual(finalizeValuesOf(mixed).at(-1).slice(2), [
     'completed-with-errors',
     1,
     2,
     'request-failed',
     1,
+    0,
+    0,
+    0,
   ]);
 
   // A batch that only skips: two failures, two skips, no sent path, no provider call.
@@ -10515,12 +10688,15 @@ test('OU scope: the success, failure, and skip counts are exact for a mixed batc
   await batchCall(skipped, skippedBegun.executionId, 'verifyApiData', 0, 0);
   await batchCall(skipped, skippedBegun.executionId, 'updateEntityCache', 0, 0);
   await finalizeRun(skipped, skippedBegun.executionId);
-  assert.deepEqual(finalizeValuesOf(skipped).at(-1).slice(2, 8), [
+  assert.deepEqual(finalizeValuesOf(skipped).at(-1).slice(2), [
     'failed',
     0,
     2,
     'permission-changed',
     2,
+    0,
+    0,
+    0,
   ]);
 });
 
@@ -10545,12 +10721,15 @@ test('OU scope: a three-step type passes each step skip count and the final exec
   await batchCall(run, executionId, 'updateEntityCache', 0, 0);
   assert.deepEqual(finishValuesOf(run).at(-1).slice(6, 9), [1, 1, 1]);
   await finalizeRun(run, executionId);
-  assert.deepEqual(finalizeValuesOf(run).at(-1).slice(2, 8), [
+  assert.deepEqual(finalizeValuesOf(run).at(-1).slice(2), [
     'completed-with-errors',
     1,
     1,
     'permission-changed',
     1,
+    0,
+    0,
+    0,
   ]);
 });
 
@@ -11111,15 +11290,28 @@ for (const family of ['account', 'value']) {
     assert.deepEqual(await outcomesOf(run), stoppedOutcomes);
     assert.equal((await run.results()).status, 'needs-review');
     const [, , ...summary] = run.database.valuesOf('finalize_job_execution')[0];
-    assert.deepEqual(summary, ['needs-review', 3, 6, 'request-failed', 1]);
+    // The last four values: one skipped, no cancelled, two unknown, and no expired user.
+    assert.deepEqual(summary, [
+      'needs-review',
+      3,
+      6,
+      'request-failed',
+      1,
+      0,
+      2,
+      0,
+    ]);
     const [[, , rows]] = run.database.valuesOf('record_entity_jobs');
     const index = JSON.parse(rows);
+    // The index keeps an outcome that is not a failure. Every other code is a failed user.
     assert.deepEqual(
       Object.fromEntries(index.map((row) => [row.entityId, row.outcome])),
       Object.fromEntries(
         Object.entries(stoppedOutcomes).map(([userId, outcome]) => [
           userId,
-          outcome === 'succeeded' ? outcome : 'failed',
+          ['succeeded', 'unknown', 'skipped'].includes(outcome)
+            ? outcome
+            : 'failed',
         ]),
       ),
     );
@@ -11151,7 +11343,7 @@ for (const family of ['account', 'value']) {
           ({ state }) => state === 'unavailable',
         ),
       ]),
-      index.map(({ outcome }) => [outcome, outcome === 'failed']),
+      index.map(({ outcome }) => [outcome, outcome !== 'succeeded']),
     );
   });
 

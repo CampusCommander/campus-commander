@@ -268,6 +268,7 @@ Owner, in the main chat: "yes to all".
 
 The answer to question 1 signs off S2 and S3. The count fix follows separately.
 The answer to question 2 allows Reconcile on an own job without Job Read.
+The requester needs only the write permission of the operation for Reconcile on an own job.
 The answer covers no live Google call and no new live scope. The live checks L1 to L3 of S1 stay open.
 
 PRs #511 to #519, #522 to #527, #529, #533, #537, #539, #542, and #543 hold the S2 and S3 build.
@@ -349,7 +350,6 @@ The sign-off accepts these defaults. An SC number names a choice of [design sect
 ### Follow separately
 
 - Cancelled and unknown results count as failed on the Jobs list, in the bell, and in Audit.
-- Reconcile on an own job without Job Read is allowed. It is not built yet.
 
 ### Known limits
 

@@ -6,6 +6,7 @@ import {
   auditReportItemSchema,
   auditReportRowSchema,
   userAttributeKey,
+  type AuditEntityOutcome,
   type AuditReportDataKey,
   type AuditReportFile,
   type AuditReportItem,
@@ -76,7 +77,7 @@ const SOURCE_LAYOUTS: Readonly<Record<AuditReportType, SourceLayout>> = {
 
 /** One source entry read from a batchResults file or from `results.json`. */
 interface SourceEntry {
-  readonly outcome: 'succeeded' | 'failed';
+  readonly outcome: AuditEntityOutcome;
   readonly value: unknown;
 }
 
@@ -219,8 +220,8 @@ async function readSourceEntry(
         );
   const file = await readJsonOrMissing(store, path, JOB_RESULTS_MAX_BYTES);
   if (!isRecord(file)) return undefined;
-  // The result files name the arrays `success` and `failure`; the index outcome names the
-  // entry `succeeded` or `failed`.
+  // The result files hold two arrays. The array `failure` holds each entry without a success, so
+  // it also holds a cancelled, unknown, expired, or skipped entry.
   const entries = file[item.outcome === 'succeeded' ? 'success' : 'failure'];
   if (!Array.isArray(entries)) return undefined;
   const found = findEntry(entries, item.itemKey);

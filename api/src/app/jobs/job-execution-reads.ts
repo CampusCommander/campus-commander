@@ -68,6 +68,9 @@ export interface ExecutionStepState {
   success_sum: number;
   failure_sum: number;
   skipped_sum: number;
+  cancelled_sum: number;
+  unknown_sum: number;
+  expired_sum: number;
 }
 
 /** One recorded device value of `jobConfig.json` `data.recorded`. */
@@ -196,8 +199,9 @@ function resultStepOf(
  * The counts that the progress block shows for one new-model job (ruling 3). A terminal
  * execution counts its own counters. Another execution counts the batch sums of the result
  * step of its type. A type without a result step, and a job without an execution, count 0.
- * A skipped entry is part of the failure count, so the failed answer subtracts the skipped
- * count.
+ * The failure count is the total of the entries without a success. A skipped, cancelled,
+ * unknown, or expired entry is part of it and is not a failed item (090), so the failed answer
+ * subtracts the four counts. Each count is a required input, so no caller can leave one out.
  */
 export function executionProgressCounts(
   input: {
@@ -205,24 +209,38 @@ export function executionProgressCounts(
     terminal: boolean;
     successCount: number;
     failureCount: number;
-    skippedCount?: number;
+    skippedCount: number;
+    cancelledCount: number;
+    unknownCount: number;
+    expiredCount: number;
     steps: readonly ExecutionStepState[];
   },
   reads: Readonly<Record<string, JobTypeRead>> = JOB_TYPE_READS,
-): { succeeded: number; failed: number; skipped: number } {
-  const failureTotal = input.terminal ? input.failureCount : 0;
+): {
+  succeeded: number;
+  failed: number;
+  unknown: number;
+  skipped: number;
+  expired: number;
+  cancelled: number;
+} {
   const step = input.terminal
     ? undefined
     : resultStepOf(input.type, input.steps, reads);
-  const failedTotal = input.terminal ? failureTotal : (step?.failure_sum ?? 0);
-  const skipped = Math.max(
-    0,
-    input.terminal ? (input.skippedCount ?? 0) : (step?.skipped_sum ?? 0),
-  );
+  const count = (stored: number, sum: number | undefined) =>
+    input.terminal ? stored : (sum ?? 0);
+  const failures = count(input.failureCount, step?.failure_sum);
+  const unknown = count(input.unknownCount, step?.unknown_sum);
+  const skipped = count(input.skippedCount, step?.skipped_sum);
+  const expired = count(input.expiredCount, step?.expired_sum);
+  const cancelled = count(input.cancelledCount, step?.cancelled_sum);
   return {
-    succeeded: input.terminal ? input.successCount : (step?.success_sum ?? 0),
-    failed: Math.max(0, failedTotal - skipped),
+    succeeded: count(input.successCount, step?.success_sum),
+    failed: Math.max(0, failures - unknown - skipped - expired - cancelled),
+    unknown,
     skipped,
+    expired,
+    cancelled,
   };
 }
 
@@ -760,7 +778,7 @@ export async function readExecutionDeprovisionReason(
 /**
  * Attach the step states of the latest executions of one answer, in one query (ruling 3). The
  * read joins `cc.jobs` and applies the job visibility rule, as every execution read does (ruling 8).
- * Each row carries the item total, the finished items, and both batch sums of its step. The
+ * Each row carries the item total, the finished items, and the six batch sums of its step. The
  * caller passes the rows method of its own database handle.
  */
 export async function attachExecutionSteps(
@@ -782,7 +800,10 @@ export async function attachExecutionSteps(
       COALESCE(b.items_finished,0)::int AS items_finished,
       COALESCE(b.success_sum,0)::int AS success_sum,
       COALESCE(b.failure_sum,0)::int AS failure_sum,
-      COALESCE(b.skipped_sum,0)::int AS skipped_sum
+      COALESCE(b.skipped_sum,0)::int AS skipped_sum,
+      COALESCE(b.cancelled_sum,0)::int AS cancelled_sum,
+      COALESCE(b.unknown_sum,0)::int AS unknown_sum,
+      COALESCE(b.expired_sum,0)::int AS expired_sum
       FROM cc.job_execution_steps s
       JOIN cc.job_executions e ON e.execution_id=s.execution_id
       JOIN cc.jobs j ON j.job_id=e.job_id
@@ -792,7 +813,10 @@ export async function attachExecutionSteps(
             AS items_finished,
           sum(b.success_count)::int AS success_sum,
           sum(b.failure_count)::int AS failure_sum,
-          sum(b.skipped_count)::int AS skipped_sum
+          sum(b.skipped_count)::int AS skipped_sum,
+          sum(b.cancelled_count)::int AS cancelled_sum,
+          sum(b.unknown_count)::int AS unknown_sum,
+          sum(b.expired_count)::int AS expired_sum
         FROM cc.job_execution_batches b
         WHERE b.execution_id=s.execution_id AND b.step_name=s.step_name) b ON true
       WHERE s.execution_id=ANY($4::uuid[]) AND j.customer_id=$3

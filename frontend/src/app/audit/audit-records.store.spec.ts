@@ -70,6 +70,10 @@ const jobRow = (
   status: 'completed-with-errors',
   succeeded: 2,
   failed: 1,
+  unknown: 0,
+  expired: 0,
+  skipped: 0,
+  cancelled: 0,
   ...overrides,
 });
 

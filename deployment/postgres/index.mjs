@@ -190,6 +190,7 @@ export async function loadMigrations() {
       '087-user-protection',
       '088-user-account-jobs',
       '089-user-password-reset',
+      '090-result-counts',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -444,17 +445,21 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
       // Design 4.2 to 4.4 and section 14 slice 10a. The runtime role calls the seven state
       // functions of the new execution model, and it reads the three state tables of a job that
       // `cc.job_visible` admits. Every write still goes through a function: the role holds no
-      // INSERT, UPDATE, or DELETE on any table. `cc.job_schedules` stays private.
+      // INSERT, UPDATE, or DELETE on any table. `cc.job_schedules` stays private. Migration 090
+      // adds the last three counts of both finish functions and drops each earlier signature.
+      const counts = migrations.some(({ id }) => id === '090-result-counts')
+        ? ',integer,integer,integer'
+        : '';
       await client.query(`GRANT SELECT ON cc.job_executions, cc.job_execution_steps,
         cc.job_execution_batches TO ${role};
         GRANT EXECUTE ON FUNCTION
         cc.create_job_execution(text,uuid,text,text,text[]),
         cc.start_job_execution_step(text,uuid,text,integer[]),
         cc.claim_job_execution_batch(text,uuid,text,integer,integer),
-        cc.finish_job_execution_batch(text,uuid,text,integer,integer,text,integer,integer,integer,text[]),
+        cc.finish_job_execution_batch(text,uuid,text,integer,integer,text,integer,integer,integer,text[]${counts}),
         cc.finish_job_execution_step(text,uuid,text,text),
         cc.set_job_execution_awaiting(text,uuid,boolean),
-        cc.finalize_job_execution(text,uuid,text,integer,integer,text,integer) TO ${role}`);
+        cc.finalize_job_execution(text,uuid,text,integer,integer,text,integer${counts}) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '041-job-execution-read')) {
       // Design 6.2 step 7 and slice 4 ruling 9. The runtime role reads one execution and its step
@@ -648,9 +653,9 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
       // Jobs fix FX-3. Each command poll round records its counts on the open batch row, so the
       // jobs grid, the activity panel, and the executions list read the batch sums while the batch
       // stays open. The function is SECURITY DEFINER with the fixed search path, and the runtime
-      // role holds no direct grant on the batch table.
+      // role holds no direct grant on the batch table. Migration 090 adds the last four counts.
       await client.query(`GRANT EXECUTE ON FUNCTION
-        cc.record_job_execution_poll_round(text,uuid,text,integer,integer,integer,integer) TO ${role}`);
+        cc.record_job_execution_poll_round(text,uuid,text,integer,integer,integer,integer${migrations.some(({ id }) => id === '090-result-counts') ? ',integer,integer,integer,integer' : ''}) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '066-audit-permission')) {
       // Audit slice card 1. The Audit gate is SECURITY DEFINER with the fixed search path, so the

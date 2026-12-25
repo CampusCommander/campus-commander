@@ -1781,7 +1781,16 @@ test('R4: a fetched item whose cache batch failed is a failure, and an applied b
   const summary = scenario.database.calls.find(
     (call) => call.name === 'finalize_job_execution',
   );
-  assert.deepEqual(summary.values.slice(2), ['failed', 1, 1, 'interrupted']);
+  assert.deepEqual(summary.values.slice(2), [
+    'failed',
+    1,
+    1,
+    'interrupted',
+    0,
+    0,
+    0,
+    0,
+  ]);
 });
 
 test('R6: an event publication fault changes no answer of an applied cache batch', async () => {

@@ -12,7 +12,7 @@ import {
 import { RouterLink } from '@angular/router';
 import { MatButtonModule } from '@angular/material/button';
 import { MatIconModule } from '@angular/material/icon';
-import type { JobStatus, JobSummary } from '@campus/application-contracts';
+import type { JobSummary } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
 import {
   actionLabel,
@@ -21,9 +21,9 @@ import {
   formatTimestamp,
   progressPercent,
   recentLine,
+  recentTone,
   runningLine,
   scopeLabel,
-  statusTone,
   waitingLine,
 } from './job-fields';
 import { JobActivityStore } from './job-activity.store';
@@ -85,7 +85,7 @@ export class JobActivity {
       : `Activity: ${running}`;
   });
 
-  protected readonly statusTone = statusTone;
+  protected readonly recentTone = recentTone;
   protected readonly actionLabel = actionLabel;
   protected readonly scopeLabel = scopeLabel;
   protected readonly runningLine = runningLine;
@@ -121,8 +121,8 @@ export class JobActivity {
   }
 
   /** One icon per status tone. An unknown outcome never reads as success (mockup note 5). */
-  protected recentIcon(status: JobStatus): string {
-    switch (statusTone(status)) {
+  protected recentIcon(job: JobSummary): string {
+    switch (recentTone(job)) {
       case 'success':
         return 'check_circle';
       case 'warning':
