@@ -58,14 +58,15 @@ export function jobInViewSql(alias = 'j'): string {
 /**
  * The `canCancel` column of one job header row: the job has a type, and a viewer of `jobs:manage`
  * alone passes `cc.job_in_view` with the requester and the recorded paths (design 3.10 item 3,
- * card scope item 5). The job state does not matter.
+ * card scope item 5). The job state does not matter. No request stops a password reset, so its job
+ * answers false for each person (S4 design section 1).
  */
 export function jobCanCancelSql(
   actor: string,
   version: string,
   alias = 'j',
 ): string {
-  return `(${alias}.type IS NOT NULL AND cc.job_in_view(cc.job_viewer(${actor},${version},ARRAY['jobs:manage']),${alias}.requested_by,${alias}.target_org_unit_paths))`;
+  return `(${alias}.type IS NOT NULL AND ${alias}.type<>'userPasswordReset' AND cc.job_in_view(cc.job_viewer(${actor},${version},ARRAY['jobs:manage']),${alias}.requested_by,${alias}.target_org_unit_paths))`;
 }
 
 /**

@@ -1,9 +1,12 @@
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createRequire, registerHooks } from 'node:module';
+import { connect } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { after, before, beforeEach, test } from 'node:test';
+import { userPasswordResetRequestSchema } from '@campus/application-contracts';
 import esbuild from 'esbuild';
 import { ZodError } from 'zod';
 
@@ -237,8 +240,27 @@ Controller('api/auth/probe')(AuthProbeController);
 authRoute(Get, 'unauthorized', 'unauthorized');
 authRoute(Get, 'unavailable', 'unavailable');
 
+const digest = (text) => createHash('sha256').update(text).digest('hex');
+
+/** The password reset route with the real contract. It answers a proof of the parsed value. */
+class ResetProbeController {
+  reset(body) {
+    const { password } = userPasswordResetRequestSchema.parse(body);
+    return { sha256: digest(password) };
+  }
+}
+Controller('api/users/password-resets')(ResetProbeController);
+Post()(
+  ResetProbeController.prototype,
+  'reset',
+  Object.getOwnPropertyDescriptor(ResetProbeController.prototype, 'reset'),
+);
+Body()(ResetProbeController.prototype, 'reset', 0);
+
 class ProbeModule {}
-Module({ controllers: [ProbeController, AuthProbeController] })(ProbeModule);
+Module({
+  controllers: [ProbeController, AuthProbeController, ResetProbeController],
+})(ProbeModule);
 
 /** The log lines that the filter writes. */
 const entries = [];
@@ -246,6 +268,10 @@ const testLogger = {
   error: (message) => entries.push(String(message)),
   warn: (message) => entries.push(String(message)),
 };
+/** Each line that a source writes to the console in place of a logger. */
+const consoleLines = [];
+for (const level of ['debug', 'error', 'info', 'log', 'warn'])
+  console[level] = (...values) => consoleLines.push(values.map(String).join());
 
 let app;
 let origin;
@@ -278,6 +304,7 @@ after(async () => {
 beforeEach(() => {
   entries.length = 0;
   warnings.length = 0;
+  consoleLines.length = 0;
 });
 
 /** One request through the real filter. */
@@ -521,6 +548,178 @@ test('a malformed preview body keeps its 400 answer and writes no log entry', as
       !entries.join('').includes(text),
       `the log line holds a preview body value: ${text}`,
     );
+});
+
+/** The paths that Express takes as the password reset route. */
+const RESET_PATHS = [
+  '/api/users/password-resets',
+  '/API/Users/PASSWORD-Resets',
+  '/api/users/password-resets/',
+  '/API/USERS/PASSWORD-RESETS/?view=1',
+];
+/** One made-up password for each case. No test holds a literal one. */
+const madeUpPassword = () => randomBytes(12).toString('base64url');
+const resetBody = (password) => ({
+  requestId: randomUUID(),
+  userId: 'user-1',
+  password,
+  changeAtNextSignIn: true,
+});
+
+/** Post bytes without a declared length, or cut the transfer before its declared end. */
+function rawPost(path, headers, bytes, { cut = false } = {}) {
+  return new Promise((resolve) => {
+    const { hostname, port } = new URL(origin);
+    const socket = connect(Number(port), hostname);
+    let text = '';
+    socket.setEncoding('utf8');
+    socket.on('data', (chunk) => (text += chunk));
+    // A refused transfer can end with a reset. The text up to that point is the answer.
+    socket.on('error', () => undefined);
+    socket.on('close', () => resolve(text));
+    const lines = [`POST ${path} HTTP/1.1`, `host: ${hostname}`, ...headers];
+    socket.write(`${lines.join('\r\n')}\r\nconnection: close\r\n\r\n`);
+    if (cut) socket.end(bytes);
+    else {
+      socket.write(`${bytes.length.toString(16)}\r\n`);
+      socket.write(bytes);
+      socket.write('\r\n0\r\n\r\n');
+    }
+  });
+}
+
+/** Require that no answer, header, or log line holds a part of the password. */
+function assertUnheld(password, texts) {
+  const held = [...texts, ...entries, ...warnings, ...consoleLines].join('\n');
+  for (let start = 0; start + 6 <= password.length; start += 1)
+    assert.ok(
+      !held.includes(password.slice(start, start + 6)),
+      'An answer or a log line holds a part of the password.',
+    );
+}
+
+test('a faulty password reset body answers one fixed 400 and quotes nothing', async () => {
+  const json = 'application/json';
+  const faults = {
+    'a body that is not JSON': (secret) => [json, secret],
+    'a cut body': (secret) => [
+      json,
+      JSON.stringify(resetBody(secret)).slice(0, -30),
+    ],
+    'an empty body': () => [json, ''],
+    'no body': () => [json, undefined],
+    'an array': (secret) => [json, JSON.stringify([resetBody(secret)])],
+    'a text': (secret) => [json, JSON.stringify(secret)],
+    'an extra key that is the password': (secret) => [
+      json,
+      JSON.stringify({ ...resetBody(secret), [secret]: secret }),
+    ],
+    'a password of a wrong type': (secret) => [
+      json,
+      JSON.stringify(resetBody([secret])),
+    ],
+    'a wrong charset': (secret) => [
+      `${json}; charset=iso-8859-1`,
+      JSON.stringify(resetBody(secret)),
+    ],
+    'a charset that does not exist': (secret) => [
+      `${json}; charset="utf-9"`,
+      JSON.stringify(resetBody(secret)),
+    ],
+    'a form body': (secret) => [
+      'application/x-www-form-urlencoded',
+      new URLSearchParams({ ['password']: secret }).toString(),
+    ],
+    'a text body': (secret) => ['text/plain', secret],
+    'another JSON type': (secret) => [
+      'application/problem+json',
+      JSON.stringify(resetBody(secret)),
+    ],
+  };
+  for (const path of RESET_PATHS)
+    for (const [fault, bodyOf] of Object.entries(faults)) {
+      const password = madeUpPassword();
+      const [type, body] = bodyOf(password);
+      const response = await fetch(`${origin}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': type },
+        body,
+      });
+      const text = await response.text();
+      assert.deepEqual(
+        [response.status, JSON.parse(text)],
+        [
+          400,
+          {
+            code: 'invalid-request',
+            message: 'The request is invalid. Check the values and retry.',
+            correlationId: response.headers.get('x-correlation-id'),
+          },
+        ],
+        `${fault} at ${path}`,
+      );
+      assertUnheld(password, [text, JSON.stringify([...response.headers])]);
+    }
+  assert.deepEqual([entries, warnings, consoleLines], [[], [], []]);
+});
+
+test('a transfer of a password reset that ends early reaches no controller and no log', async () => {
+  const password = madeUpPassword();
+  const bytes = Buffer.from(JSON.stringify(resetBody(password)));
+  const answer = await rawPost(
+    RESET_PATHS[0],
+    ['content-type: application/json', `content-length: ${bytes.length + 9}`],
+    bytes,
+    { cut: true },
+  );
+  assertUnheld(password, [answer]);
+  assert.deepEqual([entries, warnings, consoleLines], [[], [], []]);
+});
+
+test('a password reset body has a cap of 4,096 bytes, declared or streamed', async () => {
+  /** One valid body with spaces up to the wanted size. */
+  const sized = (password, size) => {
+    const body = JSON.stringify(resetBody(password));
+    return body + ' '.repeat(size - body.length);
+  };
+  for (const path of RESET_PATHS) {
+    const password = madeUpPassword();
+    const answers = [];
+    for (const size of [4096, 4097])
+      answers.push(
+        await request(path, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: sized(password, size),
+        }),
+      );
+    // The route takes the full body, and the parser changes no character of the password.
+    assert.deepEqual(
+      [answers[0].status, answers[0].body],
+      [201, { sha256: digest(password) }],
+      path,
+    );
+    assert.deepEqual(
+      [answers[1].status, answers[1].body],
+      [
+        413,
+        {
+          code: 'payload-too-large',
+          message: 'The request exceeds the size limit.',
+          correlationId: answers[1].correlationId,
+        },
+      ],
+      path,
+    );
+    const streamed = await rawPost(
+      path,
+      ['content-type: application/json', 'transfer-encoding: chunked'],
+      Buffer.from(sized(password, 4097)),
+    );
+    assert.match(streamed, /^HTTP\/1\.1 413 /, path);
+    assertUnheld(password, [JSON.stringify(answers[1]), streamed]);
+  }
+  assert.deepEqual([entries, warnings, consoleLines], [[], [], []]);
 });
 
 test('the API warning serializer omits a credential that a native parser quoted', async () => {

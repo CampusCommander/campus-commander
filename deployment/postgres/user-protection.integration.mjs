@@ -1034,32 +1034,54 @@ export async function qualifyUserProtection({
     );
 
     await check(
-      'pending invitation: a person who signed in and waits for the confirmation is protected; an open, a revoked, an expired invitation, and another issuer protect nobody',
+      'pending invitation: a person who waits for the confirmation and a person whom an open invitation names are protected; an ended invitation, one that names nobody, and another issuer protect nobody',
       async () => {
         // No user here has a principal. Each one has one invitation, and `true` protects.
+        const [names, waits] = [{ names: true }, { waits: true }];
         const invitations = [
-          [ids.plain, true, 'pending', accountsSubject, '1 hour'],
-          // An open invitation holds no candidate, also when it names the expected person.
-          [ids.other, false, 'issued', accountsSubject, '1 hour'],
-          [ids.nonedit, false, 'redeeming', accountsSubject, '1 hour'],
-          [ids.retired, false, 'revoked', accountsSubject, '1 hour'],
-          [ids.alias, false, 'expired', accountsSubject, '1 hour'],
-          // No later call marked this one as expired. Its confirmation is refused by the time.
-          [ids.admin, false, 'pending', accountsSubject, '-1 second'],
-          [ids.both, false, 'pending', otherIssuer, '1 hour'],
-        ];
+          ['pending', true, waits],
+          // The person of an open invitation can use its link and sign in.
+          ['issued', true, names],
+          ['redeeming', true, names],
+          // The database does not know the person of an invitation without an expected subject.
+          ['issued', false, {}],
+          ['redeeming', false, {}],
+          ['issued', false, { ...names, from: otherIssuer }],
+          ['redeeming', false, { ...names, from: otherIssuer }],
+          ['pending', false, { ...waits, from: otherIssuer }],
+          // No later call marked these as expired. The time refuses each later step of them.
+          ['issued', false, { ...names, left: '-1 second' }],
+          ['redeeming', false, { ...names, left: '-1 second' }],
+          ['pending', false, { ...waits, left: '-1 second' }],
+          ['revoked', false, names],
+          ['revoked', false, waits],
+          ['expired', false, names],
+          ['expired', false, waits],
+          ['accepted', false, { ...names, ...waits }],
+        ].map((row, index) => [`s4b1-${suffix}-invited-${index}`, ...row]);
         await migrator.query('BEGIN');
         try {
-          for (const [userId, , status, from, left] of invitations)
+          for (const [userId, status, , more] of invitations) {
+            const { from = accountsSubject, left = '1 hour' } = more;
             await admin(
-              `INSERT INTO cc.application_invitations(id,created_by,issuer,label,expected_subject,token_hash,
-                 intended_grants,status,candidate_subject,candidate_name,created_at,expires_at)
-               SELECT gen_random_uuid(),$1,$2,'S4B1',CASE WHEN open THEN $3 END,
-                 CASE WHEN open THEN md5($3)||md5($3) END,'[]',$4,CASE WHEN NOT open THEN $3 END,
-                 CASE WHEN NOT open THEN 'S4B1' END,now()-interval '1 day',now()+$5::interval
-               FROM (SELECT $4::text IN ('issued','redeeming') AS open) s`,
-              [allReader, from, userId, status, left],
+              `INSERT INTO cc.users(customer_id,user_id,primary_email,org_unit_path,suspended,archived,
+                 two_step_enrolled,aliases,last_entity_sync)
+               SELECT customer_id,$2,$2||'@example.org',org_unit_path,false,false,true,'[]',clock_timestamp()
+                 FROM cc.users WHERE user_id=$1`,
+              [ids.plain, userId],
             );
+            await admin(
+              `INSERT INTO cc.application_invitations(id,created_by,issuer,label,intended_grants,status,
+                 token_hash,expected_subject,candidate_subject,candidate_name,created_at,expires_at)
+               VALUES(gen_random_uuid(),$1,$2,'S4B1','[]',$3,md5($4)||md5($4),
+                 CASE WHEN $5 THEN $4 END,CASE WHEN $6 THEN $4 END,CASE WHEN $6 THEN 'S4B1' END,
+                 now()-interval '1 day',now()+$7::interval)`,
+              [
+                ...[allReader, from, status, userId],
+                ...[more.names === true, more.waits === true, left],
+              ],
+            );
+          }
           const live = {
             primaryEmail: 'live@example.org',
             aliases: [],
@@ -1080,7 +1102,7 @@ export async function qualifyUserProtection({
                 .map((row) => [row.user_id, row.campus_commander_account])
                 .sort(),
               invitations
-                .map(([userId, protects]) => [userId, protects])
+                .map(([userId, , protects]) => [userId, protects])
                 .sort(),
             );
           }

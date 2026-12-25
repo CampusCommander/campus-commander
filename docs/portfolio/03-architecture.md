@@ -78,6 +78,12 @@ Authenticate internal endpoints and restrict network reachability. Do not expose
 Every customer mutation is a job, including one-cell edits and application-requested device commands.
 Audit application permission, credential, and configuration changes as security events.
 
+One exception applies to the password reset of one user ([design section 3.1](../superpowers/specs/2026-12-23-user-account-actions-design.md#31-the-choice)).
+The API sends the new password to Google inside the request, so that no store holds the password.
+No worker, Kestra flow, or job file takes part. The API writes the job, its execution, and its result.
+The API sends each reset at most once. The job service settles a reset that stopped before its result.
+The reset route is the one consumer of this exception. A second use needs a new decision.
+
 ## Google connection and capabilities
 
 Replace the former identity-only OAuth plus DWD combination. It lacks a complete runtime credential exchange.
@@ -250,7 +256,7 @@ Reconcile dispatched uncertain operations before another unsafe attempt.
 | Create                      | Reconcile stable identity and creation evidence. Existing names do not establish attribution.        |
 | Membership change           | Verify edge state and role conflicts                                                                 |
 | Delete                      | Verify absence and evidence without claiming attribution from absence alone                          |
-| Sign-out or password action | Apply method-specific replay policy                                                                  |
+| Sign-out or password action | Apply method-specific replay policy. Never repeat a password reset.                                  |
 | Device command              | Persist command ID and track provider lifecycle. Unknown issuance requires reconciliation or review. |
 
 Serialize conflicting operations on an entity, membership edge, or OU structural scope inside one job ([owner direction, 2026-11-29](../research/job-fan-out-fan-in-direction.md)).

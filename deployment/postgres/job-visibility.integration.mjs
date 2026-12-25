@@ -4115,15 +4115,17 @@ export async function qualifyJobVisibility({
               "SELECT cc.job_in_view(cc.job_viewer($1::uuid,1,ARRAY['jobs:manage']),$2::uuid,$3::text[]) AS result",
               [session.identity.id, requester, ['/Schools/Smith/Students']],
             );
+            // No request stops a reset, so nobody can cancel one (Users S4 design section 1).
+            const cancellable = type !== 'userPasswordReset';
             assert.equal(
               header.can_cancel,
-              expected,
+              expected && cancellable,
               `${label} canCancel for ${type}`,
             );
             if (fixed !== undefined)
               assert.equal(
                 header.can_cancel,
-                fixed,
+                fixed && cancellable,
                 `${label} fixed canCancel for ${type}`,
               );
             let answer;
@@ -4142,8 +4144,7 @@ export async function qualifyJobVisibility({
                 body: error?.getResponse?.(),
               };
             }
-            if (expected && type === 'userPasswordReset') {
-              // No request stops a reset (Users S4 design section 1). canCancel stays until S4-R2.
+            if (expected && !cancellable) {
               assert.deepEqual(
                 { ok: answer.ok, status: answer.status, body: answer.body },
                 {
