@@ -116,3 +116,11 @@
     min-height: 240px;
   }
 }
+
+/* The end time of the results stands under the counts of a narrow window. */
+@media (max-width: 599px) {
+  .rs-sum {
+    flex-direction: column;
+    gap: var(--cc-space-xs);
+  }
+}
