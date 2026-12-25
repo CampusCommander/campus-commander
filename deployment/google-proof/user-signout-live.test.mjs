@@ -710,10 +710,10 @@ test('each stop comes before the first sign-out', async (t) => {
   });
   for (const [reason, options] of [
     ...stoppedRuns(),
-    ...[true, undefined].map((changePasswordAtNextLogin) => [
-      'user-must-change-password',
-      { account: { changePasswordAtNextLogin } },
-    ]),
+    [
+      'account-read-incomplete',
+      { account: { changePasswordAtNextLogin: undefined } },
+    ],
     ['test-user-role-not-excluded', { holdsRole: true }],
     ['test-user-role-not-excluded', failed(ACCOUNT.id)],
   ]) {
@@ -803,6 +803,31 @@ test('a stop in each step sends no later step and restores the user', async (t) 
   }
   // The steps wait 41 times: 60 seconds once, and one second in the holds of the four changes.
   for (let at = 1; at <= 41; at += 1) await stop('onSleep', at);
+});
+
+test('a user with a forced password change at the start ends without one', async (t) => {
+  const account = { changePasswordAtNextLogin: true };
+  const result = await run(t, { lagMs: 1500, account });
+  assert.equal(result.evidence.status, 'passed');
+  assertRestored(result, 'forced at the start');
+  assert.equal(result.evidence.finalRead.mustChangePassword, false);
+  const times = result.evidence.steps
+    .filter(({ step }) => step.endsWith('password-change'))
+    .map(({ step, shownAfterSeconds }) => [step, shownAfterSeconds]);
+  assert.deepEqual(times, [
+    ['end-first-password-change', 2],
+    ['require-password-change', 2],
+    ['end-password-change', 2],
+  ]);
+
+  // A run that ends before its first write of the field leaves the first state.
+  const stopped = await run(t, {
+    account,
+    fault: (number) => number === 1 && 403,
+  });
+  assert.equal(stopped.evidence.restored, true);
+  assert.equal(stopped.evidence.finalRead.mustChangePassword, true);
+  assert.deepEqual(sentWrites(stopped.directory).slice(1), RESTORE.slice(0, 2));
 });
 
 test('a forced password change that stays never passes', async (t) => {

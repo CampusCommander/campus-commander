@@ -327,9 +327,8 @@ async function runSignOutSteps(tools) {
   await tools.openUnits();
   await tools.openAccount();
   const { first } = state;
-  // The restore ends a forced password change, so the run starts without one.
-  if (first.changePasswordAtNextLogin !== false)
-    throw halt('user-must-change-password');
+  if (typeof first.changePasswordAtNextLogin !== 'boolean')
+    throw halt('account-read-incomplete');
 
   const health = await callApp((signal) =>
     new GoogleCustomerVerifier().checkCapabilities(
@@ -361,12 +360,18 @@ async function runSignOutSteps(tools) {
     changedFieldsBefore: changed(first, before),
   });
 
-  const required = { changePasswordAtNextLogin: true };
   const step = 'require-password-change';
-  await show(await act(step, step), required);
-  const ended = { changePasswordAtNextLogin: false };
-  const answer = await tools.write('PATCH', ended);
-  await show(record('end-password-change', { answers: [answer] }), ended);
+  const endPasswordChange = async (name) => {
+    state.passwordChangeWritten = true;
+    const ended = { changePasswordAtNextLogin: false };
+    const answer = await tools.write('PATCH', ended);
+    await show(record(name, { answers: [answer] }), ended);
+  };
+  // The test user can start with a forced password change. The run ends without one in each case.
+  if (first.changePasswordAtNextLogin)
+    await endPasswordChange('end-first-password-change');
+  await show(await act(step, step), { changePasswordAtNextLogin: true });
+  await endPasswordChange('end-password-change');
 
   // Google can answer 403 to a suspended user and to an unknown ID, and a 403 ends the run. So
   // these two come last.

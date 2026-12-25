@@ -742,7 +742,9 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
     const restored = {
       suspended: false,
       orgUnitPath,
-      changePasswordAtNextLogin,
+      // A check that writes this field ends without a forced password change.
+      changePasswordAtNextLogin:
+        !state.passwordChangeWritten && changePasswordAtNextLogin,
       ...valuesBody(null, null),
     };
     const observe = (wait, client, request, shown, limits) =>
