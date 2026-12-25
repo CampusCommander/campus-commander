@@ -235,6 +235,41 @@ function maskOf(names: readonly string[]): string {
 }
 
 /**
+ * The users of one import read request (S5 design section 7). `batchResponseLimit` ends a larger
+ * answer, and then no user of that request has an answer. So each user has 83,886 bytes. That
+ * holds 100 attributes of 500 characters, or one list of 150 such values.
+ */
+const IMPORT_READ_USERS = 50;
+
+/** The state of one user that an import read-back shows (S5 design section 7). */
+export interface UserImportRead {
+  suspended: boolean;
+  suspensionReason: string | null;
+  orgUnitPath: string;
+  /** Every attribute value of the user. */
+  customSchemas: UserCustomSchemas;
+}
+
+const userImportResource = userAccountResource
+  .pick({ suspended: true, suspensionReason: true, orgUnitPath: true })
+  .extend({ customSchemas: userCustomSchemasSchema.optional() });
+
+/**
+ * Read the state of one user. An answer without `suspended` or `orgUnitPath` proves nothing, so
+ * the part fails. Google omits the reason of an active user and the attributes of a user without a
+ * value.
+ */
+function importReadAnswer(body: unknown): UserImportRead {
+  const user = userImportResource.parse(body);
+  return {
+    suspended: user.suspended,
+    suspensionReason: blank(user.suspensionReason),
+    orgUnitPath: user.orgUnitPath,
+    customSchemas: user.customSchemas ?? {},
+  };
+}
+
+/**
  * The part ID of every masked user read. One read is one part, so every call
  * holds this one ID (B section 7.2).
  */
@@ -774,6 +809,59 @@ export class GoogleUserReader {
     );
   }
 
+  /**
+   * The status, the unit, and every attribute of each user of an import read-back (S5 design
+   * section 7). The query names no category, because a mask with a removed category answers 400
+   * (C10). One request holds 50 users, one request after the other. An answer above the response
+   * limit fails the users of its own request, and each other fault ends the read. After an abort
+   * the finished requests keep their answers, and no later request leaves.
+   */
+  async importReads(
+    credential: DelegatedCredential,
+    userIds: readonly string[],
+    signal: AbortSignal,
+  ): Promise<UserReads<UserImportRead>> {
+    // `maskedReads` sees 50 users at a time, so it cannot check the whole list.
+    if (userIds.length > batchLimit || new Set(userIds).size !== userIds.length)
+      throw new GoogleConnectionError('invalid-response');
+    const values = new Map<string, UserImportRead>();
+    const missing: string[] = [];
+    const failed = new Map<string, BatchFailure>();
+    for (let start = 0; start < userIds.length; start += IMPORT_READ_USERS) {
+      const users = userIds.slice(start, start + IMPORT_READ_USERS);
+      try {
+        const read = await this.maskedReads(
+          credential,
+          users,
+          () => ({
+            projection: 'full',
+            fields: 'suspended,suspensionReason,orgUnitPath,customSchemas',
+          }),
+          importReadAnswer,
+          signal,
+        );
+        for (const [userId, value] of read.values) values.set(userId, value);
+        for (const [userId, part] of read.failed) failed.set(userId, part);
+        missing.push(...read.missing);
+      } catch (error) {
+        if (
+          !(error instanceof GoogleConnectionError) ||
+          error.code !== 'invalid-response'
+        )
+          throw error;
+        for (const userId of users)
+          failed.set(userId, {
+            kind: 'invalid-response',
+            status: 200,
+            reason: null,
+            attempts: { quota: 0, transient: 0 },
+            body: null,
+          });
+      }
+    }
+    return { values, missing, failed };
+  }
+
   /** One `users.get` part for each user of a read-back, with the read-only user scope. */
   private async maskedReads<T>(
     credential: DelegatedCredential,
@@ -1245,6 +1333,43 @@ const userAccountWriteSchema = z.strictObject({
 });
 
 /**
+ * The body of one import write: the changed fields of one user (S5 design section 7). No other
+ * property leaves the process, also no `password` and no email address. Each part of the body
+ * writes something, so an empty `customSchemas` and a category without an attribute are refused.
+ */
+export const userImportWriteBodySchema = z
+  .strictObject({
+    suspended: z.boolean().optional(),
+    orgUnitPath: z.string().min(1).max(4096).startsWith('/').optional(),
+    customSchemas: userCustomSchemasSchema.optional(),
+  })
+  .refine(
+    ({ customSchemas, ...account }) =>
+      customSchemas === undefined
+        ? Object.values(account).some((value) => value !== undefined)
+        : [customSchemas, ...Object.values(customSchemas)].every(
+            (part) => Object.keys(part).length > 0,
+          ),
+    'The body writes nothing.',
+  );
+export type UserImportWriteBody = z.infer<typeof userImportWriteBodySchema>;
+
+/** One import write part, with every change of one user (S5 design section 7). */
+export interface UserImportWrite {
+  /** The immutable Google user ID. It is the part ID and one encoded path segment. */
+  userId: string;
+  body: UserImportWriteBody;
+}
+
+/** One import write, with the user ID that the part names. */
+const userImportWriteSchema = userAccountWriteSchema.extend({
+  body: userImportWriteBodySchema,
+});
+
+/** The only field of an import write answer that a caller gets. */
+const userImportAnswer = userAccountResource.pick({ id: true });
+
+/**
  * One write part for each user. Two bodies for one user would need two parts with one part ID, so
  * the writer refuses the second.
  */
@@ -1286,7 +1411,10 @@ export class ValueSendRefused extends Error {
 export interface GoogleUserWriterOptions {
   batch?: GoogleBatchService;
   /** A reader that serves the masked `users.get` part. */
-  reader?: Pick<GoogleUserReader, 'userValues' | 'valueReads' | 'accountReads'>;
+  reader?: Pick<
+    GoogleUserReader,
+    'userValues' | 'valueReads' | 'accountReads' | 'importReads'
+  >;
 }
 
 /**
@@ -1308,17 +1436,17 @@ interface UserWriteHooks<T> {
 }
 
 /**
- * Write custom attribute values and account fields on users, and sign users out, with one
- * exact-scope token per call. A write carries the write scope of `user-changes`, and a sign-out
- * carries the scope of `user-sign-out`. A masked read carries the read-only user scope (design
- * section 4, B section 7.2). A value body that holds a `null` leaves as a `users.update` PUT
- * part; every other body leaves as a `users.patch` PATCH part (C9).
+ * Write custom attribute values, account fields, and import rows on users, and sign users out,
+ * with one exact-scope token per call. A write carries the write scope of `user-changes`, and a
+ * sign-out carries the scope of `user-sign-out`. A masked read carries the read-only user scope
+ * (design section 4, B section 7.2). A value or an import body that holds a `null` leaves as a
+ * `users.update` PUT part; every other body leaves as a `users.patch` PATCH part (C9).
  */
 export class GoogleUserWriter {
   private readonly batch: GoogleBatchService;
   private readonly reader: Pick<
     GoogleUserReader,
-    'userValues' | 'valueReads' | 'accountReads'
+    'userValues' | 'valueReads' | 'accountReads' | 'importReads'
   >;
 
   constructor(options: GoogleUserWriterOptions = {}) {
@@ -1354,6 +1482,15 @@ export class GoogleUserWriter {
     signal: AbortSignal,
   ): Promise<UserReads<UserAccountRead>> {
     return this.reader.accountReads(credential, userIds, fields, signal);
+  }
+
+  /** The state of each user of an import read-back, 50 users a request (S5 design section 7). */
+  importReads(
+    credential: DelegatedCredential,
+    userIds: readonly string[],
+    signal: AbortSignal,
+  ): Promise<UserReads<UserImportRead>> {
+    return this.reader.importReads(credential, userIds, signal);
   }
 
   /**
@@ -1428,6 +1565,41 @@ export class GoogleUserWriter {
       signal,
       { beforeSend, onResponse },
       { maxTransientRetries: 0 },
+    );
+  }
+
+  /**
+   * One part per user with every change of its import row: the status, the unit, and the attributes
+   * (S5 design section 7). The method follows the body, as in `writeValues`. As in
+   * `writeAccounts`, a part without an answer never repeats, and a quota answer keeps its repeats.
+   * A page token in an answer asks for nothing. No answer proves a change, so a 2xx answer gives
+   * the user ID alone, and the read-back of the caller decides that user.
+   */
+  async writeImports(
+    credential: DelegatedCredential,
+    writes: readonly UserImportWrite[],
+    signal: AbortSignal,
+    beforeSend?: ValueSendGate,
+    onResponse?: (event: BatchResponseEvent<string>) => void | Promise<void>,
+  ): Promise<BatchResult<string>> {
+    const requests = writeParts(writes, (write) => {
+      const { userId, body } = userImportWriteSchema.parse(write);
+      return {
+        id: userId,
+        method: clearsValue(body.customSchemas ?? {})
+          ? ('PUT' as const)
+          : ('PATCH' as const),
+        path: `${directoryPath}/users/${encodeURIComponent(userId)}`,
+        body,
+      };
+    });
+    return await this.send(
+      credential,
+      requests,
+      (answer) => userImportAnswer.parse(answer).id,
+      signal,
+      { beforeSend, onResponse },
+      { maxTransientRetries: 0, maxPages: 1 },
     );
   }
 
