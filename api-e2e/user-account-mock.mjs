@@ -1,0 +1,244 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import { mockGoogle, mockToken } from './admin-sdk-mock-fixture.mjs';
+
+const directoryScope = (name) =>
+  `https://www.googleapis.com/auth/admin.directory.${name}`;
+
+/**
+ * The account actions of the Users S4 design on the full mock stack. Each check previews and
+ * confirms through the public origin, the real Kestra flow runs the job, and the real worker
+ * writes to the mock. The mock counts the sign-outs of each user.
+ */
+export async function qualifyUserAccountsOnMock({
+  mock,
+  migrator,
+  customer,
+  call,
+  headers,
+  session,
+  control,
+  groupRoleUserIds,
+}) {
+  // The repository test loader resolves the extensionless imports of the contracts.
+  await import('../libs/application-contracts/test-register.mjs');
+  const {
+    GOOGLE_HEALTH_CAPABILITY_IDS,
+    googleHealthResponseSchema,
+    jobAccountRowsPageSchema,
+    jobListSchema,
+    userAccountFailureText,
+    userAccountJobReceiptSchema,
+    userAccountPreviewSchema,
+    userAccountTargetsPageSchema,
+  } = await import('../libs/application-contracts/src/index.ts');
+  const domain = `/domains/${mock.customerId}`;
+  const results = [];
+
+  /** Call one API route as the review administrator. The session renews first. */
+  const api = async (method, path, body, status = 200) => {
+    await session();
+    const answer = await call(path, { method, headers: headers(), body });
+    assert.equal(answer.status, status, `${method} ${path}: ${answer.text}`);
+    return JSON.parse(answer.text);
+  };
+  const cachedUser = async (userId) =>
+    (await api('GET', `/api/users/${userId}`)).user;
+  const googleUser = async (userId) => {
+    const answer = await mockGoogle({
+      mock,
+      host: 'admin.googleapis.com',
+      path: `/admin/directory/v1/users/${userId}`,
+      token: await mockToken(mock, directoryScope('user.readonly')),
+    });
+    assert.equal(answer.status, 200, answer.text);
+    return JSON.parse(answer.text);
+  };
+  /** The sign-out count of each user that has one. */
+  const signOuts = async () =>
+    Object.fromEntries(
+      (await control(`${domain}/sign-outs`))
+        .filter((user) => user.signOutCount > 0)
+        .map((user) => [user.id, user.signOutCount]),
+    );
+  const addFault = (body) =>
+    control(`${domain}/faults`, { method: 'POST', body });
+  const clearFaults = () => control(`${domain}/faults`, { method: 'DELETE' });
+
+  /** Preview and confirm one action, wait for the end of its job, and read its rows. */
+  const run = async (action, source, typedPhrase = null) => {
+    const preview = userAccountPreviewSchema.parse(
+      await api(
+        'POST',
+        '/api/users/account-previews',
+        { ...source, action, destination: null },
+        201,
+      ),
+    );
+    const { displayId } = userAccountJobReceiptSchema.parse(
+      await api(
+        'POST',
+        `/api/users/account-previews/${preview.previewId}/confirm`,
+        { digest: preview.digest, typedPhrase },
+        201,
+      ),
+    );
+    const deadline = Date.now() + 120_000;
+    for (;;) {
+      const [job] = jobListSchema.parse(
+        await api('GET', `/api/jobs?jobId=${displayId}&limit=1`),
+      ).jobs;
+      if (job?.finishedAt) {
+        const { rows, totals } = jobAccountRowsPageSchema.parse(
+          await api('GET', `/api/jobs/${displayId}/account-rows`),
+        );
+        return { preview, job, rows, totals };
+      }
+      assert.ok(
+        Date.now() < deadline,
+        `The ${action} job did not end: ${JSON.stringify(job ?? null)}`,
+      );
+      await delay(500);
+    }
+  };
+
+  const { rows: found } = await migrator.query(
+    `SELECT user_id FROM cc.users
+      WHERE customer_id=$1 AND removed_at IS NULL AND NOT suspended
+        AND NOT is_admin AND NOT is_delegated_admin AND user_id<>ALL($2)
+      ORDER BY user_id LIMIT 5`,
+    [customer, groupRoleUserIds],
+  );
+  assert.equal(found.length, 5, 'The mock stack holds five plain users.');
+  const [suspended, hung, ...several] = found.map((row) => row.user_id);
+  const { rows: connection } = await migrator.query(
+    'SELECT user_id FROM cc.users WHERE customer_id=$1 AND lower(primary_email)=lower($2)',
+    [customer, mock.adminEmail],
+  );
+  assert.equal(connection.length, 1, 'The cache holds the connection account.');
+
+  // 1. Suspend one user, then Reactivate. Google, the details, and the job row agree each time.
+  for (const [action, after] of [
+    ['suspend', true],
+    ['reactivate', false],
+  ]) {
+    const { job, rows } = await run(action, { userId: suspended });
+    assert.equal(job.status, 'completed', JSON.stringify([job, rows]));
+    assert.deepEqual(
+      rows.map((row) => [
+        ...[row.userId, row.outcome, row.failureText],
+        ...[row.currentValue, row.newValue],
+      ]),
+      [[suspended, 'succeeded', null, !after, after]],
+    );
+    assert.equal((await googleUser(suspended)).suspended, after, action);
+    assert.equal((await cachedUser(suspended)).suspended, after, action);
+  }
+  assert.deepEqual(await signOuts(), {}, 'No action signed a user out.');
+  results.push(
+    'Suspend and Reactivate of one user reach the mock, the user details, and the job row: pass',
+  );
+
+  // 2. Sign out a selection that holds the connection account.
+  const key = { gridId: 'users', tabId: randomUUID() };
+  await api('POST', '/api/users/selection/ops', {
+    ...key,
+    ops: [{ op: 'select', ids: [...several, connection[0].user_id] }],
+  });
+  const selection = await run('sign-out', key, 'SIGN OUT');
+  assert.deepEqual(
+    [
+      ...[selection.preview.selected, selection.preview.proposed],
+      ...[selection.job.status, selection.totals.succeeded],
+    ],
+    [4, 3, 'completed', 3],
+    JSON.stringify(selection),
+  );
+  const { targets } = userAccountTargetsPageSchema.parse(
+    await api(
+      'GET',
+      `/api/users/account-previews/${selection.preview.previewId}/targets?view=excluded`,
+    ),
+  );
+  assert.deepEqual(
+    targets.map((target) => [target.userId, target.reason]),
+    [[connection[0].user_id, 'connection-account']],
+  );
+  const counts = Object.fromEntries(several.map((userId) => [userId, 1]));
+  assert.deepEqual(await signOuts(), counts);
+  results.push(
+    'Sign out of a selection signs three users out once and leaves the connection account: pass',
+  );
+
+  // 3. A lost answer. The request ends after 10 seconds, and the mock signs the user out at 15.
+  // The fault holds one request, so a second request would count at once.
+  await addFault({
+    ...{ kind: 'hang', method: 'directory.users.signOut' },
+    ...{ ms: 15_000, count: 1 },
+  });
+  const lost = await run('sign-out', { userId: hung });
+  assert.deepEqual(
+    [lost.job.status, lost.totals.unknown, lost.rows[0].outcome],
+    ['needs-review', 1, 'unknown'],
+    JSON.stringify(lost),
+  );
+  await delay(8_000);
+  counts[hung] = 1;
+  assert.deepEqual(await signOuts(), counts, 'The mock counts one sign-out.');
+  await clearFaults();
+  results.push(
+    'a lost sign-out answer reads Unknown, ends the job needs-review, and never repeats: pass',
+  );
+
+  // 4. No token for the scope of the sign-out. No request leaves the worker.
+  await addFault({
+    ...{ kind: 'remove-scope', clientId: mock.key.client_id },
+    scope: directoryScope('user.security'),
+  });
+  const refused = await run('sign-out', { userId: several[0] });
+  await clearFaults();
+  assert.deepEqual(
+    [refused.job.status, refused.rows[0].outcome, refused.rows[0].failureText],
+    ['failed', 'failed', userAccountFailureText('delegation-not-authorized')],
+    JSON.stringify(refused),
+  );
+  assert.deepEqual(await signOuts(), counts, 'The refusal signed nobody out.');
+  results.push(
+    'a sign-out without its scope reads Failed with delegation-not-authorized: pass',
+  );
+
+  // 5. The health check of every capability. It signs nobody out.
+  const healthPath = '/api/google-connection/health';
+  const { health } = googleHealthResponseSchema.parse(
+    await api('GET', healthPath),
+  );
+  const checked = googleHealthResponseSchema.parse(
+    await api(
+      'POST',
+      `${healthPath}/check`,
+      {
+        customerId: mock.customerId,
+        generation: health.generation,
+        capabilities: GOOGLE_HEALTH_CAPABILITY_IDS,
+      },
+      201,
+    ),
+  );
+  assert.equal(GOOGLE_HEALTH_CAPABILITY_IDS.length, 13);
+  assert.deepEqual(
+    checked.health.capabilities
+      .map((item) => [item.capability, item.scopeVerified, item.failure])
+      .toSorted(),
+    GOOGLE_HEALTH_CAPABILITY_IDS.map((id) => [id, true, null]).toSorted(),
+  );
+  assert.deepEqual(await signOuts(), counts, 'The check signed nobody out.');
+  results.push('a health check passes for all 13 capabilities: pass');
+
+  // The cached flags show no role of these two users. Each one holds its role through a group.
+  for (const userId of groupRoleUserIds) {
+    const user = await cachedUser(userId);
+    assert.deepEqual([user.isAdmin, user.isDelegatedAdmin], [false, false]);
+  }
+  return results;
+}

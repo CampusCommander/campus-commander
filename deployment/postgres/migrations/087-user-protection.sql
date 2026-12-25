@@ -35,6 +35,11 @@ $$;
 -- answers here, because the subject comes from cc.google_connection.credential_id. An inactive
 -- connection keeps that credential, so the connection account stays protected.
 --
+-- A person whose invitation is pending signed in and waits for the confirmation of an owner. The
+-- third fact holds for that person too, because the confirmation makes the account a sign-in. An
+-- open invitation holds no candidate. One that ended, by its status or by its time, protects nobody,
+-- because cc.confirm_invitation refuses both.
+--
 -- The function is STABLE, writes nothing, and takes no lock. A caller that needs a fixed answer
 -- takes the access lock in an earlier statement.
 CREATE FUNCTION cc.user_protection(p_actor uuid,p_version integer,p_users jsonb)
@@ -136,7 +141,10 @@ BEGIN
       END
     END,
     EXISTS(SELECT 1 FROM cc.application_principals p
-      WHERE p.enabled AND p.issuer='https://accounts.google.com' AND p.subject=u.user_id)
+      WHERE p.enabled AND p.issuer='https://accounts.google.com' AND p.subject=u.user_id) OR
+    EXISTS(SELECT 1 FROM cc.application_invitations i
+      WHERE i.status='pending' AND i.expires_at>now() AND
+        i.issuer='https://accounts.google.com' AND i.candidate_subject=u.user_id)
   FROM jsonb_array_elements(p_users) AS e(value)
   JOIN cc.users u ON u.customer_id=customer AND u.user_id=e.value->>'userId'
   WHERE coverage='all' OR

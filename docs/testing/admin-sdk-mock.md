@@ -13,16 +13,20 @@ The [client review runbook](client-review.md#review-against-admin-sdk-mock) desc
 The root `package.json` pins the release tarball in `devDependencies`:
 
 ```text
-https://github.com/CampusCommander/admin-sdk-mock/releases/download/v0.6.0/campuscommander-admin-sdk-mock-0.6.0.tgz
+https://github.com/CampusCommander/admin-sdk-mock/releases/download/v0.7.0/campuscommander-admin-sdk-mock-0.7.0.tgz
 ```
 
-The `package-lock.json` records that URL, the version `0.6.0`, and this sha512 integrity hash:
+The `package-lock.json` records that URL, the version `0.7.0`, and this sha512 integrity hash:
 
 ```text
-sha512-0x+COX77TPGsqowLTB8zZa28o/Ed4cFnSaQdY2EBRIqJxywLUh4nCb6vOYgqyyVXmfS/S3OfGSEO1gtuOTSRCg==
+sha512-5CQ2ANL4tifpecTt7mEbq1iJV/6nGXznhw6ogt3ypDTQoB8co2m6OTo5ZweyKEbk9NLCDBwFyA3xmDIVjgAkFA==
 ```
 
 The package needs Node 24.11 or later. CI pins Node 24.19.0.
+
+Version 0.7.0 adds the `users.signOut` route, the `roleAssignments.list` route, and the user field `nonEditableAliases`.
+The control API counts the sign-outs of each user at `GET /domains/{id}/sign-outs`.
+The fixture section `roleAssignments` gives a role to the members of a group.
 
 Version 0.6.0 adds the per-user flag `isDelegatedAdmin` and three seed rates for admins.
 The seed rate `superAdmins` takes a whole number from 0 to 20, and it defaults to 2.

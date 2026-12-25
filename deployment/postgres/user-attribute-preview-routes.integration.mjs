@@ -1575,7 +1575,7 @@ async function checkAccountActions({
       JOIN cc.google_credentials g ON g.id=c.credential_id WHERE c.singleton`,
   );
 
-  /** Each open action: a user with an effect, a user without one, and the field that Google gets. */
+  /** Each action: a user with an effect, a user without one, and the field that Google gets. */
   const open = {
     suspend: {
       effect: { suspended: false },
@@ -1593,6 +1593,8 @@ async function checkAccountActions({
       none: { org_unit_path: '/B4/B' },
       sent: { orgUnitPath: '/B4/B' },
     },
+    // Sign out has no field. Google gets its own request for each user.
+    'sign-out': { effect: {} },
     'require-password-change': {
       effect: {},
       sent: { changePasswordAtNextLogin: true },
@@ -2376,7 +2378,7 @@ async function checkAccountActions({
 
     for (const [action, { effect, none, sent }] of Object.entries(open))
       await check(
-        `S4B4 chain: the job file of a real ${action} confirm sends one field for each proposed user`,
+        `S4B4 chain: the job file of a real ${action} confirm sends one request for each proposed user`,
         async () => {
           await setUsers({
             'b4-ada': effect,
@@ -2402,18 +2404,69 @@ async function checkAccountActions({
           for (const user of directory.users.values())
             user.suspended = action === 'reactivate';
           assert.equal((await runJob(jobId, directory)).status, 'completed');
+          const proposed = ['b4-ada', 'b4-ben'];
           assert.deepEqual(
             directory
               .patches()
               .map(({ key, body }) => [key, body])
               .toSorted(),
-            [
-              ['b4-ada', sent],
-              ['b4-ben', sent],
-            ],
+            sent ? proposed.map((userId) => [userId, sent]) : [],
+          );
+          assert.deepEqual(
+            directory.signOuts().toSorted(),
+            sent ? [] : proposed,
           );
         },
       );
+
+    await check(
+      'S4G1 sign-out: null values, a counted administrator, the exact phrase of a selection, and 400 for a password reset',
+      async () => {
+        await setUsers({
+          'b4-ada': {},
+          'b4-ben': { is_delegated_admin: true },
+        });
+        const session = await sessionOf('mover');
+        const one = { userId: 'b4-ben' };
+        const selection = chosen('mover', ['b4-ada', 'b4-ben']);
+        const summaries = [];
+        for (const [source, counts] of [
+          [one, [1, 1, 0, 0, 1]],
+          [selection, [2, 2, 0, 0, 1]],
+        ]) {
+          const summary = await prepared(session, 'sign-out', source);
+          assert.deepEqual(countsOf(summary), counts);
+          const { body } = await request(
+            'GET',
+            `/account-previews/${summary.previewId}/targets`,
+            undefined,
+            session,
+          );
+          for (const row of userAccountTargetsPageSchema.parse(body).targets)
+            assert.deepEqual(
+              [row.googleRole, row.currentValue, row.newValue, row.reason],
+              [row.userId === 'b4-ben' ? 'delegated' : null, null, null, null],
+              row.userId,
+            );
+          summaries.push(summary);
+          const reset = { ...source, action: 'reset-password' };
+          const refusal = await request(
+            'POST',
+            '/account-previews',
+            { ...reset, destination: null },
+            session,
+          );
+          assert.equal(refusal.status, 400, JSON.stringify(refusal.body));
+        }
+        const mismatch = [422, { reason: 'phrase-mismatch' }];
+        const [single, several] = summaries;
+        for (const phrase of [null, '', 'SUSPEND', 'sign out', 'SIGN  OUT'])
+          await refused(session, several, phrase, ...mismatch);
+        await refused(session, single, 'SIGN OUT', ...mismatch);
+        await confirmed(session, several, 'SIGN OUT');
+        await confirmed(session, single);
+      },
+    );
 
     await check(
       'S4B4 picker: a person without a device permission reads the units of users:read, and an empty tree starts one refresh',

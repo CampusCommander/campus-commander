@@ -41,6 +41,12 @@ const schemaWriteScope = GOOGLE_CAPABILITIES.find(
 const userWriteScope = GOOGLE_CAPABILITIES.find(
   (capability) => capability.id === 'user-changes',
 ).scope;
+const signOutScope = GOOGLE_CAPABILITIES.find(
+  (capability) => capability.id === 'user-sign-out',
+).scope;
+const roleScope = GOOGLE_CAPABILITIES.find(
+  (capability) => capability.id === 'user-role-read',
+).scope;
 
 /** Record the token and API requests of a direct read. */
 function stub(t, pages) {
@@ -1228,61 +1234,175 @@ test('an account answer without the ID, suspended, or orgUnitPath is an invalid 
   }
 });
 
-test('an account write without an answer never goes out twice, and a quota answer repeats', async (t) => {
-  const lost = () => Object.assign(new Error('lost'), { code: 'ECONNRESET' });
-  const quota = {
-    status: 429,
-    body: { error: { code: 429, errors: [{ reason: 'rateLimitExceeded' }] } },
-  };
-  const fault = {
-    status: 503,
-    body: { error: { code: 503, errors: [{ reason: 'backendError' }] } },
-  };
-  const done = { status: 200, body: resource('u1', { suspended: true }) };
-  /** Each case names the answer of every request, in order. A later request would succeed. */
-  const cases = {
-    'a lost answer': { outer: [lost()], status: 0 },
-    'a missing part': { parts: [null], status: 0 },
-    'a 503 of the part': { parts: [fault], status: 503 },
-    'a 503 of the batch': { outer: [{ status: 503 }], status: 503 },
-    // The quota answer refused the first request, so only the second one can have landed.
-    'a lost answer after a quota answer': {
-      parts: [quota],
-      outer: [undefined, lost()],
-      status: 0,
-      sends: 2,
-      quota: 1,
+/** Sign each user out and answer the batch result. */
+const signOuts = (userIds, ...gate) =>
+  new GoogleUserWriter({ batch: fastBatch() }).signOutUsers(
+    credential,
+    userIds,
+    signal(),
+    ...gate,
+  );
+
+/** Each write that Google must never get twice, with its answer and its parsed success. */
+const unrepeatedWrites = {
+  'an account write': {
+    send: () => writeAccounts([{ userId: 'u1', body: { suspended: true } }]),
+    done: { status: 200, body: resource('u1', { suspended: true }) },
+    success: {
+      userId: 'u1',
+      suspended: true,
+      suspensionReason: null,
+      orgUnitPath: '/Students',
+      changePasswordAtNextLogin: null,
     },
-  };
-  for (const [name, one] of Object.entries(cases)) {
-    const { google } = stubBatch(
-      t,
-      (_part, round) =>
-        round < (one.parts?.length ?? 0) ? one.parts[round] : done,
-      { outer: (round) => one.outer?.[round] },
+  },
+  'a sign-out': {
+    send: () => signOuts(['u1']),
+    done: { status: 204 },
+    success: true,
+  },
+};
+
+for (const [write, { send, done, success }] of Object.entries(unrepeatedWrites))
+  test(`${write} without an answer never goes out twice, and a quota answer repeats`, async (t) => {
+    const lost = () => Object.assign(new Error('lost'), { code: 'ECONNRESET' });
+    const quota = {
+      status: 429,
+      body: {
+        error: { code: 429, errors: [{ reason: 'rateLimitExceeded' }] },
+      },
+    };
+    const fault = {
+      status: 503,
+      body: { error: { code: 503, errors: [{ reason: 'backendError' }] } },
+    };
+    /** Each case names the answer of every request, in order. A later request would succeed. */
+    const cases = {
+      'a lost answer': { outer: [lost()], status: 0 },
+      'a missing part': { parts: [null], status: 0 },
+      'a 503 of the part': { parts: [fault], status: 503 },
+      'a 503 of the batch': { outer: [{ status: 503 }], status: 503 },
+      // The quota answer refused the first request, so only the second one can have landed.
+      'a lost answer after a quota answer': {
+        parts: [quota],
+        outer: [undefined, lost()],
+        status: 0,
+        sends: 2,
+        quota: 1,
+      },
+    };
+    for (const [name, one] of Object.entries(cases)) {
+      const { google } = stubBatch(
+        t,
+        (_part, round) =>
+          round < (one.parts?.length ?? 0) ? one.parts[round] : done,
+        { outer: (round) => one.outer?.[round] },
+      );
+      const result = await send();
+      assert.equal(google.sent.length, one.sends ?? 1, name);
+      assert.deepEqual([...result.succeeded.keys()], [], name);
+      const failed = result.failed.get('u1');
+      assert.equal(failed.kind, 'transient', name);
+      assert.equal(failed.status, one.status, name);
+      assert.deepEqual(
+        failed.attempts,
+        { quota: one.quota ?? 0, transient: 0 },
+        name,
+      );
+      t.mock.restoreAll();
+    }
+    // Google refused the request of a quota answer, so the present repeats stay.
+    const { google } = stubBatch(t, (_part, round) =>
+      round < 2 ? quota : done,
     );
-    const result = await writeAccounts([
-      { userId: 'u1', body: { suspended: true } },
-    ]);
-    assert.equal(google.sent.length, one.sends ?? 1, name);
-    assert.deepEqual([...result.succeeded.keys()], [], name);
-    const failed = result.failed.get('u1');
-    assert.equal(failed.kind, 'transient', name);
-    assert.equal(failed.status, one.status, name);
+    const result = await send();
+    assert.equal(google.sent.length, 3);
+    assert.deepEqual(result.succeeded.get('u1'), [success]);
+  });
+
+test('a sign-out leaves as one POST part for each user without a query and without a body', async (t) => {
+  const { google, scopes } = stubBatch(t, () => ({ status: 204 }));
+  const result = await signOuts(['u1', 'u/2']);
+  assert.deepEqual(scopes, [signOutScope]);
+  assert.equal(google.requests.length, 1);
+  const [{ headers, body }] = google.requests;
+  const boundary = /boundary=(\S+)$/.exec(headers['content-type'])[1];
+  assert.equal(
+    body,
+    [
+      ...['u1', 'u%2F2'].flatMap((segment, index) => [
+        `--${boundary}`,
+        'Content-Type: application/http',
+        `Content-ID: <cc-${index + 1}>`,
+        '',
+        `POST /admin/directory/v1/users/${segment}/signOut`,
+        '',
+      ]),
+      `--${boundary}--`,
+      '',
+    ].join('\r\n'),
+  );
+  assert.deepEqual([...result.succeeded.keys()].sort(), ['u/2', 'u1']);
+  assert.deepEqual([...result.failed.keys()], []);
+});
+
+test('each 2xx answer of a sign-out counts, and no answer asks for a second one', async (t) => {
+  let answer;
+  const { google } = stubBatch(t, () => answer);
+  for (answer of [
+    { status: 204 },
+    { status: 200 },
+    { status: 200, body: {} },
+    { status: 200, body: { kind: 'admin#directory#other' } },
+    { status: 200, raw: 'signed out' },
+  ]) {
+    const result = await signOuts(['u1']);
     assert.deepEqual(
-      failed.attempts,
-      { quota: one.quota ?? 0, transient: 0 },
-      name,
+      [...result.succeeded],
+      [['u1', [true]]],
+      JSON.stringify(answer),
     );
-    t.mock.restoreAll();
   }
-  // Google refused the request of a quota answer, so the present repeats stay.
-  const { google } = stubBatch(t, (_part, round) => (round < 2 ? quota : done));
-  const result = await writeAccounts([
-    { userId: 'u1', body: { suspended: true } },
+  assert.equal(google.sent.length, 5);
+  // The batch client follows a page token with the same part, which would sign the user out again.
+  answer = { status: 200, body: { nextPageToken: 'again' } };
+  const paged = await signOuts(['u1']);
+  assert.equal(google.sent.length, 6);
+  assert.equal(paged.failed.get('u1').kind, 'invalid-response');
+});
+
+test('a sign-out goes behind one gate call and refuses a repeated user before a request', async (t) => {
+  const { google, scopes } = stubBatch(t, () => ({ status: 204 }));
+  const gates = [];
+  const events = [];
+  await signOuts(
+    ['u1', 'u2'],
+    async (ids) => {
+      gates.push([[...ids], google.sent.length]);
+      return true;
+    },
+    (event) => {
+      events.push([event.id, event.outcome.kind]);
+    },
+  );
+  assert.deepEqual(gates, [[['u1', 'u2'], 0]], 'the gate precedes the request');
+  assert.deepEqual(events.sort(), [
+    ['u1', 'success'],
+    ['u2', 'success'],
   ]);
-  assert.equal(google.sent.length, 3);
-  assert.equal(result.succeeded.get('u1')[0].suspended, true);
+  assert.equal(google.sent.length, 1);
+  await assert.rejects(
+    signOuts(['u1'], async () => false),
+    { name: 'ValueSendRefused' },
+  );
+  const tokens = scopes.length;
+  await assert.rejects(signOuts(['u1', 'u1']), {
+    name: 'GoogleConnectionError',
+    code: 'invalid-response',
+  });
+  await assert.rejects(signOuts(['']), { name: 'ZodError' });
+  assert.equal(google.sent.length, 1, 'a refused sign-out sends no batch');
+  assert.equal(scopes.length, tokens, 'a refused user list takes no token');
 });
 
 test('a value write keeps its repeats after a 503', async (t) => {
@@ -1403,6 +1523,155 @@ test('an account read refuses another mask and a repeated user before a request'
     failed: new Map(),
   });
   assert.equal(google.sent.length, 0);
+});
+
+/** One page of the role list, as Google answers it. A page without a role omits `items`. */
+const rolePage = (extra = {}) => ({
+  kind: 'admin#directory#roleAssignments',
+  etag: '"roles"',
+  ...extra,
+});
+const oneRole = rolePage({
+  items: [{ roleAssignmentId: '1', roleId: '1002', assignedTo: 'g1' }],
+});
+const emptyRolePage = rolePage({ nextPageToken: 'page-2' });
+
+/** Ask whether the user `u1` holds a Google administrator role. */
+const holdsAdminRole = (abort = signal(), options = {}) =>
+  new GoogleUserReader(options).holdsAdminRole(
+    credential,
+    'C0123456',
+    'u1',
+    abort,
+  );
+
+test('a role on any page answers true, and only a complete read without a role answers false', async (t) => {
+  for (const [answer, ...pages] of [
+    [true, oneRole],
+    [true, { ...oneRole, nextPageToken: 'page-2' }],
+    // Google can answer an empty page before the page of a group role.
+    [true, emptyRolePage, oneRole],
+    [
+      true,
+      rolePage({ items: [], nextPageToken: 'page-2' }),
+      rolePage({ nextPageToken: 'page-3' }),
+      oneRole,
+    ],
+    [false, rolePage()],
+    [false, rolePage({ items: [] })],
+    [false, emptyRolePage, rolePage()],
+  ]) {
+    const name = JSON.stringify(pages);
+    const expected = pages.length;
+    const { calls } = stub(t, pages);
+    assert.equal(await holdsAdminRole(), answer, name);
+    assert.equal(calls.length, expected, name);
+    t.mock.restoreAll();
+  }
+});
+
+test('each page of the role read names the user, the indirect roles, and one scope', async (t) => {
+  const { calls, scopes } = stub(t, [emptyRolePage, rolePage()]);
+  assert.equal(await holdsAdminRole(), false);
+  assert.deepEqual(scopes, [roleScope]);
+  const page = (params) => ({
+    url: 'https://admin.googleapis.com/admin/directory/v1/customer/C0123456/roleassignments',
+    method: 'GET',
+    params: {
+      userKey: 'u1',
+      includeIndirectRoleAssignments: true,
+      ...params,
+    },
+  });
+  assert.deepEqual(calls, [page({}), page({ pageToken: 'page-2' })]);
+});
+
+test('a failed or an invalid role page throws, and it never answers false', async (t) => {
+  const refusal = (status, reason) => ({
+    response: { status, data: { error: { errors: [{ reason }] } } },
+  });
+  const failures = [
+    [refusal(403, 'forbidden'), 'permission-denied'],
+    [refusal(401, 'authError'), 'credential-rejected'],
+    // Google answers an unknown user key with a refusal.
+    [refusal(400, 'invalid'), 'request-failed'],
+    [refusal(404, 'notFound'), 'request-failed'],
+    [refusal(503, 'backendError'), 'provider-unavailable'],
+    [
+      Object.assign(new Error('lost'), { code: 'ECONNRESET' }),
+      'network-failure',
+    ],
+    ...[
+      {},
+      { items: [] },
+      { ...rolePage(), kind: 'admin#directory#roleAssignment' },
+      rolePage({ items: {} }),
+      rolePage({ items: 'none' }),
+      rolePage({ items: null }),
+      rolePage({ nextPageToken: '' }),
+      rolePage({ nextPageToken: 2 }),
+      '<html></html>',
+      null,
+      undefined,
+    ].map((page) => [page, 'invalid-response']),
+  ];
+  // The failure takes the first page, and then the page after an empty page. A read that goes on
+  // after it finds no role.
+  for (const [answer, code] of failures)
+    for (const before of [[], [emptyRolePage]]) {
+      stub(t, [...before, answer, rolePage()]);
+      await assert.rejects(
+        holdsAdminRole(),
+        { name: 'GoogleConnectionError', code },
+        `${before.length} ${JSON.stringify(answer)}`,
+      );
+      t.mock.restoreAll();
+    }
+});
+
+test('a role read without its scope or without a last page throws', async (t) => {
+  const { calls } = stub(t, [rolePage()]);
+  t.mock.method(JWT.prototype, 'getAccessToken', async () => {
+    throw { response: { status: 401, data: { error: 'unauthorized_client' } } };
+  });
+  await assert.rejects(holdsAdminRole(), {
+    name: 'GoogleConnectionError',
+    code: 'delegation-not-authorized',
+  });
+  assert.equal(calls.length, 0);
+  t.mock.restoreAll();
+  // The same page token arrives with each page.
+  stub(t, { shift: () => emptyRolePage });
+  await assert.rejects(holdsAdminRole(), {
+    name: 'GoogleConnectionError',
+    code: 'invalid-response',
+  });
+});
+
+test('an abort between two role pages throws, and it never answers false', async (t) => {
+  // These doubles ignore the signal, so only the reader can see the abort.
+  for (const pages of [[emptyRolePage, rolePage()], [rolePage()]]) {
+    const stopping = new AbortController();
+    const { calls } = stub(t, {
+      shift: () => {
+        stopping.abort();
+        return pages.shift();
+      },
+    });
+    await assert.rejects(holdsAdminRole(stopping.signal), {
+      name: 'GoogleConnectionError',
+      code: 'network-failure',
+    });
+    assert.equal(calls.length, 1, 'no page leaves after the abort');
+    t.mock.restoreAll();
+  }
+  // A quota wait that reaches the deadline of the caller ends the read.
+  const deadline = new AbortController();
+  stub(t, [emptyRolePage, userQuotaAnswer(), rolePage()]);
+  await assert.rejects(
+    holdsAdminRole(deadline.signal, { sleep: async () => deadline.abort() }),
+    { name: 'GoogleConnectionError', code: 'quota' },
+  );
 });
 
 /** A quota answer that carries a Retry-After header as gaxios 7 answers it. */

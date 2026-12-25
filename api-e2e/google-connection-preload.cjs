@@ -28,6 +28,10 @@ const userWriteToken = 'synthetic-user-write-token';
 const schemaToken = 'synthetic-user-schema-token';
 /** The synthetic token name for the user schema write scope. */
 const schemaWriteToken = 'synthetic-user-schema-write-token';
+/** The synthetic token name for the user sign-out scope. */
+const signOutToken = 'synthetic-user-sign-out-token';
+/** The synthetic token name for the read-only admin role scope. */
+const roleToken = 'synthetic-user-role-token';
 /** The two synthetic users that the health check reads. */
 const users = [
   {
@@ -198,7 +202,11 @@ prototype.request = async function (options) {
                           : scope ===
                               'https://www.googleapis.com/auth/admin.directory.user'
                             ? userWriteToken
-                            : 'synthetic-domain-token',
+                            : scope.endsWith('user.security')
+                              ? signOutToken
+                              : scope.endsWith('rolemanagement.readonly')
+                                ? roleToken
+                                : 'synthetic-domain-token',
       expires_in: 3600,
       token_type: 'Bearer',
     };
@@ -229,7 +237,11 @@ prototype.request = async function (options) {
                             ? 'https://www.googleapis.com/auth/admin.directory.userschema'
                             : authorization === `Bearer ${userWriteToken}`
                               ? 'https://www.googleapis.com/auth/admin.directory.user'
-                              : 'https://www.googleapis.com/auth/admin.directory.customer.readonly https://www.googleapis.com/auth/admin.directory.domain.readonly',
+                              : authorization === `Bearer ${signOutToken}`
+                                ? 'https://www.googleapis.com/auth/admin.directory.user.security'
+                                : authorization === `Bearer ${roleToken}`
+                                  ? 'https://www.googleapis.com/auth/admin.directory.rolemanagement.readonly'
+                                  : 'https://www.googleapis.com/auth/admin.directory.customer.readonly https://www.googleapis.com/auth/admin.directory.domain.readonly',
       expires_in: 3500,
     };
   } else if (url.pathname.endsWith('/my_customer'))
@@ -334,6 +346,11 @@ prototype.request = async function (options) {
     data = { users: users.slice(0, limit) };
   } else if (url.pathname === '/admin/directory/v1/customer/C0123456/schemas') {
     data = { schemas };
+  } else if (
+    url.pathname === '/admin/directory/v1/customer/C0123456/roleassignments'
+  ) {
+    // The health check reads one role assignment at most.
+    data = { kind: 'admin#directory#roleAssignments' };
   } else if (
     url.pathname === '/admin/directory/v1/customer/C0123456/devices/chromeos'
   ) {

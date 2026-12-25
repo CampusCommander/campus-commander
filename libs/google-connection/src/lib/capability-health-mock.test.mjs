@@ -19,7 +19,7 @@ import { GoogleCustomerVerifier } from './provider.ts';
 import { validateServiceAccount } from './credential.ts';
 
 const timeout = 60_000;
-/** The capability ids that admin-sdk-mock 0.4.0 serves, in capability order. */
+/** The capability ids that admin-sdk-mock 0.7.0 serves, in capability order. */
 const capabilities = GOOGLE_CAPABILITIES.map((capability) => capability.id);
 const scopeOf = (id) =>
   GOOGLE_CAPABILITIES.find((capability) => capability.id === id).scope;
@@ -74,8 +74,8 @@ function check(credential, requested = capabilities) {
 test('the harness service-account grant passes every capability check', async () => {
   assert.equal(
     capabilities.length,
-    11,
-    'admin-sdk-mock 0.4.0 serves eleven scopes',
+    13,
+    'admin-sdk-mock 0.7.0 serves thirteen scopes',
   );
   // The harness grant names each user scope. A later edit that drops one
   // from the shared grant fails the token exchange below.
@@ -84,6 +84,8 @@ test('the harness service-account grant passes every capability check', async ()
     'user-schemas',
     'user-schema-changes',
     'user-changes',
+    'user-sign-out',
+    'user-role-read',
   ])
     assert.ok(
       GOOGLE_HARNESS_SCOPES.includes(scopeOf(capability)),
@@ -188,6 +190,33 @@ test('the harness grant without the user write scope fails only user-changes', a
       capability,
       capability === 'user-changes' ? 'delegation-not-authorized' : null,
     ]),
+  );
+});
+
+/** The harness grant without the sign-out scope or without the role read scope. */
+for (const id of ['user-sign-out', 'user-role-read'])
+  test(`the harness grant without the ${id} scope fails only ${id}`, async () => {
+    const result = await check(credentialFor(without(id)));
+    assert.deepEqual(
+      result.results.map((entry) => [entry.capability, entry.failure]),
+      capabilities.map((capability) => [
+        capability,
+        capability === id ? 'delegation-not-authorized' : null,
+      ]),
+    );
+  });
+
+test('a health check of every capability signs nobody out', async () => {
+  const result = await check(credentialForScopes(GOOGLE_HARNESS_SCOPES));
+  assert.ok(result.results.every((entry) => entry.failure === null));
+  const record = await mock.control(
+    'GET',
+    `/domains/${domain.customerId}/sign-outs`,
+  );
+  assert.ok(record.length > 0, 'the record names the users of the domain');
+  assert.deepEqual(
+    record.filter((user) => user.signOutCount !== 0),
+    [],
   );
 });
 

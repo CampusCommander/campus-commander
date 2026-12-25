@@ -306,6 +306,19 @@ export async function qualifyUserPasswordReset({
       subject: user,
       enabled,
     });
+  /** An invitation whose Google sign-in is the user. No owner confirmed it yet. */
+  const invite = (user) =>
+    insert('application_invitations', {
+      id: randomUUID(),
+      created_by: full.id,
+      issuer: 'https://accounts.google.com',
+      label: 'UR',
+      intended_grants: [],
+      status: 'pending',
+      candidate_subject: user,
+      candidate_name: 'UR',
+      expires_at: new Date(Date.now() + 3_600_000),
+    });
   /** Remove the User Read rows of a person, over `inside` alone or over every OU. */
   const dropRead = (person, path = '%') =>
     admin(
@@ -1212,6 +1225,24 @@ export async function qualifyUserPasswordReset({
           const prepare = () => signIn(user);
           await refuses(refusal, guarded(refusal), prepare, values, full);
         }
+      },
+    );
+
+    await checkTrial(
+      'UR pending invitation: the begin and the admission refuse its person, except for a full administrator',
+      async () => {
+        const refusal = 'campus-commander-account';
+        const invited = await addUser();
+        await invite(invited);
+        for (const actor of [resetter, everywhere, superAdmin]) {
+          const expected = says('account-protected', { refusal });
+          await only(() => begin(actor, invited), expected, refusal);
+          // The person can also sign in between the begin and the send.
+          const signs = () => invite(user);
+          await refuses('a sign-in', guarded(refusal), signs, {}, actor);
+        }
+        const request = await start(full, invited);
+        await gives(admit(full, request), says('admitted'));
       },
     );
 

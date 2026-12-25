@@ -70,14 +70,6 @@ import { userDescriptor } from './user-query';
  * protected" (migration 087).
  */
 
-/** The actions that a preview accepts. S4-G1 adds Sign out. */
-const USER_ACCOUNT_OPEN_ACTIONS: ReadonlySet<UserAccountPreviewAction> =
-  new Set([
-    'suspend',
-    'reactivate',
-    'move-org-unit',
-    'require-password-change',
-  ]);
 const JOB_TYPE = 'userAccountAction';
 /** The kind of a summary file. Category plans and value previews share the file store. */
 const PREVIEW_KIND = 'user-account-preview';
@@ -407,8 +399,6 @@ export class UserAccounts {
     const { action, destination } = request;
     const source = 'gridId' in request ? 'selection' : 'one-user';
     await this.authorize(session, source, correlationId);
-    if (!USER_ACCOUNT_OPEN_ACTIONS.has(action))
-      throw new ConflictException({ reason: 'job-type-unavailable' });
     return await answered(async () => {
       const read = await this.port.database.transaction(async (client) => {
         const connection = await writerConnection(client, session);

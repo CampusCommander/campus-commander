@@ -21,6 +21,10 @@ const devices = { chromeosdevices: [{ deviceId: 'device-1' }] };
 const telemetry = { devices: [{ deviceId: 'device-1' }] };
 const users = { users: [{ id: 'user-1' }] };
 const schemas = { schemas: [{ schemaId: 'schema-1==' }] };
+const roles = {
+  kind: 'admin#directory#roleAssignments',
+  items: [{ roleAssignmentId: '1' }],
+};
 /** Every capability id and the one scope that its health check requests. */
 const capabilities = GOOGLE_CAPABILITIES.map((capability) => capability.id);
 const scopeOf = (id) =>
@@ -35,6 +39,7 @@ function stub(
     infoScopes,
     observedCustomer = customer,
     observedDomains = domains,
+    observedRoles = roles,
   } = {},
 ) {
   const calls = [];
@@ -64,6 +69,8 @@ function stub(
     if (options.url.endsWith('/files')) return { data: { files: [] } };
     if (options.url.endsWith('/users')) return { data: users };
     if (options.url.endsWith('/schemas')) return { data: schemas };
+    if (options.url.endsWith('/roleassignments'))
+      return { data: observedRoles };
     throw new Error(`The verifier requested an unexpected URL: ${options.url}`);
   });
   return calls;
@@ -219,7 +226,7 @@ test('successful capability checks produce one consistent customer observation w
   assert.equal(JSON.stringify(result).includes('synthetic-private-key'), false);
 });
 
-test('all eleven capabilities request one exact scope each and read the smallest page', async (t) => {
+test('all thirteen capabilities request one exact scope each and read the smallest page', async (t) => {
   const calls = stub(t);
   const result = await check(capabilities);
   assert.deepEqual(
@@ -230,7 +237,7 @@ test('all eleven capabilities request one exact scope each and read the smallest
       failure: null,
     })),
   );
-  assert.equal(capabilities.length, 11);
+  assert.equal(capabilities.length, 13);
   assert.equal(result.observation?.customerId, customer.id);
   const tokens = calls.filter((call) => call.operation === 'token');
   assert.equal(tokens.length, capabilities.length);
@@ -242,8 +249,8 @@ test('all eleven capabilities request one exact scope each and read the smallest
   const read = reads(calls);
   assert.equal(
     read.length,
-    8,
-    'the device write, category write, and user write capabilities read nothing',
+    9,
+    'the device write, category write, user write, and sign-out capabilities read nothing',
   );
   assert.ok(read.every((call) => call.method === 'GET'));
   const orgUnitsRead = read.find((call) => call.url.endsWith('/orgunits'));
@@ -270,6 +277,78 @@ test('all eleven capabilities request one exact scope each and read the smallest
   });
   const schemasRead = read.find((call) => call.url.endsWith('/schemas'));
   assert.deepEqual(schemasRead.params, { fields: 'schemas(schemaId)' });
+  const rolesRead = read.find((call) => call.url.endsWith('/roleassignments'));
+  assert.deepEqual(rolesRead.params, { maxResults: 1 });
+});
+
+test('the user sign-out check requests its token only and signs nobody out', async (t) => {
+  const calls = stub(t);
+  const result = await check(['user-sign-out']);
+  assert.deepEqual(result.results, [
+    { capability: 'user-sign-out', scopeVerified: true, failure: null },
+  ]);
+  assert.equal(result.observation, null);
+  assert.deepEqual(calls, [
+    { operation: 'token', scopes: [scopeOf('user-sign-out')] },
+  ]);
+});
+
+test('the user role check reads one assignment with its own exact scope', async (t) => {
+  const calls = stub(t);
+  const result = await check(['user-role-read']);
+  assert.deepEqual(result.results, [
+    { capability: 'user-role-read', scopeVerified: true, failure: null },
+  ]);
+  assert.equal(result.observation, null);
+  assert.deepEqual(calls, [
+    { operation: 'token', scopes: [scopeOf('user-role-read')] },
+    {
+      operation: 'read',
+      url: 'https://admin.googleapis.com/admin/directory/v1/customer/C0123456/roleassignments',
+      method: 'GET',
+      params: { maxResults: 1 },
+    },
+  ]);
+});
+
+test('the user role check needs a role list, and an empty list passes', async (t) => {
+  for (const [observedRoles, failure] of [
+    [{ kind: roles.kind }, null],
+    [{}, 'invalid-response'],
+    [{ items: roles.items }, 'invalid-response'],
+    [{ kind: roles.kind, items: {} }, 'invalid-response'],
+    ['<html></html>', 'invalid-response'],
+  ]) {
+    stub(t, { observedRoles });
+    assert.deepEqual(
+      (await check(['user-role-read'])).results,
+      [{ capability: 'user-role-read', scopeVerified: true, failure }],
+      JSON.stringify(observedRoles),
+    );
+    t.mock.restoreAll();
+  }
+});
+
+test('a denied sign-out scope or role scope fails its own capability only', async (t) => {
+  for (const denied of ['user-sign-out', 'user-role-read']) {
+    stub(t, {
+      tokenFailure: (scope) =>
+        scope === scopeOf(denied)
+          ? {
+              response: { status: 401, data: { error: 'unauthorized_client' } },
+            }
+          : undefined,
+    });
+    const result = await check(capabilities);
+    assert.deepEqual(
+      result.results.map((entry) => [entry.capability, entry.failure]),
+      capabilities.map((capability) => [
+        capability,
+        capability === denied ? 'delegation-not-authorized' : null,
+      ]),
+    );
+    t.mock.restoreAll();
+  }
 });
 
 test('the drive-files check reads an empty file list with its own exact scope', async (t) => {
@@ -572,6 +651,16 @@ test('an inconsistent customer/domain observation keeps every other capability r
     },
     {
       capability: 'user-changes',
+      scopeVerified: true,
+      failure: null,
+    },
+    {
+      capability: 'user-sign-out',
+      scopeVerified: true,
+      failure: null,
+    },
+    {
+      capability: 'user-role-read',
       scopeVerified: true,
       failure: null,
     },
