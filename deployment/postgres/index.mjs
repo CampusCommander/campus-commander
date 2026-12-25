@@ -191,6 +191,7 @@ export async function loadMigrations() {
       '088-user-account-jobs',
       '089-user-password-reset',
       '090-result-counts',
+      '091-user-export-jobs',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -761,6 +762,17 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
           cc.settle_lost_password_resets(),
           cc.read_user_password_reset(uuid,integer,uuid),
           cc.read_user_password_reset_job(uuid,integer,text,text) TO ${role}`,
+      );
+    }
+    if (migrations.some(({ id }) => id === '091-user-export-jobs')) {
+      // Users S5-B2. The runtime role alone executes the user export, its execution read, and the
+      // one file rule. Each function is SECURITY DEFINER with the fixed search path, and PUBLIC
+      // holds nothing (the migration revokes it).
+      await client.query(
+        `GRANT EXECUTE ON FUNCTION
+          cc.create_user_export_job(uuid,integer,text,uuid,jsonb,uuid,integer),
+          cc.read_user_export_execution(uuid,integer,text,text,integer),
+          cc.job_file_visible(uuid,integer,uuid) TO ${role}`,
       );
     }
   } finally {
