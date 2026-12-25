@@ -20,7 +20,7 @@ import {
 
 const customerId = 'C0123456';
 const statusMask = 'suspended,suspensionReason,orgUnitPath';
-/** The four actions that send a request, with the body and the state that Google stores. */
+/** The four actions that write a field, with the body and the state that Google stores. */
 const sentActions = {
   suspend: {
     body: { suspended: true },
