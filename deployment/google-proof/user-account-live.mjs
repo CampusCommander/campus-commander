@@ -140,10 +140,7 @@ function plainCopy(value) {
   if (value === null || plainTypes.includes(typeof value)) return value;
   const isList = Array.isArray(value);
   const prototypes = isList ? [Array.prototype] : [Object.prototype, null];
-  if (
-    typeof value !== 'object' ||
-    !prototypes.includes(Object.getPrototypeOf(value))
-  )
+  if (!prototypes.includes(Object.getPrototypeOf(value)))
     throw halt('request-refused');
   const properties = Object.getOwnPropertyDescriptors(value);
   // The length is the one hidden property of a plain list.
@@ -165,9 +162,9 @@ function plainCopy(value) {
 }
 
 /**
- * The one copy of a request that the guard reads and the client sends, so nothing changes between
- * the two. Not every guard reads the query, or a body beside a read or a delete. So only a read has
- * a query, this function checks its names, and only a create or a change has a body.
+ * One frozen copy of a request. The guard reads it and the client sends it, so nothing changes
+ * between the two. Not every guard reads a query, or a body beside a read or a delete. So only a
+ * read can have a query, and only a create or a change can have a body.
  */
 export function readRequest(options) {
   const request = plainCopy(options);

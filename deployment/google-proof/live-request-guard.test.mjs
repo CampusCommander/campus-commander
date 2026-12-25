@@ -163,7 +163,7 @@ test('each other form of an unread option gives no request', (t) =>
     ['a batch part without JSON', brokenBatch()],
   ]));
 
-/** The options that a direct request of a present caller holds. The last two never reach Google. */
+/** The options that a direct request of a present caller holds. Google sees no `retry` or `timeout`. */
 const PERMITTED = ['data', 'method', 'params', 'retry', 'timeout', 'url'];
 /** Each option that gaxios 7.3.1 declares or reads. Look at a new one before it joins the list. */
 const GAXIOS_OPTIONS =
@@ -351,25 +351,36 @@ test('a change after the guard does not reach Google', async (t) => {
   assert.deepEqual(received, [WRITE]);
 });
 
-test('the guard and the client get the same frozen values', async (t) => {
-  let seen = null;
+/** A request that notes each read of its options. */
+function noting(options) {
+  const reads = [];
+  const request = new Proxy(options, {
+    get: (held, name) => reads.push(name) && held[name],
+    getOwnPropertyDescriptor: (held, name) =>
+      reads.push(name) && Object.getOwnPropertyDescriptor(held, name),
+  });
+  return { reads, request };
+}
+
+test('the guard reads each option once, and the client gets the frozen values that it read', async (t) => {
   const sent = [];
   const client = { request: async (options) => sent.push(options) };
   const data = { fields: [{ fieldName: 'One' }] };
-  const request = { method: 'POST', url: category, data };
-  await send(client, request, account, 1000, (one) => (seen = one));
-  assert.equal(sent[0].data, seen.data);
-  const { fields } = seen.data;
-  for (const value of [seen, seen.data, fields, fields[0]])
+  const byScript = noting({ method: 'POST', url: category, data });
+  let judged = null;
+  await send(client, byScript.request, account, 1000, (one) => (judged = one));
+  assert.deepEqual(byScript.reads, ['method', 'url', 'data']);
+  assert.equal(sent[0].data, judged.data);
+  const { fields } = judged.data;
+  for (const value of [judged, judged.data, fields, fields[0]])
     assert.ok(Object.isFrozen(value));
-  // The object of the caller stays open.
-  assert.ok(!Object.isFrozen(data));
 
   // The client of Google writes its headers into the options, so they stay open for it alone.
   t.mock.method(OAuth2Client.prototype, 'request', client.request);
   openApp(target, () => undefined);
-  await new OAuth2Client().request(write);
-  assert.notEqual(sent[1], write);
+  const byApp = noting(write);
+  await new OAuth2Client().request(byApp.request);
+  assert.deepEqual(byApp.reads, ['method', 'url', 'data']);
   assert.ok(Object.isExtensible(sent[1]));
   assert.ok(Object.isFrozen(sent[1].data));
 });
