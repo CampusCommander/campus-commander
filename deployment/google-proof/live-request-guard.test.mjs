@@ -242,10 +242,13 @@ const unplainBodies = () => {
 };
 
 test('a body or a query that is not plain at each level gives no request', async (t) => {
-  await assertNoneSent(
-    t,
-    unplainBodies().map(([label, data]) => [label, { ...write, data }]),
-  );
+  await assertNoneSent(t, [
+    ...unplainBodies().map(([label, data]) => [label, { ...write, data }]),
+    [
+      'a field that a list hides',
+      { ...write, data: { ...write.data, length: 1 } },
+    ],
+  ]);
   // The guards below read the values of a category by their names only.
   const { client, received } = await startGoogle(t);
   const refused = (request, label) =>
