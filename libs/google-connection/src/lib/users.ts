@@ -36,12 +36,13 @@ import {
 import { quotaWaitAfter, type QuotaWaitOptions } from './quota-wait';
 
 const directory = 'https://admin.googleapis.com/admin/directory/v1';
-const batchEndpoint = 'https://www.googleapis.com/batch/admin/directory_v1';
-const directoryPath = '/admin/directory/v1';
+export const batchEndpoint =
+  'https://www.googleapis.com/batch/admin/directory_v1';
+export const directoryPath = '/admin/directory/v1';
 /** A full page of 500 users with values stays under this. */
 const userPageLimit = 4 * 1024 * 1024;
 /** 500 chatty users with long values stay under this. */
-const batchResponseLimit = 4 * 1024 * 1024;
+export const batchResponseLimit = 4 * 1024 * 1024;
 const maximumPages = 10_000;
 const batchLimit = 1000;
 /** A section 6 reads 100 users per refresh batch. */
@@ -239,7 +240,7 @@ function maskOf(names: readonly string[]): string {
  */
 export const USER_VALUES_PART_ID = 'values';
 
-function scopeFor(
+export function scopeFor(
   id:
     | 'user-inventory'
     | 'user-schemas'
@@ -351,7 +352,7 @@ async function quotaSleep(milliseconds: number, signal: AbortSignal) {
 }
 
 /** Map a final batch failure to the existing failure vocabulary. */
-function batchFailure(failed: BatchFailure): GoogleConnectionError {
+export function batchFailure(failed: BatchFailure): GoogleConnectionError {
   if (failed.kind === 'quota') return new GoogleConnectionError('quota');
   if (failed.kind === 'invalid-response')
     return new GoogleConnectionError('invalid-response');

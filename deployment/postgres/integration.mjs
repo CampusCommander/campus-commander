@@ -50,6 +50,7 @@ import { qualifyWriteScope } from './write-scope.integration.mjs';
 import { qualifyAssetScopeKinds } from './asset-scope-kinds.integration.mjs';
 import { qualifyUserAccountJobs } from './user-account-jobs.integration.mjs';
 import { qualifyUserPasswordReset } from './user-password-reset.integration.mjs';
+import { qualifyUserPasswordResetRoutes } from './user-password-reset-routes.integration.mjs';
 import { qualifyOwnJobRoutes } from './own-job-routes.integration.mjs';
 import { qualifyUserProtection } from './user-protection.integration.mjs';
 import { qualifyJobVisibility } from './job-visibility.integration.mjs';
@@ -743,6 +744,16 @@ try {
   // Users S4-R1: the single-user password reset (design sections 1, 3.3, 3.5, 4, 5, 6, 10, and 13).
   results.push(
     ...(await qualifyUserPasswordReset({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+      issuer,
+    })),
+  );
+  // Users S4-R2: the reset routes, from the edge to the functions of 087 and 089.
+  results.push(
+    ...(await qualifyUserPasswordResetRoutes({
       runtime,
       migrator: migrators[0],
       connect,
