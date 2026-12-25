@@ -364,7 +364,7 @@ test('a complete run sends the eight steps, answers each question, and restores 
     httpStatus: 200,
     active: true,
     unit: '/first-unit',
-    mustChangePassword: false,
+    forcedPasswordChange: false,
     holdsValue: false,
     categoryHttpStatus: 404,
   };

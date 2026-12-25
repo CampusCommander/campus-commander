@@ -777,7 +777,7 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
           httpStatus: seen.httpStatus,
           active: last ? holds.suspended : null,
           unit: last ? unitName(last.orgUnitPath) : null,
-          mustChangePassword: last?.changePasswordAtNextLogin ?? null,
+          forcedPasswordChange: last?.changePasswordAtNextLogin ?? null,
           holdsValue: last ? !values : null,
           categoryHttpStatus: category.httpStatus,
         },

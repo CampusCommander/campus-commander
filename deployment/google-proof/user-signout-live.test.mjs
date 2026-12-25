@@ -690,7 +690,7 @@ test('a complete run records each answer, restores the user, and leaves no tenan
     httpStatus: 200,
     active: true,
     unit: '/first-unit',
-    mustChangePassword: false,
+    forcedPasswordChange: false,
     holdsValue: false,
     categoryHttpStatus: 404,
   };
@@ -810,7 +810,7 @@ test('a user with a forced password change at the start ends without one', async
   const result = await run(t, { lagMs: 1500, account });
   assert.equal(result.evidence.status, 'passed');
   assertRestored(result, 'forced at the start');
-  assert.equal(result.evidence.finalRead.mustChangePassword, false);
+  assert.equal(result.evidence.finalRead.forcedPasswordChange, false);
   const times = result.evidence.steps
     .filter(({ step }) => step.endsWith('password-change'))
     .map(({ step, shownAfterSeconds }) => [step, shownAfterSeconds]);
@@ -826,7 +826,7 @@ test('a user with a forced password change at the start ends without one', async
     fault: (number) => number === 1 && 403,
   });
   assert.equal(stopped.evidence.restored, true);
-  assert.equal(stopped.evidence.finalRead.mustChangePassword, true);
+  assert.equal(stopped.evidence.finalRead.forcedPasswordChange, true);
   assert.deepEqual(sentWrites(stopped.directory).slice(1), RESTORE.slice(0, 2));
 });
 
@@ -838,7 +838,7 @@ test('a forced password change that stays never passes', async (t) => {
     });
     assert.equal(evidence.status, 'failed');
     assert.equal(evidence.restored, false);
-    assert.equal(evidence.finalRead.mustChangePassword, true);
+    assert.equal(evidence.finalRead.forcedPasswordChange, true);
     assert.match(warnings[0], /Not proven: .*password change/);
   }
 });
