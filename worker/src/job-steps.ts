@@ -2845,7 +2845,8 @@ export class JobStepFrame implements JobStepRunner {
           : new Map<JobItem, number>();
       const resultBatches: JobStepArrays[] = [];
       for (let batch = 0; batch < resultCount; batch += 1) {
-        const file = await this.readArrays(
+        const file = await this.keptArrays(
+          definition,
           batchResultsPath(
             request.jobId,
             request.executionId,
@@ -3559,7 +3560,7 @@ export class JobStepFrame implements JobStepRunner {
         batch,
       );
       if (await this.options.store.exists(resultsFile)) {
-        const file = await this.readArrays(resultsFile);
+        const file = await this.keptArrays(definition, resultsFile);
         arrays.success.push(...file.success);
         arrays.failure.push(...file.failure);
         completedBatches += 1;
@@ -4551,6 +4552,21 @@ export class JobStepFrame implements JobStepRunner {
     for (const entry of [...arrays.success, ...arrays.failure]) entityId(entry);
     for (const entry of arrays.issued ?? []) entityId(entry);
     return arrays;
+  }
+
+  /**
+   * One result file with the success items that `finalize` keeps. The full file has no reference
+   * after this read, so the large values of a batch leave the memory before the next read.
+   */
+  private async keptArrays(
+    definition: JobTypeDefinition,
+    path: string,
+  ): Promise<JobStepArrays> {
+    const file = await this.readArrays(path);
+    if (definition.keepItem === undefined) return file;
+    const success: JobItem[] = [];
+    for (const item of file.success) success.push(definition.keepItem(item));
+    return { ...file, success };
   }
 
   private async readResults(path: string): Promise<ResultsFile> {

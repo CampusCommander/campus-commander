@@ -1628,6 +1628,218 @@ test('S9a: finalize writes the projected success items of the type', async () =>
   );
 });
 
+/** What an export keeps of an item: its ID alone. */
+const idAlone = (item) => ({ [Object.keys(item)[0]]: {} });
+
+/** Run each batched step of an echo job, and give the execution ID. */
+async function runEchoSteps(run) {
+  const { executionId } = await beginRun(run);
+  const { batches } = await splitRun(run, executionId);
+  for (const step of ['updateApiData', 'updateEntityCache'])
+    for (const batch of batches)
+      await batchCall(run, executionId, step, batch, 0);
+  return executionId;
+}
+
+test('finalize-memory: a repeated finalize gives the same answer', async () => {
+  const items = [1, 2, 3, 4, 5].map((number) =>
+    echoItem(number, number === 4 ? { fail: 'quota' } : {}),
+  );
+  const cases = [{}, { keepItem: idAlone }].flatMap((add) =>
+    ['nothing', 'the summary', 'the file'].flatMap((lost) =>
+      [false, true].map((failed) => ({ add, lost, failed })),
+    ),
+  );
+  for (const { add, lost, failed } of cases) {
+    const name = `${Object.keys(add)} loses ${lost}, failed ${failed}`;
+    const events = [];
+    let calls = 0;
+    const run = await scenario({
+      items,
+      // Each file has a time of its own, so a second write changes the bytes.
+      now: () => new Date(Date.now() + (calls += 1) * 60_000),
+      add: {
+        ...add,
+        finished: async (event) => void events.push(event),
+      },
+    });
+    const executionId = await runEchoSteps(run);
+    const path = resultsPath(run.jobId, executionId);
+    const bytes = () => readFile(join(location, 'jobs', path), 'utf8');
+    const { query } = run.database;
+    const { writeJson } = run.store;
+    const unavailable = { statusCode: 503, code: 'job-step-unavailable' };
+    let written;
+    if (lost === 'the summary') {
+      run.database.query = async function (text, values) {
+        if (text.includes('cc.finalize_job_execution('))
+          throw new Error('database-unavailable');
+        return await query.call(this, text, values);
+      };
+      assert.deepEqual(
+        await refusal(finalizeRun(run, executionId)),
+        unavailable,
+      );
+      run.database.query = query;
+      written = await bytes();
+    }
+    if (lost === 'the file') {
+      run.store.writeJson = async () => {
+        throw Object.assign(new Error('full'), { code: 'ENOSPC' });
+      };
+      assert.deepEqual(
+        await refusal(finalizeRun(run, executionId)),
+        unavailable,
+      );
+      // The steps have ended, so two calls reach the write. Each one waits there for the other.
+      let arrived = 0;
+      let open;
+      const both = new Promise((resolve) => (open = resolve));
+      run.store.writeJson = async (...call) => {
+        if ((arrived += 1) === 2) open();
+        await both;
+        return await writeJson(...call);
+      };
+    }
+    const answers = await Promise.all(
+      Array.from({ length: lost === 'the file' ? 2 : 1 }, () =>
+        finalizeRun(run, executionId, failed),
+      ),
+    );
+    run.store.writeJson = writeJson;
+    written ??= await bytes();
+    for (const repeated of [false, true, false])
+      answers.push(await finalizeRun(run, executionId, repeated));
+    const status =
+      failed && lost !== 'the summary' ? 'failed' : 'completed-with-errors';
+    for (const answer of answers)
+      assert.deepEqual(
+        answer,
+        { status, successCount: 4, failureCount: 1 },
+        name,
+      );
+    assert.equal(await bytes(), written, name);
+    // One finish event leaves, and it counts the batches of the job.
+    assert.equal(events.length, 1, name);
+    const { success, failure } = JSON.parse(written);
+    const [event] = events;
+    assert.deepEqual([event.completedBatches, event.failedBatches], [3, 1]);
+    assert.deepEqual([event.success, event.failure], [success, failure], name);
+    assert.deepEqual(
+      success,
+      [1, 2, 3, 5].map((number) =>
+        add.keepItem ? idAlone(echoItem(number)) : echoItem(number),
+      ),
+      name,
+    );
+  }
+});
+
+test('finalize-memory: keepItem changes no failure entry', async () => {
+  const [kept, skipped, waiting, unknown, expired] = [1, 2, 3, 4, 5].map(
+    (number) => Object.keys(echoItem(number))[0],
+  );
+  const files = [
+    {
+      success: [{ [kept]: { value: 'large' } }],
+      failure: [
+        { [skipped]: { error: 'skipped', reason: 'permission-changed' } },
+      ],
+      issued: [{ [waiting]: { commandId: '7', value: 'waits' } }],
+      meta: { value: 'large' },
+    },
+    {
+      success: [],
+      failure: [
+        {
+          [unknown]: {
+            error: 'unknown',
+            outcome: 'unknown',
+            fallback: 'network-failure',
+          },
+        },
+        { [expired]: { error: 'expired', commandId: '8', value: 'large' } },
+      ],
+    },
+  ];
+  const failure = files.flatMap((file) => file.failure);
+  for (const failed of [false, true]) {
+    let resultBatches;
+    const run = await scenario({
+      items: [1, 2, 3, 4].map((number) => echoItem(number)),
+      add: {
+        keepItem: idAlone,
+        entityIndex: {},
+        stepIndex: (context) => {
+          resultBatches = context.resultBatches;
+          return {};
+        },
+      },
+    });
+    const { executionId } = await beginRun(run);
+    await splitRun(run, executionId);
+    for (const [batch, file] of files.entries())
+      await run.store.writeJson(
+        batchResultsPath(run.jobId, executionId, 'updateApiData', batch),
+        file,
+        1_000_000,
+      );
+    for (const step of run.database.stateOf(executionId).steps)
+      step.status = 'succeeded';
+    await finalizeRun(run, executionId, failed);
+    const results = await run.store.readJson(
+      resultsPath(run.jobId, executionId),
+      1_000_000,
+    );
+    assert.deepEqual(results.failure, failure);
+    assert.deepEqual(results.success, [{ [kept]: {} }]);
+    // The errors branch gives no batches to the type, and it knows no batch of an entry.
+    if (!failed)
+      assert.deepEqual(resultBatches, [
+        { ...files[0], success: [{ [kept]: {} }] },
+        files[1],
+      ]);
+    assert.deepEqual(
+      indexRows(run.database).map(({ itemKey, batch }) => [itemKey, batch]),
+      [
+        [kept, failed ? null : 0],
+        [skipped, failed ? null : 0],
+        [unknown, failed ? null : 1],
+        [expired, failed ? null : 1],
+      ],
+    );
+  }
+});
+
+test('finalize-memory: resultItem maps each kept item at the write', async () => {
+  const wrap = (key) => (item) => {
+    const [[id, value]] = Object.entries(item);
+    return { [id]: { [key]: value } };
+  };
+  for (const failed of [false, true]) {
+    let success;
+    const run = await scenario({
+      add: {
+        keepItem: wrap('kept'),
+        resultItem: wrap('written'),
+        outputs: ({ stepResults }) => {
+          success = stepResults.get('updateApiData').success;
+          return {};
+        },
+      },
+    });
+    const executionId = await runEchoSteps(run);
+    await finalizeRun(run, executionId, failed);
+    const results = await run.store.readJson(
+      resultsPath(run.jobId, executionId),
+      1_000_000,
+    );
+    // The hooks before the write receive the kept items, and the file holds the mapped ones.
+    assert.deepEqual(success, run.items.map(wrap('kept')));
+    assert.deepEqual(results.success, success.map(wrap('written')));
+  }
+});
+
 test('G9: four runs end completed, completed-with-errors, failed, and cancelled', async () => {
   const cases = [
     {

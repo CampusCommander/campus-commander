@@ -119,7 +119,7 @@ export function userExportJobTypes({
       },
       outputs: exportOutputs,
       // The cells stay in the batch files, so results.json holds the user ID alone.
-      resultItem: (item) => ({ [entityIdOf(item)]: {} }),
+      keepItem: (item) => ({ [entityIdOf(item)]: {} }),
     },
   ];
 }

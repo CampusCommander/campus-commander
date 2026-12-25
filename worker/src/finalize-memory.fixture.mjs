@@ -1,0 +1,64 @@
+/**
+ * The child process of `finalize-memory.test.mjs`. It ends one user export with the real step frame,
+ * the real type, and a real file store. PostgreSQL is a double. The parent sets the heap limit.
+ */
+import { getHeapStatistics } from 'node:v8';
+import { createJobFileStore } from '@campus/job-files';
+import { JobStepFrame } from './job-steps.ts';
+import { userExportJobTypes } from './user-export-steps.ts';
+
+const { location, job, executionId, batches, failed } = JSON.parse(
+  process.argv[2],
+);
+const print = (value) => console.log(JSON.stringify(value));
+// This line leaves first, so the parent also reads the limit of a process that runs out of heap.
+print({ heapLimit: getHeapStatistics().heap_size_limit });
+
+const step = (name, batchCount) => ({ name, status: 'running', batchCount });
+const execution = {
+  jobId: job.jobId,
+  startedAt: null,
+  cancelRequested: false,
+  steps: [step('buildExport', batches), step('aggregateDataset', 1)],
+};
+const database = {
+  async query(text, values) {
+    if (text.includes('FROM cc.jobs')) return { rows: [job] };
+    const result = text.includes('cc.read_job_execution(')
+      ? execution
+      : { outcome: 'done', status: values[2] };
+    return { rows: [{ result }] };
+  },
+};
+
+const store = await createJobFileStore({ location });
+/** The highest heap before a read. Each measurement follows a garbage collection. */
+let highest = 0;
+const measured = {
+  ...store,
+  async readJson(path, maxBytes) {
+    if (globalThis.gc) {
+      globalThis.gc();
+      highest = Math.max(highest, process.memoryUsage().heapUsed);
+    }
+    return await store.readJson(path, maxBytes);
+  },
+};
+const [definition] = userExportJobTypes({ database });
+const frame = new JobStepFrame({
+  database,
+  store: measured,
+  types: new Map([[definition.type, definition]]),
+});
+const answer = await frame.run(
+  {
+    step: 'finalize',
+    customerId: job.customerId,
+    jobId: job.jobId,
+    correlationId: executionId,
+    executionId,
+    ...(failed ? { failed } : {}),
+  },
+  new AbortController().signal,
+);
+print({ answer, highest });
