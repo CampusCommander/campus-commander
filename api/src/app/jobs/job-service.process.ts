@@ -6,8 +6,9 @@ import {
 import { JOB_RELAY_MS, JobService } from './job-service';
 
 /**
- * The relay timer of the one job service instance (design sections 3.6 and 6.5). The relay
- * delivers every publication row on its own timer and holds no orchestration.
+ * The timer of the one job service instance (design sections 3.6 and 6.5). The relay delivers every
+ * publication row, and the settlement ends each lost password reset (S4 design section 3.5). It
+ * holds no orchestration.
  */
 @Injectable()
 export class JobServiceProcess
@@ -22,8 +23,10 @@ export class JobServiceProcess
 
   onApplicationBootstrap(): void {
     this.relayer = setInterval(() => {
-      // The relay never rejects: a failed run keeps its rows for the next tick.
+      // The two calls run side by side, so a slow or failed one never stops the other. A failed run
+      // keeps its rows for the next tick.
       void this.jobs.relay().catch(() => undefined);
+      void this.jobs.settleLostPasswordResets().catch(() => undefined);
     }, JOB_RELAY_MS);
     this.relayer.unref?.();
   }
