@@ -524,6 +524,7 @@ try {
     'devices:wipe',
     'devices:deprovision',
     'users:reset-password',
+    'users:export',
   ])
     assert.ok(
       grants.some(

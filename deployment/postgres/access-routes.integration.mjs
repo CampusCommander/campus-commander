@@ -90,6 +90,7 @@ const CATALOG = [
   'users:write',
   'users:bulk-actions',
   'users:reset-password',
+  'users:export',
   'jobs:read',
   'jobs:manage',
 ];
@@ -662,6 +663,7 @@ export async function qualifyAccessRoutes({
           name: 'S1B5 Saved Role',
           permissions: [
             'jobs:read',
+            'users:export',
             'users:reset-password',
             'users:bulk-actions',
             'devices:write',
@@ -676,6 +678,7 @@ export async function qualifyAccessRoutes({
         'devices:write',
         'users:bulk-actions',
         'users:reset-password',
+        'users:export',
         'jobs:read',
       ]);
       // Collection: create, save, and delete.

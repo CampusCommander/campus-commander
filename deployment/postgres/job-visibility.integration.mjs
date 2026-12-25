@@ -583,6 +583,8 @@ export async function qualifyJobVisibility({
         'users:write',
         'users:schema-manage',
         'users:reset-password',
+        'users:bulk-actions',
+        'users:export',
       ],
     });
     const scopedRequester = await assignee(
@@ -1714,19 +1716,32 @@ export async function qualifyJobVisibility({
             `${label} lists the job after the finish`,
           );
         }
-        // Another job outside the view through DeviceExports.file, and Audit sees a file of
-        // the job it sees.
-        assert.equal(
-          (
+        // S5-B2: a person who sees the job gets no file without Device Read for each target
+        // OrgUnit. Audit alone and Job Read alone give none, and the lead holds both rights.
+        for (const [label, person] of [
+          ['Audit', auditor],
+          ['Job Read alone', everySchool.id],
+        ]) {
+          assert.equal(await visible(person, 1, requester, paths), true, label);
+          assert.equal(
             await value(
               'SELECT cc.read_export_execution($1,$2,$3,$4,NULL) AS result',
-              [auditor, 1, customerId, exportJob.displayId],
-            )
-          )?.visible,
-          true,
-        );
-        const beforeAudit = await fileOf(auditor, 1, exportJob.displayId);
-        assert.ok(beforeAudit.name.includes(exportJob.displayId));
+              [person, 1, customerId, exportJob.displayId],
+            ),
+            null,
+            label,
+          );
+          await assert.rejects(
+            fileOf(person, 1, exportJob.displayId),
+            (error) => {
+              assert.equal(error.getStatus(), 404, label);
+              assert.equal(error.getResponse().reason, 'job-not-found', label);
+              return true;
+            },
+          );
+        }
+        const leadFile = await fileOf(leadDiaz.id, 1, exportJob.displayId);
+        assert.ok(leadFile.name.includes(exportJob.displayId));
       },
     );
 
