@@ -80,6 +80,7 @@ import {
   type AttributeDraft,
 } from './user-attribute-value-rules';
 import {
+  USER_JOB_FOLLOW_READS,
   UserAttributeEditFlow,
   isTerminalJobStatus,
 } from './user-attribute-edit-flow';
@@ -774,7 +775,7 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
     if (!displayId) return;
     const settled = await this.editFlow.waitForJob(
       displayId,
-      120,
+      USER_JOB_FOLLOW_READS,
       1000,
       () => this.done,
       'grid',
@@ -1167,7 +1168,7 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
     this.focusStep();
     const settled = await this.editFlow.waitForJob(
       answer.value.displayId,
-      120,
+      USER_JOB_FOLLOW_READS,
       1000,
       () => this.done,
       'grid',

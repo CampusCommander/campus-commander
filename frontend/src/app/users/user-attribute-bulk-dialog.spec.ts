@@ -563,7 +563,7 @@ describe('the Set attributes dialog', () => {
     );
     expect(edit.waitForJob).toHaveBeenCalledWith(
       'UAT-014',
-      120,
+      600,
       1000,
       expect.any(Function),
       'grid',
@@ -607,7 +607,7 @@ describe('the Set attributes dialog', () => {
     );
     expect(edit.waitForJob).toHaveBeenCalledWith(
       'UAT-014',
-      120,
+      600,
       1000,
       expect.any(Function),
       'grid',

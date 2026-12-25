@@ -1015,7 +1015,7 @@ describe('the user details page', () => {
       prepare: vi.fn().mockResolvedValue({ ok: true, value: cardPreview }),
       readTargets: vi.fn(),
       confirm: vi.fn().mockResolvedValue(cardReceipt),
-      // The editor reached its 120-read budget without a terminal answer.
+      // The editor reached its 600-read budget without a terminal answer.
       waitForJob: vi.fn().mockResolvedValue({
         ok: false,
         message: 'The job is still running.',
@@ -1064,7 +1064,7 @@ describe('the user details page', () => {
     // The continuation observed the same receipt after the cap and refreshed the card.
     expect(card.waitForJob).toHaveBeenCalledWith(
       'UAT-015',
-      120,
+      600,
       1000,
       expect.any(Function),
     );
@@ -1085,7 +1085,7 @@ describe('the user details page', () => {
       prepare: vi.fn().mockResolvedValue({ ok: true, value: cardPreview }),
       readTargets: vi.fn(),
       confirm: vi.fn().mockResolvedValue(cardReceipt),
-      // The editor reached its 120-read budget without a terminal answer.
+      // The editor reached its 600-read budget without a terminal answer.
       waitForJob: vi.fn().mockResolvedValue({
         ok: false,
         message: 'The job is still running.',
@@ -1290,7 +1290,7 @@ describe('the user details page', () => {
     // The recovery observed the same receipt, then refreshed the matching card.
     expect(card.waitForJob).toHaveBeenCalledWith(
       'UAT-015',
-      120,
+      600,
       1000,
       expect.any(Function),
     );

@@ -1261,7 +1261,7 @@ describe('the Custom attributes card form', () => {
     expect(inFlight.confirm).toHaveBeenCalledTimes(1);
     expect(inFlight.waitForJob).toHaveBeenCalledWith(
       'UAT-015',
-      120,
+      600,
       1000,
       expect.any(Function),
     );
@@ -1298,7 +1298,7 @@ describe('the Custom attributes card form', () => {
     expect(inFlight.confirm).toHaveBeenCalledTimes(1);
     expect(inFlight.waitForJob).toHaveBeenCalledWith(
       'UAT-015',
-      120,
+      600,
       1000,
       expect.any(Function),
     );
@@ -1465,7 +1465,7 @@ describe('the Custom attributes card form', () => {
     first.type('attr:Student.grade_level', '11');
     first.button('Save changes')?.click();
     await vi.waitFor(() => expect(first.finished()?.outcome).toBe('unsettled'));
-    // The 120-read cap transfers observation. It does not release the receipt.
+    // The 600-read cap transfers observation. It does not release the receipt.
     expect(confirmations.pending(user.userId)).toMatchObject({
       phase: 'accepted',
       displayId: 'UAT-015',
