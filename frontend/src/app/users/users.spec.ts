@@ -1047,6 +1047,58 @@ describe('the account actions of Bulk Actions (S4 state 01)', () => {
     expect(sessionStorage.getItem(storageKey)).toBeNull();
   });
 
+  it('follows the job for its own person alone', async () => {
+    sessionStorage.setItem(storageKey, record('UAC-001'));
+    const store = setup(operator);
+    let end: () => void = () => undefined;
+    const follow = vi
+      .spyOn(TestBed.inject(UserAttributeEditFlow), 'waitForJob')
+      .mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            end = () =>
+              resolve({ ok: true, value: { status: 'completed' } as never });
+          }),
+      );
+    const fixture = render();
+    await settle(fixture);
+    expect(follow).toHaveBeenCalledOnce();
+    const cancelled = follow.mock.calls[0][3]!;
+    const { identity } = store.session()!;
+    // The same person with a new access still follows the job.
+    store.session.set({ identity: { ...identity, permissionVersion: 2 } });
+    expect(cancelled()).toBe(false);
+
+    store.session.set({ identity: { ...identity, id: 'other-principal' } });
+    expect(cancelled()).toBe(true);
+    end();
+    await settle(fixture);
+    expect(store.refreshHeldRowsOnScreen).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem(storageKey)).not.toBeNull();
+
+    store.session.set({ identity });
+    await settle(fixture);
+    expect(follow).toHaveBeenCalledTimes(2);
+    end();
+    await settle(fixture);
+    expect(store.refreshHeldRowsOnScreen).toHaveBeenCalledOnce();
+    expect(sessionStorage.getItem(storageKey)).toBeNull();
+  });
+
+  it('focuses the page heading when the closed dialog leaves no button', async () => {
+    const store = setup(operator);
+    const fixture = render();
+    await choose(fixture, 'Suspend');
+    // The store starts again for another person, so the toolbar is gone.
+    store.sync.set(null);
+    store.syncLoaded.set(false);
+    dialog(fixture)!.closed.emit();
+    await settle(fixture);
+    expect(button(fixture, 'Bulk Actions')).toBeUndefined();
+    expect(document.activeElement?.textContent).toBe('Users');
+    expect(document.activeElement?.tagName).toBe('H1');
+  });
+
   it('leaves an unclear confirm to the next account action', async () => {
     sessionStorage.setItem(storageKey, record(null));
     const request = vi.fn();

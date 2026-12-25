@@ -211,8 +211,12 @@ export class UsersPage implements OnInit, OnDestroy {
   }));
   protected readonly BULK_ACTIONS_LABEL = BULK_ACTIONS_LABEL;
   protected readonly BULK_SET_ATTRIBUTES_LABEL = BULK_SET_ATTRIBUTES_LABEL;
-  private readonly bulkButton =
-    viewChild<ElementRef<HTMLButtonElement>>('bulkButton');
+  private readonly bulkButton = viewChild<
+    unknown,
+    ElementRef<HTMLButtonElement>
+  >('bulkButton', { read: ElementRef });
+  private readonly heading =
+    viewChild.required<ElementRef<HTMLElement>>('heading');
   /** Refresh Domain needs the Google connection check (design section 5). */
   protected readonly canDiagnose = computed(() =>
     this.authorized('connection:diagnose'),
@@ -806,9 +810,18 @@ export class UsersPage implements OnInit, OnDestroy {
     void this.observeReceipt(displayId, [], 'selection');
   }
 
-  /** An account job reads the rows on screen again when it ends. The selection stays. */
+  /**
+   * An account job reads the rows on screen again when it ends. The selection stays. The page
+   * follows the job for the person who confirmed it, and for no other person of this tab.
+   */
   protected followAccountJob(displayId: string): void {
-    void this.observeReceipt(displayId, [], 'selection');
+    const owner = this.accountConfirmations.person();
+    void this.observeReceipt(
+      displayId,
+      [],
+      'selection',
+      () => this.accountConfirmations.person() !== owner,
+    );
   }
 
   private acceptSubmitted(
@@ -830,24 +843,26 @@ export class UsersPage implements OnInit, OnDestroy {
    * Follow one accepted receipt to its terminal answer. A completed job keeps the
    * submitted value until an authoritative row lands, and a failed or unknown job returns
    * the cell to its row at once. The final read covers a feed publication that the grid
-   * missed, and it never reloads the grid (R1-C).
+   * missed, and it never reloads the grid (R1-C). The page stops early when `left` answers true.
    */
   private async observeReceipt(
     displayId: string | null,
     edits: readonly UserAttributeEdit[],
     source: 'draft' | 'selection',
+    left: () => boolean = () => false,
   ): Promise<void> {
     if (!displayId || this.observing.has(displayId)) return;
+    const ended = () => this.destroyed || left();
     this.observing.add(displayId);
     const answer = await this.editFlow.waitForJob(
       displayId,
       USER_JOB_FOLLOW_READS,
       1000,
-      () => this.destroyed,
+      ended,
       'grid',
     );
     this.observing.delete(displayId);
-    if (this.destroyed) return;
+    if (ended()) return;
     // A job that still runs keeps its receipt. The next Save or the next page resumes it.
     if (!answer.ok) return;
     this.confirmations.resolveReceipt(displayId);
@@ -943,13 +958,22 @@ export class UsersPage implements OnInit, OnDestroy {
     this.accountAction.set(action);
   }
 
-  /** The dialog closed. Focus returns to the Bulk Actions control (UI-09). */
+  /**
+   * The dialog closed. Focus returns to the Bulk Actions control. After a change of the person or
+   * of the access that control can be gone, and then the page heading takes the focus (UI-09).
+   */
   protected closeBulk(): void {
     this.bulkOpen.set(false);
     this.accountAction.set(null);
-    afterNextRender(() => this.bulkButton()?.nativeElement?.focus(), {
-      injector: this.injector,
-    });
+    afterNextRender(
+      () => {
+        const button = this.bulkButton()?.nativeElement;
+        const target =
+          button && !button.disabled ? button : this.heading().nativeElement;
+        target.focus();
+      },
+      { injector: this.injector },
+    );
   }
 
   /** GRID-03: the details control records the row, then opens that user (A section 4). */
