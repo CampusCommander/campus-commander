@@ -1,6 +1,6 @@
 # What Excel and LibreOffice do to the user file
 
-Status: measured record, 2026-12-24. Card S5-P1. Card S5-B1 added each section from "A planted line" to "An export after a plain save".
+Status: measured record, 2026-12-24. Card S5-P1. Card S5-B1 added each section from "A planted line" to "An export after a plain save". Card S5-W1 added "A long line" and the rule of a report.
 Source: [Users S5 design](../superpowers/specs/2026-12-24-user-export-import-design.md), section 2 and row S5-P1 of section 16.
 
 This record answers the four open facts of that section. It changes no product code. Card S5-B1 fixes the cell forms from it.
@@ -294,6 +294,20 @@ Both folders hold the same two users, in the units `/Students` and `/Staff`. Eac
 - A split at the spaces breaks `User ID` only when the comma splits too. The header match then refuses the file. A split at the spaces alone leaves the header line whole, so the import accepts the file. "A long line" shows that damage.
 - **A person can bring the sign back.** An own column `Notes/Remarks` split the file at the next open in LibreOffice. Each value behind the unit moved by one column, and no header was blank. With the own column behind Checksum, the Checksum cell of each row held the value of an attribute. With the own column before Checksum, each row looked like an edited row. These files are not in the repository.
 
+**A report follows the same rule.** The security review of card S5-W1 measured this case, and card S5-W1 repeated it with the same program versions and the same regional setting. Each row of a report holds one guard tab when each user has a sign-in time. The first form of the report guarded its headers too, so the header `2-step verification` put one tab into the header line.
+
+| Report                                                                                                                | With a guard on each header                                                                                                        | With the rule                                                           |
+| --------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| 1,000 users with a sign-in time, in the default columns                                                               | LibreOffice took comma and tab, `44/9`. `Last sign-in` was blank for each user, and the times stood in a column without a heading. | `44`. Each cell stayed the same in two saves.                           |
+| Five such users, and one without a sign-in time. His name is `=HYPERLINK(B2&B3)`, so his row holds one guard tab too. | `44/9`. The guard was gone after one save. Excel then ran the formula, and its cell showed the addresses of two other users.       | `44`. Each cell stayed the same in two saves, and Excel ran no formula. |
+| Five users in `/Staff`, with the label `Parent/Guardian`                                                              | LibreOffice took comma and `/`, `44/47`. `Organization unit` was blank, and the unit stood under `Parent`.                         | `44`. Each cell stayed the same in two saves.                           |
+
+- **The rule.** No header of a report takes a guard. A label leaves as its key, for example `[Family.Contact]`, when it starts with `=`, `+`, `-`, `@`, or `#`. The same holds for a label with a tab, `;`, `:`, `|`, `\`, `/`, a line end, or a dropped character. Each other header stays as the grid shows it, also `2-step verification`.
+- **The cost.** A label that is a number, a date, or `true` takes no guard, so a save changes that header. Excel wrote `004521` as `4521`, `MAR1` as `1-Mar`, and `2026-12-24` as `12/24/2026`. No value of a user changed.
+- **The limit: one space in each line of a report.** A report with the columns Name, Primary email, and Status holds one space in each line when each user has a first and a last name. LibreOffice then takes comma and space, `44/32`, and it splits each name into two cells. After one save, the row of the user `Sam =HYPERLINK(B2&B3)` was `⇥Sam,=HYPERLINK(B2&B3),sam.roe@example.org,Active`, and Excel ran the formula. `⇥` is the guard tab. It stands before `Sam`, so it does not cover a formula behind a space. A label with a formula behind a space, for example `␣=1+1`, ran in the same way. The export has no guard against this limit.
+
+These files are not in the repository.
+
 ## A long cell
 
 Card S5-B1 and its security review measured this case with the same program versions and the same regional setting.
@@ -332,7 +346,7 @@ The review exported three users. One of them had five attributes with 16,000 let
 
 - **What the damage does.** The header line stays whole, so the import reads each changed number as a new value of another user. Excel kept each value.
 - **One rule covers each row.** No line of a row has more than 65,534 UTF-8 bytes, with its quotes, separators, and guards. While a line is longer, the longest attribute cell of the row leaves as `[read only]`. The checksum covers the cells as the file holds them.
-- **A line is a line of text.** A list ends a line after each value, so a row with long lists can hold more bytes. The review exported 14 users with 40 long cells each, with lists and quotes. With this rule, each cell and each checksum survived two saves in LibreOffice.
+- **A line is a line of text.** A list ends a line after each value, so a row with long lists can hold more bytes. The review exported 14 users with 40 long cells each, with lists and quotes. With this rule, each cell and each checksum survived two saves in LibreOffice. A lone carriage return ends a line too. In the security review of card S5-W1, a row of 76,103 bytes with a carriage return in the name kept the comma, and no cell of another user changed.
 - **The limit: the header line.** The rule covers no header, because the import needs each key. The header line passes 65,534 bytes when each of 100 attributes has a header of 654 bytes or more. The user contract allows such labels and names.
 
 ## An export after a plain save
