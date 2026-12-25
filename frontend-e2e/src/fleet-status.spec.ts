@@ -1521,6 +1521,9 @@ for (const way of ['a link', 'browser Back'] as const)
     else await page.goBack();
     await expect(devices).toBeVisible();
     await expect(page).toHaveURL(/\/devices$/);
+    await expect(
+      page.getByRole('gridcell', { name: 'C0A1-0001', exact: true }),
+    ).toBeVisible();
     await expect(chips).toHaveCount(0);
   });
 

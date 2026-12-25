@@ -611,9 +611,11 @@ for (const way of ['a link', 'a link and reloads', 'browser Back'] as const)
       (resolve) => (releaseScripts = resolve),
     );
     const counts: string[] = [];
+    const queries: unknown[] = [];
     page.on('request', (request) => {
-      if (new URL(request.url()).pathname === '/api/users/fleet-status')
-        counts.push(request.url());
+      const { pathname } = new URL(request.url());
+      if (pathname === '/api/users/fleet-status') counts.push(request.url());
+      if (pathname === '/api/users/query') queries.push(request.postDataJSON());
     });
     const account = page.getByRole('heading', { name: 'Your account' });
     const chips = page.locator('.chip-body');
@@ -665,6 +667,11 @@ for (const way of ['a link', 'a link and reloads', 'browser Back'] as const)
       page.getByRole('heading', { name: 'Users', exact: true }),
     ).toBeVisible();
     await expect(page).toHaveURL(/\/users$/);
+    // The grid reads the users again, and no filter hides a row.
+    await expect(
+      page.getByRole('gridcell', { name: 'Adam Novak', exact: true }),
+    ).toBeVisible();
+    expect(queries.at(-1)).toMatchObject({ predicates: [] });
     await expect(chips).toHaveCount(0);
     expect(counts).toHaveLength(1);
   });
