@@ -347,7 +347,14 @@ export const stoppedRuns = () => {
     ['user-is-delegated-subject', { run: { testUser: SUBJECT.toUpperCase() } }],
     ['user-not-found', failing('/users/', 404)],
     ['account-read-failed', failing('/users/', 500)],
-    ['org-units-read-failed', failing('/orgunits', 403)],
+    ['org-units-read-failed', failing('/orgunits', 500)],
+    // The first missing right, conflict, or limit ends the setup too.
+    ...[403, 412, 429].flatMap((status) =>
+      ['/orgunits', '/users/', '/schemas/'].map((part) => [
+        `http-${status}`,
+        failing(part, status),
+      ]),
+    ),
     ['category-exists', { category: true }],
     ['category-read-failed', failing('/schemas/', 500)],
     ['unknown-unit-exists', { units: ['/', UNKNOWN_UNIT.toUpperCase()] }],

@@ -11,7 +11,6 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   CATEGORY,
   SCOPES,
-  STOP_STATUSES,
   UNKNOWN_UNIT,
   halt,
   runCheck,
@@ -137,15 +136,11 @@ function describeReads({ bodies, times, proofs, reads, shownAt }, etag) {
 /** Run the series in order. A thrown code ends them, and `runCheck` then restores the user. */
 async function runSeries(tools) {
   const { clock, evidence, pause, readBack, save, shows, state } = tools;
+  const { requireAllowed } = tools;
   await tools.openUnits();
   await tools.openAccount();
   let lastEtag = state.first.etag;
 
-  const requireAllowed = (at, request, { httpStatus, errorReason = null }) => {
-    if (!STOP_STATUSES.includes(httpStatus)) return;
-    evidence.stoppedBy = { at, request, httpStatus, errorReason };
-    throw halt(`http-${httpStatus}`);
-  };
   /** Read the user until `shown` is true for the hold. The last read must be a good one. */
   const watchUser = async (at, shown, limits) => {
     const read = async () => {
@@ -312,7 +307,6 @@ export const repeatCheck = {
   sections: () => ({
     tables: {},
     orgUnits: null,
-    stoppedBy: null,
     series: Object.fromEntries(
       Object.entries(SERIES).map(([name, { count }]) => [
         name,

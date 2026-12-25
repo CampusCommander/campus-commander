@@ -61,6 +61,8 @@ const READ_BACK_FIELDS =
   'id,suspended,suspensionReason,orgUnitPath,customSchemas';
 /** Google can change these account fields without a write of this check. */
 const CAN_DIFFER = ['suspensionReason', 'lastLoginTime', 'etag'];
+/** The slowest of 340 status changes needed 61.2 seconds to show. */
+export const STEP_LIMIT_MS = 120_000;
 const SHOW_LIMIT_MS = 60_000;
 const WINDOW_MS = 15_000;
 /** One live run read an old state for 60 seconds, so the final read holds longer. */
@@ -349,6 +351,7 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
     // A killed process leaves this status in the file.
     status: 'unfinished',
     outcome: null,
+    stoppedBy: null,
     recordedAt,
     sourceRevision: revision(),
     nodeVersion: process.version,
@@ -406,6 +409,18 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
   const ask = async (client, request) => {
     stopIfAsked();
     return await send(clients[client], request, target, stepTimeoutMs);
+  };
+  /** The first missing right, conflict, or limit ends the steps, and the evidence names it. */
+  const requireAllowed = (at, request, { httpStatus, errorReason = null }) => {
+    if (!STOP_STATUSES.includes(httpStatus)) return;
+    evidence.stoppedBy = { at, request, httpStatus, errorReason };
+    throw halt(`http-${httpStatus}`);
+  };
+  /** One read of the setup. */
+  const readSetup = async (client, request) => {
+    const result = await ask(client, request);
+    requireAllowed('setup', `read ${client}`, result);
+    return result;
   };
   /** One write on the test user. A flag turns true before the request leaves. */
   const write = async (method, data) => {
@@ -504,7 +519,7 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
     const seen = await watch(
       () => readBack(),
       change ? shows(data) : () => false,
-      { limitMs: change ? SHOW_LIMIT_MS : WINDOW_MS, wait: pause },
+      { limitMs: change ? STEP_LIMIT_MS : WINDOW_MS, wait: pause },
     );
     const last = seen.bodies.at(-1);
     if (last === undefined) throw halt(`step-${number}-without-read`);
@@ -568,7 +583,7 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
         throw halt(`client-${name}-refused`);
       });
 
-    const listed = await ask('units', {
+    const listed = await readSetup('units', {
       method: 'GET',
       url: `${baseUrl}/customer/my_customer/orgunits`,
       params: ORG_UNIT_PARAMS,
@@ -592,12 +607,12 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
 
   /** Read the account and insert the category. Each stop comes before the first write. */
   const openAccount = async () => {
-    const first = await ask('user', readAccount);
+    const first = await readSetup('user', readAccount);
     const refusal = accountRefusal(first, target);
     if (refusal !== null) throw halt(refusal);
     state.first = first.body;
     state.now = first.body;
-    const held = await ask('schemas', readCategory);
+    const held = await readSetup('schemas', readCategory);
     if (isOk(held)) throw halt('category-exists');
     if (!absent(held)) throw halt('category-read-failed');
     if (state.unitPaths.some((path) => samePath(path, UNKNOWN_UNIT)))
@@ -624,8 +639,10 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
     });
     // A refusal proves that this run created no category, so the cleanup deletes none.
     if (isRefusal(inserted.httpStatus)) state.categoryWritten = false;
+    requireAllowed('setup', 'write schemas', inserted);
     if (!isOk(inserted)) throw halt('category-insert-failed');
-    const created = await watch(() => ask('schemas', readCategory), isOk, {
+    const read = () => readSetup('schemas', readCategory);
+    const created = await watch(read, isOk, {
       limitMs: SHOW_LIMIT_MS,
       wait: pause,
     });
@@ -882,6 +899,7 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
       pause,
       readBack,
       renewClients,
+      requireAllowed,
       save,
       shows,
       startedAt,
