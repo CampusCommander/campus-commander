@@ -47,13 +47,15 @@ interface PublicationElement {
 }
 
 /**
- * The job event relay of design section 3.6. It runs inside the API process as one instance and
- * delivers every publication row. It holds no orchestration and no job state.
+ * The job event relay of design section 3.6, and the settlement of lost password resets. It runs
+ * inside the API process as one instance and delivers every publication row. It holds no
+ * orchestration and no job state.
  */
 export class JobService {
   private readonly database: JobServiceDatabase;
   private readonly cache: JobServiceCache;
   private relaying = false;
+  private settling = false;
 
   constructor(options: JobServiceOptions) {
     this.database = options.database;
@@ -67,6 +69,22 @@ export class JobService {
   private async result<T>(text: string, values: unknown[] = []) {
     const rows = await this.rows(text, values);
     return rows[0]?.['result'] as T;
+  }
+
+  /**
+   * Settle each password reset that its API process lost (S4 design section 3.5). The function reads
+   * the age of each open reset, so it never ends a reset that still runs. One run executes at a
+   * time. A failed run settles nothing, and the next timer tick retries.
+   */
+  async settleLostPasswordResets(): Promise<boolean> {
+    if (this.settling) return false;
+    this.settling = true;
+    try {
+      await this.rows('SELECT cc.settle_lost_password_resets() AS result');
+      return true;
+    } finally {
+      this.settling = false;
+    }
   }
 
   /** One relay run. One run executes at a time (design section 3.6). */

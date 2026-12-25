@@ -61,6 +61,8 @@ const READ_BACK_FIELDS =
   'id,suspended,suspensionReason,orgUnitPath,customSchemas';
 /** Google can change these account fields without a write of this check. */
 const CAN_DIFFER = ['suspensionReason', 'lastLoginTime', 'etag'];
+/** The slowest of 340 status changes needed 61.2 seconds to show. */
+export const STEP_LIMIT_MS = 120_000;
 const SHOW_LIMIT_MS = 60_000;
 const WINDOW_MS = 15_000;
 /** One live run read an old state for 60 seconds, so the final read holds longer. */
@@ -68,6 +70,8 @@ const FINAL_HOLD_MS = 65_000;
 /** A lost write can land after its request, so one more read leaves this long after the hold. */
 const LATER_READ_MS = 180_000;
 const RESTORE_ROUNDS = 3;
+/** A missing right, a conflict, and a limit. A run never goes around one. */
+export const STOP_STATUSES = [403, 412, 429];
 /** The API counts a limit per minute, and a break of the network outlasts a second. */
 const ROUND_WAIT_MS = 60_000;
 /** A token lasts one hour. */
@@ -92,10 +96,10 @@ function isUserBody(data) {
 }
 
 /**
- * Refuse every request outside this check. A user write names the test user, never the
- * delegated subject. A schema write names the category CcLiveAccount. Nothing deletes a user.
+ * The requests of the first two checks. A user write names the test user, never the delegated
+ * subject. A schema write names the category CcLiveAccount. Nothing deletes a user.
  */
-export function requireRequest(request, { baseUrl, testUser, subject }) {
+export function allowsRequest(request, { baseUrl, testUser, subject }) {
   const { method, url, data } = request;
   const user = userUrl(baseUrl, testUser);
   const schemas = schemasUrl(baseUrl);
@@ -115,10 +119,13 @@ export function requireRequest(request, { baseUrl, testUser, subject }) {
       isUserBody(data),
   };
   allowed.PUT = allowed.PATCH;
-  if (allowed[method] !== true)
-    throw Object.assign(new Error('The check refused a request.'), {
-      code: 'request-refused',
-    });
+  return allowed[method] === true;
+}
+
+/** Refuse every request outside the check. A check with other requests brings its own `allows`. */
+export function requireRequest(request, target) {
+  if ((target.allows ?? allowsRequest)(request, target) !== true)
+    throw halt('request-refused');
 }
 
 /** The result of a promise. Its own time limit ends the wait with the code `timeout`. */
@@ -194,8 +201,8 @@ export function holdsState(user, data) {
   const readable = typeof user?.id === 'string';
   const values = user?.customSchemas?.[CATEGORY] ?? {};
   const holds = {};
-  if ('suspended' in data)
-    holds.suspended = readable && user.suspended === data.suspended;
+  for (const name of ['suspended', 'changePasswordAtNextLogin'])
+    if (name in data) holds[name] = readable && user[name] === data[name];
   if ('orgUnitPath' in data)
     holds.orgUnitPath =
       readable && samePath(user.orgUnitPath, data.orgUnitPath);
@@ -334,7 +341,6 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
   const recordedAt = new Date(startedAt).toISOString();
   const output = options.output ?? evidencePath(check, recordedAt);
   const baseUrl = options.baseUrl ?? DIRECTORY;
-  const target = { baseUrl, testUser, subject };
   const user = userUrl(baseUrl, testUser);
   const schemas = schemasUrl(baseUrl);
   const category = `${schemas}/${CATEGORY}`;
@@ -351,6 +357,7 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
     // A killed process leaves this status in the file.
     status: 'unfinished',
     outcome: null,
+    stoppedBy: null,
     recordedAt,
     sourceRevision: revision(),
     nodeVersion: process.version,
@@ -382,8 +389,11 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
     // A flag turns true before its request leaves, because a lost answer proves nothing.
     userWritten: false,
     valuesWritten: false,
+    passwordChangeWritten: false,
     categoryWritten: false,
   };
+  const { allows } = check;
+  const target = { baseUrl, testUser, subject, allows, state };
 
   /** One single-scope client for each kind of request, with its own time limit. */
   const openClient = async (name) => {
@@ -408,6 +418,18 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
   const ask = async (client, request) => {
     stopIfAsked();
     return await send(clients[client], request, target, stepTimeoutMs);
+  };
+  /** The first missing right, conflict, or limit ends the steps, and the evidence names it. */
+  const requireAllowed = (at, request, { httpStatus, errorReason = null }) => {
+    if (!STOP_STATUSES.includes(httpStatus)) return;
+    evidence.stoppedBy = { at, request, httpStatus, errorReason };
+    throw halt(`http-${httpStatus}`);
+  };
+  /** One read of the setup. */
+  const readSetup = async (client, request) => {
+    const result = await ask(client, request);
+    requireAllowed('setup', `read ${client}`, result);
+    return result;
   };
   /** One write on the test user. A flag turns true before the request leaves. */
   const write = async (method, data) => {
@@ -460,6 +482,17 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
     }
   };
 
+  /** Read the user until `shown` is true for the hold. A failed read proves neither state. */
+  const watchUser = async (at, fields, shown, limits) => {
+    const read = async () => {
+      const result = await readBack(fields);
+      requireAllowed(at, 'read', result);
+      return result;
+    };
+    const proof = (result) => (isOk(result) ? shown(result) : null);
+    return await watch(read, proof, { ...limits, wait: pause });
+  };
+
   const unitName = (path) => {
     if (samePath(path, state.first.orgUnitPath)) return '/first-unit';
     if (state.other !== null && samePath(path, state.other))
@@ -506,7 +539,7 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
     const seen = await watch(
       () => readBack(),
       change ? shows(data) : () => false,
-      { limitMs: change ? SHOW_LIMIT_MS : WINDOW_MS, wait: pause },
+      { limitMs: change ? STEP_LIMIT_MS : WINDOW_MS, wait: pause },
     );
     const last = seen.bodies.at(-1);
     if (last === undefined) throw halt(`step-${number}-without-read`);
@@ -570,7 +603,7 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
         throw halt(`client-${name}-refused`);
       });
 
-    const listed = await ask('units', {
+    const listed = await readSetup('units', {
       method: 'GET',
       url: `${baseUrl}/customer/my_customer/orgunits`,
       params: ORG_UNIT_PARAMS,
@@ -592,14 +625,14 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
     });
   };
 
-  /** Read the account and insert the category. Each stop comes before the first write. */
+  /** Read the account and the category. Each stop comes before the first write. */
   const openAccount = async () => {
-    const first = await ask('user', readAccount);
+    const first = await readSetup('user', readAccount);
     const refusal = accountRefusal(first, target);
     if (refusal !== null) throw halt(refusal);
     state.first = first.body;
     state.now = first.body;
-    const held = await ask('schemas', readCategory);
+    const held = await readSetup('schemas', readCategory);
     if (isOk(held)) throw halt('category-exists');
     if (!absent(held)) throw halt('category-read-failed');
     if (state.unitPaths.some((path) => samePath(path, UNKNOWN_UNIT)))
@@ -607,7 +640,10 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
     const firstUnit = first.body.orgUnitPath;
     state.other =
       state.unitPaths.find((path) => !samePath(path, firstUnit)) ?? null;
+  };
 
+  /** Insert the category and read until it shows. */
+  const openCategory = async () => {
     stopIfAsked();
     state.categoryWritten = true;
     const inserted = await ask('schemas', {
@@ -626,8 +662,10 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
     });
     // A refusal proves that this run created no category, so the cleanup deletes none.
     if (isRefusal(inserted.httpStatus)) state.categoryWritten = false;
+    requireAllowed('setup', 'write schemas', inserted);
     if (!isOk(inserted)) throw halt('category-insert-failed');
-    const created = await watch(() => ask('schemas', readCategory), isOk, {
+    const read = () => readSetup('schemas', readCategory);
+    const created = await watch(read, isOk, {
       limitMs: SHOW_LIMIT_MS,
       wait: pause,
     });
@@ -639,6 +677,7 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
     await openUnits();
     evidence.userPaths = await readUserPaths();
     await openAccount();
+    await openCategory();
     const firstUnit = state.first.orgUnitPath;
 
     await step(1, 'PATCH', { suspended: true }, { needed: true });
@@ -706,9 +745,13 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
    * answer can come from an older copy.
    */
   const readRestored = async () => {
+    const { orgUnitPath, changePasswordAtNextLogin } = state.first;
     const restored = {
       suspended: false,
-      orgUnitPath: state.first.orgUnitPath,
+      orgUnitPath,
+      // A check that writes this field ends without a forced password change.
+      changePasswordAtNextLogin:
+        !state.passwordChangeWritten && changePasswordAtNextLogin,
       ...valuesBody(null, null),
     };
     const observe = (wait, client, request, shown, limits) =>
@@ -732,6 +775,7 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
         proven: {
           status: holds.suspended,
           unit: holds.orgUnitPath,
+          'password change': holds.changePasswordAtNextLogin,
           values,
           category: absent(category),
         },
@@ -740,6 +784,7 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
           httpStatus: seen.httpStatus,
           active: last ? holds.suspended : null,
           unit: last ? unitName(last.orgUnitPath) : null,
+          forcedPasswordChange: last?.changePasswordAtNextLogin ?? null,
           holdsValue: last ? !values : null,
           categoryHttpStatus: category.httpStatus,
         },
@@ -836,6 +881,12 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
           change('PATCH', { orgUnitPath: state.first.orgUnitPath }),
         );
       }
+      if (state.passwordChangeWritten)
+        accepted['password change'] = await repair(
+          'password change',
+          'user',
+          change('PATCH', { changePasswordAtNextLogin: false }),
+        );
       // The delete also drops the values (check L4), so an accepted delete covers this part.
       if (state.valuesWritten && !removed)
         await repair('values', 'user', change('PUT', valuesBody(null, null)));
@@ -877,18 +928,24 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
 
   try {
     await (check.steps ?? runSteps)({
+      ask,
       clock,
+      credential,
       evidence,
       openAccount,
+      openCategory,
       openUnits,
       pause,
-      readBack,
+      readAccount,
       renewClients,
+      requireAllowed,
       save,
       shows,
       startedAt,
       state,
-      watch,
+      stopIfAsked,
+      target,
+      watchUser,
       write,
     });
     evidence.outcome = 'completed';

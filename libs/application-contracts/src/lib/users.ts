@@ -2,6 +2,7 @@ import * as z from 'zod';
 import { googleCustomerIdSchema } from './google-connection';
 import { deviceSyncFailureSchema } from './devices';
 import { googleHealthFailureSchema } from './google-health';
+import { jobFailureSchema } from './job-failures';
 import { jobDisplayIdSchema } from './job-identifiers';
 
 const timestamp = z.iso.datetime({ offset: true });
@@ -1510,4 +1511,80 @@ export function userAccountFailureText(
   googleReason: string | null = null,
 ): string | null {
   return USER_ACCOUNT_FAILURE_TEXT[failure] ?? googleReason;
+}
+
+/** The length limits that Google documents for a password (S4 design section 3.2). */
+export const USER_PASSWORD_MIN_LENGTH = 8;
+export const USER_PASSWORD_MAX_LENGTH = 100;
+
+/** The body of `POST /api/users/password-resets` (S4 design section 3). It names one user, so no
+ * reset takes a selection. The password is printable ASCII with the space, and nothing changes or
+ * trims it. */
+export const userPasswordResetRequestSchema = z.strictObject({
+  /** The one key of the reset. A repeated request with this ID never sends again. */
+  requestId: z.uuid(),
+  userId,
+  password: z
+    .string()
+    .min(USER_PASSWORD_MIN_LENGTH)
+    .max(USER_PASSWORD_MAX_LENGTH)
+    .regex(/^[ -~]*$/),
+  changeAtNextSignIn: z.boolean(),
+});
+export type UserPasswordResetRequest = z.infer<
+  typeof userPasswordResetRequestSchema
+>;
+
+/** The outcomes of one reset (S4 design section 4). Nothing turns `unknown` into `done`. */
+export const USER_PASSWORD_RESET_OUTCOMES = [
+  'running',
+  'done',
+  'failed',
+  'unknown',
+] as const;
+export const userPasswordResetOutcomeSchema = z.enum(
+  USER_PASSWORD_RESET_OUTCOMES,
+);
+export type UserPasswordResetOutcome = z.infer<
+  typeof userPasswordResetOutcomeSchema
+>;
+
+/** The answer of both reset routes. It names no job and no user, and it holds no password. */
+export const userPasswordResetSchema = z.strictObject({
+  outcome: userPasswordResetOutcomeSchema,
+  reason: jobFailureSchema.nullable(),
+  /** The protection that refused the user, with the reason `account-protected` alone. */
+  refusal: userAccountRefusalSchema.nullable(),
+});
+export type UserPasswordReset = z.infer<typeof userPasswordResetSchema>;
+
+/** The drafted reset texts, by outcome. The account texts of these codes name a new state or a job
+ * that wrote a user, and a reset has neither. */
+const USER_PASSWORD_RESET_QUOTA_TEXT =
+  'Google refused the new password because of too many requests.';
+const USER_PASSWORD_RESET_FAILURE_TEXT: Readonly<
+  Partial<Record<UserPasswordResetOutcome, Readonly<Record<string, string>>>>
+> = {
+  failed: {
+    interrupted: 'Campus Commander stopped before it sent the new password.',
+    'invalid-response': 'Google did not return the data for this user.',
+    quota: USER_PASSWORD_RESET_QUOTA_TEXT,
+  },
+  unknown: {
+    interrupted: 'Campus Commander stopped before it recorded the result.',
+    quota: USER_PASSWORD_RESET_QUOTA_TEXT,
+  },
+};
+
+/** The text of one reset, or null for a reset without a reason. Each other code takes the text of
+ * the account actions. */
+export function userPasswordResetFailureText(
+  outcome: UserPasswordResetOutcome,
+  reason: string | null,
+): string | null {
+  if (reason === null) return null;
+  return (
+    USER_PASSWORD_RESET_FAILURE_TEXT[outcome]?.[reason] ??
+    userAccountFailureText(reason)
+  );
 }

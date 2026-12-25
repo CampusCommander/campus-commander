@@ -10,6 +10,7 @@ import { GOOGLE_SETUP_SCOPES } from '../libs/application-contracts/src/lib/googl
 import { qualifyDeviceWritesOnMock } from './device-write-mock.mjs';
 import { qualifyDeviceWriteScopeOnMock } from './device-write-scope-mock.mjs';
 import { qualifyUserAccountsOnMock } from './user-account-mock.mjs';
+import { qualifyUserPasswordResetsOnMock } from './user-password-reset-mock.mjs';
 import {
   DEVICE_WRITE_ACCESS_DENIED_MESSAGE,
   deviceOrgUnitTreeMessage,
@@ -2188,6 +2189,17 @@ async function runAdminSdkMockIntegration({
     control,
     groupRoleUserIds,
   });
+  const resetResults = await qualifyUserPasswordResetsOnMock({
+    mock,
+    migrator,
+    customer,
+    call,
+    headers,
+    session,
+    control,
+    restartApi,
+    groupRoleUserIds,
+  });
 
   const quota = await mock.quota();
   const record = {
@@ -2322,6 +2334,7 @@ async function runAdminSdkMockIntegration({
     'a revoked delegation denies access, and a 403 on the list reads unavailable with permission-denied: pass',
     ...refreshResults,
     ...accountResults,
+    ...resetResults,
     ...writeResults,
   ];
 }

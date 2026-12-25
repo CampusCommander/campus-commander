@@ -339,11 +339,17 @@ test('three late cases end their series, and the next series runs', async (t) =>
     for (const [other, { endedBy }] of Object.entries(series))
       if (other !== name) assert.equal(endedBy, 'count', other);
   }
-  // Two cases do not end it.
-  const two = await run(t, {
-    delayMs: (number) => ([2, 3].includes(number) ? 70_000 : 0),
-  });
-  assert.equal(two.evidence.series.A.endedBy, 'count');
+  // Exactly three cases end it, and two do not.
+  for (const [late, endedBy, cycles] of [
+    [[2, 3, 4], 'three late cases', 2],
+    [[2, 3], 'count', 40],
+  ]) {
+    const { evidence } = await run(t, {
+      delayMs: (number) => (late.includes(number) ? 70_000 : 0),
+    });
+    assert.equal(evidence.series.A.endedBy, endedBy);
+    assert.equal(evidence.series.A.cycles.length, cycles);
+  }
 });
 
 test('a failed read never counts as a state that does not show', async (t) => {
@@ -511,6 +517,23 @@ test('a change that Google keeps from a refused update is counted and reversed',
     failedReads: 0,
     shortestReadSeconds: 90,
   });
+});
+
+test('a change of one kept field alone after a refused update ends the run', async (t) => {
+  for (const change of [
+    { suspended: true },
+    { suspensionReason: 'ADMIN' },
+    { orgUnitPath: '/' },
+    { customSchemas: { [CATEGORY]: { One: 'x' } } },
+  ]) {
+    const result = await run(t, {
+      view: (user, written) =>
+        written === FIRST_WRITE.F ? { ...user, ...change } : user,
+    });
+    const [name] = Object.keys(change);
+    assert.equal(result.evidence.outcome, 'F-1-refused update-changed', name);
+    assertRestored(result, name);
+  }
 });
 
 test('the run starts no cycle of the series A to E after 75 minutes', async (t) => {
