@@ -268,10 +268,15 @@ test('a report header has the label of the grid, and a repeated name adds its ca
   // The grid compares the names of attributes only.
   assert.deepEqual(
     userReportHeaders({
-      columns: ['attr:Bus.Status', 'status', 'attr:Bus.Room'],
+      columns: [
+        'attr:Bus.Status',
+        'status',
+        'attr:Bus.Room',
+        'attr:Student_Data.Homeroom',
+      ],
       categories,
     }),
-    ['Status', 'Status', 'Homeroom · Bus'],
+    ['Status', 'Status', 'Homeroom · Bus', 'Homeroom · Student data'],
   );
 });
 

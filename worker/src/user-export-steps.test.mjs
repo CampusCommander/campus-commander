@@ -1,5 +1,5 @@
 /**
- * The export job type of the user file and the user report (Users S5-W1). Each case runs the type
+ * The export job type of the user file and the user report (Users S5-W1). The cases run the type
  * through the real step frame, the real join step, and a real file store. PostgreSQL is a double.
  * S5-B5 holds the proof of the statement on PostgreSQL. All users are made up.
  */
@@ -601,39 +601,38 @@ test('the edit file holds each cell form, with its guard and without a value', a
 
 test('a row of 65,534 bytes stays whole, and one byte more takes its longest attribute alone', async () => {
   const names = ['A', 'B', 'C', 'D', 'E'];
-  const { categories } = edit(
-    category('S', ...names.map((name) => field(name))),
-  );
-  const long = (over, rest) => ({
-    S: Object.fromEntries(
-      names.map((name, index) => [
-        name,
-        'x'.repeat([16_000, 16_000 + over, 16_000, 15_000, rest][index]),
-      ]),
-    ),
-  });
-  const exported = async (custom_schemas) => {
+  const categories = [category('S', ...names.map((name) => field(name)))];
+  /** Five values. The second one is the longest, and the last one has `rest` letters. */
+  const values = (rest) =>
+    [16_000, 16_001, 16_000, 15_000, rest].map((size) => 'x'.repeat(size));
+  const exported = async (row) => {
     // The unit path holds a digit, so its guard counts.
     const users = [
-      userRow(1, { custom_schemas, org_unit_path: '/Students/Grade 9' }),
+      userRow(1, {
+        org_unit_path: '/Students/Grade 9',
+        custom_schemas: {
+          S: Object.fromEntries(names.map((name, index) => [name, row[index]])),
+        },
+      }),
     ];
     const run = await startExport({ users, options: edit(...categories) });
     const text = await run.complete();
     await assertUnchanged(text, categories, users);
     return {
       bytes: csvTextBytes(text.split('\r\n')[1]),
-      cells: recordsOf(text)[1],
+      attributes: recordsOf(text)[1].slice(6, 11),
     };
   };
-  const { bytes } = await exported(long(1, 1));
-  const rest = 65_534 - bytes + 1;
-  const whole = await exported(long(1, rest));
+  // A stored empty text leaves as `[read only]`, so the first measurement has one letter.
+  const rest = 65_535 - (await exported(values(1))).bytes;
+  const whole = await exported(values(rest));
   assert.equal(whole.bytes, 65_534);
-  assert.deepEqual(whole.cells.slice(6, 11), Object.values(long(1, rest).S));
-  const cut = await exported(long(1, rest + 1));
-  assert.deepEqual(cut.cells.slice(6, 11), [
-    ...Object.values(long(1, rest + 1).S).toSpliced(1, 1, '[read only]'),
-  ]);
+  assert.deepEqual(whole.attributes, values(rest));
+  const cut = await exported(values(rest + 1));
+  assert.deepEqual(
+    cut.attributes,
+    values(rest + 1).toSpliced(1, 1, '[read only]'),
+  );
 });
 
 /** A seeded source of numbers from 0 to 1, so a failed run repeats. */
@@ -991,8 +990,8 @@ test('the step refuses options with an unknown key, a wrong column, or no attrib
     for (const step of [run.build, run.aggregate])
       await assert.rejects(step(), { code: 'job-step-unavailable' });
     assert.equal(await run.store.exists(run.path), false);
-    assert.throws(
-      () => run.definition.handlers.aggregateDataset.headersOf(options),
+    await assert.rejects(
+      run.definition.handlers.buildExport.sendRound([], run.context),
       { message: 'The options of the user export are invalid.' },
     );
   }
