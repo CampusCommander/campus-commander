@@ -870,6 +870,74 @@ test('no header line of a report holds a plain space, also when each row holds o
   ]);
 });
 
+test('no program cuts a cell or a line of a report', async () => {
+  const names = ['One', 'Two', 'Three'];
+  const report = async (...lists) => {
+    const info = Object.fromEntries(
+      lists.map((list, index) => [
+        names[index],
+        list.map((value) => ({ value })),
+      ]),
+    );
+    const run = await startExport({
+      users: [userRow(1, { custom_schemas: { Info: info } })],
+      options: {
+        purpose: 'report',
+        columns: ['fullName', ...names.map((name) => `attr:Info.${name}`)],
+        categories: [
+          category(
+            'Info',
+            ...names.map((name) =>
+              field(name, 'STRING', { multiValued: true }),
+            ),
+          ),
+        ],
+      },
+    });
+    return (await run.complete()).split('[read only]').length - 1;
+  };
+  // Excel ends the row behind 32,758 units and reads the rest of the cell as new cells.
+  assert.equal(await report(['x'.repeat(32_758)]), 0);
+  assert.equal(await report(['x'.repeat(32_759)]), 1);
+  // LibreOffice cuts a line at 65,534 bytes. Each list here is within the cell limit.
+  const list = Array(21).fill('学'.repeat(500));
+  assert.equal(await report(list, list, list), 1);
+});
+
+test('a report with one column holds no formula behind a comma', async () => {
+  const report = async (columns, label, ...names) => {
+    const run = await startExport({
+      users: names.map((name, index) => userRow(index, { full_name: name })),
+      options: {
+        purpose: 'report',
+        columns,
+        categories: [
+          category('Info', field('Room', 'STRING', { displayName: label })),
+        ],
+      },
+    });
+    return recordsOf(await run.complete());
+  };
+  const planted = 'Lee,=HYPERLINK(A2&A3)';
+  assert.deepEqual(await report(['fullName'], 'Room', planted, 'Lee, Ana'), [
+    ['Name'],
+    ['[read only]'],
+    ['Lee, Ana'],
+  ]);
+  assert.deepEqual(
+    (await report(['attr:Info.Room'], 'Room,=A2', 'Ana Lee'))[0],
+    ['[Info.Room]'],
+  );
+  // With two columns each line holds a comma, so LibreOffice keeps the quotes.
+  assert.deepEqual(
+    await report(['fullName', 'attr:Info.Room'], 'Room,=A2', planted),
+    [
+      ['Name', 'Room,=A2'],
+      [`\t${planted}`, ''],
+    ],
+  );
+});
+
 test('a report guards each cell with the kind of its column, and an unsafe label leaves as its key', async () => {
   const labels = [
     '=1+1',

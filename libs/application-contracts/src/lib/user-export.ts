@@ -34,7 +34,7 @@ import {
  *
  * An edit export writes the template of `user-edit-template.ts`. A report writes the visible grid
  * columns. This module holds the request, the receipt, the job options, the file names, the line
- * limit of the edit file, and the headers and cells of a report. A report cell here has no guard, and
+ * limit of both files, and the headers and cells of a report. A report cell here has no guard, and
  * the export worker writes it with `userEditGuardCell`. A header takes none.
  * "The record" is `docs/research/user-file-spreadsheet-round-trip.md`.
  */
@@ -273,6 +273,23 @@ export const userExportJobOptionsSchema = z
   );
 export type UserExportJobOptions = z.infer<typeof userExportJobOptionsSchema>;
 
+/** The most UTF-16 units of a report cell with its guard. Excel ends the row behind them (the record, "A long cell"). */
+const USER_REPORT_CELL_MAX_UNITS = 32_758;
+
+/**
+ * Whether a program runs or cuts a part of this report cell. A report with one column holds no
+ * separator, so LibreOffice saves it with another sign and without quotes. Excel then splits at each
+ * comma.
+ */
+export function userReportCellBreaks(text: string, columns: number): boolean {
+  const [, ...parts] = text.split(',');
+  return (
+    userEditGuardCell(text).length > USER_REPORT_CELL_MAX_UNITS ||
+    (columns === 1 &&
+      userEditGuardCell(`\n${parts.join(',')}`) === USER_EDIT_READ_ONLY_TOKEN)
+  );
+}
+
 /**
  * The headers of a report, in column order. The options hold each attribute of a column.
  *
@@ -291,14 +308,15 @@ export function userReportHeaders({
   const labels = reportLabels(categories);
   return columns.map((column) => {
     const label = labels.get(column) ?? column;
-    return userEditLabelIsSafe(label)
+    return userEditLabelIsSafe(label) &&
+      !userReportCellBreaks(label, columns.length)
       ? label.replaceAll(' ', '\u00a0')
       : `[${column.slice('attr:'.length)}]`;
   });
 }
 
 /**
- * The most UTF-8 bytes of one line of the edit file. LibreOffice cuts a longer line when it looks for
+ * The most UTF-8 bytes of one line of an export. LibreOffice cuts a longer line when it looks for
  * the separator. A plain save then changes numbers of other users (the record, "A long line").
  */
 export const USER_EDIT_LINE_MAX_BYTES = 65_534;

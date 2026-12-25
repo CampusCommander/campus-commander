@@ -299,7 +299,13 @@ test('a report header takes no guard, so an unsafe label leaves as its key', () 
   for (const label of ['\0=1+1', '\u0001=1+1'])
     assert.equal(header(label), '[Family.Contact]', JSON.stringify(label));
   // Excel reads a first header with this start as a directive, and it then splits at the guards.
-  for (const label of ['sep=~', 'Sep = Student ID', ' SEP=,', 's e p=x'])
+  for (const label of [
+    'sep=~',
+    'Sep = Student ID',
+    ' SEP=,',
+    's e p=x',
+    '  s  e  p  =x',
+  ])
     assert.equal(header(label), '[Family.Contact]', JSON.stringify(label));
   for (const label of ['Sept', 'separator', 'Step=1'])
     assert.equal(header(label), label);

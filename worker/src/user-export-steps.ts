@@ -1,4 +1,5 @@
 import {
+  USER_EDIT_READ_ONLY_TOKEN,
   USER_EDIT_TEMPLATE_VERSION,
   userEditAttributeCell,
   userEditColumns,
@@ -10,6 +11,7 @@ import {
   userExportJobOptionsSchema,
   userExportRowSchema,
   userReportCellText,
+  userReportCellBreaks,
   userReportHeaders,
   type UserEditColumn,
   type UserEditFixedColumnKey,
@@ -216,16 +218,24 @@ function cellsFor({
 ) => string[] | Promise<string[]> {
   const editColumns = userEditColumns(categories);
   if (purpose === 'edit') return (user) => editCells(user, editColumns);
-  const kinds = new Map(
-    editColumns.map(({ key, kind }) => [`attr:${key}`, kind]),
+  const attributes = new Map(
+    editColumns.map((column) => [`attr:${column.key}`, column]),
   );
-  return (user) =>
-    columns.map((column) =>
-      userEditGuardCell(
-        userReportCellText(column, user),
-        kinds.get(column) ?? 'text',
-      ),
+  const shown = columns.map(
+    (column): Pick<UserEditColumn, 'kind' | 'attribute'> =>
+      attributes.get(column) ?? { kind: 'text', attribute: null },
+  );
+  return (user) => {
+    const cells = columns.map((column) => {
+      const text = userReportCellText(column, user);
+      return userReportCellBreaks(text, columns.length)
+        ? USER_EDIT_READ_ONLY_TOKEN
+        : text;
+    });
+    return userEditRowWithinLimit(shown, cells).map((cell, index) =>
+      userEditGuardCell(cell, shown[index].kind),
     );
+  };
 }
 
 /** A cell with the length of a checksum. The line limit counts it before the checksum exists. */
