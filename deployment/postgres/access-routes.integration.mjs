@@ -23,6 +23,7 @@ import { exportJobTypes } from '../../worker/src/device-export-steps.ts';
 import { importApplyJobType } from '../../worker/src/device-import-apply-steps.ts';
 import { userAccountJobTypes } from '../../worker/src/user-account-job-types.ts';
 import { userAttributeJobTypes } from '../../worker/src/user-attribute-job-types.ts';
+import { userExportJobTypes } from '../../worker/src/user-export-steps.ts';
 import { clearAccessRows } from './access-cleanup.mjs';
 import { clearJobs } from './job-cleanup.mjs';
 
@@ -1405,18 +1406,21 @@ export async function qualifyAccessRoutes({
       userAttributeUpdate: 'user-attribute-update',
       userSchemaChange: 'user-schema-change',
       userAccountAction: 'user-account-action',
+      userExport: 'user-export',
     };
     const JOB_PREFIX = {
       deviceUpdate: 'UPD',
       userAttributeUpdate: 'UAT',
       userSchemaChange: 'CAT',
       userAccountAction: 'UAC',
+      userExport: 'EXP',
     };
     const JOB_SEQUENCE = {
       deviceUpdate: 'cc.job_number_upd',
       userAttributeUpdate: 'cc.job_number_uat',
       userSchemaChange: 'cc.job_number_cat',
       userAccountAction: 'cc.job_number_uac',
+      userExport: 'cc.job_number_exp',
     };
     const addJob = async (
       type,
@@ -1433,7 +1437,7 @@ export async function qualifyAccessRoutes({
         `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,entity_type,status,
           requested_by,generation,target_count,correlation_id,type,workflow,config_path,
           deleted_at,deleted_by)
-        VALUES($1,$2,$3,$4,'devices',$5,$6,$7,1,1,$8,$9,'job-execution',$10,
+        VALUES($1,$2,$3,$4,$13,$5,$6,$7,1,1,$8,$9,'job-execution',$10,
           CASE WHEN $11 THEN clock_timestamp() ELSE NULL END,
           CASE WHEN $11 THEN $12::uuid ELSE NULL END)`,
         [
@@ -1449,6 +1453,7 @@ export async function qualifyAccessRoutes({
           `${jobId}/jobConfig.json`,
           deleted,
           admin,
+          type === 'userExport' ? 'rows' : 'devices',
         ],
       );
       jobIds.push(jobId);
@@ -2010,6 +2015,82 @@ export async function qualifyAccessRoutes({
     );
 
     await check(
+      'S5-B3: a role save without User Export counts the open users of a running user export',
+      async () => {
+        const name = 'S5B3 export role';
+        const roleId = await roleOf(name, [...BASE_ACTIONS, 'users:export']);
+        const exportTech = await principal('S5B3 export tech');
+        await assignmentOf(exportTech, roleId, state10CollectionId);
+        await recompute([exportTech]);
+        // Batch 0 ended, and no result file is there. Batch 1 holds one round of 251 users.
+        const batchSize = 251;
+        const ids = Array.from(
+          { length: 2 * batchSize },
+          (_, index) => `s5b3-user-${index}`,
+        );
+        await sql(
+          `INSERT INTO cc.users(customer_id,user_id,primary_email,org_unit_path,suspended,
+            archived,two_step_enrolled,last_entity_sync)
+            SELECT $1,id,id||'@example.org',$2,false,false,false,clock_timestamp()
+              FROM unnest($3::text[]) id`,
+          [customer, AB.orgUnitPath, ids],
+        );
+        users.push(...ids);
+        const job = await addJob('userExport');
+        const { executionId } = await addExecution(job.jobId, {
+          runSubject: exportTech,
+        });
+        await writeJobConfig(
+          job.jobId,
+          'userExport',
+          ids.map((id) => ({ id, path: AB.orgUnitPath })),
+          { dataKey: 'users', batchSize },
+        );
+        await sql(
+          "INSERT INTO cc.job_execution_steps(execution_id,step_name,position,status) VALUES($1,'buildExport',0,'running')",
+          [executionId],
+        );
+        await sql(
+          `INSERT INTO cc.job_execution_batches(execution_id,step_name,batch,status,
+            attempt,item_count,success_count,failure_count,finished_at)
+            VALUES($1,'buildExport',0,'succeeded',1,$2,$2,0,clock_timestamp())`,
+          [executionId, batchSize],
+        );
+        const reads = [];
+        const counts = new RunningJobCounts(
+          (text, values = []) => runtime.query(text, values),
+          async () => ({
+            exists: (path) => {
+              reads.push(path);
+              return s2b8Store.exists(path);
+            },
+            readJson: (path, limit) => s2b8Store.readJson(path, limit),
+          }),
+        );
+        assert.deepEqual(await counts.forRole(roleId, correlation()), []);
+        // One batch holds one round, so the count looks for one round file.
+        assert.deepEqual(reads, [
+          jobConfigPath(job.jobId),
+          batchResultsPath(job.jobId, executionId, 'buildExport', 1),
+          batchResultsRoundPath(job.jobId, executionId, 'buildExport', 1, 1),
+        ]);
+        const saved = await service.saveRole(
+          await sessionOf(admin),
+          roleId,
+          {
+            expectedRevision: (await service.role(roleId)).revision,
+            name,
+            permissions: BASE_ACTIONS,
+          },
+          correlation(),
+        );
+        assert.deepEqual(saved.runningJobs, [
+          { displayId: job.displayId, entity: 'user', skippedCount: batchSize },
+        ]);
+      },
+    );
+
+    await check(
       'S2-B8: the API item action map equals the worker itemActions',
       async () => {
         const [update, status, command] = deviceJobTypes({});
@@ -2023,6 +2104,9 @@ export async function qualifyAccessRoutes({
         const accountDefinition = userAccountJobTypes({}).find(
           (definition) => definition.type === 'userAccountAction',
         );
+        const userExportDefinition = userExportJobTypes({}).find(
+          (definition) => definition.type === 'userExport',
+        );
         const worker = {
           deviceUpdate: update.itemActions,
           deviceStatus: status.itemActions,
@@ -2031,6 +2115,7 @@ export async function qualifyAccessRoutes({
           deviceImportApply: importApplyDefinition.itemActions,
           userAttributeUpdate: userDefinition.itemActions,
           userAccountAction: accountDefinition.itemActions,
+          userExport: userExportDefinition.itemActions,
         };
         assert.deepEqual(
           Object.keys(RUNNING_JOB_ITEM_ACTIONS).sort(),
@@ -2064,6 +2149,7 @@ export async function qualifyAccessRoutes({
           compare('deviceCommand', { [deviceId]: {} }, { action });
         }
         compare('deviceExport', { [deviceId]: {} });
+        compare('userExport', { 's2b8-map-user': {} });
         for (const source of ['selection', 'edit-list'])
           compare('userAttributeUpdate', { 's2b8-map-user': {} }, { source });
         const accountItem = (action, before, after) => ({
