@@ -470,6 +470,9 @@ test('assertScheduleAdmitted admits update, reboot, and export and refuses statu
       action,
     ]),
     ['userPasswordReset', 'reset-password', 'reset-password'],
+    ['userExport', 'export-users', 'export-users'],
+    ['userImportValidate', 'sync-changes', 'sync-changes'],
+    ['userImportApply', 'import-changes', 'import-changes'],
   ]) {
     assert.throws(
       () => assertScheduleAdmitted(type, action),
