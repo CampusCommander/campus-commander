@@ -1,9 +1,21 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import test from 'node:test';
-import { createCsvReader, createCsvWriter, csvRecordText } from './csv.ts';
+import { createCsvWriter, csvRecordText } from './csv.ts';
 import { deviceEditRowChecksum } from './device-edit-template.ts';
+import {
+  asciiCells,
+  asciiOf,
+  folder,
+  inUsAscii,
+  lookAlikes,
+  readFile,
+  savedFile,
+  savedText,
+  seeded,
+  textImport,
+} from './spreadsheet.fixture.mjs';
 import {
   matchUserEditHeaders,
   USER_EDIT_REFUSAL_CODES,
@@ -87,10 +99,6 @@ const splitRow = refused(
   'The spreadsheet split this row. Open the CSV file itself and save it as CSV UTF-8.',
 );
 
-const readFile = (content) => {
-  const reader = createCsvReader();
-  return [...reader.push(content), ...reader.end()].map(({ cells }) => cells);
-};
 const writeFile = (columns, rows) => {
   const writer = createCsvWriter();
   const guarded = rows.map((cells) =>
@@ -1180,16 +1188,6 @@ test('a hostile label and a header of 16,384 characters keep their key', () => {
   assert.equal(match.unknown.length, 1);
 });
 
-const folder = new URL(
-  '../../test-data/user-file-round-trip/',
-  import.meta.url,
-);
-/** Decode one saved file as the import does: UTF-8, and a refusal of each other byte. */
-const savedText = (name) =>
-  new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
-    readFileSync(new URL(name, folder)),
-  );
-const savedFile = (name) => readFile(savedText(name));
 const roundTrip = category(
   'Round_Trip',
   field('Plain_Form', 'STRING'),
@@ -1817,28 +1815,6 @@ test('each planted line that named a user in a saved file leaves as read only', 
   }
 });
 
-/** Each character that LibreOffice writes as another ASCII character in US-ASCII. */
-const [lookAlikes, asciiCells] = ['source', 'libreoffice-us-ascii'].map(
-  (name) => savedFile(`look-alike-characters/${name}.csv`).slice(1),
-);
-const asciiOf = new Map(
-  lookAlikes.map(([, cell], index) => [cell[1], asciiCells[index][1][1]]),
-);
-/** A file as LibreOffice saves it in US-ASCII: it changes the characters, and then it quotes the cells. */
-const inUsAscii = (content) =>
-  readFile(content)
-    .map((cells) =>
-      csvRecordText(
-        cells.map((cell) =>
-          cell.replace(/\P{ASCII}/gu, (character) =>
-            // U+F100 becomes a NUL, and Excel drops it.
-            character === '\uf100' ? '' : (asciiOf.get(character) ?? '?'),
-          ),
-        ),
-      ),
-    )
-    .join('');
-
 test('a planted line with a look-alike character at any place leaves as read only', () => {
   const formsOf = (ascii) =>
     [...asciiOf].filter(([, to]) => to === ascii).map(([from]) => from);
@@ -1875,32 +1851,6 @@ test('a planted line with a look-alike character at any place leaves as read onl
   for (const line of ['\uff29\uff24\u20105', '\uff1dA2', '\u2160\u216e-5'])
     assert.equal(write(list, [line, 'Chess']), `${line}\nChess`);
 });
-
-/**
- * The text import of Excel: each line is one row, and each row ends at the last filled column of the
- * file. A quote opens a cell at its start only, and the text after the closing quote joins the cell.
- */
-const textImport = (content) => {
-  const rows = content
-    .split(/\r\n?|\n/)
-    .slice(0, -1)
-    .map((line) => {
-      const cells = [];
-      for (let index = 0; index <= line.length; index += 1) {
-        const [taken, quoted = '', rest] =
-          /^(?:"((?:[^"]|"")*)"?)?([^,]*)/.exec(line.slice(index));
-        cells.push(quoted.replaceAll('""', '"') + rest);
-        index += taken.length;
-      }
-      return cells;
-    });
-  const width = Math.max(
-    ...rows.map((cells) => cells.findLastIndex((cell) => cell !== '') + 1),
-  );
-  return rows.map((cells) =>
-    Array.from({ length: width }, (_, index) => cells[index] ?? ''),
-  );
-};
 
 test('a user file that the text import split never cuts a list without a refusal', async () => {
   for (const folder of ['every-form', 'planted-lines'])
@@ -1953,13 +1903,6 @@ test('a user file that the text import split never cuts a list without a refusal
     ]);
 });
 
-/** A seeded generator, so each run builds the same values. */
-const seeded = (state) => () => {
-  state = (state + 0x6d2b79f5) | 0;
-  let next = Math.imul(state ^ (state >>> 15), 1 | state);
-  next = (next + Math.imul(next ^ (next >>> 7), 61 | next)) ^ next;
-  return ((next ^ (next >>> 14)) >>> 0) / 2 ** 32;
-};
 /**
  * Whether a cell can name a user. In the column type General, Excel runs a formula, and each
  * formula with a function or a reference can give the User ID of another row. Both programs drop a
