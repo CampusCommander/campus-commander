@@ -11156,42 +11156,48 @@ for (const family of ['account', 'value']) {
       });
   });
 
-  test(`S4-W4 ${family}: a cancel during the wait keeps the read-back of its batch, and a batch that did not send reads Cancelled`, async () => {
-    const run = await userWrite(
-      family,
-      ['done', 'lost', 'waiting'],
-      {},
-      { job: { jobId: randomUUID(), customerId: 'C0123456', batchSize: 2 } },
-    );
-    run.state.duringWait = () => {
-      run.database.execution.cancelRequested = true;
-    };
-    for (const batch of [0, 1])
-      for (const step of run.definition.steps) await run.step(step, { batch });
-    assert.deepEqual(run.sleeps, [40_000], 'the cancel shortens no wait');
-    assert.deepEqual(await run.finalize(), {
-      status: 'cancelled',
-      successCount: 2,
-      failureCount: 1,
-    });
-    assert.deepEqual(await outcomesOf(run), {
-      done: 'succeeded',
-      lost: 'succeeded',
-      waiting: 'cancelled',
-    });
-    const { done, lost } = await mergedOf(run);
-    assert.deepEqual(
-      [done.verifiedBy, lost.verifiedBy],
-      ['read-back', 'read-back'],
-    );
-    // The value job repeats a lost request inside one call, so this names each user once.
-    for (const parts of [run.directory.patches(), run.directory.reads()])
-      assert.deepEqual(
-        [...new Set(parts.map((part) => part.key))],
-        ['done', 'lost'],
+  for (const moment of ['before the read-back', 'during the wait'])
+    test(`S4-W4 ${family}: a cancel ${moment} keeps the read-back of its batch, and a batch that did not send reads Cancelled`, async () => {
+      const run = await userWrite(
+        family,
+        ['done', 'lost', 'waiting'],
+        {},
+        { job: { jobId: randomUUID(), customerId: 'C0123456', batchSize: 2 } },
       );
-    assert.deepEqual(run.events[1].event.ids, ['done', 'lost']);
-  });
+      const cancel = () => {
+        run.database.execution.cancelRequested = true;
+      };
+      const [send, ...others] = run.definition.steps;
+      await run.step(send);
+      if (moment === 'during the wait') run.state.duringWait = cancel;
+      else cancel();
+      for (const step of others) await run.step(step);
+      for (const step of run.definition.steps)
+        await run.step(step, { batch: 1 });
+      assert.deepEqual(run.sleeps, [40_000], 'the cancel shortens no wait');
+      assert.deepEqual(await run.finalize(), {
+        status: 'cancelled',
+        successCount: 2,
+        failureCount: 1,
+      });
+      assert.deepEqual(await outcomesOf(run), {
+        done: 'succeeded',
+        lost: 'succeeded',
+        waiting: 'cancelled',
+      });
+      const { done, lost } = await mergedOf(run);
+      assert.deepEqual(
+        [done.verifiedBy, lost.verifiedBy],
+        ['read-back', 'read-back'],
+      );
+      // The value job repeats a lost request inside one call, so this names each user once.
+      for (const parts of [run.directory.patches(), run.directory.reads()])
+        assert.deepEqual(
+          [...new Set(parts.map((part) => part.key))],
+          ['done', 'lost'],
+        );
+      assert.deepEqual(run.events[1].event.ids, ['done', 'lost']);
+    });
 
   test(`S4-W3 ${family}: a definite failure and a skip of a completed round keep their entries`, async () => {
     const run = await stoppedWrite(family);
