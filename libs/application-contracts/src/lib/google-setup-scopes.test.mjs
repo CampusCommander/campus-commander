@@ -212,7 +212,7 @@ test('the two account capabilities name their label, scope, method, flags, and e
       requiredForConnection: false,
       label: 'User admin roles',
       enabled: true,
-      qualified: false,
+      qualified: true,
       scope: ROLE_READ,
       method: 'roleAssignments.list',
       source:

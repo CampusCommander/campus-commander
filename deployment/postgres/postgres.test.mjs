@@ -192,6 +192,7 @@ test('the release identifies its SQL migration by content checksum', async () =>
       '089-user-password-reset',
       '090-result-counts',
       '091-user-export-jobs',
+      '092-user-import-jobs',
     ],
   );
   for (const migration of migrations)
