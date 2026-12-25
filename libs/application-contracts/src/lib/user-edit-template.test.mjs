@@ -508,8 +508,12 @@ test('a list with a line end in a value leaves as read only', () => {
 });
 
 test('a cell above the cell limit leaves as read only, with its guard counted', () => {
-  assert.equal(write(text, '\u{1F916}'.repeat(16384)).length, 32768);
-  assert.equal(write(text, '\u{1F916}'.repeat(16385)), '[read only]');
+  assert.equal(write(text, 'x'.repeat(16384)).length, 16384);
+  assert.equal(write(text, 'x'.repeat(16385)), '[read only]');
+  // An emoji counts once.
+  const emoji = '\u{1F916}'.repeat(5000);
+  assert.equal(write(text, emoji + 'x'.repeat(11384)).length, 21384);
+  assert.equal(write(text, emoji + 'x'.repeat(11385)), '[read only]');
   assert.equal(write(text, `1${'x'.repeat(16382)}`).length, 16383);
   assert.equal(write(text, `1${'x'.repeat(16383)}`), '[read only]');
   const long = Array.from({ length: 150 }, () => 'x'.repeat(500));
@@ -521,6 +525,45 @@ test('a cell above the cell limit leaves as read only, with its guard counted', 
         .length,
       16384,
     );
+});
+
+test('a cell above 32,768 bytes leaves as read only, with its guard counted', () => {
+  // Excel saves such a cell blank. From 32,759 UTF-16 units it also starts a new row behind it.
+  const cases = [
+    ['\u00e9'.repeat(16383), '\u00e9', '\u5b66'],
+    ['\u5b66'.repeat(10922), 'xx', 'xxx'],
+    ['\u{1F916}'.repeat(8191), 'xxxx', 'xxxxx'],
+    // The guard tab is one more byte.
+    [`1${'\u5b66'.repeat(10922)}`, '', 'x'],
+  ];
+  for (const [start, fits, above] of cases) {
+    assert.equal(write(text, start + fits), start + fits);
+    assert.equal(write(text, start + above), '[read only]');
+    assert.equal(write(list, [start + fits]), start + fits);
+    assert.equal(write(list, [start + above]), '[read only]');
+  }
+  // Each value of these lists is within the limits of the value editor.
+  const names = (count) => Array(count).fill('\u5b66'.repeat(480));
+  assert.equal(write(list, names(22)).length, 10581);
+  assert.equal(write(list, names(23)), '[read only]');
+});
+
+test('a line above 16,367 characters leaves as read only when its cell holds a second line', () => {
+  // LibreOffice breaks such a line into two. A cell with one line has no such limit.
+  const line = 'x'.repeat(16367);
+  for (const [fits, above] of [
+    [`A\n${line}`, `A\n${line}x`],
+    [`${line}\nA`, `${line}x\nA`],
+    // The guard tab is one more character of the first line.
+    [`1${line.slice(2)}\nA`, `1${line.slice(1)}\nA`],
+    // An emoji counts twice.
+    [`A\n\u{1F916}${line.slice(2)}`, `A\n\u{1F916}${line.slice(1)}`],
+  ]) {
+    assert.equal(write(text, fits), fits);
+    assert.equal(write(text, above), '[read only]');
+    assert.equal(write(list, fits.split('\n')), fits);
+    assert.equal(write(list, above.split('\n')), '[read only]');
+  }
 });
 
 test('a stored clear or read only token leaves as read only', () => {
@@ -1025,6 +1068,22 @@ test('one changed letter in a cell, a key, or the User ID changes the checksum',
   );
 });
 
+test('a line feed at the end of a unit path plays no part in the checksum', async () => {
+  // LibreOffice drops one at the end of a cell in each save.
+  const checksumOf = (orgUnitPath) =>
+    userEditRowChecksum({ ...goldenRow, orgUnitPath });
+  const checksum = await checksumOf('/Students');
+  for (const end of ['\n', '\n\n', '\r\n', '\r'])
+    assert.equal(await checksumOf(`/Students${end}`), checksum);
+  // Each other line feed is a part of the path, and so is a space.
+  for (const path of ['/Students\nA', '/Students\n ', '/Students ', '/'])
+    assert.notEqual(await checksumOf(path), checksum, path);
+  assert.notEqual(
+    await checksumOf('/Students\nA'),
+    await checksumOf('/StudentsA'),
+  );
+});
+
 test('a device row and a user row with equal texts give two checksums', async () => {
   const cells = ['a', 'b', 'c', 'd'];
   const [annotatedAssetId, annotatedLocation, annotatedUser, notes] = cells;
@@ -1284,7 +1343,10 @@ test('the guard keeps each of the 882 texts, and covers each text that a program
   }
 });
 
-/** Each planted line that a program turned into the User ID of a new row, by its case name. */
+/**
+ * Each planted line that a program turned into the User ID of a new row, by its case name. For the
+ * two files of `look-alikes/`, LibreOffice saved the source in US-ASCII, and Excel split that file.
+ */
 const plantedFiles = {
   // The column type Text runs no formula, and the column type General runs each one.
   'planted-lines/excel-text-import.csv':
@@ -1294,16 +1356,33 @@ const plantedFiles = {
   // The text delimiter ', with "Trim spaces" and "Evaluate formulas".
   'planted-lines/libreoffice-text-delimiter.csv':
     'line tab space apostrophes equals space-equals cell-reference row-reference last-line name name-return unit',
+  'look-alikes/libreoffice-us-ascii-excel-text-import.csv':
+    'control wide-letters roman-letters private-letters wide-hyphen private-hyphen hyphen-2010 hyphen-2011 hyphen-2012 hyphen-2013 hyphen-2014 hyphen-2015 hyphen-2022 hyphen-2023 hyphen-2024 hyphen-2027 hyphen-2043 quote-201c quote-201d quote-201e quote-201f quote-2033 quote-2036 quote-ff02 quote-f122 private-tab private-nul line-separator paragraph-separator private-line-feed private-return name unit',
+  'look-alikes/libreoffice-us-ascii-excel-text-import-general.csv':
+    'control wide-letters roman-letters private-letters wide-hyphen private-hyphen hyphen-2010 hyphen-2011 hyphen-2012 hyphen-2013 hyphen-2014 hyphen-2015 hyphen-2022 hyphen-2023 hyphen-2024 hyphen-2027 hyphen-2043 quote-201c quote-201d quote-201e quote-201f quote-2033 quote-2036 quote-ff02 quote-f122 private-tab private-nul wide-equals private-equals wide-plus private-plus wide-at private-at line-separator paragraph-separator private-line-feed private-return name unit',
+};
+/**
+ * The cases that the guard leaves editable, by folder. They name no user. The last case of
+ * `planted-lines/` has one line, and the cases of `look-alikes/` are ordinary text.
+ */
+const openCases = {
+  'planted-lines': 'phone phone-hyphens one-line',
+  'look-alikes': 'bullet dash curly-quotes minus-sign',
 };
 
 /** The saved user files. Each one has its own test below. */
 const userFiles = [
+  'cell-limits/source.csv',
+  'cell-limits/excel-utf8.csv',
+  'cell-limits/libreoffice.csv',
   'guard-as-a-space/source.csv',
   'guard-as-a-space/excel-ods.csv',
   'guard-as-a-space/libreoffice-ods-excel.csv',
   'line-feed-at-end/source.csv',
   'line-feed-at-end/excel-utf8.csv',
   'line-feed-at-end/libreoffice.csv',
+  'look-alike-characters/source.csv',
+  'look-alike-characters/libreoffice-us-ascii.csv',
   'lost-letters/source.csv',
   'lost-letters/excel-comma.csv',
   'lost-letters/excel-no-mark.csv',
@@ -1388,7 +1467,7 @@ test('each other saved file reads as the record says', () => {
       'more-texts/source.csv',
       'more-texts/excel-utf8.csv',
       'more-texts/libreoffice.csv',
-      'planted-lines/source.csv',
+      ...Object.keys(openCases).map((name) => `${name}/source.csv`),
       ...Object.keys(plantedFiles),
       ...userFiles,
     ].sort(),
@@ -1487,11 +1566,11 @@ test('LibreOffice splits a file at a sign in every line, so no header of an expo
     assert.deepEqual(answersOf(name), [kept, kept], name);
 });
 
-test('LibreOffice drops a line feed at the end of a cell, so such a text leaves as read only', () => {
+test('LibreOffice drops a line feed at the end of a cell, so such a text leaves as read only', async () => {
   const notes = ['Blue\n', 'Blue\n\n', 'sept2\n', 'Blue\nRed', '\nBlue'];
   const cellsOf = (name) =>
     savedFile(`line-feed-at-end/${name}.csv`)
-      .slice(1)
+      .slice(1, 6)
       .map((cells) => userEditUnguardCell(cells[6], 'text'));
   for (const name of ['source', 'excel-utf8'])
     assert.deepEqual(cellsOf(name), notes, name);
@@ -1505,6 +1584,49 @@ test('LibreOffice drops a line feed at the end of a cell, so such a text leaves 
   assert.deepEqual(
     notes.map((note) => write(text, note)),
     ['[read only]', '[read only]', '[read only]', 'Blue\nRed', '\nBlue'],
+  );
+  // The last user has such a unit path. It stays editable, and the row keeps its checksum.
+  const columns = userEditColumns([
+    category('School', field('Note', 'STRING')),
+  ]);
+  for (const [name, path] of [
+    ['source', '/Students\n'],
+    ['excel-utf8', '/Students\n'],
+    ['libreoffice', '/Students'],
+  ]) {
+    const [headers, ...records] = savedFile(`line-feed-at-end/${name}.csv`);
+    const match = matchOf(headers, 'sync-changes', columns);
+    const { checksum, ...cells } = importRow(match, records[5], columns);
+    assert.equal(cells.orgUnitPath, path, name);
+    assert.deepEqual(userEditOrgUnitAnswer(path, '/Students\n'), keep, name);
+    assert.equal(await userEditRowChecksum(cells), checksum, name);
+  }
+});
+
+test('Excel saves a long cell blank and LibreOffice breaks a long line, so both leave as read only', () => {
+  const [source, excel, libreOffice] = [
+    'source',
+    'excel-utf8',
+    'libreoffice',
+  ].map((name) =>
+    savedFile(`cell-limits/${name}.csv`)
+      .slice(1)
+      .map(([, cell, room]) => {
+        assert.equal(room, 'Rivera', name);
+        return cell;
+      }),
+  );
+  const [bytes, moreBytes, line, longLine, oneLine] = source;
+  assert.deepEqual(
+    [bytes, moreBytes].map((cell) => new TextEncoder().encode(cell).length),
+    [32768, 32769],
+  );
+  assert.deepEqual(excel, [bytes, '', line, longLine, oneLine]);
+  const broken = `${longLine.slice(0, -1)}\nx`;
+  assert.deepEqual(libreOffice, [bytes, moreBytes, line, broken, oneLine]);
+  assert.deepEqual(
+    source.map((cell) => write(text, cell)),
+    [bytes, '[read only]', line, '[read only]', oneLine],
   );
 });
 
@@ -1665,9 +1787,10 @@ test('Excel and LibreOffice change letters, and the import refuses each such cel
 });
 
 test('each planted line that named a user in a saved file leaves as read only', () => {
-  const [, ...rows] = savedFile('planted-lines/source.csv');
   const nameOf = ([userId]) => userId.slice('ID-'.length);
+  const rowsOf = (folder) => savedFile(`${folder}/source.csv`).slice(1);
   for (const [name, expected] of Object.entries(plantedFiles)) {
+    const rows = rowsOf(name.split('/')[0]);
     const [, ...records] = savedFile(name);
     const named = [];
     let owner = 0;
@@ -1682,21 +1805,80 @@ test('each planted line that named a user in a saved file leaves as read only', 
     assert.equal(named.join(' '), expected, name);
   }
   // The guard also closes the lines that only another program or another column order opens.
-  const open = rows.filter((cells) =>
-    cells.every(
-      (cell) =>
-        userEditGuardCell(userEditUnguardCell(cell, 'text')) !== '[read only]',
-    ),
+  for (const [folder, expected] of Object.entries(openCases)) {
+    const open = rowsOf(folder).filter((cells) =>
+      cells.every(
+        (cell) =>
+          userEditGuardCell(userEditUnguardCell(cell, 'text')) !==
+          '[read only]',
+      ),
+    );
+    assert.equal(open.map(nameOf).join(' '), expected, folder);
+  }
+});
+
+/** Each character that LibreOffice writes as another ASCII character in US-ASCII. */
+const [lookAlikes, asciiCells] = ['source', 'libreoffice-us-ascii'].map(
+  (name) => savedFile(`look-alike-characters/${name}.csv`).slice(1),
+);
+const asciiOf = new Map(
+  lookAlikes.map(([, cell], index) => [cell[1], asciiCells[index][1][1]]),
+);
+/** A file as LibreOffice saves it in US-ASCII: it changes the characters, and then it quotes the cells. */
+const inUsAscii = (content) =>
+  readFile(content)
+    .map((cells) =>
+      csvRecordText(
+        cells.map((cell) =>
+          cell.replace(/\P{ASCII}/gu, (character) =>
+            // U+F100 becomes a NUL, and Excel drops it.
+            character === '\uf100' ? '' : (asciiOf.get(character) ?? '?'),
+          ),
+        ),
+      ),
+    )
+    .join('');
+
+test('a planted line with a look-alike character at any place leaves as read only', () => {
+  const formsOf = (ascii) =>
+    [...asciiOf].filter(([, to]) => to === ascii).map(([from]) => from);
+  let count = 0;
+  for (const cell of [
+    ...['Art\nID-5', 'Art\rID-5', 'Art\nid-5', 'Art\n\t"\' ID-5'],
+    ...['Art\nx,ID-5', 'Art\n=A2', 'Art\n+A2', 'Art\n@A2'],
+  ])
+    for (const [index, ascii] of [...cell].entries())
+      for (const form of formsOf(ascii)) {
+        const planted = cell.slice(0, index) + form + cell.slice(index + 1);
+        const name = JSON.stringify(planted);
+        assert.equal(userEditGuardCell(planted), '[read only]', name);
+        count += 1;
+      }
+  assert.deepEqual(
+    lookAlikes.map(([id]) => id),
+    asciiCells.map(([id]) => id),
   );
-  assert.equal(
-    open.map(nameOf).join(' '),
-    'line-separator phone phone-hyphens one-line',
-  );
+  assert.equal(asciiOf.size, 251);
+  assert.ok(count > 200, String(count));
+  // Both forms of a cell count. A wide comma ends the signed number in the second form only.
+  assert.equal(userEditGuardCell('Art\n+1\uff0cA2'), '[read only]');
+  assert.equal(userEditGuardCell('Art\n+1,Art'), '\tArt\n+1,Art');
+  // An ordinary later line stays editable. LibreOffice writes the bullet and the dash as a hyphen.
+  for (const line of [
+    '\u2022 Art',
+    '\u2013 Art',
+    '\u201cArt\u201d',
+    '\uff29\uff24',
+  ])
+    assert.equal(write(list, ['Chess', line]), `Chess\n${line}`);
+  // A value with one line stays editable too, as it does in ASCII.
+  for (const line of ['\uff29\uff24\u20105', '\uff1dA2', '\u2160\u216e-5'])
+    assert.equal(write(list, [line, 'Chess']), `${line}\nChess`);
 });
 
 /**
- * The text import of Excel: each line is one row, and each row gets the full width. A quote opens a
- * cell at its start only, and the text after the closing quote joins the cell.
+ * The text import of Excel: each line is one row, and each row ends at the last filled column of the
+ * file. A quote opens a cell at its start only, and the text after the closing quote joins the cell.
  */
 const textImport = (content) => {
   const rows = content
@@ -1712,11 +1894,12 @@ const textImport = (content) => {
       }
       return cells;
     });
-  const width = Math.max(...rows.map((cells) => cells.length));
-  return rows.map((cells) => [
-    ...cells,
-    ...Array(width - cells.length).fill(''),
-  ]);
+  const width = Math.max(
+    ...rows.map((cells) => cells.findLastIndex((cell) => cell !== '') + 1),
+  );
+  return rows.map((cells) =>
+    Array.from({ length: width }, (_, index) => cells[index] ?? ''),
+  );
 };
 
 test('a user file that the text import split never cuts a list without a refusal', async () => {
@@ -1725,6 +1908,11 @@ test('a user file that the text import split never cuts a list without a refusal
       textImport(savedText(`${folder}/source.csv`).slice(1)),
       savedFile(`${folder}/excel-text-import.csv`),
     );
+  // The same split of a file in US-ASCII. Excel drops the NUL.
+  assert.deepEqual(
+    textImport(inUsAscii(savedText('look-alikes/source.csv'))),
+    savedFile('look-alikes/libreoffice-us-ascii-excel-text-import.csv'),
+  );
   const schemas = {
     Student_Data: { Student_ID: '004521', Clubs: ['Chess', 'Art'], Grade: 9 },
   };
@@ -1814,7 +2002,10 @@ test('a split of an export with hostile values never names another user', async 
   const pick = (values) => values[Math.floor(random() * values.length)];
   const parts = [
     ...['ID-5', 'id-5', '=A2', '=2:2', '+A2', '@A2', '-A2', ',,,,SUSPENDED,,'],
-    ...['\0', 'I\0D-5'],
+    ...['\0', 'I\0D-5', 'I\uf100D-5'],
+    // LibreOffice writes these as ASCII in an older character set.
+    ...['\uff29\uff24\u20105', 'ID\uff0d5', '\uff1dA2', '\u2028', '\uf10d'],
+    ...['\u201c', '\uf109', '\uff0c'],
     ...['\n', '\n', '\n', '\r', '\t', ' ', '\u00a0', '"', "'", ',', 'Chess'],
     ...['1.aB3-dE5_gH7-jK9_mN1pQr', '[clear]', '+1 555 0100', '004521'],
   ];
@@ -1831,6 +2022,7 @@ test('a split of an export with hostile values never names another user', async 
     ),
   ]);
   let planted = 0;
+  let disguised = 0;
   let pieces = 0;
   for (let round = 0; round < 1000; round += 1) {
     // A one-line value stays editable, and a split can move it to another column. So each second
@@ -1856,18 +2048,25 @@ test('a split of an export with hostile values never names another user', async 
     // With and without the Checksum column, which stands last.
     for (const width of [columns.length, columns.length - 1]) {
       const file = writeFile(columns.slice(0, width), [row.slice(0, width)]);
-      const [, , ...later] = textImport(file.slice(1));
-      pieces += later.length;
-      const named = later
-        .flatMap((cells) => (harmless ? cells : cells.slice(0, 1)))
-        .filter(namesUser);
-      assert.deepEqual(named, [], JSON.stringify([user, Data]));
+      // As it is, and after a save of LibreOffice in US-ASCII.
+      for (const saved of [file.slice(1), inUsAscii(file.slice(1))]) {
+        const [, , ...later] = textImport(saved);
+        pieces += later.length;
+        const named = later
+          .flatMap((cells) => (harmless ? cells : cells.slice(0, 1)))
+          .filter(namesUser);
+        assert.deepEqual(named, [], JSON.stringify([user, Data]));
+      }
     }
     // The same values without the guard name users, so this test can fail.
     const plain = csvRecordText(['', user.name, Data.Many_STRING.join('\n')]);
-    planted += textImport(plain)
-      .slice(1)
-      .filter(([cell]) => namesUser(cell)).length;
+    const namedIn = (content) =>
+      textImport(content)
+        .slice(1)
+        .filter(([cell]) => namesUser(cell)).length;
+    planted += namedIn(plain);
+    disguised += namedIn(inUsAscii(plain)) - namedIn(plain);
   }
   assert.ok(planted > 400 && pieces > 4000, `${planted} ${pieces}`);
+  assert.ok(disguised > 200, String(disguised));
 });

@@ -202,21 +202,46 @@ function needsGuard(cell: string, kind: UserEditCellKind): boolean {
 const SIGNED_NUMBER = /^[+-](?:[\d\s().+/-]*|[\d.]+e[+-]?\d+)$/i;
 
 /**
+ * A text as LibreOffice writes it in an older character set, for example Windows-1252. A character
+ * outside that set becomes the ASCII character that looks like it, for example a wide `I` or a line
+ * separator. U+F100 becomes a NUL, and Excel drops that one (the record, "A look-alike character").
+ *
+ * Another hyphen counts in `ID-` only. A formula that starts with a minus sign never gives a User
+ * ID, so a line that starts with a bullet or a dash stays editable.
+ */
+function inOlderCharacterSet(text: string): string {
+  return text
+    .replace(/\uf100/g, '')
+    .replace(/[\uf101-\uf17f]/g, (form) =>
+      String.fromCharCode(form.charCodeAt(0) - 0xf100),
+    )
+    .replace(/[\uff00-\uff5e]/g, (form) =>
+      String.fromCharCode(form.charCodeAt(0) - 0xfee0),
+    )
+    .replace(/[\u2028\u2029]/g, '\n')
+    .replace(/\u201a/g, ',')
+    .replace(/[\u2018\u2019\u201b-\u201f\u2032\u2033\u2035\u2036]/g, "'")
+    .replace(/[\u2160\u2170]/g, 'I')
+    .replace(/[\u216e\u217e]/g, 'D')
+    .replace(/(ID)[\u2010-\u2015\u2022-\u2024\u2027\u2043]/gi, '$1-');
+}
+
+/**
  * Whether a split of the row can name another user. The text import of Excel starts a new row at
  * each line end of a cell, so a later line can stand in the User ID column (the record, "A planted
  * line"). A person who can edit one user can plant such a line in a value or in a name.
  *
  * A comma starts the next cell of a line. A cell names a user with `ID-`, or with a formula: Excel
  * turned `=2:2` into the User ID of row 2. A program can drop the spaces, tabs, and quotes before
- * it.
+ * it. Both forms of a cell count, as it stands and with the look-alike characters in ASCII, because
+ * a wide comma starts the next cell in the second form only.
  *
  * The first line of a cell stays editable, because it never starts a row. A split puts it into the
  * User ID column only when a person moved that column, and the header match refuses such a file.
  */
 function canNameAnotherUser(cell: string): boolean {
-  return cell
-    .split(/[\n\r]/)
-    .slice(1)
+  return [cell, inOlderCharacterSet(cell)]
+    .flatMap((text) => text.split(/[\n\r]/).slice(1))
     .flatMap((line) => line.split(','))
     .map((part) => part.replace(/^[\s"']+/, ''))
     .some(
@@ -509,6 +534,33 @@ function cellHoldsText(text: string, field: UserAttributeField): boolean {
   );
 }
 
+/**
+ * The most UTF-8 bytes of a cell that Excel keeps. It saves a longer cell blank. From 32,759 UTF-16
+ * units it also starts a new row behind the cell, so the next cell can name another user (the
+ * record, "A long cell"). A cell within the limits below never holds so many units.
+ */
+const EXCEL_MAX_CELL_BYTES = 32768;
+
+/**
+ * The most UTF-16 units of a line that LibreOffice keeps in a cell with two or more lines. It
+ * breaks a longer line into two in each save. A cell with one line has no such limit.
+ */
+const LIBREOFFICE_MAX_LINE_LENGTH = 16367;
+
+/**
+ * Whether the reader and both programs keep an attribute cell of this size, with its guard. A name
+ * and a unit path never reach a limit.
+ */
+function isWithinCellLimits(guarded: string): boolean {
+  const lines = guarded.split('\n');
+  return (
+    [...guarded].length <= CSV_MAX_CELL_LENGTH &&
+    new TextEncoder().encode(guarded).length <= EXCEL_MAX_CELL_BYTES &&
+    (lines.length === 1 ||
+      lines.every((line) => line.length <= LIBREOFFICE_MAX_LINE_LENGTH))
+  );
+}
+
 function storedCell(
   { texts, readable }: StoredTexts,
   field: UserAttributeField,
@@ -518,7 +570,7 @@ function storedCell(
   return readable &&
     texts.every((text) => cellHoldsText(text, field)) &&
     guarded !== USER_EDIT_READ_ONLY_TOKEN &&
-    [...guarded].length <= CSV_MAX_CELL_LENGTH
+    isWithinCellLimits(guarded)
     ? cell
     : USER_EDIT_READ_ONLY_TOKEN;
 }
@@ -527,8 +579,8 @@ function storedCell(
  * The export cell of one attribute. A list gives one value on each line. No value gives an empty
  * cell. `[read only]` stands for a value that a cell cannot hold: it reads blank, a line reads as a
  * token, an entry is unreadable, a line end breaks its form, a program drops one of its characters,
- * or the guarded cell is above the cell limit. It also stands for a value with a later line that
- * can name another user. The cost: a person cannot edit a list with such a line through the file.
+ * or the guarded cell is above a cell limit. It also stands for a value with a later line that can
+ * name another user. The cost: a person cannot edit a list with such a line through the file.
  */
 export function userEditAttributeCell(
   schemas: UserCustomSchemas,
@@ -693,7 +745,9 @@ export interface UserEditRowCells {
  * The row checksum. The hash covers the version, the word `user`, and the canonical cells. Each
  * attribute stands beside its key, in the code unit order of the keys, so the column order and the
  * labels play no part. The path counts as the file holds it, so a path that the guard replaced
- * hashes as `[read only]`. The checksum marks an edited row. It proves nothing about a permission.
+ * hashes as `[read only]`. LibreOffice drops a line feed at the end of a cell, so the line feeds at
+ * the end of the path play no part. The checksum marks an edited row. It proves nothing about a
+ * permission.
  */
 export async function userEditRowChecksum(
   row: UserEditRowCells,
@@ -701,14 +755,16 @@ export async function userEditRowChecksum(
   const pairs = row.attributes
     .map(([key, cell]) => [key, editCanonicalText(cell)] as const)
     .sort(([left], [right]) => (left < right ? -1 : 1));
+  const path = userEditCanonicalPath(
+    userEditUnguardCell(userEditGuardCell(row.orgUnitPath), 'text'),
+  );
   return await editRowChecksum([
     USER_EDIT_TEMPLATE_VERSION,
     'user',
     editCanonicalText(row.userId),
     deviceEditCanonicalStatusCell(row.newStatus),
-    userEditCanonicalPath(
-      userEditUnguardCell(userEditGuardCell(row.orgUnitPath), 'text'),
-    ),
+    // The lookbehind keeps the match fast in a cell with thousands of line feeds.
+    path.replace(/(?<!\n)\n+$/, ''),
     ...pairs,
   ]);
 }
