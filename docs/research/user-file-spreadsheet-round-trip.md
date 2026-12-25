@@ -291,7 +291,7 @@ Both folders hold the same two users, in the units `/Students` and `/Staff`. Eac
 | `signs-below-header/`  | With the keys alone, for example `[School.Guardian]`                                                                     | `44`                             | The same bytes, also after the second save.                                                                                          |
 
 - **One rule covers each sign.** A label with a tab, `;`, `:`, `|`, `\`, or `/` stays out of its header. Quotes around a header do not help, because LibreOffice removes them in the first save.
-- A split at the spaces breaks fixed headers, for example `User ID`. The header match then refuses the file.
+- A split at the spaces breaks `User ID` only when the comma splits too. The header match then refuses the file. A split at the spaces alone leaves the header line whole, so the import accepts the file. "A long line" shows that damage.
 - **A person can bring the sign back.** An own column `Notes/Remarks` split the file at the next open in LibreOffice. Each value behind the unit moved by one column, and no header was blank. With the own column behind Checksum, the Checksum cell of each row held the value of an attribute. With the own column before Checksum, each row looked like an edited row. These files are not in the repository.
 
 ## A long cell
@@ -314,6 +314,26 @@ Excel counts the UTF-8 bytes and the UTF-16 units of a cell. LibreOffice counts 
 - **One rule covers each of these cells.** An attribute cell leaves as `[read only]` above 16,384 characters or above 32,768 bytes. The same holds for a cell with two or more lines when one line has more than 16,367 units. The guard tab counts. A cell within these limits never has 32,759 units. The design names the limit of 16,384 characters only.
 - **The test.** 4,023 users held texts and lists close to each limit, for example of `学`, emoji, quotes, and line feeds. The rule left 862 of these cells editable. None of them changed in a save in Excel and in two saves in LibreOffice. These files are not in the repository.
 - **The limit: a long header.** Excel saves a header above 32,768 bytes blank. That needs a display name of more than 10,000 characters, and the user contract allows 200.
+
+## A long line
+
+The security review of card S5-B1 measured this case with the same program versions and the same regional setting.
+
+LibreOffice cuts each line at 65,534 bytes before it counts the signs of "A sign in every line". The parts of a longer line hold other counts of commas. The space can then win alone.
+
+The review exported three users. One of them had five attributes with 16,000 letters each. This table shows the two other users.
+
+| User     | Exported            | After a plain save in LibreOffice |
+| -------- | ------------------- | --------------------------------- |
+| Leo Diaz | `Room 0012 North`   | `Room 12 North`                   |
+| Leo Diaz | `+44 020 7946 0958` | `+44 20 7946 0958`                |
+| Mia Chen | `Room 0044 South`   | `Room 44 South`                   |
+| Mia Chen | `+44 020 7946 0321` | `+44 20 7946 0321`                |
+
+- **What the damage does.** The header line stays whole, so the import reads each changed number as a new value of another user. Excel kept each value.
+- **One rule covers each row.** No line of a row has more than 65,534 UTF-8 bytes, with its quotes, separators, and guards. While a line is longer, the longest attribute cell of the row leaves as `[read only]`. The checksum covers the cells as the file holds them.
+- **A line is a line of text.** A list ends a line after each value, so a row with long lists can hold more bytes. The review exported 14 users with 40 long cells each, with lists and quotes. With this rule, each cell and each checksum survived two saves in LibreOffice.
+- **The limit: the header line.** The rule covers no header, because the import needs each key. The header line passes 65,534 bytes when each of 100 attributes has a header of 654 bytes or more. The user contract allows such labels and names.
 
 ## An export after a plain save
 
