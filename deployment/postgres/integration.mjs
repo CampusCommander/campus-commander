@@ -22,6 +22,7 @@ import { qualifyJobService } from './job-service.integration.mjs';
 import { qualifyFileJobCleanup } from './file-job-cleanup.integration.mjs';
 import { qualifyBatchPipelineCleanup } from './batch-pipeline-cleanup.integration.mjs';
 import { qualifyExportJobs } from './export-jobs.integration.mjs';
+import { qualifyUserExportJobs } from './user-export-jobs.integration.mjs';
 import { qualifyJobSettings } from './job-settings.integration.mjs';
 import { qualifyJobDetail } from './job-detail.integration.mjs';
 import { qualifyJobExecutionDetail } from './job-execution-detail.integration.mjs';
@@ -839,6 +840,15 @@ try {
       migrator: migrators[0],
       issuer,
       connect,
+    })),
+  );
+  // Users S5-B2: User Export, the user file job types, the user export, and the one file rule.
+  results.push(
+    ...(await qualifyUserExportJobs({
+      migrator: migrators[0],
+      connect,
+      close,
+      issuer,
     })),
   );
   results.push(
