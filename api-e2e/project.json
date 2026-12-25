@@ -79,12 +79,30 @@
         }
       }
     },
+    "scale-app-check": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "dependsOn": [
+        "api:build",
+        "frontend:build",
+        "worker:build",
+        "deployment:build"
+      ],
+      "options": {
+        "command": "node api-e2e/auth.test.mjs",
+        "env": {
+          "CC_AUTH_PHASE": "3",
+          "CC_CLIENT_REVIEW": "1",
+          "CC_CLIENT_REVIEW_GOOGLE": "read-gate"
+        }
+      }
+    },
     "test": {
       "executor": "nx:run-commands",
       "cache": false,
       "dependsOn": ["worker:build", "deployment:build"],
       "options": {
-        "command": "node --test api-e2e/kestra-fixture.test.mjs api-e2e/entity-kit-timing.test.mjs api-e2e/ou-access-review.test.mjs api-e2e/review-session.test.mjs"
+        "command": "node --test api-e2e/kestra-fixture.test.mjs api-e2e/entity-kit-timing.test.mjs api-e2e/ou-access-review.test.mjs api-e2e/review-session.test.mjs api-e2e/google-read-gate.test.mjs api-e2e/scale-app-check.test.mjs"
       }
     },
     "admin-sdk-mock-fixture-test": {

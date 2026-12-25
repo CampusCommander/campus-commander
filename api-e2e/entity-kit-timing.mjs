@@ -1457,7 +1457,7 @@ export const SCOPED_SESSIONS = [20, 100];
  * a sign-in, one call, and one call that repeats after a 401 answer outside the
  * caller's timed span.
  */
-function reviewSession({ request, ca, publicOrigin, identity }) {
+export function reviewSession({ request, ca, publicOrigin, identity }) {
   const session = { cookie: null, csrfToken: null };
   const signIn = () =>
     signInReviewIdentity({ request, ca, publicOrigin, identity, session });
