@@ -12460,25 +12460,23 @@ test('user-write-outcomes: a failed batch never answers done', async () => {
     assert.deepEqual(await poll(1, 2), { done: true, waitSeconds: 0 });
     assert.deepEqual(readUsers(run), ['quick', 'bad']);
 
-    // The poll step ended, and the cache write of one batch fails.
+    // The poll step ended, and the cache write of each batch failed. The first one fails again.
     const ended = await sentWrite(family, { quick: 1, bad: 1 });
-    let faults = 3;
-    const written = cacheWrites(
-      ended,
-      (ids) => ids.includes('quick') && (faults -= 1) >= 0,
-    );
+    const faults = { quick: 3, bad: 1 };
+    const written = cacheWrites(ended, ([id]) => (faults[id] -= 1) >= 0);
     await ended.round(0, { failed: true });
     ended.directory.clock.time += 40_000;
     await assert.rejects(ended.round(1, { failed: true }), roundLost);
-    assert.deepEqual(written, ['bad'], 'the other batch still gets its write');
     ended.database.execution.steps.find(
       ({ name }) => name === 'verifyApiData',
     ).status = 'succeeded';
-    for (const attempt of [1, 2])
+    for (const attempt of [1, 2]) {
       await assert.rejects(
         ended.round(1, { attempt, failed: true }),
         roundLost,
       );
+      assert.deepEqual(written, ['bad'], 'the other batch gets its write');
+    }
     assert.deepEqual(await ended.round(2, { failed: true }), {
       done: true,
       waitSeconds: 0,
@@ -12494,18 +12492,19 @@ test('user-write-outcomes: a stop of the worker ends a poll of the errors branch
     run.directory.clock.time += 40_000;
     const worker = new AbortController();
     const { writer } = run.directory;
-    let reads = 0;
     for (const name of ['accountReads', 'valueReads'])
       writer[name] = async () => {
-        reads += 1;
         worker.abort();
         return { values: new Map() };
       };
+    const claims = () =>
+      run.database.valuesOf('claim_job_execution_batch').length;
+    const before = claims();
     await assert.rejects(
       run.round(1, { failed: true, signal: worker.signal }),
       roundLost,
     );
-    assert.equal(reads, 1, 'the second batch starts no read');
+    assert.equal(claims() - before, 1, 'the second batch gets no call');
   }
 });
 
