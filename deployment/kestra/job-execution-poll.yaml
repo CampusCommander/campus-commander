@@ -161,6 +161,47 @@ tasks:
 # The end branch of design 6.2 and eng-lead ruling 4. The flow holds an `errors` branch only: the
 # spike showed that a `finally` block adds no wait for the in-flight batches (record S1).
 errors:
+  # A lost batch ends the main path before its polls, so the polls that Google can still answer run
+  # here. The worker decides which job polls and answers `done` for each other one. A failed loop
+  # and a loop at its bound both go to `finalizeFailed`.
+  - id: pollFailed
+    type: io.kestra.plugin.core.flow.LoopUntil
+    condition: '{{ fromJson(outputs.pollFailedRound.body).done }}'
+    checkFrequency:
+      interval: PT1S
+      maxDuration: PT6H
+    tasks:
+      - id: pollFailedRound
+        type: io.kestra.plugin.core.http.Request
+        uri: '{{ envs.cc_worker_base_url }}/dispatch/job-step'
+        method: POST
+        contentType: application/json
+        headers:
+          Authorization: "Bearer {{ secret('CC_WORKER_DISPATCH_TOKEN') }}"
+        body: |
+          {{ {
+            "step": fromJson(outputs.split.body).pollStep,
+            "customerId": inputs.customerId,
+            "jobId": inputs.jobId,
+            "correlationId": inputs.correlationId,
+            "executionId": fromJson(outputs.begin.body).executionId,
+            "round": taskrun.iteration,
+            "attempt": taskrun.attemptsCount,
+            "failed": true
+          } | json }}
+        timeout: PT1H
+        options:
+          timeout:
+            connectTimeout: PT3S
+            readIdleTimeout: PT1H
+        retry:
+          type: constant
+          interval: PT5S
+          maxAttempts: 3
+          warningOnRetry: false
+      - id: waitFailed
+        type: io.kestra.plugin.core.flow.Pause
+        pauseDuration: 'PT{{ fromJson(outputs.pollFailedRound.body).waitSeconds }}S'
   - id: finalizeFailed
     type: io.kestra.plugin.core.http.Request
     uri: '{{ envs.cc_worker_base_url }}/dispatch/job-step'

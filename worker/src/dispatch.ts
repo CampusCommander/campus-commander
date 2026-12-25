@@ -244,8 +244,9 @@ const jobStepBatchSchema = z.strictObject({
 });
 
 /**
- * One poll round of one execution (card 6b scope item 1). The form holds the seven keys of the
- * request only, so a body with an extra key answers 400 (guard G12).
+ * One poll round of one execution (card 6b scope item 1). The form holds the keys of the request
+ * only, so a body with an extra key answers 400 (guard G12). The poll loop of the Kestra `errors`
+ * branch marks its call with `failed: true`.
  */
 const jobStepPollSchema = z.strictObject({
   step: z.enum(jobBatchedStepNames),
@@ -253,6 +254,7 @@ const jobStepPollSchema = z.strictObject({
   executionId: z.uuid(),
   round: z.number().int().min(0),
   attempt: z.number().int().min(0),
+  failed: z.literal(true).optional(),
 });
 
 /** One body of `/dispatch/job-step`, in the form of its step (design 6.1, J8). */

@@ -135,8 +135,8 @@ const maximumIndexRows = 1_000;
  */
 const maximumJournalBytes = 1_048_576;
 /**
- * The claim attempt of `finalize` on the errors branch (Users S4-W3): the largest `integer` of
- * PostgreSQL, so no batch call holds a higher one.
+ * The claim attempt that ends the sends of one batch on the errors branch (Users S4-W3): the
+ * largest `integer` of PostgreSQL, so no batch call holds a higher one.
  */
 const closingAttempt = 2_147_483_647;
 /**
@@ -204,13 +204,15 @@ export interface JobStepBatchRequest extends JobStepIdentity {
 /**
  * One poll round of one job execution (design 6.2, ruling Q10; card 6b scope item 1). The flow
  * reads the step name from its own `split` answer, so this form carries no step rule (rule B). The
- * `round` and `attempt` of the Kestra task build the claim attempt of every open batch.
+ * `round` and `attempt` of the Kestra task build the claim attempt of every open batch. `failed`
+ * marks the poll loop of the Kestra `errors` branch, which starts again at round 0.
  */
 export interface JobStepPollRequest extends JobStepIdentity {
   readonly step: JobBatchedStepName;
   readonly executionId: string;
   readonly round: number;
   readonly attempt: number;
+  readonly failed?: true;
 }
 
 /** `failed` marks the Kestra `errors` branch (design 6.2 step 4). */
@@ -245,6 +247,9 @@ type JobStepDispatchRequest = Exclude<
   JobStepRequest,
   JobStepScheduleClaimRequest | JobStepExpireDetailsRequest
 >;
+
+/** A request of the errors branch that reads the records of one batch. */
+type JobStepRecordRequest = JobStepFinalizeRequest | JobStepPollRequest;
 
 export interface JobStepBeginAnswer {
   readonly executionId: string;
@@ -2132,6 +2137,9 @@ export class JobStepFrame implements JobStepRunner {
    * every open batch of the poll step, so a job that waits days for its devices holds no batch slot
    * (ruling 2). The round and the attempt of the flow build the claim attempt of each batch, so a
    * crashed round blocks no later one (guard G8).
+   *
+   * With `failed`, the call comes from the errors branch, where a batch can be lost for good. Such
+   * a batch takes its state from its records, and a fault of one batch ends no other batch.
    */
   private async poll(
     request: JobStepPollRequest,
@@ -2148,6 +2156,10 @@ export class JobStepFrame implements JobStepRunner {
       return { done: true, waitSeconds: 0 };
     const config = await this.jobConfig(job);
     const definition = this.definition(config.type);
+    const failed = request.failed === true;
+    // Only a user write has reads that outlive a lost batch. `finalize` settles each other type.
+    if (failed && definition.userWrite !== true)
+      return { done: true, waitSeconds: 0 };
     const step = definition.pollStep;
     if (step === undefined || step !== request.step)
       throw new JobStepError(409, 'step-unknown');
@@ -2157,20 +2169,28 @@ export class JobStepFrame implements JobStepRunner {
     const dataStep = definition.steps[0];
     if (dataStep === undefined || dataStep !== handler.input)
       throw new JobStepError(409, 'step-unknown');
-    const counts = sliceCounts(
-      this.items(config, definition).length,
-      config.batchSize,
-    );
+    const items = this.items(config, definition);
+    const counts = sliceCounts(items.length, config.batchSize);
     // A repeated call after the last poll round finished the step must answer done, not start the
     // step again: the at-least-once HTTP call can arrive after the step row turned terminal but
     // before `finalize` ran. The retried round writes nothing (card 6b ruling 7).
     const stepView = view.steps.find((entry) => entry.name === step);
     // One path round per loop round, and the attempt rises with the round and the retry (guard G8).
+    // The attempts of the errors branch stand above each attempt of the main loop in the same
+    // round, so they take over the claim of a killed worker.
     const pathRound = request.round + 1;
-    const attempt = request.round * 10 + request.attempt;
+    const attempt = request.round * 10 + (failed ? 5 : 0) + request.attempt;
     let done = true;
     let earliest: number | null = null;
     let unknownWait = false;
+    const faults: unknown[] = [];
+    const keepFault = (batch: number, error: unknown): void => {
+      if (!failed || signal.aborted) throw error;
+      const cause =
+        systemCode(error) ?? (error instanceof Error ? error.name : 'unknown');
+      this.log(request, `poll fault kept batch=${batch} cause=${cause}`);
+      faults.push(error);
+    };
     // The steps behind the poll step belong to a batch that ended its polls (Users S4-W5). The job
     // flow calls no batch step after its loop, so the poll call runs them, in workflow order. A
     // finished batch answers its record, so each later round repeats a lost write only.
@@ -2210,7 +2230,9 @@ export class JobStepFrame implements JobStepRunner {
           request.executionId,
           false,
         ]);
-      for (const batch of counts.keys()) await finishBehind(batch);
+      for (const batch of counts.keys())
+        await finishBehind(batch).catch((error) => keepFault(batch, error));
+      if (done && faults.length > 0) throw faults[0];
       return { done, waitSeconds: done ? 0 : 1 };
     }
     // The first poll starts the poll step, which creates one batch row per issue batch. A repeat
@@ -2238,46 +2260,50 @@ export class JobStepFrame implements JobStepRunner {
         batch,
         attempt,
       };
-      // The claim fence of this batch (design 4.3). A live duplicate of the same attempt answers
-      // 409 `step-busy`; a call of the released attempt takes the claim back (review round 1, R3).
-      const claim = await this.claim(batchRequest);
-      if (recordedAnswer(claim)) {
-        await finishBehind(batch);
-        continue;
-      }
-      if (claim['outcome'] === 'stale') {
-        // A higher attempt owns the batch. This round wrote nothing for it and cannot answer done.
-        done = false;
-        unknownWait = true;
-        continue;
-      }
-      const finalPath = batchResultsPath(
-        request.jobId,
-        request.executionId,
-        step,
-        batch,
-      );
-      // A waiting batch keeps its running claim after its handler and request finish, so the
-      // running status alone cannot mean a live owner. A successful round publishes its file before
-      // it answers, so the file of this round marks completed work of this attempt (review round 2,
-      // R3). A call without that file is a live duplicate or a released owner.
-      const roundPath = batchResultsRoundPath(
-        request.jobId,
-        request.executionId,
-        step,
-        batch,
-        pathRound,
-      );
-      const finishedFile = await this.options.store.exists(finalPath);
-      const publishedRound =
-        !finishedFile && (await this.options.store.exists(roundPath));
-      if (!('publication' in claim) && !finishedFile && !publishedRound) {
-        const recovery = await this.recover(batchRequest);
-        if (recovery === 'ended') continue;
-        // The owner is live: refuse the duplicate without touching its claim.
-        if (recovery !== 'recovered') throw new JobStepError(409, 'step-busy');
-      }
+      // Only the owner of the claim gives it back.
+      let owned = false;
       try {
+        // The claim fence of this batch (design 4.3). A live duplicate of the same attempt answers
+        // 409 `step-busy`; a call of the released attempt takes the claim back (review round 1, R3).
+        const claim = await this.claim(batchRequest);
+        if (recordedAnswer(claim)) {
+          await finishBehind(batch);
+          continue;
+        }
+        if (claim['outcome'] === 'stale') {
+          // A higher attempt owns the batch. This round wrote nothing for it and cannot answer done.
+          done = false;
+          unknownWait = true;
+          continue;
+        }
+        const finalPath = batchResultsPath(
+          request.jobId,
+          request.executionId,
+          step,
+          batch,
+        );
+        // A waiting batch keeps its running claim after its handler and request finish, so the
+        // running status alone cannot mean a live owner. A successful round publishes its file
+        // before it answers, so the file of this round marks completed work of this attempt (review
+        // round 2, R3). A call without that file is a live duplicate or a released owner.
+        const roundPath = batchResultsRoundPath(
+          request.jobId,
+          request.executionId,
+          step,
+          batch,
+          pathRound,
+        );
+        const finishedFile = await this.options.store.exists(finalPath);
+        const publishedRound =
+          !finishedFile && (await this.options.store.exists(roundPath));
+        if (!('publication' in claim) && !finishedFile && !publishedRound) {
+          const recovery = await this.recover(batchRequest);
+          if (recovery === 'ended') continue;
+          // The owner is live: refuse the duplicate without touching its claim.
+          if (recovery !== 'recovered')
+            throw new JobStepError(409, 'step-busy');
+        }
+        owned = true;
         // A final file whose finish call was lost records the row now, with no second poll. The
         // publication transaction re-claims, so a stale owner writes nothing (review round 1, R3).
         if (finishedFile) {
@@ -2326,6 +2352,15 @@ export class JobStepFrame implements JobStepRunner {
             handler.input,
             batch,
             pathRound,
+            () =>
+              this.userWriteOutcomes(
+                request,
+                config,
+                definition,
+                batch,
+                items,
+                view.cancelRequested,
+              ),
           );
           const context: JobPollContext = {
             ...this.batchContext(
@@ -2394,10 +2429,13 @@ export class JobStepFrame implements JobStepRunner {
       } catch (error) {
         // A failed owner gives its claim back, so the repeated Kestra attempt of this round
         // recovers it (review round 1, R3; the pinned runtime repeats the same attempt).
-        await this.release(batchRequest);
-        throw error;
+        if (owned) await this.release(batchRequest);
+        keepFault(batch, error);
       }
     }
+    // While another batch waits, the next round tries a failed batch again. With no wait left,
+    // Kestra repeats this call, and its last repeat ends the loop.
+    if (done && faults.length > 0) throw faults[0];
     // The execution waits for its devices while an `issued` item exists, and runs again before the
     // answer `done` (guard G7). The read above names the live status, so each call moves one way.
     // A user write job waits for Google and for no device, so its status stays `running`.
@@ -2426,7 +2464,8 @@ export class JobStepFrame implements JobStepRunner {
 
   /**
    * The newest recorded poll state of one batch below this round, else the issue input file.
-   * `recorded` tells the two apart, because only a round file can end the batch.
+   * `recorded` tells the two apart, because only a round file can end the batch. On the errors
+   * branch, a batch without both files takes its state from `lostState`.
    */
   private async pollState(
     request: JobStepPollRequest,
@@ -2434,6 +2473,7 @@ export class JobStepFrame implements JobStepRunner {
     inputStep: JobStepName,
     batch: number,
     pathRound: number,
+    lostState: () => Promise<JobStepArrays>,
   ): Promise<{ state: JobStepArrays; recorded: boolean }> {
     // Each loop round writes at most one round file per batch, so the newest file below this round
     // is the highest round that exists (design 5.5, ruling Q8). The current round is read by its
@@ -2455,8 +2495,11 @@ export class JobStepFrame implements JobStepRunner {
       inputStep,
       batch,
     );
-    if (!(await this.options.store.exists(inputPath)))
+    if (!(await this.options.store.exists(inputPath))) {
+      if (request.failed === true)
+        return { state: await lostState(), recorded: false };
       throw new JobStepError(409, 'step-input-missing');
+    }
     return { state: await this.readArrays(inputPath), recorded: false };
   }
 
@@ -3765,7 +3808,7 @@ export class JobStepFrame implements JobStepRunner {
    * user that no record names never left.
    */
   private async userWriteOutcomes(
-    request: JobStepFinalizeRequest,
+    request: JobStepRecordRequest,
     config: JobConfig,
     definition: JobTypeDefinition,
     batch: number,
@@ -3904,12 +3947,12 @@ export class JobStepFrame implements JobStepRunner {
 
   /**
    * End the right of a running call of one batch to send (Users S4-W3). The errors branch waits
-   * for no sibling batch, so that call can send while `finalize` reads its records. This claim
+   * for no sibling batch, so that call can send while this branch reads its records. This claim
    * supersedes it, and its send gate refuses the next request. The gate writes the journal record
    * of a request under the locks of the claim, so each request that left has its record.
    */
   private async closeSends(
-    request: JobStepFinalizeRequest,
+    request: JobStepRecordRequest,
     step: JobStepName,
     batch: number,
   ): Promise<void> {
@@ -3933,7 +3976,7 @@ export class JobStepFrame implements JobStepRunner {
    * without a readable record. A fault that can pass throws, because results.json is written once.
    */
   private async recordAt<T>(
-    request: JobStepFinalizeRequest,
+    request: JobStepRecordRequest,
     path: string,
     read: () => Promise<T>,
   ): Promise<T | null | undefined> {
@@ -3952,10 +3995,10 @@ export class JobStepFrame implements JobStepRunner {
   /**
    * The newest round that a poll batch can have recorded, or 0 before its first round. The frame of
    * `finalize` does not know the Kestra round, and the poll row holds the claim attempt of its last
-   * round: `round * 10 + attempt`.
+   * round: `round * 10`, plus a number below 10.
    */
   private async lastPollRound(
-    request: JobStepFinalizeRequest,
+    request: JobStepRecordRequest,
     pollStep: JobStepName,
     batch: number,
   ): Promise<number> {
@@ -3967,7 +4010,7 @@ export class JobStepFrame implements JobStepRunner {
 
   /** The batch row of one step, for the newest-round lookup of the errors branch (review R2). */
   private async batchState(
-    request: JobStepFinalizeRequest,
+    request: JobStepRecordRequest,
     step: JobStepName,
     batch: number,
   ): Promise<{ status: string; attempt: number | null } | null> {
@@ -3989,7 +4032,7 @@ export class JobStepFrame implements JobStepRunner {
 
   /** The batch items of one batch, from its batch file or from the job data (review R7). */
   private async batchItemsAt(
-    request: JobStepFinalizeRequest,
+    request: JobStepRecordRequest,
     config: JobConfig,
     definition: JobTypeDefinition,
     batch: number,
@@ -5109,7 +5152,9 @@ interface RecordedOutcome {
 
 /**
  * The entries of one record that prove an outcome of a user write (Users S4-W3). A success holds
- * its observed state, and a failure holds a code that the family writes. No other entry proves one.
+ * its observed state, or the answer of Google proves it. The send step writes `write-response` for
+ * a success only then. A failure holds a code that the family writes, or the `interrupted` of a
+ * user that never left. No other entry proves one.
  */
 function provenArrays(arrays: JobStepArrays): JobStepArrays {
   return {
@@ -5119,7 +5164,8 @@ function provenArrays(arrays: JobStepArrays): JobStepArrays {
         isRecord(value) &&
         value['error'] === undefined &&
         value['outcome'] === 'succeeded' &&
-        isRecord(value['observed'])
+        (isRecord(value['observed']) ||
+          value['verifiedBy'] === 'write-response')
       );
     }),
     failure: arrays.failure.filter((entry) => {
@@ -5127,6 +5173,7 @@ function provenArrays(arrays: JobStepArrays): JobStepArrays {
       return (
         code === 'unknown' ||
         code === 'cancelled' ||
+        code === 'interrupted' ||
         code === 'skipped' ||
         (entry[entityId(entry)]?.['outcome'] === 'failed' &&
           jobFailureSchema.safeParse(code).success)
