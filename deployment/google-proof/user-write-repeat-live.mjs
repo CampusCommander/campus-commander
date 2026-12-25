@@ -46,8 +46,6 @@ const LATE_CASES = 3;
  * 8 minutes, and a restore without a failed call lasts 5 minutes. The run stays below 2 hours.
  */
 const LAST_START_MS = 75 * 60_000;
-/** A missing right, a conflict, and a limit. The run never goes around one. */
-const STOP_STATUSES = [403, 412, 429];
 
 const suspend = { write: 'suspend', data: { suspended: true } };
 const reactivate = { write: 'reactivate', data: { suspended: false } };
@@ -137,26 +135,14 @@ function describeReads({ bodies, times, proofs, reads, shownAt }, etag) {
 
 /** Run the series in order. A thrown code ends them, and `runCheck` then restores the user. */
 async function runSeries(tools) {
-  const { clock, evidence, pause, readBack, save, shows, state } = tools;
+  const { clock, evidence, requireAllowed, save, shows, state } = tools;
   await tools.openUnits();
   await tools.openAccount();
+  await tools.openCategory();
   let lastEtag = state.first.etag;
 
-  const requireAllowed = (at, request, { httpStatus, errorReason = null }) => {
-    if (!STOP_STATUSES.includes(httpStatus)) return;
-    evidence.stoppedBy = { at, request, httpStatus, errorReason };
-    throw halt(`http-${httpStatus}`);
-  };
-  /** Read the user until `shown` is true for the hold. The last read must be a good one. */
-  const watchUser = async (at, shown, limits) => {
-    const read = async () => {
-      const result = await readBack(READ_FIELDS);
-      requireAllowed(at, 'read', result);
-      return result;
-    };
-    const proof = (result) => (isOk(result) ? shown(result) : null);
-    return await tools.watch(read, proof, { ...limits, wait: pause });
-  };
+  const watchUser = (at, shown, limits) =>
+    tools.watchUser(at, READ_FIELDS, shown, limits);
   /** The record of the last read. A run without a good last read ends. */
   const requireRead = (at, seen) => {
     if (!isOk(seen)) throw halt(`${at}-without-read`);
@@ -313,7 +299,6 @@ export const repeatCheck = {
   sections: () => ({
     tables: {},
     orgUnits: null,
-    stoppedBy: null,
     series: Object.fromEntries(
       Object.entries(SERIES).map(([name, { count }]) => [
         name,
