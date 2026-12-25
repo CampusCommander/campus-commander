@@ -11,6 +11,7 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   CATEGORY,
   SCOPES,
+  STOP_STATUSES,
   UNKNOWN_UNIT,
   halt,
   runCheck,
@@ -46,8 +47,6 @@ const LATE_CASES = 3;
  * 8 minutes, and a restore without a failed call lasts 5 minutes. The run stays below 2 hours.
  */
 const LAST_START_MS = 75 * 60_000;
-/** A missing right, a conflict, and a limit. The run never goes around one. */
-const STOP_STATUSES = [403, 412, 429];
 
 const suspend = { write: 'suspend', data: { suspended: true } };
 const reactivate = { write: 'reactivate', data: { suspended: false } };

@@ -10,6 +10,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { JWT, OAuth2Client } from 'google-auth-library';
 import '../../libs/application-contracts/test-register.mjs';
 
 const { CATEGORY, UNKNOWN_UNIT, stopOnSignals } = await import(
@@ -42,7 +43,7 @@ export const target = {
   subject: SUBJECT,
 };
 
-/** The body fields that no check sends. */
+/** The body fields that the first two checks never send. */
 export const FORBIDDEN_FIELDS = [
   'password',
   'hashFunction',
@@ -267,6 +268,27 @@ export function createDirectory(options = {}) {
     /** The largest count of requests that were open at the same time. */
     mostOpen: () => mostOpen,
   };
+}
+
+/**
+ * Answer each Google client of this process without network: the clients of a check, and the
+ * clients that a function of the app creates. `answer(scope, options)` gets each request. Each
+ * token names its scope. The returned function ends the double.
+ */
+export function mockGoogle(t, answer) {
+  const mocks = [
+    t.mock.method(JWT.prototype, 'getAccessToken', async function () {
+      return { token: this.scopes[0] };
+    }),
+    t.mock.method(JWT.prototype, 'getTokenInfo', async (token) => ({
+      scopes: [token],
+      expiry_date: Date.now() + 3_500_000,
+    })),
+    t.mock.method(OAuth2Client.prototype, 'request', async function (options) {
+      return await answer(this.credentials.access_token, options);
+    }),
+  ];
+  return () => mocks.forEach(({ mock }) => mock.restore());
 }
 
 /** The options that connect a check to the fake. */

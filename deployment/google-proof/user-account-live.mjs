@@ -55,7 +55,7 @@ export const ORG_UNIT_PARAMS = {
 };
 /** The unit of steps 7 and 8. The check stops before a write when a unit holds this path. */
 export const UNKNOWN_UNIT = '/cc-live-account-unknown-unit';
-const DIRECTORY = 'https://admin.googleapis.com/admin/directory/v1';
+export const DIRECTORY = 'https://admin.googleapis.com/admin/directory/v1';
 /** The read-back fields of the S5 design, section 7. */
 const READ_BACK_FIELDS =
   'id,suspended,suspensionReason,orgUnitPath,customSchemas';
@@ -68,6 +68,8 @@ const FINAL_HOLD_MS = 65_000;
 /** A lost write can land after its request, so one more read leaves this long after the hold. */
 const LATER_READ_MS = 180_000;
 const RESTORE_ROUNDS = 3;
+/** A missing right, a conflict, and a limit. A run never goes around one. */
+export const STOP_STATUSES = [403, 412, 429];
 /** The API counts a limit per minute, and a break of the network outlasts a second. */
 const ROUND_WAIT_MS = 60_000;
 /** A token lasts one hour. */
@@ -92,10 +94,10 @@ function isUserBody(data) {
 }
 
 /**
- * Refuse every request outside this check. A user write names the test user, never the
- * delegated subject. A schema write names the category CcLiveAccount. Nothing deletes a user.
+ * The requests of the first two checks. A user write names the test user, never the delegated
+ * subject. A schema write names the category CcLiveAccount. Nothing deletes a user.
  */
-export function requireRequest(request, { baseUrl, testUser, subject }) {
+export function allowsRequest(request, { baseUrl, testUser, subject }) {
   const { method, url, data } = request;
   const user = userUrl(baseUrl, testUser);
   const schemas = schemasUrl(baseUrl);
@@ -115,14 +117,17 @@ export function requireRequest(request, { baseUrl, testUser, subject }) {
       isUserBody(data),
   };
   allowed.PUT = allowed.PATCH;
-  if (allowed[method] !== true)
-    throw Object.assign(new Error('The check refused a request.'), {
-      code: 'request-refused',
-    });
+  return allowed[method] === true;
+}
+
+/** Refuse every request outside the check. A check with other requests brings its own `allows`. */
+export function requireRequest(request, target) {
+  if ((target.allows ?? allowsRequest)(request, target) !== true)
+    throw halt('request-refused');
 }
 
 /** The result of a promise. Its own time limit ends the wait with the code `timeout`. */
-async function within(promise, timeoutMs) {
+export async function within(promise, timeoutMs) {
   let timer;
   const limit = new Promise((resolve, reject) => {
     timer = setTimeout(() => reject(halt('timeout')), timeoutMs);
