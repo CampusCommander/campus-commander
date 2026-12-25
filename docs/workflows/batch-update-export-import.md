@@ -74,7 +74,7 @@ One import job runs the changes (IMP-2). Its job page shows each result.
 
 A spreadsheet program can change an export before the import reads it. The [measured record](../research/user-file-spreadsheet-round-trip.md) holds each case. The text import of Excel starts a new row at each line end of a cell. A person who can edit the notes of one device can write the line `device-other,,,DISABLED,` there. After the split, that line disabled another device through the rights of the person who imports the file.
 
-**The rule.** A cell leaves as `[read only]` when a later line of it can name a device. The rule reads the first cell of the line, without the spaces, tabs, and quotes around it. That cell ends at a comma, a semicolon, or a tab. It can name a device in two forms:
+**The rule.** A cell leaves as `[read only]` when a later line of it can name a device. The rule reads the first filled cell of the line, without the spaces, tabs, and quotes around it. That cell ends at a comma, a semicolon, or a tab. The cells behind it do not count, because Device ID must be the first column. The first filled cell can name a device in two forms:
 
 - **A Device ID.** The import accepts each text of letters, digits, hyphens, and underscores.
 - **A formula that can give a text.** It starts with `=`, `+`, or `@`, or it starts with a minus sign and holds `&`. In Excel, `-0&A2` gave `0` and the ID of row 2. The measured record names 26 formulas with a minus sign. The 14 of them without `&` gave a number or an error. An apostrophe before the minus sign counts without `&`. As the quote sign, it joins the next cells of the row to the formula.
@@ -83,7 +83,7 @@ The rule also reads each look-alike character that LibreOffice writes as ASCII i
 
 - The rule covers each cell of an edit export, as a CSV file and as a Google Sheet. It covers each cell of the rejected rows file too, also the reason.
 - A cell with a character that a program drops leaves as `[read only]`. So does a cell above 32,768 UTF-8 bytes with its guard. Only the rejected rows file can hold such a long cell, because an export accepts at most 4,096 characters in a value.
-- The import keeps the stored value of a `[read only]` cell. The row checksum covers the text `[read only]`, so an unedited row reads as unchanged. The person can write a new value over it.
+- The import keeps the stored value of a `[read only]` cell, in both modes. So a saved sheet does not reset that value. The row checksum covers the text `[read only]`, so an unedited row reads as unchanged. The person can write a new value over it.
 - The import refuses a file whose first column is not Device ID. A split of such a file can put a value with one line into that column.
 - Excel reads the guard tab of an `.ods` file as a space. The import takes one leading space as the guard when a formula sign follows. The export guards a value with spaces before a formula sign, so a stored space stays. A report gets the same guard.
 - A report keeps each value. It has no Device ID column, so no import reads it.
@@ -107,7 +107,8 @@ Each other later line stays in the file, for example `Screen replaced`, `Back in
 - **Another separator.** A person can type one more separator into the text import, for example a colon. The rule does not cover it, because it would then take lines such as `Status: broken`.
 - **A number or a date.** Excel turns `3/4` into `4-Mar`, and `+1-555-0100` into `-654`. Such a text has the form of a Device ID, so it names a device only when an ID is such a text. The rule covers `+`, and it does not cover the other lines of this kind.
 - **Rare character sets and UTF-7.** The limits of the user file hold for the device file too.
-- **Not measured.** The apostrophe as the quote sign of the text import, and a semicolon or a tab beside the comma. The rule covers both by the split rules of the record.
+- **An open apostrophe in LibreOffice.** A person can type the apostrophe as the string delimiter. A value with one apostrophe at its start, for example `'23 refresh`, then takes the next lines of the file into its cell. A text of another device can end that cell and fill the cells behind it. The rule reads one value at a time, so it does not cover this case. The review shows the changes. No run measured it.
+- **Not measured.** The apostrophe as the quote sign of the text import, a semicolon or a tab beside the comma, and the option that merges separators. The rule covers them by the split rules of the record.
 
 ### Review, execute, or cancel
 
