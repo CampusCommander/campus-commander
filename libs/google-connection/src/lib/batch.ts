@@ -88,6 +88,13 @@ export interface BatchOptions {
    * Unset keeps `maxQuotaRetries` and the waits of today.
    */
   quotaTimeLimitMs?: number;
+  /**
+   * Handle the quota parts of one answer after all its other parts and its missing parts.
+   * `quotaTimeLimitMs` fails every open request of the call, so without this flag a quota part
+   * that ends the limit also fails a request that a later part of the same answer resolves.
+   * Unset keeps the order of the answer.
+   */
+  quotaPartsLast?: boolean;
 }
 
 export const BATCH_SIZE_LIMIT = 250;
@@ -824,11 +831,17 @@ class BatchRun<T> {
       String(response.data ?? ''),
     );
     const answered = new Set<string>();
+    const quotaParts: [Entry<T>, BatchPartResponse][] = [];
     for (const part of parts) {
       const entry = byContentId.get(part.contentId);
       if (entry === undefined || answered.has(part.contentId)) continue;
       answered.add(part.contentId);
-      await this.resolvePart(entry, part);
+      if (
+        this.options.quotaPartsLast === true &&
+        classifyStatus(part.status, part.body).kind === 'quota'
+      )
+        quotaParts.push([entry, part]);
+      else await this.resolvePart(entry, part);
     }
     for (const [contentId, entry] of byContentId)
       if (!answered.has(contentId))
@@ -840,6 +853,7 @@ class BatchRun<T> {
           null,
           undefined,
         );
+    for (const [entry, part] of quotaParts) await this.resolvePart(entry, part);
   }
 
   private async resolvePart(
