@@ -130,6 +130,59 @@ export function requireRequest(request, target) {
     throw halt('request-refused');
 }
 
+/**
+ * A frozen copy of a value, with each property read once. A guard and the JSON text can read a
+ * getter, an inherited or a hidden property, a symbol key, a function such as `toJSON`, and an
+ * object of a class in two ways. So each of them ends the request.
+ */
+function plainCopy(value) {
+  const plainTypes = ['string', 'number', 'boolean', 'undefined'];
+  if (value === null || plainTypes.includes(typeof value)) return value;
+  const isList = Array.isArray(value);
+  const prototypes = isList ? [Array.prototype] : [Object.prototype, null];
+  if (
+    typeof value !== 'object' ||
+    !prototypes.includes(Object.getPrototypeOf(value))
+  )
+    throw halt('request-refused');
+  const properties = Object.getOwnPropertyDescriptors(value);
+  // The length is the one hidden property of a plain list.
+  if (isList) delete properties.length;
+  const entries = Reflect.ownKeys(properties).map((key, index) => {
+    const property = properties[key];
+    if (
+      typeof key !== 'string' ||
+      !property.enumerable ||
+      !('value' in property) ||
+      (isList && key !== String(index))
+    )
+      throw halt('request-refused');
+    return [key, plainCopy(property.value)];
+  });
+  return Object.freeze(
+    isList ? entries.map(([, one]) => one) : Object.fromEntries(entries),
+  );
+}
+
+/**
+ * The one copy of a request that the guard reads and the client sends, so nothing changes between
+ * the two. Not every guard reads the query, or a body beside a read or a delete. So only a read has
+ * a query, this function checks its names, and only a create or a change has a body.
+ */
+export function readRequest(options) {
+  const request = plainCopy(options);
+  const { method, data, params } = request;
+  const queryNames = [...new URLSearchParams(params).keys()];
+  if (
+    // Google reads `$httpMethod` in a query as the method.
+    queryNames.some((name) => name.startsWith('$')) ||
+    (params !== undefined && method !== 'GET') ||
+    (data !== undefined && ['GET', 'DELETE'].includes(method))
+  )
+    throw halt('request-refused');
+  return request;
+}
+
 /** The result of a promise. Its own time limit ends the wait with the code `timeout`. */
 export async function within(promise, timeoutMs) {
   let timer;
@@ -155,9 +208,10 @@ export async function send(
   timeoutMs,
   guard = requireRequest,
 ) {
-  guard(request, target);
+  const sent = readRequest(request);
+  guard(sent, target);
   try {
-    return await within(perform(client, request, timeoutMs), timeoutMs);
+    return await within(perform(client, sent, timeoutMs), timeoutMs);
   } catch (error) {
     return { httpStatus: null, errorReason: failureCode(error) };
   }
