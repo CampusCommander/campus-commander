@@ -21,6 +21,7 @@ export const ASSET_ACTIONS = [
   'users:write',
   'users:bulk-actions',
   'users:reset-password',
+  'users:export',
   'jobs:read',
   'jobs:manage',
 ] as const satisfies readonly Action[];
@@ -46,6 +47,7 @@ export const assetActionIncludes: Readonly<
   'users:write': ['users:read'],
   'users:bulk-actions': ['users:read'],
   'users:reset-password': ['users:read'],
+  'users:export': ['users:read'],
   'jobs:read': [],
   'jobs:manage': ['jobs:read'],
 };
@@ -77,7 +79,7 @@ export const ACCESS_LIMITS = {
   assignmentsPerPrincipal: 50,
 } as const;
 
-/** The 15 catalog labels of OU design 7.2, approved as OU4. */
+/** The 16 catalog labels of OU design 7.2. */
 export const assetActionLabels: Readonly<Record<AssetAction, string>> = {
   'devices:read': 'Device Read',
   'devices:write': 'Device Write',
@@ -92,6 +94,7 @@ export const assetActionLabels: Readonly<Record<AssetAction, string>> = {
   'users:write': 'User Write',
   'users:bulk-actions': 'User Bulk Actions',
   'users:reset-password': 'User Password Reset',
+  'users:export': 'User Export',
   'jobs:read': 'Job Read',
   'jobs:manage': 'Job Manage',
 };

@@ -232,7 +232,7 @@ const readAnswers = [
             roleId: PLATFORM_ADMIN,
             name: 'Platform Admin',
             builtin: 'platform-admin',
-            permissionCount: 15,
+            permissionCount: 16,
             assignmentCount: 1,
             revision: 1,
           },
@@ -879,13 +879,14 @@ test('the catalog route answers the areas of OU design 7.2 in catalog order (S1)
       'users:write',
       'users:bulk-actions',
       'users:reset-password',
+      'users:export',
       'jobs:read',
       'jobs:manage',
     ],
   );
   assert.deepEqual(answer.body.areas[1].permissions.at(-1), {
-    action: 'users:reset-password',
-    label: 'User Password Reset',
+    action: 'users:export',
+    label: 'User Export',
     includes: ['users:read'],
     wholeDomain: false,
   });
@@ -1620,7 +1621,7 @@ test('the role detail lists the selected and included actions for a built-in rol
   arrange(db, [READ]);
   const answer = await call('GET', `/api/access/roles/${PLATFORM_ADMIN}`);
   assert.equal(answer.status, 200);
-  assert.equal(answer.body.permissions.length, 15);
+  assert.equal(answer.body.permissions.length, 16);
   assert.deepEqual(answer.body.permissions, answer.body.coverage);
 });
 

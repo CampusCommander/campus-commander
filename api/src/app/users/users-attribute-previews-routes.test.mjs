@@ -206,6 +206,7 @@ const FULL_COVERAGE = [
   'users:write',
   'users:bulk-actions',
   'users:reset-password',
+  'users:export',
   'jobs:read',
   'jobs:manage',
 ];
