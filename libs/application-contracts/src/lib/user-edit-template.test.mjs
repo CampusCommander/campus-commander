@@ -137,18 +137,20 @@ const refusalOf = (headers, mode) => {
   return result.reason;
 };
 /** One record of a file through its header mapping, with each guard removed once. */
-const importRow = (match, record) => ({
-  ...Object.fromEntries(
-    match.columns.map(({ key, index }) => [
-      key,
-      userEditUnguardCell(record[index]),
-    ]),
-  ),
-  attributes: match.attributes.map(({ key, index }) => [
+const importRow = (match, record, columns = studentColumns) => {
+  // A column of a removed attribute has no kind of its own, so it reads as text.
+  const cellOf = ({ key, index }) => [
     key,
-    userEditUnguardCell(record[index]),
-  ]),
-});
+    userEditUnguardCell(
+      record[index],
+      columns.find((column) => column.key === key)?.kind ?? 'text',
+    ),
+  ];
+  return {
+    ...Object.fromEntries(match.columns.map(cellOf)),
+    attributes: match.attributes.map(cellOf),
+  };
+};
 
 test('the columns stand in template order, with each attribute in cache order', () => {
   const columns = userEditColumns([
@@ -399,9 +401,33 @@ test('a cell that no program changes takes no guard', async () => {
 
 test('the reader removes exactly one tab', () => {
   for (const value of ['\tNorth', '\t\t', '\t004521', '=1', 'North', ''])
-    assert.equal(userEditUnguardCell(userEditGuardCell(value)), value);
-  assert.equal(userEditUnguardCell('\tNorth'), 'North');
-  assert.equal(userEditUnguardCell('North\t'), 'North\t');
+    assert.equal(userEditUnguardCell(userEditGuardCell(value), 'text'), value);
+  assert.equal(userEditUnguardCell('\tNorth', 'text'), 'North');
+  assert.equal(userEditUnguardCell('North\t', 'text'), 'North\t');
+});
+
+test('the reader takes one space as the guard when the rest of the cell needs the guard', () => {
+  // Excel reads the guard tab of an .ods file as a space.
+  const read = (cell, kind = 'text') => userEditUnguardCell(cell, kind);
+  for (const value of ['004521', '=NOW()', ' =NOW()', '  1', 'TRUE', 'ID-9'])
+    assert.equal(read(` ${value}`), value);
+  assert.equal(read(' 123456789012', 'number'), '123456789012');
+  // Each other space is a part of the value.
+  for (const value of [' North', '  North', ' Red ', ' ', '  ', ' \nNorth'])
+    assert.equal(read(value), value);
+  // These forms take no guard in their own columns, so no guard became this space.
+  const checksum = `1.${'aB3-dE5_gH7'.repeat(2)}`;
+  assert.equal(read(' ID-9', 'user-id'), ' ID-9');
+  assert.equal(read(' 12', 'number'), ' 12');
+  assert.equal(read(` ${checksum}`, 'checksum'), ` ${checksum}`);
+});
+
+test('the guard covers a text that needs it behind spaces, so the reader keeps the spaces', () => {
+  const cells = [' =NOW()', '  +A', ' -A', ' @home', ' #a', '  true', ' \tA'];
+  takesGuard(cells);
+  for (const cell of cells)
+    assert.equal(userEditUnguardCell(`\t${cell}`, 'text'), cell);
+  takesNoGuard([' North', '  North ', ' ', ' a=b', ' \nNorth']);
 });
 
 const storedValues = {
@@ -445,8 +471,17 @@ test('each value of each type passes the file unchanged, and an unedited row rea
     const row = await exportRow(columns, { Data });
     const [headers, record] = readFile(writeFile(columns, [row]));
     const match = matchOf(headers, 'sync-changes', columns);
-    const { checksum, attributes, ...fixed } = importRow(match, record);
-    assert.deepEqual(record.map(userEditUnguardCell), row);
+    const { checksum, attributes, ...fixed } = importRow(
+      match,
+      record,
+      columns,
+    );
+    assert.deepEqual(
+      record.map((cell, index) =>
+        userEditUnguardCell(cell, columns[index].kind),
+      ),
+      row,
+    );
     assert.equal(await userEditRowChecksum({ ...fixed, attributes }), checksum);
     for (const [position, { attribute }] of match.attributes.entries()) {
       const cell = attributes[position][1];
@@ -986,8 +1021,13 @@ test('a removed attribute keeps the checksum of its rows', async () => {
   ]);
   const match = matchOf(headers, 'sync-changes', later);
   assert.equal(match.warnings.length, 2);
-  const { checksum, ...cells } = importRow(match, record);
-  assert.equal(await userEditRowChecksum(cells), checksum);
+  // Excel reads each guard tab of an .ods file as a space.
+  const spaced = record.map((cell) => cell.replace(/^\t/, ' '));
+  assert.notDeepEqual(spaced, record);
+  for (const saved of [record, spaced]) {
+    const { checksum, ...cells } = importRow(match, saved, later);
+    assert.equal(await userEditRowChecksum(cells), checksum);
+  }
 });
 
 test('a category and an attribute with the name of an object member hold own values only', () => {
@@ -1151,11 +1191,14 @@ test('the saved files of both programs keep each guarded cell, and each changed 
       }
       const [, plainSource, guardedSource] = source.get(id);
       const [type, value] = caseOf(id, plainSource);
-      const [, guardedValue] = caseOf(id, userEditUnguardCell(guardedSource));
+      const [, guardedValue] = caseOf(
+        id,
+        userEditUnguardCell(guardedSource, 'text'),
+      );
       // The guarded cell is the last one. It is blank in each row that the text import split.
       const split = guarded === '' && id !== 'empty';
       const answer = (cell, stored) =>
-        read(type, stored, userEditUnguardCell(cell), split);
+        read(type, stored, userEditUnguardCell(cell, 'text'), split);
       assert.deepEqual(answer(guarded, guardedValue), keep, `${name} ${id}`);
       // The plain long text leaves no room for its guard, so an export never writes it.
       if (plain !== plainSource) changed[id] = answer(plain, value);
@@ -1188,7 +1231,8 @@ test('the guard keeps each of the 882 texts, and covers each text that a program
     const found = {};
     for (const [index, [, value]] of texts.entries()) {
       const [, plain, guarded] = saved[index];
-      const answer = (cell) => read(text, value, userEditUnguardCell(cell));
+      const answer = (cell) =>
+        read(text, value, userEditUnguardCell(cell, 'text'));
       assert.deepEqual(answer(guarded), keep, value);
       if (plain === value) continue;
       assert.equal(userEditGuardCell(value), `\t${value}`);
@@ -1218,6 +1262,9 @@ const plantedFiles = {
 
 /** The saved user files. Each one has its own test below. */
 const userFiles = [
+  'guard-as-a-space/source.csv',
+  'guard-as-a-space/excel-ods.csv',
+  'guard-as-a-space/libreoffice-ods-excel.csv',
   'line-feed-at-end/source.csv',
   'line-feed-at-end/excel-utf8.csv',
   'line-feed-at-end/libreoffice.csv',
@@ -1267,7 +1314,7 @@ test('each other saved file reads as the record says', () => {
     );
     assert.deepEqual(
       cells.map((cell, index) =>
-        read(text, lockers[index], userEditUnguardCell(cell)),
+        read(text, lockers[index], userEditUnguardCell(cell, 'text')),
       ),
       expected,
       name,
@@ -1318,7 +1365,7 @@ const savedAnswers = (name, columns, stored) => {
   return records.map((record, row) =>
     attributes.map(({ attribute, index }) =>
       userEditAttributeAnswer(
-        userEditUnguardCell(record[index]),
+        userEditUnguardCell(record[index], 'text'),
         attribute,
         { School: stored[row] },
         false,
@@ -1408,7 +1455,7 @@ test('LibreOffice drops a line feed at the end of a cell, so such a text leaves 
   const cellsOf = (name) =>
     savedFile(`line-feed-at-end/${name}.csv`)
       .slice(1)
-      .map((cells) => userEditUnguardCell(cells[6]));
+      .map((cells) => userEditUnguardCell(cells[6], 'text'));
   for (const name of ['source', 'excel-utf8'])
     assert.deepEqual(cellsOf(name), notes, name);
   assert.deepEqual(cellsOf('libreoffice'), [
@@ -1422,6 +1469,122 @@ test('LibreOffice drops a line feed at the end of a cell, so such a text leaves 
     notes.map((note) => write(text, note)),
     ['[read only]', '[read only]', '[read only]', 'Blue\nRed', '\nBlue'],
   );
+});
+
+test('Excel reads the guard tab of an .ods file as a space, and the unedited file changes nothing', async () => {
+  const columns = userEditColumns([
+    category(
+      'School',
+      field('Student_ID', 'STRING', { displayName: 'Student ID' }),
+      field('Badge', 'STRING'),
+      field('Clubs', 'STRING', { multiValued: true }),
+      field('Phone', 'PHONE'),
+      field('Birthday', 'DATE'),
+      field('Account', 'INT64'),
+      field('Balance', 'DOUBLE'),
+      field('Note', 'STRING'),
+    ),
+  ]);
+  const people = [
+    [
+      {
+        userId: 'ID-1001',
+        primaryEmail: 'ana.lee1@example.org',
+        orgUnitPath: '/Students/Grade 9',
+      },
+      {
+        Student_ID: '004521',
+        Badge: 'ID-1234',
+        Clubs: ['Team 7', 'Art'],
+        Phone: '+1 555 0100',
+        Birthday: '2010-04-02',
+        Account: 123456789012,
+        Balance: -3.1,
+        Note: ' =NOW()',
+      },
+    ],
+    [
+      {
+        userId: 'ID-1002',
+        name: 'Leo Diaz',
+        primaryEmail: 'leo.diaz@example.org',
+        orgUnitPath: '/Staff',
+      },
+      {
+        Student_ID: 'MAR1',
+        Badge: 'TRUE',
+        Clubs: ['Chess', 'Robotics'],
+        Phone: '(555) 0101',
+        Account: 9,
+        Balance: 0.5,
+        Note: '=1+1',
+      },
+    ],
+    [
+      {
+        userId: 'ID-1003',
+        name: 'Mia Chen',
+        primaryEmail: 'mia.chen@example.org',
+        orgUnitPath: '/Staff',
+      },
+      {
+        Student_ID: 'A\t1',
+        Badge: 'Blue ',
+        Clubs: ['Eva  Diaz', ' Kim Lee'],
+        Note: ' North',
+      },
+    ],
+  ];
+  const rows = await Promise.all(
+    people.map(([user, School]) => exportRow(columns, { School }, user)),
+  );
+  assert.equal(
+    writeFile(columns, rows),
+    savedText('guard-as-a-space/source.csv'),
+  );
+  // The named limit is the third user. Excel also reads the tab of a value as a space. It drops
+  // more spaces when LibreOffice wrote the .ods file.
+  const kept = Array(8).fill(keep);
+  for (const [name, limits] of [
+    ['excel-ods', [assign('A 1'), ...kept.slice(1)]],
+    [
+      'libreoffice-ods-excel',
+      [
+        assign('A 1'),
+        assign('Blue'),
+        assign('Eva Diaz', 'Kim Lee'),
+        ...kept.slice(3),
+      ],
+    ],
+  ]) {
+    const [headers, ...records] = savedFile(`guard-as-a-space/${name}.csv`);
+    assert.equal(records.flat().includes(' 004521'), true);
+    const match = matchOf(headers, 'sync-changes', columns);
+    for (const [row, record] of records.entries()) {
+      const [user, School] = people[row];
+      const cells = importRow(match, record, columns);
+      assert.deepEqual(
+        match.attributes.map(({ attribute }, position) =>
+          userEditAttributeAnswer(
+            cells.attributes[position][1],
+            attribute,
+            { School },
+            false,
+          ),
+        ),
+        row < 2 ? kept : limits,
+        `${name} ${user.userId}`,
+      );
+      assert.deepEqual(
+        userEditOrgUnitAnswer(cells.orgUnitPath, user.orgUnitPath),
+        keep,
+      );
+      assert.equal(
+        (await userEditRowChecksum(cells)) === cells.checksum,
+        row < 2,
+      );
+    }
+  }
 });
 
 test('Excel and LibreOffice write ? for a letter, and the import refuses each such cell', () => {
@@ -1469,7 +1632,8 @@ test('each planted line that named a user in a saved file leaves as read only', 
     for (const [cell] of records)
       if (cell === rows[owner]?.[0]) owner += 1;
       else if (
-        userEditUserIdAnswer(userEditUnguardCell(cell)).answer === 'user'
+        userEditUserIdAnswer(userEditUnguardCell(cell, 'user-id')).answer ===
+        'user'
       )
         named.push(nameOf(rows[owner - 1]));
     assert.equal(owner, rows.length);
@@ -1478,7 +1642,8 @@ test('each planted line that named a user in a saved file leaves as read only', 
   // The guard also closes the lines that only another program or another column order opens.
   const open = rows.filter((cells) =>
     cells.every(
-      (cell) => userEditGuardCell(userEditUnguardCell(cell)) !== '[read only]',
+      (cell) =>
+        userEditGuardCell(userEditUnguardCell(cell, 'text')) !== '[read only]',
     ),
   );
   assert.equal(
@@ -1574,9 +1739,33 @@ const namesUser = (cell) => {
   const read = cell.replaceAll('\0', '');
   return (
     /^[=+@-].*[\p{L}:]/u.test(read) ||
-    userEditUserIdAnswer(userEditUnguardCell(read)).answer === 'user'
+    userEditUserIdAnswer(userEditUnguardCell(read, 'user-id')).answer === 'user'
   );
 };
+
+test('the reader returns each cell of the writer, also when a space took the place of the guard', () => {
+  const random = seeded(20261225);
+  const pick = (values) => values[Math.floor(random() * values.length)];
+  const parts = [
+    ...[' ', ' ', '\t', '\n', '=', '+', '-', '@', '#', '.', 'E+15'],
+    ...['1', '004521', 'ID-', 'true', 'North'],
+  ];
+  let guarded = 0;
+  for (let round = 0; round < 10000; round += 1) {
+    const length = pick([1, 2, 3, 4]);
+    const cell = Array.from({ length }, () => pick(parts)).join('');
+    for (const kind of ['text', 'number', 'user-id', 'checksum']) {
+      const written = userEditGuardCell(cell, kind);
+      if (written === '[read only]') continue;
+      const name = JSON.stringify([cell, kind]);
+      assert.equal(userEditUnguardCell(written, kind), cell, name);
+      if (written === cell) continue;
+      guarded += 1;
+      assert.equal(userEditUnguardCell(` ${cell}`, kind), cell, name);
+    }
+  }
+  assert.ok(guarded > 10000, String(guarded));
+});
 
 test('a split of an export with hostile values never names another user', async () => {
   const random = seeded(20261224);

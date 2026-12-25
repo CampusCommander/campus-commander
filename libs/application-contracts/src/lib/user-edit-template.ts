@@ -182,7 +182,8 @@ const DAMAGED_NUMBER_LENGTH = 12;
 /**
  * The guard rule of the record. It covers each text that Excel or LibreOffice changed in the
  * measurement. A well-formed user ID, a well-formed checksum, and a short plain number hold a digit
- * and stay the same, so they take no guard in their own columns.
+ * and stay the same, so they take no guard in their own columns. A text behind spaces follows the
+ * same rule, so the reader never takes a space of the value as its guard.
  */
 function needsGuard(cell: string, kind: UserEditCellKind): boolean {
   if (kind === 'user-id' && USER_ID_CELL.test(cell)) return false;
@@ -193,7 +194,8 @@ function needsGuard(cell: string, kind: UserEditCellKind): boolean {
     PLAIN_NUMBER.test(cell)
   )
     return false;
-  return isConvertedStart(cell) || CONVERTED_TEXT.test(cell);
+  const text = cell.replace(/^ +/, '');
+  return isConvertedStart(text) || CONVERTED_TEXT.test(text);
 }
 
 /** A phone number, or a number with a sign. A program can run each other text with such a start. */
@@ -240,11 +242,23 @@ export function userEditGuardCell(
 }
 
 /**
- * Remove the guard of one cell or one header: exactly one leading tab. A value that starts with a
- * tab has two tabs in the file, so it returns unchanged. Call this function once for each cell.
+ * Remove the guard of one cell or one header: one leading tab, or one leading space when the rest of
+ * the cell needs the guard. Excel reads each tab of an `.ods` file as a space (the record, "A guard
+ * that becomes a space"). A value that starts with a tab has two tabs in the file, so it returns
+ * unchanged.
+ *
+ * Call this function once for each cell, with the kind of its column. A column of a removed
+ * attribute is `text`. The cost: a space that a person types before such a text drops out.
  */
-export function userEditUnguardCell(cell: string): string {
-  return cell.startsWith('\t') ? cell.slice(1) : cell;
+export function userEditUnguardCell(
+  cell: string,
+  kind: UserEditCellKind,
+): string {
+  const rest = cell.slice(1);
+  return cell.startsWith('\t') ||
+    (cell.startsWith(' ') && needsGuard(rest, kind))
+    ? rest
+    : cell;
 }
 
 /** One key column of a file. */
@@ -296,7 +310,7 @@ export function matchUserEditHeaders(
   mode: EditImportMode = EDIT_IMPORT_MODE_DEFAULT,
 ): UserEditHeaderMatchResult {
   const result = matchEditHeaders(
-    headers.map(userEditUnguardCell),
+    headers.map((header) => userEditUnguardCell(header, 'text')),
     FIXED_COLUMNS,
     mode,
     (header) => {
@@ -677,7 +691,7 @@ export async function userEditRowChecksum(
     editCanonicalText(row.userId),
     deviceEditCanonicalStatusCell(row.newStatus),
     userEditCanonicalPath(
-      userEditUnguardCell(userEditGuardCell(row.orgUnitPath)),
+      userEditUnguardCell(userEditGuardCell(row.orgUnitPath), 'text'),
     ),
     ...pairs,
   ]);
