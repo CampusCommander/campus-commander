@@ -1,0 +1,298 @@
+{
+  "schemaVersion": 1,
+  "check": "user-signout",
+  "status": "passed",
+  "outcome": "completed",
+  "stoppedBy": null,
+  "recordedAt": "2026-12-25T05:44:41.401Z",
+  "sourceRevision": "33801348678701643194f839bffa25d531c191cb",
+  "nodeVersion": "v24.19.0",
+  "customerId": "C0123456",
+  "subject": "admin@example.org",
+  "testUser": "test-user@example.org",
+  "clientId": "123456789012345678901",
+  "category": "CcLiveAccount",
+  "scopes": [
+    "https://www.googleapis.com/auth/admin.directory.orgunit.readonly",
+    "https://www.googleapis.com/auth/admin.directory.userschema",
+    "https://www.googleapis.com/auth/admin.directory.user",
+    "https://www.googleapis.com/auth/admin.directory.user.security",
+    "https://www.googleapis.com/auth/admin.directory.rolemanagement.readonly"
+  ],
+  "command": "node --import ./libs/application-contracts/test-register.mjs deployment/google-proof/user-signout-live.mjs <key-file> <subject> <client-id> <test-user>",
+  "orgUnits": {
+    "type": "all_including_parent",
+    "httpStatus": 200,
+    "errorReason": null,
+    "entries": 3,
+    "entriesWithoutParent": 1,
+    "rootWithoutParent": true
+  },
+  "steps": [
+    {
+      "step": "health-checks",
+      "requests": 1,
+      "httpStatus": 200,
+      "errorReason": null,
+      "results": [
+        {
+          "capability": "user-sign-out",
+          "scopeVerified": true,
+          "failure": null
+        },
+        {
+          "capability": "user-role-read",
+          "scopeVerified": true,
+          "failure": null
+        }
+      ]
+    },
+    {
+      "step": "role-read-test-user",
+      "requests": 1,
+      "httpStatus": 200,
+      "errorReason": null,
+      "holdsRole": false,
+      "answerKeys": ["etag", "kind"]
+    },
+    {
+      "step": "role-read-subject",
+      "requests": 1,
+      "httpStatus": 200,
+      "errorReason": null,
+      "holdsRole": true,
+      "answerKeys": ["etag", "items", "kind"]
+    },
+    {
+      "step": "sign-out-active",
+      "requests": 1,
+      "httpStatus": 204,
+      "errorReason": null,
+      "partHeaders": ["etag", "vary"],
+      "hasBody": false,
+      "worker": {
+        "outcome": "succeeded",
+        "error": null,
+        "googleStatus": null
+      }
+    },
+    {
+      "step": "sign-out-again",
+      "requests": 1,
+      "httpStatus": 204,
+      "errorReason": null,
+      "partHeaders": ["etag", "vary"],
+      "hasBody": false,
+      "worker": {
+        "outcome": "succeeded",
+        "error": null,
+        "googleStatus": null
+      }
+    },
+    {
+      "step": "fields-after-sign-out",
+      "readAfterSeconds": 60.4,
+      "changedFields": [],
+      "changedFieldsBefore": []
+    },
+    {
+      "step": "require-password-change",
+      "requests": 1,
+      "httpStatus": 200,
+      "errorReason": null,
+      "partHeaders": ["content-type", "etag", "vary"],
+      "hasBody": true,
+      "worker": {
+        "outcome": "succeeded",
+        "error": null,
+        "googleStatus": 200
+      },
+      "shownAfterSeconds": 1.6
+    },
+    {
+      "step": "end-password-change",
+      "requests": 1,
+      "httpStatus": 200,
+      "errorReason": null,
+      "shownAfterSeconds": 1.6
+    },
+    {
+      "step": "suspend",
+      "requests": 1,
+      "httpStatus": 200,
+      "errorReason": null,
+      "partHeaders": ["content-type", "etag", "vary"],
+      "hasBody": true,
+      "worker": {
+        "outcome": "succeeded",
+        "error": null,
+        "googleStatus": 200
+      },
+      "shownAfterSeconds": 1.6
+    },
+    {
+      "step": "sign-out-suspended",
+      "requests": 1,
+      "httpStatus": 204,
+      "errorReason": null,
+      "partHeaders": ["etag", "vary"],
+      "hasBody": false,
+      "worker": {
+        "outcome": "succeeded",
+        "error": null,
+        "googleStatus": null
+      }
+    },
+    {
+      "step": "reactivate",
+      "requests": 1,
+      "httpStatus": 200,
+      "errorReason": null,
+      "partHeaders": ["content-type", "etag", "vary"],
+      "hasBody": true,
+      "worker": {
+        "outcome": "succeeded",
+        "error": null,
+        "googleStatus": 200
+      },
+      "shownAfterSeconds": 1.6
+    },
+    {
+      "step": "read-unknown-id",
+      "requests": 1,
+      "httpStatus": 404,
+      "errorReason": "notFound"
+    },
+    {
+      "step": "sign-out-unknown-id",
+      "requests": 1,
+      "httpStatus": 404,
+      "errorReason": "notFound",
+      "partHeaders": ["content-type", "vary"],
+      "hasBody": true,
+      "worker": {
+        "outcome": "failed",
+        "error": "not-found",
+        "googleStatus": 404
+      }
+    },
+    {
+      "step": "role-read-unknown-id",
+      "requests": 1,
+      "httpStatus": 400,
+      "errorReason": "invalid",
+      "failure": "request-failed",
+      "holdsRole": null,
+      "answerKeys": ["error"]
+    }
+  ],
+  "accountComparison": {
+    "afterLastStep": null,
+    "afterRestore": {
+      "agreedToTerms": "yes",
+      "archived": "yes",
+      "changePasswordAtNextLogin": "yes",
+      "creationTime": "yes",
+      "customerId": "yes",
+      "emails": "yes",
+      "etag": "yes",
+      "id": "yes",
+      "includeInGlobalAddressList": "yes",
+      "ipWhitelisted": "yes",
+      "isAdmin": "yes",
+      "isDelegatedAdmin": "yes",
+      "isEnforcedIn2Sv": "yes",
+      "isEnrolledIn2Sv": "yes",
+      "isGuestUser": "yes",
+      "isMailboxSetup": "yes",
+      "kind": "yes",
+      "languages": "yes",
+      "lastLoginTime": "yes",
+      "name": "yes",
+      "orgUnitPath": "yes",
+      "primaryEmail": "yes",
+      "suspended": "yes"
+    }
+  },
+  "cleanup": [
+    {
+      "part": "status",
+      "method": "PATCH",
+      "httpStatus": 200,
+      "errorReason": null,
+      "seconds": 0.8
+    },
+    {
+      "part": "unit",
+      "method": "PATCH",
+      "httpStatus": 200,
+      "errorReason": null,
+      "seconds": 0.8
+    },
+    {
+      "part": "password change",
+      "method": "PATCH",
+      "httpStatus": 200,
+      "errorReason": null,
+      "seconds": 0.8
+    },
+    {
+      "wait": "final read",
+      "reads": 52,
+      "shownAfterSeconds": 0.2,
+      "seconds": 66
+    },
+    {
+      "wait": "category read",
+      "reads": 1,
+      "shownAfterSeconds": 0.1,
+      "seconds": 0.1
+    },
+    {
+      "wait": "before the later read",
+      "seconds": 180.1
+    },
+    {
+      "wait": "later read",
+      "reads": 1,
+      "shownAfterSeconds": 0.4,
+      "seconds": 0.4
+    },
+    {
+      "wait": "later category read",
+      "reads": 1,
+      "shownAfterSeconds": 0.1,
+      "seconds": 0.1
+    }
+  ],
+  "finalRead": {
+    "httpStatus": 200,
+    "active": true,
+    "unit": "/first-unit",
+    "forcedPasswordChange": false,
+    "holdsValue": false,
+    "categoryHttpStatus": 404,
+    "heldForSeconds": 65.7,
+    "later": {
+      "httpStatus": 200,
+      "active": true,
+      "unit": "/first-unit",
+      "forcedPasswordChange": false,
+      "holdsValue": false,
+      "categoryHttpStatus": 404,
+      "afterSeconds": 180.6
+    }
+  },
+  "restored": true,
+  "limitations": [
+    "The answers settle one test user of one domain on the day of the run.",
+    "No read of the API shows a session. The run proves the answer of Google to a sign-out, and it does not prove that a browser session ended.",
+    "The worker result comes from the account step of the worker with the real answer of Google. A ready connection and a user without protection stand in for its database. No job ran.",
+    "The writer of the app sets a forced password change and never ends one. The script sends that change itself.",
+    "Each time starts at the answer of a write and ends at the first read of a state that then shows for 10 seconds. The check waits one second between two reads.",
+    "changedFields compares two reads of the account. A field can also change without the sign-out. changedFieldsBefore compares two reads before the first sign-out.",
+    "The unknown ID is one made-up ID in the form of Google. An ID of another domain can get another answer.",
+    "The only request about the delegated subject is the read of its roles."
+  ],
+  "durationMs": 367921
+}
