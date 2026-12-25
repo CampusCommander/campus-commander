@@ -545,6 +545,60 @@ test('a password of three characters never stays', async (t) => {
   assert.match(warnings[0], /Not proven: strong password\./);
 });
 
+test('the strong password of the restore counts only with the ID of the test user', async (t) => {
+  /** Change the first `most` answers to a strong password of the restore. Its write still lands. */
+  const answering = (change, most) => async (options, next) => {
+    const answer = await next();
+    // The script sends this one itself. Each other reset leaves in a batch of the app.
+    if (!options.data?.password || (most -= 1) < 0) return answer;
+    return { ...answer, ...change(answer.data) };
+  };
+  const strongOnes = ({ directory }) => sentResets(directory).length - 1;
+  for (const [label, change] of [
+    ['no body', () => ({ data: undefined })],
+    ['no ID', (data) => ({ data: { ...data, id: undefined } })],
+    ['another ID', (data) => ({ data: { ...data, id: 'second-user-id' } })],
+    ['the ID in a failure', () => ({ status: 500 })],
+  ]) {
+    const answers = answering(change, Infinity);
+    const result = await run(t, { takesShort: true, answers }, label);
+    const { evidence, warnings } = result;
+    assert.equal(evidence.restored, false, label);
+    assert.equal(evidence.status, 'failed', label);
+    assert.match(
+      warnings[0],
+      /Not proven: strong password\. The password of the test user is not known\./,
+      label,
+    );
+    // Each of the three rounds sends one, and then nothing more leaves.
+    assert.equal(strongOnes(result), 3, label);
+
+    let connected;
+    const { exitCode } = await runCommand(t, main, passwordCheck(markers()), {
+      takesShort: true,
+      run: (directory) => {
+        connected = connectApp(t, directory, answers);
+        return { ...connected.run, warn: () => undefined };
+      },
+    });
+    connected.end();
+    assert.equal(exitCode, 1, label);
+  }
+  // A right answer counts, also in a later round.
+  for (const wrong of [0, 1]) {
+    const answers = answering(() => ({ data: {} }), wrong);
+    const result = await run(t, { takesShort: true, answers });
+    assertRestored(result, `${wrong} wrong answers`);
+    assert.equal(strongOnes(result), wrong + 1);
+  }
+  // Another open part says nothing about the password.
+  const { warnings } = await run(t, {
+    takesShort: true,
+    fault: (number, { data }) => data.orgUnitPath && 403,
+  });
+  assert.match(warnings[0], /Not proven: unit\. Correct the test user/);
+});
+
 test('a refused reset that changes a field ends the resets', async (t) => {
   const result = await run(t, {
     view: (user, written) =>

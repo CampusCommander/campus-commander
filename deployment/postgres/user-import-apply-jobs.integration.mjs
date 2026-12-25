@@ -11,7 +11,8 @@ import {
 const STEPS = ['read', 'lock', 'execute', 'cancel'];
 /**
  * Each state of a plan, and the answer of each step in that state: the plan state of the read, and
- * the outcome of the lock, of Execute, and of the cancel. `first` is a step that ran before.
+ * the outcome of the lock, of Execute, and of the cancel. `first` is a step that ran before. A read
+ * without a plan answers null.
  */
 const STATES = [
   ['open', {}, ['open', 'locked', 'executed', 'cancelled']],
@@ -31,6 +32,11 @@ const STATES = [
     ['open', 'locked', 'executed', 'cancelled'],
   ],
   ['expired', { age: '61 minutes' }, ['open', 'expired', 'expired', 'expired']],
+  [
+    'a failed validation',
+    { status: 'failed' },
+    [null, 'conflict', 'conflict', 'conflict'],
+  ],
   [
     'another plan ID',
     { planId: randomUUID() },
@@ -69,11 +75,13 @@ export function qualifyUserImportApplyJobs(given) {
       const answers = [];
       for (const [state, options, expected] of STATES) {
         const actor = await person(family.rights);
-        const plan = await addPlan(family, actor, options.age);
+        const { age, status } = options;
+        const plan = await addPlan(family, actor, age, status);
         const change = await addJob(actor, family.change);
         const second = await addJob(actor, family.change);
         const words = new Map([
           [actor, 'requester'],
+          [`import-${actor}`, 'name of the requester'],
           [plan.job, 'job'],
           [plan.run, 'run'],
           [plan.displayId, 'job number'],
@@ -101,8 +109,16 @@ export function qualifyUserImportApplyJobs(given) {
           const row = (await planRow(plan)) ?? null;
           await migrator.query('ROLLBACK TO SAVEPOINT step');
           const label = `${type}, ${state}, ${step}`;
-          const outcome = step === 'read' ? answer.plan.state : answer.outcome;
+          const { plan: shown } = answer;
+          const outcome =
+            step === 'read' ? shown && shown.state : answer.outcome;
           assert.equal(outcome, expected[index], label);
+          if (step === 'read' && shown)
+            assert.equal(
+              shown.changedByDisplayName,
+              options.first ? `import-${actor}` : null,
+              label,
+            );
           answers.push(
             JSON.parse(JSON.stringify({ state, step, answer, row }, plain)),
           );
@@ -279,7 +295,13 @@ export function qualifyUserImportApplyJobs(given) {
           names.map((name) => ({
             name,
             definer: true,
-            config: ['search_path=pg_catalog, cc'],
+            config: [
+              'search_path=pg_catalog, cc',
+              // Migration 093: each export gets a new plan.
+              ...(name === 'create_user_export_job'
+                ? ['plan_cache_mode=force_custom_plan']
+                : []),
+            ],
             grantees: ['"cc-app"'],
           })),
         );

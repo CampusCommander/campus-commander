@@ -355,6 +355,8 @@ export async function writeMockConfiguration({
   delays,
   scenario = null,
   groupRoles = false,
+  // The specification and the fixtures of another domain, in place of the base district.
+  district = null,
 }) {
   const root = join(directory, 'admin-sdk-mock');
   await mkdir(join(root, 'credentials'), { recursive: true, mode: 0o700 });
@@ -371,9 +373,11 @@ export async function writeMockConfiguration({
     ? ouAccessFixtures()
     : groupRoles
       ? groupRoleFixtures()
-      : null;
+      : (district?.fixtures ?? null);
   const domain = {
-    spec: scenarioRun ? { ...OU_ACCESS_SPEC } : mockSpec(tier),
+    spec: scenarioRun
+      ? { ...OU_ACCESS_SPEC }
+      : (district?.spec ?? mockSpec(tier)),
     ...(fixtures === null ? {} : { fixtures: fixtureName }),
     serviceAccounts: [{ out: keyFile, scopes: MOCK_SCOPES }],
   };
@@ -429,6 +433,9 @@ export async function startAdminSdkMock({
   delays,
   scenario = null,
   groupRoles = false,
+  district = null,
+  // The read gate finds the mock by its address, so a rehearsal gives the mock no Google name.
+  aliases = MOCK_GOOGLE_HOSTS,
   environment = {},
 }) {
   const name = `${network}-mock`;
@@ -439,6 +446,7 @@ export async function startAdminSdkMock({
     delays,
     scenario,
     groupRoles,
+    district,
   });
   const { root, configFile, caFile, readyFile, keyFile } = written;
   docker(
@@ -453,7 +461,7 @@ export async function startAdminSdkMock({
     ...(scenario === OU_ACCESS_SCENARIO
       ? ['--network-alias', 'admin-sdk-mock']
       : []),
-    ...MOCK_GOOGLE_HOSTS.flatMap((host) => ['--network-alias', host]),
+    ...aliases.flatMap((host) => ['--network-alias', host]),
     ...Object.entries(environment).flatMap(([key, value]) => [
       '-e',
       `${key}=${value}`,

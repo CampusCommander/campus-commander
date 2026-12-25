@@ -532,7 +532,10 @@ export async function qualifyUserPasswordResetRoutes({
         await until(() => release);
         release();
         const answered = (await Promise.all(both)).map(({ answer }) => answer);
-        assert.deepEqual(answered.toSorted(), [
+        // Either request can win, so the outcome gives the order.
+        const byOutcome = ([, one], [, two]) =>
+          String(one.outcome).localeCompare(two.outcome);
+        assert.deepEqual(answered.toSorted(byOutcome), [
           [200, stored('done')],
           [200, stored('running')],
         ]);

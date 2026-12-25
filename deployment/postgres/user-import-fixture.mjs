@@ -154,11 +154,12 @@ export async function withImportFixture(
       [id, grants],
     );
   };
+  /** Each person has a different display name, so a read with the name of another person fails. */
   const person = async (grants) => {
     const id = randomUUID();
     people.push(id);
     await admin(
-      `INSERT INTO cc.application_principals(id,issuer,subject,display_name) VALUES($1,$2,$3,'Import')`,
+      `INSERT INTO cc.application_principals(id,issuer,subject,display_name) VALUES($1,$2,$3,$3)`,
       [id, issuer, `import-${id}`],
     );
     await setGrants(id, grants);
@@ -193,7 +194,12 @@ export async function withImportFixture(
   const setKind = (job, kind) =>
     admin('UPDATE cc.jobs SET kind=$2 WHERE job_id=$1', [job, kind]);
   /** A validation with one ended run. No function sets the age of a run, so the run is a direct row. */
-  const addPlan = async (family, actor, age = '0 seconds') => {
+  const addPlan = async (
+    family,
+    actor,
+    age = '0 seconds',
+    status = 'completed',
+  ) => {
     const plan = {
       ...(await addJob(actor, family.validate)),
       family,
@@ -202,10 +208,10 @@ export async function withImportFixture(
     await admin(
       `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,folder_path,
          status,success_count,failure_count,started_at,finished_at,run_subject,scope_revision)
-       SELECT $1::uuid,$2::uuid,1,'start',$1::text,$2::text||'/'||$1::text,'completed',1,1,
+       SELECT $1::uuid,$2::uuid,1,'start',$1::text,$2::text||'/'||$1::text,$5::text,1,1,
          clock_timestamp()-$4::interval,clock_timestamp()-$4::interval,p.id,p.scope_revision
        FROM cc.application_principals p WHERE p.id=$3`,
-      [plan.run, plan.job, actor, age],
+      [plan.run, plan.job, actor, age, status],
     );
     return plan;
   };
