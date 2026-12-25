@@ -2880,6 +2880,37 @@ describe('the Users Fleet Status landing (design section 8.4)', () => {
     },
   );
 
+  it('keeps the cleared chips when the landing ended before the person left', async () => {
+    const page = await besideSlowPage();
+    await page.router.navigateByUrl(filtersUrl(subtreeLink));
+    page.answerCount();
+    await flush();
+    expect(page.router.url).toBe('/users');
+    page.clearFilters();
+    await page.router.navigateByUrl('/fleet-status');
+    await flush();
+    expect(page.store.leave).toHaveBeenCalledTimes(1);
+    page.location.back();
+    await flush();
+    expect(page.router.url).toBe('/users');
+    expect(page.store.predicates()).toEqual([]);
+    expect(page.request).toHaveBeenCalledTimes(1);
+  });
+
+  it('lands no older link after browser Back when a newer link cancelled its removal', async () => {
+    const page = await besideSlowPage();
+    openDuringRemoval(page.router, filtersUrl(staffLink));
+    await page.router.navigateByUrl(filtersUrl(statusLink));
+    await flush();
+    const landings = [[statusLink], [staffLink]];
+    expect(page.store.setPredicates.mock.calls).toEqual(landings);
+    page.location.back();
+    await flush();
+    expect(page.location.path()).toBe('/users');
+    expect(page.router.url).toBe('/users');
+    expect(page.store.setPredicates.mock.calls).toEqual(landings);
+  });
+
   /** Uses the subtree link while browser Back runs. The answer is the ID of its history entry. */
   async function useOnTheWayBack(page: SlowPage): Promise<number> {
     await page.router.navigateByUrl(filtersUrl(subtreeLink));
