@@ -170,6 +170,7 @@ test('the export receipt holds the job and both counts', () => {
     refuses(userExportReceiptSchema, { ...receipt, rows: count });
     refuses(userExportReceiptSchema, { ...receipt, omittedCount: count });
   }
+  refuses(userExportReceiptSchema, { ...receipt, jobId: 'job-1' });
   refuses(userExportReceiptSchema, { ...receipt, status: 'running' });
   refuses(userExportReceiptSchema, { ...receipt, schedule: null });
   refuses(userExportReceiptSchema, { ...receipt, extra: true });

@@ -480,8 +480,42 @@ test('the upload names a mode and a file', () => {
   passes(userImportUploadQuerySchema, { ...upload, name: 'x'.repeat(255) });
   for (const name of ['', 'x'.repeat(256)])
     refuses(userImportUploadQuerySchema, { ...upload, name });
-  refuses(userImportReceiptSchema, { ...receipt, sizeBytes: -1 });
   refuses(userImportRevalidateRequestSchema, { mode: 'sync-changes' });
+});
+
+test('each answer refuses a value outside its field', () => {
+  for (const [schema, value, faults] of [
+    [
+      userImportReceiptSchema,
+      receipt,
+      [{ jobId: 'job-1' }, { status: 'running' }, { sizeBytes: -1 }],
+    ],
+    [
+      userImportReportSchema,
+      report,
+      [
+        { jobId: 'job-1' },
+        { view: 'failed' },
+        { page: -1 },
+        { page: 0.5 },
+        { pageCount: 0 },
+        { pageCount: 1.5 },
+        { total: -1 },
+      ],
+    ],
+    [
+      userImportExecuteAnswerSchema,
+      executed,
+      [{ plan: null }, { notRunCount: -1 }],
+    ],
+    [
+      userImportChangeRowsPageSchema,
+      changeRows,
+      [{ view: 'rejected' }, { page: -1 }, { pageCount: 0 }],
+    ],
+  ])
+    for (const fault of faults)
+      refuses(schema, { ...value, ...fault }, JSON.stringify(fault));
 });
 
 test('the queries take their views and a page from 0', () => {
@@ -870,10 +904,8 @@ test('both header warnings of a full cell fit into a row', () => {
     [EDIT_UNKNOWN_HEADER_WARNING_MAX_LENGTH, USER_IMPORT_WARNING_MAX_LENGTH],
     [EDIT_UNKNOWN_HEADER_WARNING_MAX_LENGTH, USER_IMPORT_WARNING_MAX_LENGTH],
   ]);
-  refuses(
-    userImportReportRowSchema,
-    headerRow(['x'.repeat(USER_IMPORT_WARNING_MAX_LENGTH + 1)]),
-  );
+  for (const warning of ['', 'x'.repeat(USER_IMPORT_WARNING_MAX_LENGTH + 1)])
+    refuses(userImportReportRowSchema, headerRow([warning]));
 });
 
 test('the approved numbers of states 13 to 16 are one report', () => {
@@ -1099,6 +1131,7 @@ test('the plan requests take a revision and the phrase of Suspend', () => {
 test('an execute answer without a user fails', () => {
   for (const values of [
     { userCount: 0 },
+    { jobId: 'job-1' },
     { action: 'apply-device-import' },
     { status: 'running' },
   ])
@@ -1106,7 +1139,6 @@ test('an execute answer without a user fails', () => {
       ...executed,
       receipt: { ...executed.receipt, ...values },
     });
-  refuses(userImportExecuteAnswerSchema, { ...executed, notRunCount: -1 });
 });
 
 /** State 20: the Failed view holds the Unknown change too. */
@@ -1177,7 +1209,7 @@ test('the failed view holds Failed and Unknown', () => {
   for (const outcome of ['succeeded', 'skipped', 'cancelled', 'pending'])
     refuses(
       userImportChangeRowsPageSchema,
-      { ...failedRows, rows: [changeRow(2, outcome)] },
+      { ...failedRows, rows: [failed, changeRow(2, outcome)] },
       outcome,
     );
   // The total of a view without the Unknown change is wrong.
