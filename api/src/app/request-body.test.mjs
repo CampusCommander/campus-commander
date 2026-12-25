@@ -237,17 +237,15 @@ async function leave(path, type, body) {
 /** What the request still holds: the parsed body and the unread bytes of the stream. */
 const held = () => [world.request.body, world.request.readableLength];
 
+const conflict = () => {
+  throw new ConflictException();
+};
+
 for (const [name, path, success, body] of routes)
   test(`${name} drops its body when the response closes`, async () => {
     for (const [status, sent, answer] of [
       [success, body, () => ({})],
-      [
-        409,
-        body,
-        () => {
-          throw new ConflictException();
-        },
-      ],
+      [409, body, conflict],
       [400, { ...body, [key]: key }, () => ({})],
       [
         503,
@@ -272,9 +270,17 @@ for (const [name, path, success, body] of routes)
 
 test('an upload leaves no part of its file in the request', async () => {
   const file = `deviceId,notes\r\ndevice-1,${key}\r\n`;
-  assert.equal(await post(uploads, 'text/csv', file), 201);
-  assert.equal(world.inputs.join(''), file);
-  assert.deepEqual(held(), [undefined, 0]);
+  for (const [status, path, answer, read] of [
+    [201, uploads, () => ({}), file],
+    [409, uploads, conflict, file],
+    // The route refuses this mode before it reads the file.
+    [400, uploads.replace('sync-changes', 'other'), () => ({}), ''],
+  ]) {
+    fresh({ answer });
+    assert.equal(await post(path, 'text/csv', file), status);
+    assert.equal(world.inputs.join(''), read);
+    assert.deepEqual(held(), [undefined, 0], `${status}: the file stays`);
+  }
   // The client leaves before the route reads. Then no reader takes the file from the stream.
   const { promise: guard, resolve } = Promise.withResolvers();
   fresh({ guard });
