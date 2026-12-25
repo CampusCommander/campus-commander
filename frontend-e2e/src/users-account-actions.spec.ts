@@ -1066,6 +1066,8 @@ test.describe('one job', () => {
 
   /** Click twice as a hand does: the next step is on screen when the second click arrives. */
   async function clickTwice(page: Page, target: Locator, next: Locator) {
+    // A raw click does not wait for the button, and a typed word enables it one render later.
+    await expect(target).toBeEnabled();
     const box = (await target.boundingBox())!;
     await page.mouse.click(box.x + box.width - 12, box.y + box.height / 2);
     await expect(next).toBeFocused();
