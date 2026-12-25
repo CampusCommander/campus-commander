@@ -85,7 +85,7 @@ The rule also reads each look-alike character that LibreOffice writes as ASCII i
 - A cell with a character that a program drops leaves as `[read only]`. So does a cell above 32,768 UTF-8 bytes with its guard. Only the rejected rows file can hold such a long cell, because an export accepts at most 4,096 characters in a value.
 - The import keeps the stored value of a `[read only]` cell, in both modes. So a saved sheet does not reset that value. The row checksum covers the text `[read only]`, so an unedited row reads as unchanged. The person can write a new value over it.
 - The import refuses a file whose first column is not Device ID. A split of such a file can put a value with one line into that column.
-- Excel reads the guard tab of an `.ods` file as a space. The import takes one leading space as the guard when a formula sign follows. The export guards a value with spaces before a formula sign, so a stored space stays. A report gets the same guard.
+- Excel reads the guard tab of an `.ods` file as a space. The import takes one leading space as the guard when a formula sign follows. A person who types one space there loses it. The export guards a value with spaces before a formula sign, so a stored space stays. A report gets the same guard.
 - A report keeps each value. It has no Device ID column, so no import reads it.
 
 **The cost.** The rule cannot tell these ordinary later lines from an ID or a formula. A value with one of them leaves as `[read only]`:
