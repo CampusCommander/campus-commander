@@ -24,6 +24,7 @@ import {
   userAttributeFailureText,
   type EntityType,
   type DeprovisionReason,
+  type JobAccountRow,
   type JobAccountRowView,
   type JobAccountRowsPage,
   type JobAction,
@@ -90,6 +91,7 @@ import {
   readUserAttributeJobOutcomes,
   readUserCategoryJobConfig,
   userAttributeOutcome,
+  userPasswordResetJobRow,
   type UserAttributeFileRow,
   type UserAttributeJobConfig,
   type UserAttributeJobOutcomes,
@@ -1815,7 +1817,12 @@ export class Jobs {
     if (job === undefined)
       throw new NotFoundException({ reason: 'job-not-found' });
     const type = job['type'] == null ? null : String(job['type']);
-    if (type === 'deviceFullSync' || type === 'userFullSync')
+    // A reset writes no job file, so it stops here with the two full syncs (S4 design section 10).
+    if (
+      type === 'deviceFullSync' ||
+      type === 'userFullSync' ||
+      type === 'userPasswordReset'
+    )
       throw new ConflictException({ reason: 'job-targets-unavailable' });
     const jobId = String(job['job_id']);
     let store;
@@ -2451,7 +2458,8 @@ export class Jobs {
    * The result rows of an account job (S4 design section 2): one row for each user, with the totals
    * of the whole job on every page. `after` is the operation number of the last row that the caller
    * holds. The header read comes first and applies the job visibility, so a caller outside it learns
-   * nothing and opens no file. A job of another type answers the empty page.
+   * nothing and opens no file. A password reset has one row, and its row comes from the database. A
+   * job of another type answers the empty page.
    */
   async accountRows(
     session: SessionResponse,
@@ -2478,7 +2486,9 @@ export class Jobs {
                     ),
                   },
             )
-          : [];
+          : job['type'] === 'userPasswordReset'
+            ? [await this.passwordResetRow(session, customerId, displayId)]
+            : [];
       const totals = {
         all: rows.length,
         succeeded: 0,
@@ -2504,6 +2514,25 @@ export class Jobs {
     } catch (error) {
       return translate(error);
     }
+  }
+
+  /**
+   * The one row of a password reset (S4 design section 10). `cc.read_user_password_reset_job` tests
+   * the job visibility again. It answers no value, because no store holds one.
+   */
+  private async passwordResetRow(
+    session: SessionResponse,
+    customerId: string,
+    displayId: string,
+  ): Promise<JobAccountRow> {
+    const rows = await this.rows(
+      'SELECT cc.read_user_password_reset_job($1,$2,$3,$4) AS result',
+      [...this.actor(session), customerId, displayId],
+    );
+    const result = rows[0]?.['result'];
+    if (result === null || result === undefined)
+      throw new NotFoundException({ reason: 'job-not-found' });
+    return userPasswordResetJobRow(result);
   }
 
   /**
