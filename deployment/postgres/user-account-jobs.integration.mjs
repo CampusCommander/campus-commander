@@ -2056,6 +2056,9 @@ export async function qualifyUserAccountJobs({
       });
     };
     const skipped = { error: 'skipped', reason: 'permission-changed' };
+    /** The user of each read-back request, in order. */
+    const readUsers = ({ directory }) =>
+      directory.reads().map((part) => part.key);
 
     await check(
       'UA run: a user inside the scope succeeds, and no call names a user outside it',
@@ -2083,6 +2086,7 @@ export async function qualifyUserAccountJobs({
           journal: [stays],
           google: [stays],
         });
+        assert.deepEqual(readUsers(run), [stays]);
         assert.deepEqual(
           await admin(
             `SELECT entity_id,outcome,actor_id FROM cc.entity_job_index
@@ -2095,6 +2099,107 @@ export async function qualifyUserAccountJobs({
             actor_id: mover,
           })),
         );
+      },
+    );
+
+    await check(
+      'UA run: one read of each sent user proves Suspend, Reactivate, and Move, and the answer proves Require password change',
+      async () => {
+        const active = { suspended: false, suspension_reason: null };
+        const blocked = { suspended: true, suspension_reason: 'ADMIN' };
+        for (const [action, old, written] of [
+          ['suspend', active, blocked],
+          ['reactivate', blocked, active],
+          ['move-org-unit', active, { org_unit_path: outside }],
+          ['require-password-change', active, null],
+        ]) {
+          const userIds = [await addUser(old), await addUser(old)];
+          const directory = accountDirectory(batchDouble, userIds, {
+            orgUnitPath: inside,
+          });
+          if (old.suspended)
+            for (const user of directory.users.values())
+              Object.assign(user, {
+                suspended: true,
+                suspensionReason: 'ADMIN',
+              });
+          const run = await accountRun(everyone, action, userIds, {
+            destination: outside,
+            directory,
+          });
+          const rows = async () => {
+            const found = [];
+            for (const userId of userIds) found.push(await userRow(userId));
+            return found;
+          };
+          const before = await rows();
+
+          await run.step('updateApiData');
+          const sent = await run.entries('updateApiData');
+          assert.deepEqual(
+            userIds.map((userId) => sent[userId].outcome),
+            userIds.map(() => (written ? 'unknown' : 'succeeded')),
+            action,
+          );
+          await run.step('verifyApiData');
+          assert.deepEqual(await rows(), before, 'only the last step writes');
+          await run.step('updateEntityCache');
+          assert.deepEqual(
+            await run.finalize(),
+            { status: 'completed', successCount: 2, failureCount: 0 },
+            action,
+          );
+          assert.deepEqual(
+            directory.patches().map((part) => part.key),
+            userIds,
+            action,
+          );
+          assert.deepEqual(readUsers(run), written ? userIds : [], action);
+
+          const { [userIds[0]]: entry } = await run.entries();
+          const readAt = await at('0 seconds', entry.observedAt);
+          assert.deepEqual(
+            await rows(),
+            before.map((row) => ({
+              ...row,
+              ...(written && {
+                ...written,
+                account_changed_at: readAt,
+                record_version: row.record_version + 1,
+              }),
+            })),
+            action,
+          );
+          assert.deepEqual(
+            await adminRow(
+              `SELECT status,success_count,failure_count,skipped_count,cancelled_count,
+                 unknown_count,expired_count FROM cc.job_executions WHERE execution_id=$1`,
+              [run.executionId],
+            ),
+            {
+              status: 'completed',
+              success_count: 2,
+              failure_count: 0,
+              skipped_count: 0,
+              cancelled_count: 0,
+              unknown_count: 0,
+              expired_count: 0,
+            },
+            action,
+          );
+          assert.deepEqual(
+            await admin(
+              `SELECT entity_id,outcome FROM cc.entity_job_index
+                WHERE execution_id=$1 ORDER BY array_position($2::text[],entity_id)`,
+              [run.executionId, userIds],
+            ),
+            userIds.map((userId) => ({
+              entity_id: userId,
+              outcome: 'succeeded',
+            })),
+            action,
+          );
+        }
       },
     );
 
@@ -2182,7 +2287,11 @@ export async function qualifyUserAccountJobs({
           await run.step('updateApiData');
           const entries = await run.entries('updateApiData');
           const name = `${action}: ${label}`;
-          assert.equal(entries[first].outcome, 'succeeded', name);
+          assert.equal(
+            entries[first].outcome,
+            action === 'sign-out' ? 'succeeded' : 'unknown',
+            name,
+          );
           assert.deepEqual(entries[second], skipped, name);
           assert.deepEqual(
             await run.named(),
@@ -2257,7 +2366,7 @@ export async function qualifyUserAccountJobs({
           });
           await run.step('updateApiData');
           const entries = await run.entries('updateApiData');
-          assert.equal(entries[first].outcome, 'succeeded');
+          assert.equal(entries[first].outcome, 'unknown');
           assert.deepEqual(
             [entries[second].outcome, entries[second].error],
             ['failed', 'connection-changed'],
@@ -2315,23 +2424,23 @@ export async function qualifyUserAccountJobs({
             );
           assert.deepEqual(await run.finalize({ failed: true }), {
             status: 'needs-review',
-            successCount: 2,
-            failureCount: 3,
+            successCount: 0,
+            failureCount: 5,
           });
           const file = await run.results();
-          assert.deepEqual(
-            file.success.map((entry) => Object.keys(entry)[0]),
-            [done, answered],
-          );
+          assert.deepEqual(file.success, []);
           assert.deepEqual(
             file.failure.map((entry) => {
               const [[userId, { error, fallback }]] = Object.entries(entry);
               return [userId, error, fallback];
             }),
             [
+              // No read followed the two answers of Google, so they prove nothing.
+              [done, 'unknown', 'invalid-response'],
               // Both users got no answer of Google, so both read the same code.
               [lost, 'unknown', 'network-failure'],
               [silent, 'unknown', 'network-failure'],
+              [answered, 'unknown', 'invalid-response'],
               [waiting, cancelled ? 'cancelled' : 'interrupted', undefined],
             ],
           );
@@ -2347,14 +2456,14 @@ export async function qualifyUserAccountJobs({
               failure_count: file.failure.length,
               skipped_count: 0,
               cancelled_count: cancelled ? 1 : 0,
-              unknown_count: 2,
+              unknown_count: 4,
               expired_count: 0,
             },
           );
           // An interrupted user is a failed user. The other codes name their own outcome.
           const outcomes = {
-            [done]: 'succeeded',
-            [answered]: 'succeeded',
+            [done]: 'unknown',
+            [answered]: 'unknown',
             [lost]: 'unknown',
             [silent]: 'unknown',
             [waiting]: cancelled ? 'cancelled' : 'failed',
@@ -2414,11 +2523,13 @@ export async function qualifyUserAccountJobs({
         };
         await run.finalize({ failed: true });
         const { success, failure } = await run.results();
+        assert.deepEqual(success, []);
+        const [{ [first]: sent }, ...others] = failure;
         assert.deepEqual(
-          success.map((entry) => Object.keys(entry)[0]),
-          [first],
+          [sent.error, sent.fallback],
+          ['unknown', 'invalid-response'],
         );
-        assert.deepEqual(failure, [{ [second]: { error: 'interrupted' } }]);
+        assert.deepEqual(others, [{ [second]: { error: 'interrupted' } }]);
         assert.deepEqual(
           run.directory.patches().map((part) => part.key),
           [first],
@@ -2444,7 +2555,7 @@ export async function qualifyUserAccountJobs({
         );
         await run.step('updateApiData');
         const entries = await run.entries('updateApiData');
-        assert.equal(entries[userId].outcome, 'succeeded');
+        assert.equal(entries[userId].outcome, 'unknown');
         const [{ text, values }] = run.protection();
         const rowsOf = async (target) =>
           (await runtime.query(text, [target, ...values.slice(1)])).rows;

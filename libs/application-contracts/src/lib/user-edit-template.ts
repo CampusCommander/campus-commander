@@ -5,12 +5,17 @@ import {
   deviceEditCanonicalStatusCell,
 } from './device-edit-template';
 import {
+  EDIT_DROPPED_CHARACTER,
   EDIT_IMPORT_MODE_DEFAULT,
+  EDIT_MAX_CELL_BYTES,
+  EDIT_READ_ONLY_TOKEN,
   editCanonicalText,
   editChecksumIsWellFormed,
+  editLaterLines,
   editRowChecksum,
   FORMULA_START,
   isEditClearToken,
+  isEditReadOnlyToken,
   matchEditHeaders,
   type EditHeaderMatch,
   type EditImportMode,
@@ -48,12 +53,7 @@ import {
 /** The template version. A checksum cell carries it before the dot. */
 export const USER_EDIT_TEMPLATE_VERSION = 1;
 
-/** The cell of a stored value that the file cannot hold. The import keeps that value. */
-export const USER_EDIT_READ_ONLY_TOKEN = '[read only]';
-
-function isReadOnlyToken(cell: string): boolean {
-  return cell.trim().toLowerCase() === USER_EDIT_READ_ONLY_TOKEN;
-}
+export { EDIT_READ_ONLY_TOKEN as USER_EDIT_READ_ONLY_TOKEN } from './edit-template-rules';
 
 /** How the guard reads a cell. A report cell is `number` for a number attribute, else `text`. */
 export type UserEditCellKind = 'user-id' | 'text' | 'number' | 'checksum';
@@ -145,14 +145,6 @@ export function userEditColumns(
 const HEADER_SPLIT = /[\t;:|\\/\n\r]/;
 
 /**
- * A character that a program drops: a control character other than a tab and a line end, or one of
- * two codes that XML cannot hold. Excel and LibreOffice drop a NUL at each place of a cell, and an
- * `.ods` file drops the others (the record, "A dropped character"). The rest of the text can then
- * run as a formula, read as `[clear]`, or name another user.
- */
-const DROPPED_CHARACTER = /(?![\t\n\r])[\p{Cc}\ufffe\uffff]/u;
-
-/**
  * The header of an attribute. A label that starts a formula, or that holds a sign at which a line
  * splits or a character that a program drops, stays out of it. A header takes no guard, so such a
  * label has no safe form.
@@ -160,7 +152,7 @@ const DROPPED_CHARACTER = /(?![\t\n\r])[\p{Cc}\ufffe\uffff]/u;
 function attributeHeader(label: string, key: string): string {
   return isConvertedStart(label) ||
     HEADER_SPLIT.test(label) ||
-    DROPPED_CHARACTER.test(label)
+    EDIT_DROPPED_CHARACTER.test(label)
     ? `[${key}]`
     : `${label} [${key}]`;
 }
@@ -202,46 +194,19 @@ function needsGuard(cell: string, kind: UserEditCellKind): boolean {
 const SIGNED_NUMBER = /^[+-](?:[\d\s().+/-]*|[\d.]+e[+-]?\d+)$/i;
 
 /**
- * A text as LibreOffice writes it in an older character set, for example Windows-1252. A character
- * outside that set becomes the ASCII character that looks like it, for example a wide `I` or a line
- * separator. U+F100 becomes a NUL, and Excel drops that one (the record, "A look-alike character").
- *
- * Another hyphen counts in `ID-` only. A formula that starts with a minus sign never gives a User
- * ID, so a line that starts with a bullet or a dash stays editable.
- */
-function inOlderCharacterSet(text: string): string {
-  return text
-    .replace(/\uf100/g, '')
-    .replace(/[\uf101-\uf17f]/g, (form) =>
-      String.fromCharCode(form.charCodeAt(0) - 0xf100),
-    )
-    .replace(/[\uff00-\uff5e]/g, (form) =>
-      String.fromCharCode(form.charCodeAt(0) - 0xfee0),
-    )
-    .replace(/[\u2028\u2029]/g, '\n')
-    .replace(/\u201a/g, ',')
-    .replace(/[\u2018\u2019\u201b-\u201f\u2032\u2033\u2035\u2036]/g, "'")
-    .replace(/[\u2160\u2170]/g, 'I')
-    .replace(/[\u216e\u217e]/g, 'D')
-    .replace(/(ID)[\u2010-\u2015\u2022-\u2024\u2027\u2043]/gi, '$1-');
-}
-
-/**
  * Whether a split of the row can name another user. The text import of Excel starts a new row at
  * each line end of a cell, so a later line can stand in the User ID column (the record, "A planted
  * line"). A person who can edit one user can plant such a line in a value or in a name.
  *
  * A comma starts the next cell of a line. A cell names a user with `ID-`, or with a formula: Excel
  * turned `=2:2` into the User ID of row 2. A program can drop the spaces, tabs, and quotes before
- * it. Both forms of a cell count, as it stands and with the look-alike characters in ASCII, because
- * a wide comma starts the next cell in the second form only.
+ * it.
  *
  * The first line of a cell stays editable, because it never starts a row. A split puts it into the
  * User ID column only when a person moved that column, and the header match refuses such a file.
  */
 function canNameAnotherUser(cell: string): boolean {
-  return [cell, inOlderCharacterSet(cell)]
-    .flatMap((text) => text.split(/[\n\r]/).slice(1))
+  return editLaterLines(cell)
     .flatMap((line) => line.split(','))
     .map((part) => part.replace(/^[\s"']+/, ''))
     .some(
@@ -261,8 +226,8 @@ export function userEditGuardCell(
   cell: string,
   kind: UserEditCellKind = 'text',
 ): string {
-  if (DROPPED_CHARACTER.test(cell) || canNameAnotherUser(cell))
-    return USER_EDIT_READ_ONLY_TOKEN;
+  if (EDIT_DROPPED_CHARACTER.test(cell) || canNameAnotherUser(cell))
+    return EDIT_READ_ONLY_TOKEN;
   return needsGuard(cell, kind) ? `\t${cell}` : cell;
 }
 
@@ -323,11 +288,8 @@ function headerKey(header: string): string | null {
 /**
  * Match the headers of a file to the columns of `userEditColumns`. A fixed header matches as on
  * Devices. An attribute header matches by the key in its last bracket alone, in the exact letter
- * case. Two columns with one key refuse the file. A missing attribute column is no fault.
- *
- * User ID stands first, as in an export, and each other column can move. When it stands behind
- * another column, a split can put a planted value with one line into it (the record, "A planted
- * line").
+ * case. Two columns with one key refuse the file. A missing attribute column is no fault. User ID
+ * stands first, as in an export, and each other column can move.
  */
 export function matchUserEditHeaders(
   headers: readonly string[],
@@ -344,12 +306,6 @@ export function matchUserEditHeaders(
     },
   );
   if (!result.ok) return result;
-  // The fixed columns stand in template order, so the first one is User ID.
-  if (result.match.columns[0].index !== 0)
-    return {
-      ok: false,
-      reason: 'The User ID column must be the first column of the file.',
-    };
   const cached = new Map(columns.map(({ key, attribute }) => [key, attribute]));
   const attributes: UserEditAttributeMapping[] = [];
   const unknown: EditUnknownHeader[] = [];
@@ -471,7 +427,7 @@ export function userEditOrgUnitAnswer(
   const path = userEditCanonicalPath(cell);
   if (
     path === '' ||
-    isReadOnlyToken(cell) ||
+    isEditReadOnlyToken(cell) ||
     `${userEditCanonicalPath(freshPath)}\n`.startsWith(`${path}\n`)
   )
     return { answer: 'keep' };
@@ -528,18 +484,11 @@ function cellHoldsText(text: string, field: UserAttributeField): boolean {
     // A split row leaves one line of a text in the cell, so no line reads as a token.
     !text
       .split('\n')
-      .some((line) => isEditClearToken(line) || isReadOnlyToken(line)) &&
+      .some((line) => isEditClearToken(line) || isEditReadOnlyToken(line)) &&
     // The record measured no carriage return. LibreOffice drops a line feed at the end of a cell.
     !(field.multiValued ? /[\n\r]/ : /\r|\n$/).test(text)
   );
 }
-
-/**
- * The most UTF-8 bytes of a cell that Excel keeps. It saves a longer cell blank. From 32,759 UTF-16
- * units it also starts a new row behind the cell, so the next cell can name another user (the
- * record, "A long cell"). A cell within the limits below never holds so many units.
- */
-const EXCEL_MAX_CELL_BYTES = 32768;
 
 /**
  * The most UTF-16 units of a line that LibreOffice keeps in a cell with two or more lines. It
@@ -548,14 +497,15 @@ const EXCEL_MAX_CELL_BYTES = 32768;
 const LIBREOFFICE_MAX_LINE_LENGTH = 16367;
 
 /**
- * Whether the reader and both programs keep an attribute cell of this size, with its guard. A name
- * and a unit path never reach a limit.
+ * Whether the reader and both programs keep an attribute cell of this size, with its guard. A cell
+ * within these limits never holds the units from which Excel starts a new row. A name and a unit
+ * path never reach a limit.
  */
 function isWithinCellLimits(guarded: string): boolean {
   const lines = guarded.split('\n');
   return (
     [...guarded].length <= CSV_MAX_CELL_LENGTH &&
-    new TextEncoder().encode(guarded).length <= EXCEL_MAX_CELL_BYTES &&
+    new TextEncoder().encode(guarded).length <= EDIT_MAX_CELL_BYTES &&
     (lines.length === 1 ||
       lines.every((line) => line.length <= LIBREOFFICE_MAX_LINE_LENGTH))
   );
@@ -569,10 +519,10 @@ function storedCell(
   const guarded = userEditGuardCell(cell, attributeKind(field));
   return readable &&
     texts.every((text) => cellHoldsText(text, field)) &&
-    guarded !== USER_EDIT_READ_ONLY_TOKEN &&
+    guarded !== EDIT_READ_ONLY_TOKEN &&
     isWithinCellLimits(guarded)
     ? cell
-    : USER_EDIT_READ_ONLY_TOKEN;
+    : EDIT_READ_ONLY_TOKEN;
 }
 
 /**
@@ -683,7 +633,7 @@ export function userEditAttributeAnswer(
 ): UserEditAttributeAnswer {
   const { field } = attribute;
   const text = editCanonicalText(cell);
-  if (text === '' || isReadOnlyToken(text)) return { answer: 'keep' };
+  if (text === '' || isEditReadOnlyToken(text)) return { answer: 'keep' };
   const stored = storedTexts(fresh, attribute);
   const freshText = editCanonicalText(storedCell(stored, field));
   if (text === freshText) return { answer: 'keep' };

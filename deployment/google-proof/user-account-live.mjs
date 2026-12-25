@@ -56,6 +56,8 @@ export const ORG_UNIT_PARAMS = {
 /** The unit of steps 7 and 8. The check stops before a write when a unit holds this path. */
 export const UNKNOWN_UNIT = '/cc-live-account-unknown-unit';
 export const DIRECTORY = 'https://admin.googleapis.com/admin/directory/v1';
+/** What the evidence holds in place of a password of the run. */
+export const REMOVED = '(removed)';
 /** The read-back fields of the S5 design, section 7. */
 const READ_BACK_FIELDS =
   'id,suspended,suspensionReason,orgUnitPath,customSchemas';
@@ -77,7 +79,7 @@ const ROUND_WAIT_MS = 60_000;
 /** A token lasts one hour. */
 const CLIENT_AGE_MS = 30 * 60_000;
 
-function holdsOnly(value, keys) {
+export function holdsOnly(value, keys) {
   return (
     value !== null &&
     typeof value === 'object' &&
@@ -144,9 +146,16 @@ export async function within(promise, timeoutMs) {
 /**
  * One guarded request with its own time limit. Every request of this check leaves here.
  * A lost answer, a thrown fault, and the time limit become a result without a status.
+ * Another script brings its own guard.
  */
-export async function send(client, request, target, timeoutMs) {
-  requireRequest(request, target);
+export async function send(
+  client,
+  request,
+  target,
+  timeoutMs,
+  guard = requireRequest,
+) {
+  guard(request, target);
   try {
     return await within(perform(client, request, timeoutMs), timeoutMs);
   } catch (error) {
@@ -225,15 +234,44 @@ export function comparePaths(userPaths, unitPaths) {
   };
 }
 
+/** A text as JSON writes it, without its two quotes. */
+const escaped = (text) => JSON.stringify(text).slice(1, -1);
+
+/**
+ * Remove each secret from a JSON text: as it is, escaped by JSON once more, and in each base64 text
+ * that holds one of the two. A base64 text can follow another sign, so it is read from four places.
+ */
+function withoutSecrets(json, secrets) {
+  const forms = secrets.flatMap((secret) => [secret, escaped(secret)]);
+  const holds = (run, form) =>
+    [0, 1, 2, 3].some((start) =>
+      Buffer.from(run.slice(start), 'base64').includes(form),
+    );
+  return forms
+    .reduce((text, form) => text.split(escaped(form)).join(REMOVED), json)
+    .replace(/[\w+/-]{4,}/g, (run) =>
+      forms.some((form) => holds(run, form)) ? REMOVED : run,
+    );
+}
+
 /**
  * Replace each tenant value of the run, in the keys and in the values. The four identifiers take
  * the placeholders of check L4. The user ID, the domains, and the unit paths follow. A unit path
  * can be a part of a constant, such as the command. A changed constant is wrong, and it shows the
- * name of the unit. So a unit path is replaced only where it is the whole value.
+ * name of the unit. So a unit path is replaced only where it is the whole value. Each form of a
+ * secret goes too, wherever it stands.
  */
 export function sanitize(evidence, identifiers) {
-  const { subject, testUser, clientId, user, unitPaths } = identifiers;
-  const text = sanitizeEvidence(JSON.stringify(evidence), {
+  const {
+    subject,
+    testUser,
+    clientId,
+    user,
+    unitPaths,
+    secrets = [],
+  } = identifiers;
+  const json = withoutSecrets(JSON.stringify(evidence), secrets);
+  const text = sanitizeEvidence(json, {
     customerId: user?.customerId,
     subject,
     testUser,
@@ -250,7 +288,7 @@ export function sanitize(evidence, identifiers) {
       .map((path) => [JSON.stringify(path), '"/unit"']),
   ];
   return JSON.parse(
-    pairs.reduce((json, [from, to]) => json.split(from).join(to), text),
+    pairs.reduce((left, [from, to]) => left.split(from).join(to), text),
   );
 }
 
@@ -379,6 +417,8 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
     /** An existing unit that differs from the first unit, or null. */
     other: null,
     unitPaths: [],
+    /** Each password that a check made. They stay in memory, for the guard and the sanitizer. */
+    secrets: [],
     // A flag turns true before its request leaves, because a lost answer proves nothing.
     userWritten: false,
     valuesWritten: false,
@@ -880,6 +920,9 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
           'user',
           change('PATCH', { changePasswordAtNextLogin: false }),
         );
+      // A check can add writes of its own to the restore.
+      for (const [part, request] of check.repairs?.(target) ?? [])
+        accepted[part] = await repair(part, 'user', request);
       // The delete also drops the values (check L4), so an accepted delete covers this part.
       if (state.valuesWritten && !removed)
         await repair('values', 'user', change('PUT', valuesBody(null, null)));
@@ -913,6 +956,7 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
       clientId: credential.serviceAccount.client_id,
       user: state.first,
       unitPaths: state.unitPaths,
+      secrets: state.secrets,
     });
     await writeFile(`${output}.part`, `${JSON.stringify(safe, null, 2)}\n`);
     await rename(`${output}.part`, output);
@@ -1141,10 +1185,10 @@ export async function main(check, args = process.argv.slice(2), options = {}) {
  * Run the script that the command line names. The message of a JSON error repeats a part of the
  * key file, so only the code is printed.
  */
-export async function runScript(scriptUrl, check) {
+export async function runScript(scriptUrl, check, run = main) {
   if (!process.argv[1] || scriptUrl !== pathToFileURL(process.argv[1]).href)
     return;
-  await main(check).catch((error) => {
+  await run(check).catch((error) => {
     console.error(`The check failed: ${failureCode(error)}`);
     process.exitCode = 1;
   });

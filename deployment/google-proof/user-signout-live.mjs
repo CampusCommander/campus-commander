@@ -79,65 +79,92 @@ const ONE_PART =
   /^--(batch_[0-9a-f-]{36})\r\nContent-Type: application\/http\r\nContent-ID: <cc-1>\r\n\r\n([A-Z]+) (\/[!-~]+)\r\n(?:Content-Type: application\/json; charset=UTF-8\r\n\r\n([^\r\n]+))?\r\n--\1--\r\n$/;
 
 /**
- * The request that a Google client sends. A batch gives the request of its one part. A direct
+ * The request that a Google client sends. A batch gives the request of its one part, and only when
+ * its options are exactly the options that `batch.ts` sends. gaxios also reads a method, a header,
+ * a query, and `data` in place of the body, so one more option can carry another request. A direct
  * request with a header or a raw body gives none, because the guard does not read them.
  */
 export function sentRequest(options) {
   if (options.url !== BATCH_URL)
     return options.headers || options.body ? {} : options;
   const part = ONE_PART.exec(options.body);
-  const type = `multipart/mixed; boundary=${part?.[1]}`;
-  if (part === null || options.headers?.['content-type'] !== type) return {};
+  const form = {
+    url: BATCH_URL,
+    method: 'POST',
+    headers: { 'content-type': `multipart/mixed; boundary=${part?.[1]}` },
+    body: part?.[0],
+    responseType: 'text',
+  };
+  if (part === null || !isDeepStrictEqual(options, form)) return {};
   const [, , method, path, json] = part;
-  const url = `${new URL(DIRECTORY).origin}${path}`;
-  return { method, url, data: json && JSON.parse(json) };
+  const data = json && JSON.parse(json);
+  // The parser keeps the last of two equal names, so the text must be the one that the app writes.
+  if (json && JSON.stringify(data) !== json) return {};
+  return { method, url: `${new URL(DIRECTORY).origin}${path}`, data };
 }
 
 /**
- * The requests of this check. Three reads of the first check stay open: the test user, the category,
- * and the units. Each other request is here in full, and a request passes only when it equals one of
- * them. So another user, a neighbor of `signOut`, another field, and a query have no way through.
- * The account of the first read decides who the test user is. The delegated subject has one request,
- * the read of its roles.
+ * Whether a request passes: as one of three reads of the first check, which are the test user, the
+ * category, and the units, or as one of the requests that `openedBy` and the restore name in full. A
+ * request passes only when it equals one of them. So another user, a neighbor of a path, another
+ * field, and a query have no way through. The account of the first read decides who the test user
+ * is.
  */
-export function allowsSignOutRequest(request, target) {
+export function allowsOpened(request, target, openedBy) {
   const { method, url, data, params } = request;
-  const { baseUrl, testUser, subject, state } = target;
-  const isRead = method === 'GET' && url !== `${baseUrl}/users`;
+  const { baseUrl, testUser, state } = target;
+  // Google reads `$httpMethod` in a query as the method, so no read has a name of this form.
+  const isRead =
+    method === 'GET' &&
+    url !== `${baseUrl}/users` &&
+    ![...new URLSearchParams(params).keys()].some((name) =>
+      name.startsWith('$'),
+    );
   if (isRead && allowsRequest(request, target)) return true;
-  const { first, unknownIsFree } = state;
+  const { first } = state;
   if (accountRefusal({ httpStatus: 200, body: first }, target) !== null)
     return false;
-  const byId = userUrl(baseUrl, first.id);
   const byAddress = userUrl(baseUrl, testUser);
-  const unknown = userUrl(baseUrl, UNKNOWN_USER);
-  const roles = `${baseUrl}/customer/${first.customerId}/roleassignments`;
-  const rolesOf = (userKey) => ({
-    userKey,
-    includeIndirectRoleAssignments: true,
-  });
   const opened = [
-    ['POST', `${byId}/signOut`],
-    ...(unknownIsFree === true ? [['POST', `${unknown}/signOut`]] : []),
-    ['PATCH', byId, { suspended: true }],
-    ['PATCH', byId, { suspended: false }],
-    ['PATCH', byId, { changePasswordAtNextLogin: true }],
     // The script sends these three itself, also in the restore.
     ['PATCH', byAddress, { suspended: false }],
     ['PATCH', byAddress, { orgUnitPath: first.orgUnitPath }],
     ['PATCH', byAddress, { changePasswordAtNextLogin: false }],
-    ['GET', unknown, undefined, { fields: 'id' }],
-    ['GET', roles, undefined, { maxResults: 1 }],
-    ['GET', roles, undefined, rolesOf(first.id)],
-    ['GET', roles, undefined, rolesOf(subject)],
-    ['GET', roles, undefined, rolesOf(UNKNOWN_USER)],
+    ...openedBy(target),
   ];
-  // A later page of a role read differs in its token only.
-  const { pageToken, ...page } = params ?? {};
-  const query = url === roles && pageToken !== undefined ? page : params;
   return opened.some(([verb, place, body, search]) =>
-    isDeepStrictEqual([method, url, data, query], [verb, place, body, search]),
+    isDeepStrictEqual([method, url, data, params], [verb, place, body, search]),
   );
+}
+
+/** The requests of this check. The delegated subject has one, the read of its roles. */
+export function allowsSignOutRequest(request, target) {
+  // A later page of a role read differs in its token only.
+  const { pageToken } = request.params ?? {};
+  const page = pageToken === undefined ? {} : { pageToken };
+  return allowsOpened(request, target, ({ baseUrl, subject, state }) => {
+    const { first, unknownIsFree } = state;
+    const byId = userUrl(baseUrl, first.id);
+    const unknown = userUrl(baseUrl, UNKNOWN_USER);
+    const roles = `${baseUrl}/customer/${first.customerId}/roleassignments`;
+    const rolesOf = (userKey) => ({
+      userKey,
+      includeIndirectRoleAssignments: true,
+      ...page,
+    });
+    return [
+      ['POST', `${byId}/signOut`],
+      ...(unknownIsFree === true ? [['POST', `${unknown}/signOut`]] : []),
+      ['PATCH', byId, { suspended: true }],
+      ['PATCH', byId, { suspended: false }],
+      ['PATCH', byId, { changePasswordAtNextLogin: true }],
+      ['GET', unknown, undefined, { fields: 'id' }],
+      ['GET', roles, undefined, { maxResults: 1, ...page }],
+      ['GET', roles, undefined, rolesOf(first.id)],
+      ['GET', roles, undefined, rolesOf(subject)],
+      ['GET', roles, undefined, rolesOf(UNKNOWN_USER)],
+    ];
+  });
 }
 
 /** What one answer shows. The body stays in memory, and each header gives its name only. */
@@ -254,10 +281,13 @@ async function sendAction(credential, customerId, user, action, signal) {
   return [...success, ...failure][0][user.id];
 }
 
-/** Run the steps in order. A thrown code ends them, and `runCheck` then restores the user. */
-async function runSignOutSteps(tools) {
-  const { ask, credential, evidence, requireAllowed, state, target } = tools;
-  const callApp = openApp(target, tools.stopIfAsked);
+/** The names that a comparison of two accounts found different. */
+export const differing = (comparison) =>
+  Object.keys(comparison).filter((name) => comparison[name] === 'no');
+
+/** The parts of a step that each check with the functions of the app shares. */
+export function appSteps(tools) {
+  const { ask, evidence, requireAllowed, target } = tools;
 
   /** Record the last answer of a step. A stop status and a lost answer end the steps. */
   const record = (step, { answers, error }, facts = {}) => {
@@ -276,6 +306,51 @@ async function runSignOutSteps(tools) {
     if (entry.httpStatus === null) throw halt(`${step}-without-answer`);
     return entry;
   };
+  const readAccount = async (step) => {
+    const result = await ask('user', tools.readAccount);
+    requireAllowed(step, 'read', result);
+    if (!isOk(result)) throw halt(`${step}-without-read`);
+    return result.body;
+  };
+  /** Read until the change of a step shows. The next step builds on it. */
+  const show = async (entry, data) => {
+    if (!isOk(entry)) throw halt(`${entry.step}-refused`);
+    const fields = `id,${Object.keys(data)}`;
+    const limits = { limitMs: STEP_LIMIT_MS, holdMs: HOLD_MS };
+    const seen = await tools.watchUser(
+      entry.step,
+      fields,
+      tools.shows(data),
+      limits,
+    );
+    entry.shownAfterSeconds = seconds(seen.shownAt);
+    if (!seen.done) throw halt(`${entry.step}-not-shown`);
+  };
+  /** Read the account a minute after a step, and name each field that changed since `before`. */
+  const fieldsAfter = async (name, before) => {
+    const answeredAt = tools.clock();
+    await tools.pause(FIELDS_AFTER_MS);
+    const after = await readAccount(`read-after-${name}`);
+    const entry = {
+      step: `fields-after-${name}`,
+      readAfterSeconds: seconds(tools.clock() - answeredAt),
+      changedFields: differing(accountComparison(before, after)),
+      changedFieldsBefore: differing(
+        accountComparison(tools.state.first, before),
+      ),
+    };
+    evidence.steps.push(entry);
+    return entry;
+  };
+  const callApp = openApp(target, tools.stopIfAsked);
+  return { callApp, fieldsAfter, readAccount, record, show };
+}
+
+/** Run the steps in order. A thrown code ends them, and `runCheck` then restores the user. */
+async function runSignOutSteps(tools) {
+  const { ask, credential, state, target } = tools;
+  const { callApp, fieldsAfter, readAccount, record, show } = appSteps(tools);
+
   /** Send one action of the app. A flag turns true before the request leaves. */
   const act = async (step, action, user = state.first) => {
     state.userWritten = true;
@@ -303,26 +378,6 @@ async function runSignOutSteps(tools) {
       answerKeys,
     });
   };
-  const readAccount = async (step) => {
-    const result = await ask('user', tools.readAccount);
-    requireAllowed(step, 'read', result);
-    if (!isOk(result)) throw halt(`${step}-without-read`);
-    return result.body;
-  };
-  /** Read until the change of a step shows. The next step builds on it. */
-  const show = async (entry, data) => {
-    if (!isOk(entry)) throw halt(`${entry.step}-refused`);
-    const fields = `id,${Object.keys(data)}`;
-    const limits = { limitMs: STEP_LIMIT_MS, holdMs: HOLD_MS };
-    const seen = await tools.watchUser(
-      entry.step,
-      fields,
-      tools.shows(data),
-      limits,
-    );
-    entry.shownAfterSeconds = seconds(seen.shownAt);
-    if (!seen.done) throw halt(`${entry.step}-not-shown`);
-  };
 
   await tools.openUnits();
   await tools.openAccount();
@@ -346,19 +401,7 @@ async function runSignOutSteps(tools) {
   const before = await readAccount('read-before-sign-out');
   await act('sign-out-active', 'sign-out');
   await act('sign-out-again', 'sign-out');
-  const answeredAt = tools.clock();
-  await tools.pause(FIELDS_AFTER_MS);
-  const after = await readAccount('read-after-sign-out');
-  const changed = (left, right) => {
-    const same = accountComparison(left, right);
-    return Object.keys(same).filter((name) => same[name] === 'no');
-  };
-  evidence.steps.push({
-    step: 'fields-after-sign-out',
-    readAfterSeconds: seconds(tools.clock() - answeredAt),
-    changedFields: changed(before, after),
-    changedFieldsBefore: changed(first, before),
-  });
+  await fieldsAfter('sign-out', before);
 
   const step = 'require-password-change';
   const endPasswordChange = async (name) => {

@@ -445,6 +445,23 @@ const sublineText = (fixture: Fixture) =>
     ?.textContent?.replace(/\s+/g, ' ')
     .trim() ?? '';
 
+/** The wait of the dialog before its first job read, and before each later read. */
+const firstReadMs = 250;
+const nextReadMs = 1500;
+
+/** One frame, in which Angular draws the answer of a read by itself. */
+const frameMs = 16;
+
+/**
+ * Moves the fake clock past a job read and the frame that draws its answer. On the real clock,
+ * one stall of the processor covers the read and the time limit of the wait, and the test fails.
+ */
+const advance = (ms: number) => vi.advanceTimersByTimeAsync(ms + frameMs);
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 /** Answers the delete question and stops on the saving step. */
 async function saveDelete(
   fixture: Fixture,
@@ -563,6 +580,7 @@ describe('the category editor dialog (CA states 02 to 08, 10, and 12)', () => {
   });
 
   it('reviews the change, saves it, and draws the result (CA states 05 to 07)', async () => {
+    vi.useFakeTimers();
     const flow = setup([runningJob, completedJob]);
     const fixture = render('edit', { category });
     button(fixture, 'Remove attribute Homeroom')?.click();
@@ -605,10 +623,7 @@ describe('the category editor dialog (CA states 02 to 08, 10, and 12)', () => {
     );
     expect(titleText(fixture)).toBe('Edit category');
     // The second job read settles the save (state 07).
-    await vi.waitFor(() => expect(text(fixture)).toContain('Succeeded'), {
-      timeout: 4000,
-    });
-    fixture.detectChanges();
+    await advance(firstReadMs + nextReadMs);
     expect(text(fixture)).toContain('Succeeded');
     expect(titleText(fixture)).toBe('Edit category');
     expect(text(fixture)).toContain('Finished');
@@ -616,6 +631,7 @@ describe('the category editor dialog (CA states 02 to 08, 10, and 12)', () => {
   });
 
   it('names one change Change in the result counts (CA state 07)', async () => {
+    vi.useFakeTimers();
     setup([completedJob], addedPlan);
     const fixture = render('create');
     type(fixture, nameField(fixture), 'Transportation');
@@ -630,16 +646,16 @@ describe('the category editor dialog (CA states 02 to 08, 10, and 12)', () => {
     );
     fixture.detectChanges();
     button(fixture, 'Save 1 change')?.click();
-    await vi.waitFor(() =>
-      expect(countTerms(fixture)).toEqual([
-        '1 Change',
-        '1 Succeeded',
-        '0 Failed',
-      ]),
-    );
+    await advance(firstReadMs);
+    expect(countTerms(fixture)).toEqual([
+      '1 Change',
+      '1 Succeeded',
+      '0 Failed',
+    ]);
   });
 
   it('keeps Changes for two changes in the result counts (CA state 07)', async () => {
+    vi.useFakeTimers();
     setup([completedJob], twoChangePlan);
     const fixture = render('create');
     type(fixture, nameField(fixture), 'Transportation');
@@ -657,13 +673,12 @@ describe('the category editor dialog (CA states 02 to 08, 10, and 12)', () => {
     );
     fixture.detectChanges();
     button(fixture, 'Save 2 changes')?.click();
-    await vi.waitFor(() =>
-      expect(countTerms(fixture)).toEqual([
-        '2 Changes',
-        '2 Succeeded',
-        '0 Failed',
-      ]),
-    );
+    await advance(firstReadMs);
+    expect(countTerms(fixture)).toEqual([
+      '2 Changes',
+      '2 Succeeded',
+      '0 Failed',
+    ]);
   });
 
   it('asks the category name before a delete and returns to the editor (CA state 08)', () => {
@@ -698,6 +713,7 @@ describe('the category editor dialog (CA states 02 to 08, 10, and 12)', () => {
   });
 
   it('keeps Delete category on the saving step and the result of a delete (S2 item 9)', async () => {
+    vi.useFakeTimers();
     const flow = setup([runningJob, completedJob], deletePlan);
     const fixture = render('edit', { category });
     await saveDelete(fixture, flow);
@@ -705,14 +721,13 @@ describe('the category editor dialog (CA states 02 to 08, 10, and 12)', () => {
     expect(text(fixture)).toContain('Save changes in Google');
     expect(titleText(fixture)).toBe('Delete category');
     // The result keeps the name.
-    await vi.waitFor(() => expect(text(fixture)).toContain('Succeeded'), {
-      timeout: 4000,
-    });
-    fixture.detectChanges();
+    await advance(firstReadMs + nextReadMs);
+    expect(text(fixture)).toContain('Succeeded');
     expect(titleText(fixture)).toBe('Delete category');
   });
 
   it('keeps Create category on the saving step and the result of a create (S2 item 9)', async () => {
+    vi.useFakeTimers();
     setup([completedJob], addedPlan);
     const fixture = render('create');
     type(fixture, nameField(fixture), 'Transportation');
@@ -732,14 +747,13 @@ describe('the category editor dialog (CA states 02 to 08, 10, and 12)', () => {
     );
     fixture.detectChanges();
     expect(titleText(fixture)).toBe('Create category');
-    await vi.waitFor(() => expect(text(fixture)).toContain('Succeeded'), {
-      timeout: 4000,
-    });
-    fixture.detectChanges();
+    await advance(firstReadMs);
+    expect(text(fixture)).toContain('Succeeded');
     expect(titleText(fixture)).toBe('Create category');
   });
 
   it('shows the confirmed status until the first job read answers (S2 item 3)', async () => {
+    vi.useFakeTimers();
     const flow = setup([runningJob], deletePlan);
     let resolveRead!: (answer: unknown) => void;
     flow.readJob.mockImplementation(
@@ -754,13 +768,16 @@ describe('the category editor dialog (CA states 02 to 08, 10, and 12)', () => {
     expect(sublineText(fixture)).toContain('Accepted');
     expect(sublineText(fixture)).not.toContain('Running');
     // The first read is still unanswered, so the line holds the confirmed status.
-    await vi.waitFor(() => expect(flow.readJob).toHaveBeenCalledTimes(1));
+    await advance(firstReadMs);
+    expect(flow.readJob).toHaveBeenCalledTimes(1);
     expect(sublineText(fixture)).toContain('Accepted');
     resolveRead({ ok: true, job: runningJob });
-    await vi.waitFor(() => expect(sublineText(fixture)).toContain('Running'));
+    await advance(0);
+    expect(sublineText(fixture)).toContain('Running');
   });
 
   it('keeps Running when a delayed read holds an older revision (S2 item 3)', async () => {
+    vi.useFakeTimers();
     const flow = setup(
       [runningJob, staleAcceptedJob, completedJob],
       deletePlan,
@@ -768,15 +785,13 @@ describe('the category editor dialog (CA states 02 to 08, 10, and 12)', () => {
     const fixture = render('edit', { category });
     await saveDelete(fixture, flow);
     // The first read answers running; the second read carries an older revision.
-    await vi.waitFor(() => expect(flow.readJob).toHaveBeenCalledTimes(2), {
-      timeout: 4000,
-    });
+    await advance(firstReadMs + nextReadMs);
+    expect(flow.readJob).toHaveBeenCalledTimes(2);
     expect(sublineText(fixture)).toContain('Running');
     expect(sublineText(fixture)).not.toContain('Accepted');
     // The third read is newer and settles the save.
-    await vi.waitFor(() => expect(text(fixture)).toContain('Succeeded'), {
-      timeout: 6000,
-    });
+    await advance(nextReadMs);
+    expect(text(fixture)).toContain('Succeeded');
     expect(titleText(fixture)).toBe('Delete category');
   });
 
@@ -1182,6 +1197,7 @@ describe('the category editor dialog (CA states 02 to 08, 10, and 12)', () => {
   });
 
   it('names an unreadable job and keeps its display ID (R9)', async () => {
+    vi.useFakeTimers();
     const flow = setup();
     flow.readJob.mockResolvedValue({ ok: false, status: 503, reason: null });
     const fixture = render('edit', { category });
@@ -1206,15 +1222,11 @@ describe('the category editor dialog (CA states 02 to 08, 10, and 12)', () => {
       'Homeroom',
     );
     button(fixture, 'Save 2 changes')?.click();
-    await vi.waitFor(() => expect(flow.readJob).toHaveBeenCalled(), {
-      timeout: 4000,
-    });
-    await vi.waitFor(() =>
-      expect(text(fixture)).toContain(
-        'The save continues. This dialog cannot read the result. Close the dialog and open the job.',
-      ),
+    await advance(firstReadMs);
+    expect(flow.readJob).toHaveBeenCalled();
+    expect(text(fixture)).toContain(
+      'The save continues. This dialog cannot read the result. Close the dialog and open the job.',
     );
-    fixture.detectChanges();
     expect(text(fixture)).toContain('CAT-003');
   });
 

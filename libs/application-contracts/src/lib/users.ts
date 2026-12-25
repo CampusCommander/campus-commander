@@ -1227,7 +1227,8 @@ const USER_ATTRIBUTE_FAILURE_TEXT: Readonly<Record<string, string>> = {
   quota: 'Google refused the change after repeated quota retries.',
   'provider-unavailable': 'Google was unavailable.',
   'network-failure': 'The network failed before Google answered.',
-  'invalid-response': 'Google answered without the requested values.',
+  'invalid-response':
+    'Campus Commander could not confirm this change in Google.',
   'wrong-customer': 'The Google connection belongs to another customer.',
   'request-failed': 'Google refused the change.',
   'key-unavailable': 'The stored connection credential is unavailable.',
@@ -1495,11 +1496,9 @@ export const userAccountJobItemSchema = z
 export type UserAccountJobItem = z.infer<typeof userAccountJobItemSchema>;
 
 /** The drafted text of a failed account operation. It takes the text of the value job for each code
- * except three. Two of those texts name attributes or values, and the value job has no
- * `account-protected`. */
+ * except two. One of those texts names attributes, and the value job has no `account-protected`. */
 const USER_ACCOUNT_FAILURE_TEXT: Readonly<Record<string, string>> = {
   ...USER_ATTRIBUTE_FAILURE_TEXT,
-  'invalid-response': 'Google answered without the new state.',
   'permission-changed':
     'The permission for this action changed before this user was changed.',
   'account-protected': 'This account is protected.',

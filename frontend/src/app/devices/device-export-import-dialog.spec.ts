@@ -965,7 +965,9 @@ describe('DeviceExportImportDialog', () => {
   });
 
   it('expires an open ready file at its deadline', async () => {
-    const { store, render, panel, text } = setup(
+    // On the real clock, a stall of the processor passes the deadline before the first check.
+    vi.useFakeTimers();
+    const { store, fixture, panel, text } = setup(
       exportDetail({
         status: 'completed',
         finishedAt: new Date().toISOString(),
@@ -982,14 +984,16 @@ describe('DeviceExportImportDialog', () => {
       }),
     );
     store.openJob('EXP-001');
-    await render();
+    // The read settles on microtasks, so the fake clock stays at its start.
+    for (let turn = 0; turn < 10; turn++) await Promise.resolve();
+    fixture.detectChanges();
     expect(text()).toContain('Ready');
     expect(
       panel()?.querySelector('.export-actions a[mat-flat-button]'),
     ).not.toBeNull();
     // The deadline passes without a job event or a manual read.
-    await new Promise((resolve) => setTimeout(resolve, 450));
-    await render();
+    await vi.advanceTimersByTimeAsync(450);
+    fixture.detectChanges();
     expect(text()).toContain('Expired');
     expect(
       panel()?.querySelector('.export-actions a[mat-flat-button]'),

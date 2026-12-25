@@ -241,11 +241,13 @@ export interface UserAttributeJobOutcomes {
     UserAttributeOutcome
   > | null)[];
 }
+/** The outcomes of each batch. While the execution runs, a user with an open read-back is Pending. */
 export async function readUserAttributeJobOutcomes(
   store: JobFileStore,
   input: {
     readonly jobId: string;
     readonly executionId: string | null;
+    readonly terminal: boolean;
     readonly targetCount: number;
     readonly config: UserAttributeJobConfig;
   },
@@ -272,8 +274,10 @@ export async function readUserAttributeJobOutcomes(
         VALUE_RECORDED_STEP,
         batch,
       );
-      if (await store.exists(recordedPath))
-        outcomes = await readOutcomes(store, recordedPath);
+      if (await store.exists(recordedPath)) {
+        const recorded = await readOutcomes(store, recordedPath);
+        outcomes = input.terminal ? recorded : withOpenReadBack(recorded);
+      }
     }
     byBatch.push(outcomes);
     if (outcomes !== null)
@@ -333,6 +337,17 @@ const PENDING: UserAttributeOutcome = {
   googleReason: null,
 };
 const SUCCEEDED: UserAttributeOutcome = { ...PENDING, outcome: 'succeeded' };
+/**
+ * The outcomes of a send step whose read-back is still open. That file does not settle an Unknown
+ * user, so the user reads Pending.
+ */
+function withOpenReadBack(
+  outcomes: Map<string, UserAttributeOutcome>,
+): Map<string, UserAttributeOutcome> {
+  for (const [userId, { outcome }] of outcomes)
+    if (outcome === 'unknown') outcomes.set(userId, PENDING);
+  return outcomes;
+}
 export function userAttributeOutcome(
   outcomes: ReadonlyMap<string, UserAttributeOutcome> | null,
   userId: string,
@@ -379,14 +394,9 @@ async function readOpenAccountOutcomes(
   if (await store.exists(pathOf(VALUE_RESULT_STEP)))
     return readAccountOutcomes(store, pathOf(VALUE_RESULT_STEP));
   if (!(await store.exists(pathOf(VALUE_RECORDED_STEP)))) return null;
-  const outcomes = await readAccountOutcomes(
-    store,
-    pathOf(VALUE_RECORDED_STEP),
+  return withOpenReadBack(
+    await readAccountOutcomes(store, pathOf(VALUE_RECORDED_STEP)),
   );
-  // The read-back of an Unknown user is still open, so this file does not settle the user.
-  for (const [userId, { outcome }] of outcomes)
-    if (outcome === 'unknown') outcomes.set(userId, PENDING);
-  return outcomes;
 }
 
 /**

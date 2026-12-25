@@ -179,7 +179,7 @@ before(async () => {
     { AuthGuard },
     { AuthService },
     { authorizeCoverage },
-    { previewBodyError, previewBodyParser },
+    { dropRequestBody, previewBodyError, previewBodyParser },
   ] = await Promise.all([
     import('./user-password-resets.controller.ts'),
     import('./user-password-resets.ts'),
@@ -265,6 +265,7 @@ before(async () => {
     })
     .compile();
   app = moduleRef.createNestApplication({ logger: false });
+  app.use(dropRequestBody);
   app.use(previewBodyParser);
   app.use(previewBodyError);
   const log = (line) => world.output.push(String(line));

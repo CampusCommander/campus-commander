@@ -60,8 +60,8 @@ export async function qualifyUserPasswordResetRoutes({
     { AuthGuard },
     { AuthService },
     { DatabaseService },
-    { ApplicationExceptionFilter, principalVersions, securityHeaders },
-    { previewBodyError, previewBodyParser },
+    { ApplicationExceptionFilter, principalVersions },
+    { requestMiddleware },
     { JobsController },
     { JobsService },
     { JobRouteSwitch },
@@ -334,9 +334,7 @@ export async function qualifyUserPasswordResetRoutes({
   const app = await core.NestFactory.create(ResetRoutesModule, {
     logger: false,
   });
-  app.use(securityHeaders);
-  app.use(previewBodyParser);
-  app.use(previewBodyError);
+  app.use(...requestMiddleware);
   const logs = [];
   const log = (line) => logs.push(String(line));
   app.useGlobalFilters(
