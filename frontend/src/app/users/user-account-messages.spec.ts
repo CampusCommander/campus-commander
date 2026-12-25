@@ -193,7 +193,7 @@ describe('the lines of the dialog', () => {
   });
 
   it.each([
-    [accountSelectedText, '1 selected user', '25 selected users', 25],
+    [accountSelectedText, '1 selected user', '25,000 selected users', 25_000],
     [
       administratorsText,
       '1 proposed user is a Google administrator. Review this user before you continue.',

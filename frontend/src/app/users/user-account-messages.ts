@@ -157,7 +157,7 @@ export const ACCOUNT_CONTINUE_LABEL = 'Continue to confirmation';
 export const ACCOUNT_TRY_AGAIN_LABEL = 'Try again';
 export const ACCOUNT_NOTHING_PROPOSED_TEXT = 'No user needs this change.';
 
-/** "25 selected users", or "1 selected user". */
+/** "1 selected user", or "25,000 selected users". `bulkSelectedUsersText` writes no separator. */
 export function accountSelectedText(selected: number): string {
   return countLabel(selected, 'selected user', 'selected users');
 }
