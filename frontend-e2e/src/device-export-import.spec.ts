@@ -1580,6 +1580,41 @@ test.describe('Export, Reports, and Import', () => {
     await expect(exportDialog(page)).toContainText('Job EXP-001 · Running');
   });
 
+  test('a closed export stays closed when the person opens its job and returns', async ({
+    page,
+  }) => {
+    await signIn(page);
+    await page.goto('/devices?job=EXP-001');
+    await expect(exportDialog(page)).toContainText('Job EXP-001 · Running');
+    // The script of the job page loads slowly, so the person closes the dialog on the way.
+    let releaseScripts!: () => void;
+    const holdScripts = new Promise<void>(
+      (resolve) => (releaseScripts = resolve),
+    );
+    const script = page.waitForRequest((request) =>
+      new URL(request.url()).pathname.endsWith('.js'),
+    );
+    await page.route('**/*.js', async (route) => {
+      await holdScripts;
+      return route.continue();
+    });
+    await exportDialog(page).getByRole('link', { name: 'EXP-001' }).click();
+    await script;
+    await exportDialog(page)
+      .locator('.export-actions')
+      .getByRole('button', { name: 'Close' })
+      .click();
+    await expect(exportDialog(page)).toBeHidden();
+    releaseScripts();
+    await expect(page).toHaveURL(/\/jobs\/EXP-001$/);
+    await page.goBack();
+    await expect(
+      page.getByRole('heading', { name: 'Devices', exact: true }),
+    ).toBeVisible();
+    await expect(page).toHaveURL(/\/devices$/);
+    await expect(exportDialog(page)).toBeHidden();
+  });
+
   test('the Activity row of the import opens the results', async ({ page }) => {
     await openDevices(page, { importRun: 'finished' });
     const bell = page.getByRole('button', { name: /^Activity:/ });
