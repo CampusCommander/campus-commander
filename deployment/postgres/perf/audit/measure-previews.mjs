@@ -352,6 +352,7 @@ try {
           { query: (text, values) => client.query(text, values) },
           session,
           paths,
+          { read: 'devices:read', write: 'devices:write' },
         ),
     );
 

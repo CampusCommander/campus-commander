@@ -2815,10 +2815,12 @@ export async function qualifyDeviceUpdates({
           '/Schools/Jones/Students',
         ];
         // writerSmith reads Smith only; its platform write grants make every unit writable.
+        const devicePicker = { read: 'devices:read', write: 'devices:write' };
         const reader = await readOrgUnitTreeScope(
           runtime,
           writerSmithSession,
           paths,
+          devicePicker,
         );
         assert.deepEqual(reader.get('/Schools/Smith/Students'), {
           readable: true,
@@ -2830,7 +2832,12 @@ export async function qualifyDeviceUpdates({
         });
         assert.deepEqual(reader.get('/'), { readable: false, writable: true });
         // splitWriter writes Jones only; devices:write includes read, so it reads both.
-        const scoped = await readOrgUnitTreeScope(runtime, splitSession, paths);
+        const scoped = await readOrgUnitTreeScope(
+          runtime,
+          splitSession,
+          paths,
+          devicePicker,
+        );
         assert.deepEqual(scoped.get('/Schools/Smith'), {
           readable: true,
           writable: false,
