@@ -294,7 +294,6 @@ export function userAccountJobTypes(
       verifiedBy: 'write-response',
       observed: null,
     }),
-    cacheWrite: async () => [],
   };
   const fieldSteps = userWriteSteps(
     {
