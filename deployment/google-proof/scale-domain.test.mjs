@@ -131,7 +131,7 @@ test('guard: an address, an alias, or a path in place of an ID takes no delete',
   // Google also finds a user by an address and by an alias, and a unit by its path.
   for (const id of [SUBJECT, `real-alias@${DOMAIN}`, 'a/b', '..', ''])
     refuses(deleteUser({ id }), 'id');
-  // An ID inside a list has another digest than the ID, so it would hide an outside unit.
+  // Only a plain text is an ID.
   for (const id of [
     'campus-commander-root',
     'Real Staff',
@@ -162,6 +162,8 @@ test('guard: an outside address inside the root takes no create and no delete', 
     refuses(createUser({ primaryEmail }), 'address');
     refuses(deleteUser({ primaryEmail }), 'address');
   }
+  // Only a text is an address.
+  refuses(createUser({ primaryEmail: [`cc-test-7@${DOMAIN}`] }), 'address');
 });
 
 test('guard: a test address outside the root takes no create and no delete', () => {
@@ -206,6 +208,10 @@ test('guard: other letter case changes no decision', () => {
   admits(deleteUnit(path));
   admits(deleteUnit(`${ROOT}/x`), { root: ROOT.toUpperCase() });
   refuses(deleteUser({ orgUnitPath: '/REAL STAFF' }), 'unit');
+  // An outside ID in other letters stays an outside ID.
+  refuses(deleteUser({ id: 'REAL-7' }), 'outside-id');
+  refuses(deleteUnit(path, 'id:Real-Unit'), 'outside-id');
+  refuses({ method: 'GET', url: `${users}/Real-7` }, 'read');
 });
 
 test('guard: an encoded path takes no write', () => {

@@ -190,6 +190,8 @@ const lower = (value) => String(value).toLowerCase();
 const USER_ID = /^[\w-]+$/;
 const UNIT_ID = /^id:[\w-]+$/;
 const isId = (id, form) => typeof id === 'string' && form.test(id);
+/** The digest of an ID. Another letter case gives the same digest, so it hides no outside ID. */
+const idDigest = (id) => fingerprint(lower(id));
 
 /** The segments of a unit path in lower case, or null for a path that can name another unit. */
 function segmentsOf(path) {
@@ -211,6 +213,7 @@ function levelBelow(root, path) {
 }
 
 function isTestAddress(address, domain) {
+  if (typeof address !== 'string') return false;
   const [local, ...rest] = lower(address).split('@');
   return /^cc-test-[1-9]\d*$/.test(local) && rest.join('@') === domain;
 }
@@ -227,7 +230,7 @@ const isOwnCategory = (schema) => shapeOf(schema) === shapeOf(CATEGORY_BODY);
 function strangerReason(user, { domain, root, outside }) {
   const { id, primaryEmail, orgUnitPath } = user;
   if (!isId(id, USER_ID)) return 'id';
-  if (outside.has(fingerprint(id))) return 'outside-id';
+  if (outside.has(idDigest(id))) return 'outside-id';
   if (!isTestAddress(primaryEmail, domain)) return 'address';
   return levelBelow(root, orgUnitPath) === null ? 'unit' : null;
 }
@@ -272,7 +275,7 @@ export function requireRequest(request, scope) {
   if (method === 'GET') {
     if ([users, units, schemas].includes(url)) return;
     const key = decodeURIComponent(url.slice(users.length + 1));
-    const isOutside = scope.outside.has(fingerprint(key));
+    const isOutside = scope.outside.has(idDigest(key));
     const admitted =
       isTestAddress(key, domain) || (isId(key, USER_ID) && !isOutside);
     if (!admitted || url !== userUrl(baseUrl, key)) refuse('read');
@@ -297,7 +300,7 @@ export function requireRequest(request, scope) {
   } else if (fresh && is('DELETE', `${units}/${fresh.orgUnitId}`)) {
     const { orgUnitId: id, orgUnitPath } = fresh;
     if (!isId(id, UNIT_ID)) refuse('id');
-    if (scope.outside.has(fingerprint(id))) refuse('outside-id');
+    if (scope.outside.has(idDigest(id))) refuse('outside-id');
     if (!(levelBelow(root, orgUnitPath) >= 1)) refuse('unit');
   } else refuse('kind');
 }
@@ -335,7 +338,7 @@ async function writeJson(path, value) {
 /** The digest of each resource by the digest of its ID. */
 const digestsOf = (items, key) =>
   Object.fromEntries(
-    items.map((item) => [fingerprint(item[key]), fingerprint(item)]),
+    items.map((item) => [idDigest(item[key]), fingerprint(item)]),
   );
 
 /**
@@ -597,7 +600,7 @@ export async function runScale(command, credential, options) {
   const ownUnits = (units) => {
     const below = units.filter(isBelow);
     const isOwn = (unit) =>
-      nameOf(unit) && !scope.outside.has(fingerprint(unit.orgUnitId));
+      nameOf(unit) && !scope.outside.has(idDigest(unit.orgUnitId));
     if (!below.every(isOwn)) throw halt('root-holds-another-unit');
     const level = ({ orgUnitPath }) => levelBelow(root, orgUnitPath);
     return below.sort((left, right) => level(right) - level(left));
