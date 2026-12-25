@@ -1,0 +1,377 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  USER_ADMIN_ROLE_LABELS,
+  USER_EXPORT_USER_LIMIT,
+  USER_REPORT_COLUMN_LIMIT,
+  USER_REPORT_FIELD_IDS,
+  USER_REPORT_FIELD_LABELS,
+  USER_STATUS_LABELS,
+  USER_TWO_STEP_LABELS,
+  userExportFileName,
+  userExportReceiptSchema,
+  userExportRequestSchema,
+  userReportCellText,
+} from './user-export.ts';
+import { DEVICE_IMPORT_ROW_LIMIT } from './device-import.ts';
+import { userRowSchema, userSortFieldSchema } from './users.ts';
+
+const refuses = (schema, value, message) =>
+  assert.equal(schema.safeParse(value).success, false, message);
+
+const edit = {
+  gridId: 'users',
+  tabId: '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0',
+  purpose: 'edit',
+  sort: { field: 'fullName', direction: 'asc' },
+  columns: [],
+};
+/** The eight visible columns of state 07. */
+const report = {
+  ...edit,
+  purpose: 'report',
+  columns: [
+    'fullName',
+    'primaryEmail',
+    'orgUnitPath',
+    'status',
+    'lastLoginTime',
+    'twoStep',
+    'attr:Student_Data.Grade_Level',
+    'attr:Student_Data.Homeroom',
+  ],
+};
+const attributes = (length) =>
+  Array.from({ length }, (_, index) => `attr:Student_Data.Field_${index}`);
+
+test('the export request takes an edit export and a report', () => {
+  assert.deepEqual(userExportRequestSchema.parse(edit), edit);
+  assert.deepEqual(userExportRequestSchema.parse(report), report);
+  for (const field of userSortFieldSchema.options)
+    assert.equal(
+      userExportRequestSchema.safeParse({
+        ...edit,
+        sort: { field, direction: 'desc' },
+      }).success,
+      true,
+      `${field} sorts an export.`,
+    );
+  // The grid has no server sort for these two columns.
+  for (const field of ['twoStep', 'adminRole'])
+    refuses(userExportRequestSchema, {
+      ...edit,
+      sort: { field, direction: 'asc' },
+    });
+  refuses(userExportRequestSchema, {
+    ...edit,
+    sort: { field: 'fullName', direction: 'up' },
+  });
+  refuses(userExportRequestSchema, { ...edit, gridId: 'devices' });
+  refuses(userExportRequestSchema, { ...edit, tabId: 'tab-1' });
+  refuses(userExportRequestSchema, { ...edit, purpose: 'archive' });
+  for (const key of Object.keys(edit)) {
+    const { [key]: _, ...rest } = edit;
+    refuses(userExportRequestSchema, rest, `${key} is required.`);
+  }
+});
+
+test('the export request refuses a format, a schedule, and each unknown key', () => {
+  for (const request of [edit, report]) {
+    refuses(userExportRequestSchema, { ...request, format: 'csv' });
+    refuses(userExportRequestSchema, {
+      ...request,
+      schedule: {
+        frequency: 'daily',
+        runTime: '09:00',
+        startDate: '2026-12-01',
+      },
+    });
+    refuses(userExportRequestSchema, { ...request, extra: true });
+    refuses(userExportRequestSchema, {
+      ...request,
+      sort: { ...request.sort, extra: true },
+    });
+  }
+});
+
+test('a report names 1 to 110 columns, and an edit export names none', () => {
+  const all = [...USER_REPORT_FIELD_IDS, ...attributes(100)];
+  assert.equal(all.length, 110);
+  assert.equal(USER_REPORT_COLUMN_LIMIT, 110);
+  assert.equal(
+    userExportRequestSchema.safeParse({ ...report, columns: all }).success,
+    true,
+  );
+  refuses(userExportRequestSchema, {
+    ...report,
+    columns: [...USER_REPORT_FIELD_IDS, ...attributes(101)],
+  });
+  assert.equal(
+    userExportRequestSchema.safeParse({ ...report, columns: ['title'] })
+      .success,
+    true,
+  );
+  refuses(userExportRequestSchema, { ...report, columns: [] });
+  refuses(userExportRequestSchema, { ...edit, columns: ['fullName'] });
+});
+
+test('a column occurs once', () => {
+  for (const column of ['status', 'attr:Student_Data.Homeroom'])
+    refuses(
+      userExportRequestSchema,
+      { ...report, columns: ['fullName', column, column] },
+      `${column} occurs twice.`,
+    );
+  // The key of an attribute has an exact letter case.
+  assert.equal(
+    userExportRequestSchema.safeParse({
+      ...report,
+      columns: ['attr:Student_Data.Homeroom', 'attr:Student_Data.HOMEROOM'],
+    }).success,
+    true,
+  );
+});
+
+test('an unknown column is refused', () => {
+  for (const column of [
+    'aliases',
+    'userId',
+    'twostep',
+    'Student_Data.Homeroom',
+    'attr:Student_Data',
+    'attr:Student_Data.Home.Room',
+    '__proto__',
+    '',
+    null,
+  ])
+    refuses(
+      userExportRequestSchema,
+      { ...report, columns: [column] },
+      `${column} is no column.`,
+    );
+});
+
+/** EXP-001 of states 04 and 05: 50 selected users, 48 rows, and 2 users left out. */
+const receipt = {
+  jobId: '1a2b3c4d-5e6f-4081-92a3-b4c5d6e7f809',
+  displayId: 'EXP-001',
+  status: 'accepted',
+  rows: 48,
+  omittedCount: 2,
+};
+
+test('the export receipt holds the job and both counts', () => {
+  assert.deepEqual(userExportReceiptSchema.parse(receipt), receipt);
+  for (const key of Object.keys(receipt)) {
+    const { [key]: _, ...rest } = receipt;
+    refuses(userExportReceiptSchema, rest, `${key} is required.`);
+  }
+  for (const count of [-1, 1.5, '2']) {
+    refuses(userExportReceiptSchema, { ...receipt, rows: count });
+    refuses(userExportReceiptSchema, { ...receipt, omittedCount: count });
+  }
+  refuses(userExportReceiptSchema, { ...receipt, jobId: 'job-1' });
+  refuses(userExportReceiptSchema, { ...receipt, status: 'running' });
+  refuses(userExportReceiptSchema, { ...receipt, schedule: null });
+  refuses(userExportReceiptSchema, { ...receipt, extra: true });
+});
+
+test('an export receipt carries an EXP display ID', () => {
+  for (const displayId of ['IMP-001', 'CHG-001', 'UAT-001', 'EXP-1', 'exp-001'])
+    refuses(userExportReceiptSchema, { ...receipt, displayId }, displayId);
+});
+
+test('both file names equal the approved names', () => {
+  assert.equal(
+    userExportFileName('edit', 'EXP-001'),
+    'users-for-editing-EXP-001.csv',
+  );
+  assert.equal(
+    userExportFileName('report', 'EXP-002'),
+    'user-report-EXP-002.csv',
+  );
+});
+
+test('an export holds as many users as an import reads rows', () => {
+  assert.equal(USER_EXPORT_USER_LIMIT, 50_000);
+  assert.equal(USER_EXPORT_USER_LIMIT, DEVICE_IMPORT_ROW_LIMIT);
+});
+
+const user = userRowSchema.parse({
+  userId: '100000000000000000001',
+  primaryEmail: 'aaliyah.brooks@example.org',
+  orgUnitPath: '/Students/High School',
+  givenName: 'Aaliyah',
+  familyName: 'Brooks',
+  fullName: 'Aaliyah Brooks',
+  suspended: false,
+  suspensionReason: null,
+  archived: false,
+  lastLoginTime: '2026-10-31T15:42:00-04:00',
+  creationTime: '2024-08-01T23:30:00-05:00',
+  twoStepEnrolled: true,
+  isAdmin: false,
+  isDelegatedAdmin: false,
+  department: 'Science',
+  title: 'Student',
+  aliases: [],
+  customSchemas: {},
+  lastEntitySync: '2026-11-01T10:05:00.000Z',
+  stale: false,
+  recordVersion: 1,
+});
+const cells = (row) =>
+  USER_REPORT_FIELD_IDS.map((id) => userReportCellText(id, row));
+
+test('the ten static columns have the labels of the grid', () => {
+  assert.deepEqual(
+    USER_REPORT_FIELD_IDS.map((id) => [id, USER_REPORT_FIELD_LABELS[id]]),
+    [
+      ['fullName', 'Name'],
+      ['primaryEmail', 'Primary email'],
+      ['orgUnitPath', 'Organization unit'],
+      ['status', 'Status'],
+      ['adminRole', 'Admin role'],
+      ['lastLoginTime', 'Last sign-in'],
+      ['twoStep', '2-step verification'],
+      ['creationTime', 'Created'],
+      ['department', 'Department'],
+      ['title', 'Title'],
+    ],
+  );
+  assert.deepEqual(USER_STATUS_LABELS, {
+    active: 'Active',
+    suspended: 'Suspended',
+    archived: 'Archived',
+  });
+  assert.deepEqual(USER_ADMIN_ROLE_LABELS, {
+    super: 'Super admin',
+    delegated: 'Delegated admin',
+    none: 'Not an admin',
+  });
+  assert.deepEqual(USER_TWO_STEP_LABELS, {
+    enrolled: 'Enrolled',
+    'not-enrolled': 'Not enrolled',
+  });
+});
+
+test('each static cell gives its text for a user with and without a value', () => {
+  // Both times stand in UTC, whatever offset the row carries.
+  assert.deepEqual(cells(user), [
+    'Aaliyah Brooks',
+    'aaliyah.brooks@example.org',
+    '/Students/High School',
+    'Active',
+    'Not an admin',
+    '2026-10-31T19:42:00.000Z',
+    'Enrolled',
+    '2024-08-02T04:30:00.000Z',
+    'Science',
+    'Student',
+  ]);
+  assert.deepEqual(
+    cells({
+      ...user,
+      fullName: null,
+      suspended: true,
+      lastLoginTime: null,
+      twoStepEnrolled: false,
+      isDelegatedAdmin: true,
+      creationTime: null,
+      department: null,
+      title: null,
+    }),
+    [
+      '',
+      'aaliyah.brooks@example.org',
+      '/Students/High School',
+      'Suspended',
+      'Delegated admin',
+      'Never',
+      'Not enrolled',
+      '',
+      '',
+      '',
+    ],
+  );
+  // The precedence of the grid: Archived over Suspended, and Super admin over Delegated admin.
+  const both = {
+    ...user,
+    archived: true,
+    suspended: true,
+    isAdmin: true,
+    isDelegatedAdmin: true,
+  };
+  assert.equal(userReportCellText('status', both), 'Archived');
+  assert.equal(userReportCellText('adminRole', both), 'Super admin');
+});
+
+test('an attribute cell gives its values in order, with Yes and No', () => {
+  const row = {
+    ...user,
+    customSchemas: {
+      Student_Data: {
+        Student_ID: '004521',
+        Grade_Level: 8,
+        Zero: 0,
+        Charger: true,
+        Take_Home: false,
+        Spaces: '   ',
+        Empty: '',
+        Missing: null,
+        Long: 'x'.repeat(501),
+        Programs: [
+          { type: 'custom', customType: 'Club', value: 'Robotics' },
+          { type: 'work', value: 'Band' },
+          { value: true },
+          { value: 3 },
+        ],
+        One: [{ value: 'Band' }],
+        None: [],
+        Unreadable: ['Chess', { type: 'work' }, null],
+      },
+    },
+  };
+  const cell = (name) => userReportCellText(`attr:Student_Data.${name}`, row);
+  assert.equal(cell('Student_ID'), '004521');
+  assert.equal(cell('Grade_Level'), '8');
+  assert.equal(cell('Zero'), '0');
+  assert.equal(cell('Charger'), 'Yes');
+  assert.equal(cell('Take_Home'), 'No');
+  assert.equal(cell('Spaces'), '   ');
+  assert.equal(cell('Long'), 'x'.repeat(501));
+  assert.equal(cell('Programs'), 'Robotics, Band, Yes, 3');
+  assert.equal(cell('One'), 'Band');
+  // An entry without a value has no text.
+  assert.equal(cell('Unreadable'), 'Chess');
+  for (const name of ['Empty', 'Missing', 'None', 'Unknown'])
+    assert.equal(cell(name), '', name);
+  assert.equal(userReportCellText('attr:Unknown.Student_ID', row), '');
+});
+
+test('an attribute cell reads own properties only', () => {
+  // An inherited category, an inherited attribute, and an inherited value of a list entry.
+  for (const customSchemas of [
+    Object.create({ Data: { ID: 'inherited' } }),
+    { Data: Object.create({ ID: 'inherited' }) },
+    { Data: { ID: [Object.create({ value: 'inherited' })] } },
+  ])
+    assert.equal(
+      userReportCellText('attr:Data.ID', { ...user, customSchemas }),
+      '',
+    );
+  // Google allows each of these names, and each one also stands on the prototype of an object.
+  for (const key of ['attr:constructor.name', 'attr:__proto__.constructor'])
+    assert.equal(userReportCellText(key, user), '', key);
+  const row = userRowSchema.parse(
+    JSON.parse(
+      JSON.stringify(user).replace(
+        '"customSchemas":{}',
+        '"customSchemas":{"Data":{},"__proto__":{"constructor":"own","toString":[{"value":"kept"}]}}',
+      ),
+    ),
+  );
+  assert.equal(userReportCellText('attr:Data.constructor', row), '');
+  assert.equal(userReportCellText('attr:__proto__.constructor', row), 'own');
+  assert.equal(userReportCellText('attr:__proto__.toString', row), 'kept');
+});
