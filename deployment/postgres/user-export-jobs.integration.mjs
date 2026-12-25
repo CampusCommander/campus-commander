@@ -639,18 +639,72 @@ export async function qualifyUserExportJobs({
     );
 
     await checkTrial(
+      'UX one scope: each permission uses its own coverage',
+      async () => {
+        for (const right of RIGHTS) {
+          const others = RIGHTS.filter((one) => one !== right);
+          const actor = await person(others, [[right], [A]]);
+          const answer = await create(actor, [user('a1'), user('b')]);
+          assert.deepEqual(answer.users, [user('a1')], right);
+          // A user outside User Read is hidden, so the count does not hold that user.
+          const omitted = right === 'users:read' ? 0 : 1;
+          assert.deepEqual(bare(answer).receipt, receipt(1, omitted), right);
+        }
+      },
+    );
+
+    /** 50,000 more users in the OU A. It answers their IDs in grid order. */
+    const addMany = async (session) => {
+      await session.query(
+        `INSERT INTO cc.users SELECT (jsonb_populate_record(u,jsonb_build_object('user_id','ux-many-'||n,
+           'primary_email','ux-many-'||n||'@example.org'))).*
+         FROM cc.users u,generate_series(1,50000) n WHERE u.user_id=$1`,
+        [user('a1')],
+      );
+      return Array.from(
+        { length: 50_000 },
+        (_, index) => `ux-many-${50_000 - index}`,
+      );
+    };
+    await check(
+      'UX no statistics: 50,000 users pass inside the statement limit of the API on a table without statistics',
+      () =>
+        sessions(['postgres'], async (session) => {
+          await session.query('SET LOCAL statement_timeout=0');
+          // ANALYZE takes this lock too, so no autovacuum writes statistics before the rollback.
+          await session.query(
+            'LOCK TABLE cc.users IN SHARE UPDATE EXCLUSIVE MODE',
+          );
+          const users = await addMany(session);
+          await session.query(
+            "DELETE FROM pg_statistic WHERE starelid='cc.users'::regclass",
+          );
+          await session.query(
+            "UPDATE pg_class SET reltuples=-1,relpages=0 WHERE oid='cc.users'::regclass",
+          );
+          const { rows } = await session.query(
+            `SELECT reltuples,(SELECT count(*)::int FROM pg_stats
+               WHERE schemaname='cc' AND tablename='users') AS stats
+             FROM pg_class WHERE oid='cc.users'::regclass`,
+          );
+          assert.deepEqual(rows, [{ reltuples: -1, stats: 0 }]);
+          // The limit of api/src/app/database/database.service.ts.
+          await session.query("SET LOCAL statement_timeout='5s'");
+          const answer = await create(picker, users, {}, session);
+          assert.ok(
+            isDeepStrictEqual(answer.users, users),
+            'The job holds each user in grid order.',
+          );
+          assert.deepEqual(bare(answer).receipt, receipt(50_000, 0));
+        }),
+    );
+
+    await checkTrial(
       'UX limit: 50,000 users pass in grid order, and one more user fails',
       async () => {
-        await admin(
-          `INSERT INTO cc.users SELECT (jsonb_populate_record(u,jsonb_build_object('user_id','ux-many-'||n,
-             'primary_email','ux-many-'||n||'@example.org'))).*
-           FROM cc.users u,generate_series(1,50000) n WHERE u.user_id=$1`,
-          [user('a1')],
-        );
-        const users = Array.from(
-          { length: 50_000 },
-          (_, index) => `ux-many-${50_000 - index}`,
-        );
+        const users = await addMany(migrator);
+        // This session planned the function on a table of a few users. A new plan reads the new size.
+        await admin('SET LOCAL plan_cache_mode=force_custom_plan');
         const job = randomUUID();
         const answer = await create(picker, users, { job });
         // A failing `deepEqual` builds a diff of both lists, and this size takes some 80 GB for it.

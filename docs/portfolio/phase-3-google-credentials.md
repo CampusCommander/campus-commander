@@ -96,6 +96,15 @@ The [sanitized result](../../deployment/evidence/user-signout-live-2026-12-25.js
 No Directory read shows a session, so the check does not prove that a browser session ended.
 It does not prove that a role through a group shows. No sign-out job ran against Google.
 
+### Password reset — 2026-12-25
+
+The owner permitted a password change of his test user, and the check changed no other account.
+The reset functions of the application sent each reset, and the [sanitized result](../../deployment/evidence/user-password-live-2026-12-25.json) records each answer and its limits.
+Google refused a password of three characters with HTTP 400 and changed no account field, and it refused a made-up user ID with HTTP 404.
+It accepted two random passwords with HTTP 200, and the forced password change showed after 0.3 seconds and its end after 50.8 seconds.
+Nobody knows the last password, so the test user needs a new reset before a sign-in.
+No Directory read shows a password or a session, so the check does not prove that a sign-in with the old password fails.
+
 ## Revised acceptance gates
 
 | Original background OAuth gate                 | DWD gate                                                                                                       |

@@ -65,6 +65,8 @@ import { qualifyUserWriteJobs } from './user-write-jobs.integration.mjs';
 import { qualifyJobSchedules } from './job-schedules.integration.mjs';
 import { qualifyImportValidationJobs } from './import-validation-jobs.integration.mjs';
 import { qualifyImportApplyJobs } from './import-apply-jobs.integration.mjs';
+import { qualifyUserImportValidationJobs } from './user-import-validation-jobs.integration.mjs';
+import { qualifyUserImportApplyJobs } from './user-import-apply-jobs.integration.mjs';
 import { qualifyEntityHeld } from './entity-held.integration.mjs';
 import { qualifyEntityJobIndex } from './entity-job-index.integration.mjs';
 import { qualifyAuditRecordsRead } from './audit-records.integration.mjs';
@@ -1159,6 +1161,23 @@ try {
       connect,
       close,
       password,
+    })),
+  );
+  // Users S5-B4: the validation and the change of a user import on the same plan functions.
+  results.push(
+    ...(await qualifyUserImportValidationJobs({
+      migrator: migrators[0],
+      connect,
+      close,
+      issuer,
+    })),
+  );
+  results.push(
+    ...(await qualifyUserImportApplyJobs({
+      migrator: migrators[0],
+      connect,
+      close,
+      issuer,
     })),
   );
   // Slice 7z2: the old sync objects are gone, and the replaced functions answer from the full

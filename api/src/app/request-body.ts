@@ -1,5 +1,5 @@
 import type { NextFunction, Request, Response } from 'express';
-import { INVALID_REQUEST } from './security';
+import { INVALID_REQUEST, securityHeaders } from './security';
 import { USER_ATTRIBUTE_PREVIEW_BODY_LIMIT } from './users/user-attribute-previews';
 
 /** The one route above the 100 KB JSON default. */
@@ -115,11 +115,6 @@ async function readPasswordResetBody(
       .json({ code, message, correlationId: request.correlationId });
     return;
   }
-  // A database connection that opens inside this request keeps the request in memory for its own
-  // life. So the body goes with the answer, after the log filter read it.
-  response.once('close', () => {
-    request.body = undefined;
-  });
   next();
 }
 
@@ -174,3 +169,46 @@ export function previewBodyError(
   }
   next(error);
 }
+
+/**
+ * Drop the body of each request when its response closes, whatever parser read it. A database
+ * connection that opens inside a request keeps that request in memory for its own life, and a body
+ * can hold a credential.
+ *
+ * A client can leave before its answer. The handler then still runs, and the log line of a fault
+ * takes the values to redact from the body. So that body goes with the answer that nobody gets.
+ */
+export function dropRequestBody(
+  request: Request,
+  response: Response,
+  next: NextFunction,
+): void {
+  const drop = () => {
+    request.body = undefined;
+  };
+  response.once('close', () => {
+    // The part that no reader took stays in the chunk list of the stream.
+    while (request.read() !== null);
+    if (response.writableEnded) {
+      drop();
+      return;
+    }
+    const end = response.end;
+    response.end = (...input: unknown[]) => {
+      drop();
+      return Reflect.apply(end, response, input);
+    };
+  });
+  next();
+}
+
+/**
+ * The middleware of each request, in its order. `main.ts` installs this one list, and a test that
+ * installs it runs the same chain.
+ */
+export const requestMiddleware = [
+  dropRequestBody,
+  securityHeaders,
+  previewBodyParser,
+  previewBodyError,
+] as const;

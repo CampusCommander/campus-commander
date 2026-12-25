@@ -171,7 +171,7 @@ export const GOOGLE_CAPABILITIES = Object.freeze([
     requiredForConnection: false,
     label: 'User admin roles',
     enabled: true,
-    qualified: false,
+    qualified: true,
     scope:
       'https://www.googleapis.com/auth/admin.directory.rolemanagement.readonly',
     method: 'roleAssignments.list',
