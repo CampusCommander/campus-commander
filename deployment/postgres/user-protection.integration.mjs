@@ -28,6 +28,7 @@ const CATALOG_ORDER = [
   'users:write',
   'users:bulk-actions',
   'users:reset-password',
+  'users:export',
   'jobs:read',
   'jobs:manage',
 ];
@@ -441,9 +442,9 @@ export async function qualifyUserProtection({
 
   try {
     await check(
-      'catalog: 15 asset actions, the new action after users:bulk-actions, User Password Reset label, users:read only include, platform only, not whole-domain, and DB trigger refusal',
+      'catalog: 16 asset actions, the new action after users:bulk-actions, User Password Reset label, users:read only include, platform only, not whole-domain, and DB trigger refusal',
       async () => {
-        assert.equal(ASSET_ACTIONS.length, 15);
+        assert.equal(ASSET_ACTIONS.length, 16);
         assert.equal(
           ASSET_ACTIONS.indexOf('users:reset-password'),
           ASSET_ACTIONS.indexOf('users:bulk-actions') + 1,
@@ -479,7 +480,7 @@ export async function qualifyUserProtection({
         const applicationActions = await admin(
           'SELECT action,scope_kinds FROM cc.application_actions ORDER BY action',
         );
-        assert.equal(applicationActions.length, 29);
+        assert.equal(applicationActions.length, 30);
         assert.deepEqual(
           applicationActions.find(
             (row) => row.action === 'users:reset-password',
@@ -489,7 +490,7 @@ export async function qualifyUserProtection({
         const assetActions = await admin(
           'SELECT action,includes,whole_domain FROM cc.asset_actions ORDER BY action',
         );
-        assert.equal(assetActions.length, 15);
+        assert.equal(assetActions.length, 16);
         assert.deepEqual(
           assetActions.map((row) => row.action),
           [...ASSET_ACTIONS].sort(),
@@ -519,7 +520,7 @@ export async function qualifyUserProtection({
     );
 
     await check(
-      'role answer: 15 permissions in the 087 order, with users:reset-password between users:bulk-actions and jobs:read',
+      'role answer: 16 permissions in the 091 order, with users:reset-password and users:export between users:bulk-actions and jobs:read',
       async () => {
         const roleId = await roleOf('S4B1 Order Role', CATALOG_ORDER);
         const answer = (
@@ -529,6 +530,10 @@ export async function qualifyUserProtection({
         assert.equal(
           answer.permissions.indexOf('users:reset-password'),
           answer.permissions.indexOf('users:bulk-actions') + 1,
+        );
+        assert.equal(
+          answer.permissions.indexOf('users:export'),
+          answer.permissions.indexOf('users:reset-password') + 1,
         );
       },
     );

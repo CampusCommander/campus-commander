@@ -13,6 +13,7 @@ import {
   DEVICE_EDIT_TEMPLATE_HEADERS,
   createCsvWriter,
   deviceEditEscapeCell,
+  deviceImportUnitRejectionText,
 } from '@campus/application-contracts';
 import {
   batchPath,
@@ -2014,6 +2015,68 @@ test('G14: the new rejected file streams the same bytes as the old download', as
   assert.match(bytes.toString('utf8'), /\t=1\+1/);
 });
 
+test('the rejected file holds no later line that can name another device', async () => {
+  const { jobId, executionId } = await seedCompleted();
+  const planted = '/Nope\ndevice-other,,,DISABLED,\nBack in cart 4';
+  const notes = 'Loaner\nBack in cart 4';
+  const reason = deviceImportUnitRejectionText(planted);
+  const rowOf = (cells) =>
+    DEVICE_EDIT_TEMPLATE_HEADERS.map((_, index) => cells[index] ?? '');
+  const fileOf = (rows) => {
+    const writer = createCsvWriter();
+    return writer.start() + rows.map((row) => writer.row(row)).join('');
+  };
+  const replace = async (file, write) => {
+    await rm(path.join(dir, 'jobs', file), { force: true });
+    await write(file);
+  };
+  // Each cell of the first row holds the planted line, and the reason repeats the unit.
+  await replace(uploadPath(jobId), (file) =>
+    activeStore.write(
+      file,
+      Buffer.from(
+        fileOf([
+          DEVICE_EDIT_TEMPLATE_HEADERS,
+          Array(DEVICE_EDIT_TEMPLATE_HEADERS.length).fill(planted),
+          rowOf({ 0: 'dev3', 7: notes }),
+        ]),
+      ),
+      MAX,
+    ),
+  );
+  await replace(batchPath(jobId, executionId, 'readSource', 0), (file) =>
+    writeSourceRecords(
+      file,
+      [2, 3].map((row) => ({
+        k: 'rejected',
+        row,
+        deviceIdCell: 'dev3',
+        reasons: [
+          {
+            column: 'Organization unit',
+            submittedValue: planted,
+            reason: row === 2 ? reason : 'The unit is unknown.',
+          },
+        ],
+      })),
+    ),
+  );
+  const response = await fetch(
+    `${origin}/api/devices/imports/IMP-500/rejected`,
+    { headers: { origin, 'x-csrf-token': session.csrfToken } },
+  );
+  assert.equal(response.status, 200);
+  const token = '[read only]';
+  assert.equal(
+    Buffer.from(await response.arrayBuffer()).toString('utf8'),
+    fileOf([
+      [...DEVICE_EDIT_TEMPLATE_HEADERS, 'Row', 'Reason'],
+      [...DEVICE_EDIT_TEMPLATE_HEADERS.map(() => token), '2', token],
+      [...rowOf({ 0: 'dev3', 7: notes }), '3', 'The unit is unknown.'],
+    ]),
+  );
+});
+
 test('a rejected file keeps a formula cell quoted and needs devices:read and visibility', async () => {
   await seedCompleted();
   await reset({ actions: ['devices:write', 'devices:bulk-actions'] });
@@ -2359,6 +2422,7 @@ const scopedCoverage = [
   'users:write',
   'users:bulk-actions',
   'users:reset-password',
+  'users:export',
   'users:schema-manage',
   'jobs:read',
   'jobs:manage',

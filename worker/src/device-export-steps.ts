@@ -5,7 +5,9 @@ import {
   createCsvReader,
   createCsvWriter,
   deviceEditEscapeCell,
+  deviceEditFileValue,
   deviceEditRowChecksum,
+  deviceEditUnescapeCell,
   deviceExportFileName,
   deviceReportCellText,
   freshnessCutoff,
@@ -322,10 +324,15 @@ class BuildExportStep implements JobExternalStep {
         record,
         freshnessCutoff('device', this.now().getTime()),
       );
-    // A Sheet writes RAW values, so its rows skip the formula tab (design section 6, step 1).
-    // The checksum covers the same unescaped values either way.
-    if (formatOf(context.options) === 'sheet') return await editValues(record);
-    return await editCells(record);
+    // A Sheet writes RAW values, so its rows skip the formula tab (design section 6, step 1). A
+    // value that the import would read as a guarded cell keeps it, so the row reads as unedited.
+    const values = await editValues(record);
+    const raw = formatOf(context.options) === 'sheet';
+    return values.map((value) =>
+      raw && deviceEditUnescapeCell(value) === value
+        ? value
+        : deviceEditEscapeCell(value),
+    );
   }
 }
 
@@ -700,40 +707,42 @@ function batteryOf(record: ExportDeviceRecord): DeviceBattery {
   };
 }
 
-/** The eight values that the row checksum covers (design section 5, item 4). */
-function checksumRow(record: ExportDeviceRecord) {
-  return {
-    deviceId: record.deviceId,
-    status: record.status,
-    annotatedAssetId: record.assetTag,
-    annotatedLocation: record.annotatedLocation,
-    annotatedUser: record.annotatedUser,
-    notes: record.notes,
-    orgUnitPath: record.orgUnitPath,
-  };
-}
-
-/** The ten values of one edit row: the template columns and the row checksum. */
+/**
+ * The ten values of one edit row, without the formula tab: the template columns and the row
+ * checksum. The checksum covers each value as the file holds it, so a row with a `[read only]` cell
+ * reads as unedited too (design section 5, item 4).
+ */
 async function editValues(record: ExportDeviceRecord): Promise<string[]> {
-  const checksum = await deviceEditRowChecksum(checksumRow(record));
-  return [
+  const values = [
     record.deviceId,
     record.serialNumber,
-    record.model ?? '',
+    record.model,
     // Google's status value, not the grid label (design section 5, item 3).
-    record.status ?? '',
-    record.assetTag ?? '',
-    record.annotatedLocation ?? '',
-    record.annotatedUser ?? '',
-    record.notes ?? '',
+    record.status,
+    record.assetTag,
+    record.annotatedLocation,
+    record.annotatedUser,
+    record.notes,
     record.orgUnitPath,
-    checksum,
-  ];
-}
-
-/** The cells of one edit row, each escaped for a CSV file. */
-async function editCells(record: ExportDeviceRecord): Promise<string[]> {
-  return (await editValues(record)).map((cell) => deviceEditEscapeCell(cell));
+  ].map((value) => deviceEditFileValue(value ?? ''));
+  const [deviceId, , , status, ...fields] = values;
+  const [
+    annotatedAssetId,
+    annotatedLocation,
+    annotatedUser,
+    notes,
+    orgUnitPath,
+  ] = fields;
+  const checksum = await deviceEditRowChecksum({
+    deviceId,
+    status,
+    annotatedAssetId,
+    annotatedLocation,
+    annotatedUser,
+    notes,
+    orgUnitPath,
+  });
+  return [...values, checksum];
 }
 
 /** The report row of one device: the grid columns of the contract. */

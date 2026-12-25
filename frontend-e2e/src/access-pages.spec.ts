@@ -61,6 +61,7 @@ const AREAS = [
       ['users:write', 'User Write', ['users:read']],
       ['users:bulk-actions', 'User Bulk Actions', ['users:read']],
       ['users:reset-password', 'User Password Reset', ['users:read']],
+      ['users:export', 'User Export', ['users:read']],
     ],
   },
   {
@@ -160,8 +161,8 @@ function assignmentRow(
 function initial(): MockState {
   return {
     roles: [
-      roleRow(1, 'Asset Super Admin', 'asset-super-admin', 15, 1),
-      roleRow(2, 'Platform Admin', 'platform-admin', 15, 1),
+      roleRow(1, 'Asset Super Admin', 'asset-super-admin', 16, 1),
+      roleRow(2, 'Platform Admin', 'platform-admin', 16, 1),
       roleRow(3, 'Building Technician', null, BT.length, 1, 3),
       roleRow(4, 'Tech Lead', null, TECH_LEAD.length, 1),
     ],
@@ -787,7 +788,7 @@ test('B2 state 01: the roles list', async ({ page }) => {
   ).toContainText('All');
   await expect(
     table.getByRole('row', { name: /Asset Super Admin/ }),
-  ).toContainText('15');
+  ).toContainText('16');
   await expect(
     page.getByRole('button', { name: 'Open role Platform Admin' }),
   ).toHaveCount(0);
@@ -1100,6 +1101,7 @@ test('B4: states 01, 02, 06, and 12 keep the approved geometry', async ({
     'User Bulk Actions',
     'User Schema Manage',
     'User Password Reset',
+    'User Export',
   ]);
   approx((await boxOf(page, '.name-row')).y, 172, 'name row y');
   approx((await boxOf(page, '.perm-groups')).y, 282, 'panels y');

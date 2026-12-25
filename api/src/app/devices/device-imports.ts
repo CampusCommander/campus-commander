@@ -18,6 +18,7 @@ import {
   createCsvWriter,
   deprovisionReasonSchema,
   deviceEditEscapeCell,
+  deviceEditFileValue,
   deviceEditUnescapeCell,
   deviceImportModeSchema,
   deviceImportNotRunReasonSchema,
@@ -2088,10 +2089,11 @@ export class DeviceImports {
           cells.push('');
         // The download escapes every cell again, so a stored value that starts a formula stays
         // text in a spreadsheet (design section 6.4). Every template column takes the same rule.
+        // A reason can repeat a cell, so the last two columns pass the rule of the file value too.
         yield Buffer.from(
           writer.row(
             [...cells, String(row.row), reasons.join('; ')].map((cell) =>
-              deviceEditEscapeCell(cell),
+              deviceEditEscapeCell(deviceEditFileValue(cell)),
             ),
           ),
         );

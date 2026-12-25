@@ -25,7 +25,8 @@ test('C1: an identity without both keys parses to the two defaults', () => {
   assert.equal(identity.scopeRevision, 1);
 });
 
-test('C2: fifteen coverage entries pass and a sixteenth refuses', () => {
+test('C2: sixteen coverage entries pass and a seventeenth refuses', () => {
+  assert.equal(ASSET_ACTIONS.length, 16);
   const full = identitySchema.parse({
     ...person,
     assetCoverage: ASSET_ACTIONS.map(coverage),
