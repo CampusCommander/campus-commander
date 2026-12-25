@@ -169,6 +169,12 @@ test('a permitted request of each form reaches Google as the gate read it', asyn
   for (const { headers } of others)
     assert.equal(headers.authorization, authorization);
   assert.equal(others[1].headers['x-unknown'], undefined);
+  // The Google client names the form type also for the token check, which has no body.
+  for (const { headers } of [first, others[0]])
+    assert.match(
+      headers['content-type'],
+      /^application\/x-www-form-urlencoded/,
+    );
   assert.deepEqual(
     [...others[2].body.matchAll(/^(\S+ \S+)\r$/gm)]
       .map((match) => match[1])

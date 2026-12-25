@@ -30,6 +30,7 @@ const FORMS = new Map([
   ['POST www.googleapis.com/batch/admin/directory_v1', 'batch'],
 ]);
 const DIRECTORY_READ = 'GET admin.googleapis.com/';
+const FORM_TYPE = 'application/x-www-form-urlencoded';
 /** A header that names another method, and a body that another reader can cut or decode. */
 const BARRED_HEADER = /method|override|^transfer-encoding$|^content-encoding$/;
 const BODY_LIMIT = 8 * 1024 * 1024;
@@ -104,11 +105,12 @@ export function admit({ method, target, headers, body }) {
   const kind = kindOf(`${method} ${host}${target}`);
   let read = null;
   if (!Object.keys(headers).some((name) => BARRED_HEADER.test(name))) {
-    if (kind === 'token' && isReadToken(body))
-      read = { type: 'application/x-www-form-urlencoded', body };
+    if (kind === 'token' && isReadToken(body)) read = { type: FORM_TYPE, body };
+    else if (kind === 'tokeninfo' && body === '')
+      read = { type: FORM_TYPE, body };
     else if (kind === 'batch') read = readBatch(headers['content-type'], body);
-    else if (kind === 'tokeninfo' || kind.startsWith('read '))
-      read = body === '' && isPlainTarget(target) ? { body } : null;
+    else if (kind.startsWith('read ') && body === '' && isPlainTarget(target))
+      read = { body };
   }
   if (read === null) return { kind, status: kind === 'token' ? 401 : 403 };
   return {
@@ -201,7 +203,6 @@ export function createGate({ key, cert, connect = {} }) {
       const startedAt = performance.now();
       const { method, url: target, headers } = incoming;
       let decision = { kind: 'other', status: 403 };
-      let tally;
       try {
         const body = await textOf(incoming, BODY_LIMIT);
         decision = admit({ method, target, headers, body });
@@ -209,7 +210,7 @@ export function createGate({ key, cert, connect = {} }) {
         // The body broke off or is too long, so the decision above stands.
       }
       const { kind, request, status, parts } = decision;
-      tally = tallyOf(kind);
+      const tally = tallyOf(kind);
       if (!request) {
         tally.refused += 1;
         const error =

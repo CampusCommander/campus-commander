@@ -102,9 +102,12 @@ import {
   refreshOrgUnitHierarchy,
   reviewScenario as selectedReviewScenario,
 } from './ou-access-review.mjs';
+import { labelled, readGateSettings } from './google-read-gate-fixture.mjs';
 
+// The read gate stands between the app and Google. Each other mode has null here.
+const readGate = readGateSettings();
 const docker = (...args) =>
-  execFileSync('docker', args, {
+  execFileSync('docker', labelled(readGate?.card, args), {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
@@ -178,8 +181,8 @@ const clientReview = process.env.CC_CLIENT_REVIEW === '1';
 const testLimitMs = clientReview ? Infinity : 300000;
 const reviewGoogle = process.env.CC_CLIENT_REVIEW_GOOGLE ?? '';
 assert.ok(
-  ['', 'admin-sdk-mock'].includes(reviewGoogle),
-  'CC_CLIENT_REVIEW_GOOGLE must be unset or admin-sdk-mock.',
+  ['', 'admin-sdk-mock', 'read-gate'].includes(reviewGoogle),
+  'CC_CLIENT_REVIEW_GOOGLE must be unset, admin-sdk-mock, or read-gate.',
 );
 const mockReview = reviewGoogle === 'admin-sdk-mock';
 assert.ok(
@@ -348,10 +351,19 @@ test(
         () =>
           Promise.allSettled([
             rm(directory, { recursive: true, force: true }),
-            ...names.map((name) => dockerAsync('rm', '-f', name)),
+            ...names.map((name) =>
+              dockerAsync('rm', '-f', ...(readGate ? ['-v'] : []), name),
+            ),
           ]),
         teardownBounds.filesMs + teardownBounds.containerMs,
       );
+      // A container can write until it stops, and this folder can hold data of real accounts.
+      if (readGate)
+        await step(
+          'remove the run directory again',
+          () => rm(directory, { recursive: true, force: true }),
+          teardownBounds.filesMs,
+        );
       if (removal.value) {
         const leftInPlace = removal.value.filter(
           (entry) =>
@@ -449,6 +461,8 @@ test(
         `POSTGRES_PASSWORD=${password}`,
         '-p',
         '127.0.0.1::5432',
+        // The accounts of a live run stay in memory. No volume keeps them.
+        ...(readGate ? ['--tmpfs', '/var/lib/postgresql'] : []),
         dbImage,
       );
       const dbPort = Number(
@@ -538,8 +552,9 @@ test(
           ),
         };
       }
-      // A mock-backed run reaches Google over the network and loads no preload.
-      if (applicationPhase === 3 && !mockReview) {
+      // A mock-backed run and a run behind the read gate reach Google over the network, so they
+      // load no preload.
+      if (applicationPhase === 3 && !mockReview && !readGate) {
         await writeFile(
           join(directory, 'google-connection-preload.cjs'),
           await readFile('api-e2e/google-connection-preload.cjs'),
@@ -742,6 +757,7 @@ test(
         `${redisConfig}:/tmp/redis.conf:ro`,
         '-p',
         '127.0.0.1::6379',
+        ...(readGate ? ['--tmpfs', '/data'] : []),
         redisImage,
         'redis-server',
         '/tmp/redis.conf',
@@ -794,13 +810,25 @@ test(
       mockExit = mockWatch ? startMockExitGuard({ watch: mockWatch }) : null;
       /** Run one startup step. A mock exit fails it and every later step. */
       const startup = (run) => (mockExit ? mockExit.step(run) : run());
-      // One PEM bundle holds the review TLS certificate and the mock CA.
-      const trustBundle = mock ? join(directory, 'client-review-ca.pem') : cert;
-      if (mock)
+      // The check loads its modules in its own mode only.
+      const scale = readGate
+        ? await (
+            await import('./scale-app-check.mjs')
+          ).startScaleStack({
+            ...{ docker, directory, network, names, nodeImage },
+            live: readGate.live,
+          })
+        : null;
+      const googleCa = mock?.ca ?? scale?.gate.ca;
+      // One PEM bundle holds the review TLS certificate and the CA of the mock or of the gate.
+      const trustBundle = googleCa
+        ? join(directory, 'client-review-ca.pem')
+        : cert;
+      if (googleCa)
         await startup(async () =>
           writeFile(
             trustBundle,
-            `${await readFile(cert, 'utf8')}\n${mock.ca}\n`,
+            `${await readFile(cert, 'utf8')}\n${googleCa}\n`,
             {
               mode: 0o600,
             },
@@ -817,9 +845,10 @@ test(
           password,
           nodeImage,
           workerImage: packaged ? applicationImages.worker : undefined,
-          ...(mock
+          ...(googleCa
             ? { inProcessGoogle: false, extraCaCerts: trustBundle }
             : {}),
+          ...(scale ? { googleHosts: scale.gate.hosts } : {}),
           ...(mockExit ? { stopped: () => mockExit.exited() } : {}),
         }),
       );
@@ -893,7 +922,7 @@ test(
         ).match(/^FROM (node:\S+)/m)[1];
         const child = spawn(
           'docker',
-          [
+          labelled(readGate?.card, [
             'run',
             '--rm',
             '--name',
@@ -904,6 +933,7 @@ test(
             `127.0.0.1:${listenPort}:${listenPort}`,
             '--add-host',
             'host.docker.internal:host-gateway',
+            ...(scale?.gate.hosts ?? []),
             '--user',
             `${process.getuid()}:${process.getgid()}`,
             '--workdir',
@@ -925,14 +955,14 @@ test(
             '-e',
             `CC_CONFIG_FILE=${configPath}`,
             '-e',
-            `NODE_EXTRA_CA_CERTS=${mock ? trustBundle : cert}`,
+            `NODE_EXTRA_CA_CERTS=${trustBundle}`,
             packaged ? applicationImages.api : image,
             'node',
-            ...(applicationPhase === 3 && !mock
+            ...(applicationPhase === 3 && !googleCa
               ? ['--require', join(directory, 'google-connection-preload.cjs')]
               : []),
             packaged ? 'main.js' : 'dist/api/main.js',
-          ],
+          ]),
           { stdio: ['ignore', 'pipe', 'pipe'] },
         );
         children.push(child);
@@ -1102,6 +1132,19 @@ test(
             confirmation: 'grant-platform-administrator',
           }),
         );
+        if (scale) {
+          // The supervisor removes the stack when this process ends without its teardown.
+          await startReviewSupervisor({ directory, names, network });
+          const { status, differences } = await scale.check({
+            ...{ request, ca, redis, network, origin: publicOrigin },
+            containers: {
+              api: api.spawnargs[api.spawnargs.indexOf('--name') + 1],
+              worker: kestraFixture.workerName,
+            },
+          });
+          assert.equal(status, 'passed', differences.join('\n'));
+          return;
+        }
         // The scenario of S1 design section 3.12 runs after the review
         // administrator exists: both full syncs, the OrgUnit hierarchy refresh,
         // the seed, and two sign-ins.
