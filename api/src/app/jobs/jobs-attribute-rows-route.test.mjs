@@ -1205,6 +1205,116 @@ test('a UAT page answers a skipped entry and both cancelled entries and the Fail
   assert.deepEqual(failed.body.totals, { all: 4, failed: 0 });
 });
 
+test('S4-W4: an open read-back reads Pending while the value job runs, and Unknown after its end', async () => {
+  const jobId = '13131313-1313-4313-8313-131313131313';
+  const executionId = '68686868-6868-4868-8868-686868686868';
+  const store = await createJobFileStore({ location: artifactRoot });
+  const users = ['u1', 'u2', 'u3', 'u4'].map((userId) => ({
+    [userId]: {
+      primaryEmail: `${userId}@example.org`,
+      rows: [
+        {
+          schemaName: 'StudentInfo',
+          fieldName: 'Grade',
+          before: 5,
+          requested: 6,
+        },
+      ],
+    },
+  }));
+  const write = (path, value) => store.writeJson(path, value, 1024 * 1024);
+  await write(jobConfigPath(jobId), {
+    type: 'userAttributeUpdate',
+    jobId,
+    batchSize: 2,
+    options: { rowCount: 4 },
+    data: { users, recorded: {} },
+  });
+  const unconfirmed = {
+    outcome: 'unknown',
+    error: 'unknown',
+    fallback: 'invalid-response',
+  };
+  // The read-back of batch 0 ended, and the one of batch 1 did not. Google refused `u4`.
+  const files = {
+    updateApiData: [
+      [[], [{ u1: unconfirmed }, { u2: unconfirmed }]],
+      [
+        [],
+        [
+          { u3: unconfirmed },
+          { u4: { outcome: 'failed', error: 'permission-denied' } },
+        ],
+      ],
+    ],
+    verifyApiData: [
+      [[{ u1: { outcome: 'succeeded' } }], [{ u2: unconfirmed }]],
+    ],
+  };
+  for (const [step, batches] of Object.entries(files))
+    for (const [batch, [success, failure]] of batches.entries())
+      await write(batchResultsPath(jobId, executionId, step, batch), {
+        success,
+        failure,
+      });
+  for (const batch of [0, 1])
+    await write(batchPath(jobId, executionId, 'updateApiData', batch), {
+      batch,
+      users: users.slice(batch * 2, batch * 2 + 2),
+    });
+
+  const text = 'Campus Commander could not confirm this change in Google.';
+  for (const [status, open] of [
+    ['running', ['pending', null]],
+    ['needs-review', ['unknown', text]],
+    ['failed', ['unknown', text]],
+    ['cancelled', ['unknown', text]],
+  ]) {
+    const row = typedRow({
+      job_id: jobId,
+      display_id: 'UAT-013',
+      kind: 'user-attribute-update',
+      type: 'userAttributeUpdate',
+      target_count: 4,
+      execution_id: executionId,
+      execution_status: status,
+    });
+    activeDb = database([
+      ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+      ['FROM cc.job_execution_steps s', []],
+      ['p.display_name AS requested_by_name', [row]],
+      [
+        'FROM unnest($2::int[]',
+        (values) =>
+          values[1].map((_ordinal, index) => ({
+            input_index: index + 1,
+            display_name: 'Grade',
+          })),
+      ],
+    ]);
+    currentSession = session();
+    const { status: code, body } = await get(
+      '/api/jobs/UAT-013/attribute-rows',
+    );
+    assert.equal(code, 200, JSON.stringify(body));
+    assert.deepEqual(
+      body.rows.map((entry) => [
+        entry.userId,
+        entry.outcome,
+        entry.failureText,
+      ]),
+      [
+        ['u1', 'succeeded', null],
+        ['u2', 'unknown', text],
+        ['u3', ...open],
+        ['u4', 'failed', 'Google denied this change for the user.'],
+      ],
+      status,
+    );
+    assert.deepEqual(body.totals, { all: 4, failed: 1 }, status);
+  }
+});
+
 test('a typed UAT route reads its value rows from the job files and hides another caller job', async () => {
   const jobId = '11111111-1111-4111-8111-111111111111';
   const executionId = '66666666-6666-4666-8666-666666666666';

@@ -8,12 +8,8 @@ import 'zod';
 import { AppModule } from './app/app.module';
 import { DatabaseService } from './app/database/database.service';
 import { startupFailure } from './app/error-log';
-import { previewBodyError, previewBodyParser } from './app/request-body';
-import {
-  ApplicationExceptionFilter,
-  principalVersions,
-  securityHeaders,
-} from './app/security';
+import { requestMiddleware } from './app/request-body';
+import { ApplicationExceptionFilter, principalVersions } from './app/security';
 import type {
   StartupRuntime,
   StartupRuntimeModule,
@@ -40,9 +36,7 @@ async function bootstrap() {
     httpsOptions ? { httpsOptions } : undefined,
   );
   app.enableShutdownHooks(['SIGINT', 'SIGTERM']);
-  app.use(securityHeaders);
-  app.use(previewBodyParser);
-  app.use(previewBodyError);
+  app.use(...requestMiddleware);
   // The version reader answers the 409 `access-reloaded` of a request that lost its access
   // mid-flight (S1 design 3.9, EC19).
   app.useGlobalFilters(

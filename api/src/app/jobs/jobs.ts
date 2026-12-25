@@ -2297,6 +2297,9 @@ export class Jobs {
       outcomes = await readUserAttributeJobOutcomes(store, {
         jobId,
         executionId,
+        terminal: TERMINAL_EXECUTION_STATUSES.has(
+          String(job['execution_status']),
+        ),
         targetCount,
         config,
       });

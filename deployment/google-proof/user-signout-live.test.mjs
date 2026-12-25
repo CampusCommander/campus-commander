@@ -12,21 +12,24 @@ import {
   ACCOUNT,
   FIRST_UNIT,
   FORBIDDEN_FIELDS,
+  OTHER_PEOPLE,
   OTHER_UNIT,
   REFUSED_ACCOUNTS,
   SUBJECT,
+  SUBJECT_ID,
   TEST_USER,
   assertRestored,
+  batchOf,
+  bothForms,
+  googleError,
   mockGoogle,
-  runAgainstFake,
+  reply,
+  runApp,
   stoppedRuns,
 } from './user-account-fixture.mjs';
 
 const { GoogleUserReader, GoogleUserWriter } = await import(
   '@campus/google-connection'
-);
-const { buildMultipartBody } = await import(
-  '../../libs/google-connection/src/lib/batch.ts'
 );
 const { CATEGORY, DIRECTORY, SCOPES, halt, requireRequest, stopOnSignals } =
   await import('./user-account-live.mjs');
@@ -39,15 +42,10 @@ const {
   usage,
 } = await import('./user-signout-live.mjs');
 
-const BATCH_URL = 'https://www.googleapis.com/batch/admin/directory_v1';
-const BOUNDARY = 'batch_00000000-0000-4000-8000-000000000000';
 const SIGN_OUT_SCOPE =
   'https://www.googleapis.com/auth/admin.directory.user.security';
 const ROLE_SCOPE =
   'https://www.googleapis.com/auth/admin.directory.rolemanagement.readonly';
-/** The immutable ID and an alias of the delegated subject. The script never learns them. */
-const SUBJECT_ID = 'real-owner-id';
-const SUBJECT_ALIAS = 'real-alias@real-tenant.test';
 const users = `${DIRECTORY}/users`;
 const own = `${users}/${ACCOUNT.id}`;
 const byAddress = `${users}/${encodeURIComponent(TEST_USER)}`;
@@ -65,24 +63,6 @@ const targetOf = (state = {}, more = {}) => ({
   ...more,
 });
 
-/** The batch options that the app builds for these parts. */
-const batchOf = (parts, boundary = BOUNDARY) => ({
-  url: BATCH_URL,
-  method: 'POST',
-  headers: { 'content-type': `multipart/mixed; boundary=${boundary}` },
-  body: buildMultipartBody(
-    parts.map(({ contentId = 'cc-1', ...request }) => ({ contentId, request })),
-    boundary,
-  ),
-  responseType: 'text',
-});
-/** A request as the script sends it, and as a part of a batch of the app. */
-const bothForms = ({ method, url, data }) => [
-  { method, url, data },
-  batchOf([
-    { method, path: url.slice(new URL(url).origin.length), body: data },
-  ]),
-];
 const refuses = (options, label, target = targetOf()) =>
   assert.throws(
     () => requireRequest(sentRequest(options), target),
@@ -122,27 +102,7 @@ test('the guard opens the requests of the check for the test user', () => {
 });
 
 test('no path signs out or writes the delegated subject or a second user', () => {
-  const people = [
-    SUBJECT,
-    SUBJECT.toUpperCase(),
-    'Real-Owner@Real-Tenant.test',
-    SUBJECT_ID,
-    SUBJECT_ID.toUpperCase(),
-    SUBJECT_ALIAS,
-    SUBJECT_ALIAS.toUpperCase(),
-    'second-user-id',
-    'second@real-tenant.test',
-    // A path that Google can read as another user.
-    ACCOUNT.id.toUpperCase(),
-    `${ACCOUNT.id}/../${SUBJECT_ID}`,
-    `../users/${SUBJECT_ID}`,
-    `${ACCOUNT.id}%2F..%2F${SUBJECT_ID}`,
-    `${ACCOUNT.id},${SUBJECT_ID}`,
-    `${ACCOUNT.id};${SUBJECT_ID}`,
-    '%72eal-owner-id',
-    'me',
-    '',
-  ];
+  const people = OTHER_PEOPLE;
   for (const person of people)
     for (const key of new Set([person, encodeURIComponent(person)]))
       for (const [method, end, data] of [
@@ -298,6 +258,9 @@ test('each neighbor of signOut is refused', () => {
       headers: { 'x-http-method-override': 'DELETE' },
     },
     { method: 'POST', url: `${own}/signOut`, body: '{}' },
+    // Google reads another method from a query name that starts with a dollar sign.
+    { method: 'GET', url: byAddress, params: { $httpMethod: 'DELETE' } },
+    { method: 'GET', url: byAddress, params: '$httpMethod=DELETE' },
   ])
     refuses(request, JSON.stringify(request));
 });
@@ -338,6 +301,14 @@ test('a batch passes with one part in the form of the app only', () => {
   };
   const good = batchOf([part]);
   requireRequest(sentRequest(good), targetOf());
+  const write = batchOf([
+    {
+      method: 'PATCH',
+      path: part.path.replace('/signOut', ''),
+      body: { suspended: false },
+    },
+  ]);
+  requireRequest(sentRequest(write), targetOf());
   for (const [label, options] of [
     ['a second part', batchOf([part, second])],
     ['a second part before it', batchOf([second, part])],
@@ -352,28 +323,29 @@ test('a batch passes with one part in the form of the app only', () => {
       'another boundary in the header',
       { ...good, headers: { 'content-type': 'multipart/mixed; boundary=x' } },
     ],
+    // Google reads a method also from a header and from a query, and gaxios sends `data` in
+    // place of `body`.
+    ['another outer method', { ...good, method: 'DELETE' }],
+    [
+      'an outer header',
+      {
+        ...good,
+        headers: { ...good.headers, 'x-http-method-override': 'DELETE' },
+      },
+    ],
+    ['an outer query', { ...good, params: { $httpMethod: 'DELETE' } }],
+    ['data beside the body', { ...good, data: batchOf([second]).body }],
+    ['another response type', { ...good, responseType: 'stream' }],
+    ['a body that is no text', { ...good, body: new String(good.body) }],
+    [
+      'a name twice in the body of the part',
+      { ...write, body: write.body.replace('{', '{"suspended":true,') },
+    ],
   ])
     refuses(options, label);
 });
 
 const credential = { subject: SUBJECT, serviceAccount: {} };
-const reply = (status, body) => ({
-  status: 200,
-  headers: new Headers({ 'content-type': 'multipart/mixed; boundary=reply' }),
-  data: [
-    '--reply',
-    'Content-Type: application/http',
-    'Content-ID: <response-cc-1>',
-    '',
-    `HTTP/1.1 ${status} Fixture`,
-    'X-Fixture: real-header-value',
-    '',
-    body === undefined ? '' : JSON.stringify(body),
-    '--reply--',
-    '',
-  ].join('\r\n'),
-});
-const googleError = (reason) => ({ error: { errors: [{ reason }] } });
 const signOut =
   (...userIds) =>
   (signal) =>
@@ -548,31 +520,8 @@ test(
   },
 );
 
-/** Answer the clients of the script and of the app from one fake Directory. */
-const googleOf = (directory) => async (scope, options) => {
-  const answer = directory.request(scope, sentRequest(options));
-  if (options.url !== BATCH_URL) return await answer;
-  try {
-    const { status, data } = await answer;
-    return reply(status, data);
-  } catch (error) {
-    if (!error.response) throw error;
-    return reply(error.response.status, error.response.data);
-  }
-};
-/** One run of the check. Each Google client of the script and of the app meets the fake. */
-async function run(t, options = {}) {
-  let end;
-  const result = await runAgainstFake(t, runSignOut, {
-    ...options,
-    run: (directory) => {
-      end = mockGoogle(t, googleOf(directory));
-      return { baseUrl: DIRECTORY, clientFor: undefined, ...options.run };
-    },
-  });
-  end();
-  return result;
-}
+/** One run of the check. */
+const run = (t, options) => runApp(t, runSignOut, options);
 /** The writes of a complete run: the step, the method, the URL, and the body. */
 const ACTIVE = { suspended: false };
 const FREE = { changePasswordAtNextLogin: false };
@@ -652,6 +601,11 @@ test('a complete run records each answer, restores the user, and leaves no tenan
     ...byApp(step, 200, true),
     shownAfterSeconds: 2,
   });
+  // The answer of these two proves nothing (Users S4-W4). A read of the job would decide.
+  const unproven = (step) => ({
+    ...changed(step),
+    worker: { outcome: 'unknown', error: 'unknown', googleStatus: 200 },
+  });
   const verified = (capability) => ({
     capability,
     scopeVerified: true,
@@ -675,9 +629,9 @@ test('a complete run records each answer, restores the user, and leaves no tenan
     },
     changed('require-password-change'),
     answer('end-password-change', 200, { shownAfterSeconds: 2 }),
-    changed('suspend'),
+    unproven('suspend'),
     byApp('sign-out-suspended', 204, false),
-    changed('reactivate'),
+    unproven('reactivate'),
     answer('read-unknown-id', 404),
     byApp('sign-out-unknown-id', 404, true, 'not-found'),
     answer('role-read-unknown-id', 404, {
