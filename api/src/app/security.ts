@@ -68,6 +68,12 @@ export function securityHeaders(
   runWithRequest(request, next);
 }
 
+/** The fixed code and message of a 400 answer. The password reset parser answers the same two. */
+export const INVALID_REQUEST: [code: string, message: string] = [
+  'invalid-request',
+  'The request is invalid. Check the values and retry.',
+];
+
 @Catch()
 export class ApplicationExceptionFilter implements ExceptionFilter {
   /**
@@ -178,10 +184,7 @@ export class ApplicationExceptionFilter implements ExceptionFilter {
           : 503;
     this.writeLog(exception, request, status);
     const errors: Record<number, [string, string]> = {
-      400: [
-        'invalid-request',
-        'The request is invalid. Check the values and retry.',
-      ],
+      400: INVALID_REQUEST,
       401: ['unauthenticated', 'Sign in to continue.'],
       403: [
         'forbidden',
