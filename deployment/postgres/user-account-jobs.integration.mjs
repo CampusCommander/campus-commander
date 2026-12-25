@@ -2085,7 +2085,7 @@ export async function qualifyUserAccountJobs({
           ),
           userIds.map((userId) => ({
             entity_id: userId,
-            outcome: userId === stays ? 'succeeded' : 'failed',
+            outcome: userId === stays ? 'succeeded' : 'skipped',
             actor_id: mover,
           })),
         );
@@ -2276,16 +2276,28 @@ export async function qualifyUserAccountJobs({
           );
           assert.deepEqual(
             await adminRow(
-              `SELECT status,success_count,failure_count FROM cc.job_executions
-                WHERE execution_id=$1`,
+              `SELECT status,success_count,failure_count,skipped_count,cancelled_count,
+                 unknown_count,expired_count FROM cc.job_executions WHERE execution_id=$1`,
               [run.executionId],
             ),
             {
               status: file.status,
               success_count: file.success.length,
               failure_count: file.failure.length,
+              skipped_count: 0,
+              cancelled_count: cancelled ? 1 : 0,
+              unknown_count: 2,
+              expired_count: 0,
             },
           );
+          // An interrupted user is a failed user. The other codes name their own outcome.
+          const outcomes = {
+            [done]: 'succeeded',
+            [answered]: 'succeeded',
+            [lost]: 'unknown',
+            [silent]: 'unknown',
+            [waiting]: cancelled ? 'cancelled' : 'failed',
+          };
           assert.deepEqual(
             await admin(
               `SELECT entity_id,outcome FROM cc.entity_job_index
@@ -2294,9 +2306,7 @@ export async function qualifyUserAccountJobs({
             ),
             userIds.map((userId) => ({
               entity_id: userId,
-              outcome: [done, answered].includes(userId)
-                ? 'succeeded'
-                : 'failed',
+              outcome: outcomes[userId],
             })),
           );
           assert.deepEqual(

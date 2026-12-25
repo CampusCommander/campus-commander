@@ -80,6 +80,10 @@ const jobRow = (displayId: string, action: string, fields: RowFields) => {
     status: fields.status ?? 'completed',
     succeeded: fields.succeeded ?? 3,
     failed: fields.failed ?? 0,
+    unknown: 0,
+    expired: 0,
+    skipped: 0,
+    cancelled: 0,
     entityOutcome: fields.entityOutcome,
   };
 };

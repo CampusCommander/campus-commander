@@ -1,4 +1,5 @@
 import * as z from 'zod';
+import { auditEntityOutcomeSchema } from './audit-records';
 import { jobDisplayIdSchema } from './job-identifiers';
 
 /**
@@ -13,7 +14,6 @@ import { jobDisplayIdSchema } from './job-identifiers';
  */
 
 const timestamp = z.iso.datetime({ offset: true });
-const jobOutcome = z.enum(['succeeded', 'failed']);
 
 /** The seven write job types whose executions reach a change report. */
 export const AUDIT_REPORT_TYPES = [
@@ -77,7 +77,7 @@ export const auditReportItemSchema = z.strictObject({
   type: auditReportTypeSchema,
   itemKey: z.string().min(1).max(200),
   batch: z.number().int().min(0).nullable(),
-  outcome: jobOutcome,
+  outcome: auditEntityOutcomeSchema,
   recordedAt: timestamp,
   begunAt: timestamp,
   actorId: z.uuid().nullable(),
@@ -110,7 +110,7 @@ export const auditReportRowSchema = z.strictObject({
   type: auditReportTypeSchema,
   actorId: z.uuid().nullable(),
   time: timestamp,
-  outcome: jobOutcome,
+  outcome: auditEntityOutcomeSchema,
   before: auditReportBeforeSchema,
   after: fieldValues,
 });

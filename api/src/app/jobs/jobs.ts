@@ -599,7 +599,8 @@ export const EXECUTION_JOIN_SQL = `LEFT JOIN LATERAL (
   SELECT e.execution_id AS execution_id, e.number AS execution_number,
     e.status AS execution_status, e.current_step AS execution_current_step,
     e.success_count AS execution_success_count, e.failure_count AS execution_failure_count,
-    e.skipped_count AS execution_skipped_count,
+    e.skipped_count AS execution_skipped_count, e.cancelled_count AS execution_cancelled_count,
+    e.unknown_count AS execution_unknown_count, e.expired_count AS execution_expired_count,
     e.failure AS execution_failure, e.started_at AS execution_started_at,
     e.finished_at AS execution_finished_at, e.cancel_requested_at AS execution_cancel_requested_at,
     e.cancel_requested_by AS execution_cancel_requested_by
@@ -625,6 +626,25 @@ function executionStepsOf(
 ): readonly ExecutionStepState[] {
   const value = row['execution_steps'];
   return Array.isArray(value) ? (value as ExecutionStepState[]) : [];
+}
+
+/**
+ * The six stored counts of one execution row, as `executionProgressCounts` takes them. A row of
+ * `EXECUTION_JOIN_SQL` carries the prefix `execution_`, and a row of the executions page has none.
+ */
+function executionCountsOf(
+  row: Record<string, unknown>,
+  prefix: 'execution_' | '',
+) {
+  const count = (name: string) => counted(row[`${prefix}${name}_count`]);
+  return {
+    successCount: count('success'),
+    failureCount: count('failure'),
+    skippedCount: count('skipped'),
+    cancelledCount: count('cancelled'),
+    unknownCount: count('unknown'),
+    expiredCount: count('expired'),
+  };
 }
 
 /** The status that one typeless job row shows: its stored status. */
@@ -691,10 +711,10 @@ const refreshOfTypes: Readonly<Record<string, JobRefreshOf>> = {
 };
 
 /**
- * The summary of one new-model job (ruling 3). Status, both times, both counts, the failure, and
+ * The summary of one new-model job (ruling 3). Status, both times, the six counts, the failure, and
  * the cancel request read the latest execution. The total, the action, the scope, and the job
- * identity read the job row. The progress counts leave the other four counters at 0 (open point
- * 3). The phase reads its step only for an export or validation action (ruling 5).
+ * identity read the job row. The phase reads its step only for an export or validation action
+ * (ruling 5).
  */
 export function executionJobSummary(
   row: Record<string, unknown>,
@@ -710,14 +730,7 @@ export function executionJobSummary(
   const steps = executionStepsOf(row);
   const action = actionOf(row);
   const counts = executionProgressCounts(
-    {
-      type,
-      terminal,
-      successCount: counted(row['execution_success_count']),
-      failureCount: counted(row['execution_failure_count']),
-      skippedCount: counted(row['execution_skipped_count']),
-      steps,
-    },
+    { type, terminal, ...executionCountsOf(row, 'execution_'), steps },
     reads,
   );
   // A stored request names the person from the header join of the execution cancel requester.
@@ -749,12 +762,7 @@ export function executionJobSummary(
     createdAt: measuredAt(row['created_at']),
     startedAt: measuredAtOrNull(row['execution_started_at']),
     finishedAt: measuredAtOrNull(row['execution_finished_at']),
-    progress: progressOf(total, {
-      ...counts,
-      unknown: 0,
-      expired: 0,
-      cancelled: 0,
-    }),
+    progress: progressOf(total, counts),
     phase: executionPhase(
       {
         type,
@@ -1347,11 +1355,10 @@ export interface JobsOptions {
 }
 
 /**
- * Latest activity of one new-model job (ruling 3). The failed count reads the same mapped progress
- * rule as the summary (review R2): a terminal execution counts its own two counters, and another
+ * Latest activity of one new-model job (ruling 3). The failed and unknown counts read the same mapped
+ * progress rule as the summary (review R2): a terminal execution counts its own counters, and another
  * execution counts the batch sums of the result step of its type. A new-model row holds no per-item
- * samples, so both lists stay empty. A cancelled job keeps its failure count, which the activity
- * panel reads for attention (ruling 7).
+ * samples, so both lists stay empty.
  */
 export function executionLatestActivity(
   job: Record<string, unknown>,
@@ -1362,9 +1369,7 @@ export function executionLatestActivity(
     {
       type: job['type'] == null ? null : String(job['type']),
       terminal: TERMINAL_EXECUTION_STATUSES.has(status),
-      successCount: counted(job['execution_success_count']),
-      failureCount: counted(job['execution_failure_count']),
-      skippedCount: counted(job['execution_skipped_count']),
+      ...executionCountsOf(job, 'execution_'),
       steps: executionStepsOf(job),
     },
     reads,
@@ -1372,7 +1377,7 @@ export function executionLatestActivity(
   return {
     at: measuredAt(job['changed_at']),
     failed: { count: counts.failed, operations: [] },
-    unknown: { count: 0, operations: [] },
+    unknown: { count: counts.unknown, operations: [] },
   };
 }
 
@@ -1724,7 +1729,8 @@ export class Jobs {
     pageValues.push(pageSize + 1);
     const rows = await this.rows(
       `SELECT e.execution_id, e.number, e.trigger, e.status, e.failure,
-        e.success_count, e.failure_count, e.skipped_count, e.current_step,
+        e.success_count, e.failure_count, e.skipped_count, e.cancelled_count, e.unknown_count,
+        e.expired_count, e.current_step,
         to_char(e.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at,
         to_char(e.started_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS started_at,
         to_char(e.finished_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS finished_at,
@@ -1756,26 +1762,14 @@ export class Jobs {
         row['target_count'] == null ? null : Number(row['target_count']);
       const steps = executionStepsOf(row);
       const counts = executionProgressCounts(
-        {
-          type,
-          terminal,
-          successCount: counted(row['success_count']),
-          failureCount: counted(row['failure_count']),
-          skippedCount: counted(row['skipped_count']),
-          steps,
-        },
+        { type, terminal, ...executionCountsOf(row, ''), steps },
         this.reads,
       );
       return {
         number: Number(row['number']),
         trigger: String(row['trigger']) as JobExecution['trigger'],
         status,
-        progress: progressOf(total, {
-          ...counts,
-          unknown: 0,
-          expired: 0,
-          cancelled: 0,
-        }),
+        progress: progressOf(total, counts),
         failure: (row['failure'] as JobExecution['failure']) ?? null,
         createdAt: measuredAt(row['created_at']),
         startedAt: measuredAtOrNull(row['started_at']),

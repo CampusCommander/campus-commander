@@ -329,6 +329,79 @@ export async function qualifyJobExecutions({
       code,
       skipped,
     ]);
+  // Migration 090: the four counts of the entries that are not a failed item. A test names only
+  // the counts that it sets, and a named null reaches the function.
+  const countValues = ({
+    skipped = 0,
+    cancelled = 0,
+    unknown = 0,
+    expired = 0,
+  }) => [skipped, cancelled, unknown, expired];
+  const finishCounted = (
+    executionId,
+    step,
+    attempt,
+    status,
+    success,
+    failure,
+    counts,
+  ) =>
+    call(
+      `SELECT cc.finish_job_execution_batch($1,$2,$3,0,$4,$5,$6,$7,p_skipped=>$8,p_cancelled=>$9,
+        p_unknown=>$10,p_expired=>$11) AS result`,
+      [
+        customerId,
+        executionId,
+        step,
+        attempt,
+        status,
+        success,
+        failure,
+        ...countValues(counts),
+      ],
+    );
+  const recordCounted = (
+    executionId,
+    step,
+    attempt,
+    success,
+    failure,
+    counts,
+  ) =>
+    call(
+      `SELECT cc.record_job_execution_poll_round($1,$2,$3,0,$4,$5,$6,p_skipped=>$7,
+        p_cancelled=>$8,p_unknown=>$9,p_expired=>$10) AS result`,
+      [
+        customerId,
+        executionId,
+        step,
+        attempt,
+        success,
+        failure,
+        ...countValues(counts),
+      ],
+    );
+  const finalizeCounted = (
+    executionId,
+    status,
+    success,
+    failure,
+    code,
+    counts,
+  ) =>
+    call(
+      `SELECT cc.finalize_job_execution($1,$2,$3,$4,$5,$6,p_skipped=>$7,p_cancelled=>$8,
+        p_unknown=>$9,p_expired=>$10) AS result`,
+      [
+        customerId,
+        executionId,
+        status,
+        success,
+        failure,
+        code,
+        ...countValues(counts),
+      ],
+    );
 
   const executionText = (id) =>
     adminRow(
@@ -2929,13 +3002,18 @@ export async function qualifyJobExecutions({
         for (const [name, oldArgs, newArgs] of [
           [
             'finish_job_execution_batch',
-            'text,uuid,text,integer,integer,text,integer,integer',
             'text,uuid,text,integer,integer,text,integer,integer,integer,text[]',
+            'text,uuid,text,integer,integer,text,integer,integer,integer,text[],integer,integer,integer',
           ],
           [
             'finalize_job_execution',
-            'text,uuid,text,integer,integer,text',
             'text,uuid,text,integer,integer,text,integer',
+            'text,uuid,text,integer,integer,text,integer,integer,integer,integer',
+          ],
+          [
+            'record_job_execution_poll_round',
+            'text,uuid,text,integer,integer,integer,integer',
+            'text,uuid,text,integer,integer,integer,integer,integer,integer,integer,integer',
           ],
         ]) {
           assert.equal(
@@ -2968,6 +3046,302 @@ export async function qualifyJobExecutions({
             newArgs.replace(/\s+/g, ''),
           );
         }
+      },
+    );
+
+    // -------------------------------------------------------------------------------------------
+    // Migration 090: the cancelled, unknown, and expired counts beside the skipped count.
+    // -------------------------------------------------------------------------------------------
+    /** One running batch of 20 items in the step `split`, at attempt 1. */
+    const runningBatch = async () => {
+      const jobId = await makeJob();
+      const { executionId } = await createExecution(jobId, {
+        steps: ['split'],
+      });
+      await startStep(executionId, 'split', [20]);
+      await claimBatch(executionId, 'split', 0, 1);
+      return { jobId, executionId };
+    };
+    const storedCounts = (table, executionId) =>
+      adminRow(
+        `SELECT status,success_count,failure_count,skipped_count,cancelled_count,unknown_count,
+          expired_count FROM cc.${table} WHERE execution_id=$1`,
+        [executionId],
+      );
+    // Each count has its own value, so no count can stand in for another one.
+    const fourCounts = { skipped: 1, cancelled: 2, unknown: 3, expired: 4 };
+    const fourColumns = {
+      skipped_count: 1,
+      cancelled_count: 2,
+      unknown_count: 3,
+      expired_count: 4,
+    };
+    const noColumns = {
+      skipped_count: 0,
+      cancelled_count: 0,
+      unknown_count: 0,
+      expired_count: 0,
+    };
+
+    await check(
+      '090 the three count columns hold their default and refuse a negative count, and the four counts stay at or below the failure count',
+      async () => {
+        const { executionId } = await runningBatch();
+        for (const table of ['job_execution_batches', 'job_executions']) {
+          for (const column of [
+            'cancelled_count',
+            'unknown_count',
+            'expired_count',
+          ]) {
+            assert.deepEqual(
+              await adminRow(
+                `SELECT data_type,is_nullable,column_default FROM information_schema.columns
+                  WHERE table_schema='cc' AND table_name=$1 AND column_name=$2`,
+                [table, column],
+              ),
+              { data_type: 'integer', is_nullable: 'NO', column_default: '0' },
+            );
+            await rejectCode(
+              admin(
+                `UPDATE cc.${table} SET ${column}=-1 WHERE execution_id=$1`,
+                [executionId],
+              ),
+              '23514',
+            );
+          }
+          // The failure count is 0 here, so one item in any of the four counts breaks the check.
+          for (const column of Object.keys(noColumns))
+            await assert.rejects(
+              admin(
+                `UPDATE cc.${table} SET ${column}=1 WHERE execution_id=$1`,
+                [executionId],
+              ),
+              (error) => {
+                assert.equal(error.code, '23514');
+                assert.equal(error.constraint, `${table}_result_counts`);
+                return true;
+              },
+            );
+        }
+      },
+    );
+
+    await check(
+      '090 finish stores each count of a batch and finalize stores each count of the run, and a call without them stores 0',
+      async () => {
+        for (const [counts, columns] of [
+          [fourCounts, fourColumns],
+          [null, noColumns],
+        ]) {
+          const { jobId, executionId } = await runningBatch();
+          const finished = counts
+            ? await finishCounted(
+                executionId,
+                'split',
+                1,
+                'succeeded',
+                5,
+                15,
+                counts,
+              )
+            : await finishBatch(executionId, 'split', 0, 1, 'succeeded', 5, 15);
+          assert.equal(finished.outcome, 'succeeded');
+          assert.deepEqual(
+            await storedCounts('job_execution_batches', executionId),
+            {
+              status: 'succeeded',
+              success_count: 5,
+              failure_count: 15,
+              ...columns,
+            },
+          );
+          // A replay of the finish answers done and keeps the stored counts.
+          const batchBefore = await batchText(executionId, 'split', 0);
+          const before = await stateOf(jobId);
+          const replay = await finishCounted(
+            executionId,
+            'split',
+            1,
+            'succeeded',
+            5,
+            15,
+            { cancelled: 9 },
+          );
+          assert.equal(replay.outcome, 'done');
+          await assertNoWrite(
+            jobId,
+            () => batchText(executionId, 'split', 0),
+            before,
+            batchBefore,
+          );
+          await finishStep(executionId, 'split', 'succeeded');
+          const final = counts
+            ? await finalizeCounted(
+                executionId,
+                'completed-with-errors',
+                5,
+                15,
+                null,
+                counts,
+              )
+            : await finalizeExecution(
+                executionId,
+                'completed-with-errors',
+                5,
+                15,
+              );
+          assert.equal(final.outcome, 'done');
+          assert.deepEqual(await storedCounts('job_executions', executionId), {
+            status: 'completed-with-errors',
+            success_count: 5,
+            failure_count: 15,
+            ...columns,
+          });
+        }
+      },
+    );
+
+    await check(
+      '090 finish, the poll round, and finalize refuse a NULL count, a negative count, and a sum above the failure count with 22023',
+      async () => {
+        const { jobId, executionId } = await runningBatch();
+        const batchBefore = await batchText(executionId, 'split', 0);
+        const executionBefore = await executionText(executionId);
+        const before = await stateOf(jobId);
+        for (const counts of [
+          ...Object.keys(fourCounts).flatMap((name) =>
+            [null, -1, 16].map((value) => ({ [name]: value })),
+          ),
+          { skipped: 4, cancelled: 4, unknown: 4, expired: 4 },
+          // The sum of these two is above the integer range.
+          { cancelled: 2147483647, expired: 2147483647 },
+        ]) {
+          await rejectCode(
+            finishCounted(executionId, 'split', 1, 'failed', 5, 15, counts),
+            '22023',
+          );
+          await rejectCode(
+            recordCounted(executionId, 'split', 1, 5, 15, counts),
+            '22023',
+          );
+          await rejectCode(
+            finalizeCounted(
+              executionId,
+              'failed',
+              5,
+              15,
+              'network-failure',
+              counts,
+            ),
+            '22023',
+          );
+        }
+        assert.equal(await batchText(executionId, 'split', 0), batchBefore);
+        await assertNoWrite(
+          jobId,
+          () => executionText(executionId),
+          before,
+          executionBefore,
+        );
+      },
+    );
+
+    await check(
+      '090 finalize answers done for an equal repeat and refuses a repeat with one other count as already final',
+      async () => {
+        const { jobId, executionId } = await runningBatch();
+        await finishCounted(
+          executionId,
+          'split',
+          1,
+          'succeeded',
+          5,
+          15,
+          fourCounts,
+        );
+        await finishStep(executionId, 'split', 'succeeded');
+        const repeat = (counts) =>
+          finalizeCounted(
+            executionId,
+            'completed-with-errors',
+            5,
+            15,
+            null,
+            counts,
+          );
+        assert.equal((await repeat(fourCounts)).outcome, 'done');
+        const before = await stateOf(jobId);
+        const executionBefore = await executionText(executionId);
+        assert.deepEqual(await repeat(fourCounts), {
+          outcome: 'done',
+          publication: null,
+        });
+        for (const name of Object.keys(fourCounts))
+          await assert.rejects(
+            repeat({ ...fourCounts, [name]: fourCounts[name] + 1 }),
+            (error) => {
+              assert.equal(error.code, '22023');
+              assert.match(error.message, /already final/);
+              return true;
+            },
+          );
+        await assertNoWrite(
+          jobId,
+          () => executionText(executionId),
+          before,
+          executionBefore,
+        );
+      },
+    );
+
+    await check(
+      '090 a poll round stores the four counts, and a change of one of them alone writes and publishes',
+      async () => {
+        const { jobId, executionId } = await runningBatch();
+        const counts = {};
+        await recordCounted(executionId, 'split', 1, 2, 10, counts);
+        for (const [name, value] of Object.entries(fourCounts)) {
+          counts[name] = value;
+          const before = await stateOf(jobId);
+          const answer = await recordCounted(
+            executionId,
+            'split',
+            1,
+            2,
+            10,
+            counts,
+          );
+          assert.equal(answer.outcome, 'running', name);
+          assert.notEqual(answer.publication, null, name);
+          await assertChange(jobId, before, false);
+        }
+        assert.deepEqual(
+          await storedCounts('job_execution_batches', executionId),
+          {
+            status: 'running',
+            success_count: 2,
+            failure_count: 10,
+            ...fourColumns,
+          },
+        );
+        // The same six counts again write nothing and publish nothing.
+        const batchBefore = await batchText(executionId, 'split', 0);
+        const before = await stateOf(jobId);
+        const repeated = await recordCounted(
+          executionId,
+          'split',
+          1,
+          2,
+          10,
+          counts,
+        );
+        assert.equal(repeated.publication, null);
+        await assertNoWrite(
+          jobId,
+          () => batchText(executionId, 'split', 0),
+          before,
+          batchBefore,
+        );
       },
     );
 
@@ -3027,11 +3401,11 @@ export async function qualifyJobExecutions({
           'cc.start_job_execution_step(text,uuid,text,integer[])',
           'cc.claim_job_execution_batch(text,uuid,text,integer,integer)',
           'cc.begin_job_execution_send(text,uuid,text,integer,integer)',
-          'cc.finish_job_execution_batch(text,uuid,text,integer,integer,text,integer,integer,integer,text[])',
-          'cc.record_job_execution_poll_round(text,uuid,text,integer,integer,integer,integer)',
+          'cc.finish_job_execution_batch(text,uuid,text,integer,integer,text,integer,integer,integer,text[],integer,integer,integer)',
+          'cc.record_job_execution_poll_round(text,uuid,text,integer,integer,integer,integer,integer,integer,integer,integer)',
           'cc.finish_job_execution_step(text,uuid,text,text)',
           'cc.set_job_execution_awaiting(text,uuid,boolean)',
-          'cc.finalize_job_execution(text,uuid,text,integer,integer,text,integer)',
+          'cc.finalize_job_execution(text,uuid,text,integer,integer,text,integer,integer,integer,integer)',
           'cc.enforce_job_schedule_update()',
         ];
         const privateFunctions = [
@@ -4102,7 +4476,7 @@ export async function qualifyJobExecutions({
             true,
           ],
           [
-            'cc.record_job_execution_poll_round(text,uuid,text,integer,integer,integer,integer)',
+            'cc.record_job_execution_poll_round(text,uuid,text,integer,integer,integer,integer,integer,integer,integer,integer)',
             true,
           ],
           ['cc.enforce_job_action_update()', false],
@@ -4278,6 +4652,7 @@ export async function qualifyJobExecutions({
       requestedBy = requester,
       created = null,
       displayId = null,
+      targets = 3,
     } = {}) => {
       const jobId = randomUUID();
       display += 1;
@@ -4285,7 +4660,7 @@ export async function qualifyJobExecutions({
       await admin(
         `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
           generation,correlation_id,target_count,type,workflow,config_path,created_at)
-         VALUES($1,$2,$3,'device-update','devices','accepted',$4,1,$5,3,'deviceUpdate',
+         VALUES($1,$2,$3,'device-update','devices','accepted',$4,1,$5,$8,'deviceUpdate',
            'device_update',$6,COALESCE($7::timestamptz,clock_timestamp()))`,
         [
           jobId,
@@ -4295,6 +4670,7 @@ export async function qualifyJobExecutions({
           randomUUID(),
           `${jobId}/jobConfig.json`,
           created,
+          targets,
         ],
       );
       jobs.push(jobId);
@@ -4918,6 +5294,157 @@ export async function qualifyJobExecutions({
           [finished.displayId],
         );
         assert.equal(activity.attention, true);
+      },
+    );
+
+    const requestCancel = async (principalId, displayId) => {
+      const answer = await call(
+        'SELECT cc.request_job_execution_cancel($1,$2,$3,$4,$5) AS result',
+        [principalId, 1, customerId, displayId, randomUUID()],
+      );
+      assert.equal(answer.outcome, 'requested');
+    };
+
+    await check(
+      '090 the attention dot marks a failed, unknown, or expired item, and a skipped or cancelled item raises none',
+      async () => {
+        for (const [label, status, success, failure, counts, attention] of [
+          ['only cancelled', 'cancelled', 0, 3, { cancelled: 3 }, false],
+          ['succeeded, cancelled', 'cancelled', 2, 1, { cancelled: 1 }, false],
+          ['only skipped', 'failed', 0, 3, { skipped: 3 }, false],
+          [
+            'only skipped and cancelled',
+            'completed-with-errors',
+            0,
+            3,
+            { skipped: 2, cancelled: 1 },
+            false,
+          ],
+          ['one failed', 'cancelled', 0, 3, { cancelled: 2 }, true],
+          [
+            'one unknown',
+            'cancelled',
+            0,
+            3,
+            { cancelled: 2, unknown: 1 },
+            true,
+          ],
+          [
+            'one expired',
+            'cancelled',
+            0,
+            3,
+            { cancelled: 2, expired: 1 },
+            true,
+          ],
+          ['a failed job without a count', 'failed', 0, 0, {}, true],
+          [
+            'a job with errors that succeeded in part',
+            'completed-with-errors',
+            2,
+            1,
+            { skipped: 1 },
+            true,
+          ],
+        ]) {
+          // Each case has its own person, so each panel holds one job.
+          const owner = await principal(label);
+          const job = await newJob({ requestedBy: owner });
+          const { executionId } = await createExecution(job.jobId);
+          await startStep(executionId, 'split');
+          if (status === 'cancelled') await requestCancel(owner, job.displayId);
+          await finishStep(executionId, 'split', 'succeeded');
+          await finalizeCounted(
+            executionId,
+            status,
+            success,
+            failure,
+            status === 'failed' ? 'network-failure' : null,
+            counts,
+          );
+          const activity = await panel.activity(readerOf(owner), customerId);
+          assert.equal(activity.recent.jobs[0].displayId, job.displayId, label);
+          assert.equal(activity.attention, attention, label);
+        }
+      },
+    );
+
+    await check(
+      '090 one job shows the same six counts in the list, the panel, the detail, and the executions page, open and ended',
+      async () => {
+        const owner = await principal('one job');
+        const job = await newJob({ requestedBy: owner, targets: 48 });
+        const { executionId } = await createExecution(job.jobId, {
+          steps: ['verifyApiData'],
+        });
+        await startStep(executionId, 'verifyApiData', [48]);
+        await claimBatch(executionId, 'verifyApiData', 0, 1);
+        const assertShown = async (expected) => {
+          const page = await reads.list(
+            readerOf(owner),
+            customerId,
+            {},
+            undefined,
+            50,
+          );
+          assert.deepEqual(page.jobs[0].progress, expected, 'the list');
+          const activity = await panel.activity(readerOf(owner), customerId);
+          const shown = [...activity.running.jobs, ...activity.recent.jobs];
+          assert.equal(shown.length, 1);
+          assert.deepEqual(shown[0].progress, expected, 'the panel');
+          const detail = await reads.detail(
+            readerOf(owner),
+            customerId,
+            job.displayId,
+          );
+          assert.deepEqual(detail.progress, expected, 'the detail');
+          const runs = await reads.executions(
+            readerOf(owner),
+            customerId,
+            job.displayId,
+            undefined,
+            50,
+          );
+          assert.deepEqual(runs.executions[0].progress, expected, 'the runs');
+        };
+        // An open poll round with one failed, one skipped, and one expired command.
+        await recordCounted(executionId, 'verifyApiData', 1, 30, 3, {
+          skipped: 1,
+          expired: 1,
+        });
+        await assertShown({
+          total: 48,
+          succeeded: 30,
+          failed: 1,
+          unknown: 0,
+          skipped: 1,
+          expired: 1,
+          cancelled: 0,
+          pending: 15,
+        });
+        await requestCancel(owner, job.displayId);
+        const counts = { cancelled: 8, unknown: 1 };
+        await finishCounted(
+          executionId,
+          'verifyApiData',
+          1,
+          'cancelled',
+          38,
+          10,
+          counts,
+        );
+        await finishStep(executionId, 'verifyApiData', 'cancelled');
+        await finalizeCounted(executionId, 'cancelled', 38, 10, null, counts);
+        await assertShown({
+          total: 48,
+          succeeded: 38,
+          failed: 1,
+          unknown: 1,
+          skipped: 0,
+          expired: 0,
+          cancelled: 8,
+          pending: 0,
+        });
       },
     );
 

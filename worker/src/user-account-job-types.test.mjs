@@ -527,10 +527,11 @@ test('one mixed round gives each user its own outcome', async () => {
   const journal = await run.journal();
   assert.deepEqual(journal.sent, left);
   assert.deepEqual(journal.answered.toSorted(), left);
-  // The finish call counts one skip, and it names the paths of the sent users alone.
+  // The finish call counts one skip and one unknown user, and it names the paths of the sent users
+  // alone.
   assert.deepEqual(
     run.database.valuesOf('finish_job_execution_batch')[0].slice(6),
-    [1, 4, 1, left.map((userId) => `/Schools/${userId}`)],
+    [1, 4, 1, left.map((userId) => `/Schools/${userId}`), 0, 1, 0],
   );
 
   await run.step('verifyApiData');
@@ -555,7 +556,7 @@ test('one mixed round gives each user its own outcome', async () => {
       done: 'succeeded',
       gone: 'failed',
       lost: 'succeeded',
-      outside: 'failed',
+      outside: 'skipped',
       connection: 'failed',
     },
   );

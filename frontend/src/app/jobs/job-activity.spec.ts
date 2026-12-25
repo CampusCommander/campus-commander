@@ -419,6 +419,75 @@ it('sends only the requester own export and import rows to the dialog', async ()
   ]);
 });
 
+it('shows a job that only skipped its items as a neutral row, beside a failed job', async () => {
+  const none = {
+    total: 3,
+    succeeded: 0,
+    failed: 0,
+    unknown: 0,
+    skipped: 0,
+    expired: 0,
+    cancelled: 0,
+    pending: 0,
+  };
+  const finishedAt = '2026-10-19T11:58:00.000Z';
+  configure({
+    summary: activity({
+      recent: {
+        count: 2,
+        jobs: [
+          job({
+            jobId: '1f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+            displayId: 'UPD-015',
+            status: 'failed',
+            finishedAt,
+            progress: { ...none, skipped: 3 },
+          }),
+          job({
+            jobId: '2f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+            displayId: 'UPD-016',
+            status: 'failed',
+            finishedAt,
+            progress: { ...none, failed: 1, skipped: 2 },
+          }),
+        ],
+        nextExpiryAt: null,
+      },
+    }),
+  });
+  const fixture = await render();
+  await open(fixture);
+
+  const tones = (element: Element | null) =>
+    [...(element?.classList ?? [])].filter((name) => name.startsWith('tone-'));
+  const rows = [...(dialog(fixture)?.querySelectorAll('a.row') ?? [])].map(
+    (row) => {
+      const icon = row.querySelector('mat-icon');
+      const line = row.querySelector('.row-sub');
+      return {
+        icon: icon?.textContent?.trim(),
+        line: line?.textContent?.trim(),
+        tones: [...tones(icon), ...tones(line)],
+        namesFailed: row.textContent?.includes('Failed'),
+      };
+    },
+  );
+  expect(rows).toEqual([
+    {
+      icon: 'info',
+      line: '0 succeeded · 3 skipped',
+      tones: ['tone-neutral', 'tone-neutral'],
+      namesFailed: false,
+    },
+    {
+      icon: 'error',
+      line: 'Failed · 0 succeeded · 1 failed · 2 skipped',
+      tones: ['tone-error', 'tone-error'],
+      namesFailed: true,
+    },
+  ]);
+});
+
 it('shows the read count and an indeterminate bar for a job without a total', async () => {
   configure({
     summary: activity({

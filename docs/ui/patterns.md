@@ -286,6 +286,9 @@ Coalesce background announcements and keep safe work available during synchroniz
 - Include job ID, action, status, progress, approved scope, requested-by actor, created time, and duration.
 - Sort by created time descending. Use stable job identity to break ties.
 - Show exception counts directly in progress cells. Distinguish failed operations from unknown outcomes.
+- Count a cancelled, unknown, expired, or skipped item under its own name. Never add it to the failed count.
+- Show a cancelled refresh of all devices or all users as "Refresh cancelled" without a count. It stores one entry for the whole read.
+- In the activity panel, show a failed job that only skipped or cancelled its items in the neutral tone, without the status word. Its status chip stays.
 - Name what a refresh reads: devices, users, organization units, or custom attribute categories.
 - Show no count for a refresh of organization units or categories. Its stored count is the count of the changed items.
 - Reuse GRID-04 filter chips, in-row autocomplete, matched-field ordering, and datatype-specific editors.
@@ -379,7 +382,9 @@ Require explicit preview and confirmation for every mutation path.
 - One grid holds both record kinds: Record, What, Entity or target, Result, Who, and When. When sorts newest first.
 - A job row links to the job page. A platform action row has no link.
 - Entity type and Entity ID return jobs only. Action type returns platform actions only.
+- Start the second Result line with the failed count, also when it is 0. The other counts follow, each only above 0.
 - An applied Entity ID filter adds the Entity outcome column.
+- The Entity outcome chip and the Outcome chip of the Job history section use the labels and tones of the job page (JOB-04).
 - The Job history section sits under the detail cards of the device page and the user page (DETAIL-01).
 - The history table uses the Jobs grid cell metrics, a 480 px scroll cap, and the Jobs grid footer.
 - Create report starts one report job. Its receipt is the one-step bulk action sheet with no stepper.

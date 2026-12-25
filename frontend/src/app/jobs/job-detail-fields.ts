@@ -186,8 +186,8 @@ export function jobCounters(
 export type AccountTotals = JobAccountRowsPage['totals'];
 
 /**
- * An account job with the counts of its row totals. The job answer counts an Unknown and a
- * Cancelled user in Failed (S4 design section 10), so its own counts are not the outcomes.
+ * An account job with the counts of its row totals, so the counters and the rows of the page come
+ * from one read.
  */
 export function withAccountTotals(
   job: JobDetail,
@@ -207,8 +207,8 @@ export function withAccountTotals(
 }
 
 /**
- * The counters of an account job without row totals. The three outcomes that the job answer
- * mixes in Failed show a dash, so no wrong count shows for a moment.
+ * The counters of an account job without row totals. The failed, unknown, and cancelled counts
+ * show a dash until the first totals arrive.
  */
 export function openAccountCounters(
   job: Parameters<typeof jobCounters>[0],

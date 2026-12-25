@@ -156,7 +156,7 @@ export function summarizeSchema(schema) {
   };
 }
 
-function isOk(result) {
+export function isOk(result) {
   return (
     Number.isInteger(result.httpStatus) &&
     result.httpStatus >= 200 &&
@@ -164,7 +164,7 @@ function isOk(result) {
   );
 }
 
-function isRefusal(status) {
+export function isRefusal(status) {
   return Number.isInteger(status) && status >= 400 && status < 500;
 }
 
@@ -183,14 +183,14 @@ function reasonOf(error) {
   return null;
 }
 
-function failureCode(error) {
+export function failureCode(error) {
   if (error && typeof error === 'object' && typeof error.code === 'string')
     return error.code;
   if (error instanceof Error) return error.name;
   return 'unknown';
 }
 
-function revision() {
+export function revision() {
   try {
     return execFileSync('git', ['rev-parse', 'HEAD'], {
       encoding: 'utf8',
@@ -204,7 +204,7 @@ function revision() {
  * One request. A write is never retried: a repeated insert or delete would hide an answer.
  * Each call carries its own timeout, so a cleanup call never waits on an earlier deadline.
  */
-async function perform(client, request, timeout) {
+export async function perform(client, request, timeout) {
   const started = Date.now();
   try {
     const response = await client.request({
@@ -233,7 +233,7 @@ async function perform(client, request, timeout) {
  * One single-scope client. It asks for one scope and refuses a token that carries another.
  * The script builds each request itself, so the application allowlist of provider.ts does not apply.
  */
-async function singleScopeClient(credential, scope) {
+export async function singleScopeClient(credential, scope) {
   const issuer = new JWT({ subject: credential.subject, scopes: [scope] });
   // The validated account carries the email, the key, and the key ID of the service account.
   issuer.fromJSON(credential.serviceAccount);
@@ -294,7 +294,7 @@ export function observeBasic(result) {
 }
 
 /** The seconds and the milliseconds of one wait. */
-function seconds(ms) {
+export function seconds(ms) {
   return ms === null ? null : Math.round(ms / 100) / 10;
 }
 

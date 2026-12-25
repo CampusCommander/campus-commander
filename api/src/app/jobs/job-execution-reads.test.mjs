@@ -39,8 +39,29 @@ const step = (overrides = {}) => ({
   success_sum: 7,
   failure_sum: 1,
   skipped_sum: 0,
+  cancelled_sum: 0,
+  unknown_sum: 0,
+  expired_sum: 0,
   ...overrides,
 });
+
+/** The stored counts of an execution that settled no item, and the progress they give. */
+const noCounts = {
+  successCount: 0,
+  failureCount: 0,
+  skippedCount: 0,
+  cancelledCount: 0,
+  unknownCount: 0,
+  expiredCount: 0,
+};
+const noProgress = {
+  succeeded: 0,
+  failed: 0,
+  unknown: 0,
+  skipped: 0,
+  expired: 0,
+  cancelled: 0,
+};
 
 /** The test entry of an export type: one result step, two named phases, and two single steps. */
 const EXPORT_READS = Object.freeze({
@@ -125,9 +146,10 @@ test('the five terminal statuses and the results file cap are the design values'
   assert.ok(maximumResultsFileBytes > 256 * 1024 * 1024);
 });
 
-test('a terminal execution counts its own two counters', () => {
+test('a terminal execution counts its own counters', () => {
   const counts = executionProgressCounts(
     {
+      ...noCounts,
       type: 'deviceUpdate',
       terminal: true,
       successCount: 4,
@@ -136,63 +158,92 @@ test('a terminal execution counts its own two counters', () => {
     },
     JOB_TYPE_READS,
   );
-  assert.deepEqual(counts, { succeeded: 4, failed: 2, skipped: 0 });
+  assert.deepEqual(counts, { ...noProgress, succeeded: 4, failed: 2 });
 });
 
-test('a terminal execution subtracts its skipped count from its failure count', () => {
+test('a terminal execution subtracts its skipped, cancelled, unknown, and expired counts from its failure count', () => {
   const counts = executionProgressCounts(
     {
       type: 'deviceUpdate',
       terminal: true,
       successCount: 4,
-      failureCount: 5,
-      skippedCount: 2,
+      failureCount: 15,
+      skippedCount: 1,
+      cancelledCount: 2,
+      unknownCount: 3,
+      expiredCount: 4,
       steps: [
-        step({ step_name: 'verifyApiData', success_sum: 99, skipped_sum: 99 }),
+        step({
+          step_name: 'verifyApiData',
+          success_sum: 99,
+          failure_sum: 99,
+          skipped_sum: 99,
+          cancelled_sum: 99,
+          unknown_sum: 99,
+          expired_sum: 99,
+        }),
       ],
     },
     JOB_TYPE_READS,
   );
-  assert.deepEqual(counts, { succeeded: 4, failed: 3, skipped: 2 });
+  assert.deepEqual(counts, {
+    succeeded: 4,
+    failed: 5,
+    unknown: 3,
+    skipped: 1,
+    expired: 4,
+    cancelled: 2,
+  });
 });
 
-test('a running execution subtracts the skipped count of its result step from its failure count', () => {
+test('a running execution subtracts the four other counts of its result step from its failure count', () => {
   const counts = executionProgressCounts(
     {
+      ...noCounts,
       type: 'deviceUpdate',
       terminal: false,
-      successCount: 0,
-      failureCount: 0,
       steps: [
         step({
           step_name: 'updateApiData',
           position: 1,
           success_sum: 5,
-          failure_sum: 4,
-          skipped_sum: 4,
+          failure_sum: 40,
+          skipped_sum: 10,
+          cancelled_sum: 10,
+          unknown_sum: 10,
+          expired_sum: 10,
         }),
         step({
           step_name: 'verifyApiData',
           position: 2,
           success_sum: 2,
-          failure_sum: 3,
+          failure_sum: 15,
           skipped_sum: 1,
+          cancelled_sum: 2,
+          unknown_sum: 3,
+          expired_sum: 4,
         }),
       ],
     },
     JOB_TYPE_READS,
   );
-  assert.deepEqual(counts, { succeeded: 2, failed: 2, skipped: 1 });
+  assert.deepEqual(counts, {
+    succeeded: 2,
+    failed: 5,
+    unknown: 3,
+    skipped: 1,
+    expired: 4,
+    cancelled: 2,
+  });
 });
 
 test('a running execution counts the batch sums of its result step alone', () => {
   // Guard G9: the mutation sums the batches of every step, which adds the data step here.
   const counts = executionProgressCounts(
     {
+      ...noCounts,
       type: 'deviceUpdate',
       terminal: false,
-      successCount: 0,
-      failureCount: 0,
       steps: [
         step({
           step_name: 'updateApiData',
@@ -210,35 +261,28 @@ test('a running execution counts the batch sums of its result step alone', () =>
     },
     JOB_TYPE_READS,
   );
-  assert.deepEqual(counts, { succeeded: 2, failed: 1, skipped: 0 });
+  assert.deepEqual(counts, { ...noProgress, succeeded: 2, failed: 1 });
 });
 
 test('a type without a read entry, or no execution, counts nothing while it runs', () => {
   assert.deepEqual(
     executionProgressCounts(
       {
+        ...noCounts,
         type: 'deviceFullSync',
         terminal: false,
-        successCount: 0,
-        failureCount: 0,
         steps: [step({ step_name: 'updateEntityCache', success_sum: 3 })],
       },
       JOB_TYPE_READS,
     ),
-    { succeeded: 0, failed: 0, skipped: 0 },
+    noProgress,
   );
   assert.deepEqual(
     executionProgressCounts(
-      {
-        type: null,
-        terminal: false,
-        successCount: 0,
-        failureCount: 0,
-        steps: [],
-      },
+      { ...noCounts, type: null, terminal: false, steps: [] },
       JOB_TYPE_READS,
     ),
-    { succeeded: 0, failed: 0, skipped: 0 },
+    noProgress,
   );
 });
 

@@ -221,6 +221,9 @@ const executionColumns = new Set([
   'execution_success_count',
   'execution_failure_count',
   'execution_skipped_count',
+  'execution_cancelled_count',
+  'execution_unknown_count',
+  'execution_expired_count',
   'execution_failure',
   'execution_started_at',
   'execution_finished_at',
@@ -3270,68 +3273,117 @@ test('FX-3: a running command job counts the pollCommands batch row in the list,
   assert.deepEqual(executions.executions[0].progress, jobPageProgress);
 });
 
-test('the Jobs list, job page, and executions page show the same succeeded, failed, and skipped counts for an ended execution', async () => {
-  const stored = executionJobRow({
-    target_count: 8,
-    execution_status: 'completed-with-errors',
-    execution_success_count: 5,
-    execution_failure_count: 3,
-    execution_skipped_count: 2,
-    execution_finished_at: new Date('2026-10-06T12:05:00.000Z'),
-  });
-  const expected = {
-    total: 8,
-    succeeded: 5,
-    failed: 1,
-    unknown: 0,
-    skipped: 2,
-    expired: 0,
-    cancelled: 0,
-    pending: 0,
-  };
-  const listDb = database([
+test('the Jobs list, bell, job page, and executions page show the same succeeded, failed, unknown, skipped, expired, and cancelled counts for an ended execution', async () => {
+  const now = new Date('2026-10-06T12:10:00.000Z');
+  // The stored failure total holds each item without a success. The last case gives each count its
+  // own value, so no count can stand in for another one.
+  for (const [status, stored, expected] of [
     [
-      'AS matching',
-      [{ matching: 1, observed_at: new Date('2026-10-06T12:10:00.000Z') }],
+      'cancelled',
+      {
+        success_count: 38,
+        failure_count: 10,
+        skipped_count: 0,
+        cancelled_count: 8,
+        unknown_count: 1,
+        expired_count: 0,
+      },
+      {
+        total: 48,
+        succeeded: 38,
+        failed: 1,
+        unknown: 1,
+        skipped: 0,
+        expired: 0,
+        cancelled: 8,
+        pending: 0,
+      },
     ],
-    ['ORDER BY j.created_at DESC', [stored]],
-    ['FROM cc.job_execution_steps s', []],
-  ]);
-  const list = await new Jobs(listDb, { reads: JOB_TYPE_READS }).list(
-    session(),
-    'C0123456',
-    {},
-    undefined,
-    50,
-  );
-  assert.deepEqual(list.jobs[0].progress, expected);
-
-  const detailDb = database([
-    ['FROM cc.job_execution_steps s', []],
     [
-      'p.display_name AS requested_by_name',
-      (values, text) => [headerRow(text, stored)],
+      'completed-with-errors',
+      {
+        success_count: 20,
+        failure_count: 28,
+        skipped_count: 5,
+        cancelled_count: 11,
+        unknown_count: 3,
+        expired_count: 7,
+      },
+      {
+        total: 48,
+        succeeded: 20,
+        failed: 2,
+        unknown: 3,
+        skipped: 5,
+        expired: 7,
+        cancelled: 11,
+        pending: 0,
+      },
     ],
-  ]);
-  const detail = await new Jobs(detailDb, { reads: JOB_TYPE_READS }).detail(
-    session(),
-    'C0123456',
-    'UPD-010',
-  );
-  assert.deepEqual(detail.progress, expected);
+  ]) {
+    const row = executionJobRow({
+      target_count: 48,
+      execution_status: status,
+      execution_finished_at: new Date('2026-10-06T12:05:00.000Z'),
+      ...Object.fromEntries(
+        Object.entries(stored).map(([name, value]) => [
+          `execution_${name}`,
+          value,
+        ]),
+      ),
+    });
+    const db = database([
+      ['AS matching', [{ matching: 1, observed_at: now }]],
+      ['ORDER BY j.created_at DESC', [row]],
+      ['FROM cc.job_execution_steps s', []],
+      [
+        'p.display_name AS requested_by_name',
+        (values, text) => [headerRow(text, row)],
+      ],
+    ]);
+    const jobs = new Jobs(db, { reads: JOB_TYPE_READS });
+    const list = await jobs.list(session(), 'C0123456', {}, undefined, 50);
+    assert.deepEqual(list.jobs[0].progress, expected, status);
+    const detail = await jobs.detail(session(), 'C0123456', 'UPD-010');
+    assert.deepEqual(detail.progress, expected, status);
+    assert.equal(detail.latestActivity.failed.count, expected.failed, status);
+    assert.equal(detail.latestActivity.unknown.count, expected.unknown, status);
 
-  const execution = executionRow({
-    status: 'completed-with-errors',
-    success_count: 5,
-    failure_count: 3,
-    skipped_count: 2,
-    target_count: 8,
-  });
-  const executionsDb = executionsDatabase([execution]);
-  const executions = await new Jobs(executionsDb, {
-    reads: JOB_TYPE_READS,
-  }).executions(session(), 'C0123456', 'UPD-010', undefined, 50);
-  assert.deepEqual(executions.executions[0].progress, expected);
+    const activityDb = database([
+      ['SELECT clock_timestamp() AS now', [{ now }]],
+      ['SELECT seen_at FROM cc.job_activity_seen', []],
+      [
+        "j.status IN ('running','awaiting-devices')",
+        (values, text) =>
+          text.includes('count(*)::int AS count') ? [{ count: 0 }] : [],
+      ],
+      [
+        "j.status IN ('accepted','queued','held')",
+        (values, text) =>
+          text.includes('count(*)::int AS count') ? [{ count: 0 }] : [],
+      ],
+      [
+        'min(COALESCE(j.execution_finished_at, j.finished_at))',
+        [{ count: 1, next_expiry_at: now }],
+      ],
+      ['ORDER BY COALESCE(j.execution_finished_at, j.finished_at) DESC', [row]],
+      ['SELECT EXISTS(SELECT 1 FROM cc.jobs j', [{ attention: true }]],
+      ['FROM cc.job_execution_steps s', []],
+    ]);
+    const activity = await new JobDetailReads({
+      database: activityDb,
+      reads: JOB_TYPE_READS,
+    }).activity(session(), 'C0123456');
+    assert.deepEqual(activity.recent.jobs[0].progress, expected, status);
+
+    const executions = await new Jobs(
+      executionsDatabase([
+        executionRow({ status, target_count: 48, ...stored }),
+      ]),
+      { reads: JOB_TYPE_READS },
+    ).executions(session(), 'C0123456', 'UPD-010', undefined, 50);
+    assert.deepEqual(executions.executions[0].progress, expected, status);
+  }
 });
 
 test('the Jobs list, job page, and executions page show the same running counts from the result step', async () => {
@@ -3343,26 +3395,29 @@ test('the Jobs list, job page, and executions page show the same running counts 
       status: 'running',
       batch_count: 1,
       started_at: '2026-10-06T12:00:06.000Z',
-      item_total: 8,
-      items_finished: 8,
+      item_total: 20,
+      items_finished: 20,
       success_sum: 5,
-      failure_sum: 3,
+      failure_sum: 15,
       skipped_sum: 2,
+      cancelled_sum: 5,
+      unknown_sum: 3,
+      expired_sum: 4,
     },
   ];
   const stored = executionJobRow({
-    target_count: 8,
+    target_count: 20,
     execution_current_step: 'verifyApiData',
     execution_steps: steps,
   });
   const expected = {
-    total: 8,
+    total: 20,
     succeeded: 5,
     failed: 1,
-    unknown: 0,
+    unknown: 3,
     skipped: 2,
-    expired: 0,
-    cancelled: 0,
+    expired: 4,
+    cancelled: 5,
     pending: 0,
   };
   const listDb = database([
@@ -3402,7 +3457,7 @@ test('the Jobs list, job page, and executions page show the same running counts 
     success_count: 0,
     failure_count: 0,
     skipped_count: 0,
-    target_count: 8,
+    target_count: 20,
   });
   const executionsDb = executionsDatabase([execution], { steps });
   const executions = await new Jobs(executionsDb, {
