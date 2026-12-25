@@ -9,6 +9,7 @@ import {
   accountDirectory,
   accountItem,
   googleError,
+  holdReads,
   protectionRow,
   startAccountRun,
 } from './user-account-job.fixture.mjs';
@@ -185,7 +186,7 @@ test('each action settles a lost write answer from its masked read-back', async 
       directory.users.get('u1').suspensionReason = 'ABUSE';
     await run.step('updateApiData');
     assert.equal((await run.entries('updateApiData')).u1.error, 'unknown');
-    await run.step('verifyApiData');
+    await run.readBack();
     assert.deepEqual(run.sleeps, [40_000], action);
     assert.deepEqual(
       directory.patches().map((part) => part.body),
@@ -206,7 +207,6 @@ test('each action settles a lost write answer from its masked read-back', async 
     assert.equal(u1.verifiedBy, 'read-back');
     const state = mask ? observed : { orgUnitPath: '/Schools/A', ...observed };
     assert.deepEqual(u1.observed, state);
-    await run.step('updateEntityCache');
     assert.deepEqual(
       cacheCalls(run),
       mask ? [] : [[{ userId: 'u1', observedAt: u1.observedAt, ...state }]],
@@ -373,12 +373,11 @@ test('a connection that changes before the read-back leaves a sent user Unknown'
     );
     const tokens = directory.tokens();
     run.state.connection = () => otherConnection(outcome);
-    await run.step('verifyApiData');
+    await run.readBack();
     assert.deepEqual(await run.entries(), sent, 'the recorded entries stay');
     assert.deepEqual(directory.reads(), [], outcome);
     assert.deepEqual(run.sleeps, [40_000], 'no later pass waits');
     assert.equal(directory.tokens(), tokens, 'no token of the new connection');
-    await run.step('updateEntityCache');
     assert.deepEqual(await run.finalize(), {
       status: 'needs-review',
       successCount: 0,
@@ -474,7 +473,7 @@ test('a repeated step never sends a request again that left without an answer', 
   assert.deepEqual([u1.error, u1.fallback], ['unknown', 'network-failure']);
   assert.deepEqual([u2.error, u2.fallback], ['unknown', 'invalid-response']);
   assert.equal(owner.error, 'account-protected');
-  await run.step('verifyApiData');
+  await run.readBack();
   const verified = await run.entries();
   for (const userId of ['u1', 'u2'])
     assert.deepEqual(
@@ -572,9 +571,8 @@ test('one mixed round gives each user its own outcome', async () => {
     [0, 5, 1, left.map((userId) => `/Schools/${userId}`), 0, 2, 0],
   );
 
-  await run.step('verifyApiData');
+  await run.readBack();
   assert.deepEqual(keysOf(directory.reads()), ['done', 'lost']);
-  await run.step('updateEntityCache');
   assert.deepEqual(
     cacheCalls(run).map((rows) => rows.map((row) => row.userId).toSorted()),
     [['done', 'lost']],
@@ -725,12 +723,7 @@ test('a cache call that does not apply each success user fails the step and publ
     const run = await start({ userIds: ['u1', 'u2'] });
     run.state.cacheAnswer = () => answer;
     await run.step('updateApiData');
-    await run.step('verifyApiData');
-    await assert.rejects(
-      run.step('updateEntityCache'),
-      unavailable,
-      JSON.stringify(answer),
-    );
+    await assert.rejects(run.readBack(), unavailable, JSON.stringify(answer));
     assert.deepEqual(run.events, []);
   }
 });
@@ -943,11 +936,10 @@ test('a repeated step never signs a user out again', async () => {
   };
   await assert.rejects(run.step('updateApiData'), unavailable);
   assert.deepEqual(directory.sessionsEnded, { u1: 1, u2: 1 });
-  // Kestra repeats the same attempt, and the read-back step repeats too.
+  // Kestra repeats the same attempt, and the poll of the read-back repeats too.
   await run.step('updateApiData');
-  await run.step('verifyApiData');
-  await run.step('verifyApiData');
-  await run.step('updateEntityCache');
+  await run.readBack();
+  await run.readBack();
   assert.deepEqual(directory.sessionsEnded, { u1: 1, u2: 1 });
   const { u1, u2 } = await run.entries();
   assert.deepEqual([u1.error, u1.fallback], ['unknown', 'network-failure']);
@@ -1112,6 +1104,88 @@ test('the scope screen gets the actions, the recorded path, and the destination 
     }
 });
 
+/** Start `count` jobs of both families, send each one, and move its clock to its first read. */
+async function dueRuns(count) {
+  const runs = [];
+  for (let index = 0; index < count; index += 1) {
+    const run = await start({ family: index % 2 === 0 ? 'account' : 'value' });
+    await run.step('updateApiData');
+    run.directory.clock.time += 40_000;
+    runs.push(run);
+  }
+  return runs;
+}
+/** Start the due round of each run, one after the other, and answer the promise of each round. */
+async function arrive(runs, options) {
+  const rounds = [];
+  for (const run of runs)
+    rounds.push((await run.atGate(() => run.round(0, options))).answer);
+  return rounds;
+}
+const ended = { done: true, waitSeconds: 0 };
+
+test('S4-W5: twelve due jobs run at most four read calls together', async () => {
+  const runs = await dueRuns(12);
+  const held = holdReads(runs);
+  const rounds = await arrive(runs);
+  assert.deepEqual(held.started, [0, 1, 2, 3]);
+  held.release();
+  for (const round of rounds) assert.deepEqual(await round, ended);
+  assert.deepEqual(held.started, [...runs.keys()], 'the order of arrival');
+  assert.equal(held.most, 4);
+  for (const run of runs)
+    assert.equal((await run.finalize()).status, 'completed');
+});
+
+test('S4-W5: a failed, a timed out, and an aborted read free their place', async (t) => {
+  const { timeout } = AbortSignal;
+  /** Each started limit of 25 seconds. The test ends it, so no test waits. */
+  const limits = [];
+  t.mock.method(AbortSignal, 'timeout', (milliseconds) => {
+    if (milliseconds !== 25_000) return timeout.call(AbortSignal, milliseconds);
+    limits.push(new AbortController());
+    return limits.at(-1).signal;
+  });
+  const worker = new AbortController();
+  const lost = new Error('The read got no answer.');
+  // Four calls end in each way, so a place that stays taken stops each later call.
+  for (const [name, end] of Object.entries({
+    failed: () => undefined,
+    'timed out': () => limits.at(-1).abort(lost),
+    aborted: () => worker.abort(lost),
+  }))
+    for (const run of await dueRuns(4)) {
+      const { writer } = run.directory;
+      writer.accountReads = writer.valueReads = async (...values) => {
+        end();
+        assert.equal(values.at(-1).aborted, name !== 'failed', name);
+        throw lost;
+      };
+      const round = run.round(0, { signal: worker.signal });
+      if (name === 'aborted') await assert.rejects(round, unavailable);
+      else
+        assert.deepEqual(await round, { done: false, waitSeconds: 20 }, name);
+    }
+
+  // Four calls hold each place, and four calls leave the line before their connection read.
+  const holders = await dueRuns(4);
+  const held = holdReads(holders);
+  const rounds = await arrive(holders);
+  const started = limits.length;
+  const stop = new AbortController();
+  const inLine = await dueRuns(4);
+  const stopped = await arrive(inLine, { signal: stop.signal });
+  stop.abort();
+  for (const round of stopped) await assert.rejects(round, unavailable);
+  for (const run of inLine)
+    assert.equal(run.database.valuesOf('read_job_step_connection').length, 1);
+  assert.equal(limits.length, started, 'the 25 seconds start after the line');
+  held.release();
+  for (const round of rounds) assert.deepEqual(await round, ended);
+  // Kestra repeats the stopped rounds.
+  for (const run of inLine) assert.deepEqual(await run.round(0), ended);
+});
+
 test('the type names its steps, its result step, and its audit index', async () => {
   const { definition } = await start();
   const { handlers, itemActions, executionFailure, ...fields } = definition;
@@ -1120,6 +1194,7 @@ test('the type names its steps, its result step, and its audit index', async () 
     entityIndex: {},
     dataKey: 'users',
     steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
+    pollStep: 'verifyApiData',
     resultStep: 'verifyApiData',
     recordedOutcomeStep: 'updateApiData',
     userWrite: true,

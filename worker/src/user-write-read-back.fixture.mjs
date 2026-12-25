@@ -1,7 +1,8 @@
 /**
- * The read-back rules of Users S4-W4 for one user write family. The test files of both families
- * register these tests, so each family proves every rule with its own job type and its own Google
- * calls. A change is Succeeded only when a read of Google showed it, at second 40 or later.
+ * The read-back rules of Users S4-W4 and S4-W5 for one user write family. The test files of both
+ * families register these tests, so each family proves every rule with its own job type and its own
+ * Google calls. A change is Succeeded only when a read of Google showed it, at second 40 or later.
+ * The wait belongs to the job flow, so each poll round answers it.
  *
  * The times come from the fixture clock. No test waits in real time.
  */
@@ -11,8 +12,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import {
+  userAccountFailureText,
+  userAttributeFailureText,
+} from '@campus/application-contracts';
+import { batchResultsRoundPath } from '@campus/job-files';
+import {
   accountDirectory,
   googleError,
+  holdReads,
   startAccountRun,
 } from './user-account-job.fixture.mjs';
 
@@ -27,6 +34,9 @@ const families = {
     third: { orgUnitPath: '/Schools/C' },
     reader: 'accountReads',
     cacheFunction: 'apply_user_account_job_values',
+    textOf: userAccountFailureText,
+    // One action for each write call of the family.
+    writeActions: ['move-org-unit', 'sign-out'],
     // The account job never repeats a request without an answer.
     requestsOf: () => 1,
   },
@@ -35,6 +45,8 @@ const families = {
     third: { customSchemas: { StudentInfo: { Homeroom: 'C7' } } },
     reader: 'valueReads',
     cacheFunction: 'apply_user_attribute_job_values',
+    textOf: userAttributeFailureText,
+    writeActions: ['value'],
     // The value job repeats the same values ten times after no answer, 500, 502, 503, and 504.
     requestsOf: (status) => ([0, 500].includes(status) ? 11 : 1),
   },
@@ -59,8 +71,15 @@ export function untimed(entry) {
 
 /** Register the tests of one family. A fixture names no Google double, so the caller passes it. */
 export function readBackTests(family, batchDouble) {
-  const { observed, third, reader, cacheFunction, requestsOf } =
-    families[family];
+  const {
+    observed,
+    third,
+    reader,
+    cacheFunction,
+    textOf,
+    writeActions,
+    requestsOf,
+  } = families[family];
   let location;
   before(async () => {
     location = await mkdtemp(join(tmpdir(), 'cc-user-read-back-'));
@@ -171,9 +190,9 @@ export function readBackTests(family, batchDouble) {
     await run.step('updateApiData');
     const { u1, u2 } = await run.entries('updateApiData');
     assert.deepEqual([u1.observedAt, u2.observedAt], [at(0), at(50)]);
-    // The read-back step starts 10 seconds later, and its wait is 10 seconds shorter.
+    // The first round comes 10 seconds later, and its wait is 10 seconds shorter.
     run.directory.clock.time += 10_000;
-    await run.step('verifyApiData');
+    await run.readBack();
     assert.deepEqual(run.sleeps, [30_000]);
     assert.equal((await run.entries()).u1.observedAt, at(90));
     assert.equal(run.directory.reads().length, 2);
@@ -196,7 +215,7 @@ export function readBackTests(family, batchDouble) {
       };
       // The valid time of the other user is 15 seconds old, and it does not shorten the wait.
       run.directory.clock.time += 15_000;
-      await run.step('verifyApiData');
+      await run.readBack();
       assert.deepEqual(run.sleeps, [40_000], String(observedAt));
       assert.deepEqual(run.directory.passes(), { 55: ['u1', 'u2'] });
     }
@@ -339,7 +358,8 @@ export function readBackTests(family, batchDouble) {
           entries[userId].error,
           entries[userId].googleStatus,
         ],
-        ['failed', code, status],
+        // The time limit of the quota repeats answers no status (Users S4-W5).
+        ['failed', code, code === 'quota' ? undefined : status],
       );
     assert.deepEqual(run.directory.reads(), []);
     assert.deepEqual(run.sleeps, []);
@@ -391,36 +411,102 @@ export function readBackTests(family, batchDouble) {
     shows: (userId, second) =>
       userId === 'slow' && second < shownAt ? 'old' : undefined,
   });
-  /** Stop the worker at one second of a wait, or during the read of one second. */
+  const both = ['quick', 'slow'];
+  /**
+   * Where a worker or one job file stops the read-back: at the start of a wait, during the read of
+   * one second, in the line of the read-back calls, or at the write of one file or of the cache.
+   * `kept` names the users whose match a file already holds at that point.
+   */
   const stops = {
+    // The wait belongs to the job flow, so this stop finds no open request. The worker is not back
+    // when the next round comes, and Kestra repeats that round.
     'during the first wait': {
-      wait: [0, 10],
-      sleeps: [40_000, 25_000, 20_000, 30_000],
-      passes: { 40: ['quick', 'slow'], 60: ['slow'], 90: ['slow'] },
+      wait: 0,
+      sleeps: [40_000, 15_000, 30_000],
+      passes: { 45: both, 60: ['slow'], 90: ['slow'] },
     },
     'during the first wait, with a repeat after second 60': {
-      wait: [0, 10],
-      pause: 65,
+      wait: 0,
+      pause: 35,
       shownAt: 80,
-      // Two passes are over, so both start at once. Only the third one waits.
-      sleeps: [40_000, 15_000],
-      passes: { 75: ['quick', 'slow'], 90: ['slow'] },
+      // Two read times are over, so two reads leave at once. Only the third one waits.
+      sleeps: [40_000, 0, 15_000],
+      passes: { 75: both, 90: ['slow'] },
     },
     'between two passes': {
-      wait: [1, 5],
-      sleeps: [40_000, 20_000, 10_000, 30_000],
-      passes: { 40: ['quick', 'slow'], 60: ['slow'], 90: ['slow'] },
+      wait: 1,
+      shownAt: 80,
+      sleeps: [40_000, 20_000, 25_000],
+      passes: { 40: both, 65: ['slow'], 90: ['slow'] },
+      kept: ['quick'],
+    },
+    'during the first read': {
+      read: 40,
+      sleeps: [40_000, 15_000, 30_000],
+      passes: { 40: both, 45: both, 60: ['slow'], 90: ['slow'] },
     },
     'during a read': {
       read: 60,
+      shownAt: 80,
       sleeps: [40_000, 20_000, 25_000],
-      passes: { 40: ['quick', 'slow'], 60: ['slow'], 90: ['slow'] },
+      passes: { 40: both, 60: ['slow'], 65: ['slow'], 90: ['slow'] },
+      kept: ['quick'],
+    },
+    'in the line of the read-back calls': {
+      line: true,
+      sleeps: [40_000, 15_000, 30_000],
+      passes: { 45: both, 60: ['slow'], 90: ['slow'] },
+    },
+    'after a lost round file': {
+      file: '/verifyApiData/batchResults0.round2.json',
+      sleeps: [40_000, 15_000, 30_000],
+      passes: { 40: both, 45: both, 60: ['slow'], 90: ['slow'] },
+    },
+    'after a lost final file': {
+      file: '/verifyApiData/batchResults0.json',
+      sleeps: waits,
+      passes: { 40: both, 60: ['slow'], 90: ['slow'] },
+      kept: both,
+    },
+    'after a lost cache write': {
+      cache: true,
+      sleeps: waits,
+      passes: { 40: both, 60: ['slow'], 90: ['slow'] },
+      kept: both,
     },
   };
-  /** Run the read-back step until its worker stops, and answer the run. */
-  async function stoppedRun({ wait, read, shownAt }) {
+  /** Lose the next write of one job file, as a full volume does. */
+  const loseFile = ({ store }, name) => {
+    const { writeJson } = store;
+    store.writeJson = async (path, value, maximum) => {
+      if (!path.endsWith(name)) return await writeJson(path, value, maximum);
+      store.writeJson = writeJson;
+      throw Object.assign(new Error('full'), { code: 'ENOSPC' });
+    };
+  };
+  /** Start four jobs, and hold each place of the read-back calls with their reads. */
+  async function holdPlaces() {
+    const runs = [];
+    for (const userId of ['h1', 'h2', 'h3', 'h4']) {
+      const run = await start([userId]);
+      await run.step('updateApiData');
+      run.directory.clock.time += 40_000;
+      runs.push(run);
+    }
+    const held = holdReads(runs);
+    const rounds = [];
+    for (const run of runs)
+      rounds.push((await run.atGate(() => run.round(0))).answer);
+    assert.equal(held.started.length, 4);
+    return async () => {
+      held.release();
+      await Promise.all(rounds);
+    };
+  }
+  /** Run the read-back until it stops, and answer the run. */
+  async function stoppedRun({ wait, read, line, file, cache, shownAt }) {
     const worker = new AbortController();
-    const run = await start(['quick', 'slow'], {
+    const run = await start(both, {
       ...slowUser(shownAt),
       answer: (part, serve) => {
         if (part.method === 'GET' && read !== undefined && clock.time >= stopAt)
@@ -432,70 +518,85 @@ export function readBackTests(family, batchDouble) {
     const stopAt = clock.time + (read ?? 0) * 1000;
     await run.step('updateApiData');
     let count = 0;
-    if (wait !== undefined)
-      run.state.duringWait = () => {
-        if (count === wait[0]) {
-          clock.time += wait[1] * 1000;
-          worker.abort();
-        }
-        count += 1;
+    run.state.duringWait = () => {
+      if (count === wait) worker.abort();
+      count += 1;
+    };
+    if (file !== undefined) loseFile(run, file);
+    const { cacheAnswer } = run.state;
+    if (cache)
+      run.state.cacheAnswer = () => {
+        run.state.cacheAnswer = cacheAnswer;
+        throw new Error('The cache is not available.');
       };
-    await assert.rejects(
-      run.step('verifyApiData', { signal: worker.signal }),
-      unavailable,
-    );
+    const readBack = () => run.readBack({ signal: worker.signal });
+    if (line) {
+      const release = await holdPlaces();
+      const { answer } = await run.atGate(readBack);
+      worker.abort();
+      await assert.rejects(answer, unavailable);
+      assert.deepEqual(run.directory.reads(), []);
+      await release();
+    } else await assert.rejects(readBack(), unavailable);
     run.state.duringWait = undefined;
     return run;
   }
   for (const [name, stop] of Object.entries(stops))
     test(`S4-W4 ${family}: a worker that stops ${name} starts no new wait, reads no matched user again, and sends nothing`, async () => {
       const run = await stoppedRun(stop);
-      // Kestra repeats the step 5 seconds later.
+      // Kestra repeats the round 5 seconds later.
       run.directory.clock.time += (stop.pause ?? 5) * 1000;
-      await run.step('verifyApiData');
+      await run.readBack();
       assert.deepEqual(run.sleeps, stop.sleeps);
       assert.deepEqual(run.directory.passes(), stop.passes);
-      const reads = run.directory.reads().map((part) => part.key);
-      assert.equal(reads.filter((userId) => userId === 'quick').length, 1);
       const entries = await run.entries();
-      for (const userId of ['quick', 'slow'])
+      for (const userId of both)
         assert.deepEqual(
           [entries[userId].outcome, entries[userId].verifiedBy],
           ['succeeded', 'read-back'],
         );
       assert.deepEqual(requests(run), { quick: 1, slow: 1 });
+      assert.equal((await run.finalize()).status, 'completed');
     });
 
-  test(`S4-W4 ${family}: a job whose repeats all fail leaves each user with a 2xx answer Unknown`, async () => {
+  test(`S4-W4 ${family}: a job whose repeats all fail keeps each match, and each other user with a 2xx answer is Unknown`, async () => {
     for (const [name, stop] of Object.entries(stops)) {
       const run = await stoppedRun(stop);
+      const kept = stop.kept ?? [];
+      const open = both.filter((userId) => !kept.includes(userId));
       assert.deepEqual(
         await run.finalize({ failed: true }),
-        { status: 'needs-review', successCount: 0, failureCount: 2 },
+        {
+          status: open.length > 0 ? 'needs-review' : 'failed',
+          successCount: kept.length,
+          failureCount: open.length,
+        },
         name,
       );
-      // A kept pass file can hold the match of `quick`. Only the final file makes it Succeeded.
       const { success, failure } = await run.results();
-      assert.deepEqual(success, []);
+      const usersOf = (entries) =>
+        entries.map((entry) => Object.keys(entry)[0]).toSorted();
+      assert.deepEqual([usersOf(success), usersOf(failure)], [kept, open]);
+      for (const entry of success) {
+        const [{ outcome, verifiedBy }] = Object.values(entry);
+        assert.deepEqual(
+          [outcome, verifiedBy],
+          ['succeeded', 'read-back'],
+          name,
+        );
+      }
       for (const entry of failure)
         assert.deepEqual(untimed(Object.values(entry)[0]), answered, name);
-      assert.deepEqual(cached(run), []);
+      if (!stop.cache) assert.deepEqual(cached(run), [], name);
       assert.deepEqual(requests(run), { quick: 1, slow: 1 });
     }
   });
 
   test(`S4-W4 ${family}: a lost final file of the write or of the read-back sends no second request`, async () => {
     for (const step of ['updateApiData', 'verifyApiData']) {
-      const run = await start(['quick', 'slow'], slowUser());
-      const { writeJson } = run.store;
-      run.store.writeJson = async (path, value, maximum) => {
-        if (!path.endsWith(`/${step}/batchResults0.json`))
-          return await writeJson(path, value, maximum);
-        run.store.writeJson = writeJson;
-        throw Object.assign(new Error('full'), { code: 'ENOSPC' });
-      };
-      if (step === 'verifyApiData') await run.step('updateApiData');
-      await assert.rejects(run.step(step), unavailable, step);
+      const run = await start(both, slowUser());
+      loseFile(run, `/${step}/batchResults0.json`);
+      await assert.rejects(run.complete(), unavailable, step);
       assert.equal((await run.complete()).status, 'completed', step);
       assert.deepEqual(requests(run), { quick: 1, slow: 1 }, step);
       assert.deepEqual(
@@ -505,6 +606,288 @@ export function readBackTests(family, batchDouble) {
       );
       assert.equal(run.directory.reads().length, 4, step);
       assert.deepEqual(run.sleeps, waits, step);
+    }
+  });
+
+  /** The arrays of one poll round. */
+  const roundFile = ({ store, jobId, executionId }, round) =>
+    store.readJson(
+      batchResultsRoundPath(jobId, executionId, 'verifyApiData', 0, round + 1),
+      1_000_000,
+    );
+  /** Run one round at each second, and compare its answered wait and the users that it reads. */
+  async function roundsAt(run, begun, rounds) {
+    const { clock, reads } = run.directory;
+    for (const [round, [second, waitSeconds, users]] of rounds.entries()) {
+      clock.time = begun + second * 1000;
+      const before = reads().length;
+      assert.deepEqual(
+        await run.round(round),
+        { done: waitSeconds === 0, waitSeconds },
+        `the round at second ${second}`,
+      );
+      const read = reads().slice(before);
+      assert.deepEqual(read.map((part) => part.key).toSorted(), users);
+    }
+  }
+
+  test('S4-W5: no read leaves before second 40 of the newest answer', async () => {
+    // The answer of the second write round arrives 50 seconds after the first one.
+    const run = await start(
+      ['u1', 'u2'],
+      {
+        answer: (part, serve) => {
+          if (isWrite(part) && part.key === 'u2') clock.time += 50_000;
+          return serve();
+        },
+      },
+      { options: { roundSize: 1 } },
+    );
+    const { clock } = run.directory;
+    const begun = clock.time;
+    await run.step('updateApiData');
+    await roundsAt(run, begun, [
+      [50, 40, []],
+      [60, 30, []],
+      [89, 1, []],
+      [89.999, 1, []],
+      [90, 0, ['u1', 'u2']],
+    ]);
+    // A first round that comes late reads in the same call.
+    const late = await start(['u1']);
+    await late.step('updateApiData');
+    await roundsAt(late, late.directory.clock.time, [[41, 0, ['u1']]]);
+  });
+
+  test('S4-W5: the reads leave at seconds 40, 60, and 90, and then the user is Unknown', async () => {
+    const run = await start(['u1'], { shows: () => 'old' });
+    await run.step('updateApiData');
+    const sent = (await run.entries('updateApiData')).u1;
+    await roundsAt(run, run.directory.clock.time, [
+      [0, 40, []],
+      [40, 20, ['u1']],
+      [60, 30, ['u1']],
+      [90, 0, ['u1']],
+      // The batch ended, so no later round reads the user again.
+      [150, 0, []],
+    ]);
+    assert.deepEqual((await run.entries()).u1, {
+      ...sent,
+      reason: 'value-differs',
+      verifiedBy: 'read-back',
+    });
+    assert.equal((await run.finalize()).status, 'needs-review');
+  });
+
+  test('S4-W5: an early round reads nothing, and a match ends the reads of its user', async () => {
+    const run = await start(both, slowUser());
+    await run.step('updateApiData');
+    await roundsAt(run, run.directory.clock.time, [
+      [0, 40, []],
+      [39, 1, []],
+      [40, 20, both],
+      [45, 15, []],
+      [59, 1, []],
+      [60, 30, ['slow']],
+      [61, 29, []],
+      [90, 0, ['slow']],
+    ]);
+    // An early round changes no entry.
+    for (const [round, before] of [
+      [1, 0],
+      [3, 2],
+      [4, 2],
+      [6, 5],
+    ])
+      assert.deepEqual(
+        await roundFile(run, round),
+        await roundFile(run, before),
+      );
+    const { quick, slow } = await run.entries();
+    assert.deepEqual([quick.outcome, slow.outcome], ['succeeded', 'succeeded']);
+  });
+
+  test('S4-W5: a repeated round keeps the read times', async () => {
+    const run = await stoppedRun({ read: 40, shownAt: 80 });
+    const { clock } = run.directory;
+    const begun = clock.time - 40_000;
+    const nextRead = async (round) => {
+      const [{ slow }] = (await roundFile(run, round)).issued;
+      return (Date.parse(slow.pollAfter) - begun) / 1000;
+    };
+    // The repeat reads 5 seconds late, and the next round comes 15 seconds late.
+    clock.time = begun + 45_000;
+    assert.deepEqual(await run.round(1), { done: false, waitSeconds: 15 });
+    assert.equal(await nextRead(1), 60);
+    clock.time = begun + 75_000;
+    assert.deepEqual(await run.round(2), { done: false, waitSeconds: 15 });
+    assert.equal(await nextRead(2), 90);
+    clock.time = begun + 90_000;
+    assert.deepEqual(await run.round(3), { done: true, waitSeconds: 0 });
+    assert.deepEqual(run.directory.passes(), {
+      40: both,
+      45: both,
+      75: ['slow'],
+      90: ['slow'],
+    });
+    assert.deepEqual(requests(run), { quick: 1, slow: 1 });
+  });
+
+  test('S4-W5: each read without a match leaves the user Unknown with the code of its write', async () => {
+    for (const [
+      name,
+      [hooks, reason = 'verification-failed'],
+    ] of Object.entries(provesNothing)) {
+      const run = await start(['u1'], hooks);
+      const { clock } = run.directory;
+      const begun = clock.time;
+      await run.step('updateApiData');
+      const sent = (await run.entries('updateApiData')).u1;
+      const open = { ...sent, reason, verifiedBy: 'read-back' };
+      for (const [round, [second, next]] of [
+        [0, 40],
+        [40, 60],
+        [60, 90],
+      ].entries()) {
+        clock.time = begun + second * 1000;
+        await run.round(round);
+        const { success, failure, issued } = await roundFile(run, round);
+        assert.deepEqual([success, failure], [[], []], name);
+        const { pollAfter, pollCount, ...entry } = issued[0].u1;
+        assert.deepEqual(entry, round === 0 ? sent : open, name);
+        assert.deepEqual(
+          [pollCount, Date.parse(pollAfter) - begun],
+          [round, next * 1000],
+          name,
+        );
+      }
+      clock.time = begun + 90_000;
+      assert.equal((await run.round(3)).done, true, name);
+      assert.deepEqual(await run.entries(), { u1: open }, name);
+    }
+  });
+
+  test('S4-W5: a round answers its wait and holds no request open', async () => {
+    const run = await start(['u1']);
+    await run.step('updateApiData');
+    const { time } = run.directory.clock;
+    // The signal ends a round that waits inside its request.
+    assert.deepEqual(
+      await run.round(0, { signal: AbortSignal.timeout(5_000) }),
+      { done: false, waitSeconds: 40 },
+    );
+    assert.equal(run.directory.clock.time, time);
+    assert.deepEqual(run.directory.reads(), []);
+  });
+
+  test('S4-W5: no Unknown user names a refusal of Google', async () => {
+    const fault = googleError(503, 'backendError');
+    /** The first write gets a 503, and the repeat of the value job gets this answer. */
+    const afterFault = (status, reason) => ({
+      answer: (part, serve, round) => {
+        if (!isWrite(part)) return serve();
+        return round === 0 ? fault : googleError(status, reason);
+      },
+    });
+    const envelope = (status) => ({
+      outer: (_round, { body }) =>
+        body.includes('GET /admin') ? undefined : { status },
+    });
+    const cases = {
+      'an unreadable 2xx answer': [
+        {
+          answer: (part, serve) =>
+            isWrite(part) ? { status: 200, raw: 'not a user' } : serve(),
+        },
+      ],
+      'a whole envelope with 400': [envelope(400)],
+      'a whole envelope with 501': [envelope(501)],
+      'a whole envelope with 520': [envelope(520)],
+      'a cancel after a 503': [
+        {
+          answer: (part, serve) => {
+            if (!isWrite(part)) return serve();
+            run.database.execution.cancelRequested = true;
+            return fault;
+          },
+        },
+        true,
+      ],
+      'a 403 after a 503': [afterFault(403, 'forbidden'), true],
+      'a 404 after a 503': [afterFault(404, 'notFound'), true],
+      'a 409 after a 503': [afterFault(409, 'conflict'), true],
+      'a 429 after a 503': [afterFault(429, 'rateLimitExceeded'), true],
+    };
+    let run;
+    for (const [name, [hooks, afterRepeat]] of Object.entries(cases)) {
+      run = await start(['u1'], hooks);
+      assert.equal((await run.complete()).status, 'needs-review', name);
+      // The account job repeats no request after a fault, so its user keeps the code of the 503.
+      const fallback =
+        afterRepeat && family === 'account'
+          ? 'provider-unavailable'
+          : 'invalid-response';
+      for (const step of ['updateApiData', 'verifyApiData']) {
+        const { u1 } = await run.entries(step);
+        assert.deepEqual([u1.error, u1.fallback], ['unknown', fallback], name);
+      }
+      assert.equal(run.database.execution.failure, fallback, name);
+      assert.doesNotMatch(textOf(fallback), /refused|denied/, name);
+    }
+  });
+
+  test('S4-W5: a quota refusal that stays is Failed with quota', async () => {
+    const refusal = googleError(429, 'rateLimitExceeded');
+    // With this hint, the second answer ends the limit of 40 seconds.
+    const hinted = { ...refusal, headers: { 'Retry-After': '30' } };
+    const many = Array.from({ length: 250 }, (_, index) => `u${index}`);
+    const cases = {
+      'one user': [['u1'], { answer: () => refusal }],
+      'one user with Retry-After': [['u1'], { answer: () => hinted }],
+      '250 users': [many, { answer: () => refusal }],
+      'the whole envelope': [['u1', 'u2'], { outer: () => ({ status: 429 }) }],
+    };
+    for (const action of writeActions) {
+      for (const [name, [userIds, hooks]] of Object.entries(cases)) {
+        const label = `${action}: ${name}`;
+        const run = await start(userIds, hooks, { action });
+        assert.deepEqual(
+          await run.complete(),
+          { status: 'failed', successCount: 0, failureCount: userIds.length },
+          label,
+        );
+        const entries = Object.values(await run.entries());
+        const isQuota = ({ outcome, error }) =>
+          outcome === 'failed' && error === 'quota';
+        assert.equal(entries.filter(isQuota).length, userIds.length, label);
+        assert.equal(run.database.execution.failure, 'quota', label);
+        assert.deepEqual(run.sleeps, [], label);
+      }
+      // A longer hint ends the limit with the first answer. That answer also holds a success and a
+      // missing part on each side of the refusal, and it proves no refusal for them.
+      const userIds = ['done1', 'gone1', 'busy', 'gone2', 'done2'];
+      const run = await start(
+        userIds,
+        {
+          answer: ({ path }, serve, round) => {
+            const [, userId] = /\/users\/([^/]+)/.exec(path);
+            if (userId === 'busy')
+              return { ...refusal, headers: { 'Retry-After': '60' } };
+            return round === 0 && userId.startsWith('gone') ? null : serve();
+          },
+        },
+        { action },
+      );
+      await run.complete();
+      const entries = await run.entries();
+      assert.deepEqual(
+        userIds.map((userId) => entries[userId].outcome),
+        ['succeeded', 'unknown', 'failed', 'unknown', 'succeeded'],
+        action,
+      );
+      assert.equal(entries.busy.error, 'quota', action);
+      for (const { fallback } of [entries.gone1, entries.gone2])
+        assert.doesNotMatch(textOf(fallback), /refused|denied/, action);
     }
   });
 }

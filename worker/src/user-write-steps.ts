@@ -1,5 +1,4 @@
 import {
-  JOB_RESULTS_MAX_BYTES,
   boundedResultText,
   entityEventsChannel,
   jobFailureSchema,
@@ -16,7 +15,6 @@ import type {
   ValueSendGate,
 } from '@campus/google-connection';
 import { ValueSendRefused } from '@campus/google-connection';
-import { batchResultsRoundPath } from '@campus/job-files';
 import { partFailureCode } from './device-update';
 import { warnSwallowedError } from './error-log';
 import type { EntityCache } from './entity-cache';
@@ -28,9 +26,10 @@ import {
   type JobExternalStep,
   type JobItem,
   type JobItemValue,
+  type JobPollContext,
+  type JobPollStep,
   type JobStepArrays,
   type JobStepContext,
-  type JobVerifyStep,
 } from './job-types';
 
 /**
@@ -46,19 +45,29 @@ import {
  * `updateEntityCache` writes the EntityCache, and it moves the user query generation and publishes
  * one user `entity-batch` event after that write commits.
  *
+ * `updateApiData` alone runs in the pool of parallel batches. `verifyApiData` is the poll step of
+ * the job flow. It answers the time of the next read, and the flow waits, so no wait holds a place
+ * of the pool or an open request (Users S4-W5).
+ *
  * The family supplies the request of one user, the comparison of an answer or a read-back with
  * the wanted value, and the cache write. A family without a read-back omits its reader.
  */
 
 /**
- * The seconds after the last write answer of a batch at which its read-back passes start. In 500
- * live changes, the slowest one needed 61.2 seconds to show. Until second 34.5, a read showed the
- * new state and a later read the old state again.
+ * The seconds after the last write answer of a batch at which its reads leave. In 500 live changes,
+ * the slowest one needed 61.2 seconds to show. Until second 34.5, a read showed the new state and a
+ * later read the old state again.
  */
 const READ_BACK_SECONDS: readonly number[] = [40, 60, 90];
 
 /** The chunk bound of one masked read-back (Ruling 4). */
 const READ_BACK_CHUNK = 250;
+
+/**
+ * The read-back calls that run at the same time in one worker process (Users S4-W5). The pool of
+ * parallel batches does not bound them, so this number bounds their load on Google.
+ */
+const READ_BACK_CALLS = 4;
 
 const DEFAULT_WRITE_TIMEOUT_MS = 60_000;
 const DEFAULT_READ_TIMEOUT_MS = 25_000;
@@ -123,7 +132,7 @@ export interface UserWriteOptions {
 
 /**
  * The users of one chunk whose state a read shows. A user without a readable answer is absent, and
- * its next pass reads it again.
+ * its next read asks again.
  */
 export interface UserWriteReadAnswer<Observation> {
   readonly values: ReadonlyMap<string, Observation>;
@@ -169,10 +178,6 @@ export interface UserWriteDependencies<
   readonly reader?: UserWriteReader<Options, ReadObservation>;
   readonly cache: Pick<EntityCache, 'increment' | 'publish'>;
   readonly now?: () => Date;
-  readonly sleep?: (
-    milliseconds: number,
-    signal: AbortSignal,
-  ) => Promise<boolean>;
   readonly writeTimeoutMilliseconds?: number;
   readonly readTimeoutMilliseconds?: number;
 }
@@ -185,7 +190,7 @@ export type UserWriteRefusal =
 /**
  * The three inputs of one user write family: the request of one user, the comparison of an answer
  * or a read-back with the wanted value, and the cache write. `options` parses the family job
- * options. A family can also refuse users before the send and name the code of a failed part.
+ * options. A family can also refuse users before the send.
  */
 export interface UserWriteOperation<
   Request extends UserWriteUser,
@@ -206,8 +211,6 @@ export interface UserWriteOperation<
     requests: readonly Request[],
     context: JobStepContext,
   ): Promise<ReadonlyMap<string, UserWriteRefusal>>;
-  /** The failure code of one failed part. A family without it keeps `partFailureCode`. */
-  readonly partFailure?: (failed: BatchFailure) => string;
   /**
    * True when a matching 2xx answer proves the change of this job, so no read has to show it. A
    * family without it takes the safe rule: each 2xx answer settles Unknown, and the read-back
@@ -234,29 +237,51 @@ export interface UserWriteOperation<
 /** The three step handlers that one user write family registers. */
 export interface UserWriteSteps {
   readonly updateApiData: JobExternalStep;
-  readonly verifyApiData: JobVerifyStep;
+  readonly verifyApiData: JobPollStep;
   readonly updateEntityCache: JobCacheStep;
 }
 
-const sleepFor = (
-  milliseconds: number,
+/** The read-back calls that hold a place, and the line of the calls that wait for one. */
+let readBackCalls = 0;
+const readBackLine: (() => void)[] = [];
+
+/** A stop of the worker ends the round without a file, and Kestra repeats it. */
+function stopOnAbort(signal: AbortSignal): void {
+  if (signal.aborted) throw new Error('The job step read-back was aborted.');
+}
+
+/**
+ * Run one read-back call when a place is free, in the order of arrival. Each family of this worker
+ * process shares the places. An abort leaves the line, and each end of a call frees its place.
+ */
+async function withReadBackPlace<T>(
   signal: AbortSignal,
-): Promise<boolean> =>
-  new Promise<boolean>((resolve) => {
-    if (signal.aborted) {
-      resolve(false);
-      return;
-    }
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', abort);
-      resolve(true);
-    }, milliseconds);
-    const abort = () => {
-      clearTimeout(timer);
-      resolve(false);
-    };
-    signal.addEventListener('abort', abort, { once: true });
-  });
+  call: () => Promise<T>,
+): Promise<T> {
+  stopOnAbort(signal);
+  if (readBackCalls < READ_BACK_CALLS) readBackCalls += 1;
+  else
+    await new Promise<void>((resolve, reject) => {
+      const enter = (): void => {
+        signal.removeEventListener('abort', leave);
+        resolve();
+      };
+      const leave = (): void => {
+        readBackLine.splice(readBackLine.indexOf(enter), 1);
+        reject(new Error('The job step read-back was aborted.'));
+      };
+      readBackLine.push(enter);
+      signal.addEventListener('abort', leave, { once: true });
+    });
+  try {
+    return await call();
+  } finally {
+    // The first call of the line takes this place, so the number of calls stays.
+    const next = readBackLine.shift();
+    if (next === undefined) readBackCalls -= 1;
+    else next();
+  }
+}
 
 /** Map a failure code through the job failure vocabulary. */
 function jobFailure(code: unknown): string {
@@ -613,280 +638,167 @@ class UserWriteSendStep<
 }
 
 /**
- * The kept file of one completed read-back pass. The pass budget and the settled outcomes survive
- * a retry through these files, so a retry performs no extra pass (review round 1, R3).
+ * Each Unknown user of the send step waits for its first read. The seconds count from the newest
+ * write answer of the batch. A missing, an invalid, or a future time counts as now, so no user gets
+ * a read before second 40.
  */
-interface VerifyPassFile {
-  readonly pass: number;
-  readonly completedAt: string;
-  readonly entries: readonly JobItem[];
-}
-
-/**
- * The kept dispatch record of one read-back pass, written before the pass sends any Google read.
- * A refused or missing result checkpoint therefore counts the pass as consumed, so the retry
- * sends no extra pass (review round 2, R3).
- */
-interface VerifyPassStart {
-  readonly pass: number;
-  readonly startedAt: string;
-}
-
-/**
- * The round path of the dispatch record of one read-back pass. Rounds 1 to 3 hold the completed
- * pass checkpoints; rounds 4 to 6 hold the dispatch records (review round 2, R3).
- */
-function verifyPassStartPath(context: JobStepContext, pass: number): string {
-  return batchResultsRoundPath(
-    context.jobId,
-    context.executionId,
-    context.step,
-    context.batch,
-    READ_BACK_SECONDS.length + pass,
-  );
+function openReadBack(
+  { success, failure }: JobStepArrays,
+  now: number,
+): Required<Pick<JobStepArrays, 'success' | 'failure' | 'issued'>> {
+  const open = failure.filter((entry) => failureCode(entry) === 'unknown');
+  let start = 0;
+  for (const entry of open) {
+    const observedAt = entry[entityIdOf(entry)]?.['observedAt'];
+    const answered =
+      typeof observedAt === 'string' ? Date.parse(observedAt) : NaN;
+    start = Math.max(start, answered <= now ? answered : now);
+  }
+  const pollAfter = new Date(start + READ_BACK_SECONDS[0] * 1000).toISOString();
+  return {
+    success,
+    failure: failure.filter((entry) => failureCode(entry) !== 'unknown'),
+    issued: open.map((entry) => {
+      const id = entityIdOf(entry);
+      return { [id]: { ...entry[id], pollCount: 0, pollAfter } };
+    }),
+  };
 }
 
 /**
  * `verifyApiData` of a user write family: read back `unknown` users only (Ruling 4, guard G3). A
- * pass reads the users that no earlier pass matched.
+ * round reads the users whose `pollAfter` is over, and no matched user again. The round file of the
+ * frame keeps `pollAfter` and `pollCount`, so a stop starts no wait again and adds no read time.
  */
-class UserWriteVerifyStep<
+class UserWriteReadBackStep<
     Request extends UserWriteUser,
     Options extends UserWriteOptions,
     Answer,
     ReadObservation,
   >
   extends UserWriteStep<Request, Options, Answer, ReadObservation>
-  implements JobVerifyStep
+  implements JobPollStep
 {
   readonly input = 'updateApiData';
 
-  async verify(
-    input: JobStepArrays,
-    data: readonly JobItem[],
-    context: JobStepContext,
+  async poll(
+    state: JobStepArrays,
+    context: JobPollContext,
   ): Promise<JobStepArrays> {
-    const options = this.operation.options(context.options);
-    const requests = new Map<string, Request>();
-    for (const [index, item] of data.entries()) {
-      const request = this.operation.request(item, index, options);
-      requests.set(request.userId, request);
-    }
-    const latest = new Map<string, JobItemValue>();
-    const pending = new Set<string>();
-    // The seconds of each pass count from the newest write answer of the batch. A missing, an
-    // invalid, or a future time counts as now, so no user gets a read before second 40.
+    const { reader } = this.dependencies;
+    if (reader === undefined) return state;
     const now = this.now().getTime();
-    let start = 0;
-    for (const entry of input.failure) {
-      if (failureCode(entry) !== 'unknown') continue;
-      const key = entityIdOf(entry);
-      const value = entry[key] ?? {};
-      latest.set(key, value);
-      pending.add(key);
-      const observedAt = value['observedAt'];
-      const answered =
-        typeof observedAt === 'string' ? Date.parse(observedAt) : NaN;
-      start = Math.max(start, answered <= now ? answered : now);
+    // Only the file of the send step has no waiting user. The frame polls no ended batch.
+    const open =
+      state.issued === undefined
+        ? openReadBack(state, now)
+        : { ...state, issued: state.issued };
+    const success = [...open.success];
+    const failure = [...open.failure];
+    const issued: JobItem[] = [];
+    const due = new Map<string, JobItemValue>();
+    for (const entry of open.issued) {
+      const id = entityIdOf(entry);
+      const value = entry[id] ?? {};
+      if (Date.parse(String(value['pollAfter'])) > now) issued.push(entry);
+      else due.set(id, value);
     }
-    if (pending.size === 0)
-      return { success: [...input.success], failure: [...input.failure] };
-    const reader = this.dependencies.reader;
-    if (reader === undefined)
-      return { success: [...input.success], failure: [...input.failure] };
-
-    const store = context.store;
-    if (store === undefined)
-      throw new Error('The value job read-back requires the job file store.');
-    const unknownKeys = new Set(pending);
-    let pass = 0;
-    // Recover every consumed pass, across a missing earlier checkpoint (review round 3, R3).
-    // A completed checkpoint supplies its settled outcomes, and a dispatch record with no
-    // checkpoint supplies the consumed pass. Neither one moves the time of a later pass. The scan
-    // reads all three pass slots in order, so a gap never hides a later kept file or makes the
-    // handler rewrite a consumed dispatch path.
-    for (let index = 1; index <= READ_BACK_SECONDS.length; index += 1) {
-      const path = batchResultsRoundPath(
-        context.jobId,
-        context.executionId,
-        context.step,
-        context.batch,
-        index,
-      );
-      if (await store.exists(path)) {
-        const entries = verifyPassOf(
-          await store.readJson(path, JOB_RESULTS_MAX_BYTES),
-          index,
-          unknownKeys,
-        );
-        for (const entry of entries) {
-          const key = entityIdOf(entry);
-          const value = entry[key] ?? {};
-          latest.set(key, value);
-          if (failureCode({ [key]: value }) !== 'unknown') pending.delete(key);
-        }
-        pass = index;
-        continue;
+    if (due.size > 0) {
+      const options = this.operation.options(context.options);
+      const requests = new Map<string, Request>();
+      for (const [index, item] of (await context.items()).entries()) {
+        const request = this.operation.request(item, index, options);
+        requests.set(request.userId, request);
       }
-      // A dispatch record with no result checkpoint consumed its pass, so the retry counts
-      // it and sends no extra automatic pass (review round 2, R3).
-      if (await store.exists(verifyPassStartPath(context, index))) pass = index;
-    }
-
-    const mask = reader.mask(options);
-    const readTimeout =
-      this.dependencies.readTimeoutMilliseconds ?? DEFAULT_READ_TIMEOUT_MS;
-    while (pending.size > 0 && pass < READ_BACK_SECONDS.length) {
-      // A worker interruption is a retryable interruption. It releases the claim without a
-      // canonical result, so the retry resumes from the kept pass files (review round 1, R2).
-      if (context.signal.aborted)
-        throw new Error('The job step read-back was aborted.');
-      // A pass whose time is over starts at once, so a repeated step starts no new wait.
-      const wait =
-        start + READ_BACK_SECONDS[pass] * 1000 - this.now().getTime();
-      if (wait > 0) {
-        const slept =
-          this.dependencies.sleep !== undefined
-            ? await this.dependencies.sleep(wait, context.signal)
-            : await sleepFor(wait, context.signal);
-        if (!slept || context.signal.aborted)
-          throw new Error('The job step read-back was aborted.');
-      }
-      const nextPass = pass + 1;
-      const keys = [...pending];
-      // Keep the consumed pass budget before dispatch (review round 2, R3). A refused or
-      // missing result checkpoint leaves this record, so the retry never sends a fourth pass.
-      const record: VerifyPassStart = {
-        pass: nextPass,
-        startedAt: this.now().toISOString(),
-      };
-      await store.writeJson(
-        verifyPassStartPath(context, nextPass),
-        record,
-        JOB_RESULTS_MAX_BYTES,
-      );
-      for (let index = 0; index < keys.length; index += READ_BACK_CHUNK) {
-        const chunk = keys.slice(index, index + READ_BACK_CHUNK);
-        const connection = await this.readyCredential(context);
-        if ('refusal' in connection) {
-          // The request of each of these users left, so a changed connection proves nothing about
-          // them (Users S4-W3). Each user keeps its recorded Unknown entry, and no later pass
-          // reads it through the new connection.
-          for (const key of chunk) pending.delete(key);
-          continue;
-        }
-        // The users of a chunk without an answer stay for the next pass.
-        let read: UserWriteReadAnswer<ReadObservation> | undefined;
-        try {
-          read = await reader.read(
-            connection.credential,
-            chunk,
-            mask,
-            this.deadline(context.signal, readTimeout),
-          );
-        } catch {
-          if (context.signal.aborted)
-            throw new Error('The job step read-back was aborted.');
-        }
+      const ids = [...due.keys()];
+      for (let index = 0; index < ids.length; index += READ_BACK_CHUNK) {
+        const chunk = ids.slice(index, index + READ_BACK_CHUNK);
+        const read = await this.readChunk(reader, chunk, options, context);
         const stamp = this.now();
-        for (const key of chunk) {
-          const request = requests.get(key);
+        for (const id of chunk) {
+          const request = requests.get(id);
           if (request === undefined)
-            throw new Error('The value job read-back lost its item.');
-          const observed = read?.values.get(key);
+            throw new Error('The user write read-back lost its item.');
+          const { pollCount, pollAfter, ...value } = due.get(id) ?? {};
+          // The request of this user left, so a changed connection proves nothing about it (Users
+          // S4-W3). The user keeps its entry, and no later read goes through the new connection.
+          if (read === 'connection-changed') {
+            failure.push({ [id]: value });
+            continue;
+          }
+          const observed = read?.values.get(id);
           const result =
             observed === undefined
               ? undefined
               : this.operation.compare(request, observed, options, 'read-back');
           if (result?.outcome === 'succeeded') {
-            latest.set(key, resultValue(result, stamp));
-            pending.delete(key);
+            success.push({ [id]: resultValue(result, stamp) });
             continue;
           }
           // Only a match proves something. Every other read leaves the user Unknown with the code
           // of its write, so no text takes the answer of a read for an answer to the change.
-          latest.set(key, {
-            ...latest.get(key),
+          const unproven: JobItemValue = {
+            ...value,
             reason:
               result === undefined ? 'verification-failed' : 'value-differs',
             verifiedBy: 'read-back',
+          };
+          const reads = Number(pollCount ?? 0) + 1;
+          if (reads >= READ_BACK_SECONDS.length) {
+            failure.push({ [id]: unproven });
+            continue;
+          }
+          const step = READ_BACK_SECONDS[reads] - READ_BACK_SECONDS[reads - 1];
+          issued.push({
+            [id]: {
+              ...unproven,
+              pollCount: reads,
+              pollAfter: new Date(
+                Date.parse(String(pollAfter)) + step * 1000,
+              ).toISOString(),
+            },
           });
         }
       }
-      pass = nextPass;
-      const passFile: VerifyPassFile = {
-        pass,
-        completedAt: this.now().toISOString(),
-        entries: keys.map((key) => ({ [key]: latest.get(key) ?? {} })),
-      };
-      await store.writeJson(
-        batchResultsRoundPath(
-          context.jobId,
-          context.executionId,
-          context.step,
-          context.batch,
-          pass,
-        ),
-        passFile,
-        JOB_RESULTS_MAX_BYTES,
-      );
     }
+    return issued.length === 0
+      ? { success, failure }
+      : { success, failure, issued };
+  }
 
-    const arrays: JobStepArrays = {
-      success: [...input.success],
-      failure: [],
-    };
-    for (const entry of input.failure) {
-      const key = entityIdOf(entry);
-      if (failureCode(entry) !== 'unknown') {
-        arrays.failure.push(entry);
-        continue;
+  /**
+   * One masked read of one chunk, in a place of the read-back line. The 25 seconds of the read
+   * start after the line. A read without an answer is undefined, and its users keep their next read.
+   */
+  private async readChunk(
+    reader: UserWriteReader<Options, ReadObservation>,
+    chunk: readonly string[],
+    options: Options,
+    context: JobPollContext,
+  ): Promise<
+    UserWriteReadAnswer<ReadObservation> | 'connection-changed' | undefined
+  > {
+    const read = await withReadBackPlace(context.signal, async () => {
+      const connection = await this.readyCredential(context);
+      if ('refusal' in connection) return 'connection-changed';
+      try {
+        return await reader.read(
+          connection.credential,
+          chunk,
+          reader.mask(options),
+          this.deadline(
+            context.signal,
+            this.dependencies.readTimeoutMilliseconds ??
+              DEFAULT_READ_TIMEOUT_MS,
+          ),
+        );
+      } catch {
+        return undefined;
       }
-      const value = latest.get(key) ?? entry[key] ?? {};
-      const settled: JobItem = { [key]: value };
-      if (failureCode(settled) === null) arrays.success.push(settled);
-      else arrays.failure.push(settled);
-    }
-    return arrays;
+    });
+    stopOnAbort(context.signal);
+    return read;
   }
-}
-
-/** Read the entries of one kept pass file of the read-back (review round 1, R3). */
-function verifyPassOf(
-  value: unknown,
-  pass: number,
-  unknownKeys: ReadonlySet<string>,
-): readonly JobItem[] {
-  if (value === null || typeof value !== 'object' || Array.isArray(value))
-    throw new Error('The value job read-back pass file is invalid.');
-  const record = value as Record<string, unknown>;
-  const entries = record['entries'];
-  const completedAt = record['completedAt'];
-  if (
-    record['pass'] !== pass ||
-    typeof completedAt !== 'string' ||
-    !Number.isFinite(Date.parse(completedAt)) ||
-    !Array.isArray(entries)
-  )
-    throw new Error('The value job read-back pass file is invalid.');
-  const parsed: JobItem[] = [];
-  for (const raw of entries) {
-    if (raw === null || typeof raw !== 'object' || Array.isArray(raw))
-      throw new Error('The value job read-back pass file is invalid.');
-    const entry = raw as JobItem;
-    const key = entityIdOf(entry);
-    const item = entry[key];
-    if (
-      !unknownKeys.has(key) ||
-      item === undefined ||
-      item === null ||
-      typeof item !== 'object' ||
-      Array.isArray(item)
-    )
-      throw new Error('The value job read-back pass file is invalid.');
-    parsed.push({ [key]: item });
-  }
-  return parsed;
 }
 
 /**
@@ -1040,6 +952,13 @@ export function userWriteFailure(
   return finishedFailure(status, failure);
 }
 
+/** The codes whose texts say that Google refused the change. An Unknown user never reads one. */
+const refusalCodes: ReadonlySet<string> = new Set([
+  'request-failed',
+  'permission-denied',
+  'quota',
+]);
+
 /** Convert one user settlement to the result entry of the job model. */
 function resultValue(result: UserWriteResult, stamp: Date): JobItemValue {
   const value: Record<string, unknown> = {
@@ -1047,8 +966,9 @@ function resultValue(result: UserWriteResult, stamp: Date): JobItemValue {
     observedAt: stamp.toISOString(),
   };
   if (result.outcome === 'unknown') {
+    const code = jobFailure(result.failure);
     value['error'] = 'unknown';
-    value['fallback'] = jobFailure(result.failure);
+    value['fallback'] = refusalCodes.has(code) ? 'invalid-response' : code;
   } else if (result.outcome === 'failed') {
     value['error'] = jobFailure(result.failure);
   }
@@ -1119,12 +1039,12 @@ function unknownOf(
  * definitive: 404 names a missing user, `quota` names the exhausted budget, and every other status
  * carries its Google reason. An Unknown part with status 0 got no HTTP answer, so it reads
  * `network-failure` and never a refusal of Google (Users S4-W3). A token failure has status 0 too,
- * and it keeps its own code.
+ * and it keeps its own code. The time limit of the quota repeats also answers status 0, after Google
+ * refused each request, so the kind gives its code (Users S4-W5).
  */
 function classifyFailure(
   user: UserWriteUser,
   failed: BatchFailure,
-  partFailure: (failed: BatchFailure) => string = partFailureCode,
 ): UserWriteResult {
   const ambiguous =
     failed.status >= 500 ||
@@ -1132,14 +1052,17 @@ function classifyFailure(
     failed.kind === 'transient' ||
     failed.kind === 'aborted' ||
     failed.attempts.transient > 0;
+  const code =
+    failed.kind === 'quota'
+      ? 'quota'
+      : failed.status === 0 && failed.kind !== 'auth'
+        ? 'network-failure'
+        : partFailureCode(failed);
   if (ambiguous)
     return {
       ordinal: user.ordinal,
       outcome: 'unknown',
-      failure:
-        failed.status === 0 && failed.kind !== 'auth'
-          ? 'network-failure'
-          : jobFailure(partFailure(failed)),
+      failure: code,
       reason: null,
       googleStatus: failed.status === 0 ? null : failed.status,
       googleReason: failed.reason,
@@ -1150,7 +1073,7 @@ function classifyFailure(
   return {
     ordinal: user.ordinal,
     outcome: 'failed',
-    failure: jobFailure(partFailure(failed)),
+    failure: code,
     reason: failed.reason,
     googleStatus: failed.status === 0 ? null : failed.status,
     googleReason: failed.reason,
@@ -1173,8 +1096,7 @@ function classifyPart<
 ): UserWriteResult {
   if (part === undefined) return unknownOf(user, 'invalid-response', null);
   const failed = part.failed;
-  if (failed !== undefined)
-    return classifyFailure(user, failed, operation.partFailure);
+  if (failed !== undefined) return classifyFailure(user, failed);
   const observation = part.observation;
   // An answer alone proves no change, and one without a user resource proves no value (C11). The
   // errors branch of `finalize` takes this entry, so the rule holds before the read-back starts.
@@ -1200,7 +1122,7 @@ export function userWriteSteps<
 ): UserWriteSteps {
   return {
     updateApiData: new UserWriteSendStep(dependencies, operation),
-    verifyApiData: new UserWriteVerifyStep(dependencies, operation),
+    verifyApiData: new UserWriteReadBackStep(dependencies, operation),
     updateEntityCache: new UserWriteCacheStep(dependencies, operation),
   };
 }
