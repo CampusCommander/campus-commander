@@ -39,6 +39,7 @@ test('Phase 3 scope instructions exclude optional OUs and every inventory or mut
       'https://www.googleapis.com/auth/admin.directory.orgunit.readonly',
       'https://www.googleapis.com/auth/admin.directory.device.chromeos.readonly',
       'https://www.googleapis.com/auth/chrome.management.telemetry.readonly',
+      'https://www.googleapis.com/auth/admin.directory.rolemanagement.readonly',
     ],
   );
   assert.ok(
